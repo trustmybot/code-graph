@@ -1,0 +1,43 @@
+# C
+
+The code graph's rules for C files. They are read through tree-sitter's C grammar ([index.ts](index.ts)); the rules are in [family.ts](family.ts), which C++ shares ([../cpp/README.md](../cpp/README.md)). Each rule names the section of the C standard, ISO/IEC 9899:2011 ("C11"), it reads.
+
+## Which files
+
+- A file is C when GitHub Linguist's list and rules say so (trustmybot/tmb#154): `.c`, `.cats`, `.h.in` and `.idc` files. A `.h` file is decided by Linguist's heuristics for the ending: Objective-C when its text has a construct only Objective-C has, else C++ when it has one only C++ has (`#include <vector>`, `template <`, `namespace x`, `std::` and the like), else C. A header written for both languages is read as C unless it has one of them.
+
+## What it reads
+
+- Each function definition is a function node, named by the name its declarator declares (6.9.1, 6.7.6), with its comment above and its signature. A prototype, which has no body, is no node. A `static` function is not exported; the others are.
+- A function whose head a macro's parentheses wrap, `M(static int f(int n)) { … }`, is the function `f`: a body at file level can only be a function's. The macro's name and parentheses are blanked before parsing, so every line and column stays where it is.
+- A conditional (6.10.1) is read by the grammar where a declaration or a statement may stand, each group on its own. One that cuts a construct, as the head of a `for` or an initializer, is read with its first group, the code compiled when its condition holds: the compiler reads one group (5.1.1.2 phase 4, 6.10.1 p6), and its directives and other groups are blanked, every line and column kept. Innermost first. The constructs after it are read as they are. A definition in a kept group is resolved to only from inside that group, and a macro a blanked group defines is still the file's.
+- A function a macro's expansion defines, `M(x)` at file level, is not found: the rules read no macro's expansion. Type-based resolution takes it from clangd ([Functions a macro defines](#functions-a-macro-defines)).
+- A structure, union or enumeration with a body is a type node, named by its tag, else by the typedef name it is given (6.7.2.1, 6.7.2.2, 6.7.8). A tag is in the file's scope wherever it is written (6.2.1 p4).
+- Each name a member declaration of a structure or union with a type node declares is a field node (`field`), `jar.size`, held by the type, over the whole declaration, with its comment above and its signature (6.7.2.1). `int a, b;` gives two. A field is exported when its type is: C has no access control. A structure or union declared inside a function has no fields. A named bit-field is a field; one with no name is none. The members of a structure or union with no tag and no declarator, an anonymous one (6.7.2.1 p13), are fields of the type around it; with a declarator, `struct { int x; } pos;`, only `pos` is a field. A function pointer member stays a field. CODE_GRAPH.md has the rule ([Node labels: cases](../../../../../docs/architecture/CODE_GRAPH.md#node-labels-cases)).
+- A variable at file level is a global variable node (`global_variable`). A declaration that is no definition is none: a prototype and an `extern` declaration with no initializer (6.9.2). Enumerators, parameters and locals are no nodes.
+- Calls are call expressions, at the name they call: `f` in `f(x)`, and the field's name in `o.f(x)` and `p->f(x)`. A call is in the function around it; in a variable's initializer it is that variable's, or the file's when the declaration declares several. A call through an expression, as `(*f)(x)`, has no name and is no call; nor are a `sizeof` and a cast.
+- Every call is resolved or unresolved. No call is resolved by its name alone, only by this rule:
+  - `f(…)` by a plain name resolves to the file's one definition of `f` (6.2.1, 6.2.3: one namespace of ordinary identifiers in a file's scope, and no overloading), when no block around the call declares `f`, the file has no other declaration of `f` that is not a function's, no `#define` of `f`, and the definition is compiled wherever the call is: in the same conditional groups of `#if`, `#ifdef` and `#else`.
+  - A call written in the arguments of a macro the file defines is unresolved: the macro decides what its input becomes (6.10.3).
+  - Every other call is unresolved: a function another file defines, a call through a field or a pointer, a macro, a function a macro writes the head of. Type-based resolution, clangd with the project's compile database, gives these ([Type-based resolution: clangd](#type-based-resolution-clangd)).
+
+## Type-based resolution: clangd
+
+C and C++ share one tool, the user's own `clangd` ([clangd.ts](clangd.ts)). It reads the repo as the project's compile database says, and a file's language is what the database's command for it says, not its ending.
+
+- The database is `compile_commands.json` at the repo's root, else in `build/`. With none, or a partial one, type-based resolution does not run, and the layer's note says why. A partial database is one with an entry clangd cannot read, or with an entry whose file is not on disk.
+- The database's own files are asked first, each with its command; then the headers they include, which clangd reads with the command of a file that includes them. Any other file, such as another platform's source, gets no command from the database, so its calls are unresolved, and the note counts those files.
+- Each call is asked at the name it calls, by clangd's syntax tree alone (`textDocument/symbolInfo`), never by a search of the text. Inside a macro, clangd's answer is the only one: a name it does not answer is unresolved.
+- A call resolves to the node of the definition clangd names, else of its declaration: of its name, in its file, the innermost over its line. A construction resolves to the class. A call clangd answers with a declaration outside the repo, the system's headers, is external. A function the repo declares and never defines, a call through a field, and a call with an error clangd reports at it are unresolved.
+- clangd runs with no background index, so it writes nothing into the repo, and without `--query-driver`, so it runs no compiler.
+
+### Functions a macro defines
+
+Each file clangd opens is also asked for its document symbols (`textDocument/documentSymbol`), and the functions its macros' expansions define become nodes of the type-based layer ([macro-functions.ts](macro-functions.ts); CODE_GRAPH.md has the rule and its examples, [Type-based resolution per language](../../../../../docs/architecture/CODE_GRAPH.md#type-based-resolution-per-language)). The rule reads only clangd's kinds, tags, nesting and ranges, and names no macro:
+
+- A function, method or constructor directly under a macro call's symbol, tagged a definition, is a node with clangd's name, its parts joined by `.`, and clangd's lines: `DBTest_Empty_Test.TestBody` for a `TEST_F`, nine functions for a red-black tree generator.
+- A member of a class under the call, and a symbol tagged only a declaration, is none.
+- A parser node of the same name starting on its first line is kept alone; a parser node over exactly its lines under another name, the call read as a function named after the macro, takes clangd's name.
+- A clangd that tags no symbol, such as Apple's clangd 17, adds none, and the layer's note says so.
+
+The benchmark compares the functions, calls and edges with clang's own answer, through libclang and the project's compile database ([c_ground_truth.py](../../../tests/benchmark/c_ground_truth.py)); the ground truth also lists the fields, which a coverage test matches one to one where libclang runs.

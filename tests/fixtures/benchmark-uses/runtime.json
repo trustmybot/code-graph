@@ -1,0 +1,20 @@
+{
+  "version": 2,
+  "python": "3.12.0",
+  "command": ["run_tests.py"],
+  "tests": { "passed": 1, "failed": 0, "errored": 0, "skipped": 0 },
+  "faults": 0,
+  "errors": [],
+  "edges": [
+    { "caller": ["pkg/a.py", 5, "helper"], "callee": ["pkg/a.py", 1, "relay"], "line": 6, "kind": "explicit", "via": "call", "count": 1 },
+    { "caller": ["pkg/app.py", 1, "<module>"], "callee": ["pkg/app.py", 5, "deco"], "line": 9, "kind": "implicit", "via": "a call of another callable", "count": 1 },
+    { "caller": ["pkg/app.py", 9, "greet"], "callee": ["pkg/a.py", 1, "relay"], "line": 11, "kind": "explicit", "via": "call", "count": 1 },
+    { "caller": ["pkg/app.py", 9, "greet"], "callee": ["pkg/b.py", 1, "relay"], "line": 11, "kind": "explicit", "via": "call", "count": 1 },
+    { "caller": ["pkg/app.py", 18, "caller_b"], "callee": ["pkg/b.py", 1, "relay"], "line": 19, "kind": "explicit", "via": "call", "count": 1 },
+    { "caller": ["pkg/app.py", 22, "rewrap"], "callee": ["pkg/app.py", 5, "deco"], "line": 23, "kind": "explicit", "via": "call", "count": 1 },
+    { "caller": ["pkg/app.py", 26, "dyn"], "callee": ["pkg/a.py", 10, "Runner.go"], "line": 27, "kind": "explicit", "via": "call", "count": 1 },
+    { "caller": ["pkg/app.py", 30, "indirect"], "callee": ["pkg/a.py", 10, "Runner.go"], "line": 31, "kind": "explicit", "via": "call", "count": 1 },
+    { "caller": ["pkg/app.py", 34, "shadow"], "callee": ["pkg/b.py", 1, "relay"], "line": 36, "kind": "explicit", "via": "call", "count": 1 },
+    { "caller": ["pkg/app.py", 39, "patched"], "callee": ["pkg/b.py", 1, "relay"], "line": 40, "kind": "explicit", "via": "call", "count": 1 }
+  ]
+}

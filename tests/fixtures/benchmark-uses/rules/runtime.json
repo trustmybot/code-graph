@@ -1,0 +1,26 @@
+{
+  "version": 2,
+  "python": "3.14.3",
+  "command": ["run_tests.py"],
+  "tests": {"passed": 1, "failed": 0, "errored": 0, "skipped": 0},
+  "faults": 0,
+  "errors": [],
+  "edges": [
+    {"caller": ["pkg/app.py", 5, "checkout"], "callee": ["pkg/deco.py", 2, "logged.<locals>.wrapper"], "line": 6, "kind": "explicit", "via": "call", "count": 1},
+    {"caller": ["pkg/app.py", 9, "send"], "callee": ["pkg/deco.py", 10, "tagged.<locals>.apply.<locals>.inner"], "line": 10, "kind": "explicit", "via": "call", "count": 1},
+    {"caller": ["pkg/app.py", 13, "wrapped_refund"], "callee": ["pkg/deco.py", 1, "logged"], "line": 14, "kind": "explicit", "via": "call", "count": 1},
+    {"caller": ["pkg/app.py", 13, "wrapped_refund"], "callee": ["pkg/deco.py", 2, "logged.<locals>.wrapper"], "line": 14, "kind": "explicit", "via": "call", "count": 1},
+    {"caller": ["pkg/app.py", 17, "open_savings"], "callee": ["pkg/shop.py", 19, "Account.__init__"], "line": 18, "kind": "explicit", "via": "construct", "count": 1, "class": ["pkg/shop.py", "Savings"]},
+    {"caller": ["pkg/app.py", 21, "open_account"], "callee": ["pkg/shop.py", 19, "Account.__init__"], "line": 22, "kind": "explicit", "via": "construct", "count": 1, "class": ["pkg/shop.py", "Account"]},
+    {"caller": ["pkg/app.py", 25, "refund_both"], "callee": ["pkg/app.py", 26, "refund_both.<locals>.<lambda>"], "line": 27, "kind": "explicit", "via": "call", "count": 2},
+    {"caller": ["pkg/app.py", 26, "refund_both.<locals>.<lambda>"], "callee": ["pkg/shop.py", 14, "refund"], "line": 26, "kind": "explicit", "via": "call", "count": 2},
+    {"caller": ["pkg/deco.py", 2, "logged.<locals>.wrapper"], "callee": ["pkg/shop.py", 4, "pay"], "line": 3, "kind": "explicit", "via": "call", "count": 1},
+    {"caller": ["pkg/deco.py", 2, "logged.<locals>.wrapper"], "callee": ["pkg/shop.py", 14, "refund"], "line": 3, "kind": "explicit", "via": "call", "count": 1},
+    {"caller": ["pkg/deco.py", 10, "tagged.<locals>.apply.<locals>.inner"], "callee": ["pkg/shop.py", 9, "ship"], "line": 11, "kind": "explicit", "via": "call", "count": 1},
+    {"caller": ["pkg/shop.py", 1, "<module>"], "callee": ["pkg/deco.py", 1, "logged"], "line": 4, "kind": "explicit", "via": "call", "count": 1},
+    {"caller": ["pkg/shop.py", 1, "<module>"], "callee": ["pkg/deco.py", 8, "tagged"], "line": 9, "kind": "explicit", "via": "call", "count": 1},
+    {"caller": ["pkg/shop.py", 1, "<module>"], "callee": ["pkg/deco.py", 9, "tagged.<locals>.apply"], "line": 9, "kind": "explicit", "via": "call", "count": 1},
+    {"caller": ["pkg/shop.py", 1, "<module>"], "callee": ["pkg/shop.py", 18, "Account"], "line": 18, "kind": "implicit", "via": "a call of another callable", "count": 1},
+    {"caller": ["pkg/shop.py", 1, "<module>"], "callee": ["pkg/shop.py", 23, "Savings"], "line": 23, "kind": "implicit", "via": "a call of another callable", "count": 1}
+  ]
+}
