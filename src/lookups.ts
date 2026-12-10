@@ -295,20 +295,36 @@ type PathEndRow<T extends "files" | "dirs"> = T extends "files" ? { path: string
 /**
  * The first `max` rows of `table`, by path, whose path equals `end` or ends with it after a folder boundary,
  * case ignored: `CODE_GRAPH.md` and `architecture/CODE_GRAPH.md` match `docs/architecture/CODE_GRAPH.md`,
- * `GRAPH.md` does not. One query, so a name thousands of files share costs no more than a rare one.
+ * `GRAPH.md` does not. With `kept`, the first `max` such rows it keeps, so rows it drops never use up the cap.
+ * One query, so a name thousands of files share costs no more than a rare one.
  */
-function rowsEndingWith<T extends "files" | "dirs">(db: Database, layer: string, table: T, end: string, max: number): PathEndRow<T>[] {
+function rowsEndingWith<T extends "files" | "dirs">(
+  db: Database,
+  layer: string,
+  table: T,
+  end: string,
+  max: number,
+  kept: ((row: PathEndRow<T>) => boolean) | null = null,
+): PathEndRow<T>[] {
   if (end === "" || end === ".") return [];
   const wanted = end.toLowerCase();
-  const columns = table === "files" ? "path, summary, lane" : "path, summary";
-  const rows = db
-    .query(`SELECT ${columns} FROM ${table} WHERE layer = ? AND (path = ? COLLATE NOCASE OR path LIKE ? ESCAPE '\\') ORDER BY path LIMIT ?`)
-    .all(layer, end, `%/${likeEscaped(end)}`, max) as PathEndRow<T>[];
   // LIKE ignores case for ASCII only, so the boundary and the case are checked here too.
-  return rows.filter((row) => {
+  const endsAtBoundary = (row: PathEndRow<T>) => {
     const lower = row.path.toLowerCase();
     return lower === wanted || lower.endsWith(`/${wanted}`);
-  });
+  };
+  const columns = table === "files" ? "path, summary, lane" : "path, summary";
+  const statement = db.query(`SELECT ${columns} FROM ${table} WHERE layer = ? AND (path = ? COLLATE NOCASE OR path LIKE ? ESCAPE '\\') ORDER BY path LIMIT ?`);
+  const pattern = `%/${likeEscaped(end)}`;
+  if (kept === null) return (statement.all(layer, end, pattern, max) as PathEndRow<T>[]).filter(endsAtBoundary);
+  // A filter may drop any number of rows, so the rows are read in order, unlimited (-1), until `max` pass it.
+  const rows: PathEndRow<T>[] = [];
+  for (const row of statement.iterate(layer, end, pattern, -1) as IterableIterator<PathEndRow<T>>) {
+    if (!endsAtBoundary(row) || !kept(row)) continue;
+    rows.push(row);
+    if (rows.length >= max) break;
+  }
+  return rows;
 }
 
 /**
@@ -366,8 +382,11 @@ export function find(db: Database, layer: string, query: string, k = 10, filter:
   for (const row of symbolsNamed(db, layer, trimmed)) add(symbolHit(row));
   const pathEnd = trimmed.replace(/^\.\//, "");
   // Capped at the candidates ranked, as the full-text lists are: the list keeps at most `limit` of them.
-  for (const row of rowsEndingWith(db, layer, "files", pathEnd, ranked)) add({ kind: "file", ...row });
-  for (const row of rowsEndingWith(db, layer, "dirs", pathEnd.replace(/\/+$/, ""), ranked)) add({ kind: "dir", ...row });
+  // The filter applies before the cap, so an area's files that sort after other areas' still fill the list.
+  const keptFile = filter === null ? null : (row: PathEndRow<"files">) => keptByAreas(filter, { kind: "file", ...row });
+  const keptDir = filter === null ? null : (row: PathEndRow<"dirs">) => keptByAreas(filter, { kind: "dir", ...row });
+  for (const row of rowsEndingWith(db, layer, "files", pathEnd, ranked, keptFile)) add({ kind: "file", ...row });
+  for (const row of rowsEndingWith(db, layer, "dirs", pathEnd.replace(/\/+$/, ""), ranked, keptDir)) add({ kind: "dir", ...row });
   const words = queryWords(trimmed);
   if (words.length > 0) {
     let found = ftsHits(db, layer, words, "AND", ranked);
