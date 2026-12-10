@@ -203,7 +203,9 @@ describe("the reads", () => {
   });
 
   test("stats lists the layer's notes, actionable apart from informational", async () => {
-    // Type-based with no TypeScript compiler in the test's state folder: the note names the tool to install.
+    // Type-based with no TypeScript compiler in an empty state folder of its own (another test file may
+    // install one in the shared one): the note names the tool to install.
+    setEnv("CODE_GRAPH_STATE_DIR", path.join(scratch, "empty-state"));
     setEnv("PATH", path.dirname(spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim()));
     await cg(["index", "--strategy", "type-based"]);
     const json = JSON.parse((await cg(["stats", "--json"])).out);
@@ -286,7 +288,7 @@ describe("code-graph tools", () => {
     const run = await cg(["tools"]);
     expect(run.code).toBe(0);
     for (const language of ["typescript", "python", "go", "java", "c", "cpp", "rust"]) expect(run.out).toContain(`${language}: `);
-    const rows = JSON.parse((await cg(["tools", "--json"])).out) as { language: string; tool: string; whose: string | null }[];
+    const rows = JSON.parse((await cg(["tools", "--json"])).out) as { language: string; tool: string; whose: string }[];
     expect(rows.map((r) => r.language)).toContain("rust");
     for (const row of rows) expect(row.tool).not.toBeNull();
     for (const row of rows) expect(["setting", "user", "code-graph", "missing"]).toContain(row.whose);
