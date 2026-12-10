@@ -9,6 +9,22 @@ live in `.code-graph/` in the repo's top folder and the language tools it instal
 
 The design, what the graph holds and why, is [docs/CODE_GRAPH.md](docs/CODE_GRAPH.md).
 
+## Install
+
+The package is on npm. Its `code-graph` program is TypeScript run by Bun (`src/cli/main.ts`, with a
+Bun shebang), so it needs [Bun](https://bun.sh) on `PATH`, whichever tool installs it:
+
+```sh
+bun add -g @trustmybot/code-graph        # stable
+bun add -g @trustmybot/code-graph@rc     # the newest release candidate
+bun add -g @trustmybot/code-graph@dev    # the newest build of the dev branch
+```
+
+How the three channels are published, and how to cut a release, is
+[docs/RELEASE.md](docs/RELEASE.md); the issue labels are [docs/LABELS.md](docs/LABELS.md).
+
+## Development
+
 ```sh
 bun install
 bun run typecheck
