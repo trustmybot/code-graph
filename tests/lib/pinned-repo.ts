@@ -1,5 +1,6 @@
 // The public repos the code graph's tests read, each pinned to one commit: tmb for the benchmark's
-// own TypeScript repo, hono for the coverage
+// own TypeScript repo and, at the commit the code graph was copied from, for the tests about tmb's own
+// code; hono for the coverage
 // test (trustmybot/tmb#247) and the link check (trustmybot/tmb#242), so a form of TypeScript code-graph's
 // own code does not use is still caught, flask, datasette, requests, rich and httpx for the benchmark's Python
 // (trustmybot/tmb#244), gin for its Go (trustmybot/tmb#352), jsoup for its Java (trustmybot/tmb#353), ripgrep for its
@@ -8,7 +9,7 @@
 //   bun tests/lib/pinned-repo.ts [folder]          fetch hono at the pinned commit (one shallow fetch)
 //   bun tests/lib/pinned-repo.ts <name> [folder]   fetch the pinned repo of that name
 //
-// A test reads a repo from its variable (CODE_GRAPH_PINNED_TMB, CODE_GRAPH_PINNED_HONO, CODE_GRAPH_PINNED_FLASK, CODE_GRAPH_PINNED_DATASETTE, CODE_GRAPH_PINNED_REQUESTS,
+// A test reads a repo from its variable (CODE_GRAPH_PINNED_TMB, CODE_GRAPH_PINNED_TMB_SOURCE, CODE_GRAPH_PINNED_HONO, CODE_GRAPH_PINNED_FLASK, CODE_GRAPH_PINNED_DATASETTE, CODE_GRAPH_PINNED_REQUESTS,
 // CODE_GRAPH_PINNED_RICH, CODE_GRAPH_PINNED_HTTPX, CODE_GRAPH_PINNED_GIN,
 // CODE_GRAPH_PINNED_JSOUP, CODE_GRAPH_PINNED_RIPGREP, CODE_GRAPH_PINNED_LIBUV, CODE_GRAPH_PINNED_LEVELDB) when set, else from the cache folder below, and is skipped, saying why, when the variable is
 // unset and the cache folder missing. The tests never use the network: CI fetches the repo in a
@@ -25,6 +26,18 @@ export const PINNED_TMB: PinnedRepo = {
   url: "https://github.com/trustmybot/tmb.git",
   commit: "8ee804de3ced5ccd6555237be8dac8815c70ce04",
   env: "CODE_GRAPH_PINNED_TMB",
+};
+
+/**
+ * tmb at the commit the code graph was copied from: the tests whose expected values are about tmb's
+ * own code (its functions, class fields, edges and schema constants) measure it there, never this
+ * repo's own code.
+ */
+export const PINNED_TMB_SOURCE: PinnedRepo = {
+  name: "tmb-source",
+  url: "https://github.com/trustmybot/tmb.git",
+  commit: "2ac0641a19632365305ac150ed3033a807f06ebe",
+  env: "CODE_GRAPH_PINNED_TMB_SOURCE",
 };
 
 export const PINNED_HONO: PinnedRepo = {
@@ -105,7 +118,7 @@ export const PINNED_LEVELDB: PinnedRepo = {
 };
 
 /** Every pinned repo, by name. */
-export const PINNED: Readonly<Record<string, PinnedRepo>> = Object.fromEntries([PINNED_TMB, PINNED_HONO, PINNED_FLASK, PINNED_DATASETTE, PINNED_REQUESTS, PINNED_RICH, PINNED_HTTPX, PINNED_GIN, PINNED_JSOUP, PINNED_RIPGREP, PINNED_LIBUV, PINNED_LEVELDB].map((r) => [r.name, r]));
+export const PINNED: Readonly<Record<string, PinnedRepo>> = Object.fromEntries([PINNED_TMB, PINNED_TMB_SOURCE, PINNED_HONO, PINNED_FLASK, PINNED_DATASETTE, PINNED_REQUESTS, PINNED_RICH, PINNED_HTTPX, PINNED_GIN, PINNED_JSOUP, PINNED_RIPGREP, PINNED_LIBUV, PINNED_LEVELDB].map((r) => [r.name, r]));
 
 /** Where a test looks for the repo: its variable, else the cache folder. */
 export function pinnedFolder(repo: PinnedRepo): string {
@@ -125,7 +138,7 @@ function git(cwd: string, args: string[]): { ok: boolean; out: string } {
  */
 export function pinnedRepo(repo: PinnedRepo): { folder: string } | { skip: string } | { error: string } {
   const folder = pinnedFolder(repo);
-  const how = `run \`bun tests/lib/pinned-repo.ts ${repo.name}\` to fetch it, or set ${repo.env} to a checkout of ${repo.url} at ${repo.commit.slice(0, 7)}`;
+  const how = `run \`bun tests/lib/pinned-repo.ts ${repo.name}\` (or \`bun run fetch\`) to fetch it, or set ${repo.env} to a checkout of ${repo.url} at ${repo.commit.slice(0, 7)}`;
   if (!existsSync(folder)) {
     // Named on purpose, as CI does: a missing copy is then an error, never a quiet skip.
     if (process.env[repo.env]?.trim()) return { error: `${repo.env} names ${folder}, which does not exist; ${how}` };

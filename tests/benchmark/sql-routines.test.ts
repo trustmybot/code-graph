@@ -13,6 +13,7 @@ import { buildLayer } from "../../src/build.ts";
 import { openGraphDb } from "../../src/database/db.ts";
 import { git } from "../lib/git.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
+import { sqlglotMissing } from "../lib/pinned-tools.ts";
 import { pythonFound, sqlGroundTruth } from "./sql.ts";
 
 setDefaultTimeout(30_000);
@@ -56,7 +57,9 @@ function routinesOf(db: Database, file: string): string[] {
 }
 
 describe("sqlglot, a second parser", () => {
-  test.skipIf(!pythonFound())("every CREATE FUNCTION and CREATE PROCEDURE the pinned sqlglot finds in the corpus is one function node of the graph, by kind, name and start line, and the graph has no other (skipped when there is no python3 on PATH)", async () => {
+  const sqlglotAbsent = pythonFound() ? sqlglotMissing() : "no python3 on PATH";
+  if (sqlglotAbsent !== null) console.warn(`skipped: sqlglot's routines: ${sqlglotAbsent}`);
+  test.skipIf(sqlglotAbsent !== null)("every CREATE FUNCTION and CREATE PROCEDURE the pinned sqlglot finds in the corpus is one function node of the graph, by kind, name and start line, and the graph has no other (skipped when there is no python3 on PATH or sqlglot is not fetched)", async () => {
     const byDialect = corpus();
     const all = [...byDialect.values()].flat();
     const sha = commitFiles(project, { ".gitignore": RECORD_IGNORE, ...Object.fromEntries(all.map((f) => [f, readFileSync(path.join(REPO, f), "utf8")])) });

@@ -1,59 +1,77 @@
-// The test setup's install of the tools way B loads from code-graph's tools folder (CODE_GRAPH.md, "Where
-// a language's tool comes from"): the TypeScript compiler and pyright, each at code-graph's pin, from the
-// tool's own registry and checked against the digest code-graph carries, by code-graph's own installer. They go
-// into the state folder the tests run with (isolate-state.ts sets it), the one the find order reads.
-// A download is kept in a folder of the test machine's temporary files, so a later run downloads
-// nothing; it is checked against the digest each time, as any download is.
-// The way B tests and the benchmark call it before they build a graph; nothing else downloads.
+// The test setup's copies of the tools type-based resolution loads from code-graph's tools folder (CODE_GRAPH.md,
+// "Where a language's tool comes from"): the TypeScript compiler and pyright, each at code-graph's pin.
+// Both are development dependencies at the pinned versions (typescript5 and pyright in package.json),
+// so `bun install` has already checked each against the same sha512 the pin carries (bun.lock holds
+// it; pinned-tools.test.ts checks the two agree). The setup links each installed package into the
+// state folder the tests run with (isolate-state.ts sets it), the one the find order reads. A test
+// run downloads nothing.
 //
 // The benchmark's second judge of Python's edges, Jedi (trustmybot/tmb#427), and its second parser
-// for SQL, sqlglot (trustmybot/tmb#141), are no tools of code-graph's: they are installed here too, from
-// Python's package registry at a pinned version, each file checked against the digest written
-// below, and unpacked by Python's own `zipfile` into a folder of the kept downloads.
+// for SQL, sqlglot (trustmybot/tmb#141), are no tools of code-graph's: `bun run fetch` downloads them
+// from Python's package registry at a pinned version into a folder of kept downloads, each file
+// checked against the digest written below. A test unpacks them from there with Python's own
+// `zipfile`, and skips, naming `bun run fetch`, when they were not fetched.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import type { ToolCopy } from "../../src/languages/contract.ts";
 import { pyright } from "../../src/languages/python/tool.ts";
 import { typescriptCompiler } from "../../src/languages/typescript/tool.ts";
-import { findCopy, machinePlaces } from "../../src/tooling/tool-copy.ts";
-import { installTool } from "../../src/tooling/tool-install.ts";
+import { copyName, findCopy, machinePlaces, toolFolder } from "../../src/tooling/tool-copy.ts";
+import { REPO_ROOT } from "./paths.ts";
 
-/** The tools code-graph installs that way B loads from its tools folder. */
-const PINNED: readonly ToolCopy[] = [typescriptCompiler.copy, pyright.copy];
+/** Each tool code-graph installs that type-based resolution loads from its tools folder, with the development dependency that holds it. */
+export const PINNED_PACKAGES: readonly { copy: ToolCopy; dependency: string }[] = [
+  { copy: typescriptCompiler.copy, dependency: "typescript5" },
+  { copy: pyright.copy, dependency: "pyright" },
+];
 
-/** Where a download is kept between runs: CODE_GRAPH_TOOL_DOWNLOADS, else a folder of the temporary files. */
-const downloads = (): string => process.env.CODE_GRAPH_TOOL_DOWNLOADS ?? path.join(tmpdir(), "code-graph-tool-downloads");
+/** The folder of an installed development dependency. */
+export const dependencyFolder = (dependency: string): string => path.join(REPO_ROOT, "node_modules", dependency);
 
-/** A fetch that answers from a kept download, else downloads and keeps it. */
-async function keptFetch(url: string): Promise<Response> {
-  const file = path.join(downloads(), path.basename(new URL(url).pathname));
-  try {
-    return new Response(readFileSync(file));
-  } catch {
-    const response = await fetch(url);
-    if (!response.ok) return response;
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    mkdirSync(downloads(), { recursive: true });
-    const partial = `${file}.${process.pid}.partial`;
-    writeFileSync(partial, bytes);
-    renameSync(partial, file);
-    return new Response(bytes);
-  }
+/** Where `bun run fetch` keeps its downloads: CODE_GRAPH_TOOL_DOWNLOADS, else code-graph's cache folder, beside the pinned repos. */
+export const downloads = (): string => process.env.CODE_GRAPH_TOOL_DOWNLOADS ?? path.join(homedir(), ".cache", "code-graph", "downloads");
+
+/** The kept download of a URL. */
+const keptFile = (url: string): string => path.join(downloads(), path.basename(new URL(url).pathname));
+
+/** Downloads a URL into the kept downloads, unless it is there; `bun run fetch` alone calls it. */
+export async function keepDownload(url: string): Promise<string> {
+  const file = keptFile(url);
+  if (existsSync(file)) return file;
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${url} answered ${response.status}`);
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  mkdirSync(downloads(), { recursive: true });
+  const partial = `${file}.${process.pid}.partial`;
+  writeFileSync(partial, bytes);
+  renameSync(partial, file);
+  return file;
 }
 
 let installing: Promise<void> | undefined;
 
-/** Installs each pinned tool the find order does not find yet; throws when one cannot be installed. */
+/**
+ * Links each pinned tool the find order does not find yet from its installed development dependency;
+ * throws when the dependency is missing or at another version.
+ */
 export function installPinnedTools(): Promise<void> {
   installing ??= (async () => {
     const places = machinePlaces();
-    for (const copy of PINNED) {
+    for (const { copy, dependency } of PINNED_PACKAGES) {
       if (!("missing" in findCopy(copy, places))) continue;
-      const result = await installTool(copy, { places, fetch: keptFetch });
-      if ("failed" in result) throw new Error(`the test setup could not install ${"library" in copy ? copy.library : copy.what}: ${result.failed}`);
+      const from = dependencyFolder(dependency);
+      const version = existsSync(path.join(from, "package.json")) ? (JSON.parse(readFileSync(path.join(from, "package.json"), "utf8")) as { version?: string }).version : undefined;
+      const pin = copy.release?.version;
+      if (pin === undefined || version !== pin) throw new Error(`the test setup needs ${dependency} ${pin} in ${from}, and found ${version ?? "none"}; run \`bun install\``);
+      const folder = toolFolder(places.stateDir, copyName(copy));
+      mkdirSync(path.dirname(folder), { recursive: true });
+      rmSync(folder, { recursive: true, force: true });
+      symlinkSync(from, folder, "dir");
+      const found = findCopy(copy, places);
+      if ("missing" in found) throw new Error(`the test setup could not link ${dependency}: ${found.missing}`);
     }
   })();
   return installing;
@@ -93,10 +111,40 @@ const UNPACKED = ".unpacked";
 /** Each pinned folder's install, by its name, so a run downloads and unpacks it once. */
 const unpacking = new Map<string, Promise<string>>();
 
+/** Why a pin's wheels cannot be unpacked here, naming `bun run fetch`, or null when every wheel is kept. */
+function wheelsMissing(name: string, pin: { version: string; wheels: readonly Wheel[] }): string | null {
+  const lacking = pin.wheels.filter((wheel) => !existsSync(keptFile(wheel.url)));
+  if (lacking.length === 0) return null;
+  return `${name} ${pin.version} is not fetched: ${downloads()} holds no ${lacking.map((w) => path.basename(new URL(w.url).pathname)).join(", ")}; run \`bun run fetch\``;
+}
+
+/** Why Jedi cannot be unpacked here, or null. */
+export const jediMissing = (): string | null => wheelsMissing("Jedi", JEDI);
+
+/** Why sqlglot cannot be unpacked here, or null. */
+export const sqlglotMissing = (): string | null => wheelsMissing("sqlglot", SQLGLOT);
+
+/** Downloads every pinned wheel into the kept downloads, each checked against its digest; `bun run fetch` alone calls it. */
+export async function fetchWheels(): Promise<string[]> {
+  const kept: string[] = [];
+  for (const pin of [JEDI, SQLGLOT]) {
+    for (const wheel of pin.wheels) {
+      const file = await keepDownload(wheel.url);
+      const actual = createHash("sha256").update(readFileSync(file)).digest("hex");
+      if (actual !== wheel.sha256) {
+        rmSync(file, { force: true });
+        throw new Error(`${wheel.url} has digest ${actual}, not ${wheel.sha256}`);
+      }
+      kept.push(file);
+    }
+  }
+  return kept;
+}
+
 /**
  * The folder `<name>-<version>` of the kept downloads that holds the pin's wheels, for `python` to
- * import: each wheel downloaded once, checked against its digest, and unpacked by
- * `python -I -m zipfile`. Throws when a wheel cannot be had or its digest differs.
+ * import: each wheel `bun run fetch` kept, checked against its digest, and unpacked by
+ * `python -I -m zipfile`. Throws when a wheel was not fetched or its digest differs.
  */
 function installWheels(name: string, pin: { version: string; wheels: readonly Wheel[] }, python: string): Promise<string> {
   const key = `${name}-${pin.version}`;
@@ -105,18 +153,14 @@ function installWheels(name: string, pin: { version: string; wheels: readonly Wh
     install = (async () => {
       const folder = path.join(downloads(), key);
       if (existsSync(path.join(folder, UNPACKED))) return folder;
+      const missing = wheelsMissing(name, pin);
+      if (missing !== null) throw new Error(missing);
       rmSync(folder, { recursive: true, force: true });
       mkdirSync(folder, { recursive: true });
       for (const wheel of pin.wheels) {
-        const response = await keptFetch(wheel.url);
-        if (!response.ok) throw new Error(`the test setup could not download ${wheel.url}: ${response.status}`);
-        const bytes = new Uint8Array(await response.arrayBuffer());
-        const actual = createHash("sha256").update(bytes).digest("hex");
-        const file = path.join(downloads(), path.basename(new URL(wheel.url).pathname));
-        if (actual !== wheel.sha256) {
-          rmSync(file, { force: true });
-          throw new Error(`${wheel.url} has digest ${actual}, not ${wheel.sha256}`);
-        }
+        const file = keptFile(wheel.url);
+        const actual = createHash("sha256").update(readFileSync(file)).digest("hex");
+        if (actual !== wheel.sha256) throw new Error(`${file} has digest ${actual}, not ${wheel.sha256}; delete it and run \`bun run fetch\``);
         const unpack = spawnSync(python, ["-I", "-m", "zipfile", "-e", file, folder], { encoding: "utf8" });
         if (unpack.error !== undefined || unpack.status !== 0) throw new Error(`${python} could not unpack ${file}: ${unpack.error?.message ?? unpack.stderr}`);
       }

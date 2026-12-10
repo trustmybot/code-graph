@@ -9,12 +9,15 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "bun test",
+    "test:benchmark": "bun tests/benchmark/run.ts",
+    "fetch": "bun tests/lib/fetch.ts",
     "lint:boundaries": "depcruise src tests scripts"
   },
   "devDependencies": {
     "@swc/core": "1.16.22",
     "@types/bun": "^1.4.4",
     "dependency-cruiser": "18.9.0",
+    "pyright": "1.1.414",
     "typescript": "^7.0.2"
   },
   "dependencies": {

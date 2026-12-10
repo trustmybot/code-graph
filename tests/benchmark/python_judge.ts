@@ -8,7 +8,7 @@
 // else with `python3` on PATH; one older than Jedi needs is an error that says so.
 import { spawnSync } from "node:child_process";
 import path from "node:path";
-import { installJedi, JEDI } from "../lib/pinned-tools.ts";
+import { installJedi, JEDI, jediMissing } from "../lib/pinned-tools.ts";
 import type { Declaration, LspPosition } from "./python_checker.ts";
 
 /** A place where every declaration the judge names is not where the name is written: not judged, and counted apart. */
@@ -23,14 +23,14 @@ const SCRIPT = path.join(import.meta.dir, "python_judge.py");
 /** The interpreter the judge runs with. */
 export const judgePython = (): string => process.env.CODE_GRAPH_JUDGE_PYTHON ?? "python3";
 
-/** Why the interpreter cannot run Jedi, or null when it can. */
+/** Why the interpreter cannot run Jedi, or Jedi is not fetched, or null when it can run. */
 export function judgeCannotRun(python = judgePython()): string | null {
   const run = spawnSync(python, ["-I", "-c", "import sys; print('%d %d' % sys.version_info[:2])"], { encoding: "utf8" });
   if (run.error !== undefined || run.status !== 0) return `no ${python} to run ${JUDGE}`;
   const [major, minor] = run.stdout.trim().split(" ").map(Number) as [number, number];
   const { major: needMajor, minor: needMinor } = JEDI.python;
   if (major < needMajor || (major === needMajor && minor < needMinor)) return `${JUDGE} needs Python ${needMajor}.${needMinor} or later; ${python} is ${major}.${minor} (set CODE_GRAPH_JUDGE_PYTHON)`;
-  return null;
+  return jediMissing();
 }
 
 /**
