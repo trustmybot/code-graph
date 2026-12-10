@@ -28,4 +28,11 @@ describe("package.json for npm", () => {
       expect(existsSync(path.join(REPO_ROOT, relative))).toBe(true);
     }
   });
+
+  test("no bin path starts with ./, which npm 11 drops from the published package", () => {
+    // npm 11 removes such a bin at publish ("script name ... was invalid and removed"), leaving no code-graph command.
+    const bins: Record<string, string> = pkg.bin;
+    expect(Object.keys(bins).length).toBeGreaterThan(0);
+    for (const [name, target] of Object.entries(bins)) expect({ name, target, startsWithDotSlash: target.startsWith("./") }).toEqual({ name, target, startsWithDotSlash: false });
+  });
 });
