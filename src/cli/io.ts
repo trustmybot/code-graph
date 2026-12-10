@@ -12,8 +12,7 @@ export type Io = {
   install?: Partial<Omit<InstallOptions, "places">>;
 };
 
-/** The program's name, as every message names it. */
-export const PROGRAM = "code-graph";
+export { PROGRAM } from "../read/index.ts";
 
 /** Arguments the command cannot take: the command line is wrong, and its usage says how to write it. */
 export class UsageError extends Error {}

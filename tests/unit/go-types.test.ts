@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildLayer } from "../../src/build.ts";
-import { layerRow, openGraphDb } from "../../src/database/db.ts";
+import { layerNoteText, layerRow, openGraphDb } from "../../src/database/db.ts";
 import { git } from "../lib/git.ts";
 import { setEnv, restoreEnv } from "../lib/env.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
@@ -254,7 +254,7 @@ test("without `go` on PATH, type-based resolution for Go does not run: name-base
     try {
       const stats = await buildLayer(db, project, sha, "b", { force: true, strategy: "type-based" });
       expect(stats.strategyNote).toContain("go: Go's type checker (go/types) cannot run (the `go` command is missing: no `go` on PATH), so name-based resolution");
-      expect(layerRow(db, "b")?.strategy_note).toBe(stats.strategyNote);
+      expect(layerNoteText(layerRow(db, "b")?.strategy_note ?? null)).toBe(stats.strategyNote);
       const rows = calls(db, "b");
       expect(call(rows, "orchard/crates.go:crate", "slat")).toMatchObject({ dst: "orchard/crates.go:slat", call_state: "resolved" });
     } finally {

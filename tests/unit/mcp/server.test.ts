@@ -3,6 +3,7 @@
 // its schema and its read-only annotations, and called for an answer and for a failure: no graph,
 // bad input, a graph behind HEAD. No call builds or writes the graph, and none uses the network.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -13,8 +14,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Actor } from "../../../src/actor.ts";
 import { runCli } from "../../../src/cli/run.ts";
-import { BASE_LAYER, graphDbPath, layerRow, openGraphDb, parseAnchor, upsertArea, upsertConcept } from "../../../src/index.ts";
+import { BASE_LAYER, graphDbPath, layerNoteText, layerRow, openGraphDb, parseAnchor, upsertArea, upsertConcept } from "../../../src/index.ts";
 import { createServer, SERVER_NAME, SERVER_VERSION } from "../../../src/mcp/index.ts";
+import { restoreEnv, setEnv } from "../../lib/env.ts";
 import { commitFiles, gitRepo } from "../../lib/project.ts";
 
 setDefaultTimeout(30_000);
@@ -264,7 +266,7 @@ describe("each tool answers from the repo's graph", () => {
 });
 
 describe("a graph that cannot answer as it stands", () => {
-  test("no graph: every tool is an isError naming `code-graph index`, and nothing is built", async () => {
+  test("no graph: every tool is an isError naming `code-graph index --repo <repo>`, the repo the server was started on, and nothing is built", async () => {
     const repo = path.join(scratch, "shop");
     gitRepo(repo, SHOP);
     const client = await connect(repo);
@@ -279,10 +281,20 @@ describe("a graph that cannot answer as it stands", () => {
     ] as const) {
       const result = await call(client, name, args);
       expect(result.isError).toBe(true);
-      expect(texts(result)).toEqual([`no code graph of ${repo} yet; run \`code-graph index\` to build it`]);
+      expect(texts(result)).toEqual([`no code graph of ${repo} yet; run \`code-graph index --repo ${repo}\` to build it`]);
     }
     await client.close();
     expect(existsSync(path.join(repo, ".code-graph"))).toBe(false);
+  });
+
+  test("no graph in a repo whose path holds a space: the index command quotes it", async () => {
+    const repo = path.join(scratch, "my shop");
+    gitRepo(repo, SHOP);
+    const client = await connect(repo);
+    const result = await call(client, "code_graph_find", { query: "tax" });
+    expect(result.isError).toBe(true);
+    expect(texts(result)).toEqual([`no code graph of ${repo} yet; run \`code-graph index --repo '${repo}'\` to build it`]);
+    await client.close();
   });
 
   test("a graph behind HEAD answers, with the behind line the command line prints, and is not brought forward", async () => {
@@ -290,7 +302,8 @@ describe("a graph that cannot answer as it stands", () => {
     const first = gitRepo(repo, SHOP);
     await index(repo);
     const second = commitFiles(repo, { "src/refund.ts": "export function refund(): number {\n  return 0;\n}\n" }, "second");
-    const behind = `The code graph is behind: it was built from ${short(first)}, and HEAD is at ${short(second)}; \`code-graph index\` brings it to HEAD.`;
+    // The server's host may run in another folder: the index command names the repo the server was started on.
+    const behind = `The code graph is behind: it was built from ${short(first)}, and HEAD is at ${short(second)}; \`code-graph index --repo ${repo}\` brings it to HEAD.`;
     const client = await connect(repo);
     const found = await call(client, "code_graph_find", { query: "tax" });
     expect(found.isError).toBeUndefined();
@@ -321,6 +334,38 @@ describe("a graph that cannot answer as it stands", () => {
     const answer = json(after) as { hits: { qualifiedName?: string; path: string }[]; freshness: unknown };
     expect(answer.hits[0]).toMatchObject({ qualifiedName: "refund", path: "src/refund.ts" });
     expect(answer.freshness).toMatchObject({ commit: second, behind: false });
+    await client.close();
+  });
+});
+
+describe("code_graph_stats and a note that holds \"; \"", () => {
+  afterEach(() => {
+    restoreEnv();
+  });
+
+  test("the note is one note, on a new graph and on one an older build wrote as prose", async () => {
+    const repo = path.join(scratch, "shop");
+    gitRepo(repo, SHOP);
+    // Type-based with no TypeScript compiler, in an empty state folder: the note says, after a "; ", what installs it.
+    setEnv("CODE_GRAPH_STATE_DIR", path.join(scratch, "empty-state"));
+    setEnv("PATH", path.dirname(Bun.which("git")!));
+    expect(await runCli(["index", "--strategy", "type-based"], { out: () => {}, err: () => {}, cwd: repo })).toBe(0);
+    const client = await connect(repo);
+    const notes = async (): Promise<string[]> => texts(await call(client, "code_graph_stats"))[0]!.split("\n").filter((line) => line.startsWith("Note ("));
+    const fresh = await notes();
+    expect(fresh).toHaveLength(1);
+    expect(fresh[0]).toStartWith("Note (actionable): ");
+    expect(fresh[0]).toContain("; `code-graph tools install` installs it");
+    expect(fresh[0]).toEndWith("so name-based resolution");
+    // A graph an older build wrote holds each column as prose, its parts joined by "; ": each column reads as one part.
+    const db = new Database(graphDbPath(repo), { strict: true });
+    try {
+      const row = db.query("SELECT strategy_note, actionable_note FROM layers WHERE layer = 'base'").get() as { strategy_note: string; actionable_note: string };
+      db.run("UPDATE layers SET strategy_note = ?, actionable_note = ? WHERE layer = 'base'", [layerNoteText(row.strategy_note), layerNoteText(row.actionable_note)]);
+    } finally {
+      db.close();
+    }
+    expect(await notes()).toEqual(fresh);
     await client.close();
   });
 });

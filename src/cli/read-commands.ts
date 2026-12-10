@@ -1,23 +1,10 @@
 // The read commands: find, symbol, scope, map and stats. Each answers from the base layer as it was
 // built, says what it was read from, and says when the graph is behind HEAD (or --ref); none builds.
 import type { Database } from "bun:sqlite";
-import {
-  BASE_LAYER,
-  callsOf,
-  find,
-  languageCounts,
-  layerNotRead,
-  lookupSymbol,
-  nearestNames,
-  notReadNote,
-  notReadSummary,
-  projectMap,
-  scope,
-  unresolvedCallsOf,
-} from "../index.ts";
-import { callCountsText, findLines, languageCountsLine, mapLines, scopeLines, symbolLines, unresolvedCallsText } from "./format.ts";
+import { BASE_LAYER, find, lookupSymbol, nearestNames, notReadNote, projectMap, scope } from "../index.ts";
+import { answerRead, freshnessLines, type GraphRead, openRead, type ReadAsked, repoTop, statsLines, statsOf } from "../read/index.ts";
+import { findLines, mapLines, scopeLines, symbolLines } from "./format.ts";
 import { COMMON_USAGE, type Io, parseCommand, PROGRAM, UsageError, writeJson } from "./io.ts";
-import { answerRead, freshnessLines, type GraphRead, openRead, repoTop } from "./repo.ts";
 
 const REF_USAGE = "  --ref <ref>    the commit to compare the graph to; default HEAD";
 
@@ -50,6 +37,9 @@ export const STATS_USAGE = `Usage: ${PROGRAM} stats
 ${REF_USAGE}
 ${COMMON_USAGE}`;
 
+/** A read given --repo names the repo in the index command it suggests, so that command builds the same repo from where the read ran. */
+const askedBy = (values: { repo?: string }): ReadAsked => ({ nameRepo: values.repo !== undefined });
+
 /** Opens the graph of the repo the options name, and answers or prints help. */
 async function read<T extends object>(
   io: Io,
@@ -57,10 +47,11 @@ async function read<T extends object>(
   answer: (db: Database) => T,
   lines: (answer: T) => string[],
 ): Promise<number> {
-  const graph: GraphRead = openRead(repoTop(io.cwd, values.repo), values.ref);
+  const asked = askedBy(values);
+  const graph: GraphRead = openRead(repoTop(io.cwd, values.repo), values.ref, asked);
   const result = answerRead(graph, answer);
   if (values.json) writeJson(io, result);
-  else io.out([...freshnessLines(result.freshness), ...lines(result)].join("\n"));
+  else io.out([...freshnessLines(result.freshness, asked), ...lines(result)].join("\n"));
   return 0;
 }
 
@@ -125,53 +116,15 @@ export async function mapCommand(args: readonly string[], io: Io): Promise<numbe
   return read(io, values, (db) => projectMap(db, BASE_LAYER, { path: positionals[0], depth }), mapLines);
 }
 
-/** The parts of a note joined by "; " (build.ts, layerNote). */
-const noteParts = (note: string | null): string[] => (note === null ? [] : note.split("; "));
-
-/** What the graph holds, with its notes split into the parts the user can act on and the rest. */
-export function statsOf(db: Database, layer: GraphRead["layer"]) {
-  const actionable = noteParts(layer.actionable_note);
-  const informational = noteParts(layer.strategy_note).filter((part) => !actionable.includes(part));
-  return {
-    commit: layer.commit_sha,
-    builtAt: layer.built_at,
-    strategy: layer.strategy,
-    files: layer.files,
-    symbols: layer.symbols,
-    functions: layer.functions,
-    references: layer.edges,
-    unresolvedImports: layer.unresolved_imports,
-    notParsed: layer.not_parsed,
-    calls: callsOf(db, BASE_LAYER),
-    unresolvedCalls: unresolvedCallsOf(db, BASE_LAYER),
-    languages: languageCounts(db, BASE_LAYER),
-    notRead: layerNotRead(db, BASE_LAYER),
-    notes: { actionable, informational },
-  };
-}
-
-export function statsLines(stats: ReturnType<typeof statsOf>): string[] {
-  const notRead = notReadSummary(stats.notRead);
-  const lines = [
-    `Built from ${stats.commit} at ${stats.builtAt}, by ${stats.strategy} resolution.`,
-    `${stats.files} files, ${stats.symbols} symbols, ${stats.functions} functions, ${stats.references} references; ${stats.unresolvedImports} ${stats.unresolvedImports === 1 ? "import" : "imports"} of the repo's own code not resolved to a file; ${stats.notParsed} ${stats.notParsed === 1 ? "file" : "files"} not parsed.`,
-    `${callCountsText(stats.calls, unresolvedCallsText(stats.unresolvedCalls))}.`,
-  ];
-  const languages = languageCountsLine(stats.languages);
-  lines.push(`Languages: ${languages === "" ? "none" : languages}.`);
-  if (notRead !== "") lines.push(`${notRead.charAt(0).toUpperCase()}${notRead.slice(1)}.`);
-  lines.push(...stats.notes.actionable.map((note) => `Note (actionable): ${note}`), ...stats.notes.informational.map((note) => `Note (informational): ${note}`));
-  return lines;
-}
-
 export async function statsCommand(args: readonly string[], io: Io): Promise<number> {
   const { values, positionals } = parseCommand(args, { ref: { type: "string" } });
   if (values.help) return help(io, STATS_USAGE);
   if (positionals.length > 0) throw new UsageError(`stats takes no arguments, got ${positionals.join(" ")}`);
-  const graph = openRead(repoTop(io.cwd, values.repo), values.ref);
+  const asked = askedBy(values);
+  const graph = openRead(repoTop(io.cwd, values.repo), values.ref, asked);
   const result = answerRead(graph, (db) => statsOf(db, graph.layer));
   if (values.json) writeJson(io, result);
-  else io.out([...freshnessLines(result.freshness), ...statsLines(result)].join("\n"));
+  else io.out([...freshnessLines(result.freshness, asked), ...statsLines(result)].join("\n"));
   return 0;
 }
 

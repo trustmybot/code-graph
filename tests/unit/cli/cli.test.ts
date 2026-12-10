@@ -4,6 +4,7 @@
 // behind; `tools` lists and installs into the code-graph state folder. No test uses the network:
 // the one install is served by a fetch the test gives.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
@@ -11,6 +12,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { runCli, type Io } from "../../../src/cli/run.ts";
+import { graphDbPath, layerNoteText } from "../../../src/index.ts";
 import type { ToolRelease } from "../../../src/languages/contract.ts";
 import { restoreEnv, setEnv } from "../../lib/env.ts";
 import { commitFiles, gitRepo, writeFiles } from "../../lib/project.ts";
@@ -120,6 +122,17 @@ describe("code-graph index", () => {
     expect(run.err).toContain("is in no git repository");
   });
 
+  test("the graph folder it makes ignores itself: git status shows no .code-graph/, and the repo's own .gitignore is left alone", async () => {
+    expect((await cg(["index", "--strategy", "name-based"])).code).toBe(0);
+    expect(readFileSync(path.join(repo, ".code-graph", ".gitignore"), "utf8")).toBe("*\n");
+    expect(existsSync(path.join(repo, ".gitignore"))).toBe(false);
+    const status = spawnSync("git", ["status", "--porcelain", "--untracked-files=all"], { cwd: repo, encoding: "utf8" });
+    expect(status.status).toBe(0);
+    expect(status.stdout).toBe("");
+    expect((await cg(["index", "--strategy", "name-based", "--force"])).code).toBe(0);
+    expect(spawnSync("git", ["status", "--porcelain", "--untracked-files=all"], { cwd: repo, encoding: "utf8" }).stdout).toBe("");
+  });
+
   test("--repo names the repo from anywhere, and a subfolder finds its top folder", async () => {
     const run = await cg(["index", "--strategy", "name-based", "--repo", path.join(repo, "src")], scratch);
     expect(run.code).toBe(0);
@@ -214,6 +227,30 @@ describe("the reads", () => {
     expect((await cg(["stats"])).out).toContain("Note (actionable): ");
   });
 
+  test("a note that holds \"; \" is one note, on a new graph and on one an older build wrote as prose", async () => {
+    setEnv("CODE_GRAPH_STATE_DIR", path.join(scratch, "empty-state"));
+    setEnv("PATH", path.dirname(spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim()));
+    await cg(["index", "--strategy", "type-based"]);
+    const notesNow = async () => ({ json: JSON.parse((await cg(["stats", "--json"])).out).notes, lines: (await cg(["stats"])).out.split("\n").filter((line) => line.startsWith("Note (")) });
+    const fresh = await notesNow();
+    // The TypeScript compiler is missing: its note says, after a "; ", what installs it.
+    expect(fresh.json.actionable).toHaveLength(1);
+    const [note] = fresh.json.actionable as string[];
+    expect(note).toContain("; `code-graph tools install` installs it");
+    expect(note).toEndWith("so name-based resolution");
+    expect(fresh.json.informational).toEqual([]);
+    expect(fresh.lines).toEqual([`Note (actionable): ${note}`]);
+    // A graph an older build wrote holds each column as prose, its parts joined by "; ": each column reads as one part.
+    const db = new Database(graphDbPath(repo), { strict: true });
+    try {
+      const row = db.query("SELECT strategy_note, actionable_note FROM layers WHERE layer = 'base'").get() as { strategy_note: string; actionable_note: string };
+      db.run("UPDATE layers SET strategy_note = ?, actionable_note = ? WHERE layer = 'base'", [layerNoteText(row.strategy_note), layerNoteText(row.actionable_note)]);
+    } finally {
+      db.close();
+    }
+    expect(await notesNow()).toEqual(fresh);
+  });
+
   test("a graph behind HEAD answers and says so, naming both commits and the command", async () => {
     const second = commitFiles(repo, { "src/extra.ts": "export function extra(): number { return 1; }\n" }, "second");
     const behind = `The code graph is behind: it was built from ${short(first)}, and HEAD is at ${short(second)}; \`code-graph index\` brings it to HEAD.`;
@@ -225,6 +262,16 @@ describe("the reads", () => {
     const json = JSON.parse((await cg(["find", "tax", "--json"])).out);
     expect(json.freshness).toMatchObject({ commit: first, behind: true, target: { ref: "HEAD", commit: second } });
     expect(json.hits.length).toBeGreaterThan(0);
+  });
+
+  test("a read given --repo names it in the index command it suggests, with --ref when given", async () => {
+    const second = commitFiles(repo, { "src/extra.ts": "export function extra(): number { return 1; }\n" }, "second");
+    spawnSync("git", ["branch", "next", second], { cwd: repo });
+    const fromElsewhere = await cg(["find", "tax", "--repo", repo], scratch);
+    expect(fromElsewhere.out.split("\n")[1]).toBe(`The code graph is behind: it was built from ${short(first)}, and HEAD is at ${short(second)}; \`code-graph index --repo ${repo}\` brings it to HEAD.`);
+    expect((await cg(["stats", "--repo", repo, "--ref", "next"], scratch)).out).toContain(`and next is at ${short(second)}; \`code-graph index --repo ${repo} --ref next\` brings it to next.`);
+    const json = JSON.parse((await cg(["find", "tax", "--repo", repo, "--json"], scratch)).out);
+    expect(json.freshness).toMatchObject({ repo, behind: true });
   });
 
   test("a graph compared to --ref says it is behind that ref", async () => {
@@ -246,6 +293,21 @@ describe("a read with no graph", () => {
       expect(existsSync(path.join(repo, ".code-graph"))).toBe(false);
     });
   }
+});
+
+describe("a read with no graph, given --repo", () => {
+  test("names the repo, quoted when it holds a space, and the --ref, so the command it suggests builds that repo from where the read ran", async () => {
+    const spaced = path.join(scratch, "my shop");
+    const head = gitRepo(spaced, SHOP);
+    spawnSync("git", ["branch", "next", head], { cwd: spaced });
+    const run = await cg(["find", "tax", "--repo", spaced, "--ref", "next"], scratch);
+    expect(run.code).toBe(1);
+    expect(run.err).toBe(`code-graph find: no code graph of ${spaced} yet; run \`code-graph index --repo '${spaced}' --ref next\` to build it`);
+    expect((await cg(["map", "--repo", spaced], scratch)).err).toBe(`code-graph map: no code graph of ${spaced} yet; run \`code-graph index --repo '${spaced}'\` to build it`);
+    // The command it names, run from the same folder, builds that repo's graph, and the read then answers.
+    expect((await cg(["index", "--repo", spaced, "--ref", "next", "--strategy", "name-based"], scratch)).code).toBe(0);
+    expect((await cg(["find", "tax", "--repo", spaced, "--ref", "next"], scratch)).code).toBe(0);
+  });
 });
 
 describe("usage errors exit 2", () => {

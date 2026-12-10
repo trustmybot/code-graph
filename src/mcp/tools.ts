@@ -3,8 +3,7 @@
 // graph-concepts.ts): the same names, input fields and answers, without tmb's task, feature and
 // role fields, its record, or its misses. No tool builds or writes the graph.
 import type { Database } from "bun:sqlite";
-import { statsLines, statsOf } from "../cli/read-commands.ts";
-import { type GraphRead } from "../cli/repo.ts";
+import { type GraphRead, statsLines, statsOf } from "../read/index.ts";
 import {
   type Area,
   areaFilter,

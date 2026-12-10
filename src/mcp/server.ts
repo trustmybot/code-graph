@@ -6,7 +6,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { CallToolRequestSchema, type CallToolResult, ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import packageJson from "../../package.json" with { type: "json" };
-import { answerRead, freshnessLines, openRead } from "../cli/repo.ts";
+import { answerRead, freshnessLines, openRead, type ReadAsked } from "../read/index.ts";
 import { capAnswer } from "./answer-cap.ts";
 import { validateInput } from "./input.ts";
 import { isToolName, type ReadTool, TOOLS } from "./tools.ts";
@@ -23,6 +23,9 @@ function textResult(texts: string[], isError = false): CallToolResult {
 }
 
 const describe = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/** The server was started on one repo, and its host may run elsewhere: the index command a message suggests names that repo. */
+const SERVED: ReadAsked = { nameRepo: true };
 
 /** Answers the tools of one repo; each call opens the graph afresh, so an index run between calls is seen. */
 export class GraphSession {
@@ -46,7 +49,7 @@ export class GraphSession {
     const always = Object.entries(TOOLS as Record<string, ReadTool>).filter(([, tool]) => tool.listedWhen === undefined).map(([name]) => name);
     let read;
     try {
-      read = openRead(this.repo, undefined, { readOnly: true });
+      read = openRead(this.repo, undefined, { readOnly: true, ...SERVED });
     } catch {
       return new Set(always);
     }
@@ -63,9 +66,9 @@ export class GraphSession {
     try {
       // Bad input is named before the graph is opened, so it is said whatever state the graph is in.
       validateInput(name, tool.inputSchema, input);
-      const read = openRead(this.repo, undefined, { readOnly: true });
+      const read = openRead(this.repo, undefined, { readOnly: true, ...SERVED });
       const { freshness, untrusted, ...answer } = answerRead(read, () => tool.answer(read, input));
-      const lines = freshnessLines(freshness);
+      const lines = freshnessLines(freshness, SERVED);
       const fields = Object.keys(tool.inputSchema.properties);
       if ("text" in answer) return textResult([capAnswer([...lines, ...answer.text].join("\n"), fields, undefined, input)]);
       const json = capAnswer(JSON.stringify({ ...answer.json, freshness, untrusted }), fields, undefined, input);

@@ -55,7 +55,10 @@ code-graph mcp                         # serve the graph to an agent host as MCP
 Every command takes `--repo <dir>` (default: the git repo holding the current folder) and
 `--help`, and every command but `mcp` takes `--json` for machine output. It exits 0 on success, 1 on a failure it explains and 2 on a
 usage error. A read never builds: with no graph it says to run `code-graph index`, and on a graph
-built from another commit than HEAD (or `--ref`) it answers and says the graph is behind.
+built from another commit than HEAD (or `--ref`) it answers and says the graph is behind. The index
+command it names carries the read's `--repo` and `--ref`, so it builds the same repo from the same
+folder. When `code-graph index` makes `.code-graph/`, it writes a `.gitignore` in it holding `*`, so
+git ignores the graph without a change to the repo's own `.gitignore`.
 
 ### As an MCP server
 

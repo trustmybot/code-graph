@@ -723,13 +723,44 @@ export type LayerRow = {
   not_read: string;
   /** The resolution strategy the layer was asked to be built by. */
   strategy: string;
-  /** Why a language of the layer was resolved by name although type-based resolution was asked for; null when none was. */
+  /** Why a language of the layer was resolved by name although type-based resolution was asked for, as layerNoteColumn writes it; null when none was. Read it with layerNoteParts or layerNoteText. */
   strategy_note: string | null;
   /** What a type-based layer was built with (BuiltWithRecord in build.ts, as JSON); null for one built by name-based resolution, or before it was recorded. */
   built_with: string | null;
-  /** The parts of `strategy_note` the user can act on (NoteKind "actionable" in build.ts); null when none is. */
+  /** The parts of `strategy_note` the user can act on (NoteKind "actionable" in build.ts), as layerNoteColumn writes them; null when none is. */
   actionable_note: string | null;
 };
+
+/**
+ * A layer's note column as a build writes it: its parts, in order, as a JSON array of strings, so a
+ * reader gets each part back whole whatever it holds, "; " included; null when there is none.
+ */
+export function layerNoteColumn(parts: readonly string[]): string | null {
+  return parts.length === 0 ? null : JSON.stringify(parts);
+}
+
+/**
+ * The parts of a layer's note column (`strategy_note` or `actionable_note`): the JSON array a build
+ * writes, or, for a note an older build wrote as prose, the whole note as one part; it never splits prose.
+ */
+export function layerNoteParts(column: string | null): string[] {
+  if (column === null) return [];
+  if (column.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(column);
+      if (Array.isArray(parsed) && parsed.every((part) => typeof part === "string")) return parsed;
+    } catch {
+      // Prose that opens with a bracket: one part, as below.
+    }
+  }
+  return [column];
+}
+
+/** A layer's note column as one line of prose, its parts joined by "; "; null when it has none. */
+export function layerNoteText(column: string | null): string | null {
+  const parts = layerNoteParts(column);
+  return parts.length === 0 ? null : parts.join("; ");
+}
 
 export function layerRow(db: Database, layer: string): LayerRow | null {
   return db.query("SELECT * FROM layers WHERE layer = ?").get(layer) as LayerRow | null;

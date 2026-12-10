@@ -16,7 +16,7 @@ import path from "node:path";
 import ts5 from "typescript5";
 import type TS from "typescript5";
 import { buildLayer } from "../../src/build.ts";
-import { BASE_LAYER, GRAPH_SCHEMA_VERSION, graphDbPath, layerRow, openGraphDb } from "../../src/database/db.ts";
+import { BASE_LAYER, GRAPH_SCHEMA_VERSION, graphDbPath, layerNoteText, layerRow, openGraphDb } from "../../src/database/db.ts";
 import { indexProject, openView } from "../lib/workspace.ts";
 import { baseOptions, commitProgram } from "../../src/languages/typescript/compiler.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
@@ -307,7 +307,7 @@ describe("type-based resolution, the TypeScript compiler", () => {
     expect(sh(b)).toEqual(sh(a));
     expect(stats.strategy).toBe("type-based");
     expect(stats.strategyNote).toContain("bash: no language tool");
-    expect(layerRow(db, "b")?.strategy_note).toBe(stats.strategyNote);
+    expect(layerNoteText(layerRow(db, "b")?.strategy_note ?? null)).toBe(stats.strategyNote);
     db.close();
   });
 });
@@ -515,7 +515,7 @@ describe("the default strategy", () => {
     const view = await openView(project, s);
     expect(view.freshness.resolution.strategy).toBe("type-based");
     expect(view.freshness.resolution.note).toContain("bash: no language tool");
-    expect(layerRow(view.db, BASE_LAYER)?.strategy_note).toBe(view.freshness.resolution.note);
+    expect(layerNoteText(layerRow(view.db, BASE_LAYER)?.strategy_note ?? null)).toBe(view.freshness.resolution.note);
     const rows = edges(view.db, view.layer);
     expect(call(rows, "src/use.ts:checkout", "total")).toMatchObject({ dst: "src/cart.ts:Cart.total", strategy: "type-based" });
     const bash = rows.filter((r) => r.src.startsWith("scripts/"));

@@ -11,7 +11,7 @@ import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildLayer, EXTRACTOR_VERSION } from "../../src/build.ts";
-import { GRAPH_SCHEMA_VERSION, layerRow, openGraphDb } from "../../src/database/db.ts";
+import { GRAPH_SCHEMA_VERSION, layerNoteParts, layerRow, openGraphDb } from "../../src/database/db.ts";
 import type { OpenedTool, ToolAnswer } from "../../src/languages/contract.ts";
 import { rustAnalyzer } from "../../src/languages/rust/tool.ts";
 import { restoreEnv, setEnv } from "../lib/env.ts";
@@ -28,6 +28,9 @@ const SCRIPT = "go() {\n  wc -l\n}\nstart() {\n  go\n}\n";
 /** What the stand-in tool writes through its `note`; the build prefixes it with the language and the tool. */
 const TOOL_NOTE = "the repo's installed crates are missing; fetch them, then index again.";
 const WRITTEN_TOOL_NOTE = `rust: rust-analyzer: ${TOOL_NOTE}`;
+
+/** A layer's stored note read back in parts: every part, and the actionable ones. */
+const notesOf = (row: { strategy_note: string | null; actionable_note: string | null } | null) => ({ all: layerNoteParts(row?.strategy_note ?? null), actionable: layerNoteParts(row?.actionable_note ?? null) });
 const NO_TOOL = "bash: no language tool, so name-based resolution";
 
 let bin: string;
@@ -71,7 +74,7 @@ describe("the kinds of a layer's note", () => {
       const stats = await buildLayer(db, dir, sha, "b", { force: true, strategy: "type-based" });
       expect(stats.strategyNote).toBe(NO_TOOL);
       expect(stats.actionableNote).toBeNull();
-      expect(layerRow(db, "b")).toMatchObject({ strategy_note: NO_TOOL, actionable_note: null });
+      expect(notesOf(layerRow(db, "b"))).toEqual({ all: [NO_TOOL], actionable: [] });
     } finally {
       db.close();
     }
@@ -84,7 +87,7 @@ describe("the kinds of a layer's note", () => {
       const stats = await buildLayer(db, dir, sha, "b", { force: true, strategy: "type-based" });
       expect(stats.strategyNote).toBe(WRITTEN_TOOL_NOTE);
       expect(stats.actionableNote).toBe(WRITTEN_TOOL_NOTE);
-      expect(layerRow(db, "b")).toMatchObject({ strategy_note: WRITTEN_TOOL_NOTE, actionable_note: WRITTEN_TOOL_NOTE });
+      expect(notesOf(layerRow(db, "b"))).toEqual({ all: [WRITTEN_TOOL_NOTE], actionable: [WRITTEN_TOOL_NOTE] });
     } finally {
       db.close();
     }
@@ -97,7 +100,7 @@ describe("the kinds of a layer's note", () => {
       const built = await buildLayer(db, dir, sha, "b", { force: true, strategy: "type-based" });
       expect(built.strategyNote).toBe(`${NO_TOOL}; ${WRITTEN_TOOL_NOTE}`);
       expect(built.actionableNote).toBe(WRITTEN_TOOL_NOTE);
-      expect(layerRow(db, "b")).toMatchObject({ strategy_note: built.strategyNote, actionable_note: WRITTEN_TOOL_NOTE });
+      expect(notesOf(layerRow(db, "b"))).toEqual({ all: [NO_TOOL, WRITTEN_TOOL_NOTE], actionable: [WRITTEN_TOOL_NOTE] });
       // Built again at the same commit with nothing changed: the layer is kept as it is, its notes read back.
       const builtAt = layerRow(db, "b")!.built_at;
       const reused = await buildLayer(db, dir, sha, "b", { strategy: "type-based" });
@@ -139,7 +142,8 @@ describe(`schema ${GRAPH_SCHEMA_VERSION}: the upgrade from 25`, () => {
       // The next read at the very same commit rebuilds the layer, which fills the column.
       const rebuilt = await buildLayer(upgraded, dir, sha, "base", { strategy: "type-based" });
       expect(rebuilt.actionableNote).toBe(WRITTEN_TOOL_NOTE);
-      expect(layerRow(upgraded, "base")).toMatchObject({ extractor: EXTRACTOR_VERSION, strategy_note: note, actionable_note: WRITTEN_TOOL_NOTE });
+      expect(layerRow(upgraded, "base")).toMatchObject({ extractor: EXTRACTOR_VERSION, strategy_note: note });
+      expect(notesOf(layerRow(upgraded, "base")).actionable).toEqual([WRITTEN_TOOL_NOTE]);
     } finally {
       upgraded.close();
     }

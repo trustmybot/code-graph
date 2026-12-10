@@ -9,7 +9,7 @@ import type { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { NAME_BASED_FALLBACK, type BuildOptions } from "../../src/build.ts";
-import { BASE_LAYER, layerRow } from "../../src/database/db.ts";
+import { BASE_LAYER, layerNoteParts, layerRow } from "../../src/database/db.ts";
 import { NODE_LABELS } from "../../src/languages/contract.ts";
 import type { SourceLanguage } from "../../src/extract.ts";
 import { listTree, resolveCommit } from "../../src/git-source.ts";
@@ -1272,8 +1272,7 @@ export async function measurePython(repoDir: string, sha: string, strategy: Stra
     // A type-based resolution graph whose Python fell back to the built-in rules is no measure of type-based resolution. The note
     // names, per part, the languages it is about: `python, …: why`; a part about what pyright's
     // answers rest on, such as which environment it read, is no fallback.
-    const note = (layerRow(db, BASE_LAYER)?.strategy_note ?? "")
-      .split("; ")
+    const note = layerNoteParts(layerRow(db, BASE_LAYER)?.strategy_note ?? null)
       .find((part) => part.endsWith(NAME_BASED_FALLBACK) && part.split(":")[0]!.split(", ").some((lang) => LANGUAGES.has(lang as SourceLanguage)));
     if (strategy === "typeBased" && note !== undefined) throw new Error(`type-based resolution was not built: ${note}`);
     const t = performance.now();

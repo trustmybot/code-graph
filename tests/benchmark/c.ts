@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { NAME_BASED_FALLBACK, type BuildOptions } from "../../src/build.ts";
-import { BASE_LAYER, layerRow } from "../../src/database/db.ts";
+import { BASE_LAYER, layerNoteParts, layerRow } from "../../src/database/db.ts";
 import { DATABASE_PLACES } from "../../src/languages/c/clangd.ts";
 import type { SourceLanguage } from "../../src/extract.ts";
 import { graphCallCounts, graphFunctionLines, languageTexts, parsedFiles, withGraph } from "./graph.ts";
@@ -194,7 +194,7 @@ export async function measureC(repoDir: string, sha: string, database: string, s
   }
   return withGraph(repoDir, sha, BUILD[strategy], (db, graphMs) => {
     // A type-based resolution graph whose C and C++ fell back to the built-in rules is no measure of type-based resolution.
-    const notes = (layerRow(db, BASE_LAYER)?.strategy_note ?? "").split("; ").filter((part) => part.split(":")[0]!.split(", ").some((lang) => LANGUAGES.has(lang as SourceLanguage)));
+    const notes = layerNoteParts(layerRow(db, BASE_LAYER)?.strategy_note ?? null).filter((part) => part.split(":")[0]!.split(", ").some((lang) => LANGUAGES.has(lang as SourceLanguage)));
     const fellBack = notes.find((part) => part.endsWith(NAME_BASED_FALLBACK));
     if (strategy === "typeBased" && fellBack !== undefined) throw new Error(`type-based resolution was not built: ${fellBack}`);
     const t = performance.now();

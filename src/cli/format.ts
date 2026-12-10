@@ -1,22 +1,7 @@
 // The text `code-graph` prints for the graph's answers, in tmb's wording where tmb has a line for
 // the same fact (tmb 2ac0641, src/cli/commands/graph.ts and index-code.ts).
-import { type BuildStats, type CalleeRow, type CallCounts, type Hit, type LanguageCount, type MapResult, NODE_LABELS, notReadLines, type NotReadNote, notReadSummary, type ScopeResult, type SymbolCard, type UnresolvedCallCount } from "../index.ts";
-
-/** "calls written: 5 (3 resolved, 1 external, 1 unresolved)"; `detail` follows the unresolved count inside the brackets. */
-export function callCountsText(calls: CallCounts, detail = ""): string {
-  const total = calls.resolved + calls.external + calls.unresolved;
-  return `calls written: ${total} (${calls.resolved} resolved, ${calls.external} external, ${calls.unresolved} unresolved${detail})`;
-}
-
-/** "; unresolved calls by reason: indirect 12, not-stated 3"; "" when there are none. */
-export function unresolvedCallsText(counts: readonly UnresolvedCallCount[]): string {
-  return counts.length === 0 ? "" : `; unresolved calls by reason: ${counts.map(({ reason, calls }) => `${reason} ${calls}`).join(", ")}`;
-}
-
-/** "TypeScript 412, Markdown 96, no language 4": the counts in their order; "" when there are none. */
-export function languageCountsLine(counts: readonly LanguageCount[]): string {
-  return counts.map(({ language, files }) => `${language ?? "no language"} ${files}`).join(", ");
-}
+import { type BuildStats, type CalleeRow, type Hit, type MapResult, NODE_LABELS, notReadLines, type NotReadNote, notReadSummary, type ScopeResult, type SymbolCard } from "../index.ts";
+import { callCountsText, unresolvedCallsText } from "../read/index.ts";
 
 /** The headline of an index: what was built from which commit, with its counts. */
 export function indexedLine(ref: string, stats: BuildStats): string {

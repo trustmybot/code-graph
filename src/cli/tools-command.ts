@@ -3,8 +3,8 @@
 // languages miss, into the code-graph state folder (CODE_GRAPH_STATE_DIR when set).
 import { existsSync } from "node:fs";
 import { baseLanguages, graphDbPath, installTool, LANGUAGES, languageNamed, machinePlaces, missingTools, openGraphDb, toolLine, toolRows } from "../index.ts";
+import { repoTop } from "../read/index.ts";
 import { CliError, COMMON_USAGE, type Io, parseCommand, PROGRAM, UsageError, writeJson } from "./io.ts";
-import { repoTop } from "./repo.ts";
 
 export const TOOLS_USAGE = `Usage: ${PROGRAM} tools
        ${PROGRAM} tools install [<language>...]

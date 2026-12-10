@@ -11,7 +11,7 @@
 // Shown, not enforced: nothing here is stored in scores.json.
 import type { Database } from "bun:sqlite";
 import { type BuildOptions, NAME_BASED_FALLBACK } from "../../src/build.ts";
-import { BASE_LAYER, layerRow } from "../../src/database/db.ts";
+import { BASE_LAYER, layerNoteParts, layerRow } from "../../src/database/db.ts";
 import type { SourceLanguage } from "../../src/extract.ts";
 import { resolveCommit } from "../../src/git-source.ts";
 import { NODE_LABELS } from "../../src/languages/contract.ts";
@@ -373,8 +373,7 @@ export type UsesMeasure = { scores: UsesScores; questions: (UsesQuestion & { nam
  */
 export async function measureUses(repoDir: string, sha: string): Promise<UsesMeasure> {
   return withGraph(repoDir, sha, { strategy: "type-based" }, (db) => {
-    const note = (layerRow(db, BASE_LAYER)?.strategy_note ?? "")
-      .split("; ")
+    const note = layerNoteParts(layerRow(db, BASE_LAYER)?.strategy_note ?? null)
       .find((part) => part.endsWith(NAME_BASED_FALLBACK) && part.split(":")[0]!.split(", ").some((lang) => LANGUAGES.has(lang as SourceLanguage)));
     if (note !== undefined) throw new Error(`type-based resolution was not built: ${note}`);
     const rows = symbolRows(db);
@@ -1006,8 +1005,7 @@ export type PythonMeasure = { scores: PythonScores; questions: PythonQuestion[];
 /** Measures one Python repo at `sha`, its graph built by one resolution, against the runtime calls of its tests. */
 export async function measurePythonUses(repoDir: string, sha: string, strategy: Strategy, runtime: RuntimeFile, sample: { perSplit: number; seed: number } = PYTHON_SAMPLE): Promise<PythonMeasure> {
   return withGraph(repoDir, sha, RESOLUTIONS[strategy].build, (db) => {
-    const note = (layerRow(db, BASE_LAYER)?.strategy_note ?? "")
-      .split("; ")
+    const note = layerNoteParts(layerRow(db, BASE_LAYER)?.strategy_note ?? null)
       .find((part) => part.endsWith(NAME_BASED_FALLBACK) && part.split(":")[0]!.split(", ").some((lang) => PYTHON.has(lang as SourceLanguage)));
     if (strategy === "typeBased" && note !== undefined) throw new Error(`type-based resolution was not built: ${note}`);
     const rows = symbolRows(db);

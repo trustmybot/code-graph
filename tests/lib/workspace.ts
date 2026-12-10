@@ -15,6 +15,7 @@ import {
   EXTRACTOR_VERSION,
   layerNotRead,
   type LayerRow,
+  layerNoteText,
   layerRow,
   openGraphDb,
   type ResolutionStrategy,
@@ -140,7 +141,7 @@ export async function openView(projectDir: string, store: Store, options: { repo
       broughtForwardFrom: from,
       readerChanged,
       toolChanged,
-      resolution: { strategy: repo.strategy, note: layerRow(db, BASE_LAYER)?.strategy_note ?? null },
+      resolution: { strategy: repo.strategy, note: layerNoteText(layerRow(db, BASE_LAYER)?.strategy_note ?? null) },
       statementsNotRead: layerNotRead(db, BASE_LAYER).statements ?? 0,
     };
     return { db, layer: BASE_LAYER, repo: { name: repo.name, dir: repo.dir }, freshness };

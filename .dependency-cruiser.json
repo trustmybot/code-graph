@@ -158,6 +158,65 @@
       }
     },
     {
+      "name": "mcp-imports-no-cli",
+      "comment": "The MCP server and the command line share their read path through read/; the server imports nothing of cli/.",
+      "severity": "error",
+      "from": {
+        "path": "^src/mcp/"
+      },
+      "to": {
+        "path": "^src/cli/"
+      }
+    },
+    {
+      "name": "cli-imports-mcp-only-to-serve-it",
+      "comment": "One way: the MCP server and the command line share their read path through read/; of cli/, only cli/mcp-command.ts, the command that starts the server, imports mcp/.",
+      "severity": "error",
+      "from": {
+        "path": "^src/cli/",
+        "pathNot": "^src/cli/mcp-command\\.ts$"
+      },
+      "to": {
+        "path": "^src/mcp/"
+      }
+    },
+    {
+      "name": "mcp-command-through-the-mcp-entry-point",
+      "comment": "One entry point: cli/mcp-command.ts imports mcp/ only through mcp/index.ts.",
+      "severity": "error",
+      "from": {
+        "path": "^src/cli/mcp-command\\.ts$"
+      },
+      "to": {
+        "path": "^src/mcp/",
+        "pathNot": "^src/mcp/index\\.ts$"
+      }
+    },
+    {
+      "name": "read-imports-no-cli-or-mcp",
+      "comment": "One way: cli/ and mcp/ use read/; read/ imports neither of them.",
+      "severity": "error",
+      "from": {
+        "path": "^src/read/"
+      },
+      "to": {
+        "path": "^src/(cli|mcp)/"
+      }
+    },
+    {
+      "name": "read-through-its-entry-point",
+      "comment": "One entry point: a file of src/ outside read/ imports read/ only through read/index.ts. Files inside read/ import their siblings directly.",
+      "severity": "error",
+      "from": {
+        "path": "^src/",
+        "pathNot": "^src/read/"
+      },
+      "to": {
+        "path": "^src/read/",
+        "pathNot": "^src/read/index\\.ts$"
+      }
+    },
+    {
       "name": "src-imports-no-tooling",
       "comment": "One way: tests/ and scripts/ use src/; src/ is the product and imports none of them, so the shipped code never depends on tooling.",
       "severity": "error",

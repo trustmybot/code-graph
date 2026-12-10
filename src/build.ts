@@ -7,7 +7,7 @@ import { basename, posix } from "node:path";
 import { GITATTRIBUTES, GitAttributes } from "./linguist/index.ts";
 import { HEURISTICS_CONSIDER, linguist } from "./linguist/index.ts";
 import { type ExtractedExport, type ExtractedSymbol, type Extraction, extractFile, fileLanguages, languageOf, leftOutRule, moduleOfLanguages, NODE_LABELS, NODE_MODULES_RULE, type SourceLanguage, splitWords, symbolTerms } from "./extract.ts";
-import { BASE_LAYER, dropLayer, layerRow, NAME_BASED, type ResolutionStrategy, TYPE_BASED } from "./database/index.ts";
+import { BASE_LAYER, dropLayer, layerNoteColumn, layerNoteText, layerRow, NAME_BASED, type ResolutionStrategy, TYPE_BASED } from "./database/index.ts";
 import { commitReader, listTree, readBlobs, type TreeEntry } from "./git-source.ts";
 import { LANGUAGES, type LanguageTool, languageNamed, type MadeNode, mayCandidates, REASON_NOT_STATED, type ToolAnswer, type ToolCall, type ToolNode, machinePlaces, type UnresolvedReason, unreadLanguage, type Whose } from "./languages/index.ts";
 import { loadParsers, type Parsers } from "./loader.ts";
@@ -274,13 +274,12 @@ export const NAME_BASED_FALLBACK = ", so name-based resolution";
  */
 export type NoteKind = "actionable" | "informational";
 
-/** A layer's note as written: the parts of every kind, and the parts the user can act on; each null when it has none. */
+/** A layer's note as its columns hold it (layerNoteColumn): the parts of every kind, and the parts the user can act on; each null when it has none. */
 type LayerNote = { note: string | null; actionableNote: string | null };
 
-/** The note of parts written in order, joined by "; ". */
+/** The note of parts written in order, each part kept whole, so a reader never has to split prose to get it back. */
 function layerNote(parts: readonly { kind: NoteKind; text: string }[]): LayerNote {
-  const joined = (texts: readonly string[]) => (texts.length === 0 ? null : texts.join("; "));
-  return { note: joined(parts.map((p) => p.text)), actionableNote: joined(parts.filter((p) => p.kind === "actionable").map((p) => p.text)) };
+  return { note: layerNoteColumn(parts.map((p) => p.text)), actionableNote: layerNoteColumn(parts.filter((p) => p.kind === "actionable").map((p) => p.text)) };
 }
 
 /**
@@ -821,8 +820,8 @@ function applyLayer(
     notParsed,
     notRead,
     strategy,
-    strategyNote: byTool.note,
-    actionableNote: byTool.actionableNote,
+    strategyNote: layerNoteText(byTool.note),
+    actionableNote: layerNoteText(byTool.actionableNote),
     builtWith: byTool.builtWith,
   };
   db.run(
@@ -895,8 +894,8 @@ export async function buildLayer(db: Database, repoDir: string, commit: string, 
           notParsed: current.not_parsed,
           notRead: parseNotRead(current.not_read),
           strategy,
-          strategyNote: current.strategy_note,
-          actionableNote: current.actionable_note,
+          strategyNote: layerNoteText(current.strategy_note),
+          actionableNote: layerNoteText(current.actionable_note),
           builtWith: current.built_with,
         };
       }

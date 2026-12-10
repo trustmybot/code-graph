@@ -1,10 +1,13 @@
 // `code-graph index`: builds the repo's base layer from a git commit, never from the working tree:
 // --ref when given, else HEAD. A graph already built from that commit by this reader is kept.
+import { existsSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import {
   BASE_LAYER,
   buildLayer,
   DEFAULT_RESOLUTION_STRATEGY,
   EXTRACTOR_VERSION,
+  graphDbPath,
   hasNoCommit,
   languageCounts,
   type LayerRow,
@@ -15,9 +18,9 @@ import {
   stillBuiltWith,
   TYPE_BASED,
 } from "../index.ts";
-import { indexedLine, languageCountsLine } from "./format.ts";
+import { commitOf, languageCountsLine, repoTop } from "../read/index.ts";
+import { indexedLine } from "./format.ts";
 import { COMMON_USAGE, type Io, parseCommand, PROGRAM, UsageError, writeJson } from "./io.ts";
-import { commitOf, repoTop } from "./repo.ts";
 
 export const INDEX_USAGE = `Usage: ${PROGRAM} index [--ref <ref>] [--strategy type-based|name-based] [--force]
   Build the repo's code graph from a git commit: --ref when given, else HEAD; never the working tree.
@@ -56,7 +59,11 @@ export async function indexCommand(args: readonly string[], io: Io): Promise<num
     return 0;
   }
   const commit = commitOf(repo, ref);
+  const dataDir = path.dirname(graphDbPath(repo));
+  const madeDataDir = !existsSync(dataDir);
   const db = openGraphDb(repo);
+  // The folder ignores itself, so `git add .` never stages the graph and the repo's own .gitignore is left alone.
+  if (madeDataDir) writeFileSync(path.join(dataDir, ".gitignore"), "*\n");
   try {
     const held = layerRow(db, BASE_LAYER);
     if (values.force !== true && isCurrent(held, repo, commit, strategy)) {
