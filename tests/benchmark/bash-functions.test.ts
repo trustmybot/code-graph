@@ -49,6 +49,8 @@ function functionsOf(db: Database, file: string): string[] {
     .sort();
 }
 
+if (!shfmtFound()) console.warn("skipped: shfmt, a second parser: no shfmt on PATH");
+
 describe("shfmt, a second parser", () => {
   test.skipIf(!shfmtFound())("every function definition shfmt finds in the corpus is one function node of the graph, by name and start line, and the graph has no other (skipped when shfmt is not on PATH)", async () => {
     const files = corpus();

@@ -18,18 +18,20 @@ bun run lint:boundaries
 
 `bun test` uses no network. Some tests read things `bun install` does not bring: the public repos
 pinned in [tests/lib/pinned-repo.ts](tests/lib/pinned-repo.ts), tmb at the commit the code graph
-was copied from, and the Python packages the benchmark's judges run (Jedi and sqlglot). Each such
-test skips and says why until they are fetched, once, with:
+was copied from, the Python packages the benchmark's judges run (Jedi and sqlglot), and the
+OpenTelemetry sources the list of store packages is generated from. Each such test skips and says
+why until they are fetched, once, with:
 
 ```sh
-bun run fetch            # every pinned repo and every pinned Python package
-bun run fetch hono flask # only the repos named, and every pinned Python package
+bun run fetch            # all of them
+bun run fetch hono flask # only the repos named, and every Python package and store source
 ```
 
 The repos go to `~/.cache/code-graph/pinned` (or the folder each repo's variable names, such as
-`CODE_GRAPH_PINNED_HONO`), and the packages to `~/.cache/code-graph/downloads` (or
-`CODE_GRAPH_TOOL_DOWNLOADS`). A test that also needs a language's own tool, such as `go`, a JDK,
-`rust-analyzer` or `clangd`, skips when it is not installed.
+`CODE_GRAPH_PINNED_HONO`), the packages to `~/.cache/code-graph/downloads` (or
+`CODE_GRAPH_TOOL_DOWNLOADS`), and the store sources to `~/.cache/code-graph/stores`. A test that
+also needs a language's own tool, such as `go`, a JDK, `rust-analyzer` or `clangd`, skips and says
+so when it is not installed.
 
 A `code-graph` command, to build the graph and look things up in it from the shell, comes next.
 

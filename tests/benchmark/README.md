@@ -96,6 +96,6 @@ Pyright's answers would again be agreement with the graph's own source, as type-
 ## Pinned repos and tools
 
 - The benchmark never uses the network and never skips a repo: a missing copy fails it.
-- `bun tests/lib/pinned-repo.ts` fetches hono; `bun tests/lib/pinned-repo.ts <name>` fetches any other, such as `flask`, `datasette`, `requests`, `rich` or `httpx`. Each repo's variable, such as `CODE_GRAPH_PINNED_FLASK` or `CODE_GRAPH_PINNED_HTTPX`, names another copy.
+- `bun run fetch` fetches every pinned repo and the judges' Python packages ([README](../../README.md)). `bun tests/lib/pinned-repo.ts` fetches hono; `bun tests/lib/pinned-repo.ts <name>` fetches any other, such as `flask`, `datasette`, `requests`, `rich` or `httpx`. Each repo's variable, such as `CODE_GRAPH_PINNED_FLASK` or `CODE_GRAPH_PINNED_HTTPX`, names another copy.
 - The test setup installs Jedi at its pin and runs it with Python 3.10 or later: `CODE_GRAPH_JUDGE_PYTHON` names that interpreter, else `python3` on the path is used. With no such interpreter the Jedi tests are skipped and say so; the benchmark fails.
 - The Java tests that compare the code graph with javac's parser run `java` on the path. With none they are skipped, unless `CODE_GRAPH_REQUIRE_JDK` is set to any value: then they fail, naming the missing JDK. CI sets it and installs Java 21 ([tests/lib/jdk.ts](../lib/jdk.ts)).

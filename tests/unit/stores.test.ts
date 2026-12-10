@@ -218,6 +218,7 @@ describe("the generated file", () => {
   });
 
   const folders = sourceFolders();
+  if ("skip" in folders) console.warn(`skipped: the generated store list against its pinned sources: ${folders.skip}`);
   test.skipIf("skip" in folders)(`is what stores.gen.ts writes from the pinned sources${"skip" in folders ? ` (skipped: ${folders.skip})` : ""}`, () => {
     if ("error" in folders) throw new Error(folders.error);
     if ("skip" in folders) return;

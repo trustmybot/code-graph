@@ -219,6 +219,7 @@ describe("the built-in lists", () => {
   const builtins = pythonBuiltins();
   const same = builtins !== null && builtins.version === BUILTINS_PYTHON_VERSION;
   // The list follows one Python version; another version, or none on PATH, cannot check it.
+  if (!same) console.warn(`skipped: the Python builtins list: no Python ${BUILTINS_PYTHON_VERSION} on PATH`);
   test.skipIf(!same)(`the Python builtins are what Python ${BUILTINS_PYTHON_VERSION}'s builtins module holds (skipped without that Python on PATH)`, () => {
     expect(readFileSync(BUILTINS_FILE, "utf8")).toBe(builtinsText(builtins!));
   });

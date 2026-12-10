@@ -1,13 +1,15 @@
 // `bun run fetch`: everything the tests read that `bun install` does not bring, fetched once, so that
 // `bun test` itself never uses the network. It fetches the pinned repos (pinned-repo.ts), each at its
 // commit into its cache folder or the folder its variable names, and keeps the pinned Python wheels
-// the benchmark's judges run (pinned-tools.ts), each checked against its digest. A test whose repo or
-// wheel is not fetched skips and says so.
+// the benchmark's judges run (pinned-tools.ts), each checked against its digest, and the pinned
+// sources the store list is generated from (src/stores.gen.ts). A test whose repo, wheel or source
+// is not fetched skips and says so.
 //
-//   bun run fetch              every pinned repo and every wheel
-//   bun run fetch <name>...    only the pinned repos named, and every wheel
+//   bun run fetch              every pinned repo, every wheel and every store source
+//   bun run fetch <name>...    only the pinned repos named, and every wheel and store source
 import { PINNED, fetchPinned, pinnedFolder } from "./pinned-repo.ts";
 import { downloads, fetchWheels } from "./pinned-tools.ts";
+import { fetchSources } from "../../src/stores.gen.ts";
 
 const named = process.argv.slice(2);
 const unknown = named.filter((name) => PINNED[name] === undefined);
@@ -32,5 +34,12 @@ try {
 } catch (error) {
   failed = true;
   console.error(`the pinned wheels: ${error instanceof Error ? error.message : String(error)}`);
+}
+try {
+  const folders = fetchSources();
+  console.log(`the store list's sources are in ${Object.values(folders).join(", ")}`);
+} catch (error) {
+  failed = true;
+  console.error(`the store list's sources: ${error instanceof Error ? error.message : String(error)}`);
 }
 process.exit(failed ? 1 : 0);

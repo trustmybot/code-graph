@@ -370,7 +370,7 @@ export function sourceFolders(): { folders: StoreFolders } | { skip: string } | 
   const folders = {} as StoreFolders;
   for (const s of STORE_SOURCES) {
     const folder = folderOf(s);
-    const how = `run \`bun src/stores.gen.ts\` to fetch the sources, or set ${s.env} to a checkout of ${s.url} at ${s.commit.slice(0, 7)}`;
+    const how = `run \`bun run fetch\` to fetch the sources, or set ${s.env} to a checkout of ${s.url} at ${s.commit.slice(0, 7)}`;
     if (!existsSync(folder)) {
       if (process.env[s.env]?.trim()) return { error: `${s.env} names ${folder}, which does not exist; ${how}` };
       return { skip: `no copy of ${s.url} at ${folder}; ${how}` };
@@ -398,12 +398,18 @@ function fetchSource(s: StoreSource, folder: string): void {
   }
 }
 
-if (import.meta.main) {
+/** Fetches every source at its pinned commit into its folder, and returns the folders. */
+export function fetchSources(): StoreFolders {
   const folders = {} as StoreFolders;
   for (const s of STORE_SOURCES) {
     folders[s.name] = folderOf(s);
     fetchSource(s, folders[s.name]);
   }
+  return folders;
+}
+
+if (import.meta.main) {
+  const folders = fetchSources();
   const lists = storeLists(folders);
   writeFileSync(STORES_FILE, storesText(lists));
   for (const r of ["npm", "pypi"] as const) console.log(`${r}: ${lists[r].one.size} packages of one store, ${lists[r].several.size} of several`);
