@@ -23,6 +23,15 @@ const LIST = 10;
 const UNRELATED = 400;
 const NAMED_FILES = 20;
 
+// A name many files share, more than `find` ranks even under an area filter (8 times the list),
+// and one few files share: the exact path-end matches of both must cost the same queries.
+const SHARED_NAME = "shared_settings.cfg";
+const SHARED_FILES = 40;
+const RARE_NAME = "rare_settings.cfg";
+const RARE_FILES = 4;
+const SHARED_LIST = 3;
+const sharedPath = (i: number) => `many/m${String(i).padStart(2, "0")}/${SHARED_NAME}`;
+
 const symbolSource = Array.from({ length: SYMBOLS }, (_, i) => `export function rankingNotesMd${i}(): number {\n  return ${i};\n}\n`).join("");
 const unrelatedSource = Array.from({ length: UNRELATED }, (_, i) => `export function otherValue${i}(): number {\n  return ${i};\n}\n`).join("");
 
@@ -38,13 +47,22 @@ const FILES: Record<string, string> = {
   "pkg/ranking_notes/index.ts": "export const unrelatedValue = 1;\n",
 };
 
-let project: string;
-let store: Store;
+// In a project of their own, so their many files leave the ranking project's bm25 statistics alone.
+const SHARED_PROJECT_FILES: Record<string, string> = {
+  ".gitignore": ".code-graph/\n",
+  ...Object.fromEntries(Array.from({ length: SHARED_FILES }, (_, i) => [sharedPath(i), "x = 1\n"])),
+  ...Object.fromEntries(Array.from({ length: RARE_FILES }, (_, i) => [`few/r${i}/${RARE_NAME}`, "x = 1\n"])),
+};
 
-beforeAll(async () => {
-  project = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-find-ranking-")));
+type Indexed = { project: string; store: Store };
+
+let ranking: Indexed;
+let shared: Indexed;
+
+async function indexed(files: Record<string, string>): Promise<Indexed> {
+  const project = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-find-ranking-")));
   git(project, "init", "-q", "-b", "main");
-  for (const [file, text] of Object.entries(FILES)) {
+  for (const [file, text] of Object.entries(files)) {
     mkdirSync(path.dirname(path.join(project, file)), { recursive: true });
     writeFileSync(path.join(project, file), text);
   }
@@ -52,19 +70,27 @@ beforeAll(async () => {
   git(project, "commit", "-q", "-m", "first");
   const opened = openProjectStore(project, { create: true });
   if (!opened.ok) throw opened.error;
-  store = opened.store;
+  const store = opened.store;
   writeSetting(store, HUMAN, "base_branch", "main");
   await indexProject(project, store, { rebuild: false });
+  return { project, store };
+}
+
+beforeAll(async () => {
+  ranking = await indexed(FILES);
+  shared = await indexed(SHARED_PROJECT_FILES);
 });
 
 afterAll(() => {
-  store?.close();
-  if (project) rmSync(project, { recursive: true, force: true });
+  for (const done of [ranking, shared]) {
+    done?.store.close();
+    if (done) rmSync(done.project, { recursive: true, force: true });
+  }
 });
 
 type Db = Parameters<typeof find>[0];
 
-async function withView<T>(use: (db: Db, layer: string) => T): Promise<T> {
+async function withView<T>(use: (db: Db, layer: string) => T, { project, store }: Indexed = ranking): Promise<T> {
   const view = await openView(project, store);
   try {
     return use(view.db, view.layer);
@@ -149,4 +175,48 @@ test("a query with no hit returns an empty list", async () => {
 test("an exact symbol name still comes first, before files", async () => {
   const hits = await withView((db, layer) => find(db, layer, "rankingNotesMd7"));
   expect(hits[0]).toMatchObject({ kind: "symbol", qualifiedName: "rankingNotesMd7", path: "src/ranking.ts" });
+});
+
+/** `db` with each statement it prepares counted, so a test can see how many queries a lookup runs. */
+function countingQueries(db: Db): { db: Db; count: () => number } {
+  let count = 0;
+  const counted = new Proxy(db, {
+    get(target, property) {
+      if (property === "query") {
+        return (sql: string) => {
+          count++;
+          return target.query(sql);
+        };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { db: counted, count: () => count };
+}
+
+test("a name many files share returns at most the list's length of exact matches, by path", async () => {
+  const hits = await withView((db, layer) => find(db, layer, SHARED_NAME, SHARED_LIST), shared);
+  expect(hits.map(key)).toEqual([0, 1, 2].map((i) => `file:${sharedPath(i)}`));
+});
+
+test("a name many files share fills an area-filtered list from the files in the area, by path", async () => {
+  // Every third file is in the area, so the list's files lie past the first `limit` matches.
+  const inArea = (file: string) => file.startsWith("many/") && Number(file.slice("many/m".length, "many/m".length + 2)) % 3 === 2;
+  const filter = { path: inArea, symbol: (symbol: { path: string }) => inArea(symbol.path) };
+  const hits = await withView((db, layer) => find(db, layer, SHARED_NAME, SHARED_LIST, filter), shared);
+  expect(hits.map(key)).toEqual([2, 5, 8].map((i) => `file:${sharedPath(i)}`));
+});
+
+test("the exact path-end matches cost the same queries however many files share the name", async () => {
+  const counts = await withView((db, layer) => {
+    const sharedRun = countingQueries(db);
+    const sharedHits = find(sharedRun.db, layer, SHARED_NAME, SHARED_LIST);
+    const rareRun = countingQueries(db);
+    const rareHits = find(rareRun.db, layer, RARE_NAME, SHARED_LIST);
+    return { shared: sharedRun.count(), rare: rareRun.count(), sharedHits: sharedHits.length, rareHits: rareHits.length };
+  }, shared);
+  // The premise: both lists are full of exact matches, from ten times as many files for the shared name.
+  expect([counts.sharedHits, counts.rareHits]).toEqual([SHARED_LIST, SHARED_LIST]);
+  expect(counts.shared).toBe(counts.rare);
 });
