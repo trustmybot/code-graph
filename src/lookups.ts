@@ -290,19 +290,23 @@ function likeEscaped(text: string): string {
   return text.replace(/[\\%_]/g, "\\$&");
 }
 
+type PathEndRow<T extends "files" | "dirs"> = T extends "files" ? { path: string; summary: string; lane: string } : { path: string; summary: string };
+
 /**
- * The paths of `table` that equal `end` or end with it after a folder boundary, case ignored, by path:
- * `CODE_GRAPH.md` and `architecture/CODE_GRAPH.md` match `docs/architecture/CODE_GRAPH.md`, `GRAPH.md` does not.
+ * The first `max` rows of `table`, by path, whose path equals `end` or ends with it after a folder boundary,
+ * case ignored: `CODE_GRAPH.md` and `architecture/CODE_GRAPH.md` match `docs/architecture/CODE_GRAPH.md`,
+ * `GRAPH.md` does not. One query, so a name thousands of files share costs no more than a rare one.
  */
-function pathsEndingWith(db: Database, layer: string, table: "files" | "dirs", end: string): string[] {
+function rowsEndingWith<T extends "files" | "dirs">(db: Database, layer: string, table: T, end: string, max: number): PathEndRow<T>[] {
   if (end === "" || end === ".") return [];
   const wanted = end.toLowerCase();
+  const columns = table === "files" ? "path, summary, lane" : "path, summary";
   const rows = db
-    .query(`SELECT path FROM ${table} WHERE layer = ? AND (path = ? COLLATE NOCASE OR path LIKE ? ESCAPE '\\') ORDER BY path`)
-    .all(layer, end, `%/${likeEscaped(end)}`) as { path: string }[];
+    .query(`SELECT ${columns} FROM ${table} WHERE layer = ? AND (path = ? COLLATE NOCASE OR path LIKE ? ESCAPE '\\') ORDER BY path LIMIT ?`)
+    .all(layer, end, `%/${likeEscaped(end)}`, max) as PathEndRow<T>[];
   // LIKE ignores case for ASCII only, so the boundary and the case are checked here too.
-  return rows.map((row) => row.path).filter((path) => {
-    const lower = path.toLowerCase();
+  return rows.filter((row) => {
+    const lower = row.path.toLowerCase();
     return lower === wanted || lower.endsWith(`/${wanted}`);
   });
 }
@@ -328,10 +332,6 @@ function moduleOf(db: Database, layer: string, path: string): SymbolRow | null {
 
 function fileRow(db: Database, layer: string, path: string): { path: string; summary: string; lane: string } | null {
   return db.query("SELECT path, summary, lane FROM files WHERE layer = ? AND path = ?").get(layer, path) as { path: string; summary: string; lane: string } | null;
-}
-
-function dirSummary(db: Database, layer: string, path: string): string {
-  return (db.query("SELECT summary FROM dirs WHERE layer = ? AND path = ?").get(layer, path) as { summary: string }).summary;
 }
 
 const isSettingHit = (hit: Hit) => hit.kind === "symbol" && hit.symbolKind === NODE_LABELS.setting;
@@ -365,8 +365,9 @@ export function find(db: Database, layer: string, query: string, k = 10, filter:
   const trimmed = query.trim();
   for (const row of symbolsNamed(db, layer, trimmed)) add(symbolHit(row));
   const pathEnd = trimmed.replace(/^\.\//, "");
-  for (const path of pathsEndingWith(db, layer, "files", pathEnd)) add({ kind: "file", ...fileRow(db, layer, path)! });
-  for (const path of pathsEndingWith(db, layer, "dirs", pathEnd.replace(/\/+$/, ""))) add({ kind: "dir", path, summary: dirSummary(db, layer, path) });
+  // Capped at the candidates ranked, as the full-text lists are: the list keeps at most `limit` of them.
+  for (const row of rowsEndingWith(db, layer, "files", pathEnd, ranked)) add({ kind: "file", ...row });
+  for (const row of rowsEndingWith(db, layer, "dirs", pathEnd.replace(/\/+$/, ""), ranked)) add({ kind: "dir", ...row });
   const words = queryWords(trimmed);
   if (words.length > 0) {
     let found = ftsHits(db, layer, words, "AND", ranked);
