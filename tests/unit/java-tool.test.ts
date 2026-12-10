@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildLayer, isToolNode } from "../../src/build.ts";
-import { layerRow, openGraphDb } from "../../src/database/db.ts";
+import { layerNoteText, layerRow, openGraphDb } from "../../src/database/db.ts";
 import { extractFile, NODE_LABELS } from "../../src/extract.ts";
 import { answerCalls, type AdapterCall } from "../../src/languages/java/tool.ts";
 import type { ToolCall, ToolNode } from "../../src/languages/contract.ts";
@@ -391,7 +391,7 @@ test("without `java` on PATH, type-based resolution for Java does not run: name-
     try {
       const stats = await buildLayer(db, project, sha, "b", { force: true, strategy: "type-based" });
       expect(stats.strategyNote).toContain("java: javac cannot run (a JDK is missing: no `java` on PATH), so name-based resolution");
-      expect(layerRow(db, "b")?.strategy_note).toBe(stats.strategyNote);
+      expect(layerNoteText(layerRow(db, "b")?.strategy_note ?? null)).toBe(stats.strategyNote);
       expect(call(calls(db, "b"), `${dock("Hatch.java")}:Hatch.shut`, "latch")).toMatchObject(linked(`${dock("Hatch.java")}:Hatch.latch@6`));
     } finally {
       db.close();

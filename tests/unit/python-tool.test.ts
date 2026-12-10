@@ -17,7 +17,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildLayer } from "../../src/build.ts";
-import { openGraphDb } from "../../src/database/db.ts";
+import { layerNoteText, openGraphDb } from "../../src/database/db.ts";
 import { loadPyright } from "../../src/languages/python/load.ts";
 import { askPackagePaths, chooseEnvironment, type EnvironmentFacts, NO_ENVIRONMENT, pythonOn, gitTracks, runInterpreter } from "../../src/languages/python/tool.ts";
 import { NODE } from "../../src/languages/python/syntax.ts";
@@ -358,7 +358,7 @@ describe("which environment", () => {
   const IGNORED = { ".gitignore": lines(".code-graph/", ".venv/", "py/", "envs/", "alpha/", "beta/", "tools-env/") };
 
   /** The freshness line the layer records. */
-  const note = (db: Database): string | null => (db.query("SELECT strategy_note AS note FROM layers WHERE layer = 'b'").get() as { note: string | null }).note;
+  const note = (db: Database): string | null => layerNoteText((db.query("SELECT strategy_note AS note FROM layers WHERE layer = 'b'").get() as { note: string | null }).note);
 
   test("the config names one of two environments in pyproject.toml: that one is read, from disk", async () => {
     const { db, rows, stats } = await typeBased(

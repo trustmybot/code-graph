@@ -11,7 +11,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildLayer } from "../../src/build.ts";
-import { layerRow, openGraphDb } from "../../src/database/db.ts";
+import { layerNoteText, layerRow, openGraphDb } from "../../src/database/db.ts";
 import { git } from "../lib/git.ts";
 import { setEnv, restoreEnv } from "../lib/env.ts";
 
@@ -327,7 +327,7 @@ describe.skipIf(!HAS_CLANGD)("type-based resolution for C and C++", () => {
     const { db, rows, note } = await built();
     try {
       expect(note).toContain("c, cpp: clangd cannot run (no compile database: no compile_commands.json or build/compile_commands.json in the repo), so name-based resolution");
-      expect(layerRow(db, "b")?.strategy_note).toBe(note);
+      expect(layerNoteText(layerRow(db, "b")?.strategy_note ?? null)).toBe(note);
       expect(call(rows, HARVEST, "ripen", 8)).toMatchObject(unresolved);
     } finally {
       db.close();

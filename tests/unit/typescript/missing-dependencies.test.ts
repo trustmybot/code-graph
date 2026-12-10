@@ -13,7 +13,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildLayer } from "../../../src/build.ts";
-import { BASE_LAYER, layerRow, openGraphDb } from "../../../src/database/db.ts";
+import { BASE_LAYER, layerNoteText, layerRow, openGraphDb } from "../../../src/database/db.ts";
 import { openProjectStore, writeSetting } from "../../lib/workspace.ts";
 import type { Store } from "../../lib/workspace.ts";
 import { openView } from "../../lib/workspace.ts";
@@ -187,7 +187,7 @@ describe("type-based resolution, TypeScript: installing the packages drops the n
     const noteNow = async (): Promise<string | null> => {
       const view = await openView(dir, store!);
       try {
-        return layerRow(view.db, BASE_LAYER)?.strategy_note ?? null;
+        return layerNoteText(layerRow(view.db, BASE_LAYER)?.strategy_note ?? null);
       } finally {
         view.db.close();
       }

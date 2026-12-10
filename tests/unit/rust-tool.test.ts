@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildLayer } from "../../src/build.ts";
-import { layerRow, openGraphDb } from "../../src/database/db.ts";
+import { layerNoteText, layerRow, openGraphDb } from "../../src/database/db.ts";
 import { readAnswers, runRustAnalyzer, rustAnalyzer } from "../../src/languages/rust/tool.ts";
 import { loadParsers } from "../../src/loader.ts";
 import { groundTruthCounts, rustGroundTruth } from "../benchmark/rust.ts";
@@ -496,7 +496,7 @@ test("without rust-analyzer on PATH, type-based resolution for Rust does not run
       const stats = await buildLayer(db, project, sha, "b", { force: true, strategy: "type-based" });
       expect(stats.strategyNote).toContain("rust: rust-analyzer cannot run (rust-analyzer is missing: no `rust-analyzer` on PATH or in ");
       expect(stats.strategyNote).toContain(" or in code-graph's tools folder; `code-graph tools install` installs it), so name-based resolution");
-      expect(layerRow(db, "b")?.strategy_note).toBe(stats.strategyNote);
+      expect(layerNoteText(layerRow(db, "b")?.strategy_note ?? null)).toBe(stats.strategyNote);
       expect(call(calls(db, "b"), "src/crates.rs:stack", "slat")).toMatchObject({ dst: "src/crates.rs:slat", call_state: "resolved" });
     } finally {
       db.close();
