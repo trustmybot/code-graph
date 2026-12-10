@@ -182,10 +182,10 @@ function countingQueries(db: Db): { db: Db; count: () => number } {
   let count = 0;
   const counted = new Proxy(db, {
     get(target, property) {
-      if (property === "query") {
+      if (property === "query" || property === "prepare") {
         return (sql: string) => {
           count++;
-          return target.query(sql);
+          return target[property](sql);
         };
       }
       const value = Reflect.get(target, property, target);
@@ -219,4 +219,35 @@ test("the exact path-end matches cost the same queries however many files share 
   // The premise: both lists are full of exact matches, from ten times as many files for the shared name.
   expect([counts.sharedHits, counts.rareHits]).toEqual([SHARED_LIST, SHARED_LIST]);
   expect(counts.shared).toBe(counts.rare);
+});
+
+/** An area filter keeping only the files whose path starts with `prefix`, and the symbols in them. */
+function filterUnder(prefix: string) {
+  const inArea = (file: string) => file.startsWith(prefix);
+  return { path: inArea, symbol: (symbol: { path: string }) => inArea(symbol.path) };
+}
+
+test("an area-filtered list fills from the area's files even when all of them sort after the matches ranked unfiltered", async () => {
+  // many/m30 to many/m39 come after the first 8 x SHARED_LIST matches by path, so a cap before the filter drops them all.
+  const hits = await withView((db, layer) => find(db, layer, SHARED_NAME, SHARED_LIST, filterUnder("many/m3")), shared);
+  expect(hits.map(key)).toEqual([30, 31, 32].map((i) => `file:${sharedPath(i)}`));
+});
+
+test("an area-filtered list costs the same queries however many files share the name, and as many as an unfiltered one", async () => {
+  const counts = await withView((db, layer) => {
+    const run = (name: string, filter: ReturnType<typeof filterUnder> | null) => {
+      const counted = countingQueries(db);
+      const hits = find(counted.db, layer, name, SHARED_LIST, filter);
+      return { queries: counted.count(), files: hits.filter((hit) => hit.kind === "file").length };
+    };
+    return {
+      shared: run(SHARED_NAME, filterUnder("many/m3")),
+      rare: run(RARE_NAME, filterUnder("few/")),
+      unfiltered: run(SHARED_NAME, null),
+    };
+  }, shared);
+  // The premise: both lists are full of exact matches, the shared name's from files past the unfiltered cap.
+  expect([counts.shared.files, counts.rare.files, counts.unfiltered.files]).toEqual([SHARED_LIST, SHARED_LIST, SHARED_LIST]);
+  expect(counts.shared.queries).toBe(counts.rare.queries);
+  expect(counts.shared.queries).toBe(counts.unfiltered.queries);
 });
