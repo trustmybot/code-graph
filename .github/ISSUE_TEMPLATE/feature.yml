@@ -1,0 +1,46 @@
+name: Feature request
+description: Something you wish code-graph could do
+type: Feature
+labels: ["status/needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: Plain words are enough. You do not need to know how code-graph works inside. Only the first question is required.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What do you want to do?
+      description: What you are trying to get done, and what stops you today.
+      placeholder: |
+        I want to ask which tests cover a whole folder.
+        Today I look up each file on its own.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would help?
+      description: Optional. Your idea of how code-graph could do it. Leave it empty if you do not have one.
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: |
+        Optional. Your best guess; a maintainer corrects it, so a wrong guess is fine.
+        - Indexing: `code-graph index` missed a file or symbol, failed or was slow.
+        - Resolving references: a call, import or data access is missing, wrong or not linked.
+        - A language: one language's support, or its language tool.
+        - Lookups: what find, symbol, scope, map or stats answered.
+        - Command line: the `code-graph` command itself, its options or its output.
+        - MCP server: `code-graph mcp` and its tools in an agent host.
+      options:
+        - Indexing
+        - Resolving references
+        - A language
+        - Lookups
+        - Command line
+        - MCP server
+    validations:
+      required: false

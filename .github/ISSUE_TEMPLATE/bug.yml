@@ -1,0 +1,117 @@
+name: Bug report
+description: code-graph did something wrong. You do not need to know how code-graph works inside.
+type: Bug
+labels: ["status/needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: Only the first four questions and one checkbox at the end are required; skip anything else you cannot answer.
+  - type: input
+    id: summary
+    attributes:
+      label: What went wrong
+      description: "One sentence, in your own words. Example: code-graph symbol found no callers for a function that has three."
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you were trying to do, what you expected, and what happened. Plain words are enough.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: code-graph version
+      description: "The version you installed, as `npm ls -g @trustmybot/code-graph` or your package.json shows it, or the commit you run from. Example: 0.2.0-rc.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: impact
+    attributes:
+      label: Impact
+      description: How much this stops you from working.
+      options:
+        - Blocks all work with code-graph
+        - Blocks one task, has a workaround
+        - Annoying or cosmetic
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: Error message
+      description: Optional. Copy the message you saw, exactly as it appeared.
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Optional. Your operating system, Bun's version (`bun --version`), the languages of the repo, and the MCP client with its version if you use `code-graph mcp`.
+      render: text
+    validations:
+      required: false
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: How often
+      description: Optional. How often it happens when you try the same thing again. Tried it once? Pick Once.
+      options:
+        - Every time
+        - Sometimes
+        - Once
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: |
+        Optional. Your best guess; a maintainer corrects it, so a wrong guess is fine.
+        - Indexing: `code-graph index` missed a file or symbol, failed or was slow.
+        - Resolving references: a call, import or data access is missing, wrong or not linked.
+        - A language: one language's support, or its language tool.
+        - Lookups: what find, symbol, scope, map or stats answered.
+        - Command line: the `code-graph` command itself, its options or its output.
+        - MCP server: `code-graph mcp` and its tools in an agent host.
+      options:
+        - Indexing
+        - Resolving references
+        - A language
+        - Lookups
+        - Command line
+        - MCP server
+    validations:
+      required: false
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Optional. What you typed or clicked, in order, as far as you remember. If you do not know how to make it happen again, say so and describe the last thing you did.
+      placeholder: |
+        1. I ran `code-graph index` in a TypeScript repo.
+        2. I ran `code-graph symbol parseOrder`.
+        3. It listed no callers, though src/orders.ts calls it.
+    validations:
+      required: false
+  - type: textarea
+    id: workaround
+    attributes:
+      label: Workaround
+      description: Optional. What let you keep working, if anything did.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I read this report and it contains no secrets, private code or personal paths.
+          required: true
+        - label: I searched existing issues for this error.
+          required: false
+        - label: It still happens on the newest version of my channel.
+          required: false

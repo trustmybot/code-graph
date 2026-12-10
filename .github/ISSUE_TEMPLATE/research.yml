@@ -1,0 +1,46 @@
+name: Research
+description: A question to look into before anything is built
+type: Research
+labels: ["status/needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: Plain words are enough. You do not need to know how code-graph works inside. Only the first question is required.
+  - type: textarea
+    id: question
+    attributes:
+      label: What do we want to find out?
+      description: The question, and what its answer would help decide.
+      placeholder: |
+        How many of a Python repo's calls could a type checker link that the graph leaves unresolved?
+        The answer decides whether code-graph should run one by default.
+    validations:
+      required: true
+  - type: textarea
+    id: approach
+    attributes:
+      label: How could we find out?
+      description: Optional. A paper, some data or an experiment you have in mind. Leave it empty if you do not know.
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: |
+        Optional. Your best guess; a maintainer corrects it, so a wrong guess is fine.
+        - Indexing: `code-graph index` missed a file or symbol, failed or was slow.
+        - Resolving references: a call, import or data access is missing, wrong or not linked.
+        - A language: one language's support, or its language tool.
+        - Lookups: what find, symbol, scope, map or stats answered.
+        - Command line: the `code-graph` command itself, its options or its output.
+        - MCP server: `code-graph mcp` and its tools in an agent host.
+      options:
+        - Indexing
+        - Resolving references
+        - A language
+        - Lookups
+        - Command line
+        - MCP server
+    validations:
+      required: false
