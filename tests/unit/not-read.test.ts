@@ -7,9 +7,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { GRAPH_SCHEMA_VERSION, openGraphDb } from "../../src/database/db.ts";
 import { fileLanguages, leftOutRule } from "../../src/extract.ts";
-import { indexProject, openView } from "../lib/workspace.ts";
+import { type GraphView, indexProject, openView } from "../lib/workspace.ts";
 import { unreadLanguage, unreadLanguageOf } from "../../src/languages/unread.ts";
 import { notReadLines, notReadSummary } from "../../src/not-read.ts";
+import { find, lookupSymbol, notReadNote, scope } from "../../src/index.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
 import { git } from "../lib/git.ts";
@@ -134,6 +135,47 @@ test("a tracked build/ folder is in the graph", async () => {
   } finally {
     view.db.close();
   }
+});
+
+// Ported from tmb's handler tests: a lookup that comes back empty adds the package's notReadNote,
+// as the lookup tools do, and one that finds something adds nothing.
+async function onGraph<T>(read: (view: GraphView) => T): Promise<T> {
+  const view = await openView(project, store);
+  try {
+    return read(view);
+  } finally {
+    view.db.close();
+  }
+}
+
+test("a lookup that finds nothing names the languages the graph does not read", async () => {
+  await onGraph((view) => {
+    const found = find(view.db, view.layer, "executeC");
+    expect(found.some((h) => h.kind === "symbol")).toBe(false);
+    expect(found).toEqual([]);
+    expect(notReadNote(view.db, view.layer).unreadLanguages).toEqual([{ name: "Kotlin", files: 2 }, { name: "Ruby", files: 1 }]);
+
+    expect(lookupSymbol(view.db, view.layer, "executeC").cards).toEqual([]);
+    const note = notReadNote(view.db, view.layer, "executeC");
+    expect(note.unreadLanguages?.map((l) => l.name)).toEqual(["Kotlin", "Ruby"]);
+    expect(notReadLines(note)).toEqual(["The code graph does not read Kotlin (2 files), Ruby (1 file); what is there is not searched."]);
+
+    const scoped = scope(view.db, view.layer, { objective: "zzzqqq", anchors: [] });
+    expect([scoped.files, scoped.tests]).toEqual([[], []]);
+    expect(notReadNote(view.db, view.layer).unreadLanguages?.length).toBe(2);
+
+    // A lookup that finds something says nothing about it: the tools add the note only to an empty answer.
+    expect(lookupSymbol(view.db, view.layer, "serve").cards.length).toBe(1);
+  });
+});
+
+test("a lookup of a file in an unread language says the file is there and its language is not read", async () => {
+  await onGraph((view) => {
+    expect(lookupSymbol(view.db, view.layer, "Command.kt").cards).toEqual([]);
+    const note = notReadNote(view.db, view.layer, "Command.kt");
+    expect(note.unreadFile).toEqual({ path: "Command.kt", language: "Kotlin" });
+    expect(notReadLines(note)).toEqual(["Command.kt is in the graph, but the code graph does not read Kotlin, so it has no symbols."]);
+  });
 });
 
 test("a graph of schema 4 takes the new column and is rebuilt with the counts on the next read", async () => {

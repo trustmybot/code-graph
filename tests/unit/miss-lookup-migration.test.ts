@@ -12,6 +12,9 @@ setDefaultTimeout(30_000);
 
 const AGENT = { kind: "agent", role: "worker", host: "claude-code" } as const;
 
+/** The lookups a miss is recorded for, by the names of the tools that answer them (tmb's GRAPH_LOOKUPS at 2ac0641). */
+const GRAPH_LOOKUPS = ["code_graph_map", "code_graph_find", "code_graph_symbol", "code_graph_scope"] as const;
+
 /** A lookup's tool name before the rename: the same name without the code_ prefix. */
 const nameBefore16 = (lookup: string): string => lookup.replace(/^code_/, "");
 
@@ -29,6 +32,22 @@ const lookups = (db: ReturnType<typeof openGraphDb>): string[] =>
   (db.query("SELECT lookup FROM misses ORDER BY id").all() as { lookup: string }[]).map((row) => row.lookup);
 
 describe("schema 16: a miss's lookup", () => {
+  test("a miss stored under an old tool name reads under the new one, and still counts", () => {
+    const before = openGraphDb(project, null);
+    for (const lookup of GRAPH_LOOKUPS) recordMiss(before, AGENT, nameBefore16(lookup), "q");
+    before.run("PRAGMA user_version = 15");
+    expect(lookups(before)).not.toContain(GRAPH_LOOKUPS[0]);
+    before.close();
+
+    const db = openGraphDb(project, null);
+    try {
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: GRAPH_SCHEMA_VERSION });
+      expect(lookups(db)).toEqual([...GRAPH_LOOKUPS]);
+      expect(countMisses(db)).toBe(GRAPH_LOOKUPS.length);
+    } finally {
+      db.close();
+    }
+  });
 
   test("a miss already under a new name is left as it is, and a new miss takes the new name", () => {
     const before = openGraphDb(project, null);

@@ -18,7 +18,7 @@ if (!checkout || !tag || !commit || !/^[0-9a-f]{40}$/.test(commit)) {
   process.exit(2);
 }
 
-const out = path.join(import.meta.dir, "..", "src", "engine", "linguist", "data");
+const out = path.join(import.meta.dir, "..", "src", "linguist", "data");
 mkdirSync(out, { recursive: true });
 const files: Record<string, string> = {};
 for (const file of LINGUIST_FILES) {

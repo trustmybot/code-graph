@@ -141,6 +141,14 @@ describe("a writer's card lists the readers of its tables", () => {
 });
 
 
+describe("where the card is shown", () => {
+  test("the symbol lookup's answer carries the readers", async () => {
+    const card = await cardOf("saveOrder");
+    expect(card.tableReaders.map(rowText)).toEqual(["db/views.sql db/views.sql:1 orders", "audit src/audit.py:2 orders", "countOrders src/report.ts:3,4 orders"]);
+    expect(card.more.tableReaders).toBe(0);
+  });
+});
+
 describe("the readers change nothing else on the card", () => {
   // Runs last: it deletes the readers' edges from the view.
   test("callers, may callers, callees, tests and call-state counts are the same with and without table readers", async () => {

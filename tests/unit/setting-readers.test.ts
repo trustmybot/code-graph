@@ -158,6 +158,13 @@ describe("a setting's card lists its readers", () => {
 });
 
 
+describe("where the card is shown", () => {
+  test("the symbol lookup's answer carries both lists", async () => {
+    expect((await cardOf("readPort")).settingsRead.map(readText)).toEqual(["server.port config/app.json:6 @ 3"]);
+    expect((await cardOf("server")).settingReaders.map(readerText)).toEqual(["readServer src/server.ts:9 server", "readHost src/server.ts:6 server.host", "readPort src/server.ts:3 server.port"]);
+  });
+});
+
 describe("a read of a key is no call", () => {
   test("a symbol's card lists a key it reads in settingsRead only: not among its callees, and not in its call counts", async () => {
     const card = await cardOf("readHost");

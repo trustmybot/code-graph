@@ -31,7 +31,7 @@ setDefaultTimeout(30_000);
 const HAS_GO = spawnSync("go", ["version"]).status === 0;
 const REAL_GO = spawnSync("sh", ["-c", "command -v go"], { encoding: "utf8" }).stdout.trim();
 const TOOL = goTypeChecker.name;
-const SOURCE = readFileSync(path.join(SRC, "engine", "graph", "languages", "go", "gotypes.go"));
+const SOURCE = readFileSync(path.join(SRC, "languages", "go", "gotypes.go"));
 
 let project: string;
 let state: string;

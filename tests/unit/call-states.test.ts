@@ -126,6 +126,19 @@ describe("TypeScript", () => {
     }
   });
 
+  test("each call a card lists says its state (trustmybot/tmb#477)", async () => {
+    const { db, layer, close } = await build(FILES);
+    try {
+      const measure = card(db, layer, "measure", "src/use.ts");
+      const callee = (name: string) => measure.callees.find((c) => c.name === name);
+      expect(callee("surface")).toMatchObject({ state: "resolved", target: { path: "src/shapes.ts" } });
+      expect(callee("parseFloat")).toMatchObject({ state: "external", target: null });
+      expect(callee("gone")).toMatchObject({ state: "unresolved", target: null });
+    } finally {
+      close();
+    }
+  });
+
   test("a call in an unnamed function counts in that function's own counts", async () => {
     const { db, layer, close } = await build(FILES);
     try {

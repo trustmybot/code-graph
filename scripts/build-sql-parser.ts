@@ -13,8 +13,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 const root = path.resolve(import.meta.dir, "..");
-const crate = path.join(root, "src", "engine", "graph", "languages", "sql", "parser");
-const carried = path.join(root, "src", "engine", "graph", "languages", "sql", "sql-tables.wasm");
+const crate = path.join(root, "src", "languages", "sql", "parser");
+const carried = path.join(root, "src", "languages", "sql", "sql-tables.wasm");
 const TARGET = "wasm32-unknown-unknown";
 const check = process.argv.includes("--check");
 

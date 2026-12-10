@@ -451,6 +451,38 @@ describe("may edges to overrides, Python, type-based resolution", () => {
     db.close();
   });
 
+  test("the card of an override lists each call site's may edge under mayCallers, and the caller's card the same edges under mayCallees", async () => {
+    const { db } = await typeBased();
+    const card = (name: string, file: string) => lookupSymbol(db, "b", name, file).cards[0]!;
+    const may = (qualifiedName: string, file: string, lines: number[], candidates: number) => ({
+      qualifiedName,
+      kind: qualifiedName.includes(".") ? "method" : "function",
+      path: file,
+      lines,
+      moreLines: 0,
+      edge: "calls",
+      rule: "override",
+      candidates,
+      label: `may, 1 of ${candidates}`,
+    });
+    const circle = card("Circle.area", "shapes.py");
+    expect(circle.mayCallers).toEqual([may("paint", "shapes.py", [17], 2)]);
+    expect(circle.more.mayCallers).toBe(0);
+    const paint = card("paint", "shapes.py");
+    expect(paint.mayCallees).toEqual([may("Circle.area", "shapes.py", [17], 2), may("Square.area", "shapes.py", [17], 2)]);
+    // The must edge stays where it was: paint calls Shape.area, and the may edges are no callers of the overrides.
+    expect(paint.callees.map((c) => c.target?.qualifiedName)).toEqual(["Shape.area"]);
+    expect(circle.callers).toEqual([]);
+    // Each call site with its own N: Low.step is 1 of 1 from three callers and 1 of 2 from the union.
+    expect(card("Low.step", "layers.py").mayCallers).toEqual([
+      may("Middle.run", "layers.py", [21], 1),
+      may("through_call", "layers.py", [46], 1),
+      may("through_index", "layers.py", [50], 1),
+      may("through_union", "layers.py", [54], 2),
+    ]);
+    db.close();
+  });
+
   test("one caller whose call sites have different N gives one row per N; a file's card lists may callers of its symbols from other files", async () => {
     const mixed = lines("from layers import Middle, Side", "", "", "def both(m: Middle, v: Middle | Side):", "    m.step()", "    v.step()", "    return m.step()");
     const { db } = await typeBased({ ...FILES, "mixed.py": mixed });
