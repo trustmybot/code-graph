@@ -165,6 +165,9 @@ export function fetchPinned(repo: PinnedRepo, folder = pinnedFolder(repo)): void
   }
 }
 
+/** tmb's folder at the commit the code graph was copied from, else why a test cannot run on it. */
+export const pinnedTmbSource = (): ReturnType<typeof pinnedRepo> => pinnedRepo(PINNED_TMB_SOURCE);
+
 /** Where the tests look for hono. */
 export const pinnedHonoFolder = (): string => pinnedFolder(PINNED_HONO);
 /** hono's folder when it holds the pinned commit, else why a test cannot run on it. */

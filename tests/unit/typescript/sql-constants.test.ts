@@ -6,7 +6,7 @@
 // no string, a name bound twice. Each statement keeps the line it is written on, is read the way the
 // string as written reads (GO or `/` lines or not), and gives its filled-in reading plus every edge
 // to a named table its reading with holes gives, so a list of strings loses no such edge to their
-// constants; a value past the length cap stays a hole. The edges are read from the stored graph, and on code-graph's own repo a
+// constants; a value past the length cap stays a hole. The edges are read from the stored graph, and on tmb's own repo a
 // scope anchored on code that reads a table lists the file whose schema constant creates it.
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -19,7 +19,7 @@ import { CREATING_WRITE } from "../../../src/languages/contract.ts";
 import { SQL_HOLE } from "../../../src/languages/sql/index.ts";
 import { CONSTANT_LENGTH_MAX } from "../../../src/languages/typescript/rules.ts";
 import { scope } from "../../../src/lookups.ts";
-import { REPO_ROOT } from "../../lib/paths.ts";
+import { pinnedTmbSource } from "../../lib/pinned-repo.ts";
 import { gitRepo } from "../../lib/project.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
@@ -430,17 +430,28 @@ describe("a string with constants loses no edge it gave with holes", () => {
   });
 });
 
-describe("code-graph's own repo", () => {
+// tmb's own repo at the commit the code graph was copied from, fetched as the pinned repos are; the
+// test is skipped, saying why, when it is not.
+describe("tmb's own repo, pinned", () => {
+  const own = pinnedTmbSource();
+  const name = "a scope anchored on the areas code lists the file whose schema constant creates the areas table";
+  if ("skip" in own) {
+    console.warn(`skipped: ${name}: ${own.skip}`);
+    test.skip(`${name} (skipped: ${own.skip})`, () => {});
+    return;
+  }
   test(
-    "a scope anchored on the areas code lists the file whose schema constant creates the areas table",
+    name,
     async () => {
+      if ("error" in own) throw new Error(own.error);
+      const REPO_ROOT = own.folder;
       const scratch = mkdtempSync(path.join(tmpdir(), "code-graph-graph-sql-constants-own-"));
       try {
         const db = openGraphDb(scratch);
         try {
           await buildLayer(db, REPO_ROOT, resolveCommit(REPO_ROOT, "HEAD")!, BASE_LAYER, { force: true });
-          const result = scope(db, BASE_LAYER, { objective: "", anchors: ["src/knowledge/areas.ts"] });
-          const definer = [...result.files, ...result.tests].find((f) => f.path === "src/database/db.ts");
+          const result = scope(db, BASE_LAYER, { objective: "", anchors: ["src/engine/graph/knowledge/areas.ts"] });
+          const definer = [...result.files, ...result.tests].find((f) => f.path === "src/engine/graph/database/db.ts");
           expect(definer?.via).toContain("defines:areas");
         } finally {
           db.close();

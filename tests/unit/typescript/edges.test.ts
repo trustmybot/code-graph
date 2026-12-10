@@ -1,19 +1,18 @@
 // Every cross-file edge the code graph makes for a call or a construction in TypeScript and
-// JavaScript agrees with the TypeScript compiler (trustmybot/tmb#242), on a fixture, on code-graph's own
+// JavaScript agrees with the TypeScript compiler (trustmybot/tmb#242), on a fixture, on tmb's own
 // repo and on hono pinned. An edge the graph did not make is no failure; one that disagrees is.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { pinnedHono } from "../../lib/pinned-repo.ts";
+import { pinnedHono, pinnedTmbSource } from "../../lib/pinned-repo.ts";
 import { buildLayer } from "../../../src/build.ts";
 import { NAME_BASED, TYPE_BASED, type ResolutionStrategy } from "../../../src/database/strategies.ts";
 import { openGraphDb } from "../../../src/database/db.ts";
 import { resolveCommit } from "../../../src/git-source.ts";
 import { type CallReport, checkLayer, checkEdges, checkRepo, commitTexts, compilerCalls, compilerLookup, compilerProgram, type GraphEdge, graphEdges, judge, type EdgeReport } from "../../benchmark/typescript_edges.ts";
 import { installPinnedTools } from "../../lib/pinned-tools.ts";
-import { REPO_ROOT } from "../../lib/paths.ts";
 import { gitRepo } from "../../lib/project.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
@@ -21,10 +20,8 @@ setDefaultTimeout(30_000);
 
 // Type-based resolution loads the TypeScript compiler from code-graph's tools folder; the setup installs code-graph's pinned copy.
 beforeAll(installPinnedTools);
-// A whole repo's graph and the compiler's program over it: about 4s for code-graph, 5s for hono.
+// A whole repo's graph and the compiler's program over it: about 4s for tmb, 5s for hono.
 const REPO_TIMEOUT = 180_000;
-
-const REPO = REPO_ROOT;
 
 const FIXTURE: Record<string, string> = {
   "a.ts": "export function render() {\n  return 1;\n}\n",
@@ -439,19 +436,29 @@ function expectCallsAccounted(c: CallReport): void {
   expect(c.resolved + c.external + c.unresolved).toBe(c.classified);
 }
 
-describe("the edge check on code-graph's own repo", () => {
-  test(
-    "every cross-file call and construction edge the graph makes in TypeScript and JavaScript is the compiler's",
-    async () => {
-      const { edges: r, calls } = await checkRepo(REPO);
-      report("code-graph", r, calls);
-      expectCallsAccounted(calls);
-      expect(r.wrong).toEqual([]);
-      expect(r.right).toBeGreaterThan(3000);
-      expect(r.reexports.right).toBeGreaterThan(100);
-    },
-    REPO_TIMEOUT,
-  );
+// tmb's own repo at the commit the code graph was copied from, fetched as the pinned repos are; the
+// test is skipped, saying why, when it is not.
+describe("the edge check on tmb's own repo, pinned", () => {
+  const own = pinnedTmbSource();
+  const name = "every cross-file call and construction edge the graph makes in TypeScript and JavaScript is the compiler's";
+  if ("skip" in own) {
+    console.warn(`skipped: ${name}: ${own.skip}`);
+    test.skip(`${name} (skipped: ${own.skip})`, () => {});
+  } else {
+    test(
+      name,
+      async () => {
+        if ("error" in own) throw new Error(own.error);
+        const { edges: r, calls } = await checkRepo(own.folder);
+        report("tmb 2ac0641", r, calls);
+        expectCallsAccounted(calls);
+        expect(r.wrong).toEqual([]);
+        expect(r.right).toBeGreaterThan(3000);
+        expect(r.reexports.right).toBeGreaterThan(100);
+      },
+      REPO_TIMEOUT,
+    );
+  }
 });
 
 // The same check on the pinned public repo of trustmybot/tmb#247. CI fetches it before

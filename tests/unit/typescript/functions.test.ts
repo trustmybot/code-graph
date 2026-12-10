@@ -1,21 +1,18 @@
 // Every function of TypeScript, TSX and JavaScript in the code graph (trustmybot/tmb#140): each
 // is one node, unnamed ones included, with a resolve to what contains it, matched one to one
-// against a second, independent parser on a fixture and on code-graph's own repo.
+// against a second, independent parser on a fixture and on tmb's own repo.
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { type ExtractedSymbol, extractFile, inSymbolScope } from "../../../src/extract.ts";
 import { loadParsers, type Parsers } from "../../../src/loader.ts";
-import { pinnedHono } from "../../lib/pinned-repo.ts";
+import { pinnedHono, pinnedTmbSource } from "../../lib/pinned-repo.ts";
 import { parseErrors, parseRepaired } from "../../../src/languages/typescript/repair.ts";
 import { compilerFunctions, coveredLanguage, graphFunctions, surplus } from "../../../src/languages/typescript/coverage.ts";
-import { REPO_ROOT } from "../../lib/paths.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);
-
-const REPO = REPO_ROOT;
 
 let parsers: Parsers;
 beforeAll(async () => {
@@ -586,15 +583,28 @@ function repoCoverage(repo: string): { total: number; misses: string[] } {
   return { total, misses };
 }
 
-describe("the coverage test on code-graph's own repo", () => {
-  test("every TypeScript and JavaScript function of the repo is one node of the graph, and no node is more", () => {
-    const { total, misses } = repoCoverage(REPO);
-    expect(misses).toEqual([]);
-    expect(total).toBeGreaterThan(3000);
-  });
+// tmb's own repo at the commit the code graph was copied from, fetched as the pinned repos are; the
+// test is skipped, saying why, when it is not.
+// A whole repo's parse and the compiler's program over it: about 15s for tmb on its own, more in a busy run.
+const OWN_REPO_TIMEOUT = 180_000;
+
+describe("the coverage test on tmb's own repo, pinned", () => {
+  const own = pinnedTmbSource();
+  const name = "every TypeScript and JavaScript function of the repo is one node of the graph, and no node is more";
+  if ("skip" in own) {
+    console.warn(`skipped: ${name}: ${own.skip}`);
+    test.skip(`${name} (skipped: ${own.skip})`, () => {});
+  } else {
+    test(name, () => {
+      if ("error" in own) throw new Error(own.error);
+      const { total, misses } = repoCoverage(own.folder);
+      expect(misses).toEqual([]);
+      expect(total).toBeGreaterThan(3000);
+    }, OWN_REPO_TIMEOUT);
+  }
 });
 
-// The same check on one pinned public repo (trustmybot/tmb#247), so a form code-graph's own code does
+// The same check on one pinned public repo (trustmybot/tmb#247), so a form tmb's own code does
 // not use is still caught. CI fetches it before `bun test`; locally the test runs when the
 // cache folder or CODE_GRAPH_PINNED_HONO holds it, and is skipped, saying why, when not.
 describe("the coverage test on hono, pinned", () => {

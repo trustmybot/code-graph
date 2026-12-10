@@ -1,6 +1,6 @@
 // Every class field of TypeScript, TSX and JavaScript in the code graph (trustmybot/tmb#312): each is
 // one `field` node held by its class and named through it, matched one to one against the
-// TypeScript compiler on fixtures and on code-graph's own repo. A field whose value is a function stays a
+// TypeScript compiler on fixtures and on tmb's own repo. A field whose value is a function stays a
 // method and is no field.
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
@@ -13,7 +13,7 @@ import { type ExtractedSymbol, extractFile, inSymbolScope } from "../../../src/e
 import { loadParsers, type Parsers } from "../../../src/loader.ts";
 import { compilerFields, compilerFunctions, coveredLanguage, graphFields, graphFunctions, surplus } from "../../../src/languages/typescript/coverage.ts";
 import { git } from "../../lib/git.ts";
-import { REPO_ROOT } from "../../lib/paths.ts";
+import { pinnedTmbSource } from "../../lib/pinned-repo.ts";
 import { commitFiles, RECORD_IGNORE } from "../../lib/project.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
@@ -216,8 +216,19 @@ describe("a field is never a name of its file's top level", () => {
   });
 });
 
-describe("the field coverage test on code-graph's own repo", () => {
-  test("every TypeScript and JavaScript class field of the repo is one field node, and no node is more", () => {
+// tmb's own repo at the commit the code graph was copied from, fetched as the pinned repos are; the
+// test is skipped, saying why, when it is not.
+describe("the field coverage test on tmb's own repo, pinned", () => {
+  const own = pinnedTmbSource();
+  const name = "every TypeScript and JavaScript class field of the repo is one field node, and no node is more";
+  if ("skip" in own) {
+    console.warn(`skipped: ${name}: ${own.skip}`);
+    test.skip(`${name} (skipped: ${own.skip})`, () => {});
+    return;
+  }
+  test(name, () => {
+    if ("error" in own) throw new Error(own.error);
+    const REPO_ROOT = own.folder;
     const files = spawnSync("git", ["ls-files"], { cwd: REPO_ROOT, encoding: "utf8" })
       .stdout.split("\n")
       .filter((file) => file !== "" && inSymbolScope(file) && coveredLanguage(file) !== null);

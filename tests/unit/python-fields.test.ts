@@ -1,7 +1,7 @@
 // Every Python class field in the code graph (trustmybot/tmb#312): each name a class body assigns,
 // and each attribute a method assigns on its first parameter, is one `field` node held by its class
 // and named through it, matched one to one by lines against Python's own parser
-// (tests/benchmark/python_ground_truth.py) on a fixture and on code-graph's own Python files.
+// (tests/benchmark/python_ground_truth.py) on a fixture and on tmb's own Python files.
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -9,7 +9,7 @@ import path from "node:path";
 import { type ExtractedSymbol, extractFile, inSymbolScope } from "../../src/extract.ts";
 import { loadParsers, type Parsers } from "../../src/loader.ts";
 import { pythonGroundTruth } from "../benchmark/python.ts";
-import { REPO_ROOT } from "../lib/paths.ts";
+import { pinnedTmbSource } from "../lib/pinned-repo.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);
@@ -208,7 +208,14 @@ describe("the field coverage test against Python's own parser", () => {
     expect(total).toBe(Object.keys(CART_FIELDS).length);
   });
 
-  test("every class field of code-graph's own Python files is one field node, and no node is more", () => {
+  // tmb's own repo at the commit the code graph was copied from, fetched as the pinned repos are; the
+  // test is skipped, saying why, when it is not.
+  const own = pinnedTmbSource();
+  const ownName = "every class field of tmb's own Python files, pinned, is one field node, and no node is more";
+  if ("skip" in own) console.warn(`skipped: ${ownName}: ${own.skip}`);
+  test.skipIf("skip" in own)(ownName, () => {
+    if (!("folder" in own)) throw new Error("error" in own ? own.error : own.skip);
+    const REPO_ROOT = own.folder;
     const files = spawnSync("git", ["ls-files", "*.py"], { cwd: REPO_ROOT, encoding: "utf8" })
       .stdout.split("\n")
       .filter((file) => file !== "" && inSymbolScope(file));
