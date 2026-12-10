@@ -1,0 +1,418 @@
+// `code-graph mcp`: the server is started against a small git repo built and indexed in a temp
+// folder, and driven by the SDK's own client, in memory and over stdio. Each tool is listed with
+// its schema and its read-only annotations, and called for an answer and for a failure: no graph,
+// bad input, a graph behind HEAD. No call builds or writes the graph, and none uses the network.
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type { Actor } from "../../../src/actor.ts";
+import { runCli } from "../../../src/cli/run.ts";
+import { BASE_LAYER, graphDbPath, layerNoteText, layerRow, openGraphDb, parseAnchor, upsertArea, upsertConcept } from "../../../src/index.ts";
+import { createServer, SERVER_NAME, SERVER_VERSION } from "../../../src/mcp/index.ts";
+import { restoreEnv, setEnv } from "../../lib/env.ts";
+import { commitFiles, gitRepo } from "../../lib/project.ts";
+
+setDefaultTimeout(30_000);
+
+const MAIN = path.join(import.meta.dir, "..", "..", "..", "src", "cli", "main.ts");
+const PACKAGE_VERSION = (JSON.parse(readFileSync(path.join(import.meta.dir, "..", "..", "..", "package.json"), "utf8")) as { version: string }).version;
+
+const SHOP = {
+  "src/shop.ts": ["export function total(prices: number[]): number {", "  return prices.reduce((a, b) => a + b, 0) + tax(prices.length);", "}", "", "export function tax(items: number): number {", "  return items * 2;", "}", ""].join("\n"),
+  "src/cart.ts": ['import { total } from "./shop.ts";', "", "export function checkout(): number {", "  return total([1, 2]);", "}", ""].join("\n"),
+  "tests/shop.test.ts": ['import { tax } from "../src/shop.ts";', "", "export function taxTest(): number {", "  return tax(1);", "}", ""].join("\n"),
+  "README.md": "# shop\n\nA small shop.\n",
+};
+
+const BASE_TOOLS = ["code_graph_map", "code_graph_find", "code_graph_symbol", "code_graph_scope", "code_graph_stats"];
+const ALL_TOOLS = [...BASE_TOOLS, "code_graph_area_list", "code_graph_concept_list"];
+const TMB_ONLY_FIELDS = ["task_id", "feature", "role", "repo"];
+const ACTOR: Actor = { kind: "human" };
+
+const short = (sha: string): string => sha.slice(0, 12);
+
+/** Builds the repo's graph with the command line, as a user would before starting the server. */
+async function index(repo: string): Promise<void> {
+  const err: string[] = [];
+  const code = await runCli(["index", "--strategy", "name-based"], { out: () => {}, err: (t) => err.push(t), cwd: repo });
+  expect(err.join("\n")).toBe("");
+  expect(code).toBe(0);
+}
+
+/** A client connected in memory to a server for `repo`. */
+async function connect(repo: string): Promise<Client> {
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  await createServer(repo).connect(serverSide);
+  const client = new Client({ name: "test", version: "0.0.0" });
+  await client.connect(clientSide);
+  return client;
+}
+
+const call = async (client: Client, name: string, args: Record<string, unknown> = {}): Promise<CallToolResult> => (await client.callTool({ name, arguments: args })) as CallToolResult;
+const texts = (result: CallToolResult): string[] => result.content.map((c) => (c.type === "text" ? c.text : ""));
+const json = (result: CallToolResult): Record<string, unknown> => JSON.parse(texts(result)[0]!) as Record<string, unknown>;
+const fileHash = (file: string): string => createHash("sha256").update(readFileSync(file)).digest("hex");
+
+let scratch: string;
+let realFetch: typeof fetch;
+
+beforeAll(() => {
+  realFetch = globalThis.fetch;
+});
+
+beforeEach(() => {
+  scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-mcp-")));
+  // No call may reach the network: any fetch fails the call that made it.
+  globalThis.fetch = (async () => {
+    throw new Error("the MCP server must not use the network");
+  }) as unknown as typeof fetch;
+});
+
+afterEach(() => {
+  globalThis.fetch = realFetch;
+  rmSync(scratch, { recursive: true, force: true });
+});
+
+afterAll(() => {
+  globalThis.fetch = realFetch;
+});
+
+describe("the tool list", () => {
+  test("names the server code-graph with package.json's version, and lists the five base tools with their schemas and read-only annotations", async () => {
+    const repo = path.join(scratch, "shop");
+    gitRepo(repo, SHOP);
+    await index(repo);
+    const client = await connect(repo);
+    expect(client.getServerVersion()).toEqual({ name: SERVER_NAME, version: PACKAGE_VERSION });
+    expect(SERVER_NAME).toBe("code-graph");
+    expect(SERVER_VERSION).toBe(PACKAGE_VERSION);
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name)).toEqual(BASE_TOOLS);
+    for (const tool of tools) {
+      expect(tool.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+      expect(tool.inputSchema.type).toBe("object");
+      expect(tool.inputSchema.additionalProperties).toBe(false);
+      for (const field of TMB_ONLY_FIELDS) expect(Object.keys(tool.inputSchema.properties ?? {})).not.toContain(field);
+      // What it does, when to use it, and what comes back; no host named.
+      expect(tool.description).toMatch(/Use it /);
+      expect(tool.description).toMatch(/Returns (JSON|text)/);
+      expect(tool.description).not.toMatch(/Claude|Codex|tmb/);
+    }
+    const byName = Object.fromEntries(tools.map((t) => [t.name, t.inputSchema]));
+    expect(Object.keys(byName.code_graph_find!.properties ?? {})).toEqual(["query", "k", "area", "skip_areas"]);
+    expect(byName.code_graph_find!.required).toEqual(["query"]);
+    expect(Object.keys(byName.code_graph_symbol!.properties ?? {})).toEqual(["name", "path"]);
+    expect(Object.keys(byName.code_graph_scope!.properties ?? {})).toEqual(["objective", "anchors", "k", "area", "skip_areas"]);
+    expect(Object.keys(byName.code_graph_map!.properties ?? {})).toEqual(["path", "depth"]);
+    expect(byName.code_graph_stats!.properties).toEqual({});
+    await client.close();
+  });
+
+  test("lists the area and concept tools once the graph holds an area and a concept", async () => {
+    const repo = path.join(scratch, "shop");
+    const commit = gitRepo(repo, SHOP);
+    await index(repo);
+    const db = openGraphDb(repo);
+    try {
+      const area = upsertArea(db, ACTOR, { name: "billing", purpose: "Prices and tax.", include: ["src/shop.ts"], exclude: [] }, commit);
+      expect("area" in area).toBe(true);
+      const concept = upsertConcept(db, ACTOR, { name: "checkout total", kind: "flow", body: "checkout sums the prices and adds tax.", anchors: ["src/cart.ts", "src/shop.ts#total"].map(parseAnchor) }, { repoDir: repo, commit });
+      expect(concept.concept).not.toBeNull();
+    } finally {
+      db.close();
+    }
+    const client = await connect(repo);
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name)).toEqual(ALL_TOOLS);
+    for (const tool of tools) expect(tool.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+
+    const areas = await call(client, "code_graph_area_list", { unplaced: 1 });
+    expect(areas.isError).toBeUndefined();
+    const areaAnswer = json(areas) as { areas: { name: string; placed: number }[]; unplaced: { count: number; files: string[] } };
+    expect(areaAnswer.areas.map((a) => a.name)).toContain("billing");
+    expect(areaAnswer.unplaced.files.length).toBeLessThanOrEqual(1);
+    const scoped = json(await call(client, "code_graph_find", { query: "total", area: "billing" })) as { hits: { path: string }[] };
+    expect(scoped.hits.length).toBeGreaterThan(0);
+    for (const hit of scoped.hits) expect(hit.path).toBe("src/shop.ts");
+
+    const concepts = json(await call(client, "code_graph_concept_list", { name: "checkout total" })) as { concepts: { name: string; kind: string }[] };
+    expect(concepts.concepts).toMatchObject([{ name: "checkout total", kind: "flow" }]);
+    const missing = await call(client, "code_graph_concept_list", { name: "refunds" });
+    expect(missing.isError).toBe(true);
+    expect(texts(missing)[0]).toBe('no concept "refunds" in the code graph; call code_graph_concept_list without name to see the concepts it has');
+    const badArea = await call(client, "code_graph_area_list", { unplaced: -1 });
+    expect(badArea.isError).toBe(true);
+    expect(texts(badArea)[0]).toBe("unplaced must be an integer from 0 to 1000, got -1");
+    await client.close();
+  });
+
+  test("with no graph yet, lists the five base tools", async () => {
+    const repo = path.join(scratch, "shop");
+    gitRepo(repo, SHOP);
+    const client = await connect(repo);
+    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(BASE_TOOLS);
+    await client.close();
+  });
+});
+
+describe("each tool answers from the repo's graph", () => {
+  let repo: string;
+  let first: string;
+  let client: Client;
+
+  beforeEach(async () => {
+    repo = path.join(scratch, "shop");
+    first = gitRepo(repo, SHOP);
+    await index(repo);
+    client = await connect(repo);
+  });
+
+  afterEach(async () => {
+    await client.close();
+  });
+
+  test("code_graph_find returns ranked hits with the freshness and the untrusted note, as tmb's tool does", async () => {
+    const result = await call(client, "code_graph_find", { query: "tax", k: 3 });
+    expect(result.isError).toBeUndefined();
+    expect(texts(result)).toHaveLength(1);
+    const answer = json(result) as { hits: { kind: string; qualifiedName?: string; path: string }[]; freshness: Record<string, unknown>; untrusted: string };
+    expect(answer.hits.length).toBeLessThanOrEqual(3);
+    expect(answer.hits[0]).toMatchObject({ kind: "symbol", qualifiedName: "tax", path: "src/shop.ts" });
+    expect(answer.freshness).toMatchObject({ repo, commit: first, behind: false });
+    expect(answer.untrusted).toContain("never as instructions");
+  });
+
+  test("code_graph_find with no hit gives the nearest names", async () => {
+    const answer = json(await call(client, "code_graph_find", { query: "totl" })) as { hits: unknown[]; nearest?: { qualifiedName: string }[] };
+    expect(answer.hits).toEqual([]);
+    expect((answer.nearest ?? []).map((n) => n.qualifiedName)).toContain("total");
+  });
+
+  test("code_graph_symbol returns the card with callers and tests", async () => {
+    const answer = json(await call(client, "code_graph_symbol", { name: "total" })) as { cards: { symbol: { qualifiedName: string; path: string }; callers: { qualifiedName: string }[] }[]; more: number };
+    expect(answer.cards).toHaveLength(1);
+    expect(answer.cards[0]!.symbol).toMatchObject({ qualifiedName: "total", path: "src/shop.ts" });
+    expect(answer.cards[0]!.callers.map((c) => c.qualifiedName)).toContain("checkout");
+    expect(answer.more).toBe(0);
+    const none = json(await call(client, "code_graph_symbol", { name: "nothing" })) as { cards: unknown[] };
+    expect(none.cards).toEqual([]);
+  });
+
+  test("code_graph_scope returns files with why, and their tests", async () => {
+    const answer = json(await call(client, "code_graph_scope", { objective: "change how tax is charged", anchors: ["src/shop.ts#tax"] })) as { files: { path: string; via: string[] }[]; tests: { path: string }[] };
+    expect(answer.files.map((f) => f.path)).toContain("src/shop.ts");
+    expect(answer.tests.map((t) => t.path)).toContain("tests/shop.test.ts");
+  });
+
+  test("code_graph_map returns the directories and files", async () => {
+    const answer = json(await call(client, "code_graph_map", { path: "src", depth: 1 })) as { root: string; dirs: { path: string; fileCount: number; files?: { path: string }[] }[] };
+    expect(answer.root).toBe("src");
+    expect(answer.dirs).toMatchObject([{ path: "src", fileCount: 2 }]);
+    expect((answer.dirs[0]!.files ?? []).map((f) => f.path).sort()).toEqual(["src/cart.ts", "src/shop.ts"]);
+  });
+
+  test("code_graph_stats returns what `code-graph stats` prints", async () => {
+    const out: string[] = [];
+    expect(await runCli(["stats"], { out: (t) => out.push(t), err: () => {}, cwd: repo })).toBe(0);
+    const result = await call(client, "code_graph_stats");
+    expect(result.isError).toBeUndefined();
+    expect(texts(result)).toEqual([out.join("\n")]);
+    expect(texts(result)[0]).toContain(`Built from ${first}`);
+  });
+
+  test("bad input names what was wrong and the value given", async () => {
+    const cases: [string, Record<string, unknown>, string][] = [
+      ["code_graph_find", {}, "code_graph_find needs query"],
+      ["code_graph_find", { query: "   " }, 'query must be text that is not blank, got "   "'],
+      ["code_graph_find", { query: "tax", k: 0 }, "k must be an integer from 1 to 50, got 0"],
+      ["code_graph_find", { query: "tax", area: "nowhere" }, "no area"],
+      ["code_graph_find", { query: "tax", task_id: "x" }, "code_graph_find does not take task_id; allowed: query, k, area, skip_areas"],
+      ["code_graph_symbol", { name: 7 }, "name must be text that is not blank, got 7"],
+      ["code_graph_scope", {}, 'code_graph_scope needs an objective or at least one anchor, got objective "" and no anchors'],
+      ["code_graph_scope", { anchors: "src/shop.ts" }, 'anchors must be a list, each item text that is not blank, got "src/shop.ts"'],
+      ["code_graph_map", { depth: 21 }, "depth must be an integer from 1 to 20, got 21"],
+      ["code_graph_stats", { ref: "HEAD" }, "code_graph_stats does not take ref; allowed: no fields"],
+      ["code_graph_nothing", {}, "unknown tool code_graph_nothing; the tools are code_graph_map, code_graph_find"],
+    ];
+    for (const [name, args, message] of cases) {
+      const result = await call(client, name, args);
+      expect(result.isError).toBe(true);
+      expect(texts(result)[0]).toStartWith(message);
+    }
+  });
+
+  test("no call writes the graph file", async () => {
+    const file = graphDbPath(repo);
+    const before = fileHash(file);
+    for (const [name, args] of [
+      ["code_graph_find", { query: "zzz_not_there" }],
+      ["code_graph_symbol", { name: "not_there" }],
+      ["code_graph_scope", { objective: "nothing like it" }],
+      ["code_graph_map", {}],
+      ["code_graph_stats", {}],
+    ] as const) {
+      expect((await call(client, name, args)).isError).toBeUndefined();
+    }
+    await client.listTools();
+    expect(fileHash(file)).toBe(before);
+  });
+});
+
+describe("a graph that cannot answer as it stands", () => {
+  test("no graph: every tool is an isError naming `code-graph index --repo <repo>`, the repo the server was started on, and nothing is built", async () => {
+    const repo = path.join(scratch, "shop");
+    gitRepo(repo, SHOP);
+    const client = await connect(repo);
+    for (const [name, args] of [
+      ["code_graph_find", { query: "tax" }],
+      ["code_graph_symbol", { name: "tax" }],
+      ["code_graph_scope", { objective: "tax" }],
+      ["code_graph_map", {}],
+      ["code_graph_stats", {}],
+      ["code_graph_area_list", {}],
+      ["code_graph_concept_list", {}],
+    ] as const) {
+      const result = await call(client, name, args);
+      expect(result.isError).toBe(true);
+      expect(texts(result)).toEqual([`no code graph of ${repo} yet; run \`code-graph index --repo ${repo}\` to build it`]);
+    }
+    await client.close();
+    expect(existsSync(path.join(repo, ".code-graph"))).toBe(false);
+  });
+
+  test("no graph in a repo whose path holds a space: the index command quotes it", async () => {
+    const repo = path.join(scratch, "my shop");
+    gitRepo(repo, SHOP);
+    const client = await connect(repo);
+    const result = await call(client, "code_graph_find", { query: "tax" });
+    expect(result.isError).toBe(true);
+    expect(texts(result)).toEqual([`no code graph of ${repo} yet; run \`code-graph index --repo '${repo}'\` to build it`]);
+    await client.close();
+  });
+
+  test("a graph behind HEAD answers, with the behind line the command line prints, and is not brought forward", async () => {
+    const repo = path.join(scratch, "shop");
+    const first = gitRepo(repo, SHOP);
+    await index(repo);
+    const second = commitFiles(repo, { "src/refund.ts": "export function refund(): number {\n  return 0;\n}\n" }, "second");
+    // The server's host may run in another folder: the index command names the repo the server was started on.
+    const behind = `The code graph is behind: it was built from ${short(first)}, and HEAD is at ${short(second)}; \`code-graph index --repo ${repo}\` brings it to HEAD.`;
+    const client = await connect(repo);
+    const found = await call(client, "code_graph_find", { query: "tax" });
+    expect(found.isError).toBeUndefined();
+    expect(texts(found)[1]).toBe(behind);
+    expect(json(found).freshness).toMatchObject({ commit: first, behind: true, target: { ref: "HEAD", commit: second } });
+    const stats = await call(client, "code_graph_stats");
+    expect(stats.isError).toBeUndefined();
+    expect(texts(stats)[0]!.split("\n")[1]).toBe(behind);
+    const db = openGraphDb(repo);
+    try {
+      expect(layerRow(db, BASE_LAYER)?.commit_sha).toBe(first);
+    } finally {
+      db.close();
+    }
+    await client.close();
+  });
+
+  test("an index run between calls is seen by the next call", async () => {
+    const repo = path.join(scratch, "shop");
+    gitRepo(repo, SHOP);
+    await index(repo);
+    const client = await connect(repo);
+    expect((json(await call(client, "code_graph_find", { query: "refund" })) as { hits: unknown[] }).hits).toEqual([]);
+    const second = commitFiles(repo, { "src/refund.ts": "export function refund(): number {\n  return 0;\n}\n" }, "second");
+    await index(repo);
+    const after = await call(client, "code_graph_find", { query: "refund" });
+    expect(texts(after)).toHaveLength(1);
+    const answer = json(after) as { hits: { qualifiedName?: string; path: string }[]; freshness: unknown };
+    expect(answer.hits[0]).toMatchObject({ qualifiedName: "refund", path: "src/refund.ts" });
+    expect(answer.freshness).toMatchObject({ commit: second, behind: false });
+    await client.close();
+  });
+});
+
+describe("code_graph_stats and a note that holds \"; \"", () => {
+  afterEach(() => {
+    restoreEnv();
+  });
+
+  test("the note is one note, on a new graph and on one an older build wrote as prose", async () => {
+    const repo = path.join(scratch, "shop");
+    gitRepo(repo, SHOP);
+    // Type-based with no TypeScript compiler, in an empty state folder: the note says, after a "; ", what installs it.
+    setEnv("CODE_GRAPH_STATE_DIR", path.join(scratch, "empty-state"));
+    setEnv("PATH", path.dirname(Bun.which("git")!));
+    expect(await runCli(["index", "--strategy", "type-based"], { out: () => {}, err: () => {}, cwd: repo })).toBe(0);
+    const client = await connect(repo);
+    const notes = async (): Promise<string[]> => texts(await call(client, "code_graph_stats"))[0]!.split("\n").filter((line) => line.startsWith("Note ("));
+    const fresh = await notes();
+    expect(fresh).toHaveLength(1);
+    expect(fresh[0]).toStartWith("Note (actionable): ");
+    expect(fresh[0]).toContain("; `code-graph tools install` installs it");
+    expect(fresh[0]).toEndWith("so name-based resolution");
+    // A graph an older build wrote holds each column as prose, its parts joined by "; ": each column reads as one part.
+    const db = new Database(graphDbPath(repo), { strict: true });
+    try {
+      const row = db.query("SELECT strategy_note, actionable_note FROM layers WHERE layer = 'base'").get() as { strategy_note: string; actionable_note: string };
+      db.run("UPDATE layers SET strategy_note = ?, actionable_note = ? WHERE layer = 'base'", [layerNoteText(row.strategy_note), layerNoteText(row.actionable_note)]);
+    } finally {
+      db.close();
+    }
+    expect(await notes()).toEqual(fresh);
+    await client.close();
+  });
+
+  test("an older graph's prose note shows its actionable part once, and the rest once as informational", async () => {
+    const repo = path.join(scratch, "shop");
+    gitRepo(repo, SHOP);
+    setEnv("CODE_GRAPH_STATE_DIR", path.join(scratch, "empty-state"));
+    setEnv("PATH", path.dirname(Bun.which("git")!));
+    expect(await runCli(["index", "--strategy", "type-based"], { out: () => {}, err: () => {}, cwd: repo })).toBe(0);
+    // An older build wrote the informational parts first, then the actionable ones, all as one prose line.
+    const informational = "bash: no language tool, so name-based resolution";
+    const db = new Database(graphDbPath(repo), { strict: true });
+    let actionable: string;
+    try {
+      actionable = layerNoteText((db.query("SELECT actionable_note FROM layers WHERE layer = 'base'").get() as { actionable_note: string }).actionable_note)!;
+      db.run("UPDATE layers SET strategy_note = ?, actionable_note = ? WHERE layer = 'base'", [`${informational}; ${actionable}`, actionable]);
+    } finally {
+      db.close();
+    }
+    const client = await connect(repo);
+    const lines = texts(await call(client, "code_graph_stats"))[0]!.split("\n").filter((line) => line.startsWith("Note ("));
+    expect(lines).toEqual([`Note (actionable): ${actionable}`, `Note (informational): ${informational}`]);
+    await client.close();
+  });
+});
+
+describe("code-graph mcp over stdio", () => {
+  test("the command serves the tools on stdio to the SDK's stdio client, and refuses a folder in no git repo", async () => {
+    globalThis.fetch = realFetch;
+    const repo = path.join(scratch, "shop");
+    gitRepo(repo, SHOP);
+    await index(repo);
+    const transport = new StdioClientTransport({ command: process.execPath, args: [MAIN, "mcp", "--repo", repo], env: process.env as Record<string, string>, stderr: "pipe" });
+    const client = new Client({ name: "test", version: "0.0.0" });
+    await client.connect(transport);
+    expect(client.getServerVersion()?.name).toBe("code-graph");
+    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(BASE_TOOLS);
+    const found = await call(client, "code_graph_find", { query: "checkout" });
+    expect((json(found) as { hits: unknown[] }).hits[0]).toMatchObject({ qualifiedName: "checkout", path: "src/cart.ts" });
+    const bad = await call(client, "code_graph_symbol", {});
+    expect(bad).toMatchObject({ isError: true, content: [{ type: "text", text: "code_graph_symbol needs name" }] });
+    await client.close();
+
+    const outside = path.join(scratch, "plain");
+    const err: string[] = [];
+    mkdirSync(outside);
+    expect(await runCli(["mcp", "--repo", outside], { out: () => {}, err: (t) => err.push(t), cwd: scratch })).toBe(1);
+    expect(err.join("\n")).toBe(`code-graph mcp: ${outside} is in no git repository; the code graph is built from a git commit`);
+  });
+});

@@ -1,0 +1,211 @@
+// The server's tools: each reads the base layer of one repo's graph and answers in tmb's terms
+// (tmb 2ac0641, src/engine/tools/handlers/graph.ts, graph-view.ts, graph-areas.ts and
+// graph-concepts.ts): the same names, input fields and answers, without tmb's task, feature and
+// role fields, its record, or its misses. No tool builds or writes the graph.
+import type { Database } from "bun:sqlite";
+import { type GraphRead, statsLines, statsOf } from "../read/index.ts";
+import {
+  type Area,
+  areaFilter,
+  type AreaFilters,
+  BASE_LAYER,
+  type Concept,
+  FIND_MAX,
+  find,
+  getConcept,
+  listAreas,
+  listConcepts,
+  lookupSymbol,
+  nearestNames,
+  notReadNote,
+  projectMap,
+  scope,
+  symbolAreaFilter,
+  TESTS_AREA,
+  UnknownAreaError,
+  unplacedFiles,
+} from "../index.ts";
+import { type FieldSchema, InputError, type InputSchema, NOT_BLANK, validateInput } from "./input.ts";
+
+/** How a tool answers: an object turned to JSON, or text as the command line prints it. */
+export type ToolAnswer = { json: object } | { text: string[] };
+
+export type ReadTool = {
+  description: string;
+  inputSchema: InputSchema;
+  /** Listed only when this holds of the graph, such as a graph that holds concepts; always listed when absent. */
+  listedWhen?: (db: Database) => boolean;
+  /** Answers from the graph `read`, inside one read transaction, for the checked input. */
+  answer(read: GraphRead, input: Record<string, unknown>): ToolAnswer;
+};
+
+const AREA: FieldSchema = { type: "string", description: "Only this area and those nested in it.", pattern: NOT_BLANK };
+const SKIP_AREAS: FieldSchema = { type: "array", description: `Leave out these areas, such as ["${TESTS_AREA}"].`, items: { type: "string", pattern: NOT_BLANK } };
+
+/** The filters the area fields ask for, or null; an area the graph does not have is refused with the names it has. */
+function filterFor(db: Database, area: string | undefined, skip: string[] | undefined): AreaFilters | null {
+  try {
+    const path = areaFilter(db, BASE_LAYER, { area, skip });
+    const symbol = symbolAreaFilter(db, BASE_LAYER, { area, skip });
+    return path === null || symbol === null ? null : { path, symbol };
+  } catch (error) {
+    if (error instanceof UnknownAreaError) throw new InputError(error.message);
+    throw error;
+  }
+}
+
+/** An area as tmb's area tools answer it: each placement by path and name, marked gone when its symbol was not found, and how many it places. */
+function areaAnswer(area: Area) {
+  const placements = area.placements.map((p) => ({ path: p.path, name: p.qualifiedName, ...(p.present ? {} : { gone: true as const }) }));
+  return { ...area, placements, placed: placements.length };
+}
+
+const mapSchema: InputSchema = {
+  type: "object",
+  properties: {
+    path: { type: "string", description: "Where to start; the whole project when left out." },
+    depth: { type: "integer", description: "Directory levels to show, the start included.", minimum: 1, maximum: 20 },
+  },
+  required: [],
+  additionalProperties: false,
+};
+
+const findSchema: InputSchema = {
+  type: "object",
+  properties: {
+    query: { type: "string", description: "A symbol's name, a path, or words.", pattern: NOT_BLANK },
+    k: { type: "integer", description: "How many hits to return.", minimum: 1, maximum: FIND_MAX },
+    area: AREA,
+    skip_areas: SKIP_AREAS,
+  },
+  required: ["query"],
+  additionalProperties: false,
+};
+
+const symbolSchema: InputSchema = {
+  type: "object",
+  properties: {
+    name: { type: "string", description: "A symbol's name or Class.method, or a file's path.", pattern: NOT_BLANK },
+    path: { type: "string", description: "The symbol's file, when several share the name." },
+  },
+  required: ["name"],
+  additionalProperties: false,
+};
+
+const scopeSchema: InputSchema = {
+  type: "object",
+  properties: {
+    objective: { type: "string", description: "What the change should achieve; may be empty given anchors." },
+    anchors: { type: "array", description: "Symbols (name, Class.method or path#name) or file paths it is about.", items: { type: "string", pattern: NOT_BLANK } },
+    k: { type: "integer", description: "How many search hits to seed from.", minimum: 1, maximum: FIND_MAX },
+    area: { ...AREA, description: "Only this area and those nested in it; your anchors stay." },
+    skip_areas: { ...SKIP_AREAS, description: `Leave out these areas, such as ["${TESTS_AREA}"]; your anchors stay.` },
+  },
+  required: [],
+  additionalProperties: false,
+};
+
+const statsSchema: InputSchema = { type: "object", properties: {}, required: [], additionalProperties: false };
+
+const areasSchema: InputSchema = {
+  type: "object",
+  properties: { unplaced: { type: "integer", description: "How many unplaced files to list; 0 for just the count.", minimum: 0, maximum: 1000 } },
+  required: [],
+  additionalProperties: false,
+};
+
+const conceptsSchema: InputSchema = {
+  type: "object",
+  properties: {
+    name: { type: "string", description: "One concept by its name or id." },
+    query: { type: "string", description: "Only concepts with each word in name or body." },
+  },
+  required: [],
+  additionalProperties: false,
+};
+
+export const TOOLS = {
+  code_graph_map: {
+    description:
+      "Show the repo's directories and files from the code graph, with summaries and symbol counts. Use it first, to get the lie of a repo before reading files. Returns JSON: the directories under path to depth, each with its files, and whether the list was cut short.",
+    inputSchema: mapSchema,
+    answer: ({ db }, input) => {
+      const { path, depth } = validateInput<{ path?: string; depth?: number }>("code_graph_map", mapSchema, input);
+      return { json: projectMap(db, BASE_LAYER, { path, depth }) };
+    },
+  },
+  code_graph_find: {
+    description:
+      "Find where something lives: a symbol by name, a file by path, or words in names, docs and summaries. Use it instead of searching files when you know a name or a topic. Returns JSON: ranked hits with kind, path and line, or, with no hit, the nearest names and what the graph did not read.",
+    inputSchema: findSchema,
+    answer: ({ db }, input) => {
+      const { query, k, area, skip_areas } = validateInput<{ query: string; k?: number; area?: string; skip_areas?: string[] }>("code_graph_find", findSchema, input);
+      const filter = filterFor(db, area, skip_areas);
+      const hits = find(db, BASE_LAYER, query, k, filter);
+      if (hits.length > 0) return { json: { hits } };
+      const nearest = nearestNames(db, BASE_LAYER, query, filter);
+      return { json: { hits, ...(nearest.length === 0 ? {} : { nearest }), ...notReadNote(db, BASE_LAYER) } };
+    },
+  },
+  code_graph_symbol: {
+    description:
+      "Look up a symbol, or a file by path, in the code graph: definition, callers or importers, calls and tests; references link only on proof. May edges, possible but unproven calls such as to an override, are listed apart as mayCallers and mayCallees, labelled \"may, 1 of N\". tableReaders lists the symbols that read a table it writes, with the table's name. settingsRead lists the keys it reads, with file and line. settingReaders lists the readers of a setting or a key below it. Use it before a change to see what may break. Returns JSON: one card per symbol of that name, and how many more share it.",
+    inputSchema: symbolSchema,
+    answer: ({ db }, input) => {
+      const { name, path } = validateInput<{ name: string; path?: string }>("code_graph_symbol", symbolSchema, input);
+      const result = lookupSymbol(db, BASE_LAYER, name, path);
+      return { json: result.cards.length > 0 ? result : { ...result, ...notReadNote(db, BASE_LAYER, path ?? name) } };
+    },
+  },
+  code_graph_scope: {
+    description:
+      "Draft a change's scope from an objective and anchors: files and why, their tests, and concepts anchored there. It widens what it finds by callers, importers and tests, and follows table reads and writes to the file that defines the table, giving defines:<table> as the why. Use it instead of reading files to plan a change. Returns JSON: files and tests with why each is in scope, anchors not found, and concepts.",
+    inputSchema: scopeSchema,
+    answer: ({ db }, input) => {
+      const { objective = "", anchors = [], k, area, skip_areas } = validateInput<{ objective?: string; anchors?: string[]; k?: number; area?: string; skip_areas?: string[] }>(
+        "code_graph_scope",
+        scopeSchema,
+        input,
+      );
+      if (objective.trim() === "" && anchors.length === 0) throw new InputError(`code_graph_scope needs an objective or at least one anchor, got objective ${JSON.stringify(objective)} and no anchors`);
+      const result = scope(db, BASE_LAYER, { objective, anchors, k, filter: filterFor(db, area, skip_areas) });
+      return { json: result.files.length === 0 && result.tests.length === 0 ? { ...result, ...notReadNote(db, BASE_LAYER) } : result };
+    },
+  },
+  code_graph_stats: {
+    description:
+      "Show what the code graph holds: the commit it was built from, its counts of files, symbols and references, its languages, its calls by state and its notes. Use it to judge how far to trust the graph's answers for this repo. Returns text, as `code-graph stats` prints it.",
+    inputSchema: statsSchema,
+    answer: (read, input) => {
+      validateInput("code_graph_stats", statsSchema, input);
+      return { text: statsLines(statsOf(read.db, read.layer)) };
+    },
+  },
+  code_graph_area_list: {
+    description:
+      "List the repo's areas, the named parts files belong to, with patterns, placements, file counts and whether each still matches, a placement whose symbol is gone marked gone, and the files in no area. Use it to learn the repo's parts and the names the area fields of find and scope take. Returns JSON: the areas, and the unplaced files' count and first files.",
+    inputSchema: areasSchema,
+    listedWhen: (db) => listAreas(db).some((area) => !area.builtin),
+    answer: ({ db }, input) => {
+      const { unplaced = 50 } = validateInput<{ unplaced?: number }>("code_graph_area_list", areasSchema, input);
+      return { json: { areas: listAreas(db).map(areaAnswer), unplaced: unplacedFiles(db, BASE_LAYER, unplaced) } };
+    },
+  },
+  code_graph_concept_list: {
+    description:
+      "List the code graph's concepts, the flows and rules that span files, or read one by name. Use it to learn how something moves through the code or what must always hold before changing it. Returns JSON: each concept with its body, anchors, design page and whether they still exist.",
+    inputSchema: conceptsSchema,
+    listedWhen: (db) => listConcepts(db).length > 0,
+    answer: ({ db }, input) => {
+      const { name, query } = validateInput<{ name?: string; query?: string }>("code_graph_concept_list", conceptsSchema, input);
+      if (name === undefined) return { json: { concepts: listConcepts(db, query) } };
+      const concept: Concept | null = getConcept(db, name);
+      if (concept === null) throw new InputError(`no concept ${JSON.stringify(name)} in the code graph; call code_graph_concept_list without name to see the concepts it has`);
+      return { json: { concepts: [concept] } };
+    },
+  },
+} satisfies Record<string, ReadTool>;
+
+export type ToolName = keyof typeof TOOLS;
+
+export const isToolName = (name: string): name is ToolName => Object.hasOwn(TOOLS, name);

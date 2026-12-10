@@ -1,0 +1,7 @@
+# Linguist's heuristic for `.ts` takes a file with `<TS` in it for a Qt translation file (XML);
+# this one is TypeScript that names the compiler's `TS.` namespace in a type argument.
+src/languages/typescript/compiler.ts linguist-language=TypeScript
+
+# code-graph's copy of Linguist's language list is data it reads, not code of code-graph: as vendored,
+# the code graph leaves it out, as GitHub's language statistics do.
+src/linguist/data/languages.yml linguist-vendored

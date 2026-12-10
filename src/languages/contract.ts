@@ -1,0 +1,562 @@
+// The one contract every language of the code graph meets (trustmybot/tmb#157): a file's text
+// in; its definitions, the container of each, and its references out. The build, the lookups
+// and the dashboard know only this contract, never a language's own rules.
+import type { Node, Parser, Tree } from 'web-tree-sitter';
+
+/**
+ * The node labels, one set for every language (CODE_GRAPH.md, "Node labels"): each language
+ * module maps its own syntax to them, so no kind is one language's word. A constructor and an
+ * accessor are methods; an unnamed function is a function or a method marked `unnamed`. A data
+ * source is the engine's own, made from the edges that reach one. A setting is a key of a settings
+ * file, named by its path in the file, with no value (CODE_GRAPH.md, "Settings keys").
+ */
+export const NODE_LABELS = {
+  file: 'file',
+  type: 'type',
+  function: 'function',
+  method: 'method',
+  field: 'field',
+  globalVariable: 'global_variable',
+  dataSource: 'data_source',
+  setting: 'setting',
+} as const;
+
+export type NodeLabel = (typeof NODE_LABELS)[keyof typeof NODE_LABELS];
+
+export type EdgeType =
+  | 'calls'
+  | 'imports'
+  | 'instantiates'
+  | 'sources'
+  | 'runs'
+  | 'reads_data'
+  | 'writes_data'
+  | 'triggers_on'
+  | 'bundles'
+  | 'reads_config'
+  | 'covers';
+
+// A language's name, as its module in the registry gives it.
+export type SourceLanguage = string;
+
+/** A compiled parser for each language loaded, by language name. */
+export type Parsers = ReadonlyMap<string, Parser>;
+
+// Compiles the parsers of the named languages, each once per process (the graph's loader). The
+// build hands it to a tool as it opens, so a tool that parses loads only the grammars it needs,
+// and no language module imports the loader, whose registry imports every language module.
+export type LoadParsers = (names: Iterable<string>) => Promise<Parsers>;
+
+export interface ExtractedSymbol {
+  kind: NodeLabel;
+  qualified_name: string;
+  signature: string;
+  doc: string;
+  start_line: number;
+  end_line: number;
+  body_hash: string;
+  exported: number;
+  run_order?: number;
+  // A TS/JS function's or method's FunctionParams as JSON (GH 3176); absent
+  // on every other kind and language.
+  params_json?: string;
+  // What contains it, as an index into Extraction.symbols: a function, a class
+  // or the file. Absent only on the file's own 'file' row.
+  parent?: number;
+  // 1 on a function with no name of its own. Its owner is the nearest named
+  // symbol around it, which agents' lookups name in its place.
+  unnamed?: number;
+  owner?: number;
+  // How far a named function's bare name reaches: 'nested' inside another
+  // function, 'member' when bound as an object's key or an assignment's target,
+  // which no bare call names. Absent on a declaration of the file or a class.
+  // 'none' on a function no call of any language names: code a store runs on its own, such as an SQL
+  // trigger (CODE_GRAPH.md, "Data sources"). Like an unnamed function, it is no reference's target.
+  reach?: 'nested' | 'member' | 'none';
+  // The node's own language, set by the module that writes it, only when it differs from its file's
+  // (CODE_GRAPH.md, "Data sources"): SQL for a trigger in a string of TypeScript. Absent on every
+  // other node, which is in its file's language.
+  lang?: SourceLanguage;
+  // 1 on a type its language's own definition calls a class: a type whose objects are made from it
+  // (a TypeScript or Python class; a Java class, enum class or record class; a C++ class, struct or
+  // union). Name-based resolution resolves a construction of its name to it, read its name written as a
+  // receiver's type as proof, and look a method up through its parents ("Edges on proof"). Absent
+  // on any other type, such as an interface, a trait or a C struct, and on every other kind.
+  makesObjects?: 1;
+  // A class's bases by the names its file gives them (`extends B`, `class C(B)`), which the
+  // resolver looks up as the file binds them, an import under a new name included; '' for a
+  // base that is no plain name, such as `extends mixin(B)`. Absent when it has none, and on
+  // every other kind.
+  bases?: string[];
+  // The names a class's own body binds to anything but a method (trustmybot/tmb#287): a field or
+  // a signature with no body in TypeScript, an attribute in Python. Each hides a method of the
+  // same name further up its parents. Absent when it has none, and on every other kind.
+  fields?: string[];
+}
+
+export interface ParamInfo {
+  name: string;
+  type: string | null;
+  optional: boolean;
+  default?: string;
+}
+
+export interface FunctionParams {
+  params: ParamInfo[];
+  returns: string | null;
+}
+
+/**
+ * The hint of a 'writes_data' edge whose statement creates the data source it writes, such as SQL's
+ * `CREATE TABLE` or `CREATE VIEW`: the write that defines the table, apart from those that change it.
+ */
+export const CREATING_WRITE = 'creates';
+
+// src indexes Extraction.symbols. hint is the import specifier of an
+// 'imports' edge, or the receiver of a member call: its class when the file
+// types it (`C` for `obj: C` in obj.fn()), else its text (`obj`); on a
+// 'writes_data' edge, CREATING_WRITE when the write creates its data source.
+export interface ExtractedEdge {
+  src: number;
+  kind: EdgeType;
+  dst_name: string;
+  line: number;
+  hint: string | null;
+  // Where the language finds the name before the file's own names and imports
+  // (trustmybot/tmb#246); absent when nothing around the reference binds it.
+  bound?: Bound;
+  // On an 'imports' edge, the name the import binds in the file when it is not the imported
+  // name (`import { A as B }`, `from m import A as B`): a reference to `B` is looked up in the
+  // file that import names, by `A` (trustmybot/tmb#287).
+  local?: string;
+  // 1 on a call written in the symbol it starts from: a call or a construction as the language's
+  // grammar writes one, whatever its callee (trustmybot/tmb#252). Absent on every other reference,
+  // such as a function passed as a value or a class a class extends.
+  call?: 1;
+  // On an edge to a data source (CODE_GRAPH.md, "Data sources"): the data source's kind, such as a
+  // table. Its name is dst_name, '' when the code does not state one. A data source is no symbol
+  // of a file: the layer holds one node of each kind and name, and edges go to it.
+  data?: string;
+  // Where the name it resolves is written: on a call, its position (CallAt), which tells two calls of
+  // one name on one line apart (CODE_GRAPH.md, "Name-based and type-based resolution"); on a use that is no
+  // call, such as a function passed as a value or a parent class, where that name is written, the
+  // same in every parser, so the compiler's answer for that name can be matched to it.
+  pos?: number;
+  // On a call: where the language's lookup ends for its name, or for the name of the object it is
+  // called on, when that is no definition of the repo it could resolve to.
+  external?: ExternalLookup;
+  // On a call: the one symbol of the same file the language's own lookup proves it goes to, as an
+  // index into Extraction.symbols. That symbol is its target, with no lookup by name; absent when the
+  // language's rules prove none.
+  target?: number;
+  // 1 on a name written as a call inside a macro's input, which the parser cannot see as code
+  // (CODE_GRAPH.md, "Inside a macro, the tool says what is a call"). The language's tool says
+  // whether it is a call, and one it does not answer as a call is dropped; with no tool to ask, it
+  // is a call that is unresolved, and no edge is made from it.
+  inMacro?: 1;
+  // On a 'reads_config' edge (CODE_GRAPH.md, "Settings keys"): the path of the key the code reads,
+  // outermost part first, in the settings file `hint` names as an import of that file writes it.
+  // dst_name is the path's name as a setting is named. The build resolves it to that key of the
+  // file, else the deepest key above it that is one; with neither, no edge is made.
+  key?: string[];
+}
+
+// Where a call's lookup ends outside the file's own definitions (trustmybot/tmb#252):
+// - builtin: `name` is one of the language's built-ins, and nothing around the call or in the
+//   file binds it; on `x.f()`, the built-in `x` declares a callable `f`;
+// - import: the name, or the object it is called on, is an import of `module`, as the file writes
+//   it, and not one relative to the file. The resolver decides whether that module is a package
+//   outside the repo, so external: by the repo's import settings, or, when `searched` is given, by the paths at
+//   which the language finds the module in any folder it searches (`a/b.py`; a folder ends in
+//   `/`): external only when no file of the repo is at one of them.
+export type ExternalLookup = { kind: 'builtin'; name: string } | { kind: 'import'; module: string; searched?: readonly string[] };
+
+/** What a call edge adds to a reference. */
+export type CallMark = { external?: ExternalLookup; target?: number };
+
+// A call edge's mark and its position: the offset in the file's text, in UTF-16 code units as the
+// parser reports it, where the name it calls is written, else, when it calls no name, where the
+// call starts. A name is one token, so its place is the same in every parser of the language,
+// whatever each makes of the operators around it, and no two calls share it.
+// `inMacro` marks a name written as a call in a macro's input (ExtractedEdge.inMacro).
+export type CallAt = CallMark & { pos: number; inMacro?: 1 };
+
+// How a name is bound around a reference, the first place the language looks:
+// - function: a function or class declared in a function or block around it,
+//   and `hint` is the line its symbol starts on, the one target it may have;
+// - value: anything else there, such as a parameter, a variable or a class's
+//   field; it is no function of the repo, so it is never resolved;
+// - import: an import made inside the function around it, or a TypeScript
+//   `import { A as B }` alias (trustmybot/tmb#242), and `hint` is that
+//   import's module. On an 'imports' edge, the import is one made inside a
+//   function, which holds only there;
+// - self: a call on the object itself (`this`, `self`, `cls`), and `hint` is
+//   its class; only that class and its parents are looked in.
+export type Bound = 'function' | 'value' | 'import' | 'self';
+
+// A name a file gives other files without declaring it under that name (trustmybot/tmb#233),
+// which the resolver follows to the declaration. `source` is a module specifier as the file
+// writes it.
+// - name: `name` is `original` from `source`, or the file's own `original` when `source` is null;
+// - star: every name of `source` that the language's star rule gives;
+// - namespace: `name` is the whole module `source`, as `export * as name from` makes it;
+// - all: a Python module's `__all__`, its names when it is a plain list or tuple of strings,
+//   null when code builds it.
+export type ExtractedExport =
+  | { kind: 'name'; name: string; original: string; source: string | null }
+  | { kind: 'star'; source: string }
+  | { kind: 'namespace'; name: string; source: string }
+  | { kind: 'all'; names: string[] | null };
+
+/**
+ * One column of a table's shape, as a statement states it (CODE_GRAPH.md, "A database's
+ * entity-relationship diagram"): its name as the language gives it, its type as written ('' when
+ * none is), whether it says NOT NULL, and whether it is part of the primary key.
+ */
+export type ShapeColumn = { name: string; type: string; notnull: boolean; primary: boolean };
+
+/** A foreign key a statement states: its own columns, the table it references and the columns it references there, [] when none are written. */
+export type ShapeForeignKey = { columns: string[]; table: string; referred: string[] };
+
+/**
+ * What one statement states about a table's shape, at `line` of its file: a creating statement's
+ * columns in order and its foreign keys, or the columns and foreign keys an alteration adds, and
+ * whether it also changes the table in a way not given (`reshapes`). It is no symbol and no edge:
+ * the build stores it apart, for the diagram of a database.
+ */
+export type ExtractedShape = { line: number } & (
+  | { op: 'create'; table: string; columns: ShapeColumn[]; foreign: ShapeForeignKey[] }
+  | { op: 'alter'; table: string; columns: ShapeColumn[]; foreign: ShapeForeignKey[]; reshapes: boolean }
+);
+
+export interface Extraction {
+  symbols: ExtractedSymbol[];
+  edges: ExtractedEdge[];
+  // Absent when the file re-exports nothing.
+  exports?: ExtractedExport[];
+  // Statements the language's parser could not read, each of which gave no edge (CODE_GRAPH.md,
+  // "Data sources"); absent when there are none.
+  statementsNotRead?: number;
+  // The table shapes the file's statements state, in the order they are written; absent when there are none.
+  shapes?: ExtractedShape[];
+}
+
+// Gathers one file's symbols and references as a language's rules find them.
+export class Collector {
+  readonly symbols: ExtractedSymbol[] = [];
+  readonly edges: ExtractedEdge[] = [];
+  readonly exports: ExtractedExport[] = [];
+  readonly shapes: ExtractedShape[] = [];
+  statementsNotRead = 0;
+  private readonly byKey = new Map<string, number>();
+
+  // A symbol seen again under the same key is the same row: by default its
+  // kind and name, so an interface and its merged declarations are one; a
+  // function or a class passes its own place, so two that share a name stay two.
+  symbol(s: ExtractedSymbol, key = `${s.kind}\u0000${s.qualified_name}`): number {
+    const known = this.byKey.get(key);
+    if (known !== undefined) return known;
+    this.symbols.push(s);
+    this.byKey.set(key, this.symbols.length - 1);
+    return this.symbols.length - 1;
+  }
+
+  // An edge to a data source of this kind and name ('' when the code does not state it). `hint` is
+  // the edge's detail: CREATING_WRITE on a write whose statement creates the data source.
+  dataLink(src: number, kind: EdgeType, data: string, name: string, line: number, hint: string | null = null): void {
+    this.edges.push({ src, kind, dst_name: name, line, hint, data });
+  }
+
+  // `at` is where a use that is no call writes its name; a call's place is in `call`.
+  edge(src: number, kind: EdgeType, dstName: string, line: number, hint: string | null = null, bound?: Bound, local?: string, call?: CallAt, at?: number): void {
+    this.edges.push({
+      src,
+      kind,
+      dst_name: dstName,
+      line,
+      hint,
+      ...(bound ? { bound } : {}),
+      ...(local ? { local } : {}),
+      ...(call
+        ? {
+            call: 1 as const,
+            pos: call.pos,
+            ...(call.external ? { external: call.external } : {}),
+            ...(call.target !== undefined ? { target: call.target } : {}),
+            ...(call.inMacro ? { inMacro: call.inMacro } : {}),
+          }
+        : at !== undefined
+          ? { pos: at }
+          : {}),
+    });
+  }
+
+  // A read of the key `key` of the settings file the specifier `file` names (ExtractedEdge.key);
+  // `name` is the key's name as a setting is named, `at` where the read is written.
+  settingRead(src: number, file: string, key: readonly string[], name: string, line: number, at: number): void {
+    this.edges.push({ src, kind: 'reads_config', dst_name: name, line, hint: file, pos: at, key: [...key] });
+  }
+
+  export(e: ExtractedExport): void {
+    this.exports.push(e);
+  }
+
+  // A table's shape a statement at `line` states (ExtractedShape).
+  shape(s: ExtractedShape): void {
+    this.shapes.push(s);
+  }
+}
+
+// One file, as a language's rules receive it. `root` is its syntax tree when the language has
+// a grammar, else null. `module` is the file's own row, the container of what the rules find
+// at its top level.
+export interface SourceFile {
+  relPath: string;
+  src: string;
+  root: Node | null;
+  module: number;
+}
+
+export interface LanguageModule {
+  // Its name: the `lang` of each file of it in the graph.
+  name: string;
+  // The languages of GitHub Linguist's list it reads, by Linguist's names (trustmybot/tmb#154):
+  // a file is read by the module whose language Linguist settles the file on.
+  linguist: readonly string[];
+  // The file endings that are its own, lower case with the dot. An ending belongs to one module.
+  // A file Linguist's rules leave several languages is read by the module that owns its ending,
+  // when that module reads one of them; with no owner it is not parsed (CODE_GRAPH.md, edge cases 1
+  // and 2).
+  endings: readonly string[];
+  // Dialects Linguist names apart that it reads too, in a file with one of its own endings: a
+  // dialect's other endings are not read.
+  dialects?: readonly string[];
+  // Whether a file of its language only declares what another file runs, such as a stub: it is
+  // kept as a file of that language with no symbols (trustmybot/tmb#390).
+  declarationsOnly?(relPath: string): boolean;
+  // The path of its embedded tree-sitter grammar; absent for a language read by patterns.
+  grammar?: string;
+  // Its comment marker, for the file's leading comment: `#` or `--`, or `//` and `/* */`.
+  comment: 'hash' | 'slash';
+  // Whether a file's text is machine-minified, so it is kept as a file but not parsed
+  // (trustmybot/tmb#232); absent when the language has no minified form.
+  minified?(text: string): boolean;
+  // How it parses a file, when not with one plain parse: the tree and the text it was parsed
+  // from, which keeps every line and column of the file's own text.
+  parse?(parser: Parser, src: string): { tree: Tree; src: string } | null;
+  extract(file: SourceFile, out: Collector): void;
+  // 1 on a settings format, whose files hold keys and no code (CODE_GRAPH.md, "Settings keys"): no
+  // call of its files waits on a tool, so no note names it a language with no tool.
+  keysOnly?: 1;
+  // The language's own tool, which makes the edges of its calls when a repo asks for it (type-based resolution,
+  // trustmybot/tmb#311); absent for a language with no tool, whose edges are always made by
+  // name-based resolution. Languages that share one tool name the same object, so one program reads them all.
+  tool?: LanguageTool;
+}
+
+// A node of the graph a tool may resolve a call to: its file, its own name and its lines. Its index
+// in ToolInput.nodes is how an answer names it.
+export interface ToolNode {
+  path: string;
+  name: string;
+  start: number;
+  end: number;
+}
+
+// A call the graph holds, as the built-in parser found it: its file, its position (CallAt) and
+// the name it calls. `inMacro` is set on a name written as a call in a macro's input, which the
+// parser cannot see as code: the tool says whether it is a call (ExtractedEdge.inMacro).
+export interface ToolCall {
+  path: string;
+  pos: number;
+  name: string;
+  inMacro?: true;
+}
+
+// What a repo gives its tool: the text of every file of the tool's languages at the commit, the
+// project's settings files at the commit (package.json, tsconfig.json, … and each file the tool
+// reads besides, LanguageTool.reads), any other file of the commit read when the tool asks for it
+// by its path (a settings file another one names), the graph's nodes in those files and the
+// graph's calls in them.
+export interface ToolInput {
+  files: ReadonlyMap<string, string>;
+  configs: ReadonlyMap<string, string>;
+  read(path: string): string | undefined;
+  nodes: readonly ToolNode[];
+  calls: readonly ToolCall[];
+}
+
+// The tool's answer for one call (CODE_GRAPH.md, "Name-based and type-based resolution"): resolved to each node, by
+// its index in ToolInput.nodes, of the declarations the language proves the call can go to, one or
+// more (trustmybot/tmb#344); else external, or unresolved. For a name in a macro's input
+// (ToolCall.inMacro), `{ call: false }` says the tool does not answer it as a call: it is dropped.
+// `may` lists the call's may edges (CODE_GRAPH.md, "Edges on proof"): each node, by its index in
+// ToolInput.nodes, that the code allows as a target and no proof picks, grouped by the rule that
+// made them, one group per rule. Beside must edges, or on a call that stays unresolved, never on an
+// external one; absent when the call has none.
+// `{ call: 'own' }` says the call is proven to run code of the named symbol it is written in, such as
+// a local closure (CODE_GRAPH.md, "A call proven to run code of its own named symbol is resolved, with
+// no edge"): it is resolved, its target is that symbol, and no edge is drawn. Like `{ call: false }`,
+// it has no may edges.
+// An unresolved answer may say why it has no target (UnresolvedReason, CODE_GRAPH.md, "The three states
+// of a call site"); absent when the tool does not state one. A reason is never a target.
+export type ToolAnswer =
+  | ({ nodes: readonly [number, ...number[]] } & MayEdges)
+  | ({ state: 'external' } & MayEdges)
+  | ({ state: 'unresolved'; reason?: UnresolvedReason } & MayEdges)
+  | { call: false | 'own' };
+
+/**
+ * Why an unresolved call has no target, from the tool's own facts at the call (CODE_GRAPH.md, "The
+ * three states of a call site"), one closed set for every language:
+ * - indirect: the callee is a value that holds a function (a parameter, a local, a member, a
+ *   destructured name, the result of a call), so which function runs is decided at run time;
+ * - untyped-receiver: the callee is a member of a value the tool has no type for;
+ * - no-declaration: the tool gives no declaration for the callee's name;
+ * - tool-error: the tool fails or reports an error at the call, so its answer is not trusted;
+ * - ambiguous: the tool gives several declarations and no proof picks one;
+ * - outside-type-only: the callee's only declaration is a type outside the repo, which does not say
+ *   whose code runs;
+ * - outside-produced: the called value was produced by code outside the repo, the result of an
+ *   outside call or a parameter of a function handed in place to one, and no declaration of the repo
+ *   says which function it is. Not external: outside code can hand back a function the repo gave it.
+ */
+export const UNRESOLVED_REASONS = ['indirect', 'untyped-receiver', 'no-declaration', 'tool-error', 'ambiguous', 'outside-type-only', 'outside-produced'] as const;
+
+export type UnresolvedReason = (typeof UNRESOLVED_REASONS)[number];
+
+/** How an unresolved call whose language states no reason is counted in a split by reason. */
+export const REASON_NOT_STATED = 'not-stated';
+
+// The name of a rule that makes may edges (CODE_GRAPH.md, "Edges on proof"), which each may edge it
+// makes carries. Each language's tool names its own rules, a framework's among them, so this
+// contract lists none: a tool checks its rules' names are not empty and are unique when it starts.
+export type MayEdgeRule = string;
+
+// The may edges one rule made at a call: each node, by its index in ToolInput.nodes, at least one.
+export type MayEdgeGroup = { rule: MayEdgeRule; nodes: readonly [number, ...number[]] };
+
+// A call's may edges, by the rule that made them; absent when it has none.
+export type MayEdges = { may?: readonly MayEdgeGroup[] };
+
+// How many may edges a call has: each node one of its groups names, counted once.
+export const mayCandidates = (may: readonly MayEdgeGroup[]): number => new Set(may.flatMap((g) => g.nodes)).size;
+
+// A language's own tool, opened for one repo with the copy the find order found (CODE_GRAPH.md,
+// "Where a language's tool comes from"); one that cannot run in the repo says why. Opening may wait
+// (a tool that loads its own parts first); answering does not.
+export interface LanguageTool {
+  // What it is, for a reader.
+  name: string;
+  // Where its copy comes from: the facts the find order reads.
+  copy: ToolCopy;
+  // The files of the commit the tool reads besides its languages' own, such as its settings files
+  // or the language's stubs; absent when it reads none.
+  reads?(path: string): boolean;
+  open(repoDir: string, found: FoundCopy, loadParsers: LoadParsers): OpenedTool | Promise<OpenedTool>;
+  // What its answers rest on beyond the commit and the copy (CODE_GRAPH.md: "A type-based graph is stale
+  // when the tool or the installed packages change", trustmybot/tmb#325), made again at each read
+  // of a layer it built: a change makes the layer stale. `places` are where it read the repo's
+  // installed packages, as its answer gave them (OpenedTool), [] when it did not run. It reads only
+  // what says what is installed, never the packages' code, and runs no code of the repo.
+  builtWith(repoDir: string, places: readonly string[], found: FoundCopy): BuiltWith;
+  // The program code-graph builds, from source it carries, to run the tool with the copy found, kept in the
+  // tools folder of the state folder given (CODE_GRAPH.md, "Go's helper is built once"); absent for
+  // a tool that needs none, null when the copy does not say what it would build. It builds nothing.
+  helper?(found: FoundCopy, stateDir: string): BuiltHelper | null;
+}
+
+// The repo's installed packages a tool's answers rest on, at the places it read them, as one text.
+export type BuiltWith = { packages: string };
+
+// A program code-graph builds from source it carries to run a tool: its name; its key, a digest of all its
+// build rests on, which a new key builds again; its source's digest; the tool, as it names its own
+// version, that builds it; where it is kept; and whether it is built there yet.
+export type BuiltHelper = { name: string; key: string; source: string; builtBy: string; path: string; built: boolean };
+
+/**
+ * Whose copy of a tool is used (CODE_GRAPH.md, "Where a language's tool comes from"): the one a
+ * setting names, the user's own, or code-graph's.
+ */
+export type Whose = 'setting' | 'user' | 'code-graph';
+
+/**
+ * The copy the find order found: whose it is, where it is (its program, or the folder of a package
+ * code-graph loads), and its version as it reports it. `note` says why the user's copy was passed over.
+ */
+export type FoundCopy = { whose: Whose; path: string; version: string; note?: string };
+
+/**
+ * A tool's facts for the find order, kept in its language's module:
+ * - a program the find order looks for: its file's name; how a reader names it; the arguments that
+ *   make it report its version, and the environment it runs in; its report from its output; the
+ *   lowest version code-graph supports, for a reader, and whether a report is at or above it; the folders
+ *   besides PATH where the language's own installer puts the user's copy; whether code-graph keeps a copy
+ *   of it in its tools folder, which it never does for a language's own command; and the pinned
+ *   release code-graph installs that copy from;
+ * - a library: a package code-graph loads into its own program, used only from code-graph's tools folder and
+ *   only at its pin, never a copy of the user's, so one code-graph gives one answer: the package's name,
+ *   which its folder in the tools folder takes; how a reader names it; the files the copy must
+ *   hold, from its folder; and the pinned release, whose version is the one code-graph uses.
+ */
+export type ToolCopy =
+  | {
+      program: string;
+      what: string;
+      versionArgs: readonly string[];
+      env?: Readonly<Record<string, string>>;
+      report(output: { stdout: string; stderr: string }): string;
+      lowest: string;
+      supported(report: string): boolean;
+      userPlaces?(): string[];
+      programInstalls: boolean;
+      release?: ToolRelease;
+    }
+  | { library: string; what: string; holds: readonly string[]; release: ToolRelease };
+
+/**
+ * The release of a tool code-graph installs (CODE_GRAPH.md, "An install is asked for, checked, and never
+ * part of a read"), pinned in its language's module: its version; the tool's own release page; by
+ * machine (`<os>-<arch>`, as the running program names them), the asset's address there, its
+ * digest, which code-graph carries, and how the program is laid out in it; and the one asset for every
+ * machine, for a tool that is the same on each, such as a package of JavaScript.
+ */
+export type ToolRelease = { version: string; page: string; assets: Partial<Record<string, ReleaseAsset>>; everyMachine?: ReleaseAsset };
+
+/**
+ * One asset of a release, and its digest: a sha256 in hex, or a sha512 in base64, as a package
+ * registry gives a package's integrity. `gzip`: the program itself, compressed. `zip` and `tgz` (a
+ * gzipped tar, as a package registry packs a package): a folder; every file under `from` in the
+ * archive goes under `to` in the tool's own folder, so the files the tool reads keep the places the
+ * release gives them.
+ */
+export type ReleaseAsset = { url: string; archive: { format: 'gzip' } | { format: 'zip' | 'tgz'; from: string; to: string } } & ({ sha256: string } | { sha512: string });
+
+// A node a tool finds that the parser cannot (CODE_GRAPH.md, "Type-based resolution per language"):
+// a function only a macro's expansion defines. With `node`, the parser's node at that index of
+// ToolInput.nodes, the macro call read as a function, takes the tool's name and kind, on its own
+// lines; else a new node in the file `path`, over its lines from 1. Its name is qualified with `.`.
+export type MadeNode =
+  | { node: number; name: string; kind: 'function' | 'method' }
+  | { path: string; name: string; kind: 'function' | 'method'; start: number; end: number; signature: string };
+
+// A tool that runs may still tell the reader something its answers rest on, such as a setting of
+// the repo it could not follow: `note` adds it to the answer's freshness, as a part of the layer's
+// note the user can act on (NoteKind "actionable" in build.ts), which `code-graph doctor` warns of.
+// `readFrom` names the places it read the repo's installed packages from, which
+// LanguageTool.builtWith reads again.
+// `made` gives the nodes it found that the parser cannot (MadeNode), which the type-based layer holds.
+// A tool that runs as its own program, talked to while it works, answers later: `answer` may return
+// a promise. A tool that learns only from the commit's settings that it cannot run, such as pyright
+// finding no Python environment the project's config allows, answers `unavailable` with why: it
+// gives no answer, and the built-in rules' links stand.
+export type OpenedTool =
+  | {
+      answer(
+        input: ToolInput,
+        note: (text: string) => void,
+        readFrom: (places: readonly string[]) => void,
+        made?: (nodes: readonly MadeNode[]) => void,
+      ): ToolAnswer[] | { unavailable: string } | Promise<ToolAnswer[] | { unavailable: string }>;
+    }
+  | { unavailable: string };

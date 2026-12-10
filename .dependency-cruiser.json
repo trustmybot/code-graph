@@ -1,0 +1,274 @@
+{
+  "$schema": "https://raw.githubusercontent.com/sverweij/dependency-cruiser/main/src/schema/configuration.schema.json",
+  "forbidden": [
+    {
+      "name": "no-circular",
+      "comment": "No import cycles in src/, dynamic imports included: imports point one way.",
+      "severity": "error",
+      "from": {
+        "path": "^src/"
+      },
+      "to": {
+        "circular": true
+      }
+    },
+    {
+      "name": "linguist-imports-no-graph",
+      "comment": "One way: the code graph uses linguist; linguist imports nothing of src/ outside its own folder.",
+      "severity": "error",
+      "from": {
+        "path": "^src/linguist/"
+      },
+      "to": {
+        "path": "^src/",
+        "pathNot": "^src/linguist/"
+      }
+    },
+    {
+      "name": "linguist-through-its-entry-point",
+      "comment": "One entry point: a file of src/ outside linguist/ imports linguist/ only through linguist/index.ts.",
+      "severity": "error",
+      "from": {
+        "path": "^src/",
+        "pathNot": "^src/linguist/"
+      },
+      "to": {
+        "path": "^src/linguist/",
+        "pathNot": "^src/linguist/index\\.ts$"
+      }
+    },
+    {
+      "name": "graph-languages-through-its-entry-point",
+      "comment": "One entry point: a file directly in src/ imports languages/ only through languages/index.ts. Files inside languages/ import their siblings directly.",
+      "severity": "error",
+      "from": {
+        "path": "^src/[^/]+\\.ts$"
+      },
+      "to": {
+        "path": "^src/languages/",
+        "pathNot": "^src/languages/index\\.ts$"
+      }
+    },
+    {
+      "name": "python-rules-import-no-tool",
+      "comment": "The Python code graph's rules read the code through the facts, never through the tool: no file under python/rules/ imports python/tool.ts (python/README.md, Layout).",
+      "severity": "error",
+      "from": {
+        "path": "^src/languages/python/rules/"
+      },
+      "to": {
+        "path": "^src/languages/python/tool\\.ts$"
+      }
+    },
+    {
+      "name": "python-tool-imports-only-the-rules-registry",
+      "comment": "The Python tool names no rule: of python/rules/, python/tool.ts imports the registry alone (python/README.md, Layout).",
+      "severity": "error",
+      "from": {
+        "path": "^src/languages/python/tool\\.ts$"
+      },
+      "to": {
+        "path": "^src/languages/python/rules/",
+        "pathNot": "^src/languages/python/rules/registry\\.ts$"
+      }
+    },
+    {
+      "name": "python-rule-imports-no-other-rule",
+      "comment": "A Python rule reaches another rule's answer through the context: a file under python/rules/ imports of that folder only the contracts and the shared helpers; the registry alone imports the rules (python/README.md, Layout).",
+      "severity": "error",
+      "from": {
+        "path": "^src/languages/python/rules/",
+        "pathNot": "^src/languages/python/rules/registry\\.ts$"
+      },
+      "to": {
+        "path": "^src/languages/python/rules/",
+        "pathNot": "^src/languages/python/rules/(contract|shared)\\.ts$"
+      }
+    },
+    {
+      "name": "python-modules-import-no-tool",
+      "comment": "A Python module reads the code through the facts it is given, never through the tool: no file under python/modules/ imports python/tool.ts (python/README.md, The module contract).",
+      "severity": "error",
+      "from": {
+        "path": "^src/languages/python/modules/"
+      },
+      "to": {
+        "path": "^src/languages/python/tool\\.ts$"
+      }
+    },
+    {
+      "name": "python-tool-imports-only-the-modules-registry",
+      "comment": "The Python tool names no module: of python/modules/, python/tool.ts imports the registry alone (python/README.md, The module contract).",
+      "severity": "error",
+      "from": {
+        "path": "^src/languages/python/tool\\.ts$"
+      },
+      "to": {
+        "path": "^src/languages/python/modules/",
+        "pathNot": "^src/languages/python/modules/registry\\.ts$"
+      }
+    },
+    {
+      "name": "python-rules-import-no-module",
+      "comment": "The Python rules name no module: no file under python/rules/ imports python/modules/; the rules registry is given the modules' rules as an argument (python/README.md, The module contract).",
+      "severity": "error",
+      "from": {
+        "path": "^src/languages/python/rules/"
+      },
+      "to": {
+        "path": "^src/languages/python/modules/"
+      }
+    },
+    {
+      "name": "graph-tooling-through-its-entry-point",
+      "comment": "One entry point: a file directly in src/ imports tooling/ only through tooling/index.ts. Files inside tooling/ import their siblings directly.",
+      "severity": "error",
+      "from": {
+        "path": "^src/[^/]+\\.ts$"
+      },
+      "to": {
+        "path": "^src/tooling/",
+        "pathNot": "^src/tooling/index\\.ts$"
+      }
+    },
+    {
+      "name": "graph-database-through-its-entry-point",
+      "comment": "One entry point: a file anywhere in src/ outside database/ imports database/ only through database/index.ts. Files inside database/ import their siblings directly.",
+      "severity": "error",
+      "from": {
+        "path": "^src/",
+        "pathNot": "^src/database/"
+      },
+      "to": {
+        "path": "^src/database/",
+        "pathNot": "^src/database/index\\.ts$"
+      }
+    },
+    {
+      "name": "graph-knowledge-through-its-entry-point",
+      "comment": "One entry point: a file anywhere in src/ outside knowledge/ imports knowledge/ only through knowledge/index.ts. Files inside knowledge/ import their siblings directly.",
+      "severity": "error",
+      "from": {
+        "path": "^src/",
+        "pathNot": "^src/knowledge/"
+      },
+      "to": {
+        "path": "^src/knowledge/",
+        "pathNot": "^src/knowledge/index\\.ts$"
+      }
+    },
+    {
+      "name": "mcp-imports-no-cli",
+      "comment": "The MCP server and the command line share their read path through read/; the server imports nothing of cli/.",
+      "severity": "error",
+      "from": {
+        "path": "^src/mcp/"
+      },
+      "to": {
+        "path": "^src/cli/"
+      }
+    },
+    {
+      "name": "cli-imports-mcp-only-to-serve-it",
+      "comment": "One way: the MCP server and the command line share their read path through read/; of cli/, only cli/mcp-command.ts, the command that starts the server, imports mcp/.",
+      "severity": "error",
+      "from": {
+        "path": "^src/cli/",
+        "pathNot": "^src/cli/mcp-command\\.ts$"
+      },
+      "to": {
+        "path": "^src/mcp/"
+      }
+    },
+    {
+      "name": "mcp-command-through-the-mcp-entry-point",
+      "comment": "One entry point: cli/mcp-command.ts imports mcp/ only through mcp/index.ts.",
+      "severity": "error",
+      "from": {
+        "path": "^src/cli/mcp-command\\.ts$"
+      },
+      "to": {
+        "path": "^src/mcp/",
+        "pathNot": "^src/mcp/index\\.ts$"
+      }
+    },
+    {
+      "name": "read-imports-no-cli-or-mcp",
+      "comment": "One way: cli/ and mcp/ use read/; read/ imports neither of them.",
+      "severity": "error",
+      "from": {
+        "path": "^src/read/"
+      },
+      "to": {
+        "path": "^src/(cli|mcp)/"
+      }
+    },
+    {
+      "name": "read-through-its-entry-point",
+      "comment": "One entry point: a file of src/ outside read/ imports read/ only through read/index.ts. Files inside read/ import their siblings directly.",
+      "severity": "error",
+      "from": {
+        "path": "^src/",
+        "pathNot": "^src/read/"
+      },
+      "to": {
+        "path": "^src/read/",
+        "pathNot": "^src/read/index\\.ts$"
+      }
+    },
+    {
+      "name": "src-imports-no-tooling",
+      "comment": "One way: tests/ and scripts/ use src/; src/ is the product and imports none of them, so the shipped code never depends on tooling.",
+      "severity": "error",
+      "from": {
+        "path": "^src/"
+      },
+      "to": {
+        "path": "^(tests|scripts)/"
+      }
+    },
+    {
+      "name": "tests-lib-imports-no-tests",
+      "comment": "tests/lib/ is the shared helper library every test folder uses: it imports no *.test.ts file and nothing from the other tests/ folders, so helpers never depend on the tests that use them.",
+      "severity": "error",
+      "from": {
+        "path": "^tests/lib/"
+      },
+      "to": {
+        "path": [
+          "^tests/(?!lib/)",
+          "\\.test\\.ts$"
+        ]
+      }
+    },
+    {
+      "name": "no-test-imports-a-test",
+      "comment": "A test file is a leaf: no file imports a *.test.ts file, so a test never runs another file's tests and shared code lives in a helper, such as tests/lib/.",
+      "severity": "error",
+      "from": {},
+      "to": {
+        "path": "\\.test\\.ts$"
+      }
+    },
+    {
+      "name": "tooling-imports-no-tests",
+      "comment": "One way: scripts/ is tooling that runs on its own; it imports nothing from tests/, so the tests can change without breaking the scripts.",
+      "severity": "error",
+      "from": {
+        "path": "^scripts/"
+      },
+      "to": {
+        "path": "^tests/"
+      }
+    }
+  ],
+  "options": {
+    "parser": "swc",
+    "tsConfig": {
+      "fileName": "tsconfig.json"
+    },
+    "doNotFollow": {
+      "path": "node_modules"
+    }
+  }
+}

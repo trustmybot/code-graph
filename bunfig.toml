@@ -1,0 +1,3 @@
+[test]
+# Every test keeps the code graph's machine-wide state in a scratch folder, not the person's.
+preload = ["./tests/lib/isolate-state.ts"]

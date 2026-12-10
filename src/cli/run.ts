@@ -1,0 +1,64 @@
+// The `code-graph` command line: picks the command, runs it, and turns its failures into exit codes:
+// 0 on success, 1 on a failure it explains, 2 on a usage error.
+import { indexCommand, INDEX_USAGE } from "./index-command.ts";
+import { type Io, PROGRAM, UsageError } from "./io.ts";
+import { mcpCommand, MCP_USAGE } from "./mcp-command.ts";
+import { FIND_USAGE, findCommand, MAP_USAGE, mapCommand, SCOPE_USAGE, scopeCommand, STATS_USAGE, statsCommand, SYMBOL_USAGE, symbolCommand } from "./read-commands.ts";
+import { toolsCommand, TOOLS_USAGE } from "./tools-command.ts";
+
+export type { Io } from "./io.ts";
+
+type Command = { run: (args: readonly string[], io: Io) => Promise<number>; usage: string; summary: string };
+
+const COMMANDS: Record<string, Command> = {
+  index: { run: indexCommand, usage: INDEX_USAGE, summary: "build the repo's code graph from HEAD or --ref" },
+  find: { run: findCommand, usage: FIND_USAGE, summary: "find where a symbol, file or topic lives" },
+  symbol: { run: symbolCommand, usage: SYMBOL_USAGE, summary: "show a symbol's or a file's callers, callees and tests" },
+  scope: { run: scopeCommand, usage: SCOPE_USAGE, summary: "draft a change's files and tests" },
+  map: { run: mapCommand, usage: MAP_USAGE, summary: "show the repo's directories and files" },
+  stats: { run: statsCommand, usage: STATS_USAGE, summary: "show what the graph holds" },
+  tools: { run: toolsCommand, usage: TOOLS_USAGE, summary: "list or install the language tools" },
+  mcp: { run: mcpCommand, usage: MCP_USAGE, summary: "serve the graph as read-only MCP tools over stdio" },
+};
+
+export const USAGE = `Usage: ${PROGRAM} <command> [options]
+  Build a git repo's code graph and look things up in it. The graph lives in <repo>/.code-graph/.
+
+Commands:
+${Object.entries(COMMANDS)
+  .map(([name, command]) => `  ${name.padEnd(8)} ${command.summary}`)
+  .join("\n")}
+
+Every command takes --repo <dir> and --help, and every one but mcp --json. Run \`${PROGRAM} <command> --help\` for its options.`;
+
+/** Runs the command line `args` and resolves to its exit code. */
+export async function runCli(args: readonly string[], io: Io): Promise<number> {
+  const [name, ...rest] = args;
+  if (name === undefined || name === "--help" || name === "-h" || name === "help") {
+    if (name === undefined) {
+      io.err(USAGE);
+      return 2;
+    }
+    io.out(USAGE);
+    return 0;
+  }
+  const command = COMMANDS[name];
+  if (command === undefined) {
+    io.err(`${PROGRAM}: no command ${name}\n${USAGE}`);
+    return 2;
+  }
+  try {
+    return await command.run(rest, io);
+  } catch (error) {
+    if (error instanceof UsageError) {
+      io.err(`${PROGRAM} ${name}: ${error.message}\n${command.usage}`);
+      return 2;
+    }
+    if (error instanceof Error) {
+      // A CliError, or a failure the package explains, such as a graph a newer code-graph made, is said as it is.
+      io.err(`${PROGRAM} ${name}: ${error.message}`);
+      return 1;
+    }
+    throw error;
+  }
+}

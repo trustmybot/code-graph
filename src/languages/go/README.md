@@ -1,0 +1,75 @@
+# Go
+
+The code graph's rules for `.go` files. They are read through tree-sitter's Go grammar ([index.ts](index.ts)). Each rule names the part of the [Go spec](https://go.dev/ref/spec) it reads.
+
+## What it reads
+
+- Functions, methods and types, each with its doc comment, its signature and whether it is exported (an upper-case first letter).
+- A method is the node `T.M`, named by its receiver's base type: `T` in `(r *T)` and `(r T[K])`. Its container is the type when the same file declares it, else the file.
+- An interface type at package level holds its methods: each method spec is a method node `I.M` with no body.
+- A struct type at package level holds its fields ("Struct types"): each name of a field declaration is a field node `T.f`, with the declaration's doc comment and lines, and exported by an upper-case first letter. An alias `type P = struct{…}` holds its fields too, since its type node holds the struct. `a, b int` gives two fields over the same lines. A generic `Pair[K, V]` names its fields `Pair.key`. An embedded field is named by its type's name without the package, the `*` or type arguments: `io.Reader` is `T.Reader`, `*Owner` is `T.Owner`. `_` declares nothing. A field of function type is a field, no callable. The fields of a struct type with no type node of its own are no nodes: a field's `struct{ X int }`, a `var v struct{…}`, a struct in a signature, and a type declared inside a function. An interface has no fields.
+- A package-level `var` that binds one name to one function literal, `var f = func() {}`, is the function `f`. It starts at `var` for a lone declaration, else at its name. Every other package-level `var` and `const` name is a global variable. `_` declares nothing.
+- A function literal anywhere else is an unnamed function, inside the function around it.
+- Calls, conversions included, since Go writes `T(x)` as a call. A call's position is at the name it calls: `f`, the `f` of `x.f`, or the `F` of `pkg.F`. A call is in the innermost function around it. Outside every function it is in the package-level declaration that binds one name, else in the file.
+- Every call is resolved, external, or unresolved:
+  - A plain name resolves to the function or the global variable of that name the same file declares at package level. It is not resolved when the package-level declaration around the call binds the name itself, since Go looks a name up there first: a receiver, a parameter, a result, a type parameter, or a name a `var`, `const`, `type`, `:=`, `range`, type switch or `select` case declares.
+  - A predeclared function or type, such as `len` or `int`, is external, unless a file of the repo declares the name at package level. [builtins.ts](builtins.ts) holds them. [builtins.gen.ts](builtins.gen.ts) writes it from the universe scope of the Go on PATH, and names that Go's release. A test fails when the two differ, and is skipped, saying why, without that Go.
+  - Every other call is unresolved: a call of a name another file of the package declares, of an import, or of a method or field through a value, or a conversion to a type of the repo. Type-based resolution, Go's own type checker, gives these.
+
+## Type-based resolution: Go's type checker
+
+[tool.ts](tool.ts) runs the helper [gotypes.go](gotypes.go) with the user's own `go`. The helper uses only Go's standard library. `go list` lays out the repo's packages and their tests under the default build configuration. `go/types` then checks them from source.
+
+Which files are loaded:
+- Each module's packages and their tests, as `go list ./...` lays them out in the module's folder, or in the repo's `go.work` when it has one.
+- Then, per folder, the `.go` files no module loaded that the default build configuration keeps: go/build's `MatchFile` reads their build constraints with the build context `go list` reports. They are listed by name, `go list <files>`, which the go command loads as one package, `command-line-arguments` ("go help packages"), with the tests among them. When `go list` reports they belong to no module, they are checked from source like any other package, by the same rules below. When it reports a module, as for a module's `testdata` folder, they are not answered, as before.
+  - Edge case: a folder whose files do not form one package, such as two package names, is an error, and its calls are unresolved; the rest of the repo keeps type-based resolution. A file that imports a module not on disk leaves the calls into it unresolved, and its other calls keep their answers.
+
+The helper is built once, the first time a Go repo is indexed, and every later graph build runs it:
+- It is built with the user's `go`, the one the find order finds, and its `go list` runs that same `go`: a helper built by an older Go gives wrong answers.
+- It is kept in code-graph's tools folder under its name and key: `<state>/tools/gotypes/<key>/gotypes`. The key is a sha256 of the helper's source, the build's `go.mod` and recipe, the exact `go env GOVERSION`, and the machine's `GOHOSTOS`/`GOHOSTARCH`. A new key builds a new helper; once it is built, the helpers of other keys are removed.
+- It is built in a folder of its own, under a `go.mod` that says `go 1.22`, so the source compiles at the language level of the lowest Go code-graph supports. It is built to a temporary name and moved into place, so two builds at once each leave a whole program.
+- The build takes none of the user's Go settings: every variable `go env` reports is left out, with its settings file (`GOENV=off`), and it builds with `GOPROXY=off`, `GOTOOLCHAIN=local`, `GOWORK=off`, `CGO_ENABLED=0`, `GOFLAGS=` and `-trimpath -buildvcs=false`. It uses the user's Go build cache. It downloads nothing, so the setting that turns installs off does not stop it.
+- A failed build means name-based resolution for Go, and the layer's note names the error.
+- `code-graph tools` lists the helper beside Go: where it is kept, and whether it is built yet.
+- The repo's files are taken from the commit and written to a scratch folder, with the module settings files (`go.mod`, `go.sum`, `go.work`, `go.work.sum`, `vendor/modules.txt`) of each folder that holds Go code.
+- It runs no code of the repo and downloads nothing: `GOPROXY=off`, `GOTOOLCHAIN=local`, `CGO_ENABLED=0`. A module is read from the module cache on disk, if it is there. A call into a module that is not there is unresolved.
+- A call is resolved when the declaration `go/types` names is in the repo, is a function, method, interface method, type, `var` or `const`, and is one node: the innermost node of that name in that file whose lines hold the declaration.
+- It is external when the declaration is outside the repo: a predeclared name, the standard library or a module on disk.
+- A call of a local variable that holds one function literal of the same function declaration is the function's own code: resolved, with no edge ([CODE_GRAPH.md](../../../docs/CODE_GRAPH.md#the-three-states-of-a-call-site), "A call proven to run code of its own named symbol").
+  - Reason: a variable declared in a function body is seen only inside that function ("Declarations and scope"), so the whole function declaration holds every place it gets a value. When it gets one value, a function literal, every call of it that runs code runs that literal, and the literal is part of the named symbol around it.
+  - Example: in `func Span(xs []int) int { span := func(n int) int { return n * 2 }; …; total += span(x) … }`, `span(x)` is resolved, with no edge. So are both `visit` calls in `var visit func(d int) int; visit = func(d int) int { … return visit(d - 1) }; return visit(n)`.
+  - It holds only when all of these do:
+    - the callee is a plain name, parentheses allowed, that go/types resolves to a variable declared inside the function body: no parameter, result, field or package-level variable;
+    - over the whole top-level function declaration, the call's own included, the variable gets a value exactly once, and that value is a function literal: either its declaration gives it (`x := func…`, `var x = func…`, one name and one value) and nothing assigns it again, or its declaration gives none (`var x func(…)`, one name) and exactly one assignment `x = func…` does;
+    - its address is never taken (`&x`), and it is never the operand of a selector (a method with a pointer receiver takes its address, "Calls"), of `++` or `--`, of an assignment operation, of an assignment of several values, or of a range clause;
+    - the type checker reports no error inside the function declaration.
+  - In the declared-then-assigned form, a call that runs before the assignment calls a nil function, which panics and runs no code ("Calls"): every call that runs any code runs the literal. This holds when the one assignment is in a branch, too.
+  - A call inside another literal of the same function declaration is resolved the same way, the recursive call inside the literal itself included. A named function that calls itself keeps its edge to its own node.
+  - Edge cases, each unresolved: a variable assigned twice, or in branches as one of several values; one holding a call's result, another function or variable, or a method value; a parameter or a field of function type; a variable whose address is taken, or that is the operand of a selector, of a multi-value assignment or of a range clause; one declared with no value and never assigned; one declared with others, `var a, b func()`; a variable of a literal held by a package-level variable, `var f = func() { g := func(){}; g() }`, which is in no function declaration; an error the type checker reports in the call, or anywhere in the function declaration.
+  - A shadowing variable of the same name is a variable of its own, judged on its own values.
+  - A package-level variable keeps its answer: the variable's node.
+- It is unresolved in every other case: any other local, a parameter or a field, an error the type checker reports inside the call, a package it could not load whole (one `go list` reports an error for, as two package names in one folder), or a file the build leaves out.
+- Each unresolved call states why, as [below](#why-a-call-is-unresolved).
+- A package `go/types` cannot check at all is an error, and name-based resolution makes the edges, with a note naming it: a module `go list` cannot lay out, as one that needs a newer Go; a package `go/types` gives none for; an error `Check` returns without reporting it to `Config.Error`, which stopped it before it checked; or a file that needs a newer Go than `go/types` knows (its `TooNew` code). An ordinary type error is not this case: the calls it touches are unresolved, and counted.
+- The helper needs Go 1.22 or later (`ast.Unparen`). If it fails, name-based resolution makes the edges, and the layer's note says why.
+- Without `go` on PATH, type-based resolution for Go does not run. Name-based resolution makes the edges, and the layer's note names what is missing.
+- The layer records what it was built with: `go version`; the helper's key, its source's sha256 and the `go env GOVERSION` that built it; for each module version the repo's `go.sum` files list, whether the module cache holds it; and the `go env` settings, run as the helper runs, that select which files and packages are loaded, one line each sorted by name: GOFLAGS, GOOS, GOARCH, CGO_ENABLED, GOEXPERIMENT, GOFIPS140, GOWORK, GO111MODULE, GOROOT, GOPATH, GOTOOLCHAIN, and the architecture settings `go env` reports for the host (GO386, GOAMD64, GOARM, GOARM64, GOMIPS, GOMIPS64, GOPPC64, GORISCV64, GOWASM), from `go help environment` and go/build's documentation. A read that finds any of them changed rebuilds the layer (trustmybot/tmb#325, trustmybot/tmb#385).
+  - Edge case: a setting that holds a temporary path, such as GOGCCFLAGS, or the scratch folder's GOMOD, is left out, as are the build cache, telemetry, proxy and checksum database settings, which do not change what is loaded: two reads with nothing changed give the same record.
+
+The coverage test compares the functions, calls and fields with Go's own parser, `go/parser`, through [go_ground_truth.go](../../../tests/benchmark/go_ground_truth.go).
+
+## Why a call is unresolved
+
+Type-based resolution gives each unresolved call the reason `go/types`' own facts at the call give ([CODE_GRAPH.md, "The three states of a call site"](../../../docs/CODE_GRAPH.md#the-three-states-of-a-call-site)). The helper, [gotypes.go](gotypes.go), decides it and passes it in its answer; [tool.ts](tool.ts) stores it:
+
+| Reason | `go/types`' fact |
+|---|---|
+| `indirect` | The name's object is a `*types.Var` that no package-level declaration binds: a local, a parameter or a field, as `f(...)` of a parameter `f`; or the callee is no name and no type, as a call's result, an element, `(*p)` or a function literal |
+| `untyped-receiver` | It names no object for the member, and the type of the value before the dot is invalid, as a variable of a type from a module not on disk |
+| `no-declaration` | It names no object for the name and the value before any dot has a type, or is a package's name, one it could not import included; or the callee is a type that declares nothing, as `[]byte` or `func()`; or it has no call at the place, as in a file the build leaves out |
+| `tool-error` | It reports an error inside the call; or a file of the call's package, or of the declaration's, is missing or cannot be parsed; or the package has errors and the answer is a predeclared name in a file with a dot import, or a promoted method |
+| `ambiguous` | Several nodes of the declaration's name hold its line alike |
+
+- Edge case: a conversion to a type that has a declaration, as `(*T)(x)` or one to a type declared in a function, states no reason; neither does a declaration in the repo that no node holds. None of the reasons is true of them.
+- A declaration outside the repo is external, so Go states no `outside-type-only`.
