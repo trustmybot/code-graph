@@ -2,6 +2,7 @@
 // directory lists, stored or deflated. Enough for a tool's release; it reads no Zip64 archive, no
 // encrypted entry and no other compression, and says so.
 import { inflateRawSync } from "node:zlib";
+import { PROGRAM_NAME } from "../program.ts";
 
 /** The signatures of the records the reader reads (APPNOTE.TXT 4.3.7, 4.3.12, 4.3.16). */
 const LOCAL_HEADER = 0x04034b50;
@@ -24,8 +25,11 @@ const ZIP64_MARK = 0xffffffff;
 /** One file of the archive: its path as written, and a way to read its bytes. */
 export type ZipEntry = { name: string; directory: boolean; read(): Uint8Array };
 
-/** The entries of a zip archive, in the order its central directory lists them. Throws when the archive is not one it reads. */
-export function zipEntries(archive: Uint8Array): ZipEntry[] {
+/**
+ * The entries of a zip archive, in the order its central directory lists them. Throws when the
+ * archive is not one it reads, naming `program` (PROGRAM_NAME when not given) as the reader.
+ */
+export function zipEntries(archive: Uint8Array, program: string = PROGRAM_NAME): ZipEntry[] {
   const view = Buffer.from(archive.buffer, archive.byteOffset, archive.byteLength);
   let end = -1;
   for (let at = view.length - END_SIZE; at >= Math.max(0, view.length - END_SIZE - MAX_COMMENT); at--) {
@@ -37,7 +41,7 @@ export function zipEntries(archive: Uint8Array): ZipEntry[] {
   if (end < 0) throw new Error("not a zip archive: no end of its central directory");
   const count = view.readUInt16LE(end + 10);
   let at = view.readUInt32LE(end + 16);
-  if (at === ZIP64_MARK) throw new Error("a Zip64 archive, which code-graph does not read");
+  if (at === ZIP64_MARK) throw new Error(`a Zip64 archive, which ${program} does not read`);
   const entries: ZipEntry[] = [];
   for (let i = 0; i < count; i++) {
     if (view.readUInt32LE(at) !== CENTRAL_HEADER) throw new Error("a damaged zip archive: its central directory is cut short");
@@ -51,9 +55,9 @@ export function zipEntries(archive: Uint8Array): ZipEntry[] {
     const local = view.readUInt32LE(at + 42);
     const name = view.toString("utf8", at + CENTRAL_SIZE, at + CENTRAL_SIZE + nameLength);
     at += CENTRAL_SIZE + nameLength + extraLength + commentLength;
-    if (packed === ZIP64_MARK || size === ZIP64_MARK || local === ZIP64_MARK) throw new Error(`${name}: a Zip64 entry, which code-graph does not read`);
+    if (packed === ZIP64_MARK || size === ZIP64_MARK || local === ZIP64_MARK) throw new Error(`${name}: a Zip64 entry, which ${program} does not read`);
     if ((flags & ENCRYPTED) !== 0) throw new Error(`${name}: an encrypted entry`);
-    if (method !== STORED && method !== DEFLATED) throw new Error(`${name}: compression method ${method}, which code-graph does not read`);
+    if (method !== STORED && method !== DEFLATED) throw new Error(`${name}: compression method ${method}, which ${program} does not read`);
     entries.push({
       name,
       directory: name.endsWith("/"),

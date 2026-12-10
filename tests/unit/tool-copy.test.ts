@@ -312,7 +312,7 @@ describe("code-graph tools: each language with its tool and whose copy", () => {
       { language: "rust", tool: rustAnalyzerTool.name, whose: "user", version: "rust-analyzer 1.95.0 (abc 2026-03-01)", path: mine, note: null },
       { language: "typescript", tool: typescriptCompiler.name, whose: "missing", version: null, path: null, note: expect.stringContaining("tools install`") },
     ]);
-    const lines = rows.map(toolLine);
+    const lines = rows.map((row) => toolLine(row));
     expect(lines[0]).toContain("no language tool");
     expect(lines[1]).toContain("missing");
     expect(lines[2]).toContain("the user's copy");
@@ -323,6 +323,6 @@ describe("code-graph tools: each language with its tool and whose copy", () => {
   test("a settings format holds keys and no code: it has no row, so no line says it has no language tool", () => {
     const rows = toolRows(["bash", "dotenv", "ini", "json", "toml", "yaml"], places());
     expect(rows.map((row) => row.language)).toEqual(["bash"]);
-    expect(rows.map(toolLine).join("\n")).not.toMatch(/(dotenv|ini|json|toml|yaml): no language tool/);
+    expect(rows.map((row) => toolLine(row)).join("\n")).not.toMatch(/(dotenv|ini|json|toml|yaml): no language tool/);
   });
 });
