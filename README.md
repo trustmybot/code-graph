@@ -33,7 +33,28 @@ The repos go to `~/.cache/code-graph/pinned` (or the folder each repo's variable
 also needs a language's own tool, such as `go`, a JDK, `rust-analyzer` or `clangd`, skips and says
 so when it is not installed.
 
-A `code-graph` command, to build the graph and look things up in it from the shell, comes next.
+## Usage
+
+The `code-graph` command builds a repo's graph and looks things up in it from the shell, with no
+other program on the machine. Run it in a git repo (`bun link` in this folder puts it on `PATH`,
+or run `bun src/cli/main.ts`):
+
+```sh
+code-graph index                       # build the graph from HEAD into .code-graph/; nothing when it is current
+code-graph index --ref main --force    # build from another commit, even when the graph is current
+code-graph find "resolve imports"      # where a symbol, file or topic lives
+code-graph symbol buildLayer           # a symbol's or a file's callers, callees and tests
+code-graph scope --objective "install a tool" --anchor installTool   # a change's likely files and tests
+code-graph map src --depth 2           # directories and files with their summaries
+code-graph stats                       # the commit it was built from, languages, calls by state, notes
+code-graph tools                       # each language tool, and whose copy is used or that it is missing
+code-graph tools install rust          # install a tool into the code-graph state folder
+```
+
+Every command takes `--repo <dir>` (default: the git repo holding the current folder), `--json`
+for machine output and `--help`. It exits 0 on success, 1 on a failure it explains and 2 on a
+usage error. A read never builds: with no graph it says to run `code-graph index`, and on a graph
+built from another commit than HEAD (or `--ref`) it answers and says the graph is behind.
 
 ## License
 

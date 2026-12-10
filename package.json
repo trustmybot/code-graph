@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "license": "FSL-1.1-ALv2",
   "type": "module",
+  "bin": {
+    "code-graph": "./src/cli/main.ts"
+  },
   "exports": {
     ".": "./src/index.ts"
   },
