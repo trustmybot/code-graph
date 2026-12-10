@@ -3,7 +3,7 @@
 // languages miss, into the code-graph state folder (CODE_GRAPH_STATE_DIR when set).
 import { existsSync } from "node:fs";
 import { baseLanguages, graphDbPath, installTool, LANGUAGES, languageNamed, machinePlaces, missingTools, openGraphDb, toolLine, toolRows } from "../index.ts";
-import { repoTop } from "../read/index.ts";
+import { indexCommandText, repoTop } from "../read/index.ts";
 import { CliError, COMMON_USAGE, type Io, parseCommand, PROGRAM, UsageError, writeJson } from "./io.ts";
 
 export const TOOLS_USAGE = `Usage: ${PROGRAM} tools
@@ -35,7 +35,7 @@ export async function toolsCommand(args: readonly string[], io: Io): Promise<num
 /** The languages of the repo's indexed code; refused when the repo has no graph yet. */
 function indexedLanguages(io: Io, repoOption: string | undefined): string[] {
   const repo = repoTop(io.cwd, repoOption);
-  const refusal = new CliError(`no indexed code in ${repo} to read the languages of; run \`${PROGRAM} index\`, or name a language: \`${PROGRAM} tools install <language>\``);
+  const refusal = new CliError(`no indexed code in ${repo} to read the languages of; run ${indexCommandText(repo, "HEAD", { nameRepo: repoOption !== undefined })}, or name a language: \`${PROGRAM} tools install <language>\``);
   if (!existsSync(graphDbPath(repo))) throw refusal;
   const db = openGraphDb(repo);
   try {

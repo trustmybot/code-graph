@@ -1,7 +1,7 @@
 // What a repo's graph holds, as `code-graph stats` and the MCP tool code_graph_stats answer it,
 // and the count lines other answers share.
 import type { Database } from "bun:sqlite";
-import { BASE_LAYER, type CallCounts, callsOf, type LanguageCount, languageCounts, layerNoteParts, layerNotRead, notReadSummary, type UnresolvedCallCount, unresolvedCallsOf } from "../index.ts";
+import { BASE_LAYER, type CallCounts, callsOf, type LanguageCount, languageCounts, layerInformationalNoteParts, layerNoteParts, layerNotRead, notReadSummary, type UnresolvedCallCount, unresolvedCallsOf } from "../index.ts";
 import type { GraphRead } from "./repo.ts";
 
 /** "calls written: 5 (3 resolved, 1 external, 1 unresolved)"; `detail` follows the unresolved count inside the brackets. */
@@ -23,7 +23,7 @@ export function languageCountsLine(counts: readonly LanguageCount[]): string {
 /** What the graph holds, with its notes split into the parts the user can act on and the rest. */
 export function statsOf(db: Database, layer: GraphRead["layer"]) {
   const actionable = layerNoteParts(layer.actionable_note);
-  const informational = layerNoteParts(layer.strategy_note).filter((part) => !actionable.includes(part));
+  const informational = layerInformationalNoteParts(layer);
   return {
     commit: layer.commit_sha,
     builtAt: layer.built_at,

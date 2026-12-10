@@ -11,7 +11,7 @@ import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildLayer, EXTRACTOR_VERSION } from "../../src/build.ts";
-import { GRAPH_SCHEMA_VERSION, layerNoteParts, layerRow, openGraphDb } from "../../src/database/db.ts";
+import { GRAPH_SCHEMA_VERSION, layerInformationalNoteParts, layerNoteColumn, layerNoteParts, layerRow, openGraphDb } from "../../src/database/db.ts";
 import type { OpenedTool, ToolAnswer } from "../../src/languages/contract.ts";
 import { rustAnalyzer } from "../../src/languages/rust/tool.ts";
 import { restoreEnv, setEnv } from "../lib/env.ts";
@@ -158,5 +158,31 @@ describe(`schema ${GRAPH_SCHEMA_VERSION}: the upgrade from 25`, () => {
     } finally {
       db.close();
     }
+  });
+});
+
+describe("the informational parts of a layer's note", () => {
+  const informational = (strategy_note: string | null, actionable_note: string | null) => layerInformationalNoteParts({ strategy_note, actionable_note });
+
+  test("a note a build wrote as JSON: every part that is not actionable, unchanged", () => {
+    expect(informational(layerNoteColumn([NO_TOOL, WRITTEN_TOOL_NOTE]), layerNoteColumn([WRITTEN_TOOL_NOTE]))).toEqual([NO_TOOL]);
+    expect(informational(layerNoteColumn([WRITTEN_TOOL_NOTE]), layerNoteColumn([WRITTEN_TOOL_NOTE]))).toEqual([]);
+    expect(informational(layerNoteColumn([NO_TOOL]), null)).toEqual([NO_TOOL]);
+    expect(informational(null, null)).toEqual([]);
+  });
+
+  test("an older build's prose: the actionable prose comes out only as a whole run of \"; \"-separated segments", () => {
+    const action = "go: gopls cannot run (not found); `code-graph tools install` installs it, so name-based resolution";
+    expect(informational(`${NO_TOOL}; ${action}`, action)).toEqual([NO_TOOL]);
+    expect(informational(`${action}; ${NO_TOOL}`, action)).toEqual([NO_TOOL]);
+    expect(informational(`${NO_TOOL}; ${action}; c: no language tool`, action)).toEqual([`${NO_TOOL}; c: no language tool`]);
+    expect(informational(action, action)).toEqual([]);
+    expect(informational(NO_TOOL, null)).toEqual([NO_TOOL]);
+  });
+
+  test("an older build's prose: text that matches only inside a segment is never taken out", () => {
+    expect(informational("bash: no tool, so x; y", "so x")).toEqual(["bash: no tool, so x; y"]);
+    expect(informational("a; bb", "b")).toEqual(["a; bb"]);
+    expect(informational("aa; b", "a")).toEqual(["aa; b"]);
   });
 });

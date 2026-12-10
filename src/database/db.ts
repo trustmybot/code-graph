@@ -745,15 +745,45 @@ export function layerNoteColumn(parts: readonly string[]): string | null {
  */
 export function layerNoteParts(column: string | null): string[] {
   if (column === null) return [];
-  if (column.startsWith("[")) {
-    try {
-      const parsed: unknown = JSON.parse(column);
-      if (Array.isArray(parsed) && parsed.every((part) => typeof part === "string")) return parsed;
-    } catch {
-      // Prose that opens with a bracket: one part, as below.
-    }
+  return jsonNoteParts(column) ?? [column];
+}
+
+/** The parts of a note column a build wrote as a JSON array of strings; null when an older build wrote it as prose. */
+function jsonNoteParts(column: string): string[] | null {
+  if (!column.startsWith("[")) return null;
+  try {
+    const parsed: unknown = JSON.parse(column);
+    if (Array.isArray(parsed) && parsed.every((part) => typeof part === "string")) return parsed;
+  } catch {
+    // Prose that opens with a bracket.
   }
-  return [column];
+  return null;
+}
+
+const NOTE_SEPARATOR = "; ";
+
+/** `prose` without `part` where `part` is a whole run of its "; "-separated segments; `prose` as it is when it holds no such run. */
+function withoutSegments(prose: string, part: string): string {
+  if (prose === part) return "";
+  if (prose.startsWith(part + NOTE_SEPARATOR)) return prose.slice(part.length + NOTE_SEPARATOR.length);
+  if (prose.endsWith(NOTE_SEPARATOR + part)) return prose.slice(0, prose.length - part.length - NOTE_SEPARATOR.length);
+  const inner = prose.indexOf(NOTE_SEPARATOR + part + NOTE_SEPARATOR);
+  return inner === -1 ? prose : prose.slice(0, inner) + prose.slice(inner + NOTE_SEPARATOR.length + part.length);
+}
+
+/**
+ * The parts of a layer's note the user cannot act on: `strategy_note` without the parts of
+ * `actionable_note`. An older build wrote both columns as prose, the strategy note holding the
+ * actionable one among its "; "-separated segments, so each actionable part is taken out of that prose
+ * only as a whole run of segments, never by a split inside a sentence; the rest is one part.
+ */
+export function layerInformationalNoteParts(layer: Pick<LayerRow, "strategy_note" | "actionable_note">): string[] {
+  const actionable = layerNoteParts(layer.actionable_note);
+  if (layer.strategy_note === null) return [];
+  const parts = jsonNoteParts(layer.strategy_note);
+  if (parts !== null) return parts.filter((part) => !actionable.includes(part));
+  const rest = actionable.reduce(withoutSegments, layer.strategy_note);
+  return rest === "" ? [] : [rest];
 }
 
 /** A layer's note column as one line of prose, its parts joined by "; "; null when it has none. */

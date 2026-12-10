@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from
 import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
@@ -111,7 +111,16 @@ describe("code-graph index", () => {
     spawnSync("git", ["init", "-q"], { cwd: empty });
     const run = await cg(["index"], empty);
     expect(run.code).toBe(0);
-    expect(run.out).toContain("no commit yet");
+    expect(run.out).toBe(`Skipped ${empty}: no commit yet; the first \`code-graph index\` after its first commit builds its code graph.`);
+  });
+
+  test("a repo with no commit yet, given --repo, is skipped with the index command that names it", async () => {
+    const empty = path.join(scratch, "my empty");
+    mkdirSync(empty);
+    spawnSync("git", ["init", "-q"], { cwd: empty });
+    const run = await cg(["index", "--repo", empty], scratch);
+    expect(run.code).toBe(0);
+    expect(run.out).toBe(`Skipped ${empty}: no commit yet; the first \`code-graph index --repo '${empty}'\` after its first commit builds its code graph.`);
   });
 
   test("a folder in no git repo is refused (exit 1)", async () => {
@@ -131,6 +140,19 @@ describe("code-graph index", () => {
     expect(status.stdout).toBe("");
     expect((await cg(["index", "--strategy", "name-based", "--force"])).code).toBe(0);
     expect(spawnSync("git", ["status", "--porcelain", "--untracked-files=all"], { cwd: repo, encoding: "utf8" }).stdout).toBe("");
+  });
+
+  test("a graph folder an earlier index made without a .gitignore gets one, and one that exists is left as it is", async () => {
+    expect((await cg(["index", "--strategy", "name-based"])).code).toBe(0);
+    const ignore = path.join(repo, ".code-graph", ".gitignore");
+    rmSync(ignore);
+    // The graph is current: the index builds nothing, and still writes the missing file.
+    expect((await cg(["index", "--strategy", "name-based"])).out).toContain("is current");
+    expect(readFileSync(ignore, "utf8")).toBe("*\n");
+    expect(spawnSync("git", ["status", "--porcelain", "--untracked-files=all"], { cwd: repo, encoding: "utf8" }).stdout).toBe("");
+    writeFileSync(ignore, "graph.db\n");
+    expect((await cg(["index", "--strategy", "name-based", "--force"])).code).toBe(0);
+    expect(readFileSync(ignore, "utf8")).toBe("graph.db\n");
   });
 
   test("--repo names the repo from anywhere, and a subfolder finds its top folder", async () => {
@@ -251,6 +273,23 @@ describe("the reads", () => {
     expect(await notesNow()).toEqual(fresh);
   });
 
+  test("an older graph's prose note shows its actionable part once, and the rest once as informational", async () => {
+    setEnv("CODE_GRAPH_STATE_DIR", path.join(scratch, "empty-state"));
+    setEnv("PATH", path.dirname(spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim()));
+    await cg(["index", "--strategy", "type-based"]);
+    const [actionable] = JSON.parse((await cg(["stats", "--json"])).out).notes.actionable as string[];
+    // An older build wrote the informational parts first, then the actionable ones, all as one prose line.
+    const informational = "bash: no language tool, so name-based resolution";
+    const db = new Database(graphDbPath(repo), { strict: true });
+    try {
+      db.run("UPDATE layers SET strategy_note = ?, actionable_note = ? WHERE layer = 'base'", [`${informational}; ${actionable}`, actionable!]);
+    } finally {
+      db.close();
+    }
+    expect(JSON.parse((await cg(["stats", "--json"])).out).notes).toEqual({ actionable: [actionable], informational: [informational] });
+    expect((await cg(["stats"])).out.split("\n").filter((line) => line.startsWith("Note ("))).toEqual([`Note (actionable): ${actionable}`, `Note (informational): ${informational}`]);
+  });
+
   test("a graph behind HEAD answers and says so, naming both commits and the command", async () => {
     const second = commitFiles(repo, { "src/extra.ts": "export function extra(): number { return 1; }\n" }, "second");
     const behind = `The code graph is behind: it was built from ${short(first)}, and HEAD is at ${short(second)}; \`code-graph index\` brings it to HEAD.`;
@@ -359,7 +398,15 @@ describe("code-graph tools", () => {
   test("tools install with no language and no graph says to index or name one (exit 1)", async () => {
     const run = await cg(["tools", "install"]);
     expect(run.code).toBe(1);
-    expect(run.err).toContain("run `code-graph index`, or name a language: `code-graph tools install <language>`");
+    expect(run.err).toBe(`code-graph tools: no indexed code in ${repo} to read the languages of; run \`code-graph index\`, or name a language: \`code-graph tools install <language>\``);
+  });
+
+  test("tools install given --repo with no graph names the repo in the index command it suggests", async () => {
+    const spaced = path.join(scratch, "my shop");
+    gitRepo(spaced, SHOP);
+    const run = await cg(["tools", "install", "--repo", spaced], scratch);
+    expect(run.code).toBe(1);
+    expect(run.err).toBe(`code-graph tools: no indexed code in ${spaced} to read the languages of; run \`code-graph index --repo '${spaced}'\`, or name a language: \`code-graph tools install <language>\``);
   });
 
   test("a language with no tool has nothing to install; a language's own command is never installed", async () => {

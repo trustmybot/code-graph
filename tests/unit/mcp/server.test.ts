@@ -368,6 +368,28 @@ describe("code_graph_stats and a note that holds \"; \"", () => {
     expect(await notes()).toEqual(fresh);
     await client.close();
   });
+
+  test("an older graph's prose note shows its actionable part once, and the rest once as informational", async () => {
+    const repo = path.join(scratch, "shop");
+    gitRepo(repo, SHOP);
+    setEnv("CODE_GRAPH_STATE_DIR", path.join(scratch, "empty-state"));
+    setEnv("PATH", path.dirname(Bun.which("git")!));
+    expect(await runCli(["index", "--strategy", "type-based"], { out: () => {}, err: () => {}, cwd: repo })).toBe(0);
+    // An older build wrote the informational parts first, then the actionable ones, all as one prose line.
+    const informational = "bash: no language tool, so name-based resolution";
+    const db = new Database(graphDbPath(repo), { strict: true });
+    let actionable: string;
+    try {
+      actionable = layerNoteText((db.query("SELECT actionable_note FROM layers WHERE layer = 'base'").get() as { actionable_note: string }).actionable_note)!;
+      db.run("UPDATE layers SET strategy_note = ?, actionable_note = ? WHERE layer = 'base'", [`${informational}; ${actionable}`, actionable]);
+    } finally {
+      db.close();
+    }
+    const client = await connect(repo);
+    const lines = texts(await call(client, "code_graph_stats"))[0]!.split("\n").filter((line) => line.startsWith("Note ("));
+    expect(lines).toEqual([`Note (actionable): ${actionable}`, `Note (informational): ${informational}`]);
+    await client.close();
+  });
 });
 
 describe("code-graph mcp over stdio", () => {

@@ -18,7 +18,7 @@ import {
   stillBuiltWith,
   TYPE_BASED,
 } from "../index.ts";
-import { commitOf, languageCountsLine, repoTop } from "../read/index.ts";
+import { commitOf, indexCommandText, languageCountsLine, repoTop } from "../read/index.ts";
 import { indexedLine } from "./format.ts";
 import { COMMON_USAGE, type Io, parseCommand, PROGRAM, UsageError, writeJson } from "./io.ts";
 
@@ -55,15 +55,16 @@ export async function indexCommand(args: readonly string[], io: Io): Promise<num
   if (values.ref === undefined && hasNoCommit(repo)) {
     // The graph is built from a commit, and there is none yet.
     if (values.json) writeJson(io, { repo, skipped: "no commit yet" });
-    else io.out(`Skipped ${repo}: no commit yet; the first \`${PROGRAM} index\` after its first commit builds its code graph.`);
+    else io.out(`Skipped ${repo}: no commit yet; the first ${indexCommandText(repo, ref, { nameRepo: values.repo !== undefined })} after its first commit builds its code graph.`);
     return 0;
   }
   const commit = commitOf(repo, ref);
   const dataDir = path.dirname(graphDbPath(repo));
-  const madeDataDir = !existsSync(dataDir);
   const db = openGraphDb(repo);
-  // The folder ignores itself, so `git add .` never stages the graph and the repo's own .gitignore is left alone.
-  if (madeDataDir) writeFileSync(path.join(dataDir, ".gitignore"), "*\n");
+  // The folder ignores itself, so `git add .` never stages the graph and the repo's own .gitignore is left alone;
+  // a folder an earlier index made without one gets it now, and one that exists is the user's to keep.
+  const ignoreFile = path.join(dataDir, ".gitignore");
+  if (!existsSync(ignoreFile)) writeFileSync(ignoreFile, "*\n");
   try {
     const held = layerRow(db, BASE_LAYER);
     if (values.force !== true && isCurrent(held, repo, commit, strategy)) {
