@@ -5,7 +5,7 @@ import type { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
-import { BASE_LAYER, DEFAULT_RESOLUTION_STRATEGY, EXTRACTOR_VERSION, graphDbPath, layerNotRead, type LayerRow, layerRow, openGraphDb, resolveCommit, UNTRUSTED_NOTE } from "../index.ts";
+import { BASE_LAYER, DEFAULT_RESOLUTION_STRATEGY, EXTRACTOR_VERSION, graphDbPath, layerNotRead, type LayerRow, layerRow, openGraphDb, openGraphDbReadOnly, resolveCommit, UNTRUSTED_NOTE } from "../index.ts";
 import { CliError, PROGRAM } from "./io.ts";
 
 const GIT_TIMEOUT_MS = 30_000;
@@ -50,11 +50,27 @@ export type GraphRead = { db: Database; layer: LayerRow; freshness: Freshness };
 
 const noGraph = (repo: string): CliError => new CliError(`no code graph of ${repo} yet; run \`${PROGRAM} index\` to build it`);
 
-/** Opens the repo's graph for a read, refused when it has none; it builds nothing. */
-export function openRead(repo: string, ref: string | undefined): GraphRead {
+/** The refusal of an older graph file a read-only open will not upgrade; `code-graph index` upgrades it. */
+const OLDER_SCHEMA = /has schema \d+, not \d+/;
+
+/** Opens the graph file without writing to it: no upgrade, no journal change; an older schema names the index that upgrades it. */
+function openQueryOnly(repo: string): Database {
+  try {
+    return openGraphDbReadOnly(repo, null, { program: PROGRAM });
+  } catch (error) {
+    if (error instanceof Error && OLDER_SCHEMA.test(error.message)) throw new CliError(`${error.message}; run \`${PROGRAM} index\` to upgrade an older one`);
+    throw error;
+  }
+}
+
+/**
+ * Opens the repo's graph for a read, refused when it has none; it builds nothing. `readOnly` opens it
+ * without ever writing to the file, not even to upgrade its schema, as a server that only reads needs.
+ */
+export function openRead(repo: string, ref: string | undefined, options: { readOnly?: boolean } = {}): GraphRead {
   if (!existsSync(graphDbPath(repo))) throw noGraph(repo);
   const targetCommit = ref === undefined ? resolveCommit(repo, "HEAD") : commitOf(repo, ref);
-  const db = openGraphDb(repo);
+  const db = options.readOnly ? openQueryOnly(repo) : openGraphDb(repo);
   const layer = layerRow(db, BASE_LAYER);
   if (layer === null) {
     db.close();

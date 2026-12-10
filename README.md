@@ -49,12 +49,43 @@ code-graph map src --depth 2           # directories and files with their summar
 code-graph stats                       # the commit it was built from, languages, calls by state, notes
 code-graph tools                       # each language tool, and whose copy is used or that it is missing
 code-graph tools install rust          # install a tool into the code-graph state folder
+code-graph mcp                         # serve the graph to an agent host as MCP tools over stdio
 ```
 
-Every command takes `--repo <dir>` (default: the git repo holding the current folder), `--json`
-for machine output and `--help`. It exits 0 on success, 1 on a failure it explains and 2 on a
+Every command takes `--repo <dir>` (default: the git repo holding the current folder) and
+`--help`, and every command but `mcp` takes `--json` for machine output. It exits 0 on success, 1 on a failure it explains and 2 on a
 usage error. A read never builds: with no graph it says to run `code-graph index`, and on a graph
 built from another commit than HEAD (or `--ref`) it answers and says the graph is behind.
+
+### As an MCP server
+
+`code-graph mcp` serves one repo's graph to any MCP client over stdio, as read-only tools:
+`code_graph_find`, `code_graph_symbol`, `code_graph_scope`, `code_graph_map` and
+`code_graph_stats`, with `code_graph_area_list` and `code_graph_concept_list` when the graph holds
+areas or concepts. Each call reads `<repo>/.code-graph/` afresh, so an index run between calls is
+seen; the server never builds or writes the graph and never uses the network, so run
+`code-graph index` first and again after new commits (a tool says so when the graph is behind HEAD).
+
+To add it to Claude Code, from the repo:
+
+```sh
+claude mcp add code-graph -- code-graph mcp --repo "$PWD"
+```
+
+Any other MCP client takes the same command in its JSON config:
+
+```json
+{
+  "mcpServers": {
+    "code-graph": {
+      "command": "code-graph",
+      "args": ["mcp", "--repo", "/path/to/repo"]
+    }
+  }
+}
+```
+
+Without `bun link`, use `"command": "bun"` with `"args": ["/path/to/code-graph/src/cli/main.ts", "mcp", "--repo", "/path/to/repo"]`.
 
 ## License
 

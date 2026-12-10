@@ -2,6 +2,7 @@
 // 0 on success, 1 on a failure it explains, 2 on a usage error.
 import { indexCommand, INDEX_USAGE } from "./index-command.ts";
 import { type Io, PROGRAM, UsageError } from "./io.ts";
+import { mcpCommand, MCP_USAGE } from "./mcp-command.ts";
 import { FIND_USAGE, findCommand, MAP_USAGE, mapCommand, SCOPE_USAGE, scopeCommand, STATS_USAGE, statsCommand, SYMBOL_USAGE, symbolCommand } from "./read-commands.ts";
 import { toolsCommand, TOOLS_USAGE } from "./tools-command.ts";
 
@@ -17,6 +18,7 @@ const COMMANDS: Record<string, Command> = {
   map: { run: mapCommand, usage: MAP_USAGE, summary: "show the repo's directories and files" },
   stats: { run: statsCommand, usage: STATS_USAGE, summary: "show what the graph holds" },
   tools: { run: toolsCommand, usage: TOOLS_USAGE, summary: "list or install the language tools" },
+  mcp: { run: mcpCommand, usage: MCP_USAGE, summary: "serve the graph as read-only MCP tools over stdio" },
 };
 
 export const USAGE = `Usage: ${PROGRAM} <command> [options]
@@ -27,7 +29,7 @@ ${Object.entries(COMMANDS)
   .map(([name, command]) => `  ${name.padEnd(8)} ${command.summary}`)
   .join("\n")}
 
-Every command takes --repo <dir>, --json and --help. Run \`${PROGRAM} <command> --help\` for its options.`;
+Every command takes --repo <dir> and --help, and every one but mcp --json. Run \`${PROGRAM} <command> --help\` for its options.`;
 
 /** Runs the command line `args` and resolves to its exit code. */
 export async function runCli(args: readonly string[], io: Io): Promise<number> {

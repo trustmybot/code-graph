@@ -129,7 +129,7 @@ export async function mapCommand(args: readonly string[], io: Io): Promise<numbe
 const noteParts = (note: string | null): string[] => (note === null ? [] : note.split("; "));
 
 /** What the graph holds, with its notes split into the parts the user can act on and the rest. */
-function statsOf(db: Database, layer: GraphRead["layer"]) {
+export function statsOf(db: Database, layer: GraphRead["layer"]) {
   const actionable = noteParts(layer.actionable_note);
   const informational = noteParts(layer.strategy_note).filter((part) => !actionable.includes(part));
   return {
@@ -150,7 +150,7 @@ function statsOf(db: Database, layer: GraphRead["layer"]) {
   };
 }
 
-function statsLines(stats: ReturnType<typeof statsOf>): string[] {
+export function statsLines(stats: ReturnType<typeof statsOf>): string[] {
   const notRead = notReadSummary(stats.notRead);
   const lines = [
     `Built from ${stats.commit} at ${stats.builtAt}, by ${stats.strategy} resolution.`,
