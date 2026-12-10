@@ -1,6 +1,6 @@
 // The entry point to the code graph. Other engine folders import this folder only through this file.
 export { type Area, type AreaFlags, areaFilter, areaFlags, areasOf, listAreas, mainAreasOfPaths, removeArea, TESTS_AREA, testFilesOf, UnknownAreaError, unplacedFiles, upsertArea } from "./knowledge/index.ts";
-export { buildLayer, type BuildStats, callsOf, EXTRACTOR_VERSION, FUNCTION_KINDS, MINIFIED, stillBuiltWith, TOO_LARGE, type UnresolvedCallCount, unresolvedCallsOf } from "./build.ts";
+export { type BuildOptions, buildLayer, type BuildStats, callsOf, EXTRACTOR_VERSION, FUNCTION_KINDS, MINIFIED, stillBuiltWith, TOO_LARGE, type UnresolvedCallCount, unresolvedCallsOf } from "./build.ts";
 export { type Lane, type LanguageCount, languageCounts, laneOf } from "./knowledge/index.ts";
 export { areasOfSymbols, lanesOfSymbols, type Placement, symbolAreaFilter } from "./knowledge/index.ts";
 export { type Concept, CONCEPT_KINDS, type ConceptKind, getConcept, listConcepts, parseAnchor, upsertConcept } from "./knowledge/index.ts";
@@ -20,7 +20,8 @@ export {
 } from "./diagrams.ts";
 export { type DatabaseRefusal, getDatabase, listDatabases, type NamedDatabase, removeDatabase, UnknownDatabaseError, upsertDatabase } from "./knowledge/index.ts";
 export { baseCommit, hasNoCommit, resolveCommit } from "./git-source.ts";
-export { LANGUAGES, languageNamed, machinePlaces, NODE_LABELS } from "./languages/index.ts";
+export { type CopyPlaces, LANGUAGES, languageNamed, machinePlaces, NODE_LABELS } from "./languages/index.ts";
+export { PROGRAM_NAME, programStateDir, STATE_DIR_ENV } from "./program.ts";
 export { CALL_EDGES, type CalleeRow, type CallCounts, type CallerFile, callerFilesOf, countsOf, find, FIND_MAX, type Hit, lookupSymbol, type MapResult, type MayEdgeRow, type NearName, nearestNames, type AreaFilters, type PathFilter, projectMap, recordMiss, type RefRow, scope, type ScopeResult, type SpanSymbol, type SymbolCard, symbolCard, symbolsInFile } from "./lookups.ts";
 export { layerNotRead, notReadLines, notReadNote, type NotReadNote, notReadSummary } from "./not-read.ts";
 export type { CallState } from "./resolve.ts";

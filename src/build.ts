@@ -9,7 +9,7 @@ import { HEURISTICS_CONSIDER, linguist } from "./linguist/index.ts";
 import { type ExtractedExport, type ExtractedSymbol, type Extraction, extractFile, fileLanguages, languageOf, leftOutRule, moduleOfLanguages, NODE_LABELS, NODE_MODULES_RULE, type SourceLanguage, splitWords, symbolTerms } from "./extract.ts";
 import { BASE_LAYER, dropLayer, layerNoteColumn, layerNoteText, layerRow, NAME_BASED, type ResolutionStrategy, TYPE_BASED } from "./database/index.ts";
 import { commitReader, listTree, readBlobs, type TreeEntry } from "./git-source.ts";
-import { LANGUAGES, type LanguageTool, languageNamed, type MadeNode, mayCandidates, REASON_NOT_STATED, type ToolAnswer, type ToolCall, type ToolNode, machinePlaces, type UnresolvedReason, unreadLanguage, type Whose } from "./languages/index.ts";
+import { type CopyPlaces, LANGUAGES, type LanguageTool, languageNamed, type MadeNode, mayCandidates, REASON_NOT_STATED, type ToolAnswer, type ToolCall, type ToolNode, machinePlaces, type UnresolvedReason, unreadLanguage, type Whose } from "./languages/index.ts";
 import { loadParsers, type Parsers } from "./loader.ts";
 import { ImportConfig, isImportConfigPath } from "./import-config.ts";
 import { type CallCounts, countsOf } from "./lookups.ts";
@@ -352,11 +352,11 @@ export type BuiltWithRecord = Record<
  * helper code-graph builds to run it, when it needs one (CODE_GRAPH.md, "Go's helper is built once"): its
  * key, its source and the tool that builds it.
  */
-function builtWithEntry(tool: LanguageTool, repoDir: string, places: readonly string[], found: CopySearch): BuiltWithRecord[string] {
+function builtWithEntry(tool: LanguageTool, repoDir: string, places: readonly string[], found: CopySearch, copyPlaces: CopyPlaces): BuiltWithRecord[string] {
   const sorted = [...new Set(places)].sort();
   const copy = "missing" in found ? { whose: "missing" as const, path: null, tool: `missing: ${found.missing}` } : { whose: found.whose, path: found.path, tool: found.version };
-  const packages = "missing" in found ? "" : tool.builtWith(repoDir, sorted, found).packages;
-  const helper = "missing" in found ? null : (tool.helper?.(found, machinePlaces().stateDir) ?? null);
+  const packages = "missing" in found ? "" : tool.builtWith(repoDir, sorted, found, copyPlaces).packages;
+  const helper = "missing" in found ? null : (tool.helper?.(found, copyPlaces.stateDir) ?? null);
   return {
     ...copy,
     packages: createHash("sha256").update(packages).digest("hex"),
@@ -373,9 +373,10 @@ const recordText = (record: BuiltWithRecord): string => JSON.stringify(Object.fr
  * records is the same copy, found by the same order, reporting the same version, with the same
  * helper, and finds the same installed packages at the same places. A
  * layer that records nothing, as one built before it was recorded, is not; nor is one that names a
- * tool code-graph no longer has.
+ * tool code-graph no longer has. `places` are the machine's places the copies are found in and the
+ * helpers kept in, as the build was given them (BuildOptions.places); machinePlaces() when not given.
  */
-export function stillBuiltWith(repoDir: string, recorded: string | null): boolean {
+export function stillBuiltWith(repoDir: string, recorded: string | null, places: CopyPlaces = machinePlaces()): boolean {
   if (recorded === null) return false;
   let record: BuiltWithRecord;
   try {
@@ -387,7 +388,7 @@ export function stillBuiltWith(repoDir: string, recorded: string | null): boolea
   for (const [name, entry] of Object.entries(record)) {
     const tool = tools.get(name);
     if (tool === undefined) return false;
-    const now = builtWithEntry(tool, repoDir, entry.places, findCopy(tool.copy, machinePlaces()));
+    const now = builtWithEntry(tool, repoDir, entry.places, findCopy(tool.copy, places), places);
     if (now.whose !== entry.whose || now.path !== entry.path || now.tool !== entry.tool || now.packages !== entry.packages) return false;
     if (JSON.stringify(now.helper ?? null) !== JSON.stringify(entry.helper ?? null)) return false;
   }
@@ -424,7 +425,7 @@ export function isToolNode(s: ExtractedSymbol): boolean {
  * of its files. A language with no checker, and one whose checker cannot run in this repo, keeps
  * the edges of name-based resolution, and the note says so. Read before the layer is written, so no write waits on the tool.
  */
-async function toolEdges(repoDir: string, commit: string, plans: readonly FilePlan[], configs: ReadonlyMap<string, string>, attributes: GitAttributes): Promise<ToolEdges> {
+async function toolEdges(repoDir: string, commit: string, plans: readonly FilePlan[], configs: ReadonlyMap<string, string>, attributes: GitAttributes, copyPlaces: CopyPlaces): Promise<ToolEdges> {
   const present = new Set(plans.filter((p) => p.extraction !== null && p.lang !== null).map((p) => p.lang as SourceLanguage));
   const tools = new Map<LanguageTool, SourceLanguage[]>();
   for (const language of LANGUAGES) if (language.tool) tools.set(language.tool, [...(tools.get(language.tool) ?? []), language.name]);
@@ -441,19 +442,19 @@ async function toolEdges(repoDir: string, commit: string, plans: readonly FilePl
   for (const [tool, langs] of tools) {
     if (!langs.some((lang) => present.has(lang))) continue;
     // The copy of the tool, in the one find order; the layer records whose it was.
-    const found = findCopy(tool.copy, machinePlaces());
+    const found = findCopy(tool.copy, copyPlaces);
     if ("missing" in found) {
       actionable(`${langs.join(", ")}: ${tool.name} cannot run (${found.missing})${NAME_BASED_FALLBACK}`);
       // A tool that is missing is recorded too: once a copy is found, the layer is stale.
-      builtWith[tool.name] = builtWithEntry(tool, repoDir, [], found);
+      builtWith[tool.name] = builtWithEntry(tool, repoDir, [], found, copyPlaces);
       continue;
     }
     if (found.note !== undefined) actionable(`${langs.join(", ")}: ${tool.name}: ${found.note}`);
-    const opened = await tool.open(repoDir, found, loadParsers);
+    const opened = await tool.open(repoDir, found, loadParsers, copyPlaces);
     if ("unavailable" in opened) {
       actionable(`${langs.join(", ")}: ${tool.name} cannot run (${opened.unavailable})${NAME_BASED_FALLBACK}`);
       // A tool that could not run is recorded too: once it can, the layer is stale.
-      builtWith[tool.name] = builtWithEntry(tool, repoDir, [], found);
+      builtWith[tool.name] = builtWithEntry(tool, repoDir, [], found, copyPlaces);
       continue;
     }
     const mine = new Set(langs);
@@ -518,7 +519,7 @@ async function toolEdges(repoDir: string, commit: string, plans: readonly FilePl
       actionable(`${langs.join(", ")}: ${tool.name} failed (${(error instanceof Error ? error.message : String(error)).slice(0, MAX_ERROR_CHARS)})${NAME_BASED_FALLBACK}`);
       continue;
     } finally {
-      builtWith[tool.name] = builtWithEntry(tool, repoDir, places, found);
+      builtWith[tool.name] = builtWithEntry(tool, repoDir, places, found, copyPlaces);
     }
     if ("unavailable" in answered) {
       // Recorded above with the places it read: once it can run, the layer is stale.
@@ -856,18 +857,26 @@ export type BuildOptions = {
    * gets name-based.
    */
   strategy?: ResolutionStrategy;
+  /**
+   * The machine's places of the program that builds the graph: the PATH and state folder its language
+   * tools are found in and their helpers kept in, and its name, which its messages and the built-in
+   * tests area name. machinePlaces() when not given, as the code-graph command builds.
+   */
+  places?: CopyPlaces;
 };
 
 /**
  * Indexes the repo at `commit` into `layer`, replacing it in one step, unless the layer is
  * already at `commit`, built by this extractor by the strategy asked, and `force` is not set. A base
- * layer then re-checks every concept.
+ * layer then re-checks every concept. `options.places` (machinePlaces() when not given) are where the
+ * language tools are found and their helpers kept, and the program the build names itself as.
  */
 export async function buildLayer(db: Database, repoDir: string, commit: string, layer: string, options: BuildOptions = {}): Promise<BuildStats> {
   const { plans, readmes: readmeByDir, configs, parsed, reused, leftOut, attributes, treeFiles } = await planCommit(db, repoDir, commit);
   // Name-based, not DEFAULT_RESOLUTION_STRATEGY: a caller that names no strategy gets name-based resolution, so the edges-right check judges it on its own; the callers that read settings apply graph_resolution.
   const strategy = options.strategy ?? NAME_BASED;
-  const byTool = strategy === TYPE_BASED ? await toolEdges(repoDir, commit, plans, configs, attributes) : NO_TOOL_EDGES;
+  const places = options.places ?? machinePlaces();
+  const byTool = strategy === TYPE_BASED ? await toolEdges(repoDir, commit, plans, configs, attributes, places) : NO_TOOL_EDGES;
   const stats = db
     .transaction(() => {
       // Another process may have applied this very commit while this one parsed: keep its layer.
@@ -902,7 +911,7 @@ export async function buildLayer(db: Database, repoDir: string, commit: string, 
       const applied = applyLayer(db, layer, commit, byTool.plans ?? plans, readmeByDir, configs, leftOut, strategy, byTool, treeFiles);
       if (layer === BASE_LAYER) {
         recheckConcepts(db, { repoDir, commit });
-        recheckAreas(db, commit);
+        recheckAreas(db, commit, places.program);
       }
       return applied;
     })
