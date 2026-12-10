@@ -51,7 +51,7 @@ A call is external only on the same proof an edge needs. Its name, or the name i
 
 ## Why a call is unresolved
 
-Type-based resolution gives each unresolved call the reason the compiler's own facts give ([CODE_GRAPH.md, "The three states of a call site"](../../../../../docs/architecture/CODE_GRAPH.md#the-three-states-of-a-call-site)), read in [tool.ts](tool.ts) from a symbol's declarations and a receiver type's flags, never from the call's text:
+Type-based resolution gives each unresolved call the reason the compiler's own facts give ([CODE_GRAPH.md, "The three states of a call site"](../../../docs/CODE_GRAPH.md#the-three-states-of-a-call-site)), read in [tool.ts](tool.ts) from a symbol's declarations and a receiver type's flags, never from the call's text:
 
 | Reason | The compiler's fact |
 |---|---|
@@ -63,7 +63,7 @@ Type-based resolution gives each unresolved call the reason the compiler's own f
 | `outside-produced` | Every signature of the callee's type is declared outside the repo, and the callee is the result of a call or a `new` whose callee's declarations are all outside the repo, called in place (`gate(true)("x", fn)`) or through a name bound once to it, a `const` or a destructuring with no default (`const [n, setN] = counter(0); setN(1)`); or a parameter, never bound again and with no default, of an arrow function or a function expression written in place as an argument of such a call or `new` (`resolve` in `new Promise((resolve) => resolve(1))`). The producing call is handed no argument the compiler has no type for. Read in [produced.ts](produced.ts) from syntax and types alone. Not external: outside code can hand back a function the repo gave it at another call, as `bus.on("x", alpha); const [first] = bus.listeners("x"); first()` runs `alpha` |
 | `tool-error` | The compiler throws while it reads the callee's alias or the callee's values; or it gives the call no answer: it finds no call at the graph's place of that name, as when the file or the position is not found, or the call is one of two calls of one file that share a key |
 
-Every unresolved call the tool answers states a reason: its type holds no unresolved answer without one, and [unresolved-reasons.test.ts](../../../tests/unit/typescript/unresolved-reasons.test.ts) fails when a call is stored with none. The caller's own symbol named only because a function with no node is written in it, as the arrow of `const clock = options.now ?? (() => new Date()); clock()`, is no may edge candidate: it is the call's caller calling its own code ([CODE_GRAPH.md, "Granularity"](../../../../../docs/architecture/CODE_GRAPH.md#granularity)), so it is dropped before any rule's candidates become may edges, and counts in no "1 of N"; a call with no other candidate has no may edge. The caller is the nearest function or class around the call, as the graph names its caller, so a call in a function the graph names by its use keeps the candidate. The caller named by a real reference, as `visitAll(3, visitAll)` reaching `next(…)` inside `visitAll`, stays.
+Every unresolved call the tool answers states a reason: its type holds no unresolved answer without one, and [unresolved-reasons.test.ts](../../../tests/unit/typescript/unresolved-reasons.test.ts) fails when a call is stored with none. The caller's own symbol named only because a function with no node is written in it, as the arrow of `const clock = options.now ?? (() => new Date()); clock()`, is no may edge candidate: it is the call's caller calling its own code ([CODE_GRAPH.md, "Granularity"](../../../docs/CODE_GRAPH.md#granularity)), so it is dropped before any rule's candidates become may edges, and counts in no "1 of N"; a call with no other candidate has no may edge. The caller is the nearest function or class around the call, as the graph names its caller, so a call in a function the graph names by its use keeps the candidate. The caller named by a real reference, as `visitAll(3, visitAll)` reaching `next(…)` inside `visitAll`, stays.
 
 ## Installed packages the compiler could not find
 
@@ -80,7 +80,7 @@ On code-graph's own repo, whose tsconfig sets `types: ["bun"]`, a build with no 
 
 ## May edges
 
-Type-based resolution adds may edges ([CODE_GRAPH.md, "Edges on proof"](../../../../../docs/architecture/CODE_GRAPH.md#edges-on-proof)) beside the compiler's answers. Each rule is one file of [rules/](rules/), meeting the contract in [rules/contract.ts](rules/contract.ts) and listed in [rules/registry.ts](rules/registry.ts); [tool.ts](tool.ts) walks the registry, names no rule, and keeps the must edges its own. Adding a rule is one file there and one line in the registry. The "every call" pass runs in rounds to its least fixed point, as Python's does; the loop is the tool's own, since Python's reads Python's call sites. [rules.ts](rules.ts) beside the folder is the name-based reading, no may edge rule.
+Type-based resolution adds may edges ([CODE_GRAPH.md, "Edges on proof"](../../../docs/CODE_GRAPH.md#edges-on-proof)) beside the compiler's answers. Each rule is one file of [rules/](rules/), meeting the contract in [rules/contract.ts](rules/contract.ts) and listed in [rules/registry.ts](rules/registry.ts); [tool.ts](tool.ts) walks the registry, names no rule, and keeps the must edges its own. Adding a rule is one file there and one line in the registry. The "every call" pass runs in rounds to its least fixed point, as Python's does; the loop is the tool's own, since Python's reads Python's call sites. [rules.ts](rules.ts) beside the folder is the name-based reading, no may edge rule.
 
 ### What a value gives
 
@@ -156,7 +156,7 @@ Edge case: none is given for a parameter or a destructured name (the parameter a
 
 ## Which settings key a read names
 
-A static key read on the name a default or namespace import of a `.json` file binds, `pkg.a.b` or `pkg["a"]`, states a read of the key `a.b` of that file, when the scope rules above prove the name is that import; the build links it to the key ([CODE_GRAPH.md, "Settings keys"](../../../../../docs/architecture/CODE_GRAPH.md#settings-keys)). [settings-reads.test.ts](../../../tests/unit/settings-reads.test.ts) holds its cases.
+A static key read on the name a default or namespace import of a `.json` file binds, `pkg.a.b` or `pkg["a"]`, states a read of the key `a.b` of that file, when the scope rules above prove the name is that import; the build links it to the key ([CODE_GRAPH.md, "Settings keys"](../../../docs/CODE_GRAPH.md#settings-keys)). [settings-reads.test.ts](../../../tests/unit/settings-reads.test.ts) holds its cases.
 
 ## A string's value for SQL
 

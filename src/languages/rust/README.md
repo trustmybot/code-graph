@@ -47,7 +47,7 @@ The code graph's rules for the files GitHub Linguist's list and rules call Rust 
   - A tuple struct's name is its symbol, so `S(…)` resolves to the struct.
 - A name written as a call in a macro's input is a call when the symbol at it is a function or a method (a SCIP method descriptor, `name().`); it is then resolved, external or unresolved as above. Any other name there is dropped: a tuple struct or a variant is written the same way in a pattern, so neither is taken as a call there.
 - It is external when the symbol belongs to no package of the repo: the standard library, or a crate on disk.
-- A call of a local closure is the function's own code: resolved, with no edge ([CODE_GRAPH.md](../../../../../docs/architecture/CODE_GRAPH.md#the-three-states-of-a-call-site), "A call proven to run code of its own named symbol").
+- A call of a local closure is the function's own code: resolved, with no edge ([CODE_GRAPH.md](../../../docs/CODE_GRAPH.md#the-three-states-of-a-call-site), "A call proven to run code of its own named symbol").
   - Reason: a local bound once, by a `let` whose value is a closure written there, holds that closure and nothing else (The Rust Reference, "let statements", "Closure expressions"); the closure's code is part of the function it is written in.
   - Example: in `fn total(v: &[u32]) -> u32 { let at = |i: usize| v[i]; at(0) }`, `at(0)` is resolved, with no edge.
   - It holds only when all of these do: the callee is a plain name; the one symbol rust-analyzer gives at it is a local; the local is bound at one place, by a `let` with no `mut` and no `else`, whose pattern is that name alone and whose value is a closure expression; the `let` and the call are in the same function item, a call inside another closure of the function included; nothing assigns the local again; and rust-analyzer reports no error inside the call.
@@ -80,7 +80,7 @@ The coverage test compares the functions, calls and fields with Rust's own parse
 
 ## Why a call is unresolved
 
-Type-based resolution gives each unresolved call the reason rust-analyzer's own facts at the call give ([CODE_GRAPH.md, "The three states of a call site"](../../../../../docs/architecture/CODE_GRAPH.md#the-three-states-of-a-call-site)), read in [tool.ts](tool.ts) from the SCIP index and the errors `diagnostics` reports, never from the call's text:
+Type-based resolution gives each unresolved call the reason rust-analyzer's own facts at the call give ([CODE_GRAPH.md, "The three states of a call site"](../../../docs/CODE_GRAPH.md#the-three-states-of-a-call-site)), read in [tool.ts](tool.ts) from the SCIP index and the errors `diagnostics` reports, never from the call's text:
 
 | Reason | rust-analyzer's fact |
 |---|---|

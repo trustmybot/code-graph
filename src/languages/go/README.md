@@ -36,7 +36,7 @@ The helper is built once, the first time a Go repo is indexed, and every later g
 - It runs no code of the repo and downloads nothing: `GOPROXY=off`, `GOTOOLCHAIN=local`, `CGO_ENABLED=0`. A module is read from the module cache on disk, if it is there. A call into a module that is not there is unresolved.
 - A call is resolved when the declaration `go/types` names is in the repo, is a function, method, interface method, type, `var` or `const`, and is one node: the innermost node of that name in that file whose lines hold the declaration.
 - It is external when the declaration is outside the repo: a predeclared name, the standard library or a module on disk.
-- A call of a local variable that holds one function literal of the same function declaration is the function's own code: resolved, with no edge ([CODE_GRAPH.md](../../../../../docs/architecture/CODE_GRAPH.md#the-three-states-of-a-call-site), "A call proven to run code of its own named symbol").
+- A call of a local variable that holds one function literal of the same function declaration is the function's own code: resolved, with no edge ([CODE_GRAPH.md](../../../docs/CODE_GRAPH.md#the-three-states-of-a-call-site), "A call proven to run code of its own named symbol").
   - Reason: a variable declared in a function body is seen only inside that function ("Declarations and scope"), so the whole function declaration holds every place it gets a value. When it gets one value, a function literal, every call of it that runs code runs that literal, and the literal is part of the named symbol around it.
   - Example: in `func Span(xs []int) int { span := func(n int) int { return n * 2 }; …; total += span(x) … }`, `span(x)` is resolved, with no edge. So are both `visit` calls in `var visit func(d int) int; visit = func(d int) int { … return visit(d - 1) }; return visit(n)`.
   - It holds only when all of these do:
@@ -61,7 +61,7 @@ The coverage test compares the functions, calls and fields with Go's own parser,
 
 ## Why a call is unresolved
 
-Type-based resolution gives each unresolved call the reason `go/types`' own facts at the call give ([CODE_GRAPH.md, "The three states of a call site"](../../../../../docs/architecture/CODE_GRAPH.md#the-three-states-of-a-call-site)). The helper, [gotypes.go](gotypes.go), decides it and passes it in its answer; [tool.ts](tool.ts) stores it:
+Type-based resolution gives each unresolved call the reason `go/types`' own facts at the call give ([CODE_GRAPH.md, "The three states of a call site"](../../../docs/CODE_GRAPH.md#the-three-states-of-a-call-site)). The helper, [gotypes.go](gotypes.go), decides it and passes it in its answer; [tool.ts](tool.ts) stores it:
 
 | Reason | `go/types`' fact |
 |---|---|

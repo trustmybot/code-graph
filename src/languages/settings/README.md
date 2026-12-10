@@ -1,6 +1,6 @@
 # Settings files
 
-The code graph's rules for settings files: each key is a `setting` node, named by its path in the file, with its line and no value ([CODE_GRAPH.md, "Settings keys"](../../../../../docs/architecture/CODE_GRAPH.md#settings-keys)).
+The code graph's rules for settings files: each key is a `setting` node, named by its path in the file, with its line and no value ([CODE_GRAPH.md, "Settings keys"](../../../docs/CODE_GRAPH.md#settings-keys)).
 
 ## Layout
 
