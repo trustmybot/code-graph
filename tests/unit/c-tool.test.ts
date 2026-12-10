@@ -18,6 +18,7 @@ import { setEnv, restoreEnv } from "../lib/env.ts";
 setDefaultTimeout(30_000);
 
 const HAS_CLANGD = spawnSync("clangd", ["--version"]).status === 0;
+if (!HAS_CLANGD) console.warn("skipped: the tests of c-tool.test.ts that need clangd: none on PATH");
 
 let project: string;
 

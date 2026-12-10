@@ -507,6 +507,7 @@ describe("name-based resolution", () => {
 });
 
 const raFound = rustAnalyzerVersion() !== null;
+if (!raFound) console.warn("skipped: the tests of rust.test.ts that need rust-analyzer: none on PATH");
 
 describe("Rust's own parser", () => {
   test.skipIf(!raFound)("every function and closure rust-analyzer's parser finds is one function of the graph, and the graph has no other (skipped without rust-analyzer on PATH)", async () => {

@@ -29,6 +29,7 @@ const HAS_LIBCLANG = (() => {
   const probe = spawnSync("python3", ["-I", "-c", "import sys\nif sys.argv[1]: sys.path.insert(0, sys.argv[1])\nimport clang.cindex", cindex], { encoding: "utf8" });
   return probe.status === 0;
 })();
+if (!HAS_LIBCLANG) console.warn("skipped: the tests of c-family-fields.test.ts that need libclang: CODE_GRAPH_LIBCLANG and its Python binding are not set up");
 
 let parsers: Parsers;
 beforeAll(async () => {

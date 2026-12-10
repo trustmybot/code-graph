@@ -29,6 +29,7 @@ import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
 setDefaultTimeout(30_000);
 
 const HAS_GO = spawnSync("go", ["version"]).status === 0;
+if (!HAS_GO) console.warn("skipped: the tests of go-helper.test.ts that need go: none on PATH");
 const REAL_GO = spawnSync("sh", ["-c", "command -v go"], { encoding: "utf8" }).stdout.trim();
 const TOOL = goTypeChecker.name;
 const SOURCE = readFileSync(path.join(SRC, "languages", "go", "gotypes.go"));

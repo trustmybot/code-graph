@@ -14,6 +14,7 @@ import { goGroundTruth } from "../benchmark/go.ts";
 setDefaultTimeout(30_000);
 
 const goFound = spawnSync("go", ["version"], { encoding: "utf8" }).status === 0;
+if (!goFound) console.warn("skipped: the tests of go-fields.test.ts that need go: none on PATH");
 
 let parsers: Parsers;
 beforeAll(async () => {

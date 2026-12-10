@@ -28,6 +28,7 @@ import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
 setDefaultTimeout(30_000);
 
 const HAS_GO = spawnSync("go", ["version"]).status === 0;
+if (!HAS_GO) console.warn("skipped: the tests of go-unresolved-reasons.test.ts that need go: none on PATH");
 
 const lines = (...l: string[]): string => `${l.join("\n")}\n`;
 

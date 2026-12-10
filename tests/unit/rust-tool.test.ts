@@ -21,6 +21,7 @@ import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
 setDefaultTimeout(30_000);
 
 const HAS_RUST_ANALYZER = spawnSync("rust-analyzer", ["--version"]).status === 0;
+if (!HAS_RUST_ANALYZER) console.warn("skipped: the tests of rust-tool.test.ts that need rust-analyzer: none on PATH");
 
 let project: string;
 let cargoHome: string;

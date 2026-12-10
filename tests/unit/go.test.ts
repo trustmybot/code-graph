@@ -423,6 +423,7 @@ const SHAPES = lines(
 );
 
 const goFound = spawnSync("go", ["version"], { encoding: "utf8" }).status === 0;
+if (!goFound) console.warn("skipped: the tests of go.test.ts that need go: none on PATH");
 
 describe("Go's own parser", () => {
   test.skipIf(!goFound)("every function go/parser finds is one function of the graph, and the graph has no other (skipped without go on PATH)", async () => {

@@ -10,6 +10,8 @@ export const javaFound: boolean = spawnSync("java", ["-version"], { encoding: "u
 /** Whether this run must have a JDK: CODE_GRAPH_REQUIRE_JDK set to any non-empty value. */
 export const jdkRequired: boolean = (process.env.CODE_GRAPH_REQUIRE_JDK ?? "") !== "";
 
+if (!javaFound && !jdkRequired) console.warn("skipped: the tests that compare with javac: no JDK on PATH (`java -version` fails)");
+
 const MISSING = "CODE_GRAPH_REQUIRE_JDK is set but `java -version` fails: no JDK on PATH. Install a JDK, or unset CODE_GRAPH_REQUIRE_JDK to skip the javac tests.";
 
 /**

@@ -40,7 +40,9 @@ beforeAll(installPinnedTools);
 
 const HUMAN: Actor = { kind: "human" };
 const HAS_GO = spawnSync("go", ["version"]).status === 0;
+if (!HAS_GO) console.warn("skipped: the tests of type-based-stale.test.ts that need go: none on PATH");
 const HAS_CLANGD = spawnSync("clangd", ["--version"]).status === 0;
+if (!HAS_CLANGD) console.warn("skipped: the tests of type-based-stale.test.ts that need clangd: none on PATH");
 
 let project: string;
 let bin: string;

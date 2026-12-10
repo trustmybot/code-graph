@@ -19,6 +19,7 @@ import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
 setDefaultTimeout(30_000);
 
 const HAS_GO = spawnSync("go", ["version"]).status === 0;
+if (!HAS_GO) console.warn("skipped: the tests of go-no-module.test.ts that need go: none on PATH");
 
 let project: string;
 let modules: string;

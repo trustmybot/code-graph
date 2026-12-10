@@ -16,6 +16,7 @@ import { fileAnswer, rustAnalyzerVersion, rustGroundTruth } from "../benchmark/r
 setDefaultTimeout(30_000);
 
 const raFound = rustAnalyzerVersion() !== null;
+if (!raFound) console.warn("skipped: the tests of rust-fields.test.ts that need rust-analyzer: none on PATH");
 
 let parsers: Parsers;
 beforeAll(async () => {

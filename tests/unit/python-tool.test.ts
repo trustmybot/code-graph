@@ -40,6 +40,7 @@ let gitOnly: string;
 
 /** The Python on the PATH the tests were started with, if any: a test that needs a real one skips without it. */
 const REAL_PYTHON = pythonOn(process.env.PATH ?? "");
+if (REAL_PYTHON === null) console.warn("skipped: the tests of python-tool.test.ts that need Python: none on PATH");
 
 /** A program in the test's bin folder (or another), as a shell script. */
 function program(name: string, script: string, dir = bin): string {
