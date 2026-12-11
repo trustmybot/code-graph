@@ -107,6 +107,11 @@ export function symbolTerms(kind: NodeLabel, qualifiedName: string, relPath: str
   return `${splitWords(qualifiedName)} ${kind.replaceAll('_', ' ')} ${splitWords(basename(relPath))}`;
 }
 
+// The words of a symbol's signature, split as its name is, that symbols_fts indexes in a column of their own.
+export function signatureTerms(signature: string | null | undefined): string {
+  return splitWords(signature ?? '');
+}
+
 // The distinct non-stopword words of a body, for callers that rank on them.
 export function bodyTerms(text: string): string {
   const seen = new Set<string>();

@@ -247,14 +247,17 @@ const RRF_K = 60;
  * The full-text hits of symbols, files and directories, each table ranked by its own bm25, the three
  * lists merged by reciprocal rank fusion: bm25 scores of different tables are not comparable, so a
  * table with more rows would otherwise take every place. A tie keeps symbols, files, directories order.
+ * Symbols rank by their name and doc alone, the signature's column weighted 0, so a symbol matched only
+ * through its signature's words scores 0 and comes after every one matched by name or doc; such
+ * symbols are ordered among themselves by the bm25 of all columns.
  */
 function ftsHits(db: Database, layer: string, words: string[], joiner: "AND" | "OR", limit: number): Hit[] {
   const match = ftsQuery(words, joiner);
   const symbols = (
     db
       .query(
-        `SELECT ${SYMBOL_COLUMNS}, bm25(symbols_fts) AS rank FROM symbols_fts JOIN symbols s ON s.id = symbols_fts.symbol_id
-        WHERE symbols_fts MATCH ? AND symbols_fts.layer = ? ORDER BY rank LIMIT ?`,
+        `SELECT ${SYMBOL_COLUMNS}, bm25(symbols_fts, 0, 0, 1, 1, 0) AS rank FROM symbols_fts JOIN symbols s ON s.id = symbols_fts.symbol_id
+        WHERE symbols_fts MATCH ? AND symbols_fts.layer = ? ORDER BY rank, bm25(symbols_fts) LIMIT ?`,
       )
       .all(match, layer, limit) as (SymbolRow & { rank: number })[]
   )
