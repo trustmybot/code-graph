@@ -32,7 +32,7 @@ const SHOP = {
 };
 
 const BASE_TOOLS = ["code_graph_map", "code_graph_find", "code_graph_symbol", "code_graph_scope", "code_graph_stats"];
-const ALL_TOOLS = [...BASE_TOOLS, "code_graph_area_list", "code_graph_concept_list"];
+const ALL_TOOLS = [...BASE_TOOLS, "code_graph_area_list", "code_graph_edges", "code_graph_concept_list"];
 const TMB_ONLY_FIELDS = ["task_id", "feature", "role", "repo"];
 const ACTOR: Actor = { kind: "human" };
 
@@ -162,6 +162,47 @@ describe("the tool list", () => {
   });
 });
 
+describe("code_graph_edges", () => {
+  test("returns the file pairs from one area into another as JSON, and refuses an unknown area naming code_graph_area_list", async () => {
+    const repo = path.join(scratch, "shop");
+    const commit = gitRepo(repo, SHOP);
+    await index(repo);
+    const db = openGraphDb(repo);
+    try {
+      expect("area" in upsertArea(db, ACTOR, { name: "cart", purpose: "The cart.", include: ["src/cart.ts"], exclude: [] }, commit)).toBe(true);
+      expect("area" in upsertArea(db, ACTOR, { name: "billing", purpose: "Prices and tax.", include: ["src/shop.ts"], exclude: [] }, commit)).toBe(true);
+    } finally {
+      db.close();
+    }
+    const client = await connect(repo);
+    const schema = (await client.listTools()).tools.find((t) => t.name === "code_graph_edges")!.inputSchema;
+    expect(Object.keys(schema.properties ?? {})).toEqual(["from", "to", "kind", "limit", "offset"]);
+    expect(schema.additionalProperties).toBe(false);
+
+    const result = await call(client, "code_graph_edges", { from: "cart", to: "billing" });
+    expect(result.isError).toBeUndefined();
+    const answer = json(result) as { view: string; total: number; pairs: { source: string; target: string; count: number; samples: { caller: string; callee: string; kind: string }[] }[] };
+    expect(answer.view).toBe("pairs");
+    expect(answer.pairs).toMatchObject([{ source: "src/cart.ts", target: "src/shop.ts", count: 2 }]);
+    expect(answer.pairs[0]!.samples.map((s) => s.kind).sort()).toEqual(["call", "import"]);
+    expect(answer.pairs[0]!.samples).toContainEqual(expect.objectContaining({ caller: "checkout", callee: "total", kind: "call" }));
+    const imports = json(await call(client, "code_graph_edges", { from: "cart", to: "billing", kind: "import" })) as { pairs: { count: number }[] };
+    expect(imports.pairs).toMatchObject([{ count: 1 }]);
+
+    for (const [args, message] of [
+      [{ from: "nowhere" }, "no area nowhere in the code graph; the areas are tests, billing, cart; call code_graph_area_list to see each area with its files"],
+      [{ kind: "calls" }, "kind must be text matching /^(call|import)$/, got \"calls\""],
+      [{ limit: 101 }, "limit must be an integer from 1 to 100, got 101"],
+      [{ area: "cart" }, "code_graph_edges does not take area; allowed: from, to, kind, limit, offset"],
+    ] as const) {
+      const refused = await call(client, "code_graph_edges", args);
+      expect(refused.isError).toBe(true);
+      expect(texts(refused)[0]).toBe(message);
+    }
+    await client.close();
+  });
+});
+
 describe("each tool answers from the repo's graph", () => {
   let repo: string;
   let first: string;
@@ -277,6 +318,7 @@ describe("a graph that cannot answer as it stands", () => {
       ["code_graph_map", {}],
       ["code_graph_stats", {}],
       ["code_graph_area_list", {}],
+      ["code_graph_edges", {}],
       ["code_graph_concept_list", {}],
     ] as const) {
       const result = await call(client, name, args);

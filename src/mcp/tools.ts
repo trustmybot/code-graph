@@ -6,6 +6,10 @@ import type { Database } from "bun:sqlite";
 import { type GraphRead, statsLines, statsOf } from "../read/index.ts";
 import {
   type Area,
+  AREA_EDGE_KINDS,
+  areaEdges,
+  AREA_EDGES_LIMIT_MAX,
+  type AreaEdgeKind,
   areaFilter,
   type AreaFilters,
   BASE_LAYER,
@@ -114,6 +118,22 @@ const areasSchema: InputSchema = {
   additionalProperties: false,
 };
 
+/** The input schema's integers need a ceiling; no project has this many area pairs or file pairs. */
+const EDGES_OFFSET_MAX = 1_000_000;
+
+const edgesSchema: InputSchema = {
+  type: "object",
+  properties: {
+    from: { type: "string", description: "The area the edges leave.", pattern: NOT_BLANK },
+    to: { type: "string", description: "The area the edges enter.", pattern: NOT_BLANK },
+    kind: { type: "string", description: "Only calls or only imports; both when left out.", pattern: `^(${AREA_EDGE_KINDS.join("|")})$` },
+    limit: { type: "integer", description: "How many pairs or rows to return.", minimum: 1, maximum: AREA_EDGES_LIMIT_MAX },
+    offset: { type: "integer", description: "How many pairs or rows to skip.", minimum: 0, maximum: EDGES_OFFSET_MAX },
+  },
+  required: [],
+  additionalProperties: false,
+};
+
 const conceptsSchema: InputSchema = {
   type: "object",
   properties: {
@@ -189,6 +209,21 @@ export const TOOLS = {
     answer: ({ db }, input) => {
       const { unplaced = 50 } = validateInput<{ unplaced?: number }>("code_graph_area_list", areasSchema, input);
       return { json: { areas: listAreas(db).map(areaAnswer), unplaced: unplacedFiles(db, BASE_LAYER, unplaced) } };
+    },
+  },
+  code_graph_edges: {
+    description:
+      "List the resolved calls and imports from one area into another, to check the project's layering against its design. With from and to: the file pairs between them, each with its count and sample edges. With only from or only to: the edge counts to or from each other area, files in no area as null. With neither: the counts between every pair of areas. Edges inside one area are left out of counts. Use it instead of a linter run to see which parts depend on which. Returns JSON: the pairs or rows, most first, paged by limit and offset, with their totals.",
+    inputSchema: edgesSchema,
+    listedWhen: (db) => listAreas(db).some((area) => !area.builtin),
+    answer: ({ db }, input) => {
+      const { from, to, kind, limit, offset } = validateInput<{ from?: string; to?: string; kind?: AreaEdgeKind; limit?: number; offset?: number }>("code_graph_edges", edgesSchema, input);
+      try {
+        return { json: areaEdges(db, BASE_LAYER, { from, to, kind, limit, offset }) };
+      } catch (error) {
+        if (error instanceof UnknownAreaError) throw new InputError(`${error.message}; call code_graph_area_list to see each area with its files`);
+        throw error;
+      }
     },
   },
   code_graph_concept_list: {
