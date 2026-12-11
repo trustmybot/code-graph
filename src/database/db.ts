@@ -570,7 +570,8 @@ const SCHEMA_26_TO_27 = ["UPDATE layers SET extractor = 0"];
  * `makes_objects`, 1 on a class (ExtractedSymbol.makesObjects), and `constructs`, 1 on a class's
  * constructor (ExtractedSymbol.constructs), which the dead-code listing judges by. A layer built
  * before it holds 0 in both, which would read as no class and no constructor: every layer is marked as
- * built by an older extractor, so the next read rebuilds it and fills the columns.
+ * built by an older extractor, which the dead-code listing refuses, and a build (`code-graph index`)
+ * rebuilds it and fills the columns.
  */
 const SCHEMA_27_TO_28_COLUMNS = ["ALTER TABLE symbols ADD COLUMN makes_objects INTEGER NOT NULL DEFAULT 0", "ALTER TABLE symbols ADD COLUMN constructs INTEGER NOT NULL DEFAULT 0"];
 const SCHEMA_27_TO_28 = ["UPDATE layers SET extractor = 0"];

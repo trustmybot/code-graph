@@ -37,6 +37,7 @@ import {
   scope,
   symbolAreaFilter,
   TESTS_AREA,
+  OlderExtractorError,
   UnknownAreaError,
   unplacedFiles,
   UNRESOLVED_CALL_REASONS,
@@ -311,7 +312,12 @@ export const TOOLS = {
         limit?: number;
         offset?: number;
       }>("code_graph_dead", deadSchema, input);
-      return { json: deadCode(db, BASE_LAYER, { category, kind, filter: filterFor(db, area, skip_areas), limit, offset }) };
+      try {
+        return { json: deadCode(db, BASE_LAYER, { category, kind, filter: filterFor(db, area, skip_areas), limit, offset }) };
+      } catch (error) {
+        if (error instanceof OlderExtractorError) throw new InputError(error.message);
+        throw error;
+      }
     },
   },
   code_graph_area_list: {

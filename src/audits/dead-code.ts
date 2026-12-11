@@ -7,6 +7,8 @@
 // class, and what is a class's constructor, is what the language's own declaration says, as its
 // extractor marks it: a construction names the class, so a use of the class is a use of its constructor.
 import type { Database } from "bun:sqlite";
+import { EXTRACTOR_VERSION } from "../build.ts";
+import { layerRow } from "../database/index.ts";
 import { areasOfSymbols } from "../knowledge/index.ts";
 import { NODE_LABELS } from "../languages/index.ts";
 import { type AreaFilters, CALL_EDGES, isTestFile, mayEdgesInto, namedSymbolsOfKinds, type DeclaredSymbolRow, type RefInto, refsInto, type SymbolRow, type TableRef, tableRefs, tablesOf, testCodeOf } from "../lookups.ts";
@@ -48,6 +50,20 @@ export type DeadCodeAnswer = {
   /** The rows of the asked lists after this page. */
   more: number;
 };
+
+/**
+ * A layer built by an extractor older than this one: its classes and constructors (the symbols'
+ * columns `makes_objects` and `constructs`) may be unstored, which would list every constructor as
+ * unused and judge no class, so the listing refuses it until a build rebuilds the layer.
+ */
+export class OlderExtractorError extends Error {
+  constructor(
+    readonly layer: string,
+    readonly extractor: number,
+  ) {
+    super(`the code graph's layer ${layer} was built by an older extractor (${extractor}, now ${EXTRACTOR_VERSION}), so the dead-code listing would be wrong; \`code-graph index\` rebuilds it`);
+  }
+}
 
 /** A row and what the area filter judges it by. */
 type Listed = { row: DeadCodeRow; keptBy: { path: string; qualifiedName: string }[] };
@@ -173,8 +189,11 @@ function surestFirst(a: DeadCodeRow, b: DeadCodeRow): number {
  * (`unused`), those only test code calls (`test-only`), exported ones only their own file uses
  * (`file-local`), and tables production code reads but no production code writes
  * (`unwritten-table`). Each row counts the unresolved calls of its name, shown and never filtered.
+ * A layer built by an older extractor throws OlderExtractorError.
  */
 export function deadCode(db: Database, layer: string, options: DeadCodeOptions = {}): DeadCodeAnswer {
+  const built = layerRow(db, layer);
+  if (built !== null && built.extractor < EXTRACTOR_VERSION) throw new OlderExtractorError(layer, built.extractor);
   const limit = Math.min(Math.max(options.limit ?? DEAD_CODE_LIMIT, 1), DEAD_CODE_LIMIT_MAX);
   const offset = Math.max(options.offset ?? 0, 0);
   const unresolved = unresolvedByName(db, layer);

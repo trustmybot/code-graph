@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Actor } from "../../src/actor.ts";
 import { runCli } from "../../src/cli/run.ts";
-import { BASE_LAYER, buildLayer, deadCode, type DeadCodeAnswer, type DeadCodeRow, EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, layerRow, lookupSymbol, openGraphDb, openGraphDbReadOnly, upsertArea } from "../../src/index.ts";
+import { BASE_LAYER, buildLayer, deadCode, type DeadCodeAnswer, type DeadCodeRow, EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, layerRow, lookupSymbol, OlderExtractorError, openGraphDb, openGraphDbReadOnly, upsertArea } from "../../src/index.ts";
 import { createServer } from "../../src/mcp/index.ts";
 import { tablesOf } from "../../src/lookups.ts";
 import { gitRepo } from "../lib/project.ts";
@@ -366,8 +366,9 @@ describe("classes, constructors and the catalog", () => {
     try {
       expect(GRAPH_SCHEMA_VERSION).toBe(28);
       expect(upgraded.query("SELECT name FROM pragma_table_info('symbols') WHERE name IN ('makes_objects', 'constructs') ORDER BY name").all()).toEqual([{ name: "constructs" }, { name: "makes_objects" }]);
-      // Marked as built by an older extractor: the next read at the same commit rebuilds it and fills the columns.
+      // Marked as built by an older extractor, which the listing refuses; a build at the same commit fills the columns.
       expect(layerRow(upgraded, BASE_LAYER)).toMatchObject({ commit_sha: sha, extractor: 0 });
+      expect(() => deadCode(upgraded, BASE_LAYER)).toThrow(OlderExtractorError);
       await buildLayer(upgraded, langRepo, sha, BASE_LAYER, { strategy: "name-based" });
       expect(layerRow(upgraded, BASE_LAYER)).toMatchObject({ extractor: EXTRACTOR_VERSION });
       expect(upgraded.query("SELECT count(*) AS n FROM symbols WHERE layer = ? AND constructs = 1").get(BASE_LAYER)).toEqual({ n: 8 });
@@ -375,6 +376,47 @@ describe("classes, constructors and the catalog", () => {
       upgraded.close();
     }
     expect(names(langDead().rows)).not.toContain("Shop.constructor");
+  });
+
+  test("a layer built by an older extractor is refused by the query, `code-graph dead` and code_graph_dead, naming `code-graph index`; once rebuilt it answers", async () => {
+    const before = langDead();
+    const db = openGraphDb(langRepo);
+    const sha = layerRow(db, BASE_LAYER)!.commit_sha;
+    db.run("UPDATE layers SET extractor = ? WHERE layer = ?", [EXTRACTOR_VERSION - 1, BASE_LAYER]);
+    db.close();
+
+    expect(() => langDead()).toThrow(OlderExtractorError);
+    expect(() => langDead()).toThrow("built by an older extractor");
+    expect(() => langDead()).toThrow("`code-graph index` rebuilds it");
+
+    const out: string[] = [];
+    const err: string[] = [];
+    expect(await runCli(["dead"], { out: (t) => out.push(t), err: (t) => err.push(t), cwd: langRepo })).toBe(1);
+    expect(err.join("\n")).toContain("built by an older extractor");
+    expect(err.join("\n")).toContain("`code-graph index` rebuilds it");
+    expect(out.join("\n")).not.toContain("Totals:");
+
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await createServer(langRepo).connect(serverSide);
+    const client = new Client({ name: "test", version: "0.0.0" });
+    await client.connect(clientSide);
+    try {
+      const result = (await client.callTool({ name: "code_graph_dead", arguments: {} })) as CallToolResult;
+      expect(result.isError).toBe(true);
+      const message = result.content[0]?.type === "text" ? result.content[0].text : "";
+      expect(message).toContain("built by an older extractor");
+      expect(message).toContain("`code-graph index`");
+    } finally {
+      await client.close();
+    }
+
+    const rebuild = openGraphDb(langRepo);
+    try {
+      await buildLayer(rebuild, langRepo, sha, BASE_LAYER, { strategy: "name-based" });
+    } finally {
+      rebuild.close();
+    }
+    expect(langDead()).toEqual(before);
   });
 
   test("unwritten-table never lists SQLite's own catalog: a sqlite_ table, whatever its case, or a pragma_ function", () => {
