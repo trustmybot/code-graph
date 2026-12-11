@@ -28,5 +28,19 @@ export { CALL_EDGES, type CalleeRow, type CallCounts, type CallsTo, type CallsTo
 export { layerNotRead, notReadLines, notReadNote, type NotReadNote, notReadSummary } from "./not-read.ts";
 export type { CallState } from "./resolve.ts";
 export { UNTRUSTED_NOTE } from "./summary.ts";
+export {
+  AREA_EDGE_KINDS,
+  AREA_EDGE_SAMPLES,
+  type AreaEdgeCount,
+  type AreaEdgeKind,
+  type AreaEdges,
+  areaEdges,
+  AREA_EDGES_LIMIT,
+  AREA_EDGES_LIMIT_MAX,
+  type AreaEdgeSample,
+  type AreaEdgesOptions,
+  type AreaFilePair,
+  type AreaPairCount,
+} from "./audits/area-edges.ts";
 export { baseLanguages, type InstallOptions, installsOff, installTool, missingTools, toolLine, type ToolRow, toolRows } from "./tooling/index.ts";
 export { DEFAULT_RESOLUTION_STRATEGY, RESOLUTION_STRATEGIES, type ResolutionStrategy, TYPE_BASED } from "./database/index.ts";
