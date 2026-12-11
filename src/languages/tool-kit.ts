@@ -16,7 +16,10 @@ export const TOOLS_FOLDER = "tools";
 /** The program's tools folder in a state folder. */
 export const toolsFolder = (stateDir: string): string => path.join(stateDir, TOOLS_FOLDER);
 
-/** The machine's places now: its PATH and the state folder of the program `program`. */
+/**
+ * The machine's places now: its PATH and the state folder of the program `program`
+ * (programStateDir: STATE_DIR_ENV moves it only for the code-graph command, never another program's).
+ */
 export function machinePlaces(env: NodeJS.ProcessEnv = process.env, program: string = PROGRAM_NAME): CopyPlaces {
   return { searchPath: env.PATH ?? "", stateDir: programStateDir(program, env), program };
 }

@@ -146,3 +146,43 @@ test("a build given no places reads the machine's, names the code-graph command 
   expect(stillBuiltWith(project, built)).toBe(true);
   expect(stillBuiltWith(project, built, machinePlaces())).toBe(true);
 });
+
+test("STATE_DIR_ENV moves only the code-graph command's state folder: another program's is its own folder under XDG_STATE_HOME", () => {
+  const xdg = path.join(scratch, "xdg");
+  const env = { PATH: embedderBin, HOME: scratch, XDG_STATE_HOME: xdg, [STATE_DIR_ENV]: machineState };
+  expect(programStateDir("tmb", env, "linux")).toBe(path.join(xdg, "tmb"));
+  expect(machinePlaces(env, "tmb")).toEqual({ searchPath: embedderBin, stateDir: path.join(xdg, "tmb"), program: "tmb" });
+  // With no XDG_STATE_HOME, under ~/.local/state; on Windows, under LOCALAPPDATA.
+  expect(programStateDir("tmb", { HOME: scratch, [STATE_DIR_ENV]: machineState }, "linux")).toBe(path.join(scratch, ".local", "state", "tmb"));
+  expect(programStateDir("tmb", { HOME: scratch, LOCALAPPDATA: path.join(scratch, "local"), [STATE_DIR_ENV]: machineState }, "win32")).toBe(path.join(scratch, "local", "tmb"));
+  // The code-graph command, by default or by name, still reads the variable.
+  expect(programStateDir(undefined, env, "linux")).toBe(machineState);
+  expect(programStateDir(PROGRAM_NAME, env, "linux")).toBe(machineState);
+  expect(machinePlaces(env)).toEqual({ searchPath: embedderBin, stateDir: machineState, program: PROGRAM_NAME });
+  // Unset, the code-graph command's folder is its own under XDG_STATE_HOME too.
+  expect(programStateDir(undefined, { HOME: scratch, XDG_STATE_HOME: xdg }, "linux")).toBe(path.join(xdg, PROGRAM_NAME));
+});
+
+test("with STATE_DIR_ENV set, a build given an embedding program's machine places keeps tool state only in that program's folder", async () => {
+  expect(process.env[STATE_DIR_ENV]).toBe(machineState);
+  stubGo(embedderBin);
+  const xdg = path.join(scratch, "xdg");
+  const places = machinePlaces({ PATH: embedderBin, HOME: scratch, XDG_STATE_HOME: xdg, [STATE_DIR_ENV]: machineState }, "acme");
+  expect(places.stateDir).toBe(path.join(xdg, "acme"));
+  const { built, record } = await build({ places });
+  const key = record[goTypeChecker.name]!.helper?.key;
+  expect(key).toBeString();
+  const helpers = filesUnder(places.stateDir);
+  expect(helpers.length).toBe(1);
+  expect(helpers[0]!.startsWith(path.join(path.basename(toolsFolder(places.stateDir)), HELPER, key!))).toBe(true);
+  expect(filesUnder(machineState)).toEqual([]);
+  expect(stillBuiltWith(project, built, places)).toBe(true);
+  // A tool setting in the variable's folder is not read for these places; one in theirs is.
+  const other = path.join(scratch, "other-bin");
+  mkdirSync(other);
+  const setting = JSON.stringify({ paths: { go: stubGo(other) } });
+  writeFileSync(path.join(machineState, TOOL_PATHS_FILE), setting);
+  expect(stillBuiltWith(project, built, places)).toBe(true);
+  writeFileSync(path.join(places.stateDir, TOOL_PATHS_FILE), setting);
+  expect(stillBuiltWith(project, built, places)).toBe(false);
+});
