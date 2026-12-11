@@ -236,34 +236,95 @@ function hitKey(hit: Hit): string {
   return hit.kind === "symbol" ? `s:${hit.path}#${hit.qualifiedName}` : `${hit.kind}:${hit.path}`;
 }
 
-function ftsHits(db: Database, layer: string, words: string[], joiner: "AND" | "OR", limit: number): { hit: Hit; rank: number }[] {
+/**
+ * The constant of reciprocal rank fusion (Cormack, Clarke and Büttcher, 2009), used as the paper gives
+ * it: a hit's score is 1 / (RRF_K + its rank in its own table's list), so the top of each list counts
+ * alike whatever the table's bm25 scale.
+ */
+const RRF_K = 60;
+
+/**
+ * The full-text hits of symbols, files and directories, each table ranked by its own bm25, the three
+ * lists merged by reciprocal rank fusion: bm25 scores of different tables are not comparable, so a
+ * table with more rows would otherwise take every place. A tie keeps symbols, files, directories order.
+ */
+function ftsHits(db: Database, layer: string, words: string[], joiner: "AND" | "OR", limit: number): Hit[] {
   const match = ftsQuery(words, joiner);
-  const out: { hit: Hit; rank: number }[] = [];
-  const symbols = db
-    .query(
-      `SELECT ${SYMBOL_COLUMNS}, bm25(symbols_fts) AS rank FROM symbols_fts JOIN symbols s ON s.id = symbols_fts.symbol_id
+  const symbols = (
+    db
+      .query(
+        `SELECT ${SYMBOL_COLUMNS}, bm25(symbols_fts) AS rank FROM symbols_fts JOIN symbols s ON s.id = symbols_fts.symbol_id
         WHERE symbols_fts MATCH ? AND symbols_fts.layer = ? ORDER BY rank LIMIT ?`,
-    )
-    .all(match, layer, limit) as (SymbolRow & { rank: number })[];
-  for (const row of symbols) {
-    if (row.kind === NODE_LABELS.file) continue;
-    out.push({ hit: symbolHit(row), rank: row.rank });
-  }
-  const files = db
-    .query(
-      `SELECT f.path, f.summary, f.lane, bm25(files_fts) AS rank FROM files_fts JOIN files f ON f.layer = files_fts.layer AND f.path = files_fts.path
+      )
+      .all(match, layer, limit) as (SymbolRow & { rank: number })[]
+  )
+    .filter((row) => row.kind !== NODE_LABELS.file)
+    .map(symbolHit);
+  const files = (
+    db
+      .query(
+        `SELECT f.path, f.summary, f.lane, bm25(files_fts) AS rank FROM files_fts JOIN files f ON f.layer = files_fts.layer AND f.path = files_fts.path
         WHERE files_fts MATCH ? AND files_fts.layer = ? ORDER BY rank LIMIT ?`,
-    )
-    .all(match, layer, limit) as { path: string; summary: string; lane: string; rank: number }[];
-  for (const row of files) out.push({ hit: { kind: "file", path: row.path, summary: row.summary, lane: row.lane }, rank: row.rank });
-  const dirs = db
-    .query(
-      `SELECT d.path, d.summary, bm25(dirs_fts) AS rank FROM dirs_fts JOIN dirs d ON d.layer = dirs_fts.layer AND d.path = dirs_fts.path
+      )
+      .all(match, layer, limit) as { path: string; summary: string; lane: string; rank: number }[]
+  ).map((row): Hit => ({ kind: "file", path: row.path, summary: row.summary, lane: row.lane }));
+  const dirs = (
+    db
+      .query(
+        `SELECT d.path, d.summary, bm25(dirs_fts) AS rank FROM dirs_fts JOIN dirs d ON d.layer = dirs_fts.layer AND d.path = dirs_fts.path
         WHERE dirs_fts MATCH ? AND dirs_fts.layer = ? ORDER BY rank LIMIT ?`,
-    )
-    .all(match, layer, limit) as { path: string; summary: string; rank: number }[];
-  for (const row of dirs) out.push({ hit: { kind: "dir", path: row.path, summary: row.summary }, rank: row.rank });
-  return out.sort((a, b) => a.rank - b.rank);
+      )
+      .all(match, layer, limit) as { path: string; summary: string; rank: number }[]
+  ).map((row): Hit => ({ kind: "dir", path: row.path, summary: row.summary }));
+  return fuseRanks([symbols, files, dirs]);
+}
+
+/** Lists each ranked best first, merged by reciprocal rank fusion; a stable sort keeps the lists' order on a tie. */
+function fuseRanks(lists: readonly Hit[][]): Hit[] {
+  const scored = lists.flatMap((list) => list.map((hit, i) => ({ hit, score: 1 / (RRF_K + i + 1) })));
+  return scored.sort((a, b) => b.score - a.score).map(({ hit }) => hit);
+}
+
+/** `text` with `\`, `%` and `_` escaped for a LIKE pattern with ESCAPE '\'. */
+function likeEscaped(text: string): string {
+  return text.replace(/[\\%_]/g, "\\$&");
+}
+
+type PathEndRow<T extends "files" | "dirs"> = T extends "files" ? { path: string; summary: string; lane: string } : { path: string; summary: string };
+
+/**
+ * The first `max` rows of `table`, by path, whose path equals `end` or ends with it after a folder boundary,
+ * case ignored: `CODE_GRAPH.md` and `architecture/CODE_GRAPH.md` match `docs/architecture/CODE_GRAPH.md`,
+ * `GRAPH.md` does not. With `kept`, the first `max` such rows it keeps, so rows it drops never use up the cap.
+ * One query, so a name thousands of files share costs no more than a rare one.
+ */
+function rowsEndingWith<T extends "files" | "dirs">(
+  db: Database,
+  layer: string,
+  table: T,
+  end: string,
+  max: number,
+  kept: ((row: PathEndRow<T>) => boolean) | null = null,
+): PathEndRow<T>[] {
+  if (end === "" || end === ".") return [];
+  const wanted = end.toLowerCase();
+  // LIKE ignores case for ASCII only, so the boundary and the case are checked here too.
+  const endsAtBoundary = (row: PathEndRow<T>) => {
+    const lower = row.path.toLowerCase();
+    return lower === wanted || lower.endsWith(`/${wanted}`);
+  };
+  const columns = table === "files" ? "path, summary, lane" : "path, summary";
+  const statement = db.query(`SELECT ${columns} FROM ${table} WHERE layer = ? AND (path = ? COLLATE NOCASE OR path LIKE ? ESCAPE '\\') ORDER BY path LIMIT ?`);
+  const pattern = `%/${likeEscaped(end)}`;
+  if (kept === null) return (statement.all(layer, end, pattern, max) as PathEndRow<T>[]).filter(endsAtBoundary);
+  // A filter may drop any number of rows, so the rows are read in order, unlimited (-1), until `max` pass it.
+  const rows: PathEndRow<T>[] = [];
+  for (const row of statement.iterate(layer, end, pattern, -1) as IterableIterator<PathEndRow<T>>) {
+    if (!endsAtBoundary(row) || !kept(row)) continue;
+    rows.push(row);
+    if (rows.length >= max) break;
+  }
+  return rows;
 }
 
 /**
@@ -299,7 +360,11 @@ function settingsAfterCode(hits: readonly Hit[]): Hit[] {
   return hits.map((hit) => (hit.kind === "symbol" ? reordered[next++]! : hit));
 }
 
-/** Where X lives: exact names and paths first, then a full-text match over symbols, files and directory summaries; settings keys after code symbols. */
+/**
+ * Where X lives: exact matches first (symbols by name, then files, then directories whose path equals
+ * the query or ends with it at a folder boundary, case ignored, each by path), then a full-text match
+ * over symbols, files and directory summaries merged by reciprocal rank fusion; settings keys after code symbols.
+ */
 export function find(db: Database, layer: string, query: string, k = 10, filter: AreaFilters | null = null): Hit[] {
   const limit = Math.min(Math.max(k, 1), FIND_MAX);
   // A filter drops hits after ranking, so it ranks more of them to fill the list.
@@ -315,8 +380,13 @@ export function find(db: Database, layer: string, query: string, k = 10, filter:
   };
   const trimmed = query.trim();
   for (const row of symbolsNamed(db, layer, trimmed)) add(symbolHit(row));
-  const file = fileRow(db, layer, trimmed.replace(/^\.\//, ""));
-  if (file) add({ kind: "file", ...file });
+  const pathEnd = trimmed.replace(/^\.\//, "");
+  // Capped at the candidates ranked, as the full-text lists are: the list keeps at most `limit` of them.
+  // The filter applies before the cap, so an area's files that sort after other areas' still fill the list.
+  const keptFile = filter === null ? null : (row: PathEndRow<"files">) => keptByAreas(filter, { kind: "file", ...row });
+  const keptDir = filter === null ? null : (row: PathEndRow<"dirs">) => keptByAreas(filter, { kind: "dir", ...row });
+  for (const row of rowsEndingWith(db, layer, "files", pathEnd, ranked, keptFile)) add({ kind: "file", ...row });
+  for (const row of rowsEndingWith(db, layer, "dirs", pathEnd.replace(/\/+$/, ""), ranked, keptDir)) add({ kind: "dir", ...row });
   const words = queryWords(trimmed);
   if (words.length > 0) {
     let found = ftsHits(db, layer, words, "AND", ranked);
@@ -324,7 +394,7 @@ export function find(db: Database, layer: string, query: string, k = 10, filter:
       const more = ftsHits(db, layer, words, "OR", ranked);
       found = [...found, ...more];
     }
-    for (const { hit } of found) add(hit);
+    for (const hit of found) add(hit);
   }
   // Ordered before the cut, so settings never crowd a code symbol out of the list.
   const hits = settingsAfterCode(candidates).slice(0, limit);

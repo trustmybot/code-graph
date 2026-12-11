@@ -10,6 +10,9 @@ const REF_USAGE = "  --ref <ref>    the commit to compare the graph to; default 
 
 export const FIND_USAGE = `Usage: ${PROGRAM} find <query>
   Find where a symbol, file or topic lives in the code.
+  Exact matches come first: a symbol by name, then a file or folder whose name or
+  path end equals the query, case ignored (CODE_GRAPH.md matches docs/CODE_GRAPH.md).
+  Word matches from symbols, files and folders follow, merged by rank.
 ${REF_USAGE}
 ${COMMON_USAGE}`;
 

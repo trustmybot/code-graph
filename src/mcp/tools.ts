@@ -136,7 +136,7 @@ export const TOOLS = {
   },
   code_graph_find: {
     description:
-      "Find where something lives: a symbol by name, a file by path, or words in names, docs and summaries. Use it instead of searching files when you know a name or a topic. Returns JSON: ranked hits with kind, path and line, or, with no hit, the nearest names and what the graph did not read.",
+      "Find where something lives: a symbol by name, a file or folder by its name or the end of its path (case ignored), or words in names, docs and summaries. Exact matches come first; word matches from symbols, files and folders are merged by rank, so files are not crowded out by symbols. Use it instead of searching files when you know a name or a topic. Returns JSON: ranked hits with kind, path and line, or, with no hit, the nearest names and what the graph did not read.",
     inputSchema: findSchema,
     answer: ({ db }, input) => {
       const { query, k, area, skip_areas } = validateInput<{ query: string; k?: number; area?: string; skip_areas?: string[] }>("code_graph_find", findSchema, input);
