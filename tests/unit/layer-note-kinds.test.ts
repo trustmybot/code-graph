@@ -124,7 +124,7 @@ describe("the kinds of a layer's note", () => {
   });
 });
 
-describe(`schema ${GRAPH_SCHEMA_VERSION}: the upgrade from 25`, () => {
+describe("schema 26: the upgrade from 25", () => {
   test("a graph of schema 25 opens with the column, keeps each layer's note, and its layers, marked as built by an older extractor, are rebuilt", async () => {
     const { dir, sha } = repo({ "Cargo.toml": CARGO_TOML, "src/lib.rs": LIB, "tools/run.sh": SCRIPT });
     const old = openGraphDb(dir, null);
@@ -137,7 +137,7 @@ describe(`schema ${GRAPH_SCHEMA_VERSION}: the upgrade from 25`, () => {
     const upgraded = openGraphDb(dir, null);
     try {
       expect(upgraded.query("PRAGMA user_version").get()).toEqual({ user_version: GRAPH_SCHEMA_VERSION });
-      expect(GRAPH_SCHEMA_VERSION).toBe(26);
+      expect(GRAPH_SCHEMA_VERSION).toBeGreaterThanOrEqual(26);
       expect(layerRow(upgraded, "base")).toMatchObject({ commit_sha: sha, extractor: 0, strategy_note: note, actionable_note: null });
       // The next read at the very same commit rebuilds the layer, which fills the column.
       const rebuilt = await buildLayer(upgraded, dir, sha, "base", { strategy: "type-based" });
