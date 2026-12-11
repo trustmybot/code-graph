@@ -28,12 +28,14 @@ const COMMANDS: Record<string, Command> = {
   mcp: { run: mcpCommand, usage: MCP_USAGE, summary: "serve the graph as read-only MCP tools over stdio" },
 };
 
+const NAME_WIDTH = Math.max(...Object.keys(COMMANDS).map((name) => name.length));
+
 export const USAGE = `Usage: ${PROGRAM} <command> [options]
   Build a git repo's code graph and look things up in it. The graph lives in <repo>/.code-graph/.
 
 Commands:
 ${Object.entries(COMMANDS)
-  .map(([name, command]) => `  ${name.padEnd(8)} ${command.summary}`)
+  .map(([name, command]) => `  ${name.padEnd(NAME_WIDTH)}  ${command.summary}`)
   .join("\n")}
 
 Every command takes --repo <dir> and --help, and every one but mcp --json. Run \`${PROGRAM} <command> --help\` for its options.`;

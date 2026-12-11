@@ -85,7 +85,7 @@ afterAll(() => {
 });
 
 describe("the tool list", () => {
-  test("names the server code-graph with package.json's version, and lists the five base tools with their schemas and read-only annotations", async () => {
+  test("names the server code-graph with package.json's version, and lists the base tools with their schemas and read-only annotations", async () => {
     const repo = path.join(scratch, "shop");
     gitRepo(repo, SHOP);
     await index(repo);
@@ -153,7 +153,7 @@ describe("the tool list", () => {
     await client.close();
   });
 
-  test("with no graph yet, lists the five base tools", async () => {
+  test("with no graph yet, lists the base tools", async () => {
     const repo = path.join(scratch, "shop");
     gitRepo(repo, SHOP);
     const client = await connect(repo);

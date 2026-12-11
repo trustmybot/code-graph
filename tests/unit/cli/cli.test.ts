@@ -382,6 +382,19 @@ describe("usage errors exit 2", () => {
     }
     expect((await cg(["--help"])).out).toContain("Commands:");
   });
+
+  test("--help lists every command in one name column, each summary at least two spaces after the longest name", async () => {
+    const help = (await cg(["--help"])).out;
+    const listed = help.slice(help.indexOf("Commands:\n") + "Commands:\n".length, help.indexOf("\n\n", help.indexOf("Commands:"))).split("\n");
+    const rows = listed.map((line) => /^  (\S+)( +)(\S.*)$/.exec(line)!);
+    expect(rows.map((row) => row[1])).toEqual(["index", "find", "symbol", "scope", "map", "stats", "edges", "unresolved", "duplicates", "dead", "tools", "mcp"]);
+    const summaryColumns = new Set(rows.map((row) => 2 + row[1]!.length + row[2]!.length));
+    expect(summaryColumns.size).toBe(1);
+    const longest = Math.max(...rows.map((row) => row[1]!.length));
+    expect([...summaryColumns][0]).toBe(2 + longest + 2);
+    expect(listed.some((line) => line.startsWith("  duplicates  list symbols that look like copies"))).toBe(true);
+    expect(listed.some((line) => line.startsWith("  unresolved  list the calls the graph could not resolve"))).toBe(true);
+  });
 });
 
 describe("code-graph edges", () => {
@@ -430,7 +443,7 @@ describe("code-graph edges", () => {
     const help = await cg(["edges", "--help"]);
     expect(help.code).toBe(0);
     expect(help.out).toStartWith("Usage: code-graph edges");
-    expect((await cg(["--help"])).out).toContain("  edges    list the calls and imports from one area into another");
+    expect((await cg(["--help"])).out).toMatch(/^  edges {2,}list the calls and imports from one area into another$/m);
     for (const [args, says] of [
       [["--kind", "calls"], "--kind must be call or import, got calls"],
       [["--limit", "0"], "--limit must be a whole number from 1 to 100, got 0"],

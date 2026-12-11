@@ -1,4 +1,4 @@
-// The read commands: find, symbol, scope, map, stats, edges and unresolved. Each answers from the base layer as it was
+// The read commands: find, symbol, scope, map, stats, edges, unresolved, duplicates and dead. Each answers from the base layer as it was
 // built, says what it was read from, and says when the graph is behind HEAD (or --ref); none builds.
 import type { Database } from "bun:sqlite";
 import { AREA_EDGE_KINDS, type AreaEdgeKind, AREA_EDGES_LIMIT, AREA_EDGES_LIMIT_MAX, areaEdges, BASE_LAYER, DUPLICATE_BY, type DuplicateBy, DUPLICATE_KINDS, duplicates, DUPLICATES_LIMIT_MAX, find, lookupSymbol, nearestNames, notReadNote, projectMap, scope } from "../index.ts";
