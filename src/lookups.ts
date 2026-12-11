@@ -520,11 +520,19 @@ const isTableNode = (alias: string): string => `${alias}.kind = '${NODE_LABELS.d
 /** A read or a write of a table, from the nearest named symbol around its statement; `creating` on a table's creating write. */
 export type TableRef = { id: number; qualifiedName: string; kind: string; path: string; line: number | null; tableId: number; table: string; creating: boolean };
 
+/**
+ * A symbol with what its language's own declaration says of it: `makes_objects` 1 on a class,
+ * `constructs` 1 on a class's constructor, whose class is its container `parent_id`.
+ */
+export type DeclaredSymbolRow = SymbolRow & { makes_objects: number; constructs: number; parent_id: number | null };
+
 /** The named symbols of the layer of one of `kinds`, files and unnamed functions left out, by path and line. */
-export function namedSymbolsOfKinds(db: Database, layer: string, kinds: readonly string[]): SymbolRow[] {
+export function namedSymbolsOfKinds(db: Database, layer: string, kinds: readonly string[]): DeclaredSymbolRow[] {
   return db
-    .query(`SELECT ${SYMBOL_COLUMNS} FROM symbols s WHERE s.layer = ? AND s.unnamed = 0 AND s.kind IN (SELECT value FROM json_each(?)) ORDER BY s.path, s.start_line, s.qualified_name`)
-    .all(layer, JSON.stringify(kinds)) as SymbolRow[];
+    .query(
+      `SELECT ${SYMBOL_COLUMNS}, s.makes_objects, s.constructs, s.parent_id FROM symbols s WHERE s.layer = ? AND s.unnamed = 0 AND s.kind IN (SELECT value FROM json_each(?)) ORDER BY s.path, s.start_line, s.qualified_name`,
+    )
+    .all(layer, JSON.stringify(kinds)) as DeclaredSymbolRow[];
 }
 
 /** The table nodes of the layer, by name. */

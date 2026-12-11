@@ -13,7 +13,7 @@ import { CALL_STATES, type CallState } from "../resolve.ts";
 import { NAME_BASED, RESOLUTION_STRATEGIES, type ResolutionStrategy } from "./strategies.ts";
 
 export const GRAPH_FILE_NAME = "graph.db";
-export const GRAPH_SCHEMA_VERSION = 27;
+export const GRAPH_SCHEMA_VERSION = 28;
 const BUSY_TIMEOUT_MS = 30_000;
 /**
  * How long a read-only open waits on a lock another process holds: a read that only informs, such as
@@ -206,7 +206,9 @@ CREATE TABLE IF NOT EXISTS symbols (
   parent_id      INTEGER,
   unnamed        INTEGER NOT NULL DEFAULT 0,
   named_id       INTEGER,
-  lang           TEXT NOT NULL DEFAULT ''
+  lang           TEXT NOT NULL DEFAULT '',
+  makes_objects  INTEGER NOT NULL DEFAULT 0,
+  constructs     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS symbols_name ON symbols(layer, name COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS symbols_qualified ON symbols(layer, qualified_name COLLATE NOCASE);
@@ -563,6 +565,16 @@ const SCHEMA_25_TO_26 = ["UPDATE layers SET extractor = 0"];
 const SCHEMA_26_TO_27_DROP = "DROP TABLE IF EXISTS symbols_fts";
 const SCHEMA_26_TO_27 = ["UPDATE layers SET extractor = 0"];
 
+/**
+ * Schema 28 stores what each language's own declaration says of a symbol, in the symbols' columns
+ * `makes_objects`, 1 on a class (ExtractedSymbol.makesObjects), and `constructs`, 1 on a class's
+ * constructor (ExtractedSymbol.constructs), which the dead-code listing judges by. A layer built
+ * before it holds 0 in both, which would read as no class and no constructor: every layer is marked as
+ * built by an older extractor, so the next read rebuilds it and fills the columns.
+ */
+const SCHEMA_27_TO_28_COLUMNS = ["ALTER TABLE symbols ADD COLUMN makes_objects INTEGER NOT NULL DEFAULT 0", "ALTER TABLE symbols ADD COLUMN constructs INTEGER NOT NULL DEFAULT 0"];
+const SCHEMA_27_TO_28 = ["UPDATE layers SET extractor = 0"];
+
 /*
  * Schema 20 lets an area place functions and classes by name, in a table of their own,
  * `area_placements` (CODE_GRAPH.md, "Areas"; trustmybot/tmb#308), which the schema makes. An area
@@ -654,6 +666,10 @@ export function openGraphDb(projectDir: string, repo: string | null = null, file
         if (version >= 1 && version <= 25 && !hasActionableNote) db.run(SCHEMA_25_TO_26_COLUMN);
         if (version >= 1 && version <= 25) for (const statement of SCHEMA_25_TO_26) db.run(statement);
         if (version >= 1 && version <= 26) for (const statement of SCHEMA_26_TO_27) db.run(statement);
+        // After the tables are made, as for schema 12: a symbols table the schema has just made holds the columns.
+        const hasMakesObjects = (db.query("SELECT 1 FROM pragma_table_info('symbols') WHERE name = 'makes_objects'").get() ?? null) !== null;
+        if (version >= 1 && version <= 27 && !hasMakesObjects) for (const statement of SCHEMA_27_TO_28_COLUMNS) db.run(statement);
+        if (version >= 1 && version <= 27) for (const statement of SCHEMA_27_TO_28) db.run(statement);
         ensureTestsArea(db, files.program);
         db.run(`PRAGMA user_version = ${GRAPH_SCHEMA_VERSION}`);
       }).immediate();

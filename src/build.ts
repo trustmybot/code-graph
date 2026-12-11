@@ -19,7 +19,7 @@ import { recheckAreas, recheckConcepts, testFilesOf } from "./knowledge/index.ts
 import { type CopySearch, findCopy } from "./tooling/index.ts";
 
 /** Bumped whenever extraction changes what it returns, so cached parses and built layers are redone. */
-export const EXTRACTOR_VERSION = 122;
+export const EXTRACTOR_VERSION = 123;
 /** Files larger than this are kept as files and not parsed. */
 export const MAX_PARSE_BYTES = 1_000_000;
 /** Why a minified bundle has no symbols: by design, so the doctor does not count it as a problem. */
@@ -681,7 +681,7 @@ function applyLayer(
   }
 
   const insertSymbol = db.prepare(
-    "INSERT INTO symbols (layer, path, kind, qualified_name, name, signature, doc, start_line, end_line, exported, parent_id, unnamed, named_id, lang) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO symbols (layer, path, kind, qualified_name, name, signature, doc, start_line, end_line, exported, parent_id, unnamed, named_id, lang, makes_objects, constructs) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
   );
   const insertSymbolFts = db.prepare("INSERT INTO symbols_fts (symbol_id, layer, terms, doc, signature) VALUES (?, ?, ?, ?, ?)");
   // A symbol's container and owner come before it in its file's list, so their ids are known.
@@ -706,6 +706,8 @@ function applyLayer(
         s.unnamed === 1 ? 1 : 0,
         namedId,
         s.lang ?? "",
+        s.makesObjects === 1 ? 1 : 0,
+        s.constructs === 1 ? 1 : 0,
       ).lastInsertRowid,
     );
     // Unnamed functions stay out of search by name and by meaning.

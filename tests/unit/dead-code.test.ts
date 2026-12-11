@@ -13,8 +13,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Actor } from "../../src/actor.ts";
 import { runCli } from "../../src/cli/run.ts";
-import { BASE_LAYER, deadCode, type DeadCodeAnswer, type DeadCodeRow, lookupSymbol, openGraphDb, upsertArea } from "../../src/index.ts";
+import { BASE_LAYER, buildLayer, deadCode, type DeadCodeAnswer, type DeadCodeRow, EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, layerRow, lookupSymbol, openGraphDb, openGraphDbReadOnly, upsertArea } from "../../src/index.ts";
 import { createServer } from "../../src/mcp/index.ts";
+import { tablesOf } from "../../src/lookups.ts";
 import { gitRepo } from "../lib/project.ts";
 
 setDefaultTimeout(30_000);
@@ -262,5 +263,130 @@ describe("the command line and the MCP tool", () => {
     } finally {
       await client.close();
     }
+  });
+});
+
+// Classes and constructors as each language's own declaration states them, and the database's own
+// catalog, over a second repo so the counts above stay as they are.
+describe("classes, constructors and the catalog", () => {
+  const LANG_FILES: Record<string, string> = {
+    "src/kinds.ts": [
+      "export type Place = 'module' | 'class';",
+      "export type Klass = { class: string };",
+      "export class Shop { constructor(private n: number) {} total() { return this.n; } }",
+      "export class Idle { constructor() {} }",
+      "",
+    ].join("\n"),
+    "src/use.ts": [
+      'import { Shop } from "./kinds.ts";',
+      "declare const db: { query(s: string): unknown };",
+      "export function open() { return new Shop(1).total(); }",
+      'export function catalog() { return [db.query("SELECT name FROM sqlite_master"), db.query("SELECT name FROM SQLITE_SCHEMA"), db.query("SELECT name FROM pragma_table_info(\'orders\')"), db.query("SELECT name FROM pragma_database_list")]; }',
+      "",
+    ].join("\n"),
+    "store.py": ["class Store:", "    def __init__(self):", "        self.n = 1", "", "class Lonely:", "    def __init__(self):", "        self.n = 2", ""].join("\n"),
+    "java/Cart.java": ["class Cart {", "  Cart() {}", "  void add() {}", "}", "record Point(int x) {", "  Point {}", "}", ""].join("\n"),
+    "cpp/cart.cpp": ["class Basket {", " public:", "  Basket() {}", "  ~Basket() {}", "  int size() { return 0; }", "};", "struct Bag { Bag(int n); };", "Bag::Bag(int n) {}", ""].join("\n"),
+    "main.py": ["from store import Store", "", "def make():", "    return Store()", ""].join("\n"),
+  };
+  let langRepo: string;
+
+  beforeAll(async () => {
+    langRepo = path.join(scratch, "langs");
+    gitRepo(langRepo, LANG_FILES);
+    const err: string[] = [];
+    expect(await runCli(["index", "--strategy", "name-based"], { out: () => {}, err: (t) => err.push(t), cwd: langRepo })).toBe(0);
+    expect(err.join("\n")).toBe("");
+  });
+
+  function langDead(options: Parameters<typeof deadCode>[2] = {}): DeadCodeAnswer {
+    const db = openGraphDb(langRepo);
+    try {
+      return deadCode(db, BASE_LAYER, options);
+    } finally {
+      db.close();
+    }
+  }
+
+  test("a type alias whose text holds the word class is never listed; an unused TypeScript or Python class is", () => {
+    const listed = names(langDead().rows);
+    expect(listed).not.toContain("Place");
+    expect(listed).not.toContain("Klass");
+    expect(names(langDead().rows, "unused")).toEqual(expect.arrayContaining(["Idle", "Lonely"]));
+    expect(names(langDead({ kind: "type" }).rows)).toEqual(expect.arrayContaining(["Idle", "Lonely"]));
+    expect(names(langDead({ kind: "type" }).rows)).not.toContain("Shop");
+  });
+
+  test("a constructor is not listed when its class is constructed somewhere; one of a class nothing constructs is", () => {
+    const listed = names(langDead().rows);
+    expect(listed).not.toContain("Shop");
+    expect(listed).not.toContain("Shop.constructor");
+    expect(listed).not.toContain("Store");
+    expect(listed).not.toContain("Store.__init__");
+    expect(names(langDead().rows, "unused")).toEqual(expect.arrayContaining(["Idle.constructor", "Lonely.__init__"]));
+  });
+
+  test("the extractors mark classes and constructors as TypeScript, Python, Java and C++ declare them, and the graph stores both", () => {
+    const db = openGraphDb(langRepo);
+    try {
+      const marked = db.query("SELECT qualified_name AS name, makes_objects, constructs FROM symbols WHERE layer = ? AND (makes_objects = 1 OR constructs = 1) ORDER BY qualified_name").all(BASE_LAYER);
+      expect(marked).toEqual([
+        { name: "Bag", makes_objects: 1, constructs: 0 },
+        { name: "Bag.Bag", makes_objects: 0, constructs: 1 },
+        { name: "Basket", makes_objects: 1, constructs: 0 },
+        { name: "Basket.Basket", makes_objects: 0, constructs: 1 },
+        { name: "Cart", makes_objects: 1, constructs: 0 },
+        { name: "Cart.Cart", makes_objects: 0, constructs: 1 },
+        { name: "Idle", makes_objects: 1, constructs: 0 },
+        { name: "Idle.constructor", makes_objects: 0, constructs: 1 },
+        { name: "Lonely", makes_objects: 1, constructs: 0 },
+        { name: "Lonely.__init__", makes_objects: 0, constructs: 1 },
+        { name: "Point", makes_objects: 1, constructs: 0 },
+        { name: "Point.Point", makes_objects: 0, constructs: 1 },
+        { name: "Shop", makes_objects: 1, constructs: 0 },
+        { name: "Shop.constructor", makes_objects: 0, constructs: 1 },
+        { name: "Store", makes_objects: 1, constructs: 0 },
+        { name: "Store.__init__", makes_objects: 0, constructs: 1 },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("a graph of schema 27 is refused by a read-only open, and an ordinary open adds the columns and rebuilds its layers before any is read", async () => {
+    const old = openGraphDb(langRepo);
+    const sha = layerRow(old, BASE_LAYER)!.commit_sha;
+    // The symbols table as schema 27 made it: no columns for what a declaration says.
+    old.run("ALTER TABLE symbols DROP COLUMN makes_objects");
+    old.run("ALTER TABLE symbols DROP COLUMN constructs");
+    old.run("PRAGMA user_version = 27");
+    old.close();
+    expect(() => openGraphDbReadOnly(langRepo).close()).toThrow(`has schema 27, not ${GRAPH_SCHEMA_VERSION}`);
+    const upgraded = openGraphDb(langRepo);
+    try {
+      expect(GRAPH_SCHEMA_VERSION).toBe(28);
+      expect(upgraded.query("SELECT name FROM pragma_table_info('symbols') WHERE name IN ('makes_objects', 'constructs') ORDER BY name").all()).toEqual([{ name: "constructs" }, { name: "makes_objects" }]);
+      // Marked as built by an older extractor: the next read at the same commit rebuilds it and fills the columns.
+      expect(layerRow(upgraded, BASE_LAYER)).toMatchObject({ commit_sha: sha, extractor: 0 });
+      await buildLayer(upgraded, langRepo, sha, BASE_LAYER, { strategy: "name-based" });
+      expect(layerRow(upgraded, BASE_LAYER)).toMatchObject({ extractor: EXTRACTOR_VERSION });
+      expect(upgraded.query("SELECT count(*) AS n FROM symbols WHERE layer = ? AND constructs = 1").get(BASE_LAYER)).toEqual({ n: 8 });
+    } finally {
+      upgraded.close();
+    }
+    expect(names(langDead().rows)).not.toContain("Shop.constructor");
+  });
+
+  test("unwritten-table never lists SQLite's own catalog: a sqlite_ table, whatever its case, or a pragma_ function", () => {
+    // The graph holds them as tables production code reads and nothing writes: only the catalog rule leaves them out.
+    const db = openGraphDb(langRepo);
+    try {
+      expect(tablesOf(db, BASE_LAYER).map((table) => table.qualified_name)).toEqual(expect.arrayContaining(["sqlite_master", "sqlite_schema", "pragma_database_list"]));
+    } finally {
+      db.close();
+    }
+    const tables = names(langDead({ category: "unwritten-table" }).rows).map((name) => name.toLowerCase());
+    expect(tables.filter((name) => name.startsWith("sqlite_") || name.startsWith("pragma_"))).toEqual([]);
+    expect(langDead().totals["unwritten-table"]).toBe(0);
   });
 });

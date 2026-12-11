@@ -76,6 +76,8 @@ function pyDocstring(body: Node | null): string {
 }
 
 const PY_RECEIVERS_OF_CLASS = new Set(['self', 'cls']);
+/** The methods a call of a class runs to make and set up its instance. */
+const PY_CONSTRUCTORS: ReadonlySet<string> = new Set(['__init__', '__new__']);
 
 /** Whether an expression is a name or a dotted chain of names, `d` or `a.b.d`, and nothing else. */
 const isDottedName = (node: Node): boolean => node.type === 'identifier' || (node.type === 'attribute' && node.childForFieldName('object') !== null && isDottedName(node.childForFieldName('object')!));
@@ -880,6 +882,8 @@ function extractPython(root: Node, src: string, out: Collector, moduleSymbol: nu
         // A method of a class declared in a function is a member no name reaches from outside it.
         const around = nearestClass(node);
         if (around) id = runs('method', `${at.holder}.${n}`, 0, around, at.inFunction ? 'member' : undefined);
+        // What a call of the class runs (Python reference, "Basic customization"): `__new__` makes the instance, `__init__` sets it up.
+        if (id !== null && PY_CONSTRUCTORS.has(n)) out.symbols[id]!.constructs = 1;
       } else if (n !== undefined && at.place === 'function') {
         // A def in a function is named only there: its bare name reaches only the function around it.
         const around = nearestFunction(node);

@@ -28,6 +28,9 @@ const CLASS_KINDS: ReadonlySet<string> = new Set(['class', 'enum', 'record']);
 /** A method (8.4, 9.4), a constructor (8.8), a compact constructor (8.10.4) and an annotation interface element (9.6.1): each a method node. */
 const CALLABLES: ReadonlySet<string> = new Set(['method_declaration', 'constructor_declaration', 'compact_constructor_declaration', 'annotation_type_element_declaration']);
 
+/** Of those, the constructors. */
+const CONSTRUCTORS: ReadonlySet<string> = new Set(['constructor_declaration', 'compact_constructor_declaration']);
+
 /** Of those, the ones an invocation names by their own name (15.12): not a constructor, which only a creation or `this(…)` reaches. */
 const INVOKED: ReadonlySet<string> = new Set(['method_declaration', 'annotation_type_element_declaration']);
 
@@ -281,6 +284,8 @@ function extractJava(root: Node, src: string, out: Collector, moduleSymbol: numb
           holder !== undefined
             ? symbolOf('method', `${holder.name}.${own}`, node, holder.symbol, exportedDecl(node))
             : symbolOf('method', own, node, container, exportedDecl(node), 'member');
+        // A constructor (8.8) and a record's compact constructor (8.10.4) are what a creation of their class runs (15.9.4).
+        if (holder !== undefined && CONSTRUCTORS.has(node.type)) out.symbols[symbol]!.constructs = 1;
         callables.set(node.id, symbol);
         inner = innerContainer = innerOwner = symbol;
       }

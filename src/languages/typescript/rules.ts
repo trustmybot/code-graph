@@ -1261,6 +1261,9 @@ export function extractTs(file: SourceFile, out: Collector): void {
           },
           fnKey(node),
         );
+        // A class's `constructor` is the code `new C()` runs (ECMA-262, ClassDefinitionEvaluation).
+        const own = t === 'method_definition' ? node.childForFieldName('name') : null;
+        if (own && keyText(own) === 'constructor' && node.parent?.type === 'class_body' && out.symbols[container]?.makesObjects === 1) out.symbols[inner]!.constructs = 1;
         innerContainer = inner;
         if (!fn.unnamed) innerOwner = inner;
       }

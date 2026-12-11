@@ -3,11 +3,13 @@
 // name to start from. It reads the same edges as a symbol's card, through the card's own queries
 // and its rule for test code, so the listing and the card always agree. It judges only what the
 // graph can: a type, an interface or a field is never called, so only functions, methods and classes
-// are listed as unused; an entry point, such as a main or a handler, is listed as unused too.
+// are listed as unused; an entry point, such as a main or a handler, is listed as unused too. What is a
+// class, and what is a class's constructor, is what the language's own declaration says, as its
+// extractor marks it: a construction names the class, so a use of the class is a use of its constructor.
 import type { Database } from "bun:sqlite";
 import { areasOfSymbols } from "../knowledge/index.ts";
 import { NODE_LABELS } from "../languages/index.ts";
-import { type AreaFilters, CALL_EDGES, isTestFile, mayEdgesInto, namedSymbolsOfKinds, type RefInto, refsInto, type SymbolRow, type TableRef, tableRefs, tablesOf, testCodeOf } from "../lookups.ts";
+import { type AreaFilters, CALL_EDGES, isTestFile, mayEdgesInto, namedSymbolsOfKinds, type DeclaredSymbolRow, type RefInto, refsInto, type SymbolRow, type TableRef, tableRefs, tablesOf, testCodeOf } from "../lookups.ts";
 
 /** The four lists, in the order the answer gives them. */
 export const DEAD_CODE_CATEGORIES = ["unused", "test-only", "file-local", "unwritten-table"] as const;
@@ -19,9 +21,6 @@ export type DeadCodeKind = (typeof DEAD_CODE_KINDS)[number];
 
 export const DEAD_CODE_LIMIT = 50;
 export const DEAD_CODE_LIMIT_MAX = 200;
-
-/** A type the graph can judge: one its signature calls a class, which a call constructs; an interface or an alias never is. */
-const CLASS_SIGNATURE = /\bclass\b/;
 
 /**
  * One listed symbol or table. `unresolvedSameName` counts the unresolved calls whose name is its short
@@ -53,11 +52,14 @@ export type DeadCodeAnswer = {
 /** A row and what the area filter judges it by. */
 type Listed = { row: DeadCodeRow; keptBy: { path: string; qualifiedName: string }[] };
 
-/** The functions, methods and classes the graph can judge. */
-function judgedSymbols(db: Database, layer: string, kind: DeadCodeKind | undefined): SymbolRow[] {
+/** The functions, methods and classes the graph can judge: of the types, only those stored as making objects; an interface or an alias never is. */
+function judgedSymbols(db: Database, layer: string, kind: DeadCodeKind | undefined): DeclaredSymbolRow[] {
   const kinds = kind === undefined ? [NODE_LABELS.function, NODE_LABELS.method, NODE_LABELS.type] : kind === NODE_LABELS.dataSource ? [] : [kind];
-  return namedSymbolsOfKinds(db, layer, kinds).filter((row) => row.kind !== NODE_LABELS.type || CLASS_SIGNATURE.test(row.signature));
+  return namedSymbolsOfKinds(db, layer, kinds).filter((row) => row.kind !== NODE_LABELS.type || row.makes_objects === 1);
 }
+
+/** The class a symbol constructs, when it is a constructor held by its class; null otherwise. */
+const classOf = (symbol: DeclaredSymbolRow): number | null => (symbol.constructs === 1 && symbol.parent_id !== null ? symbol.parent_id : null);
 
 /** How many unresolved calls name each short name. */
 function unresolvedByName(db: Database, layer: string): Map<string, number> {
@@ -100,7 +102,8 @@ function symbolRows(db: Database, layer: string, kind: DeadCodeKind | undefined,
   // Symbols in test code are never listed: the graph cannot judge what a test needs.
   const lanes = isTestRef(all.map((row) => ({ path: row.path, qualifiedName: row.qualified_name, kind: row.kind })));
   const symbols = all.filter((_, i) => !lanes[i]);
-  const ids = symbols.map((row) => row.id);
+  // A constructor's class is read too: a use of the class is a use of its constructor.
+  const ids = [...new Set([...symbols.map((row) => row.id), ...symbols.map(classOf).filter((id) => id !== null)])];
   // A call or a may edge from the symbol itself, as in a recursion, is no use of it.
   const notSelf = <T extends { id: number; target: number }>(refs: T[]) => refs.filter((ref) => ref.id !== ref.target);
   const callers = byTarget(notSelf(refsInto(db, ids, CALL_EDGES)));
@@ -108,12 +111,15 @@ function symbolRows(db: Database, layer: string, kind: DeadCodeKind | undefined,
   const mays = byTarget(notSelf(mayEdgesInto(db, layer, ids)));
   const listed: Listed[] = [];
   for (const symbol of symbols) {
-    const mayRefs = mays.get(symbol.id) ?? [];
+    const cls = classOf(symbol);
+    // Its own references and, for a constructor, its class's, but none from the constructor itself.
+    const into = <T extends { id: number }>(refs: Map<number, T[]>): T[] => [...(refs.get(symbol.id) ?? []), ...(cls === null ? [] : (refs.get(cls) ?? []).filter((ref) => ref.id !== symbol.id))];
+    const mayRefs = into(mays);
     const mayTest = isTestRef(mayRefs.map((ref) => ({ path: ref.path, qualifiedName: ref.qualified_name, kind: ref.kind })));
     const category = categoryOf(
       symbol,
-      callers.get(symbol.id) ?? [],
-      (importers.get(symbol.id) ?? []).filter((ref) => ref.path !== symbol.path),
+      into(callers),
+      into(importers).filter((ref) => ref.path !== symbol.path),
       mayRefs.map((ref, i) => ({ path: ref.path, test: mayTest[i]! })),
       isTestRef,
     );
@@ -124,7 +130,21 @@ function symbolRows(db: Database, layer: string, kind: DeadCodeKind | undefined,
   return listed;
 }
 
-/** The tables production code reads and only test code writes, or nothing writes; a creating write defines a table and puts no row in it. */
+/**
+ * The database's own catalog, which the engine writes and no code of the repo does: SQLite reserves
+ * every table name that begins with `sqlite_` for its own use (https://www.sqlite.org/lang_createtable.html,
+ * "Table names that begin with "sqlite_" are reserved for internal use"), such as `sqlite_master`
+ * and `sqlite_sequence`, and reads each pragma that returns rows as a table-valued function named
+ * `pragma_` and the pragma's name (https://www.sqlite.org/pragma.html#pragfunc), such as
+ * `pragma_table_info`. SQLite matches names without regard to case.
+ */
+const CATALOG_PREFIXES = ["sqlite_", "pragma_"] as const;
+const isCatalog = (name: string): boolean => CATALOG_PREFIXES.some((prefix) => name.toLowerCase().startsWith(prefix));
+
+/**
+ * The tables production code reads and only test code writes, or nothing writes; a creating write
+ * defines a table and puts no row in it. The database's own catalog is never listed.
+ */
 function tableRows(db: Database, layer: string, unresolved: Map<string, number>, isTestRef: ReturnType<typeof testCodeJudge>): Listed[] {
   const production = <T extends { path: string; qualifiedName: string; kind: string }>(refs: T[]) => {
     const test = isTestRef(refs);
@@ -136,7 +156,7 @@ function tableRows(db: Database, layer: string, unresolved: Map<string, number>,
   const listed: Listed[] = [];
   for (const table of tablesOf(db, layer)) {
     const reading = readers.get(table.id) ?? [];
-    if (reading.length === 0 || writers.has(table.id)) continue;
+    if (reading.length === 0 || writers.has(table.id) || isCatalog(table.qualified_name)) continue;
     const row = { category: "unwritten-table" as const, kind: table.kind, qualifiedName: table.qualified_name, path: table.path, line: table.start_line, unresolvedSameName: unresolved.get(table.name) ?? 0 };
     listed.push({ row, keptBy: reading.map((ref) => ({ path: ref.path, qualifiedName: ref.qualifiedName })) });
   }
