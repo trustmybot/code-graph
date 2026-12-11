@@ -2,9 +2,11 @@
 // built, says what it was read from, and says when the graph is behind HEAD (or --ref); none builds.
 import type { Database } from "bun:sqlite";
 import { AREA_EDGE_KINDS, type AreaEdgeKind, AREA_EDGES_LIMIT, AREA_EDGES_LIMIT_MAX, areaEdges, BASE_LAYER, DUPLICATE_BY, type DuplicateBy, DUPLICATE_KINDS, duplicates, DUPLICATES_LIMIT_MAX, find, lookupSymbol, nearestNames, notReadNote, projectMap, scope } from "../index.ts";
+import { areaFilter, DEAD_CODE_CATEGORIES, DEAD_CODE_KINDS, DEAD_CODE_LIMIT, DEAD_CODE_LIMIT_MAX, deadCode, type DeadCodeCategory, type DeadCodeKind, symbolAreaFilter } from "../index.ts";
 import { answerRead, freshnessLines, type GraphRead, openRead, type ReadAsked, repoTop, statsLines, statsOf } from "../read/index.ts";
 import { areaEdgesLines, duplicatesLines, findLines, mapLines, scopeLines, symbolLines, unresolvedLines } from "./format.ts";
 import { isUnresolvedCallReason, UNRESOLVED_CALL_REASONS, UNRESOLVED_GROUPINGS, UNRESOLVED_LIMIT_DEFAULT, UNRESOLVED_LIMIT_MAX, unresolvedCalls, type UnresolvedGrouping } from "../index.ts";
+import { deadLines } from "./format.ts";
 import { COMMON_USAGE, type Io, parseCommand, PROGRAM, UsageError, writeJson } from "./io.ts";
 
 const REF_USAGE = "  --ref <ref>    the commit to compare the graph to; default HEAD";
@@ -77,6 +79,20 @@ export const DUPLICATES_USAGE = `Usage: ${PROGRAM} duplicates [--by name|signatu
   --skip-area <area> leave out members in this area; repeatable
   --limit <n>        how many groups to print (1 to ${DUPLICATES_LIMIT_MAX}); default 20
   --offset <n>       how many groups to skip, to page through them
+${REF_USAGE}
+${COMMON_USAGE}`;
+
+export const DEAD_USAGE = `Usage: ${PROGRAM} dead [--category <list>] [--kind <kind>] [--area <area>] [--skip-area <area>]... [--limit <n>] [--offset <n>]
+  List dead code: production functions, methods and classes nothing references (unused), those only
+  test code calls (test-only), exported ones used only in their own file (file-local), and tables
+  production code reads but never writes (unwritten-table). Types, interfaces and test code are never
+  listed; entry points are. Each row counts the unresolved calls sharing its name: a likely false positive.
+  --category <list>  only this list: ${DEAD_CODE_CATEGORIES.join(", ")}
+  --kind <kind>      only this kind: ${DEAD_CODE_KINDS.join(", ")}
+  --area <area>      only this area and those nested in it
+  --skip-area <area> leave out this area; repeatable
+  --limit <n>        rows per page, 1 to ${DEAD_CODE_LIMIT_MAX}; default ${DEAD_CODE_LIMIT}
+  --offset <n>       rows to skip, to read the next page; default 0
 ${REF_USAGE}
 ${COMMON_USAGE}`;
 
@@ -251,6 +267,38 @@ export async function duplicatesCommand(args: readonly string[], io: Io): Promis
     offset: wholeNumber("offset", values.offset, 0, 100_000),
   };
   return read(io, values, (db) => duplicates(db, BASE_LAYER, options), duplicatesLines);
+}
+
+export async function deadCommand(args: readonly string[], io: Io): Promise<number> {
+  const { values, positionals } = parseCommand(args, {
+    ref: { type: "string" },
+    category: { type: "string" },
+    kind: { type: "string" },
+    area: { type: "string" },
+    "skip-area": { type: "string", multiple: true },
+    limit: { type: "string" },
+    offset: { type: "string" },
+  });
+  if (values.help) return help(io, DEAD_USAGE);
+  if (positionals.length > 0) throw new UsageError(`dead takes no arguments, got ${positionals.join(" ")}`);
+  const { category, kind } = values;
+  if (category !== undefined && !(DEAD_CODE_CATEGORIES as readonly string[]).includes(category)) throw new UsageError(`--category must be one of ${DEAD_CODE_CATEGORIES.join(", ")}, got ${category}`);
+  if (kind !== undefined && !(DEAD_CODE_KINDS as readonly string[]).includes(kind)) throw new UsageError(`--kind must be one of ${DEAD_CODE_KINDS.join(", ")}, got ${kind}`);
+  const limit = wholeNumber("limit", values.limit, 1, DEAD_CODE_LIMIT_MAX);
+  const offset = wholeNumber("offset", values.offset, 0);
+  const areas = { area: values.area, skip: values["skip-area"] };
+  return read(
+    io,
+    values,
+    (db) => {
+      // An area the graph does not have is a failure it explains, naming the areas it has.
+      const path = areaFilter(db, BASE_LAYER, areas);
+      const symbol = symbolAreaFilter(db, BASE_LAYER, areas);
+      const filter = path === null || symbol === null ? null : { path, symbol };
+      return deadCode(db, BASE_LAYER, { category: category as DeadCodeCategory | undefined, kind: kind as DeadCodeKind | undefined, filter, limit, offset });
+    },
+    deadLines,
+  );
 }
 
 function help(io: Io, usage: string): number {

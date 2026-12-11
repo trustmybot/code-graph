@@ -3,6 +3,7 @@
 import { type AreaEdges, type BuildStats, type CalleeRow, type CallsTo, type DuplicatesResult, type Hit, type MapResult, NODE_LABELS, notReadLines, type NotReadNote, notReadSummary, type ScopeResult, type SymbolCard } from "../index.ts";
 import type { UnresolvedCalls, UnresolvedCallSite } from "../index.ts";
 import { callCountsText, unresolvedCallsText } from "../read/index.ts";
+import { DEAD_CODE_CATEGORIES, type DeadCodeAnswer } from "../index.ts";
 
 /** The headline of an index: what was built from which commit, with its counts. */
 export function indexedLine(ref: string, stats: BuildStats): string {
@@ -179,5 +180,23 @@ export function duplicatesLines(answer: DuplicatesResult): string[] {
     if (group.more > 0) lines.push(`  …and ${group.more} more`);
   }
   if (answer.more > 0) lines.push(`…${answer.more} more groups; pass --offset ${answer.offset + answer.groups.length}.`);
+  return lines;
+}
+
+/** The dead-code listing: the totals per list, then this page's rows under their list, each with the unresolved calls of its name. */
+export function deadLines(answer: DeadCodeAnswer): string[] {
+  const lines = [`Totals: ${DEAD_CODE_CATEGORIES.map((category) => `${category} ${answer.totals[category]}`).join(", ")}`];
+  if (answer.rows.length === 0) lines.push("No rows.");
+  let heading = "";
+  for (const row of answer.rows) {
+    if (row.category !== heading) {
+      heading = row.category;
+      lines.push(`${heading}:`);
+    }
+    const where = row.path === "" ? "" : `  ${row.path}:${row.line ?? "?"}`;
+    const unresolved = row.unresolvedSameName === 0 ? "" : `  (${row.unresolvedSameName} unresolved ${row.unresolvedSameName === 1 ? "call shares" : "calls share"} its name)`;
+    lines.push(`  ${row.kind.padEnd(11)} ${row.qualifiedName}${where}${unresolved}`);
+  }
+  if (answer.more > 0) lines.push(`…and ${answer.more} more; pass --offset ${answer.offset + answer.rows.length}.`);
   return lines;
 }

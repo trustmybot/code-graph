@@ -154,7 +154,8 @@ export type ScopeResult = {
   draft: { files: string[]; tests: string[] };
 };
 
-type SymbolRow = {
+/** A symbol's row as the lookups read it. */
+export type SymbolRow = {
   id: number;
   path: string;
   kind: string;
@@ -417,15 +418,32 @@ export function find(db: Database, layer: string, query: string, k = 10, filter:
 // A reference made inside an unnamed function is reported from the nearest named symbol around it.
 const NAMED_SOURCE = "JOIN symbols src ON src.id = e.src_id JOIN symbols s ON s.id = COALESCE(src.named_id, src.id)";
 
-function refsInto(db: Database, ids: readonly number[], kinds: readonly string[]): (SymbolRef & { id: number })[] {
+/** A reference into one of the asked symbols, `target`, from the nearest named symbol around it. */
+export type RefInto = SymbolRef & { id: number; target: number };
+
+/**
+ * The `kinds` references into the symbols `ids`, each from the nearest named symbol around it: a card's
+ * callers and importers, and the dead-code listing's. The ids go in as one JSON array, so any number fits.
+ */
+export function refsInto(db: Database, ids: readonly number[], kinds: readonly string[]): RefInto[] {
   if (ids.length === 0) return [];
   const rows = db
     .query(
-      `SELECT DISTINCT s.id, s.qualified_name, s.kind, s.path, e.line FROM edges e ${NAMED_SOURCE}
-        WHERE e.dst_id IN (${placeholders(ids)}) AND e.kind IN (${placeholders(kinds)}) ORDER BY s.path, e.line`,
+      `SELECT DISTINCT s.id, s.qualified_name, s.kind, s.path, e.line, e.dst_id AS target FROM edges e ${NAMED_SOURCE}
+        WHERE e.dst_id IN (SELECT value FROM json_each(?)) AND e.kind IN (${placeholders(kinds)}) ORDER BY s.path, e.line`,
     )
-    .all(...ids, ...kinds) as { id: number; qualified_name: string; kind: string; path: string; line: number | null }[];
-  return rows.map((r) => ({ id: r.id, qualifiedName: r.qualified_name, kind: r.kind, path: r.path, line: r.line }));
+    .all(JSON.stringify(ids), ...kinds) as { id: number; qualified_name: string; kind: string; path: string; line: number | null; target: number }[];
+  return rows.map((r) => ({ id: r.id, qualifiedName: r.qualified_name, kind: r.kind, path: r.path, line: r.line, target: r.target }));
+}
+
+/**
+ * Why a reference is test code, as a card judges its callers: it is in a test file, or it is a
+ * function or class whose own areas hold "tests" (a test placed inside a production file); null
+ * for production code. A file's node is test code only by its file's lane.
+ */
+export function testCodeOf(inTestFile: boolean, ref: { kind: string }, areas: readonly string[]): "file" | "symbol" | null {
+  if (inTestFile) return "file";
+  return ref.kind !== NODE_LABELS.file && laneOfSymbolAreas(areas) === "test" ? "symbol" : null;
 }
 
 /** Groups rows by key, keeping first-seen order, each group with its distinct lines in order. */
@@ -456,7 +474,8 @@ function refRows(refs: readonly (SymbolRef & { id: number })[]): RefRow[] {
   }));
 }
 
-type MayEdgeRef = { id: number; qualified_name: string; kind: string; path: string; line: number | null; edge: string; rule: string; candidates: number };
+/** A may edge's other end; `target` is the symbol the edge goes into. */
+export type MayEdgeRef = { id: number; qualified_name: string; kind: string; path: string; line: number | null; edge: string; rule: string; candidates: number; target: number };
 
 /** One row per symbol, edge kind, rule and candidate count, so no row shows a count another of its call sites does not have. */
 function mayEdgeRows(refs: readonly MayEdgeRef[]): MayEdgeRow[] {
@@ -472,28 +491,57 @@ function mayEdgeRows(refs: readonly MayEdgeRef[]): MayEdgeRow[] {
   }));
 }
 
-/** May edges into the symbols `ids`, each from the nearest named symbol around its call site. */
-function mayEdgesInto(db: Database, layer: string, ids: readonly number[]): MayEdgeRef[] {
+/** May edges into the symbols `ids`, each from the nearest named symbol around its call site; the ids go in as one JSON array. */
+export function mayEdgesInto(db: Database, layer: string, ids: readonly number[]): MayEdgeRef[] {
   if (ids.length === 0) return [];
   return db
     .query(
-      `SELECT s.id, s.qualified_name, s.kind, s.path, e.line, e.kind AS edge, e.rule, e.candidates FROM may_edges e ${NAMED_SOURCE}
-        WHERE e.layer = ? AND e.dst_id IN (${placeholders(ids)}) ORDER BY s.path, e.line`,
+      `SELECT s.id, s.qualified_name, s.kind, s.path, e.line, e.kind AS edge, e.rule, e.candidates, e.dst_id AS target FROM may_edges e ${NAMED_SOURCE}
+        WHERE e.layer = ? AND e.dst_id IN (SELECT value FROM json_each(?)) ORDER BY s.path, e.line`,
     )
-    .all(layer, ...ids) as MayEdgeRef[];
+    .all(layer, JSON.stringify(ids)) as MayEdgeRef[];
 }
 
 /** May edges out of the symbol `id` and the unnamed functions it owns, each to its target. */
 function mayEdgesOutOf(db: Database, layer: string, id: number): MayEdgeRef[] {
   return db
     .query(
-      `SELECT d.id, d.qualified_name, d.kind, d.path, e.line, e.kind AS edge, e.rule, e.candidates FROM may_edges e JOIN symbols d ON d.id = e.dst_id
+      `SELECT d.id, d.qualified_name, d.kind, d.path, e.line, e.kind AS edge, e.rule, e.candidates, e.dst_id AS target FROM may_edges e JOIN symbols d ON d.id = e.dst_id
         WHERE e.layer = ? AND (e.src_id = ? OR e.src_id IN (SELECT id FROM symbols WHERE named_id = ?)) ORDER BY e.line, d.path, d.qualified_name`,
     )
     .all(layer, id, id) as MayEdgeRef[];
 }
 
 type TableReaderRef = { id: number; qualified_name: string; kind: string; path: string; line: number | null; table_id: number; table_name: string };
+
+/** The SQL test that the symbol `alias` is a table's node: a data source a statement names as a table, not the store alone. */
+const isTableNode = (alias: string): string => `${alias}.kind = '${NODE_LABELS.dataSource}' AND ${alias}.signature = '${SQL_DATA.table}'`;
+
+/** A read or a write of a table, from the nearest named symbol around its statement; `creating` on a table's creating write. */
+export type TableRef = { id: number; qualifiedName: string; kind: string; path: string; line: number | null; tableId: number; table: string; creating: boolean };
+
+/** The named symbols of the layer of one of `kinds`, files and unnamed functions left out, by path and line. */
+export function namedSymbolsOfKinds(db: Database, layer: string, kinds: readonly string[]): SymbolRow[] {
+  return db
+    .query(`SELECT ${SYMBOL_COLUMNS} FROM symbols s WHERE s.layer = ? AND s.unnamed = 0 AND s.kind IN (SELECT value FROM json_each(?)) ORDER BY s.path, s.start_line, s.qualified_name`)
+    .all(layer, JSON.stringify(kinds)) as SymbolRow[];
+}
+
+/** The table nodes of the layer, by name. */
+export function tablesOf(db: Database, layer: string): SymbolRow[] {
+  return db.query(`SELECT ${SYMBOL_COLUMNS} FROM symbols s WHERE s.layer = ? AND ${isTableNode("s")} ORDER BY s.qualified_name`).all(layer) as SymbolRow[];
+}
+
+/** Every `edge` (a read or a write) of a table in the layer, each from the nearest named symbol around its statement. */
+export function tableRefs(db: Database, layer: string, edge: "reads_data" | "writes_data"): TableRef[] {
+  const rows = db
+    .query(
+      `SELECT s.id, s.qualified_name, s.kind, s.path, e.line, t.id AS table_id, t.qualified_name AS table_name, e.hint FROM edges e ${NAMED_SOURCE} JOIN symbols t ON t.id = e.dst_id
+        WHERE e.layer = ? AND e.kind = ? AND ${isTableNode("t")} ORDER BY t.qualified_name, s.path, e.line`,
+    )
+    .all(layer, edge) as (TableReaderRef & { hint: string | null })[];
+  return rows.map((r) => ({ id: r.id, qualifiedName: r.qualified_name, kind: r.kind, path: r.path, line: r.line, tableId: r.table_id, table: r.table_name, creating: r.hint === CREATING_WRITE }));
+}
 
 /**
  * Reads of the tables the symbol `id` and the unnamed functions it owns write, each from the nearest
@@ -506,7 +554,7 @@ function tableReadsOf(db: Database, layer: string, id: number): TableReaderRef[]
         WHERE e.layer = ? AND e.kind = 'reads_data' AND s.id <> ? AND e.dst_id IN (
           SELECT w.dst_id FROM edges w JOIN symbols wt ON wt.id = w.dst_id
            WHERE w.layer = ? AND w.kind = 'writes_data' AND (w.src_id = ? OR w.src_id IN (SELECT id FROM symbols WHERE named_id = ?))
-             AND wt.kind = '${NODE_LABELS.dataSource}' AND wt.signature = '${SQL_DATA.table}')
+             AND ${isTableNode("wt")})
         ORDER BY t.qualified_name, s.path, s.qualified_name, e.line`,
     )
     .all(layer, id, layer, id, id) as TableReaderRef[];
@@ -570,7 +618,8 @@ function settingReaderRows(refs: readonly SettingReaderRef[]): SettingReaderRow[
   }));
 }
 
-function isTestFile(db: Database, layer: string, path: string): boolean {
+/** Whether the file at `path` is a test file by its lane. */
+export function isTestFile(db: Database, layer: string, path: string): boolean {
   return fileRow(db, layer, path)?.lane === "test";
 }
 
@@ -634,11 +683,11 @@ export function symbolCard(db: Database, layer: string, row: SymbolRow): SymbolC
   // The symbol's own areas are worked out with its callers', so the areas are read once per card.
   const ownSymbol = isModule ? [] : [{ path: row.path, qualifiedName: row.qualified_name }];
   const symbolAreas = areasOfSymbols(db, layer, [...direct, ...ownSymbol]);
-  const directLanes = symbolAreas.slice(0, direct.length).map(laneOfSymbolAreas);
   const productCallers: number[] = [];
   direct.forEach((ref, i) => {
-    if (isTestFile(db, layer, ref.path)) tests.add(ref.path);
-    else if (directLanes[i] === "test" && ref.kind !== NODE_LABELS.file) tests.add(placementText(ref));
+    const test = testCodeOf(isTestFile(db, layer, ref.path), ref, symbolAreas[i]!);
+    if (test === "file") tests.add(ref.path);
+    else if (test === "symbol") tests.add(placementText(ref));
     else if (ref.kind !== NODE_LABELS.file) productCallers.push(ref.id);
   });
   for (const ref of refsInto(db, productCallers, [...CALL_EDGES, "imports"])) if (isTestFile(db, layer, ref.path)) tests.add(ref.path);
@@ -902,7 +951,7 @@ function tableDefinersOf(db: Database, layer: string, seeds: readonly SymbolRow[
   const tables = db
     .query(
       `SELECT DISTINCT t.id FROM edges e JOIN symbols src ON src.id = e.src_id JOIN symbols t ON t.id = e.dst_id
-        WHERE e.layer = ? AND e.kind IN ('reads_data', 'writes_data') AND t.kind = '${NODE_LABELS.dataSource}' AND t.signature = '${SQL_DATA.table}'
+        WHERE e.layer = ? AND e.kind IN ('reads_data', 'writes_data') AND ${isTableNode("t")}
           AND (COALESCE(src.named_id, src.id) IN (SELECT value FROM json_each(?)) OR src.path IN (SELECT value FROM json_each(?)))`,
     )
     .all(layer, JSON.stringify(named), JSON.stringify(files)) as { id: number }[];

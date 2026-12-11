@@ -63,3 +63,4 @@ export {
   UnknownReasonError,
 } from "./audits/unresolved.ts";
 export { DUPLICATE_BY, DUPLICATE_KINDS, DUPLICATE_MEMBERS_MAX, type DuplicateBy, type DuplicateGroup, type DuplicateMember, duplicates, DUPLICATES_LIMIT, DUPLICATES_LIMIT_MAX, type DuplicatesOptions, type DuplicatesResult, normalizeSignature, UnknownKindError } from "./audits/duplicates.ts";
+export { DEAD_CODE_CATEGORIES, DEAD_CODE_KINDS, DEAD_CODE_LIMIT, DEAD_CODE_LIMIT_MAX, deadCode, type DeadCodeAnswer, type DeadCodeCategory, type DeadCodeKind, type DeadCodeOptions, type DeadCodeRow } from "./audits/dead-code.ts";

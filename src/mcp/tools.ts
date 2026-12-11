@@ -14,6 +14,12 @@ import {
   type AreaFilters,
   BASE_LAYER,
   type Concept,
+  DEAD_CODE_CATEGORIES,
+  DEAD_CODE_KINDS,
+  DEAD_CODE_LIMIT_MAX,
+  deadCode,
+  type DeadCodeCategory,
+  type DeadCodeKind,
   DUPLICATE_BY,
   DUPLICATE_KINDS,
   duplicates,
@@ -114,6 +120,20 @@ const scopeSchema: InputSchema = {
     k: { type: "integer", description: "How many search hits to seed from.", minimum: 1, maximum: FIND_MAX },
     area: { ...AREA, description: "Only this area and those nested in it; your anchors stay." },
     skip_areas: { ...SKIP_AREAS, description: `Leave out these areas, such as ["${TESTS_AREA}"]; your anchors stay.` },
+  },
+  required: [],
+  additionalProperties: false,
+};
+
+const deadSchema: InputSchema = {
+  type: "object",
+  properties: {
+    category: { type: "string", description: "Only this list: unused, test-only, file-local or unwritten-table.", enum: DEAD_CODE_CATEGORIES },
+    kind: { type: "string", description: "Only symbols of this kind; a class is a type, a table a data_source.", enum: DEAD_CODE_KINDS },
+    area: AREA,
+    skip_areas: SKIP_AREAS,
+    limit: { type: "integer", description: "Rows per page.", minimum: 1, maximum: DEAD_CODE_LIMIT_MAX },
+    offset: { type: "integer", description: "Rows to skip, to read the next page.", minimum: 0, maximum: 1_000_000 },
   },
   required: [],
   additionalProperties: false,
@@ -276,6 +296,22 @@ export const TOOLS = {
       // Checked here first, so an unknown area is refused with the names the graph has.
       filterFor(db, area, skip_areas);
       return { json: duplicates(db, BASE_LAYER, { by, kind, min, area, skipAreas: skip_areas, limit, offset }) };
+    },
+  },
+  code_graph_dead: {
+    description:
+      "List dead code without knowing a name first: production functions, methods and classes nothing references (unused), those only test code calls (test-only), exported ones used only in their own file (file-local), and tables production code reads but never writes (unwritten-table). Types, interfaces and test code are never listed; entry points are. Each row counts the unresolved calls that share its short name: the higher the count, the likelier a call the graph could not prove reaches it, a false positive. Use it to find unused or test-only code before a cleanup or a review. Returns JSON: totals per list, and a page of rows, each list surest first.",
+    inputSchema: deadSchema,
+    answer: ({ db }, input) => {
+      const { category, kind, area, skip_areas, limit, offset } = validateInput<{
+        category?: DeadCodeCategory;
+        kind?: DeadCodeKind;
+        area?: string;
+        skip_areas?: string[];
+        limit?: number;
+        offset?: number;
+      }>("code_graph_dead", deadSchema, input);
+      return { json: deadCode(db, BASE_LAYER, { category, kind, filter: filterFor(db, area, skip_areas), limit, offset }) };
     },
   },
   code_graph_area_list: {
