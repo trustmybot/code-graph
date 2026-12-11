@@ -46,6 +46,9 @@ const FILES: Record<string, string> = {
   // Unnamed functions with the same signature, in files of the same name: neither may appear.
   "src/left/index.ts": "export function leftRun(): number[] {\n  return [1].map((y: bigint): bigint => y);\n}\n",
   "src/right/index.ts": "export function rightRun(): string[] {\n  return [2].map((y: bigint): bigint => y);\n}\n",
+  // Type aliases whose text holds parentheses: never a parameter list, so never a signature group.
+  "src/kinds/one.ts": 'export const ONE = ["a"] as const;\nexport type OneKind = (typeof ONE)[number];\n',
+  "src/kinds/two.ts": 'export const TWO = ["b"] as const;\nexport type TwoKind = (typeof TWO)[number];\n',
   ...Object.fromEntries(Array.from({ length: COPIES }, (_, i) => [`src/copies/c${String(i).padStart(2, "0")}.ts`, `export function copied(n: number, label: string): string {\n  return label + n;\n}\n`])),
 };
 
@@ -183,6 +186,57 @@ describe("duplicates", () => {
     expect(() => listed({ area: "nowhere" })).toThrow(UnknownAreaError);
     expect(() => listed({ kind: "widget" })).toThrow(UnknownKindError);
     expect(() => listed({ kind: "widget" })).toThrow(/pass one of .*function/u);
+  });
+});
+
+describe("signature groups hold functions and methods only", () => {
+  test("type aliases with the same text never form a signature group", () => {
+    const groups = everyGroup();
+    expect(groups.filter((g) => g.by === "signature").flatMap((g) => g.members.map((m) => m.kind)).filter((kind) => kind !== "function" && kind !== "method")).toEqual([]);
+    expect(groups.flatMap((g) => g.members).map((m) => m.qualifiedName)).not.toContain("OneKind");
+  });
+});
+
+// Go writes a parameter's name before its type; the build stores no language on a Go symbol, so the
+// listing must read its file's. Indexed by name, which needs no Go toolchain.
+describe("duplicates in a graph built from Go source", () => {
+  const GO_FILES: Record<string, string> = {
+    ".gitignore": RECORD_IGNORE,
+    "go.mod": "module example.com/dups\n\ngo 1.21\n",
+    "a.go": "package dups\n\nfunc a(dir string) {\n}\n\nfunc c(x string) bool {\n\treturn x == \"\"\n}\n",
+    "b.go": "package dups\n\nfunc b(dir int) {\n}\n\nfunc d(y string) bool {\n\treturn y != \"\"\n}\n",
+  };
+  let goScratch: string;
+  let goRepo: string;
+
+  beforeAll(async () => {
+    goScratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-duplicates-go-")));
+    goRepo = path.join(goScratch, "repo");
+    gitRepo(goRepo, GO_FILES);
+    const err: string[] = [];
+    const code = await runCli(["index", "--strategy", "name-based"], { out: () => {}, err: (t) => err.push(t), cwd: goRepo });
+    expect(err.join("\n")).toBe("");
+    expect(code).toBe(0);
+  });
+
+  afterAll(() => {
+    rmSync(goScratch, { recursive: true, force: true });
+  });
+
+  function goGroups() {
+    const db = openGraphDb(goRepo);
+    try {
+      return duplicates(db, BASE_LAYER, { by: "signature", limit: 100 }).groups;
+    } finally {
+      db.close();
+    }
+  }
+
+  test("functions whose parameter types differ form no group; same types under different names form one", () => {
+    const groups = goGroups();
+    expect(groups.find((g) => names(g).includes("a") || names(g).includes("b"))).toBeUndefined();
+    const group = groups.find((g) => g.key === "(string) bool");
+    expect(names(group)).toEqual(["c", "d"]);
   });
 });
 

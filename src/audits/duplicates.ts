@@ -2,6 +2,7 @@
 // parameter names are set aside, so a planner can find copies of a helper without knowing their names.
 // It only reads the graph; files and unnamed functions are left out, as find leaves them out.
 import type { Database } from "bun:sqlite";
+import { FUNCTION_KINDS } from "../build.ts";
 import { symbolAreaFilter } from "../knowledge/index.ts";
 import { NODE_LABELS } from "../languages/index.ts";
 
@@ -48,6 +49,7 @@ export class UnknownKindError extends Error {
   }
 }
 
+/** `lang` is the symbol's own language, or its file's when it stores none, as the build stores only a differing one. */
 type SymbolRow = DuplicateMember & { name: string; signature: string; lang: string };
 
 const IDENTIFIER = /^[A-Za-z_$][\w$]*$/u;
@@ -177,8 +179,10 @@ function namedSymbols(db: Database, layer: string, kind: string | undefined): Sy
   const params = kind === undefined ? [layer] : [layer, kind];
   return db
     .query(
-      `SELECT s.qualified_name AS qualifiedName, s.kind, s.path, s.start_line AS startLine, s.end_line AS endLine, s.name, s.signature, s.lang
-         FROM symbols s WHERE s.layer = ? AND s.kind <> '${NODE_LABELS.file}' AND s.unnamed = 0${byKind}
+      `SELECT s.qualified_name AS qualifiedName, s.kind, s.path, s.start_line AS startLine, s.end_line AS endLine, s.name, s.signature,
+              CASE WHEN s.lang <> '' THEN s.lang ELSE coalesce(f.lang, '') END AS lang
+         FROM symbols s LEFT JOIN files f ON f.layer = s.layer AND f.path = s.path
+        WHERE s.layer = ? AND s.kind <> '${NODE_LABELS.file}' AND s.unnamed = 0${byKind}
          ORDER BY s.path, s.start_line, s.qualified_name`,
     )
     .all(...params) as SymbolRow[];
@@ -204,7 +208,8 @@ const byCountThenKey = (a: DuplicateGroup, b: DuplicateGroup): number => b.count
 
 /**
  * Groups of named symbols that look like copies: by `name`, the same short name in one kind family
- * defined in two or more files; by `signature`, the same normalized signature (normalizeSignature).
+ * defined in two or more files; by `signature`, functions and methods with the same normalized
+ * signature (normalizeSignature).
  * Name groups come before signature groups, each sorted by count, most first; each lists at most
  * DUPLICATE_MEMBERS_MAX members and counts the rest. Throws UnknownKindError or UnknownAreaError.
  */
@@ -240,7 +245,9 @@ export function duplicates(db: Database, layer: string, options: DuplicatesOptio
   }
   if (options.by !== "name") {
     const signed: DuplicateGroup[] = [];
-    for (const [key, candidates] of bucket(rows, (row) => normalizeSignature(row.signature, row.lang))) {
+    // Only functions and methods have a parameter list; a type alias's parentheses, as `(typeof X)[number]`, are not one.
+    const callable = rows.filter((row) => FUNCTION_KINDS.has(row.kind));
+    for (const [key, candidates] of bucket(callable, (row) => normalizeSignature(row.signature, row.lang))) {
       if (candidates.length < min) continue;
       const members = kept(candidates);
       if (members.length >= min) signed.push(group("signature", key, members));
