@@ -28,6 +28,11 @@ import {
   TESTS_AREA,
   UnknownAreaError,
   unplacedFiles,
+  UNRESOLVED_CALL_REASONS,
+  UNRESOLVED_GROUPINGS,
+  UNRESOLVED_LIMIT_MAX,
+  unresolvedCalls,
+  type UnresolvedGrouping,
 } from "../index.ts";
 import { type FieldSchema, InputError, type InputSchema, NOT_BLANK, validateInput } from "./input.ts";
 
@@ -110,6 +115,21 @@ const scopeSchema: InputSchema = {
 };
 
 const statsSchema: InputSchema = { type: "object", properties: {}, required: [], additionalProperties: false };
+
+const unresolvedSchema: InputSchema = {
+  type: "object",
+  properties: {
+    by: { type: "string", description: "Group the calls by the reason they are unresolved (the default) or by the name they call.", enum: UNRESOLVED_GROUPINGS },
+    reason: { type: "string", description: "Only the calls of this reason.", enum: UNRESOLVED_CALL_REASONS },
+    name: { type: "string", description: "Only the calls of this name: obj.method for the member on that receiver, method for every call of that name.", pattern: NOT_BLANK },
+    area: { ...AREA, description: "Only calls whose caller's file is in this area or one nested in it." },
+    skip_areas: { ...SKIP_AREAS, description: `Leave out calls whose caller's file is in these areas, such as ["${TESTS_AREA}"].` },
+    limit: { type: "integer", description: "How many groups to return.", minimum: 1, maximum: UNRESOLVED_LIMIT_MAX },
+    offset: { type: "integer", description: "How many groups to skip, to page.", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+  },
+  required: [],
+  additionalProperties: false,
+};
 
 const areasSchema: InputSchema = {
   type: "object",
@@ -199,6 +219,28 @@ export const TOOLS = {
     answer: (read, input) => {
       validateInput("code_graph_stats", statsSchema, input);
       return { text: statsLines(statsOf(read.db, read.layer)) };
+    },
+  },
+  code_graph_unresolved: {
+    description:
+      "List the project's unresolved calls, those the graph could not prove go to the project or outside it, grouped by the reason the language's tool gave or by the called name, with counts and sample call sites. Use it to tell a defect of the graph from an expected miss, such as a dynamic import or a runtime global, without a name to start from. Returns JSON: one page of groups, the most calls first, each with its count, its top names or its reasons, and its first call sites with how many more; and the total groups and calls.",
+    inputSchema: unresolvedSchema,
+    answer: ({ db }, input) => {
+      const { by, reason, name, area, skip_areas, limit, offset } = validateInput<{
+        by?: UnresolvedGrouping;
+        reason?: string;
+        name?: string;
+        area?: string;
+        skip_areas?: string[];
+        limit?: number;
+        offset?: number;
+      }>("code_graph_unresolved", unresolvedSchema, input);
+      try {
+        return { json: unresolvedCalls(db, BASE_LAYER, { by, reason, name, area, skipAreas: skip_areas, limit, offset }) };
+      } catch (error) {
+        if (error instanceof UnknownAreaError) throw new InputError(`${error.message}; call code_graph_area_list to see them`);
+        throw error;
+      }
     },
   },
   code_graph_area_list: {

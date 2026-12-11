@@ -1,9 +1,10 @@
-// The read commands: find, symbol, scope, map, stats and edges. Each answers from the base layer as it was
+// The read commands: find, symbol, scope, map, stats, edges and unresolved. Each answers from the base layer as it was
 // built, says what it was read from, and says when the graph is behind HEAD (or --ref); none builds.
 import type { Database } from "bun:sqlite";
 import { AREA_EDGE_KINDS, type AreaEdgeKind, AREA_EDGES_LIMIT, AREA_EDGES_LIMIT_MAX, areaEdges, BASE_LAYER, find, lookupSymbol, nearestNames, notReadNote, projectMap, scope } from "../index.ts";
 import { answerRead, freshnessLines, type GraphRead, openRead, type ReadAsked, repoTop, statsLines, statsOf } from "../read/index.ts";
-import { areaEdgesLines, findLines, mapLines, scopeLines, symbolLines } from "./format.ts";
+import { areaEdgesLines, findLines, mapLines, scopeLines, symbolLines, unresolvedLines } from "./format.ts";
+import { isUnresolvedCallReason, UNRESOLVED_CALL_REASONS, UNRESOLVED_GROUPINGS, UNRESOLVED_LIMIT_DEFAULT, UNRESOLVED_LIMIT_MAX, unresolvedCalls, type UnresolvedGrouping } from "../index.ts";
 import { COMMON_USAGE, type Io, parseCommand, PROGRAM, UsageError, writeJson } from "./io.ts";
 
 const REF_USAGE = "  --ref <ref>    the commit to compare the graph to; default HEAD";
@@ -50,6 +51,19 @@ export const EDGES_USAGE = `Usage: ${PROGRAM} edges [--from <area>] [--to <area>
   --kind <kind>   only calls (call) or only imports (import); both by default
   --limit <n>     how many pairs or rows to show (1 to ${AREA_EDGES_LIMIT_MAX}); default ${AREA_EDGES_LIMIT}
   --offset <n>    how many pairs or rows to skip; default 0
+${REF_USAGE}
+${COMMON_USAGE}`;
+
+export const UNRESOLVED_USAGE = `Usage: ${PROGRAM} unresolved [--by reason|name] [--reason <reason>] [--name <name>] [--area <area>] [--skip-area <area>]... [--limit <n>] [--offset <n>]
+  List the calls the graph could not resolve, grouped by reason or by called name, the most first,
+  each with its first call sites.
+  --by <how>         group by reason (default) or by name
+  --reason <reason>  only the calls of this reason: ${UNRESOLVED_CALL_REASONS.join(", ")}
+  --name <name>      only the calls of this name; obj.method for the member on that receiver
+  --area <area>      only calls whose caller's file is in this area or one nested in it
+  --skip-area <area> leave out calls whose caller's file is in this area; repeatable
+  --limit <n>        groups per page, 1 to ${UNRESOLVED_LIMIT_MAX}; default ${UNRESOLVED_LIMIT_DEFAULT}
+  --offset <n>       groups to skip, to page; default 0
 ${REF_USAGE}
 ${COMMON_USAGE}`;
 
@@ -170,6 +184,32 @@ export async function edgesCommand(args: readonly string[], io: Io): Promise<num
   const limit = wholeNumber("limit", values.limit, 1, AREA_EDGES_LIMIT_MAX);
   const offset = wholeNumber("offset", values.offset, 0);
   return read(io, values, (db) => areaEdges(db, BASE_LAYER, { from: values.from, to: values.to, kind: kind as AreaEdgeKind | undefined, limit, offset }), areaEdgesLines);
+}
+
+export async function unresolvedCommand(args: readonly string[], io: Io): Promise<number> {
+  const { values, positionals } = parseCommand(args, {
+    ref: { type: "string" },
+    by: { type: "string" },
+    reason: { type: "string" },
+    name: { type: "string" },
+    area: { type: "string" },
+    "skip-area": { type: "string", multiple: true },
+    limit: { type: "string" },
+    offset: { type: "string" },
+  });
+  if (values.help) return help(io, UNRESOLVED_USAGE);
+  if (positionals.length > 0) throw new UsageError(`unresolved takes no arguments, got ${positionals.join(" ")}`);
+  const by = values.by ?? "reason";
+  if (!(UNRESOLVED_GROUPINGS as readonly string[]).includes(by)) throw new UsageError(`--by must be ${UNRESOLVED_GROUPINGS.join(" or ")}, got ${by}`);
+  if (values.reason !== undefined && !isUnresolvedCallReason(values.reason)) throw new UsageError(`--reason must be one of ${UNRESOLVED_CALL_REASONS.join(", ")}, got ${values.reason}`);
+  const limit = wholeNumber("limit", values.limit, 1, UNRESOLVED_LIMIT_MAX);
+  const offset = wholeNumber("offset", values.offset, 0);
+  return read(
+    io,
+    values,
+    (db) => unresolvedCalls(db, BASE_LAYER, { by: by as UnresolvedGrouping, reason: values.reason, name: values.name, area: values.area, skipAreas: values["skip-area"], limit, offset }),
+    unresolvedLines,
+  );
 }
 
 function help(io: Io, usage: string): number {

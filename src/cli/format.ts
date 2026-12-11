@@ -1,6 +1,7 @@
 // The text `code-graph` prints for the graph's answers, in tmb's wording where tmb has a line for
 // the same fact (tmb 2ac0641, src/cli/commands/graph.ts and index-code.ts).
 import { type AreaEdges, type BuildStats, type CalleeRow, type CallsTo, type Hit, type MapResult, NODE_LABELS, notReadLines, type NotReadNote, notReadSummary, type ScopeResult, type SymbolCard } from "../index.ts";
+import type { UnresolvedCalls, UnresolvedCallSite } from "../index.ts";
 import { callCountsText, unresolvedCallsText } from "../read/index.ts";
 
 /** The headline of an index: what was built from which commit, with its counts. */
@@ -142,4 +143,27 @@ export function areaEdgesLines(answer: AreaEdges): string[] {
   }
   const head = answer.view === "from" ? `${kinds} from ${answer.from} to other areas: ${edges}${page}` : `${kinds} into ${answer.to} from other areas: ${edges}${page}`;
   return [head, ...answer.rows.map((row) => `  ${answer.view === "from" ? "to" : "from"} ${areaName(row.area)}  ${row.count}`)];
+}
+
+/** The unresolved calls of one page: a headline with the totals, then each group with its names or reasons and its call sites. */
+export function unresolvedLines(answer: UnresolvedCalls): string[] {
+  if (answer.totalCalls === 0) return ["No unresolved calls."];
+  const shown = answer.groups.length === 0 ? "none on this page" : `${answer.offset + 1} to ${answer.offset + answer.groups.length}`;
+  const lines = [`Unresolved calls: ${answer.totalCalls} in ${answer.totalGroups} ${answer.totalGroups === 1 ? "group" : "groups"} by ${answer.by}; showing ${shown}.`];
+  const site = (s: UnresolvedCallSite) => `${s.caller}  ${s.path}:${s.line ?? "?"}`;
+  if (answer.by === "reason") {
+    for (const group of answer.groups) {
+      lines.push(`${group.reason}  ${group.calls} ${group.calls === 1 ? "call" : "calls"}`);
+      lines.push(`  names: ${group.names.map((n) => `${n.name} ${n.calls}`).join(", ")}${group.moreNames > 0 ? ` (+${group.moreNames} more)` : ""}`);
+      lines.push(...listLines("called at", group.sites, group.more, site));
+    }
+  } else {
+    for (const group of answer.groups) {
+      lines.push(`${group.name}  ${group.calls} ${group.calls === 1 ? "call" : "calls"}`);
+      lines.push(`  reasons: ${group.reasons.map((r) => `${r.reason} ${r.calls}`).join(", ")}`);
+      lines.push(...listLines("called at", group.sites, group.more, site));
+    }
+  }
+  if (answer.nextOffset !== undefined) lines.push(`…more groups; pass --offset ${answer.nextOffset}.`);
+  return lines;
 }

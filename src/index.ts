@@ -44,3 +44,21 @@ export {
 } from "./audits/area-edges.ts";
 export { baseLanguages, type InstallOptions, installsOff, installTool, missingTools, toolLine, type ToolRow, toolRows } from "./tooling/index.ts";
 export { DEFAULT_RESOLUTION_STRATEGY, RESOLUTION_STRATEGIES, type ResolutionStrategy, TYPE_BASED } from "./database/index.ts";
+export {
+  isUnresolvedCallReason,
+  UNRESOLVED_CALL_REASONS,
+  UNRESOLVED_GROUPINGS,
+  UNRESOLVED_LIMIT_DEFAULT,
+  UNRESOLVED_LIMIT_MAX,
+  type UnresolvedCallReason,
+  type UnresolvedCalls,
+  unresolvedCalls,
+  type UnresolvedCallSite,
+  type UnresolvedGrouping,
+  type UnresolvedNameCount,
+  type UnresolvedNameGroup,
+  type UnresolvedOptions,
+  type UnresolvedReasonCount,
+  type UnresolvedReasonGroup,
+  UnknownReasonError,
+} from "./audits/unresolved.ts";

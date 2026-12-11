@@ -4,6 +4,7 @@ import { indexCommand, INDEX_USAGE } from "./index-command.ts";
 import { type Io, PROGRAM, UsageError } from "./io.ts";
 import { mcpCommand, MCP_USAGE } from "./mcp-command.ts";
 import { EDGES_USAGE, edgesCommand, FIND_USAGE, findCommand, MAP_USAGE, mapCommand, SCOPE_USAGE, scopeCommand, STATS_USAGE, statsCommand, SYMBOL_USAGE, symbolCommand } from "./read-commands.ts";
+import { UNRESOLVED_USAGE, unresolvedCommand } from "./read-commands.ts";
 import { toolsCommand, TOOLS_USAGE } from "./tools-command.ts";
 
 export type { Io } from "./io.ts";
@@ -18,6 +19,7 @@ const COMMANDS: Record<string, Command> = {
   map: { run: mapCommand, usage: MAP_USAGE, summary: "show the repo's directories and files" },
   stats: { run: statsCommand, usage: STATS_USAGE, summary: "show what the graph holds" },
   edges: { run: edgesCommand, usage: EDGES_USAGE, summary: "list the calls and imports from one area into another" },
+  unresolved: { run: unresolvedCommand, usage: UNRESOLVED_USAGE, summary: "list the calls the graph could not resolve, by reason or name" },
   tools: { run: toolsCommand, usage: TOOLS_USAGE, summary: "list or install the language tools" },
   mcp: { run: mcpCommand, usage: MCP_USAGE, summary: "serve the graph as read-only MCP tools over stdio" },
 };
