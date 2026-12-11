@@ -4,7 +4,6 @@
 import type { Database } from "bun:sqlite";
 import { BASE_LAYER } from "../database/index.ts";
 import { type CopyPlaces, languageNamed, machinePlaces } from "../languages/index.ts";
-import { PROGRAM_NAME } from "../program.ts";
 import { findCopy, type Whose } from "./tool-copy.ts";
 
 /** One language of the repo: its tool and the copy the find order finds, or that it has no tool. */
@@ -50,15 +49,18 @@ export function toolRows(languages: readonly string[], places: CopyPlaces = mach
   });
 }
 
-/** How a whose reads in a line, for the program that found the copy: the stored "code-graph" is that program's own copy. */
-const whoseWords = (whose: Whose, program: string): string =>
-  ({ setting: "the setting's copy", user: "the user's copy", "code-graph": `${program}'s copy` })[whose];
+/** How a whose reads in a line: a program's own copy is stored under that program's name, so it reads as that program's copy. */
+function whoseWords(whose: Whose): string {
+  if (whose === "setting") return "the setting's copy";
+  if (whose === "user") return "the user's copy";
+  return `${whose}'s copy`;
+}
 
-/** One row as a line of `<program> tools`; `program` is the name of the program whose copy it may be (PROGRAM_NAME when not given). */
-export function toolLine(row: ToolRow, program: string = PROGRAM_NAME): string {
+/** One row as a line of `<program> tools`. */
+export function toolLine(row: ToolRow): string {
   if (row.tool === null) return `${row.language}: no language tool; name-based resolution makes its edges`;
   if (row.whose === "missing" || row.whose === null) return `${row.language}: ${row.tool} is missing (${row.note}); name-based resolution makes its edges`;
-  const line = `${row.language}: ${row.tool}, ${whoseWords(row.whose, program)}, ${row.version}, at ${row.path}${row.note === null ? "" : ` (${row.note})`}`;
+  const line = `${row.language}: ${row.tool}, ${whoseWords(row.whose)}, ${row.version}, at ${row.path}${row.note === null ? "" : ` (${row.note})`}`;
   if (row.helper === undefined) return line;
   const { name, built, builtBy, path } = row.helper;
   return built ? `${line}; its helper ${name}, built by ${builtBy}, at ${path}` : `${line}; its helper ${name} is not built yet: the first index of a ${row.language} repo builds it with ${builtBy}`;
