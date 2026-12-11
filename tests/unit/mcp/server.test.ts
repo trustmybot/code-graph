@@ -31,7 +31,7 @@ const SHOP = {
   "README.md": "# shop\n\nA small shop.\n",
 };
 
-const BASE_TOOLS = ["code_graph_map", "code_graph_find", "code_graph_symbol", "code_graph_scope", "code_graph_stats", "code_graph_unresolved"];
+const BASE_TOOLS = ["code_graph_map", "code_graph_find", "code_graph_symbol", "code_graph_scope", "code_graph_stats", "code_graph_unresolved", "code_graph_duplicates"];
 const ALL_TOOLS = [...BASE_TOOLS, "code_graph_area_list", "code_graph_edges", "code_graph_concept_list"];
 const TMB_ONLY_FIELDS = ["task_id", "feature", "role", "repo"];
 const ACTOR: Actor = { kind: "human" };

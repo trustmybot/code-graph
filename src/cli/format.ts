@@ -1,6 +1,6 @@
 // The text `code-graph` prints for the graph's answers, in tmb's wording where tmb has a line for
 // the same fact (tmb 2ac0641, src/cli/commands/graph.ts and index-code.ts).
-import { type AreaEdges, type BuildStats, type CalleeRow, type CallsTo, type Hit, type MapResult, NODE_LABELS, notReadLines, type NotReadNote, notReadSummary, type ScopeResult, type SymbolCard } from "../index.ts";
+import { type AreaEdges, type BuildStats, type CalleeRow, type CallsTo, type DuplicatesResult, type Hit, type MapResult, NODE_LABELS, notReadLines, type NotReadNote, notReadSummary, type ScopeResult, type SymbolCard } from "../index.ts";
 import type { UnresolvedCalls, UnresolvedCallSite } from "../index.ts";
 import { callCountsText, unresolvedCallsText } from "../read/index.ts";
 
@@ -165,5 +165,19 @@ export function unresolvedLines(answer: UnresolvedCalls): string[] {
     }
   }
   if (answer.nextOffset !== undefined) lines.push(`…more groups; pass --offset ${answer.nextOffset}.`);
+  return lines;
+}
+
+/** Each group under its key and count, its members by qualified name, kind and place, and how many groups are past this page. */
+export function duplicatesLines(answer: DuplicatesResult): string[] {
+  if (answer.groups.length === 0) return [answer.total === 0 ? "No duplicates." : `No groups past ${answer.offset}; there are ${answer.total}.`];
+  const lines: string[] = [];
+  for (const group of answer.groups) {
+    const what = group.by === "name" ? `name ${group.key} (${group.family})` : `signature ${group.key}`;
+    lines.push(`${what}: ${group.count}`);
+    for (const m of group.members) lines.push(`  ${m.kind.padEnd(9)} ${m.qualifiedName}  ${m.path}:${m.startLine ?? "?"}-${m.endLine ?? "?"}`);
+    if (group.more > 0) lines.push(`  …and ${group.more} more`);
+  }
+  if (answer.more > 0) lines.push(`…${answer.more} more groups; pass --offset ${answer.offset + answer.groups.length}.`);
   return lines;
 }

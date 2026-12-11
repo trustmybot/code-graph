@@ -1,9 +1,9 @@
 // The read commands: find, symbol, scope, map, stats, edges and unresolved. Each answers from the base layer as it was
 // built, says what it was read from, and says when the graph is behind HEAD (or --ref); none builds.
 import type { Database } from "bun:sqlite";
-import { AREA_EDGE_KINDS, type AreaEdgeKind, AREA_EDGES_LIMIT, AREA_EDGES_LIMIT_MAX, areaEdges, BASE_LAYER, find, lookupSymbol, nearestNames, notReadNote, projectMap, scope } from "../index.ts";
+import { AREA_EDGE_KINDS, type AreaEdgeKind, AREA_EDGES_LIMIT, AREA_EDGES_LIMIT_MAX, areaEdges, BASE_LAYER, DUPLICATE_BY, type DuplicateBy, DUPLICATE_KINDS, duplicates, DUPLICATES_LIMIT_MAX, find, lookupSymbol, nearestNames, notReadNote, projectMap, scope } from "../index.ts";
 import { answerRead, freshnessLines, type GraphRead, openRead, type ReadAsked, repoTop, statsLines, statsOf } from "../read/index.ts";
-import { areaEdgesLines, findLines, mapLines, scopeLines, symbolLines, unresolvedLines } from "./format.ts";
+import { areaEdgesLines, duplicatesLines, findLines, mapLines, scopeLines, symbolLines, unresolvedLines } from "./format.ts";
 import { isUnresolvedCallReason, UNRESOLVED_CALL_REASONS, UNRESOLVED_GROUPINGS, UNRESOLVED_LIMIT_DEFAULT, UNRESOLVED_LIMIT_MAX, unresolvedCalls, type UnresolvedGrouping } from "../index.ts";
 import { COMMON_USAGE, type Io, parseCommand, PROGRAM, UsageError, writeJson } from "./io.ts";
 
@@ -64,6 +64,19 @@ export const UNRESOLVED_USAGE = `Usage: ${PROGRAM} unresolved [--by reason|name]
   --skip-area <area> leave out calls whose caller's file is in this area; repeatable
   --limit <n>        groups per page, 1 to ${UNRESOLVED_LIMIT_MAX}; default ${UNRESOLVED_LIMIT_DEFAULT}
   --offset <n>       groups to skip, to page; default 0
+${REF_USAGE}
+${COMMON_USAGE}`;
+
+export const DUPLICATES_USAGE = `Usage: ${PROGRAM} duplicates [--by name|signature] [--kind <kind>] [--min <n>] [--area <area>] [--skip-area <area>]... [--limit <n>] [--offset <n>]
+  List named symbols that look like copies: the same short name defined in two or more files,
+  or the same signature once parameter names are set aside. Name groups come first, each by count.
+  --by <way>         name or signature; both when left out
+  --kind <kind>      only symbols of this kind: ${DUPLICATE_KINDS.join(", ")}
+  --min <n>          the smallest group to list (2 to 1000); default 2
+  --area <area>      only members in this area and those nested in it
+  --skip-area <area> leave out members in this area; repeatable
+  --limit <n>        how many groups to print (1 to ${DUPLICATES_LIMIT_MAX}); default 20
+  --offset <n>       how many groups to skip, to page through them
 ${REF_USAGE}
 ${COMMON_USAGE}`;
 
@@ -210,6 +223,34 @@ export async function unresolvedCommand(args: readonly string[], io: Io): Promis
     (db) => unresolvedCalls(db, BASE_LAYER, { by: by as UnresolvedGrouping, reason: values.reason, name: values.name, area: values.area, skipAreas: values["skip-area"], limit, offset }),
     unresolvedLines,
   );
+}
+
+export async function duplicatesCommand(args: readonly string[], io: Io): Promise<number> {
+  const { values, positionals } = parseCommand(args, {
+    ref: { type: "string" },
+    by: { type: "string" },
+    kind: { type: "string" },
+    min: { type: "string" },
+    area: { type: "string" },
+    "skip-area": { type: "string", multiple: true },
+    limit: { type: "string" },
+    offset: { type: "string" },
+  });
+  if (values.help) return help(io, DUPLICATES_USAGE);
+  if (positionals.length > 0) throw new UsageError(`duplicates takes no arguments, got ${positionals.join(" ")}`);
+  const by = values.by;
+  if (by !== undefined && !(DUPLICATE_BY as readonly string[]).includes(by)) throw new UsageError(`--by must be one of ${DUPLICATE_BY.join(", ")}, got ${by}`);
+  if (values.kind !== undefined && !DUPLICATE_KINDS.includes(values.kind)) throw new UsageError(`--kind must be one of ${DUPLICATE_KINDS.join(", ")}, got ${values.kind}`);
+  const options = {
+    by: by as DuplicateBy | undefined,
+    kind: values.kind,
+    min: wholeNumber("min", values.min, 2, 1000),
+    area: values.area,
+    skipAreas: values["skip-area"],
+    limit: wholeNumber("limit", values.limit, 1, DUPLICATES_LIMIT_MAX),
+    offset: wholeNumber("offset", values.offset, 0, 100_000),
+  };
+  return read(io, values, (db) => duplicates(db, BASE_LAYER, options), duplicatesLines);
 }
 
 function help(io: Io, usage: string): number {

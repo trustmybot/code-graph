@@ -62,3 +62,4 @@ export {
   type UnresolvedReasonGroup,
   UnknownReasonError,
 } from "./audits/unresolved.ts";
+export { DUPLICATE_BY, DUPLICATE_KINDS, DUPLICATE_MEMBERS_MAX, type DuplicateBy, type DuplicateGroup, type DuplicateMember, duplicates, DUPLICATES_LIMIT, DUPLICATES_LIMIT_MAX, type DuplicatesOptions, type DuplicatesResult, normalizeSignature, UnknownKindError } from "./audits/duplicates.ts";
