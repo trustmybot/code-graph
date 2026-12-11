@@ -1,7 +1,9 @@
 // The text `code-graph` prints for the graph's answers, in tmb's wording where tmb has a line for
 // the same fact (tmb 2ac0641, src/cli/commands/graph.ts and index-code.ts).
-import { type BuildStats, type CalleeRow, type Hit, type MapResult, NODE_LABELS, notReadLines, type NotReadNote, notReadSummary, type ScopeResult, type SymbolCard } from "../index.ts";
+import { type AreaEdges, type BuildStats, type CalleeRow, type CallsTo, type DuplicatesResult, type Hit, type MapResult, NODE_LABELS, notReadLines, type NotReadNote, notReadSummary, type ScopeResult, type SymbolCard } from "../index.ts";
+import type { UnresolvedCalls, UnresolvedCallSite } from "../index.ts";
 import { callCountsText, unresolvedCallsText } from "../read/index.ts";
+import { DEAD_CODE_CATEGORIES, type DeadCodeAnswer } from "../index.ts";
 
 /** The headline of an index: what was built from which commit, with its counts. */
 export function indexedLine(ref: string, stats: BuildStats): string {
@@ -91,8 +93,21 @@ export function cardLines(card: SymbolCard): string[] {
   return lines;
 }
 
-export function symbolLines(answer: { cards: SymbolCard[]; more: number } & NotReadNote): string[] {
-  const lines = answer.cards.length === 0 ? [answer.unreadFile ? "No symbols." : "No such symbol or file.", ...notReadLines(answer)] : answer.cards.flatMap(cardLines);
+/** The calls to a name the project does not define, by call state, each state's callers capped. */
+function callsToLines(calls: CallsTo): string[] {
+  const counts = calls.states.map((s) => `${s.state} ${s.count}`).join(", ");
+  const lines = [`No symbol ${calls.name} is defined; the project calls it ${calls.total} ${calls.total === 1 ? "time" : "times"} (${counts}):`];
+  for (const state of calls.states) lines.push(...listLines(`${state.state} (${state.count})`, state.callers, state.more, (r) => `${r.qualifiedName}  ${r.path}:${linesText(r)}`));
+  return lines;
+}
+
+export function symbolLines(answer: { cards: SymbolCard[]; more: number; callsTo?: CallsTo } & NotReadNote): string[] {
+  const lines =
+    answer.cards.length > 0
+      ? answer.cards.flatMap(cardLines)
+      : answer.callsTo
+        ? callsToLines(answer.callsTo)
+        : [answer.unreadFile ? "No symbols." : "No such symbol or file.", ...notReadLines(answer)];
   if (answer.more > 0) lines.push(`…and ${answer.more} more with that name; pass --path.`);
   return lines;
 }
@@ -104,5 +119,84 @@ export function scopeLines(answer: ScopeResult & NotReadNote): string[] {
   if (answer.files.length === 0 && answer.tests.length === 0) lines.push(...notReadLines(answer));
   if (answer.unresolvedAnchors.length > 0) lines.push(`Not found: ${answer.unresolvedAnchors.join(", ")}`);
   if (answer.concepts.length > 0) lines.push(`Concepts: ${answer.concepts.map((c) => `${c.name} (${c.status})`).join(", ")}`);
+  return lines;
+}
+
+/** The edges between areas: the file pairs with their sample edges, or the counts by area, with the page and the totals. */
+export function areaEdgesLines(answer: AreaEdges): string[] {
+  const kinds = answer.kind === null ? "calls and imports" : `${answer.kind}s`;
+  const edges = `${answer.edges} ${answer.edges === 1 ? "edge" : "edges"}`;
+  const shown = answer.view === "pairs" ? answer.pairs.length : answer.rows.length;
+  const page = answer.total > shown ? `; showing ${shown === 0 ? "none" : `${answer.offset + 1}-${answer.offset + shown}`} of ${answer.total} (--offset, --limit)` : "";
+  const areaName = (area: string | null) => area ?? "(no area)";
+  if (answer.view === "pairs") {
+    const lines = [`${kinds} from ${answer.from} to ${answer.to}: ${edges} in ${answer.total} file ${answer.total === 1 ? "pair" : "pairs"}${page}`];
+    for (const pair of answer.pairs) {
+      lines.push(`  ${pair.source} -> ${pair.target}  (${pair.count})`);
+      lines.push(...pair.samples.map((e) => `    ${e.kind.padEnd(6)} ${e.caller} -> ${e.callee}  line ${e.line ?? "?"}`));
+      if (pair.more > 0) lines.push(`    …and ${pair.more} more`);
+    }
+    return lines;
+  }
+  if (answer.view === "matrix") {
+    if (answer.total === 0) return [`No ${kinds} between areas.`];
+    return [`${kinds} between areas: ${edges}${page}`, ...answer.rows.map((row) => `  ${row.from} -> ${row.to}  ${row.count}`)];
+  }
+  const head = answer.view === "from" ? `${kinds} from ${answer.from} to other areas: ${edges}${page}` : `${kinds} into ${answer.to} from other areas: ${edges}${page}`;
+  return [head, ...answer.rows.map((row) => `  ${answer.view === "from" ? "to" : "from"} ${areaName(row.area)}  ${row.count}`)];
+}
+
+/** The unresolved calls of one page: a headline with the totals, then each group with its names or reasons and its call sites. */
+export function unresolvedLines(answer: UnresolvedCalls): string[] {
+  if (answer.totalCalls === 0) return ["No unresolved calls."];
+  const shown = answer.groups.length === 0 ? "none on this page" : `${answer.offset + 1} to ${answer.offset + answer.groups.length}`;
+  const lines = [`Unresolved calls: ${answer.totalCalls} in ${answer.totalGroups} ${answer.totalGroups === 1 ? "group" : "groups"} by ${answer.by}; showing ${shown}.`];
+  const site = (s: UnresolvedCallSite) => `${s.caller}  ${s.path}:${s.line ?? "?"}`;
+  if (answer.by === "reason") {
+    for (const group of answer.groups) {
+      lines.push(`${group.reason}  ${group.calls} ${group.calls === 1 ? "call" : "calls"}`);
+      lines.push(`  names: ${group.names.map((n) => `${n.name} ${n.calls}`).join(", ")}${group.moreNames > 0 ? ` (+${group.moreNames} more)` : ""}`);
+      lines.push(...listLines("called at", group.sites, group.more, site));
+    }
+  } else {
+    for (const group of answer.groups) {
+      lines.push(`${group.name}  ${group.calls} ${group.calls === 1 ? "call" : "calls"}`);
+      lines.push(`  reasons: ${group.reasons.map((r) => `${r.reason} ${r.calls}`).join(", ")}`);
+      lines.push(...listLines("called at", group.sites, group.more, site));
+    }
+  }
+  if (answer.nextOffset !== undefined) lines.push(`…more groups; pass --offset ${answer.nextOffset}.`);
+  return lines;
+}
+
+/** Each group under its key and count, its members by qualified name, kind and place, and how many groups are past this page. */
+export function duplicatesLines(answer: DuplicatesResult): string[] {
+  if (answer.groups.length === 0) return [answer.total === 0 ? "No duplicates." : `No groups past ${answer.offset}; there are ${answer.total}.`];
+  const lines: string[] = [];
+  for (const group of answer.groups) {
+    const what = group.by === "name" ? `name ${group.key} (${group.family})` : `signature ${group.key}`;
+    lines.push(`${what}: ${group.count}`);
+    for (const m of group.members) lines.push(`  ${m.kind.padEnd(9)} ${m.qualifiedName}  ${m.path}:${m.startLine ?? "?"}-${m.endLine ?? "?"}`);
+    if (group.more > 0) lines.push(`  …and ${group.more} more`);
+  }
+  if (answer.more > 0) lines.push(`…${answer.more} more groups; pass --offset ${answer.offset + answer.groups.length}.`);
+  return lines;
+}
+
+/** The dead-code listing: the totals per list, then this page's rows under their list, each with the unresolved calls of its name. */
+export function deadLines(answer: DeadCodeAnswer): string[] {
+  const lines = [`Totals: ${DEAD_CODE_CATEGORIES.map((category) => `${category} ${answer.totals[category]}`).join(", ")}`];
+  if (answer.rows.length === 0) lines.push("No rows.");
+  let heading = "";
+  for (const row of answer.rows) {
+    if (row.category !== heading) {
+      heading = row.category;
+      lines.push(`${heading}:`);
+    }
+    const where = row.path === "" ? "" : `  ${row.path}:${row.line ?? "?"}`;
+    const unresolved = row.unresolvedSameName === 0 ? "" : `  (${row.unresolvedSameName} unresolved ${row.unresolvedSameName === 1 ? "call shares" : "calls share"} its name)`;
+    lines.push(`  ${row.kind.padEnd(11)} ${row.qualifiedName}${where}${unresolved}`);
+  }
+  if (answer.more > 0) lines.push(`…and ${answer.more} more; pass --offset ${answer.offset + answer.rows.length}.`);
   return lines;
 }

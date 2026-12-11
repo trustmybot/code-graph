@@ -1,9 +1,12 @@
-// The read commands: find, symbol, scope, map and stats. Each answers from the base layer as it was
+// The read commands: find, symbol, scope, map, stats, edges, unresolved, duplicates and dead. Each answers from the base layer as it was
 // built, says what it was read from, and says when the graph is behind HEAD (or --ref); none builds.
 import type { Database } from "bun:sqlite";
-import { BASE_LAYER, find, lookupSymbol, nearestNames, notReadNote, projectMap, scope } from "../index.ts";
+import { AREA_EDGE_KINDS, type AreaEdgeKind, AREA_EDGES_LIMIT, AREA_EDGES_LIMIT_MAX, areaEdges, BASE_LAYER, DUPLICATE_BY, type DuplicateBy, DUPLICATE_KINDS, duplicates, DUPLICATES_LIMIT_MAX, find, lookupSymbol, nearestNames, notReadNote, projectMap, scope } from "../index.ts";
+import { areaFilter, DEAD_CODE_CATEGORIES, DEAD_CODE_KINDS, DEAD_CODE_LIMIT, DEAD_CODE_LIMIT_MAX, deadCode, type DeadCodeCategory, type DeadCodeKind, symbolAreaFilter } from "../index.ts";
 import { answerRead, freshnessLines, type GraphRead, openRead, type ReadAsked, repoTop, statsLines, statsOf } from "../read/index.ts";
-import { findLines, mapLines, scopeLines, symbolLines } from "./format.ts";
+import { areaEdgesLines, duplicatesLines, findLines, mapLines, scopeLines, symbolLines, unresolvedLines } from "./format.ts";
+import { isUnresolvedCallReason, UNRESOLVED_CALL_REASONS, UNRESOLVED_GROUPINGS, UNRESOLVED_LIMIT_DEFAULT, UNRESOLVED_LIMIT_MAX, unresolvedCalls, type UnresolvedGrouping } from "../index.ts";
+import { deadLines } from "./format.ts";
 import { COMMON_USAGE, type Io, parseCommand, PROGRAM, UsageError, writeJson } from "./io.ts";
 
 const REF_USAGE = "  --ref <ref>    the commit to compare the graph to; default HEAD";
@@ -18,6 +21,7 @@ ${COMMON_USAGE}`;
 
 export const SYMBOL_USAGE = `Usage: ${PROGRAM} symbol <name or file> [--path <file>]
   Show a symbol's (or a file's) callers, importers, callees and tests.
+  For a name the project calls but never defines, such as a library function, lists its callers.
   --path <file>  the symbol's file, when several share the name
 ${REF_USAGE}
 ${COMMON_USAGE}`;
@@ -37,6 +41,58 @@ ${COMMON_USAGE}`;
 
 export const STATS_USAGE = `Usage: ${PROGRAM} stats
   Show what the graph holds: the commit it was built from, its languages, its calls by state and its notes.
+${REF_USAGE}
+${COMMON_USAGE}`;
+
+export const EDGES_USAGE = `Usage: ${PROGRAM} edges [--from <area>] [--to <area>] [--kind call|import] [--limit <n>] [--offset <n>]
+  List the resolved calls and imports from one area into another, to check the layering.
+  With --from and --to, the file pairs between them with sample edges; with one of them, the
+  counts to or from each other area; with neither, the counts between every pair of areas.
+  --from <area>   the area the edges leave
+  --to <area>     the area the edges enter
+  --kind <kind>   only calls (call) or only imports (import); both by default
+  --limit <n>     how many pairs or rows to show (1 to ${AREA_EDGES_LIMIT_MAX}); default ${AREA_EDGES_LIMIT}
+  --offset <n>    how many pairs or rows to skip; default 0
+${REF_USAGE}
+${COMMON_USAGE}`;
+
+export const UNRESOLVED_USAGE = `Usage: ${PROGRAM} unresolved [--by reason|name] [--reason <reason>] [--name <name>] [--area <area>] [--skip-area <area>]... [--limit <n>] [--offset <n>]
+  List the calls the graph could not resolve, grouped by reason or by called name, the most first,
+  each with its first call sites.
+  --by <how>         group by reason (default) or by name
+  --reason <reason>  only the calls of this reason: ${UNRESOLVED_CALL_REASONS.join(", ")}
+  --name <name>      only the calls of this name; obj.method for the member on that receiver
+  --area <area>      only calls whose caller's file is in this area or one nested in it
+  --skip-area <area> leave out calls whose caller's file is in this area; repeatable
+  --limit <n>        groups per page, 1 to ${UNRESOLVED_LIMIT_MAX}; default ${UNRESOLVED_LIMIT_DEFAULT}
+  --offset <n>       groups to skip, to page; default 0
+${REF_USAGE}
+${COMMON_USAGE}`;
+
+export const DUPLICATES_USAGE = `Usage: ${PROGRAM} duplicates [--by name|signature] [--kind <kind>] [--min <n>] [--area <area>] [--skip-area <area>]... [--limit <n>] [--offset <n>]
+  List named symbols that look like copies: the same short name defined in two or more files,
+  or the same signature once parameter names are set aside. Name groups come first, each by count.
+  --by <way>         name or signature; both when left out
+  --kind <kind>      only symbols of this kind: ${DUPLICATE_KINDS.join(", ")}
+  --min <n>          the smallest group to list (2 to 1000); default 2
+  --area <area>      only members in this area and those nested in it
+  --skip-area <area> leave out members in this area; repeatable
+  --limit <n>        how many groups to print (1 to ${DUPLICATES_LIMIT_MAX}); default 20
+  --offset <n>       how many groups to skip, to page through them
+${REF_USAGE}
+${COMMON_USAGE}`;
+
+export const DEAD_USAGE = `Usage: ${PROGRAM} dead [--category <list>] [--kind <kind>] [--area <area>] [--skip-area <area>]... [--limit <n>] [--offset <n>]
+  List dead code: production functions, methods and classes nothing references (unused), those only
+  test code calls (test-only), exported ones used only in their own file (file-local), and tables
+  production code reads but never writes (unwritten-table). Types, interfaces and test code are never
+  listed; entry points are. Each row counts the unresolved calls sharing its name: a likely false positive.
+  --category <list>  only this list: ${DEAD_CODE_CATEGORIES.join(", ")}
+  --kind <kind>      only this kind: ${DEAD_CODE_KINDS.join(", ")}
+  --area <area>      only this area and those nested in it
+  --skip-area <area> leave out this area; repeatable
+  --limit <n>        rows per page, 1 to ${DEAD_CODE_LIMIT_MAX}; default ${DEAD_CODE_LIMIT}
+  --offset <n>       rows to skip, to read the next page; default 0
 ${REF_USAGE}
 ${COMMON_USAGE}`;
 
@@ -129,6 +185,120 @@ export async function statsCommand(args: readonly string[], io: Io): Promise<num
   if (values.json) writeJson(io, result);
   else io.out([...freshnessLines(result.freshness, asked), ...statsLines(result)].join("\n"));
   return 0;
+}
+
+/** A whole number option from `min` to `max` (no ceiling when left out), or undefined when not given; anything else is a usage error. */
+function wholeNumber(name: string, value: string | undefined, min: number, max?: number): number | undefined {
+  if (value === undefined) return undefined;
+  const n = Number(value);
+  if (!(value.trim() !== "" && Number.isSafeInteger(n) && n >= min && (max === undefined || n <= max))) {
+    throw new UsageError(`--${name} must be a whole number from ${min}${max === undefined ? "" : ` to ${max}`}, got ${value}`);
+  }
+  return n;
+}
+
+export async function edgesCommand(args: readonly string[], io: Io): Promise<number> {
+  const { values, positionals } = parseCommand(args, {
+    ref: { type: "string" },
+    from: { type: "string" },
+    to: { type: "string" },
+    kind: { type: "string" },
+    limit: { type: "string" },
+    offset: { type: "string" },
+  });
+  if (values.help) return help(io, EDGES_USAGE);
+  if (positionals.length > 0) throw new UsageError(`edges takes its areas as --from and --to, got ${positionals.join(" ")}`);
+  const kind = values.kind;
+  if (kind !== undefined && !(AREA_EDGE_KINDS as readonly string[]).includes(kind)) throw new UsageError(`--kind must be ${AREA_EDGE_KINDS.join(" or ")}, got ${kind}`);
+  const limit = wholeNumber("limit", values.limit, 1, AREA_EDGES_LIMIT_MAX);
+  const offset = wholeNumber("offset", values.offset, 0);
+  return read(io, values, (db) => areaEdges(db, BASE_LAYER, { from: values.from, to: values.to, kind: kind as AreaEdgeKind | undefined, limit, offset }), areaEdgesLines);
+}
+
+export async function unresolvedCommand(args: readonly string[], io: Io): Promise<number> {
+  const { values, positionals } = parseCommand(args, {
+    ref: { type: "string" },
+    by: { type: "string" },
+    reason: { type: "string" },
+    name: { type: "string" },
+    area: { type: "string" },
+    "skip-area": { type: "string", multiple: true },
+    limit: { type: "string" },
+    offset: { type: "string" },
+  });
+  if (values.help) return help(io, UNRESOLVED_USAGE);
+  if (positionals.length > 0) throw new UsageError(`unresolved takes no arguments, got ${positionals.join(" ")}`);
+  const by = values.by ?? "reason";
+  if (!(UNRESOLVED_GROUPINGS as readonly string[]).includes(by)) throw new UsageError(`--by must be ${UNRESOLVED_GROUPINGS.join(" or ")}, got ${by}`);
+  if (values.reason !== undefined && !isUnresolvedCallReason(values.reason)) throw new UsageError(`--reason must be one of ${UNRESOLVED_CALL_REASONS.join(", ")}, got ${values.reason}`);
+  const limit = wholeNumber("limit", values.limit, 1, UNRESOLVED_LIMIT_MAX);
+  const offset = wholeNumber("offset", values.offset, 0);
+  return read(
+    io,
+    values,
+    (db) => unresolvedCalls(db, BASE_LAYER, { by: by as UnresolvedGrouping, reason: values.reason, name: values.name, area: values.area, skipAreas: values["skip-area"], limit, offset }),
+    unresolvedLines,
+  );
+}
+
+export async function duplicatesCommand(args: readonly string[], io: Io): Promise<number> {
+  const { values, positionals } = parseCommand(args, {
+    ref: { type: "string" },
+    by: { type: "string" },
+    kind: { type: "string" },
+    min: { type: "string" },
+    area: { type: "string" },
+    "skip-area": { type: "string", multiple: true },
+    limit: { type: "string" },
+    offset: { type: "string" },
+  });
+  if (values.help) return help(io, DUPLICATES_USAGE);
+  if (positionals.length > 0) throw new UsageError(`duplicates takes no arguments, got ${positionals.join(" ")}`);
+  const by = values.by;
+  if (by !== undefined && !(DUPLICATE_BY as readonly string[]).includes(by)) throw new UsageError(`--by must be one of ${DUPLICATE_BY.join(", ")}, got ${by}`);
+  if (values.kind !== undefined && !DUPLICATE_KINDS.includes(values.kind)) throw new UsageError(`--kind must be one of ${DUPLICATE_KINDS.join(", ")}, got ${values.kind}`);
+  const options = {
+    by: by as DuplicateBy | undefined,
+    kind: values.kind,
+    min: wholeNumber("min", values.min, 2, 1000),
+    area: values.area,
+    skipAreas: values["skip-area"],
+    limit: wholeNumber("limit", values.limit, 1, DUPLICATES_LIMIT_MAX),
+    offset: wholeNumber("offset", values.offset, 0, 100_000),
+  };
+  return read(io, values, (db) => duplicates(db, BASE_LAYER, options), duplicatesLines);
+}
+
+export async function deadCommand(args: readonly string[], io: Io): Promise<number> {
+  const { values, positionals } = parseCommand(args, {
+    ref: { type: "string" },
+    category: { type: "string" },
+    kind: { type: "string" },
+    area: { type: "string" },
+    "skip-area": { type: "string", multiple: true },
+    limit: { type: "string" },
+    offset: { type: "string" },
+  });
+  if (values.help) return help(io, DEAD_USAGE);
+  if (positionals.length > 0) throw new UsageError(`dead takes no arguments, got ${positionals.join(" ")}`);
+  const { category, kind } = values;
+  if (category !== undefined && !(DEAD_CODE_CATEGORIES as readonly string[]).includes(category)) throw new UsageError(`--category must be one of ${DEAD_CODE_CATEGORIES.join(", ")}, got ${category}`);
+  if (kind !== undefined && !(DEAD_CODE_KINDS as readonly string[]).includes(kind)) throw new UsageError(`--kind must be one of ${DEAD_CODE_KINDS.join(", ")}, got ${kind}`);
+  const limit = wholeNumber("limit", values.limit, 1, DEAD_CODE_LIMIT_MAX);
+  const offset = wholeNumber("offset", values.offset, 0);
+  const areas = { area: values.area, skip: values["skip-area"] };
+  return read(
+    io,
+    values,
+    (db) => {
+      // An area the graph does not have is a failure it explains, naming the areas it has.
+      const path = areaFilter(db, BASE_LAYER, areas);
+      const symbol = symbolAreaFilter(db, BASE_LAYER, areas);
+      const filter = path === null || symbol === null ? null : { path, symbol };
+      return deadCode(db, BASE_LAYER, { category: category as DeadCodeCategory | undefined, kind: kind as DeadCodeKind | undefined, filter, limit, offset });
+    },
+    deadLines,
+  );
 }
 
 function help(io: Io, usage: string): number {

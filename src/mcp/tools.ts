@@ -6,10 +6,25 @@ import type { Database } from "bun:sqlite";
 import { type GraphRead, statsLines, statsOf } from "../read/index.ts";
 import {
   type Area,
+  AREA_EDGE_KINDS,
+  areaEdges,
+  AREA_EDGES_LIMIT_MAX,
+  type AreaEdgeKind,
   areaFilter,
   type AreaFilters,
   BASE_LAYER,
   type Concept,
+  DEAD_CODE_CATEGORIES,
+  DEAD_CODE_KINDS,
+  DEAD_CODE_LIMIT_MAX,
+  deadCode,
+  type DeadCodeCategory,
+  type DeadCodeKind,
+  DUPLICATE_BY,
+  DUPLICATE_KINDS,
+  duplicates,
+  DUPLICATES_LIMIT_MAX,
+  type DuplicatesOptions,
   FIND_MAX,
   find,
   getConcept,
@@ -22,8 +37,14 @@ import {
   scope,
   symbolAreaFilter,
   TESTS_AREA,
+  OlderExtractorError,
   UnknownAreaError,
   unplacedFiles,
+  UNRESOLVED_CALL_REASONS,
+  UNRESOLVED_GROUPINGS,
+  UNRESOLVED_LIMIT_MAX,
+  unresolvedCalls,
+  type UnresolvedGrouping,
 } from "../index.ts";
 import { type FieldSchema, InputError, type InputSchema, NOT_BLANK, validateInput } from "./input.ts";
 
@@ -105,11 +126,56 @@ const scopeSchema: InputSchema = {
   additionalProperties: false,
 };
 
+const deadSchema: InputSchema = {
+  type: "object",
+  properties: {
+    category: { type: "string", description: "Only this list: unused, test-only, file-local or unwritten-table.", enum: DEAD_CODE_CATEGORIES },
+    kind: { type: "string", description: "Only symbols of this kind; a class is a type, a table a data_source.", enum: DEAD_CODE_KINDS },
+    area: AREA,
+    skip_areas: SKIP_AREAS,
+    limit: { type: "integer", description: "Rows per page.", minimum: 1, maximum: DEAD_CODE_LIMIT_MAX },
+    offset: { type: "integer", description: "Rows to skip, to read the next page.", minimum: 0, maximum: 1_000_000 },
+  },
+  required: [],
+  additionalProperties: false,
+};
+
 const statsSchema: InputSchema = { type: "object", properties: {}, required: [], additionalProperties: false };
+
+const unresolvedSchema: InputSchema = {
+  type: "object",
+  properties: {
+    by: { type: "string", description: "Group the calls by the reason they are unresolved (the default) or by the name they call.", enum: UNRESOLVED_GROUPINGS },
+    reason: { type: "string", description: "Only the calls of this reason.", enum: UNRESOLVED_CALL_REASONS },
+    name: { type: "string", description: "Only the calls of this name: obj.method for the member on that receiver, method for every call of that name.", pattern: NOT_BLANK },
+    area: { ...AREA, description: "Only calls whose caller's file is in this area or one nested in it." },
+    skip_areas: { ...SKIP_AREAS, description: `Leave out calls whose caller's file is in these areas, such as ["${TESTS_AREA}"].` },
+    limit: { type: "integer", description: "How many groups to return.", minimum: 1, maximum: UNRESOLVED_LIMIT_MAX },
+    offset: { type: "integer", description: "How many groups to skip, to page.", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+  },
+  required: [],
+  additionalProperties: false,
+};
 
 const areasSchema: InputSchema = {
   type: "object",
   properties: { unplaced: { type: "integer", description: "How many unplaced files to list; 0 for just the count.", minimum: 0, maximum: 1000 } },
+  required: [],
+  additionalProperties: false,
+};
+
+/** The input schema's integers need a ceiling; no project has this many area pairs or file pairs. */
+const EDGES_OFFSET_MAX = 1_000_000;
+
+const edgesSchema: InputSchema = {
+  type: "object",
+  properties: {
+    from: { type: "string", description: "The area the edges leave.", pattern: NOT_BLANK },
+    to: { type: "string", description: "The area the edges enter.", pattern: NOT_BLANK },
+    kind: { type: "string", description: "Only calls or only imports; both when left out.", enum: AREA_EDGE_KINDS },
+    limit: { type: "integer", description: "How many pairs or rows to return.", minimum: 1, maximum: AREA_EDGES_LIMIT_MAX },
+    offset: { type: "integer", description: "How many pairs or rows to skip.", minimum: 0, maximum: EDGES_OFFSET_MAX },
+  },
   required: [],
   additionalProperties: false,
 };
@@ -119,6 +185,21 @@ const conceptsSchema: InputSchema = {
   properties: {
     name: { type: "string", description: "One concept by its name or id." },
     query: { type: "string", description: "Only concepts with each word in name or body." },
+  },
+  required: [],
+  additionalProperties: false,
+};
+
+const duplicatesSchema: InputSchema = {
+  type: "object",
+  properties: {
+    by: { type: "string", description: "Group by the same short name across files, or by the same signature with parameter names set aside; both when left out.", enum: DUPLICATE_BY },
+    kind: { type: "string", description: "Only symbols of this kind.", enum: DUPLICATE_KINDS },
+    min: { type: "integer", description: "The smallest group to list.", minimum: 2, maximum: 1000 },
+    area: AREA,
+    skip_areas: SKIP_AREAS,
+    limit: { type: "integer", description: "How many groups to return.", minimum: 1, maximum: DUPLICATES_LIMIT_MAX },
+    offset: { type: "integer", description: "How many groups to skip, to page through them.", minimum: 0, maximum: 100_000 },
   },
   required: [],
   additionalProperties: false,
@@ -149,7 +230,7 @@ export const TOOLS = {
   },
   code_graph_symbol: {
     description:
-      "Look up a symbol, or a file by path, in the code graph: definition, callers or importers, calls and tests; references link only on proof. May edges, possible but unproven calls such as to an override, are listed apart as mayCallers and mayCallees, labelled \"may, 1 of N\". tableReaders lists the symbols that read a table it writes, with the table's name. settingsRead lists the keys it reads, with file and line. settingReaders lists the readers of a setting or a key below it. Use it before a change to see what may break. Returns JSON: one card per symbol of that name, and how many more share it.",
+      "Look up a symbol, or a file by path, in the code graph: definition, callers or importers, calls and tests; references link only on proof. May edges, possible but unproven calls such as to an override, are listed apart as mayCallers and mayCallees, labelled \"may, 1 of N\". tableReaders lists the symbols that read a table it writes, with the table's name. settingsRead lists the keys it reads, with file and line. settingReaders lists the readers of a setting or a key below it. A name with no definition that the project calls, such as a library function, returns its callers as callsTo, grouped by call state. Use it before a change to see what may break. Returns JSON: one card per symbol of that name, and how many more share it.",
     inputSchema: symbolSchema,
     answer: ({ db }, input) => {
       const { name, path } = validateInput<{ name: string; path?: string }>("code_graph_symbol", symbolSchema, input);
@@ -181,6 +262,64 @@ export const TOOLS = {
       return { text: statsLines(statsOf(read.db, read.layer)) };
     },
   },
+  code_graph_unresolved: {
+    description:
+      "List the project's unresolved calls, those the graph could not prove go to the project or outside it, grouped by the reason the language's tool gave or by the called name, with counts and sample call sites. Use it to tell a defect of the graph from an expected miss, such as a dynamic import or a runtime global, without a name to start from. Returns JSON: one page of groups, the most calls first, each with its count, its top names or its reasons, and its first call sites with how many more; and the total groups and calls.",
+    inputSchema: unresolvedSchema,
+    answer: ({ db }, input) => {
+      const { by, reason, name, area, skip_areas, limit, offset } = validateInput<{
+        by?: UnresolvedGrouping;
+        reason?: string;
+        name?: string;
+        area?: string;
+        skip_areas?: string[];
+        limit?: number;
+        offset?: number;
+      }>("code_graph_unresolved", unresolvedSchema, input);
+      try {
+        return { json: unresolvedCalls(db, BASE_LAYER, { by, reason, name, area, skipAreas: skip_areas, limit, offset }) };
+      } catch (error) {
+        if (error instanceof UnknownAreaError) throw new InputError(`${error.message}; call code_graph_area_list to see them`);
+        throw error;
+      }
+    },
+  },
+  code_graph_duplicates: {
+    description:
+      "List named symbols that look like copies: the same short name defined in two or more files (functions and methods as one family), or the same signature once parameter names are set aside, such as `(value: unknown): value is Record<string, unknown>` under several names. Use it to scope removing duplicated helpers without knowing their names. Returns JSON: groups, name groups first, each by count, most first, with its key, count, members (qualified name, kind, file, lines) and how many more; the total and how many groups are past this page.",
+    inputSchema: duplicatesSchema,
+    answer: ({ db }, input) => {
+      const { by, kind, min, area, skip_areas, limit, offset } = validateInput<{ by?: DuplicatesOptions["by"]; kind?: string; min?: number; area?: string; skip_areas?: string[]; limit?: number; offset?: number }>(
+        "code_graph_duplicates",
+        duplicatesSchema,
+        input,
+      );
+      // Checked here first, so an unknown area is refused with the names the graph has.
+      filterFor(db, area, skip_areas);
+      return { json: duplicates(db, BASE_LAYER, { by, kind, min, area, skipAreas: skip_areas, limit, offset }) };
+    },
+  },
+  code_graph_dead: {
+    description:
+      "List dead code without knowing a name first: production functions, methods and classes nothing references (unused), those only test code calls (test-only), exported ones used only in their own file (file-local), and tables production code reads but never writes (unwritten-table). Types, interfaces and test code are never listed; entry points are. Each row counts the unresolved calls that share its short name: the higher the count, the likelier a call the graph could not prove reaches it, a false positive. Use it to find unused or test-only code before a cleanup or a review. Returns JSON: totals per list, and a page of rows, each list surest first.",
+    inputSchema: deadSchema,
+    answer: ({ db }, input) => {
+      const { category, kind, area, skip_areas, limit, offset } = validateInput<{
+        category?: DeadCodeCategory;
+        kind?: DeadCodeKind;
+        area?: string;
+        skip_areas?: string[];
+        limit?: number;
+        offset?: number;
+      }>("code_graph_dead", deadSchema, input);
+      try {
+        return { json: deadCode(db, BASE_LAYER, { category, kind, filter: filterFor(db, area, skip_areas), limit, offset }) };
+      } catch (error) {
+        if (error instanceof OlderExtractorError) throw new InputError(error.message);
+        throw error;
+      }
+    },
+  },
   code_graph_area_list: {
     description:
       "List the repo's areas, the named parts files belong to, with patterns, placements, file counts and whether each still matches, a placement whose symbol is gone marked gone, and the files in no area. Use it to learn the repo's parts and the names the area fields of find and scope take. Returns JSON: the areas, and the unplaced files' count and first files.",
@@ -189,6 +328,21 @@ export const TOOLS = {
     answer: ({ db }, input) => {
       const { unplaced = 50 } = validateInput<{ unplaced?: number }>("code_graph_area_list", areasSchema, input);
       return { json: { areas: listAreas(db).map(areaAnswer), unplaced: unplacedFiles(db, BASE_LAYER, unplaced) } };
+    },
+  },
+  code_graph_edges: {
+    description:
+      "List the resolved calls and imports from one area into another, to check the project's layering against its design. With from and to: the file pairs between them, each with its count and sample edges. With only from or only to: the edge counts to or from each other area, files in no area as null. With neither: the counts between every pair of areas. Edges inside one area are left out of counts. Use it instead of a linter run to see which parts depend on which. Returns JSON: the pairs or rows, most first, paged by limit and offset, with their totals.",
+    inputSchema: edgesSchema,
+    listedWhen: (db) => listAreas(db).some((area) => !area.builtin),
+    answer: ({ db }, input) => {
+      const { from, to, kind, limit, offset } = validateInput<{ from?: string; to?: string; kind?: AreaEdgeKind; limit?: number; offset?: number }>("code_graph_edges", edgesSchema, input);
+      try {
+        return { json: areaEdges(db, BASE_LAYER, { from, to, kind, limit, offset }) };
+      } catch (error) {
+        if (error instanceof UnknownAreaError) throw new InputError(`${error.message}; call code_graph_area_list to see each area with its files`);
+        throw error;
+      }
     },
   },
   code_graph_concept_list: {

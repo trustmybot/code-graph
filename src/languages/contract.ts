@@ -84,6 +84,12 @@ export interface ExtractedSymbol {
   // receiver's type as proof, and look a method up through its parents ("Edges on proof"). Absent
   // on any other type, such as an interface, a trait or a C struct, and on every other kind.
   makesObjects?: 1;
+  // 1 on a method its language's own definition makes its class's constructor, the code a construction
+  // of the class runs (a TypeScript `constructor`, a Python `__init__` or `__new__`, a Java
+  // constructor, a C++ constructor named by its class's name). A construction names the class, so the
+  // graph links it to the class; the dead-code listing counts a use of the class as one of its
+  // constructor. Absent on every other node.
+  constructs?: 1;
   // A class's bases by the names its file gives them (`extends B`, `class C(B)`), which the
   // resolver looks up as the file binds them, an import under a new name included; '' for a
   // base that is no plain name, such as `extends mixin(B)`. Absent when it has none, and on

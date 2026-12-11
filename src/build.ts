@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { basename, posix } from "node:path";
 import { GITATTRIBUTES, GitAttributes } from "./linguist/index.ts";
 import { HEURISTICS_CONSIDER, linguist } from "./linguist/index.ts";
-import { type ExtractedExport, type ExtractedSymbol, type Extraction, extractFile, fileLanguages, languageOf, leftOutRule, moduleOfLanguages, NODE_LABELS, NODE_MODULES_RULE, type SourceLanguage, splitWords, symbolTerms } from "./extract.ts";
+import { type ExtractedExport, type ExtractedSymbol, type Extraction, extractFile, fileLanguages, languageOf, leftOutRule, moduleOfLanguages, NODE_LABELS, NODE_MODULES_RULE, type SourceLanguage, signatureTerms, splitWords, symbolTerms } from "./extract.ts";
 import { BASE_LAYER, dropLayer, layerNoteColumn, layerNoteText, layerRow, NAME_BASED, type ResolutionStrategy, TYPE_BASED } from "./database/index.ts";
 import { commitReader, listTree, readBlobs, type TreeEntry } from "./git-source.ts";
 import { type CopyPlaces, LANGUAGES, type LanguageTool, languageNamed, type MadeNode, mayCandidates, REASON_NOT_STATED, type ToolAnswer, type ToolCall, type ToolNode, machinePlaces, type UnresolvedReason, unreadLanguage, type Whose } from "./languages/index.ts";
@@ -19,7 +19,7 @@ import { recheckAreas, recheckConcepts, testFilesOf } from "./knowledge/index.ts
 import { type CopySearch, findCopy } from "./tooling/index.ts";
 
 /** Bumped whenever extraction changes what it returns, so cached parses and built layers are redone. */
-export const EXTRACTOR_VERSION = 121;
+export const EXTRACTOR_VERSION = 123;
 /** Files larger than this are kept as files and not parsed. */
 export const MAX_PARSE_BYTES = 1_000_000;
 /** Why a minified bundle has no symbols: by design, so the doctor does not count it as a problem. */
@@ -681,9 +681,9 @@ function applyLayer(
   }
 
   const insertSymbol = db.prepare(
-    "INSERT INTO symbols (layer, path, kind, qualified_name, name, signature, doc, start_line, end_line, exported, parent_id, unnamed, named_id, lang) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO symbols (layer, path, kind, qualified_name, name, signature, doc, start_line, end_line, exported, parent_id, unnamed, named_id, lang, makes_objects, constructs) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
   );
-  const insertSymbolFts = db.prepare("INSERT INTO symbols_fts (symbol_id, layer, terms, doc) VALUES (?, ?, ?, ?)");
+  const insertSymbolFts = db.prepare("INSERT INTO symbols_fts (symbol_id, layer, terms, doc, signature) VALUES (?, ?, ?, ?, ?)");
   // A symbol's container and owner come before it in its file's list, so their ids are known.
   const ids: number[] = [];
   let functions = 0;
@@ -706,10 +706,12 @@ function applyLayer(
         s.unnamed === 1 ? 1 : 0,
         namedId,
         s.lang ?? "",
+        s.makesObjects === 1 ? 1 : 0,
+        s.constructs === 1 ? 1 : 0,
       ).lastInsertRowid,
     );
     // Unnamed functions stay out of search by name and by meaning.
-    if (s.unnamed !== 1) insertSymbolFts.run(id, layer, symbolTerms(s.kind, s.qualified_name, file), s.doc);
+    if (s.unnamed !== 1) insertSymbolFts.run(id, layer, symbolTerms(s.kind, s.qualified_name, file), s.doc, signatureTerms(s.signature));
     if (FUNCTION_KINDS.has(s.kind)) functions++;
     ids.push(id);
   }

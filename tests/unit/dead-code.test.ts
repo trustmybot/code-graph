@@ -1,0 +1,434 @@
+// The dead-code listing (CODE_GRAPH.md, "Answers and the Code page"): over a small indexed repo, the
+// production functions and classes nothing references are unused, those only tests call are
+// test-only, exported ones used only in their own file are file-local, and a table production code
+// reads but only tests write is unwritten. Types, interfaces and test code are never listed; a row
+// whose name an unresolved call uses shows that count and sorts after the surer rows. The filters,
+// the paging and the refusals hold alike for the query, `code-graph dead` and code_graph_dead.
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type { Actor } from "../../src/actor.ts";
+import { runCli } from "../../src/cli/run.ts";
+import { BASE_LAYER, buildLayer, deadCode, type DeadCodeAnswer, type DeadCodeRow, EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, layerRow, lookupSymbol, OlderExtractorError, openGraphDb, openGraphDbReadOnly, upsertArea } from "../../src/index.ts";
+import { createServer } from "../../src/mcp/index.ts";
+import { tablesOf } from "../../src/lookups.ts";
+import { gitRepo } from "../lib/project.ts";
+
+setDefaultTimeout(30_000);
+
+const ACTOR: Actor = { kind: "human" };
+
+const FILES: Record<string, string> = {
+  "src/a.ts": [
+    "export function unused() { return 1; }",
+    "export function onlyTest() { return 2; }",
+    "export function local() { return 3; }",
+    "export function main() { return local() + used(); }",
+    "export function used() { return 4; }",
+    "export interface Shape { x: number }",
+    "export type Count = number;",
+    "export class Box { open() { return 1; } }",
+    "export function recurse(n: number): number { return n > 0 ? recurse(n - 1) : 0; }",
+    "",
+  ].join("\n"),
+  "src/b.ts": [
+    'import { used } from "./a.ts";',
+    "export function b() { return used(); }",
+    "declare const db: { run(s: string): unknown; query(s: string): unknown };",
+    'export function readOut() { return db.query("SELECT * FROM outcomes"); }',
+    'export function saveOrder() { db.run("INSERT INTO orders (id) VALUES (1)"); return db.query("SELECT id FROM orders"); }',
+    "",
+  ].join("\n"),
+  // A call of `open` the graph cannot prove: Box.open may be reached after all.
+  "src/c.ts": 'declare function load(name: string): { open(): number };\nexport function c() { return load("x").open(); }\n',
+  // A creating write defines a table and puts no row in it.
+  "db/schema.sql": "CREATE TABLE outcomes (x INTEGER);\nCREATE TABLE orders (id INTEGER);\n",
+  "tests/a.test.ts": [
+    'import { onlyTest } from "../src/a.ts";',
+    "declare const db: { run(s: string): unknown };",
+    'export function insertOutcome() { return db.run("INSERT INTO outcomes (x) VALUES (1)"); }',
+    "export function helperNeverCalled() { return 0; }",
+    "onlyTest();",
+    "",
+  ].join("\n"),
+};
+
+let scratch: string;
+let repo: string;
+
+beforeAll(async () => {
+  scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-dead-code-")));
+  repo = path.join(scratch, "shop");
+  const commit = gitRepo(repo, FILES);
+  const err: string[] = [];
+  expect(await runCli(["index", "--strategy", "name-based"], { out: () => {}, err: (t) => err.push(t), cwd: repo })).toBe(0);
+  expect(err.join("\n")).toBe("");
+  const db = openGraphDb(repo);
+  try {
+    expect("area" in upsertArea(db, ACTOR, { name: "core", purpose: "The a module.", include: ["src/a.ts"], exclude: [] }, commit)).toBe(true);
+  } finally {
+    db.close();
+  }
+});
+
+afterAll(() => {
+  rmSync(scratch, { recursive: true, force: true });
+});
+
+function dead(options: Parameters<typeof deadCode>[2] = {}): DeadCodeAnswer {
+  const db = openGraphDb(repo);
+  try {
+    return deadCode(db, BASE_LAYER, options);
+  } finally {
+    db.close();
+  }
+}
+
+const names = (rows: DeadCodeRow[], category?: string): string[] => rows.filter((row) => category === undefined || row.category === category).map((row) => row.qualifiedName);
+
+describe("the four lists", () => {
+  test("a function nobody calls is unused, one only a test calls is test-only, an exported one used only in its file is file-local, and one product code calls is in none", () => {
+    const { rows } = dead();
+    expect(names(rows, "unused")).toContain("unused");
+    expect(names(rows, "test-only")).toEqual(["onlyTest"]);
+    expect(names(rows, "file-local")).toEqual(["local"]);
+    expect(names(rows)).not.toContain("used");
+    expect(rows.find((row) => row.qualifiedName === "unused")).toEqual({ category: "unused", kind: "function", qualifiedName: "unused", path: "src/a.ts", line: 1, unresolvedSameName: 0 });
+  });
+
+  test("a call of a function from itself is no use of it", () => {
+    expect(names(dead().rows, "unused")).toContain("recurse");
+  });
+
+  test("the listing agrees with the card: a test-only function's card lists only the test file as caller", () => {
+    const db = openGraphDb(repo);
+    try {
+      const [card] = lookupSymbol(db, BASE_LAYER, "onlyTest").cards;
+      expect(card!.callers.map((c) => c.path)).toEqual(["tests/a.test.ts"]);
+      expect(card!.tests).toEqual(["tests/a.test.ts"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("a table product code reads and only a test writes is an unwritten table; one product code writes is not, and a CREATE is no write", () => {
+    const { rows } = dead();
+    expect(rows.filter((row) => row.category === "unwritten-table")).toEqual([{ category: "unwritten-table", kind: "data_source", qualifiedName: "outcomes", path: "", line: null, unresolvedSameName: 0 }]);
+    expect(names(rows)).not.toContain("orders");
+  });
+
+  test("a name an unresolved call also uses is listed with that count, after the surer rows of its list", () => {
+    const unused = dead({ category: "unused" }).rows;
+    const open = unused.find((row) => row.qualifiedName === "Box.open");
+    expect(open).toMatchObject({ category: "unused", kind: "method", unresolvedSameName: 1 });
+    expect(unused.at(-1)).toBe(open!);
+    expect(unused.slice(0, -1).every((row) => row.unresolvedSameName === 0)).toBe(true);
+    // The rest by path, then line.
+    const sure = unused.slice(0, -1).map((row) => `${row.path}:${row.line}`);
+    expect(sure).toEqual([...sure].sort((a, b) => a.split(":")[0]!.localeCompare(b.split(":")[0]!) || Number(a.split(":")[1]) - Number(b.split(":")[1])));
+  });
+
+  test("types and interfaces are never listed, a class is, and nothing in test code is", () => {
+    const listed = names(dead().rows);
+    expect(listed).not.toContain("Shape");
+    expect(listed).not.toContain("Count");
+    expect(listed).toContain("Box");
+    expect(listed).not.toContain("insertOutcome");
+    expect(listed).not.toContain("helperNeverCalled");
+  });
+
+  test("the totals count each list, and the lists come in order", () => {
+    const answer = dead();
+    expect(answer.totals).toEqual({ unused: 9, "test-only": 1, "file-local": 1, "unwritten-table": 1 });
+    expect([...new Set(answer.rows.map((row) => row.category))]).toEqual(["unused", "test-only", "file-local", "unwritten-table"]);
+    expect(answer).toMatchObject({ offset: 0, limit: 50, more: 0 });
+  });
+});
+
+describe("filters and pages", () => {
+  test("category and kind narrow the rows; the totals stay per list", () => {
+    const tests = dead({ category: "test-only" });
+    expect(names(tests.rows)).toEqual(["onlyTest"]);
+    expect(tests.totals.unused).toBe(9);
+    expect(names(dead({ kind: "method" }).rows)).toEqual(["Box.open"]);
+    expect(names(dead({ kind: "type" }).rows)).toEqual(["Box"]);
+    expect(names(dead({ kind: "data_source" }).rows)).toEqual(["outcomes"]);
+  });
+
+  test("limit and offset page the rows", () => {
+    const all = dead({ category: "unused" }).rows;
+    const first = dead({ category: "unused", limit: 4 });
+    const second = dead({ category: "unused", limit: 4, offset: 4 });
+    expect(first.rows).toEqual(all.slice(0, 4));
+    expect(first.more).toBe(5);
+    expect(second.rows).toEqual(all.slice(4, 8));
+    expect(second.more).toBe(1);
+    expect(dead({ category: "unused", offset: 100 }).rows).toEqual([]);
+  });
+});
+
+describe("the command line and the MCP tool", () => {
+  async function cg(args: string[]): Promise<{ code: number; out: string; err: string }> {
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCli(args, { out: (t) => out.push(t), err: (t) => err.push(t), cwd: repo });
+    return { code, out: out.join("\n"), err: err.join("\n") };
+  }
+
+  async function connect(): Promise<Client> {
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await createServer(repo).connect(serverSide);
+    const client = new Client({ name: "test", version: "0.0.0" });
+    await client.connect(clientSide);
+    return client;
+  }
+
+  const call = async (client: Client, args: Record<string, unknown>): Promise<CallToolResult> => (await client.callTool({ name: "code_graph_dead", arguments: args })) as CallToolResult;
+  const text = (result: CallToolResult): string => (result.content[0]?.type === "text" ? result.content[0].text : "");
+
+  test("`code-graph dead` prints the totals and the rows under their list, with the unresolved count", async () => {
+    const run = await cg(["dead"]);
+    expect(run.code).toBe(0);
+    expect(run.out).toContain("Totals: unused 9, test-only 1, file-local 1, unwritten-table 1");
+    expect(run.out).toContain("test-only:\n  function    onlyTest  src/a.ts:2");
+    expect(run.out).toContain("Box.open  src/a.ts:8  (1 unresolved call shares its name)");
+    expect(run.out).toContain("unwritten-table:\n  data_source outcomes");
+  });
+
+  test("`code-graph dead` filters, pages and answers JSON", async () => {
+    const json = JSON.parse((await cg(["dead", "--category", "unused", "--kind", "function", "--limit", "2", "--offset", "1", "--json"])).out) as DeadCodeAnswer;
+    expect(json.rows.map((row) => row.qualifiedName)).toEqual(dead({ category: "unused", kind: "function" }).rows.slice(1, 3).map((row) => row.qualifiedName));
+    const inCore = await cg(["dead", "--area", "core", "--json"]);
+    const core = JSON.parse(inCore.out) as DeadCodeAnswer;
+    expect(core.rows.length).toBeGreaterThan(0);
+    expect(core.rows.every((row) => row.path === "src/a.ts")).toBe(true);
+    const skipped = JSON.parse((await cg(["dead", "--skip-area", "core", "--json"])).out) as DeadCodeAnswer;
+    expect(skipped.rows.some((row) => row.path === "src/a.ts")).toBe(false);
+    expect(names(skipped.rows)).toContain("outcomes");
+  });
+
+  test("`code-graph dead` refuses an unknown category, kind or area, naming what it takes", async () => {
+    const category = await cg(["dead", "--category", "gone"]);
+    expect(category.code).toBe(2);
+    expect(category.err).toContain("--category must be one of unused, test-only, file-local, unwritten-table, got gone");
+    const kind = await cg(["dead", "--kind", "interface"]);
+    expect(kind.code).toBe(2);
+    expect(kind.err).toContain("--kind must be one of function, method, type, data_source, got interface");
+    const limit = await cg(["dead", "--limit", "500"]);
+    expect(limit.code).toBe(2);
+    const area = await cg(["dead", "--area", "billing"]);
+    expect(area.code).toBe(1);
+    expect(area.err).toContain("no area billing in the code graph; the areas are");
+  });
+
+  test("code_graph_dead is listed read-only and returns the rows as JSON, filtered by area", async () => {
+    const client = await connect();
+    try {
+      const tool = (await client.listTools()).tools.find((t) => t.name === "code_graph_dead");
+      expect(tool?.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+      expect(tool?.inputSchema.additionalProperties).toBe(false);
+      expect(Object.keys(tool?.inputSchema.properties ?? {})).toEqual(["category", "kind", "area", "skip_areas", "limit", "offset"]);
+      expect(tool?.description).toMatch(/unresolved calls/);
+      const result = await call(client, { category: "test-only" });
+      expect(result.isError).toBeUndefined();
+      const answer = JSON.parse(text(result)) as DeadCodeAnswer;
+      expect(answer.rows).toEqual(dead({ category: "test-only" }).rows);
+      expect(answer.totals).toEqual(dead().totals);
+      const core = JSON.parse(text(await call(client, { area: "core", kind: "function" }))) as DeadCodeAnswer;
+      expect(core.rows.every((row) => row.path === "src/a.ts")).toBe(true);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("code_graph_dead refuses an unknown category, kind or area with an isError naming the fix", async () => {
+    const client = await connect();
+    try {
+      const category = await call(client, { category: "gone" });
+      expect(category.isError).toBe(true);
+      expect(text(category)).toBe('category must be one of unused, test-only, file-local, unwritten-table, got "gone"');
+      const kind = await call(client, { kind: "interface" });
+      expect(kind.isError).toBe(true);
+      expect(text(kind)).toBe('kind must be one of function, method, type, data_source, got "interface"');
+      const area = await call(client, { area: "billing" });
+      expect(area.isError).toBe(true);
+      expect(text(area)).toContain("no area billing in the code graph; the areas are");
+      const limit = await call(client, { limit: 201 });
+      expect(limit.isError).toBe(true);
+      expect(text(limit)).toBe("limit must be an integer from 1 to 200, got 201");
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+// Classes and constructors as each language's own declaration states them, and the database's own
+// catalog, over a second repo so the counts above stay as they are.
+describe("classes, constructors and the catalog", () => {
+  const LANG_FILES: Record<string, string> = {
+    "src/kinds.ts": [
+      "export type Place = 'module' | 'class';",
+      "export type Klass = { class: string };",
+      "export class Shop { constructor(private n: number) {} total() { return this.n; } }",
+      "export class Idle { constructor() {} }",
+      "",
+    ].join("\n"),
+    "src/use.ts": [
+      'import { Shop } from "./kinds.ts";',
+      "declare const db: { query(s: string): unknown };",
+      "export function open() { return new Shop(1).total(); }",
+      'export function catalog() { return [db.query("SELECT name FROM sqlite_master"), db.query("SELECT name FROM SQLITE_SCHEMA"), db.query("SELECT name FROM pragma_table_info(\'orders\')"), db.query("SELECT name FROM pragma_database_list")]; }',
+      "",
+    ].join("\n"),
+    "store.py": ["class Store:", "    def __init__(self):", "        self.n = 1", "", "class Lonely:", "    def __init__(self):", "        self.n = 2", ""].join("\n"),
+    "java/Cart.java": ["class Cart {", "  Cart() {}", "  void add() {}", "}", "record Point(int x) {", "  Point {}", "}", ""].join("\n"),
+    "cpp/cart.cpp": ["class Basket {", " public:", "  Basket() {}", "  ~Basket() {}", "  int size() { return 0; }", "};", "struct Bag { Bag(int n); };", "Bag::Bag(int n) {}", ""].join("\n"),
+    "main.py": ["from store import Store", "", "def make():", "    return Store()", ""].join("\n"),
+  };
+  let langRepo: string;
+
+  beforeAll(async () => {
+    langRepo = path.join(scratch, "langs");
+    gitRepo(langRepo, LANG_FILES);
+    const err: string[] = [];
+    expect(await runCli(["index", "--strategy", "name-based"], { out: () => {}, err: (t) => err.push(t), cwd: langRepo })).toBe(0);
+    expect(err.join("\n")).toBe("");
+  });
+
+  function langDead(options: Parameters<typeof deadCode>[2] = {}): DeadCodeAnswer {
+    const db = openGraphDb(langRepo);
+    try {
+      return deadCode(db, BASE_LAYER, options);
+    } finally {
+      db.close();
+    }
+  }
+
+  test("a type alias whose text holds the word class is never listed; an unused TypeScript or Python class is", () => {
+    const listed = names(langDead().rows);
+    expect(listed).not.toContain("Place");
+    expect(listed).not.toContain("Klass");
+    expect(names(langDead().rows, "unused")).toEqual(expect.arrayContaining(["Idle", "Lonely"]));
+    expect(names(langDead({ kind: "type" }).rows)).toEqual(expect.arrayContaining(["Idle", "Lonely"]));
+    expect(names(langDead({ kind: "type" }).rows)).not.toContain("Shop");
+  });
+
+  test("a constructor is not listed when its class is constructed somewhere; one of a class nothing constructs is", () => {
+    const listed = names(langDead().rows);
+    expect(listed).not.toContain("Shop");
+    expect(listed).not.toContain("Shop.constructor");
+    expect(listed).not.toContain("Store");
+    expect(listed).not.toContain("Store.__init__");
+    expect(names(langDead().rows, "unused")).toEqual(expect.arrayContaining(["Idle.constructor", "Lonely.__init__"]));
+  });
+
+  test("the extractors mark classes and constructors as TypeScript, Python, Java and C++ declare them, and the graph stores both", () => {
+    const db = openGraphDb(langRepo);
+    try {
+      const marked = db.query("SELECT qualified_name AS name, makes_objects, constructs FROM symbols WHERE layer = ? AND (makes_objects = 1 OR constructs = 1) ORDER BY qualified_name").all(BASE_LAYER);
+      expect(marked).toEqual([
+        { name: "Bag", makes_objects: 1, constructs: 0 },
+        { name: "Bag.Bag", makes_objects: 0, constructs: 1 },
+        { name: "Basket", makes_objects: 1, constructs: 0 },
+        { name: "Basket.Basket", makes_objects: 0, constructs: 1 },
+        { name: "Cart", makes_objects: 1, constructs: 0 },
+        { name: "Cart.Cart", makes_objects: 0, constructs: 1 },
+        { name: "Idle", makes_objects: 1, constructs: 0 },
+        { name: "Idle.constructor", makes_objects: 0, constructs: 1 },
+        { name: "Lonely", makes_objects: 1, constructs: 0 },
+        { name: "Lonely.__init__", makes_objects: 0, constructs: 1 },
+        { name: "Point", makes_objects: 1, constructs: 0 },
+        { name: "Point.Point", makes_objects: 0, constructs: 1 },
+        { name: "Shop", makes_objects: 1, constructs: 0 },
+        { name: "Shop.constructor", makes_objects: 0, constructs: 1 },
+        { name: "Store", makes_objects: 1, constructs: 0 },
+        { name: "Store.__init__", makes_objects: 0, constructs: 1 },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("a graph of schema 27 is refused by a read-only open, and an ordinary open adds the columns and rebuilds its layers before any is read", async () => {
+    const old = openGraphDb(langRepo);
+    const sha = layerRow(old, BASE_LAYER)!.commit_sha;
+    // The symbols table as schema 27 made it: no columns for what a declaration says.
+    old.run("ALTER TABLE symbols DROP COLUMN makes_objects");
+    old.run("ALTER TABLE symbols DROP COLUMN constructs");
+    old.run("PRAGMA user_version = 27");
+    old.close();
+    expect(() => openGraphDbReadOnly(langRepo).close()).toThrow(`has schema 27, not ${GRAPH_SCHEMA_VERSION}`);
+    const upgraded = openGraphDb(langRepo);
+    try {
+      expect(GRAPH_SCHEMA_VERSION).toBe(28);
+      expect(upgraded.query("SELECT name FROM pragma_table_info('symbols') WHERE name IN ('makes_objects', 'constructs') ORDER BY name").all()).toEqual([{ name: "constructs" }, { name: "makes_objects" }]);
+      // Marked as built by an older extractor, which the listing refuses; a build at the same commit fills the columns.
+      expect(layerRow(upgraded, BASE_LAYER)).toMatchObject({ commit_sha: sha, extractor: 0 });
+      expect(() => deadCode(upgraded, BASE_LAYER)).toThrow(OlderExtractorError);
+      await buildLayer(upgraded, langRepo, sha, BASE_LAYER, { strategy: "name-based" });
+      expect(layerRow(upgraded, BASE_LAYER)).toMatchObject({ extractor: EXTRACTOR_VERSION });
+      expect(upgraded.query("SELECT count(*) AS n FROM symbols WHERE layer = ? AND constructs = 1").get(BASE_LAYER)).toEqual({ n: 8 });
+    } finally {
+      upgraded.close();
+    }
+    expect(names(langDead().rows)).not.toContain("Shop.constructor");
+  });
+
+  test("a layer built by an older extractor is refused by the query, `code-graph dead` and code_graph_dead, naming `code-graph index`; once rebuilt it answers", async () => {
+    const before = langDead();
+    const db = openGraphDb(langRepo);
+    const sha = layerRow(db, BASE_LAYER)!.commit_sha;
+    db.run("UPDATE layers SET extractor = ? WHERE layer = ?", [EXTRACTOR_VERSION - 1, BASE_LAYER]);
+    db.close();
+
+    expect(() => langDead()).toThrow(OlderExtractorError);
+    expect(() => langDead()).toThrow("built by an older extractor");
+    expect(() => langDead()).toThrow("`code-graph index` rebuilds it");
+
+    const out: string[] = [];
+    const err: string[] = [];
+    expect(await runCli(["dead"], { out: (t) => out.push(t), err: (t) => err.push(t), cwd: langRepo })).toBe(1);
+    expect(err.join("\n")).toContain("built by an older extractor");
+    expect(err.join("\n")).toContain("`code-graph index` rebuilds it");
+    expect(out.join("\n")).not.toContain("Totals:");
+
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await createServer(langRepo).connect(serverSide);
+    const client = new Client({ name: "test", version: "0.0.0" });
+    await client.connect(clientSide);
+    try {
+      const result = (await client.callTool({ name: "code_graph_dead", arguments: {} })) as CallToolResult;
+      expect(result.isError).toBe(true);
+      const message = result.content[0]?.type === "text" ? result.content[0].text : "";
+      expect(message).toContain("built by an older extractor");
+      expect(message).toContain("`code-graph index`");
+    } finally {
+      await client.close();
+    }
+
+    const rebuild = openGraphDb(langRepo);
+    try {
+      await buildLayer(rebuild, langRepo, sha, BASE_LAYER, { strategy: "name-based" });
+    } finally {
+      rebuild.close();
+    }
+    expect(langDead()).toEqual(before);
+  });
+
+  test("unwritten-table never lists SQLite's own catalog: a sqlite_ table, whatever its case, or a pragma_ function", () => {
+    // The graph holds them as tables production code reads and nothing writes: only the catalog rule leaves them out.
+    const db = openGraphDb(langRepo);
+    try {
+      expect(tablesOf(db, BASE_LAYER).map((table) => table.qualified_name)).toEqual(expect.arrayContaining(["sqlite_master", "sqlite_schema", "pragma_database_list"]));
+    } finally {
+      db.close();
+    }
+    const tables = names(langDead({ category: "unwritten-table" }).rows).map((name) => name.toLowerCase());
+    expect(tables.filter((name) => name.startsWith("sqlite_") || name.startsWith("pragma_"))).toEqual([]);
+    expect(langDead().totals["unwritten-table"]).toBe(0);
+  });
+});

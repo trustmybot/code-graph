@@ -746,6 +746,8 @@ export function extractFamily(dialect: Dialect, root: Node, src: string, out: Co
       exported = !ctx.internal && !hasStorage(node, 'static');
     }
     const symbol = symbolOf(kind, name, node, anchor, parent, exported, ctx.local && !isMember ? 'nested' : undefined);
+    // A member function named by its class's own name is a constructor ([class.ctor] p1).
+    if (cpp && kind === 'method' && cls !== null && own === cls.own) out.symbols[symbol]!.constructs = 1;
     symbolByNode.set(node.id, symbol);
     if (kind === 'method' && !isMember && cls) {
       const key = `${cls.full}\u0000${own}`;

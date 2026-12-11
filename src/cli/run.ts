@@ -3,7 +3,10 @@
 import { indexCommand, INDEX_USAGE } from "./index-command.ts";
 import { type Io, PROGRAM, UsageError } from "./io.ts";
 import { mcpCommand, MCP_USAGE } from "./mcp-command.ts";
-import { FIND_USAGE, findCommand, MAP_USAGE, mapCommand, SCOPE_USAGE, scopeCommand, STATS_USAGE, statsCommand, SYMBOL_USAGE, symbolCommand } from "./read-commands.ts";
+import { DUPLICATES_USAGE, duplicatesCommand } from "./read-commands.ts";
+import { EDGES_USAGE, edgesCommand, FIND_USAGE, findCommand, MAP_USAGE, mapCommand, SCOPE_USAGE, scopeCommand, STATS_USAGE, statsCommand, SYMBOL_USAGE, symbolCommand } from "./read-commands.ts";
+import { UNRESOLVED_USAGE, unresolvedCommand } from "./read-commands.ts";
+import { DEAD_USAGE, deadCommand } from "./read-commands.ts";
 import { toolsCommand, TOOLS_USAGE } from "./tools-command.ts";
 
 export type { Io } from "./io.ts";
@@ -17,16 +20,22 @@ const COMMANDS: Record<string, Command> = {
   scope: { run: scopeCommand, usage: SCOPE_USAGE, summary: "draft a change's files and tests" },
   map: { run: mapCommand, usage: MAP_USAGE, summary: "show the repo's directories and files" },
   stats: { run: statsCommand, usage: STATS_USAGE, summary: "show what the graph holds" },
+  edges: { run: edgesCommand, usage: EDGES_USAGE, summary: "list the calls and imports from one area into another" },
+  unresolved: { run: unresolvedCommand, usage: UNRESOLVED_USAGE, summary: "list the calls the graph could not resolve, by reason or name" },
+  duplicates: { run: duplicatesCommand, usage: DUPLICATES_USAGE, summary: "list symbols that look like copies, by name or signature" },
+  dead: { run: deadCommand, usage: DEAD_USAGE, summary: "list unused, test-only and file-local code, and unwritten tables" },
   tools: { run: toolsCommand, usage: TOOLS_USAGE, summary: "list or install the language tools" },
   mcp: { run: mcpCommand, usage: MCP_USAGE, summary: "serve the graph as read-only MCP tools over stdio" },
 };
+
+const NAME_WIDTH = Math.max(...Object.keys(COMMANDS).map((name) => name.length));
 
 export const USAGE = `Usage: ${PROGRAM} <command> [options]
   Build a git repo's code graph and look things up in it. The graph lives in <repo>/.code-graph/.
 
 Commands:
 ${Object.entries(COMMANDS)
-  .map(([name, command]) => `  ${name.padEnd(8)} ${command.summary}`)
+  .map(([name, command]) => `  ${name.padEnd(NAME_WIDTH)}  ${command.summary}`)
   .join("\n")}
 
 Every command takes --repo <dir> and --help, and every one but mcp --json. Run \`${PROGRAM} <command> --help\` for its options.`;

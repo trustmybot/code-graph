@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { runCli, type Io } from "../../../src/cli/run.ts";
-import { graphDbPath, layerNoteText } from "../../../src/index.ts";
+import { graphDbPath, layerNoteText, openGraphDb, upsertArea } from "../../../src/index.ts";
 import type { ToolRelease } from "../../../src/languages/contract.ts";
 import { restoreEnv, setEnv } from "../../lib/env.ts";
 import { commitFiles, gitRepo, writeFiles } from "../../lib/project.ts";
@@ -381,6 +381,80 @@ describe("usage errors exit 2", () => {
       expect(run.out).toContain("--json");
     }
     expect((await cg(["--help"])).out).toContain("Commands:");
+  });
+
+  test("--help lists every command in one name column, each summary at least two spaces after the longest name", async () => {
+    const help = (await cg(["--help"])).out;
+    const listed = help.slice(help.indexOf("Commands:\n") + "Commands:\n".length, help.indexOf("\n\n", help.indexOf("Commands:"))).split("\n");
+    const rows = listed.map((line) => /^  (\S+)( +)(\S.*)$/.exec(line)!);
+    expect(rows.map((row) => row[1])).toEqual(["index", "find", "symbol", "scope", "map", "stats", "edges", "unresolved", "duplicates", "dead", "tools", "mcp"]);
+    const summaryColumns = new Set(rows.map((row) => 2 + row[1]!.length + row[2]!.length));
+    expect(summaryColumns.size).toBe(1);
+    const longest = Math.max(...rows.map((row) => row[1]!.length));
+    expect([...summaryColumns][0]).toBe(2 + longest + 2);
+    expect(listed.some((line) => line.startsWith("  duplicates  list symbols that look like copies"))).toBe(true);
+    expect(listed.some((line) => line.startsWith("  unresolved  list the calls the graph could not resolve"))).toBe(true);
+  });
+});
+
+describe("code-graph edges", () => {
+  /** Indexes the shop and writes the areas cart (src/cart.ts) and billing (src/shop.ts). */
+  async function withAreas(): Promise<void> {
+    expect((await cg(["index", "--strategy", "name-based"])).code).toBe(0);
+    const db = openGraphDb(repo);
+    try {
+      expect("area" in upsertArea(db, { kind: "human" }, { name: "cart", purpose: "The cart.", include: ["src/cart.ts"], exclude: [] }, first)).toBe(true);
+      expect("area" in upsertArea(db, { kind: "human" }, { name: "billing", purpose: "Prices and tax.", include: ["src/shop.ts"], exclude: [] }, first)).toBe(true);
+    } finally {
+      db.close();
+    }
+  }
+
+  test("--from and --to print the file pairs between the areas with their sample edges", async () => {
+    await withAreas();
+    const run = await cg(["edges", "--from", "cart", "--to", "billing"]);
+    expect(run.err).toBe("");
+    expect(run.code).toBe(0);
+    const lines = run.out.split("\n");
+    expect(lines).toContain("calls and imports from cart to billing: 2 edges in 1 file pair");
+    expect(lines).toContain("  src/cart.ts -> src/shop.ts  (2)");
+    expect(lines).toContain("    call   checkout -> total  line 4");
+    expect(lines.some((line) => line.startsWith("    import "))).toBe(true);
+  });
+
+  test("--kind, --json, a summary and the matrix", async () => {
+    await withAreas();
+    const json = JSON.parse((await cg(["edges", "--from", "cart", "--to", "billing", "--kind", "import", "--json"])).out);
+    expect(json).toMatchObject({ view: "pairs", kind: "import", total: 1, edges: 1, pairs: [{ source: "src/cart.ts", target: "src/shop.ts", count: 1 }] });
+    expect((await cg(["edges", "--from", "cart"])).out).toContain("calls and imports from cart to other areas: 2 edges\n  to billing  2");
+    expect((await cg(["edges", "--to", "billing", "--kind", "call"])).out).toContain("calls into billing from other areas: 1 edge\n  from cart  1");
+    expect((await cg(["edges"])).out).toContain("calls and imports between areas: 2 edges\n  cart -> billing  2");
+    expect((await cg(["edges", "--limit", "1", "--offset", "1"])).out).toContain("showing none of 1 (--offset, --limit)");
+  });
+
+  test("an unknown area exits 1 naming the areas the graph has", async () => {
+    await withAreas();
+    const run = await cg(["edges", "--from", "nowhere"]);
+    expect(run.code).toBe(1);
+    expect(run.err).toBe("code-graph edges: no area nowhere in the code graph; the areas are tests, billing, cart");
+  });
+
+  test("--help prints its usage, and a bad --kind, --limit or --offset exits 2", async () => {
+    const help = await cg(["edges", "--help"]);
+    expect(help.code).toBe(0);
+    expect(help.out).toStartWith("Usage: code-graph edges");
+    expect((await cg(["--help"])).out).toMatch(/^  edges {2,}list the calls and imports from one area into another$/m);
+    for (const [args, says] of [
+      [["--kind", "calls"], "--kind must be call or import, got calls"],
+      [["--limit", "0"], "--limit must be a whole number from 1 to 100, got 0"],
+      [["--limit", "101"], "--limit must be a whole number from 1 to 100, got 101"],
+      [["--offset=-1"], "--offset must be a whole number from 0, got -1"],
+      [["ui"], "edges takes its areas as --from and --to, got ui"],
+    ] as const) {
+      const run = await cg(["edges", ...args]);
+      expect(run.code).toBe(2);
+      expect(run.err).toContain(says);
+    }
   });
 });
 

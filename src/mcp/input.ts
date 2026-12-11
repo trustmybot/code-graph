@@ -5,7 +5,7 @@
 /** Schema pattern: text with a non-space character. */
 export const NOT_BLANK = "\\S";
 
-type TextSchema = { type: "string"; description: string; pattern?: string };
+type TextSchema = { type: "string"; description: string; pattern?: string; enum?: readonly string[] };
 
 export type FieldSchema =
   | TextSchema
@@ -23,6 +23,7 @@ export type InputSchema = {
 export class InputError extends Error {}
 
 function describeText(field: Omit<TextSchema, "description">): string {
+  if (field.enum !== undefined) return `one of ${field.enum.join(", ")}`;
   if (field.pattern === NOT_BLANK) return "text that is not blank";
   if (field.pattern !== undefined) return `text matching /${field.pattern}/`;
   return "text";
@@ -36,6 +37,7 @@ function describeField(name: string, field: FieldSchema): string {
 
 function textMatches(field: Omit<TextSchema, "description">, value: unknown): value is string {
   if (typeof value !== "string") return false;
+  if (field.enum !== undefined && !field.enum.includes(value)) return false;
   return field.pattern === undefined || new RegExp(field.pattern, "u").test(value);
 }
 

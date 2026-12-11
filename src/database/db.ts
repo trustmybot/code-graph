@@ -13,7 +13,7 @@ import { CALL_STATES, type CallState } from "../resolve.ts";
 import { NAME_BASED, RESOLUTION_STRATEGIES, type ResolutionStrategy } from "./strategies.ts";
 
 export const GRAPH_FILE_NAME = "graph.db";
-export const GRAPH_SCHEMA_VERSION = 26;
+export const GRAPH_SCHEMA_VERSION = 28;
 const BUSY_TIMEOUT_MS = 30_000;
 /**
  * How long a read-only open waits on a lock another process holds: a read that only informs, such as
@@ -206,7 +206,9 @@ CREATE TABLE IF NOT EXISTS symbols (
   parent_id      INTEGER,
   unnamed        INTEGER NOT NULL DEFAULT 0,
   named_id       INTEGER,
-  lang           TEXT NOT NULL DEFAULT ''
+  lang           TEXT NOT NULL DEFAULT '',
+  makes_objects  INTEGER NOT NULL DEFAULT 0,
+  constructs     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS symbols_name ON symbols(layer, name COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS symbols_qualified ON symbols(layer, qualified_name COLLATE NOCASE);
@@ -216,7 +218,7 @@ CREATE INDEX IF NOT EXISTS symbols_named ON symbols(named_id);
 ${EDGES_TABLE}
 ${MAY_EDGES_TABLE}
 ${SHAPE_TABLES}
-CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(symbol_id UNINDEXED, layer UNINDEXED, terms, doc);
+CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(symbol_id UNINDEXED, layer UNINDEXED, terms, doc, signature);
 CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(layer UNINDEXED, path UNINDEXED, terms, summary);
 CREATE VIRTUAL TABLE IF NOT EXISTS dirs_fts USING fts5(layer UNINDEXED, path UNINDEXED, terms, summary);
 CREATE TABLE IF NOT EXISTS parsed (
@@ -554,6 +556,26 @@ const SCHEMA_24_TO_25_EDGES = [
 const SCHEMA_25_TO_26_COLUMN = "ALTER TABLE layers ADD COLUMN actionable_note TEXT";
 const SCHEMA_25_TO_26 = ["UPDATE layers SET extractor = 0"];
 
+/**
+ * Schema 27 indexes the words of each symbol's signature, in the column `signature` of symbols_fts
+ * (CODE_GRAPH.md, "`find` lists exact matches first"). An FTS5 table cannot gain a column, so the
+ * table is dropped before the schema makes it again, empty, and every layer is marked as built by an
+ * older extractor, so the next read rebuilds it and fills the table.
+ */
+const SCHEMA_26_TO_27_DROP = "DROP TABLE IF EXISTS symbols_fts";
+const SCHEMA_26_TO_27 = ["UPDATE layers SET extractor = 0"];
+
+/**
+ * Schema 28 stores what each language's own declaration says of a symbol, in the symbols' columns
+ * `makes_objects`, 1 on a class (ExtractedSymbol.makesObjects), and `constructs`, 1 on a class's
+ * constructor (ExtractedSymbol.constructs), which the dead-code listing judges by. A layer built
+ * before it holds 0 in both, which would read as no class and no constructor: every layer is marked as
+ * built by an older extractor, which the dead-code listing refuses, and a build (`code-graph index`)
+ * rebuilds it and fills the columns.
+ */
+const SCHEMA_27_TO_28_COLUMNS = ["ALTER TABLE symbols ADD COLUMN makes_objects INTEGER NOT NULL DEFAULT 0", "ALTER TABLE symbols ADD COLUMN constructs INTEGER NOT NULL DEFAULT 0"];
+const SCHEMA_27_TO_28 = ["UPDATE layers SET extractor = 0"];
+
 /*
  * Schema 20 lets an area place functions and classes by name, in a table of their own,
  * `area_placements` (CODE_GRAPH.md, "Areas"; trustmybot/tmb#308), which the schema makes. An area
@@ -607,6 +629,7 @@ export function openGraphDb(projectDir: string, repo: string | null = null, file
         if (version >= 1 && version <= 7 && !hasPos) for (const statement of SCHEMA_7_TO_8) db.run(statement);
         const hasBuiltWith = (db.query("SELECT 1 FROM pragma_table_info('layers') WHERE name = 'built_with'").get() ?? null) !== null;
         if (version >= 1 && version <= 8 && !hasBuiltWith) for (const statement of SCHEMA_8_TO_9) db.run(statement);
+        if (version >= 1 && version <= 26) db.run(SCHEMA_26_TO_27_DROP);
         db.run(SCHEMA);
         // After the tables are made: a graph of schema 1 to 9 may hold no symbols table yet.
         if (version >= 1 && version <= 9) for (const statement of SCHEMA_9_TO_10) db.run(statement);
@@ -643,6 +666,11 @@ export function openGraphDb(projectDir: string, repo: string | null = null, file
         const hasActionableNote = (db.query("SELECT 1 FROM pragma_table_info('layers') WHERE name = 'actionable_note'").get() ?? null) !== null;
         if (version >= 1 && version <= 25 && !hasActionableNote) db.run(SCHEMA_25_TO_26_COLUMN);
         if (version >= 1 && version <= 25) for (const statement of SCHEMA_25_TO_26) db.run(statement);
+        if (version >= 1 && version <= 26) for (const statement of SCHEMA_26_TO_27) db.run(statement);
+        // After the tables are made, as for schema 12: a symbols table the schema has just made holds the columns.
+        const hasMakesObjects = (db.query("SELECT 1 FROM pragma_table_info('symbols') WHERE name = 'makes_objects'").get() ?? null) !== null;
+        if (version >= 1 && version <= 27 && !hasMakesObjects) for (const statement of SCHEMA_27_TO_28_COLUMNS) db.run(statement);
+        if (version >= 1 && version <= 27) for (const statement of SCHEMA_27_TO_28) db.run(statement);
         ensureTestsArea(db, files.program);
         db.run(`PRAGMA user_version = ${GRAPH_SCHEMA_VERSION}`);
       }).immediate();
