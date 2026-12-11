@@ -385,12 +385,12 @@ export const goTypeChecker: LanguageTool = {
     supported: supportedGo,
     programInstalls: false,
   },
-  open(_repoDir, found) {
+  open(_repoDir, found, _loadParsers, copyPlaces = machinePlaces()) {
     const program = found.path ?? GO;
     // The first index of a Go repo builds the helper; a failed build means name-based resolution.
     let helper: string;
     try {
-      helper = builtHelper(program, machinePlaces().stateDir);
+      helper = builtHelper(program, copyPlaces.stateDir);
     } catch (error) {
       return { unavailable: error instanceof Error ? error.message : String(error) };
     }

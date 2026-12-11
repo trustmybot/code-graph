@@ -1,0 +1,46 @@
+name: Improvement
+description: Something code-graph already does, but could do better
+type: Improvement
+labels: ["status/needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: Plain words are enough. You do not need to know how code-graph works inside. Only the first question is required.
+  - type: textarea
+    id: current
+    attributes:
+      label: What happens today?
+      description: What code-graph does now, and what is slow, confusing or awkward about it.
+      placeholder: |
+        `code-graph index` rebuilds the whole graph after a one-line change.
+        On a large repo that takes minutes.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would be better?
+      description: Optional. How you would like it to work. Leave it empty if you only know what bothers you.
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: |
+        Optional. Your best guess; a maintainer corrects it, so a wrong guess is fine.
+        - Indexing: `code-graph index` missed a file or symbol, failed or was slow.
+        - Resolving references: a call, import or data access is missing, wrong or not linked.
+        - A language: one language's support, or its language tool.
+        - Lookups: what find, symbol, scope, map or stats answered.
+        - Command line: the `code-graph` command itself, its options or its output.
+        - MCP server: `code-graph mcp` and its tools in an agent host.
+      options:
+        - Indexing
+        - Resolving references
+        - A language
+        - Lookups
+        - Command line
+        - MCP server
+    validations:
+      required: false

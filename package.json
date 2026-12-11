@@ -1,13 +1,31 @@
 {
   "name": "@trustmybot/code-graph",
   "version": "0.1.0",
+  "description": "Builds a code graph of a git repo and serves it on the command line and as MCP tools; runs on Bun.",
   "license": "FSL-1.1-ALv2",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/trustmybot/code-graph.git"
+  },
+  "homepage": "https://github.com/trustmybot/code-graph#readme",
+  "bugs": {
+    "url": "https://github.com/trustmybot/code-graph/issues"
+  },
   "type": "module",
   "bin": {
-    "code-graph": "./src/cli/main.ts"
+    "code-graph": "src/cli/main.ts"
   },
   "exports": {
     ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "docs",
+    "LICENSE.md",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

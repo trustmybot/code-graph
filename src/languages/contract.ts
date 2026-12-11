@@ -2,6 +2,7 @@
 // in; its definitions, the container of each, and its references out. The build, the lookups
 // and the dashboard know only this contract, never a language's own rules.
 import type { Node, Parser, Tree } from 'web-tree-sitter';
+import type { CopyPlaces } from './tool-kit.ts';
 
 /**
  * The node labels, one set for every language (CODE_GRAPH.md, "Node labels"): each language
@@ -453,13 +454,16 @@ export interface LanguageTool {
   // The files of the commit the tool reads besides its languages' own, such as its settings files
   // or the language's stubs; absent when it reads none.
   reads?(path: string): boolean;
-  open(repoDir: string, found: FoundCopy, loadParsers: LoadParsers): OpenedTool | Promise<OpenedTool>;
+  // `copyPlaces` are the machine's places of the program that builds the graph (machinePlaces()
+  // when not given): a tool that reads the PATH or keeps files in the state folder reads them there.
+  open(repoDir: string, found: FoundCopy, loadParsers: LoadParsers, copyPlaces?: CopyPlaces): OpenedTool | Promise<OpenedTool>;
   // What its answers rest on beyond the commit and the copy (CODE_GRAPH.md: "A type-based graph is stale
   // when the tool or the installed packages change", trustmybot/tmb#325), made again at each read
   // of a layer it built: a change makes the layer stale. `places` are where it read the repo's
   // installed packages, as its answer gave them (OpenedTool), [] when it did not run. It reads only
   // what says what is installed, never the packages' code, and runs no code of the repo.
-  builtWith(repoDir: string, places: readonly string[], found: FoundCopy): BuiltWith;
+  // `copyPlaces` are as open's.
+  builtWith(repoDir: string, places: readonly string[], found: FoundCopy, copyPlaces?: CopyPlaces): BuiltWith;
   // The program code-graph builds, from source it carries, to run the tool with the copy found, kept in the
   // tools folder of the state folder given (CODE_GRAPH.md, "Go's helper is built once"); absent for
   // a tool that needs none, null when the copy does not say what it would build. It builds nothing.

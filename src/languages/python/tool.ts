@@ -51,7 +51,7 @@ import { type Exporting, loadPyright, PYRIGHT_DIR, PYRIGHT_HOLDS, TYPESHED_ROOT 
 import type { FileSystem } from "./pyright.ts";
 import type { BuiltWith, FoundCopy, LanguageTool, OpenedTool, ToolAnswer, ToolCall, ToolInput, ToolRelease } from "../contract.ts";
 import { npmRelease } from "../npm.ts";
-import { machinePlaces, onPath } from "../tool-kit.ts";
+import { type CopyPlaces, machinePlaces, onPath } from "../tool-kit.ts";
 
 /** The longest a call's text is kept as its name when its callee is no name (index.ts reads it here). */
 export { CALLEE_TEXT_MAX };
@@ -669,13 +669,13 @@ export function pyrightWith(modules: readonly PythonModule[]): LanguageTool {
     // code-graph's pinned copy, in its tools folder, installed on ask; never the user's.
     copy: { library: "pyright", what: "pyright", holds: PYRIGHT_HOLDS, release: PYRIGHT_PIN },
     reads: (file: string) => file.endsWith(STUB_EXTENSION) || SETTINGS_FILES.has(path.posix.basename(file)) || moduleConfigs.has(file),
-    async open(repoDir: string, found: FoundCopy): Promise<OpenedTool> {
+    async open(repoDir: string, found: FoundCopy, _loadParsers, copyPlaces: CopyPlaces = machinePlaces()): Promise<OpenedTool> {
       const copy = await pyrightAt(found.path);
       if ("unavailable" in copy) return copy;
       // The Python on the PATH is asked where its packages are once per open.
       const asked = new Map<string, ReturnType<typeof askPackagePaths>>();
       const machine: Machine = {
-        pythonOnPath: () => pythonOn(machinePlaces().searchPath),
+        pythonOnPath: () => pythonOn(copyPlaces.searchPath),
         tracked: gitTracks,
         askPackagePaths: (program) => {
           const known = asked.get(program) ?? askPackagePaths(program);
@@ -691,13 +691,13 @@ export function pyrightWith(modules: readonly PythonModule[]): LanguageTool {
     // commit: which folders at the top of the repo are environments and whether git tracks each, and,
     // when no folder decides, the Python on the PATH, so a layer built with none, or with another, is
     // stale once that changes. Then what the environment read installs, at the places it read.
-    builtWith(repoDir: string, places: readonly string[]): BuiltWith {
+    builtWith(repoDir: string, places: readonly string[], _found, copyPlaces: CopyPlaces = machinePlaces()): BuiltWith {
       const root = path.resolve(repoDir);
       const tops = topEnvironments(root).map((name) => (environmentTracked(path.join(root, name)) ? `${name} (tracked)` : name));
       // The PATH decides only with no folder at the top and none the config names: places then are
       // none, or the interpreter it found and the folders it named.
       const pathDecides = tops.length === 0 && (places.length === 0 || places.some(isFile));
-      const onPathNow = pathDecides ? [`python on the PATH: ${pythonOn(machinePlaces().searchPath) ?? "none"}`] : [];
+      const onPathNow = pathDecides ? [`python on the PATH: ${pythonOn(copyPlaces.searchPath) ?? "none"}`] : [];
       return { packages: [`environments: ${tops.join(" ")}`, ...onPathNow, ...places.map(installedAt)].join("\n") };
     },
   };

@@ -1,0 +1,49 @@
+name: dev release
+
+# Publishes every push to dev to npm as @trustmybot/code-graph at X.Y.Z-dev.<n>[.gh<PR>] under the
+# dist-tag `dev` (docs/RELEASE.md). The run only publishes: a pull request's own checks gate dev,
+# and the tests run again on an rc or stable tag. npm trusted publishing (OIDC) authenticates the
+# publish, so no npm token is stored anywhere. Ported from trustmybot/tmb's dev-release.yml.
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+concurrency:
+  group: dev-release
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    # A run started by hand from another branch publishes nothing.
+    if: github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # tags and full history to count commits since the last stable tag
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4"
+      - id: version
+        run: |
+          version=$(bun scripts/dev-version.ts)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@^11.5.1
+      # package.json's version is the dev version's base; the published one carries the dev suffix.
+      - run: npm version "$VERSION" --no-git-tag-version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+      - run: npm publish --provenance --access public --tag dev

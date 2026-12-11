@@ -1,0 +1,44 @@
+name: ci
+
+# Pull requests and pushes to dev and main run the `test` job, the status check the rulesets on dev
+# and main require. Ported from trustmybot/tmb's ci.yml, without its jobs that test tmb itself
+# (chain, update-scenario). Needs no secret.
+
+on:
+  pull_request:
+  push:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4"
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run lint:boundaries
+      # The coverage test and the link check also run on hono at one pinned commit
+      # (tests/lib/pinned-repo.ts): one shallow fetch of that commit, kept in the cache after the
+      # first run. The tests themselves use no network.
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/pinned/hono
+          key: pinned-hono-75ff8e3ea18485589816881c6278bc9783e56602
+      - run: bun tests/lib/pinned-repo.ts "$RUNNER_TEMP/pinned/hono"
+      # The Java tests compare the code graph with javac's own parser. CODE_GRAPH_REQUIRE_JDK makes
+      # them fail, not skip, when no JDK is on PATH (tests/lib/jdk.ts).
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - run: bun test
+        env:
+          CODE_GRAPH_PINNED_HONO: ${{ runner.temp }}/pinned/hono
+          CODE_GRAPH_REQUIRE_JDK: "1"
+      - run: bun tests/lint/links.ts

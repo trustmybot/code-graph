@@ -16,7 +16,7 @@ import path from "node:path";
 import { gunzipSync } from "node:zlib";
 import { type CopyPlaces, languageNamed, type ReleaseAsset, type ToolCopy, type ToolRelease, toolsFolder } from "../languages/index.ts";
 import { tarEntries } from "./tar.ts";
-import { assetFor, copyName, fileName, findCopy, installsOff, machineKind, TOOL_PATHS_FILE, toolFolder } from "./tool-copy.ts";
+import { assetFor, copyName, fileName, findCopy, installsOff, machineKind, programName, TOOL_PATHS_FILE, toolFolder } from "./tool-copy.ts";
 import { zipEntries } from "./zip.ts";
 
 /** The machines a release may name an asset for, as the running program names them: `<os>-<arch>`. */
@@ -63,12 +63,12 @@ function writeInside(folder: string, relative: string, data: Uint8Array): void {
 }
 
 /** Unpacks the release into the tool's folder: the program to `bin/`, and what the release lays out beside it; or a library's package. */
-function unpack(bytes: Uint8Array, archive: ReleaseAsset["archive"], folder: string, name: string): void {
+function unpack(bytes: Uint8Array, archive: ReleaseAsset["archive"], folder: string, name: string, program: string): void {
   if (archive.format === "gzip") {
     writeInside(folder, path.join("bin", fileName(name)), gunzipSync(bytes));
     return;
   }
-  const entries = archive.format === "zip" ? zipEntries(bytes) : tarEntries(gunzipSync(bytes)).map((e) => ({ ...e, read: () => e.data }));
+  const entries = archive.format === "zip" ? zipEntries(bytes, program) : tarEntries(gunzipSync(bytes)).map((e) => ({ ...e, read: () => e.data }));
   for (const entry of entries) {
     if (entry.directory || !entry.name.startsWith(archive.from)) continue;
     writeInside(folder, archive.to + entry.name.slice(archive.from.length), entry.read());
@@ -107,13 +107,14 @@ function putInPlace(staged: string, folder: string): void {
 
 /** Installs the pinned release of a tool into code-graph's tools folder, checked against its digest; a failure installs nothing. */
 export async function installTool(copy: ToolCopy, options: InstallOptions): Promise<InstallResult> {
-  if ("program" in copy && !copy.programInstalls) return { failed: `${copy.what} is the user's own: code-graph installs a tool, never a language` };
+  const program = programName(options.places);
+  if ("program" in copy && !copy.programInstalls) return { failed: `${copy.what} is the user's own: ${program} installs a tool, never a language` };
   const { stateDir } = options.places;
   if (installsOff(stateDir)) return { failed: `installs are off in ${path.join(stateDir, TOOL_PATHS_FILE)}; nothing is installed` };
   const release = options.releaseOf?.(copy) ?? copy.release;
   const kind = options.platform ?? machineKind();
   const asset = assetFor(release, kind);
-  if (asset === undefined) return { failed: `code-graph has no release of ${copy.what} for ${kind}; nothing is installed` };
+  if (asset === undefined) return { failed: `${program} has no release of ${copy.what} for ${kind}; nothing is installed` };
   let bytes: Uint8Array;
   try {
     const response = await (options.fetch ?? fetch)(asset.url);
@@ -123,14 +124,14 @@ export async function installTool(copy: ToolCopy, options: InstallOptions): Prom
     return { failed: `${asset.url} could not be downloaded (${message(error)}); nothing is installed` };
   }
   const { carried, actual } = digestOf(bytes, asset);
-  if (actual !== carried) return { failed: `checksum mismatch for ${asset.url}: code-graph carries ${carried}, the download is ${actual}; nothing is installed` };
+  if (actual !== carried) return { failed: `checksum mismatch for ${asset.url}: ${program} carries ${carried}, the download is ${actual}; nothing is installed` };
   const name = copyName(copy);
   mkdirSync(toolsFolder(stateDir), { recursive: true });
   const folder = toolFolder(stateDir, name);
   const staged = mkdtempSync(path.join(toolsFolder(stateDir), `.install-${name}-`));
   try {
     chmodSync(staged, FOLDER_MODE);
-    unpack(bytes, asset.archive, staged, name);
+    unpack(bytes, asset.archive, staged, name, program);
     const lacking = mustHold(copy).filter((file) => !existsSync(path.join(staged, file)));
     if (lacking.length > 0) return { failed: `${asset.url} holds no ${lacking.join(", ")}; nothing is installed` };
     if ("program" in copy) chmodSync(path.join(staged, "bin", fileName(copy.program)), PROGRAM_MODE);
@@ -168,7 +169,7 @@ export function missingTools(languages: readonly string[], places: CopyPlaces): 
     seen.add(name);
     const found = findCopy(tool.copy, places);
     if (!("missing" in found)) continue;
-    if ("program" in tool.copy && !tool.copy.programInstalls) notes.push(`${language}: ${found.missing}; code-graph installs no language`);
+    if ("program" in tool.copy && !tool.copy.programInstalls) notes.push(`${language}: ${found.missing}; ${programName(places)} installs no language`);
     else if (assetFor(tool.copy.release, machineKind()) === undefined) notes.push(`${language}: ${found.missing}`);
     else offers.set(name, { tool: tool.name, languages: [language], copy: tool.copy, why: found.missing });
   }
