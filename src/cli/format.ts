@@ -1,6 +1,6 @@
 // The text `code-graph` prints for the graph's answers, in tmb's wording where tmb has a line for
 // the same fact (tmb 2ac0641, src/cli/commands/graph.ts and index-code.ts).
-import { type BuildStats, type CalleeRow, type Hit, type MapResult, NODE_LABELS, notReadLines, type NotReadNote, notReadSummary, type ScopeResult, type SymbolCard } from "../index.ts";
+import { type BuildStats, type CalleeRow, type CallsTo, type Hit, type MapResult, NODE_LABELS, notReadLines, type NotReadNote, notReadSummary, type ScopeResult, type SymbolCard } from "../index.ts";
 import { callCountsText, unresolvedCallsText } from "../read/index.ts";
 
 /** The headline of an index: what was built from which commit, with its counts. */
@@ -91,8 +91,21 @@ export function cardLines(card: SymbolCard): string[] {
   return lines;
 }
 
-export function symbolLines(answer: { cards: SymbolCard[]; more: number } & NotReadNote): string[] {
-  const lines = answer.cards.length === 0 ? [answer.unreadFile ? "No symbols." : "No such symbol or file.", ...notReadLines(answer)] : answer.cards.flatMap(cardLines);
+/** The calls to a name the project does not define, by call state, each state's callers capped. */
+function callsToLines(calls: CallsTo): string[] {
+  const counts = calls.states.map((s) => `${s.state} ${s.count}`).join(", ");
+  const lines = [`No symbol ${calls.name} is defined; the project calls it ${calls.total} ${calls.total === 1 ? "time" : "times"} (${counts}):`];
+  for (const state of calls.states) lines.push(...listLines(`${state.state} (${state.count})`, state.callers, state.more, (r) => `${r.qualifiedName}  ${r.path}:${linesText(r)}`));
+  return lines;
+}
+
+export function symbolLines(answer: { cards: SymbolCard[]; more: number; callsTo?: CallsTo } & NotReadNote): string[] {
+  const lines =
+    answer.cards.length > 0
+      ? answer.cards.flatMap(cardLines)
+      : answer.callsTo
+        ? callsToLines(answer.callsTo)
+        : [answer.unreadFile ? "No symbols." : "No such symbol or file.", ...notReadLines(answer)];
   if (answer.more > 0) lines.push(`…and ${answer.more} more with that name; pass --path.`);
   return lines;
 }

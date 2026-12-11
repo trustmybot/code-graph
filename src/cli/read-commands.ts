@@ -18,6 +18,7 @@ ${COMMON_USAGE}`;
 
 export const SYMBOL_USAGE = `Usage: ${PROGRAM} symbol <name or file> [--path <file>]
   Show a symbol's (or a file's) callers, importers, callees and tests.
+  For a name the project calls but never defines, such as a library function, lists its callers.
   --path <file>  the symbol's file, when several share the name
 ${REF_USAGE}
 ${COMMON_USAGE}`;

@@ -149,7 +149,7 @@ export const TOOLS = {
   },
   code_graph_symbol: {
     description:
-      "Look up a symbol, or a file by path, in the code graph: definition, callers or importers, calls and tests; references link only on proof. May edges, possible but unproven calls such as to an override, are listed apart as mayCallers and mayCallees, labelled \"may, 1 of N\". tableReaders lists the symbols that read a table it writes, with the table's name. settingsRead lists the keys it reads, with file and line. settingReaders lists the readers of a setting or a key below it. Use it before a change to see what may break. Returns JSON: one card per symbol of that name, and how many more share it.",
+      "Look up a symbol, or a file by path, in the code graph: definition, callers or importers, calls and tests; references link only on proof. May edges, possible but unproven calls such as to an override, are listed apart as mayCallers and mayCallees, labelled \"may, 1 of N\". tableReaders lists the symbols that read a table it writes, with the table's name. settingsRead lists the keys it reads, with file and line. settingReaders lists the readers of a setting or a key below it. A name with no definition that the project calls, such as a library function, returns its callers as callsTo, grouped by call state. Use it before a change to see what may break. Returns JSON: one card per symbol of that name, and how many more share it.",
     inputSchema: symbolSchema,
     answer: ({ db }, input) => {
       const { name, path } = validateInput<{ name: string; path?: string }>("code_graph_symbol", symbolSchema, input);

@@ -1313,6 +1313,9 @@ The cases of [Consumers](#consumers).
   - **Edge case.** `GRAPH.md` is no exact match of `docs/architecture/CODE_GRAPH.md`, since it ends mid-word; the file can still come as a word match.
 - **A lookup that finds nothing names the nearest names**: up to five, each with its file, from the names the graph holds. A name equal but for case comes first, then names that share a prefix or differ by a small edit, the shorter first. Unnamed functions stay out, and the miss is still recorded.
   - **Example.** A lookup of `symbolCards` finds no symbol and names `symbolCard`, with its file.
+- **The symbol lookup of a name the project calls but never defines answers with its callers**, as `callsTo`: the name, how many calls name it, the count in each call state ([The three states of a call site](#the-three-states-of-a-call-site)), and the calling symbols grouped by state, each with its file and lines, capped at 50 rows per state with how many were cut. Only calls count, not imports, and only those that reach no symbol of the project. The match is exact and case-sensitive. A member call is stored as the member's name with its receiver beside it, so `crypto.createHash` matches the calls written that way, and `createHash` matches every call of that name. The nearest names come only when no call names it either.
+  - **Example.** `code-graph symbol createHash` in a repo that imports it from `node:crypto` lists the two functions that call it, under external.
+  - **Edge case.** A name a project symbol defines keeps its cards, with no `callsTo`; with `--path` naming another file, the name is still defined, so no `callsTo` either.
 
 ### Benchmark detail
 

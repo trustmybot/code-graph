@@ -6,7 +6,7 @@ import { STOPWORDS, splitWords } from "./extract.ts";
 import { CREATING_WRITE, NODE_LABELS, SQL_DATA, type UnresolvedReason } from "./languages/index.ts";
 import type { Actor } from "./actor.ts";
 import { areasOf, areasOfSymbols, type Concept, conceptsOn, type Lane, laneOfSymbolAreas, placementText } from "./knowledge/index.ts";
-import type { CallState } from "./resolve.ts";
+import { CALL_STATES, type CallState } from "./resolve.ts";
 
 export const MAP_MAX_NODES = 500;
 export const FIND_MAX = 50;
@@ -720,16 +720,82 @@ export function callsNote(calls: CallCounts): string {
   return `Unresolved calls: ${calls.unresolved} of ${total}. The graph could not prove where they go; search its body by text for them.`;
 }
 
+/** The callers of a name in one call state, capped like a card's lists. */
+export type CallsToState = { state: string; count: number; callers: RefRow[]; more: number };
+
+/**
+ * The calls to a name no symbol of the project defines, such as a runtime or library function:
+ * how many there are, how many in each call state, and the calling symbols grouped by state.
+ */
+export type CallsTo = { name: string; total: number; byState: Record<string, number>; states: CallsToState[] };
+
+// A call edge whose call state is not set, as on a kind of call the states do not cover.
+const NO_CALL_STATE = "none";
+
+/**
+ * The calls in the layer to `name` that reach no project symbol, or null when there are none.
+ * A member call is stored as its member's name with its receiver as the hint, so `obj.method`
+ * also matches dst_name `method` with hint `obj`.
+ */
+function callsTo(db: Database, layer: string, name: string): CallsTo | null {
+  const dot = name.lastIndexOf(".");
+  const member = dot > 0 && dot < name.length - 1 ? { hint: name.slice(0, dot), name: name.slice(dot + 1) } : null;
+  const rows = db
+    .query(
+      `SELECT s.id, s.qualified_name, s.kind, s.path, e.line, e.call_state FROM edges e ${NAMED_SOURCE}
+        WHERE e.layer = ? AND e.dst_id IS NULL AND e.kind IN (${placeholders(CALL_EDGES)})
+          AND (e.dst_name = ?${member ? " OR (e.dst_name = ? AND e.hint = ?)" : ""})
+        ORDER BY s.path, e.line`,
+    )
+    .all(layer, ...CALL_EDGES, name, ...(member ? [member.name, member.hint] : [])) as {
+    id: number;
+    qualified_name: string;
+    kind: string;
+    path: string;
+    line: number | null;
+    call_state: CallState | null;
+  }[];
+  if (rows.length === 0) return null;
+  const byStateRows = new Map<string, (SymbolRef & { id: number })[]>();
+  for (const r of rows) {
+    const state = r.call_state ?? NO_CALL_STATE;
+    const list = byStateRows.get(state) ?? [];
+    list.push({ id: r.id, qualifiedName: r.qualified_name, kind: r.kind, path: r.path, line: r.line });
+    byStateRows.set(state, list);
+  }
+  // The known states in their usual order, then any other present, by name.
+  const rank = (state: string) => {
+    const at = (CALL_STATES as readonly string[]).indexOf(state);
+    return at === -1 ? CALL_STATES.length : at;
+  };
+  const order = [...byStateRows.keys()].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+  const states = order.map((state): CallsToState => {
+    const sites = byStateRows.get(state)!;
+    const callers = refRows(sites);
+    return { state, count: sites.length, callers: callers.slice(0, CARD_LIST_MAX), more: Math.max(0, callers.length - CARD_LIST_MAX) };
+  });
+  return { name, total: rows.length, byState: Object.fromEntries(states.map((s) => [s.state, s.count])), states };
+}
+
 /**
  * Cards for every symbol named `name` (or the file at that path), at most ten. When there is
- * none, the nearest names the layer holds, so a guessed name points at the real one.
+ * none but the project calls that name, the calls to it as `callsTo`; when there is neither,
+ * the nearest names the layer holds, so a guessed name points at the real one.
  */
-export function lookupSymbol(db: Database, layer: string, name: string, path?: string): { cards: SymbolCard[]; more: number; nearest?: NearName[] } {
+export function lookupSymbol(
+  db: Database,
+  layer: string,
+  name: string,
+  path?: string,
+): { cards: SymbolCard[]; more: number; callsTo?: CallsTo; nearest?: NearName[] } {
   const trimmed = name.trim().replace(/^\.\//, "");
   const module = moduleOf(db, layer, trimmed);
   const rows = module ? [module] : symbolsNamed(db, layer, trimmed, path);
   const answer = { cards: rows.slice(0, SYMBOL_MATCHES_MAX).map((row) => symbolCard(db, layer, row)), more: Math.max(0, rows.length - SYMBOL_MATCHES_MAX) };
   if (rows.length > 0) return answer;
+  // With a path, a symbol of that name elsewhere still defines it: its calls are not to an undefined name.
+  const calls = path === undefined || symbolsNamed(db, layer, trimmed).length === 0 ? callsTo(db, layer, trimmed) : null;
+  if (calls !== null) return { ...answer, callsTo: calls };
   const nearest = nearestNames(db, layer, trimmed);
   return nearest.length === 0 ? answer : { ...answer, nearest };
 }

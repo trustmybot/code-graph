@@ -24,7 +24,7 @@ export { baseCommit, hasNoCommit, resolveCommit } from "./git-source.ts";
 export type { Actor } from "./actor.ts";
 export { type CopyPlaces, LANGUAGES, languageNamed, machinePlaces, NODE_LABELS } from "./languages/index.ts";
 export { PROGRAM_NAME, programStateDir, STATE_DIR_ENV } from "./program.ts";
-export { CALL_EDGES, type CalleeRow, type CallCounts, type CallerFile, callerFilesOf, countsOf, find, FIND_MAX, type Hit, lookupSymbol, type MapResult, type MayEdgeRow, type NearName, nearestNames, type AreaFilters, type PathFilter, projectMap, recordMiss, type RefRow, scope, type ScopeResult, type SpanSymbol, type SymbolCard, symbolCard, symbolsInFile } from "./lookups.ts";
+export { CALL_EDGES, type CalleeRow, type CallCounts, type CallsTo, type CallsToState, type CallerFile, callerFilesOf, countsOf, find, FIND_MAX, type Hit, lookupSymbol, type MapResult, type MayEdgeRow, type NearName, nearestNames, type AreaFilters, type PathFilter, projectMap, recordMiss, type RefRow, scope, type ScopeResult, type SpanSymbol, type SymbolCard, symbolCard, symbolsInFile } from "./lookups.ts";
 export { layerNotRead, notReadLines, notReadNote, type NotReadNote, notReadSummary } from "./not-read.ts";
 export type { CallState } from "./resolve.ts";
 export { UNTRUSTED_NOTE } from "./summary.ts";
