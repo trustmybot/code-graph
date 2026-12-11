@@ -517,6 +517,12 @@ The rest holds for patterns and placements alike.
 
 What happens when a pattern matches no file, a file is in no area or an area breaks, and where an area shows in answers, search and the dashboard, are in [Areas: cases](#areas-cases).
 
+**The edges between areas check the layering.** The tool `code_graph_edges` and the command `code-graph edges` list the resolved calls and imports whose source symbol's file is in one area and whose target symbol's file is in another ([area-edges.ts](../src/audits/area-edges.ts)), so the planner can hold the project's layers against its design without running the project's linter.
+
+- **With `from` and `to`**, the file pairs between the two areas, most edges first, each with its count and up to five sample edges (caller, callee, kind, line) and a more count.
+- **With only `from` or only `to`**, the edge counts to or from each other area, the files in no area counted as no area. **With neither**, the counts between every pair of areas that has edges.
+- **A file in several areas counts for each**, and an edge inside one area is left out of the counts. `kind` keeps calls or imports; `limit` (20, at most 100) and `offset` page the pairs or rows, and the answer gives the totals. An area the graph does not have is refused, naming `code_graph_area_list`.
+
 ### When the areas change
 
 **Built (trustmybot/tmb#465). The code graph gives the signal and the planner judges. The Human is not asked.** Each index re-checks the areas, and the session start names, in one line, the files in no area, each area marked broken and each area marked for review. The same line names each concept marked broken for review (trustmybot/tmb#310), so the planner rewrites its anchors.

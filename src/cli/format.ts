@@ -1,6 +1,6 @@
 // The text `code-graph` prints for the graph's answers, in tmb's wording where tmb has a line for
 // the same fact (tmb 2ac0641, src/cli/commands/graph.ts and index-code.ts).
-import { type BuildStats, type CalleeRow, type CallsTo, type Hit, type MapResult, NODE_LABELS, notReadLines, type NotReadNote, notReadSummary, type ScopeResult, type SymbolCard } from "../index.ts";
+import { type AreaEdges, type BuildStats, type CalleeRow, type CallsTo, type Hit, type MapResult, NODE_LABELS, notReadLines, type NotReadNote, notReadSummary, type ScopeResult, type SymbolCard } from "../index.ts";
 import { callCountsText, unresolvedCallsText } from "../read/index.ts";
 
 /** The headline of an index: what was built from which commit, with its counts. */
@@ -118,4 +118,28 @@ export function scopeLines(answer: ScopeResult & NotReadNote): string[] {
   if (answer.unresolvedAnchors.length > 0) lines.push(`Not found: ${answer.unresolvedAnchors.join(", ")}`);
   if (answer.concepts.length > 0) lines.push(`Concepts: ${answer.concepts.map((c) => `${c.name} (${c.status})`).join(", ")}`);
   return lines;
+}
+
+/** The edges between areas: the file pairs with their sample edges, or the counts by area, with the page and the totals. */
+export function areaEdgesLines(answer: AreaEdges): string[] {
+  const kinds = answer.kind === null ? "calls and imports" : `${answer.kind}s`;
+  const edges = `${answer.edges} ${answer.edges === 1 ? "edge" : "edges"}`;
+  const shown = answer.view === "pairs" ? answer.pairs.length : answer.rows.length;
+  const page = answer.total > shown ? `; showing ${shown === 0 ? "none" : `${answer.offset + 1}-${answer.offset + shown}`} of ${answer.total} (--offset, --limit)` : "";
+  const areaName = (area: string | null) => area ?? "(no area)";
+  if (answer.view === "pairs") {
+    const lines = [`${kinds} from ${answer.from} to ${answer.to}: ${edges} in ${answer.total} file ${answer.total === 1 ? "pair" : "pairs"}${page}`];
+    for (const pair of answer.pairs) {
+      lines.push(`  ${pair.source} -> ${pair.target}  (${pair.count})`);
+      lines.push(...pair.samples.map((e) => `    ${e.kind.padEnd(6)} ${e.caller} -> ${e.callee}  line ${e.line ?? "?"}`));
+      if (pair.more > 0) lines.push(`    …and ${pair.more} more`);
+    }
+    return lines;
+  }
+  if (answer.view === "matrix") {
+    if (answer.total === 0) return [`No ${kinds} between areas.`];
+    return [`${kinds} between areas: ${edges}${page}`, ...answer.rows.map((row) => `  ${row.from} -> ${row.to}  ${row.count}`)];
+  }
+  const head = answer.view === "from" ? `${kinds} from ${answer.from} to other areas: ${edges}${page}` : `${kinds} into ${answer.to} from other areas: ${edges}${page}`;
+  return [head, ...answer.rows.map((row) => `  ${answer.view === "from" ? "to" : "from"} ${areaName(row.area)}  ${row.count}`)];
 }

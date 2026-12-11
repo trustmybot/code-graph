@@ -1,9 +1,9 @@
-// The read commands: find, symbol, scope, map and stats. Each answers from the base layer as it was
+// The read commands: find, symbol, scope, map, stats and edges. Each answers from the base layer as it was
 // built, says what it was read from, and says when the graph is behind HEAD (or --ref); none builds.
 import type { Database } from "bun:sqlite";
-import { BASE_LAYER, find, lookupSymbol, nearestNames, notReadNote, projectMap, scope } from "../index.ts";
+import { AREA_EDGE_KINDS, type AreaEdgeKind, AREA_EDGES_LIMIT, AREA_EDGES_LIMIT_MAX, areaEdges, BASE_LAYER, find, lookupSymbol, nearestNames, notReadNote, projectMap, scope } from "../index.ts";
 import { answerRead, freshnessLines, type GraphRead, openRead, type ReadAsked, repoTop, statsLines, statsOf } from "../read/index.ts";
-import { findLines, mapLines, scopeLines, symbolLines } from "./format.ts";
+import { areaEdgesLines, findLines, mapLines, scopeLines, symbolLines } from "./format.ts";
 import { COMMON_USAGE, type Io, parseCommand, PROGRAM, UsageError, writeJson } from "./io.ts";
 
 const REF_USAGE = "  --ref <ref>    the commit to compare the graph to; default HEAD";
@@ -38,6 +38,18 @@ ${COMMON_USAGE}`;
 
 export const STATS_USAGE = `Usage: ${PROGRAM} stats
   Show what the graph holds: the commit it was built from, its languages, its calls by state and its notes.
+${REF_USAGE}
+${COMMON_USAGE}`;
+
+export const EDGES_USAGE = `Usage: ${PROGRAM} edges [--from <area>] [--to <area>] [--kind call|import] [--limit <n>] [--offset <n>]
+  List the resolved calls and imports from one area into another, to check the layering.
+  With --from and --to, the file pairs between them with sample edges; with one of them, the
+  counts to or from each other area; with neither, the counts between every pair of areas.
+  --from <area>   the area the edges leave
+  --to <area>     the area the edges enter
+  --kind <kind>   only calls (call) or only imports (import); both by default
+  --limit <n>     how many pairs or rows to show (1 to ${AREA_EDGES_LIMIT_MAX}); default ${AREA_EDGES_LIMIT}
+  --offset <n>    how many pairs or rows to skip; default 0
 ${REF_USAGE}
 ${COMMON_USAGE}`;
 
@@ -130,6 +142,34 @@ export async function statsCommand(args: readonly string[], io: Io): Promise<num
   if (values.json) writeJson(io, result);
   else io.out([...freshnessLines(result.freshness, asked), ...statsLines(result)].join("\n"));
   return 0;
+}
+
+/** A whole number option from `min` to `max` (no ceiling when left out), or undefined when not given; anything else is a usage error. */
+function wholeNumber(name: string, value: string | undefined, min: number, max?: number): number | undefined {
+  if (value === undefined) return undefined;
+  const n = Number(value);
+  if (!(value.trim() !== "" && Number.isSafeInteger(n) && n >= min && (max === undefined || n <= max))) {
+    throw new UsageError(`--${name} must be a whole number from ${min}${max === undefined ? "" : ` to ${max}`}, got ${value}`);
+  }
+  return n;
+}
+
+export async function edgesCommand(args: readonly string[], io: Io): Promise<number> {
+  const { values, positionals } = parseCommand(args, {
+    ref: { type: "string" },
+    from: { type: "string" },
+    to: { type: "string" },
+    kind: { type: "string" },
+    limit: { type: "string" },
+    offset: { type: "string" },
+  });
+  if (values.help) return help(io, EDGES_USAGE);
+  if (positionals.length > 0) throw new UsageError(`edges takes its areas as --from and --to, got ${positionals.join(" ")}`);
+  const kind = values.kind;
+  if (kind !== undefined && !(AREA_EDGE_KINDS as readonly string[]).includes(kind)) throw new UsageError(`--kind must be ${AREA_EDGE_KINDS.join(" or ")}, got ${kind}`);
+  const limit = wholeNumber("limit", values.limit, 1, AREA_EDGES_LIMIT_MAX);
+  const offset = wholeNumber("offset", values.offset, 0);
+  return read(io, values, (db) => areaEdges(db, BASE_LAYER, { from: values.from, to: values.to, kind: kind as AreaEdgeKind | undefined, limit, offset }), areaEdgesLines);
 }
 
 function help(io: Io, usage: string): number {
