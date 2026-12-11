@@ -103,7 +103,7 @@ function findLibrary(tool: Library, places: CopyPlaces): CopySearch {
   if (version !== pin) return { missing: `${tool.what} is missing: ${program}'s copy at ${folder} is ${tool.library} ${version}, and ${program} uses only ${pin}; ${how}` };
   const lacking = tool.holds.filter((file) => !existsSync(path.join(folder, file)));
   if (lacking.length > 0) return { missing: `${tool.what} is missing: ${program}'s copy at ${folder} lacks ${lacking.join(", ")}; ${how}` };
-  return { whose: "code-graph", path: folder, version };
+  return { whose: program, path: folder, version };
 }
 
 /** A copy's version, as it reports it, or why it does not run. */
@@ -139,12 +139,12 @@ export function findCopy(tool: ToolCopy, places: CopyPlaces): CopySearch {
         ? `the user's ${tool.what} at ${mine} is ${run.report}, older than ${tool.lowest}, the lowest ${program} supports`
         : `the user's ${tool.what} at ${mine} does not run (${run.fails})`;
   }
-  // 3. code-graph's copy in its tools folder; a language has none.
+  // 3. The program's own copy in its tools folder; a language has none.
   if (tool.programInstalls) {
     const ours = path.join(toolFolder(places.stateDir, tool.program), "bin", fileName(tool.program));
     if (runnable(ours)) {
       const run = reportOf(tool, ours);
-      if ("report" in run) return { whose: "code-graph", path: ours, version: run.report, ...(older === null ? {} : { note: `${older}; ${program}'s copy is used` }) };
+      if ("report" in run) return { whose: program, path: ours, version: run.report, ...(older === null ? {} : { note: `${older}; ${program}'s copy is used` }) };
       return { missing: `${older === null ? "" : `${older}; `}${program}'s copy at ${ours} does not run (${run.fails}); ${howToInstall(tool, places)}` };
     }
   }

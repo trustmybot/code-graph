@@ -8,3 +8,4 @@ export { type Concept, CONCEPT_KINDS, type ConceptKind, conceptsOn, getConcept, 
 export { type LanguageCount, languageCounts } from "./language-counts.ts";
 export { type Lane, laneOf } from "./test-paths.ts";
 export { databaseOfPath, type DatabaseRefusal, getDatabase, listDatabases, type NamedDatabase, removeDatabase, UnknownDatabaseError, upsertDatabase } from "./databases.ts";
+export { anchorsOf, proseLines, slugify } from "./markdown-headings.ts";

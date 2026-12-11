@@ -480,9 +480,11 @@ export type BuiltHelper = { name: string; key: string; source: string; builtBy: 
 
 /**
  * Whose copy of a tool is used (CODE_GRAPH.md, "Where a language's tool comes from"): the one a
- * setting names, the user's own, or code-graph's.
+ * setting names, the user's own, or the program's own, named by the program's name (CopyPlaces.program,
+ * "code-graph" for the code-graph command). A layer records it, so an embedding program's own copy
+ * keeps the name that program's layers were built with.
  */
-export type Whose = 'setting' | 'user' | 'code-graph';
+export type Whose = 'setting' | 'user' | (string & {});
 
 /**
  * The copy the find order found: whose it is, where it is (its program, or the folder of a package

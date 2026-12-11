@@ -1,6 +1,6 @@
 // A program that builds with its own places (CopyPlaces.program) is the one every tool message
 // names: its tools folder, its copy, its install command, the lowest version it supports. The
-// stored whose value of its own copy stays "code-graph", a data key of the layer's built-with record.
+// stored whose value of its own copy is its name, so a layer it built stays fresh for it alone.
 // No test downloads anything: the fetch is a stub and every copy is a small program in a scratch folder.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -84,11 +84,11 @@ describe("findCopy names the program of the places", () => {
     expectAcme(text);
   });
 
-  test("an older copy of the user's and acme's own: the note says acme's copy is used, and whose stays code-graph", () => {
+  test("an older copy of the user's and acme's own: the note says acme's copy is used, and whose is acme", () => {
     fakeProgram(path.join(userBin, "widget"), "widget 1.0");
     fakeProgram(path.join(toolsFolder(state), "widget", "bin", "widget"), "widget 2.5");
     const found = findCopy(WIDGET, acme());
-    expect("whose" in found && found.whose).toBe("code-graph");
+    expect("whose" in found && found.whose).toBe("acme");
     expectAcme("note" in found ? (found.note ?? "") : "");
     expect("note" in found ? found.note : "").toContain("acme's copy is used");
   });
@@ -131,6 +131,15 @@ describe("findCopy names the program of the places", () => {
     expectAcme(lacking);
   });
 
+  test("a library at the pin with every file: acme's copy, whose is acme; with default places, code-graph", () => {
+    const folder = path.join(toolsFolder(state), "widgetlib");
+    mkdirSync(path.join(folder, "lib"), { recursive: true });
+    writeFileSync(path.join(folder, "package.json"), JSON.stringify({ version: "1.2.3" }));
+    writeFileSync(path.join(folder, "lib", "main.js"), "");
+    expect(findCopy(LIBRARY, acme())).toEqual({ whose: "acme", path: folder, version: "1.2.3" });
+    expect(findCopy(LIBRARY, { searchPath: userBin, stateDir: state })).toEqual({ whose: "code-graph", path: folder, version: "1.2.3" });
+  });
+
   test("a tool with no release for the machine: acme has no release of it", () => {
     const text = textOf({ ...WIDGET, release: { ...RELEASE, assets: {} } }, acme());
     expect(text).toContain(`acme has no release of it for ${machineKind()}`);
@@ -170,11 +179,18 @@ describe("the install names the program of the places", () => {
 });
 
 describe("the tool report names the program given", () => {
-  const row: ToolRow = { language: "widgetlang", tool: "widget", whose: "code-graph", version: "widget 2.5", path: "/x/widget", note: null };
+  const row: ToolRow = { language: "widgetlang", tool: "widget", whose: "acme", version: "widget 2.5", path: "/x/widget", note: null };
 
-  test("its own copy reads as acme's copy; by default as code-graph's", () => {
-    expect(toolLine(row, "acme")).toContain("acme's copy");
-    expect(toolLine(row, "acme")).not.toContain("code-graph");
-    expect(toolLine(row)).toContain("code-graph's copy");
+  test("acme's own copy reads as acme's copy; the code-graph command's as code-graph's", () => {
+    expect(toolLine(row)).toContain("acme's copy");
+    expect(toolLine(row)).not.toContain("code-graph");
+    expect(toolLine({ ...row, whose: "code-graph" })).toContain("code-graph's copy");
+  });
+
+  test("the row of acme's own copy that findCopy gives reads as acme's copy", () => {
+    fakeProgram(path.join(toolsFolder(state), "widget", "bin", "widget"), "widget 2.5");
+    const found = findCopy(WIDGET, acme());
+    if ("missing" in found) throw new Error(found.missing);
+    expect(toolLine({ language: "widgetlang", tool: "widget", whose: found.whose, version: found.version, path: found.path, note: null })).toContain("widget, acme's copy, widget 2.5");
   });
 });
