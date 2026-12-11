@@ -189,9 +189,12 @@ export function removeArea(db: Database, name: string): { removed: string } | Ar
   return { removed: area.name };
 }
 
-/** Re-checks every area against the base layer at `commit`; called inside the build's transaction. */
-export function recheckAreas(db: Database, commit: string): void {
-  ensureTestsArea(db);
+/**
+ * Re-checks every area against the base layer at `commit`; called inside the build's transaction. A
+ * graph with no tests area yet gets it, written as the program `program` (PROGRAM_NAME when not given).
+ */
+export function recheckAreas(db: Database, commit: string, program?: string): void {
+  ensureTestsArea(db, program);
   const files = layerFiles(db, BASE_LAYER);
   const gone = recheckPlacements(db);
   for (const row of rows(db)) {

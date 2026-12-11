@@ -13,7 +13,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer } from "../../src/build.ts";
+import { type BuildOptions, buildLayer, stillBuiltWith } from "../../src/build.ts";
 import { GRAPH_SCHEMA_VERSION, layerRow, openGraphDb } from "../../src/database/db.ts";
 import type { ToolCopy } from "../../src/languages/contract.ts";
 import { clangdTool } from "../../src/languages/c/clangd.ts";
@@ -221,13 +221,13 @@ describe("a build: whose copy built the layer", () => {
     setEnv("CARGO_HOME", path.join(scratch, "cargo"));
   });
 
-  async function build(): Promise<{ note: string | null; record: Record<string, { whose: string; path: string | null; tool: string }> }> {
+  async function build(options: BuildOptions = {}): Promise<{ note: string | null; record: Record<string, { whose: string; path: string | null; tool: string }>; built: string | null }> {
     const sha = spawnSync("git", ["rev-parse", "HEAD"], { cwd: project, encoding: "utf8" }).stdout.trim();
     const db = openGraphDb(project, null);
     try {
-      const stats = await buildLayer(db, project, sha, "base", { force: true, strategy: "type-based" });
+      const stats = await buildLayer(db, project, sha, "base", { force: true, strategy: "type-based", ...options });
       const row = layerRow(db, "base")!;
-      return { note: stats.strategyNote, record: JSON.parse(row.built_with ?? "{}") };
+      return { note: stats.strategyNote, record: JSON.parse(row.built_with ?? "{}"), built: row.built_with };
     } finally {
       db.close();
     }
@@ -246,6 +246,23 @@ describe("a build: whose copy built the layer", () => {
     expect(record["rust-analyzer"]).toMatchObject({ whose: "code-graph", path: ours, tool: "rust-analyzer 1.95.0 (def 2026-03-01)" });
     expect(note ?? "").toContain("rust-analyzer 1.80.0");
     expect(note ?? "").not.toContain("so name-based resolution");
+  });
+
+  test("a program's own copy is recorded under the program's name: fresh for that program, stale for another", async () => {
+    const ours = fakeRustAnalyzer(ownCopyOf("rust-analyzer"), "rust-analyzer 1.95.0 (def 2026-03-01)");
+    // The places the code-graph command reads here, and the same places named for another program.
+    const commandPlaces: CopyPlaces = { searchPath: `${userBin}${path.delimiter}${gitOnly}`, stateDir: state, program: "code-graph" };
+    const acmePlaces: CopyPlaces = { ...commandPlaces, program: "acme" };
+    const acme = await build({ places: acmePlaces });
+    expect(acme.record["rust-analyzer"]).toMatchObject({ whose: "acme", path: ours });
+    expect(stillBuiltWith(project, acme.built, acmePlaces)).toBe(true);
+    expect(stillBuiltWith(project, acme.built, commandPlaces)).toBe(false);
+    expect(stillBuiltWith(project, acme.built)).toBe(false);
+    const command = await build();
+    expect(command.record["rust-analyzer"]).toMatchObject({ whose: "code-graph", path: ours });
+    expect(stillBuiltWith(project, command.built)).toBe(true);
+    expect(stillBuiltWith(project, command.built, commandPlaces)).toBe(true);
+    expect(stillBuiltWith(project, command.built, acmePlaces)).toBe(false);
   });
 
   test("rustup's copy in Cargo's home is the user's copy too", async () => {
@@ -312,7 +329,7 @@ describe("code-graph tools: each language with its tool and whose copy", () => {
       { language: "rust", tool: rustAnalyzerTool.name, whose: "user", version: "rust-analyzer 1.95.0 (abc 2026-03-01)", path: mine, note: null },
       { language: "typescript", tool: typescriptCompiler.name, whose: "missing", version: null, path: null, note: expect.stringContaining("tools install`") },
     ]);
-    const lines = rows.map(toolLine);
+    const lines = rows.map((row) => toolLine(row));
     expect(lines[0]).toContain("no language tool");
     expect(lines[1]).toContain("missing");
     expect(lines[2]).toContain("the user's copy");
@@ -323,6 +340,6 @@ describe("code-graph tools: each language with its tool and whose copy", () => {
   test("a settings format holds keys and no code: it has no row, so no line says it has no language tool", () => {
     const rows = toolRows(["bash", "dotenv", "ini", "json", "toml", "yaml"], places());
     expect(rows.map((row) => row.language)).toEqual(["bash"]);
-    expect(rows.map(toolLine).join("\n")).not.toMatch(/(dotenv|ini|json|toml|yaml): no language tool/);
+    expect(rows.map((row) => toolLine(row)).join("\n")).not.toMatch(/(dotenv|ini|json|toml|yaml): no language tool/);
   });
 });

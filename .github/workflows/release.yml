@@ -1,0 +1,135 @@
+name: release
+
+# Publishes an rc or stable release to npm, and its GitHub release on this repo, when a tag is
+# pushed (docs/RELEASE.md): vX.Y.Z-rc.N publishes X.Y.Z-rc.N under the dist-tag `rc` with a GitHub
+# prerelease; vX.Y.Z publishes X.Y.Z under `latest` with a GitHub release, only when an rc of the
+# same version passed on the same commit. Any other tag fails. Nothing publishes on a merge; only a
+# pushed tag does. The version comes from the tag alone. npm trusted publishing (OIDC)
+# authenticates the publish, so no npm token is stored anywhere. Ported from trustmybot/tmb's
+# release.yml.
+
+on:
+  push:
+    tags: ["**"]
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      channel: ${{ steps.version.outputs.channel }}
+      dist_tag: ${{ steps.version.outputs.dist_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4"
+      # Fails on a tag that is neither vX.Y.Z nor vX.Y.Z-rc.N.
+      - id: version
+        run: bun scripts/release-rules.ts channel "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+      # A stable tag must sit on the commit an rc of the same version passed, before anything is
+      # tested or published. An rc tag always passes.
+      - name: Check the stable tag has a passed rc
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun scripts/release-rules.ts check-stable "$GITHUB_REF_NAME" "$GITHUB_SHA"
+
+  # The same suite as ci.yml's test job, on the tagged commit, before anything is published.
+  test:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4"
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run lint:boundaries
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/pinned/hono
+          key: pinned-hono-75ff8e3ea18485589816881c6278bc9783e56602
+      - run: bun tests/lib/pinned-repo.ts "$RUNNER_TEMP/pinned/hono"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - run: bun test
+        env:
+          CODE_GRAPH_PINNED_HONO: ${{ runner.temp }}/pinned/hono
+          CODE_GRAPH_REQUIRE_JDK: "1"
+      - run: bun tests/lint/links.ts
+
+  publish:
+    needs: [version, test]
+    runs-on: ubuntu-latest
+    # id-token for npm trusted publishing; contents for the GitHub release and the generate-notes API.
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.version.outputs.version }}
+      CHANNEL: ${{ needs.version.outputs.channel }}
+      DIST_TAG: ${{ needs.version.outputs.dist_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@^11.5.1
+      # The package takes the tag's version; no step reads the version it had before.
+      - run: npm version "$VERSION" --no-git-tag-version --allow-same-version
+      # npm refuses a version it already holds, so a second push of the same tag fails here.
+      - run: npm publish --provenance --access public --tag "$DIST_TAG"
+      # GitHub's generated notes since the previous tag of the same kind; the one-line note when
+      # the API fails.
+      - name: Write the release notes
+        run: bun scripts/release-rules.ts notes "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+      - name: Create the GitHub release
+        run: |
+          # A stable release is marked latest only when it is the highest, so a fix tagged on an
+          # older line never becomes the repo's latest release.
+          if [ "$CHANNEL" = rc ]; then
+            flags="--prerelease --latest=false"
+          else
+            current="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName 2>/dev/null || true)"
+            highest="$(printf '%s\n%s\n' "${current#v}" "$VERSION" | grep -v '^$' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)"
+            if [ "$highest" = "$VERSION" ]; then flags="--latest"; else flags="--latest=false"; fi
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag $flags \
+            --title "code-graph ${VERSION}" --notes-file "$RUNNER_TEMP/notes.md"
+
+  # Fast-forwards main to the stable tag's commit once the release is published. Fails, and
+  # pushes nothing, when main has commits the tag does not or main is protected.
+  move-main:
+    needs: [version, publish]
+    if: needs.version.outputs.channel == 'stable'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4"
+      - run: bun scripts/release-rules.ts move-main "$GITHUB_SHA"

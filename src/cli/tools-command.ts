@@ -28,7 +28,7 @@ export async function toolsCommand(args: readonly string[], io: Io): Promise<num
   // Every language with a tool, so the list says what each would be built with before any index.
   const rows = toolRows(LANGUAGES.filter((language) => language.tool !== undefined).map((language) => language.name));
   if (values.json) writeJson(io, rows);
-  else io.out(rows.map(toolLine).join("\n"));
+  else io.out(rows.map((row) => toolLine(row)).join("\n"));
   return 0;
 }
 

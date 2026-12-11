@@ -1,0 +1,53 @@
+# code-graph's board labels on trustmybot/code-graph: the one place they are kept. The groups and
+# their rules are trustmybot/tmb's (trustmybot/tmb#435); the area group is code-graph's own.
+# docs/LABELS.md's canonical tables and GitHub's labels are both made from this file:
+#   bun scripts/labels.ts --write   regenerates the page's tables
+#   bun scripts/labels.ts --sync    makes GitHub's labels match (--prune also deletes the extra ones)
+#
+# Groups, each with its count rule, and each label written <group>/<value>. A label here also
+# holds its GitHub color, six hex digits. `at_least` and `at_most` are how many of a group one
+# issue carries; a group with neither is optional and takes any number. `title` and `note` are
+# the page's heading and the sentence under it.
+
+[groups.area]
+title = "Area"
+at_least = 1
+at_most = 1
+labels."area/build" = { description = "Indexing and extraction: reading a repo's files into the graph", color = "5319e7" }
+labels."area/resolution" = { description = "Resolving references: calls, imports and data access linked on proof", color = "5319e7" }
+labels."area/languages" = { description = "A language's support, its parser and its language tool", color = "5319e7" }
+labels."area/lookups" = { description = "Find, symbol, scope, map and stats: the answers read from the graph", color = "5319e7" }
+labels."area/cli" = { description = "The code-graph command line", color = "5319e7" }
+labels."area/mcp" = { description = "The MCP server and its tools", color = "5319e7" }
+
+[groups.theme]
+title = "Theme"
+labels."theme/design-gap" = { description = "The docs are silent on something the work needs", color = "c5def5" }
+labels."theme/docs-drift" = { description = "Code, an issue or a request disagrees with the docs", color = "c5def5" }
+labels."theme/false-block" = { description = "A guard or gate blocked something it should have allowed", color = "c5def5" }
+labels."theme/prompt" = { description = "Agent prompts, roles or skills", color = "c5def5" }
+labels."theme/regression" = { description = "Something that worked before stopped working", color = "c5def5" }
+labels."theme/tech-debt" = { description = "Shortcut or leftover that should be cleaned up", color = "c5def5" }
+labels."theme/token-burn" = { description = "Cost/perf cleanup to reduce LLM/API token consumption", color = "fbca04" }
+
+[groups.status]
+title = "Status"
+at_most = 1
+note = "Set by the form, removed by a maintainer."
+labels."status/needs-triage" = { description = "Missing a type, a priority or an area; stays until all three are set", color = "fbca04" }
+
+[groups.decision]
+title = "Decision"
+at_most = 1
+note = "What the planner decided for the Human."
+labels."decision/needs-human" = { description = "bro decided something on the Human's behalf; the body lists those decisions in one section", color = "d93f0b" }
+labels."decision/human-reviewed" = { description = "The Human answered the decisions bro listed", color = "0e8a16" }
+
+# The issue forms' Area answers (.github/ISSUE_TEMPLATE/*.yml), each to the area label it means.
+[mapping]
+"Indexing" = "area/build"
+"Resolving references" = "area/resolution"
+"A language" = "area/languages"
+"Lookups" = "area/lookups"
+"Command line" = "area/cli"
+"MCP server" = "area/mcp"

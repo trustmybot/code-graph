@@ -458,7 +458,7 @@ describe("the program", () => {
   test("main.ts runs with bun, wired as package.json's bin", () => {
     expect(readFileSync(MAIN, "utf8").split("\n")[0]).toBe("#!/usr/bin/env bun");
     const pkg = JSON.parse(readFileSync(path.join(import.meta.dir, "..", "..", "..", "package.json"), "utf8"));
-    expect(pkg.bin).toEqual({ "code-graph": "./src/cli/main.ts" });
+    expect(pkg.bin).toEqual({ "code-graph": "src/cli/main.ts" });
   });
 
   test("exits 0 on success, 1 on an explained failure and 2 on a usage error", () => {

@@ -67,12 +67,15 @@ export const installsOff = (stateDir: string): boolean => toolSettings(stateDir)
 /** The running machine as a release names its assets: `<os>-<arch>`, as the running program names them. */
 export const machineKind = (): string => `${process.platform}-${process.arch}`;
 
+/** The name of the program the places belong to, as its messages name it: PROGRAM_NAME unless the places name another. */
+export const programName = (places: CopyPlaces): string => places.program ?? PROGRAM_NAME;
+
 /** How a tool code-graph does not have yet can come: the command that installs it, or why it cannot. */
 function howToInstall(tool: ToolCopy, places: CopyPlaces): string {
   const { stateDir } = places;
   if (installsOff(stateDir)) return `installs are off in ${path.join(stateDir, TOOL_PATHS_FILE)}`;
-  if (assetFor(tool.release, machineKind()) === undefined) return `code-graph has no release of it for ${machineKind()}`;
-  return `\`${places.program ?? PROGRAM_NAME} tools install\` installs it`;
+  if (assetFor(tool.release, machineKind()) === undefined) return `${programName(places)} has no release of it for ${machineKind()}`;
+  return `\`${programName(places)} tools install\` installs it`;
 }
 
 type Spawned = Extract<ToolCopy, { program: string }>;
@@ -94,12 +97,13 @@ function findLibrary(tool: Library, places: CopyPlaces): CopySearch {
   const folder = toolFolder(stateDir, tool.library);
   const pin = tool.release.version;
   const how = howToInstall(tool, places);
+  const program = programName(places);
   const version = packageVersion(folder);
-  if (version === null) return { missing: `${tool.what} is missing: code-graph's tools folder holds no ${tool.library} ${pin}; ${how}` };
-  if (version !== pin) return { missing: `${tool.what} is missing: code-graph's copy at ${folder} is ${tool.library} ${version}, and code-graph uses only ${pin}; ${how}` };
+  if (version === null) return { missing: `${tool.what} is missing: ${program}'s tools folder holds no ${tool.library} ${pin}; ${how}` };
+  if (version !== pin) return { missing: `${tool.what} is missing: ${program}'s copy at ${folder} is ${tool.library} ${version}, and ${program} uses only ${pin}; ${how}` };
   const lacking = tool.holds.filter((file) => !existsSync(path.join(folder, file)));
-  if (lacking.length > 0) return { missing: `${tool.what} is missing: code-graph's copy at ${folder} lacks ${lacking.join(", ")}; ${how}` };
-  return { whose: "code-graph", path: folder, version };
+  if (lacking.length > 0) return { missing: `${tool.what} is missing: ${program}'s copy at ${folder} lacks ${lacking.join(", ")}; ${how}` };
+  return { whose: program, path: folder, version };
 }
 
 /** A copy's version, as it reports it, or why it does not run. */
@@ -113,6 +117,7 @@ function reportOf(tool: Spawned, file: string): { report: string } | { fails: st
 /** Finds the copy of a tool to use, in the one order above. */
 export function findCopy(tool: ToolCopy, places: CopyPlaces): CopySearch {
   if ("library" in tool) return findLibrary(tool, places);
+  const program = programName(places);
   // 1. The setting: that copy, and nothing searched.
   const named = toolPaths(places.stateDir)[tool.program];
   if (named !== undefined) {
@@ -131,22 +136,22 @@ export function findCopy(tool: ToolCopy, places: CopyPlaces): CopySearch {
     if ("report" in run && tool.supported(run.report)) return { whose: "user", path: mine, version: run.report };
     older =
       "report" in run
-        ? `the user's ${tool.what} at ${mine} is ${run.report}, older than ${tool.lowest}, the lowest code-graph supports`
+        ? `the user's ${tool.what} at ${mine} is ${run.report}, older than ${tool.lowest}, the lowest ${program} supports`
         : `the user's ${tool.what} at ${mine} does not run (${run.fails})`;
   }
-  // 3. code-graph's copy in its tools folder; a language has none.
+  // 3. The program's own copy in its tools folder; a language has none.
   if (tool.programInstalls) {
     const ours = path.join(toolFolder(places.stateDir, tool.program), "bin", fileName(tool.program));
     if (runnable(ours)) {
       const run = reportOf(tool, ours);
-      if ("report" in run) return { whose: "code-graph", path: ours, version: run.report, ...(older === null ? {} : { note: `${older}; code-graph's copy is used` }) };
-      return { missing: `${older === null ? "" : `${older}; `}code-graph's copy at ${ours} does not run (${run.fails}); ${howToInstall(tool, places)}` };
+      if ("report" in run) return { whose: program, path: ours, version: run.report, ...(older === null ? {} : { note: `${older}; ${program}'s copy is used` }) };
+      return { missing: `${older === null ? "" : `${older}; `}${program}'s copy at ${ours} does not run (${run.fails}); ${howToInstall(tool, places)}` };
     }
   }
   // 4. None.
   const looked = ["PATH", ...(tool.userPlaces?.() ?? [])].join(" or in ");
   const how = tool.programInstalls ? `; ${howToInstall(tool, places)}` : "";
-  const none = `${tool.what} is missing: no \`${tool.program}\` on ${looked}${tool.programInstalls ? " or in code-graph's tools folder" : ""}${how}`;
+  const none = `${tool.what} is missing: no \`${tool.program}\` on ${looked}${tool.programInstalls ? ` or in ${program}'s tools folder` : ""}${how}`;
   if (older === null) return { missing: none };
-  return { missing: `${older}, and ${tool.programInstalls ? "code-graph's tools folder holds no copy" : "code-graph installs no language"}${how}` };
+  return { missing: `${older}, and ${tool.programInstalls ? `${program}'s tools folder holds no copy` : `${program} installs no language`}${how}` };
 }
