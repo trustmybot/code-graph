@@ -1,7 +1,7 @@
 // The edges from one area into another: the resolved calls and imports whose source symbol's file is
 // in one area and whose target symbol's file is in another, so a planner can check a project's
 // layering against its design without running the project's linter. Read-only. A file in several
-// areas counts for each; an edge inside one area is left out of the summaries and the matrix.
+// areas counts for each, except that an edge counts for no pair of areas that both its files are in.
 import type { Database } from "bun:sqlite";
 import { areasOf, listAreas, UnknownAreaError } from "../knowledge/index.ts";
 import { CALL_EDGES } from "../lookups.ts";
@@ -102,13 +102,22 @@ export function areaEdges(db: Database, layer: string, options: AreaEdgesOptions
     .all(layer, ...kinds) as EdgeRow[];
   const areas = areasOf(db, [...new Set(edges.flatMap((e) => [e.src_path, e.dst_path]))]);
   const areasOfPath = (path: string): string[] => areas.get(path) ?? [];
+  /**
+   * Whether an edge counts from area `a` (null: no area) into area `b`: its source file is in `a`,
+   * its target file in `b`, and not both files in both areas. An edge inside the part two nested or
+   * overlapping areas share counts in neither direction, and an edge inside one area never counts.
+   */
+  const countsFor = (edge: EdgeRow, a: string | null, b: string | null): boolean => {
+    const inBoth = (path: string): boolean => a !== null && b !== null && areasOfPath(path).includes(a) && areasOfPath(path).includes(b);
+    return !(inBoth(edge.src_path) && inBoth(edge.dst_path));
+  };
   const page = { kind: kind ?? null, offset, limit };
 
   if (from !== undefined && to !== undefined) {
     const pairs = new Map<string, AreaFilePair>();
     let count = 0;
     for (const edge of edges) {
-      if (!areasOfPath(edge.src_path).includes(from) || !areasOfPath(edge.dst_path).includes(to)) continue;
+      if (!areasOfPath(edge.src_path).includes(from) || !areasOfPath(edge.dst_path).includes(to) || !countsFor(edge, from, to)) continue;
       count++;
       const key = `${edge.src_path}\0${edge.dst_path}`;
       const pair = pairs.get(key) ?? { source: edge.src_path, target: edge.dst_path, count: 0, samples: [], more: 0 };
@@ -121,11 +130,11 @@ export function areaEdges(db: Database, layer: string, options: AreaEdgesOptions
     return { view: "pairs", from, to, ...page, total: sorted.length, edges: count, pairs: sorted.slice(offset, offset + limit) };
   }
 
-  /** The area pairs an edge counts for: each source area to each target area, never one area to itself; a file in no area is null. */
+  /** The area pairs an edge counts for: each source area to each other target area that countsFor allows; a file in no area is null. */
   const areaPairs = (edge: EdgeRow): [string | null, string | null][] => {
     const placed = (path: string): (string | null)[] => (areasOfPath(path).length === 0 ? [null] : areasOfPath(path));
     const targets = placed(edge.dst_path);
-    return placed(edge.src_path).flatMap((a) => targets.filter((b) => b !== a).map((b): [string | null, string | null] => [a, b]));
+    return placed(edge.src_path).flatMap((a) => targets.filter((b) => b !== a && countsFor(edge, a, b)).map((b): [string | null, string | null] => [a, b]));
   };
 
   if (from !== undefined || to !== undefined) {

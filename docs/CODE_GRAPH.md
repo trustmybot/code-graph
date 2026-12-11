@@ -521,7 +521,7 @@ What happens when a pattern matches no file, a file is in no area or an area bre
 
 - **With `from` and `to`**, the file pairs between the two areas, most edges first, each with its count and up to five sample edges (caller, callee, kind, line) and a more count.
 - **With only `from` or only `to`**, the edge counts to or from each other area, the files in no area counted as no area. **With neither**, the counts between every pair of areas that has edges.
-- **A file in several areas counts for each**, and an edge inside one area is left out of the counts. `kind` keeps calls or imports; `limit` (20, at most 100) and `offset` page the pairs or rows, and the answer gives the totals. An area the graph does not have is refused, naming `code_graph_area_list`.
+- **A file in several areas counts for each**, and an edge inside one area is left out of the counts. An edge counts from area A to area B unless both its files are in both A and B: such an edge lies inside the part the two areas share, so it counts in neither direction. The pairs, the summaries and the matrix all follow this rule. Example: with engine = `src/engine/**` and graph = `src/engine/graph/**`, an edge between two files under `src/engine/graph` counts for neither pair, `src/engine/run.ts` → `src/engine/graph/walk.ts` counts engine→graph, and `src/engine/graph/x.ts` → `src/engine/run.ts` counts graph→engine. Areas that do not overlap are not affected. `kind` keeps calls or imports; `limit` (20, at most 100) and `offset` page the pairs or rows, and the answer gives the totals. An area the graph does not have is refused, naming `code_graph_area_list`.
 
 ### When the areas change
 

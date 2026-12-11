@@ -208,3 +208,59 @@ describe("import samples", () => {
     ]);
   });
 });
+
+// Nested areas: engine holds all of src/engine, graph only src/engine/graph. An edge between two graph
+// files lies inside the part both areas share and counts in neither direction.
+const NESTED = {
+  "src/engine/graph/node.ts": ["export function node(): void {}", ""].join("\n"),
+  "src/engine/graph/walk.ts": ['import { node } from "./node.ts";', 'import { step } from "../run.ts";', "", "export function walk(): void {", "  node();", "  step();", "}", ""].join("\n"),
+  "src/engine/run.ts": ['import { walk } from "./graph/walk.ts";', "", "export function step(): void {}", "", "export function run(): void {", "  walk();", "}", ""].join("\n"),
+};
+
+describe("nested areas", () => {
+  let nested: Database;
+
+  beforeAll(async () => {
+    const dir = path.join(scratch, "nested");
+    const commit = gitRepo(dir, NESTED);
+    const err: string[] = [];
+    expect(await runCli(["index", "--strategy", "name-based"], { out: () => {}, err: (t) => err.push(t), cwd: dir })).toBe(0);
+    expect(err.join("\n")).toBe("");
+    nested = openGraphDb(dir);
+    expect("area" in upsertArea(nested, ACTOR, { name: "engine", purpose: "The engine.", include: ["src/engine/**"], exclude: [] }, commit)).toBe(true);
+    expect("area" in upsertArea(nested, ACTOR, { name: "graph", purpose: "The graph.", include: ["src/engine/graph/**"], exclude: [] }, commit)).toBe(true);
+  });
+
+  afterAll(() => nested.close());
+
+  const pairsOf = (from: string, to: string): [string, string, number][] => {
+    const answer = areaEdges(nested, BASE_LAYER, { from, to });
+    if (answer.view !== "pairs") throw new Error(`expected pairs, got ${answer.view}`);
+    return answer.pairs.map((p) => [p.source, p.target, p.count]);
+  };
+
+  test("an edge from a file only in engine into graph counts engine to graph, and one between graph files counts for neither", () => {
+    // run.ts imports and calls walk; walk.ts to node.ts is inside graph and left out.
+    expect(pairsOf("engine", "graph")).toEqual([["src/engine/run.ts", "src/engine/graph/walk.ts", 2]]);
+  });
+
+  test("an edge from a graph file to a file only in engine counts graph to engine, and one between graph files counts for neither", () => {
+    expect(pairsOf("graph", "engine")).toEqual([["src/engine/graph/walk.ts", "src/engine/run.ts", 2]]);
+  });
+
+  test("the summaries and the matrix agree with the pairs", () => {
+    const from = areaEdges(nested, BASE_LAYER, { from: "engine" });
+    const to = areaEdges(nested, BASE_LAYER, { to: "engine" });
+    const matrix = areaEdges(nested, BASE_LAYER);
+    if (from.view !== "from" || to.view !== "to" || matrix.view !== "matrix") throw new Error("unexpected views");
+    expect([from.rows, from.edges]).toEqual([[{ area: "graph", count: 2 }], 2]);
+    expect([to.rows, to.edges]).toEqual([[{ area: "graph", count: 2 }], 2]);
+    expect([matrix.rows, matrix.edges]).toEqual([
+      [
+        { from: "engine", to: "graph", count: 2 },
+        { from: "graph", to: "engine", count: 2 },
+      ],
+      4,
+    ]);
+  });
+});
