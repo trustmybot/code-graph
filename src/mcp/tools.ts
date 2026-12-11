@@ -171,7 +171,7 @@ const edgesSchema: InputSchema = {
   properties: {
     from: { type: "string", description: "The area the edges leave.", pattern: NOT_BLANK },
     to: { type: "string", description: "The area the edges enter.", pattern: NOT_BLANK },
-    kind: { type: "string", description: "Only calls or only imports; both when left out.", pattern: `^(${AREA_EDGE_KINDS.join("|")})$` },
+    kind: { type: "string", description: "Only calls or only imports; both when left out.", enum: AREA_EDGE_KINDS },
     limit: { type: "integer", description: "How many pairs or rows to return.", minimum: 1, maximum: AREA_EDGES_LIMIT_MAX },
     offset: { type: "integer", description: "How many pairs or rows to skip.", minimum: 0, maximum: EDGES_OFFSET_MAX },
   },

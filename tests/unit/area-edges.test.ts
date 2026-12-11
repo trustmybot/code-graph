@@ -167,3 +167,44 @@ describe("refusals", () => {
     expect(() => areaEdges(db, BASE_LAYER, { offset: -1 })).toThrow("offset must be a whole number from 0, got -1");
   });
 });
+
+// A barrel: run.ts imports two names through graph/index.ts, whose import edges target the file itself.
+const BARREL = {
+  "src/engine/graph/node.ts": ["export function node(): void {}", ""].join("\n"),
+  "src/engine/graph/walk.ts": ['import { node } from "./node.ts";', "", "export function walk(): void {", "  node();", "}", ""].join("\n"),
+  "src/engine/graph/index.ts": ['export { node } from "./node.ts";', 'export { walk } from "./walk.ts";', ""].join("\n"),
+  "src/engine/run.ts": ['import { node, walk } from "./graph/index.ts";', "", "export function run(): void {", "  walk();", "  node();", "}", ""].join("\n"),
+};
+
+describe("import samples", () => {
+  let barrel: Database;
+
+  beforeAll(async () => {
+    const dir = path.join(scratch, "barrel");
+    const commit = gitRepo(dir, BARREL);
+    const err: string[] = [];
+    expect(await runCli(["index", "--strategy", "name-based"], { out: () => {}, err: (t) => err.push(t), cwd: dir })).toBe(0);
+    expect(err.join("\n")).toBe("");
+    barrel = openGraphDb(dir);
+    expect("area" in upsertArea(barrel, ACTOR, { name: "run", purpose: "The runner.", include: ["src/engine/run.ts"], exclude: [] }, commit)).toBe(true);
+    expect("area" in upsertArea(barrel, ACTOR, { name: "graph", purpose: "The graph.", include: ["src/engine/graph/**"], exclude: [] }, commit)).toBe(true);
+  });
+
+  afterAll(() => barrel.close());
+
+  test("an import through a barrel names each imported symbol, not the barrel's path", () => {
+    const answer = areaEdges(barrel, BASE_LAYER, { from: "run", to: "graph", kind: "import" });
+    if (answer.view !== "pairs") throw new Error(`expected pairs, got ${answer.view}`);
+    expect(answer.pairs.map((p) => [p.source, p.target, p.count])).toEqual([["src/engine/run.ts", "src/engine/graph/index.ts", 2]]);
+    expect(answer.pairs[0]!.samples.map((s) => s.callee).sort()).toEqual(["node", "walk"]);
+  });
+
+  test("a call sample still names the target symbol", () => {
+    const answer = areaEdges(barrel, BASE_LAYER, { from: "run", to: "graph", kind: "call" });
+    if (answer.view !== "pairs") throw new Error(`expected pairs, got ${answer.view}`);
+    expect(answer.pairs.flatMap((p) => p.samples).map((s) => [s.caller, s.callee]).sort()).toEqual([
+      ["run", "node"],
+      ["run", "walk"],
+    ]);
+  });
+});

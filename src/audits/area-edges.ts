@@ -51,9 +51,17 @@ export type AreaEdges =
   | (Page & { view: "to"; to: string; edges: number; rows: AreaEdgeCount[] })
   | (Page & { view: "matrix"; edges: number; rows: AreaPairCount[] });
 
-type EdgeRow = { kind: string; line: number | null; src_path: string; src_name: string; dst_path: string; dst_name: string };
+type EdgeRow = { kind: string; line: number | null; src_path: string; src_name: string; dst_path: string; dst_name: string; imported: string };
 
 const kindOf = (edgeKind: string): AreaEdgeKind => (edgeKind === "imports" ? "import" : "call");
+
+/**
+ * The target a sample names: for an import, the name it imports when the edge records one, since the
+ * target of an import into a module or barrel is the file itself; otherwise the target symbol.
+ */
+function calleeOf(edge: EdgeRow): string {
+  return edge.kind === "imports" && edge.imported !== "" ? edge.imported : edge.dst_name;
+}
 
 function edgeKindsOf(kind: AreaEdgeKind | undefined): string[] {
   if (kind === "call") return [...CALL_EDGES];
@@ -86,7 +94,7 @@ export function areaEdges(db: Database, layer: string, options: AreaEdgesOptions
   const kinds = edgeKindsOf(kind);
   const edges = db
     .query(
-      `SELECT e.kind, e.line, s.path AS src_path, s.qualified_name AS src_name, d.path AS dst_path, d.qualified_name AS dst_name
+      `SELECT e.kind, e.line, s.path AS src_path, s.qualified_name AS src_name, d.path AS dst_path, d.qualified_name AS dst_name, e.dst_name AS imported
          FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
         WHERE e.layer = ? AND e.dst_id IS NOT NULL AND e.kind IN (${kinds.map(() => "?").join(", ")})
         ORDER BY s.path, d.path, e.line, s.qualified_name, d.qualified_name`,
@@ -106,7 +114,7 @@ export function areaEdges(db: Database, layer: string, options: AreaEdgesOptions
       const pair = pairs.get(key) ?? { source: edge.src_path, target: edge.dst_path, count: 0, samples: [], more: 0 };
       pairs.set(key, pair);
       pair.count++;
-      if (pair.samples.length < AREA_EDGE_SAMPLES) pair.samples.push({ caller: edge.src_name, callee: edge.dst_name, kind: kindOf(edge.kind), line: edge.line });
+      if (pair.samples.length < AREA_EDGE_SAMPLES) pair.samples.push({ caller: edge.src_name, callee: calleeOf(edge), kind: kindOf(edge.kind), line: edge.line });
       else pair.more++;
     }
     const sorted = byCount([...pairs.values()], (p) => `${p.source}\0${p.target}`);
