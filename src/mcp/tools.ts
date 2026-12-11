@@ -263,6 +263,21 @@ export const TOOLS = {
       }
     },
   },
+  code_graph_duplicates: {
+    description:
+      "List named symbols that look like copies: the same short name defined in two or more files (functions and methods as one family), or the same signature once parameter names are set aside, such as `(value: unknown): value is Record<string, unknown>` under several names. Use it to scope removing duplicated helpers without knowing their names. Returns JSON: groups, name groups first, each by count, most first, with its key, count, members (qualified name, kind, file, lines) and how many more; the total and how many groups are past this page.",
+    inputSchema: duplicatesSchema,
+    answer: ({ db }, input) => {
+      const { by, kind, min, area, skip_areas, limit, offset } = validateInput<{ by?: DuplicatesOptions["by"]; kind?: string; min?: number; area?: string; skip_areas?: string[]; limit?: number; offset?: number }>(
+        "code_graph_duplicates",
+        duplicatesSchema,
+        input,
+      );
+      // Checked here first, so an unknown area is refused with the names the graph has.
+      filterFor(db, area, skip_areas);
+      return { json: duplicates(db, BASE_LAYER, { by, kind, min, area, skipAreas: skip_areas, limit, offset }) };
+    },
+  },
   code_graph_area_list: {
     description:
       "List the repo's areas, the named parts files belong to, with patterns, placements, file counts and whether each still matches, a placement whose symbol is gone marked gone, and the files in no area. Use it to learn the repo's parts and the names the area fields of find and scope take. Returns JSON: the areas, and the unplaced files' count and first files.",
@@ -299,21 +314,6 @@ export const TOOLS = {
       const concept: Concept | null = getConcept(db, name);
       if (concept === null) throw new InputError(`no concept ${JSON.stringify(name)} in the code graph; call code_graph_concept_list without name to see the concepts it has`);
       return { json: { concepts: [concept] } };
-    },
-  },
-  code_graph_duplicates: {
-    description:
-      "List named symbols that look like copies: the same short name defined in two or more files (functions and methods as one family), or the same signature once parameter names are set aside, such as `(value: unknown): value is Record<string, unknown>` under several names. Use it to scope removing duplicated helpers without knowing their names. Returns JSON: groups, name groups first, each by count, most first, with its key, count, members (qualified name, kind, file, lines) and how many more; the total and how many groups are past this page.",
-    inputSchema: duplicatesSchema,
-    answer: ({ db }, input) => {
-      const { by, kind, min, area, skip_areas, limit, offset } = validateInput<{ by?: DuplicatesOptions["by"]; kind?: string; min?: number; area?: string; skip_areas?: string[]; limit?: number; offset?: number }>(
-        "code_graph_duplicates",
-        duplicatesSchema,
-        input,
-      );
-      // Checked here first, so an unknown area is refused with the names the graph has.
-      filterFor(db, area, skip_areas);
-      return { json: duplicates(db, BASE_LAYER, { by, kind, min, area, skipAreas: skip_areas, limit, offset }) };
     },
   },
 } satisfies Record<string, ReadTool>;
