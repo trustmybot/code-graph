@@ -6,6 +6,7 @@ use crate::areas::{self, Area};
 use crate::find::{
     FILE_KIND, SETTING_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row, symbol_rows_named,
 };
+use crate::js_object::{JsRecord, to_js_in_order};
 use crate::js_text::{js_trim, locale_compare, utf16_compare};
 use crate::near;
 use napi::bindgen_prelude::{Either, Null};
@@ -70,8 +71,7 @@ pub struct CalleeTarget {
     pub path: String,
 }
 
-/// One thing a symbol refers to: `CalleeRow`; `own` and `reason` only when they hold.
-#[napi(object)]
+/// One thing a symbol refers to: `CalleeRow`; `own` and `reason` only when they hold, before `lines`.
 pub struct CalleeRow {
     pub name: String,
     pub edge: String,
@@ -83,6 +83,18 @@ pub struct CalleeRow {
     pub lines: Vec<i64>,
     pub more_lines: i64,
 }
+
+to_js_in_order!(CalleeRow {
+    name: "name",
+    edge: "edge",
+    resolution: "resolution",
+    state: "state",
+    target: "target",
+    own: "own" present,
+    reason: "reason" present,
+    lines: "lines",
+    more_lines: "moreLines",
+});
 
 /// One symbol at the other end of may edges: `MayEdgeRow`.
 #[napi(object)]
@@ -180,8 +192,8 @@ pub struct CardConcept {
     pub status: String,
 }
 
-/// What the graph knows of one symbol: `SymbolCard`; `callsNote` only when a call is unresolved.
-#[napi(object)]
+/// What the graph knows of one symbol: `SymbolCard`; `callsNote` only when a call is unresolved,
+/// right after `calls`.
 pub struct SymbolCard {
     pub symbol: CardSymbol,
     pub callers: Vec<RefRow>,
@@ -206,6 +218,30 @@ pub struct SymbolCard {
     pub lane: String,
 }
 
+to_js_in_order!(SymbolCard {
+    symbol: "symbol",
+    callers: "callers",
+    importers: "importers",
+    callees: "callees",
+    may_callers: "mayCallers",
+    may_callees: "mayCallees",
+    table_readers: "tableReaders",
+    settings_read: "settingsRead",
+    setting_readers: "settingReaders",
+    fields_read: "fieldsRead",
+    fields_written: "fieldsWritten",
+    field_readers: "fieldReaders",
+    field_writers: "fieldWriters",
+    more: "more",
+    calls: "calls",
+    calls_note: "callsNote" present,
+    tests: "tests",
+    unresolved: "unresolved",
+    concepts: "concepts",
+    areas: "areas",
+    lane: "lane",
+});
+
 /// The callers of a name in one call state: `CallsToState`.
 #[napi(object)]
 pub struct CallsToState {
@@ -215,17 +251,17 @@ pub struct CallsToState {
     pub more: i64,
 }
 
-/// The calls to a name no symbol of the project defines: `CallsTo`.
-#[napi(object)]
+/// The calls to a name no symbol of the project defines: `CallsTo`, `byState` keyed in the order of `states`.
+#[napi(object, object_from_js = false)]
 pub struct CallsTo {
     pub name: String,
     pub total: i64,
-    pub by_state: HashMap<String, i64>,
+    pub by_state: JsRecord<i64>,
     pub states: Vec<CallsToState>,
 }
 
 /// What `lookupSymbol` answers; `callsTo` and `nearest` only when found.
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 pub struct LookupAnswer {
     pub cards: Vec<SymbolCard>,
     pub more: i64,
@@ -1053,7 +1089,7 @@ fn calls_to(db: &Connection, layer: &str, name: &str) -> rusqlite::Result<Option
     Ok(Some(CallsTo {
         name: name.to_string(),
         total,
-        by_state: states.iter().map(|s| (s.state.clone(), s.count)).collect(),
+        by_state: JsRecord(states.iter().map(|s| (s.state.clone(), s.count)).collect()),
         states,
     }))
 }

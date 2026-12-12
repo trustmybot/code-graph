@@ -57,6 +57,9 @@ const FILES: Record<string, string> = {
   ...Object.fromEntries(Array.from({ length: HANDLERS }, (_, i) => [`src/handlers/h${pad(i)}.ts`, `export function handle(): number { return ${i}; }\n`])),
   // A call no proven receiver resolves, naming `handle`.
   "py/calls.py": lines("def dispatch(x):", "    return x.handle()"),
+  // A call of `log` no receiver resolves, in a file before src/core/price.ts's external console.log:
+  // the calls to `log` come in states unresolved then external, the reverse of their usual order.
+  "py/notes.py": lines("def note(x):", '    return x.log("n")'),
   // A member declared with no body and no node of its own, filled by two classes: may edges from the call.
   "src/runners.ts": lines(
     "export type Named = { label: string };",
@@ -276,6 +279,17 @@ describe("lookupSymbol from the Rust addon: no symbol of the name", () => {
     expect(spin.cards).toEqual([]);
     expect(spin.callsTo?.total).toBeGreaterThan(0);
     expect(lookupParity("console.log").callsTo?.total).toBeGreaterThan(0);
+  });
+
+  test("a name called in two states keys byState in the states' usual order, not the order of its calls", () => {
+    const log = lookupParity("log");
+    expect(log.cards).toEqual([]);
+    const states = log.callsTo?.states.map((s) => s.state);
+    expect(states).toEqual(["external", "unresolved"]);
+    // The calls, by path and line, come unresolved first (py/notes.py) and external after (src/core/price.ts).
+    expect(log.callsTo?.states[1]?.callers[0]?.path).toBe("py/notes.py");
+    expect(log.callsTo?.states[0]?.callers.map((c) => c.path)).toContain("src/core/price.ts");
+    expect(Object.keys(log.callsTo?.byState ?? {})).toEqual(states);
   });
 
   test("a typo answers the nearest names, and a name with neither answers bare", () => {

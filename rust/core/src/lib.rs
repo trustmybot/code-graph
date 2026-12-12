@@ -6,6 +6,7 @@ mod card;
 mod find;
 mod graph;
 mod impact;
+mod js_object;
 mod js_text;
 mod language_counts;
 mod map;

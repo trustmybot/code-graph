@@ -18,7 +18,7 @@ export function ensureNativeAddon(): void {
 
 /**
  * Asserts that `native` answers for `layer` of the graph at `dbFile` exactly what `typeScript` answers
- * on the same file, opened read-only, and returns that answer for the test's own checks of the case.
+ * on the same file, opened read-only, down to the key order of its JSON text, and returns that answer for the test's own checks of the case.
  */
 export function expectNativeParity<T>(
   dbFile: string,
@@ -33,6 +33,9 @@ export function expectNativeParity<T>(
   } finally {
     db.close();
   }
-  expect(native(dbFile, layer)).toStrictEqual(expected);
+  const actual = native(dbFile, layer);
+  expect(actual).toStrictEqual(expected);
+  // The MCP tools answer with JSON.stringify of these objects, so key order is part of the answer.
+  expect(JSON.stringify(actual)).toBe(JSON.stringify(expected));
   return expected;
 }
