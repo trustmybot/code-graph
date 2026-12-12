@@ -409,6 +409,8 @@ export const OVERRIDE_RULE = "override";
 
 /** LSP's symbol kind clangd gives a constructor and a destructor alike (SymbolKind.Constructor). */
 const CONSTRUCTOR_KIND = 9;
+/** LSP's symbol kinds of a function a call can be written in: a method, a constructor or a destructor, a free function. */
+const FUNCTION_KINDS: ReadonlySet<number> = new Set([6, CONSTRUCTOR_KIND, 12]);
 
 /**
  * Whether clang's USR names a member function: a function (`@F@`) declared in a class, a structure
@@ -452,11 +454,30 @@ export function receiverOf(text: string, pos: number): Receiver {
   return { kind: wordEndsAt("this") ? "this" : "value", at: i };
 }
 
+const before = (a: Position, b: Position) => a.line < b.line || (a.line === b.line && a.character <= b.character);
+const holds = (s: DocumentSymbol, at: Position): boolean => s.range !== undefined && before(s.range.start, at) && before(at, s.range.end);
+
 /** Whether a position is inside a constructor or a destructor of a file's outline (clangd's document symbols). */
 function inConstructor(outline: readonly DocumentSymbol[] | null, at: Position): boolean {
-  const before = (a: Position, b: Position) => a.line < b.line || (a.line === b.line && a.character <= b.character);
-  const holds = (s: DocumentSymbol): boolean => s.range !== undefined && before(s.range.start, at) && before(at, s.range.end);
-  return (outline ?? []).some((s) => holds(s) && (s.kind === CONSTRUCTOR_KIND || inConstructor(s.children ?? null, at)));
+  return (outline ?? []).some((s) => holds(s, at) && (s.kind === CONSTRUCTOR_KIND || inConstructor(s.children ?? null, at)));
+}
+
+/**
+ * The place of the name of the innermost function of a file's outline around a position, where
+ * clangd's type hierarchy names the function's class; null outside any function, or when clangd
+ * gives the function no name's place.
+ */
+function enclosingFunctionName(outline: readonly DocumentSymbol[] | null, at: Position): Position | null {
+  let found: Position | null = null;
+  const walk = (symbols: readonly DocumentSymbol[]): void => {
+    for (const s of symbols) {
+      if (!holds(s, at)) continue;
+      if (FUNCTION_KINDS.has(s.kind)) found = (s as DocumentSymbol & { selectionRange?: { start: Position } }).selectionRange?.start ?? null;
+      walk(s.children ?? []);
+    }
+  };
+  walk(outline ?? []);
+  return found;
 }
 
 type At = { textDocument: { uri: string }; position: Position };
@@ -528,9 +549,17 @@ class Dispatch {
   async classAt(where: At): Promise<string | null> {
     const types = await this.conn.request<Location[] | null>("textDocument/typeDefinition", where).catch(() => null);
     if (types?.length !== 1) return null;
-    const type = types[0]!;
-    return Dispatch.once(this.classes, placeKey(type), async () => {
-      const items = await this.conn.request<{ data?: ClassData }[] | null>("textDocument/prepareTypeHierarchy", atStart(type)).catch(() => null);
+    return this.classNamedAt(atStart(types[0]!));
+  }
+
+  /**
+   * The class clangd's type hierarchy gives at `where`, by its symbol id: the class a class's name
+   * names, or the class of the method a method's name names; null when clangd gives none, as at a
+   * free function.
+   */
+  classNamedAt(where: At): Promise<string | null> {
+    return Dispatch.once(this.classes, `${where.textDocument.uri}:${where.position.line}:${where.position.character}`, async () => {
+      const items = await this.conn.request<{ data?: ClassData }[] | null>("textDocument/prepareTypeHierarchy", where).catch(() => null);
       return items?.length === 1 ? (items[0]!.data?.symbolID ?? null) : null;
     });
   }
@@ -540,8 +569,10 @@ class Dispatch {
  * The may edges of a call by virtual dispatch (CODE_GRAPH.md, "The first may edges are dispatch to
  * an override"; Class Hierarchy Analysis): a call of a member function through an object, a pointer
  * or a reference, or by its bare name in a member, may run each method of the repo that overrides
- * the function it names, at any depth, in a class below the receiver's static class; with no
- * receiver's class known, below the function's own class. None for a call qualified by a class, nor
+ * the function it names, at any depth, in a class below the receiver's static class. On its own
+ * object, the receiver's static class is the class of the member function the call is written in,
+ * when clangd gives none at the receiver; with no receiver's class known, below the function's own
+ * class. None for a call qualified by a class, nor
  * for one on its own object, `m()` or `this->m()`, inside a constructor or a destructor, which bind
  * statically (C++ [class.virtual] p16, [class.cdtor] p4). A non-virtual or `final` function has no
  * overriders. Each overrider is a node by place as the must edge's target is; the must edge's node
@@ -565,7 +596,14 @@ async function overridesOf(
   if (receiver.kind !== "value" && inConstructor(outline, positionAt(text, call.pos))) return [];
   const overriders = await dispatch.overridersOf(symbol.usr!, { textDocument: { uri }, position: positionAt(text, call.pos) });
   if (overriders.length === 0) return [];
-  const below = receiver.kind === "implicit" ? null : await dispatch.classAt({ textDocument: { uri }, position: positionAt(text, receiver.at) });
+  // On its own object, `m()`, `this->m()` or `(*this).m()`, the receiver's static class is the class
+  // of the member function the call is written in, when clangd does not give it at the receiver.
+  let below = receiver.kind === "implicit" ? null : await dispatch.classAt({ textDocument: { uri }, position: positionAt(text, receiver.at) });
+  const onSelf = receiver.kind !== "value" || /\(\s*\*\s*this\s*\)$/.test(text.slice(0, receiver.at + 1));
+  if (below === null && onSelf) {
+    const name = enclosingFunctionName(outline, positionAt(text, call.pos));
+    if (name !== null) below = await dispatch.classNamedAt({ textDocument: { uri }, position: name });
+  }
   const must = "nodes" in answer ? answer.nodes[0] : -1;
   const found = new Set<number>();
   for (const loc of overriders) {

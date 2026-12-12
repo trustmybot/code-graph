@@ -130,7 +130,42 @@ const USE_CC = lines(
   "const char* why(const std::exception& e) { return e.what(); }", //   14
 );
 
-const FILES = { "shape.hpp": SHAPE_HPP, "circle.hpp": CIRCLE_HPP, "circle.cc": CIRCLE_CC, "square.hpp": SQUARE_HPP, "use.cc": USE_CC };
+// D declares m; F derives from D without overriding it, and its sibling G overrides it; H derives
+// from D and its subclass K overrides m. Calls on their own object are written in members of F and H.
+const FAMILY_HPP = lines(
+  "#pragma once", //                                                    1
+  "class D {", //                                                       2
+  " public:", //                                                        3
+  "  virtual ~D() = default;", //                                       4
+  "  virtual void m() {}", //                                           5
+  "};", //                                                              6
+  "class F : public D {", //                                            7
+  " public:", //                                                        8
+  "  void run() { m(); }", //                                           9
+  "  void viaThis() { this->m(); }", //                                 10
+  "  void viaStar() { (*this).m(); }", //                               11
+  "  void outOfLine();", //                                             12
+  "};", //                                                              13
+  "class G : public D {", //                                            14
+  " public:", //                                                        15
+  "  void m() override {}", //                                          16
+  "};", //                                                              17
+  "class H : public D {", //                                            18
+  " public:", //                                                        19
+  "  void go() { m(); }", //                                            20
+  "};", //                                                              21
+  "class K : public H {", //                                            22
+  " public:", //                                                        23
+  "  void m() override {}", //                                          24
+  "};", //                                                              25
+);
+
+const FAMILY_CC = lines(
+  '#include "family.hpp"', //                                           1
+  "void F::outOfLine() { m(); }", //                                    2
+);
+
+const FILES = { "shape.hpp": SHAPE_HPP, "circle.hpp": CIRCLE_HPP, "circle.cc": CIRCLE_CC, "square.hpp": SQUARE_HPP, "use.cc": USE_CC, "family.hpp": FAMILY_HPP, "family.cc": FAMILY_CC };
 
 type CallRow = { src: string; line: number; dst: string | null; call_state: string };
 type MayRow = { src: string; line: number; dst: string; rule: string; candidates: number };
@@ -150,7 +185,7 @@ describe.skipIf(!HAS_CLANGD && !CLANGD_REQUIRED)("C++ may edges by virtual dispa
     project = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-cpp-may-")));
     git(project, "init", "-q", "-b", "main");
     const entry = (file: string) => ({ directory: path.join(project, "build"), command: `c++ -std=c++17 -c ${path.join(project, file)} -o ${file}.o`, file: path.join(project, file) });
-    const all: Record<string, string> = { ".gitignore": ".code-graph/\nbuild/\n", ...FILES, "build/compile_commands.json": JSON.stringify([entry("circle.cc"), entry("use.cc")]) };
+    const all: Record<string, string> = { ".gitignore": ".code-graph/\nbuild/\n", ...FILES, "build/compile_commands.json": JSON.stringify([entry("circle.cc"), entry("use.cc"), entry("family.cc")]) };
     for (const [file, text] of Object.entries(all)) {
       mkdirSync(path.dirname(path.join(project, file)), { recursive: true });
       writeFileSync(path.join(project, file), text);
@@ -208,6 +243,18 @@ describe.skipIf(!HAS_CLANGD && !CLANGD_REQUIRED)("C++ may edges by virtual dispa
   test("a bare call in a member function is on its own object: each override below the declaring class", () => {
     expect(callIn("Shape.twice")).toMatchObject({ dst: "shape.hpp:Shape.area", call_state: "resolved" });
     expect(mayIn("Shape.twice")).toEqual(ALL_AREAS);
+  });
+
+  test("a call on its own object in a member of F, which derives from D without overriding m, gets no may edge to G::m, an override in F's sibling", () => {
+    for (const src of ["F.run", "F.viaThis", "F.viaStar", "F.outOfLine"]) {
+      expect(callIn(src)).toMatchObject({ dst: "family.hpp:D.m", call_state: "resolved" });
+      expect(mayIn(src)).toEqual([]);
+    }
+  });
+
+  test("a bare call in a member of H keeps the override in H's subclass K, and not G's", () => {
+    expect(callIn("H.go")).toMatchObject({ dst: "family.hpp:D.m", call_state: "resolved" });
+    expect(mayIn("H.go")).toEqual(["family.hpp:K.m"]);
   });
 
   test("a qualified call, a non-virtual call and a call of a virtual function nothing overrides get no may edge; nor does a class not derived from the receiver's", () => {
