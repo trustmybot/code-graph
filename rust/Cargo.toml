@@ -1,0 +1,9 @@
+# The Rust core of code-graph (docs/RUST_MIGRATION.md). Built by scripts/build-native.ts into the
+# Node-API addon src/native loads; tested by scripts/test-rust.ts.
+[workspace]
+resolver = "3"
+members = ["core"]
+
+[profile.release]
+lto = true
+strip = true

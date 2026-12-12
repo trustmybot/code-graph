@@ -32,6 +32,8 @@
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "test:benchmark": "bun tests/benchmark/run.ts",
+    "test:rust": "bun scripts/test-rust.ts",
+    "build:native": "bun scripts/build-native.ts",
     "fetch": "bun tests/lib/fetch.ts",
     "lint:boundaries": "depcruise src tests scripts"
   },
