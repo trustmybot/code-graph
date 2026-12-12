@@ -27,6 +27,11 @@
 //   call's, a declaration with no node (a function the repo declares and never defines), or an
 //   error clangd reports at the call ("An answer given on an error is no answer").
 //
+// A C++ call of a virtual member function through an object, a pointer or a reference also gets a may
+// edge, rule "override", to each method of the repo that overrides it below the receiver's static
+// class (overridesOf): clangd's `textDocument/implementation` gives the overriders, its type
+// hierarchy the classes. C has no virtual function, so its answers are as before.
+//
 // Each file asked is also asked for its document symbols (`textDocument/documentSymbol`): the
 // functions a macro's expansion defines, which the parser cannot see, are nodes by the rule in
 // macro-functions.ts. A clangd that tags no symbol a definition adds none, and the note says so.
@@ -41,7 +46,7 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { atLeast, versionNumbers } from "../tool-kit.ts";
-import type { BuiltWith, LanguageTool, MadeNode, OpenedTool, ToolAnswer, ToolInput, ToolRelease } from "../contract.ts";
+import type { BuiltWith, LanguageTool, MadeNode, OpenedTool, ToolAnswer, ToolCall, ToolInput, ToolRelease } from "../contract.ts";
 import { type DocumentSymbol, macroFunctions, type ParserNode } from "./macro-functions.ts";
 
 const UNRESOLVED: ToolAnswer = { state: "unresolved" };
@@ -348,6 +353,14 @@ function repoPath(root: string, uri: string): string | null {
 /** The last part of a qualified C++ name, `a::b::` or `a::b`, or "" for none. */
 const lastPart = (container: string | undefined): string => (container ?? "").replace(/::$/, "").split("::").at(-1) ?? "";
 
+/** The one symbol clangd gives at a call, when it is of the call's name; else null. */
+function symbolNamed(symbols: readonly SymbolDetails[] | null, name: string): SymbolDetails | null {
+  // A using-declaration names the declarations it brings in (C++ [namespace.udecl]): clangd gives
+  // both, and the call goes to what it names. clang's USR marks one with `@UD@`.
+  const named = (symbols ?? []).filter((s) => !s.usr?.includes("@UD@"));
+  return named.length === 1 && named[0]!.name === name ? named[0]! : null;
+}
+
 /**
  * The answer for one call from clangd's symbol at its position (see the head of the file): `nodes`
  * are the graph's nodes by file.
@@ -360,12 +373,8 @@ export function answerOf(
   definitions: readonly Location[] | null,
   external?: Set<string>,
 ): ToolAnswer {
-  // A using-declaration names the declarations it brings in (C++ [namespace.udecl]): clangd gives
-  // both, and the call goes to what it names. clang's USR marks one with `@UD@`.
-  const named = (symbols ?? []).filter((s) => !s.usr?.includes("@UD@"));
-  if (named.length !== 1) return UNRESOLVED;
-  const s = named[0]!;
-  if (s.name !== name) return UNRESOLVED;
+  const s = symbolNamed(symbols, name);
+  if (s === null) return UNRESOLVED;
   const constructor = lastPart(s.containerName) === s.name;
   const definition = definitions?.length === 1 ? definitions[0] : s.definitionRange;
   const where = constructor ? s.declarationRange : (definition ?? s.declarationRange);
@@ -378,13 +387,194 @@ export function answerOf(
     external?.add(fileURLToPath(where.uri));
     return EXTERNAL;
   }
-  const line = where.range.start.line + 1;
-  const fit = (nodes.get(file) ?? []).filter((n) => n.name === s.name && n.start <= line && n.end >= line);
-  if (fit.length === 0) return UNRESOLVED;
+  const node = nodeAt(nodes, file, s.name, where.range.start.line + 1, constructor);
+  return node === null ? UNRESOLVED : { nodes: [node] };
+}
+
+/**
+ * The node of the graph that fits a symbol by place: of its name, in its file, over its line (from
+ * 1), the innermost one, or the outermost for a constructor's class. Null when none or two fit.
+ */
+function nodeAt(nodes: ReadonlyMap<string, Place[]>, file: string, name: string, line: number, outermost = false): number | null {
+  const fit = (nodes.get(file) ?? []).filter((n) => n.name === name && n.start <= line && n.end >= line);
+  if (fit.length === 0) return null;
   const sizes = fit.map((n) => n.end - n.start);
-  const pick = constructor ? Math.max(...sizes) : Math.min(...sizes);
+  const pick = outermost ? Math.max(...sizes) : Math.min(...sizes);
   const chosen = fit.filter((n) => n.end - n.start === pick);
-  return chosen.length === 1 ? { nodes: [chosen[0]!.index] } : UNRESOLVED;
+  return chosen.length === 1 ? chosen[0]!.index : null;
+}
+
+/** The may edge rule of C++'s virtual dispatch (CODE_GRAPH.md, "The first may edges are dispatch to an override"). */
+export const OVERRIDE_RULE = "override";
+
+/** LSP's symbol kind clangd gives a constructor and a destructor alike (SymbolKind.Constructor). */
+const CONSTRUCTOR_KIND = 9;
+
+/**
+ * Whether clang's USR names a member function: a function (`@F@`) declared in a class, a structure
+ * or a union (`@S`, a class template's `@ST`, a partial specialization's `@SP`, `@U`). Only a member
+ * function can be virtual (C++ [class.virtual]), so no other is asked for its overriders.
+ */
+export function memberFunctionUsr(usr: string | undefined): boolean {
+  const at = usr?.lastIndexOf("@F@") ?? -1;
+  return at > 0 && /@(?:S|ST|SP|U)[@>]/.test(usr!.slice(0, at));
+}
+
+/**
+ * How a call names the object its member function is called on, read off the text before the
+ * name (C++ [expr.ref], [class.mfct.non.static]):
+ * - qualified: `Base::m()`, `p->Base::m()`, `this->Base::m()`, which call the function the name
+ *   writes, by no dispatch ([class.virtual] p16);
+ * - implicit: `m()`, which in a member function is `(*this).m()`;
+ * - this: `this->m()`;
+ * - value: `p->m()`, `r.m()`, `f().m()`; `at` is the offset of the receiver's last character.
+ */
+export type Receiver = { kind: "qualified" } | { kind: "implicit" } | { kind: "this" | "value"; at: number };
+
+/** The receiver of the call whose name starts at `pos` in `text`. */
+export function receiverOf(text: string, pos: number): Receiver {
+  let i = pos - 1;
+  const skipSpace = (): void => {
+    while (i >= 0 && /\s/.test(text[i]!)) i--;
+  };
+  const wordEndsAt = (word: string): boolean => text.slice(i - word.length + 1, i + 1) === word && !/\w/.test(text[i - word.length] ?? "");
+  skipSpace();
+  // `p->template m<T>()` names the member after the keyword ([temp.names]).
+  if (wordEndsAt("template")) {
+    i -= "template".length;
+    skipSpace();
+  }
+  if (text[i] === ":" && text[i - 1] === ":") return { kind: "qualified" };
+  if (text[i] === ".") i -= 1;
+  else if (text[i] === ">" && text[i - 1] === "-") i -= 2;
+  else return { kind: "implicit" };
+  skipSpace();
+  return { kind: wordEndsAt("this") ? "this" : "value", at: i };
+}
+
+/** Whether a position is inside a constructor or a destructor of a file's outline (clangd's document symbols). */
+function inConstructor(outline: readonly DocumentSymbol[] | null, at: Position): boolean {
+  const before = (a: Position, b: Position) => a.line < b.line || (a.line === b.line && a.character <= b.character);
+  const holds = (s: DocumentSymbol): boolean => s.range !== undefined && before(s.range.start, at) && before(at, s.range.end);
+  return (outline ?? []).some((s) => holds(s) && (s.kind === CONSTRUCTOR_KIND || inConstructor(s.children ?? null, at)));
+}
+
+type At = { textDocument: { uri: string }; position: Position };
+const atStart = (loc: Location): At => ({ textDocument: { uri: loc.uri }, position: loc.range.start });
+const placeKey = (loc: Location): string => `${loc.uri}:${loc.range.start.line}:${loc.range.start.character}`;
+/** clangd's data of a type hierarchy item: the class's symbol id and its parents', each with its own. */
+type ClassData = { symbolID?: string; parents?: readonly ClassData[] };
+
+/**
+ * clangd's answers about virtual dispatch, each asked once: the overriders of a declaration
+ * (`textDocument/implementation`), the class of a method with the classes above it and the class a
+ * receiver's type names (its type hierarchy). A question clangd refuses, as one about a file it has
+ * not opened, has no answer.
+ */
+class Dispatch {
+  private readonly overriders = new Map<string, Promise<Location[]>>();
+  private readonly direct = new Map<string, Promise<Location[]>>();
+  private readonly lines = new Map<string, Promise<ReadonlySet<string> | null>>();
+  private readonly classes = new Map<string, Promise<string | null>>();
+
+  constructor(private readonly conn: Connection) {}
+
+  private static once<T>(cache: Map<string, Promise<T>>, key: string, ask: () => Promise<T>): Promise<T> {
+    let answer = cache.get(key);
+    if (answer === undefined) cache.set(key, (answer = ask()));
+    return answer;
+  }
+
+  private implementations(key: string, where: At): Promise<Location[]> {
+    return Dispatch.once(this.direct, key, async () => (await this.conn.request<Location[] | null>("textDocument/implementation", where).catch(() => null)) ?? []);
+  }
+
+  /**
+   * Every method that overrides the declaration `usr` names, at any depth. clangd's implementation
+   * answers only the direct overriders, so each of them is asked in turn. `where` is a place that
+   * names the declaration, as the call's name does.
+   */
+  overridersOf(usr: string, where: At): Promise<Location[]> {
+    return Dispatch.once(this.overriders, usr, async () => {
+      const found: Location[] = [];
+      const seen = new Set<string>();
+      let level = await this.implementations(usr, where);
+      while (level.length > 0) {
+        const fresh = level.filter((loc) => !seen.has(placeKey(loc)));
+        for (const loc of fresh) seen.add(placeKey(loc));
+        found.push(...fresh);
+        level = (await Promise.all(fresh.map((loc) => this.implementations(placeKey(loc), atStart(loc))))).flat();
+      }
+      return found;
+    });
+  }
+
+  /** The class a method at `loc` is a member of, with every class above it, by clangd's symbol ids; null when clangd gives none. */
+  lineOf(loc: Location): Promise<ReadonlySet<string> | null> {
+    return Dispatch.once(this.lines, placeKey(loc), async () => {
+      const items = await this.conn.request<{ data?: ClassData }[] | null>("textDocument/prepareTypeHierarchy", atStart(loc)).catch(() => null);
+      if (items?.length !== 1 || items[0]!.data?.symbolID === undefined) return null;
+      const ids = new Set<string>();
+      const walk = (d: ClassData): void => {
+        if (d.symbolID !== undefined) ids.add(d.symbolID);
+        for (const p of d.parents ?? []) walk(p);
+      };
+      walk(items[0]!.data);
+      return ids;
+    });
+  }
+
+  /** The class of the receiver whose last character is at `where`, the class its static type names (unwrapping a pointer or a reference), by clangd's symbol id; null when clangd gives none. */
+  async classAt(where: At): Promise<string | null> {
+    const types = await this.conn.request<Location[] | null>("textDocument/typeDefinition", where).catch(() => null);
+    if (types?.length !== 1) return null;
+    const type = types[0]!;
+    return Dispatch.once(this.classes, placeKey(type), async () => {
+      const items = await this.conn.request<{ data?: ClassData }[] | null>("textDocument/prepareTypeHierarchy", atStart(type)).catch(() => null);
+      return items?.length === 1 ? (items[0]!.data?.symbolID ?? null) : null;
+    });
+  }
+}
+
+/**
+ * The may edges of a call by virtual dispatch (CODE_GRAPH.md, "The first may edges are dispatch to
+ * an override"; Class Hierarchy Analysis): a call of a member function through an object, a pointer
+ * or a reference, or by its bare name in a member, may run each method of the repo that overrides
+ * the function it names, at any depth, in a class below the receiver's static class; with no
+ * receiver's class known, below the function's own class. None for a call qualified by a class, nor
+ * for one on its own object, `m()` or `this->m()`, inside a constructor or a destructor, which bind
+ * statically (C++ [class.virtual] p16, [class.cdtor] p4). A non-virtual or `final` function has no
+ * overriders. Each overrider is a node by place as the must edge's target is; the must edge's node
+ * is never also a may edge.
+ */
+async function overridesOf(
+  dispatch: Dispatch,
+  root: string,
+  nodes: ReadonlyMap<string, Place[]>,
+  answer: ToolAnswer,
+  symbol: SymbolDetails,
+  text: string,
+  call: ToolCall,
+  uri: string,
+  outline: readonly DocumentSymbol[] | null,
+): Promise<number[]> {
+  const external = "state" in answer && answer.state === "external";
+  if (call.inMacro || !memberFunctionUsr(symbol.usr) || !("nodes" in answer || external)) return [];
+  const receiver = receiverOf(text, call.pos);
+  if (receiver.kind === "qualified") return [];
+  if (receiver.kind !== "value" && inConstructor(outline, positionAt(text, call.pos))) return [];
+  const overriders = await dispatch.overridersOf(symbol.usr!, { textDocument: { uri }, position: positionAt(text, call.pos) });
+  if (overriders.length === 0) return [];
+  const below = receiver.kind === "implicit" ? null : await dispatch.classAt({ textDocument: { uri }, position: positionAt(text, receiver.at) });
+  const must = "nodes" in answer ? answer.nodes[0] : -1;
+  const found = new Set<number>();
+  for (const loc of overriders) {
+    if (below !== null && !(await dispatch.lineOf(loc))?.has(below)) continue;
+    const file = repoPath(root, loc.uri);
+    const node = file === null ? null : nodeAt(nodes, file, symbol.name, loc.range.start.line + 1);
+    if (node !== null && node !== must) found.add(node);
+  }
+  return [...found].sort((a, b) => a - b);
 }
 
 /** The files to ask, in order: the database's own, then the headers they include, as clangd resolves each `#include`. */
@@ -444,13 +634,14 @@ export async function answerCalls(
     const errors = new Map<string, Diagnostic[]>();
     // Every file is opened before any is asked, so a definition in one is known to a call in another.
     const asked = await filesToAsk(conn, root, database, input, errors);
+    const dispatch = new Dispatch(conn);
     const callsOf = new Map<string, number[]>();
     input.calls.forEach((call, i) => callsOf.set(call.path, [...(callsOf.get(call.path) ?? []), i]));
     let untagged = false;
     for (const file of asked) {
       const uri = pathToFileURL(path.join(root, file)).href;
-      const symbols = await conn.request<DocumentSymbol[] | null>("textDocument/documentSymbol", { textDocument: { uri } });
-      const macroMade = macroFunctions(file, symbols, parserNodes.get(file) ?? []);
+      const outline = await conn.request<DocumentSymbol[] | null>("textDocument/documentSymbol", { textDocument: { uri } });
+      const macroMade = macroFunctions(file, outline, parserNodes.get(file) ?? []);
       untagged ||= macroMade.untagged;
       if (macroMade.made.length > 0) made(macroMade.made);
       const text = input.files.get(file)!;
@@ -465,7 +656,10 @@ export async function answerCalls(
             conn.request<SymbolDetails[] | null>("textDocument/symbolInfo", where),
             conn.request<Location[] | null>("textDocument/definition", where),
           ]);
-          answers[i] = answerOf(root, nodes, call.name, symbols, definitions, external);
+          const answer = answerOf(root, nodes, call.name, symbols, definitions, external);
+          const symbol = symbolNamed(symbols, call.name);
+          const may = symbol === null ? [] : await overridesOf(dispatch, root, nodes, answer, symbol, text, call, uri, outline);
+          answers[i] = may.length === 0 ? answer : { ...answer, may: [{ rule: OVERRIDE_RULE, nodes: may as [number, ...number[]] }] };
         }),
       );
     }
