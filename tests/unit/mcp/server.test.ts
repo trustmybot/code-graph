@@ -15,7 +15,7 @@ import path from "node:path";
 import type { Actor } from "../../../src/actor.ts";
 import { runCli } from "../../../src/cli/run.ts";
 import { BASE_LAYER, buildLayer, graphDbPath, layerNoteText, layerRow, openGraphDb, parseAnchor, upsertArea, upsertConcept } from "../../../src/index.ts";
-import { createServer, GraphSession, SERVER_NAME, SERVER_VERSION } from "../../../src/mcp/index.ts";
+import { createServer, GraphSession, SERVER_NAME, SERVER_VERSION, TOOL_GROUP_KEY, TOOL_GROUPS, TOOLS } from "../../../src/mcp/index.ts";
 import { restoreEnv, setEnv } from "../../lib/env.ts";
 import { commitFiles, gitRepo } from "../../lib/project.ts";
 
@@ -31,8 +31,30 @@ const SHOP = {
   "README.md": "# shop\n\nA small shop.\n",
 };
 
-const BASE_TOOLS = ["code_graph_map", "code_graph_find", "code_graph_symbol", "code_graph_scope", "code_graph_stats", "code_graph_unresolved", "code_graph_duplicates", "code_graph_dead", "code_graph_impact", "code_graph_tests_for", "code_graph_path"];
-const ALL_TOOLS = [...BASE_TOOLS, "code_graph_area_list", "code_graph_edges", "code_graph_concept_list"];
+// Listed by group: planning, coding, then debugging and review.
+const BASE_TOOLS = ["code_graph_map", "code_graph_find", "code_graph_scope", "code_graph_stats", "code_graph_impact", "code_graph_tests_for", "code_graph_symbol", "code_graph_duplicates", "code_graph_unresolved", "code_graph_dead", "code_graph_path"];
+const ALL_TOOLS = [
+  "code_graph_map",
+  "code_graph_find",
+  "code_graph_scope",
+  "code_graph_stats",
+  "code_graph_impact",
+  "code_graph_tests_for",
+  "code_graph_area_list",
+  "code_graph_concept_list",
+  "code_graph_symbol",
+  "code_graph_duplicates",
+  "code_graph_edges",
+  "code_graph_unresolved",
+  "code_graph_dead",
+  "code_graph_path",
+];
+const GROUPS: Record<string, string[]> = {
+  planning: ["code_graph_map", "code_graph_find", "code_graph_scope", "code_graph_stats", "code_graph_area_list", "code_graph_concept_list", "code_graph_impact", "code_graph_tests_for"],
+  coding: ["code_graph_symbol", "code_graph_edges", "code_graph_duplicates"],
+  "debugging-review": ["code_graph_path", "code_graph_unresolved", "code_graph_dead"],
+};
+const LEADS: Record<string, string> = { planning: "code_graph_scope", coding: "code_graph_symbol", "debugging-review": "code_graph_path" };
 const TMB_ONLY_FIELDS = ["task_id", "feature", "role", "repo"];
 const ACTOR: Actor = { kind: "human" };
 
@@ -150,6 +172,40 @@ describe("the tool list", () => {
     const badArea = await call(client, "code_graph_area_list", { unplaced: -1 });
     expect(badArea.isError).toBe(true);
     expect(texts(badArea)[0]).toBe("unplaced must be an integer from 0 to 1000, got -1");
+    await client.close();
+  });
+
+  test("tags every tool with its group in _meta, orders them by group, and points each tool to its group's lead", async () => {
+    expect(TOOL_GROUP_KEY).toBe("trustmybot/group");
+    expect([...TOOL_GROUPS]).toEqual(["planning", "coding", "debugging-review"]);
+    // Every tool there is, listed or not, is in exactly one group, and no tool was renamed.
+    expect(Object.keys(TOOLS).sort()).toEqual(Object.values(GROUPS).flat().sort());
+    for (const [name, tool] of Object.entries(TOOLS)) expect(GROUPS[tool.group]).toContain(name);
+
+    const repo = path.join(scratch, "shop");
+    const commit = gitRepo(repo, SHOP);
+    await index(repo);
+    const db = openGraphDb(repo);
+    try {
+      upsertArea(db, ACTOR, { name: "billing", purpose: "Prices and tax.", include: ["src/shop.ts"], exclude: [] }, commit);
+      upsertConcept(db, ACTOR, { name: "checkout total", kind: "flow", body: "checkout sums the prices.", anchors: ["src/shop.ts#total"].map(parseAnchor) }, { repoDir: repo, commit });
+    } finally {
+      db.close();
+    }
+    const client = await connect(repo);
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name)).toEqual(ALL_TOOLS);
+    const groups = tools.map((t) => t._meta?.[TOOL_GROUP_KEY]);
+    for (const [i, tool] of tools.entries()) {
+      const group = groups[i] as string;
+      expect(GROUPS[group]).toContain(tool.name);
+      expect(Object.keys(tool)).not.toContain("group");
+      const lead = LEADS[group]!;
+      if (tool.name === lead) expect(tool.description).not.toContain(lead);
+      else expect(tool.description).toContain(`${lead} `);
+    }
+    const ranks = groups.map((g) => TOOL_GROUPS.indexOf(g as (typeof TOOL_GROUPS)[number]));
+    expect(ranks).toEqual([...ranks].sort((a, b) => a - b));
     await client.close();
   });
 

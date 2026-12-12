@@ -9,7 +9,7 @@ import packageJson from "../../package.json" with { type: "json" };
 import { answerRead, freshnessLines, type GraphSource, openRead, type ReadAsked } from "../read/index.ts";
 import { capAnswer } from "./answer-cap.ts";
 import { validateInput } from "./input.ts";
-import { isToolName, type ReadTool, TOOLS } from "./tools.ts";
+import { isToolName, type ReadTool, TOOL_GROUP_KEY, TOOL_GROUPS, toolDescription, type ToolName, TOOLS } from "./tools.ts";
 
 export const SERVER_NAME = "code-graph";
 export const SERVER_VERSION: string = packageJson.version;
@@ -39,15 +39,21 @@ export class GraphSession {
     readonly source: GraphSource = {},
   ) {}
 
-  /** The tools to list: those for every graph, and those whose part the repo's graph holds now, such as its concepts. */
+  /**
+   * The tools to list: those for every graph, and those whose part the repo's graph holds now, such as its concepts;
+   * ordered by group, each tool's group in `_meta` under TOOL_GROUP_KEY.
+   */
   listTools(): Tool[] {
     const listed = this.listedNow();
-    return Object.entries(TOOLS as Record<string, ReadTool>)
-      .filter(([name]) => listed.has(name))
+    return (Object.keys(TOOLS) as ToolName[])
+      .filter((name) => listed.has(name))
+      .map((name) => [name, TOOLS[name] as ReadTool] as const)
+      .sort(([, a], [, b]) => TOOL_GROUPS.indexOf(a.group) - TOOL_GROUPS.indexOf(b.group))
       .map(([name, tool]) => ({
         name,
-        description: tool.description,
+        description: toolDescription(name),
         annotations: { ...READ_ONLY_ANNOTATIONS },
+        _meta: { [TOOL_GROUP_KEY]: tool.group },
         inputSchema: { ...tool.inputSchema, properties: { ...tool.inputSchema.properties }, required: [...tool.inputSchema.required] },
       }));
   }
