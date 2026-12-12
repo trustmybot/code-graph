@@ -67,3 +67,53 @@ impl Serialize for Null {
         serializer.serialize_unit()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Either, JsRecord, Null};
+
+    struct Answer {
+        name: String,
+        note: Option<String>,
+        line: Option<i64>,
+        state: Either<f64, Null>,
+        counts: JsRecord<i64>,
+    }
+
+    to_js_in_order!(Answer {
+        name: "name",
+        note: "note" present,
+        line: "line",
+        state: "state",
+        counts: "byState",
+    });
+
+    fn text(answer: &Answer) -> String {
+        crate::json_text(answer).unwrap()
+    }
+
+    #[test]
+    fn keys_come_in_the_order_given_a_present_key_only_when_set() {
+        let answer = Answer {
+            name: "a".into(),
+            note: None,
+            line: None,
+            state: Either::B(Null),
+            counts: JsRecord(vec![("z".into(), 1), ("a".into(), 2)]),
+        };
+        assert_eq!(
+            text(&answer),
+            r#"{"name":"a","line":null,"state":null,"byState":{"z":1,"a":2}}"#
+        );
+        let answer = Answer {
+            note: Some("n".into()),
+            line: Some(3),
+            state: Either::A(2.0),
+            ..answer
+        };
+        assert_eq!(
+            text(&answer),
+            r#"{"name":"a","note":"n","line":3,"state":2,"byState":{"z":1,"a":2}}"#
+        );
+    }
+}

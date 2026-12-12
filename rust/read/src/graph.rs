@@ -184,7 +184,167 @@ fn never_matched() -> FileStamp {
 
 #[cfg(test)]
 mod tests {
-    use super::{GRAPH_SCHEMA_VERSION, schema_refusal_of};
+    use super::{GRAPH_SCHEMA_VERSION, Graph, GraphCache, schema_refusal_of};
+    use crate::error::ErrorKind;
+    use rusqlite::Connection;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, SystemTime};
+
+    /// A fresh, empty folder under the system's temporary folder, removed when dropped.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "code-graph-read-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn file(&self, name: &str) -> String {
+            self.0.join(name).to_str().unwrap().to_string()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Writes a graph file at `file` of `schema` that holds `build` as its one value.
+    fn write_graph(file: &str, schema: i64, build: &str) {
+        let db = Connection::open(file).unwrap();
+        db.execute_batch(&format!(
+            "PRAGMA user_version = {schema}; CREATE TABLE IF NOT EXISTS build (name TEXT); DELETE FROM build;"
+        ))
+        .unwrap();
+        db.execute("INSERT INTO build (name) VALUES (?)", [build])
+            .unwrap();
+    }
+
+    /// The build the graph holds, read in a lookup's transaction.
+    fn build_of(graph: &Graph) -> String {
+        graph
+            .read(|db| {
+                db.query_row("SELECT name FROM build", [], |row| row.get(0))
+                    .map_err(|error| crate::LookupError::read(graph.file(), error))
+            })
+            .unwrap()
+    }
+
+    /// Moves the file's modification time `seconds` on, as a rewrite a moment later would.
+    fn touch(file: &str, seconds: u64) {
+        let handle = std::fs::File::options().write(true).open(file).unwrap();
+        handle
+            .set_modified(SystemTime::now() + Duration::from_secs(seconds))
+            .unwrap();
+    }
+
+    #[test]
+    fn an_unchanged_file_is_opened_once() {
+        let dir = TempDir::new();
+        let file = dir.file("graph.db");
+        write_graph(&file, GRAPH_SCHEMA_VERSION, "first");
+        let mut cache = GraphCache::default();
+        assert_eq!(build_of(cache.graph(&file).unwrap()), "first");
+        assert_eq!(build_of(cache.graph(&file).unwrap()), "first");
+        assert_eq!(cache.opens(), 1);
+    }
+
+    #[test]
+    fn a_file_replaced_by_rename_is_opened_again() {
+        let dir = TempDir::new();
+        let file = dir.file("graph.db");
+        write_graph(&file, GRAPH_SCHEMA_VERSION, "first");
+        let mut cache = GraphCache::default();
+        assert_eq!(build_of(cache.graph(&file).unwrap()), "first");
+        // The indexer writes a new file beside the graph and renames it over the old one: the
+        // open handle still reads the old file, so only a reopen reads the new build.
+        let next = dir.file("graph.db.next");
+        write_graph(&next, GRAPH_SCHEMA_VERSION, "second");
+        std::fs::rename(&next, &file).unwrap();
+        assert_eq!(build_of(cache.graph(&file).unwrap()), "second");
+        assert_eq!(cache.opens(), 2);
+    }
+
+    #[test]
+    fn a_file_rewritten_in_place_is_opened_again() {
+        let dir = TempDir::new();
+        let file = dir.file("graph.db");
+        write_graph(&file, GRAPH_SCHEMA_VERSION, "first");
+        let mut cache = GraphCache::default();
+        cache.graph(&file).unwrap();
+        write_graph(&file, GRAPH_SCHEMA_VERSION, "second");
+        touch(&file, 10);
+        assert_eq!(build_of(cache.graph(&file).unwrap()), "second");
+        assert_eq!(cache.opens(), 2);
+        assert_eq!(build_of(cache.graph(&file).unwrap()), "second");
+        assert_eq!(cache.opens(), 2);
+    }
+
+    #[test]
+    fn a_missing_file_is_refused_and_opened_once_it_exists() {
+        let dir = TempDir::new();
+        let file = dir.file("graph.db");
+        let mut cache = GraphCache::default();
+        let error = cache.graph(&file).err().unwrap();
+        assert_eq!(error.kind, ErrorKind::Failure);
+        assert!(
+            error
+                .message
+                .starts_with(&format!("could not read the code graph {file}: ")),
+            "{}",
+            error.message
+        );
+        assert!(!Path::new(&file).exists(), "a read never creates the file");
+        write_graph(&file, GRAPH_SCHEMA_VERSION, "first");
+        assert_eq!(build_of(cache.graph(&file).unwrap()), "first");
+        assert_eq!(cache.opens(), 1);
+    }
+
+    #[test]
+    fn a_graph_of_another_schema_is_refused_by_lookups() {
+        let dir = TempDir::new();
+        let file = dir.file("graph.db");
+        write_graph(&file, 1, "old");
+        let mut cache = GraphCache::default();
+        let graph = cache.graph(&file).unwrap();
+        let refusal = graph.read(|_| Ok(())).err().unwrap();
+        assert_eq!(refusal.kind, ErrorKind::Failure);
+        assert_eq!(Some(refusal.message), schema_refusal_of(&file, 1));
+        // The reads that take a graph of any schema still see it.
+        let build: String = graph
+            .unchecked()
+            .query_row("SELECT name FROM build", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(build, "old");
+    }
+
+    #[test]
+    fn the_least_recently_used_graph_is_closed_past_the_capacity() {
+        let dir = TempDir::new();
+        let (a, b) = (dir.file("a.db"), dir.file("b.db"));
+        write_graph(&a, GRAPH_SCHEMA_VERSION, "a");
+        write_graph(&b, GRAPH_SCHEMA_VERSION, "b");
+        let mut cache = GraphCache::new(1);
+        assert_eq!(build_of(cache.graph(&a).unwrap()), "a");
+        assert_eq!(build_of(cache.graph(&b).unwrap()), "b");
+        assert_eq!(build_of(cache.graph(&a).unwrap()), "a");
+        assert_eq!(cache.opens(), 3);
+        let mut roomy = GraphCache::new(2);
+        for _ in 0..3 {
+            roomy.graph(&a).unwrap();
+            roomy.graph(&b).unwrap();
+        }
+        assert_eq!(roomy.opens(), 2);
+    }
 
     #[test]
     fn this_schema_is_read() {
