@@ -387,7 +387,7 @@ describe("usage errors exit 2", () => {
     const help = (await cg(["--help"])).out;
     const listed = help.slice(help.indexOf("Commands:\n") + "Commands:\n".length, help.indexOf("\n\n", help.indexOf("Commands:"))).split("\n");
     const rows = listed.map((line) => /^  (\S+)( +)(\S.*)$/.exec(line)!);
-    expect(rows.map((row) => row[1])).toEqual(["index", "find", "symbol", "scope", "map", "stats", "edges", "unresolved", "duplicates", "dead", "tools", "mcp"]);
+    expect(rows.map((row) => row[1])).toEqual(["index", "find", "symbol", "scope", "map", "stats", "edges", "unresolved", "duplicates", "dead", "impact", "tests-for", "path", "tools", "mcp"]);
     const summaryColumns = new Set(rows.map((row) => 2 + row[1]!.length + row[2]!.length));
     expect(summaryColumns.size).toBe(1);
     const longest = Math.max(...rows.map((row) => row[1]!.length));
