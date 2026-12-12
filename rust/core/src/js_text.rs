@@ -33,6 +33,13 @@ pub fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
+/// `a < b` as JavaScript compares strings, and so as `Array.prototype.sort` orders them with no
+/// compare function: by UTF-16 code units, which differs from Rust's order by code points when a
+/// character outside the BMP meets one from U+E000 to U+FFFF.
+pub fn utf16_compare(a: &str, b: &str) -> Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
 /// The collator of `localeCompare` with no locale and no options in Bun: ICU's collation for the
 /// default locale (en-US, which tailors nothing of the root collation) at tertiary strength. A byte
 /// compare differs from it on case (`a` < `B` < `b`), on punctuation against letters and digits
@@ -49,7 +56,17 @@ pub fn locale_compare(a: &str, b: &str) -> Ordering {
 
 #[cfg(test)]
 mod tests {
-    use super::{js_trim, locale_compare, utf16_len};
+    use super::{js_trim, locale_compare, utf16_compare, utf16_len};
+    use std::cmp::Ordering;
+
+    #[test]
+    fn utf16_compare_orders_by_code_units() {
+        assert_eq!(utf16_compare("a", "b"), Ordering::Less);
+        assert_eq!(utf16_compare("B", "a"), Ordering::Less);
+        // U+1F600 is the surrogate pair D83D DE00, below U+FF01 in code units, above it in code points.
+        assert_eq!(utf16_compare("😀", "\u{FF01}"), Ordering::Less);
+        assert!("😀" > "\u{FF01}");
+    }
 
     #[test]
     fn trim_strips_what_javascript_strips() {

@@ -14,8 +14,8 @@ const MIN_AND_HITS: usize = 3;
 const RRF_K: f64 = 60.0;
 
 /// `NODE_LABELS.file` and `NODE_LABELS.setting` in src/languages/contract.ts.
-const FILE_KIND: &str = "file";
-const SETTING_KIND: &str = "setting";
+pub const FILE_KIND: &str = "file";
+pub const SETTING_KIND: &str = "setting";
 
 /// A symbol's columns as a search reads them.
 #[derive(Debug, Clone, PartialEq)]
@@ -94,16 +94,71 @@ fn symbol_hit(row: &rusqlite::Row) -> rusqlite::Result<SymbolHit> {
     })
 }
 
-/// `symbolsNamed` with no path: symbols by qualified or short name, case ignored; settings last.
-fn symbols_named(db: &Connection, layer: &str, name: &str) -> rusqlite::Result<Vec<SymbolHit>> {
+/// A symbol's row as the lookups read it: `SymbolRow` in src/lookups.ts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SymbolRow {
+    pub id: i64,
+    pub path: String,
+    pub kind: String,
+    pub qualified_name: String,
+    pub name: String,
+    pub signature: String,
+    pub doc: String,
+    pub start_line: Option<i64>,
+    pub end_line: Option<i64>,
+    pub exported: i64,
+}
+
+/// The columns of a `SymbolRow`, of the symbol aliased `s`: `SYMBOL_COLUMNS` in src/lookups.ts.
+pub const SYMBOL_ROW_COLUMNS: &str = "s.id, s.path, s.kind, s.qualified_name, s.name, s.signature, s.doc, s.start_line, s.end_line, s.exported";
+
+/// A `SymbolRow` from a row read with `SYMBOL_ROW_COLUMNS` first.
+pub fn symbol_row(row: &rusqlite::Row) -> rusqlite::Result<SymbolRow> {
+    Ok(SymbolRow {
+        id: row.get(0)?,
+        path: row.get(1)?,
+        kind: row.get(2)?,
+        qualified_name: row.get(3)?,
+        name: row.get(4)?,
+        signature: row.get(5)?,
+        doc: row.get(6)?,
+        start_line: row.get(7)?,
+        end_line: row.get(8)?,
+        exported: row.get(9)?,
+    })
+}
+
+/// `symbolsNamed` with no path: symbols by qualified or short name, case ignored, files and unnamed
+/// functions left out; settings last.
+pub fn symbol_rows_named(
+    db: &Connection,
+    layer: &str,
+    name: &str,
+) -> rusqlite::Result<Vec<SymbolRow>> {
     let sql = format!(
-        "SELECT {SYMBOL_COLUMNS} FROM symbols s WHERE s.layer = ? AND s.kind <> '{FILE_KIND}' AND s.unnamed = 0
+        "SELECT {SYMBOL_ROW_COLUMNS} FROM symbols s WHERE s.layer = ? AND s.kind <> '{FILE_KIND}' AND s.unnamed = 0
            AND (s.qualified_name = ? COLLATE NOCASE OR s.name = ? COLLATE NOCASE)
          ORDER BY s.kind = '{SETTING_KIND}', s.qualified_name = ? DESC, s.name = ? DESC, s.exported DESC, s.path"
     );
     db.prepare(&sql)?
-        .query_map(params![layer, name, name, name, name], symbol_hit)?
+        .query_map(params![layer, name, name, name, name], symbol_row)?
         .collect()
+}
+
+/// `symbolsNamed` as a search's hits.
+fn symbols_named(db: &Connection, layer: &str, name: &str) -> rusqlite::Result<Vec<SymbolHit>> {
+    Ok(symbol_rows_named(db, layer, name)?
+        .into_iter()
+        .map(|row| SymbolHit {
+            name: row.name,
+            qualified_name: row.qualified_name,
+            kind: row.kind,
+            path: row.path,
+            line: row.start_line,
+            signature: row.signature,
+            doc: row.doc,
+        })
+        .collect())
 }
 
 /// `likeEscaped`: `\`, `%` and `_` escaped for a LIKE pattern with ESCAPE '\'.

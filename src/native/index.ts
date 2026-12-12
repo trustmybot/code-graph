@@ -5,11 +5,14 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import type { LanguageCount } from "../knowledge/index.ts";
-import type { Hit, NearName } from "../lookups.ts";
+import type { Hit, lookupSymbol, NearName } from "../lookups.ts";
 import type { statsOf } from "../read/index.ts";
 
 /** The areas a search looks in (`area`, with the areas nested in it) and leaves out (`skip`), as tmb's tools give them. */
 export type AreaOptions = { area?: string; skip?: string[] };
+
+/** What `lookupSymbol` answers: cards, or the calls to an undefined name, or the nearest names. */
+export type SymbolLookup = ReturnType<typeof lookupSymbol>;
 
 /** What `statsOf` answers for a layer. */
 export type Stats = ReturnType<typeof statsOf>;
@@ -19,6 +22,7 @@ type NativeAddon = {
   stats(dbFile: string, layer: string): Stats;
   find(dbFile: string, layer: string, query: string, k?: number, areas?: AreaOptions): Hit[];
   nearestNames(dbFile: string, layer: string, query: string, areas?: AreaOptions): NearName[];
+  lookupSymbol(dbFile: string, layer: string, name: string, path?: string): SymbolLookup;
 };
 
 /** Where the addon for this platform and architecture lies: src/native/code-graph.<platform>-<arch>.node. */
@@ -67,4 +71,13 @@ export function findNative(dbFile: string, layer: string, query: string, k?: num
  */
 export function nearestNamesNative(dbFile: string, layer: string, query: string, areas?: AreaOptions): NearName[] {
   return loadAddon().nearestNames(dbFile, layer, query, areas);
+}
+
+/**
+ * Cards for every symbol of `layer` named `name` (or the file at that path), at most ten, from graph.db
+ * at `dbFile` opened read-only: the Rust twin of `lookupSymbol`. With none, the calls to that name as
+ * `callsTo`, else the nearest names as `nearest`; a graph of another schema throws as statsNative does.
+ */
+export function lookupSymbolNative(dbFile: string, layer: string, name: string, path?: string): SymbolLookup {
+  return loadAddon().lookupSymbol(dbFile, layer, name, path);
 }

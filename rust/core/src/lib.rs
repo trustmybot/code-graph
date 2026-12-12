@@ -2,6 +2,7 @@
 //! lookup and answers exactly as it does, reading graph.db and never writing to it
 //! (docs/RUST_MIGRATION.md, "Step 1: the read side").
 mod areas;
+mod card;
 mod find;
 mod graph;
 mod js_text;
@@ -330,6 +331,24 @@ pub fn nearest_names(
             path: near.path,
         })
         .collect())
+}
+
+/// Cards for every symbol of `layer` named `name` (or the file at that path), at most ten, as
+/// `lookupSymbol(db, layer, name, path)` answers them; else the calls to that name, else the
+/// nearest names.
+#[napi(js_name = "lookupSymbol")]
+pub fn lookup_symbol(
+    db_file: String,
+    layer: String,
+    name: String,
+    path: Option<String>,
+) -> Result<card::LookupAnswer> {
+    let db = open_graph(&db_file)?;
+    let read = db
+        .unchecked_transaction()
+        .map_err(|error| lookup_error(&db_file, error))?;
+    card::lookup_symbol(&read, &layer, &name, path.as_deref())
+        .map_err(|error| lookup_error(&db_file, error))
 }
 
 fn lookup_error(db_file: &str, error: rusqlite::Error) -> Error {
