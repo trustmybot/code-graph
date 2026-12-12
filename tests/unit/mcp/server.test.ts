@@ -579,6 +579,8 @@ describe("a GraphSession a host mounts in its own process", () => {
     try {
       expect(session.listTools()).toEqual((await client.listTools()).tools);
       expect(session.listTools().map((t) => t.name)).toEqual(BASE_TOOLS);
+      // A host serving read tools only filters on readOnlyHint: every tool listed carries it.
+      for (const tool of session.listTools()) expect(tool.annotations?.readOnlyHint).toBe(true);
       const direct = await session.call("code_graph_find", { query: "tax" });
       expect(direct).toEqual(await call(client, "code_graph_find", { query: "tax" }));
       expect((json(direct) as Hits).freshness.commit).toBe(first);

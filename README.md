@@ -116,6 +116,9 @@ A host that runs its own MCP server, such as tmb, serves the same tools without 
 `tools/call` with `call(name, arguments)`. `listTools()` is the list `code-graph mcp` serves, the
 area and concept tools only when the graph holds them; `call()` returns the MCP `CallToolResult`,
 a fixable failure as `isError` with what to do. The tool descriptions are the tools' documentation.
+Every tool listed carries `annotations.readOnlyHint: true`; a host that must serve read tools only
+should filter `listTools()` on `annotations.readOnlyHint`, so a tool added later that writes is left
+out until the host chooses to serve it.
 
 By default a session reads `<repo>/.code-graph/graph.db` at its base layer. A host that keeps its
 graph elsewhere names the database, by path (opened read only) or as its own open `bun:sqlite`

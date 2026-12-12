@@ -230,7 +230,8 @@ describe("paging and caps", () => {
 });
 
 describe("the MCP tool's answer", () => {
-  const read = (): GraphRead => ({ db, layer: BASE_LAYER }) as unknown as GraphRead;
+  // The tools read the layer by its row's name: the row's other fields are not used here.
+  const read = (): GraphRead => ({ db, layer: { layer: BASE_LAYER } }) as unknown as GraphRead;
 
   test("code_graph_unresolved answers the listing as JSON, with its filters", () => {
     const answer = TOOLS.code_graph_unresolved.answer(read(), { by: "name", reason: "indirect", skip_areas: ["web"], limit: 1 });
