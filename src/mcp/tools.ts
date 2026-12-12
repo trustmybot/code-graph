@@ -13,6 +13,7 @@ import {
   areaFilter,
   type AreaFilters,
   BASE_LAYER,
+  callPaths,
   type Concept,
   DEAD_CODE_CATEGORIES,
   DEAD_CODE_KINDS,
@@ -28,6 +29,8 @@ import {
   FIND_MAX,
   find,
   getConcept,
+  impact,
+  IMPACT_LIMIT_MAX,
   listAreas,
   listConcepts,
   lookupSymbol,
@@ -38,6 +41,9 @@ import {
   symbolAreaFilter,
   TESTS_AREA,
   OlderExtractorError,
+  PATH_MAX_DEPTH,
+  PATH_MAX_DEPTH_CAP,
+  testsFor,
   UnknownAreaError,
   unplacedFiles,
   UNRESOLVED_CALL_REASONS,
@@ -205,6 +211,41 @@ const duplicatesSchema: InputSchema = {
   additionalProperties: false,
 };
 
+/** The input schema's integers need a ceiling; no call chain is this deep. */
+const IMPACT_DEPTH_MAX = 1_000;
+
+const impactSchema: InputSchema = {
+  type: "object",
+  properties: {
+    name: { type: "string", description: "A symbol's name, Class.method or path#name, or a file's path.", pattern: NOT_BLANK },
+    path: { type: "string", description: "The symbol's file, when several share the name." },
+    depth: { type: "integer", description: "The most calls away to walk; no limit when left out.", minimum: 1, maximum: IMPACT_DEPTH_MAX },
+    may: { type: "boolean", description: "Walk may edges too, listing the callers and tests they reach apart; false when left out." },
+    limit: { type: "integer", description: "Callers per page.", minimum: 1, maximum: IMPACT_LIMIT_MAX },
+    offset: { type: "integer", description: "Callers to skip, to read the next page.", minimum: 0, maximum: 1_000_000 },
+  },
+  required: ["name"],
+  additionalProperties: false,
+};
+
+const testsForSchema: InputSchema = {
+  type: "object",
+  properties: { names: { type: "array", description: "Symbols (name, Class.method or path#name) or file paths the change touches.", items: { type: "string", pattern: NOT_BLANK } } },
+  required: ["names"],
+  additionalProperties: false,
+};
+
+const pathSchema: InputSchema = {
+  type: "object",
+  properties: {
+    from: { type: "string", description: "The symbol the paths start at: a name, Class.method or path#name.", pattern: NOT_BLANK },
+    to: { type: "string", description: "The symbol the paths end at: a name, Class.method or path#name.", pattern: NOT_BLANK },
+    max_depth: { type: "integer", description: `The most calls a path may have; ${PATH_MAX_DEPTH} when left out.`, minimum: 1, maximum: PATH_MAX_DEPTH_CAP },
+  },
+  required: ["from", "to"],
+  additionalProperties: false,
+};
+
 export const TOOLS = {
   code_graph_map: {
     description:
@@ -318,6 +359,35 @@ export const TOOLS = {
         if (error instanceof OlderExtractorError) throw new InputError(error.message);
         throw error;
       }
+    },
+  },
+  code_graph_impact: {
+    description:
+      "List what a change to a symbol (or to each symbol of a file) may break: its callers at every depth over proven calls and constructions, each with its depth, the symbol it calls and the line, a cycle walked once; then the tests that cover the symbol or any caller. With may, callers reached only through may edges, possible but unproven calls, are listed apart as mayCallers, labelled, and never counted in callers. Use it to size a change before editing, instead of following callers one symbol card at a time. Returns JSON: the symbol, a page of callers nearest first with the total, and the tests; or, for a name several symbols share, the candidates.",
+    inputSchema: impactSchema,
+    answer: ({ db }, input) => {
+      const { name, path, depth, may, limit, offset } = validateInput<{ name: string; path?: string; depth?: number; may?: boolean; limit?: number; offset?: number }>("code_graph_impact", impactSchema, input);
+      const result = impact(db, BASE_LAYER, name, { path, maxDepth: depth, may, limit, offset });
+      return { json: result.symbol === null && result.miss.candidates === undefined ? { ...result, ...notReadNote(db, BASE_LAYER, path ?? name) } : result };
+    },
+  },
+  code_graph_tests_for: {
+    description:
+      "List the tests to run for a change: the tests that cover the named symbols directly or through their callers at any depth, over proven calls, each once, with the symbol it reaches and how many calls away. Use it to pick the tests to run after a change instead of running them all. Returns JSON: the symbols found, the tests nearest first, and the names that matched no single symbol, with candidates or nearest names.",
+    inputSchema: testsForSchema,
+    answer: ({ db }, input) => {
+      const { names } = validateInput<{ names: string[] }>("code_graph_tests_for", testsForSchema, input);
+      if (names.length === 0) throw new InputError("code_graph_tests_for needs at least one name in names, got []");
+      return { json: testsFor(db, BASE_LAYER, names) };
+    },
+  },
+  code_graph_path: {
+    description:
+      "List the call paths from one symbol to another over proven calls and constructions, shortest first, at most 10, each as its symbols with file, line and the line of each call. With no path within max_depth calls, says so and gives the cap. Use it to learn how a request reaches a function, or to check that one part does not reach another, without reading the code between. Returns JSON: from, to, the paths and whether more were cut; or the names that matched no single symbol.",
+    inputSchema: pathSchema,
+    answer: ({ db }, input) => {
+      const { from, to, max_depth } = validateInput<{ from: string; to: string; max_depth?: number }>("code_graph_path", pathSchema, input);
+      return { json: callPaths(db, BASE_LAYER, from, to, max_depth) };
     },
   },
   code_graph_area_list: {

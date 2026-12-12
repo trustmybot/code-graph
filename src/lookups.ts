@@ -379,7 +379,7 @@ export function symbolsNamed(db: Database, layer: string, name: string, path?: s
   return path === undefined ? rows : rows.filter((row) => row.path === path);
 }
 
-function moduleOf(db: Database, layer: string, path: string): SymbolRow | null {
+export function moduleOf(db: Database, layer: string, path: string): SymbolRow | null {
   return db.query(`SELECT ${SYMBOL_COLUMNS} FROM symbols s WHERE s.layer = ? AND s.path = ? AND s.kind = '${NODE_LABELS.file}'`).get(layer, path) as SymbolRow | null;
 }
 

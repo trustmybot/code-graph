@@ -7,6 +7,7 @@ import { DUPLICATES_USAGE, duplicatesCommand } from "./read-commands.ts";
 import { EDGES_USAGE, edgesCommand, FIND_USAGE, findCommand, MAP_USAGE, mapCommand, SCOPE_USAGE, scopeCommand, STATS_USAGE, statsCommand, SYMBOL_USAGE, symbolCommand } from "./read-commands.ts";
 import { UNRESOLVED_USAGE, unresolvedCommand } from "./read-commands.ts";
 import { DEAD_USAGE, deadCommand } from "./read-commands.ts";
+import { IMPACT_USAGE, impactCommand, PATH_USAGE, pathCommand, TESTS_FOR_USAGE, testsForCommand } from "./read-commands.ts";
 import { toolsCommand, TOOLS_USAGE } from "./tools-command.ts";
 
 export type { Io } from "./io.ts";
@@ -24,6 +25,9 @@ const COMMANDS: Record<string, Command> = {
   unresolved: { run: unresolvedCommand, usage: UNRESOLVED_USAGE, summary: "list the calls the graph could not resolve, by reason or name" },
   duplicates: { run: duplicatesCommand, usage: DUPLICATES_USAGE, summary: "list symbols that look like copies, by name or signature" },
   dead: { run: deadCommand, usage: DEAD_USAGE, summary: "list unused, test-only and file-local code, and unwritten tables" },
+  impact: { run: impactCommand, usage: IMPACT_USAGE, summary: "list a symbol's callers at every depth and the tests that cover them" },
+  "tests-for": { run: testsForCommand, usage: TESTS_FOR_USAGE, summary: "list the tests to run for a change to the named symbols" },
+  path: { run: pathCommand, usage: PATH_USAGE, summary: "list the call paths from one symbol to another, shortest first" },
   tools: { run: toolsCommand, usage: TOOLS_USAGE, summary: "list or install the language tools" },
   mcp: { run: mcpCommand, usage: MCP_USAGE, summary: "serve the graph as read-only MCP tools over stdio" },
 };

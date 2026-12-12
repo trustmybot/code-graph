@@ -10,6 +10,7 @@ type TextSchema = { type: "string"; description: string; pattern?: string; enum?
 export type FieldSchema =
   | TextSchema
   | { type: "integer"; description: string; minimum: number; maximum: number }
+  | { type: "boolean"; description: string }
   | { type: "array"; description: string; items: Omit<TextSchema, "description"> };
 
 export type InputSchema = {
@@ -31,6 +32,7 @@ function describeText(field: Omit<TextSchema, "description">): string {
 
 function describeField(name: string, field: FieldSchema): string {
   if (field.type === "integer") return `${name} must be an integer from ${field.minimum} to ${field.maximum}`;
+  if (field.type === "boolean") return `${name} must be true or false`;
   if (field.type === "array") return `${name} must be a list, each item ${describeText(field.items)}`;
   return `${name} must be ${describeText(field)}`;
 }
@@ -45,6 +47,10 @@ function fieldValue(name: string, field: FieldSchema, value: unknown): unknown {
   const refuse = () => new InputError(`${describeField(name, field)}, got ${JSON.stringify(value)}`);
   if (field.type === "integer") {
     if (typeof value !== "number" || !Number.isInteger(value) || value < field.minimum || value > field.maximum) throw refuse();
+    return value;
+  }
+  if (field.type === "boolean") {
+    if (typeof value !== "boolean") throw refuse();
     return value;
   }
   if (field.type === "array") {

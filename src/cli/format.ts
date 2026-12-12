@@ -4,6 +4,7 @@ import { type AreaEdges, type BuildStats, type CalleeRow, type CallsTo, type Dup
 import type { UnresolvedCalls, UnresolvedCallSite } from "../index.ts";
 import { callCountsText, unresolvedCallsText } from "../read/index.ts";
 import { DEAD_CODE_CATEGORIES, type DeadCodeAnswer } from "../index.ts";
+import type { CoveringTest, ImpactAnswer, ImpactCaller, ImpactNode, NameMiss, PathAnswer, TestsForAnswer } from "../index.ts";
 
 /** The headline of an index: what was built from which commit, with its counts. */
 export function indexedLine(ref: string, stats: BuildStats): string {
@@ -198,5 +199,56 @@ export function deadLines(answer: DeadCodeAnswer): string[] {
     lines.push(`  ${row.kind.padEnd(11)} ${row.qualifiedName}${where}${unresolved}`);
   }
   if (answer.more > 0) lines.push(`…and ${answer.more} more; pass --offset ${answer.offset + answer.rows.length}.`);
+  return lines;
+}
+
+const nodeText = (node: ImpactNode): string => `${node.qualifiedName}  ${node.path}:${node.line ?? "?"}`;
+
+/** A name that resolved to no single symbol: its candidates, or the nearest names. */
+function missLines(miss: NameMiss): string[] {
+  if (miss.candidates !== undefined) return [`${miss.name} names ${miss.candidates.length} symbols; pick one with --path <file> or path#name:`, ...miss.candidates.map((c) => `  ${c.kind.padEnd(9)} ${nodeText(c)}`)];
+  const lines = [`No symbol or file ${miss.name} in the graph.`];
+  if (miss.nearest !== undefined) lines.push("Nearest names:", ...miss.nearest.map((n) => `  ${n.kind.padEnd(9)} ${n.qualifiedName}  ${n.path}`));
+  return lines;
+}
+
+const testLine = (t: CoveringTest): string => `  ${t.test}  depth ${t.depth}, reaches ${t.reaches.qualifiedName}  ${t.reaches.path}`;
+
+export function impactLines(answer: ImpactAnswer): string[] {
+  if (answer.symbol === null) return missLines(answer.miss);
+  const callerLine = (c: ImpactCaller) => `  ${String(c.depth).padStart(2)}  ${c.qualifiedName}  ${c.path}:${c.callLine ?? "?"}  calls ${c.calls}`;
+  const lines = [`Impact of ${answer.symbol.kind} ${nodeText(answer.symbol)}${answer.depth === null ? "" : `, to depth ${answer.depth}`}:`];
+  lines.push(`Callers (${answer.total}):`);
+  if (answer.total === 0) lines.push("  none proven");
+  lines.push(...answer.callers.map(callerLine));
+  if (answer.more > 0) lines.push(`  …and ${answer.more} more; pass --offset ${answer.offset + answer.callers.length}.`);
+  if (answer.mayCallers !== undefined) {
+    lines.push(`May callers, reached only through a may edge (${answer.mayTotal}):`);
+    lines.push(...answer.mayCallers.map((c) => `${callerLine(c)}  [${c.label}]`));
+    if ((answer.mayMore ?? 0) > 0) lines.push(`  …and ${answer.mayMore} more; pass --offset ${answer.offset + answer.mayCallers.length}.`);
+  }
+  lines.push(`Tests (${answer.tests.length}):`, ...(answer.tests.length === 0 ? ["  none found"] : answer.tests.map(testLine)));
+  if (answer.mayTests !== undefined && answer.mayTests.length > 0) lines.push(`May tests (${answer.mayTests.length}):`, ...answer.mayTests.map(testLine));
+  return lines;
+}
+
+export function testsForLines(answer: TestsForAnswer): string[] {
+  const lines = answer.misses.flatMap(missLines);
+  if (answer.symbols.length === 0) return lines;
+  lines.push(`Tests for ${answer.symbols.map((s) => s.qualifiedName).join(", ")} (${answer.tests.length}):`);
+  if (answer.tests.length === 0) lines.push("  none found");
+  lines.push(...answer.tests.map((t) => `${testLine(t)}, for ${t.symbol}`));
+  return lines;
+}
+
+export function pathLines(answer: PathAnswer): string[] {
+  if ("misses" in answer) return answer.misses.flatMap(missLines);
+  if (answer.paths.length === 0) return [answer.note ?? `No call path within ${answer.maxDepth} calls.`];
+  const lines: string[] = [];
+  answer.paths.forEach((p, i) => {
+    lines.push(`Path ${i + 1} (${p.length} ${p.length === 1 ? "call" : "calls"}):`);
+    for (const step of p.steps) lines.push(step.callLine === undefined ? `  ${nodeText(step)}` : `  → ${step.qualifiedName}  ${step.path}:${step.line ?? "?"}  (called at line ${step.callLine ?? "?"})`);
+  });
+  if (answer.cut) lines.push(`…cut at ${answer.paths.length} paths.`);
   return lines;
 }

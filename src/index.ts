@@ -25,6 +25,7 @@ export type { Actor } from "./actor.ts";
 export { type CopyPlaces, LANGUAGES, languageNamed, machinePlaces, NODE_LABELS } from "./languages/index.ts";
 export { PROGRAM_NAME, programStateDir, STATE_DIR_ENV } from "./program.ts";
 export { CALL_EDGES, type CalleeRow, type CallCounts, type CallsTo, type CallsToState, type CallerFile, callerFilesOf, countsOf, find, FIND_MAX, type Hit, lookupSymbol, type MapResult, type MayEdgeRow, type NearName, nearestNames, type AreaFilters, type PathFilter, projectMap, recordMiss, type RefRow, scope, type ScopeResult, type SpanSymbol, type SymbolCard, symbolCard, symbolsInFile } from "./lookups.ts";
+export { type CallPath, callPaths, type CoveringTest, impact, type ImpactAnswer, type ImpactCaller, IMPACT_LIMIT, IMPACT_LIMIT_MAX, type ImpactNode, type MayImpactCaller, type NameMiss, type PathAnswer, PATH_MAX_DEPTH, PATH_MAX_DEPTH_CAP, PATHS_MAX, type PathStep, testsFor, type TestsForAnswer } from "./impact.ts";
 export { layerNotRead, notReadLines, notReadNote, type NotReadNote, notReadSummary } from "./not-read.ts";
 export type { CallState } from "./resolve.ts";
 export { UNTRUSTED_NOTE } from "./summary.ts";
