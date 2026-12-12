@@ -359,9 +359,9 @@ describe("a construction reaches the class alone when the __init__ that runs is 
     db.close();
   });
 
-  test("`cls()` in a classmethod adds no __init__", async () => {
+  test("`cls()` in a classmethod of a class whose construction proves its __init__ adds it (python-cls-construction.test.ts)", async () => {
     const { db, rows } = await typeBased({ "pkg/__init__.py": "", "pkg/cases.py": CASES });
-    expect(callAt(rows, "pkg/cases.py", "cls", 109).more).toEqual([]);
+    expect(callAt(rows, "pkg/cases.py", "cls", 109)).toEqual(withInit("pkg/cases.py:Factory", "pkg/cases.py:Base.__init__"));
     db.close();
   });
 
@@ -779,18 +779,17 @@ describe("only a class proven as one class at the call gains the __init__ it run
     db.close();
   });
 
-  test("a parameter, `cls`, and a local variable gain no __init__", async () => {
+  test("a local variable gains no __init__; `cls` in a classmethod and a parameter typed type[C] gain the one their class's construction runs (python-cls-construction.test.ts)", async () => {
     const { db, rows } = await typeBased(files);
-    expect(callAt(rows, "pkg/held.py", "cls", 21).more).toEqual([]);
-    expect(callAt(rows, "pkg/held.py", "param", 25).more).toEqual([]);
+    expect(callAt(rows, "pkg/held.py", "cls", 21)).toEqual(withInit("pkg/held.py:Holder", "pkg/held.py:Holder.__init__"));
+    expect(callAt(rows, "pkg/held.py", "param", 25)).toEqual(withInit(base, init));
     expect(callAt(rows, "pkg/held.py", "k", 30).more).toEqual([]);
     db.close();
   });
 
-  test("`type(self)(...)` gains no __init__", async () => {
+  test("`type(self)(...)` in an instance method reaches the class and its __init__ (python-cls-construction.test.ts)", async () => {
     const { db, rows } = await typeBased({ ...files, "pkg/again.py": lines("class Again:", "    def __init__(self):", "        self.a = 1", "", "    def copy(self):", "        return type(self)()") });
-    const here = rows.filter((r) => r.file === "pkg/again.py" && r.line === 6);
-    expect(here.some((r) => r.dst === "pkg/again.py:Again.__init__" || r.dst === "pkg/again.py:Again")).toBe(false);
+    expect(callAt(rows, "pkg/again.py", "type(self)", 6)).toEqual(withInit("pkg/again.py:Again", "pkg/again.py:Again.__init__"));
     db.close();
   });
 
