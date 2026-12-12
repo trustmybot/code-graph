@@ -20,6 +20,7 @@ mod near;
 mod not_read;
 mod notes;
 mod scope;
+pub mod settings;
 mod stats;
 pub mod unresolved;
 mod words;

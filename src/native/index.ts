@@ -239,3 +239,14 @@ export function unresolvedCallsNative(dbFile: string, layer: string, options: Un
 export function deadCodeNative(dbFile: string, layer: string, options: DeadCodeNativeOptions = {}): DeadCodeAnswer {
   return loadAddon().deadCode(dbFile, layer, options);
 }
+
+type SettingsAddon = { extractSettings(language: string, path: string, text: string): string };
+
+/**
+ * The extraction of the settings file at `path` with text `text`, read as the settings format named
+ * `language` (dotenv, ini, json, toml or yaml) by the Rust build (docs/RUST_MIGRATION.md, "Step 2:
+ * the build, by name"): the Rust twin of `extractFile` for that format. An unknown format throws naming the formats.
+ */
+export function extractSettingsNative(language: string, path: string, text: string): import("../languages/contract.ts").Extraction {
+  return JSON.parse((loadAddon() as NativeAddon & SettingsAddon).extractSettings(language, path, text));
+}

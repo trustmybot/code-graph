@@ -151,7 +151,7 @@ describe("whether the addon must be built", () => {
   /** A workspace whose sources are all OLD, with an addon built at `builtAt`, or none. */
   function setUp(builtAt: Date | null): void {
     rmSync(workspace, { recursive: true, force: true });
-    for (const file of ["core/src/lib.rs", "core/src/nested/graph.rs", "Cargo.toml", "Cargo.lock"]) {
+    for (const file of ["core/src/lib.rs", "core/src/nested/graph.rs", "extract/src/lib.rs", "extract/Cargo.toml", "Cargo.toml", "Cargo.lock"]) {
       const full = path.join(workspace, file);
       mkdirSync(path.dirname(full), { recursive: true });
       writeFileSync(full, "");
@@ -173,7 +173,7 @@ describe("whether the addon must be built", () => {
     expect(nativeAddonIsStale(addon, workspace)).toBe(false);
   });
 
-  for (const file of ["core/src/lib.rs", "core/src/nested/graph.rs", "Cargo.toml", "Cargo.lock"]) {
+  for (const file of ["core/src/lib.rs", "core/src/nested/graph.rs", "extract/src/lib.rs", "extract/Cargo.toml", "Cargo.toml", "Cargo.lock"]) {
     test(`an addon older than ${file} is rebuilt`, () => {
       setUp(new Date("2026-03-01T00:00:00Z"));
       utimesSync(path.join(workspace, file), NEW, NEW);

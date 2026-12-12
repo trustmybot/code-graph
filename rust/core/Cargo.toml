@@ -10,6 +10,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
+code-graph-extract = { path = "../extract" }
 icu_collator = "2.4.1"
 napi = { version = "3", default-features = false, features = ["napi4"] }
 napi-derive = "3"

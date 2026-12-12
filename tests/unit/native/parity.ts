@@ -33,7 +33,14 @@ export function expectNativeParity<T>(
   } finally {
     db.close();
   }
-  const actual = native(dbFile, layer);
+  return expectSameAnswer(native(dbFile, layer), expected);
+}
+
+/**
+ * Asserts that the native answer `actual` is `expected`, the TypeScript twin's, down to the key order
+ * of its JSON text, and returns it: what `expectNativeParity` checks, for a twin that reads no graph.db.
+ */
+export function expectSameAnswer<T>(actual: T, expected: T): T {
   expect(actual).toStrictEqual(expected);
   // The MCP tools answer with JSON.stringify of these objects, so key order is part of the answer.
   expect(JSON.stringify(actual)).toBe(JSON.stringify(expected));

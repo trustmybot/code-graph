@@ -26,14 +26,19 @@ export function findCargo(env: Record<string, string | undefined> = process.env,
   throw new Error("cargo was not found on PATH, in $CARGO_HOME/bin or in ~/.cargo/bin; install Rust with rustup (https://rustup.rs) and run again");
 }
 
-/** The files the addon is built from: every file under core/src, and the workspace's Cargo.toml and Cargo.lock. */
+/** The files the addon is built from: every file under the src folder of each crate of the workspace, each crate's Cargo.toml, and the workspace's Cargo.toml and Cargo.lock. */
 function addonSources(workspace: string): string[] {
-  const sources = path.join(workspace, "core", "src");
-  const files = existsSync(sources)
-    ? readdirSync(sources, { recursive: true, withFileTypes: true })
-        .filter((entry) => entry.isFile())
-        .map((entry) => path.join(entry.parentPath, entry.name))
+  const crates = existsSync(workspace)
+    ? readdirSync(workspace, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && existsSync(path.join(workspace, entry.name, "src")))
+        .map((entry) => path.join(workspace, entry.name))
     : [];
+  const files = crates.flatMap((crate) => {
+    const inSources = readdirSync(path.join(crate, "src"), { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => path.join(entry.parentPath, entry.name));
+    return [...inSources, path.join(crate, "Cargo.toml")];
+  });
   return [...files, path.join(workspace, "Cargo.toml"), path.join(workspace, "Cargo.lock")];
 }
 
