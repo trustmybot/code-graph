@@ -7,6 +7,7 @@
 // never the tool.
 import { valueDef } from "../decorators.ts";
 import type { Declaration, Def, PyType, Range, Uri } from "../facts.ts";
+import { type ClassNode, overridesBelow } from "../overrides.ts";
 import { bodyNamedDef, CALLEE_TEXT_MAX, childrenOf, enclosingNamedDef, FIXTURE_NODE, lastNameAt, nestedInFunction, NODE, type ParseNode, scopeBindingNames, scopeOf, SIMPLE_ARGUMENT } from "../syntax.ts";
 import type { ToolAnswer } from "../../contract.ts";
 import { oneLine } from "../../kit.ts";
@@ -248,6 +249,95 @@ export const boundAnswer = (ctx: RuleContext, bound: Extract<Bound, { kind: "fun
   }
   const [first, ...more] = [...may];
   return first === undefined ? { nodes: [bound.node] } : { nodes: [bound.node], may: [{ rule: OVERRIDE_RULE, nodes: [first, ...more] }] };
+};
+
+/**
+ * What a call of a class object that is the class `cls` of the repo or any class of the repo below
+ * it runs (CODE_GRAPH.md, "A call of a class object that may be a subclass"): must edges to the
+ * class and to the `__init__` a construction of it runs, as a direct call `C()` reaches them
+ * (RuleContext.constructionInit), so a class with no `__init__` of its own reaches the inherited
+ * one; and a may edge to each `__init__` a class of the repo below it defines in its own body, as
+ * dispatch to an override gives a method call (overridesBelow).
+ */
+export const classObjectConstruction = (ctx: RuleContext, cls: ClassNode): ToolAnswer => {
+  const { facts } = ctx;
+  const answer = ctx.constructionInit({ nodes: [cls] });
+  const init = "nodes" in answer && answer.nodes.length > 1 ? answer.nodes[1]! : null;
+  const [first, ...more] = overridesBelow(facts.classesOfRepo(), cls, "__init__", init ?? -1, facts.classChildrenOfRepo());
+  return first === undefined ? answer : { ...answer, may: [{ rule: OVERRIDE_RULE, nodes: [first, ...more] }] };
+};
+
+/** The decorators that leave a method's first parameter what it is: the class for a classmethod, else the instance. */
+const RECEIVER_KEEPING_DECORATORS = ["builtins.classmethod", "builtins.property", "abc.abstractmethod", "typing.override", "typing_extensions.override"];
+
+/**
+ * The class of the repo a method's own receiver stands for, read from the syntax alone, and
+ * whether it holds that class or an instance of it: `name` is read in a def `m` written directly
+ * in the body of a class C of the repo that is a node, Python's lookup from `name` reaches one
+ * binding of it (lookedUpBindings), and that binding is `m`'s first parameter, a plain one. `m` is
+ * a classmethod, by `@classmethod` or as `__init_subclass__` or `__class_getitem__`, and `name`
+ * holds C or a class below it; or `m` is an instance method and `name` holds an instance of C or
+ * of a class below it. Null for anything else: a static method, `__new__`, a method with any other
+ * decorator, which may pass another first parameter, a method of a metaclass, whose receiver is any
+ * class it makes, and a name bound again in `m`.
+ */
+const receiverOf = (ctx: RuleContext, file: string, name: ParseNode): { cls: ClassNode; holds: "class" | "instance" } | null => {
+  const { facts } = ctx;
+  if (name.nodeType !== NODE.Name) return null;
+  const bindings = facts.lookedUpBindings(name);
+  const param = bindings !== null && bindings.length === 1 ? bindings[0]!.node : null;
+  const fn = param?.parent;
+  if (param?.nodeType !== FIXTURE_NODE.Parameter || param.d.category !== SIMPLE_PARAMETER || fn?.nodeType !== NODE.Function || (fn.d.params as ParseNode[])[0] !== param) return null;
+  const cls = scopeOf(fn);
+  if (cls?.nodeType !== NODE.Class) return null;
+  // `__new__` is a static method whose first parameter a caller passes.
+  if (fn.d.name.d.value === "__new__") return null;
+  const decorators = ((fn.d.decorators as ParseNode[] | undefined) ?? []).map((d) => d.d.expr as ParseNode);
+  if (!decorators.every((d) => RECEIVER_KEEPING_DECORATORS.some((standard) => facts.isStandard(file, d, standard)))) return null;
+  const type = facts.typeOf(cls.d.name as ParseNode);
+  if (type === undefined || facts.derivesFromType(type)) return null;
+  const own = facts.nodeNamed(facts.uriOf(file), cls.d.name as ParseNode);
+  if (own === null) return null;
+  return { cls: own, holds: takesClass(ctx, file, fn) ? "class" : "instance" };
+};
+
+/**
+ * Whether the class an instance of `cls` or of a class of the repo below it reports may be other
+ * than its own: a class of the repo in `cls`'s class tree binds `__class__`, in its body or on
+ * `self` (classBindingsOfRepo), or a class outside the repo in one of their orders gives one
+ * (outsideBinds). True when an order cannot be built.
+ */
+const classAttributeRebound = (ctx: RuleContext, cls: ClassNode): boolean => {
+  const { facts } = ctx;
+  const bound = facts.classBindingsOfRepo();
+  return facts.classTree(cls).some((k) => {
+    if (bound.get(k)?.has("__class__") !== false) return true;
+    const order = facts.orderOf(k);
+    return order === null || order.some((key) => typeof key === "string" && facts.outsideBinds(key, "__class__"));
+  });
+};
+
+/**
+ * The class of the repo an expression stands for when it is a method's own class object, proven
+ * from the syntax (CODE_GRAPH.md, "A call of a class object that may be a subclass"): `cls` in a
+ * classmethod of C, and `self.__class__` or `type(self)` in an instance method of C, `type` being
+ * the builtin, each C or a class below it (receiverOf). `self.__class__` and `type(self)` also need
+ * no class around C to rebind `__class__` (classAttributeRebound). Null for anything else.
+ */
+export const receiverClassObject = (ctx: RuleContext, file: string, expression: ParseNode): ClassNode | null => {
+  if (expression.nodeType === NODE.Name) {
+    const receiver = receiverOf(ctx, file, expression);
+    return receiver?.holds === "class" ? receiver.cls : null;
+  }
+  let instance: ParseNode | null = null;
+  if (expression.nodeType === NODE.MemberAccess && expression.d.member.d.value === "__class__") instance = expression.d.leftExpr as ParseNode;
+  if (expression.nodeType === NODE.Call) {
+    const args = expression.d.args as ParseNode[];
+    const only = args.length === 1 && args[0]!.d.argCategory === SIMPLE_ARGUMENT && args[0]!.d.name === undefined ? (args[0]!.d.valueExpr as ParseNode) : null;
+    if (only !== null && ctx.facts.isStandard(file, expression.d.leftExpr as ParseNode, "builtins.type")) instance = only;
+  }
+  const receiver = instance === null ? null : receiverOf(ctx, file, instance);
+  return receiver?.holds === "instance" && !classAttributeRebound(ctx, receiver.cls) ? receiver.cls : null;
 };
 
 /**
