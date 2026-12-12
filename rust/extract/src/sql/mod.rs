@@ -150,6 +150,7 @@ impl Collector {
             line,
             hint: hint.map(str::to_string),
             data: Some(data.to_string()),
+            ..Default::default()
         });
     }
 

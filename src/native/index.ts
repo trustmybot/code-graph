@@ -361,6 +361,18 @@ export function capAnswerNative(text: string, inputFields: readonly string[] = [
   return textAddon().capAnswer(text, [...inputFields], cap, typeof input.offset === "number" ? input.offset : undefined);
 }
 
+type ExtractAddon = { extractFile(language: string, path: string, text: string): string };
+
+/**
+ * The extraction of the file at `path` with text `text`, read as the language named `language` by the
+ * Rust build (docs/RUST_MIGRATION.md, "Step 2: the build, by name"): the Rust twin of `extractFile`
+ * for the languages rust/extract ports (bash, perl, sql and the settings formats). Another language, or a
+ * file the port cannot read yet, throws saying so.
+ */
+export function extractFileNative(language: string, path: string, text: string): import("../languages/contract.ts").Extraction {
+  return JSON.parse((loadAddon() as NativeAddon & ExtractAddon).extractFile(language, path, text));
+}
+
 type SqlAddon = { extractSql(path: string, text: string): string };
 
 /**

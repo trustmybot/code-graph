@@ -6,8 +6,9 @@ use serde::Serialize;
 /// The node labels a language module writes (`NODE_LABELS`).
 pub mod labels {
     pub const FILE: &str = "file";
-    pub const SETTING: &str = "setting";
     pub const FUNCTION: &str = "function";
+    pub const GLOBAL_VARIABLE: &str = "global_variable";
+    pub const SETTING: &str = "setting";
 }
 
 /// One definition of a file (`ExtractedSymbol`), with the fields the languages ported so far write.
@@ -40,6 +41,10 @@ pub struct ExtractedEdge {
     /// On an edge to a data source, its kind (`data`), such as a table.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<String>,
+    /// Where the name it resolves is written, in UTF-16 code units of the file's text; absent when
+    /// the language does not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pos: Option<usize>,
 }
 
 /// One column of a table's shape (`ShapeColumn`).
