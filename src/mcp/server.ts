@@ -6,7 +6,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { CallToolRequestSchema, type CallToolResult, ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import packageJson from "../../package.json" with { type: "json" };
-import { answerRead, freshnessLines, openRead, type ReadAsked } from "../read/index.ts";
+import { answerRead, freshnessLines, type GraphSource, openRead, type ReadAsked } from "../read/index.ts";
 import { capAnswer } from "./answer-cap.ts";
 import { validateInput } from "./input.ts";
 import { isToolName, type ReadTool, TOOLS } from "./tools.ts";
@@ -27,9 +27,17 @@ const describe = (error: unknown): string => (error instanceof Error ? error.mes
 /** The server was started on one repo, and its host may run elsewhere: the index command a message suggests names that repo. */
 const SERVED: ReadAsked = { nameRepo: true };
 
-/** Answers the tools of one repo; each call opens the graph afresh, so an index run between calls is seen. */
+/**
+ * Answers the tools of one repo; each call opens the graph afresh, so an index run between calls is seen.
+ * A host serving the tools in its own process passes MCP `tools/list` to listTools() and `tools/call` to
+ * call(). By default it reads the repo's .code-graph/graph.db at its base layer; `source` names another
+ * graph database, open or by path (an open one is never closed here), and the layer to answer from.
+ */
 export class GraphSession {
-  constructor(readonly repo: string) {}
+  constructor(
+    readonly repo: string,
+    readonly source: GraphSource = {},
+  ) {}
 
   /** The tools to list: those for every graph, and those whose part the repo's graph holds now, such as its concepts. */
   listTools(): Tool[] {
@@ -49,7 +57,7 @@ export class GraphSession {
     const always = Object.entries(TOOLS as Record<string, ReadTool>).filter(([, tool]) => tool.listedWhen === undefined).map(([name]) => name);
     let read;
     try {
-      read = openRead(this.repo, undefined, { readOnly: true, ...SERVED });
+      read = openRead(this.repo, undefined, { readOnly: true, ...SERVED, ...this.source });
     } catch {
       return new Set(always);
     }
@@ -66,7 +74,7 @@ export class GraphSession {
     try {
       // Bad input is named before the graph is opened, so it is said whatever state the graph is in.
       validateInput(name, tool.inputSchema, input);
-      const read = openRead(this.repo, undefined, { readOnly: true, ...SERVED });
+      const read = openRead(this.repo, undefined, { readOnly: true, ...SERVED, ...this.source });
       const { freshness, untrusted, ...answer } = answerRead(read, () => tool.answer(read, input));
       const lines = freshnessLines(freshness, SERVED);
       const fields = Object.keys(tool.inputSchema.properties);

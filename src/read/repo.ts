@@ -1,11 +1,11 @@
 // The repo a command works on, and the graph a read answers from: its base layer as built, with
-// whether it is behind the commit the read compares it to (HEAD, or --ref). A read never builds;
-// it says what `code-graph index` would bring it to.
+// whether it is behind the commit the read compares it to (HEAD, or --ref). A host may name another
+// graph database and layer instead. A read never builds; it says what `code-graph index` would bring it to.
 import type { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
-import { BASE_LAYER, DEFAULT_RESOLUTION_STRATEGY, EXTRACTOR_VERSION, graphDbPath, layerNoteText, layerNotRead, type LayerRow, layerRow, openGraphDb, openGraphDbReadOnly, resolveCommit, UNTRUSTED_NOTE } from "../index.ts";
+import { BASE_LAYER, DEFAULT_RESOLUTION_STRATEGY, EXTRACTOR_VERSION, graphDbPath, layerNoteText, layerNotRead, type LayerRow, layerRow, openGraphDb, openGraphDbReadOnly, openGraphFileReadOnly, resolveCommit, UNTRUSTED_NOTE } from "../index.ts";
 
 const GIT_TIMEOUT_MS = 30_000;
 
@@ -50,8 +50,15 @@ export type Freshness = {
   olderReader: boolean;
 };
 
-/** A read's graph: open, with its base layer and freshness. The caller closes `db`. */
-export type GraphRead = { db: Database; layer: LayerRow; freshness: Freshness };
+/** A read's graph: open, with the layer it answers from and its freshness. answerRead closes `db` unless `keepOpen`, as for a database the host opened. */
+export type GraphRead = { db: Database; layer: LayerRow; freshness: Freshness; keepOpen?: boolean };
+
+/**
+ * The graph a read answers from, when not the repo's own: `db`, a graph database the host opened or
+ * the path of one, read in place of the repo's .code-graph/graph.db, and `layer`, the layer to answer
+ * from in place of the base layer, such as a task's or a feature's.
+ */
+export type GraphSource = { db?: Database | string; layer?: string };
 
 /**
  * How the read was asked for, so the index command a message suggests builds the same repo: `nameRepo`
@@ -85,19 +92,39 @@ function openQueryOnly(repo: string, ref: string, asked: ReadAsked): Database {
   }
 }
 
+/** Opens the graph database a host named: its own open one, kept open, or the file at a path, read only. */
+function openNamed(named: Database | string): { db: Database; file: string; keepOpen: boolean } {
+  if (typeof named !== "string") return { db: named, file: named.filename, keepOpen: true };
+  const file = path.resolve(named);
+  if (!existsSync(file)) throw new ReadError(`no code graph at ${file}; name the graph database file a code-graph index or a host built`);
+  return { db: openGraphFileReadOnly(file, PROGRAM), file, keepOpen: false };
+}
+
 /**
  * Opens the repo's graph for a read, refused when it has none; it builds nothing. `readOnly` opens it
  * without ever writing to the file, not even to upgrade its schema, as a server that only reads needs.
+ * With `db` or `layer` (GraphSource), it reads that database or layer instead; a database given by
+ * path is always opened read only.
  */
-export function openRead(repo: string, ref: string | undefined, options: { readOnly?: boolean } & ReadAsked = {}): GraphRead {
+export function openRead(repo: string, ref: string | undefined, options: { readOnly?: boolean } & ReadAsked & GraphSource = {}): GraphRead {
   const target = ref ?? "HEAD";
-  if (!existsSync(graphDbPath(repo))) throw noGraph(repo, target, options);
-  const targetCommit = ref === undefined ? resolveCommit(repo, "HEAD") : commitOf(repo, ref);
-  const db = options.readOnly ? openQueryOnly(repo, target, options) : openGraphDb(repo);
-  const layer = layerRow(db, BASE_LAYER);
+  const layerName = options.layer ?? BASE_LAYER;
+  const named = options.db === undefined ? null : openNamed(options.db);
+  if (named === null && !existsSync(graphDbPath(repo))) throw noGraph(repo, target, options);
+  let targetCommit: string | null;
+  try {
+    targetCommit = ref === undefined ? resolveCommit(repo, "HEAD") : commitOf(repo, ref);
+  } catch (error) {
+    if (named !== null && !named.keepOpen) named.db.close();
+    throw error;
+  }
+  const db = named?.db ?? (options.readOnly ? openQueryOnly(repo, target, options) : openGraphDb(repo));
+  const keepOpen = named?.keepOpen ?? false;
+  const layer = layerRow(db, layerName);
   if (layer === null) {
-    db.close();
-    throw noGraph(repo, target, options);
+    if (!keepOpen) db.close();
+    if (named === null && options.layer === undefined) throw noGraph(repo, target, options);
+    throw new ReadError(`no layer ${JSON.stringify(layerName)} in the code graph at ${named?.file ?? graphDbPath(repo)}; name a layer the graph holds`);
   }
   const freshness: Freshness = {
     repo,
@@ -105,12 +132,12 @@ export function openRead(repo: string, ref: string | undefined, options: { readO
     builtAt: layer.built_at,
     strategy: layer.strategy,
     note: layerNoteText(layer.strategy_note),
-    statementsNotRead: layerNotRead(db, BASE_LAYER).statements ?? 0,
+    statementsNotRead: layerNotRead(db, layerName).statements ?? 0,
     target: { ref: target, commit: targetCommit },
     behind: targetCommit !== null && targetCommit !== layer.commit_sha,
     olderReader: layer.extractor !== EXTRACTOR_VERSION,
   };
-  return { db, layer, freshness };
+  return keepOpen ? { db, layer, freshness, keepOpen } : { db, layer, freshness };
 }
 
 /** Answers one read in one transaction, so it sees one build even while an index runs; every answer says what it was read from and that its text is data. */
@@ -119,7 +146,7 @@ export function answerRead<T extends object>(read: GraphRead, answer: (db: Datab
     const result = read.db.transaction(() => answer(read.db)).deferred();
     return { ...result, freshness: read.freshness, untrusted: UNTRUSTED_NOTE };
   } finally {
-    read.db.close();
+    if (!read.keepOpen) read.db.close();
   }
 }
 

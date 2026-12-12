@@ -14,8 +14,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Actor } from "../../../src/actor.ts";
 import { runCli } from "../../../src/cli/run.ts";
-import { BASE_LAYER, graphDbPath, layerNoteText, layerRow, openGraphDb, parseAnchor, upsertArea, upsertConcept } from "../../../src/index.ts";
-import { createServer, SERVER_NAME, SERVER_VERSION } from "../../../src/mcp/index.ts";
+import { BASE_LAYER, buildLayer, graphDbPath, layerNoteText, layerRow, openGraphDb, parseAnchor, upsertArea, upsertConcept } from "../../../src/index.ts";
+import { createServer, GraphSession, SERVER_NAME, SERVER_VERSION } from "../../../src/mcp/index.ts";
 import { restoreEnv, setEnv } from "../../lib/env.ts";
 import { commitFiles, gitRepo } from "../../lib/project.ts";
 
@@ -457,5 +457,133 @@ describe("code-graph mcp over stdio", () => {
     mkdirSync(outside);
     expect(await runCli(["mcp", "--repo", outside], { out: () => {}, err: (t) => err.push(t), cwd: scratch })).toBe(1);
     expect(err.join("\n")).toBe(`code-graph mcp: ${outside} is in no git repository; the code graph is built from a git commit`);
+  });
+});
+
+describe("a GraphSession a host mounts in its own process", () => {
+  type Hits = { hits: { qualifiedName?: string; path: string }[]; freshness: { commit: string } };
+  type Cards = { cards: { symbol: { qualifiedName: string; path: string } }[] };
+  const TASK_LAYER = "task:levy";
+  /** SHOP with tax renamed to levy: a second commit, built only into TASK_LAYER. */
+  const LEVY = {
+    "src/shop.ts": SHOP["src/shop.ts"].replaceAll("tax(", "levy("),
+    "tests/shop.test.ts": SHOP["tests/shop.test.ts"].replaceAll("tax", "levy"),
+  };
+  const names = (answer: Hits): (string | undefined)[] => answer.hits.map((h) => h.qualifiedName);
+
+  /** The shop repo with its base layer at the first commit and TASK_LAYER at the second, in one graph.db. */
+  async function twoLayers(): Promise<{ repo: string; first: string; second: string }> {
+    const repo = path.join(scratch, "shop");
+    const first = gitRepo(repo, SHOP);
+    await index(repo);
+    const second = commitFiles(repo, LEVY, "levy");
+    const db = openGraphDb(repo);
+    try {
+      await buildLayer(db, repo, second, TASK_LAYER, { strategy: "name-based" });
+    } finally {
+      db.close();
+    }
+    return { repo, first, second };
+  }
+
+  test("given a layer, code_graph_find and code_graph_symbol answer from that layer only", async () => {
+    const { repo, first, second } = await twoLayers();
+    const task = new GraphSession(repo, { layer: TASK_LAYER });
+    const found = json(await task.call("code_graph_find", { query: "levy" })) as Hits;
+    expect(found.hits[0]).toMatchObject({ qualifiedName: "levy", path: "src/shop.ts" });
+    expect(found.freshness.commit).toBe(second);
+    expect(names(json(await task.call("code_graph_find", { query: "tax" })) as Hits)).not.toContain("tax");
+    const card = json(await task.call("code_graph_symbol", { name: "levy" })) as Cards;
+    expect(card.cards.map((c) => c.symbol.qualifiedName)).toEqual(["levy"]);
+    expect((json(await task.call("code_graph_symbol", { name: "tax" })) as Cards).cards).toEqual([]);
+
+    // The same database, base layer: the first commit's names only.
+    const base = new GraphSession(repo);
+    const baseFound = json(await base.call("code_graph_find", { query: "tax" })) as Hits;
+    expect(baseFound.hits[0]).toMatchObject({ qualifiedName: "tax", path: "src/shop.ts" });
+    expect(baseFound.freshness.commit).toBe(first);
+    expect(names(json(await base.call("code_graph_find", { query: "levy" })) as Hits)).not.toContain("levy");
+    expect((json(await base.call("code_graph_symbol", { name: "levy" })) as Cards).cards).toEqual([]);
+    expect((json(await base.call("code_graph_symbol", { name: "tax" })) as Cards).cards.map((c) => c.symbol.qualifiedName)).toEqual(["tax"]);
+  });
+
+  test("given a layer the graph does not hold, a call is an error that names the layer and the file", async () => {
+    const repo = path.join(scratch, "shop");
+    gitRepo(repo, SHOP);
+    await index(repo);
+    const result = await new GraphSession(repo, { layer: "task:none" }).call("code_graph_find", { query: "tax" });
+    expect(result.isError).toBe(true);
+    expect(texts(result)[0]).toBe(`no layer "task:none" in the code graph at ${graphDbPath(repo)}; name a layer the graph holds`);
+  });
+
+  test("given a database path, it reads that file, not the repo's .code-graph/graph.db", async () => {
+    const repo = path.join(scratch, "shop");
+    gitRepo(repo, SHOP);
+    await index(repo);
+    // Another repo's graph, built where it lives, read for the shop repo.
+    const other = path.join(scratch, "other");
+    const otherCommit = gitRepo(other, { "src/refund.ts": "export function refund(): number {\n  return 0;\n}\n" });
+    await index(other);
+    const file = graphDbPath(other);
+    const before = fileHash(file);
+    const session = new GraphSession(repo, { db: file });
+    const found = json(await session.call("code_graph_find", { query: "refund" })) as Hits;
+    expect(found.hits[0]).toMatchObject({ qualifiedName: "refund", path: "src/refund.ts" });
+    expect(found.freshness.commit).toBe(otherCommit);
+    expect(names(json(await session.call("code_graph_find", { query: "tax" })) as Hits)).not.toContain("tax");
+    expect(session.listTools().map((t) => t.name)).toEqual(BASE_TOOLS);
+    expect(fileHash(file)).toBe(before);
+
+    // A repo with no graph of its own reads the named file just the same.
+    const bare = path.join(scratch, "bare");
+    gitRepo(bare, SHOP);
+    const bareFound = json(await new GraphSession(bare, { db: file }).call("code_graph_find", { query: "refund" })) as Hits;
+    expect(bareFound.hits[0]).toMatchObject({ qualifiedName: "refund" });
+    expect(existsSync(graphDbPath(bare))).toBe(false);
+  });
+
+  test("given a database path where there is none, a call is an error that names the path", async () => {
+    const repo = path.join(scratch, "shop");
+    gitRepo(repo, SHOP);
+    await index(repo);
+    const missing = path.join(scratch, "nowhere", "graph.db");
+    const result = await new GraphSession(repo, { db: missing }).call("code_graph_find", { query: "tax" });
+    expect(result.isError).toBe(true);
+    expect(texts(result)[0]).toStartWith(`no code graph at ${missing}`);
+    expect(existsSync(missing)).toBe(false);
+  });
+
+  test("given an open database and a layer, it answers from them and leaves the database open", async () => {
+    const { repo, second } = await twoLayers();
+    const db = new Database(graphDbPath(repo), { readwrite: true, create: false, strict: true });
+    try {
+      const session = new GraphSession(repo, { db, layer: TASK_LAYER });
+      expect(session.listTools().map((t) => t.name)).toEqual(BASE_TOOLS);
+      const found = json(await session.call("code_graph_find", { query: "levy" })) as Hits;
+      expect(found.hits[0]).toMatchObject({ qualifiedName: "levy" });
+      expect(found.freshness.commit).toBe(second);
+      expect((json(await session.call("code_graph_symbol", { name: "tax" })) as Cards).cards).toEqual([]);
+      // Still open: the host's own query runs after the session's calls.
+      expect(layerRow(db, TASK_LAYER)?.commit_sha).toBe(second);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("with no database or layer given, it lists and answers as code-graph mcp does", async () => {
+    const repo = path.join(scratch, "shop");
+    const first = gitRepo(repo, SHOP);
+    await index(repo);
+    const session = new GraphSession(repo);
+    const client = await connect(repo);
+    try {
+      expect(session.listTools()).toEqual((await client.listTools()).tools);
+      expect(session.listTools().map((t) => t.name)).toEqual(BASE_TOOLS);
+      const direct = await session.call("code_graph_find", { query: "tax" });
+      expect(direct).toEqual(await call(client, "code_graph_find", { query: "tax" }));
+      expect((json(direct) as Hits).freshness.commit).toBe(first);
+    } finally {
+      await client.close();
+    }
   });
 });

@@ -693,7 +693,11 @@ export function openGraphDb(projectDir: string, repo: string | null = null, file
  * the last connection closes unless persistent WAL is on, and these may be created beside the file.
  */
 export function openGraphDbReadOnly(projectDir: string, repo: string | null = null, files: GraphFiles = {}): Database {
-  const file = graphDbPath(projectDir, repo, files.dataDir);
+  return openGraphFileReadOnly(graphDbPath(projectDir, repo, files.dataDir), files.program);
+}
+
+/** Opens the graph file at `file`, wherever it lies, for reading only, as openGraphDbReadOnly does. */
+export function openGraphFileReadOnly(file: string, program: string = PROGRAM_NAME): Database {
   if (!existsSync(file)) throw new Error(`no code graph at ${file}`);
   const db = new Database(file, { readwrite: true, create: false, strict: true });
   try {
@@ -701,7 +705,7 @@ export function openGraphDbReadOnly(projectDir: string, repo: string | null = nu
     db.run(`PRAGMA busy_timeout = ${READ_ONLY_BUSY_TIMEOUT_MS}`);
     const { user_version: version } = db.query("PRAGMA user_version").get() as { user_version: number };
     if (version !== GRAPH_SCHEMA_VERSION) {
-      throw new Error(`the code graph at ${file} has schema ${version}, not ${GRAPH_SCHEMA_VERSION}; an ordinary open upgrades an older one, and a newer one needs a newer ${files.program ?? PROGRAM_NAME}`);
+      throw new Error(`the code graph at ${file} has schema ${version}, not ${GRAPH_SCHEMA_VERSION}; an ordinary open upgrades an older one, and a newer one needs a newer ${program}`);
     }
     return db;
   } catch (error) {

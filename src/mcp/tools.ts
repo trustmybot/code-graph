@@ -1,4 +1,4 @@
-// The server's tools: each reads the base layer of one repo's graph and answers in tmb's terms
+// The server's tools: each reads one layer of one repo's graph, the base layer unless the host names another, and answers in tmb's terms
 // (tmb 2ac0641, src/engine/tools/handlers/graph.ts, graph-view.ts, graph-areas.ts and
 // graph-concepts.ts): the same names, input fields and answers, without tmb's task, feature and
 // role fields, its record, or its misses. No tool builds or writes the graph.
@@ -12,7 +12,6 @@ import {
   type AreaEdgeKind,
   areaFilter,
   type AreaFilters,
-  BASE_LAYER,
   callPaths,
   type Concept,
   DEAD_CODE_CATEGORIES,
@@ -70,10 +69,10 @@ const AREA: FieldSchema = { type: "string", description: "Only this area and tho
 const SKIP_AREAS: FieldSchema = { type: "array", description: `Leave out these areas, such as ["${TESTS_AREA}"].`, items: { type: "string", pattern: NOT_BLANK } };
 
 /** The filters the area fields ask for, or null; an area the graph does not have is refused with the names it has. */
-function filterFor(db: Database, area: string | undefined, skip: string[] | undefined): AreaFilters | null {
+function filterFor(db: Database, layer: string, area: string | undefined, skip: string[] | undefined): AreaFilters | null {
   try {
-    const path = areaFilter(db, BASE_LAYER, { area, skip });
-    const symbol = symbolAreaFilter(db, BASE_LAYER, { area, skip });
+    const path = areaFilter(db, layer, { area, skip });
+    const symbol = symbolAreaFilter(db, layer, { area, skip });
     return path === null || symbol === null ? null : { path, symbol };
   } catch (error) {
     if (error instanceof UnknownAreaError) throw new InputError(error.message);
@@ -251,47 +250,47 @@ export const TOOLS = {
     description:
       "Show the repo's directories and files from the code graph, with summaries and symbol counts. Use it first, to get the lie of a repo before reading files. Returns JSON: the directories under path to depth, each with its files, and whether the list was cut short.",
     inputSchema: mapSchema,
-    answer: ({ db }, input) => {
+    answer: ({ db, layer: { layer } }, input) => {
       const { path, depth } = validateInput<{ path?: string; depth?: number }>("code_graph_map", mapSchema, input);
-      return { json: projectMap(db, BASE_LAYER, { path, depth }) };
+      return { json: projectMap(db, layer, { path, depth }) };
     },
   },
   code_graph_find: {
     description:
       "Find where something lives: a symbol by name, a file or folder by its name or the end of its path (case ignored), or words in names, docs and summaries. Exact matches come first; word matches from symbols, files and folders are merged by rank, so files are not crowded out by symbols. Use it instead of searching files when you know a name or a topic. Returns JSON: ranked hits with kind, path and line, or, with no hit, the nearest names and what the graph did not read.",
     inputSchema: findSchema,
-    answer: ({ db }, input) => {
+    answer: ({ db, layer: { layer } }, input) => {
       const { query, k, area, skip_areas } = validateInput<{ query: string; k?: number; area?: string; skip_areas?: string[] }>("code_graph_find", findSchema, input);
-      const filter = filterFor(db, area, skip_areas);
-      const hits = find(db, BASE_LAYER, query, k, filter);
+      const filter = filterFor(db, layer, area, skip_areas);
+      const hits = find(db, layer, query, k, filter);
       if (hits.length > 0) return { json: { hits } };
-      const nearest = nearestNames(db, BASE_LAYER, query, filter);
-      return { json: { hits, ...(nearest.length === 0 ? {} : { nearest }), ...notReadNote(db, BASE_LAYER) } };
+      const nearest = nearestNames(db, layer, query, filter);
+      return { json: { hits, ...(nearest.length === 0 ? {} : { nearest }), ...notReadNote(db, layer) } };
     },
   },
   code_graph_symbol: {
     description:
       "Look up a symbol, or a file by path, in the code graph: definition, callers or importers, calls and tests; references link only on proof. May edges, possible but unproven calls such as to an override, are listed apart as mayCallers and mayCallees, labelled \"may, 1 of N\". tableReaders lists the symbols that read a table it writes, with the table's name. settingsRead lists the keys it reads, with file and line. settingReaders lists the readers of a setting or a key below it. A name with no definition that the project calls, such as a library function, returns its callers as callsTo, grouped by call state. Use it before a change to see what may break. Returns JSON: one card per symbol of that name, and how many more share it.",
     inputSchema: symbolSchema,
-    answer: ({ db }, input) => {
+    answer: ({ db, layer: { layer } }, input) => {
       const { name, path } = validateInput<{ name: string; path?: string }>("code_graph_symbol", symbolSchema, input);
-      const result = lookupSymbol(db, BASE_LAYER, name, path);
-      return { json: result.cards.length > 0 ? result : { ...result, ...notReadNote(db, BASE_LAYER, path ?? name) } };
+      const result = lookupSymbol(db, layer, name, path);
+      return { json: result.cards.length > 0 ? result : { ...result, ...notReadNote(db, layer, path ?? name) } };
     },
   },
   code_graph_scope: {
     description:
       "Draft a change's scope from an objective and anchors: files and why, their tests, and concepts anchored there. It widens what it finds by callers, importers and tests, and follows table reads and writes to the file that defines the table, giving defines:<table> as the why. Use it instead of reading files to plan a change. Returns JSON: files and tests with why each is in scope, anchors not found, and concepts.",
     inputSchema: scopeSchema,
-    answer: ({ db }, input) => {
+    answer: ({ db, layer: { layer } }, input) => {
       const { objective = "", anchors = [], k, area, skip_areas } = validateInput<{ objective?: string; anchors?: string[]; k?: number; area?: string; skip_areas?: string[] }>(
         "code_graph_scope",
         scopeSchema,
         input,
       );
       if (objective.trim() === "" && anchors.length === 0) throw new InputError(`code_graph_scope needs an objective or at least one anchor, got objective ${JSON.stringify(objective)} and no anchors`);
-      const result = scope(db, BASE_LAYER, { objective, anchors, k, filter: filterFor(db, area, skip_areas) });
-      return { json: result.files.length === 0 && result.tests.length === 0 ? { ...result, ...notReadNote(db, BASE_LAYER) } : result };
+      const result = scope(db, layer, { objective, anchors, k, filter: filterFor(db, layer, area, skip_areas) });
+      return { json: result.files.length === 0 && result.tests.length === 0 ? { ...result, ...notReadNote(db, layer) } : result };
     },
   },
   code_graph_stats: {
@@ -307,7 +306,7 @@ export const TOOLS = {
     description:
       "List the project's unresolved calls, those the graph could not prove go to the project or outside it, grouped by the reason the language's tool gave or by the called name, with counts and sample call sites. Use it to tell a defect of the graph from an expected miss, such as a dynamic import or a runtime global, without a name to start from. Returns JSON: one page of groups, the most calls first, each with its count, its top names or its reasons, and its first call sites with how many more; and the total groups and calls.",
     inputSchema: unresolvedSchema,
-    answer: ({ db }, input) => {
+    answer: ({ db, layer: { layer } }, input) => {
       const { by, reason, name, area, skip_areas, limit, offset } = validateInput<{
         by?: UnresolvedGrouping;
         reason?: string;
@@ -318,7 +317,7 @@ export const TOOLS = {
         offset?: number;
       }>("code_graph_unresolved", unresolvedSchema, input);
       try {
-        return { json: unresolvedCalls(db, BASE_LAYER, { by, reason, name, area, skipAreas: skip_areas, limit, offset }) };
+        return { json: unresolvedCalls(db, layer, { by, reason, name, area, skipAreas: skip_areas, limit, offset }) };
       } catch (error) {
         if (error instanceof UnknownAreaError) throw new InputError(`${error.message}; call code_graph_area_list to see them`);
         throw error;
@@ -329,22 +328,22 @@ export const TOOLS = {
     description:
       "List named symbols that look like copies: the same short name defined in two or more files (functions and methods as one family), or the same signature once parameter names are set aside, such as `(value: unknown): value is Record<string, unknown>` under several names. Use it to scope removing duplicated helpers without knowing their names. Returns JSON: groups, name groups first, each by count, most first, with its key, count, members (qualified name, kind, file, lines) and how many more; the total and how many groups are past this page.",
     inputSchema: duplicatesSchema,
-    answer: ({ db }, input) => {
+    answer: ({ db, layer: { layer } }, input) => {
       const { by, kind, min, area, skip_areas, limit, offset } = validateInput<{ by?: DuplicatesOptions["by"]; kind?: string; min?: number; area?: string; skip_areas?: string[]; limit?: number; offset?: number }>(
         "code_graph_duplicates",
         duplicatesSchema,
         input,
       );
       // Checked here first, so an unknown area is refused with the names the graph has.
-      filterFor(db, area, skip_areas);
-      return { json: duplicates(db, BASE_LAYER, { by, kind, min, area, skipAreas: skip_areas, limit, offset }) };
+      filterFor(db, layer, area, skip_areas);
+      return { json: duplicates(db, layer, { by, kind, min, area, skipAreas: skip_areas, limit, offset }) };
     },
   },
   code_graph_dead: {
     description:
       "List dead code without knowing a name first: production functions, methods and classes nothing references (unused), those only test code calls (test-only), exported ones used only in their own file (file-local), and tables production code reads but never writes (unwritten-table). Types, interfaces and test code are never listed; entry points are. Each row counts the unresolved calls that share its short name: the higher the count, the likelier a call the graph could not prove reaches it, a false positive. Use it to find unused or test-only code before a cleanup or a review. Returns JSON: totals per list, and a page of rows, each list surest first.",
     inputSchema: deadSchema,
-    answer: ({ db }, input) => {
+    answer: ({ db, layer: { layer } }, input) => {
       const { category, kind, area, skip_areas, limit, offset } = validateInput<{
         category?: DeadCodeCategory;
         kind?: DeadCodeKind;
@@ -354,7 +353,7 @@ export const TOOLS = {
         offset?: number;
       }>("code_graph_dead", deadSchema, input);
       try {
-        return { json: deadCode(db, BASE_LAYER, { category, kind, filter: filterFor(db, area, skip_areas), limit, offset }) };
+        return { json: deadCode(db, layer, { category, kind, filter: filterFor(db, layer, area, skip_areas), limit, offset }) };
       } catch (error) {
         if (error instanceof OlderExtractorError) throw new InputError(error.message);
         throw error;
@@ -365,29 +364,29 @@ export const TOOLS = {
     description:
       "List what a change to a symbol (or to each symbol of a file) may break: its callers at every depth over proven calls and constructions, each with its depth, the symbol it calls and the line, a cycle walked once; then the tests that cover the symbol or any caller. With may, callers reached only through may edges, possible but unproven calls, are listed apart as mayCallers, labelled, and never counted in callers. Use it to size a change before editing, instead of following callers one symbol card at a time. Returns JSON: the symbol, a page of callers nearest first with the total, and the tests; or, for a name several symbols share, the candidates.",
     inputSchema: impactSchema,
-    answer: ({ db }, input) => {
+    answer: ({ db, layer: { layer } }, input) => {
       const { name, path, depth, may, limit, offset } = validateInput<{ name: string; path?: string; depth?: number; may?: boolean; limit?: number; offset?: number }>("code_graph_impact", impactSchema, input);
-      const result = impact(db, BASE_LAYER, name, { path, maxDepth: depth, may, limit, offset });
-      return { json: result.symbol === null && result.miss.candidates === undefined ? { ...result, ...notReadNote(db, BASE_LAYER, path ?? name) } : result };
+      const result = impact(db, layer, name, { path, maxDepth: depth, may, limit, offset });
+      return { json: result.symbol === null && result.miss.candidates === undefined ? { ...result, ...notReadNote(db, layer, path ?? name) } : result };
     },
   },
   code_graph_tests_for: {
     description:
       "List the tests to run for a change: the tests that cover the named symbols directly or through their callers at any depth, over proven calls, each once, with the symbol it reaches and how many calls away. Use it to pick the tests to run after a change instead of running them all. Returns JSON: the symbols found, the tests nearest first, and the names that matched no single symbol, with candidates or nearest names.",
     inputSchema: testsForSchema,
-    answer: ({ db }, input) => {
+    answer: ({ db, layer: { layer } }, input) => {
       const { names } = validateInput<{ names: string[] }>("code_graph_tests_for", testsForSchema, input);
       if (names.length === 0) throw new InputError("code_graph_tests_for needs at least one name in names, got []");
-      return { json: testsFor(db, BASE_LAYER, names) };
+      return { json: testsFor(db, layer, names) };
     },
   },
   code_graph_path: {
     description:
       "List the call paths from one symbol to another over proven calls and constructions, shortest first, at most 10, each as its symbols with file, line and the line of each call. With no path within max_depth calls, says so and gives the cap. Use it to learn how a request reaches a function, or to check that one part does not reach another, without reading the code between. Returns JSON: from, to, the paths and whether more were cut; or the names that matched no single symbol.",
     inputSchema: pathSchema,
-    answer: ({ db }, input) => {
+    answer: ({ db, layer: { layer } }, input) => {
       const { from, to, max_depth } = validateInput<{ from: string; to: string; max_depth?: number }>("code_graph_path", pathSchema, input);
-      return { json: callPaths(db, BASE_LAYER, from, to, max_depth) };
+      return { json: callPaths(db, layer, from, to, max_depth) };
     },
   },
   code_graph_area_list: {
@@ -395,9 +394,9 @@ export const TOOLS = {
       "List the repo's areas, the named parts files belong to, with patterns, placements, file counts and whether each still matches, a placement whose symbol is gone marked gone, and the files in no area. Use it to learn the repo's parts and the names the area fields of find and scope take. Returns JSON: the areas, and the unplaced files' count and first files.",
     inputSchema: areasSchema,
     listedWhen: (db) => listAreas(db).some((area) => !area.builtin),
-    answer: ({ db }, input) => {
+    answer: ({ db, layer: { layer } }, input) => {
       const { unplaced = 50 } = validateInput<{ unplaced?: number }>("code_graph_area_list", areasSchema, input);
-      return { json: { areas: listAreas(db).map(areaAnswer), unplaced: unplacedFiles(db, BASE_LAYER, unplaced) } };
+      return { json: { areas: listAreas(db).map(areaAnswer), unplaced: unplacedFiles(db, layer, unplaced) } };
     },
   },
   code_graph_edges: {
@@ -405,10 +404,10 @@ export const TOOLS = {
       "List the resolved calls and imports from one area into another, to check the project's layering against its design. With from and to: the file pairs between them, each with its count and sample edges. With only from or only to: the edge counts to or from each other area, files in no area as null. With neither: the counts between every pair of areas. Edges inside one area are left out of counts. Use it instead of a linter run to see which parts depend on which. Returns JSON: the pairs or rows, most first, paged by limit and offset, with their totals.",
     inputSchema: edgesSchema,
     listedWhen: (db) => listAreas(db).some((area) => !area.builtin),
-    answer: ({ db }, input) => {
+    answer: ({ db, layer: { layer } }, input) => {
       const { from, to, kind, limit, offset } = validateInput<{ from?: string; to?: string; kind?: AreaEdgeKind; limit?: number; offset?: number }>("code_graph_edges", edgesSchema, input);
       try {
-        return { json: areaEdges(db, BASE_LAYER, { from, to, kind, limit, offset }) };
+        return { json: areaEdges(db, layer, { from, to, kind, limit, offset }) };
       } catch (error) {
         if (error instanceof UnknownAreaError) throw new InputError(`${error.message}; call code_graph_area_list to see each area with its files`);
         throw error;
