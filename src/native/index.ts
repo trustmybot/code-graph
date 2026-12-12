@@ -5,9 +5,14 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import type { LanguageCount } from "../knowledge/index.ts";
+import type { statsOf } from "../read/index.ts";
+
+/** What `statsOf` answers for a layer. */
+export type Stats = ReturnType<typeof statsOf>;
 
 type NativeAddon = {
   languageCounts(dbFile: string, layer: string): LanguageCount[];
+  stats(dbFile: string, layer: string): Stats;
 };
 
 /** Where the addon for this platform and architecture lies: src/native/code-graph.<platform>-<arch>.node. */
@@ -30,4 +35,12 @@ function loadAddon(): NativeAddon {
 /** The layer's files per language from graph.db at `dbFile`, opened read-only: the Rust twin of languageCounts. */
 export function languageCountsNative(dbFile: string, layer: string): LanguageCount[] {
   return loadAddon().languageCounts(dbFile, layer);
+}
+
+/**
+ * What `layer` of graph.db at `dbFile` holds, opened read-only: the Rust twin of statsOf. A layer the
+ * graph lacks and a graph of another schema throw in the words of the TypeScript read.
+ */
+export function statsNative(dbFile: string, layer: string): Stats {
+  return loadAddon().stats(dbFile, layer);
 }

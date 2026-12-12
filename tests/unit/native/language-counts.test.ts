@@ -1,18 +1,19 @@
 // The boundary between the halves (docs/RUST_MIGRATION.md, "Step 1: the read side"): the Rust
 // addon, loaded by Bun through src/native, answers languageCounts exactly as the TypeScript lookup
 // does on a graph today's code built, and reads graph.db without writing to it. The addon is
-// built first when it is missing or older than its Rust sources: `bun test` runs before `bun run build:native` at a task's close.
+// built first when it is missing or older than its Rust sources (parity.ts).
 // Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { BASE_LAYER, openGraphDb } from "../../../src/database/db.ts";
+import { BASE_LAYER } from "../../../src/database/db.ts";
 import { languageCounts } from "../../../src/knowledge/index.ts";
 import { languageCountsNative } from "../../../src/native/index.ts";
 import { findCargo, nativeAddonIsStale } from "../../../scripts/build-native.ts";
 import { git } from "../../lib/git.ts";
+import { ensureNativeAddon, expectNativeParity } from "./parity.ts";
 import { graphDbPath, indexProject, openProjectStore, writeSetting } from "../../lib/workspace.ts";
 import type { Actor, Store } from "../../lib/workspace.ts";
 
@@ -20,7 +21,6 @@ import type { Actor, Store } from "../../lib/workspace.ts";
 setDefaultTimeout(30_000);
 
 const HUMAN: Actor = { kind: "human" };
-const ROOT = path.resolve(import.meta.dir, "..", "..", "..");
 
 let project: string;
 let store: Store;
@@ -40,10 +40,7 @@ const FILES: Record<string, string> = {
 };
 
 beforeAll(async () => {
-  if (nativeAddonIsStale()) {
-    const build = Bun.spawnSync(["bun", path.join(ROOT, "scripts", "build-native.ts")], { cwd: ROOT, stdout: "inherit", stderr: "inherit" });
-    if (build.exitCode !== 0) throw new Error(`bun run build:native failed with exit code ${build.exitCode}`);
-  }
+  ensureNativeAddon();
   project = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-native-")));
   git(project, "init", "-q", "-b", "main");
   for (const [file, text] of Object.entries(FILES)) {
@@ -68,15 +65,6 @@ afterAll(() => {
   if (project) rmSync(project, { recursive: true, force: true });
 });
 
-function typeScriptCounts(layer: string) {
-  const db = openGraphDb(project);
-  try {
-    return languageCounts(db, layer);
-  } finally {
-    db.close();
-  }
-}
-
 /** The bytes of graph.db and of each file beside it (its journal), by name. */
 function graphFiles(): Map<string, string> {
   const folder = path.dirname(dbFile);
@@ -89,16 +77,14 @@ function graphFiles(): Map<string, string> {
 
 describe("languageCounts from the Rust addon", () => {
   test("deep-equals the TypeScript lookup on the same graph.db and layer, a tie and a file with no language included", () => {
-    const expected = typeScriptCounts(BASE_LAYER);
+    const expected = expectNativeParity(dbFile, BASE_LAYER, languageCountsNative, languageCounts);
     // The fixture gives what the test is about: a tie between two languages, and files with none.
     expect(expected.filter((row) => row.files === 2).map((row) => row.language)).toEqual(["JSON", "Markdown"]);
     expect(expected.at(-1)).toEqual({ language: null, files: 1 });
-    expect(languageCountsNative(dbFile, BASE_LAYER)).toEqual(expected);
   });
 
   test("an unknown layer has no counts, as in TypeScript", () => {
-    expect(languageCountsNative(dbFile, "no-such-layer")).toEqual([]);
-    expect(typeScriptCounts("no-such-layer")).toEqual([]);
+    expect(expectNativeParity(dbFile, "no-such-layer", languageCountsNative, languageCounts)).toEqual([]);
   });
 
   test("reads graph.db without writing to it", () => {
