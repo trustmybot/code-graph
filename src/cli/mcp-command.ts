@@ -1,8 +1,12 @@
 // `code-graph mcp`: serves the repo's code graph to an agent host as read-only MCP tools over
 // stdio, until the host closes stdin. stdout carries the protocol alone.
-import { serveTools } from "../mcp/index.ts";
+import { serveTools, type ToolGroup, type ToolName, TOOLS } from "../mcp/index.ts";
 import { repoTop } from "../read/index.ts";
 import { COMMON_USAGE, type Io, parseCommand, PROGRAM, UsageError } from "./io.ts";
+
+/** A tool's group, for the read command that answers as that tool: the only file of cli/ that imports mcp/ hands it on. */
+export const toolGroupOf = (tool: ToolName): ToolGroup => TOOLS[tool].group;
+export type { ToolGroup, ToolName };
 
 export const MCP_USAGE = `Usage: ${PROGRAM} mcp [--repo <dir>]
   Serve the repo's code graph as MCP tools over stdio, for an agent host such as an MCP client.

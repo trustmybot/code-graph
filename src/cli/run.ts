@@ -2,8 +2,7 @@
 // 0 on success, 1 on a failure it explains, 2 on a usage error.
 import { indexCommand, INDEX_USAGE } from "./index-command.ts";
 import { type Io, PROGRAM, UsageError } from "./io.ts";
-import { type ToolGroup, type ToolName, TOOLS } from "../mcp/index.ts";
-import { mcpCommand, MCP_USAGE } from "./mcp-command.ts";
+import { mcpCommand, MCP_USAGE, type ToolGroup, toolGroupOf, type ToolName } from "./mcp-command.ts";
 import { DUPLICATES_USAGE, duplicatesCommand } from "./read-commands.ts";
 import { EDGES_USAGE, edgesCommand, FIND_USAGE, findCommand, MAP_USAGE, mapCommand, SCOPE_USAGE, scopeCommand, STATS_USAGE, statsCommand, SYMBOL_USAGE, symbolCommand } from "./read-commands.ts";
 import { UNRESOLVED_USAGE, unresolvedCommand } from "./read-commands.ts";
@@ -41,7 +40,7 @@ const SECTIONS: { heading: string; section: ToolGroup | "setup" }[] = [
   { heading: "Setup", section: "setup" },
 ];
 
-const sectionOf = (command: Command): ToolGroup | "setup" => (command.tool === "setup" ? "setup" : TOOLS[command.tool].group);
+const sectionOf = (command: Command): ToolGroup | "setup" => (command.tool === "setup" ? "setup" : toolGroupOf(command.tool));
 
 const NAME_WIDTH = Math.max(...Object.keys(COMMANDS).map((name) => name.length));
 
