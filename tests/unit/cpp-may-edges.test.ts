@@ -165,7 +165,38 @@ const FAMILY_CC = lines(
   "void F::outOfLine() { m(); }", //                                    2
 );
 
-const FILES = { "shape.hpp": SHAPE_HPP, "circle.hpp": CIRCLE_HPP, "circle.cc": CIRCLE_CC, "square.hpp": SQUARE_HPP, "use.cc": USE_CC, "family.hpp": FAMILY_HPP, "family.cc": FAMILY_CC };
+// Calls on their own object in members of class templates: TK derives from the instance TF<int> and
+// CI from CB<CI> (the CRTP pattern), each overriding D's m; TK2 overrides it again below TK.
+const TEMPLATES_HPP = lines(
+  "#pragma once", //                                                    1
+  '#include "family.hpp"', //                                           2
+  "template <class T> class TF : public D {", //                        3
+  " public:", //                                                        4
+  "  void run() { m(); }", //                                           5
+  "  void viaThis() { this->m(); }", //                                 6
+  "};", //                                                              7
+  "class TK : public TF<int> {", //                                     8
+  " public:", //                                                        9
+  "  void m() override {}", //                                          10
+  "};", //                                                              11
+  "class TK2 : public TK {", //                                         12
+  " public:", //                                                        13
+  "  void m() override {}", //                                          14
+  "};", //                                                              15
+  "template <class Derived> class CB : public D {", //                  16
+  " public:", //                                                        17
+  "  void go() { m(); }", //                                            18
+  "  void viaThis() { this->m(); }", //                                 19
+  "};", //                                                              20
+  "class CI : public CB<CI> {", //                                      21
+  " public:", //                                                        22
+  "  void m() override {}", //                                          23
+  "};", //                                                              24
+);
+
+const TEMPLATES_CC = lines('#include "templates.hpp"');
+
+const FILES = { "shape.hpp": SHAPE_HPP, "circle.hpp": CIRCLE_HPP, "circle.cc": CIRCLE_CC, "square.hpp": SQUARE_HPP, "use.cc": USE_CC, "family.hpp": FAMILY_HPP, "family.cc": FAMILY_CC, "templates.hpp": TEMPLATES_HPP, "templates.cc": TEMPLATES_CC };
 
 type CallRow = { src: string; line: number; dst: string | null; call_state: string };
 type MayRow = { src: string; line: number; dst: string; rule: string; candidates: number };
@@ -185,7 +216,7 @@ describe.skipIf(!HAS_CLANGD && !CLANGD_REQUIRED)("C++ may edges by virtual dispa
     project = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-cpp-may-")));
     git(project, "init", "-q", "-b", "main");
     const entry = (file: string) => ({ directory: path.join(project, "build"), command: `c++ -std=c++17 -c ${path.join(project, file)} -o ${file}.o`, file: path.join(project, file) });
-    const all: Record<string, string> = { ".gitignore": ".code-graph/\nbuild/\n", ...FILES, "build/compile_commands.json": JSON.stringify([entry("circle.cc"), entry("use.cc"), entry("family.cc")]) };
+    const all: Record<string, string> = { ".gitignore": ".code-graph/\nbuild/\n", ...FILES, "build/compile_commands.json": JSON.stringify([entry("circle.cc"), entry("use.cc"), entry("family.cc"), entry("templates.cc")]) };
     for (const [file, text] of Object.entries(all)) {
       mkdirSync(path.dirname(path.join(project, file)), { recursive: true });
       writeFileSync(path.join(project, file), text);
@@ -255,6 +286,23 @@ describe.skipIf(!HAS_CLANGD && !CLANGD_REQUIRED)("C++ may edges by virtual dispa
   test("a bare call in a member of H keeps the override in H's subclass K, and not G's", () => {
     expect(callIn("H.go")).toMatchObject({ dst: "family.hpp:D.m", call_state: "resolved" });
     expect(mayIn("H.go")).toEqual(["family.hpp:K.m"]);
+  });
+
+  test("a bare call in a member of a class template keeps the overrides in classes derived from an instance of it, at any depth, and not G's", () => {
+    expect(callIn("TF.run")).toMatchObject({ dst: "family.hpp:D.m", call_state: "resolved" });
+    expect(mayIn("TF.run")).toEqual(["templates.hpp:TK.m", "templates.hpp:TK2.m"]);
+  });
+
+  test("in the CRTP pattern, a bare call in a member of CB<Derived> keeps the override in CI, derived from CB<CI>", () => {
+    expect(callIn("CB.go")).toMatchObject({ dst: "family.hpp:D.m", call_state: "resolved" });
+    expect(mayIn("CB.go")).toEqual(["templates.hpp:CI.m"]);
+  });
+
+  test("`this->m()` in a member of a class template gets the same may edges as a bare `m()` there", () => {
+    expect(callIn("TF.viaThis")).toMatchObject({ dst: "family.hpp:D.m", call_state: "resolved" });
+    expect(mayIn("TF.viaThis")).toEqual(mayIn("TF.run"));
+    expect(callIn("CB.viaThis")).toMatchObject({ dst: "family.hpp:D.m", call_state: "resolved" });
+    expect(mayIn("CB.viaThis")).toEqual(mayIn("CB.go"));
   });
 
   test("a qualified call, a non-virtual call and a call of a virtual function nothing overrides get no may edge; nor does a class not derived from the receiver's", () => {

@@ -485,6 +485,8 @@ const atStart = (loc: Location): At => ({ textDocument: { uri: loc.uri }, positi
 const placeKey = (loc: Location): string => `${loc.uri}:${loc.range.start.line}:${loc.range.start.character}`;
 /** clangd's data of a type hierarchy item: the class's symbol id and its parents', each with its own. */
 type ClassData = { symbolID?: string; parents?: readonly ClassData[] };
+/** A class as clangd's type hierarchy gives it; clangd takes the item back to answer its subtypes. */
+type ClassItem = { data?: ClassData };
 
 /**
  * clangd's answers about virtual dispatch, each asked once: the overriders of a declaration
@@ -496,7 +498,8 @@ class Dispatch {
   private readonly overriders = new Map<string, Promise<Location[]>>();
   private readonly direct = new Map<string, Promise<Location[]>>();
   private readonly lines = new Map<string, Promise<ReadonlySet<string> | null>>();
-  private readonly classes = new Map<string, Promise<string | null>>();
+  private readonly classes = new Map<string, Promise<ClassItem | null>>();
+  private readonly subclasses = new Map<string, Promise<ReadonlySet<string>>>();
 
   constructor(private readonly conn: Connection) {}
 
@@ -545,23 +548,53 @@ class Dispatch {
     });
   }
 
-  /** The class of the receiver whose last character is at `where`, the class its static type names (unwrapping a pointer or a reference), by clangd's symbol id; null when clangd gives none. */
-  async classAt(where: At): Promise<string | null> {
+  /** The class of the receiver whose last character is at `where`, the class its static type names (unwrapping a pointer or a reference); null when clangd gives none. */
+  async classAt(where: At): Promise<ClassItem | null> {
     const types = await this.conn.request<Location[] | null>("textDocument/typeDefinition", where).catch(() => null);
     if (types?.length !== 1) return null;
     return this.classNamedAt(atStart(types[0]!));
   }
 
   /**
-   * The class clangd's type hierarchy gives at `where`, by its symbol id: the class a class's name
-   * names, or the class of the method a method's name names; null when clangd gives none, as at a
-   * free function.
+   * The class clangd's type hierarchy gives at `where`: the class a class's name names, or the class
+   * of the method a method's name names; null when clangd gives none, as at a free function.
    */
-  classNamedAt(where: At): Promise<string | null> {
+  classNamedAt(where: At): Promise<ClassItem | null> {
     return Dispatch.once(this.classes, `${where.textDocument.uri}:${where.position.line}:${where.position.character}`, async () => {
-      const items = await this.conn.request<{ data?: ClassData }[] | null>("textDocument/prepareTypeHierarchy", where).catch(() => null);
-      return items?.length === 1 ? (items[0]!.data?.symbolID ?? null) : null;
+      const items = await this.conn.request<ClassItem[] | null>("textDocument/prepareTypeHierarchy", where).catch(() => null);
+      return items?.length === 1 && items[0]!.data?.symbolID !== undefined ? items[0]! : null;
     });
+  }
+
+  /**
+   * The symbol ids of the classes below `item`, at any depth, by clangd's subtypes. A class derived
+   * from an instance of a class template, as `class K : public T<int>`, lists the instance among the
+   * classes above it, by an id of the instance's own, yet clangd's subtypes of the template name K.
+   */
+  below(item: ClassItem): Promise<ReadonlySet<string>> {
+    return Dispatch.once(this.subclasses, item.data!.symbolID!, async () => {
+      const ids = new Set<string>();
+      let level: ClassItem[] = [item];
+      while (level.length > 0) {
+        const next = await Promise.all(level.map((i) => this.conn.request<ClassItem[] | null>("typeHierarchy/subtypes", { item: i }).catch(() => null)));
+        level = next.flat().filter((i): i is ClassItem => i !== null && i.data?.symbolID !== undefined && !ids.has(i.data.symbolID));
+        for (const i of level) ids.add(i.data!.symbolID!);
+      }
+      return ids;
+    });
+  }
+
+  /**
+   * Whether the method at `loc` is a member of `receiver` or of a class below it: by the classes
+   * above the method's own, or, when they do not name the receiver, as when the receiver is a class
+   * template and the method's class derives from an instance of it, by the receiver's subtypes.
+   */
+  async isAtOrBelow(loc: Location, receiver: ClassItem): Promise<boolean> {
+    const line = await this.lineOf(loc);
+    if (line === null) return false;
+    if (line.has(receiver.data!.symbolID!)) return true;
+    const below = await this.below(receiver);
+    return [...line].some((id) => below.has(id));
   }
 }
 
@@ -572,7 +605,7 @@ class Dispatch {
  * the function it names, at any depth, in a class below the receiver's static class. On its own
  * object, the receiver's static class is the class of the member function the call is written in,
  * when clangd gives none at the receiver; with no receiver's class known, below the function's own
- * class. None for a call qualified by a class, nor
+ * class. Below a class template is any class derived from an instance of it. None for a call qualified by a class, nor
  * for one on its own object, `m()` or `this->m()`, inside a constructor or a destructor, which bind
  * statically (C++ [class.virtual] p16, [class.cdtor] p4). A non-virtual or `final` function has no
  * overriders. Each overrider is a node by place as the must edge's target is; the must edge's node
@@ -607,7 +640,7 @@ async function overridesOf(
   const must = "nodes" in answer ? answer.nodes[0] : -1;
   const found = new Set<number>();
   for (const loc of overriders) {
-    if (below !== null && !(await dispatch.lineOf(loc))?.has(below)) continue;
+    if (below !== null && !(await dispatch.isAtOrBelow(loc, below))) continue;
     const file = repoPath(root, loc.uri);
     const node = file === null ? null : nodeAt(nodes, file, symbol.name, loc.range.start.line + 1);
     if (node !== null && node !== must) found.add(node);
