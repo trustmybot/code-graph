@@ -4,7 +4,7 @@
 // cargo is looked for on PATH, then in $CARGO_HOME/bin, then in ~/.cargo/bin: tmb's check runner
 // has no ~/.cargo/bin on its PATH. scripts/test-rust.ts finds it the same way, through findCargo.
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync } from "node:fs";
+import { copyFileSync, existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { nativeAddonPath } from "../src/native/index.ts";
@@ -21,9 +21,27 @@ export function findCargo(env: Record<string, string | undefined> = process.env,
   ];
   for (const dir of places) {
     const cargo = path.join(dir, "cargo");
-    if (existsSync(cargo)) return cargo;
+    if (statSync(cargo, { throwIfNoEntry: false })?.isFile()) return cargo;
   }
   throw new Error("cargo was not found on PATH, in $CARGO_HOME/bin or in ~/.cargo/bin; install Rust with rustup (https://rustup.rs) and run again");
+}
+
+/** The files the addon is built from: every file under core/src, and the workspace's Cargo.toml and Cargo.lock. */
+function addonSources(workspace: string): string[] {
+  const sources = path.join(workspace, "core", "src");
+  const files = existsSync(sources)
+    ? readdirSync(sources, { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) => path.join(entry.parentPath, entry.name))
+    : [];
+  return [...files, path.join(workspace, "Cargo.toml"), path.join(workspace, "Cargo.lock")];
+}
+
+/** Whether the addon must be built: it is missing, or older than a file it is built from. */
+export function nativeAddonIsStale(addon: string = nativeAddonPath(), workspace: string = RUST_WORKSPACE): boolean {
+  const built = statSync(addon, { throwIfNoEntry: false });
+  if (!built) return true;
+  return addonSources(workspace).some((file) => (statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0) > built.mtimeMs);
 }
 
 /** Finds cargo, or prints why not and exits 1. */

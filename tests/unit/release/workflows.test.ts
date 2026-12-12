@@ -7,7 +7,7 @@ import { REPO_ROOT } from "../../lib/paths.ts";
 // Every test file sets this: bun's 5s fails slow tests on a busy machine.
 setDefaultTimeout(30_000);
 
-type Step = { uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, string> };
+type Step = { uses?: string; run?: string; "working-directory"?: string; with?: Record<string, unknown>; env?: Record<string, string> };
 type Job = { needs?: string | string[]; if?: string; permissions?: Record<string, string>; steps: Step[]; env?: Record<string, string> };
 type Workflow = { on: Record<string, unknown>; permissions?: Record<string, string>; jobs: Record<string, Job> };
 
@@ -15,6 +15,15 @@ const WORKFLOWS = path.join(REPO_ROOT, ".github", "workflows");
 const text = (name: string): string => readFileSync(path.join(WORKFLOWS, name), "utf8");
 const parse = (name: string): Workflow => Bun.YAML.parse(text(name)) as Workflow;
 const runs = (job: Job): string[] => job.steps.map((step) => step.run ?? "").filter((run) => run !== "");
+
+/** The command that installs rust/rust-toolchain.toml's pin with the runner's own rustup. */
+const INSTALL_RUST = "rustup show active-toolchain || rustup toolchain install";
+
+/** The index of the job's step that installs the pinned Rust toolchain from rust/, -1 when it has none. */
+const rustInstall = (job: Job): number => job.steps.findIndex((step) => step.run === INSTALL_RUST && step["working-directory"] === "rust");
+
+/** The index of the job's first step that runs `command`. */
+const stepRunning = (job: Job, command: string): number => job.steps.findIndex((step) => step.run === command);
 
 /** The pinned Bun version of every setup-bun step in a workflow. */
 function bunVersions(workflow: Workflow): unknown[] {
@@ -35,15 +44,32 @@ describe("ci.yml", () => {
     expect(Object.keys(ci.jobs)).toEqual(["test", "native"]);
   });
 
-  test("the native job checks, builds and tests the Rust addon on Linux and macOS with the pinned toolchain", () => {
+  test("uses only GitHub-owned actions and oven-sh/setup-bun, the ones the repo's Actions policy allows", () => {
+    const actions = Object.values(ci.jobs).flatMap((job) => job.steps.flatMap((step) => (step.uses ? [step.uses] : [])));
+    expect(actions.length).toBeGreaterThan(0);
+    for (const action of actions) expect(action).toMatch(/^(actions\/|github\/|oven-sh\/setup-bun@)/);
+  });
+
+  test("rust/rust-toolchain.toml pins Rust 1.100.1 with clippy and rustfmt", () => {
+    const pin = Bun.TOML.parse(readFileSync(path.join(REPO_ROOT, "rust", "rust-toolchain.toml"), "utf8")) as {
+      toolchain: { channel: string; components: string[] };
+    };
+    expect(pin.toolchain.channel).toBe("1.100.1");
+    expect(pin.toolchain.components).toEqual(expect.arrayContaining(["clippy", "rustfmt"]));
+  });
+
+  test("the native job installs the pinned toolchain, then checks, builds and tests the Rust addon on Linux and macOS", () => {
     const native = ci.jobs.native as Job & { strategy?: { matrix?: { os?: string[] } } };
     expect(native.strategy?.matrix?.os).toEqual(["ubuntu-latest", "macos-latest"]);
-    const toolchain = native.steps.find((step) => step.uses?.startsWith("dtolnay/rust-toolchain@"));
-    expect(toolchain?.with).toEqual({ toolchain: "1.100.1", components: "clippy, rustfmt" });
-    const commands = runs(native);
-    const order = ["bun run test:rust", "bun run build:native", "bun test tests/unit/native"].map((command) => commands.indexOf(command));
+    const order = [rustInstall(native), ...["bun run test:rust", "bun run build:native", "bun test tests/unit/native"].map((command) => stepRunning(native, command))];
     expect(order.every((index) => index >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+
+  test("the test job installs the pinned toolchain before bun test, which builds the addon", () => {
+    const job = ci.jobs.test!;
+    expect(rustInstall(job)).toBeGreaterThanOrEqual(0);
+    expect(rustInstall(job)).toBeLessThan(stepRunning(job, "bun test"));
   });
 
   test("the test job installs from the lockfile, typechecks, lints the boundaries, runs the tests and checks the links, in that order", () => {

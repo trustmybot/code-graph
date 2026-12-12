@@ -37,6 +37,12 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+      # bun test includes tests/unit/native, which builds the Rust addon first.
+      # The toolchain rust/rust-toolchain.toml pins, installed with the runner's own rustup: the
+      # repo's Actions policy allows only GitHub-owned actions and oven-sh/setup-bun.
+      - name: Install the pinned Rust toolchain
+        working-directory: rust
+        run: rustup show active-toolchain || rustup toolchain install
       - run: bun test
         env:
           CODE_GRAPH_PINNED_HONO: ${{ runner.temp }}/pinned/hono
@@ -56,11 +62,11 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4"
-      # The version rust/rust-toolchain.toml pins.
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
-          components: clippy, rustfmt
+      # The toolchain rust/rust-toolchain.toml pins, installed with the runner's own rustup: the
+      # repo's Actions policy allows only GitHub-owned actions and oven-sh/setup-bun.
+      - name: Install the pinned Rust toolchain
+        working-directory: rust
+        run: rustup show active-toolchain || rustup toolchain install
       - run: bun install --frozen-lockfile
       - run: bun run test:rust
       - run: bun run build:native

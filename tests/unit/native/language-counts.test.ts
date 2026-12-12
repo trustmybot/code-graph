@@ -1,17 +1,17 @@
 // The boundary between the halves (docs/RUST_MIGRATION.md, "Step 1: the read side"): the Rust
 // addon, loaded by Bun through src/native, answers languageCounts exactly as the TypeScript lookup
 // does on a graph today's code built, and reads graph.db without writing to it. The addon is
-// built first when it is missing: `bun test` runs before `bun run build:native` at a task's close.
+// built first when it is missing or older than its Rust sources: `bun test` runs before `bun run build:native` at a task's close.
 // Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { BASE_LAYER, openGraphDb } from "../../../src/database/db.ts";
 import { languageCounts } from "../../../src/knowledge/index.ts";
-import { languageCountsNative, nativeAddonPath } from "../../../src/native/index.ts";
-import { findCargo } from "../../../scripts/build-native.ts";
+import { languageCountsNative } from "../../../src/native/index.ts";
+import { findCargo, nativeAddonIsStale } from "../../../scripts/build-native.ts";
 import { git } from "../../lib/git.ts";
 import { graphDbPath, indexProject, openProjectStore, writeSetting } from "../../lib/workspace.ts";
 import type { Actor, Store } from "../../lib/workspace.ts";
@@ -40,7 +40,7 @@ const FILES: Record<string, string> = {
 };
 
 beforeAll(async () => {
-  if (!existsSync(nativeAddonPath())) {
+  if (nativeAddonIsStale()) {
     const build = Bun.spawnSync(["bun", path.join(ROOT, "scripts", "build-native.ts")], { cwd: ROOT, stdout: "inherit", stderr: "inherit" });
     if (build.exitCode !== 0) throw new Error(`bun run build:native failed with exit code ${build.exitCode}`);
   }
@@ -136,9 +136,71 @@ describe("finding cargo", () => {
     expect(findCargo({ PATH: at("empty") }, at("home"))).toBe(path.join(at("home/.cargo/bin"), "cargo"));
   });
 
+  test("a directory named cargo is not cargo: the search goes on to the next place", () => {
+    mkdirSync(path.join(at("dir-on-path"), "cargo"), { recursive: true });
+    expect(findCargo({ PATH: at("dir-on-path"), CARGO_HOME: at("cargo-home") }, at("home"))).toBe(path.join(at("cargo-home/bin"), "cargo"));
+    expect(() => findCargo({ PATH: at("dir-on-path") }, at("empty"))).toThrow("cargo was not found");
+  });
+
   test("none has it: the error names the three places", () => {
     expect(() => findCargo({ PATH: at("empty"), CARGO_HOME: at("empty") }, at("empty"))).toThrow(
       "cargo was not found on PATH, in $CARGO_HOME/bin or in ~/.cargo/bin",
     );
+  });
+});
+
+describe("whether the addon must be built", () => {
+  let workspace: string;
+  let addon: string;
+  const OLD = new Date("2026-01-01T00:00:00Z");
+  const NEW = new Date("2026-06-01T00:00:00Z");
+
+  beforeAll(() => {
+    workspace = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-stale-")));
+    addon = path.join(workspace, "code-graph.node");
+  });
+
+  afterAll(() => rmSync(workspace, { recursive: true, force: true }));
+
+  /** A workspace whose sources are all OLD, with an addon built at `builtAt`, or none. */
+  function setUp(builtAt: Date | null): void {
+    rmSync(workspace, { recursive: true, force: true });
+    for (const file of ["core/src/lib.rs", "core/src/nested/graph.rs", "Cargo.toml", "Cargo.lock"]) {
+      const full = path.join(workspace, file);
+      mkdirSync(path.dirname(full), { recursive: true });
+      writeFileSync(full, "");
+      utimesSync(full, OLD, OLD);
+    }
+    if (builtAt) {
+      writeFileSync(addon, "");
+      utimesSync(addon, builtAt, builtAt);
+    }
+  }
+
+  test("a missing addon is built", () => {
+    setUp(null);
+    expect(nativeAddonIsStale(addon, workspace)).toBe(true);
+  });
+
+  test("an addon newer than every source is not rebuilt", () => {
+    setUp(NEW);
+    expect(nativeAddonIsStale(addon, workspace)).toBe(false);
+  });
+
+  for (const file of ["core/src/lib.rs", "core/src/nested/graph.rs", "Cargo.toml", "Cargo.lock"]) {
+    test(`an addon older than ${file} is rebuilt`, () => {
+      setUp(new Date("2026-03-01T00:00:00Z"));
+      utimesSync(path.join(workspace, file), NEW, NEW);
+      expect(nativeAddonIsStale(addon, workspace)).toBe(true);
+    });
+  }
+
+  test("a file outside the sources, such as the target folder, does not make it stale", () => {
+    setUp(new Date("2026-03-01T00:00:00Z"));
+    const target = path.join(workspace, "target", "release", "lib.so");
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(target, "");
+    utimesSync(target, NEW, NEW);
+    expect(nativeAddonIsStale(addon, workspace)).toBe(false);
   });
 });
