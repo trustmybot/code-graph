@@ -252,7 +252,8 @@ describe("a method's own class object: cls, self.__class__ and type(self)", () =
         "        return Masked", // 15
       ),
     });
-    expect(callAt(db, "pkg/masked.py", "__class__", 6)).toMatchObject({ target: null, more: [], may: [] });
+    // `object.__class__` keeps its answer: external, with the override rule's may edge to `Proxy.__class__` and none to an `__init__`.
+    expect(callAt(db, "pkg/masked.py", "__class__", 6)).toEqual({ state: "external", target: null, more: [], may: ["Proxy.__class__"] });
     expect(callAt(db, "pkg/masked.py", "type(self)", 9)).toMatchObject({ target: null, more: [], may: [] });
     db.close();
   });
