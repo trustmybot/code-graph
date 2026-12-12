@@ -178,3 +178,38 @@ export function listConceptsNative(dbFile: string, query?: string): Concept[] {
 export function getConceptNative(dbFile: string, idOrName: string): Concept | null {
   return knowledgeAddon().getConcept(dbFile, idOrName);
 }
+
+// The audits' lookups: their addon methods are typed here, apart from NativeAddon, so lookups added
+// beside them merge without touching the same lines.
+type AuditsAddon = {
+  duplicates(dbFile: string, layer: string, options?: import("../audits/duplicates.ts").DuplicatesOptions): import("../audits/duplicates.ts").DuplicatesResult;
+  areaEdges(dbFile: string, layer: string, options?: import("../audits/area-edges.ts").AreaEdgesOptions): import("../audits/area-edges.ts").AreaEdges;
+};
+
+const auditsAddon = (): NativeAddon & AuditsAddon => loadAddon() as NativeAddon & AuditsAddon;
+
+/**
+ * Groups of named symbols in `layer` of graph.db at `dbFile`, opened read-only, that look like copies:
+ * the Rust twin of `duplicates`. An unknown kind or area throws in the words of UnknownKindError and
+ * UnknownAreaError.
+ */
+export function duplicatesNative(
+  dbFile: string,
+  layer: string,
+  options: import("../audits/duplicates.ts").DuplicatesOptions = {},
+): import("../audits/duplicates.ts").DuplicatesResult {
+  return auditsAddon().duplicates(dbFile, layer, options);
+}
+
+/**
+ * The resolved calls and imports in `layer` of graph.db at `dbFile`, opened read-only, from one area
+ * into another: the Rust twin of `areaEdges`. An unknown area throws in the words of UnknownAreaError,
+ * a limit or offset out of range in the words of its RangeError.
+ */
+export function areaEdgesNative(
+  dbFile: string,
+  layer: string,
+  options: import("../audits/area-edges.ts").AreaEdgesOptions = {},
+): import("../audits/area-edges.ts").AreaEdges {
+  return auditsAddon().areaEdges(dbFile, layer, options);
+}
