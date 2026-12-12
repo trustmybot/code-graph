@@ -30,6 +30,20 @@ pub struct Area {
     builtin: bool,
 }
 
+impl Area {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// The refusal of an area the graph lacks, in the words of `UnknownAreaError`.
+pub fn unknown_area_message(name: &str, known: &[&str]) -> String {
+    format!(
+        "no area {name} in the code graph; the areas are {}",
+        known.join(", ")
+    )
+}
+
 /// Every area, as `listAreas` lists them: the built-in one first, then by name.
 pub fn list_areas(db: &Connection) -> rusqlite::Result<Vec<Area>> {
     let mut statement = db.prepare(
@@ -393,9 +407,8 @@ impl AreaFilter {
         let with_children = |name: &str| -> Result<Vec<&Area>, AreaFilterError> {
             let Some(named) = areas.iter().find(|a| a.name == name) else {
                 let known: Vec<&str> = areas.iter().map(|a| a.name.as_str()).collect();
-                return Err(AreaFilterError::UnknownArea(format!(
-                    "no area {name} in the code graph; the areas are {}",
-                    known.join(", ")
+                return Err(AreaFilterError::UnknownArea(unknown_area_message(
+                    name, &known,
                 )));
             };
             Ok(std::iter::once(named)
