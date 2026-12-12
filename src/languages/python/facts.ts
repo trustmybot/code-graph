@@ -194,6 +194,8 @@ export interface Types {
 export interface NameBindings {
   /** A declaration by its file and where it starts, so a binding the syntax shows and the declaration pyright gives for it are one. */
   declKey(d: Declaration): string;
+  /** A set of declarations as one key, whatever their order: how a base class outside the repo is named in a class's order. */
+  declsKey(decls: readonly Declaration[]): string;
   /** A name's declaration, as pyright's declarations give one. */
   declOf(uri: Uri, name: ParseNode): Declaration;
   /** The bindings of a called value or an alias step: of each scope pyright's declarations live in, and, for a name, of the scope its use is looked up in. */
@@ -572,7 +574,7 @@ export function pythonFacts({ part, program, root, services, commitFiles, envRel
               parents.push(parent.index);
               bases?.push(parent.index);
             } else if (decls.length > 0 && decls.every((d) => !inRepo(d.uri))) {
-              const key = decls.map(declKey).sort().join("|");
+              const key = declsKey(decls);
               const type = program.evaluator?.getType(base);
               outsideClasses.set(key, type !== undefined && isInstantiableClass(type) ? type : null);
               bases?.push(key);
@@ -685,6 +687,7 @@ export function pythonFacts({ part, program, root, services, commitFiles, envRel
 
   /** A declaration by its file and where it starts, so a binding the syntax shows and the declaration pyright gives for it are one. */
   const declKey = (d: { uri: Uri; range: Range }): string => `${d.uri.getFilePath()}:${d.range.start.line}:${d.range.start.character}`;
+  const declsKey = (decls: readonly { uri: Uri; range: Range }[]): string => decls.map(declKey).sort().join("|");
   const NO_BINDINGS: Bindings = { decls: [], complete: true };
   const INCOMPLETE: Bindings = { decls: [], complete: false };
   const joined = (each: readonly Bindings[]): Bindings => ({ decls: each.flatMap((b) => b.decls), complete: each.every((b) => b.complete) });
@@ -1285,6 +1288,7 @@ export function pythonFacts({ part, program, root, services, commitFiles, envRel
     },
     calledInstanceClasses,
     declKey,
+    declsKey,
     declOf,
     syntaxBindings,
     lookedUpBindings,

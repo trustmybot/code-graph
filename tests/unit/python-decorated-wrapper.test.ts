@@ -531,3 +531,60 @@ describe("a call of a decorated def gains the named symbol around the wrapper it
     expect(rows.filter((r) => r.nested === 1 && (r.file === "pkg/app.py" || r.call_state === null))).toEqual([]);
   });
 });
+
+describe("a bare decorator that may fall off its end is no pass-through", () => {
+  // `def falls(f): if x: return f; f.tag = 1` gives None on the path with no `return`, so after
+  // `@falls` the name may hold None, not the def below: it passes nothing on to the wrapper under
+  // it. Every `return` giving the parameter is not enough; the body must end in a `return`.
+  const files = {
+    "pkg/__init__.py": "",
+    "pkg/app.py": lines(
+      "import functools",
+      "",
+      "x = 1",
+      "",
+      "",
+      "def falls(f):",
+      "    if x:",
+      "        return f",
+      "    f.tag = 1",
+      "",
+      "",
+      "def passes(f):",
+      "    if x:",
+      "        return f",
+      "    return f",
+      "",
+      "",
+      "def wrapping(fn):",
+      "    @functools.wraps(fn)",
+      "    def wrapper(*a, **k):",
+      "        return fn(*a, **k)",
+      "",
+      "    return wrapper",
+      "",
+      "",
+      "@falls",
+      "@wrapping",
+      "def falls_over_wrapping():",
+      "    return 0",
+      "",
+      "",
+      "@passes",
+      "@wrapping",
+      "def passes_over_wrapping():",
+      "    return 0",
+      "",
+      "",
+      "def main():",
+      "    falls_over_wrapping()  # falls",
+      "    passes_over_wrapping()  # passes",
+    ),
+  };
+  test("only a decorator whose every path returns its parameter is read through", async () => {
+    const rows = await typeBased(files);
+    const at = (name: string, needle: string) => reached(rows, files, "pkg/app.py", name, needle);
+    expect(at("falls_over_wrapping", "# falls")).toEqual(["pkg/app.py:falls_over_wrapping"]);
+    expect(at("passes_over_wrapping", "# passes")).toEqual(["pkg/app.py:passes_over_wrapping", "pkg/app.py:wrapping"]);
+  });
+});

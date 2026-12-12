@@ -75,7 +75,7 @@ const outsideOverridesOf = (ctx: RuleContext, file: string, receiver: ParseNode,
   const at = lastNameAt(receiver);
   const typed = at === null ? [] : facts.declarationsAt(file, at, "type");
   if (typed.length === 0 || typed.some((d) => facts.inRepo(d.uri)) || !typed.every(facts.isClassDeclaration)) return [];
-  const outside = typed.map(facts.declKey).sort().join("|");
+  const outside = facts.declsKey(typed);
   const candidates = new Set<number>();
   for (const [cls, own] of facts.classesOfRepo()) {
     const methods = own.methods.get(name);
