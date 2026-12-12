@@ -14,8 +14,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Actor } from "../../../src/actor.ts";
 import { runCli } from "../../../src/cli/run.ts";
-import { BASE_LAYER, graphDbPath, layerNoteText, layerRow, openGraphDb, parseAnchor, upsertArea, upsertConcept } from "../../../src/index.ts";
-import { createServer, SERVER_NAME, SERVER_VERSION } from "../../../src/mcp/index.ts";
+import { BASE_LAYER, buildLayer, graphDbPath, layerNoteText, layerRow, openGraphDb, parseAnchor, upsertArea, upsertConcept } from "../../../src/index.ts";
+import { createServer, GraphSession, SERVER_NAME, SERVER_VERSION, TOOL_GROUP_KEY, TOOL_GROUPS, TOOLS } from "../../../src/mcp/index.ts";
 import { restoreEnv, setEnv } from "../../lib/env.ts";
 import { commitFiles, gitRepo } from "../../lib/project.ts";
 
@@ -31,8 +31,30 @@ const SHOP = {
   "README.md": "# shop\n\nA small shop.\n",
 };
 
-const BASE_TOOLS = ["code_graph_map", "code_graph_find", "code_graph_symbol", "code_graph_scope", "code_graph_stats", "code_graph_unresolved", "code_graph_duplicates", "code_graph_dead"];
-const ALL_TOOLS = [...BASE_TOOLS, "code_graph_area_list", "code_graph_edges", "code_graph_concept_list"];
+// Listed by group: planning, coding, then debugging and review.
+const BASE_TOOLS = ["code_graph_map", "code_graph_find", "code_graph_scope", "code_graph_stats", "code_graph_impact", "code_graph_tests_for", "code_graph_symbol", "code_graph_duplicates", "code_graph_unresolved", "code_graph_dead", "code_graph_path"];
+const ALL_TOOLS = [
+  "code_graph_map",
+  "code_graph_find",
+  "code_graph_scope",
+  "code_graph_stats",
+  "code_graph_impact",
+  "code_graph_tests_for",
+  "code_graph_area_list",
+  "code_graph_concept_list",
+  "code_graph_symbol",
+  "code_graph_duplicates",
+  "code_graph_edges",
+  "code_graph_unresolved",
+  "code_graph_dead",
+  "code_graph_path",
+];
+const GROUPS: Record<string, string[]> = {
+  planning: ["code_graph_map", "code_graph_find", "code_graph_scope", "code_graph_stats", "code_graph_area_list", "code_graph_concept_list", "code_graph_impact", "code_graph_tests_for"],
+  coding: ["code_graph_symbol", "code_graph_edges", "code_graph_duplicates"],
+  "debugging-review": ["code_graph_path", "code_graph_unresolved", "code_graph_dead"],
+};
+const LEADS: Record<string, string> = { planning: "code_graph_scope", coding: "code_graph_symbol", "debugging-review": "code_graph_path" };
 const TMB_ONLY_FIELDS = ["task_id", "feature", "role", "repo"];
 const ACTOR: Actor = { kind: "human" };
 
@@ -150,6 +172,40 @@ describe("the tool list", () => {
     const badArea = await call(client, "code_graph_area_list", { unplaced: -1 });
     expect(badArea.isError).toBe(true);
     expect(texts(badArea)[0]).toBe("unplaced must be an integer from 0 to 1000, got -1");
+    await client.close();
+  });
+
+  test("tags every tool with its group in _meta, orders them by group, and points each tool to its group's lead", async () => {
+    expect(TOOL_GROUP_KEY).toBe("trustmybot/group");
+    expect([...TOOL_GROUPS]).toEqual(["planning", "coding", "debugging-review"]);
+    // Every tool there is, listed or not, is in exactly one group, and no tool was renamed.
+    expect(Object.keys(TOOLS).sort()).toEqual(Object.values(GROUPS).flat().sort());
+    for (const [name, tool] of Object.entries(TOOLS)) expect(GROUPS[tool.group]).toContain(name);
+
+    const repo = path.join(scratch, "shop");
+    const commit = gitRepo(repo, SHOP);
+    await index(repo);
+    const db = openGraphDb(repo);
+    try {
+      upsertArea(db, ACTOR, { name: "billing", purpose: "Prices and tax.", include: ["src/shop.ts"], exclude: [] }, commit);
+      upsertConcept(db, ACTOR, { name: "checkout total", kind: "flow", body: "checkout sums the prices.", anchors: ["src/shop.ts#total"].map(parseAnchor) }, { repoDir: repo, commit });
+    } finally {
+      db.close();
+    }
+    const client = await connect(repo);
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name)).toEqual(ALL_TOOLS);
+    const groups = tools.map((t) => t._meta?.[TOOL_GROUP_KEY]);
+    for (const [i, tool] of tools.entries()) {
+      const group = groups[i] as string;
+      expect(GROUPS[group]).toContain(tool.name);
+      expect(Object.keys(tool)).not.toContain("group");
+      const lead = LEADS[group]!;
+      if (tool.name === lead) expect(tool.description).not.toContain(lead);
+      else expect(tool.description).toContain(`${lead} `);
+    }
+    const ranks = groups.map((g) => TOOL_GROUPS.indexOf(g as (typeof TOOL_GROUPS)[number]));
+    expect(ranks).toEqual([...ranks].sort((a, b) => a - b));
     await client.close();
   });
 
@@ -457,5 +513,185 @@ describe("code-graph mcp over stdio", () => {
     mkdirSync(outside);
     expect(await runCli(["mcp", "--repo", outside], { out: () => {}, err: (t) => err.push(t), cwd: scratch })).toBe(1);
     expect(err.join("\n")).toBe(`code-graph mcp: ${outside} is in no git repository; the code graph is built from a git commit`);
+  });
+});
+
+describe("a GraphSession a host mounts in its own process", () => {
+  type Hits = { hits: { qualifiedName?: string; path: string }[]; freshness: { commit: string } };
+  type Cards = { cards: { symbol: { qualifiedName: string; path: string } }[] };
+  const TASK_LAYER = "task:levy";
+  /** SHOP with tax renamed to levy: a second commit, built only into TASK_LAYER. */
+  const LEVY = {
+    "src/shop.ts": SHOP["src/shop.ts"].replaceAll("tax(", "levy("),
+    "tests/shop.test.ts": SHOP["tests/shop.test.ts"].replaceAll("tax", "levy"),
+  };
+  const names = (answer: Hits): (string | undefined)[] => answer.hits.map((h) => h.qualifiedName);
+
+  /** The shop repo with its base layer at the first commit and TASK_LAYER at the second, in one graph.db. */
+  async function twoLayers(): Promise<{ repo: string; first: string; second: string }> {
+    const repo = path.join(scratch, "shop");
+    const first = gitRepo(repo, SHOP);
+    await index(repo);
+    const second = commitFiles(repo, LEVY, "levy");
+    const db = openGraphDb(repo);
+    try {
+      await buildLayer(db, repo, second, TASK_LAYER, { strategy: "name-based" });
+    } finally {
+      db.close();
+    }
+    return { repo, first, second };
+  }
+
+  test("given a layer, code_graph_find and code_graph_symbol answer from that layer only", async () => {
+    const { repo, first, second } = await twoLayers();
+    const task = new GraphSession(repo, { layer: TASK_LAYER });
+    const found = json(await task.call("code_graph_find", { query: "levy" })) as Hits;
+    expect(found.hits[0]).toMatchObject({ qualifiedName: "levy", path: "src/shop.ts" });
+    expect(found.freshness.commit).toBe(second);
+    expect(names(json(await task.call("code_graph_find", { query: "tax" })) as Hits)).not.toContain("tax");
+    const card = json(await task.call("code_graph_symbol", { name: "levy" })) as Cards;
+    expect(card.cards.map((c) => c.symbol.qualifiedName)).toEqual(["levy"]);
+    expect((json(await task.call("code_graph_symbol", { name: "tax" })) as Cards).cards).toEqual([]);
+
+    // The same database, base layer: the first commit's names only.
+    const base = new GraphSession(repo);
+    const baseFound = json(await base.call("code_graph_find", { query: "tax" })) as Hits;
+    expect(baseFound.hits[0]).toMatchObject({ qualifiedName: "tax", path: "src/shop.ts" });
+    expect(baseFound.freshness.commit).toBe(first);
+    expect(names(json(await base.call("code_graph_find", { query: "levy" })) as Hits)).not.toContain("levy");
+    expect((json(await base.call("code_graph_symbol", { name: "levy" })) as Cards).cards).toEqual([]);
+    expect((json(await base.call("code_graph_symbol", { name: "tax" })) as Cards).cards.map((c) => c.symbol.qualifiedName)).toEqual(["tax"]);
+  });
+
+  test("given a layer, code_graph_stats counts calls and languages from that layer, not the base", async () => {
+    const repo = path.join(scratch, "one");
+    gitRepo(repo, { "src/one.ts": "export function one(): number {\n  return 1;\n}\n" });
+    await index(repo);
+    const second = commitFiles(repo, { "src/two.py": "def two():\n    return len([1])\n\n\ndef three():\n    return two() + two()\n" }, "python");
+    const db = openGraphDb(repo);
+    try {
+      await buildLayer(db, repo, second, TASK_LAYER, { strategy: "name-based" });
+    } finally {
+      db.close();
+    }
+    const statsText = async (session: GraphSession): Promise<string> => texts(await session.call("code_graph_stats", {}))[0]!;
+    const callsLine = (text: string): string => text.split("\n").find((line) => line.startsWith("calls written:"))!;
+    const languagesLine = (text: string): string => text.split("\n").find((line) => line.startsWith("Languages:"))!;
+
+    const base = await statsText(new GraphSession(repo));
+    expect(callsLine(base)).toStartWith("calls written: 0 ");
+    expect(languagesLine(base)).toBe("Languages: TypeScript 1.");
+
+    const task = await statsText(new GraphSession(repo, { layer: TASK_LAYER }));
+    expect(task).toContain(`Built from ${second}`);
+    expect(callsLine(task)).toStartWith("calls written: 3 ");
+    expect(languagesLine(task)).toContain("Python 1");
+    expect(languagesLine(task)).toContain("TypeScript 1");
+  });
+
+  test("given a layer the graph does not hold, a call is an error that names the layer and the file", async () => {
+    const repo = path.join(scratch, "shop");
+    gitRepo(repo, SHOP);
+    await index(repo);
+    const result = await new GraphSession(repo, { layer: "task:none" }).call("code_graph_find", { query: "tax" });
+    expect(result.isError).toBe(true);
+    expect(texts(result)[0]).toBe(`no layer "task:none" in the code graph at ${graphDbPath(repo)}; name a layer the graph holds`);
+  });
+
+  test("given a database path, it reads that file, not the repo's .code-graph/graph.db", async () => {
+    const repo = path.join(scratch, "shop");
+    gitRepo(repo, SHOP);
+    await index(repo);
+    // Another repo's graph, built where it lives, read for the shop repo.
+    const other = path.join(scratch, "other");
+    const otherCommit = gitRepo(other, { "src/refund.ts": "export function refund(): number {\n  return 0;\n}\n" });
+    await index(other);
+    const file = graphDbPath(other);
+    const before = fileHash(file);
+    const session = new GraphSession(repo, { db: file });
+    const found = json(await session.call("code_graph_find", { query: "refund" })) as Hits;
+    expect(found.hits[0]).toMatchObject({ qualifiedName: "refund", path: "src/refund.ts" });
+    expect(found.freshness.commit).toBe(otherCommit);
+    expect(names(json(await session.call("code_graph_find", { query: "tax" })) as Hits)).not.toContain("tax");
+    expect(session.listTools().map((t) => t.name)).toEqual(BASE_TOOLS);
+    expect(fileHash(file)).toBe(before);
+
+    // A repo with no graph of its own reads the named file just the same.
+    const bare = path.join(scratch, "bare");
+    gitRepo(bare, SHOP);
+    const bareFound = json(await new GraphSession(bare, { db: file }).call("code_graph_find", { query: "refund" })) as Hits;
+    expect(bareFound.hits[0]).toMatchObject({ qualifiedName: "refund" });
+    expect(existsSync(graphDbPath(bare))).toBe(false);
+  });
+
+  test("given a database path where there is none, a call is an error that names the path", async () => {
+    const repo = path.join(scratch, "shop");
+    gitRepo(repo, SHOP);
+    await index(repo);
+    const missing = path.join(scratch, "nowhere", "graph.db");
+    const result = await new GraphSession(repo, { db: missing }).call("code_graph_find", { query: "tax" });
+    expect(result.isError).toBe(true);
+    expect(texts(result)[0]).toStartWith(`no code graph at ${missing}`);
+    expect(existsSync(missing)).toBe(false);
+  });
+
+  test("given an open database and a layer, it answers from them and leaves the database open", async () => {
+    const { repo, second } = await twoLayers();
+    const db = new Database(graphDbPath(repo), { readwrite: true, create: false, strict: true });
+    try {
+      const session = new GraphSession(repo, { db, layer: TASK_LAYER });
+      expect(session.listTools().map((t) => t.name)).toEqual(BASE_TOOLS);
+      const found = json(await session.call("code_graph_find", { query: "levy" })) as Hits;
+      expect(found.hits[0]).toMatchObject({ qualifiedName: "levy" });
+      expect(found.freshness.commit).toBe(second);
+      expect((json(await session.call("code_graph_symbol", { name: "tax" })) as Cards).cards).toEqual([]);
+      // Still open: the host's own query runs after the session's calls.
+      expect(layerRow(db, TASK_LAYER)?.commit_sha).toBe(second);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("a host imports it from @trustmybot/code-graph/mcp, through package.json's exports, and it lists the tools code-graph mcp serves", async () => {
+    const packageJson = JSON.parse(readFileSync(path.join(import.meta.dir, "..", "..", "..", "package.json"), "utf8")) as { name: string; exports: Record<string, string> };
+    expect(packageJson.exports["./mcp"]).toBe("./src/mcp/index.ts");
+    expect(packageJson.exports["."]).toBe("./src/index.ts");
+    // Resolved by the package's own name, as a host that installed it resolves it.
+    const specifier = `${packageJson.name}/mcp`;
+    expect(Bun.resolveSync(specifier, import.meta.dir)).toBe(path.join(import.meta.dir, "..", "..", "..", "src", "mcp", "index.ts"));
+    const hosted = (await import(specifier)) as { GraphSession: typeof GraphSession };
+    expect(typeof hosted.GraphSession).toBe("function");
+    expect(hosted.GraphSession).toBe(GraphSession);
+
+    const repo = path.join(scratch, "shop");
+    gitRepo(repo, SHOP);
+    await index(repo);
+    const session = new hosted.GraphSession(repo);
+    const client = await connect(repo);
+    try {
+      expect(session.listTools()).toEqual((await client.listTools()).tools);
+      expect(session.listTools().map((t) => t.name)).toEqual(BASE_TOOLS);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("with no database or layer given, it lists and answers as code-graph mcp does", async () => {
+    const repo = path.join(scratch, "shop");
+    const first = gitRepo(repo, SHOP);
+    await index(repo);
+    const session = new GraphSession(repo);
+    const client = await connect(repo);
+    try {
+      expect(session.listTools()).toEqual((await client.listTools()).tools);
+      expect(session.listTools().map((t) => t.name)).toEqual(BASE_TOOLS);
+      // A host serving read tools only filters on readOnlyHint: every tool listed carries it.
+      for (const tool of session.listTools()) expect(tool.annotations?.readOnlyHint).toBe(true);
+      const direct = await session.call("code_graph_find", { query: "tax" });
+      expect(direct).toEqual(await call(client, "code_graph_find", { query: "tax" }));
+      expect((json(direct) as Hits).freshness.commit).toBe(first);
+    } finally {
+      await client.close();
+    }
   });
 });

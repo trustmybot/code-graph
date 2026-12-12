@@ -16,7 +16,8 @@
     "code-graph": "src/cli/main.ts"
   },
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./mcp": "./src/mcp/index.ts"
   },
   "files": [
     "src",

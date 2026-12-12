@@ -16,6 +16,9 @@ import type { ToolInput, ToolNode } from "../contract.ts";
 /** The extension of a stub file, which declares a module's types for a checker (PEP 484, "Stub Files"). */
 export const STUB_EXTENSION = ".pyi";
 
+/** The most `from m import name` steps a stub's declaration is followed through to the def or class in the `.py` beside it. */
+const STUB_SOURCE_STEPS = 8;
+
 export type { Declaration, Position, Range, Uri };
 
 /** A def of the repo, or a lambda of it: its file and its syntax node. */
@@ -191,6 +194,8 @@ export interface Types {
 export interface NameBindings {
   /** A declaration by its file and where it starts, so a binding the syntax shows and the declaration pyright gives for it are one. */
   declKey(d: Declaration): string;
+  /** A set of declarations as one key, whatever their order: how a base class outside the repo is named in a class's order. */
+  declsKey(decls: readonly Declaration[]): string;
   /** A name's declaration, as pyright's declarations give one. */
   declOf(uri: Uri, name: ParseNode): Declaration;
   /** The bindings of a called value or an alias step: of each scope pyright's declarations live in, and, for a name, of the scope its use is looked up in. */
@@ -211,6 +216,8 @@ export interface Classes {
   classesOfRepo(): ReadonlyMap<ClassNode, ClassFacts>;
   /** Each class of the repo's direct children. */
   classChildrenOfRepo(): ReadonlyMap<ClassNode, readonly ClassNode[]>;
+  /** The name of every method some class of the repo defines in its own body. */
+  methodNamesOfRepo(): ReadonlySet<string>;
   /** The names each class of the repo binds as an attribute. */
   classBindingsOfRepo(): ReadonlyMap<ClassNode, ReadonlySet<string>>;
   /** A class of the repo's syntax, by its node. */
@@ -333,8 +340,9 @@ export function pythonFacts({ part, program, root, services, commitFiles, envRel
 
   // PreferSource is pyright's own "go to definition": a declaration in a stub (`.pyi`) gives way to
   // its source when pyright finds one, in the repo or its environment, and stands alone when none.
+  // A stub of the repo pyright leaves standing is then followed to the `.py` beside it (stubSources).
   const definitionsAt = (uri: Uri, position: Position): { uri: Uri; range: Range }[] =>
-    ((new DefinitionProvider(program, uri, position, DefinitionFilter.PreferSource, CancellationToken.None).getDefinitions() as { uri: Uri; range: Range }[] | undefined) ?? []).filter((d) => !d.uri.isEmpty());
+    stubSources(((new DefinitionProvider(program, uri, position, DefinitionFilter.PreferSource, CancellationToken.None).getDefinitions() as { uri: Uri; range: Range }[] | undefined) ?? []).filter((d) => !d.uri.isEmpty()));
 
   const declarationsAt = (file: string, offset: number, ask: "type" | "definition"): { uri: Uri; range: Range }[] => {
     const uri = uriOf(file);
@@ -342,7 +350,97 @@ export function pythonFacts({ part, program, root, services, commitFiles, envRel
     if (parsed === undefined) return [];
     const position = convertOffsetToPosition(offset, parsed.tokenizerOutput.lines);
     const provider = ask === "type" ? new TypeDefinitionProvider(program, uri, position, CancellationToken.None) : new DefinitionProvider(program, uri, position, DefinitionFilter.PreferSource, CancellationToken.None);
-    return ((provider.getDefinitions() as { uri: Uri; range: Range }[] | undefined) ?? []).filter((d) => !d.uri.isEmpty());
+    return stubSources(((provider.getDefinitions() as { uri: Uri; range: Range }[] | undefined) ?? []).filter((d) => !d.uri.isEmpty()));
+  };
+
+  /** The `.py` file beside a stub of the repo, of the same folder and stem (a package's `__init__.py` beside its `__init__.pyi`); null for any other file, a stub outside the repo among them. */
+  const sourceBeside = (uri: Uri): Uri | null => {
+    if (!uri.getFilePath().endsWith(STUB_EXTENSION) || !inRepo(uri)) return null;
+    const source = rel(uri).slice(0, -1);
+    return commitFiles.has(source) ? uriOf(source) : null;
+  };
+  /** A file's syntax tree as pyright bound it, so the import resolutions it records are the tree's. */
+  const boundTree = (uri: Uri): ParseNode | undefined => {
+    program.getBoundSourceFile(uri);
+    return program.getParseResults(uri)?.parserOutput.parseTree as ParseNode | undefined;
+  };
+  /** A class's or a function's qualified name in its file, outermost first; null for any other declaration, or one inside a function. */
+  const declaredChain = (d: { uri: Uri; range: Range }): string[] | null => {
+    const declared = declaredAt(d.uri, d.range);
+    if (declared === null) return null;
+    const chain: string[] = [];
+    for (let n: ParseNode | undefined = declared; n !== undefined && n.nodeType !== NODE.Module; n = n.parent) {
+      if ((n.nodeType === NODE.Function && n !== declared) || n.nodeType === NODE.Lambda) return null;
+      if (n === declared || n.nodeType === NODE.Class) chain.unshift(n.d.name.d.value as string);
+    }
+    return chain;
+  };
+  /** Whether a scope's own statements, not a def or class nested in it, hold a wildcard import, `from m import *`, which may bind any name. */
+  const importsWildcard = (scope: ParseNode): boolean => {
+    const visit = (n: ParseNode): boolean => {
+      if (n !== scope && (n.nodeType === NODE.Function || n.nodeType === NODE.Class || n.nodeType === NODE.Lambda)) return false;
+      if (n.nodeType === FIXTURE_NODE.ImportFrom && n.d.isWildcardImport === true) return true;
+      return childrenOf(n).some(visit);
+    };
+    return visit(scope);
+  };
+  /**
+   * The one def or class a qualified name is in a scope of a source file, a module or a class body:
+   * its first name bound there by one class, or by one def with `@overload` stubs before it
+   * (heldDeclaration), or by one `from m import name` of a module of the repo, looked up in that
+   * module (or in the `.py` beside it, when pyright resolves the import to its stub), at most `steps`
+   * imports deep; the rest of the name looked up in that class's body. Null for any other binding,
+   * such as an assignment, a wildcard import, a `global` statement, or a module outside the repo.
+   */
+  const boundIn = (uri: Uri, scope: ParseNode, chain: readonly string[], steps: number): { uri: Uri; range: Range } | null => {
+    const [name, ...members] = chain;
+    if (name === undefined || importsWildcard(scope)) return null;
+    if (scope.nodeType === NODE.Module && namesDeclaredOutside(scope).has(name)) return null;
+    const bindings = scopeBindingNames(scope).filter((b) => b.name.d.value === name);
+    let held: { uri: Uri; range: Range } | null = null;
+    if (bindings.length > 0 && bindings.every((b) => b.node?.nodeType === NODE.Function || b.node?.nodeType === NODE.Class)) {
+      held = heldDeclaration(bindings.map((b) => declOf(uri, b.name)));
+    } else if (bindings.length === 1 && bindings[0]!.node?.nodeType === NODE.ImportFromAs) {
+      held = importedFrom(uri, bindings[0]!.node, steps);
+    }
+    if (held === null || members.length === 0) return held;
+    const cls = declaredAt(held.uri, held.range);
+    return cls?.nodeType === NODE.Class ? boundIn(held.uri, cls, members, steps) : null;
+  };
+  /** The one def or class a `from m import name` binds, by boundIn in the module pyright resolves `m` to: a `.py` of the repo, or the `.py` beside a stub of the repo; null otherwise. */
+  const importedFrom = (uri: Uri, importAs: ParseNode, steps: number): { uri: Uri; range: Range } | null => {
+    const from = importAs.parent;
+    if (steps === 0 || from?.nodeType !== FIXTURE_NODE.ImportFrom) return null;
+    const resolution = getImportInfo(from.d.module as ParseNode, getInfoReader(program));
+    const target = resolution?.resolvedUris[resolution.resolvedUris.length - 1];
+    if (target === undefined || target.isEmpty() || !inRepo(target)) return null;
+    const module = target.getFilePath().endsWith(STUB_EXTENSION) ? sourceBeside(target) : target;
+    const tree = module === null ? undefined : boundTree(module);
+    return tree === undefined ? null : boundIn(module!, tree, [importAs.d.name.d.value as string], steps - 1);
+  };
+  /**
+   * pyright's declarations, each declaration of a class or a function in a stub of the repo that has
+   * a `.py` beside it given way to the def or class of the same qualified name in that `.py`
+   * (boundIn), as Python runs the `.py` and a checker reads the stub. When one such declaration has
+   * no counterpart there, such as a name the `.py` builds at run time, the declarations stand as
+   * pyright gave them; a stub outside the repo is never followed.
+   */
+  const stubSources = (decls: { uri: Uri; range: Range }[]): { uri: Uri; range: Range }[] => {
+    if (!decls.some((d) => sourceBeside(d.uri) !== null)) return decls;
+    const found = new Map<string, { uri: Uri; range: Range }>();
+    for (const d of decls) {
+      const source = sourceBeside(d.uri);
+      if (source === null) {
+        found.set(declKey(d), d);
+        continue;
+      }
+      const chain = declaredChain(d);
+      const tree = chain === null ? undefined : boundTree(source);
+      const led = tree === undefined ? null : boundIn(source, tree, chain!, STUB_SOURCE_STEPS);
+      if (led === null) return decls;
+      found.set(declKey(led), led);
+    }
+    return [...found.values()];
   };
   /** The syntax node a declaration names, when it is the name of a class or a function: that class or function. */
   const declaredAt = (uri: Uri, range: Range): ParseNode | null => {
@@ -478,7 +576,7 @@ export function pythonFacts({ part, program, root, services, commitFiles, envRel
               parents.push(parent.index);
               bases?.push(parent.index);
             } else if (decls.length > 0 && decls.every((d) => !inRepo(d.uri))) {
-              const key = decls.map(declKey).sort().join("|");
+              const key = declsKey(decls);
               const type = program.evaluator?.getType(base);
               outsideClasses.set(key, type !== undefined && isInstantiableClass(type) ? type : null);
               bases?.push(key);
@@ -506,6 +604,10 @@ export function pythonFacts({ part, program, root, services, commitFiles, envRel
   /** Each class of the repo's direct children, for the override rule; built once, on the first call that needs it. */
   let repoClassChildren: ReadonlyMap<ClassNode, readonly ClassNode[]> | null = null;
   const classChildrenOfRepo = (): ReadonlyMap<ClassNode, readonly ClassNode[]> => (repoClassChildren ??= classChildren(classesOfRepo()));
+
+  /** The method names the classes of the repo define, for the override rule to skip a call no class could override; built once, on the first call that needs it. */
+  let repoMethodNames: ReadonlySet<string> | null = null;
+  const methodNamesOfRepo = (): ReadonlySet<string> => (repoMethodNames ??= new Set([...classesOfRepo().values()].flatMap((own) => [...own.methods.keys()])));
 
   /** The class of the repo whose own body defines the method a call's must edge goes to, by the declaration pyright named; null when it is no such method. */
   const methodClass = (decls: readonly { uri: Uri; range: Range }[], must: number): ClassNode | null => {
@@ -591,6 +693,7 @@ export function pythonFacts({ part, program, root, services, commitFiles, envRel
 
   /** A declaration by its file and where it starts, so a binding the syntax shows and the declaration pyright gives for it are one. */
   const declKey = (d: { uri: Uri; range: Range }): string => `${d.uri.getFilePath()}:${d.range.start.line}:${d.range.start.character}`;
+  const declsKey = (decls: readonly { uri: Uri; range: Range }[]): string => decls.map(declKey).sort().join("|");
   const NO_BINDINGS: Bindings = { decls: [], complete: true };
   const INCOMPLETE: Bindings = { decls: [], complete: false };
   const joined = (each: readonly Bindings[]): Bindings => ({ decls: each.flatMap((b) => b.decls), complete: each.every((b) => b.complete) });
@@ -1191,6 +1294,7 @@ export function pythonFacts({ part, program, root, services, commitFiles, envRel
     },
     calledInstanceClasses,
     declKey,
+    declsKey,
     declOf,
     syntaxBindings,
     lookedUpBindings,
@@ -1198,6 +1302,7 @@ export function pythonFacts({ part, program, root, services, commitFiles, envRel
     selfBound,
     classesOfRepo,
     classChildrenOfRepo,
+    methodNamesOfRepo,
     classBindingsOfRepo,
     classSyntax: (cls) => {
       classesOfRepo();

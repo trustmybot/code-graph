@@ -35,7 +35,16 @@ export type EdgeType =
   | 'triggers_on'
   | 'bundles'
   | 'reads_config'
-  | 'covers';
+  | 'covers'
+  | 'reads_field'
+  | 'writes_field';
+
+/**
+ * The edges from code to a field it reads or writes (CODE_GRAPH.md, "Edges on proof"): from the
+ * symbol that owns the access, as it owns a call, to the field node, made only on proof of the
+ * object's class. `reads_data` and `writes_data` are a data source's, never a field's.
+ */
+export const FIELD_EDGES: ReadonlySet<EdgeType> = new Set<EdgeType>(['reads_field', 'writes_field']);
 
 // A language's name, as its module in the registry gives it.
 export type SourceLanguage = string;
@@ -391,7 +400,27 @@ export interface ToolInput {
   read(path: string): string | undefined;
   nodes: readonly ToolNode[];
   calls: readonly ToolCall[];
+  // The graph's field nodes in those files and the accesses of a field the parser found, an
+  // attribute read or written (ExtractedEdge of kind 'reads_field' or 'writes_field'), each at its
+  // name; absent for a language whose files hold none. A tool that answers them does so through
+  // OpenedTool's `accessed`.
+  fields?: readonly ToolField[];
+  accesses?: readonly ToolCall[];
 }
+
+// A field node of the graph a tool may resolve an access to: its file, the qualified name of the
+// class that holds it, and its own name. Its index in ToolInput.fields is how an answer names it.
+export interface ToolField {
+  path: string;
+  holder: string;
+  name: string;
+}
+
+// The tool's answer for one access of ToolInput.accesses (CODE_GRAPH.md, "Edges on proof"): the
+// fields it proves the access reaches, by index in ToolInput.fields, and the accessors it proves the
+// access runs instead, a property's methods, by index in ToolInput.nodes. Both empty when the tool
+// proves neither: the access makes no edge.
+export type AccessAnswer = { fields: readonly number[]; accessors: readonly number[] };
 
 // The tool's answer for one call (CODE_GRAPH.md, "Name-based and type-based resolution"): resolved to each node, by
 // its index in ToolInput.nodes, of the declarations the language proves the call can go to, one or
@@ -558,6 +587,8 @@ export type MadeNode =
 // `readFrom` names the places it read the repo's installed packages from, which
 // LanguageTool.builtWith reads again.
 // `made` gives the nodes it found that the parser cannot (MadeNode), which the type-based layer holds.
+// `accessed` gives its answer for each access of ToolInput.accesses, in order (AccessAnswer); a tool
+// that never calls it answers no access, and the built-in rules' field edges stand.
 // A tool that runs as its own program, talked to while it works, answers later: `answer` may return
 // a promise. A tool that learns only from the commit's settings that it cannot run, such as pyright
 // finding no Python environment the project's config allows, answers `unavailable` with why: it
@@ -569,6 +600,7 @@ export type OpenedTool =
         note: (text: string) => void,
         readFrom: (places: readonly string[]) => void,
         made?: (nodes: readonly MadeNode[]) => void,
+        accessed?: (answers: readonly AccessAnswer[]) => void,
       ): ToolAnswer[] | { unavailable: string } | Promise<ToolAnswer[] | { unavailable: string }>;
     }
   | { unavailable: string };

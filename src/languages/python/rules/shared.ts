@@ -5,8 +5,9 @@
 // edge rule both read, and the walk from a parameter to what its def's callers pass, which the
 // parameter rule and the attribute rule both read. Each takes the rule context first. It imports no rule file, no module and
 // never the tool.
-import { valueDef } from "../decorators.ts";
+import { passedThrough, valueDef } from "../decorators.ts";
 import type { Declaration, Def, PyType, Range, Uri } from "../facts.ts";
+import { type ClassNode, overridesBelow } from "../overrides.ts";
 import { bodyNamedDef, CALLEE_TEXT_MAX, childrenOf, enclosingNamedDef, FIXTURE_NODE, lastNameAt, nestedInFunction, NODE, type ParseNode, scopeBindingNames, scopeOf, SIMPLE_ARGUMENT } from "../syntax.ts";
 import type { ToolAnswer } from "../../contract.ts";
 import { oneLine } from "../../kit.ts";
@@ -140,8 +141,23 @@ export const writtenAsClass = (ctx: RuleContext, uri: Uri, e: ParseNode): boolea
   const type = facts.typeOf(e.d.leftExpr as ParseNode);
   return type !== undefined && facts.isModuleType(type);
 };
-/** Whether a declaration is the name a class statement or an import binds: `class C`, `from m import C`, `from m import X as C`, `import m as C`. */
-export const classOrImportBinding = (ctx: RuleContext, uri: Uri, range: Range): boolean => ctx.facts.declaredAt(uri, range)?.nodeType === NODE.Class || importBinding(ctx, uri, range);
+/**
+ * Whether a declaration binds a name as a class's own name may be bound: a class statement or an
+ * import, `class C`, `from m import C`, `from m import X as C`, `import m as C`, or a rebinding
+ * through a call that gives its argument back unchanged, `C = decorate(C)` (passedThroughValue).
+ */
+export const classBinding = (ctx: RuleContext, uri: Uri, range: Range): boolean =>
+  ctx.facts.declaredAt(uri, range)?.nodeType === NODE.Class || importBinding(ctx, uri, range) || passedThroughValue(ctx, uri, range) !== null;
+/**
+ * The value a declaration binds when it is a plain assignment `x = g(v, …)` of a call proven to
+ * give its first argument back unchanged (passedThrough), as a class decorator called by hand
+ * does: `v`, written as a name or a member access. Null for any other declaration.
+ */
+const passedThroughValue = (ctx: RuleContext, uri: Uri, range: Range): ParseNode | null => {
+  const assigned = ctx.facts.assignedValue(uri, range);
+  const value = assigned?.nodeType === NODE.Call ? passedThrough(ctx.facts.fileOf(uri), assigned, ctx.facts) : null;
+  return value !== null && (value.nodeType === NODE.Name || value.nodeType === NODE.MemberAccess) ? value : null;
+};
 /** Whether a declaration is the name an import binds: `from m import C`, `from m import X as C`, `import m as C`. */
 const importBinding = (ctx: RuleContext, uri: Uri, range: Range): boolean => {
   const name = ctx.facts.nameAt(uri, range);
@@ -151,7 +167,7 @@ const importBinding = (ctx: RuleContext, uri: Uri, range: Range): boolean => {
 };
 /**
  * Whether several bindings of a name in one scope (lookedUpBindings) all lead to the same class:
- * each a class statement or an import (classOrImportBinding), and every one leading, by pyright's
+ * each a class statement, an import or a rebinding `C = decorate(C)` (classBinding), and every one leading, by pyright's
  * definition followed as the called-value rule follows aliases (boundFunction), to one class of
  * the repo, through a binding a call may write as the class's own name (Bound's `written`), as
  * `from .console import Console` under `if TYPE_CHECKING:` and again under `if __name__ ==
@@ -161,7 +177,7 @@ const importBinding = (ctx: RuleContext, uri: Uri, range: Range): boolean => {
 const bindingsAgreeOnClass = (ctx: RuleContext, uri: Uri, entries: readonly { name: ParseNode }[]): boolean => {
   if (entries.length < 2) return false;
   const decls = entries.map((e) => ctx.facts.declOf(uri, e.name));
-  if (!decls.every((d) => classOrImportBinding(ctx, d.uri, d.range))) return false;
+  if (!decls.every((d) => classBinding(ctx, d.uri, d.range))) return false;
   const bound = boundFunction(ctx, decls, MAX_ALIAS_STEPS, null);
   return bound?.kind === "class" && bound.written;
 };
@@ -171,7 +187,9 @@ const bindingsAgreeOnClass = (ctx: RuleContext, uri: Uri, entries: readonly { na
  * looked up in (syntaxBindings), reachable or not. A declaration of a function that functionNode
  * takes is that function node; a declaration of a class is that class; a declaration outside the
  * repo is external; a plain alias (aliasedValue) leads where the definition of its right-hand side
- * leads, each step proven the same way, for at most `steps` aliases. Null when any binding is of
+ * leads, each step proven the same way, for at most `steps` aliases; so does a rebinding through a
+ * call that gives its argument back unchanged, `C = decorate(C)` (passedThroughValue), when it
+ * leads to a class, whose own binding, met again while its argument is followed, adds nothing. Null when any binding is of
  * another shape, one no declaration stands for, or the bindings lead to different places. A
  * function binding carries, per declaration, the alias step that reached the function: a member
  * access `recv.m` as its receiver and that step's declarations, null for a plain name, and
@@ -212,9 +230,11 @@ const boundBy = (ctx: RuleContext, d: { uri: Uri; range: Range }, steps: number,
     const fn = functionNode(ctx, [d]);
     return "nodes" in fn ? { kind: "function", node: fn.nodes[0]!, reachedBy: ["declared"], byValue: false } : null;
   }
+  // A variable bound to a call that gives its argument back unchanged holds what the argument holds.
+  const passed = passedThroughValue(ctx, d.uri, d.range);
   // A variable bound to a call proven to give one def or lambda of the repo (valueDef) holds it.
   const assigned = facts.assignedValue(d.uri, d.range);
-  if (assigned?.nodeType === NODE.Call) {
+  if (passed === null && assigned?.nodeType === NODE.Call) {
     const owner = scopeOf(assigned);
     const held = owner === undefined ? null : valueDef({ file: facts.fileOf(d.uri), def: owner }, assigned, facts);
     const node = held === null ? null : usedNode(ctx, held);
@@ -226,18 +246,28 @@ const boundBy = (ctx: RuleContext, d: { uri: Uri; range: Range }, steps: number,
     const bound = boundFunction(ctx, facts.definitionsAt(d.uri, d.range.start), steps - 1, null, new Set([...following, facts.declKey(d)]));
     return bound?.kind === "class" ? bound : null;
   }
-  const value = aliasedValue(ctx, d.uri, d.range);
+  const value = passed ?? aliasedValue(ctx, d.uri, d.range);
   const at = value === null ? null : lastNameAt(value);
   if (at === null) return null;
   const position = facts.positionAt(d.uri, at);
   const stepDecls = facts.definitionsAt(d.uri, position);
-  const bound = boundFunction(ctx, stepDecls, steps - 1, { uri: d.uri, node: value! });
-  if (bound?.kind === "class") return { ...bound, written: bound.written && moduleLevelName(ctx, d) && writtenAsClass(ctx, d.uri, value!) };
+  const bound = boundFunction(ctx, stepDecls, steps - 1, { uri: d.uri, node: value! }, passed === null ? new Set() : new Set([...following, facts.declKey(d)]));
+  if (bound?.kind === "class") return { ...bound, written: bound.written && moduleLevelName(ctx, d) && (passedAsModuleName(passed) || writtenAsClass(ctx, d.uri, value!)) };
+  // A rebinding through a call is read for a class alone: a function held so is out of this rule's reach (README.md, "A class rebound by a decorator call").
+  if (passed !== null) return null;
   if (bound?.kind !== "function") return bound;
   // The step that reached the function itself is this one: a member access is its receiver here.
   const here: AliasStep | null = value!.nodeType === NODE.MemberAccess ? { uri: d.uri, receiver: value!.d.leftExpr as ParseNode, decls: stepDecls } : null;
   return { ...bound, reachedBy: bound.reachedBy.map((by) => (by === "declared" ? here : by)) };
 };
+
+/**
+ * Whether the argument of a rebinding `C = decorate(C)` is a name looked up at module level, whose
+ * every binding there the step's boundFunction has just proven to lead to the class: as written as
+ * the class's own name as the rebinding's target, without asking writtenAsClass, which would read
+ * the same bindings again through this one.
+ */
+const passedAsModuleName = (passed: ParseNode | null): boolean => passed?.nodeType === NODE.Name && scopeOf(passed)?.nodeType === NODE.Module;
 
 /** A function node reached by a called value's bindings, with the may edges each alias step `recv.m` gets there, as the direct call `recv.m()` gets them (overridesOf). */
 export const boundAnswer = (ctx: RuleContext, bound: Extract<Bound, { kind: "function" }>): ToolAnswer => {
@@ -248,6 +278,95 @@ export const boundAnswer = (ctx: RuleContext, bound: Extract<Bound, { kind: "fun
   }
   const [first, ...more] = [...may];
   return first === undefined ? { nodes: [bound.node] } : { nodes: [bound.node], may: [{ rule: OVERRIDE_RULE, nodes: [first, ...more] }] };
+};
+
+/**
+ * What a call of a class object that is the class `cls` of the repo or any class of the repo below
+ * it runs (CODE_GRAPH.md, "A call of a class object that may be a subclass"): must edges to the
+ * class and to the `__init__` a construction of it runs, as a direct call `C()` reaches them
+ * (RuleContext.constructionInit), so a class with no `__init__` of its own reaches the inherited
+ * one; and a may edge to each `__init__` a class of the repo below it defines in its own body, as
+ * dispatch to an override gives a method call (overridesBelow).
+ */
+export const classObjectConstruction = (ctx: RuleContext, cls: ClassNode): ToolAnswer => {
+  const { facts } = ctx;
+  const answer = ctx.constructionInit({ nodes: [cls] });
+  const init = "nodes" in answer && answer.nodes.length > 1 ? answer.nodes[1]! : null;
+  const [first, ...more] = overridesBelow(facts.classesOfRepo(), cls, "__init__", init ?? -1, facts.classChildrenOfRepo());
+  return first === undefined ? answer : { ...answer, may: [{ rule: OVERRIDE_RULE, nodes: [first, ...more] }] };
+};
+
+/** The decorators that leave a method's first parameter what it is: the class for a classmethod, else the instance. */
+const RECEIVER_KEEPING_DECORATORS = ["builtins.classmethod", "builtins.property", "abc.abstractmethod", "typing.override", "typing_extensions.override"];
+
+/**
+ * The class of the repo a method's own receiver stands for, read from the syntax alone, and
+ * whether it holds that class or an instance of it: `name` is read in a def `m` written directly
+ * in the body of a class C of the repo that is a node, Python's lookup from `name` reaches one
+ * binding of it (lookedUpBindings), and that binding is `m`'s first parameter, a plain one. `m` is
+ * a classmethod, by `@classmethod` or as `__init_subclass__` or `__class_getitem__`, and `name`
+ * holds C or a class below it; or `m` is an instance method and `name` holds an instance of C or
+ * of a class below it. Null for anything else: a static method, `__new__`, a method with any other
+ * decorator, which may pass another first parameter, a method of a metaclass, whose receiver is any
+ * class it makes, and a name bound again in `m`.
+ */
+const receiverOf = (ctx: RuleContext, file: string, name: ParseNode): { cls: ClassNode; holds: "class" | "instance" } | null => {
+  const { facts } = ctx;
+  if (name.nodeType !== NODE.Name) return null;
+  const bindings = facts.lookedUpBindings(name);
+  const param = bindings !== null && bindings.length === 1 ? bindings[0]!.node : null;
+  const fn = param?.parent;
+  if (param?.nodeType !== FIXTURE_NODE.Parameter || param.d.category !== SIMPLE_PARAMETER || fn?.nodeType !== NODE.Function || (fn.d.params as ParseNode[])[0] !== param) return null;
+  const cls = scopeOf(fn);
+  if (cls?.nodeType !== NODE.Class) return null;
+  // `__new__` is a static method whose first parameter a caller passes.
+  if (fn.d.name.d.value === "__new__") return null;
+  const decorators = ((fn.d.decorators as ParseNode[] | undefined) ?? []).map((d) => d.d.expr as ParseNode);
+  if (!decorators.every((d) => RECEIVER_KEEPING_DECORATORS.some((standard) => facts.isStandard(file, d, standard)))) return null;
+  const type = facts.typeOf(cls.d.name as ParseNode);
+  if (type === undefined || facts.derivesFromType(type)) return null;
+  const own = facts.nodeNamed(facts.uriOf(file), cls.d.name as ParseNode);
+  if (own === null) return null;
+  return { cls: own, holds: takesClass(ctx, file, fn) ? "class" : "instance" };
+};
+
+/**
+ * Whether the class an instance of `cls` or of a class of the repo below it reports may be other
+ * than its own: a class of the repo in `cls`'s class tree binds `__class__`, in its body or on
+ * `self` (classBindingsOfRepo), or a class outside the repo in one of their orders gives one
+ * (outsideBinds). True when an order cannot be built.
+ */
+const classAttributeRebound = (ctx: RuleContext, cls: ClassNode): boolean => {
+  const { facts } = ctx;
+  const bound = facts.classBindingsOfRepo();
+  return facts.classTree(cls).some((k) => {
+    if (bound.get(k)?.has("__class__") !== false) return true;
+    const order = facts.orderOf(k);
+    return order === null || order.some((key) => typeof key === "string" && facts.outsideBinds(key, "__class__"));
+  });
+};
+
+/**
+ * The class of the repo an expression stands for when it is a method's own class object, proven
+ * from the syntax (CODE_GRAPH.md, "A call of a class object that may be a subclass"): `cls` in a
+ * classmethod of C, and `self.__class__` or `type(self)` in an instance method of C, `type` being
+ * the builtin, each C or a class below it (receiverOf). `self.__class__` and `type(self)` also need
+ * no class around C to rebind `__class__` (classAttributeRebound). Null for anything else.
+ */
+export const receiverClassObject = (ctx: RuleContext, file: string, expression: ParseNode): ClassNode | null => {
+  if (expression.nodeType === NODE.Name) {
+    const receiver = receiverOf(ctx, file, expression);
+    return receiver?.holds === "class" ? receiver.cls : null;
+  }
+  let instance: ParseNode | null = null;
+  if (expression.nodeType === NODE.MemberAccess && expression.d.member.d.value === "__class__") instance = expression.d.leftExpr as ParseNode;
+  if (expression.nodeType === NODE.Call) {
+    const args = expression.d.args as ParseNode[];
+    const only = args.length === 1 && args[0]!.d.argCategory === SIMPLE_ARGUMENT && args[0]!.d.name === undefined ? (args[0]!.d.valueExpr as ParseNode) : null;
+    if (only !== null && ctx.facts.isStandard(file, expression.d.leftExpr as ParseNode, "builtins.type")) instance = only;
+  }
+  const receiver = instance === null ? null : receiverOf(ctx, file, instance);
+  return receiver?.holds === "instance" && !classAttributeRebound(ctx, receiver.cls) ? receiver.cls : null;
 };
 
 /**

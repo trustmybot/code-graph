@@ -1,7 +1,7 @@
 // What a repo's graph holds, as `code-graph stats` and the MCP tool code_graph_stats answer it,
 // and the count lines other answers share.
 import type { Database } from "bun:sqlite";
-import { BASE_LAYER, type CallCounts, callsOf, type LanguageCount, languageCounts, layerInformationalNoteParts, layerNoteParts, layerNotRead, notReadSummary, type UnresolvedCallCount, unresolvedCallsOf } from "../index.ts";
+import { type CallCounts, callsOf, type LanguageCount, languageCounts, layerInformationalNoteParts, layerNoteParts, layerNotRead, notReadSummary, type UnresolvedCallCount, unresolvedCallsOf } from "../index.ts";
 import type { GraphRead } from "./repo.ts";
 
 /** "calls written: 5 (3 resolved, 1 external, 1 unresolved)"; `detail` follows the unresolved count inside the brackets. */
@@ -20,7 +20,7 @@ export function languageCountsLine(counts: readonly LanguageCount[]): string {
   return counts.map(({ language, files }) => `${language ?? "no language"} ${files}`).join(", ");
 }
 
-/** What the graph holds, with its notes split into the parts the user can act on and the rest. */
+/** What the read's layer holds, every count from that layer, with its notes split into the parts the user can act on and the rest. */
 export function statsOf(db: Database, layer: GraphRead["layer"]) {
   const actionable = layerNoteParts(layer.actionable_note);
   const informational = layerInformationalNoteParts(layer);
@@ -34,10 +34,10 @@ export function statsOf(db: Database, layer: GraphRead["layer"]) {
     references: layer.edges,
     unresolvedImports: layer.unresolved_imports,
     notParsed: layer.not_parsed,
-    calls: callsOf(db, BASE_LAYER),
-    unresolvedCalls: unresolvedCallsOf(db, BASE_LAYER),
-    languages: languageCounts(db, BASE_LAYER),
-    notRead: layerNotRead(db, BASE_LAYER),
+    calls: callsOf(db, layer.layer),
+    unresolvedCalls: unresolvedCallsOf(db, layer.layer),
+    languages: languageCounts(db, layer.layer),
+    notRead: layerNotRead(db, layer.layer),
     notes: { actionable, informational },
   };
 }

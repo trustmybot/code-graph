@@ -7,13 +7,17 @@
  * Example: `class Greeter:` with `def __call__(self, name)`, then `Greeter()("Ada")` resolves to
  * `Greeter.__call__`.
  *
+ * It also reads `type(self)(…)` in an instance method of a class C: a call of C or a class below
+ * it, with must edges to C and the `__init__` its construction runs and may edges to each class
+ * below's own `__init__` (CODE_GRAPH.md, "A call of a class object that may be a subclass").
+ *
  * Rule: CODE_GRAPH.md, "Type-based resolution per language" ("A called value resolves by its type",
  * a call of a construction); README.md, "Calls".
  */
 import { lastNameAt, type ParseNode } from "../syntax.ts";
 import type { ToolAnswer } from "../../contract.ts";
 import { type MustEdgeRule, NOT_MINE, type RuleContext } from "./contract.ts";
-import { innerCallOf, instanceCall, UNRESOLVED } from "./shared.ts";
+import { classObjectConstruction, innerCallOf, instanceCall, receiverClassObject, UNRESOLVED } from "./shared.ts";
 
 /**
  * The answer for a call whose callee is a construction, `C(…)(x)` or `m.C(…)(x)` (README.md,
@@ -46,6 +50,9 @@ export const calledConstructionRule: MustEdgeRule = {
     if (call.kind !== "text") return NOT_MINE;
     const chained = innerCallOf(ctx.facts.text(call.uri) as string, call.name, call.recorded);
     if (chained === null) return NOT_MINE;
+    // `type(self)(...)` in an instance method calls the method's own class object, not what `type` returns for any value.
+    const own = receiverClassObject(ctx, call.file, chained.inner);
+    if (own !== null) return classObjectConstruction(ctx, own);
     const constructed = calledConstruction(ctx, call.file, chained.callee, chained.inner);
     return constructed !== UNRESOLVED ? constructed : NOT_MINE;
   },

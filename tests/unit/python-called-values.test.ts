@@ -346,7 +346,7 @@ describe("a callable instance and a class held in a variable", () => {
     db.close();
   });
 
-  test("a variable holding a class object gets the same answer as a direct call of the class; a parameter typed type[C] stays unresolved", async () => {
+  test("a variable holding a class object gets the same answer as a direct call of the class; a parameter typed type[C] reaches C", async () => {
     const { db, rows } = await typeBased({
       "pkg/__init__.py": "",
       "pkg/make.py": lines(
@@ -371,8 +371,8 @@ describe("a callable instance and a class held in a variable", () => {
     expect(direct).toMatchObject(resolvedTo("pkg/make.py:Thing"));
     const row = call(rows, "pkg/make.py:held", "cls");
     expect({ dst: row.dst, call_state: row.call_state, resolution: row.resolution }).toEqual({ dst: direct.dst, call_state: direct.call_state, resolution: direct.resolution });
-    // Any subclass of Thing may be passed: the declared type proves no class.
-    expect(call(rows, "pkg/make.py:typed", "kind")).toMatchObject(unresolved);
+    // Any subclass of Thing may be passed: the declared type gives Thing as the must edge, each subclass's own __init__ a may edge (python-cls-construction.test.ts).
+    expect(call(rows, "pkg/make.py:typed", "kind")).toMatchObject(resolvedTo("pkg/make.py:Thing"));
     db.close();
   });
 });
@@ -395,7 +395,7 @@ describe("a class object is proven by its bindings, not by its declared type", (
     "    return Sub",
   );
 
-  test("a name annotated type[Base] bound to Sub gets the answer Sub() gets, an alias of Base the answer Base() gets, and a parameter or a bare annotation stays unresolved", async () => {
+  test("a name annotated type[Base] bound to Sub gets the answer Sub() gets, an alias of Base the answer Base() gets, and a parameter or a bare annotation reaches the declared class", async () => {
     const { db, rows } = await typeBased({
       "pkg/__init__.py": "",
       "pkg/kinds.py": classes,
@@ -436,8 +436,9 @@ describe("a class object is proven by its bindings, not by its declared type", (
       const row = call(rows, `pkg/use.py:${src}`, name);
       expect({ dst: row.dst, call_state: row.call_state, resolution: row.resolution }).toEqual({ dst: expected.dst, call_state: expected.call_state, resolution: expected.resolution });
     }
-    expect(call(rows, "pkg/use.py:parameter", "k")).toMatchObject(unresolved);
-    expect(call(rows, "pkg/use.py:Factory.build", "k")).toMatchObject(unresolved);
+    // The declared type stands for Base or a class below it: Base is the must edge (python-cls-construction.test.ts).
+    expect(call(rows, "pkg/use.py:parameter", "k")).toMatchObject(resolvedTo("pkg/kinds.py:Base"));
+    expect(call(rows, "pkg/use.py:Factory.build", "k")).toMatchObject(resolvedTo("pkg/kinds.py:Base"));
     db.close();
   });
 

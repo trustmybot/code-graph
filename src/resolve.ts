@@ -5,7 +5,7 @@
 import { basename, posix } from "node:path";
 import { type EdgeType, type ExtractedEdge, type ExtractedExport, NODE_LABELS, type NodeLabel } from "./extract.ts";
 import { fileCandidates, ImportConfig } from "./import-config.ts";
-import { settingName } from "./languages/index.ts";
+import { FIELD_EDGES, settingName } from "./languages/index.ts";
 
 /**
  * A symbol an edge may end at; `id` is the caller's own index for it. `reach` marks a function
@@ -58,7 +58,7 @@ export const NAME_ONLY_EDGES: ReadonlySet<EdgeType> = new Set<EdgeType>(["covers
  * Edges kept only on proof (CODE_GRAPH.md, "Settings keys"): one the resolver cannot tie to a node
  * is no reference the graph could miss, so it is neither stored nor counted as unresolved.
  */
-export const PROOF_ONLY_EDGES: ReadonlySet<EdgeType> = new Set<EdgeType>(["reads_config"]);
+export const PROOF_ONLY_EDGES: ReadonlySet<EdgeType> = new Set<EdgeType>(["reads_config", ...FIELD_EDGES]);
 
 /** A symbol's name as references use it: a method's own name, else its qualified name. */
 export function shortName(kind: NodeLabel, qualifiedName: string): string {
@@ -373,6 +373,46 @@ export class Resolver {
     return found.size > 1 ? null : [...found][0];
   }
 
+  /** The field node the class `cls` itself holds under `name`, when it holds one. */
+  private ownField(cls: Candidate, name: string): Candidate | undefined {
+    return sole((this.byName.get(`${cls.qualified_name}.${name}`) ?? []).filter((c) => c.kind === NODE_LABELS.field && c.path === cls.path && c.parent === cls.id));
+  }
+
+  /**
+   * The field `name` of a class as an access on the object itself finds it (CODE_GRAPH.md, "Edges on
+   * proof"), by the lookup methodOf makes: the class's own field node, else its parents', in the repo.
+   * The first class that has the name decides, so a method, an accessor or any other name the class
+   * binds stops the lookup with no field. Undefined when there is none; null when no answer is proof.
+   */
+  private fieldOf(cls: Candidate, name: string, seen: ReadonlySet<number>): number | undefined | null {
+    if (seen.has(cls.id)) return null;
+    const own = this.ownField(cls, name);
+    if (own !== undefined) return own.id;
+    if (this.ownMethods(cls, name).length > 0 || cls.fields?.includes(name)) return null;
+    const found = new Set<number>();
+    for (const base of cls.bases ?? []) {
+      const parent = base === "" ? null : this.classOf(cls.path, base, cls.line ?? null);
+      if (parent === null) return null;
+      const hit = this.fieldOf(parent, name, new Set(seen).add(cls.id));
+      if (hit === null) return null;
+      if (hit !== undefined) found.add(hit);
+    }
+    return found.size > 1 ? null : [...found][0];
+  }
+
+  /**
+   * The field a read or a write of an attribute reaches, on the proof a method call on the same object
+   * needs: on `self` or `cls`, the class it is written in and its parents; on a name proven to be a
+   * class of the repo, that class's own field. Any other object proves no class: no field.
+   */
+  private fieldTarget(from: string, edge: ExtractedEdge): number | undefined {
+    if (edge.bound === "value" || edge.hint === null) return undefined;
+    const cls = this.classOf(from, edge.hint, edge.line);
+    if (cls === null) return undefined;
+    if (edge.bound === "self") return this.fieldOf(cls, edge.dst_name, new Set()) ?? undefined;
+    return edge.bound === undefined ? this.ownField(cls, edge.dst_name)?.id : undefined;
+  }
+
   /**
    * Whether a file of the repo declares `name` at its top level. In a language whose files can
    * share one global scope, such as a TypeScript script with no import or export, that
@@ -434,6 +474,7 @@ export class Resolver {
   resolve(from: string, edge: ExtractedEdge): ResolvedTarget | null {
     if (NAME_ONLY_EDGES.has(edge.kind)) return null;
     if (edge.kind === "reads_config") return resolvedTo(this.settingTarget(from, edge), "exact");
+    if (FIELD_EDGES.has(edge.kind)) return resolvedTo(this.fieldTarget(from, edge), "exact");
     if (edge.kind === "imports") {
       const target = this.importTarget(from, edge).file;
       if (!target) return null;

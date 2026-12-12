@@ -1,4 +1,4 @@
-// The read commands: find, symbol, scope, map, stats, edges, unresolved, duplicates and dead. Each answers from the base layer as it was
+// The read commands: find, symbol, scope, map, stats, edges, unresolved, duplicates, dead, impact, tests-for and path. Each answers from the base layer as it was
 // built, says what it was read from, and says when the graph is behind HEAD (or --ref); none builds.
 import type { Database } from "bun:sqlite";
 import { AREA_EDGE_KINDS, type AreaEdgeKind, AREA_EDGES_LIMIT, AREA_EDGES_LIMIT_MAX, areaEdges, BASE_LAYER, DUPLICATE_BY, type DuplicateBy, DUPLICATE_KINDS, duplicates, DUPLICATES_LIMIT_MAX, find, lookupSymbol, nearestNames, notReadNote, projectMap, scope } from "../index.ts";
@@ -6,7 +6,8 @@ import { areaFilter, DEAD_CODE_CATEGORIES, DEAD_CODE_KINDS, DEAD_CODE_LIMIT, DEA
 import { answerRead, freshnessLines, type GraphRead, openRead, type ReadAsked, repoTop, statsLines, statsOf } from "../read/index.ts";
 import { areaEdgesLines, duplicatesLines, findLines, mapLines, scopeLines, symbolLines, unresolvedLines } from "./format.ts";
 import { isUnresolvedCallReason, UNRESOLVED_CALL_REASONS, UNRESOLVED_GROUPINGS, UNRESOLVED_LIMIT_DEFAULT, UNRESOLVED_LIMIT_MAX, unresolvedCalls, type UnresolvedGrouping } from "../index.ts";
-import { deadLines } from "./format.ts";
+import { deadLines, impactLines, pathLines, testsForLines } from "./format.ts";
+import { callPaths, impact, IMPACT_LIMIT, IMPACT_LIMIT_MAX, PATH_MAX_DEPTH, PATH_MAX_DEPTH_CAP, PATHS_MAX, testsFor } from "../index.ts";
 import { COMMON_USAGE, type Io, parseCommand, PROGRAM, UsageError, writeJson } from "./io.ts";
 
 const REF_USAGE = "  --ref <ref>    the commit to compare the graph to; default HEAD";
@@ -93,6 +94,34 @@ export const DEAD_USAGE = `Usage: ${PROGRAM} dead [--category <list>] [--kind <k
   --skip-area <area> leave out this area; repeatable
   --limit <n>        rows per page, 1 to ${DEAD_CODE_LIMIT_MAX}; default ${DEAD_CODE_LIMIT}
   --offset <n>       rows to skip, to read the next page; default 0
+${REF_USAGE}
+${COMMON_USAGE}`;
+
+export const IMPACT_USAGE = `Usage: ${PROGRAM} impact <name or file> [--path <file>] [--depth <n>] [--may] [--limit <n>] [--offset <n>]
+  List what a change to a symbol (or to each symbol of a file) may break: its callers at every depth
+  over proven calls and constructions, each with its depth, then the tests that cover the symbol or
+  any caller. A cycle is walked once. With --may, callers reached only through a may edge, a possible
+  but unproven call, are listed apart and labelled, never counted with the proven ones.
+  --path <file>  the symbol's file, when several share the name (or write path#name)
+  --depth <n>    the most calls away to walk, 1 or more; no limit by default
+  --may          walk may edges too, and list their callers and tests apart
+  --limit <n>    callers per page, 1 to ${IMPACT_LIMIT_MAX}; default ${IMPACT_LIMIT}
+  --offset <n>   callers to skip, to read the next page; default 0
+${REF_USAGE}
+${COMMON_USAGE}`;
+
+export const TESTS_FOR_USAGE = `Usage: ${PROGRAM} tests-for <name or file>...
+  List the tests to run for a change: those that cover each named symbol (or file) directly or
+  through its callers at any depth, over proven calls, each once, with the symbol it reaches and
+  how many calls away it is. Write path#name for a name several files define.
+${REF_USAGE}
+${COMMON_USAGE}`;
+
+export const PATH_USAGE = `Usage: ${PROGRAM} path <from> <to> [--max-depth <n>]
+  List the call paths from one symbol to another over proven calls and constructions, shortest
+  first, at most ${PATHS_MAX} paths, each as its symbols with the line of each call. With no path within
+  the cap, says so. Write path#name for a name several files define.
+  --max-depth <n>  the most calls a path may have, 1 to ${PATH_MAX_DEPTH_CAP}; default ${PATH_MAX_DEPTH}
 ${REF_USAGE}
 ${COMMON_USAGE}`;
 
@@ -299,6 +328,52 @@ export async function deadCommand(args: readonly string[], io: Io): Promise<numb
     },
     deadLines,
   );
+}
+
+export async function impactCommand(args: readonly string[], io: Io): Promise<number> {
+  const { values, positionals } = parseCommand(args, {
+    ref: { type: "string" },
+    path: { type: "string" },
+    depth: { type: "string" },
+    may: { type: "boolean" },
+    limit: { type: "string" },
+    offset: { type: "string" },
+  });
+  if (values.help) return help(io, IMPACT_USAGE);
+  if (positionals.length !== 1 || positionals[0]!.trim() === "") throw new UsageError(`impact takes one symbol name or file path, got ${positionals.length}`);
+  const name = positionals[0]!;
+  const options = {
+    path: values.path,
+    maxDepth: wholeNumber("depth", values.depth, 1),
+    may: values.may ?? false,
+    limit: wholeNumber("limit", values.limit, 1, IMPACT_LIMIT_MAX),
+    offset: wholeNumber("offset", values.offset, 0),
+  };
+  return read(
+    io,
+    values,
+    (db) => {
+      const result = impact(db, BASE_LAYER, name, options);
+      return result.symbol === null && result.miss.candidates === undefined ? { ...result, ...notReadNote(db, BASE_LAYER, values.path ?? name) } : result;
+    },
+    impactLines,
+  );
+}
+
+export async function testsForCommand(args: readonly string[], io: Io): Promise<number> {
+  const { values, positionals } = parseCommand(args, { ref: { type: "string" } });
+  if (values.help) return help(io, TESTS_FOR_USAGE);
+  const names = positionals.filter((name) => name.trim() !== "");
+  if (names.length === 0) throw new UsageError("tests-for needs at least one symbol name or file path");
+  return read(io, values, (db) => testsFor(db, BASE_LAYER, names), testsForLines);
+}
+
+export async function pathCommand(args: readonly string[], io: Io): Promise<number> {
+  const { values, positionals } = parseCommand(args, { ref: { type: "string" }, "max-depth": { type: "string" } });
+  if (values.help) return help(io, PATH_USAGE);
+  if (positionals.length !== 2 || positionals.some((name) => name.trim() === "")) throw new UsageError(`path takes two symbol names, from and to, got ${positionals.length}`);
+  const maxDepth = wholeNumber("max-depth", values["max-depth"], 1, PATH_MAX_DEPTH_CAP);
+  return read(io, values, (db) => callPaths(db, BASE_LAYER, positionals[0]!, positionals[1]!, maxDepth), pathLines);
 }
 
 function help(io: Io, usage: string): number {

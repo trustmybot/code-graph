@@ -380,20 +380,30 @@ describe("usage errors exit 2", () => {
       expect(run.out).toContain("--repo <dir>");
       expect(run.out).toContain("--json");
     }
-    expect((await cg(["--help"])).out).toContain("Commands:");
+    expect((await cg(["--help"])).out).toContain("\nPlanning:\n");
   });
 
-  test("--help lists every command in one name column, each summary at least two spaces after the longest name", async () => {
+  test("--help lists the commands under Planning, Coding, Debugging and review, then Setup, each once, in one name column", async () => {
     const help = (await cg(["--help"])).out;
-    const listed = help.slice(help.indexOf("Commands:\n") + "Commands:\n".length, help.indexOf("\n\n", help.indexOf("Commands:"))).split("\n");
-    const rows = listed.map((line) => /^  (\S+)( +)(\S.*)$/.exec(line)!);
-    expect(rows.map((row) => row[1])).toEqual(["index", "find", "symbol", "scope", "map", "stats", "edges", "unresolved", "duplicates", "dead", "tools", "mcp"]);
-    const summaryColumns = new Set(rows.map((row) => 2 + row[1]!.length + row[2]!.length));
+    const sections = [...help.matchAll(/^(\S[^\n]*):\n((?:  [^\n]*\n?)+)/gm)].map((m) => ({ heading: m[1]!, lines: m[2]!.trimEnd().split("\n") }));
+    expect(sections.map((s) => s.heading)).toEqual(["Planning", "Coding", "Debugging and review", "Setup"]);
+    const rows = sections.flatMap((s) => s.lines.map((line) => ({ heading: s.heading, row: /^  (\S+)( +)(\S.*)$/.exec(line)! })));
+    const names = rows.map(({ row }) => row[1]);
+    expect(names.sort()).toEqual(["dead", "duplicates", "edges", "find", "impact", "index", "map", "mcp", "path", "scope", "stats", "symbol", "tests-for", "tools", "unresolved"]);
+    expect(new Set(names).size).toBe(names.length);
+    const byHeading = Object.fromEntries(sections.map((s) => [s.heading, s.lines.map((line) => line.trim().split(/ +/)[0])]));
+    expect(byHeading).toEqual({
+      Planning: ["map", "find", "scope", "stats", "impact", "tests-for"],
+      Coding: ["symbol", "edges", "duplicates"],
+      "Debugging and review": ["path", "unresolved", "dead"],
+      Setup: ["index", "tools", "mcp"],
+    });
+    const summaryColumns = new Set(rows.map(({ row }) => 2 + row[1]!.length + row[2]!.length));
     expect(summaryColumns.size).toBe(1);
-    const longest = Math.max(...rows.map((row) => row[1]!.length));
+    const longest = Math.max(...rows.map(({ row }) => row[1]!.length));
     expect([...summaryColumns][0]).toBe(2 + longest + 2);
-    expect(listed.some((line) => line.startsWith("  duplicates  list symbols that look like copies"))).toBe(true);
-    expect(listed.some((line) => line.startsWith("  unresolved  list the calls the graph could not resolve"))).toBe(true);
+    expect(help).toContain("\n  duplicates  list symbols that look like copies");
+    expect(help).toContain("\n  unresolved  list the calls the graph could not resolve");
   });
 });
 

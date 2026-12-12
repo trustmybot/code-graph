@@ -1,6 +1,7 @@
 // The entry point to the language modules. The graph files beside this folder import it only through
 // this file; the files inside it import their siblings directly.
 export {
+  type AccessAnswer,
   type Bound,
   type CallMark,
   Collector,
@@ -11,6 +12,7 @@ export {
   type ExtractedSymbol,
   type Extraction,
   type ExternalLookup,
+  FIELD_EDGES,
   type FoundCopy,
   type FunctionParams,
   type LanguageModule,
@@ -29,6 +31,7 @@ export {
   type ToolAnswer,
   type ToolCall,
   type ToolCopy,
+  type ToolField,
   type ToolNode,
   type ToolRelease,
   UNRESOLVED_REASONS,

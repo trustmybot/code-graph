@@ -81,9 +81,78 @@ export function decoratedWrapper(f: Def, facts: DecoratorFacts): Def | null {
 }
 
 /**
+ * The value a call `g(x, …)` gives back unchanged, `x`, so that `C = g(C)` keeps `C` bound to what
+ * it was (README.md, "A class rebound by a decorator call"): the applier G is one def of the repo,
+ * undecorated, whose every `return` gives its value parameter and whose body ends in a `return`
+ * (decoratorShape's "argument"), and `x` is written as the call's first plain positional argument.
+ * G is what the callee resolves to (DecoratorFacts.calledDef), no method, so its first parameter is
+ * the value parameter; or, for a
+ * factory's call `f(args)(x)`, the def F's call is proven to return (factoryReturned), F undecorated,
+ * looked up from the class of the instance F is called on when there is one, as the called-returned
+ * rule does. The proof is what G returns, never its name. Null for anything else: a def outside the
+ * repo, a return of anything else, a method called directly, `x` passed by keyword or unpacked.
+ */
+export function passedThrough(file: string, call: ParseNode, facts: DecoratorFacts): ParseNode | null {
+  if (call.nodeType !== FIXTURE_NODE.Call) return null;
+  const callee = call.d.leftExpr as ParseNode;
+  const g = callee.nodeType === FIXTURE_NODE.Call ? factoryApplier(file, callee.d.leftExpr as ParseNode, facts) : undecorated(facts.calledDef(file, callee));
+  if (g === null || isMethod(g.def) || undecorated(g) === null) return null;
+  const value = firstPositional(call);
+  return value !== null && decoratorShape(g, facts) === "argument" ? value : null;
+}
+
+/** Whether a def's body ends in a `return`, so a call of it never runs off the end and gives None (suiteEnds). */
+function endsInReturn(fn: ParseNode): boolean {
+  return suiteEnds(fn.d.suite as ParseNode | undefined);
+}
+
+/**
+ * Whether no path through a suite falls off its end: its last statement on its own level ends
+ * (statementEnds). An empty or missing suite, as an `if` with no `else` has, may fall off.
+ */
+function suiteEnds(suite: ParseNode | undefined): boolean {
+  const statements = (suite?.d.statements as ParseNode[] | undefined) ?? [];
+  const last = statements[statements.length - 1];
+  return last !== undefined && statementEnds(last);
+}
+
+/**
+ * Whether a statement never lets its path run on past it: a `return` or a `raise`, or an `if` with
+ * an `else` (an `elif` is an `if` in the `else`), or a `try`, every branch of which ends so. A `try`
+ * ends when its `finally` does, or when its body, or else its `else`, ends and every `except` does.
+ * Any other statement, a loop or a `with` among them, is read as one that may run on.
+ */
+function statementEnds(statement: ParseNode): boolean {
+  if (statement.nodeType === FIXTURE_NODE.StatementList) {
+    const small = statement.d.statements as ParseNode[];
+    const end = small[small.length - 1]?.nodeType;
+    return end === FIXTURE_NODE.Return || end === FIXTURE_NODE.Raise;
+  }
+  if (statement.nodeType === FIXTURE_NODE.If) {
+    const otherwise = statement.d.elseSuite as ParseNode | undefined;
+    return suiteEnds(statement.d.ifSuite as ParseNode) && (otherwise?.nodeType === FIXTURE_NODE.If ? statementEnds(otherwise) : suiteEnds(otherwise));
+  }
+  if (statement.nodeType === FIXTURE_NODE.Try) {
+    if (suiteEnds(statement.d.finallySuite as ParseNode | undefined)) return true;
+    const body = suiteEnds(statement.d.trySuite as ParseNode) || suiteEnds(statement.d.elseSuite as ParseNode | undefined);
+    return body && (statement.d.exceptClauses as ParseNode[]).every((clause) => suiteEnds(clause.d.exceptSuite as ParseNode));
+  }
+  return false;
+}
+
+/** The def a factory's call `f(args)` is proven to return, by its callee `f` (factoryReturned), with `f` what Python's lookup finds on the instance it is called on when that class is known; null otherwise. */
+function factoryApplier(file: string, callee: ParseNode, facts: DecoratorFacts): Def | null {
+  const receiver = facts.receiverClass(file, callee);
+  const named = facts.calledDef(file, callee);
+  if (named === null || (receiver !== null && facts.attributeDef(receiver, callee.d.member.d.value as string)?.def !== named.def)) return null;
+  return factoryReturned(named, facts, receiver);
+}
+
+/**
  * What a decorator function G does to the value it is given, from every `return` of its own body: G
  * is a def, not async and no generator. "argument" when every return gives its value parameter
- * (valueParameter) read through `typing.cast`; the wrapper W when G is proven to return it
+ * (valueParameter) read through `typing.cast` and the body ends in a `return`, so no path falls off
+ * its end and gives None (endsInReturn); the wrapper W when G is proven to return it
  * (sameNested). Null otherwise: no return, a return of anything else, two different defs. The
  * caller has checked G's own decorators.
  */
@@ -92,7 +161,7 @@ function decoratorShape(g: Def, facts: DecoratorFacts): "argument" | Def | null 
   const returns = ownReturns(g.def);
   if (returns === null || returns.length === 0) return null;
   const parameter = valueParameter(g.def, facts);
-  if (parameter !== null && returns.every((r) => isName(throughCasts(g.file, r.d.expr as ParseNode | undefined, facts), parameter))) return "argument";
+  if (parameter !== null && endsInReturn(g.def) && returns.every((r) => isName(throughCasts(g.file, r.d.expr as ParseNode | undefined, facts), parameter))) return "argument";
   return sameNested(g, facts, null);
 }
 

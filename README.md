@@ -53,16 +53,31 @@ so when it is not installed.
 
 The `code-graph` command builds a repo's graph and looks things up in it from the shell, with no
 other program on the machine. Run it in a git repo (`bun link` in this folder puts it on `PATH`,
-or run `bun src/cli/main.ts`):
+or run `bun src/cli/main.ts`). The commands come in groups by the job at hand, as
+`code-graph --help` lists them:
 
 ```sh
+# Planning: learn the repo and size a change
+code-graph map src --depth 2           # directories and files with their summaries
+code-graph find "resolve imports"      # where a symbol, file or topic lives
+code-graph scope --objective "install a tool" --anchor installTool   # a change's likely files and tests
+code-graph stats                       # the commit it was built from, languages, calls by state, notes
+code-graph impact buildLayer --may     # callers at every depth, may-edge callers apart, then the covering tests
+code-graph tests-for lookupSymbol scope   # the tests to run for a change to these symbols
+
+# Coding: look up what you are about to change
+code-graph symbol buildLayer           # a symbol's or a file's callers, callees and tests
+code-graph edges --from cli --to mcp   # the calls and imports from one area into another
+code-graph duplicates --by signature   # symbols that look like copies, by name or signature
+
+# Debugging and review: follow calls and find what is off
+code-graph path runCli buildLayer      # call paths from one symbol to another, shortest first
+code-graph unresolved --by name        # the calls the graph could not resolve, by reason or name
+code-graph dead --category unused      # unused, test-only and file-local code, and unwritten tables
+
+# Setup
 code-graph index                       # build the graph from HEAD into .code-graph/; nothing when it is current
 code-graph index --ref main --force    # build from another commit, even when the graph is current
-code-graph find "resolve imports"      # where a symbol, file or topic lives
-code-graph symbol buildLayer           # a symbol's or a file's callers, callees and tests
-code-graph scope --objective "install a tool" --anchor installTool   # a change's likely files and tests
-code-graph map src --depth 2           # directories and files with their summaries
-code-graph stats                       # the commit it was built from, languages, calls by state, notes
 code-graph tools                       # each language tool, and whose copy is used or that it is missing
 code-graph tools install rust          # install a tool into the code-graph state folder
 code-graph mcp                         # serve the graph to an agent host as MCP tools over stdio
@@ -78,10 +93,17 @@ git ignores the graph without a change to the repo's own `.gitignore`.
 
 ### As an MCP server
 
-`code-graph mcp` serves one repo's graph to any MCP client over stdio, as read-only tools:
-`code_graph_find`, `code_graph_symbol`, `code_graph_scope`, `code_graph_map` and
-`code_graph_stats`, with `code_graph_area_list` and `code_graph_concept_list` when the graph holds
-areas or concepts. Each call reads `<repo>/.code-graph/` afresh, so an index run between calls is
+`code-graph mcp` serves one repo's graph to any MCP client over stdio, as read-only tools in the
+same groups as the commands, listed in this order, each tool's group in its `_meta["trustmybot/group"]`:
+
+- `planning`: `code_graph_map`, `code_graph_find`, `code_graph_scope` (the lead), `code_graph_stats`,
+  `code_graph_impact`, `code_graph_tests_for`, and `code_graph_area_list` and `code_graph_concept_list`
+  when the graph holds areas or concepts.
+- `coding`: `code_graph_symbol` (the lead), `code_graph_duplicates`, and `code_graph_edges` when the
+  graph holds areas.
+- `debugging-review`: `code_graph_path` (the lead), `code_graph_unresolved`, `code_graph_dead`.
+
+Each tool's description points to its group's lead. Each call reads `<repo>/.code-graph/` afresh, so an index run between calls is
 seen; the server never builds or writes the graph and never uses the network, so run
 `code-graph index` first and again after new commits (a tool says so when the graph is behind HEAD).
 
@@ -105,6 +127,31 @@ Any other MCP client takes the same command in its JSON config:
 ```
 
 Without `bun link`, use `"command": "bun"` with `"args": ["/path/to/code-graph/src/cli/main.ts", "mcp", "--repo", "/path/to/repo"]`.
+
+### In a host's own process
+
+A host that runs its own MCP server, such as tmb, serves the same tools without starting
+`code-graph mcp`: a `GraphSession` answers its `tools/list` with `listTools()` and its
+`tools/call` with `call(name, arguments)`. `listTools()` is the list `code-graph mcp` serves, the
+area and concept tools only when the graph holds them; `call()` returns the MCP `CallToolResult`,
+a fixable failure as `isError` with what to do. The tool descriptions are the tools' documentation.
+Every tool listed carries `annotations.readOnlyHint: true`; a host that must serve read tools only
+should filter `listTools()` on `annotations.readOnlyHint`, so a tool added later that writes is left
+out until the host chooses to serve it.
+
+By default a session reads `<repo>/.code-graph/graph.db` at its base layer. A host that keeps its
+graph elsewhere names the database, by path (opened read only) or as its own open `bun:sqlite`
+`Database` (never closed by the session), and the layer to answer from:
+
+```ts
+import { GraphSession } from "@trustmybot/code-graph/mcp";
+
+const session = new GraphSession("/path/to/repo", { db: "/path/to/graphs/repo.db", layer: "task:01ABC" });
+server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: session.listTools() }));
+server.setRequestHandler(CallToolRequestSchema, async (request) => session.call(request.params.name, request.params.arguments));
+```
+
+A layer the database does not hold, or a path with no file, is an `isError` answer that names it.
 
 ## License
 
