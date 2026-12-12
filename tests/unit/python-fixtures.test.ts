@@ -1057,6 +1057,15 @@ describe("the fixture module's parts", () => {
     expect(of("While").map((n) => n.d.testExpr.d.value)).toEqual(["c"]);
     expect(of("Set").map((n) => n.d.items[0].nodeType)).toEqual([NODE.Comprehension]);
     expect(of("Dictionary").map((n) => n.d.items[0].nodeType)).toEqual([NODE.Comprehension]);
+    // The branches the decorator reading follows to prove a body ends in a return or a raise.
+    found.clear();
+    walk(parse(lines("if c:", "    raise E", "elif d:", "    pass", "else:", "    pass", "try:", "    pass", "except E:", "    pass", "else:", "    pass", "finally:", "    pass")));
+    type Node = { d: Record<string, any> };
+    const [ifNode, elifNode] = of("If") as [Node, Node];
+    expect([ifNode.d.ifSuite.d.statements.length, ifNode.d.elseSuite.nodeType, elifNode.d.elseSuite.d.statements.length]).toEqual([1, FIXTURE_NODE.If, 1]);
+    expect(ifNode.d.ifSuite.d.statements[0].d.statements[0].nodeType).toBe(FIXTURE_NODE.Raise);
+    const [tryNode] = of("Try") as [Node];
+    expect([tryNode.d.trySuite.d.statements.length, tryNode.d.exceptClauses[0].d.exceptSuite.d.statements.length, tryNode.d.elseSuite.d.statements.length, tryNode.d.finallySuite.d.statements.length]).toEqual([1, 1, 1, 1]);
     // Every number the module holds names a kind one of these trees has.
     expect((Object.keys(FIXTURE_NODE) as (keyof typeof FIXTURE_NODE)[]).filter((kind) => !seen.has(FIXTURE_NODE[kind]))).toEqual([]);
   });
