@@ -357,4 +357,12 @@ export function pathLinesNative(answer: Answer<typeof format.pathLines>): string
  */
 export function capAnswerNative(text: string, inputFields: readonly string[] = [], cap: number = TOOL_ANSWER_CAP, input: Readonly<Record<string, unknown>> = {}): string {
   return textAddon().capAnswer(text, [...inputFields], cap, typeof input.offset === "number" ? input.offset : undefined);
+type SqlAddon = { extractSql(path: string, text: string): string };
+
+/**
+ * The extraction of the .sql file at `path` with text `text` by the Rust build (docs/RUST_MIGRATION.md,
+ * "Step 2: the build, by name"): the Rust twin of `extractFile` for SQL.
+ */
+export function extractSqlNative(path: string, text: string): import("../languages/contract.ts").Extraction {
+  return JSON.parse((loadAddon() as NativeAddon & SqlAddon).extractSql(path, text));
 }

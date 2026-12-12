@@ -3,6 +3,7 @@
 //! key at whichever of `=` and `:` comes first, an indented line continues the last key's value on a
 //! new line, and a line whose first character past its indent is `#` or `;` is a comment. A key
 //! before any section is at the file's top.
+use crate::js_text::is_js_space;
 
 /// A section's head: its name, or None when the line opens with `[` and does not close it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,12 +27,6 @@ pub struct IniKey {
 pub struct IniFile {
     pub sections: Vec<IniSection>,
     pub keys: Vec<IniKey>,
-}
-
-/// Whether JavaScript's `trim` and `\s` take `c` for white space: Unicode's White_Space but U+0085,
-/// and the byte order mark.
-fn is_js_space(c: char) -> bool {
-    c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace())
 }
 
 /// The file's lines as `text.split(/\r?\n/)` gives them.

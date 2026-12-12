@@ -23,6 +23,7 @@ mod not_read;
 mod notes;
 mod scope;
 pub mod settings;
+pub mod sql;
 mod stats;
 pub mod text;
 pub mod unresolved;

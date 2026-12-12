@@ -46,6 +46,7 @@ fn file_row(rel_path: &str, src: &str) -> ExtractedSymbol {
         body_hash: md5_hex(src),
         exported: 0,
         parent: None,
+        ..ExtractedSymbol::default()
     }
 }
 
@@ -81,12 +82,13 @@ pub fn extraction(rel_path: &str, src: &str, mut keys: Vec<SettingKey>) -> Extra
             body_hash: md5_hex(&name),
             exported: 0,
             parent: Some(parent),
+            ..ExtractedSymbol::default()
         });
         ids.insert(name, symbols.len() - 1);
     }
     Extraction {
         symbols,
-        edges: Vec::new(),
+        ..Extraction::default()
     }
 }
 
