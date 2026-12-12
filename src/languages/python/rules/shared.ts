@@ -188,8 +188,8 @@ const bindingsAgreeOnClass = (ctx: RuleContext, uri: Uri, entries: readonly { na
  * takes is that function node; a declaration of a class is that class; a declaration outside the
  * repo is external; a plain alias (aliasedValue) leads where the definition of its right-hand side
  * leads, each step proven the same way, for at most `steps` aliases; so does a rebinding through a
- * call that gives its argument back unchanged, `C = decorate(C)` (passedThroughValue), whose own
- * binding, met again while its argument is followed, adds nothing. Null when any binding is of
+ * call that gives its argument back unchanged, `C = decorate(C)` (passedThroughValue), when it
+ * leads to a class, whose own binding, met again while its argument is followed, adds nothing. Null when any binding is of
  * another shape, one no declaration stands for, or the bindings lead to different places. A
  * function binding carries, per declaration, the alias step that reached the function: a member
  * access `recv.m` as its receiver and that step's declarations, null for a plain name, and
@@ -253,6 +253,8 @@ const boundBy = (ctx: RuleContext, d: { uri: Uri; range: Range }, steps: number,
   const stepDecls = facts.definitionsAt(d.uri, position);
   const bound = boundFunction(ctx, stepDecls, steps - 1, { uri: d.uri, node: value! }, passed === null ? new Set() : new Set([...following, facts.declKey(d)]));
   if (bound?.kind === "class") return { ...bound, written: bound.written && moduleLevelName(ctx, d) && (passedAsModuleName(passed) || writtenAsClass(ctx, d.uri, value!)) };
+  // A rebinding through a call is read for a class alone: a function held so is out of this rule's reach (README.md, "A class rebound by a decorator call").
+  if (passed !== null) return null;
   if (bound?.kind !== "function") return bound;
   // The step that reached the function itself is this one: a member access is its receiver here.
   const here: AliasStep | null = value!.nodeType === NODE.MemberAccess ? { uri: d.uri, receiver: value!.d.leftExpr as ParseNode, decls: stepDecls } : null;

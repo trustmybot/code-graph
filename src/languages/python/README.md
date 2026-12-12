@@ -200,7 +200,7 @@ A bare `@g` is one def of the repo by pyright's definition and every binding (`d
 - For example, `def tagged(cls): cls.tag = 1; return cls`, then `class Job:` with `def __init__(self)` and `def run(self)`, and `Job = tagged(Job)`: `Job()` reaches `Job` and `Job.__init__`, in the module and through `from pkg.jobs import Job`; `Job.run(j)` and `Job().run()` reach `Job.run`.
 - Edge case: `def tagged(cls, *more) -> Any: return cls`, typed as returning `Any`, keeps the class too.
 - Edge case: nothing changes, and `C()` stays unresolved, when `decorate` returns anything else (`return object()`), may fall off its end (`if flag: return cls` as its last statement), is outside the repo (`functools.total_ordering`), is decorated, async, a generator or a method, or is given the class by keyword or unpacked; and when the factory's decorator returns anything else.
-- Edge case: a def rebound so, `f = tagged(f)`, is not read by this rule: a call through an import keeps pyright's definition, and one in the same module stays unresolved. Name-based resolution does not read the rebinding either.
+- Edge case: a def rebound so, `f = tagged(f)`, is not read by this rule: a call through an import keeps pyright's definition, and one in the same module stays unresolved; `route = keep(Base.route)` in a class body leaves `k.route()` unresolved as before. Name-based resolution does not read the rebinding either.
 
 ### What a call returns
 
