@@ -67,7 +67,7 @@ A call of an interface method may run, by dispatch, the method of any type that 
 - The call keeps its state: a repo interface method stays resolved with its must edge; an external one stays external.
 - The candidates are deduplicated, and the call's own must-edge node is never also a may edge. A candidate whose declaration is no node, or several, is dropped, as is one declared outside the repo or a method of an embedded interface.
 - The candidate types are the named types declared in the repo's files, at package level or in a function, of every package one `go list` lays out, so all are checked before any call is answered. Which of them implement an interface is computed once per interface per run.
-- Edge cases, each with no may edge: a call on a concrete type; a type with no method of that name, or one of another type; a call on a value of a type parameter; a method expression `Shape.Area(s)`; a call that is unresolved.
+- Edge cases, each with no may edge: a call on a concrete type; a type with no method of that name, or one of another type; a call on a value of a type parameter; a method expression `Shape.Area(s)`; a call `go/types` gives no answer for. A call whose interface method is in the repo but is no one node is unresolved and keeps its may edges.
 - A generic type is checked through its origin, its instantiations are not enumerated: `Box[T]` with `Get() T` does not implement `interface{ Get() int }`.
 
 The coverage test compares the functions, calls and fields with Go's own parser, `go/parser`, through [go_ground_truth.go](../../../tests/benchmark/go_ground_truth.go).
