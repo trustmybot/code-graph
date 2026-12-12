@@ -144,7 +144,7 @@ graph elsewhere names the database, by path (opened read only) or as its own ope
 `Database` (never closed by the session), and the layer to answer from:
 
 ```ts
-import { GraphSession } from "/path/to/code-graph/src/mcp/index.ts";
+import { GraphSession } from "@trustmybot/code-graph/mcp";
 
 const session = new GraphSession("/path/to/repo", { db: "/path/to/graphs/repo.db", layer: "task:01ABC" });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: session.listTools() }));

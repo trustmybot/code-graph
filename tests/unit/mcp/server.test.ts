@@ -626,6 +626,30 @@ describe("a GraphSession a host mounts in its own process", () => {
     }
   });
 
+  test("a host imports it from @trustmybot/code-graph/mcp, through package.json's exports, and it lists the tools code-graph mcp serves", async () => {
+    const packageJson = JSON.parse(readFileSync(path.join(import.meta.dir, "..", "..", "..", "package.json"), "utf8")) as { name: string; exports: Record<string, string> };
+    expect(packageJson.exports["./mcp"]).toBe("./src/mcp/index.ts");
+    expect(packageJson.exports["."]).toBe("./src/index.ts");
+    // Resolved by the package's own name, as a host that installed it resolves it.
+    const specifier = `${packageJson.name}/mcp`;
+    expect(Bun.resolveSync(specifier, import.meta.dir)).toBe(path.join(import.meta.dir, "..", "..", "..", "src", "mcp", "index.ts"));
+    const hosted = (await import(specifier)) as { GraphSession: typeof GraphSession };
+    expect(typeof hosted.GraphSession).toBe("function");
+    expect(hosted.GraphSession).toBe(GraphSession);
+
+    const repo = path.join(scratch, "shop");
+    gitRepo(repo, SHOP);
+    await index(repo);
+    const session = new hosted.GraphSession(repo);
+    const client = await connect(repo);
+    try {
+      expect(session.listTools()).toEqual((await client.listTools()).tools);
+      expect(session.listTools().map((t) => t.name)).toEqual(BASE_TOOLS);
+    } finally {
+      await client.close();
+    }
+  });
+
   test("with no database or layer given, it lists and answers as code-graph mcp does", async () => {
     const repo = path.join(scratch, "shop");
     const first = gitRepo(repo, SHOP);
