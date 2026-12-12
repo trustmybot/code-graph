@@ -101,12 +101,43 @@ export function passedThrough(file: string, call: ParseNode, facts: DecoratorFac
   return value !== null && decoratorShape(g, facts) === "argument" ? value : null;
 }
 
-/** Whether a def's body ends in a `return` statement, its last statement on its own level: a call of it then never runs off the end and gives None. Any other last statement, an `if` both of whose branches return among them, is read as one that may. */
+/** Whether a def's body ends in a `return`, so a call of it never runs off the end and gives None (suiteEnds). */
 function endsInReturn(fn: ParseNode): boolean {
-  const statements = ((fn.d.suite as ParseNode | undefined)?.d.statements as ParseNode[] | undefined) ?? [];
+  return suiteEnds(fn.d.suite as ParseNode | undefined);
+}
+
+/**
+ * Whether no path through a suite falls off its end: its last statement on its own level ends
+ * (statementEnds). An empty or missing suite, as an `if` with no `else` has, may fall off.
+ */
+function suiteEnds(suite: ParseNode | undefined): boolean {
+  const statements = (suite?.d.statements as ParseNode[] | undefined) ?? [];
   const last = statements[statements.length - 1];
-  const small = last?.nodeType === FIXTURE_NODE.StatementList ? (last.d.statements as ParseNode[]) : [];
-  return small[small.length - 1]?.nodeType === FIXTURE_NODE.Return;
+  return last !== undefined && statementEnds(last);
+}
+
+/**
+ * Whether a statement never lets its path run on past it: a `return` or a `raise`, or an `if` with
+ * an `else` (an `elif` is an `if` in the `else`), or a `try`, every branch of which ends so. A `try`
+ * ends when its `finally` does, or when its body, or else its `else`, ends and every `except` does.
+ * Any other statement, a loop or a `with` among them, is read as one that may run on.
+ */
+function statementEnds(statement: ParseNode): boolean {
+  if (statement.nodeType === FIXTURE_NODE.StatementList) {
+    const small = statement.d.statements as ParseNode[];
+    const end = small[small.length - 1]?.nodeType;
+    return end === FIXTURE_NODE.Return || end === FIXTURE_NODE.Raise;
+  }
+  if (statement.nodeType === FIXTURE_NODE.If) {
+    const otherwise = statement.d.elseSuite as ParseNode | undefined;
+    return suiteEnds(statement.d.ifSuite as ParseNode) && (otherwise?.nodeType === FIXTURE_NODE.If ? statementEnds(otherwise) : suiteEnds(otherwise));
+  }
+  if (statement.nodeType === FIXTURE_NODE.Try) {
+    if (suiteEnds(statement.d.finallySuite as ParseNode | undefined)) return true;
+    const body = suiteEnds(statement.d.trySuite as ParseNode) || suiteEnds(statement.d.elseSuite as ParseNode | undefined);
+    return body && (statement.d.exceptClauses as ParseNode[]).every((clause) => suiteEnds(clause.d.exceptSuite as ParseNode));
+  }
+  return false;
 }
 
 /** The def a factory's call `f(args)` is proven to return, by its callee `f` (factoryReturned), with `f` what Python's lookup finds on the instance it is called on when that class is known; null otherwise. */

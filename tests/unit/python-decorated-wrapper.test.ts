@@ -588,3 +588,113 @@ describe("a bare decorator that may fall off its end is no pass-through", () => 
     expect(at("passes_over_wrapping", "# passes")).toEqual(["pkg/app.py:passes_over_wrapping", "pkg/app.py:wrapping"]);
   });
 });
+
+describe("a bare decorator whose every branch returns its parameter is a pass-through", () => {
+  // A body ends in a return when its last statement is a `return` or a `raise`, or an if/elif/else
+  // with an else, or a try, whose every branch ends so. `def both(f): if x: return f; else: return f`
+  // never falls off its end, so `@both` passes the def below on to the wrapper under it. An `elif`
+  // chain with no `else`, or a try whose `except` falls off its end, may give None: no pass-through.
+  const files = {
+    "pkg/__init__.py": "",
+    "pkg/app.py": lines(
+      "import functools",
+      "",
+      "x = 1",
+      "",
+      "",
+      "def both(f):",
+      "    if x:",
+      "        return f",
+      "    else:",
+      "        return f",
+      "",
+      "",
+      "def chained(f):",
+      "    if x:",
+      "        return f",
+      "    elif x > 1:",
+      "        raise ValueError(x)",
+      "    else:",
+      "        if x < 0:",
+      "            return f",
+      "        else:",
+      "            return f",
+      "",
+      "",
+      "def tried(f):",
+      "    try:",
+      "        return f",
+      "    except ValueError:",
+      "        raise",
+      "",
+      "",
+      "def no_else(f):",
+      "    if x:",
+      "        return f",
+      "    elif x > 1:",
+      "        return f",
+      "",
+      "",
+      "def except_falls(f):",
+      "    try:",
+      "        return f",
+      "    except ValueError:",
+      "        f.tag = 1",
+      "",
+      "",
+      "def wrapping(fn):",
+      "    @functools.wraps(fn)",
+      "    def wrapper(*a, **k):",
+      "        return fn(*a, **k)",
+      "",
+      "    return wrapper",
+      "",
+      "",
+      "@both",
+      "@wrapping",
+      "def under_both():",
+      "    return 0",
+      "",
+      "",
+      "@chained",
+      "@wrapping",
+      "def under_chained():",
+      "    return 0",
+      "",
+      "",
+      "@tried",
+      "@wrapping",
+      "def under_tried():",
+      "    return 0",
+      "",
+      "",
+      "@no_else",
+      "@wrapping",
+      "def under_no_else():",
+      "    return 0",
+      "",
+      "",
+      "@except_falls",
+      "@wrapping",
+      "def under_except_falls():",
+      "    return 0",
+      "",
+      "",
+      "def main():",
+      "    under_both()  # both",
+      "    under_chained()  # chained",
+      "    under_tried()  # tried",
+      "    under_no_else()  # no_else",
+      "    under_except_falls()  # except_falls",
+    ),
+  };
+  test("a decorator ending in branches that all return is read through; one with a path off its end is not", async () => {
+    const rows = await typeBased(files);
+    const at = (name: string, needle: string) => reached(rows, files, "pkg/app.py", name, needle);
+    expect(at("under_both", "# both")).toEqual(["pkg/app.py:under_both", "pkg/app.py:wrapping"]);
+    expect(at("under_chained", "# chained")).toEqual(["pkg/app.py:under_chained", "pkg/app.py:wrapping"]);
+    expect(at("under_tried", "# tried")).toEqual(["pkg/app.py:under_tried", "pkg/app.py:wrapping"]);
+    expect(at("under_no_else", "# no_else")).toEqual(["pkg/app.py:under_no_else"]);
+    expect(at("under_except_falls", "# except_falls")).toEqual(["pkg/app.py:under_except_falls"]);
+  });
+});
