@@ -428,8 +428,9 @@ export type AccessAnswer = { fields: readonly number[]; accessors: readonly numb
 // (ToolCall.inMacro), `{ call: false }` says the tool does not answer it as a call: it is dropped.
 // `may` lists the call's may edges (CODE_GRAPH.md, "Edges on proof"): each node, by its index in
 // ToolInput.nodes, that the code allows as a target and no proof picks, grouped by the rule that
-// made them, one group per rule. Beside must edges, or on a call that stays unresolved, never on an
-// external one; absent when the call has none.
+// made them, one group per rule. Beside must edges, on a call that stays unresolved, or on an
+// external call, such as a method declared outside the repo that repo code overrides; absent when
+// the call has none.
 // `{ call: 'own' }` says the call is proven to run code of the named symbol it is written in, such as
 // a local closure (CODE_GRAPH.md, "A call proven to run code of its own named symbol is resolved, with
 // no edge"): it is resolved, its target is that symbol, and no edge is drawn. Like `{ call: false }`,
