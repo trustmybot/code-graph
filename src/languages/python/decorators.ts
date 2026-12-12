@@ -81,6 +81,43 @@ export function decoratedWrapper(f: Def, facts: DecoratorFacts): Def | null {
 }
 
 /**
+ * The value a call `g(x, …)` gives back unchanged, `x`, so that `C = g(C)` keeps `C` bound to what
+ * it was (README.md, "A class rebound by a decorator call"): the applier G is one def of the repo,
+ * undecorated, whose every `return` gives its value parameter (decoratorShape's "argument") and
+ * whose body ends in a `return`, so no path falls off its end and gives None (endsInReturn), and
+ * `x` is written as the call's first plain positional argument. G is what the callee resolves to
+ * (DecoratorFacts.calledDef), no method, so its first parameter is the value parameter; or, for a
+ * factory's call `f(args)(x)`, the def F's call is proven to return (factoryReturned), F undecorated,
+ * looked up from the class of the instance F is called on when there is one, as the called-returned
+ * rule does. The proof is what G returns, never its name. Null for anything else: a def outside the
+ * repo, a return of anything else, a method called directly, `x` passed by keyword or unpacked.
+ */
+export function passedThrough(file: string, call: ParseNode, facts: DecoratorFacts): ParseNode | null {
+  if (call.nodeType !== FIXTURE_NODE.Call) return null;
+  const callee = call.d.leftExpr as ParseNode;
+  const g = callee.nodeType === FIXTURE_NODE.Call ? factoryApplier(file, callee.d.leftExpr as ParseNode, facts) : undecorated(facts.calledDef(file, callee));
+  if (g === null || isMethod(g.def) || undecorated(g) === null || !endsInReturn(g.def)) return null;
+  const value = firstPositional(call);
+  return value !== null && decoratorShape(g, facts) === "argument" ? value : null;
+}
+
+/** Whether a def's body ends in a `return` statement, its last statement on its own level: a call of it then never runs off the end and gives None. Any other last statement, an `if` both of whose branches return among them, is read as one that may. */
+function endsInReturn(fn: ParseNode): boolean {
+  const statements = ((fn.d.suite as ParseNode | undefined)?.d.statements as ParseNode[] | undefined) ?? [];
+  const last = statements[statements.length - 1];
+  const small = last?.nodeType === FIXTURE_NODE.StatementList ? (last.d.statements as ParseNode[]) : [];
+  return small[small.length - 1]?.nodeType === FIXTURE_NODE.Return;
+}
+
+/** The def a factory's call `f(args)` is proven to return, by its callee `f` (factoryReturned), with `f` what Python's lookup finds on the instance it is called on when that class is known; null otherwise. */
+function factoryApplier(file: string, callee: ParseNode, facts: DecoratorFacts): Def | null {
+  const receiver = facts.receiverClass(file, callee);
+  const named = facts.calledDef(file, callee);
+  if (named === null || (receiver !== null && facts.attributeDef(receiver, callee.d.member.d.value as string)?.def !== named.def)) return null;
+  return factoryReturned(named, facts, receiver);
+}
+
+/**
  * What a decorator function G does to the value it is given, from every `return` of its own body: G
  * is a def, not async and no generator. "argument" when every return gives its value parameter
  * (valueParameter) read through `typing.cast`; the wrapper W when G is proven to return it
