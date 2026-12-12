@@ -1,13 +1,18 @@
 //! The Node-API addon of code-graph's Rust core. Each export is the Rust twin of a TypeScript
 //! lookup and answers exactly as it does, reading graph.db and never writing to it
 //! (docs/RUST_MIGRATION.md, "Step 1: the read side").
+mod areas;
+mod find;
 mod graph;
+mod js_text;
 mod language_counts;
+mod near;
 mod not_read;
 mod notes;
 mod stats;
+mod words;
 
-use napi::bindgen_prelude::{Error, Result, Status};
+use napi::bindgen_prelude::{Either3, Error, Result, Status};
 use napi_derive::napi;
 
 /// How many files of a layer are in one language; `language` is null for the files with none.
@@ -158,6 +163,135 @@ pub fn stats(db_file: String, layer: String) -> Result<Stats> {
             informational: stats.informational_notes,
         },
     })
+}
+
+/// A hit on a function, a class or another symbol, as `Hit` in src/lookups.ts, with its own areas.
+#[napi(object, use_nullable = true)]
+pub struct SymbolHit {
+    pub kind: String,
+    pub name: String,
+    pub qualified_name: String,
+    pub symbol_kind: String,
+    pub path: String,
+    pub line: Option<i64>,
+    pub signature: String,
+    pub doc: String,
+    pub areas: Vec<String>,
+    pub lane: String,
+}
+
+/// A hit on a file, with the file's areas.
+#[napi(object)]
+pub struct FileHit {
+    pub kind: String,
+    pub path: String,
+    pub summary: String,
+    pub lane: String,
+    pub areas: Vec<String>,
+}
+
+/// A hit on a directory, which is in no area.
+#[napi(object)]
+pub struct DirHit {
+    pub kind: String,
+    pub path: String,
+    pub summary: String,
+}
+
+/// Opens the graph at `db_file` for a lookup, refusing a graph of another schema in the words of the
+/// TypeScript read.
+fn open_graph(db_file: &str) -> Result<rusqlite::Connection> {
+    let db = graph::open_read_only(db_file).map_err(|error| lookup_error(db_file, error))?;
+    if let Some(refusal) =
+        graph::schema_refusal(&db, db_file).map_err(|error| lookup_error(db_file, error))?
+    {
+        return Err(Error::new(Status::GenericFailure, refusal));
+    }
+    Ok(db)
+}
+
+/// Where `query` lives in `layer` of the graph at `db_file`, as `find(db, layer, query, k, null)`
+/// answers it; `k` (10 when absent) is clamped to 1 through 50 and must be a whole number.
+#[napi]
+pub fn find(
+    db_file: String,
+    layer: String,
+    query: String,
+    k: Option<f64>,
+) -> Result<Vec<Either3<SymbolHit, FileHit, DirHit>>> {
+    let k = k.unwrap_or(10.0);
+    if !k.is_finite() || k.fract() != 0.0 {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!("k must be a whole number of hits, got {k}"),
+        ));
+    }
+    // A whole number beyond i64 clamps to the same limit as i64's own bounds.
+    let k = k.clamp(i64::MIN as f64, i64::MAX as f64) as i64;
+    let db = open_graph(&db_file)?;
+    let read = db
+        .unchecked_transaction()
+        .map_err(|error| lookup_error(&db_file, error))?;
+    let found =
+        find::find(&read, &layer, &query, k).map_err(|error| lookup_error(&db_file, error))?;
+    Ok(found
+        .into_iter()
+        .map(|hit| match hit {
+            find::Found::Symbol { hit, areas, lane } => Either3::A(SymbolHit {
+                kind: "symbol".into(),
+                name: hit.name,
+                qualified_name: hit.qualified_name,
+                symbol_kind: hit.kind,
+                path: hit.path,
+                line: hit.line,
+                signature: hit.signature,
+                doc: hit.doc,
+                areas,
+                lane: lane.into(),
+            }),
+            find::Found::File {
+                path,
+                summary,
+                lane,
+                areas,
+            } => Either3::B(FileHit {
+                kind: "file".into(),
+                path,
+                summary,
+                lane,
+                areas,
+            }),
+            find::Found::Dir { path, summary } => Either3::C(DirHit {
+                kind: "dir".into(),
+                path,
+                summary,
+            }),
+        })
+        .collect())
+}
+
+/// A name the graph holds, offered when a lookup finds nothing: `NearName` in src/lookups.ts.
+#[napi(object)]
+pub struct NearName {
+    pub qualified_name: String,
+    pub kind: String,
+    pub path: String,
+}
+
+/// Up to five symbols of `layer` whose names are nearest `query`, as `nearestNames(db, layer, query, null)`.
+#[napi(js_name = "nearestNames")]
+pub fn nearest_names(db_file: String, layer: String, query: String) -> Result<Vec<NearName>> {
+    let db = open_graph(&db_file)?;
+    let names =
+        near::nearest_names(&db, &layer, &query).map_err(|error| lookup_error(&db_file, error))?;
+    Ok(names
+        .into_iter()
+        .map(|near| NearName {
+            qualified_name: near.qualified_name,
+            kind: near.kind,
+            path: near.path,
+        })
+        .collect())
 }
 
 fn lookup_error(db_file: &str, error: rusqlite::Error) -> Error {

@@ -1,0 +1,358 @@
+//! The areas of files and symbols as a search shows them, read as graph.db stores them and never
+//! written: `areasOf`, `placingAreas` and `areasByPattern` in src/knowledge/areas.ts, `areasOfSymbols`
+//! and `laneOfSymbolAreas` in src/knowledge/area-symbols.ts, with the glob of src/knowledge/glob.ts
+//! and the test rule of src/knowledge/test-paths.ts they use.
+use crate::js_text::{js_trim, locale_compare, utf16_len};
+use regex::Regex;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+/// The built-in area of test code: `TESTS_AREA` in src/database/db.ts.
+const TESTS_AREA: &str = "tests";
+
+/// A lane of code: `Lane` in src/knowledge/test-paths.ts.
+pub const TEST_LANE: &str = "test";
+pub const PRODUCT_LANE: &str = "product";
+
+/// What JavaScript's `.` matches: any character but a line terminator.
+const JS_ANY: &str = r"[^\n\r\u{2028}\u{2029}]";
+
+/// An area, with the columns the lookups read.
+pub struct Area {
+    id: String,
+    name: String,
+    nested: bool,
+    include: Vec<(String, Regex)>,
+    exclude: Vec<Regex>,
+    builtin: bool,
+}
+
+/// Every area, as `listAreas` lists them: the built-in one first, then by name.
+pub fn list_areas(db: &Connection) -> rusqlite::Result<Vec<Area>> {
+    let mut statement = db.prepare(
+        "SELECT a.id, a.name, a.parent_id IS NOT NULL AND EXISTS (SELECT 1 FROM areas p WHERE p.id = a.parent_id),
+           a.include, a.exclude, a.builtin FROM areas a ORDER BY a.builtin DESC, a.name",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, bool>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, i64>(5)?,
+        ))
+    })?;
+    let mut areas = Vec::new();
+    for row in rows {
+        let (id, name, nested, include, exclude, builtin) = row?;
+        let include = patterns(&include)?;
+        let exclude = patterns(&exclude)?;
+        areas.push(Area {
+            id,
+            name,
+            nested,
+            include: include
+                .into_iter()
+                .map(|pattern| {
+                    let matcher = glob_matcher(&pattern);
+                    (pattern, matcher)
+                })
+                .collect(),
+            exclude: exclude
+                .iter()
+                .map(|pattern| glob_matcher(pattern))
+                .collect(),
+            builtin: builtin == 1,
+        });
+    }
+    Ok(areas)
+}
+
+/// An area's patterns, stored as a JSON array of strings.
+fn patterns(json: &str) -> rusqlite::Result<Vec<String>> {
+    serde_json::from_str(json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+    })
+}
+
+/// `globMatcher`: `**` crosses folders, `*` and `?` stay within one, and a pattern naming a folder
+/// holds everything in it. JavaScript's regex, with no `u` flag, matches `?` against one UTF-16
+/// code unit; this one matches one character, which differs only on a path outside the BMP.
+pub fn glob_matcher(pattern: &str) -> Regex {
+    let trimmed = js_trim(pattern);
+    let without_dot = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    let clean = without_dot.trim_end_matches('/');
+    let chars: Vec<char> = clean.chars().collect();
+    let mut re = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '*' && chars.get(i + 1) == Some(&'*') {
+            // `**/` matches no folder too; a trailing `**` matches everything below.
+            if chars.get(i + 2) == Some(&'/') {
+                re.push_str(&format!("(?:{JS_ANY}*/)?"));
+                i += 2;
+            } else {
+                re.push_str(&format!("{JS_ANY}*"));
+                i += 1;
+            }
+        } else if c == '*' {
+            re.push_str("[^/]*");
+        } else if c == '?' {
+            re.push_str("[^/]");
+        } else {
+            re.push_str(&regex::escape(&c.to_string()));
+        }
+        i += 1;
+    }
+    Regex::new(&format!("^{re}(?:/{JS_ANY}*)?$")).expect("an escaped glob is a valid regex")
+}
+
+const TEST_SEGMENTS: &[&str] = &["test", "tests", "__tests__", "spec", "e2e", "fixtures"];
+
+static TEST_BASENAMES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        r"\.(?:test|spec|suite)\.".to_string(),
+        r"_test\.go$".to_string(),
+        format!(r"^test_{JS_ANY}*\.py$"),
+        r"_test\.py$".to_string(),
+        r"_spec\.rb$".to_string(),
+        r"^conftest\.py$".to_string(),
+    ]
+    .iter()
+    .map(|pattern| Regex::new(pattern).expect("a valid regex"))
+    .collect()
+});
+
+/// `isTestPath`: a folder named for tests on the path, or a file named as a test.
+fn is_test_path(path: &str) -> bool {
+    let normal = path.replace('\\', "/");
+    let segments: Vec<&str> = normal
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    let (base, folders) = match segments.split_last() {
+        Some((base, folders)) => (*base, folders),
+        None => ("", &[][..]),
+    };
+    folders
+        .iter()
+        .any(|segment| TEST_SEGMENTS.contains(segment))
+        || TEST_BASENAMES.iter().any(|re| re.is_match(base))
+}
+
+/// Whether the area's rule holds the file: `membersOf` on one file.
+fn holds(area: &Area, path: &str) -> bool {
+    let included = (area.builtin && is_test_path(path))
+        || area
+            .include
+            .iter()
+            .any(|(_, matcher)| matcher.is_match(path));
+    included && !area.exclude.iter().any(|matcher| matcher.is_match(path))
+}
+
+fn depth(area: &Area) -> u8 {
+    u8::from(area.nested)
+}
+
+/// `placingAreas`: the names of the areas of these ids, nested before parent, then by name.
+fn placing_areas(areas: &[Area], ids: &[String]) -> Vec<String> {
+    let mut placing: Vec<&Area> = areas.iter().filter(|area| ids.contains(&area.id)).collect();
+    placing.sort_by(|a, b| {
+        depth(b)
+            .cmp(&depth(a))
+            .then_with(|| locale_compare(&a.name, &b.name))
+    });
+    placing.into_iter().map(|area| area.name.clone()).collect()
+}
+
+/// `areasByPattern` for one path: nested before parent, then the most literal matching pattern
+/// (its UTF-16 length before the first wildcard), then by name.
+fn areas_by_pattern(areas: &[Area], path: &str) -> Vec<String> {
+    let mut held: Vec<(&str, u8, i64)> = Vec::new();
+    for area in areas {
+        if !holds(area, path) {
+            continue;
+        }
+        let literal = area
+            .include
+            .iter()
+            .filter(|(_, matcher)| matcher.is_match(path))
+            .map(|(pattern, _)| {
+                let before = pattern.split(['*', '?']).next().unwrap_or("");
+                i64::try_from(utf16_len(before)).unwrap_or(i64::MAX)
+            })
+            .fold(-1, i64::max);
+        held.push((&area.name, depth(area), literal));
+    }
+    held.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| locale_compare(a.0, b.0))
+    });
+    held.into_iter()
+        .map(|(name, _, _)| name.to_string())
+        .collect()
+}
+
+/// Each name once, in the order first seen.
+fn distinct(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    names
+        .into_iter()
+        .filter(|name| seen.insert(name.clone()))
+        .collect()
+}
+
+fn area_ids(
+    db: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> rusqlite::Result<Vec<String>> {
+    db.prepare_cached(sql)?
+        .query_map(params, |row| row.get(0))?
+        .collect()
+}
+
+/// `areasOf`: the areas of each path, its main area first, then the areas placing one of its symbols.
+pub fn areas_of(
+    db: &Connection,
+    areas: &[Area],
+    paths: &[&str],
+) -> rusqlite::Result<HashMap<String, Vec<String>>> {
+    let mut out = HashMap::new();
+    for path in paths {
+        let placing = area_ids(
+            db,
+            "SELECT DISTINCT area_id FROM area_placements WHERE path = ?",
+            params![path],
+        )?;
+        let names = areas_by_pattern(areas, path)
+            .into_iter()
+            .chain(placing_areas(areas, &placing));
+        out.insert((*path).to_string(), distinct(names));
+    }
+    Ok(out)
+}
+
+fn placing_ids(db: &Connection, path: &str, qualified_name: &str) -> rusqlite::Result<Vec<String>> {
+    area_ids(
+        db,
+        "SELECT DISTINCT area_id FROM area_placements WHERE path = ? AND qualified_name = ?",
+        params![path, qualified_name],
+    )
+}
+
+/// `placedIds`: the areas placing the symbol itself, else the nearest symbol around it that is placed.
+fn placed_ids(
+    db: &Connection,
+    layer: &str,
+    path: &str,
+    qualified_name: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let own = placing_ids(db, path, qualified_name)?;
+    if !own.is_empty() {
+        return Ok(own);
+    }
+    let parents: Vec<Option<i64>> = db
+        .prepare_cached(
+            "SELECT parent_id FROM symbols WHERE layer = ? AND path = ? AND qualified_name = ?",
+        )?
+        .query_map(params![layer, path, qualified_name], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut found: Vec<String> = Vec::new();
+    for first in parents {
+        let mut seen = HashSet::new();
+        let mut next = first;
+        while let Some(id) = next {
+            if !seen.insert(id) {
+                break;
+            }
+            let around: Option<(String, String, Option<i64>)> = db
+                .prepare_cached("SELECT path, qualified_name, parent_id FROM symbols WHERE id = ?")?
+                .query_row(params![id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .optional()?;
+            let Some((around_path, around_name, around_parent)) = around else {
+                break;
+            };
+            let ids = placing_ids(db, &around_path, &around_name)?;
+            if !ids.is_empty() {
+                for placed in ids {
+                    if !found.contains(&placed) {
+                        found.push(placed);
+                    }
+                }
+                break;
+            }
+            next = around_parent;
+        }
+    }
+    Ok(found)
+}
+
+/// `areasOfSymbols`: the areas of each symbol (path, qualified name), in the order given, its main area first.
+pub fn areas_of_symbols(
+    db: &Connection,
+    areas: &[Area],
+    layer: &str,
+    symbols: &[(&str, &str)],
+) -> rusqlite::Result<Vec<Vec<String>>> {
+    let mut by_path: HashMap<&str, Vec<String>> = HashMap::new();
+    for (path, _) in symbols {
+        by_path
+            .entry(path)
+            .or_insert_with(|| areas_by_pattern(areas, path));
+    }
+    symbols
+        .iter()
+        .map(|(path, qualified_name)| {
+            let placed = placing_areas(areas, &placed_ids(db, layer, path, qualified_name)?);
+            let by_file = by_path.get(path).cloned().unwrap_or_default();
+            Ok(distinct(placed.into_iter().chain(by_file)))
+        })
+        .collect()
+}
+
+/// `laneOfSymbolAreas`: test code when "tests" is among its areas.
+pub fn lane_of_symbol_areas(areas: &[String]) -> &'static str {
+    if areas.iter().any(|area| area == TESTS_AREA) {
+        TEST_LANE
+    } else {
+        PRODUCT_LANE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{glob_matcher, is_test_path};
+
+    #[test]
+    fn globs_match_as_glob_ts_matches() {
+        let src = glob_matcher("./src/**/");
+        // `src/**` needs something below src, as the TypeScript glob does.
+        assert!(!src.is_match("src"));
+        assert!(glob_matcher("src").is_match("src"));
+        assert!(src.is_match("src/a/b.ts"));
+        assert!(!src.is_match("lib/src/a.ts"));
+        let star = glob_matcher("src/*.ts");
+        assert!(star.is_match("src/a.ts"));
+        assert!(!star.is_match("src/a/b.ts"));
+        assert!(glob_matcher("**/x?.rs").is_match("a/b/x1.rs"));
+        assert!(glob_matcher("a+b(c)").is_match("a+b(c)/d"));
+        assert!(!glob_matcher("a.b").is_match("axb"));
+    }
+
+    #[test]
+    fn test_paths_are_found_by_folder_and_name() {
+        assert!(is_test_path("tests/unit/a.ts"));
+        assert!(is_test_path("src/a.test.ts"));
+        assert!(is_test_path("pkg\\x_test.go"));
+        assert!(is_test_path("test_a.py"));
+        assert!(!is_test_path("src/tests"));
+        assert!(!is_test_path("src/latest.ts"));
+    }
+}
