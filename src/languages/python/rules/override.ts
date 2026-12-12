@@ -64,10 +64,12 @@ const declaredAsMethod = (ctx: RuleContext, decls: readonly Declaration[]): bool
  * repo whose method resolution order holds O, as orderOf names a class outside the repo by the key
  * of its declarations. Only bases written count, so a `Protocol` counts when a class subclasses it
  * explicitly, never by its structure. None for a name Python mangles, `super().m()`, a receiver
- * whose declaration is a class, or a receiver pyright types as neither.
+ * whose declaration is a class, or a receiver pyright types as neither. A name no class of the repo
+ * defines a method of has no candidate, so pyright is asked nothing for it.
  */
 const outsideOverridesOf = (ctx: RuleContext, file: string, receiver: ParseNode, decls: readonly Declaration[], name: string): number[] => {
   const { facts } = ctx;
+  if (!facts.methodNamesOfRepo().has(name)) return [];
   if (nameMangled(name) || !declaredAsMethod(ctx, decls) || picksNoSubclass(ctx, file, receiver)) return [];
   const repoClass = facts.valueClass(receiver);
   // No node is the must edge: an external call has none.

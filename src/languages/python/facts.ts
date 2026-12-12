@@ -216,6 +216,8 @@ export interface Classes {
   classesOfRepo(): ReadonlyMap<ClassNode, ClassFacts>;
   /** Each class of the repo's direct children. */
   classChildrenOfRepo(): ReadonlyMap<ClassNode, readonly ClassNode[]>;
+  /** The name of every method some class of the repo defines in its own body. */
+  methodNamesOfRepo(): ReadonlySet<string>;
   /** The names each class of the repo binds as an attribute. */
   classBindingsOfRepo(): ReadonlyMap<ClassNode, ReadonlySet<string>>;
   /** A class of the repo's syntax, by its node. */
@@ -602,6 +604,10 @@ export function pythonFacts({ part, program, root, services, commitFiles, envRel
   /** Each class of the repo's direct children, for the override rule; built once, on the first call that needs it. */
   let repoClassChildren: ReadonlyMap<ClassNode, readonly ClassNode[]> | null = null;
   const classChildrenOfRepo = (): ReadonlyMap<ClassNode, readonly ClassNode[]> => (repoClassChildren ??= classChildren(classesOfRepo()));
+
+  /** The method names the classes of the repo define, for the override rule to skip a call no class could override; built once, on the first call that needs it. */
+  let repoMethodNames: ReadonlySet<string> | null = null;
+  const methodNamesOfRepo = (): ReadonlySet<string> => (repoMethodNames ??= new Set([...classesOfRepo().values()].flatMap((own) => [...own.methods.keys()])));
 
   /** The class of the repo whose own body defines the method a call's must edge goes to, by the declaration pyright named; null when it is no such method. */
   const methodClass = (decls: readonly { uri: Uri; range: Range }[], must: number): ClassNode | null => {
@@ -1296,6 +1302,7 @@ export function pythonFacts({ part, program, root, services, commitFiles, envRel
     selfBound,
     classesOfRepo,
     classChildrenOfRepo,
+    methodNamesOfRepo,
     classBindingsOfRepo,
     classSyntax: (cls) => {
       classesOfRepo();
