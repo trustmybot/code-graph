@@ -1,6 +1,8 @@
 // The Node-API addon of the Rust core (rust/, docs/RUST_MIGRATION.md, "Step 1: the read side"),
 // built by `bun run build:native`. Each export is the Rust twin of a TypeScript lookup and sits
-// beside it until a later step switches the package's export to it.
+// beside it until a later step switches the package's export to it. The lookups live in the plain
+// crate rust/read; the addon keeps each graph.db open across calls and opens it again once the
+// indexer has replaced or rewritten the file.
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
