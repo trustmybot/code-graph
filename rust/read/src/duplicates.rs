@@ -3,9 +3,8 @@
 //! share a short name across files, or a signature once parameter names are set aside.
 use crate::areas::AreaFilter;
 use crate::find::FILE_KIND;
-use crate::js_object::to_js_in_order;
+use crate::js_order::to_js_in_order;
 use crate::js_text::{is_js_space, js_trim, locale_compare};
-use napi_derive::napi;
 use regex::Regex;
 use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
@@ -36,7 +35,7 @@ const FUNCTION_KIND: &str = "function";
 const METHOD_KIND: &str = "method";
 
 /// What the listing is asked: `DuplicatesOptions`.
-#[napi(object)]
+#[derive(Clone, Debug, Default)]
 pub struct DuplicatesOptions {
     pub by: Option<String>,
     pub kind: Option<String>,
@@ -48,7 +47,8 @@ pub struct DuplicatesOptions {
 }
 
 /// One member of a group: `DuplicateMember`.
-#[napi(object, use_nullable = true)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DuplicateMember {
     pub qualified_name: String,
     pub kind: String,
@@ -565,38 +565,25 @@ pub fn duplicates(
     })
 }
 
-/// Groups of named symbols in `layer` of the graph at `db_file` that look like copies, as
-/// `duplicates(db, layer, options)` answers them; an unknown kind or area is refused in the words of
-/// `UnknownKindError` and `UnknownAreaError`.
-#[napi(js_name = "duplicates")]
+/// Groups of named symbols in `layer` that look like copies, as `duplicates(db, layer, options)`
+/// answers them; an unknown kind or area is refused in the words of `UnknownKindError` and
+/// `UnknownAreaError`.
 pub fn duplicates_of(
-    db_file: String,
-    layer: String,
-    options: Option<DuplicatesOptions>,
-) -> napi::Result<DuplicatesResult> {
-    let options = options.unwrap_or(DuplicatesOptions {
-        by: None,
-        kind: None,
-        min: None,
-        area: None,
-        skip_areas: None,
-        limit: None,
-        offset: None,
-    });
-    check_kind(options.kind.as_deref()).map_err(|DuplicatesError::UnknownKind(message)| {
-        napi::Error::new(napi::Status::InvalidArg, message)
-    })?;
-    let db = crate::open_graph(&db_file)?;
-    let read = db
-        .unchecked_transaction()
-        .map_err(|error| crate::lookup_error(&db_file, error))?;
-    let areas = crate::AreaOptions {
-        area: options.area.clone(),
-        skip: options.skip_areas.clone(),
-    };
-    let filter = crate::area_filter(&read, &db_file, &layer, Some(&areas))?;
-    duplicates(&read, &layer, &options, filter.as_ref())
-        .map_err(|error| crate::lookup_error(&db_file, error))
+    graph: &crate::Graph,
+    layer: &str,
+    options: &DuplicatesOptions,
+) -> Result<DuplicatesResult, crate::LookupError> {
+    check_kind(options.kind.as_deref())
+        .map_err(|DuplicatesError::UnknownKind(message)| crate::LookupError::invalid(message))?;
+    graph.read(|db| {
+        let areas = crate::AreaOptions {
+            area: options.area.clone(),
+            skip: options.skip_areas.clone(),
+        };
+        let filter = crate::area_filter(db, graph.file(), layer, Some(&areas))?;
+        duplicates(db, layer, options, filter.as_ref())
+            .map_err(|error| crate::LookupError::read(graph.file(), error))
+    })
 }
 
 #[cfg(test)]

@@ -3,10 +3,9 @@
 //! area and whose target symbol's file is in another; a file in several areas counts for each, except
 //! that an edge counts for no pair of areas that both its files are in.
 use crate::areas::{self, Area};
-use crate::js_object::to_js_in_order;
+use crate::js_order::Either;
+use crate::js_order::to_js_in_order;
 use crate::js_text::locale_compare;
-use napi::bindgen_prelude::Either;
-use napi_derive::napi;
 use rusqlite::{Connection, params_from_iter};
 use std::collections::{HashMap, HashSet};
 
@@ -26,7 +25,7 @@ const CALL_EDGES: [&str; 4] = ["calls", "instantiates", "runs", "sources"];
 const IMPORT_EDGE: &str = "imports";
 
 /// What the listing is asked: `AreaEdgesOptions`.
-#[napi(object)]
+#[derive(Clone, Debug, Default)]
 pub struct AreaEdgesOptions {
     pub from: Option<String>,
     pub to: Option<String>,
@@ -36,7 +35,8 @@ pub struct AreaEdgesOptions {
 }
 
 /// One sample edge of a file pair: `AreaEdgeSample`.
-#[napi(object, use_nullable = true)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AreaEdgeSample {
     pub caller: String,
     pub callee: String,
@@ -45,7 +45,8 @@ pub struct AreaEdgeSample {
 }
 
 /// The edges from one file into another: `AreaFilePair`.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AreaFilePair {
     pub source: String,
     pub target: String,
@@ -66,7 +67,8 @@ to_js_in_order!(AreaEdgeCount {
 });
 
 /// The edges from one area into another, in the matrix: `AreaPairCount`.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AreaPairCount {
     pub from: String,
     pub to: String,
@@ -433,31 +435,21 @@ pub fn area_edges(
     })
 }
 
-/// The resolved calls and imports of `layer` of the graph at `db_file` from one area into another,
-/// as `areaEdges(db, layer, options)` answers them; an unknown area and a limit or offset out of
-/// range are refused in the words of `UnknownAreaError` and the TypeScript `RangeError`.
-#[napi(js_name = "areaEdges")]
+/// The resolved calls and imports of `layer` from one area into another, as `areaEdges(db, layer,
+/// options)` answers them; an unknown area and a limit or offset out of range are refused in the
+/// words of `UnknownAreaError` and the TypeScript `RangeError`.
 pub fn area_edges_of(
-    db_file: String,
-    layer: String,
-    options: Option<AreaEdgesOptions>,
-) -> napi::Result<AreaEdges> {
-    let options = options.unwrap_or(AreaEdgesOptions {
-        from: None,
-        to: None,
-        kind: None,
-        limit: None,
-        offset: None,
-    });
-    let db = crate::open_graph(&db_file)?;
-    let read = db
-        .unchecked_transaction()
-        .map_err(|error| crate::lookup_error(&db_file, error))?;
-    area_edges(&read, &layer, &options).map_err(|error| match error {
-        AreaEdgesError::Range(message) | AreaEdgesError::UnknownArea(message) => {
-            napi::Error::new(napi::Status::InvalidArg, message)
-        }
-        AreaEdgesError::Read(error) => crate::lookup_error(&db_file, error),
+    graph: &crate::Graph,
+    layer: &str,
+    options: &AreaEdgesOptions,
+) -> Result<AreaEdges, crate::LookupError> {
+    graph.read(|db| {
+        area_edges(db, layer, options).map_err(|error| match error {
+            AreaEdgesError::Range(message) | AreaEdgesError::UnknownArea(message) => {
+                crate::LookupError::invalid(message)
+            }
+            AreaEdgesError::Read(error) => crate::LookupError::read(graph.file(), error),
+        })
     })
 }
 

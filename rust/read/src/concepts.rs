@@ -1,13 +1,11 @@
 //! The concepts as code_graph_concept_list reads them, as graph.db stores them and never written:
 //! `listConcepts` and `getConcept` in src/knowledge/concepts.ts.
 use crate::js_text::is_js_space;
-use crate::{lookup_error, open_graph};
-use napi::bindgen_prelude::Result;
-use napi_derive::napi;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 /// A file, or a symbol in it, a concept is anchored to, with whether the last re-check found it.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConceptAnchor {
     pub path: String,
     pub qualified_name: String,
@@ -15,7 +13,8 @@ pub struct ConceptAnchor {
 }
 
 /// A concept as `getConcept` gives it: `Concept` in src/knowledge/concepts.ts.
-#[napi(object, use_nullable = true)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConceptAnswer {
     pub id: String,
     pub name: String,
@@ -103,26 +102,26 @@ fn concepts(db: &Connection, query: Option<&str>) -> rusqlite::Result<Vec<Concep
     Ok(out)
 }
 
-/// Every concept of the graph at `db_file`, or those whose name or body holds each word of `query`,
-/// as `listConcepts(db, query)` answers.
-#[napi(js_name = "listConcepts")]
-pub fn list_concepts(db_file: String, query: Option<String>) -> Result<Vec<ConceptAnswer>> {
-    let db = open_graph(&db_file)?;
-    let read = db
-        .unchecked_transaction()
-        .map_err(|error| lookup_error(&db_file, error))?;
-    concepts(&read, query.as_deref()).map_err(|error| lookup_error(&db_file, error))
+/// Every concept of the graph, or those whose name or body holds each word of `query`, as
+/// `listConcepts(db, query)` answers.
+pub fn list_concepts(
+    graph: &crate::Graph,
+    query: Option<&str>,
+) -> Result<Vec<ConceptAnswer>, crate::LookupError> {
+    graph.read(|db| {
+        concepts(db, query).map_err(|error| crate::LookupError::read(graph.file(), error))
+    })
 }
 
-/// The concept of the graph at `db_file` whose id or name is `id_or_name`, or null, as
-/// `getConcept(db, idOrName)` answers.
-#[napi(js_name = "getConcept")]
-pub fn get_concept(db_file: String, id_or_name: String) -> Result<Option<ConceptAnswer>> {
-    let db = open_graph(&db_file)?;
-    let read = db
-        .unchecked_transaction()
-        .map_err(|error| lookup_error(&db_file, error))?;
-    concept(&read, &id_or_name).map_err(|error| lookup_error(&db_file, error))
+/// The concept of the graph whose id or name is `id_or_name`, or none, as `getConcept(db,
+/// idOrName)` answers.
+pub fn get_concept(
+    graph: &crate::Graph,
+    id_or_name: &str,
+) -> Result<Option<ConceptAnswer>, crate::LookupError> {
+    graph.read(|db| {
+        concept(db, id_or_name).map_err(|error| crate::LookupError::read(graph.file(), error))
+    })
 }
 
 #[cfg(test)]

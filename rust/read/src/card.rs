@@ -6,11 +6,10 @@ use crate::areas::{self, Area};
 use crate::find::{
     FILE_KIND, SETTING_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row, symbol_rows_named,
 };
-use crate::js_object::{JsRecord, to_js_in_order};
+use crate::js_order::{Either, Null};
+use crate::js_order::{JsRecord, to_js_in_order};
 use crate::js_text::{js_trim, locale_compare, utf16_compare};
 use crate::near;
-use napi::bindgen_prelude::{Either, Null};
-use napi_derive::napi;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::collections::{HashMap, HashSet};
@@ -42,7 +41,8 @@ pub(crate) const NAMED_SOURCE: &str =
     "JOIN symbols src ON src.id = e.src_id JOIN symbols s ON s.id = COALESCE(src.named_id, src.id)";
 
 /// A card's symbol, as `SymbolCard.symbol`.
-#[napi(object, use_nullable = true)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CardSymbol {
     pub kind: String,
     pub qualified_name: String,
@@ -55,7 +55,8 @@ pub struct CardSymbol {
 }
 
 /// One caller or importer, with its first lines and a count of the rest: `RefRow`.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RefRow {
     pub qualified_name: String,
     pub kind: String,
@@ -65,7 +66,8 @@ pub struct RefRow {
 }
 
 /// Where a resolved call goes.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CalleeTarget {
     pub qualified_name: String,
     pub path: String,
@@ -97,7 +99,8 @@ to_js_in_order!(CalleeRow {
 });
 
 /// One symbol at the other end of may edges: `MayEdgeRow`.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MayEdgeRow {
     pub qualified_name: String,
     pub kind: String,
@@ -111,7 +114,8 @@ pub struct MayEdgeRow {
 }
 
 /// One reader of a table the symbol writes: `TableReaderRow`.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TableReaderRow {
     pub qualified_name: String,
     pub kind: String,
@@ -122,7 +126,8 @@ pub struct TableReaderRow {
 }
 
 /// One settings key a symbol reads: `SettingReadRow`.
-#[napi(object, use_nullable = true)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SettingReadRow {
     pub name: String,
     pub path: String,
@@ -132,7 +137,8 @@ pub struct SettingReadRow {
 }
 
 /// One reader of a setting or a key below it: `SettingReaderRow`.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SettingReaderRow {
     pub qualified_name: String,
     pub kind: String,
@@ -143,7 +149,8 @@ pub struct SettingReaderRow {
 }
 
 /// One field a symbol reads or writes: `FieldRow`.
-#[napi(object, use_nullable = true)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FieldRow {
     pub qualified_name: String,
     pub path: String,
@@ -153,7 +160,8 @@ pub struct FieldRow {
 }
 
 /// How many rows of each list were left out past the cap: `SymbolCard.more`.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CardMore {
     pub callers: i64,
     pub importers: i64,
@@ -170,7 +178,8 @@ pub struct CardMore {
 }
 
 /// A reference that names the symbol but could not be proven to mean it: `SymbolRef`.
-#[napi(object, use_nullable = true)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SymbolRef {
     pub qualified_name: String,
     pub kind: String,
@@ -179,14 +188,16 @@ pub struct SymbolRef {
 }
 
 /// The unresolved references of a card, counted, with a sample.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Unresolved {
     pub count: i64,
     pub sample: Vec<SymbolRef>,
 }
 
 /// A concept on a card, by name and status.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CardConcept {
     pub name: String,
     pub status: String,
@@ -243,7 +254,8 @@ to_js_in_order!(SymbolCard {
 });
 
 /// The callers of a name in one call state: `CallsToState`.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CallsToState {
     pub state: String,
     pub count: i64,
@@ -252,7 +264,8 @@ pub struct CallsToState {
 }
 
 /// The calls to a name no symbol of the project defines: `CallsTo`, `byState` keyed in the order of `states`.
-#[napi(object, object_from_js = false)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CallsTo {
     pub name: String,
     pub total: i64,
@@ -261,11 +274,14 @@ pub struct CallsTo {
 }
 
 /// What `lookupSymbol` answers; `callsTo` and `nearest` only when found.
-#[napi(object, object_from_js = false)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LookupAnswer {
     pub cards: Vec<SymbolCard>,
     pub more: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub calls_to: Option<CallsTo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub nearest: Option<Vec<crate::NearName>>,
 }
 

@@ -1,230 +1,77 @@
-//! The Node-API addon of code-graph's Rust core. Each export is the Rust twin of a TypeScript
-//! lookup and answers exactly as it does, reading graph.db and never writing to it
-//! (docs/RUST_MIGRATION.md, "Step 1: the read side").
-pub mod answer_cap;
-pub mod area_edges;
-pub mod area_list;
-mod areas;
-mod card;
-pub mod concepts;
-pub mod dead_code;
-pub mod duplicates;
-mod find;
-mod graph;
-mod impact;
-mod js_json;
-mod js_number;
-mod js_object;
-mod js_text;
-mod language_counts;
-mod map;
-mod near;
-mod not_read;
-mod notes;
-mod scope;
+//! The Node-API addon of code-graph's Rust core: a thin layer over the lookups of code-graph-read.
+//! Each export is the Rust twin of a TypeScript lookup and answers exactly as it does, reading
+//! graph.db and never writing to it (docs/RUST_MIGRATION.md, "Step 1: the read side"). The graphs
+//! stay open across calls, one per path, and are opened again once the indexer replaces the file.
 pub mod settings;
 pub mod sql;
-mod stats;
-pub mod text;
-pub mod unresolved;
-mod words;
 
-use napi::bindgen_prelude::{Either3, Error, Result, Status};
+use code_graph_read::{
+    self as read, ErrorKind, Graph, GraphCache, LookupError, answer_cap, area_edges, area_list,
+    concepts, dead_code, duplicates, text, unresolved,
+};
+use napi::bindgen_prelude::{Error, Result, Status, ToNapiValue, TypeName, ValueType};
+use napi::{Env, JsValue, sys};
 use napi_derive::napi;
+use serde::Serialize;
+use std::sync::{LazyLock, Mutex};
 
-/// How many files of a layer are in one language; `language` is null for the files with none.
-#[napi(object, use_nullable = true)]
-pub struct LanguageCount {
-    pub language: Option<String>,
-    pub files: u32,
+/// The graphs open for lookups, by path, shared by every export.
+static GRAPHS: LazyLock<Mutex<GraphCache>> = LazyLock::new(|| Mutex::new(GraphCache::default()));
+
+/// A lookup's answer, handed to JavaScript as the object its serde form describes: keys in the
+/// order the TypeScript lookup builds them, a key it leaves out absent and a key it sets to null null.
+pub struct Js<T>(T);
+
+impl<T> TypeName for Js<T> {
+    fn type_name() -> &'static str {
+        "Object"
+    }
+
+    fn value_type() -> ValueType {
+        ValueType::Object
+    }
+}
+
+impl<T: Serialize> ToNapiValue for Js<T> {
+    unsafe fn to_napi_value(env: sys::napi_env, val: Self) -> Result<sys::napi_value> {
+        Ok(Env::from(env).to_js_value(&val.0)?.raw())
+    }
+}
+
+/// The JavaScript error for a lookup's refusal: an `InvalidArg` for a bad argument, else a `GenericFailure`.
+fn js_error(error: LookupError) -> Error {
+    let status = match error.kind {
+        ErrorKind::InvalidArg => Status::InvalidArg,
+        ErrorKind::Failure => Status::GenericFailure,
+    };
+    Error::new(status, error.message)
+}
+
+/// Runs `lookup` on the graph at `db_file`, open already or opened now, and hands its answer over.
+fn with_graph<T: Serialize>(
+    db_file: &str,
+    lookup: impl FnOnce(&Graph) -> std::result::Result<T, LookupError>,
+) -> Result<Js<T>> {
+    // A lookup that panicked left no state half-written: the cache only holds open graphs.
+    let mut graphs = GRAPHS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let graph = graphs.graph(db_file).map_err(js_error)?;
+    lookup(graph).map(Js).map_err(js_error)
 }
 
 /// The layer's files per language, as `languageCounts` in src/knowledge/language-counts.ts gives
 /// them: most files first, ties by name, the files with no language together and last.
 #[napi(js_name = "languageCounts")]
-pub fn language_counts(db_file: String, layer: String) -> Result<Vec<LanguageCount>> {
-    let db = graph::open_read_only(&db_file).map_err(|error| lookup_error(&db_file, error))?;
-    let counts =
-        language_counts::of_layer(&db, &layer).map_err(|error| lookup_error(&db_file, error))?;
-    language_count_objects(&db_file, counts)
-}
-
-fn language_count_objects(
-    db_file: &str,
-    counts: Vec<(Option<String>, i64)>,
-) -> Result<Vec<LanguageCount>> {
-    counts
-        .into_iter()
-        .map(|(language, files)| {
-            let files = u32::try_from(files).map_err(|_| {
-                Error::new(
-                    Status::GenericFailure,
-                    format!("{db_file}: a count of {files} files does not fit in 32 bits"),
-                )
-            })?;
-            Ok(LanguageCount { language, files })
-        })
-        .collect()
-}
-
-/// A layer's calls by state, as `CallCounts` in src/lookups.ts.
-#[napi(object)]
-pub struct CallCounts {
-    pub resolved: i64,
-    pub external: i64,
-    pub unresolved: i64,
-}
-
-/// How many unresolved calls of a layer have one reason, or state none ("not-stated").
-#[napi(object)]
-pub struct UnresolvedCallCount {
-    pub reason: String,
-    pub calls: i64,
-}
-
-/// A language the graph does not read, with its file count.
-#[napi(object)]
-pub struct UnreadLanguage {
-    pub name: String,
-    pub files: f64,
-}
-
-/// A rule that leaves files out of the graph, with its file count.
-#[napi(object)]
-pub struct LeftOut {
-    pub rule: String,
-    pub files: f64,
-}
-
-/// What the layer does not read, as `NotRead` in src/build.ts; `statements` is absent when there are none.
-#[napi(object)]
-pub struct NotRead {
-    pub languages: Vec<UnreadLanguage>,
-    pub left_out: Vec<LeftOut>,
-    pub statements: Option<f64>,
-}
-
-/// The layer's notes, split into the parts the user can act on and the rest.
-#[napi(object)]
-pub struct Notes {
-    pub actionable: Vec<String>,
-    pub informational: Vec<String>,
-}
-
-/// What a layer holds, as `statsOf` in src/read/stats.ts answers it.
-#[napi(object)]
-pub struct Stats {
-    pub commit: String,
-    pub built_at: String,
-    pub strategy: String,
-    pub files: i64,
-    pub symbols: i64,
-    pub functions: i64,
-    pub references: i64,
-    pub unresolved_imports: i64,
-    pub not_parsed: i64,
-    pub calls: CallCounts,
-    pub unresolved_calls: Vec<UnresolvedCallCount>,
-    pub languages: Vec<LanguageCount>,
-    pub not_read: NotRead,
-    pub notes: Notes,
+pub fn language_counts(db_file: String, layer: String) -> Result<Js<Vec<read::LanguageCount>>> {
+    with_graph(&db_file, |graph| read::language_counts(graph, &layer))
 }
 
 /// What the layer of the graph at `db_file` holds, as `statsOf` answers it. A layer the graph lacks
 /// and a graph of another schema are refused in the TypeScript read's words.
 #[napi]
-pub fn stats(db_file: String, layer: String) -> Result<Stats> {
-    let stats = stats::of_layer(&db_file, &layer).map_err(|error| match error {
-        stats::StatsError::Refused(refusal) => Error::new(Status::GenericFailure, refusal),
-        stats::StatsError::Read(error) => lookup_error(&db_file, error),
-    })?;
-    let row = stats.layer;
-    Ok(Stats {
-        commit: row.commit_sha,
-        built_at: row.built_at,
-        strategy: row.strategy,
-        files: row.files,
-        symbols: row.symbols,
-        functions: row.functions,
-        references: row.edges,
-        unresolved_imports: row.unresolved_imports,
-        not_parsed: row.not_parsed,
-        calls: CallCounts {
-            resolved: stats.calls.resolved,
-            external: stats.calls.external,
-            unresolved: stats.calls.unresolved,
-        },
-        unresolved_calls: stats
-            .unresolved_calls
-            .into_iter()
-            .map(|(reason, calls)| UnresolvedCallCount { reason, calls })
-            .collect(),
-        languages: language_count_objects(&db_file, stats.languages)?,
-        not_read: NotRead {
-            languages: stats
-                .not_read
-                .languages
-                .into_iter()
-                .map(|(name, files)| UnreadLanguage { name, files })
-                .collect(),
-            left_out: stats
-                .not_read
-                .left_out
-                .into_iter()
-                .map(|(rule, files)| LeftOut { rule, files })
-                .collect(),
-            statements: stats.not_read.statements,
-        },
-        notes: Notes {
-            actionable: stats.actionable_notes,
-            informational: stats.informational_notes,
-        },
-    })
-}
-
-/// A hit on a function, a class or another symbol, as `Hit` in src/lookups.ts, with its own areas.
-#[napi(object, use_nullable = true)]
-pub struct SymbolHit {
-    pub kind: String,
-    pub name: String,
-    pub qualified_name: String,
-    pub symbol_kind: String,
-    pub path: String,
-    pub line: Option<i64>,
-    pub signature: String,
-    pub doc: String,
-    pub areas: Vec<String>,
-    pub lane: String,
-}
-
-/// A hit on a file, with the file's areas.
-#[napi(object)]
-pub struct FileHit {
-    pub kind: String,
-    pub path: String,
-    pub summary: String,
-    pub lane: String,
-    pub areas: Vec<String>,
-}
-
-/// A hit on a directory, which is in no area.
-#[napi(object)]
-pub struct DirHit {
-    pub kind: String,
-    pub path: String,
-    pub summary: String,
-}
-
-/// Opens the graph at `db_file` for a lookup, refusing a graph of another schema in the words of the
-/// TypeScript read.
-fn open_graph(db_file: &str) -> Result<rusqlite::Connection> {
-    let db = graph::open_read_only(db_file).map_err(|error| lookup_error(db_file, error))?;
-    if let Some(refusal) =
-        graph::schema_refusal(&db, db_file).map_err(|error| lookup_error(db_file, error))?
-    {
-        return Err(Error::new(Status::GenericFailure, refusal));
-    }
-    Ok(db)
+pub fn stats(db_file: String, layer: String) -> Result<Js<read::Stats>> {
+    with_graph(&db_file, |graph| read::stats(graph, &layer))
 }
 
 /// The areas a search looks in and leaves out, as the area fields of tmb's tools give them.
@@ -234,35 +81,13 @@ pub struct AreaOptions {
     pub skip: Option<Vec<String>>,
 }
 
-/// The filter of `areas` as `areaFilter` and `symbolAreaFilter` build it, or none; an area the graph
-/// lacks is refused in the words of `UnknownAreaError`.
-fn area_filter(
-    db: &rusqlite::Connection,
-    db_file: &str,
-    layer: &str,
-    areas: Option<&AreaOptions>,
-) -> Result<Option<areas::AreaFilter>> {
-    let Some(options) = areas else {
-        return Ok(None);
-    };
-    let skip = options.skip.as_deref().unwrap_or_default();
-    areas::AreaFilter::new(db, layer, options.area.as_deref(), skip).map_err(|error| match error {
-        areas::AreaFilterError::UnknownArea(message) => Error::new(Status::InvalidArg, message),
-        areas::AreaFilterError::Read(error) => lookup_error(db_file, error),
-    })
-}
-
-/// A search's `k`, `absent` when not given; it must be a whole number.
-fn whole_k(k: Option<f64>, absent: f64) -> Result<i64> {
-    let k = k.unwrap_or(absent);
-    if !k.is_finite() || k.fract() != 0.0 {
-        return Err(Error::new(
-            Status::InvalidArg,
-            format!("k must be a whole number of hits, got {k}"),
-        ));
+impl From<AreaOptions> for read::AreaOptions {
+    fn from(options: AreaOptions) -> Self {
+        Self {
+            area: options.area,
+            skip: options.skip,
+        }
     }
-    // A whole number beyond i64 clamps to the same limit as i64's own bounds.
-    Ok(k.clamp(i64::MIN as f64, i64::MAX as f64) as i64)
 }
 
 /// Where `query` lives in `layer` of the graph at `db_file`, as `find(db, layer, query, k, filter)`
@@ -275,57 +100,11 @@ pub fn find(
     query: String,
     k: Option<f64>,
     areas: Option<AreaOptions>,
-) -> Result<Vec<Either3<SymbolHit, FileHit, DirHit>>> {
-    let k = whole_k(k, 10.0)?;
-    let db = open_graph(&db_file)?;
-    let read = db
-        .unchecked_transaction()
-        .map_err(|error| lookup_error(&db_file, error))?;
-    let filter = area_filter(&read, &db_file, &layer, areas.as_ref())?;
-    let found = find::find(&read, &layer, &query, k, filter.as_ref())
-        .map_err(|error| lookup_error(&db_file, error))?;
-    Ok(found
-        .into_iter()
-        .map(|hit| match hit {
-            find::Found::Symbol { hit, areas, lane } => Either3::A(SymbolHit {
-                kind: "symbol".into(),
-                name: hit.name,
-                qualified_name: hit.qualified_name,
-                symbol_kind: hit.kind,
-                path: hit.path,
-                line: hit.line,
-                signature: hit.signature,
-                doc: hit.doc,
-                areas,
-                lane: lane.into(),
-            }),
-            find::Found::File {
-                path,
-                summary,
-                lane,
-                areas,
-            } => Either3::B(FileHit {
-                kind: "file".into(),
-                path,
-                summary,
-                lane,
-                areas,
-            }),
-            find::Found::Dir { path, summary } => Either3::C(DirHit {
-                kind: "dir".into(),
-                path,
-                summary,
-            }),
-        })
-        .collect())
-}
-
-/// A name the graph holds, offered when a lookup finds nothing: `NearName` in src/lookups.ts.
-#[napi(object)]
-pub struct NearName {
-    pub qualified_name: String,
-    pub kind: String,
-    pub path: String,
+) -> Result<Js<Vec<read::Hit>>> {
+    let areas = areas.map(read::AreaOptions::from);
+    with_graph(&db_file, |graph| {
+        read::find(graph, &layer, &query, k, areas.as_ref())
+    })
 }
 
 /// Up to five symbols of `layer` whose names are nearest `query`, as `nearestNames(db, layer, query,
@@ -336,22 +115,11 @@ pub fn nearest_names(
     layer: String,
     query: String,
     areas: Option<AreaOptions>,
-) -> Result<Vec<NearName>> {
-    let db = open_graph(&db_file)?;
-    let read = db
-        .unchecked_transaction()
-        .map_err(|error| lookup_error(&db_file, error))?;
-    let filter = area_filter(&read, &db_file, &layer, areas.as_ref())?;
-    let names = near::nearest_names(&read, &layer, &query, filter.as_ref())
-        .map_err(|error| lookup_error(&db_file, error))?;
-    Ok(names
-        .into_iter()
-        .map(|near| NearName {
-            qualified_name: near.qualified_name,
-            kind: near.kind,
-            path: near.path,
-        })
-        .collect())
+) -> Result<Js<Vec<read::NearName>>> {
+    let areas = areas.map(read::AreaOptions::from);
+    with_graph(&db_file, |graph| {
+        read::nearest_names(graph, &layer, &query, areas.as_ref())
+    })
 }
 
 /// Cards for every symbol of `layer` named `name` (or the file at that path), at most ten, as
@@ -363,13 +131,10 @@ pub fn lookup_symbol(
     layer: String,
     name: String,
     path: Option<String>,
-) -> Result<card::LookupAnswer> {
-    let db = open_graph(&db_file)?;
-    let read = db
-        .unchecked_transaction()
-        .map_err(|error| lookup_error(&db_file, error))?;
-    card::lookup_symbol(&read, &layer, &name, path.as_deref())
-        .map_err(|error| lookup_error(&db_file, error))
+) -> Result<Js<read::LookupAnswer>> {
+    with_graph(&db_file, |graph| {
+        read::lookup_symbol(graph, &layer, &name, path.as_deref())
+    })
 }
 
 /// What a map is asked: the dir it starts at and how many levels it shows.
@@ -382,13 +147,14 @@ pub struct MapOptions {
 /// The dirs and files of `layer` under `options.path` (the root when absent), `options.depth` levels
 /// deep (2 when absent), as `projectMap(db, layer, options)` answers them.
 #[napi(js_name = "projectMap")]
-pub fn project_map(db_file: String, layer: String, options: MapOptions) -> Result<map::MapResult> {
-    let db = open_graph(&db_file)?;
-    let read = db
-        .unchecked_transaction()
-        .map_err(|error| lookup_error(&db_file, error))?;
-    map::project_map(&read, &layer, options.path.as_deref(), options.depth)
-        .map_err(|error| lookup_error(&db_file, error))
+pub fn project_map(
+    db_file: String,
+    layer: String,
+    options: MapOptions,
+) -> Result<Js<read::MapResult>> {
+    with_graph(&db_file, |graph| {
+        read::project_map(graph, &layer, options.path.as_deref(), options.depth)
+    })
 }
 
 /// What a scope is asked: the objective, the anchors, the search's `k` (8 when absent) and the
@@ -406,24 +172,41 @@ pub struct ScopeOptions {
 /// answers it with the filter src/mcp/tools.ts builds from `area` and `skip`; an area the graph lacks
 /// is refused as findNative refuses it.
 #[napi]
-pub fn scope(db_file: String, layer: String, options: ScopeOptions) -> Result<scope::ScopeResult> {
-    let k = whole_k(options.k, 8.0)?;
-    let db = open_graph(&db_file)?;
-    let read = db
-        .unchecked_transaction()
-        .map_err(|error| lookup_error(&db_file, error))?;
-    let areas = AreaOptions {
+pub fn scope(
+    db_file: String,
+    layer: String,
+    options: ScopeOptions,
+) -> Result<Js<read::ScopeResult>> {
+    let options = read::ScopeOptions {
+        objective: options.objective,
+        anchors: options.anchors,
+        k: options.k,
         area: options.area,
         skip: options.skip,
     };
-    let filter = area_filter(&read, &db_file, &layer, Some(&areas))?;
-    let input = scope::ScopeInput {
-        objective: &options.objective,
-        anchors: &options.anchors,
-        k,
-        filter: filter.as_ref(),
-    };
-    scope::scope(&read, &layer, input).map_err(|error| lookup_error(&db_file, error))
+    with_graph(&db_file, |graph| read::scope(graph, &layer, &options))
+}
+
+/// What an impact is asked besides the name: `impact`'s options.
+#[napi(object)]
+pub struct ImpactOptions {
+    pub path: Option<String>,
+    pub max_depth: Option<f64>,
+    pub may: Option<bool>,
+    pub limit: Option<f64>,
+    pub offset: Option<f64>,
+}
+
+impl From<ImpactOptions> for read::ImpactOptions {
+    fn from(options: ImpactOptions) -> Self {
+        Self {
+            path: options.path,
+            max_depth: options.max_depth,
+            may: options.may,
+            limit: options.limit,
+            offset: options.offset,
+        }
+    }
 }
 
 /// The callers of the symbol `name` in `layer` at every depth, a page of them and the tests that
@@ -434,20 +217,12 @@ pub fn impact_of(
     db_file: String,
     layer: String,
     name: String,
-    options: Option<impact::ImpactOptions>,
-) -> Result<impact::ImpactAnswer> {
-    let options = options.unwrap_or(impact::ImpactOptions {
-        path: None,
-        max_depth: None,
-        may: None,
-        limit: None,
-        offset: None,
-    });
-    let db = open_graph(&db_file)?;
-    let read = db
-        .unchecked_transaction()
-        .map_err(|error| lookup_error(&db_file, error))?;
-    impact::impact(&read, &layer, &name, &options).map_err(|error| lookup_error(&db_file, error))
+    options: Option<ImpactOptions>,
+) -> Result<Js<read::ImpactAnswer>> {
+    let options = options.map(read::ImpactOptions::from).unwrap_or_default();
+    with_graph(&db_file, |graph| {
+        read::impact(graph, &layer, &name, &options)
+    })
 }
 
 /// The tests to run for a change to the symbols `names` in `layer`, as `testsFor(db, layer, names)`
@@ -457,12 +232,8 @@ pub fn tests_for(
     db_file: String,
     layer: String,
     names: Vec<String>,
-) -> Result<impact::TestsForAnswer> {
-    let db = open_graph(&db_file)?;
-    let read = db
-        .unchecked_transaction()
-        .map_err(|error| lookup_error(&db_file, error))?;
-    impact::tests_for(&read, &layer, &names).map_err(|error| lookup_error(&db_file, error))
+) -> Result<Js<read::TestsForAnswer>> {
+    with_graph(&db_file, |graph| read::tests_for(graph, &layer, &names))
 }
 
 /// The call paths in `layer` from the symbol `from` to the symbol `to`, at most `max_depth` calls
@@ -474,18 +245,241 @@ pub fn call_paths(
     from: String,
     to: String,
     max_depth: Option<f64>,
-) -> Result<impact::PathAnswer> {
-    let db = open_graph(&db_file)?;
-    let read = db
-        .unchecked_transaction()
-        .map_err(|error| lookup_error(&db_file, error))?;
-    impact::call_paths(&read, &layer, &from, &to, max_depth)
-        .map_err(|error| lookup_error(&db_file, error))
+) -> Result<Js<read::PathAnswer>> {
+    with_graph(&db_file, |graph| {
+        read::call_paths(graph, &layer, &from, &to, max_depth)
+    })
 }
 
-fn lookup_error(db_file: &str, error: rusqlite::Error) -> Error {
-    Error::new(
-        Status::GenericFailure,
-        format!("could not read the code graph {db_file}: {error}"),
-    )
+/// Every area of the graph at `db_file`, as `listAreas(db)` answers.
+#[napi(js_name = "listAreas")]
+pub fn list_areas(db_file: String) -> Result<Js<Vec<read::AreaAnswer>>> {
+    with_graph(&db_file, area_list::list_areas_of)
+}
+
+/// The files of `layer` in no area and how many there are, at most `limit` listed (50 when
+/// absent), as `unplacedFiles(db, layer, limit)` answers.
+#[napi(js_name = "unplacedFiles")]
+pub fn unplaced_files(
+    db_file: String,
+    layer: String,
+    limit: Option<f64>,
+) -> Result<Js<read::UnplacedFiles>> {
+    with_graph(&db_file, |graph| {
+        area_list::unplaced_files(graph, &layer, limit)
+    })
+}
+
+/// Every concept of the graph at `db_file`, or those whose name or body holds each word of `query`,
+/// as `listConcepts(db, query)` answers.
+#[napi(js_name = "listConcepts")]
+pub fn list_concepts(
+    db_file: String,
+    query: Option<String>,
+) -> Result<Js<Vec<read::ConceptAnswer>>> {
+    with_graph(&db_file, |graph| {
+        concepts::list_concepts(graph, query.as_deref())
+    })
+}
+
+/// The concept of the graph at `db_file` whose id or name is `id_or_name`, or null, as
+/// `getConcept(db, idOrName)` answers.
+#[napi(js_name = "getConcept")]
+pub fn get_concept(db_file: String, id_or_name: String) -> Result<Js<Option<read::ConceptAnswer>>> {
+    with_graph(&db_file, |graph| concepts::get_concept(graph, &id_or_name))
+}
+
+/// What the duplicates listing is asked: `DuplicatesOptions`.
+#[napi(object)]
+pub struct DuplicatesOptions {
+    pub by: Option<String>,
+    pub kind: Option<String>,
+    pub min: Option<f64>,
+    pub area: Option<String>,
+    pub skip_areas: Option<Vec<String>>,
+    pub limit: Option<f64>,
+    pub offset: Option<f64>,
+}
+
+/// Groups of named symbols in `layer` of the graph at `db_file` that look like copies, as
+/// `duplicates(db, layer, options)` answers them; an unknown kind or area is refused in the words of
+/// `UnknownKindError` and `UnknownAreaError`.
+#[napi(js_name = "duplicates")]
+pub fn duplicates_of(
+    db_file: String,
+    layer: String,
+    options: Option<DuplicatesOptions>,
+) -> Result<Js<read::DuplicatesResult>> {
+    let options = options.map_or_else(read::DuplicatesOptions::default, |options| {
+        read::DuplicatesOptions {
+            by: options.by,
+            kind: options.kind,
+            min: options.min,
+            area: options.area,
+            skip_areas: options.skip_areas,
+            limit: options.limit,
+            offset: options.offset,
+        }
+    });
+    with_graph(&db_file, |graph| {
+        duplicates::duplicates_of(graph, &layer, &options)
+    })
+}
+
+/// What the area-edges listing is asked: `AreaEdgesOptions`.
+#[napi(object)]
+pub struct AreaEdgesOptions {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub kind: Option<String>,
+    pub limit: Option<f64>,
+    pub offset: Option<f64>,
+}
+
+/// The resolved calls and imports of `layer` of the graph at `db_file` from one area into another,
+/// as `areaEdges(db, layer, options)` answers them; an unknown area and a limit or offset out of
+/// range are refused in the words of `UnknownAreaError` and the TypeScript `RangeError`.
+#[napi(js_name = "areaEdges")]
+pub fn area_edges_of(
+    db_file: String,
+    layer: String,
+    options: Option<AreaEdgesOptions>,
+) -> Result<Js<read::AreaEdges>> {
+    let options = options.map_or_else(read::AreaEdgesOptions::default, |options| {
+        read::AreaEdgesOptions {
+            from: options.from,
+            to: options.to,
+            kind: options.kind,
+            limit: options.limit,
+            offset: options.offset,
+        }
+    });
+    with_graph(&db_file, |graph| {
+        area_edges::area_edges_of(graph, &layer, &options)
+    })
+}
+
+/// What the unresolved-calls listing is asked: `UnresolvedOptions`.
+#[napi(object)]
+pub struct UnresolvedOptions {
+    pub by: Option<String>,
+    pub reason: Option<String>,
+    pub name: Option<String>,
+    pub area: Option<String>,
+    pub skip_areas: Option<Vec<String>>,
+    pub limit: Option<f64>,
+    pub offset: Option<f64>,
+}
+
+/// The unresolved calls of `layer` of the graph at `db_file`, as `unresolvedCalls(db, layer,
+/// options)` answers them; an unknown reason and an unknown area are refused in the TypeScript's words.
+#[napi(js_name = "unresolvedCalls")]
+pub fn unresolved_calls_of(
+    db_file: String,
+    layer: String,
+    options: Option<UnresolvedOptions>,
+) -> Result<Js<read::UnresolvedCalls>> {
+    let options = options.map_or_else(read::UnresolvedOptions::default, |options| {
+        read::UnresolvedOptions {
+            by: options.by,
+            reason: options.reason,
+            name: options.name,
+            area: options.area,
+            skip_areas: options.skip_areas,
+            limit: options.limit,
+            offset: options.offset,
+        }
+    });
+    with_graph(&db_file, |graph| {
+        unresolved::unresolved_calls_of(graph, &layer, &options)
+    })
+}
+
+/// What the dead-code listing is asked: `DeadCodeOptions` with the areas its filter is built from.
+#[napi(object)]
+pub struct DeadCodeOptions {
+    pub category: Option<String>,
+    pub kind: Option<String>,
+    pub area: Option<String>,
+    pub skip: Option<Vec<String>>,
+    pub limit: Option<f64>,
+    pub offset: Option<f64>,
+}
+
+/// The dead code of `layer` of the graph at `db_file`, as code_graph_dead answers it from
+/// `deadCode(db, layer, { category, kind, filter, limit, offset })` with the filter of `area` and
+/// `skip`; an unknown area and a layer built by an older extractor are refused in the TypeScript's words.
+#[napi(js_name = "deadCode")]
+pub fn dead_code_of(
+    db_file: String,
+    layer: String,
+    options: Option<DeadCodeOptions>,
+) -> Result<Js<read::DeadCodeAnswer>> {
+    let options = options.map_or_else(read::DeadCodeOptions::default, |options| {
+        read::DeadCodeOptions {
+            category: options.category,
+            kind: options.kind,
+            area: options.area,
+            skip: options.skip,
+            limit: options.limit,
+            offset: options.offset,
+        }
+    });
+    with_graph(&db_file, |graph| {
+        dead_code::dead_code_of(graph, &layer, &options)
+    })
+}
+
+/// `capAnswer(text, inputFields, cap, input)` of src/mcp/answer-cap.ts; `offset` is `input.offset`
+/// when it is a number, `cap` TOOL_ANSWER_CAP when absent.
+#[napi(js_name = "capAnswer")]
+pub fn cap_answer(
+    text: String,
+    input_fields: Vec<String>,
+    cap: Option<u32>,
+    offset: Option<f64>,
+) -> String {
+    let cap = cap.map_or(answer_cap::TOOL_ANSWER_CAP, |cap| cap as usize);
+    answer_cap::cap_answer(&text, &input_fields, cap, offset)
+}
+
+/// The export of a formatter: the answer's JSON text in, its lines out.
+macro_rules! lines_export {
+    ($js_name:literal, $export:ident, $formatter:ident) => {
+        #[doc = concat!("`", $js_name, "` of src/cli/format.ts, on the answer's JSON text.")]
+        #[napi(js_name = $js_name)]
+        pub fn $export(answer: String) -> Result<Vec<String>> {
+            let answer = text::answer_of(&answer).map_err(js_error)?;
+            Ok(text::$formatter(&answer))
+        }
+    };
+}
+
+lines_export!("mapLines", map_lines, map_lines);
+lines_export!("findLines", find_lines, find_lines);
+lines_export!("cardLines", card_lines, card_lines);
+lines_export!("symbolLines", symbol_lines, symbol_lines);
+lines_export!("scopeLines", scope_lines, scope_lines);
+lines_export!("areaEdgesLines", area_edges_lines, area_edges_lines);
+lines_export!("unresolvedLines", unresolved_lines, unresolved_lines);
+lines_export!("duplicatesLines", duplicates_lines, duplicates_lines);
+lines_export!("deadLines", dead_lines, dead_lines);
+lines_export!("impactLines", impact_lines, impact_lines);
+lines_export!("testsForLines", tests_for_lines, tests_for_lines);
+lines_export!("pathLines", path_lines, path_lines);
+lines_export!("statsLines", stats_lines, stats_lines);
+lines_export!("notReadLines", not_read_lines, not_read_lines);
+
+/// `indexedLine` of src/cli/format.ts, on the build stats' JSON text.
+#[napi(js_name = "indexedLine")]
+pub fn indexed_line(reference: String, stats: String) -> Result<String> {
+    let stats = text::answer_of(&stats).map_err(js_error)?;
+    Ok(text::indexed_line(&reference, &stats))
+}
+
+/// `notReadSummary` of src/not-read.ts, on the counts' JSON text.
+#[napi(js_name = "notReadSummary")]
+pub fn not_read_summary(not_read: String) -> Result<String> {
+    let not_read = text::answer_of(&not_read).map_err(js_error)?;
+    Ok(text::not_read_summary(&not_read))
 }

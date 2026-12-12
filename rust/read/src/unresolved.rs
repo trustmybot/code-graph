@@ -5,10 +5,8 @@ use crate::areas::AreaFilter;
 use crate::card::CARD_LIST_MAX;
 use crate::impact::page;
 use crate::js_number::{js_clamp, js_max};
-use crate::js_object::to_js_in_order;
+use crate::js_order::{Either, to_js_in_order};
 use crate::js_text::{js_trim, locale_compare};
-use napi::bindgen_prelude::{Either, Error, Result, Status};
-use napi_derive::napi;
 use rusqlite::{Connection, params_from_iter};
 use std::collections::HashMap;
 
@@ -33,7 +31,7 @@ const UNRESOLVED_LIMIT_MAX: f64 = 100.0;
 const TOP_NAMES_MAX: usize = 10;
 
 /// What the listing is asked, as `UnresolvedOptions`.
-#[napi(object)]
+#[derive(Clone, Debug, Default)]
 pub struct UnresolvedOptions {
     pub by: Option<String>,
     pub reason: Option<String>,
@@ -378,32 +376,20 @@ pub fn unresolved_calls(
     })
 }
 
-/// The unresolved calls of `layer` of the graph at `db_file`, as `unresolvedCalls(db, layer,
-/// options)` answers them; an unknown reason and an unknown area are refused in the TypeScript's words.
-#[napi(js_name = "unresolvedCalls")]
+/// The unresolved calls of `layer`, as `unresolvedCalls(db, layer, options)` answers them; an
+/// unknown reason and an unknown area are refused in the TypeScript's words.
 pub fn unresolved_calls_of(
-    db_file: String,
-    layer: String,
-    options: Option<UnresolvedOptions>,
-) -> Result<UnresolvedCalls> {
-    let options = options.unwrap_or(UnresolvedOptions {
-        by: None,
-        reason: None,
-        name: None,
-        area: None,
-        skip_areas: None,
-        limit: None,
-        offset: None,
-    });
-    let db = crate::open_graph(&db_file)?;
-    let read = db
-        .unchecked_transaction()
-        .map_err(|error| crate::lookup_error(&db_file, error))?;
-    unresolved_calls(&read, &layer, &options).map_err(|error| match error {
-        UnresolvedError::UnknownReason(message) | UnresolvedError::UnknownArea(message) => {
-            Error::new(Status::InvalidArg, message)
-        }
-        UnresolvedError::Read(error) => crate::lookup_error(&db_file, error),
+    graph: &crate::Graph,
+    layer: &str,
+    options: &UnresolvedOptions,
+) -> Result<UnresolvedCalls, crate::LookupError> {
+    graph.read(|db| {
+        unresolved_calls(db, layer, options).map_err(|error| match error {
+            UnresolvedError::UnknownReason(message) | UnresolvedError::UnknownArea(message) => {
+                crate::LookupError::invalid(message)
+            }
+            UnresolvedError::Read(error) => crate::LookupError::read(graph.file(), error),
+        })
     })
 }
 

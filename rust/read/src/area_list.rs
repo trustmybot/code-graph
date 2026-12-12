@@ -2,9 +2,6 @@
 //! `listAreas` and `unplacedFiles` in src/knowledge/areas.ts, with `placementsOf` and the
 //! `filesPlacedIn` of every area in src/knowledge/area-placements.ts.
 use crate::areas::{holds, layer_files, list_areas};
-use crate::{lookup_error, open_graph};
-use napi::bindgen_prelude::Result;
-use napi_derive::napi;
 use rusqlite::{Connection, params};
 use std::collections::HashSet;
 
@@ -12,7 +9,8 @@ use std::collections::HashSet;
 const DEFAULT_UNPLACED_LIMIT: f64 = 50.0;
 
 /// A function or a class an area holds by name, with whether the last re-check found it.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AreaPlacement {
     pub path: String,
     pub qualified_name: String,
@@ -20,7 +18,8 @@ pub struct AreaPlacement {
 }
 
 /// An area as `listAreas` gives it: `Area` in src/knowledge/areas.ts.
-#[napi(object, use_nullable = true)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AreaAnswer {
     pub id: String,
     pub name: String,
@@ -39,7 +38,8 @@ pub struct AreaAnswer {
 }
 
 /// The files of a layer in no area, and how many there are.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UnplacedFiles {
     pub count: i64,
     pub files: Vec<String>,
@@ -142,26 +142,22 @@ fn unplaced(db: &Connection, layer: &str, limit: f64) -> rusqlite::Result<Unplac
     })
 }
 
-/// Every area of the graph at `db_file`, as `listAreas(db)` answers.
-#[napi(js_name = "listAreas")]
-pub fn list_areas_of(db_file: String) -> Result<Vec<AreaAnswer>> {
-    let db = open_graph(&db_file)?;
-    let read = db
-        .unchecked_transaction()
-        .map_err(|error| lookup_error(&db_file, error))?;
-    areas(&read).map_err(|error| lookup_error(&db_file, error))
+/// Every area of the graph, as `listAreas(db)` answers.
+pub fn list_areas_of(graph: &crate::Graph) -> Result<Vec<AreaAnswer>, crate::LookupError> {
+    graph.read(|db| areas(db).map_err(|error| crate::LookupError::read(graph.file(), error)))
 }
 
 /// The files of `layer` in no area and how many there are, at most `limit` listed (50 when
 /// absent), as `unplacedFiles(db, layer, limit)` answers.
-#[napi(js_name = "unplacedFiles")]
-pub fn unplaced_files(db_file: String, layer: String, limit: Option<f64>) -> Result<UnplacedFiles> {
-    let db = open_graph(&db_file)?;
-    let read = db
-        .unchecked_transaction()
-        .map_err(|error| lookup_error(&db_file, error))?;
-    unplaced(&read, &layer, limit.unwrap_or(DEFAULT_UNPLACED_LIMIT))
-        .map_err(|error| lookup_error(&db_file, error))
+pub fn unplaced_files(
+    graph: &crate::Graph,
+    layer: &str,
+    limit: Option<f64>,
+) -> Result<UnplacedFiles, crate::LookupError> {
+    graph.read(|db| {
+        unplaced(db, layer, limit.unwrap_or(DEFAULT_UNPLACED_LIMIT))
+            .map_err(|error| crate::LookupError::read(graph.file(), error))
+    })
 }
 
 #[cfg(test)]

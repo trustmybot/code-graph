@@ -4,7 +4,6 @@ use crate::areas::{self, Area, AreaFilter, TEST_LANE};
 use crate::card::{is_table_node, module_of, symbol_card};
 use crate::find::{self, FILE_KIND, Found, SymbolRow, symbol_rows_named};
 use crate::js_text::{js_trim, locale_compare, utf16_compare};
-use napi_derive::napi;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
 
@@ -22,7 +21,8 @@ const ANCHOR: &str = "anchor";
 const SEARCH: &str = "search";
 
 /// A file in scope: `ScopeFile` in src/lookups.ts.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ScopeFile {
     pub path: String,
     pub lane: String,
@@ -32,7 +32,8 @@ pub struct ScopeFile {
 }
 
 /// A concept on a file in scope.
-#[napi(object, use_nullable = true)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ScopeConcept {
     pub name: String,
     pub kind: String,
@@ -41,14 +42,16 @@ pub struct ScopeConcept {
 }
 
 /// The scope's first draft of a task's files.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ScopeDraft {
     pub files: Vec<String>,
     pub tests: Vec<String>,
 }
 
 /// `ScopeResult`.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ScopeResult {
     pub files: Vec<ScopeFile>,
     pub tests: Vec<ScopeFile>,

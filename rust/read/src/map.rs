@@ -1,7 +1,6 @@
 //! The project's map: the twin of `projectMap` in src/lookups.ts, with the same SQL, row order,
 //! node bound and cuts.
 use crate::find::FILE_KIND;
-use napi_derive::napi;
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// The most dirs and files one map lists: `MAP_MAX_NODES`.
@@ -11,7 +10,8 @@ pub const MAP_MAX_NODES: usize = 500;
 const DEFAULT_DEPTH: f64 = 2.0;
 
 /// A file of a map: `FileNode` in src/lookups.ts.
-#[napi(object, use_nullable = true)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FileNode {
     pub path: String,
     pub lane: String,
@@ -21,16 +21,19 @@ pub struct FileNode {
 }
 
 /// A dir of a map: `DirNode`; `files` is absent on the dirs that list none.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DirNode {
     pub path: String,
     pub summary: String,
     pub file_count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<FileNode>>,
 }
 
 /// `MapResult`.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MapResult {
     pub root: String,
     pub depth: f64,

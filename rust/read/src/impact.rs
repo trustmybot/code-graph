@@ -9,10 +9,9 @@ use crate::card::{
     test_code_of, text,
 };
 use crate::find::{FILE_KIND, SymbolRow, symbol_rows_named};
+use crate::js_order::{Either, Null};
 use crate::js_text::{js_trim, locale_compare};
 use crate::near;
-use napi::bindgen_prelude::{Either, Null};
-use napi_derive::napi;
 use rusqlite::types::Value;
 use rusqlite::{Connection, params, params_from_iter};
 use std::cmp::Ordering;
@@ -39,8 +38,8 @@ fn test_edges() -> Vec<&'static str> {
 }
 
 /// A symbol, or a file's node, as these answers name it: `ImpactNode`.
-#[napi(object, use_nullable = true)]
-#[derive(Clone)]
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct ImpactNode {
     pub qualified_name: String,
     pub kind: String,
@@ -49,15 +48,19 @@ pub struct ImpactNode {
 }
 
 /// A name that resolved to no single symbol: `NameMiss`, `candidates` and `nearest` only when found.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NameMiss {
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub candidates: Option<Vec<ImpactNode>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub nearest: Option<Vec<crate::NearName>>,
 }
 
 /// A caller found by a walk: `ImpactCaller`.
-#[napi(object, use_nullable = true)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImpactCaller {
     pub qualified_name: String,
     pub kind: String,
@@ -69,7 +72,8 @@ pub struct ImpactCaller {
 }
 
 /// A caller reached only through a may edge, with its label: `MayImpactCaller`.
-#[napi(object, use_nullable = true)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MayImpactCaller {
     pub qualified_name: String,
     pub kind: String,
@@ -82,16 +86,16 @@ pub struct MayImpactCaller {
 }
 
 /// The symbol a covering test reaches.
-#[napi(object)]
-#[derive(Clone)]
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct Reaches {
     pub qualified_name: String,
     pub path: String,
 }
 
 /// A test that covers a symbol: `CoveringTest`.
-#[napi(object)]
-#[derive(Clone)]
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct CoveringTest {
     pub test: String,
     pub reaches: Reaches,
@@ -99,7 +103,8 @@ pub struct CoveringTest {
 }
 
 /// A covering test with the symbol asked about: `CoveringTest & { symbol }`.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SymbolTest {
     pub test: String,
     pub reaches: Reaches,
@@ -108,7 +113,8 @@ pub struct SymbolTest {
 }
 
 /// What `impact` answers for a symbol it found; the may keys only when asked for may callers.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImpactFound {
     pub symbol: ImpactNode,
     pub depth: Either<f64, Null>,
@@ -118,14 +124,19 @@ pub struct ImpactFound {
     pub limit: f64,
     pub more: f64,
     pub tests: Vec<CoveringTest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub may_callers: Option<Vec<MayImpactCaller>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub may_total: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub may_more: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub may_tests: Option<Vec<CoveringTest>>,
 }
 
 /// What `impact` answers for a name that resolved to no single symbol.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImpactMiss {
     pub symbol: Null,
     pub miss: NameMiss,
@@ -135,7 +146,7 @@ pub struct ImpactMiss {
 pub type ImpactAnswer = Either<ImpactFound, ImpactMiss>;
 
 /// What an impact is asked besides the name: `impact`'s options.
-#[napi(object)]
+#[derive(Clone, Debug, Default)]
 pub struct ImpactOptions {
     pub path: Option<String>,
     pub max_depth: Option<f64>,
@@ -145,7 +156,8 @@ pub struct ImpactOptions {
 }
 
 /// `TestsForAnswer`.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TestsForAnswer {
     pub symbols: Vec<ImpactNode>,
     pub tests: Vec<SymbolTest>,
@@ -154,35 +166,41 @@ pub struct TestsForAnswer {
 
 /// A symbol on a call path, with the line of the call into it from the step before: `PathStep`,
 /// `callLine` absent on the first step.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PathStep {
     pub qualified_name: String,
     pub kind: String,
     pub path: String,
     pub line: Either<i64, Null>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub call_line: Option<Either<i64, Null>>,
 }
 
 /// `CallPath`.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CallPath {
     pub length: i64,
     pub steps: Vec<PathStep>,
 }
 
 /// What `callPaths` answers when both names resolved; `note` only when no path was found.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PathFound {
     pub from: ImpactNode,
     pub to: ImpactNode,
     pub max_depth: f64,
     pub paths: Vec<CallPath>,
     pub cut: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 
 /// What `callPaths` answers when a name resolved to no single symbol.
-#[napi(object)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PathMiss {
     pub from: Either<ImpactNode, Null>,
     pub to: Either<ImpactNode, Null>,

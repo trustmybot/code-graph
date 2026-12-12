@@ -1,6 +1,5 @@
 //! What a layer of the graph holds: the twin of `statsOf` in src/read/stats.ts, with the lookups it
 //! calls ported beside it, each with the same SQL.
-use crate::graph;
 use crate::language_counts;
 use crate::not_read::{self, NotRead};
 use crate::notes;
@@ -27,7 +26,7 @@ pub struct LayerRow {
 }
 
 /// A layer's calls by state: `CallCounts` in src/lookups.ts.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq, serde::Serialize)]
 pub struct CallCounts {
     pub resolved: i64,
     pub external: i64,
@@ -59,14 +58,10 @@ impl From<rusqlite::Error> for StatsError {
     }
 }
 
-/// The stats of `layer` in the graph at `file`, read in one transaction so they come from one build.
-pub fn of_layer(file: &str, layer: &str) -> Result<Stats, StatsError> {
-    let db = graph::open_read_only(file)?;
-    if let Some(refusal) = graph::schema_refusal(&db, file)? {
-        return Err(StatsError::Refused(refusal));
-    }
-    let read = db.unchecked_transaction()?;
-    let Some(row) = layer_row(&read, layer)? else {
+/// The stats of `layer` in `read`, the graph at `file` in one read transaction, so they come from
+/// one build.
+pub fn of_layer(read: &Connection, file: &str, layer: &str) -> Result<Stats, StatsError> {
+    let Some(row) = layer_row(read, layer)? else {
         // openRead's words for a layer the named graph lacks; the name is quoted as JSON.stringify does.
         let quoted = serde_json::to_string(layer).unwrap_or_else(|_| format!("\"{layer}\""));
         return Err(StatsError::Refused(format!(
@@ -74,9 +69,9 @@ pub fn of_layer(file: &str, layer: &str) -> Result<Stats, StatsError> {
         )));
     };
     let stats = Stats {
-        calls: calls_of(&read, layer)?,
-        unresolved_calls: unresolved_calls_of(&read, layer)?,
-        languages: language_counts::of_layer(&read, layer)?,
+        calls: calls_of(read, layer)?,
+        unresolved_calls: unresolved_calls_of(read, layer)?,
+        languages: language_counts::of_layer(read, layer)?,
         // layerNotRead reads the column again by itself; the row above already holds it.
         not_read: not_read::parse(Some(&row.not_read)),
         actionable_notes: notes::note_parts(row.actionable_note.as_deref()),
@@ -86,7 +81,6 @@ pub fn of_layer(file: &str, layer: &str) -> Result<Stats, StatsError> {
         ),
         layer: row,
     };
-    read.finish()?;
     Ok(stats)
 }
 

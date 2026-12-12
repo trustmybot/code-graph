@@ -9,10 +9,8 @@ use crate::card::{
 use crate::find::{SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row};
 use crate::impact::page;
 use crate::js_number::{js_clamp, js_max};
-use crate::js_object::to_js_in_order;
+use crate::js_order::to_js_in_order;
 use crate::js_text::locale_compare;
-use napi::bindgen_prelude::{Error, Result, Status};
-use napi_derive::napi;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::cmp::Ordering;
@@ -41,7 +39,7 @@ const CATALOG_PREFIXES: [&str; 2] = ["sqlite_", "pragma_"];
 
 /// What the listing is asked: `DeadCodeOptions`, with the areas its filter is built from as
 /// src/mcp/tools.ts builds it.
-#[napi(object)]
+#[derive(Clone, Debug, Default)]
 pub struct DeadCodeOptions {
     pub category: Option<String>,
     pub kind: Option<String>,
@@ -670,32 +668,21 @@ fn count(n: usize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
-/// The dead code of `layer` of the graph at `db_file`, as code_graph_dead answers it from
-/// `deadCode(db, layer, { category, kind, filter, limit, offset })` with the filter of `area` and
-/// `skip`; an unknown area and a layer built by an older extractor are refused in the TypeScript's words.
-#[napi(js_name = "deadCode")]
+/// The dead code of `layer`, as code_graph_dead answers it from `deadCode(db, layer, { category,
+/// kind, filter, limit, offset })` with the filter of `area` and `skip`; an unknown area and a layer
+/// built by an older extractor are refused in the TypeScript's words.
 pub fn dead_code_of(
-    db_file: String,
-    layer: String,
-    options: Option<DeadCodeOptions>,
-) -> Result<DeadCodeAnswer> {
-    let options = options.unwrap_or(DeadCodeOptions {
-        category: None,
-        kind: None,
-        area: None,
-        skip: None,
-        limit: None,
-        offset: None,
-    });
-    let db = crate::open_graph(&db_file)?;
-    let read = db
-        .unchecked_transaction()
-        .map_err(|error| crate::lookup_error(&db_file, error))?;
-    dead_code(&read, &layer, &options).map_err(|error| match error {
-        DeadCodeError::UnknownArea(message) | DeadCodeError::OlderExtractor(message) => {
-            Error::new(Status::InvalidArg, message)
-        }
-        DeadCodeError::Read(error) => crate::lookup_error(&db_file, error),
+    graph: &crate::Graph,
+    layer: &str,
+    options: &DeadCodeOptions,
+) -> Result<DeadCodeAnswer, crate::LookupError> {
+    graph.read(|db| {
+        dead_code(db, layer, options).map_err(|error| match error {
+            DeadCodeError::UnknownArea(message) | DeadCodeError::OlderExtractor(message) => {
+                crate::LookupError::invalid(message)
+            }
+            DeadCodeError::Read(error) => crate::LookupError::read(graph.file(), error),
+        })
     })
 }
 

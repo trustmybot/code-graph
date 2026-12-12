@@ -38,13 +38,11 @@ name = "code-graph-core"
 version = "0.1.0"
 dependencies = [
  "code-graph-extract",
- "icu_collator",
+ "code-graph-read",
  "napi",
  "napi-build",
  "napi-derive",
- "regex",
- "rusqlite",
- "serde_json",
+ "serde",
 ]
 
 [[package]]
@@ -60,6 +58,17 @@ dependencies = [
  "tree-sitter-json",
  "tree-sitter-toml-ng",
  "tree-sitter-yaml",
+]
+
+[[package]]
+name = "code-graph-read"
+version = "0.1.0"
+dependencies = [
+ "icu_collator",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -449,6 +458,8 @@ dependencies = [
  "napi-sys",
  "nohash-hasher",
  "rustc-hash",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

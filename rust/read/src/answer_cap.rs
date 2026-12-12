@@ -4,7 +4,6 @@
 //! TypeScript measures and writes them, so both sides cut at the same place.
 use crate::js_json::{number_text, parse, stringify, stringify_len};
 use crate::js_text::utf16_len;
-use napi_derive::napi;
 use serde_json::{Number, Value};
 
 /// The most characters (JavaScript string length) a tool's answer may hold, its note included.
@@ -45,19 +44,6 @@ pub fn cap_answer(text: &str, input_fields: &[String], cap: usize, offset: Optio
     cut_array(&root, &how_to_rest, page_offset, cap)
         .or_else(|| cut_string(&root, &how_to_rest, cap))
         .unwrap_or_else(|| cut_plain_text(text, &how_to_rest, cap))
-}
-
-/// `capAnswer(text, inputFields, cap, input)` of src/mcp/answer-cap.ts; `offset` is `input.offset`
-/// when it is a number, `cap` TOOL_ANSWER_CAP when absent.
-#[napi(js_name = "capAnswer")]
-pub fn cap_answer_export(
-    text: String,
-    input_fields: Vec<String>,
-    cap: Option<u32>,
-    offset: Option<f64>,
-) -> String {
-    let cap = cap.map_or(TOOL_ANSWER_CAP, |cap| cap as usize);
-    cap_answer(&text, &input_fields, cap, offset)
 }
 
 fn rest_advice(input_fields: &[String]) -> String {

@@ -11,7 +11,8 @@ const NEAR_PREFIX: usize = 3;
 const NEAR_CANDIDATES_MAX: i64 = 2000;
 
 /// A name the graph holds, offered when a lookup finds nothing: `NearName`.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NearName {
     pub qualified_name: String,
     pub kind: String,

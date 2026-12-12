@@ -4,8 +4,6 @@
 //! side's lookup gives it, and writes what the TypeScript writes, a missing field as `undefined`.
 use crate::js_json::{display, join, number_text, truthy};
 use crate::js_text::utf16_len;
-use napi::bindgen_prelude::{Error, Result, Status};
-use napi_derive::napi;
 use serde_json::Value;
 
 /// The kinds of node `cardLines` treats apart, as NODE_LABELS in src/languages/contract.ts names them.
@@ -1112,51 +1110,12 @@ pub fn path_lines(answer: &Value) -> Vec<String> {
 }
 
 /// The answer's JSON text, as the JavaScript wrapper sends it, read into a value.
-fn answer_of(json: &str) -> Result<Value> {
+pub fn answer_of(json: &str) -> Result<Value, crate::LookupError> {
     serde_json::from_str(json).map_err(|error| {
-        Error::new(
-            Status::InvalidArg,
-            format!("the answer to format is not JSON ({error}); pass JSON.stringify of a lookup's answer"),
-        )
+        crate::LookupError::invalid(format!(
+            "the answer to format is not JSON ({error}); pass JSON.stringify of a lookup's answer"
+        ))
     })
-}
-
-/// The napi export of a formatter: the answer's JSON text in, its lines out.
-macro_rules! lines_export {
-    ($js_name:literal, $export:ident, $formatter:ident) => {
-        #[doc = concat!("`", $js_name, "` of src/cli/format.ts, on the answer's JSON text.")]
-        #[napi(js_name = $js_name)]
-        pub fn $export(answer: String) -> Result<Vec<String>> {
-            Ok($formatter(&answer_of(&answer)?))
-        }
-    };
-}
-
-lines_export!("mapLines", map_lines_export, map_lines);
-lines_export!("findLines", find_lines_export, find_lines);
-lines_export!("cardLines", card_lines_export, card_lines);
-lines_export!("symbolLines", symbol_lines_export, symbol_lines);
-lines_export!("scopeLines", scope_lines_export, scope_lines);
-lines_export!("areaEdgesLines", area_edges_lines_export, area_edges_lines);
-lines_export!("unresolvedLines", unresolved_lines_export, unresolved_lines);
-lines_export!("duplicatesLines", duplicates_lines_export, duplicates_lines);
-lines_export!("deadLines", dead_lines_export, dead_lines);
-lines_export!("impactLines", impact_lines_export, impact_lines);
-lines_export!("testsForLines", tests_for_lines_export, tests_for_lines);
-lines_export!("pathLines", path_lines_export, path_lines);
-lines_export!("statsLines", stats_lines_export, stats_lines);
-lines_export!("notReadLines", not_read_lines_export, not_read_lines);
-
-/// `indexedLine` of src/cli/format.ts, on the build stats' JSON text.
-#[napi(js_name = "indexedLine")]
-pub fn indexed_line_export(reference: String, stats: String) -> Result<String> {
-    Ok(indexed_line(&reference, &answer_of(&stats)?))
-}
-
-/// `notReadSummary` of src/not-read.ts, on the counts' JSON text.
-#[napi(js_name = "notReadSummary")]
-pub fn not_read_summary_export(not_read: String) -> Result<String> {
-    Ok(not_read_summary(&answer_of(&not_read)?))
 }
 
 #[cfg(test)]
