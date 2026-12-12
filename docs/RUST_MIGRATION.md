@@ -8,12 +8,21 @@ Decided by the Human on 2026-12-12, on the issue "✨ feat: switch code-graph to
 
 The SQLite schema in `src/database/db.ts` is the contract between the Rust and TypeScript halves while both exist. A graph built by either one can be read by the other. The benchmark scripts read `graph.db`, so they score both builds unchanged and stay in TypeScript.
 
+## The boundary with tmb: a Node-API addon
+
+tmb imports `@trustmybot/code-graph` as a library and calls it in its own process. Today that means about 40 functions from 21 of tmb's files, such as `buildLayer`, `openGraphDb`, `upsertArea`, `upsertConcept` and the MCP `GraphSession`.
+
+The Rust core is built as a Node-API addon with napi-rs, which Bun loads. The npm package keeps its name and its exports, so tmb's imports do not change. Only the code behind each export moves to Rust, one export at a time.
+
+The package ships one prebuilt binary per platform as optional dependencies, the way `@swc/core` does, so installing it needs no Rust toolchain. The same workspace also builds a standalone `code-graph` binary for users who do not use tmb.
+
 Code that has not moved yet is called as a separate process that speaks JSON over stdin and stdout, never linked in. A language's tree-sitter grammars are the same versions as in `package.json`, so both halves parse the same trees.
 
 ## Steps
 
 ### Step 1: the read side
 
+- **First, prove the boundary:** a napi-rs addon that opens `graph.db` and answers one lookup, loaded by Bun from the package's own exports. It must build on macOS and Linux in CI.
 - **Moves to Rust:** a Cargo workspace in `rust/`, holding:
   - the store, which opens `graph.db` with the same schema;
   - the lookups behind the CLI's read commands and the MCP tools (`src/read`, `src/lookups.ts`, `src/impact.ts`, `src/mcp`, `src/cli`).
@@ -63,5 +72,4 @@ Code that has not moved yet is called as a separate process that speaks JSON ove
 
 ## Open questions
 
-- **How a release ships:** as a single binary per platform, or as an npm package that wraps the binary. Today it is the npm package `@trustmybot/code-graph`, which runs on Bun.
 - **Which process runs TypeScript resolution once Bun is no longer needed elsewhere:** Bun or Node.
