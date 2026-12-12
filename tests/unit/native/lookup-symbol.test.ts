@@ -289,7 +289,7 @@ describe("lookupSymbol from the Rust addon: no symbol of the name", () => {
     // The calls, by path and line, come unresolved first (py/notes.py) and external after (src/core/price.ts).
     expect(log.callsTo?.states[1]?.callers[0]?.path).toBe("py/notes.py");
     expect(log.callsTo?.states[0]?.callers.map((c) => c.path)).toContain("src/core/price.ts");
-    expect(Object.keys(log.callsTo?.byState ?? {})).toEqual(states);
+    expect(Object.keys(log.callsTo?.byState ?? {})).toEqual(states ?? []);
   });
 
   test("a typo answers the nearest names, and a name with neither answers bare", () => {
