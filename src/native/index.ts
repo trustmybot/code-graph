@@ -5,11 +5,17 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import type { LanguageCount } from "../knowledge/index.ts";
-import type { Hit, lookupSymbol, NearName } from "../lookups.ts";
+import type { Hit, lookupSymbol, MapResult, NearName, ScopeResult } from "../lookups.ts";
 import type { statsOf } from "../read/index.ts";
 
 /** The areas a search looks in (`area`, with the areas nested in it) and leaves out (`skip`), as tmb's tools give them. */
 export type AreaOptions = { area?: string; skip?: string[] };
+
+/** What a map is asked: the dir it starts at (the root when absent) and how many levels it shows (2 when absent). */
+export type MapOptions = { path?: string; depth?: number };
+
+/** What a scope is asked: the objective, the anchors, the search's `k` (8 when absent), and the areas to look in and leave out. */
+export type ScopeOptions = { objective: string; anchors: string[]; k?: number } & AreaOptions;
 
 /** What `lookupSymbol` answers: cards, or the calls to an undefined name, or the nearest names. */
 export type SymbolLookup = ReturnType<typeof lookupSymbol>;
@@ -23,6 +29,8 @@ type NativeAddon = {
   find(dbFile: string, layer: string, query: string, k?: number, areas?: AreaOptions): Hit[];
   nearestNames(dbFile: string, layer: string, query: string, areas?: AreaOptions): NearName[];
   lookupSymbol(dbFile: string, layer: string, name: string, path?: string): SymbolLookup;
+  projectMap(dbFile: string, layer: string, options: MapOptions): MapResult;
+  scope(dbFile: string, layer: string, options: ScopeOptions): ScopeResult;
 };
 
 /** Where the addon for this platform and architecture lies: src/native/code-graph.<platform>-<arch>.node. */
@@ -80,4 +88,21 @@ export function nearestNamesNative(dbFile: string, layer: string, query: string,
  */
 export function lookupSymbolNative(dbFile: string, layer: string, name: string, path?: string): SymbolLookup {
   return loadAddon().lookupSymbol(dbFile, layer, name, path);
+}
+
+/**
+ * The dirs and files of `layer` under `options.path`, `options.depth` levels deep, from graph.db at
+ * `dbFile` opened read-only: the Rust twin of `projectMap`, cut at MAP_MAX_NODES as it cuts.
+ */
+export function projectMapNative(dbFile: string, layer: string, options: MapOptions = {}): MapResult {
+  return loadAddon().projectMap(dbFile, layer, options);
+}
+
+/**
+ * The files in scope for a task in `layer` of graph.db at `dbFile`, opened read-only: the Rust twin of
+ * `scope` with the filter src/mcp/tools.ts builds from `area` and `skip`, none when neither is given.
+ * An area the graph lacks throws as findNative does; `k` must be a whole number.
+ */
+export function scopeNative(dbFile: string, layer: string, options: ScopeOptions): ScopeResult {
+  return loadAddon().scope(dbFile, layer, options);
 }

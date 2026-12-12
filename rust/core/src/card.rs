@@ -427,7 +427,7 @@ fn may_edges_out_of(db: &Connection, layer: &str, id: i64) -> rusqlite::Result<V
 }
 
 /// `isTableNode`: the SQL test that the symbol `alias` is a table's node.
-fn is_table_node(alias: &str) -> String {
+pub(crate) fn is_table_node(alias: &str) -> String {
     format!("{alias}.kind = '{DATA_SOURCE_KIND}' AND {alias}.signature = '{TABLE_SIGNATURE}'")
 }
 
@@ -1059,7 +1059,11 @@ fn calls_to(db: &Connection, layer: &str, name: &str) -> rusqlite::Result<Option
 }
 
 /// `moduleOf`: the file node of `path`.
-fn module_of(db: &Connection, layer: &str, path: &str) -> rusqlite::Result<Option<SymbolRow>> {
+pub(crate) fn module_of(
+    db: &Connection,
+    layer: &str,
+    path: &str,
+) -> rusqlite::Result<Option<SymbolRow>> {
     let sql = format!(
         "SELECT {SYMBOL_ROW_COLUMNS} FROM symbols s WHERE s.layer = ? AND s.path = ? AND s.kind = '{FILE_KIND}'"
     );

@@ -7,9 +7,11 @@ mod find;
 mod graph;
 mod js_text;
 mod language_counts;
+mod map;
 mod near;
 mod not_read;
 mod notes;
+mod scope;
 mod stats;
 mod words;
 
@@ -236,6 +238,19 @@ fn area_filter(
     })
 }
 
+/// A search's `k`, `absent` when not given; it must be a whole number.
+fn whole_k(k: Option<f64>, absent: f64) -> Result<i64> {
+    let k = k.unwrap_or(absent);
+    if !k.is_finite() || k.fract() != 0.0 {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!("k must be a whole number of hits, got {k}"),
+        ));
+    }
+    // A whole number beyond i64 clamps to the same limit as i64's own bounds.
+    Ok(k.clamp(i64::MIN as f64, i64::MAX as f64) as i64)
+}
+
 /// Where `query` lives in `layer` of the graph at `db_file`, as `find(db, layer, query, k, filter)`
 /// answers it with the filter of `areas`; `k` (10 when absent) is clamped to 1 through 50 and must
 /// be a whole number.
@@ -247,15 +262,7 @@ pub fn find(
     k: Option<f64>,
     areas: Option<AreaOptions>,
 ) -> Result<Vec<Either3<SymbolHit, FileHit, DirHit>>> {
-    let k = k.unwrap_or(10.0);
-    if !k.is_finite() || k.fract() != 0.0 {
-        return Err(Error::new(
-            Status::InvalidArg,
-            format!("k must be a whole number of hits, got {k}"),
-        ));
-    }
-    // A whole number beyond i64 clamps to the same limit as i64's own bounds.
-    let k = k.clamp(i64::MIN as f64, i64::MAX as f64) as i64;
+    let k = whole_k(k, 10.0)?;
     let db = open_graph(&db_file)?;
     let read = db
         .unchecked_transaction()
@@ -349,6 +356,60 @@ pub fn lookup_symbol(
         .map_err(|error| lookup_error(&db_file, error))?;
     card::lookup_symbol(&read, &layer, &name, path.as_deref())
         .map_err(|error| lookup_error(&db_file, error))
+}
+
+/// What a map is asked: the dir it starts at and how many levels it shows.
+#[napi(object)]
+pub struct MapOptions {
+    pub path: Option<String>,
+    pub depth: Option<f64>,
+}
+
+/// The dirs and files of `layer` under `options.path` (the root when absent), `options.depth` levels
+/// deep (2 when absent), as `projectMap(db, layer, options)` answers them.
+#[napi(js_name = "projectMap")]
+pub fn project_map(db_file: String, layer: String, options: MapOptions) -> Result<map::MapResult> {
+    let db = open_graph(&db_file)?;
+    let read = db
+        .unchecked_transaction()
+        .map_err(|error| lookup_error(&db_file, error))?;
+    map::project_map(&read, &layer, options.path.as_deref(), options.depth)
+        .map_err(|error| lookup_error(&db_file, error))
+}
+
+/// What a scope is asked: the objective, the anchors, the search's `k` (8 when absent) and the
+/// areas to look in and leave out.
+#[napi(object)]
+pub struct ScopeOptions {
+    pub objective: String,
+    pub anchors: Vec<String>,
+    pub k: Option<f64>,
+    pub area: Option<String>,
+    pub skip: Option<Vec<String>>,
+}
+
+/// The files in scope for a task in `layer`, as `scope(db, layer, { objective, anchors, k, filter })`
+/// answers it with the filter src/mcp/tools.ts builds from `area` and `skip`; an area the graph lacks
+/// is refused as findNative refuses it.
+#[napi]
+pub fn scope(db_file: String, layer: String, options: ScopeOptions) -> Result<scope::ScopeResult> {
+    let k = whole_k(options.k, 8.0)?;
+    let db = open_graph(&db_file)?;
+    let read = db
+        .unchecked_transaction()
+        .map_err(|error| lookup_error(&db_file, error))?;
+    let areas = AreaOptions {
+        area: options.area,
+        skip: options.skip,
+    };
+    let filter = area_filter(&read, &db_file, &layer, Some(&areas))?;
+    let input = scope::ScopeInput {
+        objective: &options.objective,
+        anchors: &options.anchors,
+        k,
+        filter: filter.as_ref(),
+    };
+    scope::scope(&read, &layer, input).map_err(|error| lookup_error(&db_file, error))
 }
 
 fn lookup_error(db_file: &str, error: rusqlite::Error) -> Error {
