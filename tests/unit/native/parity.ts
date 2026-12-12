@@ -46,3 +46,13 @@ export function expectSameAnswer<T>(actual: T, expected: T): T {
   expect(JSON.stringify(actual)).toBe(JSON.stringify(expected));
   return expected;
 }
+
+/**
+ * Asserts that a Rust formatter writes exactly the lines its TypeScript twin writes for the same
+ * answer, and returns those lines for the test's own checks of the branch it names.
+ */
+export function expectTextParity<T>(answer: T, typeScript: (answer: T) => string[], native: (answer: T) => string[]): string[] {
+  const expected = typeScript(answer);
+  expect(native(answer)).toEqual(expected);
+  return expected;
+}

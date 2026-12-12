@@ -11,6 +11,10 @@ import type { LanguageCount } from "../knowledge/index.ts";
 import type { Hit, lookupSymbol, MapResult, NearName, ScopeResult } from "../lookups.ts";
 import type { statsOf } from "../read/index.ts";
 import type { Area, Concept } from "../knowledge/index.ts";
+import type * as format from "../cli/format.ts";
+import { TOOL_ANSWER_CAP } from "../mcp/answer-cap.ts";
+import type { notReadLines, notReadSummary } from "../not-read.ts";
+import type { statsLines } from "../read/stats.ts";
 
 /** The areas a search looks in (`area`, with the areas nested in it) and leaves out (`skip`), as tmb's tools give them. */
 export type AreaOptions = { area?: string; skip?: string[] };
@@ -249,4 +253,108 @@ type SettingsAddon = { extractSettings(language: string, path: string, text: str
  */
 export function extractSettingsNative(language: string, path: string, text: string): import("../languages/contract.ts").Extraction {
   return JSON.parse((loadAddon() as NativeAddon & SettingsAddon).extractSettings(language, path, text));
+}
+
+/** The addon's text answers (src/cli/format.ts and the count lines it uses) and the answer cap (src/mcp/answer-cap.ts); each formatter takes the answer's JSON text. */
+type TextAddon = {
+  indexedLine(ref: string, stats: string): string;
+  notReadSummary(notRead: string): string;
+  capAnswer(text: string, inputFields: string[], cap?: number, offset?: number): string;
+} & Record<
+  "mapLines" | "findLines" | "cardLines" | "symbolLines" | "scopeLines" | "areaEdgesLines" | "unresolvedLines" | "duplicatesLines" | "deadLines" | "impactLines" | "testsForLines" | "pathLines" | "statsLines" | "notReadLines",
+  (answer: string) => string[]
+>;
+
+function textAddon(): TextAddon {
+  return loadAddon() as NativeAddon & TextAddon;
+}
+
+type Answer<F extends (...args: never[]) => unknown> = Parameters<F>[0];
+
+/** The Rust twin of indexedLine: the headline of an index. */
+export function indexedLineNative(ref: string, stats: Parameters<typeof format.indexedLine>[1]): string {
+  return textAddon().indexedLine(ref, JSON.stringify(stats));
+}
+
+/** The Rust twin of notReadSummary. */
+export function notReadSummaryNative(notRead: Answer<typeof notReadSummary>): string {
+  return textAddon().notReadSummary(JSON.stringify(notRead));
+}
+
+/** The Rust twin of notReadLines. */
+export function notReadLinesNative(note: Answer<typeof notReadLines>): string[] {
+  return textAddon().notReadLines(JSON.stringify(note));
+}
+
+/** The Rust twin of statsLines. */
+export function statsLinesNative(stats: Answer<typeof statsLines>): string[] {
+  return textAddon().statsLines(JSON.stringify(stats));
+}
+
+/** The Rust twin of mapLines. */
+export function mapLinesNative(answer: Answer<typeof format.mapLines>): string[] {
+  return textAddon().mapLines(JSON.stringify(answer));
+}
+
+/** The Rust twin of findLines. */
+export function findLinesNative(answer: Answer<typeof format.findLines>): string[] {
+  return textAddon().findLines(JSON.stringify(answer));
+}
+
+/** The Rust twin of cardLines. */
+export function cardLinesNative(card: Answer<typeof format.cardLines>): string[] {
+  return textAddon().cardLines(JSON.stringify(card));
+}
+
+/** The Rust twin of symbolLines. */
+export function symbolLinesNative(answer: Answer<typeof format.symbolLines>): string[] {
+  return textAddon().symbolLines(JSON.stringify(answer));
+}
+
+/** The Rust twin of scopeLines. */
+export function scopeLinesNative(answer: Answer<typeof format.scopeLines>): string[] {
+  return textAddon().scopeLines(JSON.stringify(answer));
+}
+
+/** The Rust twin of areaEdgesLines. */
+export function areaEdgesLinesNative(answer: Answer<typeof format.areaEdgesLines>): string[] {
+  return textAddon().areaEdgesLines(JSON.stringify(answer));
+}
+
+/** The Rust twin of unresolvedLines. */
+export function unresolvedLinesNative(answer: Answer<typeof format.unresolvedLines>): string[] {
+  return textAddon().unresolvedLines(JSON.stringify(answer));
+}
+
+/** The Rust twin of duplicatesLines. */
+export function duplicatesLinesNative(answer: Answer<typeof format.duplicatesLines>): string[] {
+  return textAddon().duplicatesLines(JSON.stringify(answer));
+}
+
+/** The Rust twin of deadLines. */
+export function deadLinesNative(answer: Answer<typeof format.deadLines>): string[] {
+  return textAddon().deadLines(JSON.stringify(answer));
+}
+
+/** The Rust twin of impactLines. */
+export function impactLinesNative(answer: Answer<typeof format.impactLines>): string[] {
+  return textAddon().impactLines(JSON.stringify(answer));
+}
+
+/** The Rust twin of testsForLines. */
+export function testsForLinesNative(answer: Answer<typeof format.testsForLines>): string[] {
+  return textAddon().testsForLines(JSON.stringify(answer));
+}
+
+/** The Rust twin of pathLines. */
+export function pathLinesNative(answer: Answer<typeof format.pathLines>): string[] {
+  return textAddon().pathLines(JSON.stringify(answer));
+}
+
+/**
+ * The Rust twin of capAnswer: `text` unchanged at or under `cap`, else cut to fit it with a note.
+ * Of `input`, only a numeric `offset` shapes the answer, so only that crosses to Rust.
+ */
+export function capAnswerNative(text: string, inputFields: readonly string[] = [], cap: number = TOOL_ANSWER_CAP, input: Readonly<Record<string, unknown>> = {}): string {
+  return textAddon().capAnswer(text, [...inputFields], cap, typeof input.offset === "number" ? input.offset : undefined);
 }
