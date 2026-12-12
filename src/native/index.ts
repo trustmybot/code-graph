@@ -357,6 +357,8 @@ export function pathLinesNative(answer: Answer<typeof format.pathLines>): string
  */
 export function capAnswerNative(text: string, inputFields: readonly string[] = [], cap: number = TOOL_ANSWER_CAP, input: Readonly<Record<string, unknown>> = {}): string {
   return textAddon().capAnswer(text, [...inputFields], cap, typeof input.offset === "number" ? input.offset : undefined);
+}
+
 type SqlAddon = { extractSql(path: string, text: string): string };
 
 /**
