@@ -23,6 +23,13 @@ export const CALL_EDGES: readonly string[] = ["calls", "instantiates", "runs", "
  * card lists among callers or callees; only `settingsRead` and `settingReaders` show it.
  */
 const SETTING_READ_EDGE = "reads_config";
+/**
+ * The edges of a read and a write of a field (CODE_GRAPH.md, "Edges on proof"): no call and no
+ * reference a card lists among callers or callees; only `fieldsRead`, `fieldsWritten`,
+ * `fieldReaders` and `fieldWriters` show them.
+ */
+const FIELD_READ_EDGE = "reads_field";
+const FIELD_WRITE_EDGE = "writes_field";
 
 export type FileNode = { path: string; lane: string; summary: string; lang: string | null; symbols: number };
 export type DirNode = { path: string; summary: string; fileCount: number; files?: FileNode[] };
@@ -91,6 +98,9 @@ export type SettingReadRow = { name: string; path: string; line: number | null; 
 /** One symbol that reads a setting or a key below it, with the key it reads and the line of its first read of that key. */
 export type SettingReaderRow = RefRow & { key: string };
 
+/** One field a symbol reads or writes, with the lines it does so on. */
+export type FieldRow = { qualifiedName: string; path: string; line: number | null; lines: number[]; moreLines: number };
+
 /** The calls written in a symbol, by state (trustmybot/tmb#252); the three add up to every call written there. */
 export type CallCounts = { resolved: number; external: number; unresolved: number };
 
@@ -121,8 +131,31 @@ export type SymbolCard = {
    * key in it. One row per reader and key read; empty for any other node.
    */
   settingReaders: SettingReaderRow[];
+  /**
+   * The fields it reads and those it writes, one row per field, by proven `reads_field` and
+   * `writes_field` edges: a named symbol's own accesses and those of the unnamed functions inside it;
+   * a file's, every access made in it.
+   */
+  fieldsRead: FieldRow[];
+  fieldsWritten: FieldRow[];
+  /** For a field: the symbols that read it and those that write it, one row per symbol; empty for any other node. */
+  fieldReaders: RefRow[];
+  fieldWriters: RefRow[];
   /** How many distinct rows of each list were left out past the cap. */
-  more: { callers: number; importers: number; callees: number; mayCallers: number; mayCallees: number; tableReaders: number; settingsRead: number; settingReaders: number };
+  more: {
+    callers: number;
+    importers: number;
+    callees: number;
+    mayCallers: number;
+    mayCallees: number;
+    tableReaders: number;
+    settingsRead: number;
+    settingReaders: number;
+    fieldsRead: number;
+    fieldsWritten: number;
+    fieldReaders: number;
+    fieldWriters: number;
+  };
   /**
    * The calls written in it and in the unnamed functions inside it, by state: resolved to the repo's
    * code, external (code outside the repo: built-ins and packages), and unresolved (trustmybot/tmb#252).
@@ -626,6 +659,25 @@ function settingReaderRows(refs: readonly SettingReaderRef[]): SettingReaderRow[
   }));
 }
 
+type FieldAccessRef = { id: number; name: string; path: string; field_line: number | null; line: number | null };
+
+/** The fields the symbols `ids` and the unnamed functions they own read, or write, with each field's line and the access's line. */
+function fieldAccessesOf(db: Database, layer: string, ids: readonly number[], kind: string): FieldAccessRef[] {
+  if (ids.length === 0) return [];
+  return db
+    .query(
+      `SELECT d.id, d.qualified_name AS name, d.path, d.start_line AS field_line, e.line FROM edges e JOIN symbols src ON src.id = e.src_id JOIN symbols d ON d.id = e.dst_id
+        WHERE e.layer = ? AND e.kind = ? AND COALESCE(src.named_id, src.id) IN (${placeholders(ids)})
+        ORDER BY d.path, d.qualified_name, e.line`,
+    )
+    .all(layer, kind, ...ids) as FieldAccessRef[];
+}
+
+/** One row per field, with the lines it is read or written on. */
+function fieldRows(refs: readonly FieldAccessRef[]): FieldRow[] {
+  return grouped(refs, (r) => String(r.id), (r) => r.line).map(({ first, lines }) => ({ qualifiedName: first.name, path: first.path, line: first.field_line, ...cutLines(lines) }));
+}
+
 /** Whether the file at `path` is a test file by its lane. */
 export function isTestFile(db: Database, layer: string, path: string): boolean {
   return fileRow(db, layer, path)?.lane === "test";
@@ -641,7 +693,7 @@ export function symbolCard(db: Database, layer: string, row: SymbolRow): SymbolC
     .query(
       `SELECT e.dst_name, e.kind, e.line, e.resolution, e.call_state, e.reason, e.dst_id, d.qualified_name AS target_name, d.path AS target_path
          FROM edges e LEFT JOIN symbols d ON d.id = e.dst_id
-        WHERE (e.src_id = ? OR e.src_id IN (SELECT id FROM symbols WHERE named_id = ?)) AND e.kind <> '${SETTING_READ_EDGE}' ORDER BY e.line`,
+        WHERE (e.src_id = ? OR e.src_id IN (SELECT id FROM symbols WHERE named_id = ?)) AND e.kind NOT IN ('${SETTING_READ_EDGE}', '${FIELD_READ_EDGE}', '${FIELD_WRITE_EDGE}') ORDER BY e.line`,
     )
     .all(row.id, row.id) as {
     dst_name: string;
@@ -684,6 +736,13 @@ export function symbolCard(db: Database, layer: string, row: SymbolRow): SymbolC
   const settingReadList = settingReadRows(settingReadsOf(db, layer, isModule ? targetIds : [row.id]));
   // A settings file holds its top keys, so its readers are those of every key in it.
   const settingReaderList = isSetting || isModule ? settingReaderRows(settingReadersOf(db, layer, row.id)) : [];
+  // Fields read and written, and a field's readers and writers, are reached through an access, not a call: apart from the lists above too.
+  const accessors = isModule ? targetIds : [row.id];
+  const fieldReadList = fieldRows(fieldAccessesOf(db, layer, accessors, FIELD_READ_EDGE));
+  const fieldWriteList = fieldRows(fieldAccessesOf(db, layer, accessors, FIELD_WRITE_EDGE));
+  const isField = row.kind === NODE_LABELS.field;
+  const fieldReaderList = isField ? refRows(refsInto(db, [row.id], [FIELD_READ_EDGE])) : [];
+  const fieldWriterList = isField ? refRows(refsInto(db, [row.id], [FIELD_WRITE_EDGE])) : [];
 
   const tests = new Set<string>();
   const direct = [...callers, ...importers];
@@ -731,6 +790,10 @@ export function symbolCard(db: Database, layer: string, row: SymbolRow): SymbolC
     tableReaders: tableReaderList.slice(0, CARD_LIST_MAX),
     settingsRead: settingReadList.slice(0, CARD_LIST_MAX),
     settingReaders: settingReaderList.slice(0, CARD_LIST_MAX),
+    fieldsRead: fieldReadList.slice(0, CARD_LIST_MAX),
+    fieldsWritten: fieldWriteList.slice(0, CARD_LIST_MAX),
+    fieldReaders: fieldReaderList.slice(0, CARD_LIST_MAX),
+    fieldWriters: fieldWriterList.slice(0, CARD_LIST_MAX),
     more: {
       callers: Math.max(0, callerRows.length - CARD_LIST_MAX),
       importers: Math.max(0, importerRows.length - CARD_LIST_MAX),
@@ -740,6 +803,10 @@ export function symbolCard(db: Database, layer: string, row: SymbolRow): SymbolC
       tableReaders: Math.max(0, tableReaderList.length - CARD_LIST_MAX),
       settingsRead: Math.max(0, settingReadList.length - CARD_LIST_MAX),
       settingReaders: Math.max(0, settingReaderList.length - CARD_LIST_MAX),
+      fieldsRead: Math.max(0, fieldReadList.length - CARD_LIST_MAX),
+      fieldsWritten: Math.max(0, fieldWriteList.length - CARD_LIST_MAX),
+      fieldReaders: Math.max(0, fieldReaderList.length - CARD_LIST_MAX),
+      fieldWriters: Math.max(0, fieldWriterList.length - CARD_LIST_MAX),
     },
     calls,
     ...(calls.unresolved > 0 ? { callsNote: callsNote(calls) } : {}),

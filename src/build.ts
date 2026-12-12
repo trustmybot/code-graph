@@ -9,7 +9,7 @@ import { HEURISTICS_CONSIDER, linguist } from "./linguist/index.ts";
 import { type ExtractedExport, type ExtractedSymbol, type Extraction, extractFile, fileLanguages, languageOf, leftOutRule, moduleOfLanguages, NODE_LABELS, NODE_MODULES_RULE, type SourceLanguage, signatureTerms, splitWords, symbolTerms } from "./extract.ts";
 import { BASE_LAYER, dropLayer, layerNoteColumn, layerNoteText, layerRow, NAME_BASED, type ResolutionStrategy, TYPE_BASED } from "./database/index.ts";
 import { commitReader, listTree, readBlobs, type TreeEntry } from "./git-source.ts";
-import { type CopyPlaces, LANGUAGES, type LanguageTool, languageNamed, type MadeNode, mayCandidates, REASON_NOT_STATED, type ToolAnswer, type ToolCall, type ToolNode, machinePlaces, type UnresolvedReason, unreadLanguage, type Whose } from "./languages/index.ts";
+import { type AccessAnswer, type CopyPlaces, FIELD_EDGES, LANGUAGES, type LanguageTool, languageNamed, type MadeNode, mayCandidates, REASON_NOT_STATED, type ToolAnswer, type ToolCall, type ToolField, type ToolNode, machinePlaces, type UnresolvedReason, unreadLanguage, type Whose } from "./languages/index.ts";
 import { loadParsers, type Parsers } from "./loader.ts";
 import { ImportConfig, isImportConfigPath } from "./import-config.ts";
 import { type CallCounts, countsOf } from "./lookups.ts";
@@ -19,7 +19,7 @@ import { recheckAreas, recheckConcepts, testFilesOf } from "./knowledge/index.ts
 import { type CopySearch, findCopy } from "./tooling/index.ts";
 
 /** Bumped whenever extraction changes what it returns, so cached parses and built layers are redone. */
-export const EXTRACTOR_VERSION = 123;
+export const EXTRACTOR_VERSION = 124;
 /** Files larger than this are kept as files and not parsed. */
 export const MAX_PARSE_BYTES = 1_000_000;
 /** Why a minified bundle has no symbols: by design, so the doctor does not count it as a problem. */
@@ -288,7 +288,14 @@ function layerNote(parts: readonly { kind: NoteKind; text: string }[]): LayerNot
  * when no tool was asked; and the files' plans with the nodes the tools made (MadeNode), absent when
  * they made none.
  */
-type ToolEdges = LayerNote & { answers: Map<number, ToolAnswer>; builtWith: string | null; plans?: FilePlan[] };
+/**
+ * A tool's answer for an access of a field (AccessAnswer), by symbol rows: the fields it reaches and
+ * the accessors it runs instead.
+ */
+type FieldAccess = { fields: readonly number[]; accessors: readonly number[] };
+
+/** `accesses` holds, by the edge's row, each access of a field a tool answered; an access no tool answered is the resolver's. */
+type ToolEdges = LayerNote & { answers: Map<number, ToolAnswer>; accesses: Map<number, FieldAccess>; builtWith: string | null; plans?: FilePlan[] };
 
 /** A node a tool made in a file, beside the parser's (MadeNode). */
 export type AddedNode = Extract<MadeNode, { path: string }>;
@@ -332,7 +339,7 @@ function movedAnswer(answer: ToolAnswer, row: (old: number) => number): ToolAnsw
 const notResolved = (answer: Extract<ToolAnswer, { state: string }>): ToolAnswer =>
   answer.state === "unresolved" && answer.reason !== undefined ? { state: "unresolved", reason: answer.reason } : { state: answer.state };
 
-const NO_TOOL_EDGES: ToolEdges = { answers: new Map(), note: null, actionableNote: null, builtWith: null };
+const NO_TOOL_EDGES: ToolEdges = { answers: new Map(), accesses: new Map(), note: null, actionableNote: null, builtWith: null };
 
 /**
  * What a type-based layer was built with (CODE_GRAPH.md: a type-based graph is stale when the checker or the
@@ -435,6 +442,7 @@ async function toolEdges(repoDir: string, commit: string, plans: readonly FilePl
   const toolless = [...present].filter((lang) => languageNamed(lang)?.tool === undefined && languageNamed(lang)?.keysOnly !== 1).sort();
   if (toolless.length > 0) notes.push({ kind: "informational", text: `${toolless.join(", ")}: no language tool${NAME_BASED_FALLBACK}` });
   const answers = new Map<number, ToolAnswer>();
+  const accesses = new Map<number, FieldAccess>();
   const builtWith: BuiltWithRecord = {};
   // The nodes the tools made, by the plan of their file: renames by the symbol's index, and added nodes.
   const renames = new Map<FilePlan, Map<number, { name: string; kind: "function" | "method" }>>();
@@ -484,16 +492,29 @@ async function toolEdges(repoDir: string, commit: string, plans: readonly FilePl
     const nodeRefs: { plan: FilePlan; symbol: number }[] = [];
     const calls: ToolCall[] = [];
     const callRows: number[] = [];
+    const fields: ToolField[] = [];
+    const fieldRows: number[] = [];
+    const fieldAccesses: ToolCall[] = [];
+    const accessRows: number[] = [];
     for (const { plan, extraction, symbolOffset, edgeOffset } of layerRows(plans)) {
       if (plan.lang === null || !mine.has(plan.lang)) continue;
       const file = plan.entry.path;
       extraction.symbols.forEach((s, i) => {
+        if (s.kind === NODE_LABELS.field) {
+          const at = s.qualified_name.lastIndexOf(".");
+          fields.push({ path: file, holder: s.qualified_name.slice(0, Math.max(0, at)), name: ownName(s.qualified_name) });
+          fieldRows.push(symbolOffset + i);
+        }
         if (!isToolNode(s)) return;
         nodes.push({ path: file, name: ownName(s.qualified_name), start: s.start_line, end: s.end_line });
         nodeRows.push(symbolOffset + i);
         nodeRefs.push({ plan, symbol: i });
       });
       extraction.edges.forEach((edge, i) => {
+        if (FIELD_EDGES.has(edge.kind) && edge.pos !== undefined) {
+          fieldAccesses.push({ path: file, pos: edge.pos, name: edge.dst_name });
+          accessRows.push(edgeOffset + i);
+        }
         if (edge.call !== 1 || edge.pos === undefined) return;
         calls.push({ path: file, pos: edge.pos, name: edge.dst_name, ...(edge.inMacro === 1 ? { inMacro: true as const } : {}) });
         callRows.push(edgeOffset + i);
@@ -501,9 +522,10 @@ async function toolEdges(repoDir: string, commit: string, plans: readonly FilePl
     }
     let answered: ToolAnswer[] | { unavailable: string };
     const places: string[] = [];
+    let accessAnswers: readonly AccessAnswer[] = [];
     try {
       answered = await opened.answer(
-        { files, configs: toolConfigs, read, nodes, calls },
+        { files, configs: toolConfigs, read, nodes, calls, fields, accesses: fieldAccesses },
         (text) => actionable(`${langs.join(", ")}: ${tool.name}: ${text}`),
         (more) => places.push(...more),
         (nodes) => {
@@ -513,6 +535,9 @@ async function toolEdges(repoDir: string, commit: string, plans: readonly FilePl
               renames.set(ref.plan, (renames.get(ref.plan) ?? new Map()).set(ref.symbol, { name: node.name, kind: node.kind }));
             } else added.set(node.path, [...(added.get(node.path) ?? []), node]);
           }
+        },
+        (given) => {
+          accessAnswers = given;
         },
       );
     } catch (error) {
@@ -537,9 +562,12 @@ async function toolEdges(repoDir: string, commit: string, plans: readonly FilePl
       } else if ("state" in answer) answers.set(callRows[i]!, { ...notResolved(answer), ...may });
       else answers.set(callRows[i]!, answer);
     });
+    accessAnswers.forEach((answer, i) => {
+      if (i < accessRows.length) accesses.set(accessRows[i]!, { fields: answer.fields.map((f) => fieldRows[f]!), accessors: answer.accessors.map((n) => nodeRows[n]!) });
+    });
   }
   const note = layerNote(notes);
-  if (renames.size === 0 && added.size === 0) return { answers, ...note, builtWith: recordText(builtWith) };
+  if (renames.size === 0 && added.size === 0) return { answers, accesses, ...note, builtWith: recordText(builtWith) };
   // Each added node follows its file's own symbols, so a later file's symbols move down by the nodes added before them.
   const moves: { from: number; by: number }[] = [];
   let by = 0;
@@ -554,7 +582,8 @@ async function toolEdges(repoDir: string, commit: string, plans: readonly FilePl
   }
   const row = (old: number): number => old + moves.findLast((m) => m.from <= old)!.by;
   for (const [edge, answer] of answers) answers.set(edge, movedAnswer(answer, row));
-  return { answers, ...note, builtWith: recordText(builtWith), plans: made };
+  for (const [edge, access] of accesses) accesses.set(edge, { fields: access.fields.map(row), accessors: access.accessors.map(row) });
+  return { answers, accesses, ...note, builtWith: recordText(builtWith), plans: made };
 }
 
 function ancestorsOf(dir: string): string[] {
@@ -740,8 +769,31 @@ function applyLayer(
   const insertMayEdge = db.prepare("INSERT INTO may_edges (layer, src_id, dst_id, kind, line, pos, candidates, rule) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
   let unresolved = 0;
   let written = 0;
+  // Each field edge stored, by its source, kind, target and line: repeated accesses on one line are one edge.
+  const fieldEdges = new Set<string>();
+  const fieldEdge = (src: number, kind: string, dst: number, edge: Extraction["edges"][number], provenance: ResolutionStrategy): void => {
+    const key = `${src}\u0000${kind}\u0000${dst}\u0000${edge.line}`;
+    if (fieldEdges.has(key)) return;
+    fieldEdges.add(key);
+    written++;
+    const call = kind === "calls";
+    insertEdge.run(layer, ids[src]!, ids[dst]!, edge.dst_name, kind, "exact", edge.line, edge.pos ?? null, edge.hint, call ? "resolved" : null, provenance, null);
+  };
   pending.forEach(({ file, symbolIndex, edge }, index) => {
     if (dropped(edge, index)) return;
+    const access = FIELD_EDGES.has(edge.kind) ? byTool.accesses.get(index) : undefined;
+    if (access !== undefined) {
+      // The tool's answer decides an access it answered: each field it reaches, and each accessor it
+      // runs instead, a property's method, as a call (CODE_GRAPH.md, "Edges on proof").
+      for (const dst of access.fields) fieldEdge(symbolIndex, edge.kind, dst, edge, TYPE_BASED);
+      for (const dst of access.accessors) fieldEdge(symbolIndex, "calls", dst, edge, TYPE_BASED);
+      return;
+    }
+    if (FIELD_EDGES.has(edge.kind)) {
+      const proof = resolver.resolve(file, edge);
+      if (proof !== null) fieldEdge(symbolIndex, edge.kind, proof.dst, edge, NAME_BASED);
+      return;
+    }
     if (PROOF_ONLY_EDGES.has(edge.kind)) {
       // Made by the resolver alone, and only on proof: a read it cannot tie to a node is no edge.
       const proof = resolver.resolve(file, edge);

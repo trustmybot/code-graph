@@ -80,7 +80,7 @@ The high level comes first: what the graph holds, how its parts connect and why.
 | Kind | Holds | Source |
 |---|---|---|
 | Directories and files | Each directory with a summary from its README. Each file with a short summary from its header | Git |
-| Symbols | Each file's definitions and the edges between them: calls, imports, database reads and writes, and which tests cover what. The depth is the named symbol ([Granularity](#granularity)) | Git |
+| Symbols | Each file's definitions and the edges between them: calls, imports, database reads and writes, reads and writes of a field (`reads_field`, `writes_field`), and which tests cover what. The depth is the named symbol ([Granularity](#granularity)) | Git |
 | Concepts | Flows and rules, each an ordered list of anchors to symbols or files. See [Concepts](#concepts) | Agents |
 | Areas | The project's logical parts, such as login or billing. Each is a named group of files, and of functions and classes placed by name (trustmybot/tmb#308). See [Areas](#areas) | The planner |
 
@@ -184,7 +184,7 @@ The graph uses one set of node labels for every language. Each language module m
 | Constructor | The method that runs when an object is made | Yes, as a method |
 | Accessor | A method that is called like a field: a getter or a setter | Yes, as a method |
 | Unnamed function | A callable written as a value with no name | Yes, hidden: a function or a method, marked unnamed |
-| Field | Data stored on a type or on each of its objects | TypeScript, JavaScript, Python, Java, Go, C, C++ and Rust. Planned (trustmybot/tmb#312): the other languages, and read and write edges |
+| Field | Data stored on a type or on each of its objects | TypeScript, JavaScript, Python, Java, Go, C, C++ and Rust. Read and write edges to a field ([Edges on proof](#edges-on-proof)): built for Python. Planned (trustmybot/tmb#312): the other languages, and read and write edges for every language but Python |
 | Global variable | A constant or variable declared outside any type or function, each name a destructuring binds included | Yes |
 | Data source | A place the code reads or writes data: a table, a bucket, a collection, a queue ([Data sources](#data-sources)) | A table, a database and a queue. Planned (trustmybot/tmb#398): a bucket and a collection |
 | Setting | A key of a settings file, named by its path in the file, with no value ([Settings keys](#settings-keys)) | `.env`, INI, JSON, JSON with Comments, YAML and TOML files |
@@ -271,6 +271,11 @@ An edge is made on proof, and what is not proven is said so. The two errors do n
   - **Why it is a may edge.** A side of `a ?? b` that gives nothing, such as a value read from a parameter's property, takes nothing from the other side's candidates, so the value proves what may run, not what must.
   - **Edge case.** A parameter, a destructured name, a local bound twice or with a compound operator, and a value the reading does not prove give nothing; so does a call that already has a may edge from another rule.
 - **Other may edges are Planned** ([Planned](#planned)): a callable stored in an attribute of a receiver whose class is not known, or in a container, a parameter used as a receiver (`p.m()`), and a class that fits a protocol without naming it. A call the tool answers with several declarations it proves, such as a union, keeps a must edge to each today ([from the tool's answer to an edge](#type-based-resolution-from-the-tools-answer-to-an-edge)); labelling those "1 of N" is Planned too.
+- **A read or a write of a field links to the field, on the proof a call needs.** A `reads_field` or `writes_field` edge goes from the symbol that owns the access, as it would own a call there ([Who owns a call](#who-owns-a-call)), to the field's node ([Node labels](#node-labels)). `self.x` or `cls.x` in a method links when the method's class, or a class it inherits `x` from, holds `x`; `C.x` on a class's own name links to `C`'s field. Any other `obj.x` links only when `obj`'s class is proven: in type-based resolution by the tool's answer for `x`, in name-based resolution by the rules that prove a receiver's class for a method call. A field is never linked by its name alone, and an unproven access makes no edge and is not counted as an unresolved call. A write is an assignment's target (`self.x = v`, `self.x: T = v`, each name of a tuple of targets), an augmented assignment's (`self.x += 1`) and what `del` deletes (`del self.x`); every other access is a read. Repeated accesses of one field on one line of one symbol are one edge. Built for Python, by name-based and type-based resolution ([the Python README](../src/languages/python/README.md#what-it-reads)); Planned (trustmybot/tmb#312) for the other languages.
+  - **Example.** `def add(self, v): self.items.append(v); self.count += 1` in `Cart` gives `Cart.add` a `reads_field` edge to `Cart.items` and a `writes_field` edge to `Cart.count`. The card of `Cart.items` lists `Cart.add` among its readers; the card of `Cart.add` lists the fields it reads and writes, apart from its callees.
+  - **Edge case 1.** `self.items.append(v)` and `self.d[k] = v` change the object the field holds, not the field: each is a read of the field. In callee position only the field is read: `self.items.append(v)` reads `Cart.items`, and `self.save()` is a call of the method `save`, no field access.
+  - **Edge case 2.** A property, a method or a nested class is never a field target. In type-based resolution, where the tool names a property, `cart.total` is a call of its accessor method, `Cart.total`; name-based resolution cannot tell a property from a field by name, so it makes no edge there.
+  - **Edge case 3.** `def checkout(other): other.items` with no type for `other`, and `Shelf.items` beside `Cart.items`: no edge, since nothing proves `other`'s class, and a field of the same name on another class is never a candidate.
 - **Precision has a floor.** Edges are added for recall only while precision of all edges stays at or above its floor ([Benchmark](#benchmark)).
 - **What is still not resolved is reported as unresolved**, and the agent searches by text for it.
 
@@ -707,9 +712,9 @@ The cases of [Node labels](#node-labels). How two languages write each node labe
 - **A member is always inside its type.**
   - **Example 1.** A class `Cart` with a method `total` gives two nodes in either language: the type `Cart` and the method `Cart.total`.
   - **Example 2.** Python's `@property def items(self)` is read as `cart.items`, with no call marks. It is an accessor, so it is a method node. The data behind it, `self._items`, is the field.
-  - **Example 3.** Planned (trustmybot/tmb#312): `Cart.items` as a field node, so "who reads or writes `Cart.items`" has an answer.
+  - **Example 3.** `Cart.items` is a field node, so "who reads or writes `Cart.items`" has an answer: its card lists the symbols with a `reads_field` edge to it apart from those with a `writes_field` edge ([Edges on proof](#edges-on-proof)). Built for Python; Planned (trustmybot/tmb#312) for the other languages.
   - **Edge case 1.** A field whose value is a function, `onChange = () => {}`. It is called like a method, so it is a callable node.
-  - **Edge case 2.** A Python field has no declaration: `self.owner = owner` in any method creates it. The field's node is that name on the class, and each assignment is a write edge.
+  - **Edge case 2.** A Python field has no declaration: `self.owner = owner` in any method creates it. The field's node is that name on the class, and each assignment, augmented assignment or `del` of it is a `writes_field` edge from the method; any other access, `self.owner.name` included, is a `reads_field` edge.
   - **A Go field is a name in a named struct type's field declaration.** It is held by the type and named through it.
     - **Example.** `type Cart struct { Items []Item; a, b int }` gives `Cart.Items`, `Cart.a` and `Cart.b`. `a` and `b` share the lines of their declaration.
     - **Edge case 1.** An embedded field is named by its type's name without the package or the `*`: `io.Reader` in `Cart` is `Cart.Reader`, and `*Owner` is `Cart.Owner`.

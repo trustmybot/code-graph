@@ -579,6 +579,34 @@ function pyFieldNodes(cls: Node): { name: string; statement: Node }[] {
   return [...fields].filter(([name]) => !callables.has(name)).map(([name, statement]) => ({ name, statement }));
 }
 
+// The parts of a target that hold several targets, through which a write reaches an attribute.
+const TARGET_GROUPS = new Set(['pattern_list', 'tuple_pattern', 'list_pattern', 'tuple', 'list', 'list_splat_pattern', 'list_splat', 'parenthesized_expression', 'expression_list']);
+
+/**
+ * What an attribute does to the field it names (CODE_GRAPH.md, "Edges on proof"): a write when it is
+ * an assignment's target, plain, annotated, chained or in a tuple of targets, an augmented
+ * assignment's target, or what `del` deletes; null when it is the callee of a call or of a bare
+ * decorator, which calls a method, not a field, or the target of an annotation with no value, which
+ * neither reads nor writes; a read otherwise, `self.items` in `self.items.append(v)` and `self.d`
+ * in `self.d[k] = v` among them.
+ */
+function fieldAccess(attribute: Node): 'reads_field' | 'writes_field' | null {
+  const parent = attribute.parent;
+  if (parent?.type === 'call' && parent.childForFieldName('function')?.id === attribute.id) return null;
+  if (parent?.type === 'decorator') return null;
+  let child = attribute;
+  let at = parent;
+  while (at && TARGET_GROUPS.has(at.type)) {
+    child = at;
+    at = at.parent;
+  }
+  if (at?.type === 'delete_statement') return 'writes_field';
+  if ((at?.type === 'assignment' || at?.type === 'augmented_assignment') && at.childForFieldName('left')?.id === child.id) {
+    return at.type === 'assignment' && at.childForFieldName('right') === null ? null : 'writes_field';
+  }
+  return 'reads_field';
+}
+
 // Whether a node `child` of `scope` leads to (through `grandchild`) is evaluated in the scope
 // around it, not in `scope`: a parameter's default or annotation and a function's return
 // annotation, a class's bases and keywords, and a comprehension's first iterable.
@@ -939,6 +967,22 @@ function extractPython(root: Node, src: string, out: Collector, moduleSymbol: nu
       // A call whose callee is no name, such as `f()()` or `handlers[k]()`, is a call all the same:
       // it is named by its callee's text and is unresolved.
       if (!fn || !calledName(fn, node.startPosition.row + 1, at)) out.edge(at.scope, 'calls', clip(oneLine((fn ?? node).text), CALLEE_TEXT_MAX), node.startPosition.row + 1, null, undefined, undefined, { pos: node.startIndex });
+    } else if (t === 'attribute') {
+      // An access of a field, owned as a call is: linked only on proof of its object's class, so the
+      // resolver, or the tool, drops every access it cannot prove (CODE_GRAPH.md, "Edges on proof").
+      const kind = fieldAccess(node);
+      const attribute = node.childForFieldName('attribute');
+      const object = node.childForFieldName('object');
+      if (kind !== null && attribute?.text && object) {
+        const line = attribute.startPosition.row + 1;
+        if (object.type === 'identifier' && PY_RECEIVERS_OF_CLASS.has(object.text) && at.cls) out.edge(at.scope, kind, attribute.text, line, at.cls, 'self', undefined, undefined, attribute.startIndex);
+        else {
+          // As a method call's receiver: a name bound in the function around it is no class the file names, unless a class statement there binds it.
+          const where = object.type === 'identifier' ? bindingWhere(bindingsOf, object, object.text) : undefined;
+          const value = where !== undefined && !(where.binding.kind === 'class' && where.scope.type === 'function_definition');
+          out.edge(at.scope, kind, attribute.text, line, memberHint(object.text), value ? 'value' : undefined, undefined, undefined, attribute.startIndex);
+        }
+      }
     } else if (t === 'decorator') {
       // A bare decorator, `@d` or `@a.b.d`, is a call: Python evaluates the expression and calls it
       // with the def or class below, on the decorator's line, in the code around that def or class

@@ -43,13 +43,14 @@ import { type Dirent, existsSync, mkdtempSync, readdirSync, realpathSync, rmSync
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pythonFacts, STUB_EXTENSION, type Uri } from "./facts.ts";
+import { answerAccesses } from "./fields.ts";
 import { unresolvedReason } from "./reason.ts";
 import { CALLEE_TEXT_MAX, enclosingNamedDef, FIXTURE_NODE, NODE, type ParseNode } from "./syntax.ts";
 import { type Answered, innerCallOf, type MayCandidate, mayEdgeRules, type MayEdgeRule, mustEdgeRules, type NamedCall, NOT_MINE, type PythonCall, ruleContext } from "./rules/registry.ts";
 import { moduleConfigFiles, moduleContributions, PYTHON_MODULES, type PythonModule } from "./modules/registry.ts";
 import { type Exporting, loadPyright, PYRIGHT_DIR, PYRIGHT_HOLDS, TYPESHED_ROOT } from "./load.ts";
 import type { FileSystem } from "./pyright.ts";
-import type { BuiltWith, FoundCopy, LanguageTool, OpenedTool, ToolAnswer, ToolCall, ToolInput, ToolRelease } from "../contract.ts";
+import type { AccessAnswer, BuiltWith, FoundCopy, LanguageTool, OpenedTool, ToolAnswer, ToolCall, ToolInput, ToolRelease } from "../contract.ts";
 import { npmRelease } from "../npm.ts";
 import { type CopyPlaces, machinePlaces, onPath } from "../tool-kit.ts";
 
@@ -400,7 +401,10 @@ function commitFileSystem(real: FileSystem, root: string, commit: Served, enviro
   });
 }
 
-/** pyright's answers for the graph's calls, one per call, in order; or, with no Python environment, why it gives none. */
+/**
+ * pyright's answers for the graph's calls, one per call, in order; or, with no Python environment, why
+ * it gives none. Its answers for the accesses of fields (fields.ts) go to `accessed`.
+ */
 function answerCalls(
   { part, stdlib: stdlibFiles }: Pyright,
   repoDir: string,
@@ -408,6 +412,7 @@ function answerCalls(
   readFrom: (places: readonly string[]) => void,
   machine: Machine,
   modules: readonly PythonModule[],
+  accessed: (answers: readonly AccessAnswer[]) => void = () => {},
 ): ToolAnswer[] | { unavailable: string } {
   const root = path.resolve(repoDir);
   const tops = topEnvironments(root);
@@ -647,6 +652,8 @@ function answerCalls(
       called = nextCalled;
       if (!added) break;
     }
+    // Each access of a field is answered from pyright's definition of its name, where the module's copy of its file moved it.
+    accessed(answerAccesses(facts, input, (file, offset) => overlays.get(file)?.toOverlay(offset) ?? offset));
     // Each call left unresolved says why, from pyright's facts at it (reason.ts), once no rule reads its answer.
     return answers.map((answer, index) => {
       if (!("state" in answer) || answer.state !== "unresolved") return answer;
@@ -684,7 +691,7 @@ export function pyrightWith(modules: readonly PythonModule[]): LanguageTool {
         },
       };
       return {
-        answer: (input: ToolInput, _note: (text: string) => void, readFrom: (places: readonly string[]) => void) => answerCalls(copy, repoDir, input, readFrom, machine, modules),
+        answer: (input: ToolInput, _note: (text: string) => void, readFrom: (places: readonly string[]) => void, _made, accessed) => answerCalls(copy, repoDir, input, readFrom, machine, modules, accessed),
       };
     },
     // The find order gives pyright's copy and its version. What decides the environment besides the
