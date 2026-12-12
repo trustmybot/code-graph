@@ -31,8 +31,19 @@ describe("ci.yml", () => {
     expect(ci.on.push).toEqual({ branches: ["dev", "main"] });
   });
 
-  test("has one job, named test, the check the rulesets require", () => {
-    expect(Object.keys(ci.jobs)).toEqual(["test"]);
+  test("has the job named test, the check the rulesets require, and the native job of the Rust core", () => {
+    expect(Object.keys(ci.jobs)).toEqual(["test", "native"]);
+  });
+
+  test("the native job checks, builds and tests the Rust addon on Linux and macOS with the pinned toolchain", () => {
+    const native = ci.jobs.native as Job & { strategy?: { matrix?: { os?: string[] } } };
+    expect(native.strategy?.matrix?.os).toEqual(["ubuntu-latest", "macos-latest"]);
+    const toolchain = native.steps.find((step) => step.uses?.startsWith("dtolnay/rust-toolchain@"));
+    expect(toolchain?.with).toEqual({ toolchain: "1.100.1", components: "clippy, rustfmt" });
+    const commands = runs(native);
+    const order = ["bun run test:rust", "bun run build:native", "bun test tests/unit/native"].map((command) => commands.indexOf(command));
+    expect(order.every((index) => index >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
   });
 
   test("the test job installs from the lockfile, typechecks, lints the boundaries, runs the tests and checks the links, in that order", () => {
