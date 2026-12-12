@@ -563,6 +563,32 @@ describe("a GraphSession a host mounts in its own process", () => {
     expect((json(await base.call("code_graph_symbol", { name: "tax" })) as Cards).cards.map((c) => c.symbol.qualifiedName)).toEqual(["tax"]);
   });
 
+  test("given a layer, code_graph_stats counts calls and languages from that layer, not the base", async () => {
+    const repo = path.join(scratch, "one");
+    gitRepo(repo, { "src/one.ts": "export function one(): number {\n  return 1;\n}\n" });
+    await index(repo);
+    const second = commitFiles(repo, { "src/two.py": "def two():\n    return len([1])\n\n\ndef three():\n    return two() + two()\n" }, "python");
+    const db = openGraphDb(repo);
+    try {
+      await buildLayer(db, repo, second, TASK_LAYER, { strategy: "name-based" });
+    } finally {
+      db.close();
+    }
+    const statsText = async (session: GraphSession): Promise<string> => texts(await session.call("code_graph_stats", {}))[0]!;
+    const callsLine = (text: string): string => text.split("\n").find((line) => line.startsWith("calls written:"))!;
+    const languagesLine = (text: string): string => text.split("\n").find((line) => line.startsWith("Languages:"))!;
+
+    const base = await statsText(new GraphSession(repo));
+    expect(callsLine(base)).toStartWith("calls written: 0 ");
+    expect(languagesLine(base)).toBe("Languages: TypeScript 1.");
+
+    const task = await statsText(new GraphSession(repo, { layer: TASK_LAYER }));
+    expect(task).toContain(`Built from ${second}`);
+    expect(callsLine(task)).toStartWith("calls written: 3 ");
+    expect(languagesLine(task)).toContain("Python 1");
+    expect(languagesLine(task)).toContain("TypeScript 1");
+  });
+
   test("given a layer the graph does not hold, a call is an error that names the layer and the file", async () => {
     const repo = path.join(scratch, "shop");
     gitRepo(repo, SHOP);
