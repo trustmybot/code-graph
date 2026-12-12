@@ -109,6 +109,28 @@ Any other MCP client takes the same command in its JSON config:
 
 Without `bun link`, use `"command": "bun"` with `"args": ["/path/to/code-graph/src/cli/main.ts", "mcp", "--repo", "/path/to/repo"]`.
 
+### In a host's own process
+
+A host that runs its own MCP server, such as tmb, serves the same tools without starting
+`code-graph mcp`: a `GraphSession` answers its `tools/list` with `listTools()` and its
+`tools/call` with `call(name, arguments)`. `listTools()` is the list `code-graph mcp` serves, the
+area and concept tools only when the graph holds them; `call()` returns the MCP `CallToolResult`,
+a fixable failure as `isError` with what to do. The tool descriptions are the tools' documentation.
+
+By default a session reads `<repo>/.code-graph/graph.db` at its base layer. A host that keeps its
+graph elsewhere names the database, by path (opened read only) or as its own open `bun:sqlite`
+`Database` (never closed by the session), and the layer to answer from:
+
+```ts
+import { GraphSession } from "/path/to/code-graph/src/mcp/index.ts";
+
+const session = new GraphSession("/path/to/repo", { db: "/path/to/graphs/repo.db", layer: "task:01ABC" });
+server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: session.listTools() }));
+server.setRequestHandler(CallToolRequestSchema, async (request) => session.call(request.params.name, request.params.arguments));
+```
+
+A layer the database does not hold, or a path with no file, is an `isError` answer that names it.
+
 ## License
 
 [FSL-1.1-ALv2](LICENSE.md): the Functional Source License, version 1.1, with the Apache License
