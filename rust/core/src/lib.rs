@@ -1,6 +1,7 @@
 //! The Node-API addon of code-graph's Rust core. Each export is the Rust twin of a TypeScript
 //! lookup and answers exactly as it does, reading graph.db and never writing to it
 //! (docs/RUST_MIGRATION.md, "Step 1: the read side").
+pub mod answer_cap;
 pub mod area_edges;
 pub mod area_list;
 mod areas;
@@ -11,6 +12,7 @@ pub mod duplicates;
 mod find;
 mod graph;
 mod impact;
+mod js_json;
 mod js_number;
 mod js_object;
 mod js_text;
@@ -22,6 +24,7 @@ mod notes;
 mod scope;
 pub mod settings;
 mod stats;
+pub mod text;
 pub mod unresolved;
 mod words;
 
