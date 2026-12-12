@@ -180,6 +180,21 @@ export function traitImplMethod(symbol: string): { type: string; trait: string }
   return { type: `${symbol.slice(0, symbol.length - descriptors.length)}${match[1]}${type}#`, trait: bare(match[3]!) };
 }
 
+/**
+ * The method descriptor, `name().`, of a method an implementation of a trait defines, as rust-analyzer
+ * writes one (`a/impl#[Circle][Shape]area().` gives `area().`), whatever type it is for: a blanket
+ * implementation's `[T]` and a reference's backticked type included. Its trait's method is the trait's
+ * symbol then the same descriptor (`a/Shape#area().`). Null for any other symbol.
+ *
+ * The brackets hold the trait's name alone, not its symbol: rust-analyzer writes no relationship
+ * (SymbolInformation.relationships, `is_implementation`) from the method to the trait's, so which
+ * trait it is is read from the implementation's header (tool.ts).
+ */
+export function traitImplMethodDescriptor(symbol: string): string | null {
+  const match = new RegExp(String.raw`^(?:${SIMPLE_NAME}/)*impl#${IMPL_PART}${IMPL_PART}(${SIMPLE_NAME}\([^)]*\)\.)$`).exec(descriptorsOf(symbol));
+  return match === null ? null : match[3]!;
+}
+
 /** The crates of Rust's standard library, whose derive macros are built in (The Rust Reference, "Derive"). */
 const STANDARD_CRATES: ReadonlySet<string> = new Set(["core", "alloc", "std"]);
 

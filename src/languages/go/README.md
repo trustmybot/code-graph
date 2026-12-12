@@ -57,6 +57,19 @@ The helper is built once, the first time a Go repo is indexed, and every later g
 - The layer records what it was built with: `go version`; the helper's key, its source's sha256 and the `go env GOVERSION` that built it; for each module version the repo's `go.sum` files list, whether the module cache holds it; and the `go env` settings, run as the helper runs, that select which files and packages are loaded, one line each sorted by name: GOFLAGS, GOOS, GOARCH, CGO_ENABLED, GOEXPERIMENT, GOFIPS140, GOWORK, GO111MODULE, GOROOT, GOPATH, GOTOOLCHAIN, and the architecture settings `go env` reports for the host (GO386, GOAMD64, GOARM, GOARM64, GOMIPS, GOMIPS64, GOPPC64, GORISCV64, GOWASM), from `go help environment` and go/build's documentation. A read that finds any of them changed rebuilds the layer (trustmybot/tmb#325, trustmybot/tmb#385).
   - Edge case: a setting that holds a temporary path, such as GOGCCFLAGS, or the scratch folder's GOMOD, is left out, as are the build cache, telemetry, proxy and checksum database settings, which do not change what is loaded: two reads with nothing changed give the same record.
 
+## May edges: dispatch through an interface
+
+A call of an interface method may run, by dispatch, the method of any type that implements the interface. Go has no subclassing, so an interface is its only dispatch: a type is "below" an interface when it implements it ([CODE_GRAPH.md](../../../docs/CODE_GRAPH.md), "The first may edges are dispatch to an override"). The helper, [gotypes.go](gotypes.go), lists the candidates; [tool.ts](tool.ts) maps each to a node, as it maps a must edge.
+
+- A call `x.m(..)` whose selection `go/types` gives is a method of an interface type, the repo's or another package's such as `fmt.Stringer`, gets a may edge, rule `override`, to the method `m` of each repo-declared named type `T` where `T` or `*T` implements that interface (`types.Implements`). The method is the one `T`'s method set picks, a method promoted from an embedded type included.
+  - Example: `type Shape interface{ Area() float64 }`, `func (c Circle) Area() float64` and `func (q *Square) Area() float64`; then `s.Area()` on `s Shape` keeps its must edge to `Shape.Area` and gets may edges to `Circle.Area` and `Square.Area`.
+  - A call of a standard-library interface method, such as `s.String()` on `s fmt.Stringer`, stays external and gets a may edge to each repo type's `String` that implements it.
+- The call keeps its state: a repo interface method stays resolved with its must edge; an external one stays external.
+- The candidates are deduplicated, and the call's own must-edge node is never also a may edge. A candidate whose declaration is no node, or several, is dropped, as is one declared outside the repo or a method of an embedded interface.
+- The candidate types are the named types declared in the repo's files, at package level or in a function, of every package one `go list` lays out, so all are checked before any call is answered. Which of them implement an interface is computed once per interface per run.
+- Edge cases, each with no may edge: a call on a concrete type; a type with no method of that name, or one of another type; a call on a value of a type parameter; a method expression `Shape.Area(s)`; a call `go/types` gives no answer for. A call whose interface method is in the repo but is no one node is unresolved and keeps its may edges.
+- A generic type is checked through its origin, its instantiations are not enumerated: `Box[T]` with `Get() T` does not implement `interface{ Get() int }`.
+
 The coverage test compares the functions, calls and fields with Go's own parser, `go/parser`, through [go_ground_truth.go](../../../tests/benchmark/go_ground_truth.go).
 
 ## Why a call is unresolved

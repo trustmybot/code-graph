@@ -34,7 +34,7 @@ import type { BuiltWith, LanguageTool, ToolAnswer, ToolInput, ToolRelease, Unres
 import { foldersOf } from "../kit.ts";
 import { atLeast, versionNumbers } from "../tool-kit.ts";
 import { isNameToken } from "./keywords.ts";
-import { ENCODING, isBuiltinDerive, isFreeFunction, isFunction, isLocal, KIND_ENUM_MEMBER, ownerOfType, VALUE_KINDS, packageOf, readScip, ROLE_DEFINITION, type ScipDocument, traitImplMethod } from "./scip.ts";
+import { ENCODING, isBuiltinDerive, isFreeFunction, isFunction, isLocal, KIND_ENUM_MEMBER, ownerOfType, VALUE_KINDS, packageOf, readScip, ROLE_DEFINITION, type ScipDocument, traitImplMethod, traitImplMethodDescriptor } from "./scip.ts";
 
 /** The program type-based resolution for Rust runs, as the find order names it (CODE_GRAPH.md, "Where a language's tool comes from"). */
 export const RUST_ANALYZER = "rust-analyzer";
@@ -67,6 +67,9 @@ export const DIAGNOSTICS_FLAGS = ["--disable-build-scripts", "--disable-proc-mac
 const MAX_OUTPUT_BYTES = 1024 * 1024 * 1024;
 
 const EXTERNAL: ToolAnswer = { state: "external" };
+
+/** The may edge rule of dispatch to an implementation's method (CODE_GRAPH.md, "The first may edges are dispatch to an override"). */
+export const OVERRIDE_RULE = "override";
 
 /** An error `rust-analyzer diagnostics` prints: its file, and its range as 0-based lines and UTF-8 columns. */
 const ERROR_LINE = /^at crate .*?, file (.+?): Error .*? from LineCol \{ line: (\d+), col: (\d+) \} to LineCol \{ line: (\d+), col: (\d+) \}/;
@@ -508,6 +511,7 @@ export function readAnswers(
   at(file: string, pos: number, length: number): Answer;
   asCall(file: string, pos: number, length: number): Answer | null;
   ownClosure(file: string, pos: number, length: number): boolean;
+  implementations(file: string, pos: number): Definition[];
   close(): void;
 } {
   // Every document, by its path from the repo's root.
@@ -610,6 +614,47 @@ export function readAnswers(
     }
     return false;
   };
+  // The method of a trait an implementation's header names, the trait's own symbol then the method's
+  // descriptor (`a/Shape#area().`), and the repo's definitions of it, each a method an `impl Trait for
+  // X` block defines. Built when first asked.
+  let implemented: Map<string, Definition[]> | undefined;
+  const implementedMethods = (): Map<string, Definition[]> => {
+    if (implemented !== undefined) return implemented;
+    implemented = new Map();
+    for (const [file, doc] of documents) {
+      const text = files.get(file);
+      if (text === undefined) continue;
+      for (const o of doc.occurrences) {
+        if ((o.roles & ROLE_DEFINITION) === 0 || twice.has(o.symbol)) continue;
+        const descriptor = traitImplMethodDescriptor(o.symbol);
+        const definition = descriptor === null ? undefined : defined.get(o.symbol);
+        const offset = definedAt.get(o.symbol);
+        if (descriptor === null || definition === undefined || offset === undefined || definition.file !== file) continue;
+        const trait = implementedTrait(file, text, doc, offset);
+        if (trait === null) continue;
+        const key = `${trait}${descriptor}`;
+        implemented.set(key, [...(implemented.get(key) ?? []), definition]);
+      }
+    }
+    return implemented;
+  };
+  // The symbol of the trait whose implementation defines the method named at `offset`: the one
+  // global type symbol rust-analyzer gives at the trait's name in the `impl Trait for X` header.
+  const implementedTrait = (file: string, text: string, doc: ScipDocument, offset: number): string | null => {
+    const name = treeOf(file, text)?.descendantForIndex(offset, offset + 1) ?? null;
+    const fn = name?.parent ?? null;
+    const body = fn?.parent ?? null;
+    const impl = body?.parent ?? null;
+    if (name === null || fn?.type !== "function_item" || !fn.childForFieldName("name")?.equals(name)) return null;
+    if (body?.type !== "declaration_list" || impl?.type !== "impl_item" || !impl.childForFieldName("body")?.equals(body)) return null;
+    let trait = impl.childForFieldName("trait");
+    if (trait?.type === "generic_type") trait = trait.childForFieldName("type");
+    if (trait?.type === "scoped_type_identifier") trait = trait.childForFieldName("name");
+    if (trait?.type !== "type_identifier") return null;
+    const place = placeOf(text, startsOf(file, text), trait.startIndex, doc.encoding);
+    const symbols = [...(symbolsAt(doc, place.line, place.column) ?? [])];
+    return symbols.length === 1 && !isLocal(symbols[0]!) && symbols[0]!.endsWith("#") ? symbols[0]! : null;
+  };
   // The symbols rust-analyzer gives at the name at `pos`, or why it gives none.
   const symbolsOf = (file: string, pos: number): Set<string> | Answer => {
     const doc = documents.get(file);
@@ -695,6 +740,14 @@ export function readAnswers(
         return node !== null && parent !== null && ASSIGNMENTS.has(parent.type) && parent.childForFieldName("left")?.equals(node) === true;
       });
     },
+    // The repo's definitions of the trait's method the one symbol at the name names, each a method an
+    // implementation of that trait defines; none for any other symbol, as an implementation's own
+    // method, which a call on a concrete type gives.
+    implementations(file: string, pos: number): Definition[] {
+      const symbols = symbolsOf(file, pos);
+      if (!(symbols instanceof Set) || symbols.size !== 1) return [];
+      return implementedMethods().get([...symbols][0]!) ?? [];
+    },
     close() {
       for (const root of trees.values()) root?.tree.delete();
       trees.clear();
@@ -705,6 +758,18 @@ export function readAnswers(
 
 /** An unresolved answer, with its reason when one is stated. */
 const unresolved = (reason: UnresolvedReason | undefined): ToolAnswer => (reason === undefined ? { state: "unresolved" } : { state: "unresolved", reason });
+
+/**
+ * The may edges of a call whose symbol is a trait's method (CODE_GRAPH.md, "The first may edges are
+ * dispatch to an override"): `nodes` are the definitions, a method each implementation of the trait in
+ * the repo defines; the call's own must-edge node is never one too, a node is named once, and a
+ * definition that is no one node is dropped.
+ */
+function withOverrides(answer: ToolAnswer, nodes: readonly number[]): ToolAnswer {
+  const must: readonly number[] = "nodes" in answer ? answer.nodes : [];
+  const may = [...new Set(nodes)].filter((n) => !must.includes(n));
+  return may.length === 0 ? answer : { ...answer, may: [{ rule: OVERRIDE_RULE, nodes: may as [number, ...number[]] }] };
+}
 
 /** The answers for the graph's calls, one per call, in order. */
 export function answerCalls(input: ToolInput, out: RustAnalyzerOutput, parser: Parser): ToolAnswer[] {
@@ -727,7 +792,14 @@ export function answerCalls(input: ToolInput, out: RustAnalyzerOutput, parser: P
       const a = call.inMacro ? answers.asCall(call.path, call.pos, call.name.length) : answers.at(call.path, call.pos, call.name.length);
       if (a === null) return { call: false };
       if (!call.inMacro && "unresolved" in a && answers.ownClosure(call.path, call.pos, call.name.length)) return { call: "own" };
-      return "repo" in a ? nodeOf(a.repo) : "external" in a ? EXTERNAL : unresolved(a.reason);
+      if ("unresolved" in a) return unresolved(a.reason);
+      const answer = "repo" in a ? nodeOf(a.repo) : EXTERNAL;
+      if ("call" in answer || ("state" in answer && answer.state === "unresolved")) return answer;
+      const candidates = answers.implementations(call.path, call.pos).flatMap((d) => {
+        const node = nodeOf(d);
+        return "nodes" in node && node.nodes.length === 1 ? [node.nodes[0]] : [];
+      });
+      return withOverrides(answer, candidates);
     });
   } finally {
     answers.close();

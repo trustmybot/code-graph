@@ -14,6 +14,9 @@
 //   checker reports in the call, or a file it does not load (one its build constraints leave out).
 //   Each states the reason the helper reads off the type checker's facts (README.md, "Why a call is
 //   unresolved").
+// A call of an interface method also gets a may edge, rule `override`, to the method of each repo
+// type that implements the interface, and keeps its state (README.md, "May edges: dispatch through
+// an interface").
 //
 // It runs no code of the repo and downloads nothing. The repo's files are read from the commit;
 // the modules it needs from the module cache on disk (GOPROXY=off), and without them a call into
@@ -35,7 +38,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import GOTYPES from "./gotypes.go" with { type: "text" };
 import { atLeast, machinePlaces, toolsFolder, versionNumbers } from "../tool-kit.ts";
-import type { BuiltHelper, BuiltWith, FoundCopy, LanguageTool, ToolAnswer, ToolInput, UnresolvedReason } from "../contract.ts";
+import type { BuiltHelper, BuiltWith, FoundCopy, LanguageTool, MayEdges, ToolAnswer, ToolInput, UnresolvedReason } from "../contract.ts";
 import { foldersOf } from "../kit.ts";
 
 /** The settings files of a Go module or workspace that the go command reads beside the code ("Modules", "Workspaces", "Vendoring"). */
@@ -52,6 +55,9 @@ export const HELPER_ENV = { GOPROXY: "off", GOTOOLCHAIN: "local", CGO_ENABLED: "
 const MAX_OUTPUT_BYTES = 1024 * 1024 * 1024;
 
 const EXTERNAL: ToolAnswer = { state: "external" };
+
+/** The rule a may edge to a method that implements a called interface method is made by (CODE_GRAPH.md, "The first may edges are dispatch to an override"). */
+export const OVERRIDE_RULE = "override";
 const OWN: ToolAnswer = { call: "own" };
 
 /** What a declaration in the repo must be to be a node of the graph: no local, parameter or field. */
@@ -68,8 +74,13 @@ export type HelperCall = {
   callee: "name" | "pkgname" | "selector" | "other";
   kind: "call" | "conversion" | "builtin";
   /** `reason`, on an unresolved answer or a repo answer of a variable, a parameter or a field: why the call has no target; absent when none is true. */
-  answer: { repo?: { file: string; line: number; name: string; what: string }; external?: string; own?: boolean; unresolved?: string; reason?: UnresolvedReason };
+  answer: { repo?: HelperPlace; external?: string; own?: boolean; unresolved?: string; reason?: UnresolvedReason };
+  /** For a call of an interface method: each repo method it may run by dispatch, a method of a repo type that implements the interface; absent when none. */
+  may?: HelperPlace[];
 };
+
+/** A declaration in a file of the repo, as the helper names it. */
+export type HelperPlace = { file: string; line: number; name: string; what: string };
 
 /**
  * The helper's output; see gotypes.go. `cannotCheck` names each package, or module, the type
@@ -271,20 +282,34 @@ export function answerCalls(input: ToolInput, out: HelperOutput): ToolAnswer[] {
     if (c.name !== "") byPlace.set(`${c.file}\u0000${c.pos}\u0000${c.name}`, c);
     else nameless.set(`${c.file}\u0000${c.pos}`, c);
   }
+  // A method of an interface sits inside its type, which may share its name: the declaration is the
+  // innermost node that holds its line, when only one is. Several hold it alike: no proof picks one.
+  const innermostOf = (place: HelperPlace): { index: number }[] => {
+    const nodes = (nodesByFile.get(place.file) ?? []).filter((n) => n.name === place.name && n.start <= place.line && n.end >= place.line);
+    const size = Math.min(...nodes.map((n) => n.end - n.start));
+    return nodes.filter((n) => n.end - n.start === size);
+  };
+  // The call's may edges: each implementing method that is one node, once, never the must edge's
+  // node; a place with no node, or several, is dropped.
+  const mayOf = (c: HelperCall, must: number | undefined): MayEdges => {
+    const nodes = new Set<number>();
+    for (const place of c.may ?? []) {
+      const found = innermostOf(place);
+      if (found.length === 1 && found[0]!.index !== must) nodes.add(found[0]!.index);
+    }
+    const [first, ...more] = [...nodes];
+    return first === undefined ? {} : { may: [{ rule: OVERRIDE_RULE, nodes: [first, ...more] }] };
+  };
   const answerOf = (c: HelperCall): ToolAnswer => {
     const { repo, external, own, reason } = c.answer;
-    if (external !== undefined) return EXTERNAL;
+    if (external !== undefined) return { ...EXTERNAL, ...mayOf(c, undefined) };
     if (own === true) return OWN;
-    if (repo === undefined || !NODE_DECLARATIONS.has(repo.what)) return unresolved(reason);
-    const nodes = (nodesByFile.get(repo.file) ?? []).filter((n) => n.name === repo.name && n.start <= repo.line && n.end >= repo.line);
-    // A method of an interface sits inside its type, which may share its name: the declaration
-    // is the innermost node that holds its line, when only one is.
-    const size = Math.min(...nodes.map((n) => n.end - n.start));
-    const innermost = nodes.filter((n) => n.end - n.start === size);
-    // Several hold it alike: no proof picks one. None: a declaration that is no node, as one in a
-    // file the graph does not read, has no reason that is true of it.
-    if (innermost.length === 1) return { nodes: [innermost[0]!.index] };
-    return unresolved(innermost.length > 1 ? "ambiguous" : undefined);
+    if (repo === undefined || !NODE_DECLARATIONS.has(repo.what)) return { ...unresolved(reason), ...mayOf(c, undefined) };
+    const innermost = innermostOf(repo);
+    // None: a declaration that is no node, as one in a file the graph does not read, has no reason
+    // that is true of it.
+    if (innermost.length === 1) return { nodes: [innermost[0]!.index], ...mayOf(c, innermost[0]!.index) };
+    return { ...unresolved(innermost.length > 1 ? "ambiguous" : undefined), ...mayOf(c, undefined) };
   };
   // A call the helper has none at, of its name, is unresolved: a nameless call at its place takes
   // that call's reason; any other, in a file the type checker does not load or at a place it names

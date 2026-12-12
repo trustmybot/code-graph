@@ -21,7 +21,7 @@
 //
 //	{"go": "go1.27.4", "modules": [dir, ...], "errors": n, "firstErrors": [...],
 //	 "cannotCheck": [...], "loaded": [file, ...],
-//	 "calls": [{"file", "pos", "off", "line", "name", "callee", "kind", "answer"}]}
+//	 "calls": [{"file", "pos", "off", "line", "name", "callee", "kind", "answer", "may"}]}
 //
 // A call is every ast.CallExpr of a loaded file of the repo, a conversion included ("Calls",
 // "Conversions"). Its pos is where the name it calls is written, in UTF-16 units of the file's
@@ -37,6 +37,11 @@
 // declaration's package could not be checked without errors. An unresolved answer, and a repo
 // answer whose declaration is a variable, a parameter or a field, carries the reason the type
 // checker's facts give (README.md, "Why a call is unresolved"); none when no reason is true of them.
+//
+// A call of an interface method, x.m(..) with x of an interface type, the repo's or another
+// package's, also lists in may each repo method it may run by dispatch, as {"file", "line", "name",
+// "what"}: the method m of each repo type that implements the interface (implementers). It is
+// absent when there is none, and for any other call.
 //
 // cannotCheck names each package the type checker could not check at all, and each module `go list`
 // could not lay out at all, with why. Then no answer is one: the caller uses none of them.
@@ -115,6 +120,8 @@ type call struct {
 	Callee string `json:"callee"`
 	Kind   string `json:"kind"`
 	Answer answer `json:"answer"`
+	// The repo's methods a call of an interface method may run by dispatch (implementers); absent when none.
+	May []declared `json:"may,omitempty"`
 }
 
 type output struct {
@@ -154,6 +161,10 @@ type run struct {
 	noModule bool
 	// The standard library's packages checked for the folders no module holds, shared by all of them.
 	std map[string]*checked
+	// The repo's named types of the packages one `go list` laid out, the candidates of dispatch
+	// (implementers), and, per interface, those that implement it.
+	repoTypes  []*types.Named
+	implements map[*types.Interface][]*types.Named
 }
 
 func main() {
@@ -270,6 +281,14 @@ func (r *run) answerListed(dir string, text []byte) {
 		r.byID[p.ImportPath] = p
 		order = append(order, p)
 	}
+	// Every package is checked before any call is answered, so a call's dispatch candidates are the
+	// repo's types of all of them (implementers).
+	for _, p := range order {
+		if r.ownPackage(p) {
+			r.check(p.ImportPath)
+		}
+	}
+	r.collectRepoTypes()
 	// Each file of the repo is answered once: in its package, else in the package its tests make.
 	for _, p := range order {
 		if !r.ownPackage(p) {
@@ -603,7 +622,12 @@ func (r *run) calls(rel, abs string, f *ast.File, c *checked) {
 			}
 		}
 		p := r.fset.Position(at)
-		found = append(found, call{File: rel, Off: p.Offset, Line: p.Line, Name: name, Callee: callee, Kind: kind, Answer: r.answer(ce, ident, f, c, own)})
+		a := r.answer(ce, ident, f, c, own)
+		var may []declared
+		if a.Repo != nil || a.External != "" {
+			may = r.implementers(ce, c)
+		}
+		found = append(found, call{File: rel, Off: p.Offset, Line: p.Line, Name: name, Callee: callee, Kind: kind, Answer: a, May: may})
 		return true
 	})
 	sort.Slice(found, func(i, j int) bool { return found[i].Off < found[j].Off })
@@ -878,4 +902,119 @@ func errorIn(c *checked, d ast.Node) bool {
 		}
 	}
 	return false
+}
+
+// Lists the named types declared in the repo's files, of every package the current `go list` laid
+// out and the type checker checked: each package-level type, and each type a function of the
+// repo's own packages declares. An interface, and a type that is no named type, is none.
+func (r *run) collectRepoTypes() {
+	r.repoTypes, r.implements = nil, map[*types.Interface][]*types.Named{}
+	seen := map[*types.TypeName]bool{}
+	add := func(tn *types.TypeName) {
+		if seen[tn] || tn.IsAlias() {
+			return
+		}
+		seen[tn] = true
+		named, ok := tn.Type().(*types.Named)
+		if !ok || types.IsInterface(named) {
+			return
+		}
+		if _, in := r.rel(r.fset.Position(tn.Pos()).Filename); !in {
+			return
+		}
+		r.repoTypes = append(r.repoTypes, named)
+	}
+	ids := make([]string, 0, len(r.done))
+	for id := range r.done {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		c := r.done[id]
+		if c.pkg == nil {
+			continue
+		}
+		scope := c.pkg.Scope()
+		for _, name := range scope.Names() {
+			if tn, ok := scope.Lookup(name).(*types.TypeName); ok {
+				add(tn)
+			}
+		}
+		if c.info == nil {
+			continue
+		}
+		var local []*types.TypeName
+		for _, obj := range c.info.Defs {
+			if tn, ok := obj.(*types.TypeName); ok && tn.Parent() != scope {
+				local = append(local, tn)
+			}
+		}
+		sort.Slice(local, func(i, j int) bool { return local[i].Pos() < local[j].Pos() })
+		for _, tn := range local {
+			add(tn)
+		}
+	}
+}
+
+// The methods a call x.m(..) of an interface method may run by dispatch (CODE_GRAPH.md, "The first
+// may edges are dispatch to an override"): for each repo type T where T or *T implements the
+// interface x's type is, the method m T's method set picks, a promoted one included, when a file of
+// the repo declares it and it is no interface's method. A generic type is checked through its
+// origin, so one that implements the interface only through a type parameter is none. None for a
+// call on a concrete type, a type parameter, or a method expression.
+func (r *run) implementers(ce *ast.CallExpr, c *checked) []declared {
+	sel, ok := ast.Unparen(unindex(ce.Fun)).(*ast.SelectorExpr)
+	if !ok {
+		return nil
+	}
+	s := c.info.Selections[sel]
+	if s == nil || s.Kind() != types.MethodVal {
+		return nil
+	}
+	if _, isParam := s.Recv().(*types.TypeParam); isParam {
+		return nil
+	}
+	iface, ok := s.Recv().Underlying().(*types.Interface)
+	if !ok {
+		return nil
+	}
+	method, ok := s.Obj().(*types.Func)
+	if !ok {
+		return nil
+	}
+	impls, done := r.implements[iface]
+	if !done {
+		for _, named := range r.repoTypes {
+			if types.Implements(named, iface) || types.Implements(types.NewPointer(named), iface) {
+				impls = append(impls, named)
+			}
+		}
+		r.implements[iface] = impls
+	}
+	var out []declared
+	seen := map[string]bool{}
+	for _, named := range impls {
+		obj, _, _ := types.LookupFieldOrMethod(types.NewPointer(named), false, method.Pkg(), method.Name())
+		fn, ok := obj.(*types.Func)
+		if !ok {
+			continue
+		}
+		fn = fn.Origin()
+		if sig, _ := fn.Type().(*types.Signature); sig == nil || sig.Recv() == nil || types.IsInterface(sig.Recv().Type()) {
+			continue
+		}
+		at := r.fset.Position(fn.Pos())
+		rel, in := r.rel(at.Filename)
+		if !in {
+			continue
+		}
+		d := declared{File: rel, Line: at.Line, Name: fn.Name(), What: "method"}
+		key := fmt.Sprintf("%s\x00%d\x00%s", d.File, d.Line, d.Name)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, d)
+	}
+	return out
 }

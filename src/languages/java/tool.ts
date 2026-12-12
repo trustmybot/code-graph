@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import ADAPTER from "./javac_links.java" with { type: "text" };
 import { atLeast, versionNumbers } from "../tool-kit.ts";
-import type { BuiltWith, LanguageTool, ToolAnswer, ToolInput } from "../contract.ts";
+import type { BuiltWith, LanguageTool, MayEdges, ToolAnswer, ToolInput } from "../contract.ts";
 
 /** The longest the adapter's output may be. */
 const MAX_OUTPUT_BYTES = 1024 * 1024 * 1024;
@@ -42,8 +42,16 @@ export type AdapterCall = {
   line: number;
   name: string;
   callee: "name" | "qualified" | "creation" | "this" | "super";
-  answer: { repo?: { file: string; name: string; start: number; end: number }; external?: string; unresolved?: string };
+  answer: { repo?: Declaration; external?: string; unresolved?: string };
+  /** The repo's methods that may run instead of the one javac names: dispatch to an override. */
+  may?: Declaration[];
 };
+
+/** A declaration in the repo: its file, its simple name, and its first and last lines. */
+export type Declaration = { file: string; name: string; start: number; end: number };
+
+/** The label of a may edge to an override that may run instead of the call's static target (CODE_GRAPH.md, "The first may edges are dispatch to an override"). */
+export const OVERRIDE_RULE = "override";
 
 export type AdapterOutput = { java: string; errors: number; firstErrors: string[]; calls: AdapterCall[] };
 
@@ -118,12 +126,19 @@ export function answerCalls(input: ToolInput, out: AdapterOutput): ToolAnswer[] 
   });
   const byPlace = new Map<string, AdapterCall>();
   for (const c of out.calls) byPlace.set(`${c.file}\u0000${c.pos}\u0000${c.name}`, c);
+  const nodeAt = (decl: Declaration): number | undefined => nodeOf(nodesByFile.get(decl.file) ?? [], decl);
+  // The call's may edges: each override that has a node, once, never the call's own must-edge node.
+  const mayOf = (c: AdapterCall, must: number | undefined): MayEdges => {
+    const nodes = [...new Set((c.may ?? []).map(nodeAt))].filter((n): n is number => n !== undefined && n !== must);
+    return nodes.length === 0 ? {} : { may: [{ rule: OVERRIDE_RULE, nodes: [nodes[0]!, ...nodes.slice(1)] }] };
+  };
+  // A call keeps its state: an external one stays external with its may edges, and an unresolved one has none.
   const answerOf = (c: AdapterCall): ToolAnswer => {
     const { repo, external } = c.answer;
-    if (external !== undefined) return EXTERNAL;
+    if (external !== undefined) return { ...EXTERNAL, ...mayOf(c, undefined) };
     if (repo === undefined) return UNRESOLVED;
-    const node = nodeOf(nodesByFile.get(repo.file) ?? [], repo);
-    return node === undefined ? UNRESOLVED : { nodes: [node] };
+    const node = nodeAt(repo);
+    return node === undefined ? UNRESOLVED : { nodes: [node], ...mayOf(c, node) };
   };
   // A call is answered by javac's call at its position, of its name; a call javac has none at is
   // unresolved.

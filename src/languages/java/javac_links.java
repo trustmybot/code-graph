@@ -15,6 +15,8 @@
 //                                               the class
 //   {"external": "java.lang.Math.max"}           a declaration javac reads from outside the repo
 //   {"unresolved": "why"}                         no answer
+// and a call answered "repo" or "external" may add "may": [{"file", "name", "start", "end"}, ...],
+// the repo's methods that may run instead of the one javac names (below).
 //
 // How javac is run (javac's documented options):
 // - Annotation processing is off (-proc:none): no code of the repo, or of anyone else, runs.
@@ -45,6 +47,16 @@
 // A declaration the language makes and no file writes, such as an enum's values() (8.9.3) or a
 // record's accessor (8.10.3), are unresolved too. An anonymous class has no name, so its creation
 // resolves to the class it extends, or the one interface it implements (15.9.5).
+//
+// A call's "may" list is dispatch to an override (CODE_GRAPH.md, "The first may edges are dispatch
+// to an override", Class Hierarchy Analysis). The call names an instance method (not static, not
+// private, not final, of a class that is not final; not a constructor), and dispatches on a value:
+// `m()` on the class around the call that m is a member of, or `x.m()`; not `super.m()`,
+// `T.super.m()`, `this(…)`, `super(…)` or `new`. Each method a type of the repo declares, an
+// anonymous class or an enum constant's body included, with a body, that overrides the named method
+// (javax.lang.model.util.Elements.overrides, which compares erasures as javac does), and whose type
+// is a subtype of the value's static type, may run instead. A type that inherits m without
+// declaring it is no candidate: the method it runs is already named.
 import com.sun.source.tree.AnnotatedTypeTree;
 import com.sun.source.tree.ClassTree;
 import com.sun.source.tree.CompilationUnitTree;
@@ -81,6 +93,7 @@ import java.util.stream.Stream;
 import javax.lang.model.element.Element;
 import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.ExecutableElement;
+import javax.lang.model.element.Modifier;
 import javax.lang.model.element.NestingKind;
 import javax.lang.model.element.PackageElement;
 import javax.lang.model.element.QualifiedNameable;
@@ -94,6 +107,7 @@ import javax.lang.model.type.TypeMirror;
 import javax.lang.model.type.TypeVariable;
 import javax.lang.model.type.UnionType;
 import javax.lang.model.type.WildcardType;
+import javax.lang.model.util.Elements;
 import javax.lang.model.util.Types;
 import javax.tools.Diagnostic;
 import javax.tools.DiagnosticCollector;
@@ -186,7 +200,8 @@ public final class javac_links {
       if (count > 1) twice.add(n);
     });
 
-    Answerer answerer = new Answerer(root, trees, types, sp, twice);
+    Answerer answerer = new Answerer(root, trees, types, task.getElements(), sp, twice);
+    for (CompilationUnitTree cu : units) answerer.collectOverriders(cu);
     StringBuilder out = new StringBuilder();
     out.append("{\"java\":").append(quote(Runtime.version().toString())).append(",\"errors\":").append(errorCount).append(",\"firstErrors\":[");
     for (int i = 0; i < firstErrors.size(); i++) out.append(i == 0 ? "" : ",").append(quote(firstErrors.get(i)));
@@ -210,16 +225,97 @@ public final class javac_links {
     final Path root;
     final Trees trees;
     final Types types;
+    final Elements elements;
     final SourcePositions sp;
     final Set<String> twice;
     final Map<Element, Boolean> supertypeError = new HashMap<>();
+    /** By name, each method a type of the repo declares that may override another: an instance method with a body, not private. */
+    final Map<String, List<ExecutableElement>> overriders = new HashMap<>();
 
-    Answerer(Path root, Trees trees, Types types, SourcePositions sp, Set<String> twice) {
+    Answerer(Path root, Trees trees, Types types, Elements elements, SourcePositions sp, Set<String> twice) {
       this.root = root;
       this.trees = trees;
       this.types = types;
+      this.elements = elements;
       this.sp = sp;
       this.twice = twice;
+    }
+
+    /** Adds the file's methods that may override another, of every type it declares, at any depth, to the candidates. */
+    void collectOverriders(CompilationUnitTree cu) {
+      new TreePathScanner<Void, Void>() {
+        @Override
+        public Void visitClass(ClassTree t, Void v) {
+          Element type = trees.getElement(getCurrentPath());
+          if (type instanceof TypeElement) {
+            for (Element member : type.getEnclosedElements()) {
+              if (member.getKind() != ElementKind.METHOD) continue;
+              Set<Modifier> mods = member.getModifiers();
+              if (mods.contains(Modifier.STATIC) || mods.contains(Modifier.PRIVATE) || mods.contains(Modifier.ABSTRACT)) continue;
+              // An interface's method with no body is abstract without saying so.
+              if (type.getKind() == ElementKind.INTERFACE && !mods.contains(Modifier.DEFAULT)) continue;
+              overriders.computeIfAbsent(member.getSimpleName().toString(), k -> new ArrayList<>()).add((ExecutableElement) member);
+            }
+          }
+          return super.visitClass(t, v);
+        }
+      }.scan(cu, null);
+    }
+
+    /**
+     * The "may" list of a call javac answers with `method`, or "" when it has none: each repo
+     * method that overrides it in a type below the value's static type.
+     */
+    String mayList(TreePath path, MethodInvocationTree t, String callee) {
+      Element el = trees.getElement(path);
+      if (!(el instanceof ExecutableElement) || el.getKind() != ElementKind.METHOD) return "";
+      ExecutableElement method = (ExecutableElement) el;
+      Set<Modifier> mods = method.getModifiers();
+      if (mods.contains(Modifier.STATIC) || mods.contains(Modifier.PRIVATE) || mods.contains(Modifier.FINAL)) return "";
+      Element owner = method.getEnclosingElement();
+      if (!(owner instanceof TypeElement) || owner.getModifiers().contains(Modifier.FINAL)) return "";
+      List<ExecutableElement> named = overriders.get(method.getSimpleName().toString());
+      if (named == null) return "";
+      TypeMirror receiver = receiverType(path, t, callee, owner);
+      if (receiver == null) return "";
+      TypeMirror erased = types.erasure(receiver);
+      List<String> out = new ArrayList<>();
+      for (ExecutableElement candidate : named) {
+        if (candidate.equals(method)) continue;
+        TypeElement type = (TypeElement) candidate.getEnclosingElement();
+        if (!types.isSubtype(types.erasure(type.asType()), erased)) continue;
+        if (!elements.overrides(candidate, method, type)) continue;
+        String decl = repoDeclaration(candidate);
+        if (decl != null) out.add(decl);
+      }
+      return out.isEmpty() ? "" : "[" + String.join(",", out) + "]";
+    }
+
+    /**
+     * The static type of the value a call dispatches on, or null when it dispatches on none: for
+     * `m()`, the innermost class around the call that m is a member of (an implicit `this`); for
+     * `x.m()`, x's type; `super.m()` and `T.super.m()` name their method by rule, and `T.m()` names a
+     * type, not a value.
+     */
+    TypeMirror receiverType(TreePath path, MethodInvocationTree t, String callee, Element owner) {
+      if (callee.equals("name")) {
+        for (TreePath p = path; p != null; p = p.getParentPath()) {
+          if (!(p.getLeaf() instanceof ClassTree)) continue;
+          Element c = trees.getElement(p);
+          if (isMemberOf(c, owner)) return c.asType();
+        }
+        return null;
+      }
+      if (!callee.equals("qualified")) return null;
+      MemberSelectTree select = (MemberSelectTree) t.getMethodSelect();
+      ExpressionTree qualifier = select.getExpression();
+      if (qualifier instanceof IdentifierTree && ((IdentifierTree) qualifier).getName().contentEquals("super")) return null;
+      if (qualifier instanceof MemberSelectTree && ((MemberSelectTree) qualifier).getIdentifier().contentEquals("super")) return null;
+      TreePath at = new TreePath(new TreePath(path, select), qualifier);
+      Element named = trees.getElement(at);
+      if (named instanceof TypeElement || named instanceof PackageElement) return null;
+      TypeMirror type = trees.getTypeMirror(at);
+      return type == null || hasError(type) ? null : type;
     }
 
     /**
@@ -260,6 +356,7 @@ public final class javac_links {
           long at = name instanceof MemberSelectTree ? sp.getEndPosition(cu, name) - called.length() : sp.getStartPosition(cu, name);
           // A call javac makes up, such as a default constructor's `super()`, is written nowhere.
           if (!writtenAt(text, at, called)) return;
+          // An answer may end with the call's "may" field, which belongs to the call.
           out.add("{\"file\":" + quote(file) + ",\"pos\":" + at + ",\"line\":" + cu.getLineMap().getLineNumber(at) + ",\"name\":" + quote(called) + ",\"callee\":" + quote(callee) + ",\"answer\":" + answer + "}");
         }
 
@@ -273,7 +370,8 @@ public final class javac_links {
           ExpressionTree select = t.getMethodSelect();
           String simple = select instanceof IdentifierTree ? ((IdentifierTree) select).getName().toString() : "";
           String callee = simple.equals("this") || simple.equals("super") ? simple : select instanceof IdentifierTree ? "name" : "qualified";
-          emit(t, select, callee, wholeFile != null ? unresolved(wholeFile) : errorAt(t) ? unresolved("javac reports an error at the call") : invocation(getCurrentPath(), t, callee, staticImportFailed));
+          String answer = wholeFile != null ? unresolved(wholeFile) : errorAt(t) ? unresolved("javac reports an error at the call") : invocation(getCurrentPath(), t, callee, staticImportFailed);
+          emit(t, select, callee, answer.startsWith("{\"unresolved\"") ? answer : answer + mayField(mayList(getCurrentPath(), t, callee)));
           return super.visitMethodInvocation(t, v);
         }
 
@@ -376,13 +474,28 @@ public final class javac_links {
       if (!(outermost instanceof TypeElement)) return unresolved("javac names no class");
       if (trees.getPath(outermost) == null) return "{\"external\":" + quote(qualified(target)) + "}";
       if (twice.contains(((TypeElement) outermost).getQualifiedName().toString())) return unresolved("two files declare its class");
+      String decl = place(target);
+      return decl == null ? unresolved("the language declares it: no file writes it") : "{\"repo\":" + decl + "}";
+    }
+
+    /** A declaration of the repo as {"file", "name", "start", "end"}, or null when none fits: see target. */
+    String repoDeclaration(Element target) {
+      Element outermost = target;
+      while (!(outermost.getEnclosingElement() instanceof PackageElement) && outermost.getEnclosingElement() != null) outermost = outermost.getEnclosingElement();
+      if (!(outermost instanceof TypeElement) || trees.getPath(outermost) == null) return null;
+      if (twice.contains(((TypeElement) outermost).getQualifiedName().toString())) return null;
+      return place(target);
+    }
+
+    /** Where a file writes the declaration, as {"file", "name", "start", "end"}; null when no file writes it. */
+    String place(Element target) {
       TreePath at = trees.getPath(target);
-      if (at == null || at.getLeaf() == null) return unresolved("the language declares it: no file writes it");
+      if (at == null || at.getLeaf() == null) return null;
       CompilationUnitTree cu = at.getCompilationUnit();
       long start = sp.getStartPosition(cu, at.getLeaf()), end = sp.getEndPosition(cu, at.getLeaf());
-      if (start < 0 || end < 0) return unresolved("the language declares it: no file writes it");
+      if (start < 0 || end < 0) return null;
       String name = target.getSimpleName().toString();
-      return "{\"repo\":{\"file\":" + quote(relative(root, cu.getSourceFile())) + ",\"name\":" + quote(name) + ",\"start\":" + cu.getLineMap().getLineNumber(start) + ",\"end\":" + cu.getLineMap().getLineNumber(Math.max(start, end - 1)) + "}}";
+      return "{\"file\":" + quote(relative(root, cu.getSourceFile())) + ",\"name\":" + quote(name) + ",\"start\":" + cu.getLineMap().getLineNumber(start) + ",\"end\":" + cu.getLineMap().getLineNumber(Math.max(start, end - 1)) + "}";
     }
 
     /** Whether the type, or any of its supertypes, is or holds a type javac cannot find. */
@@ -458,6 +571,11 @@ public final class javac_links {
     Element owner = e.getEnclosingElement();
     if (e instanceof QualifiedNameable) return ((QualifiedNameable) e).getQualifiedName().toString();
     return owner instanceof QualifiedNameable ? ((QualifiedNameable) owner).getQualifiedName() + "." + own : own;
+  }
+
+  /** The call's "may" field, after its answer, or "" for an empty list. */
+  static String mayField(String list) {
+    return list.isEmpty() ? "" : ",\"may\":" + list;
   }
 
   static String unresolved(String why) {
