@@ -4,6 +4,8 @@
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import type { DeadCodeAnswer, DeadCodeOptions } from "../audits/dead-code.ts";
+import type { UnresolvedCalls, UnresolvedOptions } from "../audits/unresolved.ts";
 import type { ImpactAnswer, PathAnswer, TestsForAnswer } from "../impact.ts";
 import type { LanguageCount } from "../knowledge/index.ts";
 import type { Hit, lookupSymbol, MapResult, NearName, ScopeResult } from "../lookups.ts";
@@ -28,6 +30,9 @@ export type SymbolLookup = ReturnType<typeof lookupSymbol>;
 /** What `statsOf` answers for a layer. */
 export type Stats = ReturnType<typeof statsOf>;
 
+/** What a dead-code listing is asked: `DeadCodeOptions` with the areas its filter is built from in place of the filter. */
+export type DeadCodeNativeOptions = Omit<DeadCodeOptions, "filter"> & AreaOptions;
+
 type NativeAddon = {
   languageCounts(dbFile: string, layer: string): LanguageCount[];
   stats(dbFile: string, layer: string): Stats;
@@ -39,6 +44,8 @@ type NativeAddon = {
   impact(dbFile: string, layer: string, name: string, options?: ImpactOptions): ImpactAnswer;
   testsFor(dbFile: string, layer: string, names: string[]): TestsForAnswer;
   callPaths(dbFile: string, layer: string, from: string, to: string, maxDepth?: number): PathAnswer;
+  unresolvedCalls(dbFile: string, layer: string, options?: UnresolvedOptions): UnresolvedCalls;
+  deadCode(dbFile: string, layer: string, options?: DeadCodeNativeOptions): DeadCodeAnswer;
 };
 
 /** Where the addon for this platform and architecture lies: src/native/code-graph.<platform>-<arch>.node. */
@@ -212,4 +219,23 @@ export function areaEdgesNative(
   options: import("../audits/area-edges.ts").AreaEdgesOptions = {},
 ): import("../audits/area-edges.ts").AreaEdges {
   return auditsAddon().areaEdges(dbFile, layer, options);
+}
+
+/**
+ * The unresolved calls of `layer` of graph.db at `dbFile`, opened read-only, grouped by reason or
+ * called name and paged: the Rust twin of `unresolvedCalls`. An unknown reason throws in the words
+ * of UnknownReasonError, then an unknown area in those of UnknownAreaError.
+ */
+export function unresolvedCallsNative(dbFile: string, layer: string, options: UnresolvedOptions = {}): UnresolvedCalls {
+  return loadAddon().unresolvedCalls(dbFile, layer, options);
+}
+
+/**
+ * The dead code of `layer` of graph.db at `dbFile`, opened read-only: the Rust twin of `deadCode` with
+ * the filter code_graph_dead builds from `area` and `skip`, none when neither is given. An unknown
+ * area throws in the words of UnknownAreaError, then a layer built by an older extractor in those of
+ * OlderExtractorError.
+ */
+export function deadCodeNative(dbFile: string, layer: string, options: DeadCodeNativeOptions = {}): DeadCodeAnswer {
+  return loadAddon().deadCode(dbFile, layer, options);
 }

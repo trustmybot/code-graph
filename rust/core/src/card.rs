@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 /// The most rows a card lists in each of its lists: `CARD_LIST_MAX`.
-const CARD_LIST_MAX: usize = 50;
+pub(crate) const CARD_LIST_MAX: usize = 50;
 /// The most lines one row lists: `ROW_LINES_MAX`.
 const ROW_LINES_MAX: usize = 10;
 /// The most cards a lookup answers: `SYMBOL_MATCHES_MAX`.

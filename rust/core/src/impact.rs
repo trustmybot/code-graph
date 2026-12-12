@@ -734,7 +734,7 @@ fn js_max_zero(value: f64) -> f64 {
 }
 
 /// `page`: `rows.slice(offset, offset + limit)` and how many rows are past the page.
-fn page<T>(rows: &[T], offset: f64, limit: f64) -> (&[T], f64) {
+pub(crate) fn page<T>(rows: &[T], offset: f64, limit: f64) -> (&[T], f64) {
     let start = js_slice_index(offset, rows.len());
     let end = js_slice_index(offset + limit, rows.len());
     let shown = if end > start { &rows[start..end] } else { &[] };
