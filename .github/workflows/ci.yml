@@ -42,3 +42,26 @@ jobs:
           CODE_GRAPH_PINNED_HONO: ${{ runner.temp }}/pinned/hono
           CODE_GRAPH_REQUIRE_JDK: "1"
       - run: bun tests/lint/links.ts
+
+  # The Rust core (docs/RUST_MIGRATION.md): formatted, clean under clippy and tested, then built
+  # as the Node-API addon Bun loads, on both platforms it must build on.
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4"
+      # The version rust/rust-toolchain.toml pins.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+      - run: bun install --frozen-lockfile
+      - run: bun run test:rust
+      - run: bun run build:native
+      - run: bun test tests/unit/native

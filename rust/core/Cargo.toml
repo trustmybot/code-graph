@@ -1,0 +1,18 @@
+# The Node-API addon Bun loads through src/native/index.ts: lookups that read graph.db, the
+# contract between the Rust and TypeScript halves (docs/RUST_MIGRATION.md, "The boundary").
+[package]
+name = "code-graph-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+napi = { version = "3", default-features = false, features = ["napi4"] }
+napi-derive = "3"
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+[build-dependencies]
+napi-build = "2"

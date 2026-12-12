@@ -1,2 +1,5 @@
 node_modules/
 .code-graph/
+rust/target/
+# The Node-API addon scripts/build-native.ts builds from rust/.
+src/native/*.node

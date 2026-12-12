@@ -1,0 +1,72 @@
+// Builds the Node-API addon of the Rust core (rust/, docs/RUST_MIGRATION.md) and copies it to
+// src/native/code-graph.<platform>-<arch>.node, where src/native/index.ts loads it.
+//   bun run build:native
+// cargo is looked for on PATH, then in $CARGO_HOME/bin, then in ~/.cargo/bin: tmb's check runner
+// has no ~/.cargo/bin on its PATH. scripts/test-rust.ts finds it the same way, through findCargo.
+import { spawnSync } from "node:child_process";
+import { copyFileSync, existsSync } from "node:fs";
+import { homedir } from "node:os";
+import path from "node:path";
+import { nativeAddonPath } from "../src/native/index.ts";
+
+/** The Cargo workspace of the Rust core. */
+export const RUST_WORKSPACE = path.resolve(import.meta.dir, "..", "rust");
+
+/** The path of cargo from PATH, $CARGO_HOME/bin or ~/.cargo/bin, the first that has it; throws naming the three when none does. */
+export function findCargo(env: Record<string, string | undefined> = process.env, home: string = homedir()): string {
+  const places = [
+    ...(env.PATH ?? "").split(path.delimiter).filter((dir) => dir !== ""),
+    ...(env.CARGO_HOME ? [path.join(env.CARGO_HOME, "bin")] : []),
+    path.join(home, ".cargo", "bin"),
+  ];
+  for (const dir of places) {
+    const cargo = path.join(dir, "cargo");
+    if (existsSync(cargo)) return cargo;
+  }
+  throw new Error("cargo was not found on PATH, in $CARGO_HOME/bin or in ~/.cargo/bin; install Rust with rustup (https://rustup.rs) and run again");
+}
+
+/** Finds cargo, or prints why not and exits 1. */
+export function cargoOrExit(): string {
+  try {
+    return findCargo();
+  } catch (error) {
+    console.error((error as Error).message);
+    process.exit(1);
+  }
+}
+
+/**
+ * Runs cargo in the workspace with `args`; exits the process with cargo's status when it fails.
+ * cargo's own folder goes first on PATH, so the rustup proxies beside it (rustc, rustfmt, clippy) are found too.
+ */
+export function runCargo(cargo: string, args: string[]): void {
+  const env = { ...process.env, PATH: [path.dirname(cargo), process.env.PATH ?? ""].join(path.delimiter) };
+  const result = spawnSync(cargo, args, { cwd: RUST_WORKSPACE, stdio: "inherit", env });
+  if (result.error) throw result.error;
+  if (result.status !== 0) process.exit(result.status ?? 1);
+}
+
+/** The file name cargo gives the crate's shared library on this platform. */
+function builtLibrary(): string {
+  switch (process.platform) {
+    case "darwin":
+      return "libcode_graph_core.dylib";
+    case "linux":
+      return "libcode_graph_core.so";
+    default:
+      throw new Error(`no native build for platform ${process.platform}; build:native supports macOS and Linux`);
+  }
+}
+
+/** Builds the addon in release mode and copies it to where src/native/index.ts loads it. */
+export function buildNative(): void {
+  const cargo = cargoOrExit();
+  runCargo(cargo, ["build", "--release", "--locked"]);
+  const built = path.join(RUST_WORKSPACE, "target", "release", builtLibrary());
+  const addon = nativeAddonPath();
+  copyFileSync(built, addon);
+  console.log(`${path.relative(path.resolve(import.meta.dir, ".."), addon)}: built from ${path.relative(RUST_WORKSPACE, built)}`);
+}
+
+if (import.meta.main) buildNative();
