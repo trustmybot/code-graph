@@ -1,6 +1,6 @@
-//! Where X lives: the twin of `find` in src/lookups.ts with no area filter, its helpers ported beside
-//! it with the same SQL and order.
-use crate::areas::{self, Area};
+//! Where X lives: the twin of `find` in src/lookups.ts, its helpers ported beside it with the same
+//! SQL and order.
+use crate::areas::{self, Area, AreaFilter};
 use crate::js_text::js_trim;
 use crate::words::query_words;
 use rusqlite::{Connection, params};
@@ -125,14 +125,18 @@ enum PathTable {
     Dirs,
 }
 
-/// `rowsEndingWith` with no filter: the first `max` rows by path whose path equals `end` or ends with
-/// it after a folder boundary, case ignored.
+/// Whether a row stays in a search narrowed to areas.
+type KeptRow<'a> = &'a dyn Fn(&Hit) -> rusqlite::Result<bool>;
+
+/// `rowsEndingWith`: the first `max` rows by path whose path equals `end` or ends with it after a
+/// folder boundary, case ignored. With `kept`, the first `max` such rows it keeps, read unlimited.
 fn rows_ending_with(
     db: &Connection,
     layer: &str,
     table: PathTable,
     end: &str,
     max: i64,
+    kept: Option<KeptRow>,
 ) -> rusqlite::Result<Vec<Hit>> {
     if end.is_empty() || end == "." {
         return Ok(Vec::new());
@@ -153,7 +157,9 @@ fn rows_ending_with(
     );
     let pattern = format!("%/{}", like_escaped(end));
     let mut statement = db.prepare(&sql)?;
-    let rows = statement.query_map(params![layer, end, pattern, max], |row| {
+    // A filter may drop any number of rows, so the rows are read in order, unlimited (-1), until `max` pass it.
+    let read_max = if kept.is_some() { -1 } else { max };
+    let rows = statement.query_map(params![layer, end, pattern, read_max], |row| {
         let path: String = row.get(0)?;
         let summary: String = row.get(1)?;
         Ok(match table {
@@ -171,8 +177,19 @@ fn rows_ending_with(
         let (Hit::File { path, .. } | Hit::Dir { path, .. }) = &hit else {
             unreachable!("a path row is a file or a directory");
         };
-        if ends_at_boundary(path) {
+        if !ends_at_boundary(path) {
+            continue;
+        }
+        let Some(kept) = kept else {
             hits.push(hit);
+            continue;
+        };
+        if !kept(&hit)? {
+            continue;
+        }
+        hits.push(hit);
+        if i64::try_from(hits.len()).unwrap_or(i64::MAX) >= max {
+            break;
         }
     }
     Ok(hits)
@@ -273,28 +290,62 @@ pub fn clamped_limit(k: i64) -> i64 {
     k.clamp(1, FIND_MAX)
 }
 
-/// `find(db, layer, query, k, null)`.
-pub fn find(db: &Connection, layer: &str, query: &str, k: i64) -> rusqlite::Result<Vec<Found>> {
+/// `keptByAreas`: whether a hit stays in a search narrowed to areas; a directory is in no area, so it never does.
+fn kept_by_areas(
+    db: &Connection,
+    layer: &str,
+    filter: &AreaFilter,
+    hit: &Hit,
+) -> rusqlite::Result<bool> {
+    match hit {
+        Hit::Dir { .. } => Ok(false),
+        Hit::File { path, .. } => Ok(filter.keeps_path(path)),
+        Hit::Symbol(symbol) => filter.keeps_symbol(db, layer, &symbol.path, &symbol.qualified_name),
+    }
+}
+
+/// `find(db, layer, query, k, filter)`.
+pub fn find(
+    db: &Connection,
+    layer: &str,
+    query: &str,
+    k: i64,
+    filter: Option<&AreaFilter>,
+) -> rusqlite::Result<Vec<Found>> {
     let limit = clamped_limit(k);
-    let ranked = limit * 2;
+    // A filter drops hits after ranking, so it ranks more of them to fill the list.
+    let ranked = if filter.is_some() {
+        limit * 8
+    } else {
+        limit * 2
+    };
+    let kept = |hit: &Hit| match filter {
+        Some(filter) => kept_by_areas(db, layer, filter, hit),
+        None => Ok(true),
+    };
     let mut seen = HashSet::new();
     let mut candidates: Vec<Hit> = Vec::new();
-    let mut add = |hit: Hit| {
-        if seen.insert(hit.key()) {
+    let mut add = |hit: Hit| -> rusqlite::Result<()> {
+        let key = hit.key();
+        if !seen.contains(&key) && kept(&hit)? {
+            seen.insert(key);
             candidates.push(hit);
         }
+        Ok(())
     };
     let trimmed = js_trim(query);
     for symbol in symbols_named(db, layer, trimmed)? {
-        add(Hit::Symbol(symbol));
+        add(Hit::Symbol(symbol))?;
     }
     let path_end = trimmed.strip_prefix("./").unwrap_or(trimmed);
-    for hit in rows_ending_with(db, layer, PathTable::Files, path_end, ranked)? {
-        add(hit);
+    // The filter applies before the cap, so an area's files that sort after other areas' still fill the list.
+    let row_kept: Option<KeptRow> = filter.is_some().then_some(&kept);
+    for hit in rows_ending_with(db, layer, PathTable::Files, path_end, ranked, row_kept)? {
+        add(hit)?;
     }
     let dir_end = path_end.trim_end_matches('/');
-    for hit in rows_ending_with(db, layer, PathTable::Dirs, dir_end, ranked)? {
-        add(hit);
+    for hit in rows_ending_with(db, layer, PathTable::Dirs, dir_end, ranked, row_kept)? {
+        add(hit)?;
     }
     let words = query_words(trimmed);
     if !words.is_empty() {
@@ -303,7 +354,7 @@ pub fn find(db: &Connection, layer: &str, query: &str, k: i64) -> rusqlite::Resu
             found.extend(fts_hits(db, layer, &words, "OR", ranked)?);
         }
         for hit in found {
-            add(hit);
+            add(hit)?;
         }
     }
     let mut hits = settings_after_code(candidates);

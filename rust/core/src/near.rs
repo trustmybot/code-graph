@@ -1,5 +1,6 @@
-//! The names nearest a lookup that found nothing: the twin of `nearestNames` in src/lookups.ts with
-//! no area filter. Lengths and edits count UTF-16 code units, as JavaScript counts them.
+//! The names nearest a lookup that found nothing: the twin of `nearestNames` in src/lookups.ts.
+//! Lengths and edits count UTF-16 code units, as JavaScript counts them.
+use crate::areas::AreaFilter;
 use crate::js_text::{is_js_space, js_trim, locale_compare, utf16_len};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -71,10 +72,16 @@ fn utf16_prefix(text: &str, units: usize) -> String {
     String::from_utf16_lossy(&prefix)
 }
 
-/// `nearestNames(db, layer, query, null)`: up to five symbols whose names are nearest `query`; a name
+/// `nearestNames(db, layer, query, filter)`: up to five symbols whose names are nearest `query`, with
+/// `filter` only those whose own areas it allows; a name
 /// equal but for case first, then names sharing a prefix with it or a small edit away, the closest
 /// first, ties by the shorter name, then by qualified name and path as `localeCompare` orders them.
-pub fn nearest_names(db: &Connection, layer: &str, query: &str) -> rusqlite::Result<Vec<NearName>> {
+pub fn nearest_names(
+    db: &Connection,
+    layer: &str,
+    query: &str,
+    filter: Option<&AreaFilter>,
+) -> rusqlite::Result<Vec<NearName>> {
     let Some(key) = near_key(db, layer, query)? else {
         return Ok(Vec::new());
     };
@@ -102,6 +109,11 @@ pub fn nearest_names(db: &Connection, layer: &str, query: &str) -> rusqlite::Res
     let max_edits = (key_len / 3).max(1);
     let mut ranked: Vec<(NearName, usize, usize)> = Vec::new();
     for (qualified_name, name, kind, path) in rows {
+        if let Some(filter) = filter
+            && !filter.keeps_symbol(db, layer, &path, &qualified_name)?
+        {
+            continue;
+        }
         let lower = name.to_lowercase();
         let distance = edit_distance(&key, &lower);
         let shares_prefix = lower.starts_with(&key) || key.starts_with(&lower);

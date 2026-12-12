@@ -210,14 +210,41 @@ fn open_graph(db_file: &str) -> Result<rusqlite::Connection> {
     Ok(db)
 }
 
-/// Where `query` lives in `layer` of the graph at `db_file`, as `find(db, layer, query, k, null)`
-/// answers it; `k` (10 when absent) is clamped to 1 through 50 and must be a whole number.
+/// The areas a search looks in and leaves out, as the area fields of tmb's tools give them.
+#[napi(object)]
+pub struct AreaOptions {
+    pub area: Option<String>,
+    pub skip: Option<Vec<String>>,
+}
+
+/// The filter of `areas` as `areaFilter` and `symbolAreaFilter` build it, or none; an area the graph
+/// lacks is refused in the words of `UnknownAreaError`.
+fn area_filter(
+    db: &rusqlite::Connection,
+    db_file: &str,
+    layer: &str,
+    areas: Option<&AreaOptions>,
+) -> Result<Option<areas::AreaFilter>> {
+    let Some(options) = areas else {
+        return Ok(None);
+    };
+    let skip = options.skip.as_deref().unwrap_or_default();
+    areas::AreaFilter::new(db, layer, options.area.as_deref(), skip).map_err(|error| match error {
+        areas::AreaFilterError::UnknownArea(message) => Error::new(Status::InvalidArg, message),
+        areas::AreaFilterError::Read(error) => lookup_error(db_file, error),
+    })
+}
+
+/// Where `query` lives in `layer` of the graph at `db_file`, as `find(db, layer, query, k, filter)`
+/// answers it with the filter of `areas`; `k` (10 when absent) is clamped to 1 through 50 and must
+/// be a whole number.
 #[napi]
 pub fn find(
     db_file: String,
     layer: String,
     query: String,
     k: Option<f64>,
+    areas: Option<AreaOptions>,
 ) -> Result<Vec<Either3<SymbolHit, FileHit, DirHit>>> {
     let k = k.unwrap_or(10.0);
     if !k.is_finite() || k.fract() != 0.0 {
@@ -232,8 +259,9 @@ pub fn find(
     let read = db
         .unchecked_transaction()
         .map_err(|error| lookup_error(&db_file, error))?;
-    let found =
-        find::find(&read, &layer, &query, k).map_err(|error| lookup_error(&db_file, error))?;
+    let filter = area_filter(&read, &db_file, &layer, areas.as_ref())?;
+    let found = find::find(&read, &layer, &query, k, filter.as_ref())
+        .map_err(|error| lookup_error(&db_file, error))?;
     Ok(found
         .into_iter()
         .map(|hit| match hit {
@@ -278,12 +306,22 @@ pub struct NearName {
     pub path: String,
 }
 
-/// Up to five symbols of `layer` whose names are nearest `query`, as `nearestNames(db, layer, query, null)`.
+/// Up to five symbols of `layer` whose names are nearest `query`, as `nearestNames(db, layer, query,
+/// filter)` answers it with the filter of `areas`.
 #[napi(js_name = "nearestNames")]
-pub fn nearest_names(db_file: String, layer: String, query: String) -> Result<Vec<NearName>> {
+pub fn nearest_names(
+    db_file: String,
+    layer: String,
+    query: String,
+    areas: Option<AreaOptions>,
+) -> Result<Vec<NearName>> {
     let db = open_graph(&db_file)?;
-    let names =
-        near::nearest_names(&db, &layer, &query).map_err(|error| lookup_error(&db_file, error))?;
+    let read = db
+        .unchecked_transaction()
+        .map_err(|error| lookup_error(&db_file, error))?;
+    let filter = area_filter(&read, &db_file, &layer, areas.as_ref())?;
+    let names = near::nearest_names(&read, &layer, &query, filter.as_ref())
+        .map_err(|error| lookup_error(&db_file, error))?;
     Ok(names
         .into_iter()
         .map(|near| NearName {

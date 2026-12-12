@@ -1,16 +1,18 @@
 // find and nearestNames from the Rust addon (docs/RUST_MIGRATION.md, "Step 1: the read side"): with
-// no area filter, each answers exactly what its TypeScript twin in src/lookups.ts answers on the same
-// graph.db and layer, through expectNativeParity. The graph is built by today's TypeScript indexer,
+// and without area filters, each answers exactly what its TypeScript twin in src/lookups.ts answers on
+// the same graph.db and layer, through expectNativeParity; the TypeScript filter is built by
+// areaFilter and symbolAreaFilter as src/mcp/tools.ts builds it. The graph is built by today's TypeScript indexer,
 // and its areas are written with the TypeScript area API, so hits carry areas and a lane.
 // Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { BASE_LAYER, openGraphDb } from "../../../src/database/db.ts";
-import { upsertArea } from "../../../src/knowledge/index.ts";
-import { FIND_MAX, find, type Hit, nearestNames } from "../../../src/lookups.ts";
-import { findNative, nearestNamesNative } from "../../../src/native/index.ts";
+import type { Database } from "bun:sqlite";
+import { BASE_LAYER, openGraphDb, openGraphFileReadOnly } from "../../../src/database/db.ts";
+import { areaFilter, symbolAreaFilter, upsertArea } from "../../../src/knowledge/index.ts";
+import { type AreaFilters, FIND_MAX, find, type Hit, nearestNames } from "../../../src/lookups.ts";
+import { type AreaOptions, findNative, nearestNamesNative } from "../../../src/native/index.ts";
 import { git } from "../../lib/git.ts";
 import { graphDbPath, indexProject, openProjectStore, writeSetting } from "../../lib/workspace.ts";
 import type { Actor, Store } from "../../lib/workspace.ts";
@@ -50,6 +52,9 @@ const FILES: Record<string, string> = {
   "README.md": "# Fixture\n",
   "docs/ab.x": "plain\n",
   "tests/store.test.ts": "/** Tests the graph store. */\nexport function testOpenGraph(): void {}\n",
+  // Many files of one name in an area whose paths sort first, and one in an area whose path sorts last.
+  ...Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`pkg/m${String(i).padStart(2, "0")}/entry.ts`, `export const entry${i} = ${i};\n`])),
+  "zz/entry.ts": "export const lastEntry = 0;\n",
 };
 
 let project: string;
@@ -85,6 +90,8 @@ beforeAll(async () => {
       upsertArea(db, HUMAN, { name: "utilities", purpose: "Helpers.", include: ["src/util"], exclude: ["src/util/ties.ts"] }, commit),
       upsertArea(db, HUMAN, { name: "_opening", purpose: "Opening.", include: [], exclude: [], placements: [{ path: "src/store/graph-store.ts", qualifiedName: "GraphStore" }] }, commit),
       upsertArea(db, HUMAN, { name: "docs", purpose: "Docs.", include: ["docs/**", "**/*.md"], exclude: [] }, commit),
+      upsertArea(db, HUMAN, { name: "packages", purpose: "Packages.", include: ["pkg/**"], exclude: [] }, commit),
+      upsertArea(db, HUMAN, { name: "zlast", purpose: "Sorts last.", include: ["zz/**"], exclude: [] }, commit),
     ];
     for (const result of written) if ("reason" in result) throw new Error(result.reason);
   } finally {
@@ -115,6 +122,43 @@ function nearestParity(query: string): string[] {
     (file, layer) => nearestNamesNative(file, layer, query),
     (db, layer) => nearestNames(db, layer, query),
   ).map((near) => near.qualifiedName);
+}
+
+/** The filter of `areas` as src/mcp/tools.ts builds it: null unless both halves are asked. */
+function filterOf(db: Database, layer: string, areas: AreaOptions): AreaFilters | null {
+  const path = areaFilter(db, layer, areas);
+  const symbol = symbolAreaFilter(db, layer, areas);
+  return path === null || symbol === null ? null : { path, symbol };
+}
+
+/** Asserts findNative with `areas` deep-equals find with the filter of `areas`, and returns the hits. */
+function findInParity(query: string, areas: AreaOptions, k?: number): Hit[] {
+  return expectNativeParity(
+    dbFile,
+    BASE_LAYER,
+    (file, layer) => findNative(file, layer, query, k, areas),
+    (db, layer) => find(db, layer, query, k, filterOf(db, layer, areas)),
+  );
+}
+
+/** Asserts nearestNamesNative with `areas` deep-equals nearestNames with the filter of `areas`, and returns the qualified names. */
+function nearestInParity(query: string, areas: AreaOptions): string[] {
+  return expectNativeParity(
+    dbFile,
+    BASE_LAYER,
+    (file, layer) => nearestNamesNative(file, layer, query, areas),
+    (db, layer) => nearestNames(db, layer, query, filterOf(db, layer, areas)),
+  ).map((near) => near.qualifiedName);
+}
+
+/** The message `run` throws, failing the test when it throws none. */
+function thrownMessage(run: () => unknown): string {
+  try {
+    run();
+  } catch (error) {
+    return (error as Error).message;
+  }
+  throw new Error("expected a throw");
 }
 
 const symbolNames = (hits: Hit[]) => hits.flatMap((hit) => (hit.kind === "symbol" ? [hit.qualifiedName] : []));
@@ -207,5 +251,84 @@ describe("nearestNames from the Rust addon", () => {
     const names = nearestParity("foobarx");
     // localeCompare's order, not the bytes' (which put "FooBar1" first and "foobar_" last).
     expect(names).toEqual(["foobar_", "fooBar_", "foobar1", "fooBar1", "FooBar1"]);
+  });
+});
+
+describe("find and nearestNames from the Rust addon, narrowed to areas", () => {
+  test("an area holds the areas nested in it", () => {
+    const hits = findInParity("graph store reader rows", { area: "storage" }, 20);
+    expect(paths(hits, "file")).toContain("src/store/reader.ts");
+    expect(symbolNames(hits)).toContain("readRows");
+    expect(hits.every((hit) => hit.kind !== "dir" && hit.path.startsWith("src/store/"))).toBe(true);
+    // The nested area alone holds only its own file.
+    const reading = findInParity("graph store reader rows", { area: "Reading" }, 20);
+    expect(reading.length).toBeGreaterThan(0);
+    expect(reading.every((hit) => hit.path === "src/store/reader.ts")).toBe(true);
+  });
+
+  test("skip alone, and an area with skip", () => {
+    const skipped = findInParity("graph store reader rows", { skip: ["Reading"] }, 20);
+    expect(skipped.length).toBeGreaterThan(0);
+    expect(skipped.some((hit) => hit.path === "src/store/reader.ts")).toBe(false);
+    const both = findInParity("graph store reader rows", { area: "storage", skip: ["Reading"] }, 20);
+    expect(both.length).toBeGreaterThan(0);
+    expect(both.every((hit) => hit.path === "src/store/graph-store.ts")).toBe(true);
+    // Skipping a parent skips the areas nested in it.
+    expect(symbolNames(findInParity("readRows", { skip: ["storage"] }))).not.toContain("readRows");
+  });
+
+  test("an area holds a symbol it places by name in a file of another area", () => {
+    const names = symbolNames(findInParity("graph store open", { area: "_opening" }, 20));
+    expect(names).toContain("GraphStore");
+    expect(names).toContain("GraphStore.openGraph");
+    // The file's other functions stay out of the area.
+    expect(names).not.toContain("openGraph");
+    expect(symbolNames(findInParity("GraphStore", { skip: ["_opening"] }))).not.toContain("GraphStore");
+  });
+
+  test("an area's files that sort after other areas' still fill k", () => {
+    // Twenty files of the name sort before zz/entry.ts, more than the eight a filter ranks for k = 1.
+    expect(findInParity("entry.ts", { area: "zlast" }, 1)).toMatchObject([{ kind: "file", path: "zz/entry.ts" }]);
+    expect(paths(findInParity("entry.ts", { area: "packages" }, 3), "file")).toEqual(["pkg/m00/entry.ts", "pkg/m01/entry.ts", "pkg/m02/entry.ts"]);
+  });
+
+  test("a dir hit is dropped under a filter", () => {
+    expect(findParity("src/store/")[0]).toMatchObject({ kind: "dir", path: "src/store" });
+    const hits = findInParity("src/store/", { area: "storage" });
+    expect(paths(hits, "dir")).toEqual([]);
+    expect(paths(findInParity("src/store/", { skip: ["docs"] }), "dir")).toEqual([]);
+  });
+
+  test("nearestNames under an area and under skip", () => {
+    expect(nearestInParity("openGrph", { area: "_opening" })).toEqual(["GraphStore.openGraph"]);
+    const skipped = nearestInParity("openGrph", { skip: ["_opening"] });
+    expect(skipped).toContain("openGraph");
+    expect(skipped).not.toContain("GraphStore.openGraph");
+    expect(nearestInParity("readR", { skip: ["storage"] })).toEqual([]);
+  });
+
+  test("an unknown area throws the words of UnknownAreaError from both sides", () => {
+    for (const areas of [{ area: "nowhere" }, { area: "storage", skip: ["nowhere"] }, { skip: ["docs", "elsewhere"] }] as AreaOptions[]) {
+      const db = openGraphFileReadOnly(dbFile);
+      let expected: string;
+      try {
+        expected = thrownMessage(() => filterOf(db, BASE_LAYER, areas));
+      } finally {
+        db.close();
+      }
+      expect(expected).toStartWith("no area ");
+      expect(expected).toContain("; the areas are tests, ");
+      expect(thrownMessage(() => findNative(dbFile, BASE_LAYER, "openGraph", 10, areas))).toBe(expected);
+      expect(thrownMessage(() => nearestNamesNative(dbFile, BASE_LAYER, "openGrph", areas))).toBe(expected);
+    }
+  });
+
+  test("skip: [] and no areas answer as no filter does", () => {
+    for (const areas of [{ skip: [] }, {}] as AreaOptions[]) {
+      const unfiltered = (db: Database, layer: string) => find(db, layer, "graph store", 20);
+      expectNativeParity(dbFile, BASE_LAYER, (file, layer) => findNative(file, layer, "graph store", 20, areas), unfiltered);
+      expectNativeParity(dbFile, BASE_LAYER, (file, layer) => nearestNamesNative(file, layer, "openGrph", areas), (db, layer) => nearestNames(db, layer, "openGrph"));
+      expect(findInParity("src/store/", areas)[0]).toMatchObject({ kind: "dir", path: "src/store" });
+    }
   });
 });

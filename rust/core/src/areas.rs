@@ -1,7 +1,8 @@
 //! The areas of files and symbols as a search shows them, read as graph.db stores them and never
 //! written: `areasOf`, `placingAreas` and `areasByPattern` in src/knowledge/areas.ts, `areasOfSymbols`
 //! and `laneOfSymbolAreas` in src/knowledge/area-symbols.ts, with the glob of src/knowledge/glob.ts
-//! and the test rule of src/knowledge/test-paths.ts they use.
+//! and the test rule of src/knowledge/test-paths.ts they use; and the area filters of a search,
+//! `areaFilter` in src/knowledge/areas.ts and `symbolAreaFilter` in src/knowledge/area-symbols.ts.
 use crate::js_text::{js_trim, locale_compare, utf16_len};
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -22,7 +23,8 @@ const JS_ANY: &str = r"[^\n\r\u{2028}\u{2029}]";
 pub struct Area {
     id: String,
     name: String,
-    nested: bool,
+    /// The name of the area it is nested in, as `load` gives `parent`: none when that area is gone.
+    parent: Option<String>,
     include: Vec<(String, Regex)>,
     exclude: Vec<Regex>,
     builtin: bool,
@@ -31,14 +33,14 @@ pub struct Area {
 /// Every area, as `listAreas` lists them: the built-in one first, then by name.
 pub fn list_areas(db: &Connection) -> rusqlite::Result<Vec<Area>> {
     let mut statement = db.prepare(
-        "SELECT a.id, a.name, a.parent_id IS NOT NULL AND EXISTS (SELECT 1 FROM areas p WHERE p.id = a.parent_id),
+        "SELECT a.id, a.name, (SELECT p.name FROM areas p WHERE p.id = a.parent_id),
            a.include, a.exclude, a.builtin FROM areas a ORDER BY a.builtin DESC, a.name",
     )?;
     let rows = statement.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
-            row.get::<_, bool>(2)?,
+            row.get::<_, Option<String>>(2)?,
             row.get::<_, String>(3)?,
             row.get::<_, String>(4)?,
             row.get::<_, i64>(5)?,
@@ -46,13 +48,13 @@ pub fn list_areas(db: &Connection) -> rusqlite::Result<Vec<Area>> {
     })?;
     let mut areas = Vec::new();
     for row in rows {
-        let (id, name, nested, include, exclude, builtin) = row?;
+        let (id, name, parent, include, exclude, builtin) = row?;
         let include = patterns(&include)?;
         let exclude = patterns(&exclude)?;
         areas.push(Area {
             id,
             name,
-            nested,
+            parent,
             include: include
                 .into_iter()
                 .map(|pattern| {
@@ -154,7 +156,7 @@ fn holds(area: &Area, path: &str) -> bool {
 }
 
 fn depth(area: &Area) -> u8 {
-    u8::from(area.nested)
+    u8::from(area.parent.is_some())
 }
 
 /// `placingAreas`: the names of the areas of these ids, nested before parent, then by name.
@@ -323,6 +325,138 @@ pub fn lane_of_symbol_areas(areas: &[String]) -> &'static str {
         TEST_LANE
     } else {
         PRODUCT_LANE
+    }
+}
+
+/// `layerFiles`: the paths of a layer's files, by path.
+fn layer_files(db: &Connection, layer: &str) -> rusqlite::Result<Vec<String>> {
+    db.prepare_cached("SELECT path FROM files WHERE layer = ? ORDER BY path")?
+        .query_map(params![layer], |row| row.get(0))?
+        .collect()
+}
+
+/// `filesPlacedIn` with area ids: the files of the layer holding a symbol one of these areas places.
+fn files_placed_in(
+    db: &Connection,
+    layer: &str,
+    area_ids: &[&str],
+) -> rusqlite::Result<HashSet<String>> {
+    let mut statement = db.prepare_cached(
+        "SELECT DISTINCT p.path FROM area_placements p JOIN symbols s ON s.layer = ? AND s.path = p.path AND s.qualified_name = p.qualified_name WHERE p.area_id = ?",
+    )?;
+    let mut files = HashSet::new();
+    for id in area_ids {
+        for path in statement.query_map(params![layer, id], |row| row.get::<_, String>(0))? {
+            files.insert(path?);
+        }
+    }
+    Ok(files)
+}
+
+/// Why an area filter could not be built.
+#[derive(Debug)]
+pub enum AreaFilterError {
+    /// An area the graph does not have, in the words of `UnknownAreaError`.
+    UnknownArea(String),
+    Read(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for AreaFilterError {
+    fn from(error: rusqlite::Error) -> Self {
+        AreaFilterError::Read(error)
+    }
+}
+
+/// The area filters of a search: `areaFilter` over paths and `symbolAreaFilter` over symbols, built
+/// from the same `{ area, skip }`.
+pub struct AreaFilter {
+    areas: Vec<Area>,
+    only_files: Option<HashSet<String>>,
+    skip_files: HashSet<String>,
+    only_names: Option<HashSet<String>>,
+    skip_names: HashSet<String>,
+}
+
+impl AreaFilter {
+    /// Only the files in `area` with the areas nested directly in it, and none in `skip` or nested in
+    /// one; none when neither is asked. An area the graph lacks is refused with the names it has.
+    pub fn new(
+        db: &Connection,
+        layer: &str,
+        area: Option<&str>,
+        skip: &[String],
+    ) -> Result<Option<AreaFilter>, AreaFilterError> {
+        if area.is_none() && skip.is_empty() {
+            return Ok(None);
+        }
+        let areas = list_areas(db)?;
+        let with_children = |name: &str| -> Result<Vec<&Area>, AreaFilterError> {
+            let Some(named) = areas.iter().find(|a| a.name == name) else {
+                let known: Vec<&str> = areas.iter().map(|a| a.name.as_str()).collect();
+                return Err(AreaFilterError::UnknownArea(format!(
+                    "no area {name} in the code graph; the areas are {}",
+                    known.join(", ")
+                )));
+            };
+            Ok(std::iter::once(named)
+                .chain(areas.iter().filter(|a| a.parent.as_deref() == Some(name)))
+                .collect())
+        };
+        // Every name is checked before any file is read, the area first, as the TypeScript throws.
+        let only_areas = area.map(&with_children).transpose()?;
+        let mut skip_areas: Vec<&Area> = Vec::new();
+        for name in skip {
+            skip_areas.extend(with_children(name)?);
+        }
+        let files = layer_files(db, layer)?;
+        let files_of = |held: &[&Area]| -> rusqlite::Result<HashSet<String>> {
+            let mut out: HashSet<String> = held
+                .iter()
+                .flat_map(|a| files.iter().filter(|file| holds(a, file)).cloned())
+                .collect();
+            let ids: Vec<&str> = held.iter().map(|a| a.id.as_str()).collect();
+            out.extend(files_placed_in(db, layer, &ids)?);
+            Ok(out)
+        };
+        let names =
+            |held: &[&Area]| -> HashSet<String> { held.iter().map(|a| a.name.clone()).collect() };
+        let only_files = only_areas.as_deref().map(files_of).transpose()?;
+        let skip_files = files_of(&skip_areas)?;
+        let only_names = only_areas.as_deref().map(names);
+        let skip_names = names(&skip_areas);
+        Ok(Some(AreaFilter {
+            areas,
+            only_files,
+            skip_files,
+            only_names,
+            skip_names,
+        }))
+    }
+
+    /// `areaFilter`'s answer: whether a file-level row of this path stays.
+    pub fn keeps_path(&self, path: &str) -> bool {
+        self.only_files
+            .as_ref()
+            .is_none_or(|only| only.contains(path))
+            && !self.skip_files.contains(path)
+    }
+
+    /// `symbolAreaFilter`'s answer: whether a symbol stays by its own areas.
+    pub fn keeps_symbol(
+        &self,
+        db: &Connection,
+        layer: &str,
+        path: &str,
+        qualified_name: &str,
+    ) -> rusqlite::Result<bool> {
+        let held = areas_of_symbols(db, &self.areas, layer, &[(path, qualified_name)])?
+            .pop()
+            .unwrap_or_default();
+        Ok(self
+            .only_names
+            .as_ref()
+            .is_none_or(|only| held.iter().any(|name| only.contains(name)))
+            && !held.iter().any(|name| self.skip_names.contains(name)))
     }
 }
 

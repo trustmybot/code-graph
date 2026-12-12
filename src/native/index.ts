@@ -8,14 +8,17 @@ import type { LanguageCount } from "../knowledge/index.ts";
 import type { Hit, NearName } from "../lookups.ts";
 import type { statsOf } from "../read/index.ts";
 
+/** The areas a search looks in (`area`, with the areas nested in it) and leaves out (`skip`), as tmb's tools give them. */
+export type AreaOptions = { area?: string; skip?: string[] };
+
 /** What `statsOf` answers for a layer. */
 export type Stats = ReturnType<typeof statsOf>;
 
 type NativeAddon = {
   languageCounts(dbFile: string, layer: string): LanguageCount[];
   stats(dbFile: string, layer: string): Stats;
-  find(dbFile: string, layer: string, query: string, k?: number): Hit[];
-  nearestNames(dbFile: string, layer: string, query: string): NearName[];
+  find(dbFile: string, layer: string, query: string, k?: number, areas?: AreaOptions): Hit[];
+  nearestNames(dbFile: string, layer: string, query: string, areas?: AreaOptions): NearName[];
 };
 
 /** Where the addon for this platform and architecture lies: src/native/code-graph.<platform>-<arch>.node. */
@@ -50,13 +53,18 @@ export function statsNative(dbFile: string, layer: string): Stats {
 
 /**
  * Where `query` lives in `layer` of graph.db at `dbFile`, opened read-only: the Rust twin of `find`
- * with no area filter. `k` (10 when absent) is clamped to 1..FIND_MAX and must be a whole number.
+ * with the filter areaFilter and symbolAreaFilter build from `areas`, none when it is absent.
+ * `k` (10 when absent) is clamped to 1..FIND_MAX and must be a whole number; an area the graph
+ * lacks throws in the words of UnknownAreaError.
  */
-export function findNative(dbFile: string, layer: string, query: string, k?: number): Hit[] {
-  return loadAddon().find(dbFile, layer, query, k);
+export function findNative(dbFile: string, layer: string, query: string, k?: number, areas?: AreaOptions): Hit[] {
+  return loadAddon().find(dbFile, layer, query, k, areas);
 }
 
-/** Up to five symbols of `layer` whose names are nearest `query`: the Rust twin of `nearestNames` with no area filter. */
-export function nearestNamesNative(dbFile: string, layer: string, query: string): NearName[] {
-  return loadAddon().nearestNames(dbFile, layer, query);
+/**
+ * Up to five symbols of `layer` whose names are nearest `query`: the Rust twin of `nearestNames`
+ * with the filter of `areas`, none when it is absent; an area the graph lacks throws as findNative does.
+ */
+export function nearestNamesNative(dbFile: string, layer: string, query: string, areas?: AreaOptions): NearName[] {
+  return loadAddon().nearestNames(dbFile, layer, query, areas);
 }
