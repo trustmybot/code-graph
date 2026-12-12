@@ -22,7 +22,7 @@ const ROW_LINES_MAX: usize = 10;
 /// The most cards a lookup answers: `SYMBOL_MATCHES_MAX`.
 const SYMBOL_MATCHES_MAX: usize = 10;
 /// The edge kinds that are calls: `CALL_EDGES`.
-const CALL_EDGES: [&str; 4] = ["calls", "instantiates", "runs", "sources"];
+pub(crate) const CALL_EDGES: [&str; 4] = ["calls", "instantiates", "runs", "sources"];
 /// The call states in their usual order: `CALL_STATES` in src/resolve.ts.
 const CALL_STATES: [&str; 3] = ["resolved", "external", "unresolved"];
 /// A call edge whose call state is not set: `NO_CALL_STATE`.
@@ -37,7 +37,7 @@ const TABLE_SIGNATURE: &str = "table";
 const TESTS_LANE: &str = "test";
 
 /// A reference made inside an unnamed function is reported from the nearest named symbol around it: `NAMED_SOURCE`.
-const NAMED_SOURCE: &str =
+pub(crate) const NAMED_SOURCE: &str =
     "JOIN symbols src ON src.id = e.src_id JOIN symbols s ON s.id = COALESCE(src.named_id, src.id)";
 
 /// A card's symbol, as `SymbolCard.symbol`.
@@ -249,17 +249,17 @@ fn cut<T>(mut items: Vec<T>, max: usize) -> Vec<T> {
 }
 
 /// The ids as one JSON array, for `json_each(?)`.
-fn json_ids(ids: &[i64]) -> String {
+pub(crate) fn json_ids(ids: &[i64]) -> String {
     let parts: Vec<String> = ids.iter().map(i64::to_string).collect();
     format!("[{}]", parts.join(","))
 }
 
 /// `placeholders`: one `?` per value.
-fn placeholders(n: usize) -> String {
+pub(crate) fn placeholders(n: usize) -> String {
     vec!["?"; n].join(", ")
 }
 
-fn text(value: &str) -> Value {
+pub(crate) fn text(value: &str) -> Value {
     Value::Text(value.to_string())
 }
 
@@ -725,7 +725,7 @@ fn calls_note(calls: &CallCounts) -> String {
 }
 
 /// `isTestFile`: whether the file at `path` is a test file by its lane.
-fn is_test_file(db: &Connection, layer: &str, path: &str) -> rusqlite::Result<bool> {
+pub(crate) fn is_test_file(db: &Connection, layer: &str, path: &str) -> rusqlite::Result<bool> {
     let lane: Option<String> = db
         .prepare_cached("SELECT path, summary, lane FROM files WHERE layer = ? AND path = ?")?
         .query_row(params![layer, path], |row| row.get(2))
@@ -735,12 +735,12 @@ fn is_test_file(db: &Connection, layer: &str, path: &str) -> rusqlite::Result<bo
 
 /// Why a reference is test code: `testCodeOf`.
 #[derive(PartialEq)]
-enum TestCode {
+pub(crate) enum TestCode {
     File,
     Symbol,
 }
 
-fn test_code_of(in_test_file: bool, kind: &str, areas: &[String]) -> Option<TestCode> {
+pub(crate) fn test_code_of(in_test_file: bool, kind: &str, areas: &[String]) -> Option<TestCode> {
     if in_test_file {
         Some(TestCode::File)
     } else if kind != FILE_KIND && areas::lane_of_symbol_areas(areas) == areas::TEST_LANE {

@@ -5,6 +5,7 @@ mod areas;
 mod card;
 mod find;
 mod graph;
+mod impact;
 mod js_text;
 mod language_counts;
 mod map;
@@ -410,6 +411,63 @@ pub fn scope(db_file: String, layer: String, options: ScopeOptions) -> Result<sc
         filter: filter.as_ref(),
     };
     scope::scope(&read, &layer, input).map_err(|error| lookup_error(&db_file, error))
+}
+
+/// The callers of the symbol `name` in `layer` at every depth, a page of them and the tests that
+/// cover it, as `impact(db, layer, name, options)` answers; a name that resolves to no single symbol
+/// answers its miss.
+#[napi(js_name = "impact")]
+pub fn impact_of(
+    db_file: String,
+    layer: String,
+    name: String,
+    options: Option<impact::ImpactOptions>,
+) -> Result<impact::ImpactAnswer> {
+    let options = options.unwrap_or(impact::ImpactOptions {
+        path: None,
+        max_depth: None,
+        may: None,
+        limit: None,
+        offset: None,
+    });
+    let db = open_graph(&db_file)?;
+    let read = db
+        .unchecked_transaction()
+        .map_err(|error| lookup_error(&db_file, error))?;
+    impact::impact(&read, &layer, &name, &options).map_err(|error| lookup_error(&db_file, error))
+}
+
+/// The tests to run for a change to the symbols `names` in `layer`, as `testsFor(db, layer, names)`
+/// answers them, the names that resolve to no single symbol as misses.
+#[napi(js_name = "testsFor")]
+pub fn tests_for(
+    db_file: String,
+    layer: String,
+    names: Vec<String>,
+) -> Result<impact::TestsForAnswer> {
+    let db = open_graph(&db_file)?;
+    let read = db
+        .unchecked_transaction()
+        .map_err(|error| lookup_error(&db_file, error))?;
+    impact::tests_for(&read, &layer, &names).map_err(|error| lookup_error(&db_file, error))
+}
+
+/// The call paths in `layer` from the symbol `from` to the symbol `to`, at most `max_depth` calls
+/// long (8 when absent), as `callPaths(db, layer, from, to, maxDepth)` answers them.
+#[napi(js_name = "callPaths")]
+pub fn call_paths(
+    db_file: String,
+    layer: String,
+    from: String,
+    to: String,
+    max_depth: Option<f64>,
+) -> Result<impact::PathAnswer> {
+    let db = open_graph(&db_file)?;
+    let read = db
+        .unchecked_transaction()
+        .map_err(|error| lookup_error(&db_file, error))?;
+    impact::call_paths(&read, &layer, &from, &to, max_depth)
+        .map_err(|error| lookup_error(&db_file, error))
 }
 
 fn lookup_error(db_file: &str, error: rusqlite::Error) -> Error {

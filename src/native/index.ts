@@ -4,6 +4,7 @@
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import type { ImpactAnswer, PathAnswer, TestsForAnswer } from "../impact.ts";
 import type { LanguageCount } from "../knowledge/index.ts";
 import type { Hit, lookupSymbol, MapResult, NearName, ScopeResult } from "../lookups.ts";
 import type { statsOf } from "../read/index.ts";
@@ -16,6 +17,9 @@ export type MapOptions = { path?: string; depth?: number };
 
 /** What a scope is asked: the objective, the anchors, the search's `k` (8 when absent), and the areas to look in and leave out. */
 export type ScopeOptions = { objective: string; anchors: string[]; k?: number } & AreaOptions;
+
+/** What an impact is asked besides the name, as `impact` takes it. */
+export type ImpactOptions = { path?: string; maxDepth?: number; may?: boolean; limit?: number; offset?: number };
 
 /** What `lookupSymbol` answers: cards, or the calls to an undefined name, or the nearest names. */
 export type SymbolLookup = ReturnType<typeof lookupSymbol>;
@@ -31,6 +35,9 @@ type NativeAddon = {
   lookupSymbol(dbFile: string, layer: string, name: string, path?: string): SymbolLookup;
   projectMap(dbFile: string, layer: string, options: MapOptions): MapResult;
   scope(dbFile: string, layer: string, options: ScopeOptions): ScopeResult;
+  impact(dbFile: string, layer: string, name: string, options?: ImpactOptions): ImpactAnswer;
+  testsFor(dbFile: string, layer: string, names: string[]): TestsForAnswer;
+  callPaths(dbFile: string, layer: string, from: string, to: string, maxDepth?: number): PathAnswer;
 };
 
 /** Where the addon for this platform and architecture lies: src/native/code-graph.<platform>-<arch>.node. */
@@ -105,4 +112,30 @@ export function projectMapNative(dbFile: string, layer: string, options: MapOpti
  */
 export function scopeNative(dbFile: string, layer: string, options: ScopeOptions): ScopeResult {
   return loadAddon().scope(dbFile, layer, options);
+}
+
+/**
+ * The callers of the symbol `name` in `layer` of graph.db at `dbFile`, opened read-only, at every depth,
+ * a page of them by `offset` and `limit`, and the tests that cover it: the Rust twin of `impact`. With
+ * `may`, the callers reached only through may edges come apart; a name that resolves to no single
+ * symbol answers its miss.
+ */
+export function impactNative(dbFile: string, layer: string, name: string, options: ImpactOptions = {}): ImpactAnswer {
+  return loadAddon().impact(dbFile, layer, name, options);
+}
+
+/**
+ * The tests to run for a change to the symbols `names` in `layer` of graph.db at `dbFile`, opened
+ * read-only: the Rust twin of `testsFor`, the names that resolve to no single symbol as misses.
+ */
+export function testsForNative(dbFile: string, layer: string, names: readonly string[]): TestsForAnswer {
+  return loadAddon().testsFor(dbFile, layer, [...names]);
+}
+
+/**
+ * The call paths in `layer` of graph.db at `dbFile`, opened read-only, from `from` to `to`, shortest
+ * first, at most `maxDepth` calls long (PATH_MAX_DEPTH when absent): the Rust twin of `callPaths`.
+ */
+export function callPathsNative(dbFile: string, layer: string, from: string, to: string, maxDepth?: number): PathAnswer {
+  return loadAddon().callPaths(dbFile, layer, from, to, maxDepth);
 }
