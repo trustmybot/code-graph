@@ -1,8 +1,10 @@
 //! The Node-API addon of code-graph's Rust core. Each export is the Rust twin of a TypeScript
 //! lookup and answers exactly as it does, reading graph.db and never writing to it
 //! (docs/RUST_MIGRATION.md, "Step 1: the read side").
+pub mod area_list;
 mod areas;
 mod card;
+pub mod concepts;
 mod find;
 mod graph;
 mod impact;

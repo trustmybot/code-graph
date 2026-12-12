@@ -8,6 +8,7 @@ import type { ImpactAnswer, PathAnswer, TestsForAnswer } from "../impact.ts";
 import type { LanguageCount } from "../knowledge/index.ts";
 import type { Hit, lookupSymbol, MapResult, NearName, ScopeResult } from "../lookups.ts";
 import type { statsOf } from "../read/index.ts";
+import type { Area, Concept } from "../knowledge/index.ts";
 
 /** The areas a search looks in (`area`, with the areas nested in it) and leaves out (`skip`), as tmb's tools give them. */
 export type AreaOptions = { area?: string; skip?: string[] };
@@ -138,4 +139,42 @@ export function testsForNative(dbFile: string, layer: string, names: readonly st
  */
 export function callPathsNative(dbFile: string, layer: string, from: string, to: string, maxDepth?: number): PathAnswer {
   return loadAddon().callPaths(dbFile, layer, from, to, maxDepth);
+}
+
+/** What `unplacedFiles` answers: how many files of a layer are in no area, and the first of them. */
+export type UnplacedFiles = { count: number; files: string[] };
+
+/** The addon's lookups of code_graph_area_list and code_graph_concept_list. */
+type KnowledgeAddon = {
+  listAreas(dbFile: string): Area[];
+  unplacedFiles(dbFile: string, layer: string, limit?: number): UnplacedFiles;
+  listConcepts(dbFile: string, query?: string): Concept[];
+  getConcept(dbFile: string, idOrName: string): Concept | null;
+};
+
+function knowledgeAddon(): KnowledgeAddon {
+  return loadAddon() as NativeAddon & KnowledgeAddon;
+}
+
+/** Every area of graph.db at `dbFile`, opened read-only, the built-in one first, then by name: the Rust twin of listAreas. */
+export function listAreasNative(dbFile: string): Area[] {
+  return knowledgeAddon().listAreas(dbFile);
+}
+
+/**
+ * The files of `layer` of graph.db at `dbFile`, opened read-only, that no area holds by pattern or
+ * placement, and how many there are, at most `limit` listed (50 when absent): the Rust twin of unplacedFiles.
+ */
+export function unplacedFilesNative(dbFile: string, layer: string, limit?: number): UnplacedFiles {
+  return knowledgeAddon().unplacedFiles(dbFile, layer, limit);
+}
+
+/** Every concept of graph.db at `dbFile`, opened read-only, or those holding each word of `query`, broken ones first: the Rust twin of listConcepts. */
+export function listConceptsNative(dbFile: string, query?: string): Concept[] {
+  return knowledgeAddon().listConcepts(dbFile, query);
+}
+
+/** The concept of graph.db at `dbFile`, opened read-only, whose id or name is `idOrName`, or null: the Rust twin of getConcept. */
+export function getConceptNative(dbFile: string, idOrName: string): Concept | null {
+  return knowledgeAddon().getConcept(dbFile, idOrName);
 }

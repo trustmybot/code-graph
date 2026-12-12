@@ -146,7 +146,7 @@ fn is_test_path(path: &str) -> bool {
 }
 
 /// Whether the area's rule holds the file: `membersOf` on one file.
-fn holds(area: &Area, path: &str) -> bool {
+pub(crate) fn holds(area: &Area, path: &str) -> bool {
     let included = (area.builtin && is_test_path(path))
         || area
             .include
@@ -329,7 +329,7 @@ pub fn lane_of_symbol_areas(areas: &[String]) -> &'static str {
 }
 
 /// `layerFiles`: the paths of a layer's files, by path.
-fn layer_files(db: &Connection, layer: &str) -> rusqlite::Result<Vec<String>> {
+pub(crate) fn layer_files(db: &Connection, layer: &str) -> rusqlite::Result<Vec<String>> {
     db.prepare_cached("SELECT path FROM files WHERE layer = ? ORDER BY path")?
         .query_map(params![layer], |row| row.get(0))?
         .collect()
