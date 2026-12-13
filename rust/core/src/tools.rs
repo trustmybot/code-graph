@@ -684,12 +684,19 @@ pub fn pyrefly_supported(report: String) -> bool {
     pyrefly::supported_pyrefly(&report)
 }
 
-/// Pyrefly's answers for the calls, opened with the `pyrefly` at `program` and run as the build
-/// runs it: JSON text of `{ answers, readFrom }`, `readFrom` being the site-packages folders it
-/// read. The input is Go's: the repo's Python files, every other file of the commit it may read
-/// (its settings files), and the graph's nodes and calls. A failure is thrown with its message.
+/// Pyrefly's answers for the calls, opened with the `pyrefly` at `program` for the repo at
+/// `repo_dir` (the current folder when absent) with `search_path` as the PATH its environment is
+/// chosen by (none when absent), and run as the build runs it: JSON text of `{ answers, readFrom }`,
+/// `readFrom` being the site-packages folders it read. The input is Go's: the repo's Python files,
+/// every other file of the commit it may read (its settings files), and the graph's nodes and
+/// calls. A failure is thrown with its message.
 #[napi(js_name = "pyreflyAnswer")]
-pub fn pyrefly_answer(input: String, program: String) -> Result<String> {
+pub fn pyrefly_answer(
+    input: String,
+    program: String,
+    repo_dir: Option<String>,
+    search_path: Option<String>,
+) -> Result<String> {
     let input: GoInput = parse("input", &input)?;
     let found = tools::FoundCopy {
         whose: "user".to_string(),
@@ -697,8 +704,12 @@ pub fn pyrefly_answer(input: String, program: String) -> Result<String> {
         version: String::new(),
         note: None,
     };
-    let opened = match PYREFLY_TOOL.open(std::path::Path::new("."), &found, &CopyPlaces::default())
-    {
+    let places = CopyPlaces {
+        search_path: search_path.unwrap_or_default(),
+        ..CopyPlaces::default()
+    };
+    let repo_dir = repo_dir.unwrap_or_else(|| ".".to_string());
+    let opened = match PYREFLY_TOOL.open(std::path::Path::new(&repo_dir), &found, &places) {
         Opened::Tool(opened) => opened,
         Opened::Unavailable(why) => {
             return Ok(to_json(&serde_json::json!({ "unavailable": why })));
@@ -727,21 +738,31 @@ pub fn pyrefly_answer(input: String, program: String) -> Result<String> {
     }
 }
 
-/// What Pyrefly's answers rest on for the repo at `repo_dir`, the site-packages folders read and
-/// the `pyrefly` at `program`: JSON text of `{ packages }`.
+/// What Pyrefly's answers rest on for the repo at `repo_dir`, the site-packages folders read, the
+/// `pyrefly` at `program` and `search_path` as the PATH its environment is chosen by (none when
+/// absent): JSON text of `{ packages }`.
 #[napi(js_name = "pyreflyBuiltWith")]
-pub fn pyrefly_built_with(repo_dir: String, places: Vec<String>, program: String) -> String {
+pub fn pyrefly_built_with(
+    repo_dir: String,
+    places: Vec<String>,
+    program: String,
+    search_path: Option<String>,
+) -> String {
     let found = tools::FoundCopy {
         whose: "user".to_string(),
         path: program,
         version: String::new(),
         note: None,
     };
+    let copy_places = CopyPlaces {
+        search_path: search_path.unwrap_or_default(),
+        ..CopyPlaces::default()
+    };
     to_json(&PYREFLY_TOOL.built_with(
         std::path::Path::new(&repo_dir),
         &places,
         &found,
-        &CopyPlaces::default(),
+        &copy_places,
     ))
 }
 

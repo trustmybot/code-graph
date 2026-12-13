@@ -10,8 +10,8 @@ import { nativeAddonPath } from "../../../src/native/index.ts";
 
 type PyreflyAddon = {
   pyreflySupported(report: string): boolean;
-  pyreflyAnswer(input: string, program: string): string;
-  pyreflyBuiltWith(repoDir: string, places: string[], program: string): string;
+  pyreflyAnswer(input: string, program: string, repoDir?: string, searchPath?: string): string;
+  pyreflyBuiltWith(repoDir: string, places: string[], program: string, searchPath?: string): string;
 };
 
 const addon = (): PyreflyAddon => createRequire(import.meta.url)(nativeAddonPath()) as PyreflyAddon;
@@ -56,7 +56,8 @@ export function pyreflyLanguageTool(options: { userPlaces?: boolean } = {}): Lan
       programInstalls: false,
     },
     reads: settings,
-    open: (_repoDir, found) => ({
+    // The environment is chosen for the repo by the PATH of the places, as the Rust build chooses it.
+    open: (repoDir, found, _loadParsers, copyPlaces) => ({
       answer: (input, _note, readFrom) => {
         const files = [...input.files];
         const reads: Record<string, string> = {};
@@ -69,7 +70,7 @@ export function pyreflyLanguageTool(options: { userPlaces?: boolean } = {}): Lan
             if (text !== undefined) reads[rel] = text;
           }
         }
-        const out = JSON.parse(addon().pyreflyAnswer(JSON.stringify({ files, reads, nodes: input.nodes, calls: input.calls }), found.path)) as
+        const out = JSON.parse(addon().pyreflyAnswer(JSON.stringify({ files, reads, nodes: input.nodes, calls: input.calls }), found.path, repoDir, copyPlaces?.searchPath ?? "")) as
           | { answers: ToolAnswer[]; readFrom: string[] }
           | { unavailable: string };
         if ("unavailable" in out) return out;
@@ -77,6 +78,6 @@ export function pyreflyLanguageTool(options: { userPlaces?: boolean } = {}): Lan
         return out.answers;
       },
     }),
-    builtWith: (repoDir, places, found) => JSON.parse(addon().pyreflyBuiltWith(repoDir, [...places], found.path)) as { packages: string },
+    builtWith: (repoDir, places, found, copyPlaces) => JSON.parse(addon().pyreflyBuiltWith(repoDir, [...places], found.path, copyPlaces?.searchPath ?? "")) as { packages: string },
   };
 }
