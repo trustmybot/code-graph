@@ -11,12 +11,11 @@ import type { UnresolvedCalls, UnresolvedOptions } from "../audits/unresolved.ts
 import type { ImpactAnswer, PathAnswer, TestsForAnswer } from "../impact.ts";
 import type { LanguageCount } from "../knowledge/index.ts";
 import type { Hit, lookupSymbol, MapResult, NearName, ScopeResult } from "../lookups.ts";
-import type { statsOf } from "../read/index.ts";
+import type { statsLines, statsOf } from "../read/index.ts";
 import type { Area, Concept } from "../knowledge/index.ts";
 import type * as format from "../cli/format.ts";
 import { TOOL_ANSWER_CAP } from "../mcp/answer-cap.ts";
 import type { notReadLines, notReadSummary } from "../not-read.ts";
-import type { statsLines } from "../read/stats.ts";
 
 /** The areas a search looks in (`area`, with the areas nested in it) and leaves out (`skip`), as tmb's tools give them. */
 export type AreaOptions = { area?: string; skip?: string[] };
