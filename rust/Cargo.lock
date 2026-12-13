@@ -190,10 +190,13 @@ dependencies = [
  "base64",
  "code-graph-extract",
  "flate2",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2",
+ "tree-sitter",
+ "tree-sitter-rust",
 ]
 
 [[package]]

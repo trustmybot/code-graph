@@ -1,7 +1,8 @@
 //! The shared tool layer of type-based resolution (docs/RUST_MIGRATION.md, "Step 3: the build, by
 //! type"): the Rust twin of src/tooling (the find order, installs and the tools report) and of the
 //! tool contract in src/languages/contract.ts, with Java's adapter (src/languages/java/tool.ts),
-//! Go's (src/languages/go/tool.ts) and C and C++'s (src/languages/c/clangd.ts).
+//! Go's (src/languages/go/tool.ts), C and C++'s (src/languages/c/clangd.ts) and Rust's
+//! (src/languages/rust/tool.ts).
 //! Each half finds the same copy, keeps a tool under the same folder of the same tools folder and
 //! gives the same answers, so a graph built by either can be read by the other.
 pub mod clangd;
@@ -14,6 +15,7 @@ pub mod js_json;
 pub mod kit;
 pub mod lsp;
 pub mod report;
+pub mod rust;
 pub mod spawn;
 pub mod tar;
 pub mod zip;

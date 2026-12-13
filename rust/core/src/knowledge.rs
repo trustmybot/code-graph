@@ -43,14 +43,16 @@ fn in_transaction(
     transaction.commit().map_err(failure)
 }
 
+/// A reader of a commit's files by path.
+type FileReader = Box<dyn FnMut(&str) -> std::result::Result<Option<String>, String>>;
+
 /// The build's `commit_reader` over a tree listed when the first file is asked for, as `readerAt`
 /// reads it: a re-check that reads no file never lists the tree.
 fn lazy_commit_reader(
     repo_dir: String,
     commit: String,
 ) -> impl FnMut(&str) -> std::result::Result<Option<String>, String> {
-    let mut reader: Option<Box<dyn FnMut(&str) -> std::result::Result<Option<String>, String>>> =
-        None;
+    let mut reader: Option<FileReader> = None;
     move |path| {
         if reader.is_none() {
             let entries: Vec<TreeEntry> = list_tree(&repo_dir, &commit)?;

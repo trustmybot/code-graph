@@ -1,7 +1,8 @@
-//! The shared tool layer and the Java, Go and C/C++ adapters through the addon
+//! The shared tool layer and the Java, Go, C/C++ and Rust adapters through the addon
 //! (docs/RUST_MIGRATION.md, "Step 3: the build, by type"): code-graph-tools' find order, installs,
-//! tools report, javac, Go's type checker and clangd, for the parity tests to set beside
-//! src/tooling, src/languages/java/tool.ts, src/languages/go/tool.ts and src/languages/c/clangd.ts. Inputs and answers cross as JSON
+//! tools report, javac, Go's type checker, clangd and rust-analyzer, for the parity tests to set
+//! beside src/tooling, src/languages/java/tool.ts, src/languages/go/tool.ts,
+//! src/languages/c/clangd.ts and src/languages/rust/tool.ts. Inputs and answers cross as JSON
 //! text. A tool's facts hold functions, so a test names a tool the crate has (`{"tool":"javac"}`)
 //! or describes one: a program whose report is its standard output, trimmed, supported from the
 //! first version number it prints at or above `lowestVersion`; or a library.
@@ -15,6 +16,7 @@ use code_graph_tools::{
     go::{self, GO_TYPE_CHECKER},
     java::{self, JAVAC_TOOL},
     kit,
+    rust::{self as rust_tool, RUST_ANALYZER_TOOL},
 };
 use napi::bindgen_prelude::{Buffer, Error, Result, Status};
 use napi_derive::napi;
@@ -85,6 +87,7 @@ enum CopyOf {
     Javac,
     Go,
     Clangd,
+    RustAnalyzer,
     Owned(Box<ToolCopy>),
 }
 
@@ -94,6 +97,7 @@ impl CopyOf {
             CopyOf::Javac => JAVAC_TOOL.copy(),
             CopyOf::Go => GO_TYPE_CHECKER.copy(),
             CopyOf::Clangd => CLANGD_TOOL.copy(),
+            CopyOf::RustAnalyzer => RUST_ANALYZER_TOOL.copy(),
             CopyOf::Owned(copy) => copy,
         }
     }
@@ -104,6 +108,7 @@ fn copy_of(text: &str) -> Result<CopyOf> {
         DescribedCopy::Named { tool } if tool == JAVAC_TOOL.name() => CopyOf::Javac,
         DescribedCopy::Named { tool } if tool == GO_TYPE_CHECKER.name() => CopyOf::Go,
         DescribedCopy::Named { tool } if tool == CLANGD_TOOL.name() => CopyOf::Clangd,
+        DescribedCopy::Named { tool } if tool == RUST_ANALYZER_TOOL.name() => CopyOf::RustAnalyzer,
         DescribedCopy::Named { tool } => {
             return Err(Error::new(
                 Status::InvalidArg,
@@ -155,10 +160,9 @@ fn copy_of(text: &str) -> Result<CopyOf> {
     })
 }
 
-/// The tools the Rust half has, by language: javac for Java, Go's type checker for Go and clangd
-/// for C and C++; a
-/// settings format waits on no tool; every other language has none here yet (its adapter is a later
-/// task).
+/// The tools the Rust half has, by language: javac for Java, Go's type checker for Go, clangd for C
+/// and C++ and rust-analyzer for Rust; a settings format waits on no tool; every other language has
+/// none here yet (its adapter is a later task).
 fn ported_tool_of(language: &str) -> ToolOf {
     if language == "java" {
         ToolOf::Tool(&*JAVAC_TOOL)
@@ -166,6 +170,8 @@ fn ported_tool_of(language: &str) -> ToolOf {
         ToolOf::Tool(&*GO_TYPE_CHECKER)
     } else if language == "c" || language == "cpp" {
         ToolOf::Tool(&*CLANGD_TOOL)
+    } else if language == "rust" {
+        ToolOf::Tool(&*RUST_ANALYZER_TOOL)
     } else if FORMATS.contains(&language) {
         ToolOf::KeysOnly
     } else {
@@ -568,6 +574,93 @@ pub fn clangd_built_with(repo_dir: String, places: Vec<String>) -> String {
         &found,
         &CopyPlaces::default(),
     ))
+}
+
+/// Whether a `rust-analyzer --version` report is one code-graph supports, as `supportedRustAnalyzer` answers.
+#[napi(js_name = "rustSupported")]
+pub fn rust_supported(report: String) -> bool {
+    rust_tool::supported_rust_analyzer(&report)
+}
+
+/// What rust-analyzer is given: the repo's Rust files, the settings files the build hands it, the
+/// other files of the commit it may read, and the graph's nodes and calls.
+#[derive(Deserialize)]
+struct RustInput {
+    files: Vec<(String, String)>,
+    #[serde(default)]
+    configs: Vec<(String, String)>,
+    #[serde(default)]
+    commit: Vec<(String, String)>,
+    nodes: Vec<ToolNode>,
+    calls: Vec<ToolCall>,
+}
+
+/// What the build hears from a tool beside its answers.
+#[derive(Default)]
+struct HeardSink {
+    notes: Vec<String>,
+    read_from: Vec<String>,
+}
+
+impl tools::ToolSink for HeardSink {
+    fn note(&mut self, text: &str) {
+        self.notes.push(text.to_string());
+    }
+    fn read_from(&mut self, places: &[String]) {
+        self.read_from.extend(places.iter().cloned());
+    }
+}
+
+/// An environment as JSON text of its variables: the one the caller's TypeScript half spawns with,
+/// which the process's own may not be.
+fn env_of(env: &str) -> Result<rust_tool::Env> {
+    parse("env", env)
+}
+
+/// rust-analyzer's answers for the calls, opened with the program at `program` and run as the
+/// build runs it, in the environment `env`: JSON text of `{ answers, notes, readFrom }`, the notes
+/// and places the tool tells the build. A failure is thrown with the TypeScript error's message.
+#[napi(js_name = "rustAnswer")]
+pub fn rust_answer(input: String, program: String, env: String) -> Result<String> {
+    let input: RustInput = parse("input", &input)?;
+    let opened = rust_tool::OpenedRustAnalyzer {
+        program,
+        env: env_of(&env)?,
+    };
+    let commit = input.commit;
+    let read = |path: &str| {
+        commit
+            .iter()
+            .find(|(file, _)| file == path)
+            .map(|(_, text)| text.clone())
+    };
+    let tool_input = ToolInput {
+        files: input.files,
+        configs: input.configs,
+        read: &read,
+        nodes: input.nodes,
+        calls: input.calls,
+        fields: None,
+        accesses: None,
+    };
+    let mut heard = HeardSink::default();
+    match tools::OpenedTool::answer(&opened, &tool_input, &mut heard)
+        .map_err(|message| Error::new(Status::GenericFailure, message))?
+    {
+        Answered::Answers(answers) => Ok(to_json(&serde_json::json!({
+            "answers": answers,
+            "notes": heard.notes,
+            "readFrom": heard.read_from,
+        }))),
+        Answered::Unavailable(why) => Ok(to_json(&serde_json::json!({ "unavailable": why }))),
+    }
+}
+
+/// What rust-analyzer's answers rest on, for the places it read, in the environment `env`, as
+/// `builtWith` answers: its packages text.
+#[napi(js_name = "rustBuiltWith")]
+pub fn rust_built_with(places: Vec<String>, env: String) -> Result<String> {
+    Ok(rust_tool::built_with_in(&env_of(&env)?, &places).packages)
 }
 
 #[cfg(test)]
