@@ -22,6 +22,31 @@ import { TOOL_ANSWER_CAP } from "./constants.ts";
 import type { notReadLines, notReadSummary } from "../types.ts";
 import { platformPackage, platformTarget, type PlatformTarget } from "./platform.ts";
 
+/**
+ * The graph a twin reads or writes: the addon's own connection a graph database handle holds
+ * (src/native/graph-database.ts), on which the twin runs inside whatever transaction the handle
+ * holds, or the path of a graph file, which the addon opens itself.
+ */
+export type GraphArg = string | NativeGraphConnection;
+
+/** A value bound to a statement's parameter, as the addon takes it. */
+export type NativeParam = number | string | Uint8Array | bigint | null;
+
+/** A value of a row, as the addon answers it. */
+export type NativeCell = number | string | Uint8Array | null;
+
+/** The addon's connection to one graph file (rust/core/src/handle.rs), which a `GraphDatabase` wraps. */
+export type NativeGraphConnection = {
+  readonly filename: string;
+  readonly inTransaction: boolean;
+  readonly isOpen: boolean;
+  exec(sql: string): { changes: number; lastInsertRowid: number };
+  run(sql: string, params: NativeParam[]): { changes: number; lastInsertRowid: number };
+  query(sql: string, params: NativeParam[], first?: boolean): { columns: string[]; rows: NativeCell[][] };
+  shape(sql: string): { parameters: (string | null)[]; columns: string[]; readonly: boolean };
+  close(): void;
+};
+
 /** The areas a search looks in (`area`, with the areas nested in it) and leaves out (`skip`), as tmb's tools give them. */
 export type AreaOptions = { area?: string; skip?: string[] };
 
@@ -44,18 +69,18 @@ export type Stats = ReturnType<typeof statsOf>;
 export type DeadCodeNativeOptions = Omit<DeadCodeOptions, "filter"> & AreaOptions;
 
 type NativeAddon = {
-  languageCounts(dbFile: string, layer: string): LanguageCount[];
-  stats(dbFile: string, layer: string): Stats;
-  find(dbFile: string, layer: string, query: string, k?: number, areas?: AreaOptions): Hit[];
-  nearestNames(dbFile: string, layer: string, query: string, areas?: AreaOptions): NearName[];
-  lookupSymbol(dbFile: string, layer: string, name: string, path?: string): SymbolLookup;
-  projectMap(dbFile: string, layer: string, options: MapOptions): MapResult;
-  scope(dbFile: string, layer: string, options: ScopeOptions): ScopeResult;
-  impact(dbFile: string, layer: string, name: string, options?: ImpactOptions): ImpactAnswer;
-  testsFor(dbFile: string, layer: string, names: string[]): TestsForAnswer;
-  callPaths(dbFile: string, layer: string, from: string, to: string, maxDepth?: number): PathAnswer;
-  unresolvedCalls(dbFile: string, layer: string, options?: UnresolvedOptions): UnresolvedCalls;
-  deadCode(dbFile: string, layer: string, options?: DeadCodeNativeOptions): DeadCodeAnswer;
+  languageCounts(db: GraphArg, layer: string): LanguageCount[];
+  stats(db: GraphArg, layer: string): Stats;
+  find(db: GraphArg, layer: string, query: string, k?: number, areas?: AreaOptions): Hit[];
+  nearestNames(db: GraphArg, layer: string, query: string, areas?: AreaOptions): NearName[];
+  lookupSymbol(db: GraphArg, layer: string, name: string, path?: string): SymbolLookup;
+  projectMap(db: GraphArg, layer: string, options: MapOptions): MapResult;
+  scope(db: GraphArg, layer: string, options: ScopeOptions): ScopeResult;
+  impact(db: GraphArg, layer: string, name: string, options?: ImpactOptions): ImpactAnswer;
+  testsFor(db: GraphArg, layer: string, names: string[]): TestsForAnswer;
+  callPaths(db: GraphArg, layer: string, from: string, to: string, maxDepth?: number): PathAnswer;
+  unresolvedCalls(db: GraphArg, layer: string, options?: UnresolvedOptions): UnresolvedCalls;
+  deadCode(db: GraphArg, layer: string, options?: DeadCodeNativeOptions): DeadCodeAnswer;
 };
 
 /** This module's folder: src/native, or the folder the package's bundle lies in. */
@@ -151,87 +176,87 @@ export function nativeAddon(): Record<string, (...args: never[]) => unknown> {
   return loadAddon() as unknown as Record<string, (...args: never[]) => unknown>;
 }
 
-/** The layer's files per language from graph.db at `dbFile`, opened read-only: the Rust twin of languageCounts. */
-export function languageCountsNative(dbFile: string, layer: string): LanguageCount[] {
-  return loadAddon().languageCounts(dbFile, layer);
+/** The layer's files per language from the graph `db`, opened read-only: the Rust twin of languageCounts. */
+export function languageCountsNative(db: GraphArg, layer: string): LanguageCount[] {
+  return loadAddon().languageCounts(db, layer);
 }
 
 /**
- * What `layer` of graph.db at `dbFile` holds, opened read-only: the Rust twin of statsOf. A layer the
+ * What `layer` of the graph `db` holds, opened read-only: the Rust twin of statsOf. A layer the
  * graph lacks and a graph of another schema throw in the words of the TypeScript read.
  */
-export function statsNative(dbFile: string, layer: string): Stats {
-  return loadAddon().stats(dbFile, layer);
+export function statsNative(db: GraphArg, layer: string): Stats {
+  return loadAddon().stats(db, layer);
 }
 
 /**
- * Where `query` lives in `layer` of graph.db at `dbFile`, opened read-only: the Rust twin of `find`
+ * Where `query` lives in `layer` of the graph `db`, opened read-only: the Rust twin of `find`
  * with the filter areaFilter and symbolAreaFilter build from `areas`, none when it is absent.
  * `k` (10 when absent) is clamped to 1..FIND_MAX and must be a whole number; an area the graph
  * lacks throws in the words of UnknownAreaError.
  */
-export function findNative(dbFile: string, layer: string, query: string, k?: number, areas?: AreaOptions): Hit[] {
-  return loadAddon().find(dbFile, layer, query, k, areas);
+export function findNative(db: GraphArg, layer: string, query: string, k?: number, areas?: AreaOptions): Hit[] {
+  return loadAddon().find(db, layer, query, k, areas);
 }
 
 /**
  * Up to five symbols of `layer` whose names are nearest `query`: the Rust twin of `nearestNames`
  * with the filter of `areas`, none when it is absent; an area the graph lacks throws as findNative does.
  */
-export function nearestNamesNative(dbFile: string, layer: string, query: string, areas?: AreaOptions): NearName[] {
-  return loadAddon().nearestNames(dbFile, layer, query, areas);
+export function nearestNamesNative(db: GraphArg, layer: string, query: string, areas?: AreaOptions): NearName[] {
+  return loadAddon().nearestNames(db, layer, query, areas);
 }
 
 /**
  * Cards for every symbol of `layer` named `name` (or the file at that path), at most ten, from graph.db
- * at `dbFile` opened read-only: the Rust twin of `lookupSymbol`. With none, the calls to that name as
+ * `db` opened read-only: the Rust twin of `lookupSymbol`. With none, the calls to that name as
  * `callsTo`, else the nearest names as `nearest`; a graph of another schema throws as statsNative does.
  */
-export function lookupSymbolNative(dbFile: string, layer: string, name: string, path?: string): SymbolLookup {
-  return loadAddon().lookupSymbol(dbFile, layer, name, path);
+export function lookupSymbolNative(db: GraphArg, layer: string, name: string, path?: string): SymbolLookup {
+  return loadAddon().lookupSymbol(db, layer, name, path);
 }
 
 /**
  * The dirs and files of `layer` under `options.path`, `options.depth` levels deep, from graph.db at
- * `dbFile` opened read-only: the Rust twin of `projectMap`, cut at MAP_MAX_NODES as it cuts.
+ * `db` opened read-only: the Rust twin of `projectMap`, cut at MAP_MAX_NODES as it cuts.
  */
-export function projectMapNative(dbFile: string, layer: string, options: MapOptions = {}): MapResult {
-  return loadAddon().projectMap(dbFile, layer, options);
+export function projectMapNative(db: GraphArg, layer: string, options: MapOptions = {}): MapResult {
+  return loadAddon().projectMap(db, layer, options);
 }
 
 /**
- * The files in scope for a task in `layer` of graph.db at `dbFile`, opened read-only: the Rust twin of
+ * The files in scope for a task in `layer` of the graph `db`, opened read-only: the Rust twin of
  * `scope` with the filter src/mcp/tools.ts builds from `area` and `skip`, none when neither is given.
  * An area the graph lacks throws as findNative does; `k` must be a whole number.
  */
-export function scopeNative(dbFile: string, layer: string, options: ScopeOptions): ScopeResult {
-  return loadAddon().scope(dbFile, layer, options);
+export function scopeNative(db: GraphArg, layer: string, options: ScopeOptions): ScopeResult {
+  return loadAddon().scope(db, layer, options);
 }
 
 /**
- * The callers of the symbol `name` in `layer` of graph.db at `dbFile`, opened read-only, at every depth,
+ * The callers of the symbol `name` in `layer` of the graph `db`, opened read-only, at every depth,
  * a page of them by `offset` and `limit`, and the tests that cover it: the Rust twin of `impact`. With
  * `may`, the callers reached only through may edges come apart; a name that resolves to no single
  * symbol answers its miss.
  */
-export function impactNative(dbFile: string, layer: string, name: string, options: ImpactOptions = {}): ImpactAnswer {
-  return loadAddon().impact(dbFile, layer, name, options);
+export function impactNative(db: GraphArg, layer: string, name: string, options: ImpactOptions = {}): ImpactAnswer {
+  return loadAddon().impact(db, layer, name, options);
 }
 
 /**
- * The tests to run for a change to the symbols `names` in `layer` of graph.db at `dbFile`, opened
+ * The tests to run for a change to the symbols `names` in `layer` of the graph `db`, opened
  * read-only: the Rust twin of `testsFor`, the names that resolve to no single symbol as misses.
  */
-export function testsForNative(dbFile: string, layer: string, names: readonly string[]): TestsForAnswer {
-  return loadAddon().testsFor(dbFile, layer, [...names]);
+export function testsForNative(db: GraphArg, layer: string, names: readonly string[]): TestsForAnswer {
+  return loadAddon().testsFor(db, layer, [...names]);
 }
 
 /**
- * The call paths in `layer` of graph.db at `dbFile`, opened read-only, from `from` to `to`, shortest
+ * The call paths in `layer` of the graph `db`, opened read-only, from `from` to `to`, shortest
  * first, at most `maxDepth` calls long (PATH_MAX_DEPTH when absent): the Rust twin of `callPaths`.
  */
-export function callPathsNative(dbFile: string, layer: string, from: string, to: string, maxDepth?: number): PathAnswer {
-  return loadAddon().callPaths(dbFile, layer, from, to, maxDepth);
+export function callPathsNative(db: GraphArg, layer: string, from: string, to: string, maxDepth?: number): PathAnswer {
+  return loadAddon().callPaths(db, layer, from, to, maxDepth);
 }
 
 /** What `unplacedFiles` answers: how many files of a layer are in no area, and the first of them. */
@@ -239,91 +264,91 @@ export type UnplacedFiles = { count: number; files: string[] };
 
 /** The addon's lookups of code_graph_area_list and code_graph_concept_list. */
 type KnowledgeAddon = {
-  listAreas(dbFile: string): Area[];
-  unplacedFiles(dbFile: string, layer: string, limit?: number): UnplacedFiles;
-  listConcepts(dbFile: string, query?: string): Concept[];
-  getConcept(dbFile: string, idOrName: string): Concept | null;
+  listAreas(db: GraphArg): Area[];
+  unplacedFiles(db: GraphArg, layer: string, limit?: number): UnplacedFiles;
+  listConcepts(db: GraphArg, query?: string): Concept[];
+  getConcept(db: GraphArg, idOrName: string): Concept | null;
 };
 
 function knowledgeAddon(): KnowledgeAddon {
   return loadAddon() as NativeAddon & KnowledgeAddon;
 }
 
-/** Every area of graph.db at `dbFile`, opened read-only, the built-in one first, then by name: the Rust twin of listAreas. */
-export function listAreasNative(dbFile: string): Area[] {
-  return knowledgeAddon().listAreas(dbFile);
+/** Every area of the graph `db`, opened read-only, the built-in one first, then by name: the Rust twin of listAreas. */
+export function listAreasNative(db: GraphArg): Area[] {
+  return knowledgeAddon().listAreas(db);
 }
 
 /**
- * The files of `layer` of graph.db at `dbFile`, opened read-only, that no area holds by pattern or
+ * The files of `layer` of the graph `db`, opened read-only, that no area holds by pattern or
  * placement, and how many there are, at most `limit` listed (50 when absent): the Rust twin of unplacedFiles.
  */
-export function unplacedFilesNative(dbFile: string, layer: string, limit?: number): UnplacedFiles {
-  return knowledgeAddon().unplacedFiles(dbFile, layer, limit);
+export function unplacedFilesNative(db: GraphArg, layer: string, limit?: number): UnplacedFiles {
+  return knowledgeAddon().unplacedFiles(db, layer, limit);
 }
 
-/** Every concept of graph.db at `dbFile`, opened read-only, or those holding each word of `query`, broken ones first: the Rust twin of listConcepts. */
-export function listConceptsNative(dbFile: string, query?: string): Concept[] {
-  return knowledgeAddon().listConcepts(dbFile, query);
+/** Every concept of the graph `db`, opened read-only, or those holding each word of `query`, broken ones first: the Rust twin of listConcepts. */
+export function listConceptsNative(db: GraphArg, query?: string): Concept[] {
+  return knowledgeAddon().listConcepts(db, query);
 }
 
-/** The concept of graph.db at `dbFile`, opened read-only, whose id or name is `idOrName`, or null: the Rust twin of getConcept. */
-export function getConceptNative(dbFile: string, idOrName: string): Concept | null {
-  return knowledgeAddon().getConcept(dbFile, idOrName);
+/** The concept of the graph `db`, opened read-only, whose id or name is `idOrName`, or null: the Rust twin of getConcept. */
+export function getConceptNative(db: GraphArg, idOrName: string): Concept | null {
+  return knowledgeAddon().getConcept(db, idOrName);
 }
 
 // The audits' lookups: their addon methods are typed here, apart from NativeAddon, so lookups added
 // beside them merge without touching the same lines.
 type AuditsAddon = {
-  duplicates(dbFile: string, layer: string, options?: import("../types.ts").DuplicatesOptions): import("../types.ts").DuplicatesResult;
-  areaEdges(dbFile: string, layer: string, options?: import("../types.ts").AreaEdgesOptions): import("../types.ts").AreaEdges;
+  duplicates(db: GraphArg, layer: string, options?: import("../types.ts").DuplicatesOptions): import("../types.ts").DuplicatesResult;
+  areaEdges(db: GraphArg, layer: string, options?: import("../types.ts").AreaEdgesOptions): import("../types.ts").AreaEdges;
 };
 
 const auditsAddon = (): NativeAddon & AuditsAddon => loadAddon() as NativeAddon & AuditsAddon;
 
 /**
- * Groups of named symbols in `layer` of graph.db at `dbFile`, opened read-only, that look like copies:
+ * Groups of named symbols in `layer` of the graph `db`, opened read-only, that look like copies:
  * the Rust twin of `duplicates`. An unknown kind or area throws in the words of UnknownKindError and
  * UnknownAreaError.
  */
 export function duplicatesNative(
-  dbFile: string,
+  db: GraphArg,
   layer: string,
   options: import("../types.ts").DuplicatesOptions = {},
 ): import("../types.ts").DuplicatesResult {
-  return auditsAddon().duplicates(dbFile, layer, options);
+  return auditsAddon().duplicates(db, layer, options);
 }
 
 /**
- * The resolved calls and imports in `layer` of graph.db at `dbFile`, opened read-only, from one area
+ * The resolved calls and imports in `layer` of the graph `db`, opened read-only, from one area
  * into another: the Rust twin of `areaEdges`. An unknown area throws in the words of UnknownAreaError,
  * a limit or offset out of range in the words of its RangeError.
  */
 export function areaEdgesNative(
-  dbFile: string,
+  db: GraphArg,
   layer: string,
   options: import("../types.ts").AreaEdgesOptions = {},
 ): import("../types.ts").AreaEdges {
-  return auditsAddon().areaEdges(dbFile, layer, options);
+  return auditsAddon().areaEdges(db, layer, options);
 }
 
 /**
- * The unresolved calls of `layer` of graph.db at `dbFile`, opened read-only, grouped by reason or
+ * The unresolved calls of `layer` of the graph `db`, opened read-only, grouped by reason or
  * called name and paged: the Rust twin of `unresolvedCalls`. An unknown reason throws in the words
  * of UnknownReasonError, then an unknown area in those of UnknownAreaError.
  */
-export function unresolvedCallsNative(dbFile: string, layer: string, options: UnresolvedOptions = {}): UnresolvedCalls {
-  return loadAddon().unresolvedCalls(dbFile, layer, options);
+export function unresolvedCallsNative(db: GraphArg, layer: string, options: UnresolvedOptions = {}): UnresolvedCalls {
+  return loadAddon().unresolvedCalls(db, layer, options);
 }
 
 /**
- * The dead code of `layer` of graph.db at `dbFile`, opened read-only: the Rust twin of `deadCode` with
+ * The dead code of `layer` of the graph `db`, opened read-only: the Rust twin of `deadCode` with
  * the filter code_graph_dead builds from `area` and `skip`, none when neither is given. An unknown
  * area throws in the words of UnknownAreaError, then a layer built by an older extractor in those of
  * OlderExtractorError.
  */
-export function deadCodeNative(dbFile: string, layer: string, options: DeadCodeNativeOptions = {}): DeadCodeAnswer {
-  return loadAddon().deadCode(dbFile, layer, options);
+export function deadCodeNative(db: GraphArg, layer: string, options: DeadCodeNativeOptions = {}): DeadCodeAnswer {
+  return loadAddon().deadCode(db, layer, options);
 }
 
 type SettingsAddon = { extractSettings(language: string, path: string, text: string): string };
@@ -465,17 +490,17 @@ export function extractSqlNative(path: string, text: string): import("../languag
 
 // The knowledge writes and reads of the planner's tools (docs/RUST_MIGRATION.md, "Step 4: the rest,
 // and the switch"): the addon takes the actor and input as JSON text and answers JSON text, so each
-// wrapper stringifies and parses, and a write runs in one transaction on graph.db at `dbFile`.
+// wrapper stringifies and parses, and a write runs in one transaction on the graph `db`.
 type KnowledgeWritesAddon = {
-  upsertArea(dbFile: string, actor: string, input: string, commit: string): string;
-  removeArea(dbFile: string, name: string): string;
-  areasOf(dbFile: string, paths: string[]): string;
-  mainAreasOfPaths(dbFile: string, paths: string[]): string[];
-  areaFlags(dbFile: string, layer: string): string;
-  listDatabases(dbFile: string): string;
-  getDatabase(dbFile: string, idOrName: string): string;
-  upsertDatabase(dbFile: string, actor: string, input: string): string;
-  removeDatabase(dbFile: string, name: string): string;
+  upsertArea(db: GraphArg, actor: string, input: string, commit: string): string;
+  removeArea(db: GraphArg, name: string): string;
+  areasOf(db: GraphArg, paths: string[]): string;
+  mainAreasOfPaths(db: GraphArg, paths: string[]): string[];
+  areaFlags(db: GraphArg, layer: string): string;
+  listDatabases(db: GraphArg): string;
+  getDatabase(db: GraphArg, idOrName: string): string;
+  upsertDatabase(db: GraphArg, actor: string, input: string): string;
+  removeDatabase(db: GraphArg, name: string): string;
   parseAnchor(text: string): string;
   proseLines(markdown: string): string;
 };
@@ -486,49 +511,49 @@ function knowledgeWritesAddon(): KnowledgeWritesAddon {
   return loadAddon() as NativeAddon & KnowledgeWritesAddon;
 }
 
-/** Writes an area on graph.db at `dbFile`, replacing the one of the same name and its placements: the Rust twin of upsertArea. */
-export function upsertAreaNative(dbFile: string, actor: import("../types.ts").Actor, input: Parameters<Knowledge["upsertArea"]>[2], commit: string): ReturnType<Knowledge["upsertArea"]> {
-  return JSON.parse(knowledgeWritesAddon().upsertArea(dbFile, JSON.stringify(actor), JSON.stringify(input), commit));
+/** Writes an area on the graph `db`, replacing the one of the same name and its placements: the Rust twin of upsertArea. */
+export function upsertAreaNative(db: GraphArg, actor: import("../types.ts").Actor, input: Parameters<Knowledge["upsertArea"]>[2], commit: string): ReturnType<Knowledge["upsertArea"]> {
+  return JSON.parse(knowledgeWritesAddon().upsertArea(db, JSON.stringify(actor), JSON.stringify(input), commit));
 }
 
-/** Removes an area of graph.db at `dbFile` by id or name: the Rust twin of removeArea. */
-export function removeAreaNative(dbFile: string, name: string): ReturnType<Knowledge["removeArea"]> {
-  return JSON.parse(knowledgeWritesAddon().removeArea(dbFile, name));
+/** Removes an area of the graph `db` by id or name: the Rust twin of removeArea. */
+export function removeAreaNative(db: GraphArg, name: string): ReturnType<Knowledge["removeArea"]> {
+  return JSON.parse(knowledgeWritesAddon().removeArea(db, name));
 }
 
-/** The areas of each path of graph.db at `dbFile`, its main area first: the Rust twin of areasOf. */
-export function areasOfNative(dbFile: string, paths: readonly string[]): Map<string, string[]> {
-  return new Map(JSON.parse(knowledgeWritesAddon().areasOf(dbFile, [...paths])) as [string, string[]][]);
+/** The areas of each path of the graph `db`, its main area first: the Rust twin of areasOf. */
+export function areasOfNative(db: GraphArg, paths: readonly string[]): Map<string, string[]> {
+  return new Map(JSON.parse(knowledgeWritesAddon().areasOf(db, [...paths])) as [string, string[]][]);
 }
 
 /** The main area of each base-layer file at or under the paths, each once: the Rust twin of mainAreasOfPaths. */
-export function mainAreasOfPathsNative(dbFile: string, paths: readonly string[]): string[] {
-  return knowledgeWritesAddon().mainAreasOfPaths(dbFile, [...paths]);
+export function mainAreasOfPathsNative(db: GraphArg, paths: readonly string[]): string[] {
+  return knowledgeWritesAddon().mainAreasOfPaths(db, [...paths]);
 }
 
 /** How many files of `layer` are in no area, and the areas broken or for review: the Rust twin of areaFlags. */
-export function areaFlagsNative(dbFile: string, layer: string): ReturnType<Knowledge["areaFlags"]> {
-  return JSON.parse(knowledgeWritesAddon().areaFlags(dbFile, layer));
+export function areaFlagsNative(db: GraphArg, layer: string): ReturnType<Knowledge["areaFlags"]> {
+  return JSON.parse(knowledgeWritesAddon().areaFlags(db, layer));
 }
 
-/** The named databases of graph.db at `dbFile`, by name: the Rust twin of listDatabases. */
-export function listDatabasesNative(dbFile: string): ReturnType<Knowledge["listDatabases"]> {
-  return JSON.parse(knowledgeWritesAddon().listDatabases(dbFile));
+/** The named databases of the graph `db`, by name: the Rust twin of listDatabases. */
+export function listDatabasesNative(db: GraphArg): ReturnType<Knowledge["listDatabases"]> {
+  return JSON.parse(knowledgeWritesAddon().listDatabases(db));
 }
 
-/** The named database of graph.db at `dbFile` whose id or name is `idOrName`, or null: the Rust twin of getDatabase. */
-export function getDatabaseNative(dbFile: string, idOrName: string): ReturnType<Knowledge["getDatabase"]> {
-  return JSON.parse(knowledgeWritesAddon().getDatabase(dbFile, idOrName));
+/** The named database of the graph `db` whose id or name is `idOrName`, or null: the Rust twin of getDatabase. */
+export function getDatabaseNative(db: GraphArg, idOrName: string): ReturnType<Knowledge["getDatabase"]> {
+  return JSON.parse(knowledgeWritesAddon().getDatabase(db, idOrName));
 }
 
-/** Writes a named database on graph.db at `dbFile`, replacing the one of the same name: the Rust twin of upsertDatabase. */
-export function upsertDatabaseNative(dbFile: string, actor: import("../types.ts").Actor, input: Parameters<Knowledge["upsertDatabase"]>[2]): ReturnType<Knowledge["upsertDatabase"]> {
-  return JSON.parse(knowledgeWritesAddon().upsertDatabase(dbFile, JSON.stringify(actor), JSON.stringify(input)));
+/** Writes a named database on the graph `db`, replacing the one of the same name: the Rust twin of upsertDatabase. */
+export function upsertDatabaseNative(db: GraphArg, actor: import("../types.ts").Actor, input: Parameters<Knowledge["upsertDatabase"]>[2]): ReturnType<Knowledge["upsertDatabase"]> {
+  return JSON.parse(knowledgeWritesAddon().upsertDatabase(db, JSON.stringify(actor), JSON.stringify(input)));
 }
 
-/** Removes a named database of graph.db at `dbFile` by name or id: the Rust twin of removeDatabase. */
-export function removeDatabaseNative(dbFile: string, name: string): ReturnType<Knowledge["removeDatabase"]> {
-  return JSON.parse(knowledgeWritesAddon().removeDatabase(dbFile, name));
+/** Removes a named database of the graph `db` by name or id: the Rust twin of removeDatabase. */
+export function removeDatabaseNative(db: GraphArg, name: string): ReturnType<Knowledge["removeDatabase"]> {
+  return JSON.parse(knowledgeWritesAddon().removeDatabase(db, name));
 }
 
 /** `path` or `path#QualifiedName`, both trimmed: the Rust twin of parseAnchor. */
@@ -541,15 +566,15 @@ export function proseLinesNative(markdown: string): ReturnType<Knowledge["proseL
   return JSON.parse(knowledgeWritesAddon().proseLines(markdown));
 }
 
-/** Writes a concept on graph.db at `dbFile` when its anchors and design page are found at `at`: the Rust twin of upsertConcept. */
-export function upsertConceptNative(dbFile: string, actor: import("../types.ts").Actor, input: Parameters<Knowledge["upsertConcept"]>[2], at: { repoDir: string; commit: string }): ReturnType<Knowledge["upsertConcept"]> {
-  return JSON.parse((loadAddon() as unknown as { upsertConcept(dbFile: string, actor: string, input: string, repoDir: string, commit: string): string }).upsertConcept(dbFile, JSON.stringify(actor), JSON.stringify(input), at.repoDir, at.commit));
+/** Writes a concept on the graph `db` when its anchors and design page are found at `at`: the Rust twin of upsertConcept. */
+export function upsertConceptNative(db: GraphArg, actor: import("../types.ts").Actor, input: Parameters<Knowledge["upsertConcept"]>[2], at: { repoDir: string; commit: string }): ReturnType<Knowledge["upsertConcept"]> {
+  return JSON.parse((loadAddon() as unknown as { upsertConcept(db: GraphArg, actor: string, input: string, repoDir: string, commit: string): string }).upsertConcept(db, JSON.stringify(actor), JSON.stringify(input), at.repoDir, at.commit));
 }
 
 type LanesAddon = {
   laneOf(path: string): import("../types.ts").Lane;
-  areasOfSymbols(dbFile: string, layer: string, symbols: string): string[][];
-  lanesOfSymbols(dbFile: string, layer: string, symbols: string): import("../types.ts").Lane[];
+  areasOfSymbols(db: GraphArg, layer: string, symbols: string): string[][];
+  lanesOfSymbols(db: GraphArg, layer: string, symbols: string): import("../types.ts").Lane[];
 };
 
 const lanesAddon = (): LanesAddon => loadAddon() as unknown as LanesAddon;
@@ -559,27 +584,27 @@ export function laneOfNative(path: string): import("../types.ts").Lane {
   return lanesAddon().laneOf(path);
 }
 
-/** The areas of each symbol of `layer` of graph.db at `dbFile`, in the order given, its main area first: the Rust twin of areasOfSymbols. */
-export function areasOfSymbolsNative(dbFile: string, layer: string, symbols: readonly import("../types.ts").Placement[]): string[][] {
-  return lanesAddon().areasOfSymbols(dbFile, layer, JSON.stringify(symbols));
+/** The areas of each symbol of `layer` of the graph `db`, in the order given, its main area first: the Rust twin of areasOfSymbols. */
+export function areasOfSymbolsNative(db: GraphArg, layer: string, symbols: readonly import("../types.ts").Placement[]): string[][] {
+  return lanesAddon().areasOfSymbols(db, layer, JSON.stringify(symbols));
 }
 
-/** The lane of each symbol of `layer` of graph.db at `dbFile`, in the order given: the Rust twin of lanesOfSymbols. */
-export function lanesOfSymbolsNative(dbFile: string, layer: string, symbols: readonly import("../types.ts").Placement[]): import("../types.ts").Lane[] {
-  return lanesAddon().lanesOfSymbols(dbFile, layer, JSON.stringify(symbols));
+/** The lane of each symbol of `layer` of the graph `db`, in the order given: the Rust twin of lanesOfSymbols. */
+export function lanesOfSymbolsNative(db: GraphArg, layer: string, symbols: readonly import("../types.ts").Placement[]): import("../types.ts").Lane[] {
+  return lanesAddon().lanesOfSymbols(db, layer, JSON.stringify(symbols));
 }
 
 // The rest of src/index.ts's knowledge, tooling and git exports (docs/RUST_MIGRATION.md, "Step 4:
 // the rest, and the switch"): an object crosses as JSON text, and a filter TypeScript gives as a
 // function is a handle in the addon whose method the returned function calls.
 type RestAddon = {
-  areaFilter(dbFile: string, layer: string, area?: string, skip?: string[]): { keepsPath(path: string): boolean; keepsSymbol(path: string, qualifiedName: string): boolean } | null;
+  areaFilter(db: GraphArg, layer: string, area?: string, skip?: string[]): { keepsPath(path: string): boolean; keepsSymbol(path: string, qualifiedName: string): boolean } | null;
   placementText(path: string, qualifiedName: string): string;
-  conceptsOn(dbFile: string, paths: string[]): string;
-  getArea(dbFile: string, idOrName: string): string;
+  conceptsOn(db: GraphArg, paths: string[]): string;
+  getArea(db: GraphArg, idOrName: string): string;
   databaseOfPath(databases: string): { ownerOf(path: string): string | null };
-  databaseDiagram(dbFile: string, layer: string, database?: string): string;
-  databaseOverview(dbFile: string, layer: string): string;
+  databaseDiagram(db: GraphArg, layer: string, database?: string): string;
+  databaseOverview(db: GraphArg, layer: string): string;
   diagramMermaid(diagram: string): string;
   resolveCommit(repoDir: string, ref: string): string | null;
   hasNoCommit(repoDir: string): boolean;
@@ -597,15 +622,15 @@ const restAddon = (): RestAddon => loadAddon() as unknown as RestAddon;
 type Placement = import("../types.ts").Placement;
 type Diagrams = typeof import("../types.ts");
 
-/** A filter over the paths of `layer` of graph.db at `dbFile`: only the files in `area` (with its nested areas), none in `skip`; null when neither is asked: the Rust twin of areaFilter. */
-export function areaFilterNative(dbFile: string, layer: string, options: AreaOptions): ((path: string) => boolean) | null {
-  const filter = restAddon().areaFilter(dbFile, layer, options.area, options.skip);
+/** A filter over the paths of `layer` of the graph `db`: only the files in `area` (with its nested areas), none in `skip`; null when neither is asked: the Rust twin of areaFilter. */
+export function areaFilterNative(db: GraphArg, layer: string, options: AreaOptions): ((path: string) => boolean) | null {
+  const filter = restAddon().areaFilter(db, layer, options.area, options.skip);
   return filter === null ? null : (path) => filter.keepsPath(path);
 }
 
-/** A filter over the symbols of `layer` of graph.db at `dbFile` by their own areas; null when neither `area` nor `skip` is asked: the Rust twin of symbolAreaFilter. */
-export function symbolAreaFilterNative(dbFile: string, layer: string, options: AreaOptions): ((symbol: Placement) => boolean) | null {
-  const filter = restAddon().areaFilter(dbFile, layer, options.area, options.skip);
+/** A filter over the symbols of `layer` of the graph `db` by their own areas; null when neither `area` nor `skip` is asked: the Rust twin of symbolAreaFilter. */
+export function symbolAreaFilterNative(db: GraphArg, layer: string, options: AreaOptions): ((symbol: Placement) => boolean) | null {
+  const filter = restAddon().areaFilter(db, layer, options.area, options.skip);
   return filter === null ? null : (symbol) => filter.keepsSymbol(symbol.path, symbol.qualifiedName);
 }
 
@@ -614,14 +639,14 @@ export function placementTextNative(placement: Placement): string {
   return restAddon().placementText(placement.path, placement.qualifiedName);
 }
 
-/** The concepts of graph.db at `dbFile` anchored to any of `paths`, by name: the Rust twin of conceptsOn. */
-export function conceptsOnNative(dbFile: string, paths: readonly string[]): Concept[] {
-  return JSON.parse(restAddon().conceptsOn(dbFile, [...paths]));
+/** The concepts of the graph `db` anchored to any of `paths`, by name: the Rust twin of conceptsOn. */
+export function conceptsOnNative(db: GraphArg, paths: readonly string[]): Concept[] {
+  return JSON.parse(restAddon().conceptsOn(db, [...paths]));
 }
 
-/** The area of graph.db at `dbFile` whose id or name is `idOrName`, or null: the Rust twin of getArea. */
-export function getAreaNative(dbFile: string, idOrName: string): Area | null {
-  return JSON.parse(restAddon().getArea(dbFile, idOrName));
+/** The area of the graph `db` whose id or name is `idOrName`, or null: the Rust twin of getArea. */
+export function getAreaNative(db: GraphArg, idOrName: string): Area | null {
+  return JSON.parse(restAddon().getArea(db, idOrName));
 }
 
 /** The database each path's statements belong to, or null: the Rust twin of databaseOfPath. */
@@ -630,14 +655,14 @@ export function databaseOfPathNative(databases: readonly import("../types.ts").N
   return (path) => owner.ownerOf(path);
 }
 
-/** The diagram of `layer`'s tables of graph.db at `dbFile` in the named database, or in none: the Rust twin of databaseDiagram. */
-export function databaseDiagramNative(dbFile: string, layer: string, database?: string): ReturnType<Diagrams["databaseDiagram"]> {
-  return JSON.parse(restAddon().databaseDiagram(dbFile, layer, database));
+/** The diagram of `layer`'s tables of the graph `db` in the named database, or in none: the Rust twin of databaseDiagram. */
+export function databaseDiagramNative(db: GraphArg, layer: string, database?: string): ReturnType<Diagrams["databaseDiagram"]> {
+  return JSON.parse(restAddon().databaseDiagram(db, layer, database));
 }
 
-/** The named databases of graph.db at `dbFile` with their tables at `layer`, and the tables in none: the Rust twin of databaseOverview. */
-export function databaseOverviewNative(dbFile: string, layer: string): ReturnType<Diagrams["databaseOverview"]> {
-  return JSON.parse(restAddon().databaseOverview(dbFile, layer));
+/** The named databases of the graph `db` with their tables at `layer`, and the tables in none: the Rust twin of databaseOverview. */
+export function databaseOverviewNative(db: GraphArg, layer: string): ReturnType<Diagrams["databaseOverview"]> {
+  return JSON.parse(restAddon().databaseOverview(db, layer));
 }
 
 /** A diagram as Mermaid `erDiagram` text: the Rust twin of diagramMermaid. */
@@ -703,13 +728,13 @@ type McpAddon = {
   GraphSession: new (repo: string, source?: { db?: string; layer?: string }) => NativeGraphSession;
   toolsJson(): string;
   serveStdio(repo: string): Promise<void>;
-  unresolvedCallsOf(dbFile: string, layer: string): import("../types.ts").UnresolvedCallCount[];
-  callerFilesOf(dbFile: string, layer: string, ids: number[], excluded: string[]): [number, import("../types.ts").CallerFile[]][];
-  symbolCard(dbFile: string, layer: string, row: string): import("../types.ts").SymbolCard;
-  symbolsInFile(dbFile: string, layer: string, path: string): import("../types.ts").SpanSymbol[];
-  recordMiss(dbFile: string, actor: string, lookup: string, query: string, detail?: string): void;
-  layerNotRead(dbFile: string, layer: string): import("../types.ts").NotRead;
-  notReadNote(dbFile: string, layer: string, asked?: string): import("../types.ts").NotReadNote;
+  unresolvedCallsOf(db: GraphArg, layer: string): import("../types.ts").UnresolvedCallCount[];
+  callerFilesOf(db: GraphArg, layer: string, ids: number[], excluded: string[]): [number, import("../types.ts").CallerFile[]][];
+  symbolCard(db: GraphArg, layer: string, row: string): import("../types.ts").SymbolCard;
+  symbolsInFile(db: GraphArg, layer: string, path: string): import("../types.ts").SpanSymbol[];
+  recordMiss(db: GraphArg, actor: string, lookup: string, query: string, detail?: string): void;
+  layerNotRead(db: GraphArg, layer: string): import("../types.ts").NotRead;
+  notReadNote(db: GraphArg, layer: string, asked?: string): import("../types.ts").NotReadNote;
   layerNoteParts(column: string | null): string[];
   layerInformationalNoteParts(strategyNote: string | null, actionableNote: string | null): string[];
   newerGraphRefusal(file: string, version: number, program?: string): string;
@@ -812,39 +837,39 @@ export async function serveToolsNative(repo: string, transport?: Transport): Pro
   await closed;
 }
 
-/** `unresolvedCallsOf(db, layer)` in Rust, on the graph at `dbFile`. */
-export function unresolvedCallsOfNative(dbFile: string, layer: string): import("../types.ts").UnresolvedCallCount[] {
-  return mcpAddon().unresolvedCallsOf(dbFile, layer);
+/** `unresolvedCallsOf(db, layer)` in Rust, on the graph `db`. */
+export function unresolvedCallsOfNative(db: GraphArg, layer: string): import("../types.ts").UnresolvedCallCount[] {
+  return mcpAddon().unresolvedCallsOf(db, layer);
 }
 
-/** `callerFilesOf(db, layer, ids, excluded)` in Rust, on the graph at `dbFile`. */
-export function callerFilesOfNative(dbFile: string, layer: string, ids: readonly number[], excluded: ReadonlySet<string>): Map<number, import("../types.ts").CallerFile[]> {
-  return new Map(mcpAddon().callerFilesOf(dbFile, layer, [...ids], [...excluded]));
+/** `callerFilesOf(db, layer, ids, excluded)` in Rust, on the graph `db`. */
+export function callerFilesOfNative(db: GraphArg, layer: string, ids: readonly number[], excluded: ReadonlySet<string>): Map<number, import("../types.ts").CallerFile[]> {
+  return new Map(mcpAddon().callerFilesOf(db, layer, [...ids], [...excluded]));
 }
 
-/** `symbolCard(db, layer, row)` in Rust, on the graph at `dbFile`. */
-export function symbolCardNative(dbFile: string, layer: string, row: Parameters<typeof import("../types.ts").symbolCard>[2]): import("../types.ts").SymbolCard {
-  return mcpAddon().symbolCard(dbFile, layer, JSON.stringify(row));
+/** `symbolCard(db, layer, row)` in Rust, on the graph `db`. */
+export function symbolCardNative(db: GraphArg, layer: string, row: Parameters<typeof import("../types.ts").symbolCard>[2]): import("../types.ts").SymbolCard {
+  return mcpAddon().symbolCard(db, layer, JSON.stringify(row));
 }
 
-/** `symbolsInFile(db, layer, path)` in Rust, on the graph at `dbFile`. */
-export function symbolsInFileNative(dbFile: string, layer: string, path: string): import("../types.ts").SpanSymbol[] {
-  return mcpAddon().symbolsInFile(dbFile, layer, path);
+/** `symbolsInFile(db, layer, path)` in Rust, on the graph `db`. */
+export function symbolsInFileNative(db: GraphArg, layer: string, path: string): import("../types.ts").SpanSymbol[] {
+  return mcpAddon().symbolsInFile(db, layer, path);
 }
 
-/** `recordMiss(db, actor, lookup, query, detail)` in Rust, on the graph at `dbFile`. */
-export function recordMissNative(dbFile: string, actor: import("../types.ts").Actor, lookup: string, query: string, detail = ""): void {
-  mcpAddon().recordMiss(dbFile, JSON.stringify(actor), lookup, query, detail);
+/** `recordMiss(db, actor, lookup, query, detail)` in Rust, on the graph `db`. */
+export function recordMissNative(db: GraphArg, actor: import("../types.ts").Actor, lookup: string, query: string, detail = ""): void {
+  mcpAddon().recordMiss(db, JSON.stringify(actor), lookup, query, detail);
 }
 
-/** `layerNotRead(db, layer)` in Rust, on the graph at `dbFile`. */
-export function layerNotReadNative(dbFile: string, layer: string): import("../types.ts").NotRead {
-  return mcpAddon().layerNotRead(dbFile, layer);
+/** `layerNotRead(db, layer)` in Rust, on the graph `db`. */
+export function layerNotReadNative(db: GraphArg, layer: string): import("../types.ts").NotRead {
+  return mcpAddon().layerNotRead(db, layer);
 }
 
-/** `notReadNote(db, layer, asked)` in Rust, on the graph at `dbFile`. */
-export function notReadNoteNative(dbFile: string, layer: string, asked?: string): import("../types.ts").NotReadNote {
-  return mcpAddon().notReadNote(dbFile, layer, asked);
+/** `notReadNote(db, layer, asked)` in Rust, on the graph `db`. */
+export function notReadNoteNative(db: GraphArg, layer: string, asked?: string): import("../types.ts").NotReadNote {
+  return mcpAddon().notReadNote(db, layer, asked);
 }
 
 /** `layerNoteParts(column)` in Rust. */

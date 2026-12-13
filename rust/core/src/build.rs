@@ -1,6 +1,7 @@
 //! The build through the Rust core (docs/RUST_MIGRATION.md, "Step 2: the build, by name" and "Step
 //! 3: the build, by type"): code-graph-build's `build_layer`, the twin of `buildLayer` in
 //! src/build.ts, for the parity tests to set beside the TypeScript build.
+use crate::handle::GraphRef;
 use code_graph_build::database::open_graph_db;
 use code_graph_build::layer::{BuildOptions, build_layer};
 use code_graph_tools::CopyPlaces;
@@ -56,7 +57,7 @@ struct LayerOptions {
     typescript_script: Option<String>,
 }
 
-/// Builds `layer` of the graph file at `db_file` from the repo at `repo_dir` at `commit`, as
+/// Builds `layer` of the graph `db`, a handle or a path, from the repo at `repo_dir` at `commit`, as
 /// `buildLayer(db, repoDir, commit, layer, options)` does on a graph opened by `openGraphDb`.
 /// `options` is JSON text: `force`, `strategy` (name-based when absent; type-based asks each
 /// language's tool), `places` (`{ searchPath, stateDir, program? }`, where the tools' copies are
@@ -66,7 +67,7 @@ struct LayerOptions {
 /// the build's `BuildStats` as JSON text, in the TypeScript's key order.
 #[napi(js_name = "buildLayer")]
 pub fn build_layer_with(
-    db_file: String,
+    db: GraphRef,
     repo_dir: String,
     commit: String,
     layer: String,
@@ -80,15 +81,19 @@ pub fn build_layer_with(
         .program
         .or_else(|| options.places.as_ref().and_then(|p| p.program.clone()))
         .unwrap_or_else(|| code_graph_read::PROGRAM_NAME.to_string());
-    crate::forget_stale_graph(&db_file);
-    let mut db = open_graph_db(Path::new(&db_file), &writer).map_err(failure)?;
+    let open = |file: &str| {
+        crate::forget_stale_graph(file);
+        open_graph_db(Path::new(file), &writer).map_err(failure)
+    };
     let build = BuildOptions {
         force: options.force,
-        program: Some(writer),
+        program: Some(writer.clone()),
         strategy: options.strategy,
         places: options.places,
         typescript_script: options.typescript_script,
     };
-    let stats = build_layer(&mut db, &repo_dir, &commit, &layer, &build).map_err(failure)?;
+    let stats = db.on(open, |db| {
+        build_layer(db, &repo_dir, &commit, &layer, &build).map_err(failure)
+    })?;
     serde_json::to_string(&stats).map_err(failure)
 }

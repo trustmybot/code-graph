@@ -3,6 +3,7 @@
 //! diagrams, the git source, `stillBuiltWith` and the small helpers. Each answers what its
 //! TypeScript twin answers; an object crosses as JSON text its wrapper in src/native parses, and a
 //! filter the TypeScript gives as a function is a handle whose method its wrapper calls.
+use crate::handle::GraphRef;
 use code_graph_build::git_source;
 use code_graph_build::languages::LANGUAGES;
 use code_graph_build::tool_edges::still_built_with;
@@ -58,7 +59,9 @@ fn open(db_file: &str) -> Result<Connection> {
 #[napi]
 pub struct NativeAreaFilter {
     filter: AreaFilter,
-    db: Connection,
+    /// The graph the filter reads symbols' areas from: its handle, or the path it opened `own` at.
+    db: GraphRef,
+    own: Option<Connection>,
     layer: String,
 }
 
@@ -73,9 +76,15 @@ impl NativeAreaFilter {
     /// Whether the symbol stays by its own areas, as `symbolAreaFilter`'s predicate answers.
     #[napi(js_name = "keepsSymbol")]
     pub fn keeps_symbol(&self, path: String, qualified_name: String) -> Result<bool> {
-        self.filter
-            .keeps_symbol(&self.db, &self.layer, &path, &qualified_name)
-            .map_err(failure)
+        let keeps = |db: &Connection| {
+            self.filter
+                .keeps_symbol(db, &self.layer, &path, &qualified_name)
+                .map_err(failure)
+        };
+        match &self.own {
+            Some(db) => keeps(db),
+            None => self.db.on(open, |db| keeps(db)),
+        }
     }
 }
 
@@ -84,19 +93,30 @@ impl NativeAreaFilter {
 /// refused in the words of `UnknownAreaError`.
 #[napi(js_name = "areaFilter")]
 pub fn area_filter(
-    db_file: String,
+    db: GraphRef,
     layer: String,
     area: Option<String>,
     skip: Option<Vec<String>>,
 ) -> Result<Option<NativeAreaFilter>> {
-    let db = open(&db_file)?;
     let skip = skip.unwrap_or_default();
-    let filter = match AreaFilter::new(&db, &layer, area.as_deref(), &skip) {
-        Ok(filter) => filter,
-        Err(AreaFilterError::UnknownArea(message)) => return Err(failure(message)),
-        Err(AreaFilterError::Read(error)) => return Err(failure(error)),
+    let made = |conn: &Connection| match AreaFilter::new(conn, &layer, area.as_deref(), &skip) {
+        Ok(filter) => Ok(filter),
+        Err(AreaFilterError::UnknownArea(message)) => Err(failure(message)),
+        Err(AreaFilterError::Read(error)) => Err(failure(error)),
     };
-    Ok(filter.map(|filter| NativeAreaFilter { filter, db, layer }))
+    let (filter, own) = match &db {
+        GraphRef::Path(file) => {
+            let conn = open(file)?;
+            (made(&conn)?, Some(conn))
+        }
+        GraphRef::Handle(_) => (db.on(open, |conn| made(conn))?, None),
+    };
+    Ok(filter.map(|filter| NativeAreaFilter {
+        filter,
+        db,
+        own,
+        layer,
+    }))
 }
 
 /// `placementText(placement)`: `path#QualifiedName`.
@@ -107,14 +127,18 @@ pub fn placement_text(path: String, qualified_name: String) -> String {
 
 /// `conceptsOn(db, paths)` on the graph at `db_file`, as JSON text.
 #[napi(js_name = "conceptsOn")]
-pub fn concepts_on(db_file: String, paths: Vec<String>) -> Result<String> {
-    json(&concepts::concepts_on(&open(&db_file)?, &paths).map_err(failure)?)
+pub fn concepts_on(db: GraphRef, paths: Vec<String>) -> Result<String> {
+    db.on(open, |db| {
+        json(&concepts::concepts_on(db, &paths).map_err(failure)?)
+    })
 }
 
 /// `getArea(db, idOrName)` on the graph at `db_file`, as JSON text: the area or null.
 #[napi(js_name = "getArea")]
-pub fn get_area(db_file: String, id_or_name: String) -> Result<String> {
-    json(&area_list::area_answer(&open(&db_file)?, &id_or_name).map_err(failure)?)
+pub fn get_area(db: GraphRef, id_or_name: String) -> Result<String> {
+    db.on(open, |db| {
+        json(&area_list::area_answer(db, &id_or_name).map_err(failure)?)
+    })
 }
 
 /// A named database as `databaseOfPath` reads it: its name and patterns; the rest is not asked.
@@ -177,17 +201,21 @@ pub fn database_of_path_export(databases: String) -> Result<NativeDatabaseOwner>
 /// database has is refused in the words of `UnknownDatabaseError`.
 #[napi(js_name = "databaseDiagram")]
 pub fn database_diagram_export(
-    db_file: String,
+    db: GraphRef,
     layer: String,
     database: Option<String>,
 ) -> Result<String> {
-    json(&database_diagram(&open(&db_file)?, &layer, database.as_deref()).map_err(failure)?)
+    db.on(open, |db| {
+        json(&database_diagram(db, &layer, database.as_deref()).map_err(failure)?)
+    })
 }
 
 /// `databaseOverview(db, layer)` on the graph at `db_file`, as JSON text.
 #[napi(js_name = "databaseOverview")]
-pub fn database_overview_export(db_file: String, layer: String) -> Result<String> {
-    json(&database_overview(&open(&db_file)?, &layer).map_err(failure)?)
+pub fn database_overview_export(db: GraphRef, layer: String) -> Result<String> {
+    db.on(open, |db| {
+        json(&database_overview(db, &layer).map_err(failure)?)
+    })
 }
 
 /// `diagramMermaid(diagram)`, the diagram as JSON text of `DatabaseDiagram`.

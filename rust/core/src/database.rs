@@ -2,6 +2,7 @@
 //! name"): opening a graph for write, writing a layer's rows, the layer helpers, ids and summaries,
 //! for the parity tests to set beside src/database/db.ts, src/build.ts's writes, src/id.ts and
 //! src/summary.ts.
+use crate::handle::GraphRef;
 use code_graph_build::database::{
     self, BASE_LAYER, GRAPH_SCHEMA_VERSION, LayerRow, NAME_BASED, RESOLUTION_STRATEGIES,
     TYPE_BASED, write,
@@ -132,18 +133,22 @@ pub fn graph_db_write(file: String, rows: String) -> Result<Vec<Vec<i64>>> {
     Ok(ids)
 }
 
-/// Removes every row of `layer` from the graph file at `file`: `dropLayer`.
+/// Removes every row of `layer` from the graph `db`, in one transaction of its own: `dropLayer`.
 #[napi(js_name = "graphDbDropLayer")]
-pub fn graph_db_drop_layer(file: String, layer: String) -> Result<()> {
-    let db = open(&file, None)?;
-    database::drop_layer(&db, &layer).map_err(failure)
+pub fn graph_db_drop_layer(db: GraphRef, layer: String) -> Result<()> {
+    db.write(
+        |file| open(file, None),
+        |db| database::drop_layer(db, &layer).map_err(failure),
+    )
 }
 
-/// The row of `layer` in the graph file at `file`, as JSON text, `null` when there is none: `layerRow`.
+/// The row of `layer` in the graph `db`, as JSON text, `null` when there is none: `layerRow`.
 #[napi(js_name = "graphDbLayerRow")]
-pub fn graph_db_layer_row(file: String, layer: String) -> Result<String> {
-    let db = open(&file, None)?;
-    json(&database::layer_row(&db, &layer).map_err(failure)?)
+pub fn graph_db_layer_row(db: GraphRef, layer: String) -> Result<String> {
+    db.on(
+        |file| open(file, None),
+        |db| json(&database::layer_row(db, &layer).map_err(failure)?),
+    )
 }
 
 /// `layerNoteColumn(parts)`.

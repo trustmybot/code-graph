@@ -404,8 +404,20 @@ export type GraphFiles = {
 export declare function graphDbPath(projectDir: string, repo?: string | null, dataDir?: string): string;
 /** Why the program does not read the graph file `file` of schema `version`, one a newer program made: what to say, whoever finds it. */
 export declare function newerGraphRefusal(file: string, version: number, program?: string): string;
+/**
+ * An open graph file: bun:sqlite's `Database` API (exec, run, query and prepare with all, get, run
+ * and values, transaction with its deferred, immediate and exclusive forms, inTransaction, filename,
+ * close) over the addon's own SQLite connection, from src/native/graph-database.ts. Every function
+ * here that takes a `db` runs on that connection, inside whatever transaction its holder has open,
+ * and refuses a database another SQLite library opened: two SQLite libraries in one process drop each
+ * other's locks on the file (docs/RUST_MIGRATION.md, "One SQLite library per process"). Values bind
+ * as bun:sqlite's strict mode binds them: by position, or by an object whose keys name the `$name`,
+ * `:name` or `@name` parameters with or without the prefix; numbers, bigints, strings, booleans,
+ * typed arrays and null bind, and rows hold numbers, strings, Uint8Arrays and null.
+ */
+export type GraphDatabase = import("./native/graph-database.ts").GraphDatabase;
 /** Opens a graph file, the project's or a repo's, making it and its tables when missing. Refuses one a newer program made. */
-export declare function openGraphDb(projectDir: string, repo?: string | null, files?: GraphFiles): Database;
+export declare function openGraphDb(projectDir: string, repo?: string | null, files?: GraphFiles): GraphDatabase;
 /**
  * Opens an existing graph file, the project's or a repo's, for reading only: it never makes the file,
  * never changes its journal mode and never upgrades its schema, and waits at most
@@ -416,9 +428,9 @@ export declare function openGraphDb(projectDir: string, repo?: string | null, fi
  * connection cannot open a WAL database whose -wal and -shm files are absent, as SQLite leaves it after
  * the last connection closes unless persistent WAL is on, and these may be created beside the file.
  */
-export declare function openGraphDbReadOnly(projectDir: string, repo?: string | null, files?: GraphFiles): Database;
+export declare function openGraphDbReadOnly(projectDir: string, repo?: string | null, files?: GraphFiles): GraphDatabase;
 /** Opens the graph file at `file`, wherever it lies, for reading only, as openGraphDbReadOnly does. */
-export declare function openGraphFileReadOnly(file: string, program?: string): Database;
+export declare function openGraphFileReadOnly(file: string, program?: string): GraphDatabase;
 /** Removes every row of one layer. */
 export declare function dropLayer(db: Database, layer: string): void;
 export type LayerRow = {

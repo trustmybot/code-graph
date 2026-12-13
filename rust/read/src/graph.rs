@@ -5,6 +5,7 @@
 use crate::error::LookupError;
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
 
 /// The schema of graph.db this build reads: `GRAPH_SCHEMA_VERSION` in src/database/db.ts.
@@ -58,6 +59,12 @@ impl Graph {
     /// Opens the graph file at `file` for reading only; a missing file is an error, never created.
     pub fn open(file: &str) -> Result<Graph, LookupError> {
         let db = open_read_only(file).map_err(|error| LookupError::read(file, error))?;
+        Graph::on(file, db)
+    }
+
+    /// The graph file at `file` read through `db`, a connection already open on it, such as one a
+    /// host opened to read and write.
+    pub fn on(file: &str, db: Connection) -> Result<Graph, LookupError> {
         let version: i64 = db
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(|error| LookupError::read(file, error))?;
@@ -86,8 +93,14 @@ impl Graph {
         &self.db
     }
 
+    /// The connection itself, for a host that runs its own statements and writes on it.
+    pub fn connection(&mut self) -> &mut Connection {
+        &mut self.db
+    }
+
     /// Runs `lookup` in one read transaction, so it reads one build of the graph; a graph of another
-    /// schema is refused in the words of the TypeScript read.
+    /// schema is refused in the words of the TypeScript read. On a connection already inside a
+    /// transaction, such as one its host opened, the lookup runs in that one and sees its writes.
     pub(crate) fn read<T>(
         &self,
         lookup: impl FnOnce(&Connection) -> Result<T, LookupError>,
@@ -95,11 +108,74 @@ impl Graph {
         if let Some(refusal) = &self.refusal {
             return Err(LookupError::failure(refusal.clone()));
         }
+        if !self.db.is_autocommit() {
+            return lookup(&self.db);
+        }
         let read = self
             .db
             .unchecked_transaction()
             .map_err(|error| LookupError::read(&self.file, error))?;
         lookup(&read)
+    }
+}
+
+/// A graph one host's handle holds open, shared by every call given that handle: the handle's own
+/// connection, so a call runs inside the transaction the host holds on it. `None` once closed, or
+/// while a call has taken the graph out to read it.
+pub struct SharedGraph {
+    file: String,
+    graph: Mutex<Option<Graph>>,
+}
+
+impl SharedGraph {
+    /// Shares `graph` under the path it was opened at.
+    pub fn new(graph: Graph) -> Self {
+        Self {
+            file: graph.file.clone(),
+            graph: Mutex::new(Some(graph)),
+        }
+    }
+
+    /// The path the graph was opened at.
+    pub fn file(&self) -> &str {
+        &self.file
+    }
+
+    fn slot(&self) -> MutexGuard<'_, Option<Graph>> {
+        // A call that panicked left no state half-written: the slot only holds the open graph.
+        self.graph
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn closed(&self) -> LookupError {
+        LookupError::failure(format!(
+            "the code graph at {} is closed, or in use by another call on it",
+            self.file
+        ))
+    }
+
+    /// Runs `work` on the open graph and answers what it answers; refused once the graph is closed.
+    pub fn with<T>(&self, work: impl FnOnce(&mut Graph) -> T) -> Result<T, LookupError> {
+        let mut slot = self.slot();
+        let graph = slot.as_mut().ok_or_else(|| self.closed())?;
+        Ok(work(graph))
+    }
+
+    /// Whether the graph is still open.
+    pub fn is_open(&self) -> bool {
+        self.slot().is_some()
+    }
+
+    /// Closes the graph's connection; closing a closed graph does nothing.
+    pub fn close(&self) -> Result<(), LookupError> {
+        match self.slot().take() {
+            None => Ok(()),
+            Some(graph) => graph
+                .db
+                .close()
+                .map_err(|(_, error)| LookupError::read(&self.file, error)),
+        }
     }
 }
 

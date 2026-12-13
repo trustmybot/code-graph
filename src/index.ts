@@ -17,7 +17,7 @@ export { areasOfSymbols, lanesOfSymbols, symbolAreaFilter } from "./native/packa
 export type { Concept, ConceptKind } from "./types.ts";
 export { getConcept, listConcepts, parseAnchor, upsertConcept } from "./native/package.ts";
 export { CONCEPT_KINDS } from "./native/constants.ts";
-export type { GraphFiles, LayerRow } from "./types.ts";
+export type { GraphDatabase, GraphFiles, LayerRow } from "./types.ts";
 export { dropLayer, featureLayer, graphDbPath, layerInformationalNoteParts, layerNoteParts, layerNoteText, layerRow, newerGraphRefusal, openGraphDb, openGraphDbReadOnly, openGraphFileReadOnly, taskLayer } from "./native/package.ts";
 export { BASE_LAYER, GRAPH_SCHEMA_VERSION, READ_ONLY_BUSY_TIMEOUT_MS } from "./native/constants.ts";
 export type { DatabaseDiagram, DatabaseOverview, DatabaseSummary, DiagramColumn, DiagramLink, DiagramMark, DiagramTable } from "./types.ts";

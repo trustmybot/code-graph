@@ -19,8 +19,11 @@ use std::time::Duration;
 
 /// `unresolvedCallsOf(db, layer)`: the layer's unresolved calls by reason, most first, then by name.
 #[napi(js_name = "unresolvedCallsOf")]
-pub fn unresolved_calls_of(db_file: String, layer: String) -> Result<Js<Vec<UnresolvedCallCount>>> {
-    with_graph(&db_file, |graph| {
+pub fn unresolved_calls_of(
+    db: crate::handle::GraphRef,
+    layer: String,
+) -> Result<Js<Vec<UnresolvedCallCount>>> {
+    with_graph(&db, |graph| {
         symbol_reads::unresolved_calls_of(graph, &layer)
     })
 }
@@ -32,20 +35,24 @@ type CallerFilesEntry = (i64, Vec<symbol_reads::CallerFile>);
 /// with a caller, and the files outside `excluded` that call, import or read it, with their tests.
 #[napi(js_name = "callerFilesOf")]
 pub fn caller_files_of(
-    db_file: String,
+    db: crate::handle::GraphRef,
     layer: String,
     ids: Vec<i64>,
     excluded: Vec<String>,
 ) -> Result<Js<Vec<CallerFilesEntry>>> {
     let excluded: HashSet<String> = excluded.into_iter().collect();
-    with_graph(&db_file, |graph| {
+    with_graph(&db, |graph| {
         symbol_reads::caller_files_of(graph, &layer, &ids, &excluded)
     })
 }
 
 /// `symbolCard(db, layer, row)`, the row given as the JSON text of a `SymbolRow`.
 #[napi(js_name = "symbolCard")]
-pub fn symbol_card(db_file: String, layer: String, row: String) -> Result<Js<SymbolCard>> {
+pub fn symbol_card(
+    db: crate::handle::GraphRef,
+    layer: String,
+    row: String,
+) -> Result<Js<SymbolCard>> {
     let value = js_json::parse(&row).ok_or_else(|| {
         Error::new(
             Status::InvalidArg,
@@ -53,78 +60,93 @@ pub fn symbol_card(db_file: String, layer: String, row: String) -> Result<Js<Sym
         )
     })?;
     let row = symbol_reads::symbol_row_of(&value).map_err(js_error)?;
-    with_graph(&db_file, |graph| {
-        symbol_reads::symbol_card(graph, &layer, &row)
-    })
+    with_graph(&db, |graph| symbol_reads::symbol_card(graph, &layer, &row))
 }
 
 /// `symbolsInFile(db, layer, path)`: the named symbols defined in `path`, in line order.
 #[napi(js_name = "symbolsInFile")]
 pub fn symbols_in_file(
-    db_file: String,
+    db: crate::handle::GraphRef,
     layer: String,
     path: String,
 ) -> Result<Js<Vec<symbol_reads::SpanSymbol>>> {
-    with_graph(&db_file, |graph| {
+    with_graph(&db, |graph| {
         symbol_reads::symbols_in_file(graph, &layer, &path)
     })
 }
 
 /// `layerNotRead(db, layer)`: the counts the layer's build stored of what it does not read.
 #[napi(js_name = "layerNotRead")]
-pub fn layer_not_read(db_file: String, layer: String) -> Result<Js<NotRead>> {
-    with_graph(&db_file, |graph| {
-        symbol_reads::layer_not_read(graph, &layer)
-    })
+pub fn layer_not_read(db: crate::handle::GraphRef, layer: String) -> Result<Js<NotRead>> {
+    with_graph(&db, |graph| symbol_reads::layer_not_read(graph, &layer))
 }
 
 /// `notReadNote(db, layer, asked)`: the note for a lookup that found nothing.
 #[napi(js_name = "notReadNote")]
 pub fn not_read_note(
-    db_file: String,
+    db: crate::handle::GraphRef,
     layer: String,
     asked: Option<String>,
 ) -> Result<Js<Map<String, Value>>> {
-    with_graph(&db_file, |graph| {
+    with_graph(&db, |graph| {
         symbol_reads::not_read_note(graph, &layer, asked.as_deref())
     })
 }
 
-/// `recordMiss(db, actor, lookup, query, detail)` on the graph at `db_file`, the actor given as
+/// `recordMiss(db, actor, lookup, query, detail)` on the graph `db`, the actor given as
 /// its JSON text: one row of `misses`, stamped now.
 #[napi(js_name = "recordMiss")]
 pub fn record_miss(
-    db_file: String,
+    db: crate::handle::GraphRef,
     actor: String,
     lookup: String,
     query: String,
     detail: Option<String>,
 ) -> Result<()> {
+    let file = db.file().to_string();
     let failure = |error: rusqlite::Error| {
         Error::new(
             Status::GenericFailure,
-            format!("could not record the miss in the code graph at {db_file}: {error}"),
+            format!("could not record the miss in the code graph at {file}: {error}"),
         )
     };
-    crate::forget_stale_graph(&db_file);
-    let db = Connection::open_with_flags(
-        &db_file,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(failure)?;
-    db.busy_timeout(Duration::from_secs(5)).map_err(failure)?;
-    db.execute(
-        "INSERT INTO misses (at, lookup, query, detail, actor) VALUES (?, ?, ?, ?, ?)",
-        [
-            iso_time(now_millis()),
-            lookup,
-            query,
-            detail.unwrap_or_default(),
-            actor,
-        ],
-    )
-    .map_err(failure)?;
-    Ok(())
+    let open = |file: &str| {
+        crate::forget_stale_graph(file);
+        let db = Connection::open_with_flags(
+            file,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(failure)?;
+        db.busy_timeout(Duration::from_secs(5)).map_err(failure)?;
+        Ok(db)
+    };
+    db.on(open, |db| {
+        // A miss is recorded on a handle opened only to read as well: its query-only switch guards
+        // the graph's own rows, and the miss is the one row a read writes.
+        let query_only: bool = db
+            .query_row("PRAGMA query_only", [], |row| row.get(0))
+            .map_err(failure)?;
+        if query_only {
+            db.pragma_update(None, "query_only", "OFF")
+                .map_err(failure)?;
+        }
+        let inserted = db.execute(
+            "INSERT INTO misses (at, lookup, query, detail, actor) VALUES (?, ?, ?, ?, ?)",
+            [
+                iso_time(now_millis()),
+                lookup,
+                query,
+                detail.unwrap_or_default(),
+                actor,
+            ],
+        );
+        if query_only {
+            db.pragma_update(None, "query_only", "ON")
+                .map_err(failure)?;
+        }
+        inserted.map_err(failure)?;
+        Ok(())
+    })
 }
 
 /// `layerNoteParts(column)`: the parts of a layer's note column.

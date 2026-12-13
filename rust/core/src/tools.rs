@@ -271,15 +271,16 @@ pub fn tools_line(row: String) -> Result<String> {
     Ok(tools::tool_line(&row))
 }
 
-/// The languages of the indexed base branch of the graph at `db_file`, as `baseLanguages` answers.
+/// The languages of the indexed base branch of the graph `db`, as `baseLanguages` answers.
 #[napi(js_name = "toolsBaseLanguages")]
-pub fn tools_base_languages(db_file: String) -> Result<Vec<String>> {
-    crate::forget_stale_graph(&db_file);
-    let db =
-        rusqlite::Connection::open_with_flags(&db_file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|error| Error::new(Status::GenericFailure, error.to_string()))?;
-    tools::base_languages(&db)
-        .map_err(|error| Error::new(Status::GenericFailure, error.to_string()))
+pub fn tools_base_languages(db: crate::handle::GraphRef) -> Result<Vec<String>> {
+    let failure = |error: rusqlite::Error| Error::new(Status::GenericFailure, error.to_string());
+    let open = |file: &str| {
+        crate::forget_stale_graph(file);
+        rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(failure)
+    };
+    db.on(open, |db| tools::base_languages(db).map_err(failure))
 }
 
 /// The machine's places for `program` from the environment given (JSON text of its variables), as
