@@ -9,6 +9,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+code-graph-linguist = { path = "../linguist" }
 icu_collator = "2.4.1"
 regex = "1.13.2"
 rusqlite = { version = "0.44", features = ["bundled"] }
