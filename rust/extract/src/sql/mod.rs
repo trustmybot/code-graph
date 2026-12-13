@@ -76,7 +76,7 @@ struct Routine {
     refs: Vec<Ref>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Column {
     name: String,
     #[serde(rename = "type")]
@@ -85,7 +85,7 @@ struct Column {
     primary: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct ForeignKey {
     columns: Vec<String>,
     table: String,
@@ -93,7 +93,7 @@ struct ForeignKey {
 }
 
 /// What a statement states about a table's shape (`SqlShape`).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Shape {
     op: String,
     table: String,
@@ -103,10 +103,18 @@ struct Shape {
 }
 
 /// One statement of the text (`SqlStatement`), with the fields an extraction reads.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Statement {
     line: u32,
     end: u32,
+    /// Where it starts and ends in the text, in UTF-16 code units, without its closing `;`.
+    #[serde(default)]
+    from: usize,
+    #[serde(default)]
+    to: usize,
+    /// Whether its text is separated by GO or `/` lines.
+    #[serde(default)]
+    separated: bool,
     read: bool,
     complete: Option<bool>,
     #[serde(default)]
@@ -121,7 +129,15 @@ struct Statement {
 /// text the parser stops on is one statement not read, as a trap of the WebAssembly parser is on
 /// the TypeScript side.
 fn read_sql(text: &str, hole: &str) -> Vec<Statement> {
-    let answer = catch_unwind(AssertUnwindSafe(|| sql_tables::analyze(text, hole, None)));
+    read_sql_separated(text, hole, None)
+}
+
+/// `readSql` with `separated`: whether the text is separated by GO or `/` lines, for a statement
+/// cut out of a text that is; `None` works it out from the text.
+fn read_sql_separated(text: &str, hole: &str, separated: Option<bool>) -> Vec<Statement> {
+    let answer = catch_unwind(AssertUnwindSafe(|| {
+        sql_tables::analyze(text, hole, separated)
+    }));
     let parsed = answer
         .ok()
         .and_then(|json| serde_json::from_str::<Vec<Statement>>(&json).ok());
@@ -129,6 +145,9 @@ fn read_sql(text: &str, hole: &str) -> Vec<Statement> {
         vec![Statement {
             line: 1,
             end: line_count(text),
+            from: 0,
+            to: text.encode_utf16().count(),
+            separated: separated.unwrap_or(false),
             read: false,
             complete: None,
             refs: Vec::new(),
@@ -255,6 +274,225 @@ pub fn sql_in_code(text: &str, owner: usize, first: u32, last: u32, out: &mut Co
         if statement.read && statement.complete != Some(false) {
             add_statement(out, owner, statement, line_of, Some(SQL_LANGUAGE));
         }
+    }
+}
+
+/// A piece of a string of code (`StringPiece`): its text as written, SQL_HOLE for an
+/// interpolation, the text a language fills in for it, and the line of the file, counted from 0,
+/// its first character is on. A literal piece is at most one line of the string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StringPiece {
+    pub written: String,
+    pub filled: String,
+    pub row: u32,
+}
+
+/// One side of a string's pieces (`'written' | 'filled'`).
+#[derive(Clone, Copy)]
+enum Side {
+    Written,
+    Filled,
+}
+
+impl StringPiece {
+    fn side(&self, side: Side) -> &str {
+        match side {
+            Side::Written => &self.written,
+            Side::Filled => &self.filled,
+        }
+    }
+}
+
+/// A string's text from one side of its pieces, and the row of the file each of its lines starts
+/// on (`codeString`).
+fn code_string(pieces: &[StringPiece], side: Side) -> (String, Vec<u32>) {
+    let mut starts = Vec::new();
+    let mut line_starts = true;
+    for piece in pieces {
+        let text = piece.side(side);
+        if text.is_empty() {
+            continue;
+        }
+        if line_starts {
+            starts.push(piece.row);
+        }
+        line_starts = text.ends_with('\n');
+        let inside = text.matches('\n').count() - usize::from(line_starts);
+        starts.extend(std::iter::repeat_n(piece.row, inside));
+    }
+    let text = pieces.iter().map(|p| p.side(side)).collect();
+    (text, starts)
+}
+
+/// The file's line of line `line` of a string whose lines start on the rows `starts` (`lineOf`).
+fn string_line(starts: &[u32], line: u32) -> u32 {
+    let at = usize::try_from(line)
+        .unwrap_or(usize::MAX)
+        .min(starts.len());
+    at.checked_sub(1).map_or(0, |i| starts[i]) + 1
+}
+
+/// The UTF-16 code units `from` to `to` of `text`, clamped to it.
+fn slice16(text: &str, from: usize, to: usize) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let to = to.min(units.len());
+    String::from_utf16_lossy(&units[from.min(to)..to])
+}
+
+/// The pieces of one statement of the written text, `from` to `to` in UTF-16 code units: a piece
+/// wholly inside it as it is, and the part inside it of a piece it cuts (`statementPieces`).
+fn statement_pieces(pieces: &[StringPiece], from: usize, to: usize) -> Vec<StringPiece> {
+    let mut own = Vec::new();
+    let mut end = 0;
+    for piece in pieces {
+        let start = end;
+        end += piece.written.encode_utf16().count();
+        if end <= from || start >= to {
+            continue;
+        }
+        if start >= from && end <= to {
+            own.push(piece.clone());
+        } else {
+            let part = slice16(&piece.written, from.saturating_sub(start), to - start);
+            own.push(StringPiece {
+                written: part.clone(),
+                filled: part,
+                row: piece.row,
+            });
+        }
+    }
+    own
+}
+
+/// Whether a statement of a string of code counts: read, and complete (`readInCode`).
+fn read_in_code(statement: &Statement) -> bool {
+    statement.read && statement.complete != Some(false)
+}
+
+/// Whether a statement of a string of code counts and gives an edge or a node (`gives`).
+fn gives(statement: &Statement) -> bool {
+    read_in_code(statement) && statement.refs.len() + statement.routines.len() > 0
+}
+
+/// A ref's kind and target (`refKey`).
+fn ref_key(r: &Ref) -> (&str, &str) {
+    let table = match &r.at {
+        Place::Table { name } => name.as_str(),
+        Place::Store => "",
+    };
+    (r.op.as_str(), table)
+}
+
+/// The refs of `holed` that name their table, not the store alone, and that `refs` lacks (`lacking`).
+fn lacking(refs: &[Ref], holed: &[Ref]) -> Vec<Ref> {
+    let keys: std::collections::HashSet<_> = refs.iter().map(ref_key).collect();
+    holed
+        .iter()
+        .filter(|r| matches!(r.at, Place::Table { .. }) && !keys.contains(&ref_key(r)))
+        .cloned()
+        .collect()
+}
+
+/// The tables of a string of code whose constants a language filled in, with edges from `owner`
+/// (`sqlInFilledCode`). The string as written is cut into its statements, each filled in with its
+/// constants and read on its own; to the statements its filled-in text gives it adds every edge and
+/// node its reading with holes names that they lack, on the lines of that reading. An edge to the
+/// store alone is kept only when the filled-in text gives nothing. Each side is read only when its
+/// whole text starts like a statement.
+pub fn sql_in_filled_code(pieces: &[StringPiece], owner: usize, out: &mut Collector) {
+    let (written, written_starts) = code_string(pieces, Side::Written);
+    let written_readable = starts_like_statement(&written);
+    let filled_all: String = pieces.iter().map(|p| p.filled.as_str()).collect();
+    let filled_readable = starts_like_statement(&filled_all);
+    let lang = Some(SQL_LANGUAGE);
+    for statement in read_sql(&written, SQL_HOLE) {
+        let own = statement_pieces(pieces, statement.from, statement.to);
+        let (filled, filled_starts) = code_string(&own, Side::Filled);
+        let unchanged = filled == code_string(&own, Side::Written).0;
+        let read = if !filled_readable {
+            Vec::new()
+        } else if unchanged {
+            vec![statement.clone()]
+        } else {
+            read_sql_separated(&filled, SQL_HOLE, Some(statement.separated))
+        };
+        let given: Vec<Statement> = read.into_iter().filter(gives).collect();
+        let holed = (written_readable && read_in_code(&statement)).then_some(statement);
+        if given.is_empty() {
+            if let Some(holed) = holed {
+                add_statement(out, owner, holed, |l| string_line(&written_starts, l), lang);
+            }
+            continue;
+        }
+        let mut unmatched: Vec<Routine> = holed
+            .as_ref()
+            .map(|h| h.routines.clone())
+            .unwrap_or_default();
+        let mut given_refs: Vec<Ref> = Vec::new();
+        let starts = if unchanged {
+            &written_starts
+        } else {
+            &filled_starts
+        };
+        for s in given {
+            let routines = s
+                .routines
+                .iter()
+                .map(|routine| {
+                    let at = unmatched
+                        .iter()
+                        .position(|h| h.kind == routine.kind && h.name == routine.name);
+                    let Some(h) = at.map(|at| unmatched.remove(at)) else {
+                        return routine.clone();
+                    };
+                    let on = match &routine.on {
+                        Some(Place::Table { .. }) => routine.on.clone(),
+                        _ => h.on,
+                    };
+                    let mut refs = routine.refs.clone();
+                    refs.extend(lacking(&routine.refs, &h.refs));
+                    Routine {
+                        kind: routine.kind.clone(),
+                        name: routine.name.clone(),
+                        on,
+                        refs,
+                    }
+                })
+                .collect();
+            given_refs.extend(s.refs.iter().cloned());
+            add_statement(
+                out,
+                owner,
+                Statement { routines, ..s },
+                |l| string_line(starts, l),
+                lang,
+            );
+        }
+        let Some(holed) = holed else { continue };
+        let refs = lacking(&given_refs, &holed.refs);
+        // A routine whose name holds a hole names none: the filled-in reading gives it by its name.
+        let routines = unmatched
+            .into_iter()
+            .filter(|h| !h.name.to_lowercase().contains(SQL_HOLE))
+            .map(|h| Routine {
+                refs: lacking(&[], &h.refs),
+                ..h
+            })
+            .collect();
+        // Only the edges and nodes it lacks: the filled-in reading has given the statement's shape.
+        let unshaped = Statement {
+            refs,
+            routines,
+            shape: None,
+            ..holed
+        };
+        add_statement(
+            out,
+            owner,
+            unshaped,
+            |l| string_line(&written_starts, l),
+            lang,
+        );
     }
 }
 

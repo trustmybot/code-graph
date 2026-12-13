@@ -25,9 +25,17 @@ pub struct ExtractedSymbol {
     pub end_line: u32,
     pub body_hash: String,
     pub exported: u32,
+    /// A TypeScript or JavaScript function's declared parameters and return type as JSON text
+    /// (`params_json`), written before `parent`, as a function the walk enters writes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub params_json: Option<String>,
     /// What contains it, as an index into `Extraction::symbols`; absent only on the file's own row.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<usize>,
+    /// `params_json` written after `parent`, as a declared method or a file's function value writes
+    /// it: the TypeScript objects' key order differs by where the symbol is made.
+    #[serde(rename = "params_json", skip_serializing_if = "Option::is_none")]
+    pub params_json_after_parent: Option<String>,
     /// 1 on a function with no name of its own (`unnamed`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unnamed: Option<u32>,
@@ -87,6 +95,9 @@ pub struct ExtractedEdge {
     /// 1 on a name written as a call inside a macro's input, which the parser cannot see as code (`inMacro`).
     #[serde(rename = "inMacro", skip_serializing_if = "Option::is_none")]
     pub in_macro: Option<u32>,
+    /// On a `reads_config` edge, the path of the key the code reads, outermost part first (`key`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<Vec<String>>,
 }
 
 /// Where a call's lookup ends outside the file's own definitions (`ExternalLookup`): a built-in by
@@ -126,6 +137,8 @@ pub enum ExtractedExport {
     },
     /// Every name of `source` its language's star rule gives.
     Star { source: String },
+    /// `name` is the whole module `source`, as `export * as name from` makes it.
+    Namespace { name: String, source: String },
     /// A Python module's `__all__`: its names, `None` when code builds it.
     All { names: Option<Vec<String>> },
 }

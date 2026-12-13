@@ -20,12 +20,24 @@ pub mod settings;
 pub mod sql;
 mod tree;
 mod tree16;
+pub mod typescript;
 
 pub use contract::{ExtractedEdge, ExtractedSymbol, Extraction};
 
 /// The code languages ported so far, as their TypeScript modules name them.
-pub const CODE_LANGUAGES: [&str; 9] = [
-    "bash", "c", "cpp", "go", "java", "perl", "python", "rust", "sql",
+pub const CODE_LANGUAGES: [&str; 12] = [
+    "bash",
+    "c",
+    "cpp",
+    "go",
+    "java",
+    "javascript",
+    "perl",
+    "python",
+    "rust",
+    "sql",
+    "tsx",
+    "typescript",
 ];
 
 /// The extraction of the file at `rel_path` with text `src`, read as the language named `language`:
@@ -42,6 +54,9 @@ pub fn extract_file(language: &str, rel_path: &str, src: &str) -> Result<Extract
         "python" => python::extract_python(rel_path, src),
         "rust" => rust::extract_rust(rel_path, src),
         "sql" => Ok(sql::extract_sql(rel_path, src)),
+        _ if typescript::LANGUAGES.contains(&language) => {
+            typescript::extract_typescript(language, rel_path, src)
+        }
         _ if settings::FORMATS.contains(&language) => {
             settings::extract_settings(language, rel_path, src)
         }
@@ -55,8 +70,8 @@ pub fn extract_file(language: &str, rel_path: &str, src: &str) -> Result<Extract
 
 /// The lists of built-in names a language's rules read, as JSON text in the shape its TypeScript
 /// builtins.ts exports them, for the test that both halves hold the same lists: Go's `BUILTINS`,
-/// Java's `JAVA_LANG_TYPES` and `INHERITED`, Rust's `RUST_KEYWORDS`. A language with no lists is an
-/// error.
+/// Java's `JAVA_LANG_TYPES` and `INHERITED`, Rust's `RUST_KEYWORDS`, TypeScript's `GLOBALS` (each
+/// global with its members). A language with no lists is an error.
 pub fn builtins_json(language: &str) -> Result<String, String> {
     let value = match language {
         "go" => serde_json::json!({ "BUILTINS": go::builtins::builtin_names() }),
@@ -74,9 +89,12 @@ pub fn builtins_json(language: &str) -> Result<String, String> {
         }
         "python" => serde_json::json!({ "BUILTINS": python::builtins::entries() }),
         "rust" => serde_json::json!({ "RUST_KEYWORDS": rust::keywords::keyword_names() }),
+        _ if typescript::LANGUAGES.contains(&language) => {
+            serde_json::json!({ "GLOBALS": typescript::globals::entries() })
+        }
         _ => {
             return Err(format!(
-                "no built-in lists for {language} in rust/extract; go, java, python and rust have them"
+                "no built-in lists for {language} in rust/extract; go, java, python, rust, typescript, tsx and javascript have them"
             ));
         }
     };

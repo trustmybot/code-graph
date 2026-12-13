@@ -1,0 +1,684 @@
+//! How a TypeScript or JavaScript file binds its names, as src/languages/typescript/rules.ts reads
+//! them: the scopes around a reference (`localBinding`), the file's own names and string
+//! constants, a class's members, and the type of the object a method is called on (`receiverTypes`).
+use std::collections::{HashMap, HashSet};
+
+use tree_sitter::Node;
+
+use super::{
+    CLASS_DECLARATIONS, FUNCTION_NODES, FUNCTION_VALUES, METHOD_SIGNATURES, declaration_of,
+    declares_type, field, is_constructor, key_text, member_key, named, symbol_start, text,
+    unwrapped,
+};
+use crate::tree16::{Source16, descendants_of_type};
+
+/// The functions a name can be bound in (`FUNCTION_SCOPES`): the same nodes as FUNCTION_NODES.
+const FUNCTION_SCOPES: &[&str] = FUNCTION_NODES;
+const BLOCK_SCOPES: &[&str] = &["statement_block", "switch_case", "switch_default"];
+/// Where a `var` is scoped: a function, a class's static block, or the file (`VAR_SCOPES`).
+const VAR_SCOPES: &[&str] = &[
+    "function_declaration",
+    "generator_function_declaration",
+    "function_expression",
+    "function",
+    "generator_function",
+    "arrow_function",
+    "method_definition",
+    "class_static_block",
+    "program",
+];
+/// A `namespace` or `declare module` body (`NAMESPACES`).
+const NAMESPACES: &[&str] = &["internal_module", "module"];
+/// The declarations whose own name binds nothing inside them (`NAME_BINDS_OUTSIDE`).
+const NAME_BINDS_OUTSIDE: &[&str] = &[
+    "function_declaration",
+    "generator_function_declaration",
+    "method_definition",
+];
+/// The module-level declarations a file calls by name (`MODULE_CALLABLES`).
+const MODULE_CALLABLES: &[&str] = &[
+    "function_declaration",
+    "generator_function_declaration",
+    "class_declaration",
+    "abstract_class_declaration",
+];
+
+/// How a name is bound below the module (`LocalBinding`): a function or class declared there,
+/// with the line its symbol starts on, or any other value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Local {
+    Function(u32),
+    Value,
+}
+
+impl Local {
+    /// Its `bound`.
+    pub fn bound(self) -> &'static str {
+        match self {
+            Self::Function(_) => "function",
+            Self::Value => "value",
+        }
+    }
+}
+
+/// How a class's own body declares a member (`memberOf`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Member {
+    Function,
+    Value,
+}
+
+/// Whether a pattern binds `name` (`bindsName`).
+pub fn binds_name(pattern: Option<Node<'_>>, name: &str, src: &Source16) -> bool {
+    let Some(pattern) = pattern else {
+        return false;
+    };
+    match pattern.kind() {
+        "identifier" | "shorthand_property_identifier_pattern" => text(src, pattern) == name,
+        "required_parameter" | "optional_parameter" => {
+            binds_name(field(pattern, "pattern"), name, src)
+        }
+        "assignment_pattern" | "object_assignment_pattern" => {
+            binds_name(field(pattern, "left"), name, src)
+        }
+        "pair_pattern" => binds_name(field(pattern, "value"), name, src),
+        "rest_pattern" | "object_pattern" | "array_pattern" | "formal_parameters" => named(pattern)
+            .into_iter()
+            .any(|c| binds_name(Some(c), name, src)),
+        _ => false,
+    }
+}
+
+/// Every name a pattern binds, in order, each once (`patternNames`).
+pub fn pattern_names(src: &Source16, pattern: Option<Node<'_>>) -> Vec<String> {
+    fn walk(src: &Source16, pattern: Option<Node<'_>>, into: &mut Vec<String>) {
+        let Some(pattern) = pattern else {
+            return;
+        };
+        match pattern.kind() {
+            "identifier" | "shorthand_property_identifier_pattern" => {
+                let name = text(src, pattern);
+                if !into.contains(&name) {
+                    into.push(name);
+                }
+            }
+            "assignment_pattern" | "object_assignment_pattern" => {
+                walk(src, field(pattern, "left"), into);
+            }
+            "pair_pattern" => walk(src, field(pattern, "value"), into),
+            "rest_pattern" | "object_pattern" | "array_pattern" => {
+                for c in named(pattern) {
+                    walk(src, Some(c), into);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut into = Vec::new();
+    walk(src, pattern, &mut into);
+    into
+}
+
+/// Whether a `var` written in `at` is scoped to the file (`varOfFile`).
+fn var_of_file(at: Node<'_>) -> bool {
+    let mut scope = at.parent();
+    while let Some(s) =
+        scope.filter(|s| !VAR_SCOPES.contains(&s.kind()) && !NAMESPACES.contains(&s.kind()))
+    {
+        scope = s.parent();
+    }
+    scope.is_some_and(|s| s.kind() == "program")
+}
+
+/// Whether a statement is a `var` declaration the whole file sees (`fileVar`).
+pub fn file_var(stmt: Node<'_>, _src: &Source16) -> bool {
+    stmt.kind() == "variable_declaration" && var_of_file(stmt)
+}
+
+/// Whether a `for … in` or `for … of` declares its name with a file-wide `var` (`loopVarOfFile`).
+pub fn loop_var_of_file(node: Node<'_>, src: &Source16) -> bool {
+    field(node, "kind").is_some_and(|k| text(src, k) == "var") && var_of_file(node)
+}
+
+/// How a statement of a block binds `name`, or `None` when it does not (`declaredAs`).
+fn declared_as(stmt: Node<'_>, name: &str, src: &Source16) -> Option<Local> {
+    if stmt.kind() == "lexical_declaration" || stmt.kind() == "variable_declaration" {
+        for d in named(stmt) {
+            if d.kind() != "variable_declarator" || !binds_name(field(d, "name"), name, src) {
+                continue;
+            }
+            let value = unwrapped(field(d, "value"));
+            let plain = field(d, "name").is_some_and(|n| n.kind() == "identifier");
+            return Some(match value {
+                Some(v) if plain && FUNCTION_NODES.contains(&v.kind()) => {
+                    Local::Function(symbol_start(v))
+                }
+                _ => Local::Value,
+            });
+        }
+        return None;
+    }
+    let declared = MODULE_CALLABLES.contains(&stmt.kind())
+        && field(stmt, "name").is_some_and(|n| text(src, n) == name);
+    declared.then(|| Local::Function(symbol_start(stmt)))
+}
+
+/// How a parameter or a declaration of an enclosing function or block, below the module, binds
+/// the name `node` reads (`localBinding`); `None` when none does.
+pub fn local_binding(node: Node<'_>, name: &str, src: &Source16) -> Option<Local> {
+    let mut a = node.parent();
+    while let Some(at) = a.filter(|a| a.kind() != "program") {
+        let kind = at.kind();
+        if FUNCTION_SCOPES.contains(&kind) {
+            let params = field(at, "parameters").or_else(|| field(at, "parameter"));
+            if binds_name(params, name, src) {
+                return Some(Local::Value);
+            }
+            if !NAME_BINDS_OUTSIDE.contains(&kind)
+                && field(at, "name").is_some_and(|n| text(src, n) == name)
+            {
+                return Some(Local::Function(symbol_start(at)));
+            }
+        } else if BLOCK_SCOPES.contains(&kind) {
+            for s in named(at) {
+                if !file_var(s, src)
+                    && let Some(bound) = declared_as(s, name, src)
+                {
+                    return Some(bound);
+                }
+            }
+        } else if kind == "for_statement" {
+            if let Some(init) = field(at, "initializer")
+                && !file_var(init, src)
+                && declared_as(init, name, src).is_some()
+            {
+                return Some(Local::Value);
+            }
+        } else if kind == "for_in_statement" {
+            if field(at, "kind").is_some()
+                && !loop_var_of_file(at, src)
+                && binds_name(field(at, "left"), name, src)
+            {
+                return Some(Local::Value);
+            }
+        } else if kind == "catch_clause" && binds_name(field(at, "parameter"), name, src) {
+            return Some(Local::Value);
+        }
+        a = at.parent();
+    }
+    None
+}
+
+/// The class a `this` inside it is an instance of (`thisClass`).
+pub fn this_class(node: Node<'_>) -> Option<Node<'_>> {
+    let mut a = node.parent();
+    while let Some(at) = a {
+        let kind = at.kind();
+        if kind == "arrow_function" {
+            a = at.parent();
+            continue;
+        }
+        if kind == "class_body" {
+            return at
+                .parent()
+                .filter(|c| CLASS_DECLARATIONS.contains(&c.kind()));
+        }
+        let method =
+            kind == "method_definition" && at.parent().is_some_and(|p| p.kind() == "class_body");
+        if (FUNCTION_SCOPES.contains(&kind) && !method) || kind == "program" {
+            return None;
+        }
+        a = at.parent();
+    }
+    None
+}
+
+/// How a class's own body declares a member named `name` (`memberOf`).
+pub fn member_of(src: &Source16, cls: Node<'_>, name: &str) -> Option<Member> {
+    let mut bound = None;
+    for m in named(field(cls, "body").unwrap_or(cls)) {
+        if member_key(m).is_none_or(|k| key_text(src, k) != name) {
+            continue;
+        }
+        if m.kind() == "method_definition" || METHOD_SIGNATURES.contains(&m.kind()) {
+            return Some(Member::Function);
+        }
+        if (m.kind() == "public_field_definition" || m.kind() == "field_definition")
+            && unwrapped(field(m, "value")).is_some_and(|v| FUNCTION_NODES.contains(&v.kind()))
+        {
+            return Some(Member::Function);
+        }
+        bound = Some(Member::Value);
+    }
+    bound
+}
+
+/// The names an identifier may reference by value (`ModuleBindings`).
+pub struct ModuleBindings {
+    pub aliases: HashMap<String, String>,
+    pub names: HashSet<String>,
+}
+
+/// `moduleBindings`.
+pub fn module_bindings(src: &Source16, root: Node<'_>) -> ModuleBindings {
+    let mut aliases = HashMap::new();
+    let mut names = HashSet::new();
+    let mut declared = HashSet::new();
+    for s in descendants_of_type(root, &["import_specifier"]) {
+        let Some(n) = field(s, "name")
+            .map(|n| text(src, n))
+            .filter(|n| !n.is_empty())
+        else {
+            continue;
+        };
+        let alias = field(s, "alias").map(|a| text(src, a));
+        names.insert(alias.clone().unwrap_or_else(|| n.clone()));
+        if let Some(alias) = alias.filter(|a| !a.is_empty())
+            && super::import_source(src, s).is_some_and(|m| m.starts_with('.'))
+        {
+            aliases.insert(alias, n);
+        }
+    }
+    for top in named(root) {
+        let decl = if top.kind() == "export_statement" {
+            field(top, "declaration")
+        } else {
+            Some(top)
+        };
+        let Some(decl) = decl else {
+            continue;
+        };
+        if decl.kind() == "lexical_declaration" || decl.kind() == "variable_declaration" {
+            for d in named(decl) {
+                let Some(n) = field(d, "name").filter(|n| n.kind() == "identifier") else {
+                    continue;
+                };
+                declared.insert(text(src, n));
+                if field(d, "value").is_some_and(|v| FUNCTION_VALUES.contains(&v.kind())) {
+                    names.insert(text(src, n));
+                }
+            }
+            continue;
+        }
+        let Some(n) = field(decl, "name")
+            .map(|n| text(src, n))
+            .filter(|n| !n.is_empty())
+        else {
+            continue;
+        };
+        if MODULE_CALLABLES.contains(&decl.kind()) {
+            names.insert(n.clone());
+        }
+        declared.insert(n);
+    }
+    for d in descendants_of_type(root, &["variable_declarator"]) {
+        let Some(n) = field(d, "name").filter(|n| n.kind() == "identifier") else {
+            continue;
+        };
+        if !d.parent().is_some_and(|p| file_var(p, src)) {
+            continue;
+        }
+        declared.insert(text(src, n));
+        if field(d, "value").is_some_and(|v| FUNCTION_VALUES.contains(&v.kind())) {
+            names.insert(text(src, n));
+        }
+    }
+    aliases.retain(|_, original| !declared.contains(original));
+    ModuleBindings { aliases, names }
+}
+
+/// Whether `stringValue` reads the node's value: a string, a template string or a `+` (`holdsString`).
+fn holds_string(node: Node<'_>) -> bool {
+    node.kind() == "string" || node.kind() == "template_string" || super::is_plus(Some(node))
+}
+
+/// Each name the file binds exactly once, by a `const` of its own, to a string, with that value
+/// (`fileStringConstants`).
+pub fn file_string_constants<'t>(
+    src: &Source16,
+    root: Node<'t>,
+    imports: &HashMap<String, String>,
+) -> HashMap<String, Node<'t>> {
+    let mut count: HashMap<String, usize> = HashMap::new();
+    let mut values: HashMap<String, Node<'t>> = HashMap::new();
+    let mut bind = |name: String| *count.entry(name).or_default() += 1;
+    for top in named(root) {
+        let decl = if top.kind() == "export_statement" {
+            field(top, "declaration").unwrap_or(top)
+        } else {
+            top
+        };
+        if decl.kind() == "lexical_declaration" || decl.kind() == "variable_declaration" {
+            let is_const = decl.kind() == "lexical_declaration"
+                && field(decl, "kind").is_some_and(|k| text(src, k) == "const");
+            for d in named(decl) {
+                if d.kind() != "variable_declarator" {
+                    continue;
+                }
+                for name in pattern_names(src, field(d, "name")) {
+                    bind(name);
+                }
+                let n = field(d, "name").filter(|n| n.kind() == "identifier");
+                let value = unwrapped(field(d, "value")).filter(|v| holds_string(*v));
+                if let (true, Some(n), Some(value)) = (is_const, n, value) {
+                    values.insert(text(src, n), value);
+                }
+            }
+        } else if super::DECLARATIONS.contains(&decl.kind())
+            && let Some(n) = field(decl, "name")
+        {
+            bind(text(src, n));
+        }
+    }
+    for d in descendants_of_type(root, &["variable_declarator"]) {
+        let Some(stmt) = d.parent() else {
+            continue;
+        };
+        let holder = match stmt.parent() {
+            Some(p) if p.kind() == "export_statement" => p.parent(),
+            other => other,
+        };
+        if file_var(stmt, src) && holder.is_none_or(|h| h.kind() != "program") {
+            for name in pattern_names(src, field(d, "name")) {
+                bind(name);
+            }
+        }
+    }
+    values.retain(|name, _| count.get(name) == Some(&1) && !imports.contains_key(name));
+    values
+}
+
+/// The type of the object a method is called on (`receiverTypes`): a class by its name, a value
+/// whose type is unknown (`null`), or a name no variable binds (`undefined`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Receiver {
+    Class(String),
+    Unknown,
+    Unbound,
+}
+
+/// What `receiverTypes` reads of the file once: each `var` by the scope it hoists to, and the
+/// classes declared below the file.
+pub struct ReceiverTypes<'t, 's> {
+    src: &'s Source16,
+    vars: HashMap<usize, Vec<Node<'t>>>,
+    nested_classes: HashSet<String>,
+}
+
+/// Whether a node declares type parameters, one of them named `name` (`typeParameter`).
+fn type_parameter(node: Node<'_>, name: &str, src: &Source16) -> bool {
+    field(node, "type_parameters").is_some_and(|params| {
+        named(params)
+            .into_iter()
+            .any(|p| field(p, "name").is_some_and(|n| text(src, n) == name))
+    })
+}
+
+/// The declarators of a `let`, `const` or `var` statement that bind `name` (`declaratorsOf`).
+fn declarators_of<'t>(stmt: Option<Node<'t>>, name: &str, src: &Source16) -> Vec<Node<'t>> {
+    match stmt {
+        Some(s) if s.kind() == "lexical_declaration" || s.kind() == "variable_declaration" => {
+            named(s)
+                .into_iter()
+                .filter(|d| {
+                    d.kind() == "variable_declarator" && binds_name(field(*d, "name"), name, src)
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+impl<'t, 's> ReceiverTypes<'t, 's> {
+    pub fn new(src: &'s Source16, root: Node<'t>) -> Self {
+        let mut vars: HashMap<usize, Vec<Node<'t>>> = HashMap::new();
+        for d in descendants_of_type(root, &["variable_declarator"]) {
+            let Some(stmt) = d.parent().filter(|p| p.kind() == "variable_declaration") else {
+                continue;
+            };
+            let mut scope = stmt.parent();
+            while let Some(s) = scope.filter(|s| !VAR_SCOPES.contains(&s.kind())) {
+                scope = s.parent();
+            }
+            if let Some(scope) = scope {
+                vars.entry(scope.id()).or_default().push(d);
+            }
+        }
+        let mut nested_classes = HashSet::new();
+        for c in descendants_of_type(root, CLASS_DECLARATIONS) {
+            let holder = match c.parent() {
+                Some(p) if p.kind() == "export_statement" => p.parent(),
+                other => other,
+            };
+            if let Some(n) = field(c, "name")
+                .map(|n| text(src, n))
+                .filter(|n| !n.is_empty())
+                && holder.is_none_or(|h| h.kind() != "program")
+            {
+                nested_classes.insert(n);
+            }
+        }
+        Self {
+            src,
+            vars,
+            nested_classes,
+        }
+    }
+
+    /// The class a written type name names, looked up from where it is written (`classNamed`).
+    fn class_named(&self, name: Node<'_>) -> Option<String> {
+        let src = self.src;
+        let written = text(src, name);
+        let mut a = name.parent();
+        while let Some(at) = a {
+            a = at.parent();
+            if type_parameter(at, &written, src) {
+                return None;
+            }
+            if !BLOCK_SCOPES.contains(&at.kind()) && at.kind() != "program" {
+                continue;
+            }
+            let here: Vec<Node<'_>> = named(at)
+                .into_iter()
+                .map(declaration_of)
+                .filter(|d| {
+                    declares_type(*d) && field(*d, "name").is_some_and(|n| text(src, n) == written)
+                })
+                .collect();
+            if !here.is_empty() {
+                return here
+                    .iter()
+                    .all(|d| CLASS_DECLARATIONS.contains(&d.kind()))
+                    .then_some(written);
+            }
+        }
+        (!self.nested_classes.contains(&written)).then_some(written)
+    }
+
+    /// The name of the class one declaration of a receiver writes (`writtenClass`).
+    fn written_class<'n>(&self, decl: Node<'n>) -> Option<Node<'n>> {
+        if let Some(written) = field(decl, "type") {
+            let t = written.named_child(0)?;
+            let name = if t.kind() == "generic_type" {
+                field(t, "name")?
+            } else {
+                t
+            };
+            return (name.kind() == "type_identifier").then_some(name);
+        }
+        let value =
+            if decl.kind() == "variable_declarator" || decl.kind() == "public_field_definition" {
+                field(decl, "value")
+            } else {
+                None
+            };
+        let ctor = value
+            .filter(|v| v.kind() == "new_expression")
+            .and_then(|v| field(v, "constructor"))
+            .filter(|c| c.kind() == "identifier")?;
+        let name = text(self.src, ctor);
+        (local_binding(ctor, &name, self.src) != Some(Local::Value)).then_some(ctor)
+    }
+
+    /// The one class every declaration names, or `Unknown` (`soleType`).
+    fn sole_type(&self, decls: &[Node<'_>]) -> Receiver {
+        let mut types: Vec<Option<String>> = Vec::new();
+        for d in decls {
+            let t = self.written_class(*d).and_then(|n| self.class_named(n));
+            if !types.contains(&t) {
+                types.push(t);
+            }
+        }
+        match types.as_slice() {
+            [Some(only)] => Receiver::Class(only.clone()),
+            _ => Receiver::Unknown,
+        }
+    }
+
+    /// A declaration's type when it binds `name` as a plain name (`bindingType`).
+    fn binding_type(&self, decls: &[Node<'_>], name: &str) -> Receiver {
+        let plain = decls.iter().all(|d| {
+            let n = if d.kind() == "variable_declarator" {
+                field(*d, "name")
+            } else {
+                field(*d, "pattern")
+            };
+            n.is_some_and(|n| n.kind() == "identifier" && text(self.src, n) == name)
+        });
+        if plain {
+            self.sole_type(decls)
+        } else {
+            Receiver::Unknown
+        }
+    }
+
+    fn hoisted(&self, scope: Node<'_>, name: &str) -> Vec<Node<'t>> {
+        self.vars
+            .get(&scope.id())
+            .map(|ds| {
+                ds.iter()
+                    .copied()
+                    .filter(|d| binds_name(field(*d, "name"), name, self.src))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn of_name(&self, object: Node<'t>) -> Receiver {
+        let src = self.src;
+        let name = text(src, object);
+        let mut a = object.parent();
+        while let Some(at) = a {
+            a = at.parent();
+            let kind = at.kind();
+            if FUNCTION_SCOPES.contains(&kind) {
+                let params = match (field(at, "parameters"), field(at, "parameter")) {
+                    (Some(list), _) => named(list),
+                    (None, Some(single)) => vec![single],
+                    (None, None) => Vec::new(),
+                };
+                let mut bound: Vec<Node<'_>> = params
+                    .into_iter()
+                    .filter(|p| binds_name(Some(*p), &name, src))
+                    .collect();
+                bound.extend(self.hoisted(at, &name));
+                if !bound.is_empty() {
+                    return self.binding_type(&bound, &name);
+                }
+                if !NAME_BINDS_OUTSIDE.contains(&kind)
+                    && field(at, "name").is_some_and(|n| text(src, n) == name)
+                {
+                    return Receiver::Unbound;
+                }
+            } else if BLOCK_SCOPES.contains(&kind) || kind == "program" {
+                let statements: Vec<Node<'_>> = named(at).into_iter().map(declaration_of).collect();
+                let mut bound: Vec<Node<'_>> = statements
+                    .iter()
+                    .flat_map(|s| declarators_of(Some(*s), &name, src))
+                    .collect();
+                if kind == "program" {
+                    let seen: HashSet<usize> = bound.iter().map(|d| d.id()).collect();
+                    bound.extend(
+                        self.hoisted(at, &name)
+                            .into_iter()
+                            .filter(|d| !seen.contains(&d.id())),
+                    );
+                }
+                if !bound.is_empty() {
+                    return self.binding_type(&bound, &name);
+                }
+                if statements
+                    .iter()
+                    .any(|s| declared_as(*s, &name, src).is_some())
+                {
+                    return Receiver::Unbound;
+                }
+            } else if kind == "class_static_block" {
+                let bound = self.hoisted(at, &name);
+                if !bound.is_empty() {
+                    return self.binding_type(&bound, &name);
+                }
+            } else if kind == "for_statement" {
+                let bound = declarators_of(field(at, "initializer"), &name, src);
+                if !bound.is_empty() {
+                    return self.binding_type(&bound, &name);
+                }
+            } else if kind == "for_in_statement" {
+                if field(at, "kind").is_some() && binds_name(field(at, "left"), &name, src) {
+                    return Receiver::Unknown;
+                }
+            } else if kind == "catch_clause" && binds_name(field(at, "parameter"), &name, src) {
+                return Receiver::Unknown;
+            }
+        }
+        Receiver::Unbound
+    }
+
+    fn of_field(&self, this: Node<'_>, name: &str) -> Receiver {
+        let src = self.src;
+        let Some(body) = this_class(this).and_then(|c| field(c, "body")) else {
+            return Receiver::Unknown;
+        };
+        let mut decls = Vec::new();
+        for m in named(body) {
+            let key = member_key(m);
+            if key.is_some_and(|k| key_text(src, k) == name) {
+                if m.kind() != "public_field_definition" {
+                    return Receiver::Unknown;
+                }
+                decls.push(m);
+            }
+            if key.is_none() || !is_constructor(src, m) {
+                continue;
+            }
+            for p in field(m, "parameters").map(named).unwrap_or_default() {
+                if field(p, "pattern").is_some_and(|n| text(src, n) == name)
+                    && super::is_parameter_property(src, p)
+                {
+                    decls.push(p);
+                }
+            }
+        }
+        if decls.is_empty() {
+            Receiver::Unknown
+        } else {
+            self.sole_type(&decls)
+        }
+    }
+
+    /// The type of the object a method is called on.
+    pub fn type_of(&self, object: Node<'t>) -> Receiver {
+        if object.kind() == "identifier" {
+            return self.of_name(object);
+        }
+        let this = (object.kind() == "member_expression")
+            .then(|| field(object, "object"))
+            .flatten();
+        match (this, field(object, "property")) {
+            (Some(this), Some(property)) if this.kind() == "this" => {
+                self.of_field(this, &text(self.src, property))
+            }
+            _ => Receiver::Unbound,
+        }
+    }
+}
