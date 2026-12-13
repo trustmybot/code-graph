@@ -8,8 +8,10 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { EXTRACTOR_VERSION } from "../../../src/build.ts";
 import * as readCommands from "../../../src/cli/read-commands.ts";
+import { INDEX_USAGE } from "../../../src/cli/index-command.ts";
 import { MCP_USAGE } from "../../../src/cli/mcp-command.ts";
 import { USAGE } from "../../../src/cli/run.ts";
+import { TOOLS_USAGE } from "../../../src/cli/tools-command.ts";
 import { ensureCliBinary, makeRepos, TS_MAIN } from "./cli-binary.ts";
 import type { Repos } from "./cli-binary.ts";
 
@@ -172,7 +174,7 @@ function rustStrings(file: string): Map<string, string> {
 
 describe("the binary's texts are the TypeScript ones", () => {
   test("every usage in rust/cli/src/usage.rs is its TypeScript twin, word for word", () => {
-    const expected = new Map<string, string>([["USAGE", USAGE], ["MCP_USAGE", MCP_USAGE]]);
+    const expected = new Map<string, string>([["USAGE", USAGE], ["MCP_USAGE", MCP_USAGE], ["INDEX_USAGE", INDEX_USAGE], ["TOOLS_USAGE", TOOLS_USAGE]]);
     for (const [name, value] of Object.entries(readCommands)) if (name.endsWith("_USAGE")) expected.set(name, value as string);
     const actual = rustStrings(path.join(RUST, "cli", "src", "usage.rs"));
     expect([...actual.keys()].sort()).toEqual([...expected.keys()].sort());

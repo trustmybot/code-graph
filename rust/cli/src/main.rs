@@ -1,9 +1,9 @@
 //! The standalone `code-graph` program (docs/RUST_MIGRATION.md, "Step 1: the read side"): the
 //! twin of src/cli/run.ts for the read commands and `mcp`, with the same output, refusals and exit
-//! codes: 0 on success, 1 on a failure it explains, 2 on a usage error. The commands that build,
-//! index and tools, stay in TypeScript: they are handed to `bun src/cli/main.ts` of the package
-//! this binary was built in.
+//! codes: 0 on success, 1 on a failure it explains, 2 on a usage error, and of src/cli/run.ts's
+//! commands that build, index and tools (docs/RUST_MIGRATION.md, "Step 4: the rest, and the switch").
 mod args;
+mod build_commands;
 mod commands;
 mod mcp;
 mod repo;
@@ -11,11 +11,8 @@ mod usage;
 
 use commands::{COMMANDS, Fail};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
-
-/// The commands handed to the TypeScript command line.
-const BUILD_COMMANDS: [&str; 2] = ["index", "tools"];
 
 /// What a run writes and its exit code.
 struct Run {
@@ -91,29 +88,24 @@ fn mcp_repo(rest: &[String], cwd: &Path) -> Result<Option<String>, Fail> {
         .map_err(Fail::Failure)
 }
 
-/// The TypeScript command line of the package this binary was built in: the first folder above
-/// the binary that holds src/cli/main.ts beside a package.json.
-fn typescript_main() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    exe.ancestors().find_map(|dir| {
-        let main = dir.join("src").join("cli").join("main.ts");
-        (main.is_file() && dir.join("package.json").is_file()).then_some(main)
-    })
-}
+/// A command that builds or sets up the graph.
+type BuildCommand = fn(&[String], &Path) -> Result<build_commands::Done, Fail>;
 
-/// Runs a build command with Bun; `None` when there is no TypeScript command line or no Bun.
-fn hand_to_bun(args: &[String]) -> Option<u8> {
-    let main = typescript_main()?;
-    let status = std::process::Command::new("bun")
-        .arg(main)
-        .args(args)
-        .status()
-        .ok()?;
-    Some(
-        status
-            .code()
-            .map_or(1, |code| u8::try_from(code).unwrap_or(1)),
-    )
+/// `index` or `tools`, which write to both streams and pick their own exit code.
+fn run_build(name: &str, rest: &[String], cwd: &Path) -> Run {
+    let (run, usage): (BuildCommand, &str) = if name == "index" {
+        (build_commands::index, usage::INDEX_USAGE)
+    } else {
+        (build_commands::tools, usage::TOOLS_USAGE)
+    };
+    match run(rest, cwd) {
+        Ok(done) => Run {
+            out: done.out,
+            err: done.err,
+            code: done.code,
+        },
+        Err(fail) => failed(name, usage, fail),
+    }
 }
 
 fn write(run: &Run) {
@@ -145,13 +137,7 @@ fn main() -> ExitCode {
             },
             Err(fail) => failed("mcp", usage::MCP_USAGE, fail),
         },
-        build if BUILD_COMMANDS.contains(&build) => match hand_to_bun(&args) {
-            Some(code) => return ExitCode::from(code),
-            None => Run::err(
-                format!("{}: no command {build}\n{}", repo::PROGRAM, usage::USAGE),
-                2,
-            ),
-        },
+        "index" | "tools" => run_build(name, rest, &cwd),
         _ => run_command(name, rest, &cwd),
     };
     write(&run);

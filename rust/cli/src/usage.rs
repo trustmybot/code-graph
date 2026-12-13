@@ -172,3 +172,27 @@ Setup:
   mcp         serve the graph as read-only MCP tools over stdio
 
 Every command takes --repo <dir> and --help, and every one but mcp --json. Run `code-graph <command> --help` for its options."#;
+
+/// `INDEX_USAGE` of src/cli/index-command.ts.
+pub const INDEX_USAGE: &str = r#"Usage: code-graph index [--ref <ref>] [--strategy type-based|name-based] [--force]
+  Build the repo's code graph from a git commit: --ref when given, else HEAD; never the working tree.
+  Builds nothing when the graph is already current with that commit, unless --force.
+  --ref <ref>        the commit to build from (a branch, tag or commit)
+  --strategy <name>  how calls are resolved: type-based (the default) or name-based
+  --force            build it again even when it is current
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
+/// `TOOLS_USAGE` of src/cli/tools-command.ts.
+pub const TOOLS_USAGE: &str = r#"Usage: code-graph tools
+       code-graph tools install [<language>...]
+  tools            list each language tool and whose copy the code graph would use, or that it is missing;
+                   installs nothing
+  tools install    install the tools of the languages named, or each one the indexed code's languages
+                   miss, into the code-graph state folder (CODE_GRAPH_STATE_DIR when set): the pinned
+                   release, checked against the checksum code-graph carries. It installs a tool, never a
+                   language
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;

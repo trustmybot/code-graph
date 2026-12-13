@@ -214,6 +214,68 @@ fn record_text(record: Vec<(String, BuiltWithEntry)>) -> String {
     format!("{{{}}}", parts.join(","))
 }
 
+/// `stillBuiltWith`: whether a type-based layer whose built-with record is `recorded` would be built
+/// with the same tools now: every tool it names is one the build has, and each finds the same copy,
+/// at the same version, with the same packages and helper, as the record holds. False with no
+/// record, and with one that is not JSON.
+pub fn still_built_with(repo_dir: &str, recorded: Option<&str>, places: &CopyPlaces) -> bool {
+    let Some(recorded) = recorded else {
+        return false;
+    };
+    let Ok(serde_json::Value::Object(record)) = serde_json::from_str::<serde_json::Value>(recorded)
+    else {
+        return false;
+    };
+    let mut tools: Vec<&'static dyn LanguageTool> = Vec::new();
+    for module in &LANGUAGES {
+        if let Some(tool) = tool_of(module.name)
+            && !tools.iter().any(|t| t.name() == tool.name())
+        {
+            tools.push(tool);
+        }
+    }
+    let text = |value: Option<&serde_json::Value>| -> Option<String> {
+        value.and_then(|v| v.as_str()).map(str::to_string)
+    };
+    for (name, entry) in &record {
+        let Some(tool) = tools.iter().find(|tool| tool.name() == name) else {
+            return false;
+        };
+        let read_places: Vec<String> = entry
+            .get("places")
+            .and_then(|v| v.as_array())
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let now = built_with_entry(
+            *tool,
+            repo_dir,
+            &read_places,
+            &find_copy(tool.copy(), places),
+            places,
+        );
+        if Some(now.whose) != text(entry.get("whose"))
+            || now.path != text(entry.get("path"))
+            || Some(now.tool) != text(entry.get("tool"))
+            || Some(now.packages) != text(entry.get("packages"))
+        {
+            return false;
+        }
+        let helper_now = serde_json::to_string(&now.helper).expect("a helper is strings");
+        let helper_then =
+            serde_json::to_string(entry.get("helper").unwrap_or(&serde_json::Value::Null))
+                .expect("JSON is JSON");
+        if helper_now != helper_then {
+            return false;
+        }
+    }
+    true
+}
+
 /// What a tool tells the build beside its answers.
 struct Heard<'a> {
     notes: &'a mut Vec<(NoteKind, String)>,
@@ -765,6 +827,28 @@ mod tests {
             )
         );
         assert_eq!(record_text(Vec::new()), "{}");
+    }
+
+    #[test]
+    fn a_layer_is_still_built_with_its_tools_only_when_each_finds_the_same_copy() {
+        let places = CopyPlaces::default();
+        assert!(!still_built_with(".", None, &places));
+        assert!(!still_built_with(".", Some("not json"), &places));
+        assert!(still_built_with(".", Some("{}"), &places));
+        let unknown = r#"{"a tool no language has":{"whose":"missing","path":null,"tool":"x","packages":"","places":[]}}"#;
+        assert!(!still_built_with(".", Some(unknown), &places));
+        let missing = CopySearch::Missing {
+            missing: "no `go`".to_string(),
+        };
+        let then = record_text(vec![(
+            GO_TYPE_CHECKER.name().to_string(),
+            built_with_entry(&*GO_TYPE_CHECKER, ".", &[], &missing, &places),
+        )]);
+        let now = find_copy(GO_TYPE_CHECKER.copy(), &places);
+        assert_eq!(
+            still_built_with(".", Some(&then), &places),
+            matches!(now, CopySearch::Missing { missing: ref m } if m == "no `go`")
+        );
     }
 
     #[test]
