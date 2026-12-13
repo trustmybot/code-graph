@@ -178,6 +178,7 @@ function shapesRepo(site: string): Record<string, string> {
       "    count: int = 1",
       "    count()",
     ),
+    "app/loose.py": lines("from app.util import helper", "", "", "def loose(n):", "    return helper(n)"),
     "tests/test_fixture.py": lines("import pytest", "", "", "@pytest.fixture", "def maker():", "    return lambda: 1", "", "", "def test_it(maker):", "    maker()"),
   };
 }
@@ -195,7 +196,7 @@ describe("Pyrefly answers each call shape", () => {
   });
 
   test("a function across modules is its def in the other module", () => {
-    expect(read(result, answerFor(result, "helper"))).toEqual({ nodes: ["app/util.py:helper@1"] });
+    expect(read(result, answerFor(result, "helper", "app/shapes.py"))).toEqual({ nodes: ["app/util.py:helper@1"] });
   });
 
   test("a method on self and on a typed receiver is the method, with a may edge to each override below the receiver's class", () => {
@@ -233,19 +234,23 @@ describe("Pyrefly answers each call shape", () => {
     expect(answerFor(result, "count")).toEqual({ state: "unresolved", reason: "tool-error" });
   });
 
+  test("a call in the body of a def with no annotation is answered: Pyrefly checks unannotated defs", () => {
+    expect(read(result, answerFor(result, "helper", "app/loose.py"))).toEqual({ nodes: ["app/util.py:helper@1"] });
+  });
+
   test("a called pytest fixture that returns a lambda resolves to the fixture function", () => {
     const answer = answerFor(result, "maker", "tests/test_fixture.py");
     expect(read(result, answer)).toEqual({ nodes: ["tests/test_fixture.py:maker@4"] });
   });
 
-  test("the answers rest on Pyrefly's version, the settings file read, the environment chosen and the site-packages folders read", () => {
+  test("the answers rest on Pyrefly's version, the settings each check runs with, the settings file read, the environment chosen and the site-packages folders read", () => {
     expect(result.readFrom).toContain(site);
     const repoDir = path.join(scratch, "repo");
     mkdirSync(repoDir, { recursive: true });
     writeFileSync(path.join(repoDir, "pyrefly.toml"), `site-package-path = [${JSON.stringify(site)}]\n`);
     const { packages } = JSON.parse(addon().pyreflyBuiltWith(repoDir, [site], pyrefly())) as { packages: string };
     const version = spawnSync(pyrefly(), ["--version"], { encoding: "utf8" }).stdout.trim();
-    expect(packages).toBe([`pyrefly: ${version}`, "config: pyrefly.toml", "environment: the one Pyrefly's settings name", `site-packages ${site}: extpkg-1.0.dist-info`].join("\n"));
+    expect(packages).toBe([`pyrefly: ${version}`, "check: --check-unannotated-defs=true", "config: pyrefly.toml", "environment: the one Pyrefly's settings name", `site-packages ${site}: extpkg-1.0.dist-info`].join("\n"));
     expect(addon().pyreflySupported(version)).toBe(true);
   });
 });

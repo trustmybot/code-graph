@@ -45,6 +45,10 @@ pub const LOWEST_PYREFLY: &str = "1.5";
 /// The Pysa report's format version this adapter reads.
 pub const PYSA_FORMAT_VERSION: u64 = 1;
 
+/// The settings each `pyrefly check` run is given: Pyrefly skips the body of a def with no
+/// annotation unless told to check it, and most tests have none.
+pub const CHECK_SETTINGS: [&str; 1] = ["--check-unannotated-defs=true"];
+
 /// The settings files Pyrefly reads beside the code, in the order it prefers them in one folder.
 pub const CONFIG_FILES: [&str; 2] = ["pyrefly.toml", "pyproject.toml"];
 
@@ -1060,6 +1064,7 @@ fn run_in(
             "--progress-bar",
             "no",
         ])
+        .args(CHECK_SETTINGS)
         .args(&environment_args)
         .current_dir(&repo);
     let output = check
@@ -1185,8 +1190,8 @@ impl LanguageTool for PyreflyTool {
         }))
     }
 
-    /// Pyrefly's version, the settings file it reads at the repo's root, the environment chosen
-    /// for the repo, and each site-packages folder it read with the distributions installed there.
+    /// Pyrefly's version, the settings each check runs with, the settings file it reads at the
+    /// repo's root, the environment chosen for the repo, and each site-packages folder it read with the distributions installed there.
     fn built_with(
         &self,
         repo_dir: &Path,
@@ -1203,6 +1208,7 @@ impl LanguageTool for PyreflyTool {
             .filter(|v| !v.is_empty());
         let mut lines = vec![
             format!("pyrefly: {}", version.as_deref().unwrap_or("none")),
+            format!("check: {}", CHECK_SETTINGS.join(" ")),
             format!(
                 "config: {}",
                 config_of(repo_dir).unwrap_or("none (Pyrefly's defaults)")
