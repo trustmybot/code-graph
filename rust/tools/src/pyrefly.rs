@@ -31,6 +31,9 @@ use crate::contract::{
 };
 use crate::go::{folders_of, new_folder};
 use crate::kit::{CopyPlaces, at_least, join, version_numbers};
+use crate::python_env::{
+    Environment, NO_ENVIRONMENT, ask_package_paths, config_names_environment, environment_of,
+};
 use crate::spawn::spawn_failure;
 
 /// The program type-based resolution for Python runs: the user's own `pyrefly`.
@@ -875,10 +878,25 @@ fn reason_of(
     }
 }
 
-/// What a Pyrefly run read: its report on the files, and the site-packages folders it read from.
+/// What a Pyrefly run read: its report on the files, the site-packages folders it read from, and,
+/// when it read no environment's packages, why.
 pub struct Checked {
     pub report: Report,
     pub site_packages: Vec<String>,
+    pub no_environment: Option<String>,
+}
+
+/// The site-packages folders the environment gives Pyrefly, or why it gives none; None for the
+/// environment Pyrefly's own settings name, which it finds itself.
+fn packages_of(environment: &Environment) -> Option<Result<Vec<String>, String>> {
+    match environment {
+        Environment::Configured => None,
+        Environment::Folder(dir) => Some(Ok(crate::python_env::site_packages_of(dir))),
+        Environment::Interpreter(program) => Some(ask_package_paths(program).map_err(|why| {
+            format!("the Python on the PATH ({program}) did not say where its packages are ({why})")
+        })),
+        Environment::None(why) => Some(Err(why.clone())),
+    }
 }
 
 /// The settings files of every folder that holds Python code and of each folder above it.
@@ -928,6 +946,7 @@ fn run_in(
     files: &[(String, String)],
     read: &dyn Fn(&str) -> Option<String>,
     program: &str,
+    environment: &Environment,
 ) -> Result<Checked, String> {
     let io = |error: std::io::Error| error.to_string();
     let repo = scratch.join("repo");
@@ -949,6 +968,27 @@ fn run_in(
     for (rel, text) in configs_of(files, read) {
         write(&rel, &text)?;
     }
+    // The environment chosen for the repo, as folders: Pyrefly in the scratch copy would otherwise
+    // ask the first Python on the PATH, never the repo's own.
+    // The commit's own settings file at the root decides first, as Pyrefly reads that one.
+    let configured = CONFIG_FILES.iter().find_map(|name| {
+        let text = read(name)?;
+        (*name == "pyrefly.toml" || text.lines().any(|l| l.trim().starts_with("[tool.pyrefly")))
+            .then(|| config_names_environment(name, &text))
+    });
+    let packages = if configured == Some(true) {
+        None
+    } else {
+        packages_of(environment)
+    };
+    let mut environment_args: Vec<String> = Vec::new();
+    if let Some(chosen) = &packages {
+        environment_args.push("--skip-interpreter-query".to_string());
+        for place in chosen.as_deref().unwrap_or_default() {
+            environment_args.push("--site-package-path".to_string());
+            environment_args.push(place.clone());
+        }
+    }
     let mut check = Command::new(program);
     check
         .arg("check")
@@ -963,6 +1003,7 @@ fn run_in(
             "--progress-bar",
             "no",
         ])
+        .args(&environment_args)
         .current_dir(&repo);
     let output = check
         .output()
@@ -974,8 +1015,9 @@ fn run_in(
         ));
     }
     let report = Report::read(&out, &repo, files)?;
-    let site_packages = match python.first() {
-        Some((first, _)) => Command::new(program)
+    let site_packages = match (&packages, python.first()) {
+        (Some(chosen), _) => chosen.clone().unwrap_or_default(),
+        (None, Some((first, _))) => Command::new(program)
             .args(["dump-config", first.as_str()])
             .current_dir(&repo)
             .output()
@@ -987,23 +1029,25 @@ fn run_in(
                 ))
             })
             .unwrap_or_default(),
-        None => Vec::new(),
+        (None, None) => Vec::new(),
     };
     Ok(Checked {
         report,
         site_packages,
+        no_environment: packages.and_then(Result::err),
     })
 }
 
 /// Runs Pyrefly on the repo's Python files, written to a scratch folder with the settings files
-/// above them, and reads its report.
+/// above them, with the environment chosen for the repo, and reads its report.
 pub fn run_pyrefly(
     files: &[(String, String)],
     read: &dyn Fn(&str) -> Option<String>,
     program: &str,
+    environment: &Environment,
 ) -> Result<Checked, String> {
     let scratch = new_folder(&std::env::temp_dir(), "code-graph-pyrefly-")?;
-    let checked = run_in(&scratch, files, read, program);
+    let checked = run_in(&scratch, files, read, program, environment);
     let _ = std::fs::remove_dir_all(&scratch);
     checked
 }
@@ -1040,14 +1084,20 @@ pub struct PyreflyTool {
     copy: ToolCopy,
 }
 
-/// Pyrefly opened with the `pyrefly` the find order found.
+/// Pyrefly opened with the `pyrefly` the find order found, and the environment chosen for the repo.
 struct OpenedPyrefly {
     program: String,
+    environment: Environment,
 }
 
 impl OpenedTool for OpenedPyrefly {
     fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
-        let checked = run_pyrefly(&input.files, input.read, &self.program)?;
+        let checked = run_pyrefly(&input.files, input.read, &self.program, &self.environment)?;
+        if let Some(why) = &checked.no_environment {
+            sink.note(&format!(
+                "{NO_ENVIRONMENT}: {why}; calls into installed packages are left unresolved"
+            ));
+        }
         sink.read_from(&checked.site_packages);
         Ok(Answered::Answers(answer_calls(
             &input.nodes,
@@ -1071,20 +1121,21 @@ impl LanguageTool for PyreflyTool {
         reads_file(path)
     }
 
-    fn open(&self, _repo_dir: &Path, found: &FoundCopy, _places: &CopyPlaces) -> Opened {
+    fn open(&self, repo_dir: &Path, found: &FoundCopy, places: &CopyPlaces) -> Opened {
         Opened::Tool(Box::new(OpenedPyrefly {
             program: found.path.clone(),
+            environment: environment_of(repo_dir, &places.search_path),
         }))
     }
 
-    /// Pyrefly's version, the settings file it reads at the repo's root, and each site-packages
-    /// folder it read with the distributions installed there.
+    /// Pyrefly's version, the settings file it reads at the repo's root, the environment chosen
+    /// for the repo, and each site-packages folder it read with the distributions installed there.
     fn built_with(
         &self,
         repo_dir: &Path,
         places: &[String],
         found: &FoundCopy,
-        _copy_places: &CopyPlaces,
+        copy_places: &CopyPlaces,
     ) -> BuiltWith {
         let version = Command::new(&found.path)
             .arg("--version")
@@ -1099,6 +1150,7 @@ impl LanguageTool for PyreflyTool {
                 "config: {}",
                 config_of(repo_dir).unwrap_or("none (Pyrefly's defaults)")
             ),
+            environment_of(repo_dir, &copy_places.search_path).describe(),
         ];
         for place in places {
             let held = distributions(place);

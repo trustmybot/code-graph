@@ -237,14 +237,14 @@ describe("Pyrefly answers each call shape", () => {
     expect(answerFor(result, "maker", "tests/test_fixture.py")).toEqual({ state: "unresolved", reason: "indirect" });
   });
 
-  test("the answers rest on Pyrefly's version, the settings file read and the site-packages folders read", () => {
+  test("the answers rest on Pyrefly's version, the settings file read, the environment chosen and the site-packages folders read", () => {
     expect(result.readFrom).toContain(site);
     const repoDir = path.join(scratch, "repo");
     mkdirSync(repoDir, { recursive: true });
     writeFileSync(path.join(repoDir, "pyrefly.toml"), `site-package-path = [${JSON.stringify(site)}]\n`);
     const { packages } = JSON.parse(addon().pyreflyBuiltWith(repoDir, [site], pyrefly())) as { packages: string };
     const version = spawnSync(pyrefly(), ["--version"], { encoding: "utf8" }).stdout.trim();
-    expect(packages).toBe([`pyrefly: ${version}`, "config: pyrefly.toml", `site-packages ${site}: extpkg-1.0.dist-info`].join("\n"));
+    expect(packages).toBe([`pyrefly: ${version}`, "config: pyrefly.toml", "environment: the one Pyrefly's settings name", `site-packages ${site}: extpkg-1.0.dist-info`].join("\n"));
     expect(addon().pyreflySupported(version)).toBe(true);
   });
 });
