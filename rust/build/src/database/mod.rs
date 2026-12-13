@@ -1,0 +1,334 @@
+//! graph.db's writing side, the twin of src/database/db.ts: its schema, opening it for write (made
+//! when missing, an older one upgraded, a newer one refused), its layers, and the writers of a
+//! layer's rows. The read side, rust/read, holds the schema version and the refusal's words, so both
+//! halves of the Rust core agree on them with the TypeScript.
+pub mod schema;
+pub mod strategies;
+pub mod write;
+
+use crate::id::new_id;
+use code_graph_read::{PROGRAM_NAME, newer_graph_refusal};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use serde::Serialize;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub use code_graph_read::GRAPH_SCHEMA_VERSION;
+pub use strategies::{NAME_BASED, RESOLUTION_STRATEGIES, TYPE_BASED};
+
+/// How long an open for write waits on a lock another process holds: `BUSY_TIMEOUT_MS`.
+const BUSY_TIMEOUT_MS: u32 = 30_000;
+
+/// The layer of the base branch's commit.
+pub const BASE_LAYER: &str = "base";
+/// The area every project has: the test files.
+pub const TESTS_AREA: &str = "tests";
+const TESTS_PURPOSE: &str =
+    "Test code: every file the test rule matches, by the common conventions of each language.";
+
+/// An open task's layer.
+pub fn task_layer(task_id: &str) -> String {
+    format!("task:{task_id}")
+}
+
+/// An open feature branch's layer.
+pub fn feature_layer(feature_id: &str) -> String {
+    format!("feature:{feature_id}")
+}
+
+/// Opens the graph file at `file` for write, making it, its folder and its tables when missing and
+/// upgrading an older schema in one transaction, as `openGraphDb` does; `program` names the
+/// program that writes it, in its refusals and the built-in tests area. Refuses a graph a newer
+/// program made.
+pub fn open_graph_db(file: &Path, program: &str) -> Result<Connection, String> {
+    let shown = file.display().to_string();
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder).map_err(|error| format!("{shown}: {error}"))?;
+    }
+    let failure = |error: rusqlite::Error| format!("{shown}: {error}");
+    let mut db = Connection::open(file).map_err(failure)?;
+    db.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)
+        .map_err(failure)?;
+    db.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))
+        .map_err(failure)?;
+    db.pragma_update(None, "foreign_keys", "ON")
+        .map_err(failure)?;
+    let version: i64 = db
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(failure)?;
+    if version > GRAPH_SCHEMA_VERSION {
+        return Err(newer_graph_refusal(&shown, version, program));
+    }
+    if version < GRAPH_SCHEMA_VERSION {
+        let upgrade = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(failure)?;
+        schema::upgrade(&upgrade, version).map_err(failure)?;
+        ensure_tests_area(&upgrade, program).map_err(failure)?;
+        upgrade
+            .pragma_update(None, "user_version", GRAPH_SCHEMA_VERSION)
+            .map_err(failure)?;
+        upgrade.commit().map_err(failure)?;
+    }
+    Ok(db)
+}
+
+/// Opens the graph file at `file` for write as the code-graph program.
+pub fn open_graph(file: &Path) -> Result<Connection, String> {
+    open_graph_db(file, PROGRAM_NAME)
+}
+
+/// Makes the built-in "tests" area when the graph has none yet, written as `program`: `ensureTestsArea`.
+pub fn ensure_tests_area(db: &Connection, program: &str) -> rusqlite::Result<()> {
+    let present = db
+        .query_row("SELECT 1 FROM areas WHERE name = ?1", [TESTS_AREA], |_| {
+            Ok(())
+        })
+        .optional()?;
+    if present.is_some() {
+        return Ok(());
+    }
+    let now = iso_time(now_millis());
+    let writer = serde_json::to_string(program).expect("a string is JSON");
+    db.execute(
+        "INSERT INTO areas (id, name, purpose, parent_id, include, exclude, builtin, status, file_count, written_count, created_by, updated_by, created_at, updated_at) VALUES (?1, ?2, ?3, NULL, '[]', '[]', 1, 'ok', 0, 0, ?4, ?5, ?6, ?7)",
+        rusqlite::params![new_id(None), TESTS_AREA, TESTS_PURPOSE, writer, writer, now, now],
+    )?;
+    Ok(())
+}
+
+/// Removes every row of one layer: `dropLayer`.
+pub fn drop_layer(db: &Connection, layer: &str) -> rusqlite::Result<()> {
+    for table in [
+        "edges",
+        "may_edges",
+        "table_shapes",
+        "shape_columns",
+        "shape_foreign_keys",
+        "symbols",
+        "symbols_fts",
+        "files",
+        "files_fts",
+        "dirs",
+        "dirs_fts",
+        "layers",
+    ] {
+        db.execute(&format!("DELETE FROM {table} WHERE layer = ?1"), [layer])?;
+    }
+    Ok(())
+}
+
+/// One row of the layers table: `LayerRow`, its fields in the table's column order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct LayerRow {
+    pub layer: String,
+    pub commit_sha: String,
+    pub extractor: i64,
+    pub built_at: String,
+    pub files: i64,
+    pub symbols: i64,
+    pub edges: i64,
+    pub unresolved: i64,
+    pub unresolved_imports: i64,
+    pub functions: i64,
+    pub not_parsed: i64,
+    pub not_read: String,
+    /// The resolution strategy the layer was asked to be built by.
+    pub strategy: String,
+    /// Why a language was resolved by name although type-based resolution was asked for, as
+    /// `layer_note_column` writes it.
+    pub strategy_note: Option<String>,
+    /// What a type-based layer was built with, as JSON.
+    pub built_with: Option<String>,
+    /// The parts of `strategy_note` the user can act on, as `layer_note_column` writes them.
+    pub actionable_note: Option<String>,
+}
+
+/// The row of `layer`, or `None` when the graph holds no such layer: `layerRow`.
+pub fn layer_row(db: &Connection, layer: &str) -> rusqlite::Result<Option<LayerRow>> {
+    db.query_row(
+        "SELECT layer, commit_sha, extractor, built_at, files, symbols, edges, unresolved, unresolved_imports, functions, not_parsed, not_read, strategy, strategy_note, built_with, actionable_note FROM layers WHERE layer = ?1",
+        [layer],
+        |row| {
+            Ok(LayerRow {
+                layer: row.get(0)?,
+                commit_sha: row.get(1)?,
+                extractor: row.get(2)?,
+                built_at: row.get(3)?,
+                files: row.get(4)?,
+                symbols: row.get(5)?,
+                edges: row.get(6)?,
+                unresolved: row.get(7)?,
+                unresolved_imports: row.get(8)?,
+                functions: row.get(9)?,
+                not_parsed: row.get(10)?,
+                not_read: row.get(11)?,
+                strategy: row.get(12)?,
+                strategy_note: row.get(13)?,
+                built_with: row.get(14)?,
+                actionable_note: row.get(15)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// A layer's note column as a build writes it: its parts as a JSON array of strings, `None` when
+/// there are none: `layerNoteColumn`.
+pub fn layer_note_column(parts: &[String]) -> Option<String> {
+    if parts.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(parts).expect("strings are JSON"))
+    }
+}
+
+/// The parts of a note column: the JSON array a build writes, or an older build's prose as one
+/// part: `layerNoteParts`.
+pub fn layer_note_parts(column: Option<&str>) -> Vec<String> {
+    let Some(column) = column else {
+        return Vec::new();
+    };
+    if column.starts_with('[')
+        && let Ok(parts) = serde_json::from_str::<Vec<String>>(column)
+    {
+        return parts;
+    }
+    vec![column.to_string()]
+}
+
+/// A layer's note column as one line of prose, its parts joined by "; ": `layerNoteText`.
+pub fn layer_note_text(column: Option<&str>) -> Option<String> {
+    let parts = layer_note_parts(column);
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
+/// The milliseconds since the Unix epoch now, as `Date.now()` gives them.
+pub fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
+
+/// The time `millis` after the Unix epoch as `Date.prototype.toISOString` writes it, for a time
+/// from year 0 to 9999: `YYYY-MM-DDTHH:mm:ss.sssZ`, in UTC.
+pub fn iso_time(millis: i64) -> String {
+    let days = millis.div_euclid(86_400_000);
+    let in_day = millis.rem_euclid(86_400_000);
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        in_day / 3_600_000,
+        in_day / 60_000 % 60,
+        in_day / 1000 % 60,
+        in_day % 1000
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let folder = std::env::temp_dir().join(format!(
+            "code-graph-build-db-{}-{name}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&folder);
+        folder.join("nested").join("graph.db")
+    }
+
+    #[test]
+    fn a_new_graph_is_made_with_its_folder_tables_and_tests_area() {
+        let file = scratch("new");
+        let db = open_graph(&file).unwrap();
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, GRAPH_SCHEMA_VERSION);
+        let mode: String = db
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        let (name, writer): (String, String) = db
+            .query_row(
+                "SELECT name, created_by FROM areas WHERE builtin = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((name.as_str(), writer.as_str()), ("tests", "\"code-graph\""));
+        drop(db);
+        // Opened again, it is neither upgraded nor given a second tests area.
+        let db = open_graph(&file).unwrap();
+        let areas: i64 = db
+            .query_row("SELECT count(*) FROM areas", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(areas, 1);
+    }
+
+    #[test]
+    fn a_newer_graph_is_refused() {
+        let file = scratch("newer");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        Connection::open(&file)
+            .unwrap()
+            .pragma_update(None, "user_version", GRAPH_SCHEMA_VERSION + 1)
+            .unwrap();
+        let refusal = open_graph_db(&file, "tmb").unwrap_err();
+        assert_eq!(
+            refusal,
+            format!(
+                "the code graph at {} was made by a newer tmb (schema {}); update tmb",
+                file.display(),
+                GRAPH_SCHEMA_VERSION + 1
+            )
+        );
+    }
+
+    #[test]
+    fn notes_round_trip_as_json_and_read_prose_whole() {
+        let parts = vec!["a; b".to_string(), "c".to_string()];
+        let column = layer_note_column(&parts);
+        assert_eq!(column.as_deref(), Some(r#"["a; b","c"]"#));
+        assert_eq!(layer_note_parts(column.as_deref()), parts);
+        assert_eq!(layer_note_text(column.as_deref()).as_deref(), Some("a; b; c"));
+        assert_eq!(layer_note_column(&[]), None);
+        assert_eq!(layer_note_text(None), None);
+        assert_eq!(layer_note_parts(Some("[prose")), ["[prose"]);
+        assert_eq!(layer_note_parts(Some("[1, 2]")), ["[1, 2]"]);
+    }
+
+    #[test]
+    fn iso_time_writes_as_javascript_does() {
+        assert_eq!(iso_time(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(iso_time(951_782_400_123), "2000-02-29T00:00:00.123Z");
+        assert_eq!(iso_time(1_765_500_000_999), "2025-12-12T00:40:00.999Z");
+        assert_eq!(iso_time(-1), "1969-12-31T23:59:59.999Z");
+    }
+
+    #[test]
+    fn layers_are_named_as_the_typescript_names_them() {
+        assert_eq!(task_layer("X"), "task:X");
+        assert_eq!(feature_layer("Y"), "feature:Y");
+    }
+}

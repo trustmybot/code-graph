@@ -11,7 +11,13 @@ use std::time::SystemTime;
 pub const GRAPH_SCHEMA_VERSION: i64 = 28;
 
 /// The program's name in what it says to the user: `PROGRAM_NAME` in src/program.ts.
-const PROGRAM_NAME: &str = "code-graph";
+pub const PROGRAM_NAME: &str = "code-graph";
+
+/// Why `program` does not read the graph file `file` of schema `version`, one a newer program made:
+/// `newerGraphRefusal` in src/database/db.ts.
+pub fn newer_graph_refusal(file: &str, version: i64, program: &str) -> String {
+    format!("the code graph at {file} was made by a newer {program} (schema {version}); update {program}")
+}
 
 /// Opens the graph file at `file` for reading only. A missing file is an error, never created.
 pub fn open_read_only(file: &str) -> rusqlite::Result<Connection> {
@@ -25,10 +31,7 @@ pub fn open_read_only(file: &str) -> rusqlite::Result<Connection> {
 /// when its schema is this build's.
 fn schema_refusal_of(file: &str, version: i64) -> Option<String> {
     if version > GRAPH_SCHEMA_VERSION {
-        // newerGraphRefusal
-        Some(format!(
-            "the code graph at {file} was made by a newer {PROGRAM_NAME} (schema {version}); update {PROGRAM_NAME}"
-        ))
+        Some(newer_graph_refusal(file, version, PROGRAM_NAME))
     } else if version < GRAPH_SCHEMA_VERSION {
         // openGraphFileReadOnly: a read never upgrades the file.
         Some(format!(

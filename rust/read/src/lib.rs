@@ -39,7 +39,7 @@ pub use concepts::ConceptAnswer;
 pub use dead_code::{DeadCodeAnswer, DeadCodeOptions};
 pub use duplicates::{DuplicatesOptions, DuplicatesResult};
 pub use error::{ErrorKind, LookupError};
-pub use graph::{GRAPH_SCHEMA_VERSION, Graph, GraphCache};
+pub use graph::{GRAPH_SCHEMA_VERSION, Graph, GraphCache, PROGRAM_NAME, newer_graph_refusal};
 pub use impact::{ImpactAnswer, ImpactOptions, PathAnswer, TestsForAnswer};
 pub use layer::{EXTRACTOR_VERSION, LayerInfo};
 pub use map::MapResult;
@@ -47,6 +47,7 @@ pub use near::NearName;
 pub use scope::ScopeResult;
 pub use stats::{CallCounts, calls_of, counts_of};
 pub use unresolved::{UnresolvedCalls, UnresolvedOptions};
+pub use words::split_words;
 
 use serde::Serialize;
 

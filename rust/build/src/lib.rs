@@ -2,8 +2,11 @@
 //! which files of a commit are read and as what: every file of the commit's tree, the rule that
 //! leaves it out, the languages Linguist's rules name it, the language module that reads it, and
 //! why none does.
+pub mod database;
 pub mod git_source;
+pub mod id;
 pub mod languages;
+pub mod summary;
 
 use code_graph_linguist::{
     AttributeValue, Attributes, GITATTRIBUTES, GitAttributes, HEURISTICS_CONSIDER, attribute_flag,
