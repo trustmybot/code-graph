@@ -123,7 +123,7 @@ describe("the grammars and the globals", () => {
 
   test("the Rust list of globals is the TypeScript list, for each of the three languages", () => {
     const addon = createRequire(import.meta.url)(nativeAddonPath()) as { extractBuiltins(language: string): string };
-    const expected = [...GLOBALS].map(([name, members]) => [name, [...members]]);
+    const expected: [string, string[]][] = [...GLOBALS].map(([name, members]) => [name, [...members]]);
     expect(expected.length).toBeGreaterThan(900);
     for (const language of LANGUAGES) {
       const { GLOBALS: actual } = JSON.parse(addon.extractBuiltins(language)) as { GLOBALS: [string, string[]][] };
