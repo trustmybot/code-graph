@@ -6,6 +6,7 @@ pub mod database;
 pub mod git_source;
 pub mod id;
 pub mod languages;
+pub mod layer;
 pub mod summary;
 
 use code_graph_linguist::{
@@ -150,7 +151,10 @@ fn reason_of(
 }
 
 /// `commitAttributes`: the Linguist attributes the `.gitattributes` files of a commit's tree give.
-fn commit_attributes(repo_dir: &str, tree: &[TreeEntry]) -> Result<GitAttributes, String> {
+pub(crate) fn commit_attributes(
+    repo_dir: &str,
+    tree: &[TreeEntry],
+) -> Result<GitAttributes, String> {
     let files: Vec<&TreeEntry> = tree
         .iter()
         .filter(|e| e.path == GITATTRIBUTES || e.path.ends_with(&format!("/{GITATTRIBUTES}")))

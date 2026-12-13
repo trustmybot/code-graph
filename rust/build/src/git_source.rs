@@ -98,6 +98,31 @@ pub fn list_tree(repo_dir: &str, commit: &str) -> Result<Vec<TreeEntry>, String>
     Ok(entries)
 }
 
+/// `commitReader`: a reader of the files of a commit by path, from its tree's entries; each file is
+/// read from git once, and a path the tree lacks is `None`.
+pub fn commit_reader(
+    repo_dir: &str,
+    entries: &[TreeEntry],
+) -> impl FnMut(&str) -> Result<Option<String>, String> {
+    let repo_dir = repo_dir.to_string();
+    let blob_of: HashMap<String, String> = entries
+        .iter()
+        .map(|e| (e.path.clone(), e.blob.clone()))
+        .collect();
+    let mut read: HashMap<String, Option<String>> = HashMap::new();
+    move |file| {
+        if let Some(text) = read.get(file) {
+            return Ok(text.clone());
+        }
+        let text = match blob_of.get(file) {
+            Some(blob) => read_blobs(&repo_dir, &[blob])?.remove(blob),
+            None => None,
+        };
+        read.insert(file.to_string(), text.clone());
+        Ok(text)
+    }
+}
+
 /// `readBlobs`: the text of each blob, read in one `git cat-file --batch`, each decoded as
 /// JavaScript decodes UTF-8, with U+FFFD for each malformed sequence.
 pub fn read_blobs(repo_dir: &str, blobs: &[&str]) -> Result<HashMap<String, String>, String> {

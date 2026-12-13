@@ -1,0 +1,1036 @@
+//! The name-based build of one layer, the twin of `buildLayer` in src/build.ts for a layer built by
+//! name-based resolution: the commit's files read from git and each parsed once per blob through the
+//! `parsed` cache (`planCommit`), their references resolved by name, and the whole layer written in
+//! one transaction (`applyLayer`), then, for the base layer, the knowledge re-check. Every row is
+//! written in the TypeScript's order, so both builds give the same graph.db, row ids included.
+use crate::database::write::{
+    self, DirRow, EdgeRow, FileRow, ShapeColumn, ShapeForeignKey, ShapeRow, SymbolRow, dir_of,
+};
+use crate::database::{
+    BASE_LAYER, LayerRow, NAME_BASED, drop_layer, iso_time, layer_note_text, layer_row, now_millis,
+};
+use crate::git_source::{TreeEntry, commit_reader, list_tree, read_blobs};
+use crate::languages::{file_languages, module_of_languages, unread_language};
+use crate::summary::{file_summary, is_readme, readme_summary};
+use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
+use code_graph_extract::contract::{ExtractedEdge, ExtractedExport};
+use code_graph_linguist::{HEURISTICS_CONSIDER, linguist, utf16_prefix};
+use code_graph_read::js_text::locale_compare;
+use code_graph_read::{CallCounts, EXTRACTOR_VERSION, calls_of};
+use code_graph_resolve::{
+    CallState, Candidate, FIELD_EDGES, How, ImportConfig, NAME_ONLY_EDGES, PROOF_ONLY_EDGES,
+    Pending, ResolvedTarget, Resolver, call_state, is_import_config_path, short_name,
+};
+use regex::Regex;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+/// Why a minified bundle has no symbols: `MINIFIED` in src/build.ts.
+pub const MINIFIED: &str = "minified; not parsed";
+/// The longest parse error kept, in UTF-16 code units: `MAX_ERROR_CHARS`.
+const MAX_ERROR_CHARS: usize = 200;
+/// How an unresolved call with no reason is counted: `REASON_NOT_STATED`.
+const REASON_NOT_STATED: &str = "not-stated";
+
+static MARKDOWN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\.(md|markdown)$").expect("a pattern"));
+
+/// One symbol of a stored extraction, with the fields the build reads.
+#[derive(Debug, Deserialize)]
+struct Symbol {
+    kind: String,
+    qualified_name: String,
+    signature: String,
+    doc: String,
+    start_line: i64,
+    end_line: i64,
+    exported: i64,
+    parent: Option<usize>,
+    unnamed: Option<i64>,
+    owner: Option<usize>,
+    reach: Option<String>,
+    lang: Option<String>,
+    #[serde(rename = "makesObjects")]
+    makes_objects: Option<i64>,
+    constructs: Option<i64>,
+    bases: Option<Vec<String>>,
+    fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Column {
+    name: String,
+    #[serde(rename = "type")]
+    data_type: String,
+    notnull: bool,
+    primary: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct Foreign {
+    columns: Vec<String>,
+    table: String,
+    referred: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Shape {
+    line: i64,
+    op: String,
+    table: String,
+    columns: Vec<Column>,
+    foreign: Vec<Foreign>,
+    reshapes: Option<bool>,
+}
+
+/// A file's `Extraction` as the `parsed` cache stores it, read back: the build works from the
+/// stored form alone, so a cached parse and a new one give the same rows.
+#[derive(Debug, Deserialize)]
+struct Extraction {
+    symbols: Vec<Symbol>,
+    edges: Vec<ExtractedEdge>,
+    #[serde(default)]
+    exports: Vec<ExtractedExport>,
+    #[serde(default, rename = "statementsNotRead")]
+    statements_not_read: i64,
+    #[serde(default)]
+    shapes: Vec<Shape>,
+}
+
+/// One file of the commit as the build plans it: `FilePlan`.
+struct FilePlan {
+    entry: TreeEntry,
+    languages: Vec<String>,
+    lang: Option<&'static str>,
+    extraction: Option<Extraction>,
+    error: Option<String>,
+    summary: String,
+}
+
+/// A parse the `parsed` cache holds: its extraction or why there is none.
+type Cached = (Option<Extraction>, Option<String>);
+
+/// `cachedParse`: the stored parse of a blob as a language by this extractor, or `None`.
+fn cached_parse(db: &Connection, blob: &str, lang: &str) -> Result<Option<Cached>, String> {
+    let row: Option<(Option<String>, Option<String>)> = db
+        .query_row(
+            "SELECT extraction, error FROM parsed WHERE blob = ? AND lang = ? AND extractor = ?",
+            params![blob, lang, EXTRACTOR_VERSION],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((extraction, error)) = row else {
+        return Ok(None);
+    };
+    let extraction = extraction.map(|text| parse_extraction(&text)).transpose()?;
+    Ok(Some((extraction, error)))
+}
+
+fn parse_extraction(text: &str) -> Result<Extraction, String> {
+    serde_json::from_str(text).map_err(|e| format!("a stored extraction is not readable: {e}"))
+}
+
+fn store_parse(
+    db: &Connection,
+    blob: &str,
+    lang: &str,
+    extraction: Option<&str>,
+    error: Option<&str>,
+) -> Result<(), String> {
+    db.prepare_cached(
+        "INSERT OR REPLACE INTO parsed (blob, lang, extractor, extraction, error) VALUES (?, ?, ?, ?, ?)",
+    )
+    .and_then(|mut s| s.execute(params![blob, lang, EXTRACTOR_VERSION, extraction, error]))
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// `isMinifiedScript`: Linguist's test for a minified JavaScript file, lines averaging more than
+/// 110 characters, counted in UTF-16 code units as JavaScript counts them.
+fn is_minified_script(text: &str) -> bool {
+    let lines = text.matches('\n').count() + 1;
+    let units = text.encode_utf16().count();
+    (units - (lines - 1)) as f64 / lines as f64 > 110.0
+}
+
+/// `parseOne`: a file's extraction as JSON text, or why it could not be parsed.
+fn parse_one(lang: &str, path: &str, text: &str) -> Result<String, String> {
+    let run = std::panic::catch_unwind(|| code_graph_extract::extract_file(lang, path, text));
+    match run {
+        Ok(Ok(extraction)) => Ok(extraction.to_json()),
+        Ok(Err(message)) => Err(utf16_prefix(&message, MAX_ERROR_CHARS).into_owned()),
+        Err(_) => Err(format!("the {lang} extractor failed on {path}")),
+    }
+}
+
+/// A map that keeps the order its keys were first set in, as JavaScript's `Map` does.
+#[derive(Default)]
+struct Counts {
+    order: Vec<(String, i64)>,
+    at: HashMap<String, usize>,
+}
+
+impl Counts {
+    fn add(&mut self, key: &str) {
+        match self.at.get(key) {
+            Some(&i) => self.order[i].1 += 1,
+            None => {
+                self.at.insert(key.to_string(), self.order.len());
+                self.order.push((key.to_string(), 1));
+            }
+        }
+    }
+
+    /// `sortedCounts`: most first, then by name as `localeCompare` orders them.
+    fn sorted(&self) -> Vec<(String, i64)> {
+        let mut out = self.order.clone();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| locale_compare(&a.0, &b.0)));
+        out
+    }
+}
+
+fn as_refs(blobs: &[String]) -> Vec<&str> {
+    blobs.iter().map(String::as_str).collect()
+}
+
+/// What `planCommit` gives.
+struct Planned {
+    plans: Vec<FilePlan>,
+    readmes: HashMap<String, String>,
+    configs: Vec<(String, String)>,
+    parsed: i64,
+    reused: i64,
+    left_out: Counts,
+    tree: Vec<TreeEntry>,
+}
+
+/// `planCommit`: reads and parses every file of `commit`, reusing the parse of each blob seen
+/// before and storing each new one.
+fn plan_commit(db: &Connection, repo_dir: &str, commit: &str) -> Result<Planned, String> {
+    let table = linguist()?;
+    let mut left_out = Counts::default();
+    let tree = list_tree(repo_dir, commit)?;
+    let attributes = commit_attributes(repo_dir, &tree)?;
+    let mut waiting: HashSet<String> = HashSet::new();
+    let mut need_text: Vec<String> = Vec::new();
+    let mut need_start: Vec<String> = Vec::new();
+    let mut plans: Vec<FilePlan> = Vec::new();
+    let mut reused = 0;
+    for entry in &tree {
+        let attrs = attributes.of(&entry.path);
+        if let Some(rule) = left_out_rule(&entry.path, &attrs) {
+            left_out.add(rule);
+            continue;
+        }
+        // A file whose language its text decides waits for its text.
+        let mut headless = false;
+        let mut ask = || {
+            headless = true;
+            String::new()
+        };
+        let languages = file_languages(table, &entry.path, Some(&mut ask), &attrs);
+        let lang = if headless {
+            None
+        } else {
+            module_of_languages(&entry.path, &languages)
+        };
+        if headless {
+            waiting.insert(entry.path.clone());
+        }
+        let cached = match lang {
+            Some(lang) => cached_parse(db, &entry.blob, lang)?,
+            None => None,
+        };
+        let is_cached = cached.is_some();
+        if is_cached {
+            reused += 1;
+        }
+        let (extraction, error) = cached.unwrap_or((None, None));
+        plans.push(FilePlan {
+            entry: entry.clone(),
+            languages: if headless { Vec::new() } else { languages },
+            lang,
+            extraction,
+            error,
+            summary: String::new(),
+        });
+        let parseable = entry.size <= MAX_PARSE_BYTES;
+        let wants_text = parseable
+            && ((lang.is_some() && !is_cached)
+                || headless
+                || is_readme(&entry.path)
+                || MARKDOWN.is_match(&entry.path)
+                || is_import_config_path(&entry.path));
+        if wants_text {
+            need_text.push(entry.blob.clone());
+        } else if headless {
+            // A file too large to parse still has its language: Linguist reads its start.
+            need_start.push(entry.blob.clone());
+        }
+    }
+    let texts = read_blobs(repo_dir, &as_refs(&need_text))?;
+    let starts = read_blobs(repo_dir, &as_refs(&need_start))?;
+    let mut configs: Vec<(String, String)> = Vec::new();
+    for plan in &plans {
+        if is_import_config_path(&plan.entry.path)
+            && let Some(text) = texts.get(&plan.entry.blob)
+        {
+            configs.push((plan.entry.path.clone(), text.clone()));
+        }
+    }
+    for plan in &mut plans {
+        if !waiting.contains(&plan.entry.path) {
+            continue;
+        }
+        let text: Option<String> = texts.get(&plan.entry.blob).cloned().or_else(|| {
+            starts
+                .get(&plan.entry.blob)
+                .map(|t| utf16_prefix(t, HEURISTICS_CONSIDER).into_owned())
+        });
+        let attrs = attributes.of(&plan.entry.path);
+        plan.languages = match text {
+            Some(text) => {
+                let mut ask = || text.clone();
+                file_languages(table, &plan.entry.path, Some(&mut ask), &attrs)
+            }
+            None => file_languages(table, &plan.entry.path, None, &attrs),
+        };
+        plan.lang = module_of_languages(&plan.entry.path, &plan.languages);
+        if let Some(lang) = plan.lang
+            && let Some((extraction, error)) = cached_parse(db, &plan.entry.blob, lang)?
+        {
+            reused += 1;
+            plan.extraction = extraction;
+            plan.error = error;
+        }
+    }
+    let mut parsed = 0;
+    let mut readmes: HashMap<String, String> = HashMap::new();
+    for plan in &mut plans {
+        let text = texts.get(&plan.entry.blob);
+        if let Some(lang) = plan.lang
+            && plan.extraction.is_none()
+            && plan.error.is_none()
+        {
+            if plan.entry.size > MAX_PARSE_BYTES {
+                plan.error = Some(TOO_LARGE.to_string());
+            } else if let Some(text) = text {
+                if lang == "javascript" && is_minified_script(text) {
+                    // A minified bundle stays a file of the graph, but adds no symbol.
+                    plan.error = Some(MINIFIED.to_string());
+                    store_parse(db, &plan.entry.blob, lang, None, Some(MINIFIED))?;
+                } else {
+                    parsed += 1;
+                    match parse_one(lang, &plan.entry.path, text) {
+                        Ok(json) => {
+                            store_parse(db, &plan.entry.blob, lang, Some(&json), None)?;
+                            plan.extraction = Some(parse_extraction(&json)?);
+                        }
+                        Err(error) => {
+                            store_parse(db, &plan.entry.blob, lang, None, Some(&error))?;
+                            plan.error = Some(error);
+                        }
+                    }
+                }
+            }
+        }
+        let module_doc = plan
+            .extraction
+            .as_ref()
+            .and_then(|e| e.symbols.iter().find(|s| s.kind == "file"))
+            .map(|s| s.doc.as_str());
+        plan.summary = file_summary(&plan.entry.path, module_doc, text.map(String::as_str));
+        if is_readme(&plan.entry.path)
+            && let Some(text) = text
+        {
+            readmes.insert(dir_of(&plan.entry.path).to_string(), readme_summary(text));
+        }
+    }
+    Ok(Planned {
+        plans,
+        readmes,
+        configs,
+        parsed,
+        reused,
+        left_out,
+        tree,
+    })
+}
+
+/// A layer's unresolved calls with one reason, or with none stated: `UnresolvedCallCount`.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct UnresolvedCallCount {
+    pub reason: String,
+    pub calls: i64,
+}
+
+/// One language no module reads, and its files.
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct LanguageFiles {
+    pub name: String,
+    pub files: i64,
+}
+
+/// One rule that leaves files out, and its files.
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct RuleFiles {
+    pub rule: String,
+    pub files: i64,
+}
+
+/// What the graph does not read: `NotRead`.
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct NotRead {
+    #[serde(default)]
+    pub languages: Vec<LanguageFiles>,
+    #[serde(default, rename = "leftOut")]
+    pub left_out: Vec<RuleFiles>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statements: Option<i64>,
+}
+
+/// `parseNotRead`: a layer's stored counts of what it does not read; none when unreadable.
+fn parse_not_read(text: &str) -> NotRead {
+    let mut value: NotRead = serde_json::from_str(text).unwrap_or_default();
+    value.statements = value.statements.filter(|n| *n != 0);
+    value
+}
+
+/// What a build answers: `BuildStats`, its keys in the TypeScript's order.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct BuildStats {
+    pub layer: String,
+    pub commit: String,
+    pub files: i64,
+    pub symbols: i64,
+    pub edges: i64,
+    pub unresolved: i64,
+    #[serde(rename = "unresolvedCalls")]
+    pub unresolved_calls: Vec<UnresolvedCallCount>,
+    pub calls: CallCounts,
+    #[serde(rename = "unresolvedImports")]
+    pub unresolved_imports: i64,
+    pub functions: i64,
+    #[serde(rename = "notParsed")]
+    pub not_parsed: i64,
+    #[serde(rename = "notRead")]
+    pub not_read: NotRead,
+    pub strategy: String,
+    #[serde(rename = "strategyNote")]
+    pub strategy_note: Option<String>,
+    #[serde(rename = "actionableNote")]
+    pub actionable_note: Option<String>,
+    #[serde(rename = "builtWith")]
+    pub built_with: Option<String>,
+    pub parsed: i64,
+    pub reused: i64,
+}
+
+/// `unresolvedCallsOf`: a layer's unresolved calls by reason, most first, then by name.
+fn unresolved_calls_of(db: &Connection, layer: &str) -> rusqlite::Result<Vec<UnresolvedCallCount>> {
+    let mut statement = db.prepare("SELECT reason, count(*) AS n FROM edges WHERE layer = ? AND call_state = 'unresolved' GROUP BY reason")?;
+    let rows = statement
+        .query_map([layer], |row| {
+            Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut counts: Vec<(String, i64)> = Vec::new();
+    for (reason, n) in rows {
+        let reason = reason.unwrap_or_else(|| REASON_NOT_STATED.to_string());
+        match counts.iter_mut().find(|(name, _)| *name == reason) {
+            Some(count) => count.1 = n,
+            None => counts.push((reason, n)),
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| locale_compare(&a.0, &b.0)));
+    Ok(counts
+        .into_iter()
+        .map(|(reason, calls)| UnresolvedCallCount { reason, calls })
+        .collect())
+}
+
+/// `ancestorsOf`: a folder and each folder above it, "." last.
+fn ancestors_of(dir: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut d = dir;
+    while d != "." {
+        out.push(d);
+        d = dir_of(d);
+    }
+    out.push(".");
+    out
+}
+
+fn how_text(how: How) -> &'static str {
+    match how {
+        How::Exact => "exact",
+        How::Name => "name",
+    }
+}
+
+fn state_text(state: CallState) -> &'static str {
+    match state {
+        CallState::Resolved => "resolved",
+        CallState::External => "external",
+        CallState::Unresolved => "unresolved",
+    }
+}
+
+/// The layer's counts as `applyLayer` gives them, before `parsed` and `reused`.
+struct Applied {
+    files: i64,
+    symbols: i64,
+    edges: i64,
+    unresolved: i64,
+    unresolved_imports: i64,
+    functions: i64,
+    not_parsed: i64,
+    not_read: NotRead,
+}
+
+/// `applyLayer` for a name-based layer: writes one whole layer, replacing what it held.
+fn apply_layer(
+    db: &Connection,
+    layer: &str,
+    commit: &str,
+    planned: &Planned,
+) -> Result<Applied, String> {
+    let sql = |e: rusqlite::Error| e.to_string();
+    let plans = &planned.plans;
+    drop_layer(db, layer).map_err(sql)?;
+    let mut dir_order: Vec<(&str, i64)> = Vec::new();
+    let mut dir_at: HashMap<&str, usize> = HashMap::new();
+    for plan in plans {
+        for dir in ancestors_of(dir_of(&plan.entry.path)) {
+            match dir_at.get(dir) {
+                Some(&i) => dir_order[i].1 += 1,
+                None => {
+                    dir_at.insert(dir, dir_order.len());
+                    dir_order.push((dir, 1));
+                }
+            }
+        }
+    }
+    for (dir, count) in &dir_order {
+        let summary = planned.readmes.get(*dir).cloned().unwrap_or_default();
+        write::write_dir(
+            db,
+            layer,
+            &DirRow {
+                path: dir.to_string(),
+                file_count: *count,
+                summary,
+            },
+        )
+        .map_err(sql)?;
+    }
+
+    let table = linguist()?;
+    let mut candidates: Vec<Candidate> = Vec::new();
+    // Each reference: its file, the index of the symbol it starts from, and its edge.
+    let mut pending: Vec<(&str, usize, &ExtractedEdge)> = Vec::new();
+    let mut symbol_rows: Vec<(&str, &Symbol, usize)> = Vec::new();
+    let mut exports: HashMap<String, Vec<ExtractedExport>> = HashMap::new();
+    let mut statements_not_read = 0;
+    let paths: Vec<String> = plans.iter().map(|p| p.entry.path.clone()).collect();
+    // A file's lane is the "tests" area's answer, so every layer agrees with the area.
+    let test_files: HashSet<String> = code_graph_knowledge::test_files_of(db, &paths)
+        .map_err(sql)?
+        .into_iter()
+        .collect();
+    for plan in plans {
+        let file = plan.entry.path.as_str();
+        let source = if plan.summary.is_empty() {
+            "none"
+        } else if plan.extraction.is_some() {
+            "header"
+        } else {
+            "heading"
+        };
+        // A file Linguist's rules leave as one of several languages has none: it is never guessed.
+        let language = match plan.languages.as_slice() {
+            [only] => Some(only.clone()),
+            _ => None,
+        };
+        let language_type = language
+            .as_deref()
+            .and_then(|name| table.language(name))
+            .map(|l| l.kind.clone());
+        write::write_file(
+            db,
+            layer,
+            &FileRow {
+                path: file.to_string(),
+                lang: plan.lang.map(str::to_string),
+                blob: plan.entry.blob.clone(),
+                size: plan.entry.size as i64,
+                lane: if test_files.contains(file) {
+                    "test"
+                } else {
+                    "product"
+                }
+                .to_string(),
+                summary: plan.summary.clone(),
+                summary_source: source.to_string(),
+                parse_error: plan.error.clone(),
+                language,
+                language_type,
+            },
+        )
+        .map_err(sql)?;
+        let Some(extraction) = &plan.extraction else {
+            continue;
+        };
+        if !extraction.exports.is_empty() {
+            exports.insert(file.to_string(), extraction.exports.clone());
+        }
+        statements_not_read += extraction.statements_not_read;
+        let offset = symbol_rows.len();
+        for s in &extraction.symbols {
+            // An unnamed function is no reference's target, nor is a function no call names.
+            if s.unnamed != Some(1) && s.reach.as_deref() != Some("none") {
+                let parent = if s.reach.as_deref() == Some("nested") {
+                    s.parent.and_then(|p| extraction.symbols.get(p))
+                } else {
+                    None
+                };
+                candidates.push(Candidate {
+                    id: symbol_rows.len() as u64,
+                    path: file.to_string(),
+                    kind: s.kind.clone(),
+                    qualified_name: s.qualified_name.clone(),
+                    reach: s.reach.clone().filter(|r| !r.is_empty()),
+                    within: parent.map(|p| [p.start_line as u32, p.end_line as u32]),
+                    parent: s.parent.map(|p| (offset + p) as u64),
+                    line: Some(s.start_line as u32),
+                    makes_objects: (s.makes_objects == Some(1)).then_some(1),
+                    bases: s.bases.clone(),
+                    fields: s.fields.clone(),
+                });
+            }
+            symbol_rows.push((file, s, offset));
+        }
+        for edge in &extraction.edges {
+            pending.push((file, offset + edge.src, edge));
+        }
+    }
+
+    // A symbol's container and owner come before it in its file's list, so their ids are known.
+    let mut ids: Vec<i64> = Vec::with_capacity(symbol_rows.len());
+    let mut functions = 0;
+    for (file, s, offset) in &symbol_rows {
+        let parent_id = s.parent.map(|p| ids[offset + p]);
+        let named_id = if s.unnamed == Some(1) {
+            s.owner.map(|o| ids[offset + o])
+        } else {
+            None
+        };
+        let id = write::write_symbol(
+            db,
+            layer,
+            &SymbolRow {
+                path: file.to_string(),
+                kind: s.kind.clone(),
+                qualified_name: s.qualified_name.clone(),
+                name: short_name(&s.kind, &s.qualified_name),
+                signature: s.signature.clone(),
+                doc: s.doc.clone(),
+                start_line: Some(s.start_line),
+                end_line: Some(s.end_line),
+                exported: s.exported,
+                parent_id,
+                unnamed: s.unnamed == Some(1),
+                named_id,
+                lang: s.lang.clone().unwrap_or_default(),
+                makes_objects: s.makes_objects == Some(1),
+                constructs: s.constructs == Some(1),
+            },
+        )
+        .map_err(sql)?;
+        if s.kind == "function" || s.kind == "method" {
+            functions += 1;
+        }
+        ids.push(id);
+    }
+
+    // `writeDataSources`: one node of each kind and name the layer's edges reach.
+    let mut sources: HashMap<(&str, &str), i64> = HashMap::new();
+    for (_, _, edge) in &pending {
+        let Some(data) = edge.data.as_deref() else {
+            continue;
+        };
+        let key = (data, edge.dst_name.as_str());
+        if sources.contains_key(&key) {
+            continue;
+        }
+        let id = write::write_data_source(db, layer, data, &edge.dst_name).map_err(sql)?;
+        sources.insert(key, id);
+    }
+    // `writeShapes`.
+    for plan in plans {
+        let Some(extraction) = &plan.extraction else {
+            continue;
+        };
+        for shape in &extraction.shapes {
+            write::write_shape(
+                db,
+                layer,
+                &ShapeRow {
+                    path: plan.entry.path.clone(),
+                    line: shape.line,
+                    op: shape.op.clone(),
+                    table_name: shape.table.clone(),
+                    reshapes: shape.reshapes == Some(true),
+                    columns: shape
+                        .columns
+                        .iter()
+                        .map(|c| ShapeColumn {
+                            name: c.name.clone(),
+                            column_type: c.data_type.clone(),
+                            not_null: c.notnull,
+                            primary_key: c.primary,
+                        })
+                        .collect(),
+                    foreign_keys: shape
+                        .foreign
+                        .iter()
+                        .map(|f| ShapeForeignKey {
+                            columns: f.columns.clone(),
+                            referred_table: f.table.clone(),
+                            referred: f.referred.clone(),
+                        })
+                        .collect(),
+                },
+            )
+            .map_err(sql)?;
+        }
+    }
+    let not_parsed = plans
+        .iter()
+        .filter(|p| p.lang.is_some() && p.extraction.is_none())
+        .count() as i64;
+
+    // A name in a macro's input is resolved by no name rule.
+    let resolvable: Vec<Pending> = pending
+        .iter()
+        .filter(|(_, _, edge)| edge.in_macro != Some(1))
+        .map(|(file, _, edge)| Pending {
+            from: file.to_string(),
+            edge: (*edge).clone(),
+        })
+        .collect();
+    let tree_files: HashSet<String> = planned.tree.iter().map(|e| e.path.clone()).collect();
+    let resolver = Resolver::new(
+        candidates,
+        &resolvable,
+        ImportConfig::new(&planned.configs),
+        exports,
+        &tree_files,
+    );
+    let mut unresolved = 0;
+    let mut written = 0;
+    let edge_row = |src: usize, edge: &ExtractedEdge| EdgeRow {
+        src_id: ids[src],
+        dst_id: None,
+        dst_name: edge.dst_name.clone(),
+        kind: edge.kind.clone(),
+        resolution: "unresolved".to_string(),
+        line: Some(i64::from(edge.line)),
+        pos: edge.pos.map(|p| p as i64),
+        hint: edge.hint.clone(),
+        call_state: None,
+        strategy: Some(NAME_BASED.to_string()),
+        reason: None,
+    };
+    // Each field edge stored, by its source, kind, target and line: repeated accesses on one line are one edge.
+    let mut field_edges: HashSet<(usize, &str, u64, u32)> = HashSet::new();
+    for (file, symbol_index, edge) in &pending {
+        let kind = edge.kind.as_str();
+        if FIELD_EDGES.contains(&kind) {
+            if let Some(proof) = resolver.resolve(file, edge)
+                && field_edges.insert((*symbol_index, kind, proof.dst, edge.line))
+            {
+                written += 1;
+                let call = kind == "calls";
+                write::write_edge(
+                    db,
+                    layer,
+                    &EdgeRow {
+                        dst_id: Some(ids[proof.dst as usize]),
+                        resolution: "exact".to_string(),
+                        call_state: call.then(|| "resolved".to_string()),
+                        ..edge_row(*symbol_index, edge)
+                    },
+                )
+                .map_err(sql)?;
+            }
+            continue;
+        }
+        if PROOF_ONLY_EDGES.contains(&kind) {
+            // Made by the resolver alone, and only on proof.
+            if let Some(proof) = resolver.resolve(file, edge) {
+                written += 1;
+                write::write_edge(
+                    db,
+                    layer,
+                    &EdgeRow {
+                        dst_id: Some(ids[proof.dst as usize]),
+                        resolution: how_text(proof.how).to_string(),
+                        ..edge_row(*symbol_index, edge)
+                    },
+                )
+                .map_err(sql)?;
+            }
+            continue;
+        }
+        written += 1;
+        if let Some(data) = edge.data.as_deref() {
+            // An edge to a data source ends at the layer's one node of its kind and name.
+            write::write_edge(
+                db,
+                layer,
+                &EdgeRow {
+                    dst_id: Some(sources[&(data, edge.dst_name.as_str())]),
+                    resolution: "exact".to_string(),
+                    pos: None,
+                    ..edge_row(*symbol_index, edge)
+                },
+            )
+            .map_err(sql)?;
+            continue;
+        }
+        // A call the language's own rules prove goes to a symbol of its file has an edge to it.
+        let proven = edge.target.map(|t| ResolvedTarget {
+            dst: (symbol_index - edge.src + t) as u64,
+            how: How::Exact,
+        });
+        let unasked = edge.in_macro == Some(1);
+        let target = if unasked {
+            None
+        } else {
+            proven.or_else(|| resolver.resolve(file, edge))
+        };
+        if target.is_none() && !NAME_ONLY_EDGES.contains(&kind) {
+            unresolved += 1;
+        }
+        // A call written in a function records its state; any other reference has none.
+        let state = if unasked {
+            Some(CallState::Unresolved)
+        } else if edge.call == Some(1) {
+            Some(call_state(&resolver, file, edge, target))
+        } else {
+            None
+        };
+        write::write_edge(
+            db,
+            layer,
+            &EdgeRow {
+                dst_id: target.map(|t| ids[t.dst as usize]),
+                resolution: target.map_or("unresolved", |t| how_text(t.how)).to_string(),
+                call_state: state.map(|s| state_text(s).to_string()),
+                ..edge_row(*symbol_index, edge)
+            },
+        )
+        .map_err(sql)?;
+    }
+    let unresolved_imports = resolver.unresolved_imports as i64;
+    let mut unread = Counts::default();
+    for plan in plans {
+        if plan.lang.is_none()
+            && let Some(language) = unread_language(table, &plan.languages, &plan.entry.path)
+        {
+            unread.add(&language);
+        }
+    }
+    let not_read = NotRead {
+        languages: unread
+            .sorted()
+            .into_iter()
+            .map(|(name, files)| LanguageFiles { name, files })
+            .collect(),
+        left_out: planned
+            .left_out
+            .sorted()
+            .into_iter()
+            .map(|(rule, files)| RuleFiles { rule, files })
+            .collect(),
+        statements: (statements_not_read > 0).then_some(statements_not_read),
+    };
+    let applied = Applied {
+        files: plans.len() as i64,
+        symbols: (ids.len() + sources.len()) as i64,
+        edges: written,
+        unresolved,
+        unresolved_imports,
+        functions,
+        not_parsed,
+        not_read,
+    };
+    write::write_layer(
+        db,
+        &LayerRow {
+            layer: layer.to_string(),
+            commit_sha: commit.to_string(),
+            extractor: EXTRACTOR_VERSION,
+            built_at: iso_time(now_millis()),
+            files: applied.files,
+            symbols: applied.symbols,
+            edges: applied.edges,
+            unresolved: applied.unresolved,
+            unresolved_imports: applied.unresolved_imports,
+            functions: applied.functions,
+            not_parsed: applied.not_parsed,
+            not_read: serde_json::to_string(&applied.not_read).map_err(|e| e.to_string())?,
+            strategy: NAME_BASED.to_string(),
+            strategy_note: None,
+            built_with: None,
+            actionable_note: None,
+        },
+    )
+    .map_err(sql)?;
+    Ok(applied)
+}
+
+/// How a build is asked for: `force` rebuilds a layer already at the commit; `program` names the
+/// program that builds, as the tests area the re-check writes names it.
+#[derive(Debug, Clone, Default)]
+pub struct BuildOptions {
+    pub force: bool,
+    pub program: Option<String>,
+}
+
+/// `buildLayer` with name-based resolution: indexes the repo at `commit` into `layer`, replacing it
+/// in one transaction, unless the layer is already at `commit`, built by this extractor by name,
+/// and `force` is not set. A base layer then re-checks every concept, then every area.
+pub fn build_layer(
+    db: &mut Connection,
+    repo_dir: &str,
+    commit: &str,
+    layer: &str,
+    options: &BuildOptions,
+) -> Result<BuildStats, String> {
+    let planned = plan_commit(db, repo_dir, commit)?;
+    let sql = |e: rusqlite::Error| e.to_string();
+    let transaction = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql)?;
+    let calls_and_reasons = |db: &Connection| -> Result<_, String> {
+        Ok((
+            unresolved_calls_of(db, layer).map_err(sql)?,
+            calls_of(db, layer).map_err(sql)?,
+        ))
+    };
+    // Another process may have applied this very commit while this one parsed: keep its layer.
+    let current = layer_row(&transaction, layer).map_err(sql)?;
+    if let Some(current) = current.filter(|c| {
+        !options.force
+            && c.commit_sha == commit
+            && c.extractor == EXTRACTOR_VERSION
+            && c.strategy == NAME_BASED
+            && c.built_with.is_none()
+    }) {
+        let (unresolved_calls, calls) = calls_and_reasons(&transaction)?;
+        transaction.commit().map_err(sql)?;
+        return Ok(BuildStats {
+            layer: layer.to_string(),
+            commit: commit.to_string(),
+            files: current.files,
+            symbols: current.symbols,
+            edges: current.edges,
+            unresolved: current.unresolved,
+            unresolved_calls,
+            calls,
+            unresolved_imports: current.unresolved_imports,
+            functions: current.functions,
+            not_parsed: current.not_parsed,
+            not_read: parse_not_read(&current.not_read),
+            strategy: NAME_BASED.to_string(),
+            strategy_note: layer_note_text(current.strategy_note.as_deref()),
+            actionable_note: layer_note_text(current.actionable_note.as_deref()),
+            built_with: current.built_with,
+            parsed: planned.parsed,
+            reused: planned.reused,
+        });
+    }
+    let applied = apply_layer(&transaction, layer, commit, &planned)?;
+    if layer == BASE_LAYER {
+        let mut read = commit_reader(repo_dir, &planned.tree);
+        code_graph_knowledge::recheck_concepts(&transaction, commit, &mut read)
+            .map_err(|e| e.to_string())?;
+        let program = options
+            .program
+            .as_deref()
+            .unwrap_or(code_graph_read::PROGRAM_NAME);
+        code_graph_knowledge::recheck_areas(&transaction, commit, Some(program)).map_err(sql)?;
+    }
+    let (unresolved_calls, calls) = calls_and_reasons(&transaction)?;
+    transaction.commit().map_err(sql)?;
+    Ok(BuildStats {
+        layer: layer.to_string(),
+        commit: commit.to_string(),
+        files: applied.files,
+        symbols: applied.symbols,
+        edges: applied.edges,
+        unresolved: applied.unresolved,
+        unresolved_calls,
+        calls,
+        unresolved_imports: applied.unresolved_imports,
+        functions: applied.functions,
+        not_parsed: applied.not_parsed,
+        not_read: applied.not_read,
+        strategy: NAME_BASED.to_string(),
+        strategy_note: None,
+        actionable_note: None,
+        built_with: None,
+        parsed: planned.parsed,
+        reused: planned.reused,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_script_is_minified_when_its_lines_average_over_110_characters() {
+        assert!(!is_minified_script("a\nb\n"));
+        assert!(is_minified_script(&"x".repeat(222)));
+        assert!(!is_minified_script(&format!(
+            "{}\n{}",
+            "x".repeat(110),
+            "x".repeat(110)
+        )));
+        assert!(is_minified_script(&format!(
+            "{}\n{}",
+            "x".repeat(111),
+            "x".repeat(111)
+        )));
+    }
+
+    #[test]
+    fn counts_sort_most_first_then_by_name() {
+        let mut counts = Counts::default();
+        for key in ["b", "a", "c", "c", "B"] {
+            counts.add(key);
+        }
+        let names: Vec<String> = counts.sorted().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["c", "a", "b", "B"]);
+    }
+
+    #[test]
+    fn a_folder_s_ancestors_end_at_the_top() {
+        assert_eq!(ancestors_of("a/b"), ["a/b", "a", "."]);
+        assert_eq!(ancestors_of("."), ["."]);
+    }
+
+    #[test]
+    fn stored_counts_read_back_or_read_as_none() {
+        let read = parse_not_read(r#"{"languages":[{"name":"Ruby","files":2}],"statements":0}"#);
+        assert_eq!(read.languages.len(), 1);
+        assert_eq!(read.statements, None);
+        assert_eq!(parse_not_read("not json"), NotRead::default());
+    }
+}
