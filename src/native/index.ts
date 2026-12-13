@@ -613,3 +613,185 @@ export function normalizeSignatureNative(signature: string, lang?: string): stri
 export function languageNamedNative(name: string): { name: string; linguist: string[]; endings: string[]; dialects?: string[] } | null {
   return JSON.parse(restAddon().languageNamed(name));
 }
+
+// The MCP library and the symbol, call and layer reads (docs/RUST_MIGRATION.md, "Step 4: the rest,
+// and the switch"): the tools answer from the MCP server of rust/cli, the one the standalone binary serves.
+
+/** The addon's exports for the MCP library and the reads of this section, their answers JSON text or plain objects. */
+type McpAddon = {
+  GraphSession: new (repo: string, source?: { db?: string; layer?: string }) => NativeGraphSession;
+  toolsJson(): string;
+  serveStdio(repo: string): Promise<void>;
+  unresolvedCallsOf(dbFile: string, layer: string): import("../build.ts").UnresolvedCallCount[];
+  callerFilesOf(dbFile: string, layer: string, ids: number[], excluded: string[]): [number, import("../lookups.ts").CallerFile[]][];
+  symbolCard(dbFile: string, layer: string, row: string): import("../lookups.ts").SymbolCard;
+  symbolsInFile(dbFile: string, layer: string, path: string): import("../lookups.ts").SpanSymbol[];
+  recordMiss(dbFile: string, actor: string, lookup: string, query: string, detail?: string): void;
+  layerNotRead(dbFile: string, layer: string): import("../build.ts").NotRead;
+  notReadNote(dbFile: string, layer: string, asked?: string): import("../not-read.ts").NotReadNote;
+  layerNoteParts(column: string | null): string[];
+  layerInformationalNoteParts(strategyNote: string | null, actionableNote: string | null): string[];
+  newerGraphRefusal(file: string, version: number, program?: string): string;
+  graphDbPath(projectDir: string, repo?: string | null, dataDir?: string): string;
+  taskLayer(taskId: string): string;
+  featureLayer(featureId: string): string;
+};
+
+/** The addon's GraphSession: tools listed and answered as JSON text, and one JSON-RPC line answered as the server answers it. */
+type NativeGraphSession = { listTools(): string; call(name: string, args?: string): string; handle(line: string): string | null };
+
+const mcpAddon = (): McpAddon => loadAddon() as unknown as McpAddon;
+
+type Tool = import("@modelcontextprotocol/sdk/types.js").Tool;
+type CallToolResult = import("@modelcontextprotocol/sdk/types.js").CallToolResult;
+type Transport = import("@modelcontextprotocol/sdk/shared/transport.js").Transport;
+type JSONRPCMessage = Parameters<Transport["send"]>[0];
+type GraphSource = import("../read/index.ts").GraphSource;
+
+/**
+ * `GraphSession` of src/mcp/server.ts in Rust: the tools of one repo, from its own graph at the base layer
+ * unless `source` names another graph database (open, or by path) and the layer to answer from. The
+ * session keeps each graph file open across calls, and opens it again once it is rebuilt.
+ */
+export class GraphSessionNative {
+  private readonly session: NativeGraphSession;
+
+  constructor(
+    readonly repo: string,
+    readonly source: GraphSource = {},
+  ) {
+    const db = source.db === undefined ? undefined : typeof source.db === "string" ? source.db : source.db.filename;
+    this.session = new (mcpAddon().GraphSession)(repo, { db, layer: source.layer });
+  }
+
+  /** The tools to list now, ordered by group, as `GraphSession.listTools` lists them. */
+  listTools(): Tool[] {
+    return JSON.parse(this.session.listTools());
+  }
+
+  /** The answer of the tool `name` to `args`, as `GraphSession.call` answers. */
+  async call(name: string, args: Record<string, unknown> | undefined): Promise<CallToolResult> {
+    return JSON.parse(this.session.call(name, args === undefined ? undefined : JSON.stringify(args)));
+  }
+
+  /** The response to one JSON-RPC message, as the server sends it; null for a message it leaves unanswered. */
+  handle(message: JSONRPCMessage): JSONRPCMessage | null {
+    const response = this.session.handle(JSON.stringify(message));
+    return response === null ? null : JSON.parse(response);
+  }
+}
+
+/** `TOOLS` of src/mcp/tools.ts as Rust holds them: each tool by name with its group, description and input schema. */
+export type NativeTools = Record<string, { group: import("../mcp/tools.ts").ToolGroup; description: string; inputSchema: import("../mcp/tools.ts").ReadTool["inputSchema"] }>;
+
+/** `TOOLS` of src/mcp/tools.ts, from Rust: the same tools, names, groups, descriptions and input schemas, in the same order. */
+export function toolsNative(): NativeTools {
+  return JSON.parse(mcpAddon().toolsJson());
+}
+
+/** The server `createServerNative` makes: connected to one transport, it answers each message there until either side closes it. */
+export type NativeServer = {
+  connect(transport: Transport): Promise<void>;
+  close(): Promise<void>;
+  onclose?: () => void;
+};
+
+/** `createServer(repo)` in Rust: the server for one repo's tools, not yet connected to a transport. */
+export function createServerNative(repo: string): NativeServer {
+  const session = new GraphSessionNative(repo);
+  let connected: Transport | undefined;
+  const server: NativeServer = {
+    async connect(transport: Transport): Promise<void> {
+      connected = transport;
+      transport.onmessage = (message) => {
+        const response = session.handle(message);
+        if (response !== null) void transport.send(response);
+      };
+      transport.onclose = () => {
+        connected = undefined;
+        server.onclose?.();
+      };
+      await transport.start();
+    },
+    async close(): Promise<void> {
+      await connected?.close();
+    },
+  };
+  return server;
+}
+
+/** `serveTools(repo, transport)` in Rust: serves the repo's tools on `transport`, on stdin and stdout from Rust unless given, until it closes. */
+export async function serveToolsNative(repo: string, transport?: Transport): Promise<void> {
+  if (transport === undefined) return mcpAddon().serveStdio(repo);
+  const server = createServerNative(repo);
+  const closed = new Promise<void>((resolve) => {
+    server.onclose = resolve;
+  });
+  await server.connect(transport);
+  await closed;
+}
+
+/** `unresolvedCallsOf(db, layer)` in Rust, on the graph at `dbFile`. */
+export function unresolvedCallsOfNative(dbFile: string, layer: string): import("../build.ts").UnresolvedCallCount[] {
+  return mcpAddon().unresolvedCallsOf(dbFile, layer);
+}
+
+/** `callerFilesOf(db, layer, ids, excluded)` in Rust, on the graph at `dbFile`. */
+export function callerFilesOfNative(dbFile: string, layer: string, ids: readonly number[], excluded: ReadonlySet<string>): Map<number, import("../lookups.ts").CallerFile[]> {
+  return new Map(mcpAddon().callerFilesOf(dbFile, layer, [...ids], [...excluded]));
+}
+
+/** `symbolCard(db, layer, row)` in Rust, on the graph at `dbFile`. */
+export function symbolCardNative(dbFile: string, layer: string, row: Parameters<typeof import("../lookups.ts").symbolCard>[2]): import("../lookups.ts").SymbolCard {
+  return mcpAddon().symbolCard(dbFile, layer, JSON.stringify(row));
+}
+
+/** `symbolsInFile(db, layer, path)` in Rust, on the graph at `dbFile`. */
+export function symbolsInFileNative(dbFile: string, layer: string, path: string): import("../lookups.ts").SpanSymbol[] {
+  return mcpAddon().symbolsInFile(dbFile, layer, path);
+}
+
+/** `recordMiss(db, actor, lookup, query, detail)` in Rust, on the graph at `dbFile`. */
+export function recordMissNative(dbFile: string, actor: import("../actor.ts").Actor, lookup: string, query: string, detail = ""): void {
+  mcpAddon().recordMiss(dbFile, JSON.stringify(actor), lookup, query, detail);
+}
+
+/** `layerNotRead(db, layer)` in Rust, on the graph at `dbFile`. */
+export function layerNotReadNative(dbFile: string, layer: string): import("../build.ts").NotRead {
+  return mcpAddon().layerNotRead(dbFile, layer);
+}
+
+/** `notReadNote(db, layer, asked)` in Rust, on the graph at `dbFile`. */
+export function notReadNoteNative(dbFile: string, layer: string, asked?: string): import("../not-read.ts").NotReadNote {
+  return mcpAddon().notReadNote(dbFile, layer, asked);
+}
+
+/** `layerNoteParts(column)` in Rust. */
+export function layerNotePartsNative(column: string | null): string[] {
+  return mcpAddon().layerNoteParts(column);
+}
+
+/** `layerInformationalNoteParts(layer)` in Rust. */
+export function layerInformationalNotePartsNative(layer: { strategy_note: string | null; actionable_note: string | null }): string[] {
+  return mcpAddon().layerInformationalNoteParts(layer.strategy_note, layer.actionable_note);
+}
+
+/** `newerGraphRefusal(file, version, program)` in Rust. */
+export function newerGraphRefusalNative(file: string, version: number, program?: string): string {
+  return mcpAddon().newerGraphRefusal(file, version, program);
+}
+
+/** `graphDbPath(projectDir, repo, dataDir)` in Rust. */
+export function graphDbPathNative(projectDir: string, repo: string | null = null, dataDir?: string): string {
+  return mcpAddon().graphDbPath(projectDir, repo, dataDir);
+}
+
+/** `taskLayer(taskId)` in Rust. */
+export function taskLayerNative(taskId: string): string {
+  return mcpAddon().taskLayer(taskId);
+}
+
+/** `featureLayer(featureId)` in Rust. */
+export function featureLayerNative(featureId: string): string {
+  return mcpAddon().featureLayer(featureId);
+}
