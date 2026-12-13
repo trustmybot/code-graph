@@ -24,6 +24,7 @@ import {
   removeDatabase,
   TESTS_AREA,
   upsertArea,
+  upsertConcept,
   upsertDatabase,
 } from "../../../src/knowledge/index.ts";
 import {
@@ -37,6 +38,7 @@ import {
   removeAreaNative,
   removeDatabaseNative,
   upsertAreaNative,
+  upsertConceptNative,
   upsertDatabaseNative,
 } from "../../../src/native/index.ts";
 import { git } from "../../lib/git.ts";
@@ -53,6 +55,7 @@ const lines = (...l: string[]) => [...l, ""].join("\n");
 
 const FILES: Record<string, string> = {
   ".gitignore": ".code-graph/\n",
+  "README.md": "# Fixture\n\n## Prices\n\nHow prices are made.\n",
   "db/shop.sql": "CREATE TABLE items (id INTEGER PRIMARY KEY);\n",
   "db/audit.sql": "CREATE TABLE events (id INTEGER PRIMARY KEY);\n",
   "src/core/price.ts": lines("export class Pricer {", "  price(n: number): number { return n; }", "}", "export function round(n: number): number { return n; }"),
@@ -126,6 +129,8 @@ function tablesOf(file: string): string {
           areas: db.query("SELECT a.*, p.name AS parent_name FROM areas a LEFT JOIN areas p ON p.id = a.parent_id ORDER BY a.name").all(),
           placements: db.query("SELECT a.name, p.ordinal, p.path, p.qualified_name, p.present FROM area_placements p JOIN areas a ON a.id = p.area_id ORDER BY a.name, p.ordinal").all(),
           databases: db.query("SELECT * FROM databases ORDER BY name").all(),
+          concepts: db.query("SELECT * FROM concepts ORDER BY name").all(),
+          anchors: db.query("SELECT c.name, a.ordinal, a.path, a.qualified_name, a.present FROM concept_anchors a JOIN concepts c ON c.id = a.concept_id ORDER BY c.name, a.ordinal").all(),
           lanes: db.query("SELECT layer, path, lane FROM files ORDER BY layer, path").all(),
         },
         null,
@@ -313,6 +318,26 @@ describe("the named databases' natives", () => {
       );
     expect(reason(removed("none"))).toBe("no database none in the code graph");
     expect(removed(" shop ")).toEqual({ removed: "shop" });
+  });
+});
+
+type ConceptInput = Parameters<typeof upsertConcept>[2];
+const concept = (input: ConceptInput) =>
+  sameWrite(
+    (db) => upsertConcept(db, PLANNER, input, { repoDir: project, commit }),
+    (file) => upsertConceptNative(file, PLANNER, input, { repoDir: project, commit }),
+  );
+
+describe("upsertConceptNative", () => {
+  test("write, refuse and rewrite concepts as upsertConcept does", () => {
+    const pricing = concept({ name: "pricing", kind: "rule", body: "Prices are rounded.", anchors: [{ path: "src/core/price.ts", qualifiedName: "Pricer.price" }, { path: "src/core/tax.ts", qualifiedName: "" }], designPage: " ./README.md # Prices " });
+    expect(pricing.concept?.designPage).toBe("README.md#prices");
+    const gone = concept({ name: "gone", kind: "flow", body: "x", anchors: [{ path: "src/core/price.ts", qualifiedName: "nope" }, { path: "src/none.ts", qualifiedName: "" }], designPage: "docs/none.md" });
+    expect(gone).toEqual({ concept: null, missing: ["src/core/price.ts#nope", "src/none.ts"], pageGone: "no file docs/none.md" });
+    expect(concept({ name: "heading", kind: "flow", body: "x", anchors: [], designPage: "README.md#Taxes" }).pageGone).toBe("no heading #taxes in README.md");
+    const rewritten = concept({ name: "pricing", kind: "flow", body: "Prices are made.", anchors: [{ path: "src/core/price.ts", qualifiedName: "round" }] });
+    expect(rewritten.concept?.designPage).toBeNull();
+    expect(rewritten.concept?.anchors).toEqual([{ path: "src/core/price.ts", qualifiedName: "round", present: true }]);
   });
 });
 

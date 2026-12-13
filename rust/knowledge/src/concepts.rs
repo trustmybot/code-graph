@@ -1,7 +1,7 @@
 //! `recheckConcepts` in src/knowledge/concepts.ts: each concept's anchors checked against the base
 //! layer and its design page against the commit's files; a concept whose code or page is gone is
 //! marked broken, never dropped.
-use crate::clock::now_iso;
+use crate::clock::{new_id, now_iso};
 use crate::markdown::anchors_of;
 use crate::{BASE_LAYER, RecheckError, short_commit};
 use code_graph_read::js_text::js_trim;
@@ -116,6 +116,110 @@ pub fn recheck_concepts(
         .execute(params![status, reason, now, commit, id])?;
     }
     Ok(())
+}
+
+/// A file, or a symbol in it, as `upsertConcept` is given an anchor.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnchorInput {
+    pub path: String,
+    pub qualified_name: String,
+}
+
+/// What `upsertConcept` is given.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConceptInput {
+    pub name: String,
+    pub kind: String,
+    pub body: String,
+    pub anchors: Vec<AnchorInput>,
+    pub design_page: Option<String>,
+}
+
+/// What `upsertConcept` answers: the concept written, or none with the anchors not found and what
+/// of the design page is gone.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConceptWritten {
+    pub concept: Option<code_graph_read::ConceptAnswer>,
+    pub missing: Vec<String>,
+    pub page_gone: Option<String>,
+}
+
+/// `upsertConcept`: writes a concept as `actor` (its JSON text) at `commit`, replacing the one of the
+/// same name, when every anchor is in the base layer and its design page in the commit; `read`
+/// answers a file of the commit, as `readerAt` does, and is called only for a design page.
+pub fn upsert_concept(
+    db: &Connection,
+    actor: &str,
+    input: &ConceptInput,
+    commit: &str,
+    read: &mut dyn FnMut(&str) -> Result<Option<String>, String>,
+) -> Result<ConceptWritten, RecheckError> {
+    let mut missing = Vec::new();
+    for anchor in &input.anchors {
+        if !anchor_present(db, &anchor.path, &anchor.qualified_name)? {
+            missing.push(anchor_text(&anchor.path, &anchor.qualified_name));
+        }
+    }
+    let page_gone = match &input.design_page {
+        Some(page) => design_page_gone(read, page)?,
+        None => None,
+    };
+    if !missing.is_empty() || page_gone.is_some() {
+        return Ok(ConceptWritten {
+            concept: None,
+            missing,
+            page_gone,
+        });
+    }
+    // `designPageText` of the parsed page: the heading lowercased.
+    let page = input.design_page.as_deref().map(|text| {
+        let (path, heading) = parse_anchor(text);
+        let heading = heading.to_lowercase();
+        anchor_text(&path, &heading)
+    });
+    let now = now_iso();
+    let existing: Option<String> = db
+        .query_row(
+            "SELECT id FROM concepts WHERE name = ?",
+            params![input.name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let id = match existing {
+        Some(id) => {
+            db.execute(
+                "UPDATE concepts SET kind = ?, body = ?, design_page = ?, status = 'verified', status_reason = NULL, checked_at = ?, checked_sha = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+                params![input.kind, input.body, page, now, commit, actor, now, id],
+            )?;
+            db.execute(
+                "DELETE FROM concept_anchors WHERE concept_id = ?",
+                params![id],
+            )?;
+            id
+        }
+        None => {
+            let id = new_id();
+            db.execute(
+                "INSERT INTO concepts (id, name, kind, body, design_page, status, checked_at, checked_sha, created_by, updated_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'verified', ?, ?, ?, ?, ?, ?)",
+                params![id, input.name, input.kind, input.body, page, now, commit, actor, actor, now, now],
+            )?;
+            id
+        }
+    };
+    for (ordinal, anchor) in input.anchors.iter().enumerate() {
+        db.execute(
+            "INSERT INTO concept_anchors (concept_id, ordinal, path, qualified_name, present) VALUES (?, ?, ?, ?, 1)",
+            params![id, i64::try_from(ordinal).unwrap_or(i64::MAX), anchor.path, anchor.qualified_name],
+        )?;
+    }
+    Ok(ConceptWritten {
+        concept: code_graph_read::concepts::concept(db, &id)?,
+        missing: Vec::new(),
+        page_gone: None,
+    })
 }
 
 #[cfg(test)]

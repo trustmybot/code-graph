@@ -459,3 +459,8 @@ export function parseAnchorNative(text: string): ReturnType<Knowledge["parseAnch
 export function proseLinesNative(markdown: string): ReturnType<Knowledge["proseLines"]> {
   return JSON.parse(knowledgeWritesAddon().proseLines(markdown));
 }
+
+/** Writes a concept on graph.db at `dbFile` when its anchors and design page are found at `at`: the Rust twin of upsertConcept. */
+export function upsertConceptNative(dbFile: string, actor: import("../actor.ts").Actor, input: Parameters<Knowledge["upsertConcept"]>[2], at: { repoDir: string; commit: string }): ReturnType<Knowledge["upsertConcept"]> {
+  return JSON.parse((loadAddon() as unknown as { upsertConcept(dbFile: string, actor: string, input: string, repoDir: string, commit: string): string }).upsertConcept(dbFile, JSON.stringify(actor), JSON.stringify(input), at.repoDir, at.commit));
+}

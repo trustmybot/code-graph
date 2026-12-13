@@ -244,3 +244,26 @@ pub fn prose_lines(markdown: String) -> Result<String> {
         .collect();
     serde_json::to_string(&lines).map_err(failure)
 }
+
+/// `upsertConcept(db, actor, input, { repoDir, commit })` on the graph at `db_file`, as JSON text.
+#[napi(js_name = "upsertConcept")]
+pub fn upsert_concept(
+    db_file: String,
+    actor: String,
+    input: String,
+    repo_dir: String,
+    commit: String,
+) -> Result<String> {
+    let input: knowledge::concepts::ConceptInput =
+        input_of(&input, "{ name, kind, body, anchors, designPage? }")?;
+    let mut read = lazy_commit_reader(repo_dir, commit.clone());
+    let mut db = open(&db_file)?;
+    let transaction = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(failure)?;
+    let answer =
+        knowledge::concepts::upsert_concept(&transaction, &actor, &input, &commit, &mut read)
+            .map_err(failure)?;
+    transaction.commit().map_err(failure)?;
+    serde_json::to_string(&answer).map_err(failure)
+}

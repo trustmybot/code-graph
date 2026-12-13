@@ -65,7 +65,7 @@ fn with_anchors(db: &Connection, mut concept: ConceptAnswer) -> rusqlite::Result
 }
 
 /// `getConcept`: the concept of this id or name, or none.
-fn concept(db: &Connection, id_or_name: &str) -> rusqlite::Result<Option<ConceptAnswer>> {
+pub fn concept(db: &Connection, id_or_name: &str) -> rusqlite::Result<Option<ConceptAnswer>> {
     let found = db
         .prepare(&format!(
             "SELECT {CONCEPT_COLUMNS} FROM concepts WHERE id = ? OR name = ?"
