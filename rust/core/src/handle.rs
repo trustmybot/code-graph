@@ -124,11 +124,7 @@ fn cell(value: ValueRef<'_>) -> Result<Cell> {
 fn rows_of(db: &Connection, sql: &str, params: Vec<Param>, first: bool) -> Result<Rows> {
     let mut statement = db.prepare_cached(sql).map_err(failure)?;
     bind(&mut statement, params)?;
-    let columns: Vec<String> = statement
-        .column_names()
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let columns: Vec<String> = statement.column_names().map(String::from).collect();
     let mut answered = Vec::new();
     let mut rows = statement.raw_query();
     while let Some(row) = rows.next().map_err(failure)? {
@@ -216,11 +212,7 @@ impl GraphConnection {
             let parameters = (1..=statement.parameter_count())
                 .map(|index| statement.parameter_name(index).map(String::from))
                 .collect();
-            let columns = statement
-                .column_names()
-                .into_iter()
-                .map(String::from)
-                .collect();
+            let columns = statement.column_names().map(String::from).collect();
             Ok(StatementShape {
                 parameters,
                 columns,
