@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 base64 = "0.22"
+code-graph-extract = { path = "../extract" }
 flate2 = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

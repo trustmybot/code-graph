@@ -188,6 +188,7 @@ name = "code-graph-tools"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "code-graph-extract",
  "flate2",
  "rusqlite",
  "serde",

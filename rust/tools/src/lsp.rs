@@ -1,0 +1,356 @@
+//! A language server's connection over its standard input and output (the LSP base protocol): the
+//! twin of the Connection class in src/languages/c/clangd.ts, for every adapter that drives a
+//! language server. Each message is framed by its Content-Length header; a request waits for the
+//! response of its id, a notification waits for nothing, and a request from the server, such as one
+//! for its work-done progress, is answered with nothing. The diagnostics the server publishes are
+//! kept by document, the latest standing.
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
+
+use crate::spawn::spawn_failure;
+
+/// A running language server and what it has told so far.
+pub struct LanguageServer {
+    /// How messages name the server, as "clangd".
+    name: String,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    incoming: Receiver<Value>,
+    next: u64,
+    diagnostics: HashMap<String, Vec<Value>>,
+    /// Why the server can answer no more: it stopped, or it never started.
+    failed: Option<String>,
+}
+
+/// The name Node gives a signal that stopped a process.
+#[cfg(unix)]
+fn signal_name(signal: i32) -> String {
+    match signal {
+        1 => "SIGHUP".to_string(),
+        2 => "SIGINT".to_string(),
+        3 => "SIGQUIT".to_string(),
+        4 => "SIGILL".to_string(),
+        5 => "SIGTRAP".to_string(),
+        6 => "SIGABRT".to_string(),
+        8 => "SIGFPE".to_string(),
+        9 => "SIGKILL".to_string(),
+        11 => "SIGSEGV".to_string(),
+        13 => "SIGPIPE".to_string(),
+        14 => "SIGALRM".to_string(),
+        15 => "SIGTERM".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// How a process ended, as Node's `exit` event gives it: its signal's name, else its code.
+fn ended(status: std::process::ExitStatus) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return signal_name(signal);
+        }
+    }
+    status
+        .code()
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "null".to_string())
+}
+
+/// One message read off the server's output, or None at its end.
+fn read_message(reader: &mut impl BufRead) -> Option<Value> {
+    loop {
+        let mut length: Option<usize> = None;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                break;
+            }
+            if let Some((key, value)) = line.split_once(':')
+                && key.trim().eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().ok();
+            }
+        }
+        let Some(length) = length else { continue };
+        let mut body = vec![0u8; length];
+        reader.read_exact(&mut body).ok()?;
+        if let Ok(message) = serde_json::from_slice(&body) {
+            return Some(message);
+        }
+    }
+}
+
+impl LanguageServer {
+    /// Starts the server `program` with `args` in the folder `cwd`; its standard error is dropped.
+    /// A program that does not start is an error in the words of the TypeScript half's runtime.
+    pub fn start(name: &str, program: &str, args: &[String], cwd: &Path) -> Result<Self, String> {
+        let mut child = Command::new(program)
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| spawn_failure(program, &error))?;
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let stdin = child.stdin.take();
+        let (sender, incoming) = channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            while let Some(message) = read_message(&mut reader) {
+                if sender.send(message).is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(LanguageServer {
+            name: name.to_string(),
+            child,
+            stdin,
+            incoming,
+            next: 0,
+            diagnostics: HashMap::new(),
+            failed: None,
+        })
+    }
+
+    /// Marks the server stopped, with how it ended, and returns why.
+    fn stopped(&mut self) -> String {
+        if let Some(why) = &self.failed {
+            return why.clone();
+        }
+        self.stdin = None;
+        let how = match self.child.wait() {
+            Ok(status) => ended(status),
+            Err(error) => error.to_string(),
+        };
+        let why = format!("{} stopped ({how})", self.name);
+        self.failed = Some(why.clone());
+        why
+    }
+
+    fn send(&mut self, message: Value) -> Result<(), String> {
+        let mut framed = json!({ "jsonrpc": "2.0" });
+        if let (Some(all), Value::Object(fields)) = (framed.as_object_mut(), message) {
+            all.extend(fields);
+        }
+        let body = framed.to_string();
+        let written = match self.stdin.as_mut() {
+            Some(stdin) => stdin
+                .write_all(format!("Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
+                .and_then(|()| stdin.flush())
+                .is_ok(),
+            None => false,
+        };
+        if written { Ok(()) } else { Err(self.stopped()) }
+    }
+
+    /// Takes in one message that is no response: diagnostics are kept, a request is answered with
+    /// nothing, any other notification is dropped.
+    fn take_in(&mut self, message: Value) {
+        let method = message.get("method").and_then(Value::as_str);
+        let id = message.get("id").cloned();
+        match (method, id) {
+            (Some("textDocument/publishDiagnostics"), _) => {
+                let params = message.get("params");
+                let uri = params.and_then(|p| p.get("uri")).and_then(Value::as_str);
+                let list = params
+                    .and_then(|p| p.get("diagnostics"))
+                    .and_then(Value::as_array);
+                if let (Some(uri), Some(list)) = (uri, list) {
+                    self.diagnostics.insert(uri.to_string(), list.clone());
+                }
+            }
+            (Some(_), Some(id)) => {
+                let _ = self.send(json!({ "id": id, "result": null }));
+            }
+            _ => {}
+        }
+    }
+
+    /// The next message, or why there is none: the server stopped, or `deadline` passed.
+    fn receive(&mut self, deadline: Option<Instant>) -> Result<Option<Value>, String> {
+        if let Some(why) = &self.failed {
+            return Err(why.clone());
+        }
+        let message = match deadline {
+            None => self.incoming.recv().ok(),
+            Some(deadline) => {
+                match self
+                    .incoming
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                {
+                    Ok(message) => Some(message),
+                    Err(RecvTimeoutError::Timeout) => return Ok(None),
+                    Err(RecvTimeoutError::Disconnected) => None,
+                }
+            }
+        };
+        match message {
+            Some(message) => Ok(Some(message)),
+            None => Err(self.stopped()),
+        }
+    }
+
+    /// Sends a request and waits for its response: its result, or the error the server answers
+    /// with, by its message.
+    pub fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        if let Some(why) = &self.failed {
+            return Err(why.clone());
+        }
+        self.next += 1;
+        let id = self.next;
+        self.send(json!({ "id": id, "method": method, "params": params }))?;
+        loop {
+            let Some(message) = self.receive(None)? else {
+                continue;
+            };
+            let is_response = message.get("method").is_none();
+            if is_response && message.get("id").and_then(Value::as_u64) == Some(id) {
+                if let Some(error) = message.get("error") {
+                    let text = error.get("message").and_then(Value::as_str).unwrap_or("");
+                    return Err(text.to_string());
+                }
+                return Ok(message.get("result").cloned().unwrap_or(Value::Null));
+            }
+            if !is_response {
+                self.take_in(message);
+            }
+        }
+    }
+
+    /// Sends a notification.
+    pub fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
+        self.send(json!({ "method": method, "params": params }))
+    }
+
+    /// Opens a document with its text, and waits for the server's diagnostics for it, which come
+    /// once its syntax tree is built; `timeout` passed first is an error naming `file`.
+    pub fn open(
+        &mut self,
+        uri: &str,
+        language_id: &str,
+        text: &str,
+        timeout: Duration,
+        file: &str,
+    ) -> Result<Vec<Value>, String> {
+        self.diagnostics.remove(uri);
+        self.notify(
+            "textDocument/didOpen",
+            json!({ "textDocument": { "uri": uri, "languageId": language_id, "version": 1, "text": text } }),
+        )?;
+        let deadline = Instant::now() + timeout;
+        while !self.diagnostics.contains_key(uri) {
+            match self.receive(Some(deadline))? {
+                Some(message) => {
+                    if message.get("method").is_some() {
+                        self.take_in(message);
+                    }
+                }
+                None => {
+                    return Err(format!(
+                        "{} gave no answer for {file} in {}s",
+                        self.name,
+                        timeout.as_secs()
+                    ));
+                }
+            }
+        }
+        Ok(self.diagnostics.get(uri).cloned().unwrap_or_default())
+    }
+
+    /// Shuts the server down, asking first when it still runs, and stops it.
+    pub fn close(mut self) {
+        if self.failed.is_none() && self.request("shutdown", json!({})).is_ok() {
+            let _ = self.notify("exit", json!({}));
+        }
+        self.stdin = None;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The `file://` URI of an absolute path, as Node's `pathToFileURL(…).href`: each byte that is not
+/// unreserved, a separator or one of the characters a URL's path keeps is percent-encoded.
+pub fn file_uri(path: &str) -> String {
+    let mut out = String::from("file://");
+    for byte in path.bytes() {
+        let keep = byte.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&byte);
+        if keep {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// The path of a `file://` URI, as Node's `fileURLToPath`: its percent-escapes decoded.
+pub fn uri_path(uri: &str) -> String {
+    let rest = uri.strip_prefix("file://").unwrap_or(uri);
+    // A host before the path, as `file://localhost/…`, names this machine.
+    let rest = match rest.find('/') {
+        Some(at) => &rest[at..],
+        None => rest,
+    };
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |at: usize| bytes.get(at).and_then(|b| (*b as char).to_digit(16));
+        if bytes[i] == b'%'
+            && let (Some(high), Some(low)) = (hex(i + 1), hex(i + 2))
+        {
+            out.push((high * 16 + low) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_and_uris_round_trip() {
+        for path in ["/a/b.c", "/a b/#c%d/é.h", "/x/y+z@1.cc"] {
+            assert_eq!(uri_path(&file_uri(path)), path);
+        }
+        assert_eq!(file_uri("/a b/c.h"), "file:///a%20b/c.h");
+        assert_eq!(uri_path("file://localhost/a/b"), "/a/b");
+    }
+
+    #[test]
+    fn messages_are_read_by_their_length() {
+        let text = "Content-Length: 7\r\n\r\n{\"a\":1}content-length: 2\r\nX: y\r\n\r\n[]";
+        let mut reader = BufReader::new(text.as_bytes());
+        assert_eq!(read_message(&mut reader), Some(json!({ "a": 1 })));
+        assert_eq!(read_message(&mut reader), Some(json!([])));
+        assert_eq!(read_message(&mut reader), None);
+    }
+
+    #[test]
+    fn a_server_that_does_not_start_is_worded_as_bun_words_it() {
+        let Err(why) = LanguageServer::start("x", "/nowhere/server", &[], Path::new("/")) else {
+            panic!("no server starts");
+        };
+        assert_eq!(
+            why,
+            "ENOENT: no such file or directory, posix_spawn '/nowhere/server'"
+        );
+    }
+}
