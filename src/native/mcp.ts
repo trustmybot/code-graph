@@ -5,10 +5,10 @@
 // holds its group, description and input schema, answered by the session rather than an `answer` of its own.
 import { createServerNative, GraphSessionNative, serveToolsNative, toolsNative } from "./index.ts";
 
-type Server = typeof import("../mcp/server.ts");
+type Server = typeof import("../types.ts");
 
 export const GraphSession = GraphSessionNative as unknown as Server["GraphSession"];
-export type GraphSession = import("../mcp/server.ts").GraphSession;
+export type GraphSession = import("../types.ts").GraphSession;
 export const createServer = createServerNative as unknown as Server["createServer"];
 export const serveTools: Server["serveTools"] = (repo, transport) => serveToolsNative(repo, transport);
-export const TOOLS = toolsNative() as unknown as typeof import("../mcp/tools.ts").TOOLS;
+export const TOOLS = toolsNative() as unknown as typeof import("../types.ts").TOOLS;

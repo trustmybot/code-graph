@@ -3,7 +3,7 @@
 // The session, server and tools are the Rust core's (src/native/mcp.ts); the constants are the data Rust uses too.
 export { createServer, GraphSession, serveTools, TOOLS } from "../native/mcp.ts";
 export { SERVER_NAME, SERVER_VERSION, TOOL_GROUP_KEY, TOOL_GROUPS } from "../native/constants.ts";
-export type { ToolGroup, ToolName } from "./tools.ts";
-export type { GraphSource } from "../read/index.ts";
+export type { ToolGroup, ToolName } from "../types.ts";
+export type { GraphSource } from "../types.ts";
 // The MCP types GraphSession's listTools() and call() return, so a host types its handlers without its own SDK import.
 export type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";

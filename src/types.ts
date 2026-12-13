@@ -1,0 +1,1616 @@
+// The package's types (docs/RUST_MIGRATION.md, "Step 4: the rest, and the switch"): the types of every
+// export of src/index.ts and src/mcp/index.ts, and of the Rust twins in src/native, copied from the
+// TypeScript modules the Rust core replaced, so the package's names and types did not change when those
+// modules were deleted. Each section names the module it came from. Type-only: the functions, classes
+// and constants are declared here and defined by src/native.
+import type { Database } from "bun:sqlite";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { LanguageModule, REASON_NOT_STATED, ToolCopy, ToolRelease, UnresolvedReason, Whose } from "./languages/contract.ts";
+import type { CopyPlaces, machinePlaces as toolKitMachinePlaces } from "./languages/tool-kit.ts";
+import type { CONCEPT_KINDS, DEAD_CODE_CATEGORIES, DEAD_CODE_KINDS, DIAGRAM_MARKS, DUPLICATE_BY, RESOLUTION_STRATEGIES, TOOL_GROUPS, UNRESOLVED_CALL_REASONS, UNRESOLVED_GROUPINGS } from "./native/constants.ts";
+
+export type { CopyPlaces };
+/** The machine's places a tool is looked for in, from src/languages/tool-kit.ts. */
+export declare const machinePlaces: typeof toolKitMachinePlaces;
+
+// ---- from the deleted src/actor.ts
+
+export type Actor = {
+  kind: "human";
+} | {
+  kind: "agent";
+  role: string;
+  host: string;
+  session?: string;
+} | {
+  kind: "program";
+  source: string;
+  remote?: string | null;
+};
+
+// ---- from the deleted src/audits/area-edges.ts
+
+export type AreaEdgeKind = "call" | "import";
+export type AreaEdgesOptions = {
+  /** The area the edges leave. */
+  from?: string;
+  /** The area the edges enter. */
+  to?: string;
+  /** Only calls or only imports; both when left out. */
+  kind?: AreaEdgeKind;
+  /** How many pairs or rows to return, 1 to AREA_EDGES_LIMIT_MAX. */
+  limit?: number;
+  /** How many pairs or rows to skip. */
+  offset?: number;
+};
+export type AreaEdgeSample = {
+  caller: string;
+  callee: string;
+  kind: AreaEdgeKind;
+  line: number | null;
+};
+/** The edges from one file into another, most first. */
+export type AreaFilePair = {
+  source: string;
+  target: string;
+  count: number;
+  samples: AreaEdgeSample[];
+  more: number;
+};
+/** The edges into or out of an area by the other area; `area` null is the files in no area. */
+export type AreaEdgeCount = {
+  area: string | null;
+  count: number;
+};
+/** The edges from one area into another, in the matrix. */
+export type AreaPairCount = {
+  from: string;
+  to: string;
+  count: number;
+};
+export type Page = {
+  kind: AreaEdgeKind | null;
+  total: number;
+  offset: number;
+  limit: number;
+};
+/**
+ * The answer: with `from` and `to`, the file pairs between them; with one of them, the counts to or
+ * from each other area; with neither, the matrix. `total` counts the pairs or rows before the page,
+ * `edges` the edges they hold.
+ */
+export type AreaEdges = (Page & {
+  view: "pairs";
+  from: string;
+  to: string;
+  edges: number;
+  pairs: AreaFilePair[];
+}) | (Page & {
+  view: "from";
+  from: string;
+  edges: number;
+  rows: AreaEdgeCount[];
+}) | (Page & {
+  view: "to";
+  to: string;
+  edges: number;
+  rows: AreaEdgeCount[];
+}) | (Page & {
+  view: "matrix";
+  edges: number;
+  rows: AreaPairCount[];
+});
+/**
+ * The resolved calls and imports of `layer` from one area into another, as `options` asks.
+ * An area the graph does not have throws UnknownAreaError; a limit or offset out of range throws RangeError.
+ */
+export declare function areaEdges(db: Database, layer: string, options?: AreaEdgesOptions): AreaEdges;
+export type DeadCodeCategory = (typeof DEAD_CODE_CATEGORIES)[number];
+export type DeadCodeKind = (typeof DEAD_CODE_KINDS)[number];
+/**
+ * One listed symbol or table. `unresolvedSameName` counts the unresolved calls whose name is its short
+ * name: a call the graph could not prove may still reach it, so the higher the count, the likelier
+ * the row is a false positive.
+ */
+export type DeadCodeRow = {
+  category: DeadCodeCategory;
+  kind: string;
+  qualifiedName: string;
+  path: string;
+  line: number | null;
+  unresolvedSameName: number;
+};
+export type DeadCodeOptions = {
+  category?: DeadCodeCategory;
+  kind?: DeadCodeKind;
+  /** Keeps a symbol by its own areas, as find does; a table by its production readers. */
+  filter?: AreaFilters | null;
+  limit?: number;
+  offset?: number;
+};
+export type DeadCodeAnswer = {
+  /** The rows of each list the kind and area filters keep, whatever the category asked. */
+  totals: Record<DeadCodeCategory, number>;
+  /** This page: the lists in order, each surest first (fewest unresolved calls of its name), then by path and line. */
+  rows: DeadCodeRow[];
+  offset: number;
+  limit: number;
+  /** The rows of the asked lists after this page. */
+  more: number;
+};
+/**
+ * The layer's dead code in four lists: production functions and classes nothing references
+ * (`unused`), those only test code calls (`test-only`), exported ones only their own file uses
+ * (`file-local`), and tables production code reads but no production code writes
+ * (`unwritten-table`). Each row counts the unresolved calls of its name, shown and never filtered.
+ * A layer built by an older extractor throws OlderExtractorError.
+ */
+export declare function deadCode(db: Database, layer: string, options?: DeadCodeOptions): DeadCodeAnswer;
+export type DuplicateBy = (typeof DUPLICATE_BY)[number];
+export type DuplicateMember = {
+  qualifiedName: string;
+  kind: string;
+  path: string;
+  startLine: number | null;
+  endLine: number | null;
+};
+/**
+ * One group of copies: by name, the short name shared within a kind family (functions and methods are
+ * one family, each other kind its own); by signature, the normalized signature.
+ */
+export type DuplicateGroup = {
+  by: DuplicateBy;
+  key: string;
+  family?: string;
+  count: number;
+  members: DuplicateMember[];
+  more: number;
+};
+export type DuplicatesOptions = {
+  /** One way to group; both when left out, name groups first. */
+  by?: DuplicateBy;
+  /** Only symbols of this kind. */
+  kind?: string;
+  /** The smallest group listed; 2 when left out. */
+  min?: number;
+  /** Only members in this area and those nested in it. */
+  area?: string;
+  /** Leave out members in these areas. */
+  skipAreas?: string[];
+  limit?: number;
+  offset?: number;
+};
+export type DuplicatesResult = {
+  groups: DuplicateGroup[];
+  total: number;
+  offset: number;
+  more: number;
+};
+/**
+ * The signature with its declaration head and parameter names set aside, keeping parameter types and
+ * the return part, whitespace collapsed: `function isRecord(v: unknown): v is Record<string, unknown>`
+ * and `const asTable = (x: unknown): x is Record<string, unknown> =>` both give
+ * `(unknown): _ is Record<string, unknown>`. A signature whose parameter list does not close is kept
+ * as written. Null when it has no parameter list, as a class or a field, or no type at all, as `()` or
+ * `(a, b)`, which would group unrelated code.
+ */
+export declare function normalizeSignature(signature: string, lang?: string): string | null;
+/**
+ * Groups of named symbols that look like copies: by `name`, the same short name in one kind family
+ * defined in two or more files; by `signature`, functions and methods with the same normalized
+ * signature (normalizeSignature).
+ * Name groups come before signature groups, each sorted by count, most first; each lists at most
+ * DUPLICATE_MEMBERS_MAX members and counts the rest. Throws UnknownKindError or UnknownAreaError.
+ */
+export declare function duplicates(db: Database, layer: string, options?: DuplicatesOptions): DuplicatesResult;
+export type UnresolvedGrouping = (typeof UNRESOLVED_GROUPINGS)[number];
+export type UnresolvedCallReason = (typeof UNRESOLVED_CALL_REASONS)[number];
+export type UnresolvedCallSite = {
+  caller: string;
+  path: string;
+  line: number | null;
+};
+export type UnresolvedNameCount = {
+  name: string;
+  calls: number;
+};
+export type UnresolvedReasonCount = {
+  reason: UnresolvedCallReason;
+  calls: number;
+};
+/** One reason's calls: their count, the names they call most, and the first call sites with how many more. */
+export type UnresolvedReasonGroup = {
+  reason: UnresolvedCallReason;
+  calls: number;
+  names: UnresolvedNameCount[];
+  moreNames: number;
+  sites: UnresolvedCallSite[];
+  more: number;
+};
+/** One called name's calls, as `receiver.member` when the receiver is stored: their count, their reasons, and the first call sites with how many more. */
+export type UnresolvedNameGroup = {
+  name: string;
+  calls: number;
+  reasons: UnresolvedReasonCount[];
+  sites: UnresolvedCallSite[];
+  more: number;
+};
+export type UnresolvedOptions = {
+  by?: UnresolvedGrouping;
+  /** Only the calls of this reason. */
+  reason?: string;
+  /** Only the calls of this name: `obj.method` matches the member written on that receiver, `method` every call of that name. */
+  name?: string;
+  /** Only the calls whose caller's file is in this area or one nested in it. */
+  area?: string;
+  /** Leave out the calls whose caller's file is in these areas. */
+  skipAreas?: string[];
+  limit?: number;
+  offset?: number;
+};
+export type UnresolvedCalls = {
+  /** The groups and the calls in them, after the filters, on every page. */
+  totalGroups: number;
+  totalCalls: number;
+  offset: number;
+  limit: number;
+  /** Where the next page starts; absent on the last page. */
+  nextOffset?: number;
+} & ({
+  by: "reason";
+  groups: UnresolvedReasonGroup[];
+} | {
+  by: "name";
+  groups: UnresolvedNameGroup[];
+});
+export declare const isUnresolvedCallReason: (reason: string) => reason is UnresolvedCallReason;
+/**
+ * The layer's unresolved calls, a call counted once on the row that carries its state, grouped by
+ * reason or by called name, the most calls first, then by key, and paged by `limit` and `offset`.
+ * A call whose language states no reason is listed under not-stated. An unknown reason throws
+ * UnknownReasonError, and an unknown area UnknownAreaError.
+ */
+export declare function unresolvedCalls(db: Database, layer: string, options?: UnresolvedOptions): UnresolvedCalls;
+export type BuildStats = {
+  layer: string;
+  commit: string;
+  files: number;
+  parsed: number;
+  reused: number;
+  symbols: number;
+  edges: number;
+  unresolved: number;
+  /**
+   * The unresolved calls by why they have no target (CODE_GRAPH.md, "The three states of a call
+   * site"), most first; a call whose language states no reason is counted as not stated.
+   */
+  unresolvedCalls: UnresolvedCallCount[];
+  /** The calls written in the layer by state, resolved, external and unresolved; a reference that is no call is in none. */
+  calls: CallCounts;
+  /** Imports that name the repo's own code and resolve to no file; an installed package's import is not one (trustmybot/tmb#147). */
+  unresolvedImports: number;
+  /** Functions and methods, unnamed ones included. */
+  functions: number;
+  /** Files in a language code-graph parses that could not be parsed; each is in the graph with its reason. */
+  notParsed: number;
+  /** What the graph does not read: code in languages code-graph has no module for, and files left out by rule (trustmybot/tmb#234). */
+  notRead: NotRead;
+  /** The resolution strategy the layer was asked to be built by (trustmybot/tmb#311). */
+  strategy: ResolutionStrategy;
+  /** Why a language was resolved by name although type-based resolution was asked for, and what a checker's answers rest on that the reader should know; null when neither. */
+  strategyNote: string | null;
+  /** The parts of the strategy note the user can act on (NoteKind "actionable"), in its order; null when none is. */
+  actionableNote: string | null;
+  /** What a type-based layer was built with (BuiltWithRecord, as JSON); null for a layer built by name-based resolution. */
+  builtWith: string | null;
+};
+/** Files of a commit the graph does not read, with counts, most first. */
+export type NotRead = {
+  /** Files of each programming language code-graph has no module for; they are in the graph as files, with no symbols. */
+  languages: {
+    name: string;
+    files: number;
+  }[];
+  /** Files each rule leaves out of the graph altogether, such as dist/ or lockfiles. */
+  leftOut: {
+    rule: string;
+    files: number;
+  }[];
+  /** Statements a language's parser could not read, each of which gave no edge; absent when there are none. */
+  statements?: number;
+};
+/** How many unresolved calls of a layer have one reason, or state none. */
+export type UnresolvedCallCount = {
+  reason: UnresolvedReason | typeof REASON_NOT_STATED;
+  calls: number;
+};
+/** A layer's unresolved calls by reason, most first, then by name; a call with no reason counts as not stated. A call is counted once, on its first row. */
+export declare function unresolvedCallsOf(db: Database, layer: string): UnresolvedCallCount[];
+/** A layer's calls by state (CODE_GRAPH.md, "The three states of a call site"); a call is counted once, on its first row, which alone carries its state. */
+export declare function callsOf(db: Database, layer: string): CallCounts;
+/**
+ * Whether what a type-based layer was built with is what it would be built with now: each tool it
+ * records is the same copy, found by the same order, reporting the same version, with the same
+ * helper, and finds the same installed packages at the same places. A
+ * layer that records nothing, as one built before it was recorded, is not; nor is one that names a
+ * tool code-graph no longer has. `places` are the machine's places the copies are found in and the
+ * helpers kept in, as the build was given them (BuildOptions.places); machinePlaces() when not given.
+ */
+export declare function stillBuiltWith(repoDir: string, recorded: string | null, places?: CopyPlaces): boolean;
+export type BuildOptions = {
+  force?: boolean;
+  /**
+   * The resolution strategy, from the repo's `graph_resolution` setting (resolutionStrategyOf, whose
+   * default is type-based). A caller that names none, such as a check of name-based resolution,
+   * gets name-based.
+   */
+  strategy?: ResolutionStrategy;
+  /**
+   * The machine's places of the program that builds the graph: the PATH and state folder its language
+   * tools are found in and their helpers kept in, and its name, which its messages and the built-in
+   * tests area name. machinePlaces() when not given, as the code-graph command builds.
+   */
+  places?: CopyPlaces;
+};
+/**
+ * Indexes the repo at `commit` into `layer`, replacing it in one step, unless the layer is
+ * already at `commit`, built by this extractor by the strategy asked, and `force` is not set. A base
+ * layer then re-checks every concept. `options.places` (machinePlaces() when not given) are where the
+ * language tools are found and their helpers kept, and the program the build names itself as.
+ */
+export declare function buildLayer(db: Database, repoDir: string, commit: string, layer: string, options?: BuildOptions): Promise<BuildStats>;
+
+// ---- from the deleted src/cli/format.ts
+
+/** The headline of an index: what was built from which commit, with its counts. */
+export declare function indexedLine(ref: string, stats: BuildStats): string;
+export declare function mapLines(answer: MapResult): string[];
+export declare function findLines(answer: {
+  hits: Hit[];
+} & NotReadNote): string[];
+export declare function cardLines(card: SymbolCard): string[];
+export declare function symbolLines(answer: {
+  cards: SymbolCard[];
+  more: number;
+  callsTo?: CallsTo;
+} & NotReadNote): string[];
+export declare function scopeLines(answer: ScopeResult & NotReadNote): string[];
+/** The edges between areas: the file pairs with their sample edges, or the counts by area, with the page and the totals. */
+export declare function areaEdgesLines(answer: AreaEdges): string[];
+/** The unresolved calls of one page: a headline with the totals, then each group with its names or reasons and its call sites. */
+export declare function unresolvedLines(answer: UnresolvedCalls): string[];
+/** Each group under its key and count, its members by qualified name, kind and place, and how many groups are past this page. */
+export declare function duplicatesLines(answer: DuplicatesResult): string[];
+/** The dead-code listing: the totals per list, then this page's rows under their list, each with the unresolved calls of its name. */
+export declare function deadLines(answer: DeadCodeAnswer): string[];
+export declare function impactLines(answer: ImpactAnswer): string[];
+export declare function testsForLines(answer: TestsForAnswer): string[];
+export declare function pathLines(answer: PathAnswer): string[];
+export declare const taskLayer: (taskId: string) => string;
+/** One layer per feature branch that is neither merged nor closed, at the branch's tip (trustmybot/tmb#182). */
+export declare const featureLayer: (featureId: string) => string;
+/**
+ * Where a program that embeds the package keeps its graph files, and the name it writes and
+ * speaks as: the data folder inside the project folder (DATA_DIR_NAME unless given), and the
+ * program's name (PROGRAM_NAME unless given).
+ */
+export type GraphFiles = {
+  dataDir?: string;
+  program?: string;
+};
+/** The graph file of the project folder (repo null), or of one repo of a workspace, in the data folder `dataDir`. */
+export declare function graphDbPath(projectDir: string, repo?: string | null, dataDir?: string): string;
+/** Why the program does not read the graph file `file` of schema `version`, one a newer program made: what to say, whoever finds it. */
+export declare function newerGraphRefusal(file: string, version: number, program?: string): string;
+/** Opens a graph file, the project's or a repo's, making it and its tables when missing. Refuses one a newer program made. */
+export declare function openGraphDb(projectDir: string, repo?: string | null, files?: GraphFiles): Database;
+/**
+ * Opens an existing graph file, the project's or a repo's, for reading only: it never makes the file,
+ * never changes its journal mode and never upgrades its schema, and waits at most
+ * READ_ONLY_BUSY_TIMEOUT_MS on a lock. Refuses a missing file, one that is not a readable database,
+ * and one of another schema version, older or newer, which the next ordinary open upgrades or refuses.
+ *
+ * The connection is read-write without create, made query-only, not a SQLite read-only one: a read-only
+ * connection cannot open a WAL database whose -wal and -shm files are absent, as SQLite leaves it after
+ * the last connection closes unless persistent WAL is on, and these may be created beside the file.
+ */
+export declare function openGraphDbReadOnly(projectDir: string, repo?: string | null, files?: GraphFiles): Database;
+/** Opens the graph file at `file`, wherever it lies, for reading only, as openGraphDbReadOnly does. */
+export declare function openGraphFileReadOnly(file: string, program?: string): Database;
+/** Removes every row of one layer. */
+export declare function dropLayer(db: Database, layer: string): void;
+export type LayerRow = {
+  layer: string;
+  commit_sha: string;
+  extractor: number;
+  built_at: string;
+  files: number;
+  symbols: number;
+  edges: number;
+  unresolved: number;
+  unresolved_imports: number;
+  functions: number;
+  not_parsed: number;
+  not_read: string;
+  /** The resolution strategy the layer was asked to be built by. */
+  strategy: string;
+  /** Why a language of the layer was resolved by name although type-based resolution was asked for, as layerNoteColumn writes it; null when none was. Read it with layerNoteParts or layerNoteText. */
+  strategy_note: string | null;
+  /** What a type-based layer was built with (BuiltWithRecord in build.ts, as JSON); null for one built by name-based resolution, or before it was recorded. */
+  built_with: string | null;
+  /** The parts of `strategy_note` the user can act on (NoteKind "actionable" in build.ts), as layerNoteColumn writes them; null when none is. */
+  actionable_note: string | null;
+};
+/**
+ * The parts of a layer's note column (`strategy_note` or `actionable_note`): the JSON array a build
+ * writes, or, for a note an older build wrote as prose, the whole note as one part; it never splits prose.
+ */
+export declare function layerNoteParts(column: string | null): string[];
+/**
+ * The parts of a layer's note the user cannot act on: `strategy_note` without the parts of
+ * `actionable_note`. An older build wrote both columns as prose, the strategy note holding the
+ * actionable one among its "; "-separated segments, so each actionable part is taken out of that prose
+ * only as a whole run of segments, never by a split inside a sentence; the rest is one part.
+ */
+export declare function layerInformationalNoteParts(layer: Pick<LayerRow, "strategy_note" | "actionable_note">): string[];
+/** A layer's note column as one line of prose, its parts joined by "; "; null when it has none. */
+export declare function layerNoteText(column: string | null): string | null;
+export declare function layerRow(db: Database, layer: string): LayerRow | null;
+export type ResolutionStrategy = (typeof RESOLUTION_STRATEGIES)[number];
+export type DiagramMark = (typeof DIAGRAM_MARKS)[keyof typeof DIAGRAM_MARKS];
+/** One column of a diagram's table, in the order its statements state it. */
+export type DiagramColumn = {
+  name: string;
+  type: string;
+  notNull: boolean;
+  primaryKey: boolean;
+};
+/** A table of the diagram: its name, whether a statement of the repo creates it, its columns and its marks, in DIAGRAM_MARKS order. */
+export type DiagramTable = {
+  name: string;
+  defined: boolean;
+  columns: DiagramColumn[];
+  marks: DiagramMark[];
+};
+/** A link from a foreign key: the table that holds it and its columns, the table it references and the columns there ([] when none are written). */
+export type DiagramLink = {
+  from: string;
+  columns: string[];
+  to: string;
+  referred: string[];
+};
+/**
+ * The diagram of a layer: its tables by name, and its links by the table that holds them, then those
+ * of its creating statement before those of its alterations, each in the order they are written.
+ */
+export type DatabaseDiagram = {
+  tables: DiagramTable[];
+  links: DiagramLink[];
+};
+/**
+ * The diagram of `layer`'s tables in one named database, or with none named, of the tables in no
+ * named database: with no database written, that is every table. A table is in a database when a
+ * statement that creates it is written in a file the database's patterns hold, and only that
+ * database's statements shape its entity, so two databases that each create a table give two
+ * entities, one in each diagram. A table the code only uses, with no creating statement anywhere,
+ * is in no database. A table with a creating write is defined, with the columns of its first
+ * creating statement with a column list, by path and line, and each column an ALTER TABLE adds; a
+ * foreign key of a defined table is a link, to a table marked not defined when no statement of the
+ * diagram's files creates it, even when another database's do. Throws UnknownDatabaseError for a
+ * name no database has. The answer is the same for the same layer and databases.
+ */
+export declare function databaseDiagram(db: Database, layer: string, database?: string): DatabaseDiagram;
+/** A named database as the planner's list shows it: how many tables its statements create, and whether its patterns hold no creating statement at the layer. */
+export type DatabaseSummary = NamedDatabase & {
+  tables: number;
+  noCreatingStatement: boolean;
+};
+/** The planner's list of databases at a layer, and how many tables are in no named database: created only in files no database holds, or created nowhere. */
+export type DatabaseOverview = {
+  databases: DatabaseSummary[];
+  tablesInNoDatabase: number;
+};
+export declare function databaseOverview(db: Database, layer: string): DatabaseOverview;
+/**
+ * A diagram as Mermaid `erDiagram` text (CODE_GRAPH.md, "A database's entity-relationship diagram",
+ * Mermaid text). Each table is an entity under its name in double quotes, which Mermaid lets hold any
+ * character but a double quote; a table with no known columns is an entity with no body. Each column
+ * is `type name keys "comment"`: Mermaid's type must start with a letter and hold only letters,
+ * digits, `-`, `_`, parentheses and square brackets, and its name the same, so other characters
+ * become `_`; when that changes the type or the name, the comment holds it as written. Keys are PK
+ * and FK, a column of a link from its table. Each link is one many-to-one relationship, labelled
+ * with its columns. Each table's marks are a `%%` comment line before its entity. Pure: the same
+ * diagram gives the same text.
+ */
+export declare function diagramMermaid(diagram: DatabaseDiagram): string;
+
+// ---- from the deleted src/git-source.ts
+
+/** The commit a ref names, or null when it names none. */
+export declare function resolveCommit(repoDir: string, ref: string): string | null;
+/**
+ * Whether the git repository at `repoDir` has no commit yet: HEAD names none (trustmybot/tmb#464).
+ * False for a folder that is no git repository, which keeps its own refusal: there git says so,
+ * while in a repo with no commit the quiet check fails without a word.
+ */
+export declare function hasNoCommit(repoDir: string): boolean;
+/**
+ * The newest commit of the base branch: the local branch or origin's copy of it, whichever
+ * holds the other; the local branch when they have diverged. Null when neither exists.
+ */
+export declare function baseCommit(repoDir: string, baseBranch: string): string | null;
+/** A symbol, or a file's node, as these answers name it. */
+export type ImpactNode = {
+  qualifiedName: string;
+  kind: string;
+  path: string;
+  line: number | null;
+};
+/** A caller found by a walk: how many calls away it is, the symbol it calls on its way, and the line of that call. */
+export type ImpactCaller = ImpactNode & {
+  depth: number;
+  calls: string;
+  callLine: number | null;
+};
+/** A caller reached only through a may edge: "may, 1 of N" when its own call is the may edge, else "may". */
+export type MayImpactCaller = ImpactCaller & {
+  label: string;
+};
+/** A test that covers a symbol: the test file, or `path#Name` for a test placed in a production file; what it reaches; how far from the asked symbol. */
+export type CoveringTest = {
+  test: string;
+  reaches: {
+    qualifiedName: string;
+    path: string;
+  };
+  depth: number;
+};
+/** A name that resolved to no single symbol: the candidates when several share it, else the nearest names. */
+export type NameMiss = {
+  name: string;
+  candidates?: ImpactNode[];
+  nearest?: NearName[];
+};
+export type ImpactAnswer = {
+  symbol: ImpactNode;
+  /** The deepest level walked; null when unbounded. */
+  depth: number | null;
+  callers: ImpactCaller[];
+  total: number;
+  offset: number;
+  limit: number;
+  more: number;
+  tests: CoveringTest[];
+  mayCallers?: MayImpactCaller[];
+  mayTotal?: number;
+  mayMore?: number;
+  mayTests?: CoveringTest[];
+} | {
+  symbol: null;
+  miss: NameMiss;
+};
+export type TestsForAnswer = {
+  symbols: ImpactNode[];
+  tests: (CoveringTest & {
+    symbol: string;
+  })[];
+  misses: NameMiss[];
+};
+export type PathStep = ImpactNode & {
+  callLine?: number | null;
+};
+export type CallPath = {
+  length: number;
+  steps: PathStep[];
+};
+export type PathAnswer = {
+  from: ImpactNode;
+  to: ImpactNode;
+  maxDepth: number;
+  paths: CallPath[];
+  cut: boolean;
+  note?: string;
+} | {
+  from: ImpactNode | null;
+  to: ImpactNode | null;
+  misses: NameMiss[];
+};
+/**
+ * The callers of a symbol (of each symbol of a file) at every depth over must edges, each with its
+ * depth, a page of them by `offset` and `limit`, and the tests that cover the symbol or a caller.
+ * With `may`, the callers reached only through may edges come apart, labelled, with their own tests.
+ */
+export declare function impact(db: Database, layer: string, name: string, options?: {
+  path?: string;
+  maxDepth?: number;
+  may?: boolean;
+  limit?: number;
+  offset?: number;
+}): ImpactAnswer;
+/**
+ * The tests to run for a change to the named symbols: those covering each directly or through its
+ * callers (the walk of `impact`, must edges only), once each at its least depth, with the symbol
+ * asked about and the symbol the test reaches.
+ */
+export declare function testsFor(db: Database, layer: string, names: readonly string[]): TestsForAnswer;
+/**
+ * The call paths over must edges from one symbol to another, shortest first, at most `maxDepth` calls
+ * long, each as its symbols with the line of each call; at most PATHS_MAX of them. With none, a note
+ * says so and gives the cap.
+ */
+export declare function callPaths(db: Database, layer: string, fromName: string, toName: string, maxDepth?: number): PathAnswer;
+
+// ---- from the deleted src/knowledge/area-placements.ts
+
+/** A function or a class an area holds by name. Two overloads of one qualified name are one placement. */
+export type Placement = {
+  path: string;
+  qualifiedName: string;
+};
+
+// ---- from the deleted src/knowledge/area-symbols.ts
+
+/** The areas of each symbol, in the order given, its main area first. */
+export declare function areasOfSymbols(db: Database, layer: string, symbols: readonly Placement[]): string[][];
+/** The lane of each symbol, in the order given: test code when "tests" is among its areas. */
+export declare function lanesOfSymbols(db: Database, layer: string, symbols: readonly Placement[]): Lane[];
+/**
+ * A filter over symbols for search and scope: a symbol is kept when any of its areas is `area` or
+ * one nested in it, and dropped when any is in `skip` or nested in one; null when neither is asked.
+ */
+export declare function symbolAreaFilter(db: Database, layer: string, options: {
+  area?: string;
+  skip?: string[];
+}): ((symbol: Placement) => boolean) | null;
+
+// ---- from the deleted src/knowledge/areas.ts
+
+export type AreaStatus = "ok" | "broken" | "review";
+export type Area = {
+  id: string;
+  name: string;
+  purpose: string;
+  parent: string | null;
+  include: string[];
+  exclude: string[];
+  /** The functions and classes it holds by name, each with whether the last re-check found it. */
+  placements: (Placement & {
+    present: boolean;
+  })[];
+  builtin: boolean;
+  status: AreaStatus;
+  statusReason: string | null;
+  /** How many files of the base branch it holds now. */
+  files: number;
+  /** How many it held when it was last written; a move of more than a quarter marks it for review. */
+  filesWhenWritten: number;
+  checkedSha: string | null;
+  updatedAt: string;
+};
+/**
+ * The paths that are test files by the "tests" area: the test rule plus its include patterns, less
+ * its exclude patterns. Its placements never make a file a test file: a file holding a placed test
+ * function stays production code. The one rule for a file's lane, at build and after "tests" is written.
+ */
+export declare function testFilesOf(db: Database, paths: readonly string[]): Set<string>;
+export declare function listAreas(db: Database): Area[];
+/** Why an area cannot be written as asked, or null when it can. */
+export type AreaRefusal = {
+  reason: string;
+};
+/**
+ * Writes an area, replacing the one of the same name and its placements. Each include pattern must
+ * match a file of the base branch and each placement name a symbol of it; an area needs a pattern
+ * or a placement. The parent must exist and be top-level, and "tests" keeps its built-in rule.
+ */
+export declare function upsertArea(db: Database, actor: Actor, input: {
+  name: string;
+  purpose: string;
+  include: string[];
+  exclude: string[];
+  parent?: string;
+  placements?: Placement[];
+}, commit: string): {
+  area: Area;
+} | AreaRefusal;
+/** Removes an area; "tests" is built in and stays, and an area with areas nested in it is removed after them. */
+export declare function removeArea(db: Database, name: string): {
+  removed: string;
+} | AreaRefusal;
+/**
+ * The areas of each path, its main area first: a nested area before its parent, then the area
+ * whose matching pattern is the most literal (the most characters before its first wildcard),
+ * then the name that sorts first. "tests" has no pattern of its own unless one was written, so
+ * it comes after any area that names the file by a pattern. The areas that place one of its
+ * symbols by name follow, nested before parent, then by name.
+ */
+export declare function areasOf(db: Database, paths: readonly string[]): Map<string, string[]>;
+/**
+ * The main area of each file of the base branch that a path names, as the file itself or as a
+ * folder with files under it, each area once, in the order of the files' paths. A path the graph does not hold,
+ * or one whose files are in no area, adds none.
+ */
+export declare function mainAreasOfPaths(db: Database, paths: readonly string[]): string[];
+/** The files of a layer in no area, and how many there are; `limit` caps the list. */
+export declare function unplacedFiles(db: Database, layer: string, limit?: number): {
+  count: number;
+  files: string[];
+};
+/** What the last re-check left for the planner: how many files are in no area, and the areas marked broken or for review. */
+export type AreaFlags = {
+  unplaced: number;
+  broken: string[];
+  review: string[];
+};
+export declare function areaFlags(db: Database, layer: string): AreaFlags;
+/** A filter over paths for search and scope: only the files in `area` (with its nested areas), and none in `skip`; a file holding a symbol an area places is in it. */
+export declare function areaFilter(db: Database, layer: string, options: {
+  area?: string;
+  skip?: string[];
+}): ((path: string) => boolean) | null;
+export type ConceptKind = (typeof CONCEPT_KINDS)[number];
+/** A file, or a symbol in it, written `path` or `path#QualifiedName`. */
+export type Anchor = {
+  path: string;
+  qualifiedName: string;
+};
+/** The base branch's commit a concept is checked at, and the repo it is read from. */
+export type CheckedAt = {
+  repoDir: string;
+  commit: string;
+};
+export type Concept = {
+  id: string;
+  name: string;
+  kind: ConceptKind;
+  body: string;
+  /** The design page it carries out, as `path` or `path#heading`; null when it names none. */
+  designPage: string | null;
+  status: "verified" | "broken";
+  statusReason: string | null;
+  checkedSha: string | null;
+  anchors: (Anchor & {
+    present: boolean;
+  })[];
+  updatedAt: string;
+};
+export declare function parseAnchor(text: string): Anchor;
+/**
+ * Writes a concept, replacing the one of the same name. Every anchor must be in the current
+ * base graph, and its design page, when it names one, in the base branch's commit: a concept is
+ * anchored only on proof. Returns the concept, or the anchors not found and what of the page is not.
+ */
+export declare function upsertConcept(db: Database, actor: Actor, input: {
+  name: string;
+  kind: ConceptKind;
+  body: string;
+  anchors: Anchor[];
+  designPage?: string;
+}, at: CheckedAt): {
+  concept: Concept | null;
+  missing: string[];
+  pageGone: string | null;
+};
+export declare function getConcept(db: Database, idOrName: string): Concept | null;
+/** Every concept, or those whose name or body holds each word of `query`; broken ones first. */
+export declare function listConcepts(db: Database, query?: string): Concept[];
+
+// ---- from the deleted src/knowledge/databases.ts
+
+export type NamedDatabase = {
+  id: string;
+  name: string;
+  purpose: string;
+  include: string[];
+  exclude: string[];
+  updatedAt: string;
+};
+/** Why a database cannot be written or removed as asked. */
+export type DatabaseRefusal = {
+  reason: string;
+};
+/** The named databases, by name. */
+export declare function listDatabases(db: Database): NamedDatabase[];
+export declare function getDatabase(db: Database, idOrName: string): NamedDatabase | null;
+/**
+ * Writes a database, replacing the one of the same name. Its name is not blank, its purpose is one
+ * line, and it includes at least one pattern, none blank. A write whose patterns hold a file of the
+ * base branch that another database holds is refused, naming both and the file.
+ */
+export declare function upsertDatabase(db: Database, actor: Actor, input: {
+  name: string;
+  purpose: string;
+  include: string[];
+  exclude?: string[];
+}): {
+  database: NamedDatabase;
+} | DatabaseRefusal;
+/** Removes a database by name or id; its tables fall back to the diagram of the tables in no named database. */
+export declare function removeDatabase(db: Database, name: string): {
+  removed: string;
+} | DatabaseRefusal;
+
+// ---- from the deleted src/knowledge/language-counts.ts
+
+/** How many files of a layer are in one language; `language` is null for the files with none. */
+export type LanguageCount = {
+  language: string | null;
+  files: number;
+};
+/** The layer's files per language: most files first, ties by name, the files with no language together and last. */
+export declare function languageCounts(db: Database, layer: string): LanguageCount[];
+
+// ---- from the deleted src/knowledge/markdown-headings.ts
+
+/** GitHub's heading anchor: lowercase, punctuation dropped except hyphens and underscores, spaces to hyphens. */
+export declare function slugify(heading: string): string;
+/** The lines outside fenced code blocks, with their 1-based numbers. */
+export declare function proseLines(markdown: string): {
+  text: string;
+  line: number;
+}[];
+/** Every anchor a markdown file defines, numbered -1, -2… for repeated headings as GitHub does. */
+export declare function anchorsOf(markdown: string): Set<string>;
+
+// ---- from the deleted src/knowledge/test-paths.ts
+
+export type Lane = "test" | "product";
+export declare function laneOf(path: string): Lane;
+
+// ---- from the deleted src/languages/registry.ts
+
+export declare const LANGUAGES: LanguageModule[];
+/** The language module named `name`, or null. */
+export declare function languageNamed(name: string): LanguageModule | null;
+export type FileNode = {
+  path: string;
+  lane: string;
+  summary: string;
+  lang: string | null;
+  symbols: number;
+};
+export type DirNode = {
+  path: string;
+  summary: string;
+  fileCount: number;
+  files?: FileNode[];
+};
+export type MapResult = {
+  root: string;
+  depth: number;
+  dirs: DirNode[];
+  truncated: boolean;
+};
+/** Keeps a path in a search or a scope; built from the areas to look in and to leave out. */
+export type PathFilter = (path: string) => boolean;
+/** Keeps a function or a class in a search by its own areas: its placements, then its file's. */
+export type SymbolFilter = (symbol: {
+  path: string;
+  qualifiedName: string;
+}) => boolean;
+/** The area filters of a search or a scope: a file-level row by its file's areas, a symbol by its own (CODE_GRAPH.md, "Areas: cases"). */
+export type AreaFilters = {
+  path: PathFilter;
+  symbol: SymbolFilter;
+};
+/**
+ * A hit on a file names the file's areas, and one on a symbol the symbol's own, the main area first.
+ * Each says whether it is test code or production code: a file by its lane, a symbol by its own areas.
+ */
+export type Hit = {
+  kind: "symbol";
+  name: string;
+  qualifiedName: string;
+  symbolKind: string;
+  path: string;
+  line: number | null;
+  signature: string;
+  doc: string;
+  areas?: string[];
+  lane?: Lane;
+} | {
+  kind: "file";
+  path: string;
+  summary: string;
+  lane: string;
+  areas?: string[];
+} | {
+  kind: "dir";
+  path: string;
+  summary: string;
+};
+export type SymbolRef = {
+  qualifiedName: string;
+  kind: string;
+  path: string;
+  line: number | null;
+};
+/** One caller or importer, listed once with the lines it refers from: the first few, and a count of the rest. */
+export type RefRow = {
+  qualifiedName: string;
+  kind: string;
+  path: string;
+  lines: number[];
+  moreLines: number;
+};
+/** One thing a symbol refers to, listed once with the lines it is referred to on. */
+export type CalleeRow = {
+  name: string;
+  edge: string;
+  resolution: string;
+  /** A call's state: resolved, external, or unresolved; null for a reference that is no call (trustmybot/tmb#477). */
+  state: CallState | null;
+  /** Where a resolved call goes; for a call of its own symbol (`own`), that symbol. */
+  target: {
+    qualifiedName: string;
+    path: string;
+  } | null;
+  /** 1 on a call proven to run code of the symbol it is written in, which has no edge (CODE_GRAPH.md, "The three states of a call site"). */
+  own?: 1;
+  /** Why an unresolved call has no target, when its language states it (CODE_GRAPH.md, "The three states of a call site"); never a target. */
+  reason?: UnresolvedReason;
+  lines: number[];
+  moreLines: number;
+};
+/**
+ * One symbol at the other end of may edges (CODE_GRAPH.md, "Edges on proof"), with the lines of their
+ * call sites. `candidates` is the call sites' number of may edges, shown as `label`, "may, 1 of N";
+ * call sites with another N or rule are another row.
+ */
+export type MayEdgeRow = RefRow & {
+  edge: string;
+  rule: string;
+  candidates: number;
+  label: string;
+};
+/** One symbol that reads a table the card's symbol writes, with the lines of its reading statements (trustmybot/tmb#148). */
+export type TableReaderRow = RefRow & {
+  table: string;
+};
+/**
+ * One settings key a symbol reads (CODE_GRAPH.md, "Settings keys"): the key's name, its file and the
+ * line it is written on, with the line where it is first read in the symbol (in each symbol, for a file).
+ */
+export type SettingReadRow = {
+  name: string;
+  path: string;
+  line: number | null;
+  lines: number[];
+  moreLines: number;
+};
+/** One symbol that reads a setting or a key below it, with the key it reads and the line of its first read of that key. */
+export type SettingReaderRow = RefRow & {
+  key: string;
+};
+/** One field a symbol reads or writes, with the lines it does so on. */
+export type FieldRow = {
+  qualifiedName: string;
+  path: string;
+  line: number | null;
+  lines: number[];
+  moreLines: number;
+};
+/** The calls written in a symbol, by state (trustmybot/tmb#252); the three add up to every call written there. */
+export type CallCounts = {
+  resolved: number;
+  external: number;
+  unresolved: number;
+};
+export type SymbolCard = {
+  symbol: {
+    kind: string;
+    qualifiedName: string;
+    path: string;
+    startLine: number | null;
+    endLine: number | null;
+    signature: string;
+    doc: string;
+    exported: boolean;
+  };
+  /** Proven references that call, construct, run or source it, one row per caller. */
+  callers: RefRow[];
+  /** Proven imports of it, or of its file when it is a file, one row per importer. */
+  importers: RefRow[];
+  /** What it references, one row each, resolved to its definition only on proof; a read of a settings key is in `settingsRead` instead. */
+  callees: CalleeRow[];
+  /** Symbols with a may edge into it (into a symbol of it, for a file), apart from `callers` and never counted in them. */
+  mayCallers: MayEdgeRow[];
+  /** Targets of may edges out of it and the unnamed functions it owns, apart from `callees` and never counted in them. */
+  mayCallees: MayEdgeRow[];
+  /**
+   * Other symbols that read a table it writes, one row per reader and table, apart from `callers` and
+   * never counted in them; the store alone, a write whose table the code does not name, gives none.
+   */
+  tableReaders: TableReaderRow[];
+  /**
+   * The settings keys it reads, one row per key, by proven `reads_config` edges: a named symbol's own
+   * reads and those of the unnamed functions inside it; a file's, every read made in it.
+   */
+  settingsRead: SettingReadRow[];
+  /**
+   * For a setting: the symbols that read it or a key below it; for a settings file: the readers of every
+   * key in it. One row per reader and key read; empty for any other node.
+   */
+  settingReaders: SettingReaderRow[];
+  /**
+   * The fields it reads and those it writes, one row per field, by proven `reads_field` and
+   * `writes_field` edges: a named symbol's own accesses and those of the unnamed functions inside it;
+   * a file's, every access made in it.
+   */
+  fieldsRead: FieldRow[];
+  fieldsWritten: FieldRow[];
+  /** For a field: the symbols that read it and those that write it, one row per symbol; empty for any other node. */
+  fieldReaders: RefRow[];
+  fieldWriters: RefRow[];
+  /** How many distinct rows of each list were left out past the cap. */
+  more: {
+    callers: number;
+    importers: number;
+    callees: number;
+    mayCallers: number;
+    mayCallees: number;
+    tableReaders: number;
+    settingsRead: number;
+    settingReaders: number;
+    fieldsRead: number;
+    fieldsWritten: number;
+    fieldReaders: number;
+    fieldWriters: number;
+  };
+  /**
+   * The calls written in it and in the unnamed functions inside it, by state: resolved to the repo's
+   * code, external (code outside the repo: built-ins and packages), and unresolved (trustmybot/tmb#252).
+   */
+  calls: CallCounts;
+  /** One line when some of its calls are unresolved, so the reader searches its body for the rest. */
+  callsNote?: string;
+  /**
+   * Test files that reach it through a proven reference, directly or through one caller, by path; and a
+   * test function or class inside a production file that refers to it directly, as `path#QualifiedName`.
+   */
+  tests: string[];
+  /** References that name it but could not be proven to mean it: possible callers, not facts. */
+  unresolved: {
+    count: number;
+    sample: SymbolRef[];
+  };
+  concepts: {
+    name: string;
+    status: string;
+  }[];
+  /** Its areas, the main one first: a file's by pattern and placement, a symbol's own as areasOfSymbols answers them. */
+  areas: string[];
+  /** Test code or production code: a file's lane, or for a function or class, "test" when "tests" is among its areas. */
+  lane: Lane;
+};
+export type ScopeFile = {
+  path: string;
+  lane: string;
+  summary: string;
+  via: string[];
+  areas: string[];
+};
+export type ScopeResult = {
+  files: ScopeFile[];
+  tests: ScopeFile[];
+  unresolvedAnchors: string[];
+  concepts: {
+    name: string;
+    kind: string;
+    status: string;
+    statusReason: string | null;
+  }[];
+  /** A first draft of the task's files, to check and edit before task_start. */
+  draft: {
+    files: string[];
+    tests: string[];
+  };
+};
+/** A symbol's row as the lookups read it. */
+export type SymbolRow = {
+  id: number;
+  path: string;
+  kind: string;
+  qualified_name: string;
+  name: string;
+  signature: string;
+  doc: string;
+  start_line: number | null;
+  end_line: number | null;
+  exported: number;
+};
+/** Records a lookup that found nothing, or an answer an agent reports as wrong, so the graph's value can be measured. */
+export declare function recordMiss(db: Database, actor: Actor, lookup: string, query: string, detail?: string): void;
+export declare function projectMap(db: Database, layer: string, options: {
+  path?: string;
+  depth?: number;
+}): MapResult;
+/**
+ * Where X lives: exact matches first (symbols by name, then files, then directories whose path equals
+ * the query or ends with it at a folder boundary, case ignored, each by path), then a full-text match
+ * over symbols, files and directory summaries merged by reciprocal rank fusion; settings keys after code symbols.
+ */
+export declare function find(db: Database, layer: string, query: string, k?: number, filter?: AreaFilters | null): Hit[];
+export declare function symbolCard(db: Database, layer: string, row: SymbolRow): SymbolCard;
+/** Call counts from rows of a call state and how many calls are in it. */
+export declare function countsOf(rows: {
+  state: CallState;
+  n: number;
+}[]): CallCounts;
+/** The callers of a name in one call state, capped like a card's lists. */
+export type CallsToState = {
+  state: string;
+  count: number;
+  callers: RefRow[];
+  more: number;
+};
+/**
+ * The calls to a name no symbol of the project defines, such as a runtime or library function:
+ * how many there are, how many in each call state, and the calling symbols grouped by state.
+ */
+export type CallsTo = {
+  name: string;
+  total: number;
+  byState: Record<string, number>;
+  states: CallsToState[];
+};
+/**
+ * Cards for every symbol named `name` (or the file at that path), at most ten. When there is
+ * none but the project calls that name, the calls to it as `callsTo`; when there is neither,
+ * the nearest names the layer holds, so a guessed name points at the real one.
+ */
+export declare function lookupSymbol(db: Database, layer: string, name: string, path?: string): {
+  cards: SymbolCard[];
+  more: number;
+  callsTo?: CallsTo;
+  nearest?: NearName[];
+};
+/** A name the graph holds, offered when a lookup finds nothing. */
+export type NearName = {
+  qualifiedName: string;
+  kind: string;
+  path: string;
+};
+/**
+ * Up to five symbols whose names are nearest `query`, from the names the layer holds; files and
+ * unnamed functions left out, and with `filter`, symbols whose own areas it does not allow. A name equal
+ * but for case comes first, then names that share a prefix with the query or differ by a small
+ * edit, the closest first, ties by the shorter name.
+ */
+export declare function nearestNames(db: Database, layer: string, query: string, filter?: AreaFilters | null): NearName[];
+/**
+ * The files in scope for a task: seeded by the objective's search and by named anchors, widened by
+ * their callers, importers and tests, and by the files that define the tables they read or write.
+ */
+export declare function scope(db: Database, layer: string, input: {
+  objective: string;
+  anchors: string[];
+  k?: number;
+  filter?: AreaFilters | null;
+}): ScopeResult;
+/** A named symbol of one file, with its span: what a change to the file can touch. */
+export type SpanSymbol = {
+  id: number;
+  qualifiedName: string;
+  kind: string;
+  path: string;
+  startLine: number | null;
+  endLine: number | null;
+};
+/** A file that calls, imports or reads a symbol, and the test files that call or import that file's code. */
+export type CallerFile = {
+  path: string;
+  tests: string[];
+};
+/** The named symbols defined in `path`, in line order; the file itself and unnamed functions left out. */
+export declare function symbolsInFile(db: Database, layer: string, path: string): SpanSymbol[];
+/**
+ * For each of the symbols `ids`, the files outside `excluded` whose code calls, instantiates, runs,
+ * sources or imports it, or reads it as a settings key, by path, each with the test files that call or
+ * import that file's code that reaches it. A caller that is itself a test lists no tests of its own.
+ * One query reads the callers of every symbol, and one the tests of each caller file, so a file of many
+ * symbols, such as a settings file of many keys, costs no query per symbol. A symbol with no caller
+ * has no entry.
+ */
+export declare function callerFilesOf(db: Database, layer: string, ids: readonly number[], excluded: ReadonlySet<string>): Map<number, CallerFile[]>;
+
+// ---- from the deleted src/mcp/input.ts
+
+export type TextSchema = {
+  type: "string";
+  description: string;
+  pattern?: string;
+  enum?: readonly string[];
+};
+export type FieldSchema = TextSchema | {
+  type: "integer";
+  description: string;
+  minimum: number;
+  maximum: number;
+} | {
+  type: "boolean";
+  description: string;
+} | {
+  type: "array";
+  description: string;
+  items: Omit<TextSchema, "description">;
+};
+export type InputSchema = {
+  type: "object";
+  properties: Record<string, FieldSchema>;
+  required: readonly string[];
+  additionalProperties: false;
+};
+/**
+ * Answers the tools of one repo; each call opens the graph afresh, so an index run between calls is seen.
+ * A host serving the tools in its own process passes MCP `tools/list` to listTools() and `tools/call` to
+ * call(). By default it reads the repo's .code-graph/graph.db at its base layer; `source` names another
+ * graph database, open or by path (an open one is never closed here), and the layer to answer from.
+ */
+export declare class GraphSession {
+  readonly repo: string;
+  readonly source: GraphSource;
+  constructor(repo: string, source?: GraphSource);
+  /**
+   * The tools to list: those for every graph, and those whose part the repo's graph holds now, such as its concepts;
+   * ordered by group, each tool's group in `_meta` under TOOL_GROUP_KEY.
+   */
+  listTools(): Tool[];
+  /** The names of the tools listed now; with no graph to read, those for every graph. */
+  private listedNow;
+  call(name: string, args: Record<string, unknown> | undefined): Promise<CallToolResult>;
+}
+/** The server for one repo, not yet connected to a transport. */
+export declare function createServer(repo: string): Server;
+/** Serves the repo's tools on `transport`, stdio unless given, until it closes. */
+export declare function serveTools(repo: string, transport?: Transport): Promise<void>;
+
+// ---- from the deleted src/mcp/tools.ts
+
+/** How a tool answers: an object turned to JSON, or text as the command line prints it. */
+export type ToolAnswer = {
+  json: object;
+} | {
+  text: string[];
+};
+export type ToolGroup = (typeof TOOL_GROUPS)[number];
+export type ReadTool = {
+  group: ToolGroup;
+  description: string;
+  inputSchema: InputSchema;
+  /** Listed only when this holds of the graph, such as a graph that holds concepts; always listed when absent. */
+  listedWhen?: (db: Database) => boolean;
+  /** Answers from the graph `read`, inside one read transaction, for the checked input. */
+  answer(read: GraphRead, input: Record<string, unknown>): ToolAnswer;
+};
+export declare const TOOLS: {
+  code_graph_map: {
+    group: "planning";
+    description: string;
+    inputSchema: InputSchema;
+    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
+      json: MapResult;
+    };
+  };
+  code_graph_find: {
+    group: "planning";
+    description: string;
+    inputSchema: InputSchema;
+    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
+      json: {
+        hits: Hit[];
+        nearest?: NearName[] | undefined;
+        unreadLanguages?: NotRead["languages"];
+        unreadFile?: UnreadFile;
+      };
+    };
+  };
+  code_graph_symbol: {
+    group: "coding";
+    description: string;
+    inputSchema: InputSchema;
+    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
+      json: {
+        cards: SymbolCard[];
+        more: number;
+        callsTo?: CallsTo;
+        nearest?: NearName[];
+      };
+    };
+  };
+  code_graph_scope: {
+    group: "planning";
+    description: string;
+    inputSchema: InputSchema;
+    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
+      json: ScopeResult;
+    };
+  };
+  code_graph_stats: {
+    group: "planning";
+    description: string;
+    inputSchema: InputSchema;
+    answer: (read: GraphRead, input: Record<string, unknown>) => {
+      text: string[];
+    };
+  };
+  code_graph_unresolved: {
+    group: "debugging-review";
+    description: string;
+    inputSchema: InputSchema;
+    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
+      json: UnresolvedCalls;
+    };
+  };
+  code_graph_duplicates: {
+    group: "coding";
+    description: string;
+    inputSchema: InputSchema;
+    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
+      json: DuplicatesResult;
+    };
+  };
+  code_graph_dead: {
+    group: "debugging-review";
+    description: string;
+    inputSchema: InputSchema;
+    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
+      json: DeadCodeAnswer;
+    };
+  };
+  code_graph_impact: {
+    group: "planning";
+    description: string;
+    inputSchema: InputSchema;
+    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
+      json: ImpactAnswer;
+    };
+  };
+  code_graph_tests_for: {
+    group: "planning";
+    description: string;
+    inputSchema: InputSchema;
+    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
+      json: TestsForAnswer;
+    };
+  };
+  code_graph_path: {
+    group: "debugging-review";
+    description: string;
+    inputSchema: InputSchema;
+    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
+      json: PathAnswer;
+    };
+  };
+  code_graph_area_list: {
+    group: "planning";
+    description: string;
+    inputSchema: InputSchema;
+    listedWhen: (db: Database) => boolean;
+    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
+      json: {
+        areas: {
+          id: string;
+          name: string;
+          purpose: string;
+          parent: string | null;
+          include: string[];
+          exclude: string[];
+          builtin: boolean;
+          status: AreaStatus;
+          statusReason: string | null;
+          files: number;
+          filesWhenWritten: number;
+          checkedSha: string | null;
+          updatedAt: string;
+          placements: {
+            path: string;
+            name: string;
+            gone?: true | undefined;
+          }[];
+          placed: number;
+        }[];
+        unplaced: {
+          count: number;
+          files: string[];
+        };
+      };
+    };
+  };
+  code_graph_edges: {
+    group: "coding";
+    description: string;
+    inputSchema: InputSchema;
+    listedWhen: (db: Database) => boolean;
+    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
+      json: AreaEdges;
+    };
+  };
+  code_graph_concept_list: {
+    group: "planning";
+    description: string;
+    inputSchema: InputSchema;
+    listedWhen: (db: Database) => boolean;
+    answer: ({ db }: GraphRead, input: Record<string, unknown>) => {
+      json: {
+        concepts: Concept[];
+      };
+    };
+  };
+};
+export type ToolName = keyof typeof TOOLS;
+
+// ---- from the deleted src/not-read.ts
+
+/** A file the graph has but whose language it does not read. */
+export type UnreadFile = {
+  path: string;
+  language: string;
+};
+/** What an empty lookup adds: the languages the graph does not read, and the file asked for when it is in one. */
+export type NotReadNote = {
+  unreadLanguages?: NotRead["languages"];
+  unreadFile?: UnreadFile;
+};
+/** The note for a lookup that found nothing; empty when the graph reads every language it holds. */
+export declare function notReadNote(db: Database, layer: string, asked?: string): NotReadNote;
+/** The CLI's lines for the note. */
+export declare function notReadLines(note: NotReadNote): string[];
+/** The counts the layer's build stored. */
+export declare function layerNotRead(db: Database, layer: string): NotRead;
+/** "not read: Go 49 files; left out: dist/ 12 files; statements not parsed: 3", or "" when the graph reads everything. */
+export declare function notReadSummary(notRead: NotRead): string;
+
+// ---- from the deleted src/read/repo.ts
+
+/** What a read was answered from: the commit the graph was built from, and how it stands against HEAD or --ref. */
+export type Freshness = {
+  repo: string;
+  /** The commit the graph was built from. */
+  commit: string;
+  builtAt: string;
+  strategy: string;
+  /** Every part of the layer's note, joined by "; "; null when it has none. */
+  note: string | null;
+  statementsNotRead: number;
+  /** The ref the graph is compared to, and the commit it names now; null when it names none, as in a repo with no commit. */
+  target: {
+    ref: string;
+    commit: string | null;
+  };
+  /** True when the graph was built from another commit than the target's. */
+  behind: boolean;
+  /** True when the graph was built by another version of code-graph's reader, so `code-graph index` builds it again. */
+  olderReader: boolean;
+};
+/** A read's graph: open, with the layer it answers from and its freshness. answerRead closes `db` unless `keepOpen`, as for a database the host opened. */
+export type GraphRead = {
+  db: Database;
+  layer: LayerRow;
+  freshness: Freshness;
+  keepOpen?: boolean;
+};
+/**
+ * The graph a read answers from, when not the repo's own: `db`, a graph database the host opened or
+ * the path of one, read in place of the repo's .code-graph/graph.db, and `layer`, the layer to answer
+ * from in place of the base layer, such as a task's or a feature's.
+ */
+export type GraphSource = {
+  db?: Database | string;
+  layer?: string;
+};
+
+// ---- from the deleted src/read/stats.ts
+
+/** What the read's layer holds, every count from that layer, with its notes split into the parts the user can act on and the rest. */
+export declare function statsOf(db: Database, layer: GraphRead["layer"]): {
+  commit: string;
+  builtAt: string;
+  strategy: string;
+  files: number;
+  symbols: number;
+  functions: number;
+  references: number;
+  unresolvedImports: number;
+  notParsed: number;
+  calls: CallCounts;
+  unresolvedCalls: UnresolvedCallCount[];
+  languages: LanguageCount[];
+  notRead: NotRead;
+  notes: {
+    actionable: string[];
+    informational: string[];
+  };
+};
+export declare function statsLines(stats: ReturnType<typeof statsOf>): string[];
+
+// ---- from the deleted src/resolve.ts
+
+/**
+ * The state of a call written in a function (trustmybot/tmb#252): resolved to a definition of the
+ * repo, external (code outside the repo: built-ins and packages), or unresolved.
+ *
+ * Distinct from an edge's `resolution` ('exact', 'name' or 'unresolved'), which says how an edge of
+ * any kind found its target node. A call state is set on calls alone and adds where an edge with no
+ * target goes: an external call and an unresolved call both have resolution 'unresolved'. A
+ * resolved call has resolution 'exact' or 'name'.
+ */
+export declare const CALL_STATES: readonly ["resolved", "external", "unresolved"];
+export type CallState = (typeof CALL_STATES)[number];
+
+// ---- from the deleted src/tooling/tool-copy.ts
+
+/** Whether the setting turns installs off, for a machine that may not download programs. */
+export declare const installsOff: (stateDir: string) => boolean;
+
+// ---- from the deleted src/tooling/tool-install.ts
+
+/** A tool the find order looks for: a program, or a library code-graph loads. */
+export type Installable = ToolCopy;
+/**
+ * Where and how to install: the machine's places; the fetch that downloads (the global fetch unless
+ * given); the machine's kind (this one unless given); and the release of a tool, when not the one
+ * its language module pins.
+ */
+export type InstallOptions = {
+  places: CopyPlaces;
+  fetch?: (url: string) => Promise<Response>;
+  platform?: string;
+  releaseOf?: (copy: Installable) => ToolRelease | undefined;
+};
+/** Where the installed program is, or why nothing was installed. */
+export type InstallResult = {
+  installed: string;
+} | {
+  failed: string;
+};
+/** Installs the pinned release of a tool into code-graph's tools folder, checked against its digest; a failure installs nothing. */
+export declare function installTool(copy: ToolCopy, options: InstallOptions): Promise<InstallResult>;
+/** A tool the languages given miss that code-graph may install: its name, the languages that use it, its facts, and why it is missing. */
+export type Offer = {
+  tool: string;
+  languages: string[];
+  copy: Installable;
+  why: string;
+};
+/**
+ * The tools the languages given miss: each tool code-graph installs that the find order finds no copy of,
+ * once for all the languages that share it; and, for a language whose own command is missing, a
+ * note, as code-graph installs no language. It downloads and installs nothing.
+ */
+export declare function missingTools(languages: readonly string[], places: CopyPlaces): {
+  offers: Offer[];
+  notes: string[];
+};
+
+// ---- from the deleted src/tooling/tool-report.ts
+
+/** One language of the repo: its tool and the copy the find order finds, or that it has no tool. */
+export type ToolRow = {
+  language: string;
+  /** The language's tool; null when the language has none, and name-based resolution makes its edges. */
+  tool: string | null;
+  /** Whose copy the find order finds, or that none is found; null with no tool. */
+  whose: Whose | "missing" | null;
+  /** The copy's version, as it reports it. */
+  version: string | null;
+  /** Where the copy is: its program, or a library's folder; null when none is found. */
+  path: string | null;
+  /** Why the tool is missing, or why the copy found is not the first place's. */
+  note: string | null;
+  /** The program code-graph builds to run the tool with the copy found, for a tool that needs one: where it is kept, whether it is built yet, and the tool that builds it. */
+  helper?: {
+    name: string;
+    built: boolean;
+    builtBy: string;
+    path: string;
+  };
+};
+/** The languages of the repo's indexed base branch, by name; none when it is not indexed yet. */
+export declare function baseLanguages(db: Database): string[];
+/** Each language's tool and the copy found for it now, in the order of the languages given. A settings format, whose files hold keys and no code, waits on no tool and has no row. */
+export declare function toolRows(languages: readonly string[], places?: CopyPlaces): ToolRow[];
+/** One row as a line of `<program> tools`. */
+export declare function toolLine(row: ToolRow): string;

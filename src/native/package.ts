@@ -21,22 +21,22 @@ import * as native from "./index.ts";
 import { platformPackage } from "./platform.ts";
 
 type Database = import("bun:sqlite").Database;
-type Build = typeof import("../build.ts");
-type Db = typeof import("../database/index.ts");
-type Knowledge = typeof import("../knowledge/index.ts");
-type Lookups = typeof import("../lookups.ts");
-type Impact = typeof import("../impact.ts");
-type NotRead = typeof import("../not-read.ts");
-type Diagrams = typeof import("../diagrams.ts");
-type Git = typeof import("../git-source.ts");
-type Languages = typeof import("../languages/index.ts");
+type Build = typeof import("../types.ts");
+type Db = typeof import("../types.ts");
+type Knowledge = typeof import("../types.ts");
+type Lookups = typeof import("../types.ts");
+type Impact = typeof import("../types.ts");
+type NotRead = typeof import("../types.ts");
+type Diagrams = typeof import("../types.ts");
+type Git = typeof import("../types.ts");
+type Languages = typeof import("../types.ts");
 type Program = typeof import("../program.ts");
-type Tooling = typeof import("../tooling/index.ts");
-type AreaEdgesModule = typeof import("../audits/area-edges.ts");
-type Unresolved = typeof import("../audits/unresolved.ts");
-type Duplicates = typeof import("../audits/duplicates.ts");
-type DeadCode = typeof import("../audits/dead-code.ts");
-type AreaFilters = import("../lookups.ts").AreaFilters;
+type Tooling = typeof import("../types.ts");
+type AreaEdgesModule = typeof import("../types.ts");
+type Unresolved = typeof import("../types.ts");
+type Duplicates = typeof import("../types.ts");
+type DeadCode = typeof import("../types.ts");
+type AreaFilters = import("../types.ts").AreaFilters;
 type AreaOptions = native.AreaOptions;
 
 /** The addon's methods these exports call that src/native/index.ts does not wrap. */
@@ -287,7 +287,7 @@ export const notReadSummary: NotRead["notReadSummary"] = (notRead) => native.not
 // ---- the audits
 
 export const areaEdges: AreaEdgesModule["areaEdges"] = (db, layer, options = {}) => classifying(() => native.areaEdgesNative(fileOf(db), layer, options));
-export const isUnresolvedCallReason: Unresolved["isUnresolvedCallReason"] = (reason): reason is import("../audits/unresolved.ts").UnresolvedCallReason => native.isUnresolvedCallReasonNative(reason);
+export const isUnresolvedCallReason: Unresolved["isUnresolvedCallReason"] = (reason): reason is import("../types.ts").UnresolvedCallReason => native.isUnresolvedCallReasonNative(reason);
 export const unresolvedCalls: Unresolved["unresolvedCalls"] = (db, layer, options = {}) => classifying(() => native.unresolvedCallsNative(fileOf(db), layer, options));
 export const duplicates: Duplicates["duplicates"] = (db, layer, options = {}) => classifying(() => native.duplicatesNative(fileOf(db), layer, options));
 export const normalizeSignature: Duplicates["normalizeSignature"] = (signature, lang = "") => native.normalizeSignatureNative(signature, lang);

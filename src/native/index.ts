@@ -8,16 +8,16 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { DeadCodeAnswer, DeadCodeOptions } from "../audits/dead-code.ts";
-import type { UnresolvedCalls, UnresolvedOptions } from "../audits/unresolved.ts";
-import type { ImpactAnswer, PathAnswer, TestsForAnswer } from "../impact.ts";
-import type { LanguageCount } from "../knowledge/index.ts";
-import type { Hit, lookupSymbol, MapResult, NearName, ScopeResult } from "../lookups.ts";
-import type { statsLines, statsOf } from "../read/index.ts";
-import type { Area, Concept } from "../knowledge/index.ts";
-import type * as format from "../cli/format.ts";
-import { TOOL_ANSWER_CAP } from "../mcp/answer-cap.ts";
-import type { notReadLines, notReadSummary } from "../not-read.ts";
+import type { DeadCodeAnswer, DeadCodeOptions } from "../types.ts";
+import type { UnresolvedCalls, UnresolvedOptions } from "../types.ts";
+import type { ImpactAnswer, PathAnswer, TestsForAnswer } from "../types.ts";
+import type { LanguageCount } from "../types.ts";
+import type { Hit, lookupSymbol, MapResult, NearName, ScopeResult } from "../types.ts";
+import type { statsLines, statsOf } from "../types.ts";
+import type { Area, Concept } from "../types.ts";
+import type * as format from "../types.ts";
+import { TOOL_ANSWER_CAP } from "./constants.ts";
+import type { notReadLines, notReadSummary } from "../types.ts";
 import { platformPackage } from "./platform.ts";
 
 /** The areas a search looks in (`area`, with the areas nested in it) and leaves out (`skip`), as tmb's tools give them. */
@@ -247,8 +247,8 @@ export function getConceptNative(dbFile: string, idOrName: string): Concept | nu
 // The audits' lookups: their addon methods are typed here, apart from NativeAddon, so lookups added
 // beside them merge without touching the same lines.
 type AuditsAddon = {
-  duplicates(dbFile: string, layer: string, options?: import("../audits/duplicates.ts").DuplicatesOptions): import("../audits/duplicates.ts").DuplicatesResult;
-  areaEdges(dbFile: string, layer: string, options?: import("../audits/area-edges.ts").AreaEdgesOptions): import("../audits/area-edges.ts").AreaEdges;
+  duplicates(dbFile: string, layer: string, options?: import("../types.ts").DuplicatesOptions): import("../types.ts").DuplicatesResult;
+  areaEdges(dbFile: string, layer: string, options?: import("../types.ts").AreaEdgesOptions): import("../types.ts").AreaEdges;
 };
 
 const auditsAddon = (): NativeAddon & AuditsAddon => loadAddon() as NativeAddon & AuditsAddon;
@@ -261,8 +261,8 @@ const auditsAddon = (): NativeAddon & AuditsAddon => loadAddon() as NativeAddon 
 export function duplicatesNative(
   dbFile: string,
   layer: string,
-  options: import("../audits/duplicates.ts").DuplicatesOptions = {},
-): import("../audits/duplicates.ts").DuplicatesResult {
+  options: import("../types.ts").DuplicatesOptions = {},
+): import("../types.ts").DuplicatesResult {
   return auditsAddon().duplicates(dbFile, layer, options);
 }
 
@@ -274,8 +274,8 @@ export function duplicatesNative(
 export function areaEdgesNative(
   dbFile: string,
   layer: string,
-  options: import("../audits/area-edges.ts").AreaEdgesOptions = {},
-): import("../audits/area-edges.ts").AreaEdges {
+  options: import("../types.ts").AreaEdgesOptions = {},
+): import("../types.ts").AreaEdges {
   return auditsAddon().areaEdges(dbFile, layer, options);
 }
 
@@ -452,14 +452,14 @@ type KnowledgeWritesAddon = {
   proseLines(markdown: string): string;
 };
 
-type Knowledge = typeof import("../knowledge/index.ts");
+type Knowledge = typeof import("../types.ts");
 
 function knowledgeWritesAddon(): KnowledgeWritesAddon {
   return loadAddon() as NativeAddon & KnowledgeWritesAddon;
 }
 
 /** Writes an area on graph.db at `dbFile`, replacing the one of the same name and its placements: the Rust twin of upsertArea. */
-export function upsertAreaNative(dbFile: string, actor: import("../actor.ts").Actor, input: Parameters<Knowledge["upsertArea"]>[2], commit: string): ReturnType<Knowledge["upsertArea"]> {
+export function upsertAreaNative(dbFile: string, actor: import("../types.ts").Actor, input: Parameters<Knowledge["upsertArea"]>[2], commit: string): ReturnType<Knowledge["upsertArea"]> {
   return JSON.parse(knowledgeWritesAddon().upsertArea(dbFile, JSON.stringify(actor), JSON.stringify(input), commit));
 }
 
@@ -494,7 +494,7 @@ export function getDatabaseNative(dbFile: string, idOrName: string): ReturnType<
 }
 
 /** Writes a named database on graph.db at `dbFile`, replacing the one of the same name: the Rust twin of upsertDatabase. */
-export function upsertDatabaseNative(dbFile: string, actor: import("../actor.ts").Actor, input: Parameters<Knowledge["upsertDatabase"]>[2]): ReturnType<Knowledge["upsertDatabase"]> {
+export function upsertDatabaseNative(dbFile: string, actor: import("../types.ts").Actor, input: Parameters<Knowledge["upsertDatabase"]>[2]): ReturnType<Knowledge["upsertDatabase"]> {
   return JSON.parse(knowledgeWritesAddon().upsertDatabase(dbFile, JSON.stringify(actor), JSON.stringify(input)));
 }
 
@@ -514,30 +514,30 @@ export function proseLinesNative(markdown: string): ReturnType<Knowledge["proseL
 }
 
 /** Writes a concept on graph.db at `dbFile` when its anchors and design page are found at `at`: the Rust twin of upsertConcept. */
-export function upsertConceptNative(dbFile: string, actor: import("../actor.ts").Actor, input: Parameters<Knowledge["upsertConcept"]>[2], at: { repoDir: string; commit: string }): ReturnType<Knowledge["upsertConcept"]> {
+export function upsertConceptNative(dbFile: string, actor: import("../types.ts").Actor, input: Parameters<Knowledge["upsertConcept"]>[2], at: { repoDir: string; commit: string }): ReturnType<Knowledge["upsertConcept"]> {
   return JSON.parse((loadAddon() as unknown as { upsertConcept(dbFile: string, actor: string, input: string, repoDir: string, commit: string): string }).upsertConcept(dbFile, JSON.stringify(actor), JSON.stringify(input), at.repoDir, at.commit));
 }
 
 type LanesAddon = {
-  laneOf(path: string): import("../knowledge/index.ts").Lane;
+  laneOf(path: string): import("../types.ts").Lane;
   areasOfSymbols(dbFile: string, layer: string, symbols: string): string[][];
-  lanesOfSymbols(dbFile: string, layer: string, symbols: string): import("../knowledge/index.ts").Lane[];
+  lanesOfSymbols(dbFile: string, layer: string, symbols: string): import("../types.ts").Lane[];
 };
 
 const lanesAddon = (): LanesAddon => loadAddon() as unknown as LanesAddon;
 
 /** "test" or "product" for a path by the test rule alone: the Rust twin of laneOf. */
-export function laneOfNative(path: string): import("../knowledge/index.ts").Lane {
+export function laneOfNative(path: string): import("../types.ts").Lane {
   return lanesAddon().laneOf(path);
 }
 
 /** The areas of each symbol of `layer` of graph.db at `dbFile`, in the order given, its main area first: the Rust twin of areasOfSymbols. */
-export function areasOfSymbolsNative(dbFile: string, layer: string, symbols: readonly import("../knowledge/index.ts").Placement[]): string[][] {
+export function areasOfSymbolsNative(dbFile: string, layer: string, symbols: readonly import("../types.ts").Placement[]): string[][] {
   return lanesAddon().areasOfSymbols(dbFile, layer, JSON.stringify(symbols));
 }
 
 /** The lane of each symbol of `layer` of graph.db at `dbFile`, in the order given: the Rust twin of lanesOfSymbols. */
-export function lanesOfSymbolsNative(dbFile: string, layer: string, symbols: readonly import("../knowledge/index.ts").Placement[]): import("../knowledge/index.ts").Lane[] {
+export function lanesOfSymbolsNative(dbFile: string, layer: string, symbols: readonly import("../types.ts").Placement[]): import("../types.ts").Lane[] {
   return lanesAddon().lanesOfSymbols(dbFile, layer, JSON.stringify(symbols));
 }
 
@@ -566,8 +566,8 @@ type RestAddon = {
 
 const restAddon = (): RestAddon => loadAddon() as unknown as RestAddon;
 
-type Placement = import("../knowledge/index.ts").Placement;
-type Diagrams = typeof import("../diagrams.ts");
+type Placement = import("../types.ts").Placement;
+type Diagrams = typeof import("../types.ts");
 
 /** A filter over the paths of `layer` of graph.db at `dbFile`: only the files in `area` (with its nested areas), none in `skip`; null when neither is asked: the Rust twin of areaFilter. */
 export function areaFilterNative(dbFile: string, layer: string, options: AreaOptions): ((path: string) => boolean) | null {
@@ -597,7 +597,7 @@ export function getAreaNative(dbFile: string, idOrName: string): Area | null {
 }
 
 /** The database each path's statements belong to, or null: the Rust twin of databaseOfPath. */
-export function databaseOfPathNative(databases: readonly import("../knowledge/index.ts").NamedDatabase[]): (path: string) => string | null {
+export function databaseOfPathNative(databases: readonly import("../types.ts").NamedDatabase[]): (path: string) => string | null {
   const owner = restAddon().databaseOfPath(JSON.stringify(databases));
   return (path) => owner.ownerOf(path);
 }
@@ -638,7 +638,7 @@ export function baseCommitNative(repoDir: string, baseBranch: string): string | 
  * it when none are given. Python's tool is Pyrefly here, where the TypeScript's is pyright, so a
  * record of either answers false on the other side.
  */
-export function stillBuiltWithNative(repoDir: string, recorded: string | null, places?: import("../tooling/tool-copy.ts").CopyPlaces): boolean {
+export function stillBuiltWithNative(repoDir: string, recorded: string | null, places?: import("../types.ts").CopyPlaces): boolean {
   return places === undefined ? restAddon().stillBuiltWith(repoDir, recorded, undefined, JSON.stringify(process.env)) : restAddon().stillBuiltWith(repoDir, recorded, JSON.stringify(places));
 }
 
@@ -675,13 +675,13 @@ type McpAddon = {
   GraphSession: new (repo: string, source?: { db?: string; layer?: string }) => NativeGraphSession;
   toolsJson(): string;
   serveStdio(repo: string): Promise<void>;
-  unresolvedCallsOf(dbFile: string, layer: string): import("../build.ts").UnresolvedCallCount[];
-  callerFilesOf(dbFile: string, layer: string, ids: number[], excluded: string[]): [number, import("../lookups.ts").CallerFile[]][];
-  symbolCard(dbFile: string, layer: string, row: string): import("../lookups.ts").SymbolCard;
-  symbolsInFile(dbFile: string, layer: string, path: string): import("../lookups.ts").SpanSymbol[];
+  unresolvedCallsOf(dbFile: string, layer: string): import("../types.ts").UnresolvedCallCount[];
+  callerFilesOf(dbFile: string, layer: string, ids: number[], excluded: string[]): [number, import("../types.ts").CallerFile[]][];
+  symbolCard(dbFile: string, layer: string, row: string): import("../types.ts").SymbolCard;
+  symbolsInFile(dbFile: string, layer: string, path: string): import("../types.ts").SpanSymbol[];
   recordMiss(dbFile: string, actor: string, lookup: string, query: string, detail?: string): void;
-  layerNotRead(dbFile: string, layer: string): import("../build.ts").NotRead;
-  notReadNote(dbFile: string, layer: string, asked?: string): import("../not-read.ts").NotReadNote;
+  layerNotRead(dbFile: string, layer: string): import("../types.ts").NotRead;
+  notReadNote(dbFile: string, layer: string, asked?: string): import("../types.ts").NotReadNote;
   layerNoteParts(column: string | null): string[];
   layerInformationalNoteParts(strategyNote: string | null, actionableNote: string | null): string[];
   newerGraphRefusal(file: string, version: number, program?: string): string;
@@ -699,7 +699,7 @@ type Tool = import("@modelcontextprotocol/sdk/types.js").Tool;
 type CallToolResult = import("@modelcontextprotocol/sdk/types.js").CallToolResult;
 type Transport = import("@modelcontextprotocol/sdk/shared/transport.js").Transport;
 type JSONRPCMessage = Parameters<Transport["send"]>[0];
-type GraphSource = import("../read/index.ts").GraphSource;
+type GraphSource = import("../types.ts").GraphSource;
 
 /**
  * `GraphSession` of src/mcp/server.ts in Rust: the tools of one repo, from its own graph at the base layer
@@ -735,7 +735,7 @@ export class GraphSessionNative {
 }
 
 /** `TOOLS` of src/mcp/tools.ts as Rust holds them: each tool by name with its group, description and input schema. */
-export type NativeTools = Record<string, { group: import("../mcp/tools.ts").ToolGroup; description: string; inputSchema: import("../mcp/tools.ts").ReadTool["inputSchema"] }>;
+export type NativeTools = Record<string, { group: import("../types.ts").ToolGroup; description: string; inputSchema: import("../types.ts").ReadTool["inputSchema"] }>;
 
 /** `TOOLS` of src/mcp/tools.ts, from Rust: the same tools, names, groups, descriptions and input schemas, in the same order. */
 export function toolsNative(): NativeTools {
@@ -785,37 +785,37 @@ export async function serveToolsNative(repo: string, transport?: Transport): Pro
 }
 
 /** `unresolvedCallsOf(db, layer)` in Rust, on the graph at `dbFile`. */
-export function unresolvedCallsOfNative(dbFile: string, layer: string): import("../build.ts").UnresolvedCallCount[] {
+export function unresolvedCallsOfNative(dbFile: string, layer: string): import("../types.ts").UnresolvedCallCount[] {
   return mcpAddon().unresolvedCallsOf(dbFile, layer);
 }
 
 /** `callerFilesOf(db, layer, ids, excluded)` in Rust, on the graph at `dbFile`. */
-export function callerFilesOfNative(dbFile: string, layer: string, ids: readonly number[], excluded: ReadonlySet<string>): Map<number, import("../lookups.ts").CallerFile[]> {
+export function callerFilesOfNative(dbFile: string, layer: string, ids: readonly number[], excluded: ReadonlySet<string>): Map<number, import("../types.ts").CallerFile[]> {
   return new Map(mcpAddon().callerFilesOf(dbFile, layer, [...ids], [...excluded]));
 }
 
 /** `symbolCard(db, layer, row)` in Rust, on the graph at `dbFile`. */
-export function symbolCardNative(dbFile: string, layer: string, row: Parameters<typeof import("../lookups.ts").symbolCard>[2]): import("../lookups.ts").SymbolCard {
+export function symbolCardNative(dbFile: string, layer: string, row: Parameters<typeof import("../types.ts").symbolCard>[2]): import("../types.ts").SymbolCard {
   return mcpAddon().symbolCard(dbFile, layer, JSON.stringify(row));
 }
 
 /** `symbolsInFile(db, layer, path)` in Rust, on the graph at `dbFile`. */
-export function symbolsInFileNative(dbFile: string, layer: string, path: string): import("../lookups.ts").SpanSymbol[] {
+export function symbolsInFileNative(dbFile: string, layer: string, path: string): import("../types.ts").SpanSymbol[] {
   return mcpAddon().symbolsInFile(dbFile, layer, path);
 }
 
 /** `recordMiss(db, actor, lookup, query, detail)` in Rust, on the graph at `dbFile`. */
-export function recordMissNative(dbFile: string, actor: import("../actor.ts").Actor, lookup: string, query: string, detail = ""): void {
+export function recordMissNative(dbFile: string, actor: import("../types.ts").Actor, lookup: string, query: string, detail = ""): void {
   mcpAddon().recordMiss(dbFile, JSON.stringify(actor), lookup, query, detail);
 }
 
 /** `layerNotRead(db, layer)` in Rust, on the graph at `dbFile`. */
-export function layerNotReadNative(dbFile: string, layer: string): import("../build.ts").NotRead {
+export function layerNotReadNative(dbFile: string, layer: string): import("../types.ts").NotRead {
   return mcpAddon().layerNotRead(dbFile, layer);
 }
 
 /** `notReadNote(db, layer, asked)` in Rust, on the graph at `dbFile`. */
-export function notReadNoteNative(dbFile: string, layer: string, asked?: string): import("../not-read.ts").NotReadNote {
+export function notReadNoteNative(dbFile: string, layer: string, asked?: string): import("../types.ts").NotReadNote {
   return mcpAddon().notReadNote(dbFile, layer, asked);
 }
 
