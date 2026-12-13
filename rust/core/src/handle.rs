@@ -1,4 +1,4 @@
-//! The graph database handle a host holds: `GraphConnection`, one rusqlite connection the addon owns,
+//! The graph database handle a host holds: `GraphHandle`, one rusqlite connection the addon owns,
 //! on which the host runs its own SQL and every export it hands the handle runs its reads and writes
 //! (docs/RUST_MIGRATION.md, "One SQLite library per process"). A host never opens graph.db with a
 //! SQLite library of its own: two SQLite libraries in one process share the process's POSIX locks
@@ -6,8 +6,8 @@
 use crate::{Js, js_error};
 use code_graph_read::{Graph, LookupError, SharedGraph};
 use napi::bindgen_prelude::{
-    BigInt, Either4, Error, FromNapiRef, FromNapiValue, Result, Status, TypeName, Uint8Array,
-    ValidateNapiValue, ValueType,
+    BigInt, Either4, Error, External, FromNapiRef, FromNapiValue, Result, Status, TypeName,
+    Uint8Array, ValidateNapiValue, ValueType,
 };
 use napi::sys;
 use napi_derive::napi;
@@ -25,11 +25,44 @@ fn failure(message: impl ToString) -> Error {
 /// How long a write handle waits on another connection's lock, as the TypeScript open set it.
 const BUSY_TIMEOUT_MS: u64 = 30_000;
 
-/// graph.db held open for one host: the connection its SQL and the exports given it run on.
-#[napi(js_name = "GraphConnection")]
-pub struct GraphConnection {
-    shared: Arc<SharedGraph>,
+/// A value the addon hands JavaScript as an opaque external, `External<P>`, and takes back as a
+/// clone of `P`, a counted pointer: the value lives while JavaScript or a call holds it, so no
+/// export reads it through a pointer whose lifetime no owner holds. napi refuses an external that
+/// is not an `External<P>` this addon made. The addon defines no JavaScript class: napi's class
+/// glue, generated in this crate, unwraps each instance to a raw pointer and dereferences it.
+pub struct Held<P>(pub P);
+
+impl<P> Held<P> {
+    /// `pointer` as JavaScript receives it.
+    pub fn external(pointer: P) -> External<P> {
+        External::new(pointer)
+    }
 }
+
+impl<P> TypeName for Held<P> {
+    fn type_name() -> &'static str {
+        "External"
+    }
+
+    fn value_type() -> ValueType {
+        ValueType::External
+    }
+}
+
+impl<P> ValidateNapiValue for Held<P> {}
+
+impl<P: Clone + 'static> FromNapiValue for Held<P> {
+    unsafe fn from_napi_value(env: sys::napi_env, value: sys::napi_value) -> Result<Self> {
+        // SAFETY: `env` and `value` are the live arguments napi hands the export; napi checks the
+        // external is an `External<P>` this addon made before it lends it.
+        let external = unsafe { External::<P>::from_napi_ref(env, value)? };
+        Ok(Held(P::clone(external)))
+    }
+}
+
+/// graph.db held open for one host, as JavaScript holds it: the connection its SQL and the exports
+/// given it run on.
+pub type GraphHandle = Held<Arc<SharedGraph>>;
 
 /// One value bound to a statement's parameter: a number, a string, bytes, a bigint, or null.
 pub type Param = Option<Either4<f64, String, Uint8Array, BigInt>>;
@@ -143,89 +176,92 @@ fn rows_of(db: &Connection, sql: &str, params: Vec<Param>, first: bool) -> Resul
     })
 }
 
-#[napi]
-impl GraphConnection {
-    /// The path the graph file was opened at.
-    #[napi(getter)]
-    pub fn filename(&self) -> String {
-        self.shared.file().to_string()
-    }
+/// The path the graph file was opened at.
+#[napi(js_name = "connectionFilename")]
+pub fn connection_filename(handle: GraphHandle) -> String {
+    handle.0.file().to_string()
+}
 
-    /// Whether a transaction is open on the connection; false once it is closed.
-    #[napi(getter, js_name = "inTransaction")]
-    pub fn in_transaction(&self) -> bool {
-        self.shared
-            .with(|graph| !graph.connection().is_autocommit())
-            .unwrap_or(false)
-    }
+/// Whether a transaction is open on the connection; false once it is closed.
+#[napi(js_name = "connectionInTransaction")]
+pub fn connection_in_transaction(handle: GraphHandle) -> bool {
+    handle
+        .0
+        .with(|graph| !graph.connection().is_autocommit())
+        .unwrap_or(false)
+}
 
-    /// Whether the connection is still open.
-    #[napi(getter, js_name = "isOpen")]
-    pub fn is_open(&self) -> bool {
-        self.shared.is_open()
-    }
+/// Whether the connection is still open.
+#[napi(js_name = "connectionIsOpen")]
+pub fn connection_is_open(handle: GraphHandle) -> bool {
+    handle.0.is_open()
+}
 
-    /// Runs `sql`, one statement or several, binding nothing, and answers what the last one changed.
-    #[napi]
-    pub fn exec(&self, sql: String) -> Result<Changes> {
-        on_shared(&self.shared, |db| {
-            db.execute_batch(&sql).map_err(failure)?;
-            Ok(Changes {
-                changes: db.changes() as f64,
-                last_insert_rowid: db.last_insert_rowid() as f64,
-            })
+/// Runs `sql`, one statement or several, binding nothing, and answers what the last one changed.
+#[napi(js_name = "connectionExec")]
+pub fn connection_exec(handle: GraphHandle, sql: String) -> Result<Changes> {
+    on_shared(&handle.0, |db| {
+        db.execute_batch(&sql).map_err(failure)?;
+        Ok(Changes {
+            changes: db.changes() as f64,
+            last_insert_rowid: db.last_insert_rowid() as f64,
         })
-    }
+    })
+}
 
-    /// Runs the one statement `sql` with `params` bound by position, and answers what it changed.
-    #[napi]
-    pub fn run(&self, sql: String, params: Vec<Param>) -> Result<Changes> {
-        on_shared(&self.shared, |db| {
-            let mut statement = db.prepare_cached(&sql).map_err(failure)?;
-            bind(&mut statement, params)?;
-            // Stepped to its end as bun:sqlite's run steps it: a statement that answers rows, such
-            // as a pragma that sets and answers a value, runs as well as one that answers none.
-            let mut rows = statement.raw_query();
-            while rows.next().map_err(failure)?.is_some() {}
-            drop(rows);
-            Ok(Changes {
-                changes: db.changes() as f64,
-                last_insert_rowid: db.last_insert_rowid() as f64,
-            })
+/// Runs the one statement `sql` with `params` bound by position, and answers what it changed.
+#[napi(js_name = "connectionRun")]
+pub fn connection_run(handle: GraphHandle, sql: String, params: Vec<Param>) -> Result<Changes> {
+    on_shared(&handle.0, |db| {
+        let mut statement = db.prepare_cached(&sql).map_err(failure)?;
+        bind(&mut statement, params)?;
+        // Stepped to its end as bun:sqlite's run steps it: a statement that answers rows, such
+        // as a pragma that sets and answers a value, runs as well as one that answers none.
+        let mut rows = statement.raw_query();
+        while rows.next().map_err(failure)?.is_some() {}
+        drop(rows);
+        Ok(Changes {
+            changes: db.changes() as f64,
+            last_insert_rowid: db.last_insert_rowid() as f64,
         })
-    }
+    })
+}
 
-    /// Runs the one statement `sql` with `params` bound by position, and answers its rows: only the
-    /// first when `first`.
-    #[napi]
-    pub fn query(&self, sql: String, params: Vec<Param>, first: Option<bool>) -> Result<Rows> {
-        on_shared(&self.shared, |db| {
-            rows_of(db, &sql, params, first.unwrap_or(false))
+/// Runs the one statement `sql` with `params` bound by position, and answers its rows: only the
+/// first when `first`.
+#[napi(js_name = "connectionQuery")]
+pub fn connection_query(
+    handle: GraphHandle,
+    sql: String,
+    params: Vec<Param>,
+    first: Option<bool>,
+) -> Result<Rows> {
+    on_shared(&handle.0, |db| {
+        rows_of(db, &sql, params, first.unwrap_or(false))
+    })
+}
+
+/// The parameters and columns of the one statement `sql`, refused when it does not compile.
+#[napi(js_name = "connectionShape")]
+pub fn connection_shape(handle: GraphHandle, sql: String) -> Result<StatementShape> {
+    on_shared(&handle.0, |db| {
+        let statement = db.prepare_cached(&sql).map_err(failure)?;
+        let parameters = (1..=statement.parameter_count())
+            .map(|index| statement.parameter_name(index).map(String::from))
+            .collect();
+        let columns = statement.column_names().map(String::from).collect();
+        Ok(StatementShape {
+            parameters,
+            columns,
+            readonly: statement.readonly(),
         })
-    }
+    })
+}
 
-    /// The parameters and columns of the one statement `sql`, refused when it does not compile.
-    #[napi]
-    pub fn shape(&self, sql: String) -> Result<StatementShape> {
-        on_shared(&self.shared, |db| {
-            let statement = db.prepare_cached(&sql).map_err(failure)?;
-            let parameters = (1..=statement.parameter_count())
-                .map(|index| statement.parameter_name(index).map(String::from))
-                .collect();
-            let columns = statement.column_names().map(String::from).collect();
-            Ok(StatementShape {
-                parameters,
-                columns,
-                readonly: statement.readonly(),
-            })
-        })
-    }
-
-    /// Closes the connection; closing it again does nothing.
-    #[napi]
-    pub fn close(&self) -> Result<()> {
-        self.shared.close().map_err(js_error)
-    }
+/// Closes the connection; closing it again does nothing.
+#[napi(js_name = "connectionClose")]
+pub fn connection_close(handle: GraphHandle) -> Result<()> {
+    handle.0.close().map_err(js_error)
 }
 
 /// Runs `work` on the shared graph's connection, refused once the handle is closed.
@@ -248,7 +284,7 @@ pub fn open_graph_connection(
     program: Option<String>,
     read_only: Option<bool>,
     busy_timeout_ms: Option<u32>,
-) -> Result<GraphConnection> {
+) -> Result<External<Arc<SharedGraph>>> {
     crate::forget_stale_graph(&file);
     let db = if read_only.unwrap_or(false) {
         let db = Connection::open_with_flags(
@@ -272,9 +308,7 @@ pub fn open_graph_connection(
         db
     };
     let graph = Graph::on(&file, db).map_err(js_error)?;
-    Ok(GraphConnection {
-        shared: Arc::new(SharedGraph::new(graph)),
-    })
+    Ok(GraphHandle::external(Arc::new(SharedGraph::new(graph))))
 }
 
 /// A plain connection to the SQLite file at `file`, on the addon's own SQLite library: no schema
@@ -286,7 +320,7 @@ pub fn open_sqlite_connection(
     file: String,
     create: Option<bool>,
     read_only: Option<bool>,
-) -> Result<GraphConnection> {
+) -> Result<External<Arc<SharedGraph>>> {
     crate::forget_stale_graph(&file);
     let mut flags = OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
     if read_only.unwrap_or(false) {
@@ -300,9 +334,7 @@ pub fn open_sqlite_connection(
     let db = Connection::open_with_flags(&file, flags)
         .map_err(|error| failure(format!("could not open {file}: {error}")))?;
     let graph = Graph::on(&file, db).map_err(js_error)?;
-    Ok(GraphConnection {
-        shared: Arc::new(SharedGraph::new(graph)),
-    })
+    Ok(GraphHandle::external(Arc::new(SharedGraph::new(graph))))
 }
 
 /// The graph an export is given: the path of a graph file, or a handle the host holds open.
@@ -314,7 +346,7 @@ pub enum GraphRef {
 
 impl TypeName for GraphRef {
     fn type_name() -> &'static str {
-        "GraphConnection | string"
+        "External | string"
     }
 
     fn value_type() -> ValueType {
@@ -336,14 +368,14 @@ impl FromNapiValue for GraphRef {
             if kind == sys::ValueType::napi_string {
                 return Ok(GraphRef::Path(String::from_napi_value(env, value)?));
             }
-            if kind != sys::ValueType::napi_object {
+            if kind != sys::ValueType::napi_external {
                 return Err(Error::new(
                     Status::InvalidArg,
                     "the graph must be a path or a graph database opened by openGraphDb",
                 ));
             }
-            let handle = GraphConnection::from_napi_ref(env, value)?;
-            Ok(GraphRef::Handle(handle.shared.clone()))
+            let handle = GraphHandle::from_napi_value(env, value)?;
+            Ok(GraphRef::Handle(handle.0))
         }
     }
 }

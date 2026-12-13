@@ -27,7 +27,19 @@ import { platformPackage, platformTarget, type PlatformTarget } from "./platform
  * (src/native/graph-database.ts), on which the twin runs inside whatever transaction the handle
  * holds, or the path of a graph file, which the addon opens itself.
  */
-export type GraphArg = string | NativeGraphConnection;
+export type GraphArg = string | GraphHandle;
+
+declare const HANDLE: unique symbol;
+
+/**
+ * A value the addon hands out and takes back, opaque to JavaScript (rust/core/src/handle.rs, `Held`):
+ * an open graph, an area filter, a database owner or an MCP session. The addon checks each is one
+ * of the kind it takes.
+ */
+export type NativeHandle<Kind extends string> = { readonly [HANDLE]: Kind };
+
+/** The addon's handle on one open graph file. */
+export type GraphHandle = NativeHandle<"graph">;
 
 /** A value bound to a statement's parameter, as the addon takes it. */
 export type NativeParam = number | string | Uint8Array | bigint | null;
@@ -35,17 +47,61 @@ export type NativeParam = number | string | Uint8Array | bigint | null;
 /** A value of a row, as the addon answers it. */
 export type NativeCell = number | string | Uint8Array | null;
 
-/** The addon's connection to one graph file (rust/core/src/handle.rs), which a `GraphDatabase` wraps. */
-export type NativeGraphConnection = {
-  readonly filename: string;
-  readonly inTransaction: boolean;
-  readonly isOpen: boolean;
-  exec(sql: string): { changes: number; lastInsertRowid: number };
-  run(sql: string, params: NativeParam[]): { changes: number; lastInsertRowid: number };
-  query(sql: string, params: NativeParam[], first?: boolean): { columns: string[]; rows: NativeCell[][] };
-  shape(sql: string): { parameters: (string | null)[]; columns: string[]; readonly: boolean };
-  close(): void;
+type NativeChanges = { changes: number; lastInsertRowid: number };
+type NativeRows = { columns: string[]; rows: NativeCell[][] };
+type NativeShape = { parameters: (string | null)[]; columns: string[]; readonly: boolean };
+
+/** The addon's exports on an open graph's handle (rust/core/src/handle.rs). */
+type ConnectionAddon = {
+  connectionFilename(handle: GraphHandle): string;
+  connectionInTransaction(handle: GraphHandle): boolean;
+  connectionIsOpen(handle: GraphHandle): boolean;
+  connectionExec(handle: GraphHandle, sql: string): NativeChanges;
+  connectionRun(handle: GraphHandle, sql: string, params: NativeParam[]): NativeChanges;
+  connectionQuery(handle: GraphHandle, sql: string, params: NativeParam[], first?: boolean): NativeRows;
+  connectionShape(handle: GraphHandle, sql: string): NativeShape;
+  connectionClose(handle: GraphHandle): void;
 };
+
+// Each statement a `GraphDatabase` runs calls these, so they skip the environment `loadAddon` gives the addon.
+const connectionAddon = (): ConnectionAddon => loadAddonOnce() as unknown as ConnectionAddon;
+
+/** The addon's connection to one graph file, held by its handle, which a `GraphDatabase` wraps. */
+export class NativeGraphConnection {
+  constructor(readonly handle: GraphHandle) {}
+
+  get filename(): string {
+    return connectionAddon().connectionFilename(this.handle);
+  }
+
+  get inTransaction(): boolean {
+    return connectionAddon().connectionInTransaction(this.handle);
+  }
+
+  get isOpen(): boolean {
+    return connectionAddon().connectionIsOpen(this.handle);
+  }
+
+  exec(sql: string): NativeChanges {
+    return connectionAddon().connectionExec(this.handle, sql);
+  }
+
+  run(sql: string, params: NativeParam[]): NativeChanges {
+    return connectionAddon().connectionRun(this.handle, sql, params);
+  }
+
+  query(sql: string, params: NativeParam[], first?: boolean): NativeRows {
+    return connectionAddon().connectionQuery(this.handle, sql, params, first);
+  }
+
+  shape(sql: string): NativeShape {
+    return connectionAddon().connectionShape(this.handle, sql);
+  }
+
+  close(): void {
+    connectionAddon().connectionClose(this.handle);
+  }
+}
 
 /** The areas a search looks in (`area`, with the areas nested in it) and leaves out (`skip`), as tmb's tools give them. */
 export type AreaOptions = { area?: string; skip?: string[] };
@@ -598,11 +654,14 @@ export function lanesOfSymbolsNative(db: GraphArg, layer: string, symbols: reado
 // the rest, and the switch"): an object crosses as JSON text, and a filter TypeScript gives as a
 // function is a handle in the addon whose method the returned function calls.
 type RestAddon = {
-  areaFilter(db: GraphArg, layer: string, area?: string, skip?: string[]): { keepsPath(path: string): boolean; keepsSymbol(path: string, qualifiedName: string): boolean } | null;
+  areaFilter(db: GraphArg, layer: string, area?: string, skip?: string[]): NativeHandle<"area filter"> | null;
+  areaFilterKeepsPath(filter: NativeHandle<"area filter">, path: string): boolean;
+  areaFilterKeepsSymbol(filter: NativeHandle<"area filter">, path: string, qualifiedName: string): boolean;
   placementText(path: string, qualifiedName: string): string;
   conceptsOn(db: GraphArg, paths: string[]): string;
   getArea(db: GraphArg, idOrName: string): string;
-  databaseOfPath(databases: string): { ownerOf(path: string): string | null };
+  databaseOfPath(databases: string): NativeHandle<"database owner">;
+  databaseOwnerOf(owner: NativeHandle<"database owner">, path: string): string | null;
   databaseDiagram(db: GraphArg, layer: string, database?: string): string;
   databaseOverview(db: GraphArg, layer: string): string;
   diagramMermaid(diagram: string): string;
@@ -625,13 +684,13 @@ type Diagrams = typeof import("../types.ts");
 /** A filter over the paths of `layer` of the graph `db`: only the files in `area` (with its nested areas), none in `skip`; null when neither is asked: the Rust twin of areaFilter. */
 export function areaFilterNative(db: GraphArg, layer: string, options: AreaOptions): ((path: string) => boolean) | null {
   const filter = restAddon().areaFilter(db, layer, options.area, options.skip);
-  return filter === null ? null : (path) => filter.keepsPath(path);
+  return filter === null ? null : (path) => restAddon().areaFilterKeepsPath(filter, path);
 }
 
 /** A filter over the symbols of `layer` of the graph `db` by their own areas; null when neither `area` nor `skip` is asked: the Rust twin of symbolAreaFilter. */
 export function symbolAreaFilterNative(db: GraphArg, layer: string, options: AreaOptions): ((symbol: Placement) => boolean) | null {
   const filter = restAddon().areaFilter(db, layer, options.area, options.skip);
-  return filter === null ? null : (symbol) => filter.keepsSymbol(symbol.path, symbol.qualifiedName);
+  return filter === null ? null : (symbol) => restAddon().areaFilterKeepsSymbol(filter, symbol.path, symbol.qualifiedName);
 }
 
 /** `path#QualifiedName`: the Rust twin of placementText. */
@@ -652,7 +711,7 @@ export function getAreaNative(db: GraphArg, idOrName: string): Area | null {
 /** The database each path's statements belong to, or null: the Rust twin of databaseOfPath. */
 export function databaseOfPathNative(databases: readonly import("../types.ts").NamedDatabase[]): (path: string) => string | null {
   const owner = restAddon().databaseOfPath(JSON.stringify(databases));
-  return (path) => owner.ownerOf(path);
+  return (path) => restAddon().databaseOwnerOf(owner, path);
 }
 
 /** The diagram of `layer`'s tables of the graph `db` in the named database, or in none: the Rust twin of databaseDiagram. */
@@ -725,7 +784,10 @@ export function languageNamedNative(name: string): { name: string; linguist: str
 
 /** The addon's exports for the MCP library and the reads of this section, their answers JSON text or plain objects. */
 type McpAddon = {
-  GraphSession: new (repo: string, source?: { db?: string; layer?: string }) => NativeGraphSession;
+  openGraphSession(repo: string, source?: { db?: string; layer?: string }): NativeGraphSession;
+  graphSessionListTools(session: NativeGraphSession): string;
+  graphSessionCall(session: NativeGraphSession, name: string, args?: string): string;
+  graphSessionHandle(session: NativeGraphSession, line: string): string | null;
   toolsJson(): string;
   serveStdio(repo: string): Promise<void>;
   unresolvedCallsOf(db: GraphArg, layer: string): import("../types.ts").UnresolvedCallCount[];
@@ -743,8 +805,8 @@ type McpAddon = {
   featureLayer(featureId: string): string;
 };
 
-/** The addon's GraphSession: tools listed and answered as JSON text, and one JSON-RPC line answered as the server answers it. */
-type NativeGraphSession = { listTools(): string; call(name: string, args?: string): string; handle(line: string): string | null };
+/** The addon's handle on a GraphSession: tools listed and answered as JSON text, and one JSON-RPC line answered as the server answers it. */
+type NativeGraphSession = NativeHandle<"graph session">;
 
 const mcpAddon = (): McpAddon => loadAddon() as unknown as McpAddon;
 
@@ -767,22 +829,22 @@ export class GraphSessionNative {
     readonly source: GraphSource = {},
   ) {
     const db = source.db === undefined ? undefined : typeof source.db === "string" ? source.db : source.db.filename;
-    this.session = new (mcpAddon().GraphSession)(repo, { db, layer: source.layer });
+    this.session = mcpAddon().openGraphSession(repo, { db, layer: source.layer });
   }
 
   /** The tools to list now, ordered by group, as `GraphSession.listTools` lists them. */
   listTools(): Tool[] {
-    return JSON.parse(this.session.listTools());
+    return JSON.parse(mcpAddon().graphSessionListTools(this.session));
   }
 
   /** The answer of the tool `name` to `args`, as `GraphSession.call` answers. */
   async call(name: string, args: Record<string, unknown> | undefined): Promise<CallToolResult> {
-    return JSON.parse(this.session.call(name, args === undefined ? undefined : JSON.stringify(args)));
+    return JSON.parse(mcpAddon().graphSessionCall(this.session, name, args === undefined ? undefined : JSON.stringify(args)));
   }
 
   /** The response to one JSON-RPC message, as the server sends it; null for a message it leaves unanswered. */
   handle(message: JSONRPCMessage): JSONRPCMessage | null {
-    const response = this.session.handle(JSON.stringify(message));
+    const response = mcpAddon().graphSessionHandle(this.session, JSON.stringify(message));
     return response === null ? null : JSON.parse(response);
   }
 }

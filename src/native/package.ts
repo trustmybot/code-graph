@@ -40,11 +40,11 @@ type AreaFilters = import("../types.ts").AreaFilters;
 type AreaOptions = native.AreaOptions;
 
 type GraphArg = native.GraphArg;
-type NativeGraphConnection = native.NativeGraphConnection;
+type GraphHandle = native.GraphHandle;
 
 /** The addon's methods these exports call that src/native/index.ts does not wrap. */
 const addon = native.nativeAddon as unknown as () => {
-  openGraphConnection(file: string, program?: string, readOnly?: boolean, busyTimeoutMs?: number): NativeGraphConnection;
+  openGraphConnection(file: string, program?: string, readOnly?: boolean, busyTimeoutMs?: number): GraphHandle;
   graphDbDropLayer(db: GraphArg, layer: string): void;
   graphDbLayerRow(db: GraphArg, layer: string): string;
   layerNoteText(column: string | null): string | null;
@@ -64,8 +64,8 @@ const addon = native.nativeAddon as unknown as () => {
   toolsMachinePlaces(env: string, program: string): string;
 };
 
-/** The addon's connection of an open graph, on which its twin runs; a graph another SQLite library opened is refused. */
-const on = (db: unknown): NativeGraphConnection => connectionOf(db);
+/** The addon's handle of an open graph, on whose connection its twin runs; a graph another SQLite library opened is refused. */
+const on = (db: unknown): GraphHandle => connectionOf(db).handle;
 
 // ---- the open graph
 
@@ -74,12 +74,12 @@ export const graphDbPath: Db["graphDbPath"] = (projectDir, repo = null, dataDir)
 export const openGraphDb: Db["openGraphDb"] = (projectDir, repo = null, files = {}) => {
   const file = graphDbPath(projectDir, repo, files.dataDir);
   mkdirSync(path.dirname(file), { recursive: true });
-  return new GraphDatabase(classifying(() => addon().openGraphConnection(file, files.program)));
+  return new GraphDatabase(new native.NativeGraphConnection(classifying(() => addon().openGraphConnection(file, files.program))));
 };
 
 export const openGraphFileReadOnly: Db["openGraphFileReadOnly"] = (file, program = PROGRAM_NAME) => {
   if (!existsSync(file)) throw new Error(`no code graph at ${file}`);
-  const db = new GraphDatabase(classifying(() => addon().openGraphConnection(file, program, true, READ_ONLY_BUSY_TIMEOUT_MS)));
+  const db = new GraphDatabase(new native.NativeGraphConnection(classifying(() => addon().openGraphConnection(file, program, true, READ_ONLY_BUSY_TIMEOUT_MS))));
   try {
     const version = Object.values(db.query("PRAGMA user_version").get() as Record<string, unknown>)[0];
     if (version !== GRAPH_SCHEMA_VERSION) {

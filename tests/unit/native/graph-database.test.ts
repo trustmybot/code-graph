@@ -6,7 +6,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { areasOfNative, listAreasNative } from "../../../src/native/index.ts";
+import { connectionOf } from "../../../src/native/graph-database.ts";
+import { areasOfNative, listAreasNative, nativeAddon } from "../../../src/native/index.ts";
 import { type Actor, buildLayer, dropLayer, graphDbPath, listAreas, openGraphDb, openGraphFileReadOnly, recordMiss, upsertArea } from "../../../src/index.ts";
 import { gitRepo } from "../../lib/project.ts";
 
@@ -139,6 +140,34 @@ describe("the handle's SQL", () => {
   test("the functions refuse a database another SQLite library opened", () => {
     const another = { filename: file, query() {}, close() {} } as never;
     expect(() => listAreas(another)).toThrow("not one another SQLite library opened");
+  });
+
+  test("the addon takes back only a handle of the kind it gave, never a look-alike object", () => {
+    const addon = nativeAddon() as unknown as {
+      areaFilter(db: unknown, layer: string, area?: string, skip?: string[]): unknown;
+      databaseOfPath(databases: string): unknown;
+      openGraphSession(repo: string): unknown;
+      connectionIsOpen(handle: unknown): boolean;
+      getArea(db: unknown, idOrName: string): string;
+      areaFilterKeepsPath(filter: unknown, path: string): boolean;
+    };
+    const db = openGraphDb(project);
+    try {
+      const handle = connectionOf(db).handle;
+      expect(addon.connectionIsOpen(handle)).toBe(true);
+      expect(JSON.parse(addon.getArea(handle, "nope"))).toBeNull();
+      const owner = addon.databaseOfPath("[]");
+      const session = addon.openGraphSession(project);
+      for (const other of [owner, session]) {
+        expect(() => addon.getArea(other, "nope")).toThrow("is not the type of wrapped object");
+        expect(() => addon.connectionIsOpen(other)).toThrow("is not the type of wrapped object");
+      }
+      expect(() => addon.areaFilterKeepsPath(handle, "src/a.ts")).toThrow("is not the type of wrapped object");
+      expect(() => addon.getArea({ filename: file }, "nope")).toThrow("the graph must be a path or a graph database opened by openGraphDb");
+      expect(() => addon.connectionIsOpen({ handle })).toThrow();
+    } finally {
+      db.close();
+    }
   });
 });
 

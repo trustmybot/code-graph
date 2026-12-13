@@ -3,11 +3,11 @@
 // process (docs/RUST_MIGRATION.md, "One SQLite library per process"). For the tests that read or
 // write a copy of a graph, or any graph file not in a project's data folder.
 import { GraphDatabase } from "../../src/native/graph-database.ts";
-import { nativeAddon, type NativeGraphConnection } from "../../src/native/index.ts";
+import { type GraphHandle, nativeAddon, NativeGraphConnection } from "../../src/native/index.ts";
 
 type Opener = {
-  openGraphConnection(file: string, program?: string, readOnly?: boolean, busyTimeoutMs?: number): NativeGraphConnection;
-  openSqliteConnection(file: string, create?: boolean, readOnly?: boolean): NativeGraphConnection;
+  openGraphConnection(file: string, program?: string, readOnly?: boolean, busyTimeoutMs?: number): GraphHandle;
+  openSqliteConnection(file: string, create?: boolean, readOnly?: boolean): GraphHandle;
 };
 
 /** bun:sqlite's open options this module takes; `strict` and `readwrite` change nothing, as binding is always strict. */
@@ -15,7 +15,7 @@ export type SqliteOptions = { create?: boolean; readonly?: boolean; readwrite?: 
 
 /** The graph file at `file`, made or upgraded when written; read-only, it must exist and is never changed. */
 export function openGraphFile(file: string, options: { readOnly?: boolean } = {}): GraphDatabase {
-  return new GraphDatabase((nativeAddon() as unknown as Opener).openGraphConnection(file, undefined, options.readOnly ?? false));
+  return new GraphDatabase(new NativeGraphConnection((nativeAddon() as unknown as Opener).openGraphConnection(file, undefined, options.readOnly ?? false)));
 }
 
 /**
@@ -24,7 +24,7 @@ export function openGraphFile(file: string, options: { readOnly?: boolean } = {}
  * as it lies. A missing file is made unless `create` is false or it is opened `readonly`.
  */
 export function openSqlite(file: string, options: SqliteOptions = {}): GraphDatabase {
-  return new GraphDatabase((nativeAddon() as unknown as Opener).openSqliteConnection(file, options.create ?? true, options.readonly ?? false));
+  return new GraphDatabase(new NativeGraphConnection((nativeAddon() as unknown as Opener).openSqliteConnection(file, options.create ?? true, options.readonly ?? false)));
 }
 
 /** Runs `use` on the graph file at `file`, opened as `openGraphFile` opens it, and closes it. */

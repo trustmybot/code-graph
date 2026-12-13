@@ -2,8 +2,8 @@
 //! (docs/RUST_MIGRATION.md, "Step 4: the rest, and the switch"): the area helpers, the database
 //! diagrams, the git source, `stillBuiltWith` and the small helpers. Each answers what its
 //! TypeScript twin answers; an object crosses as JSON text its wrapper in src/native parses, and a
-//! filter the TypeScript gives as a function is a handle whose method its wrapper calls.
-use crate::handle::GraphRef;
+//! filter the TypeScript gives as a function is a handle the export its wrapper calls is given.
+use crate::handle::{GraphRef, Held};
 use code_graph_build::git_source;
 use code_graph_build::languages::LANGUAGES;
 use code_graph_build::tool_edges::still_built_with;
@@ -14,11 +14,13 @@ use code_graph_knowledge::diagrams::{
 use code_graph_read::areas::{AreaFilter, AreaFilterError};
 use code_graph_read::{area_list, concepts, duplicates};
 use code_graph_tools::{CopyPlaces, PROGRAM_NAME, REASON_NOT_STATED, UNRESOLVED_REASONS, kit};
-use napi::bindgen_prelude::{Error, Result, Status};
+use napi::bindgen_prelude::{Error, External, Result, Status};
 use napi_derive::napi;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 fn failure(error: impl std::fmt::Display) -> Error {
@@ -56,7 +58,6 @@ fn open(db_file: &str) -> Result<Connection> {
 
 /// The area filters of a search over the graph it was built on: `areaFilter`'s predicate over
 /// paths and `symbolAreaFilter`'s over symbols.
-#[napi]
 pub struct NativeAreaFilter {
     filter: AreaFilter,
     /// The graph the filter reads symbols' areas from: its handle, or the path it opened `own` at.
@@ -65,26 +66,32 @@ pub struct NativeAreaFilter {
     layer: String,
 }
 
-#[napi]
-impl NativeAreaFilter {
-    /// Whether the file at `path` stays, as `areaFilter`'s predicate answers.
-    #[napi(js_name = "keepsPath")]
-    pub fn keeps_path(&self, path: String) -> bool {
-        self.filter.keeps_path(&path)
-    }
+/// An area filter as JavaScript holds it.
+pub type AreaFilterHandle = Held<Rc<NativeAreaFilter>>;
 
-    /// Whether the symbol stays by its own areas, as `symbolAreaFilter`'s predicate answers.
-    #[napi(js_name = "keepsSymbol")]
-    pub fn keeps_symbol(&self, path: String, qualified_name: String) -> Result<bool> {
-        let keeps = |db: &Connection| {
-            self.filter
-                .keeps_symbol(db, &self.layer, &path, &qualified_name)
-                .map_err(failure)
-        };
-        match &self.own {
-            Some(db) => keeps(db),
-            None => self.db.on(open, |db| keeps(db)),
-        }
+/// Whether the file at `path` stays by `filter`, as `areaFilter`'s predicate answers.
+#[napi(js_name = "areaFilterKeepsPath")]
+pub fn area_filter_keeps_path(filter: AreaFilterHandle, path: String) -> bool {
+    filter.0.filter.keeps_path(&path)
+}
+
+/// Whether the symbol stays by its own areas and `filter`, as `symbolAreaFilter`'s predicate answers.
+#[napi(js_name = "areaFilterKeepsSymbol")]
+pub fn area_filter_keeps_symbol(
+    filter: AreaFilterHandle,
+    path: String,
+    qualified_name: String,
+) -> Result<bool> {
+    let filter = &filter.0;
+    let keeps = |db: &Connection| {
+        filter
+            .filter
+            .keeps_symbol(db, &filter.layer, &path, &qualified_name)
+            .map_err(failure)
+    };
+    match &filter.own {
+        Some(db) => keeps(db),
+        None => filter.db.on(open, |db| keeps(db)),
     }
 }
 
@@ -97,7 +104,7 @@ pub fn area_filter(
     layer: String,
     area: Option<String>,
     skip: Option<Vec<String>>,
-) -> Result<Option<NativeAreaFilter>> {
+) -> Result<Option<External<Rc<NativeAreaFilter>>>> {
     let skip = skip.unwrap_or_default();
     let made = |conn: &Connection| match AreaFilter::new(conn, &layer, area.as_deref(), &skip) {
         Ok(filter) => Ok(filter),
@@ -111,11 +118,13 @@ pub fn area_filter(
         }
         GraphRef::Handle(_) => (db.on(open, |conn| made(conn))?, None),
     };
-    Ok(filter.map(|filter| NativeAreaFilter {
-        filter,
-        db,
-        own,
-        layer,
+    Ok(filter.map(|filter| {
+        AreaFilterHandle::external(Rc::new(NativeAreaFilter {
+            filter,
+            db,
+            own,
+            layer,
+        }))
     }))
 }
 
@@ -160,23 +169,22 @@ struct DatabaseGiven {
 type OwnerOf = Box<dyn FnMut(&str) -> Option<String>>;
 
 /// `databaseOfPath(databases)`'s function: the database each path's statements belong to.
-#[napi]
 pub struct NativeDatabaseOwner {
-    owner_of: OwnerOf,
+    owner_of: RefCell<OwnerOf>,
 }
 
-#[napi]
-impl NativeDatabaseOwner {
-    /// The database whose statements the file at `path` holds, or null.
-    #[napi(js_name = "ownerOf")]
-    pub fn owner_of(&mut self, path: String) -> Option<String> {
-        (self.owner_of)(&path)
-    }
+/// A database owner as JavaScript holds it.
+pub type DatabaseOwnerHandle = Held<Rc<NativeDatabaseOwner>>;
+
+/// The database whose statements the file at `path` holds by `owner`, or null.
+#[napi(js_name = "databaseOwnerOf")]
+pub fn database_owner_of(owner: DatabaseOwnerHandle, path: String) -> Option<String> {
+    (owner.0.owner_of.borrow_mut())(&path)
 }
 
 /// `databaseOfPath(databases)`, the databases as JSON text of `NamedDatabase[]`.
 #[napi(js_name = "databaseOfPath")]
-pub fn database_of_path_export(databases: String) -> Result<NativeDatabaseOwner> {
+pub fn database_of_path_export(databases: String) -> Result<External<Rc<NativeDatabaseOwner>>> {
     let given: Vec<DatabaseGiven> =
         serde_json::from_str(&databases).map_err(|error| invalid("databases", error))?;
     let databases: Vec<NamedDatabase> = given
@@ -190,9 +198,11 @@ pub fn database_of_path_export(databases: String) -> Result<NativeDatabaseOwner>
             updated_at: d.updated_at,
         })
         .collect();
-    Ok(NativeDatabaseOwner {
-        owner_of: Box::new(database_of_path(&databases)),
-    })
+    Ok(DatabaseOwnerHandle::external(Rc::new(
+        NativeDatabaseOwner {
+            owner_of: RefCell::new(Box::new(database_of_path(&databases))),
+        },
+    )))
 }
 
 // The database diagrams.
