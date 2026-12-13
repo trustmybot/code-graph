@@ -6,7 +6,7 @@
 // cargo is looked for on PATH, then in $CARGO_HOME/bin, then in ~/.cargo/bin: tmb's check runner
 // has no ~/.cargo/bin on its PATH. scripts/test-rust.ts finds it the same way, through findCargo.
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, readdirSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { nativeAddonPath } from "../src/native/index.ts";
@@ -28,20 +28,53 @@ export function findCargo(env: Record<string, string | undefined> = process.env,
   throw new Error("cargo was not found on PATH, in $CARGO_HOME/bin or in ~/.cargo/bin; install Rust with rustup (https://rustup.rs) and run again");
 }
 
-/** The files the addon is built from: every file under the src folder of each crate of the workspace, each crate's Cargo.toml, and the workspace's Cargo.toml and Cargo.lock. */
-function addonSources(workspace: string): string[] {
-  const crates = existsSync(workspace)
+/** An `include_str!("…")` or `include_bytes!("…")` of a literal path, which Rust reads relative to the file it is in. */
+const INCLUDE = /\binclude_(?:str|bytes)!\s*\(\s*"([^"]+)"\s*\)/g;
+
+/** A `path = "…"` entry of a Cargo.toml: a path dependency, or a target's own file, told apart by whether it names a crate folder. */
+const CARGO_PATH = /^\s*(?:[\w-]+\s*=\s*\{[^}\n]*?\b)?path\s*=\s*"([^"]+)"/gm;
+
+/** The files of the crate at `crate` its build reads: its src folder, Cargo.toml and build.rs, and every file a Rust file of it includes. */
+function crateSources(crate: string): string[] {
+  const rust = readdirSync(path.join(crate, "src"), { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => path.join(entry.parentPath, entry.name));
+  const buildScript = path.join(crate, "build.rs");
+  const files = existsSync(buildScript) ? [...rust, buildScript] : rust;
+  const included = files
+    .filter((file) => file.endsWith(".rs"))
+    .flatMap((file) => [...readFileSync(file, "utf8").matchAll(INCLUDE)].map((match) => path.resolve(path.dirname(file), match[1]!)));
+  return [...files, ...included, path.join(crate, "Cargo.toml")];
+}
+
+/** The crate folders the Cargo.toml of `crate` names as path dependencies. */
+function pathDependencies(crate: string): string[] {
+  const manifest = readFileSync(path.join(crate, "Cargo.toml"), "utf8");
+  return [...manifest.matchAll(CARGO_PATH)]
+    .map((match) => path.resolve(crate, match[1]!))
+    .filter((dir) => existsSync(path.join(dir, "Cargo.toml")) && existsSync(path.join(dir, "src")));
+}
+
+/**
+ * The files the addon is built from: each crate of the workspace, and each crate outside it that one names as a path
+ * dependency (src/languages/sql/parser), with its src folder, Cargo.toml, build.rs and the files its Rust includes with
+ * include_str! or include_bytes! (src/linguist/data, the lists under src/languages); and the workspace's Cargo.toml and Cargo.lock.
+ */
+export function addonSources(workspace: string): string[] {
+  const pending = existsSync(workspace)
     ? readdirSync(workspace, { withFileTypes: true })
         .filter((entry) => entry.isDirectory() && existsSync(path.join(workspace, entry.name, "src")))
         .map((entry) => path.join(workspace, entry.name))
     : [];
-  const files = crates.flatMap((crate) => {
-    const inSources = readdirSync(path.join(crate, "src"), { recursive: true, withFileTypes: true })
-      .filter((entry) => entry.isFile())
-      .map((entry) => path.join(entry.parentPath, entry.name));
-    return [...inSources, path.join(crate, "Cargo.toml")];
-  });
-  return [...files, path.join(workspace, "Cargo.toml"), path.join(workspace, "Cargo.lock")];
+  const seen = new Set<string>();
+  const files: string[] = [];
+  for (let crate = pending.pop(); crate !== undefined; crate = pending.pop()) {
+    if (seen.has(crate)) continue;
+    seen.add(crate);
+    files.push(...crateSources(crate));
+    if (existsSync(path.join(crate, "Cargo.toml"))) pending.push(...pathDependencies(crate));
+  }
+  return [...new Set([...files, path.join(workspace, "Cargo.toml"), path.join(workspace, "Cargo.lock")])];
 }
 
 /** Whether the addon must be built: it is missing, or older than a file it is built from. */
