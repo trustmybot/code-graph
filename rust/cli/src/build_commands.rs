@@ -4,15 +4,15 @@
 //! the TypeScript compiler's JS process, which the type-based build of TypeScript and JavaScript
 //! runs: its script is `typescript_script`'s, and without one those languages stay name-based and
 //! the layer's note says so.
-use crate::args::{self, Opt, Parsed, flag, text};
-use crate::commands::Fail;
-use crate::repo::{self, BASE_LAYER, PROGRAM};
-use crate::usage;
 use code_graph_build::database::{layer_row, open_graph_db};
 use code_graph_build::git_source::{has_no_commit, resolve_commit};
 use code_graph_build::languages::LANGUAGES;
 use code_graph_build::layer::{BuildOptions, build_layer};
 use code_graph_build::tool_edges::{still_built_with, tool_of};
+use code_graph_cli::args::{self, Opt, Parsed, flag, text};
+use code_graph_cli::commands::Fail;
+use code_graph_cli::repo::{self, BASE_LAYER, PROGRAM};
+use code_graph_cli::usage;
 use code_graph_extract::settings::FORMATS;
 use code_graph_read::{EXTRACTOR_VERSION, Graph, js_json, text as lines};
 use code_graph_tools::{

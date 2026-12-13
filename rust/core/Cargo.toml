@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 code-graph-build = { path = "../build" }
+code-graph-cli = { path = "../cli" }
 code-graph-extract = { path = "../extract" }
 code-graph-knowledge = { path = "../knowledge" }
 code-graph-linguist = { path = "../linguist" }

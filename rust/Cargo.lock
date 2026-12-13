@@ -157,6 +157,7 @@ name = "code-graph-core"
 version = "0.1.0"
 dependencies = [
  "code-graph-build",
+ "code-graph-cli",
  "code-graph-extract",
  "code-graph-knowledge",
  "code-graph-linguist",

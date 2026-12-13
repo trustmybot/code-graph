@@ -2,7 +2,7 @@
 //! unresolved, duplicates, dead, impact, tests-for and path. Each answers from the base layer as it
 //! was built, says what it was read from, and says when the graph is behind HEAD (or --ref).
 use crate::args::{self, Opt, Parsed, flag, text, texts};
-use crate::repo::{self, BASE_LAYER, GraphRead, js_trim};
+use crate::repo::{self, GraphRead, js_trim};
 use crate::usage;
 use code_graph_read::{
     self as read, AreaEdgesOptions, DeadCodeOptions, DuplicatesOptions, ImpactOptions, LookupError,
@@ -243,7 +243,7 @@ fn help(usage: &str) -> Result<Out, Fail> {
 
 /// The note an empty lookup adds: `notReadNote(db, layer, asked)`.
 fn not_read_note(read: &GraphRead, asked: Option<&str>) -> Result<Map<String, Value>, Fail> {
-    Ok(read.graph.not_read_note(BASE_LAYER, asked)?)
+    Ok(read.graph.not_read_note(&read.layer, asked)?)
 }
 
 fn is_empty_list(answer: &Value, key: &str) -> bool {
@@ -280,14 +280,14 @@ pub fn find_answer(
     k: Option<f64>,
     areas: Option<&read::AreaOptions>,
 ) -> Result<Value, Fail> {
-    let hits = read::find(&read.graph, BASE_LAYER, query, k, areas)?;
+    let hits = read::find(&read.graph, &read.layer, query, k, areas)?;
     let mut answer = Map::new();
     let empty = hits.is_empty();
     answer.insert("hits".into(), value(hits)?);
     if !empty {
         return Ok(Value::Object(answer));
     }
-    let nearest = read::nearest_names(&read.graph, BASE_LAYER, query, areas)?;
+    let nearest = read::nearest_names(&read.graph, &read.layer, query, areas)?;
     if !nearest.is_empty() {
         answer.insert("nearest".into(), value(nearest)?);
     }
@@ -296,7 +296,7 @@ pub fn find_answer(
 
 /// The symbol answer: the cards, or with none, the note for the path or name asked.
 pub fn symbol_answer(read: &GraphRead, name: &str, path: Option<&str>) -> Result<Value, Fail> {
-    let result = value(read::lookup_symbol(&read.graph, BASE_LAYER, name, path)?)?;
+    let result = value(read::lookup_symbol(&read.graph, &read.layer, name, path)?)?;
     if !is_empty_list(&result, "cards") {
         return Ok(result);
     }
@@ -308,7 +308,7 @@ pub fn symbol_answer(read: &GraphRead, name: &str, path: Option<&str>) -> Result
 
 /// The scope answer: the draft, with the note when it holds no file and no test.
 pub fn scope_answer(read: &GraphRead, options: &read::ScopeOptions) -> Result<Value, Fail> {
-    let result = value(read::scope(&read.graph, BASE_LAYER, options)?)?;
+    let result = value(read::scope(&read.graph, &read.layer, options)?)?;
     if is_empty_list(&result, "files") && is_empty_list(&result, "tests") {
         return Ok(with_note(result, not_read_note(read, None)?));
     }
@@ -317,7 +317,7 @@ pub fn scope_answer(read: &GraphRead, options: &read::ScopeOptions) -> Result<Va
 
 /// The impact answer: with the note when the name is no symbol and no candidates share it.
 pub fn impact_answer(read: &GraphRead, name: &str, options: &ImpactOptions) -> Result<Value, Fail> {
-    let result = value(read::impact(&read.graph, BASE_LAYER, name, options)?)?;
+    let result = value(read::impact(&read.graph, &read.layer, name, options)?)?;
     let no_symbol = result.get("symbol").is_none_or(Value::is_null);
     let no_candidates = result
         .get("miss")
@@ -412,7 +412,7 @@ fn map(args: &[String], cwd: &Path) -> Result<Out, Fail> {
         |read| {
             value(read::project_map(
                 &read.graph,
-                BASE_LAYER,
+                &read.layer,
                 start.as_deref(),
                 depth,
             )?)
@@ -423,7 +423,7 @@ fn map(args: &[String], cwd: &Path) -> Result<Out, Fail> {
 
 /// The stats answer: what the graph holds, as `statsOf` gives it.
 pub fn stats_answer(read: &GraphRead) -> Result<Value, Fail> {
-    value(read::stats(&read.graph, BASE_LAYER)?)
+    value(read::stats(&read.graph, &read.layer)?)
 }
 
 fn stats(args: &[String], cwd: &Path) -> Result<Out, Fail> {
@@ -482,7 +482,7 @@ fn edges(args: &[String], cwd: &Path) -> Result<Out, Fail> {
         |read| {
             value(area_edges::area_edges_of(
                 &read.graph,
-                BASE_LAYER,
+                &read.layer,
                 &options,
             )?)
         },
@@ -554,7 +554,7 @@ fn unresolved_command(args: &[String], cwd: &Path) -> Result<Out, Fail> {
         |read| {
             value(unresolved::unresolved_calls_of(
                 &read.graph,
-                BASE_LAYER,
+                &read.layer,
                 &options,
             )?)
         },
@@ -626,7 +626,7 @@ fn duplicates_command(args: &[String], cwd: &Path) -> Result<Out, Fail> {
         |read| {
             value(duplicates::duplicates_of(
                 &read.graph,
-                BASE_LAYER,
+                &read.layer,
                 &options,
             )?)
         },
@@ -686,7 +686,7 @@ fn dead(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     answer_read(
         &values,
         cwd,
-        |read| value(dead_code::dead_code_of(&read.graph, BASE_LAYER, &options)?),
+        |read| value(dead_code::dead_code_of(&read.graph, &read.layer, &options)?),
         lines::dead_lines,
     )
 }
@@ -747,7 +747,7 @@ fn tests_for(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     answer_read(
         &values,
         cwd,
-        |read| value(read::tests_for(&read.graph, BASE_LAYER, &names)?),
+        |read| value(read::tests_for(&read.graph, &read.layer, &names)?),
         lines::tests_for_lines,
     )
 }
@@ -772,7 +772,7 @@ fn path(args: &[String], cwd: &Path) -> Result<Out, Fail> {
         |read| {
             value(read::call_paths(
                 &read.graph,
-                BASE_LAYER,
+                &read.layer,
                 &from,
                 &to,
                 max_depth,

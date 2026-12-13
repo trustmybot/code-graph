@@ -132,7 +132,10 @@ pub fn counts_of(rows: &[(String, i64)]) -> CallCounts {
 
 /// `unresolvedCallsOf` in src/build.ts: unresolved calls by reason, most first, then by name; a call
 /// with no reason counts as not stated.
-fn unresolved_calls_of(db: &Connection, layer: &str) -> rusqlite::Result<Vec<(String, i64)>> {
+pub(crate) fn unresolved_calls_of(
+    db: &Connection,
+    layer: &str,
+) -> rusqlite::Result<Vec<(String, i64)>> {
     let mut statement = db.prepare("SELECT reason, count(*) AS n FROM edges WHERE layer = ? AND call_state = 'unresolved' GROUP BY reason")?;
     let rows = statement.query_map([layer], |row| {
         Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?))

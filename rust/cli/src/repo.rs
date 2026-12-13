@@ -232,6 +232,8 @@ fn short(commit: &str) -> String {
 /// An open graph and what it was read from.
 pub struct GraphRead {
     pub graph: Graph,
+    /// The layer the read answers from: the base layer unless the source named another.
+    pub layer: String,
     pub freshness: Freshness,
 }
 
@@ -249,6 +251,15 @@ impl GraphRead {
     }
 }
 
+/// The graph a read answers from when not the repo's own: `GraphSource` of src/read/repo.ts. `db`
+/// is the path of a graph database read in place of the repo's .code-graph/graph.db, always read
+/// only; `layer` the layer answered from in place of the base layer, such as a task's or a feature's.
+#[derive(Debug, Clone, Default)]
+pub struct Source {
+    pub db: Option<String>,
+    pub layer: Option<String>,
+}
+
 /// `openRead(repo, ref, { readOnly, nameRepo })`: the repo's graph at its base layer, refused when
 /// it has none; it builds nothing. Both ways open the file only to read it: the TypeScript command
 /// line would upgrade an older graph in place, which this binary leaves to `code-graph index`.
@@ -258,15 +269,45 @@ pub fn open_read(
     read_only: bool,
     name_repo: bool,
 ) -> Result<GraphRead, String> {
+    open_source(
+        repo,
+        reference,
+        read_only,
+        name_repo,
+        &Source::default(),
+        &mut |file| Graph::open(file).map_err(|error| error.message),
+    )
+}
+
+/// `openRead(repo, ref, { readOnly, nameRepo, db, layer })`: as `open_read`, from the graph database
+/// and layer `source` names when it names them. `open` opens the graph file at a path, so a caller
+/// that keeps graphs open across reads hands one it holds.
+pub fn open_source(
+    repo: &str,
+    reference: Option<&str>,
+    read_only: bool,
+    name_repo: bool,
+    source: &Source,
+    open: &mut dyn FnMut(&str) -> Result<Graph, String>,
+) -> Result<GraphRead, String> {
     let target = reference.unwrap_or("HEAD").to_string();
-    let file = graph_file(repo);
+    let layer_name = source.layer.as_deref().unwrap_or(BASE_LAYER);
     let no_graph = || {
         format!(
             "no code graph of {repo} yet; run {} to build it",
             index_command_text(repo, &target, name_repo)
         )
     };
-    if !Path::new(&file).exists() {
+    let named = source.db.as_deref().map(|db| resolve(&current_dir(), db));
+    if let Some(file) = &named
+        && !Path::new(file).exists()
+    {
+        return Err(format!(
+            "no code graph at {file}; name the graph database file a code-graph index or a host built"
+        ));
+    }
+    let file = named.clone().unwrap_or_else(|| graph_file(repo));
+    if named.is_none() && !Path::new(&file).exists() {
         return Err(no_graph());
     }
     let target_commit = match reference {
@@ -276,25 +317,43 @@ pub fn open_read(
                 .ok_or_else(|| format!("{reference} names no commit in {repo}"))?,
         ),
     };
-    let graph = Graph::open(&file).map_err(|error| error.message)?;
+    let graph = open(&file)?;
     let version = graph.schema_version();
-    if version > GRAPH_SCHEMA_VERSION && !read_only {
-        return Err(format!(
-            "the code graph at {file} was made by a newer {PROGRAM} (schema {version}); update {PROGRAM}"
-        ));
+    if named.is_some() {
+        // openGraphFileReadOnly: a graph the host named is read as it is, never upgraded.
+        if version != GRAPH_SCHEMA_VERSION {
+            return Err(format!(
+                "the code graph at {file} has schema {version}, not {GRAPH_SCHEMA_VERSION}; an ordinary open upgrades an older one, and a newer one needs a newer {PROGRAM}"
+            ));
+        }
+    } else {
+        if version > GRAPH_SCHEMA_VERSION && !read_only {
+            return Err(format!(
+                "the code graph at {file} was made by a newer {PROGRAM} (schema {version}); update {PROGRAM}"
+            ));
+        }
+        if version != GRAPH_SCHEMA_VERSION {
+            return Err(format!(
+                "the code graph at {file} has schema {version}, not {GRAPH_SCHEMA_VERSION}; an ordinary open upgrades an older one, and a newer one needs a newer {PROGRAM}; run {} to upgrade an older one",
+                index_command_text(repo, &target, name_repo)
+            ));
+        }
     }
-    if version != GRAPH_SCHEMA_VERSION {
-        return Err(format!(
-            "the code graph at {file} has schema {version}, not {GRAPH_SCHEMA_VERSION}; an ordinary open upgrades an older one, and a newer one needs a newer {PROGRAM}; run {} to upgrade an older one",
-            index_command_text(repo, &target, name_repo)
-        ));
-    }
-    let layer = graph
-        .layer_info(BASE_LAYER)
+    let Some(layer) = graph
+        .layer_info(layer_name)
         .map_err(|error| error.message)?
-        .ok_or_else(no_graph)?;
+    else {
+        if named.is_none() && source.layer.is_none() {
+            return Err(no_graph());
+        }
+        return Err(format!(
+            "no layer {} in the code graph at {file}; name a layer the graph holds",
+            js_json::stringify(&Value::String(layer_name.to_string()))
+        ));
+    };
     Ok(GraphRead {
         graph,
+        layer: layer_name.to_string(),
         freshness: Freshness {
             repo: repo.to_string(),
             layer,

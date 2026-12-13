@@ -27,7 +27,7 @@ pub(crate) const CALL_EDGES: [&str; 4] = ["calls", "instantiates", "runs", "sour
 const CALL_STATES: [&str; 3] = ["resolved", "external", "unresolved"];
 /// A call edge whose call state is not set: `NO_CALL_STATE`.
 const NO_CALL_STATE: &str = "none";
-const SETTING_READ_EDGE: &str = "reads_config";
+pub(crate) const SETTING_READ_EDGE: &str = "reads_config";
 const FIELD_READ_EDGE: &str = "reads_field";
 const FIELD_WRITE_EDGE: &str = "writes_field";
 /// `NODE_LABELS.field`, `NODE_LABELS.dataSource` and `SQL_DATA.table`.

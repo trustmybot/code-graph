@@ -4,7 +4,8 @@
 //! response's keys as `jsonrpc, id, result` and a tool's in its own struct order, and the answers
 //! here must be the TypeScript server's text, `{"result":…,"jsonrpc":"2.0","id":…}`, key for key.
 use crate::commands::{self, Fail};
-use crate::repo::{self, BASE_LAYER, GraphRead};
+use crate::repo::{self, GraphRead, Source};
+use code_graph_read::GraphCache;
 use code_graph_read::{
     self as read, AreaEdgesOptions, DeadCodeOptions, DuplicatesOptions, ImpactOptions,
     UnresolvedOptions, answer_cap, area_edges, area_list, concepts, dead_code, duplicates, js_json,
@@ -12,7 +13,7 @@ use code_graph_read::{
 };
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 /// The server's name and version: the package's, as src/mcp/server.ts gives them.
 pub const SERVER_NAME: &str = "code-graph";
@@ -291,11 +292,12 @@ fn areas_of(input: &Map<String, Value>) -> read::AreaOptions {
 /// The tool's answer from the graph, for the checked input.
 fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<Answer, String> {
     let graph = &read.graph;
+    let layer = read.layer.as_str();
     let json = match name {
         "code_graph_map" => to_value(
             read::project_map(
                 graph,
-                BASE_LAYER,
+                layer,
                 text_of(input, "path").as_deref(),
                 number_of(input, "depth"),
             )
@@ -343,14 +345,13 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
                 limit: number_of(input, "limit"),
                 offset: number_of(input, "offset"),
             };
-            let result =
-                unresolved::unresolved_calls_of(graph, BASE_LAYER, &options).map_err(|e| {
-                    if e.message.starts_with("no area ") {
-                        format!("{}; call code_graph_area_list to see them", e.message)
-                    } else {
-                        e.message
-                    }
-                })?;
+            let result = unresolved::unresolved_calls_of(graph, layer, &options).map_err(|e| {
+                if e.message.starts_with("no area ") {
+                    format!("{}; call code_graph_area_list to see them", e.message)
+                } else {
+                    e.message
+                }
+            })?;
             to_value(result)?
         }
         "code_graph_duplicates" => {
@@ -363,9 +364,7 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
                 limit: number_of(input, "limit"),
                 offset: number_of(input, "offset"),
             };
-            to_value(
-                duplicates::duplicates_of(graph, BASE_LAYER, &options).map_err(|e| e.message)?,
-            )?
+            to_value(duplicates::duplicates_of(graph, layer, &options).map_err(|e| e.message)?)?
         }
         "code_graph_dead" => {
             let options = DeadCodeOptions {
@@ -376,7 +375,7 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
                 limit: number_of(input, "limit"),
                 offset: number_of(input, "offset"),
             };
-            to_value(dead_code::dead_code_of(graph, BASE_LAYER, &options).map_err(|e| e.message)?)?
+            to_value(dead_code::dead_code_of(graph, layer, &options).map_err(|e| e.message)?)?
         }
         "code_graph_impact" => {
             let name = text_of(input, "name").unwrap_or_default();
@@ -394,13 +393,13 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
             if names.is_empty() {
                 return Err("code_graph_tests_for needs at least one name in names, got []".into());
             }
-            to_value(read::tests_for(graph, BASE_LAYER, &names).map_err(|e| e.message)?)?
+            to_value(read::tests_for(graph, layer, &names).map_err(|e| e.message)?)?
         }
         "code_graph_path" => {
             let from = text_of(input, "from").unwrap_or_default();
             let to = text_of(input, "to").unwrap_or_default();
             to_value(
-                read::call_paths(graph, BASE_LAYER, &from, &to, number_of(input, "max_depth"))
+                read::call_paths(graph, layer, &from, &to, number_of(input, "max_depth"))
                     .map_err(|e| e.message)?,
             )?
         }
@@ -412,8 +411,7 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
                 _ => Vec::new(),
             };
             let files = to_value(
-                area_list::unplaced_files(graph, BASE_LAYER, Some(unplaced))
-                    .map_err(|e| e.message)?,
+                area_list::unplaced_files(graph, layer, Some(unplaced)).map_err(|e| e.message)?,
             )?;
             json!({ "areas": areas, "unplaced": files })
         }
@@ -425,7 +423,7 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
                 limit: number_of(input, "limit"),
                 offset: number_of(input, "offset"),
             };
-            let result = area_edges::area_edges_of(graph, BASE_LAYER, &options).map_err(|e| {
+            let result = area_edges::area_edges_of(graph, layer, &options).map_err(|e| {
                 if e.message.starts_with("no area ") {
                     format!(
                         "{}; call code_graph_area_list to see each area with its files",
@@ -457,9 +455,13 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
     Ok(Answer::Json(json))
 }
 
-/// One repo's tools: `GraphSession` of src/mcp/server.ts.
+/// One repo's tools: `GraphSession` of src/mcp/server.ts. Each call reads the graph afresh, so an
+/// index run between calls is seen, but the graph file stays open across calls while it is the
+/// same file. `source` names another graph database and layer to answer from.
 pub struct Session {
     pub repo: String,
+    pub source: Source,
+    graphs: Mutex<GraphCache>,
 }
 
 fn text_result(texts: Vec<String>, is_error: bool) -> Value {
@@ -475,8 +477,42 @@ fn text_result(texts: Vec<String>, is_error: bool) -> Value {
 }
 
 impl Session {
+    /// The session of `repo`'s tools, answering from its own graph at the base layer unless
+    /// `source` names another graph database or layer.
+    pub fn new(repo: String, source: Source) -> Self {
+        Session {
+            repo,
+            source,
+            graphs: Mutex::new(GraphCache::new(1)),
+        }
+    }
+
+    fn graphs(&self) -> std::sync::MutexGuard<'_, GraphCache> {
+        // A call that panicked left no state half-written: the cache only holds open graphs.
+        self.graphs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Opens the graph for one read, with the file kept open since the last read when unchanged.
     fn open(&self) -> Result<GraphRead, String> {
-        repo::open_read(&self.repo, None, true, true)
+        let mut graphs = self.graphs();
+        repo::open_source(&self.repo, None, true, true, &self.source, &mut |file| {
+            graphs.take(file).map_err(|error| error.message)
+        })
+    }
+
+    /// Hands the read's graph back to be kept open for the next read.
+    fn done(&self, read: GraphRead) {
+        self.graphs().put(read.graph);
+    }
+
+    /// Runs `answer` on a read of the graph, then keeps the graph open.
+    fn with_read<T>(&self, answer: impl FnOnce(&GraphRead) -> T) -> Result<T, String> {
+        let read = self.open()?;
+        let result = answer(&read);
+        self.done(read);
+        Ok(result)
     }
 
     /// The names of the tools listed now; with no graph to read, those for every graph.
@@ -487,11 +523,12 @@ impl Session {
                 .filter(|tool| tool.listed_when.is_none())
                 .collect()
         };
-        let Ok(read) = self.open() else {
+        let Ok(held) =
+            self.with_read(|read| Ok::<_, String>((has_own_areas(read)?, has_concepts(read)?)))
+        else {
             return Ok(always());
         };
-        let areas = has_own_areas(&read)?;
-        let concepts = has_concepts(&read)?;
+        let (areas, concepts) = held?;
         Ok(TOOLS
             .iter()
             .filter(|tool| match tool.listed_when.as_deref() {
@@ -551,8 +588,15 @@ impl Session {
     fn answer(&self, tool: &Tool, input: &Value) -> Result<Vec<String>, String> {
         // Bad input is named before the graph is opened, so it is said whatever state the graph is in.
         let checked = validate(tool, input)?;
-        let read = self.open()?;
-        let answer = answer(&tool.name, &read, &checked)?;
+        self.with_read(|read| Self::answer_from(tool, read, &checked))?
+    }
+
+    fn answer_from(
+        tool: &Tool,
+        read: &GraphRead,
+        checked: &Map<String, Value>,
+    ) -> Result<Vec<String>, String> {
+        let answer = answer(&tool.name, read, checked)?;
         let lines = read.freshness.lines(true);
         let fields = tool.fields();
         let offset = checked.get("offset").and_then(Value::as_f64);
@@ -670,14 +714,32 @@ fn respond(session: &Session, method: &str, params: Option<&Value>, id: &Value) 
     js_json::stringify(&Value::Object(message))
 }
 
-/// Serves the repo's tools on stdin and stdout, one JSON-RPC message a line, until stdin ends.
-/// A line that is no request, a notification and a response are read and left unanswered.
-pub fn serve(repo: String) -> std::io::Result<()> {
-    let session = Session { repo };
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
+/// The response line to one message line, as the TypeScript server writes it; `None` for a line
+/// that is no request, a notification or a response, which are read and left unanswered.
+pub fn handle_line(session: &Session, text: &str) -> Option<String> {
+    let Some(Value::Object(message)) = js_json::parse(text) else {
+        return None;
+    };
+    if message.get("jsonrpc") != Some(&json!("2.0")) {
+        return None;
+    }
+    let (Some(Value::String(method)), Some(id)) = (message.get("method"), message.get("id")) else {
+        return None;
+    };
+    if !(id.is_string() || id.is_number()) {
+        return None;
+    }
+    Some(respond(session, method, message.get("params"), id))
+}
+
+/// Serves the session's tools on `input` and `output`, one JSON-RPC message a line, until `input`
+/// ends.
+pub fn serve_on(
+    session: &Session,
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> std::io::Result<()> {
     let mut line = Vec::new();
-    let mut input = stdin.lock();
     loop {
         line.clear();
         if input.read_until(b'\n', &mut line)? == 0 {
@@ -685,24 +747,70 @@ pub fn serve(repo: String) -> std::io::Result<()> {
         }
         let text = String::from_utf8_lossy(&line);
         let text = text.trim_end_matches('\n').trim_end_matches('\r');
-        let Some(Value::Object(message)) = js_json::parse(text) else {
-            continue;
-        };
-        if message.get("jsonrpc") != Some(&json!("2.0")) {
-            continue;
+        if let Some(response) = handle_line(session, text) {
+            output.write_all(response.as_bytes())?;
+            output.write_all(b"\n")?;
+            output.flush()?;
         }
-        let (Some(Value::String(method)), Some(id)) = (message.get("method"), message.get("id"))
-        else {
-            continue;
-        };
-        if !(id.is_string() || id.is_number()) {
-            continue;
-        }
-        let response = respond(&session, method, message.get("params"), id);
-        stdout.write_all(response.as_bytes())?;
-        stdout.write_all(b"\n")?;
-        stdout.flush()?;
     }
+}
+
+/// Serves the repo's tools on stdin and stdout until stdin ends.
+pub fn serve(repo: String) -> std::io::Result<()> {
+    let session = Session::new(repo, Source::default());
+    serve_on(&session, std::io::stdin().lock(), std::io::stdout())
+}
+
+/// Each group's lead tool and the pointer to it the group's other tools end their description
+/// with: `GROUP_LEADS` of src/mcp/tools.ts.
+const GROUP_LEADS: [(&str, &str, &str); 3] = [
+    (
+        "planning",
+        "code_graph_scope",
+        "To plan a change, code_graph_scope drafts its files and tests in one call.",
+    ),
+    (
+        "coding",
+        "code_graph_symbol",
+        "While coding, code_graph_symbol shows one symbol's callers, calls and tests before you change it.",
+    ),
+    (
+        "debugging-review",
+        "code_graph_path",
+        "To debug or review, code_graph_path shows how one symbol reaches another.",
+    ),
+];
+
+/// A tool's own description, without the pointer to its group's lead it is listed with.
+fn own_description(tool: &Tool) -> &str {
+    GROUP_LEADS
+        .iter()
+        .find(|(group, lead, _)| *group == tool.group && *lead != tool.name)
+        .and_then(|(_, _, pointer)| {
+            tool.description
+                .strip_suffix(pointer)
+                .and_then(|rest| rest.strip_suffix(' '))
+        })
+        .unwrap_or(&tool.description)
+}
+
+/// `TOOLS` of src/mcp/tools.ts as JSON text: each tool by name, in order, with its group, its own
+/// description and its input schema. Its listing rule and answer are code, which no JSON holds.
+pub fn tools_json() -> String {
+    let tools: Map<String, Value> = TOOLS
+        .iter()
+        .map(|tool| {
+            (
+                tool.name.clone(),
+                json!({
+                    "group": tool.group,
+                    "description": own_description(tool),
+                    "inputSchema": tool.input_schema,
+                }),
+            )
+        })
+        .collect();
+    js_json::stringify(&Value::Object(tools))
 }
 
 #[cfg(test)]
@@ -740,6 +848,31 @@ mod tests {
             "query must be text that is not blank, got \" \""
         );
         assert!(validate(find, &json!({"query": "a", "k": 2})).is_ok());
+    }
+
+    #[test]
+    fn a_tool_s_own_description_has_no_pointer_to_its_lead() {
+        let own = super::own_description(tool("code_graph_map"));
+        assert!(own.ends_with("whether the list was cut short."), "{own}");
+        let lead = tool("code_graph_scope");
+        assert_eq!(super::own_description(lead), lead.description);
+    }
+
+    #[test]
+    fn lines_that_are_no_request_get_no_answer() {
+        let session = super::Session::new("/nowhere".into(), super::Source::default());
+        assert_eq!(super::handle_line(&session, "not json"), None);
+        assert_eq!(
+            super::handle_line(
+                &session,
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            super::handle_line(&session, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).as_deref(),
+            Some(r#"{"result":{},"jsonrpc":"2.0","id":1}"#)
+        );
     }
 
     #[test]

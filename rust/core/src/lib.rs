@@ -7,6 +7,8 @@ pub mod database;
 pub mod extract;
 pub mod file_choice;
 pub mod knowledge;
+pub mod layer_reads;
+pub mod mcp_session;
 pub mod resolve;
 pub mod rest;
 pub mod settings;

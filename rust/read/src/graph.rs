@@ -47,6 +47,8 @@ fn schema_refusal_of(file: &str, version: i64) -> Option<String> {
 /// graph.db opened read-only for lookups, with why this build cannot read it when its schema differs.
 pub struct Graph {
     file: String,
+    /// The file's stamp taken before a cache opened it, so the cache can keep it once handed back.
+    stamp: Option<FileStamp>,
     db: Connection,
     version: i64,
     refusal: Option<String>,
@@ -61,6 +63,7 @@ impl Graph {
             .map_err(|error| LookupError::read(file, error))?;
         Ok(Graph {
             file: file.to_string(),
+            stamp: None,
             db,
             version,
             refusal: schema_refusal_of(file, version),
@@ -169,6 +172,32 @@ impl GraphCache {
         self.entries.insert(0, (file.to_string(), stamp, graph));
         self.entries.truncate(self.capacity);
         Ok(&self.entries[0].2)
+    }
+
+    /// The graph at `file` to own for a while, as `graph` finds or opens it, then hand back with
+    /// `put` to keep it open for later reads: the one already open when its file is unchanged.
+    pub fn take(&mut self, file: &str) -> Result<Graph, LookupError> {
+        let stamp = FileStamp::of(file);
+        if let Some(index) = self.entries.iter().position(|(path, _, _)| path == file) {
+            let (_, kept, mut graph) = self.entries.remove(index);
+            if stamp.as_ref() == Some(&kept) {
+                graph.stamp = Some(kept);
+                return Ok(graph);
+            }
+        }
+        let mut graph = Graph::open(file)?;
+        self.opens += 1;
+        graph.stamp = Some(stamp.unwrap_or_else(never_matched));
+        Ok(graph)
+    }
+
+    /// Keeps a graph `take` handed out open again, as the most recently used.
+    pub fn put(&mut self, mut graph: Graph) {
+        let stamp = graph.stamp.take().unwrap_or_else(never_matched);
+        let file = graph.file.clone();
+        self.entries.retain(|(path, _, _)| *path != file);
+        self.entries.insert(0, (file, stamp, graph));
+        self.entries.truncate(self.capacity);
     }
 
     /// How many times the cache has opened a graph file, for the tests of its reuse.
@@ -354,6 +383,28 @@ mod tests {
             roomy.graph(&b).unwrap();
         }
         assert_eq!(roomy.opens(), 2);
+    }
+
+    #[test]
+    fn a_graph_taken_and_put_back_stays_open_until_its_file_changes() {
+        let dir = TempDir::new();
+        let file = dir.file("graph.db");
+        write_graph(&file, GRAPH_SCHEMA_VERSION, "first");
+        let mut cache = GraphCache::new(1);
+        let graph = cache.take(&file).unwrap();
+        assert_eq!(build_of(&graph), "first");
+        cache.put(graph);
+        let graph = cache.take(&file).unwrap();
+        cache.put(graph);
+        assert_eq!(cache.opens(), 1);
+        write_graph(&file, GRAPH_SCHEMA_VERSION, "second");
+        touch(&file, 10);
+        let graph = cache.take(&file).unwrap();
+        assert_eq!(build_of(&graph), "second");
+        assert_eq!(cache.opens(), 2);
+        cache.put(graph);
+        assert_eq!(build_of(cache.graph(&file).unwrap()), "second");
+        assert_eq!(cache.opens(), 2);
     }
 
     #[test]
