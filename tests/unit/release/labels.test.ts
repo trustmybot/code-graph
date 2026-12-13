@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   allLabels,
   type Gh,
+  groupSection,
   LABELS_FILE,
   LABELS_PAGE,
   main,
@@ -200,4 +201,10 @@ describe("parseArgs", () => {
     expect(() => parseArgs(["--write", "--prune"])).toThrow("--prune goes only with --sync");
     expect(() => parseArgs(["--check", "--force"])).toThrow("unknown argument --force");
   });
+});
+
+test("a label's description stays one table cell: a pipe and a backslash in it are escaped", () => {
+  const group = { name: "g", title: "G", atLeast: null, atMost: null, note: null, labels: [{ name: "a", color: "000000", description: "a|b, c\\|d, ends in \\" }] };
+  const row = groupSection(group).split("\n").at(-1)!;
+  expect(row).toBe("| `a` | a\\|b, c\\\\\\|d, ends in \\\\ |");
 });

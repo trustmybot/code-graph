@@ -106,7 +106,8 @@ function countRule(group: LabelGroup): string {
   return "optional";
 }
 
-const cell = (text: string): string => text.replace(/\|/g, "\\|");
+/** `text` as one Markdown table cell: a backslash and a pipe escaped, so neither ends the cell nor escapes the next character. */
+const cell = (text: string): string => text.replace(/[\\|]/g, "\\$&");
 
 /** One group's section of the page: its heading, its note and its table. */
 export function groupSection(group: LabelGroup): string {

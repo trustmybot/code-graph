@@ -36,6 +36,9 @@ function stub(handlers: ((call: Call) => RunResult | undefined)[]): { run: Runne
   return { run, calls };
 }
 
+/** `text` matched literally in a regular expression: every character special to one escaped, the backslash too. */
+const escapeRegExp = (text: string): string => text.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+
 const ok = (stdout = ""): RunResult => ({ status: 0, stdout, stderr: "" });
 const fail = (stderr: string, status = 1): RunResult => ({ status, stdout: "", stderr });
 
@@ -44,7 +47,7 @@ function repo(tags: Record<string, string>, published: string[]): ((call: Call) 
   return [
     ({ program, args }) => {
       if (program !== "git" || args[0] !== "tag" || args[1] !== "--list") return undefined;
-      const pattern = new RegExp(`^${args[2]!.replace(/[.]/g, "\\.").replace(/\*/g, ".*")}$`);
+      const pattern = new RegExp(`^${args[2]!.split("*").map(escapeRegExp).join(".*")}$`);
       return ok(Object.keys(tags).filter((t) => pattern.test(t)).join("\n") + "\n");
     },
     ({ program, args }) => {

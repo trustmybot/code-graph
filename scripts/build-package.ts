@@ -41,7 +41,11 @@ export function anchorAssets(bundle: string, assets: string[]): string {
   for (const asset of assets) text = text.replaceAll(JSON.stringify(`./${asset}`), `__codeGraphAsset(${JSON.stringify(`./${asset}`)})`);
   if (text === bundle) return bundle;
   const helper = 'import { fileURLToPath as __codeGraphPath } from "node:url";\nconst __codeGraphAsset = (file) => __codeGraphPath(new URL(file, import.meta.url));\n';
-  return text.startsWith("#!") ? text.replace(/\n/, `\n${helper}`) : helper + text;
+  if (!text.startsWith("#!")) return helper + text;
+  // The helper goes after the shebang line, which must stay the file's first.
+  const shebangEnd = text.indexOf("\n");
+  if (shebangEnd === -1) return `${text}\n${helper}`;
+  return text.slice(0, shebangEnd + 1) + helper + text.slice(shebangEnd + 1);
 }
 
 /** Bundles entry points for Node into a folder, failing loudly; returns the files written. */

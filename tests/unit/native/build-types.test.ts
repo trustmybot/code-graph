@@ -57,7 +57,7 @@ function firstRunning(candidates: readonly string[], args: readonly string[]): s
   for (const candidate of candidates) {
     if (candidate === "" || spawnSync(candidate, [...args], { encoding: "utf8" }).status !== 0) continue;
     if (candidate.includes("/")) return candidate;
-    return spawnSync("sh", ["-c", `command -v ${candidate}`], { encoding: "utf8" }).stdout.trim();
+    return Bun.which(candidate) ?? "";
   }
   return "";
 }

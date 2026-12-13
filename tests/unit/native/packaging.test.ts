@@ -77,6 +77,15 @@ test("a bundled script finds the wasm files it ships from its own folder, not th
   expect(anchorAssets(bundle, [])).toBe(bundle);
 });
 
+test("a bundled script keeps its shebang the first line, the asset helper after it", () => {
+  const helperStart = 'import { fileURLToPath as __codeGraphPath } from "node:url";\n';
+  const script = '#!/usr/bin/env node\nvar grammar = "./g.wasm";\nvar again = "./g.wasm";\n';
+  const anchored = anchorAssets(script, ["g.wasm"]);
+  expect(anchored.startsWith(`#!/usr/bin/env node\n${helperStart}`)).toBe(true);
+  expect(anchored.split("\n").filter((line) => line.startsWith("#!"))).toHaveLength(1);
+  expect(anchored.match(/__codeGraphAsset\("\.\/g\.wasm"\)/g)).toHaveLength(2);
+});
+
 test("bin/code-graph.js runs the binary on Node with the same arguments, output and exit code", () => {
   ensureCliBinary();
   const launch = (args: string[]) => spawnSync("node", [path.join(ROOT, "bin", "code-graph.js"), ...args], { encoding: "utf8", timeout: 60_000 });
