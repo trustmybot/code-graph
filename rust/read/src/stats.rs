@@ -105,22 +105,29 @@ fn layer_row(db: &Connection, layer: &str) -> rusqlite::Result<Option<LayerRow>>
 }
 
 /// `callsOf` in src/build.ts: a call is counted once, on its first row, which alone carries its state.
-fn calls_of(db: &Connection, layer: &str) -> rusqlite::Result<CallCounts> {
+pub fn calls_of(db: &Connection, layer: &str) -> rusqlite::Result<CallCounts> {
     let mut statement = db.prepare("SELECT call_state AS state, count(*) AS n FROM edges WHERE layer = ? AND call_state IS NOT NULL GROUP BY call_state")?;
-    let mut counts = CallCounts::default();
-    let rows = statement.query_map([layer], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-    })?;
-    for row in rows {
-        let (state, n) = row?;
-        match state.as_str() {
-            "resolved" => counts.resolved = n,
-            "external" => counts.external = n,
-            "unresolved" => counts.unresolved = n,
-            _ => {}
-        }
+    let rows = statement
+        .query_map([layer], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(counts_of(&rows))
+}
+
+/// `countsOf` in src/lookups.ts: call counts from rows of a call state and how many calls are in it,
+/// each state's first row counting and a state with no row counting none.
+pub fn counts_of(rows: &[(String, i64)]) -> CallCounts {
+    let n = |state: &str| {
+        rows.iter()
+            .find(|(of, _)| of == state)
+            .map_or(0, |(_, n)| *n)
+    };
+    CallCounts {
+        resolved: n("resolved"),
+        external: n("external"),
+        unresolved: n("unresolved"),
     }
-    Ok(counts)
 }
 
 /// `unresolvedCallsOf` in src/build.ts: unresolved calls by reason, most first, then by name; a call

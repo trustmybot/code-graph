@@ -78,12 +78,14 @@ version = "0.1.0"
 dependencies = [
  "code-graph-build",
  "code-graph-extract",
+ "code-graph-knowledge",
  "code-graph-linguist",
  "code-graph-read",
  "code-graph-resolve",
  "napi",
  "napi-build",
  "napi-derive",
+ "rusqlite",
  "serde",
  "serde_json",
 ]
@@ -109,6 +111,16 @@ dependencies = [
  "tree-sitter-toml-ng",
  "tree-sitter-typescript",
  "tree-sitter-yaml",
+]
+
+[[package]]
+name = "code-graph-knowledge"
+version = "0.1.0"
+dependencies = [
+ "code-graph-read",
+ "regex",
+ "rusqlite",
+ "serde_json",
 ]
 
 [[package]]

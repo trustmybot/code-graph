@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 /// The built-in area of test code: `TESTS_AREA` in src/database/db.ts.
-const TESTS_AREA: &str = "tests";
+pub const TESTS_AREA: &str = "tests";
 
 /// A lane of code: `Lane` in src/knowledge/test-paths.ts.
 pub const TEST_LANE: &str = "test";
@@ -28,6 +28,48 @@ pub struct Area {
     include: Vec<(String, Regex)>,
     exclude: Vec<Regex>,
     builtin: bool,
+}
+
+impl Area {
+    /// A rule of files alone, as `membersOf` is handed one: `testFilesOf`'s "tests" area, which
+    /// holds the test rule's files when `builtin`, plus its include patterns, less its exclude ones.
+    pub fn rule(include: Vec<String>, exclude: &[String], builtin: bool) -> Area {
+        Area {
+            id: String::new(),
+            name: String::new(),
+            parent: None,
+            include: include
+                .into_iter()
+                .map(|pattern| {
+                    let matcher = glob_matcher(&pattern);
+                    (pattern, matcher)
+                })
+                .collect(),
+            exclude: exclude
+                .iter()
+                .map(|pattern| glob_matcher(pattern))
+                .collect(),
+            builtin,
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether it has a pattern to include files by.
+    pub fn includes_any(&self) -> bool {
+        !self.include.is_empty()
+    }
+
+    /// Whether it is the built-in "tests" area.
+    pub fn builtin(&self) -> bool {
+        self.builtin
+    }
 }
 
 /// The area of `areas` named `name`, or the refusal of an area the graph lacks, in the words of
@@ -67,25 +109,14 @@ pub fn list_areas(db: &Connection) -> rusqlite::Result<Vec<Area>> {
             id,
             name,
             parent,
-            include: include
-                .into_iter()
-                .map(|pattern| {
-                    let matcher = glob_matcher(&pattern);
-                    (pattern, matcher)
-                })
-                .collect(),
-            exclude: exclude
-                .iter()
-                .map(|pattern| glob_matcher(pattern))
-                .collect(),
-            builtin: builtin == 1,
+            ..Area::rule(include, &exclude, builtin == 1)
         });
     }
     Ok(areas)
 }
 
 /// An area's patterns, stored as a JSON array of strings.
-pub(crate) fn patterns(json: &str) -> rusqlite::Result<Vec<String>> {
+pub fn patterns(json: &str) -> rusqlite::Result<Vec<String>> {
     serde_json::from_str(json).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
     })
@@ -141,7 +172,7 @@ static TEST_BASENAMES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 });
 
 /// `isTestPath`: a folder named for tests on the path, or a file named as a test.
-fn is_test_path(path: &str) -> bool {
+pub fn is_test_path(path: &str) -> bool {
     let normal = path.replace('\\', "/");
     let segments: Vec<&str> = normal
         .split('/')
@@ -158,7 +189,7 @@ fn is_test_path(path: &str) -> bool {
 }
 
 /// Whether the area's rule holds the file: `membersOf` on one file.
-pub(crate) fn holds(area: &Area, path: &str) -> bool {
+pub fn holds(area: &Area, path: &str) -> bool {
     let included = (area.builtin && is_test_path(path))
         || area
             .include
@@ -341,7 +372,7 @@ pub fn lane_of_symbol_areas(areas: &[String]) -> &'static str {
 }
 
 /// `layerFiles`: the paths of a layer's files, by path.
-pub(crate) fn layer_files(db: &Connection, layer: &str) -> rusqlite::Result<Vec<String>> {
+pub fn layer_files(db: &Connection, layer: &str) -> rusqlite::Result<Vec<String>> {
     db.prepare_cached("SELECT path FROM files WHERE layer = ? ORDER BY path")?
         .query_map(params![layer], |row| row.get(0))?
         .collect()

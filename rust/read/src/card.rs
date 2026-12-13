@@ -1,7 +1,6 @@
 //! A symbol's card and the lookup that answers with cards: the twins of `symbolCard`,
 //! `lookupSymbol` and `callsTo` in src/lookups.ts, with the same SQL, row order and cuts. Each object
 //! is shaped as the TypeScript one, so a key TypeScript adds only when present is absent otherwise.
-use crate::CallCounts;
 use crate::areas::{self, Area};
 use crate::find::{
     FILE_KIND, SETTING_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row, symbol_rows_named,
@@ -10,6 +9,7 @@ use crate::js_order::{Either, Null};
 use crate::js_order::{JsRecord, to_js_in_order};
 use crate::js_text::{js_trim, locale_compare, utf16_compare};
 use crate::near;
+use crate::{CallCounts, counts_of};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::collections::{HashMap, HashSet};
@@ -755,16 +755,6 @@ fn call_counts(db: &Connection, id: i64) -> rusqlite::Result<CallCounts> {
         .query_map(params![id, id], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(counts_of(&rows))
-}
-
-/// `countsOf`: call counts from rows of a call state and its number of calls.
-fn counts_of(rows: &[(String, i64)]) -> CallCounts {
-    let n = |state: &str| rows.iter().find(|(s, _)| s == state).map_or(0, |(_, n)| *n);
-    CallCounts {
-        resolved: n("resolved"),
-        external: n("external"),
-        unresolved: n("unresolved"),
-    }
 }
 
 /// `callsNote`: one line for a symbol with unresolved calls.

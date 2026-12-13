@@ -6,7 +6,7 @@
 pub mod answer_cap;
 pub mod area_edges;
 pub mod area_list;
-mod areas;
+pub mod areas;
 mod card;
 pub mod concepts;
 pub mod dead_code;
@@ -18,7 +18,7 @@ mod impact;
 pub mod js_json;
 mod js_number;
 mod js_order;
-mod js_text;
+pub mod js_text;
 mod language_counts;
 mod layer;
 mod linguist;
@@ -45,7 +45,7 @@ pub use layer::{EXTRACTOR_VERSION, LayerInfo};
 pub use map::MapResult;
 pub use near::NearName;
 pub use scope::ScopeResult;
-pub use stats::CallCounts;
+pub use stats::{CallCounts, calls_of, counts_of};
 pub use unresolved::{UnresolvedCalls, UnresolvedOptions};
 
 use serde::Serialize;
