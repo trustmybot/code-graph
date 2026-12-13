@@ -70,6 +70,20 @@ Code that has not moved yet is called as a separate process that speaks JSON ove
 - **Moves to Rust:** the patterns our Python modules resolve, rebuilt on Pyrefly's answers: pytest fixtures, decorators, parametrize and construction.
 - **Ends when:** Python's pooled runtime recall is back to at least 82.5%, today's level with pyright.
 
+## The workspace today
+
+The Cargo workspace in `rust/` holds these crates. `bun run build:native` builds the addon and the binary, and `bun run test:rust` runs the crates' own tests.
+
+- **`core`**: the Node-API addon that `src/native/index.ts` loads. It is a thin layer over the other crates and keeps each `graph.db` open across calls.
+- **`read`**: the lookups that read `graph.db` and never write it, each answering as its TypeScript twin does. It has no Node-API, so the addon and the binary both use it.
+- **`extract`**: a file's path and text in, its `Extraction` out, one module per language: the settings formats, bash, SQL, Perl, Go, Java, Rust, C, C++, Python and TypeScript. SQL's tables come from the `sql-tables` crate in `src/languages/sql/parser`.
+- **`linguist`**: Linguist's languages and rules, read from the same data files in `src/linguist/data`, which are compiled into the crate.
+- **`build`**: the build's choice of files, the part of `planCommit` in `src/build.ts` that decides which files of a commit are read and as what.
+- **`resolve`**: name-based resolution, the twin of `src/resolve.ts` and `src/import-config.ts`.
+- **`cli`**: the standalone `code-graph` binary, at `rust/target/release/code-graph`. It runs the read commands and the MCP server over stdio with no Node or Bun. It hands the commands that build, `index` and `tools`, to `bun src/cli/main.ts`.
+
+**Still in TypeScript today:** everything the package runs. Its exports and the `code-graph` command it installs call no Rust: the addon's answers are checked against TypeScript's by the parity tests in `tests/unit/native`, but nothing in `src/` uses them yet. The build is TypeScript from end to end: reading the commit from git, extraction, resolution, the type-based tools (`src/tooling`), and writing the layer. So are areas and concepts (`src/knowledge`) and the audits. The Rust crates of step 2 cover parts of the build, but the build is not wired to them yet.
+
 ## Open questions
 
 - **Which process runs TypeScript resolution once Bun is no longer needed elsewhere:** Bun or Node.
