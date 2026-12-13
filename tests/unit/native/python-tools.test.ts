@@ -6,7 +6,9 @@
 // `__new__`, a dataclass); a decorator that keeps the signature; a call into the standard library,
 // into an installed package and into a missing one; a type error; an untyped receiver; a pytest
 // fixture, the documented gap; a run with no Pyrefly on the PATH; and the recall gate on the 11
-// Python runtime keys, which runs when the pinned repos and their runtime keys are present. Every
+// Python runtime keys, which runs when the pinned repos and their runtime keys are present, on the
+// Rust build (tests/benchmark/graph.ts), whose Python tool is Pyrefly. The calls Pyrefly is asked
+// about are read by the addon's own Python extraction, as the Rust build reads them. Every
 // answer is Pyrefly's own, run with a real `pyrefly`: these tests fail, never skip, without one.
 // Each test asserts its case is present.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
@@ -15,19 +17,15 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { isToolNode } from "../../../src/build.ts";
-import { extractFile, type SourceLanguage } from "../../../src/extract.ts";
-import type { LanguageTool, ToolAnswer, ToolCall, ToolNode } from "../../../src/languages/contract.ts";
-import { languageNamed } from "../../../src/languages/registry.ts";
-import { loadParsers, type Parsers } from "../../../src/loader.ts";
-import { nativeAddonPath } from "../../../src/native/index.ts";
-import type { CopyPlaces } from "../../../src/tooling/tool-copy.ts";
+import type { SourceLanguage, ToolAnswer, ToolCall, ToolNode } from "../../../src/languages/contract.ts";
+import type { CopyPlaces } from "../../../src/languages/tool-kit.ts";
+import { extractFileNative, nativeAddonPath } from "../../../src/native/index.ts";
 import { type PinnedRepo, pinnedRepo, PINNED_DATASETTE, PINNED_FLASK, PINNED_HTTPX, PINNED_REQUESTS, PINNED_RICH } from "../../lib/pinned-repo.ts";
 import { languageTexts, withGraph } from "../../benchmark/graph.ts";
 import { scoreRuntime } from "../../benchmark/python.ts";
 import { readRuntime } from "../../benchmark/python_runtime.ts";
 import { ensureNativeAddon, lines } from "./parity.ts";
-import { pyrefly, pyreflyLanguageTool } from "./pyrefly-tool.ts";
+import { pyrefly } from "./pyrefly-tool.ts";
 
 setDefaultTimeout(300_000);
 
@@ -47,11 +45,9 @@ const addon = (): PyreflyAddon => createRequire(import.meta.url)(nativeAddonPath
 /** Pyrefly, named as the addon names it. */
 const PYREFLY_TOOL = JSON.stringify({ tool: "Pyrefly" });
 
-let parsers: Parsers;
 let scratch: string;
-beforeAll(async () => {
+beforeAll(() => {
   ensureNativeAddon();
-  parsers = await loadParsers(["python"]);
   scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-native-pyrefly-")));
 });
 afterAll(() => {
@@ -62,7 +58,10 @@ type PythonInput = { files: [string, string][]; reads: Record<string, string>; n
 type Answer = { answers: ToolAnswer[]; readFrom: string[] };
 type Result = { answers: ToolAnswer[]; readFrom: string[]; input: PythonInput };
 
-/** What the build hands Pyrefly for the repo: each Python file's text, every file to read, the graph's nodes and calls (toolEdges in src/build.ts). */
+/** A node a language's tool may answer with (isToolNode of the deleted src/build.ts): no file, field, unnamed or unreachable symbol. */
+const isToolNode = (s: { kind: string; unnamed?: number; reach?: string }): boolean => s.kind !== "file" && s.kind !== "field" && s.unnamed !== 1 && s.reach !== "none";
+
+/** What the build hands Pyrefly for the repo: each Python file's text, every file to read, the graph's nodes and calls (tool_edges in rust/build). */
 function toolInput(repo: Record<string, string>): PythonInput {
   const nodes: ToolNode[] = [];
   const calls: ToolCall[] = [];
@@ -70,7 +69,7 @@ function toolInput(repo: Record<string, string>): PythonInput {
   for (const [file, text] of Object.entries(repo)) {
     if (!file.endsWith(".py")) continue;
     files.push([file, text]);
-    const { symbols, edges } = extractFile(parsers, file, "python", text);
+    const { symbols, edges } = extractFileNative("python", file, text);
     for (const s of symbols) if (isToolNode(s)) nodes.push({ path: file, name: s.qualified_name.slice(s.qualified_name.lastIndexOf(".") + 1), start: s.start_line, end: s.end_line });
     for (const e of edges) if (e.call === 1 && e.pos !== undefined) calls.push({ path: file, pos: e.pos, name: e.dst_name });
   }
@@ -294,28 +293,21 @@ const PYTHON_FILES: ReadonlySet<SourceLanguage> = new Set(["python"]);
 
 /** Each repo's pooled runtime score with Pyrefly's answers, or why it cannot be scored. */
 async function pyreflyRuntimeScores(): Promise<{ scores: { repo: string; n: number; of: number; right: number; contradicted: number }[]; missing: string[] }> {
-  const python = languageNamed("python")! as { tool?: LanguageTool };
-  const saved = python.tool;
-  python.tool = pyreflyLanguageTool();
   const scores: { repo: string; n: number; of: number; right: number; contradicted: number }[] = [];
   const missing: string[] = [];
-  try {
-    for (const repo of RUNTIME_REPOS) {
-      const at = pinnedRepo(repo);
-      if (!("folder" in at)) {
-        missing.push("skip" in at ? at.skip : at.error);
-        continue;
-      }
-      const runtime = readRuntime(repo.name, repo.commit);
-      if ("error" in runtime) {
-        missing.push(runtime.error);
-        continue;
-      }
-      const score = await withGraph(at.folder, repo.commit, { strategy: "type-based" }, (db) => scoreRuntime(db, runtime, languageTexts(at.folder, repo.commit, PYTHON_FILES)));
-      scores.push({ repo: repo.name, n: score.recall.n, of: score.recall.of, right: score.must.asJudged.right, contradicted: score.must.asJudged.contradicted });
+  for (const repo of RUNTIME_REPOS) {
+    const at = pinnedRepo(repo);
+    if (!("folder" in at)) {
+      missing.push("skip" in at ? at.skip : at.error);
+      continue;
     }
-  } finally {
-    python.tool = saved;
+    const runtime = readRuntime(repo.name, repo.commit);
+    if ("error" in runtime) {
+      missing.push(runtime.error);
+      continue;
+    }
+    const score = await withGraph(at.folder, repo.commit, { strategy: "type-based" }, (db) => scoreRuntime(db, runtime, languageTexts(at.folder, repo.commit, PYTHON_FILES)));
+    scores.push({ repo: repo.name, n: score.recall.n, of: score.recall.of, right: score.must.asJudged.right, contradicted: score.must.asJudged.contradicted });
   }
   return { scores, missing };
 }

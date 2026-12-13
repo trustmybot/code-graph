@@ -5,7 +5,7 @@
 // tests/fixtures/expected/unit/native/build-types.json; the places of this machine (the scratch
 // folder, the tools' paths and versions) are written as placeholders. Python is the one designed
 // difference: the Rust build asks Pyrefly, so the TypeScript build was frozen asking Pyrefly too,
-// through the addon's adapter (pyrefly-tool.ts). The build runs in a process of its own
+// through the addon's adapter. The build runs in a process of its own
 // (build-types-run.ts), whose environment the case sets: the adapters read the process's own.
 // The cases: a repo per language with its real tool (javac, Go's type checker, rust-analyzer,
 // clangd for C and for C++, Pyrefly, the TypeScript compiler), a repo mixing them, a second commit
