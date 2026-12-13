@@ -158,15 +158,10 @@ pub fn environment_of(root: &Path, search_path: &str) -> Environment {
 
 /// Whether the settings file Pyrefly reads at the repo's root names the environment.
 fn root_config_names_environment(root: &Path) -> bool {
-    for name in ["pyrefly.toml", "pyproject.toml"] {
-        if let Ok(text) = std::fs::read_to_string(root.join(name)) {
-            if name == "pyrefly.toml" || text.lines().any(|l| l.trim().starts_with("[tool.pyrefly"))
-            {
-                return config_names_environment(name, &text);
-            }
-        }
-    }
-    false
+    crate::pyrefly::config_of(root).is_some_and(|name| {
+        std::fs::read_to_string(root.join(name))
+            .is_ok_and(|text| config_names_environment(name, &text))
+    })
 }
 
 /// The folders at the top of the repo that hold `pyvenv.cfg`, by name, sorted.
