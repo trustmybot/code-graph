@@ -106,3 +106,24 @@ The Cargo workspace in `rust/` holds these crates. `bun run build:native` builds
 - **The benchmark and test scripts** (`tests/`, `scripts/`).
 
 The `code-graph` command is the Rust binary, run by a Node launcher (`bin/code-graph.js`).
+
+## A host compiled into one binary
+
+A host that ships as one binary made by `bun build --compile`, as tmb does, has no `node_modules` when it runs. Two things make the package work there.
+
+**The addon is embedded.** `src/native/index.ts` requires each platform package by its name written out (`require("@trustmybot/code-graph-darwin-arm64")` and one for each of the other five targets), as napi-rs's generated loader does. The bundler follows the require for the machine it compiles on and embeds that package's `.node` file. A repo checkout still loads its local build, `src/native/code-graph.<platform>-<arch>.node`, first. What the host must do: install `@trustmybot/code-graph` with its optional dependencies before it compiles, and compile on each target's own machine.
+
+**The TypeScript compiler's process is a file the host ships.** The process runs on Node or Bun as its own program, so it cannot run from inside the host's binary. The package looks for its script in the order the `code-graph` binary does (`src/native/typescript-process-path.ts`):
+
+1. the file `CODE_GRAPH_TYPESCRIPT_SCRIPT` names;
+2. `typescript-process.js` of this platform's package;
+3. `typescript-process.js` beside the running executable, which is the host's binary once compiled;
+4. `src/languages/typescript/process.ts` of a checkout.
+
+What the host must do for a type-based TypeScript layer:
+
+- ship `typescript-process.js` and the `*.wasm` files beside it, from the platform package (or from `bundleTypescriptProcess` in `scripts/build-package.ts`), in one folder;
+- put that folder's script beside its binary, or set `CODE_GRAPH_TYPESCRIPT_SCRIPT` to its path before it builds;
+- have `node` or `bun` on `PATH`, which runs the script.
+
+A host that supplies no script still builds: TypeScript and JavaScript keep their name-based edges, and the layer's note says the process script is not set. `tests/unit/native/compiled-host.test.ts` compiles such a host and runs it from a folder with no `node_modules`.
