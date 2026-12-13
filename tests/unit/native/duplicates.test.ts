@@ -1,26 +1,35 @@
 // duplicates from the Rust addon (docs/RUST_MIGRATION.md, "Step 1: the read side"): each listing is
-// exactly what duplicates in src/audits/duplicates.ts answers on the same graph.db and layer, through
-// expectNativeParity, on every option code_graph_duplicates takes: by, kind, min, area, skip_areas,
-// limit and offset, and each refusal. The graph is built by today's TypeScript indexer, areas written
-// with the TypeScript API. Each test also asserts the case it claims is in the answer, so no parity
+// exactly what duplicates in the deleted src/audits/duplicates.ts answered on the same graph.db and
+// layer, frozen in tests/fixtures/expected/unit/native/duplicates.json (tests/lib/frozen.ts), on every
+// option code_graph_duplicates takes: by, kind, min, area, skip_areas, limit and offset, and each
+// refusal. The graph is built and its areas written through the package's exports. Each test also asserts the case it claims is in the answer, so no parity
 // passes on an empty list. Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { Actor } from "../../../src/actor.ts";
-import { DUPLICATE_MEMBERS_MAX, type DuplicateGroup, duplicates, type DuplicatesOptions, type DuplicatesResult, DUPLICATES_LIMIT_MAX } from "../../../src/audits/duplicates.ts";
-import { runCli } from "../../../src/cli/run.ts";
-import { BASE_LAYER, graphDbPath, openGraphDb } from "../../../src/database/db.ts";
-import { upsertArea } from "../../../src/knowledge/index.ts";
+import {
+  type Actor,
+  BASE_LAYER,
+  DUPLICATE_MEMBERS_MAX,
+  type DuplicateGroup,
+  type DuplicatesOptions,
+  type DuplicatesResult,
+  DUPLICATES_LIMIT_MAX,
+  openGraphDb,
+  upsertArea,
+} from "../../../src/index.ts";
 import { duplicatesNative } from "../../../src/native/index.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
 import { gitRepo, RECORD_IGNORE } from "../../lib/project.ts";
-import { ensureNativeAddon, expectNativeParity } from "./parity.ts";
+import { indexNameBased } from "./name-based-graph.ts";
+import { ensureNativeAddon } from "./parity.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(60_000);
 
 const HUMAN: Actor = { kind: "human" };
+const frozen = frozenAnswers(import.meta.path);
 const lines = (...l: string[]) => [...l, ""].join("\n");
 const GUARD = "Record<string, unknown>";
 /** More copies than a group lists, so its members are capped and the rest counted. */
@@ -58,10 +67,7 @@ beforeAll(async () => {
   scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-native-duplicates-")));
   repo = path.join(scratch, "repo");
   const commit = gitRepo(repo, FILES);
-  const err: string[] = [];
-  expect(await runCli(["index", "--strategy", "name-based"], { out: () => {}, err: (t) => err.push(t), cwd: repo })).toBe(0);
-  expect(err.join("\n")).toBe("");
-  dbFile = graphDbPath(repo);
+  dbFile = await indexNameBased(repo, commit);
   const db = openGraphDb(repo);
   try {
     for (const area of [
@@ -82,17 +88,14 @@ afterAll(() => {
   if (scratch) rmSync(scratch, { recursive: true, force: true });
 });
 
-/** Asserts duplicatesNative deep-equals duplicates for `options`, and returns the answer. */
+/** The TypeScript twin's answer to `run` on the graph, read-only, while freezing. */
+
+/** Asserts duplicatesNative answers for `options` what duplicates answered, and returns the answer. */
 function duplicatesParity(options?: DuplicatesOptions): DuplicatesResult {
-  return expectNativeParity(
-    dbFile,
-    BASE_LAYER,
-    (graph, layer) => duplicatesNative(graph, layer, options),
-    (db, layer) => duplicates(db, layer, options),
-  );
+  return frozen.expect(`duplicates ${JSON.stringify(options ?? null)}`, duplicatesNative(dbFile, BASE_LAYER, options));
 }
 
-/** The message `run` throws, or none: a refusal compared through expectNativeParity. */
+/** The message `run` throws, or none: a refusal compared with the frozen one. */
 function refusal(run: () => unknown): string | null {
   try {
     run();
@@ -103,11 +106,9 @@ function refusal(run: () => unknown): string | null {
 }
 
 function refusalParity(options: DuplicatesOptions): string | null {
-  return expectNativeParity(
-    dbFile,
-    BASE_LAYER,
-    (graph, layer) => refusal(() => duplicatesNative(graph, layer, options)),
-    (db, layer) => refusal(() => duplicates(db, layer, options)),
+  return frozen.expect(
+    `refusal ${JSON.stringify(options)}`,
+    refusal(() => duplicatesNative(dbFile, BASE_LAYER, options)),
   );
 }
 

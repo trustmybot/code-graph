@@ -1,143 +1,128 @@
-// The parity of the name-based build in Rust with the TypeScript (docs/RUST_MIGRATION.md, "Step 2: the
-// build, by name"): `buildLayer` of src/build.ts and the addon's `buildLayerByName`, each building the
-// same commit into its own graph.db, leave the same sqlite_master rows, the same pragmas and the same
-// rows in every table, ordered by primary key with their rowids, the parse cache and the knowledge
-// re-check's marks among them; and both answer the same BuildStats. A time stamped at the build and
-// the id of the tests area the build makes differ by nature: each is checked to be one, then written
-// as a placeholder. The cases: the build tests' fixture repos, a repo of every supported language, a
-// repo with areas and concepts set before the build, a second commit built into the same graphs, a
-// commit built again (kept, then forced), a task layer, this repo at its HEAD, and the benchmark's
-// pinned repos when they are fetched. Runs against real git repositories.
+// The name-based build in Rust (docs/RUST_MIGRATION.md, "Step 2: the build, by name"): the addon's
+// `buildLayerByName` leaves the sqlite_master rows, the pragmas and the rows in every table, ordered by
+// primary key with their rowids, the parse cache and the knowledge re-check's marks among them, and
+// answers the BuildStats, that `buildLayer` of the deleted src/build.ts left and answered on the same
+// commit, frozen in tests/fixtures/expected/unit/native/build.json (tests/lib/frozen.ts). Commits are
+// made at a fixed date so their ids are the frozen ones. A time stamped at the build and an id made at
+// it differ by nature: each is written as a placeholder. The cases: the build tests' fixture repos, a
+// repo of every supported language, a repo with areas and concepts set before the build, a second
+// commit built into the same graph, a commit built again (kept, then forced), a task layer, this repo
+// at the commit the TypeScript was frozen at, and the benchmark's pinned repos when they are fetched,
+// whose tables are frozen as row counts and digests. Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { type BuildStats, buildLayer } from "../../../src/build.ts";
-import { BASE_LAYER, graphDbPath, openGraphDb, taskLayer } from "../../../src/database/index.ts";
-import { recheckAreas, TESTS_AREA, upsertArea, upsertConcept } from "../../../src/knowledge/index.ts";
+import { BASE_LAYER, type BuildStats, graphDbPath, openGraphDb, taskLayer, TESTS_AREA, upsertArea, upsertConcept } from "../../../src/index.ts";
 import { nativeAddonPath } from "../../../src/native/index.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
 import { git } from "../../lib/git.ts";
 import { PINNED_DATASETTE, PINNED_FLASK, PINNED_HONO, PINNED_HTTPX, PINNED_LEVELDB, PINNED_LIBUV, PINNED_REQUESTS, PINNED_RICH, PINNED_RIPGREP, pinnedRepo } from "../../lib/pinned-repo.ts";
 import { commitFiles, gitRepo, RECORD_IGNORE, writeFiles } from "../../lib/project.ts";
 import type { Actor } from "../../lib/workspace.ts";
+import { FROZEN_COMMIT, FROZEN_COMMIT_SKIP } from "./frozen-commit.ts";
 import { contentsOf, fileJournalMode, schemaOf } from "./graph-db.ts";
-import { ensureNativeAddon, expectSameAnswer, lines, ROOT } from "./parity.ts";
+import { ensureNativeAddon, lines, ROOT } from "./parity.ts";
 
 setDefaultTimeout(600_000);
 
+// Every commit at one date, so a fixture's commits have the ids its frozen answers name.
+process.env.GIT_AUTHOR_DATE = "2026-12-01T00:00:00Z";
+process.env.GIT_COMMITTER_DATE = "2026-12-01T00:00:00Z";
+
 type BuildAddon = {
   buildLayerByName(dbFile: string, repoDir: string, commit: string, layer: string, force?: boolean, program?: string): string;
+  recheckAreas(dbFile: string, commit: string, program?: string): void;
 };
 
 const addon = (): BuildAddon => createRequire(import.meta.url)(nativeAddonPath()) as BuildAddon;
+const frozen = frozenAnswers(import.meta.path);
 
 const PLANNER: Actor = { kind: "agent", role: "planner", host: "host-a" };
 const TASK_LAYER = taskLayer("01TASK");
-const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-const ULID = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
+const ISO = /'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z'/g;
+const ULID = /'[0-7][0-9A-HJKMNP-TV-Z]{25}'/g;
 
 let scratch: string;
 
-/** The two graphs of one case: the TypeScript build's and the Rust build's. */
+/** The graph of one case, and the TypeScript build's beside it while freezing. */
 type Graphs = { home: string; typeScript: string; native: string };
 
 let cases = 0;
 
-/** Two new graph files for a case, in a folder of their own outside every repo. */
+/** A new graph file for a case, in a folder of its own outside every repo. */
 function newGraphs(): Graphs {
   const home = path.join(scratch, `case-${++cases}`);
   mkdirSync(path.join(home, "rs"), { recursive: true });
-  return { home, typeScript: graphDbPath(home, null, "ts"), native: path.join(home, "rs", "graph.db") };
-}
-
-/** Builds `commit` of `repoDir` into `layer` of both graphs, and returns both answers. */
-async function buildBoth(graphs: Graphs, repoDir: string, commit: string, layer: string, force: boolean): Promise<{ typeScript: BuildStats; native: BuildStats }> {
-  const db = openGraphDb(graphs.home, null, { dataDir: "ts" });
-  let typeScript: BuildStats;
-  try {
-    typeScript = await buildLayer(db, repoDir, commit, layer, { force });
-  } finally {
-    db.close();
-  }
-  const native = JSON.parse(addon().buildLayerByName(graphs.native, repoDir, commit, layer, force)) as BuildStats;
-  return { typeScript, native };
+  return { home, typeScript: graphDbPath(home, null, "ts"), native: graphDbPath(home, null, "rs") };
 }
 
 /**
- * Every row of the graph as text, as contentsOf reads it, with each time the build stamps now and
- * the id and times of the tests area it makes written as placeholders, once each is checked to be one.
+ * Every row of the graph as text, as contentsOf reads it, with each time stamped and each id made at
+ * the build written as a placeholder.
  */
 function rowsOf(file: string): Record<string, string[]> {
-  const db = new Database(file, { readonly: true });
-  const stamped = new Map<string, string>();
-  try {
-    const mark = (value: unknown, form: RegExp, placeholder: string): void => {
-      if (value === null) return;
-      expect(String(value)).toMatch(form);
-      stamped.set(`'${String(value)}'`, `'<${placeholder}>'`);
-    };
-    for (const { built_at } of db.query("SELECT built_at FROM layers").all() as { built_at: string }[]) mark(built_at, ISO, "built_at");
-    for (const { checked_at } of db.query("SELECT checked_at FROM concepts").all() as { checked_at: string }[]) mark(checked_at, ISO, "checked_at");
-    for (const area of db.query("SELECT id, created_at, updated_at FROM areas WHERE builtin = 1").all() as { id: string; created_at: string; updated_at: string }[]) {
-      mark(area.id, ULID, "tests area id");
-      mark(area.created_at, ISO, "tests area created_at");
-      mark(area.updated_at, ISO, "tests area updated_at");
-    }
-  } finally {
-    db.close();
-  }
   const out: Record<string, string[]> = {};
   for (const [table, rows] of Object.entries(contentsOf(file))) {
-    out[table] = rows.map((row) => row.replace(/'[^']*'/g, (value) => stamped.get(value) ?? value));
+    out[table] = rows.map((row) => row.replace(ISO, "'<time>'").replace(ULID, "'<id>'"));
   }
   return out;
 }
 
-/** Asserts both graphs of the case hold the same schema, pragmas and rows; returns the rows. */
-function expectSameGraph(graphs: Graphs): Record<string, string[]> {
-  expect(schemaOf(graphs.native)).toEqual(schemaOf(graphs.typeScript));
-  expect(fileJournalMode(graphs.native)).toBe(fileJournalMode(graphs.typeScript));
-  const version = (file: string): number => {
-    const db = new Database(file, { readonly: true });
-    try {
-      return (db.query("PRAGMA user_version").get() as { user_version: number }).user_version;
-    } finally {
-      db.close();
-    }
-  };
-  expect(version(graphs.native)).toBe(version(graphs.typeScript));
-  const rows = rowsOf(graphs.typeScript);
-  const native = rowsOf(graphs.native);
-  expect(Object.keys(native)).toEqual(Object.keys(rows));
-  for (const table of Object.keys(rows)) expect({ table, rows: native[table] }).toEqual({ table, rows: rows[table] });
+/** The graph's schema, its journal mode and its schema version. */
+function schemaAndPragmas(file: string): unknown {
+  const db = new Database(file, { create: false });
+  let version: number;
+  try {
+    version = (db.query("PRAGMA user_version").get() as { user_version: number }).user_version;
+  } finally {
+    db.close();
+  }
+  return { schema: schemaOf(file), journalMode: fileJournalMode(file), userVersion: version };
+}
+
+/** A table's rows as their count and digest, for a graph too large to freeze. */
+const summary = (rows: string[]): { rows: number; sha256: string } => ({ rows: rows.length, sha256: createHash("sha256").update(rows.join("\n")).digest("hex") });
+
+/**
+ * Asserts the graph of the case holds the frozen schema and pragmas, one for every case, and the
+ * frozen rows of case `name`; returns the rows. With `summarized`, each table is frozen as its row count and digest.
+ */
+function expectFrozenGraph(name: string, graphs: Graphs, summarized: boolean): Record<string, string[]> {
+  frozen.expect("every graph's schema and pragmas", schemaAndPragmas(graphs.native));
+  const rows = rowsOf(graphs.native);
+  frozen.expect(`${name}: tables`, Object.keys(rows));
+  for (const table of Object.keys(rows)) {
+    const shown = (all: Record<string, string[]>) => (summarized ? summary(all[table] ?? []) : (all[table] ?? []));
+    frozen.expect(`${name}: rows of ${table}`, shown(rows));
+  }
   return rows;
 }
 
-/** Builds `commit` into `layer` of both graphs, asserts both answer and hold the same, and returns the answer and the rows. */
-async function expectSameBuild(graphs: Graphs, repoDir: string, commit: string, layer = BASE_LAYER, force = true): Promise<{ stats: BuildStats; rows: Record<string, string[]> }> {
-  const { typeScript, native } = await buildBoth(graphs, repoDir, commit, layer, force);
-  const stats = expectSameAnswer(native, typeScript);
-  return { stats, rows: expectSameGraph(graphs) };
+/** Builds `commit` into `layer` of the case's graph, asserts the build answers and holds what the TypeScript did for case `name`, and returns the answer and the rows. */
+async function expectFrozenBuild(
+  name: string,
+  graphs: Graphs,
+  repoDir: string,
+  commit: string,
+  layer = BASE_LAYER,
+  force = true,
+  summarized = false,
+): Promise<{ stats: BuildStats; rows: Record<string, string[]> }> {
+  const native = JSON.parse(addon().buildLayerByName(graphs.native, repoDir, commit, layer, force)) as BuildStats;
+  const stats = frozen.expect(`${name}: stats`, native);
+  return { stats, rows: expectFrozenGraph(name, graphs, summarized) };
 }
+
 
 /** One SQL query's rows on a graph, read-only. */
 function query<T>(file: string, sql: string, ...values: (string | number)[]): T[] {
   const db = new Database(file, { readonly: true });
   try {
     return db.query(sql).all(...values) as T[];
-  } finally {
-    db.close();
-  }
-}
-
-/** A copy of the graph at `from` at `to`, as the file holds it. */
-function copyGraph(from: string, to: string): void {
-  rmSync(to, { force: true });
-  const db = new Database(from, { readonly: true });
-  try {
-    db.run("VACUUM INTO ?", [to]);
   } finally {
     db.close();
   }
@@ -190,13 +175,13 @@ describe("the build tests' fixture repos", () => {
     const base = gitRepo(repo, ORCHARD);
     const task = commitFiles(repo, { "src/extra.ts": "/** Extra trays. */\nexport function extra() { return 1; }\n", "db/schema.sql": "CREATE TABLE trays (id INTEGER);\n" }, "second");
     const graphs = newGraphs();
-    const { stats, rows } = await expectSameBuild(graphs, repo, base);
+    const { stats, rows } = await expectFrozenBuild("orchard base", graphs, repo, base);
     expect(stats.parsed).toBeGreaterThan(0);
     expect(stats.notRead.languages.map((l) => l.name)).toContain("Ruby");
     expect(stats.notRead.leftOut.length).toBeGreaterThan(0);
     expect(rows.table_shapes!.length).toBeGreaterThan(0);
     expect(rows.dirs!.some((d) => d.includes("Sub folder notes."))).toBe(true);
-    const onTask = await expectSameBuild(graphs, repo, task, TASK_LAYER);
+    const onTask = await expectFrozenBuild("orchard task layer", graphs, repo, task, TASK_LAYER);
     expect(onTask.stats.layer).toBe(TASK_LAYER);
     expect(onTask.stats.reused).toBeGreaterThan(0);
     expect(onTask.rows.layers!.length).toBe(2);
@@ -209,7 +194,7 @@ describe("the build tests' fixture repos", () => {
       git(repo, "init", "-q", "-b", "main");
       cpSync(path.join(ROOT, "tests", "fixtures", fixture), repo, { recursive: true });
       const commit = commitFiles(repo, {});
-      const { stats } = await expectSameBuild(newGraphs(), repo, commit);
+      const { stats } = await expectFrozenBuild(`tests/fixtures/${fixture}`, newGraphs(), repo, commit);
       expect(stats.files).toBeGreaterThan(3);
       expect(stats.edges).toBeGreaterThan(0);
     });
@@ -286,7 +271,7 @@ describe("a repo of every supported language", () => {
   });
 
   test("its first commit builds the same graph, every language's module among them", async () => {
-    const { stats, rows } = await expectSameBuild(graphs, repo, first);
+    const { stats, rows } = await expectFrozenBuild("every language, first commit", graphs, repo, first);
     const langs = new Set(query<{ lang: string | null }>(graphs.native, "SELECT DISTINCT lang FROM files WHERE layer = ?", BASE_LAYER).map((r) => r.lang));
     for (const lang of ["typescript", "tsx", "javascript", "python", "go", "java", "c", "cpp", "rust", "bash", "perl", "sql"]) expect(langs).toContain(lang);
     const errors = query<{ path: string; parse_error: string }>(graphs.native, "SELECT path, parse_error FROM files WHERE parse_error IS NOT NULL ORDER BY path");
@@ -300,7 +285,7 @@ describe("a repo of every supported language", () => {
   test("a second commit that adds, changes, deletes and renames files builds the same graph into the same graphs", async () => {
     const changes = git(repo, "diff", "--name-status", "-M", first, second).split("\n").map((l) => l[0]);
     for (const kind of ["A", "M", "D", "R"]) expect(changes).toContain(kind);
-    const { stats } = await expectSameBuild(graphs, repo, second);
+    const { stats } = await expectFrozenBuild("every language, second commit", graphs, repo, second);
     expect(stats.commit).toBe(second);
     expect(stats.reused).toBeGreaterThan(0);
     expect(stats.parsed).toBeGreaterThan(0);
@@ -309,12 +294,44 @@ describe("a repo of every supported language", () => {
   });
 
   test("the same commit again is kept as built, and built anew when forced", async () => {
-    const kept = await expectSameBuild(graphs, repo, second, BASE_LAYER, false);
+    const kept = await expectFrozenBuild("every language, second commit kept", graphs, repo, second, BASE_LAYER, false);
     expect(kept.stats.parsed).toBe(0);
-    const forced = await expectSameBuild(graphs, repo, second, BASE_LAYER, true);
+    const forced = await expectFrozenBuild("every language, second commit forced", graphs, repo, second, BASE_LAYER, true);
     expect(forced.stats.reused).toBeGreaterThan(0);
   });
 });
+
+/**
+ * Builds `first` of `repo` into the graph `db` opens, then sets the areas and concepts on it and
+ * re-checks them, through the functions given, and closes it.
+ */
+async function setUpKnowledge(
+  db: Database,
+  repo: string,
+  first: string,
+  build: (db: Database) => Promise<void>,
+  setArea: typeof upsertArea,
+  setConcept: typeof upsertConcept,
+  recheck: (db: Database) => void,
+): Promise<void> {
+  try {
+    await build(db);
+    const area = (result: unknown): void => {
+      if (typeof result === "object" && result !== null && "reason" in result) throw new Error(String(result.reason));
+    };
+    area(setArea(db, PLANNER, { name: "core", purpose: "Prices.", include: ["src/core/**"], exclude: [], placements: [{ path: "src/core/tax.ts", qualifiedName: "tax" }] }, first));
+    area(setArea(db, PLANNER, { name: "billing", purpose: "Invoices.", include: ["src/billing/**"], exclude: [] }, first));
+    area(setArea(db, PLANNER, { name: "login", purpose: "Sign-in.", include: ["src/login/**"], exclude: [] }, first));
+    area(setArea(db, PLANNER, { name: TESTS_AREA, purpose: "Test code.", include: ["qa/**"], exclude: [] }, first));
+    const at = { repoDir: repo, commit: first };
+    setConcept(db, PLANNER, { name: "pricing", kind: "rule", body: "Prices are rounded.", anchors: [{ path: "src/core/price.ts", qualifiedName: "price" }], designPage: "README.md#prices" }, at);
+    setConcept(db, PLANNER, { name: "designed", kind: "flow", body: "Its page goes.", anchors: [{ path: "src/login/login.ts", qualifiedName: "login" }], designPage: "docs/design.md" }, at);
+    setConcept(db, PLANNER, { name: "taxing", kind: "rule", body: "Tax.", anchors: [{ path: "src/core/tax.ts", qualifiedName: "tax" }] }, at);
+    recheck(db);
+  } finally {
+    db.close();
+  }
+}
 
 describe("areas and concepts set before the build", () => {
   test("the re-check marks what the second commit moves, breaks and grows", async () => {
@@ -330,26 +347,17 @@ describe("areas and concepts set before the build", () => {
       "qa/smoke.ts": "export const smoke = 1;\n",
     });
     const graphs = newGraphs();
-    const db = openGraphDb(graphs.home, null, { dataDir: "ts" });
-    try {
-      await buildLayer(db, repo, first, BASE_LAYER, { force: true });
-      const area = (result: unknown): void => {
-        if (typeof result === "object" && result !== null && "reason" in result) throw new Error(String(result.reason));
-      };
-      area(upsertArea(db, PLANNER, { name: "core", purpose: "Prices.", include: ["src/core/**"], exclude: [], placements: [{ path: "src/core/tax.ts", qualifiedName: "tax" }] }, first));
-      area(upsertArea(db, PLANNER, { name: "billing", purpose: "Invoices.", include: ["src/billing/**"], exclude: [] }, first));
-      area(upsertArea(db, PLANNER, { name: "login", purpose: "Sign-in.", include: ["src/login/**"], exclude: [] }, first));
-      area(upsertArea(db, PLANNER, { name: TESTS_AREA, purpose: "Test code.", include: ["qa/**"], exclude: [] }, first));
-      const at = { repoDir: repo, commit: first };
-      upsertConcept(db, PLANNER, { name: "pricing", kind: "rule", body: "Prices are rounded.", anchors: [{ path: "src/core/price.ts", qualifiedName: "price" }], designPage: "README.md#prices" }, at);
-      upsertConcept(db, PLANNER, { name: "designed", kind: "flow", body: "Its page goes.", anchors: [{ path: "src/login/login.ts", qualifiedName: "login" }], designPage: "docs/design.md" }, at);
-      upsertConcept(db, PLANNER, { name: "taxing", kind: "rule", body: "Tax.", anchors: [{ path: "src/core/tax.ts", qualifiedName: "tax" }] }, at);
-      recheckAreas(db, first);
-    } finally {
-      db.close();
-    }
-    // The Rust build starts from a copy of the same graph, the TypeScript build's parse cache in it.
-    copyGraph(graphs.typeScript, graphs.native);
+    await setUpKnowledge(
+      openGraphDb(graphs.home, null, { dataDir: "rs" }),
+      repo,
+      first,
+      async () => {
+        addon().buildLayerByName(graphs.native, repo, first, BASE_LAYER, true);
+      },
+      upsertArea,
+      upsertConcept,
+      () => addon().recheckAreas(graphs.native, first),
+    );
     rmSync(path.join(repo, "src/billing"), { recursive: true });
     rmSync(path.join(repo, "docs"), { recursive: true });
     const second = commitFiles(
@@ -362,7 +370,7 @@ describe("areas and concepts set before the build", () => {
       },
       "move things",
     );
-    const { stats } = await expectSameBuild(graphs, repo, second, BASE_LAYER, false);
+    const { stats } = await expectFrozenBuild("areas and concepts, second commit", graphs, repo, second, BASE_LAYER, false);
     expect(stats.reused).toBeGreaterThan(0);
     const areas = query<{ name: string; status: string; checked_sha: string }>(graphs.native, "SELECT name, status, checked_sha FROM areas ORDER BY name");
     expect(areas.find((a) => a.name === "billing")?.status).toBe("broken");
@@ -380,9 +388,9 @@ describe("areas and concepts set before the build", () => {
 });
 
 describe("this repo", () => {
-  test("this repo at its HEAD builds the same graph", async () => {
-    const commit = git(ROOT, "rev-parse", "HEAD");
-    const { stats } = await expectSameBuild(newGraphs(), ROOT, commit);
+  if (FROZEN_COMMIT_SKIP) console.warn(`skipped: this repo's build in build.test.ts: ${FROZEN_COMMIT_SKIP}`);
+  test.skipIf(FROZEN_COMMIT_SKIP !== null)("this repo at the commit the TypeScript was frozen at builds the same graph", async () => {
+    const { stats } = await expectFrozenBuild("this repo", newGraphs(), ROOT, FROZEN_COMMIT, BASE_LAYER, true, true);
     expect(stats.files).toBeGreaterThan(500);
     expect(query(newestGraph(), "SELECT 1 FROM files WHERE path = 'rust/build/src/layer.rs'").length).toBe(1);
   });
@@ -398,7 +406,7 @@ describe("the benchmark's pinned repos", () => {
     test.skipIf("skip" in checkout)(`${pinned.name} at its pinned commit builds the same graph`, async () => {
       if ("error" in checkout) throw new Error(checkout.error);
       if (!("folder" in checkout)) return;
-      const { stats } = await expectSameBuild(newGraphs(), checkout.folder, pinned.commit);
+      const { stats } = await expectFrozenBuild(pinned.name, newGraphs(), checkout.folder, pinned.commit, BASE_LAYER, true, true);
       expect(stats.files).toBeGreaterThan(10);
       expect(stats.edges).toBeGreaterThan(0);
     });

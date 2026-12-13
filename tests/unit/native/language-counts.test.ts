@@ -1,6 +1,7 @@
 // The boundary between the halves (docs/RUST_MIGRATION.md, "Step 1: the read side"): the Rust
-// addon, loaded by Bun through src/native, answers languageCounts exactly as the TypeScript lookup
-// does on a graph today's code built, and reads graph.db without writing to it. The addon is
+// addon, loaded by Bun through src/native, answers languageCounts exactly as the deleted TypeScript lookup
+// did, its answers frozen in tests/fixtures/expected/unit/native/language-counts.json (tests/lib/frozen.ts),
+// and reads graph.db without writing to it. The addon is
 // built first when it is missing or older than its Rust sources (parity.ts).
 // Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
@@ -8,12 +9,12 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { BASE_LAYER } from "../../../src/database/db.ts";
-import { languageCounts } from "../../../src/knowledge/index.ts";
+import { BASE_LAYER } from "../../../src/index.ts";
 import { languageCountsNative } from "../../../src/native/index.ts";
 import { findCargo, nativeAddonIsStale } from "../../../scripts/build-native.ts";
 import { git } from "../../lib/git.ts";
-import { ensureNativeAddon, expectNativeParity } from "./parity.ts";
+import { ensureNativeAddon } from "./parity.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
 import { graphDbPath, indexProject, openProjectStore, writeSetting } from "../../lib/workspace.ts";
 import type { Actor, Store } from "../../lib/workspace.ts";
 
@@ -21,6 +22,7 @@ import type { Actor, Store } from "../../lib/workspace.ts";
 setDefaultTimeout(30_000);
 
 const HUMAN: Actor = { kind: "human" };
+const frozen = frozenAnswers(import.meta.path);
 
 let project: string;
 let store: Store;
@@ -76,15 +78,15 @@ function graphFiles(): Map<string, string> {
 }
 
 describe("languageCounts from the Rust addon", () => {
-  test("deep-equals the TypeScript lookup on the same graph.db and layer, a tie and a file with no language included", () => {
-    const expected = expectNativeParity(dbFile, BASE_LAYER, languageCountsNative, languageCounts);
+  test("answers what the TypeScript lookup answered on the same graph.db and layer, a tie and a file with no language included", () => {
+    const expected = frozen.expect("languageCounts of the base layer", languageCountsNative(dbFile, BASE_LAYER));
     // The fixture gives what the test is about: a tie between two languages, and files with none.
     expect(expected.filter((row) => row.files === 2).map((row) => row.language)).toEqual(["JSON", "Markdown"]);
     expect(expected.at(-1)).toEqual({ language: null, files: 1 });
   });
 
   test("an unknown layer has no counts, as in TypeScript", () => {
-    expect(expectNativeParity(dbFile, "no-such-layer", languageCountsNative, languageCounts)).toEqual([]);
+    expect(frozen.expect("languageCounts of an unknown layer", languageCountsNative(dbFile, "no-such-layer"))).toEqual([]);
   });
 
   test("reads graph.db without writing to it", () => {

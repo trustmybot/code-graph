@@ -4,13 +4,12 @@
 import { expect } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { openGraphFileReadOnly } from "../../../src/database/db.ts";
-import { extractFile } from "../../../src/extract.ts";
-import type { Extraction, SourceLanguage } from "../../../src/languages/contract.ts";
-import type { Parsers } from "../../../src/loader.ts";
 import { nativeAddonIsStale } from "../../../scripts/build-native.ts";
+import { asJson, FREEZING } from "../../lib/frozen.ts";
 
 /** This repo's root folder. */
 export const ROOT = path.resolve(import.meta.dir, "..", "..", "..");
@@ -63,20 +62,7 @@ export function expectTextParity<T>(answer: T, typeScript: (answer: T) => string
   return expected;
 }
 
-// The helpers of the build's parity tests (docs/RUST_MIGRATION.md, "Step 2: the build, by name"),
-// which read their cases from this repo's files and its unit tests' text.
-
-/** The TypeScript extraction of a file, as the build stores it (parseOne in src/build.ts); `parsers` is null for a language that needs none, such as SQL. */
-export function typeScriptExtraction(parsers: Parsers | null, language: SourceLanguage, file: string, text: string): Extraction {
-  const { symbols, edges, exports, statementsNotRead, shapes } = extractFile(parsers, file, language, text);
-  return {
-    symbols,
-    edges,
-    ...(exports && exports.length > 0 ? { exports } : {}),
-    ...(statementsNotRead ? { statementsNotRead } : {}),
-    ...(shapes && shapes.length > 0 ? { shapes } : {}),
-  };
-}
+// The helpers of the build's parity tests (docs/RUST_MIGRATION.md, "Step 2: the build, by name").
 
 /** A file's lines, each ended by a newline, as the language unit tests write their fixtures. */
 export const lines = (...l: string[]): string => `${l.join("\n")}\n`;
@@ -137,9 +123,35 @@ export function fixturesOf(testFile: string): string[] {
   return [...found];
 }
 
-/** The unit tests of a language, by the start of their file names. */
-export const unitTests = (prefix: string): string[] =>
-  readdirSync(path.join(ROOT, "tests", "unit"))
-    .filter((f) => (f === `${prefix}.test.ts` || f.startsWith(`${prefix}-`)) && f.endsWith(".test.ts"))
-    .map((f) => `tests/unit/${f}`)
-    .sort();
+// The cases the extraction parity tests read, saved with the TypeScript twins' answers before the
+// TypeScript was deleted (docs/RUST_MIGRATION.md, "Step 4: the rest, and the switch"): the fixtures
+// of the language unit tests and this repo's own files, which the delete removed or changes later.
+
+/** Where the saved case inputs live. */
+export const CORPUS_DIR = path.join(ROOT, "tests", "fixtures", "extraction");
+
+/**
+ * The case inputs saved as tests/fixtures/extraction/<name>.json. With CODE_GRAPH_FREEZE=1 and a
+ * `collect`, it gives them and they are written first; otherwise the saved ones are read.
+ */
+export function corpus<T>(name: string, collect?: () => T): T {
+  const file = path.join(CORPUS_DIR, `${name}.json`);
+  if (FREEZING && collect) {
+    const value = collect();
+    mkdirSync(CORPUS_DIR, { recursive: true });
+    writeFileSync(file, `${JSON.stringify(value, null, 1)}\n`);
+    return value;
+  }
+  if (!existsSync(file)) throw new Error(`no saved corpus ${file}`);
+  return JSON.parse(readFileSync(file, "utf8")) as T;
+}
+
+/** A short digest of an answer's JSON, key order included: what a bulk case freezes instead of the answer. */
+export function digestOf(answer: unknown): string {
+  return createHash("sha256").update(JSON.stringify(asJson(answer))).digest("hex").slice(0, 16);
+}
+
+/** What a bulk case freezes of an extraction: its digest and its counts, which name the size of a difference. */
+export function extractionSummary(extraction: { symbols: unknown[]; edges: unknown[] }): { digest: string; symbols: number; edges: number } {
+  return { digest: digestOf(extraction), symbols: extraction.symbols.length, edges: extraction.edges.length };
+}

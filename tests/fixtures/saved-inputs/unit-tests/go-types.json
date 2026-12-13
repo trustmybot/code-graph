@@ -1,0 +1,7 @@
+[
+ "module example.test/grove\n\ngo 1.22\n\nrequire example.test/faraway v1.0.0\n",
+ "package orchard\n\nimport \"strings\"\n\n// Fruit is what a tree bears.\ntype Fruit interface {\n\tRipen(days int) bool\n}\n\ntype Plum struct{ name string }\n\nfunc (p *Plum) Ripen(days int) bool { return days > len(p.name) }\n\ntype Kilos int\n\nfunc Gather(fs []Fruit) int {\n\tn := 0\n\tfor _, f := range fs {\n\t\tif f.Ripen(3) {\n\t\t\tn++\n\t\t}\n\t}\n\tp := &Plum{name: strings.ToUpper(\"x\")}\n\tp.Ripen(1)\n\tw := Kilos(n)\n\tpluck := func() int { return 1 }\n\tpluck()\n\treturn int(w) + crate()\n}\n",
+ "package orchard\n\nfunc crate() int { return slat(2) }\n\nfunc slat(n int) int { return n }\n\nfunc split() int { return slat(1, 2) }\n",
+ "//go:build ignore\n\npackage orchard\n\nfunc unused() int { return near() }\n\nfunc near() int { return 1 }\n",
+ "package easel\n\ntype Brush interface {\n\tBrush() string\n}\n\nfunc Stroke(b Brush) string { return b.Brush() }\n"
+]

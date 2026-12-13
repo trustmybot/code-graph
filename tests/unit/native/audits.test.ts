@@ -1,8 +1,9 @@
 // unresolvedCalls and deadCode from the Rust addon (docs/RUST_MIGRATION.md, "Step 1: the read
-// side"): each answers exactly what its twin in src/audits/ answers on the same graph.db and layer,
-// through expectNativeParity, on every option code_graph_unresolved and code_graph_dead take, and
-// refuses what they refuse in the same words. The graph is built by today's TypeScript indexer with
-// type-based resolution, so its unresolved calls state reasons and its member calls get may edges.
+// side"): each answers exactly what its twin in the deleted src/audits/ answered on the same graph.db
+// and layer, frozen in tests/fixtures/expected/unit/native/audits.json (tests/lib/frozen.ts), on every
+// option code_graph_unresolved and code_graph_dead take, and refuses what they refused in the same words.
+// The graph is built through the package's exports with type-based resolution, so its unresolved calls
+// state reasons and its member calls get may edges.
 // Each test also asserts the case it claims is in the answer, so no parity passes on an empty list.
 // Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
@@ -10,23 +11,33 @@ import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { deadCode, type DeadCodeAnswer, type DeadCodeRow } from "../../../src/audits/dead-code.ts";
-import { unresolvedCalls, type UnresolvedCalls, type UnresolvedNameGroup, type UnresolvedOptions, type UnresolvedReasonGroup } from "../../../src/audits/unresolved.ts";
-import { buildLayer, EXTRACTOR_VERSION } from "../../../src/build.ts";
-import { BASE_LAYER, openGraphDb } from "../../../src/database/db.ts";
-import { areaFilter, symbolAreaFilter, TESTS_AREA, upsertArea } from "../../../src/knowledge/index.ts";
-import type { AreaFilters } from "../../../src/lookups.ts";
+import {
+  BASE_LAYER,
+  buildLayer,
+  type DeadCodeAnswer,
+  type DeadCodeRow,
+  EXTRACTOR_VERSION,
+  openGraphDb,
+  TESTS_AREA,
+  type UnresolvedCalls,
+  type UnresolvedNameGroup,
+  type UnresolvedOptions,
+  type UnresolvedReasonGroup,
+  upsertArea,
+} from "../../../src/index.ts";
 import { type DeadCodeNativeOptions, deadCodeNative, unresolvedCallsNative } from "../../../src/native/index.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
 import { git } from "../../lib/git.ts";
 import { installPinnedTools } from "../../lib/pinned-tools.ts";
 import { graphDbPath, indexProject, openProjectStore, writeSetting } from "../../lib/workspace.ts";
 import type { Actor, Store } from "../../lib/workspace.ts";
-import { ensureNativeAddon, expectNativeParity } from "./parity.ts";
+import { ensureNativeAddon } from "./parity.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(60_000);
 
 const HUMAN: Actor = { kind: "human" };
+const frozen = frozenAnswers(import.meta.path);
 /** A second layer of the same commit, resolved by name. */
 const NAMED_LAYER = "named";
 const lines = (...l: string[]) => [...l, ""].join("\n");
@@ -184,12 +195,8 @@ afterAll(() => {
   if (scratch) rmSync(scratch, { recursive: true, force: true });
 });
 
-/** The filter of `area` and `skip` as src/mcp/tools.ts builds it for code_graph_dead: null unless both halves are asked. */
-function filterOf(db: Database, layer: string, area: string | undefined, skip: string[] | undefined): AreaFilters | null {
-  const pathFilter = areaFilter(db, layer, { area, skip });
-  const symbol = symbolAreaFilter(db, layer, { area, skip });
-  return pathFilter === null || symbol === null ? null : { path: pathFilter, symbol };
-}
+/** The filter of `area` and `skip` as src/mcp/tools.ts built it for code_graph_dead: null unless both halves are asked. */
+
 
 /** The message `run` throws, failing the test when it throws none. */
 function thrownMessage(run: () => unknown): string {
@@ -201,33 +208,28 @@ function thrownMessage(run: () => unknown): string {
   throw new Error("expected a throw");
 }
 
-function unresolvedParity(options?: UnresolvedOptions, file: string = dbFile): UnresolvedCalls {
-  return expectNativeParity(
-    file,
-    BASE_LAYER,
-    (graph, layer) => unresolvedCallsNative(graph, layer, options),
-    (db, layer) => unresolvedCalls(db, layer, options),
+function unresolvedParity(options?: UnresolvedOptions, layer: string = BASE_LAYER): UnresolvedCalls {
+  return frozen.expect(
+    `unresolvedCalls ${layer} ${JSON.stringify(options ?? null)}`,
+    unresolvedCallsNative(dbFile, layer, options),
   );
 }
 
-function deadParity(options: DeadCodeNativeOptions = {}, file: string = dbFile): DeadCodeAnswer {
-  const { area, skip, ...rest } = options;
-  return expectNativeParity(
-    file,
-    BASE_LAYER,
-    (graph, layer) => deadCodeNative(graph, layer, options),
-    (db, layer) => deadCode(db, layer, { ...rest, filter: filterOf(db, layer, area, skip) }),
+function deadParity(options: DeadCodeNativeOptions = {}, layer: string = BASE_LAYER): DeadCodeAnswer {
+  return frozen.expect(
+    `deadCode ${layer} ${JSON.stringify(options)}`,
+    deadCodeNative(dbFile, layer, options),
   );
 }
 
-/** Asserts both sides throw the same message for `run`, through expectNativeParity, and returns it. */
-function refusalParity(native: (file: string, layer: string) => unknown, typeScript: (db: Database, layer: string) => unknown, file: string = dbFile): string {
-  return expectNativeParity(
-    file,
-    BASE_LAYER,
-    (graph, layer) => thrownMessage(() => native(graph, layer)),
-    (db, layer) => thrownMessage(() => typeScript(db, layer)),
-  );
+/**
+ * Asserts the Rust side throws for `native` the message the TypeScript threw, case `name`, and returns
+ * it. The extractor versions in it are frozen as <older> and <now>, so a new extractor keeps the case.
+ */
+function refusalParity(name: string, file: string, native: (file: string, layer: string) => unknown): string {
+  const versions = (message: string) => message.replace(`(${EXTRACTOR_VERSION - 1}, now ${EXTRACTOR_VERSION})`, "(<older>, now <now>)");
+  frozen.expect(`refusal ${name}`, versions(thrownMessage(() => native(file, BASE_LAYER))));
+  return thrownMessage(() => native(file, BASE_LAYER));
 }
 
 const reasonGroups = (answer: UnresolvedCalls) => answer.groups as UnresolvedReasonGroup[];
@@ -262,12 +264,7 @@ describe("unresolvedCalls from the Rust addon", () => {
   test("the reason filter keeps one reason; not-stated keeps the calls whose language states none", () => {
     expect(reasonGroups(unresolvedParity({ reason: "indirect" })).map((g) => g.reason)).toEqual(["indirect"]);
     expect(unresolvedParity({ reason: "not-stated" }).totalCalls).toBe(0);
-    const named = expectNativeParity(
-      dbFile,
-      NAMED_LAYER,
-      (graph, layer) => unresolvedCallsNative(graph, layer, { reason: "not-stated", by: "name" }),
-      (db, layer) => unresolvedCalls(db, layer, { reason: "not-stated", by: "name" }),
-    );
+    const named = unresolvedParity({ reason: "not-stated", by: "name" }, NAMED_LAYER);
     expect(named.totalCalls).toBeGreaterThan(0);
     expect(nameGroups(named)[0]!.reasons).toEqual([{ reason: "not-stated", calls: nameGroups(named)[0]!.calls }]);
   });
@@ -306,15 +303,17 @@ describe("unresolvedCalls from the Rust addon", () => {
 
   test("an unknown reason and an unknown area are refused in the TypeScript's words, the reason first", () => {
     const reason = refusalParity(
+      "unresolvedCalls reason guess, area nowhere",
+      dbFile,
       (graph, layer) => unresolvedCallsNative(graph, layer, { reason: "guess", area: "nowhere" }),
-      (db, layer) => unresolvedCalls(db, layer, { reason: "guess", area: "nowhere" }),
     );
     expect(reason).toStartWith("no reason guess for an unresolved call; the reasons are indirect,");
     expect(reason).toEndWith(", not-stated");
     for (const options of [{ area: "nowhere" }, { skipAreas: ["web", "elsewhere"] }] as UnresolvedOptions[]) {
       const area = refusalParity(
+        `unresolvedCalls ${JSON.stringify(options)}`,
+        dbFile,
         (graph, layer) => unresolvedCallsNative(graph, layer, options),
-        (db, layer) => unresolvedCalls(db, layer, options),
       );
       expect(area).toStartWith("no area ");
     }
@@ -370,36 +369,32 @@ describe("deadCode from the Rust addon", () => {
   });
 
   test("the name-based layer answers alike", () => {
-    const answer = expectNativeParity(
-      dbFile,
-      NAMED_LAYER,
-      (graph, layer) => deadCodeNative(graph, layer),
-      (db, layer) => deadCode(db, layer),
-    );
+    const answer = deadParity({}, NAMED_LAYER);
     expect(answer.totals.unused).toBeGreaterThan(0);
   });
 
   test("an unknown area is refused in the words of UnknownAreaError, before an older extractor", () => {
     const area = refusalParity(
+      "deadCode area nowhere",
+      dbFile,
       (graph, layer) => deadCodeNative(graph, layer, { area: "nowhere" }),
-      (db, layer) => deadCode(db, layer, { filter: filterOf(db, layer, "nowhere", undefined) }),
     );
     expect(area).toStartWith("no area nowhere in the code graph; the areas are ");
     const older = olderCopy();
     expect(
       refusalParity(
-        (graph, layer) => deadCodeNative(graph, layer, { skip: ["nowhere"] }),
-        (db, layer) => deadCode(db, layer, { filter: filterOf(db, layer, undefined, ["nowhere"]) }),
+        "deadCode skip nowhere, older extractor",
         older,
+        (graph, layer) => deadCodeNative(graph, layer, { skip: ["nowhere"] }),
       ),
     ).toStartWith("no area nowhere");
   });
 
   test("a layer built by an older extractor is refused in the words of OlderExtractorError", () => {
     const message = refusalParity(
-      (graph, layer) => deadCodeNative(graph, layer),
-      (db, layer) => deadCode(db, layer),
+      "deadCode older extractor",
       olderCopy(),
+      (graph, layer) => deadCodeNative(graph, layer),
     );
     expect(message).toContain(`built by an older extractor (${EXTRACTOR_VERSION - 1}, now ${EXTRACTOR_VERSION})`);
   });

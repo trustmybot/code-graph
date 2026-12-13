@@ -1,17 +1,15 @@
 // The symbol, call and layer reads and the graph and layer helpers from the Rust addon
 // (docs/RUST_MIGRATION.md, "Step 4: the rest, and the switch"): each answers exactly what its
-// TypeScript twin answers, in value and in JSON text, on the parity tests' graphs. recordMiss writes
-// the row the TypeScript one writes, its time aside. Each case also asserts what it claims is in the
-// answer, so no parity passes on an empty list.
+// TypeScript twin in the deleted src/ answered, in value and in JSON text, on the parity tests' graphs.
+// recordMiss writes the row the TypeScript one wrote, its time aside. Those answers are frozen in
+// tests/fixtures/expected/unit/native/layer-reads.json (tests/lib/frozen.ts). Each case also asserts
+// what it claims is in the answer, so no case passes on an empty list.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { Actor } from "../../../src/actor.ts";
-import { unresolvedCallsOf } from "../../../src/build.ts";
-import { BASE_LAYER, featureLayer, graphDbPath, layerInformationalNoteParts, layerNoteParts, newerGraphRefusal, openGraphDb, taskLayer } from "../../../src/database/db.ts";
-import { callerFilesOf, recordMiss, type SymbolRow, symbolCard, symbolsInFile } from "../../../src/lookups.ts";
+import { type Actor, BASE_LAYER, graphDbPath, openGraphDb } from "../../../src/index.ts";
 import {
   callerFilesOfNative,
   featureLayerNative,
@@ -27,10 +25,10 @@ import {
   taskLayerNative,
   unresolvedCallsOfNative,
 } from "../../../src/native/index.ts";
-import { layerNotRead, notReadNote } from "../../../src/not-read.ts";
 import { makeRepos } from "./cli-binary.ts";
 import type { Repos } from "./cli-binary.ts";
-import { ensureNativeAddon, expectNativeParity, expectSameAnswer } from "./parity.ts";
+import { ensureNativeAddon } from "./parity.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(60_000);
@@ -48,6 +46,12 @@ beforeAll(async () => {
 
 afterAll(() => repos?.remove());
 
+const frozen = frozenAnswers(import.meta.path);
+
+
+/** A symbols row as symbolCardNative takes it (SymbolRow of the deleted src/lookups.ts). */
+type SymbolRow = Parameters<typeof symbolCardNative>[2];
+
 const SYMBOL_COLUMNS = "id, path, kind, qualified_name, name, signature, doc, start_line, end_line, exported";
 
 /** Every symbol row of the layer, the file nodes among them, in id order. */
@@ -63,15 +67,20 @@ function pick(db: Database, layer: string, names: string[], paths: string[] = []
 
 describe("unresolvedCallsOfNative is unresolvedCallsOf", () => {
   test("a layer with unresolved calls, and a layer the graph does not hold", () => {
-    expect(expectNativeParity(shop, BASE_LAYER, unresolvedCallsOfNative, unresolvedCallsOf).length).toBeGreaterThan(0);
-    expect(expectNativeParity(shop, "task:nope", unresolvedCallsOfNative, unresolvedCallsOf)).toEqual([]);
+    const base = unresolvedCallsOfNative(shop, BASE_LAYER);
+    frozen.expect("unresolvedCallsOf base", base);
+    expect(base.length).toBeGreaterThan(0);
+    const nope = unresolvedCallsOfNative(shop, "task:nope");
+    frozen.expect("unresolvedCallsOf task:nope", nope);
+    expect(nope).toEqual([]);
   });
 });
 
 describe("symbolsInFileNative is symbolsInFile", () => {
   for (const file of ["src/shop.ts", "src/many.ts", "tests/shop.test.ts", "scripts/tool.rb", "nowhere.ts"]) {
     test(file, () => {
-      const symbols = expectNativeParity(shop, BASE_LAYER, (f, l) => symbolsInFileNative(f, l, file), (db, l) => symbolsInFile(db, l, file));
+      const symbols = symbolsInFileNative(shop, BASE_LAYER, file);
+      frozen.expect(`symbolsInFile ${file}`, symbols);
       if (file.endsWith(".ts") && file !== "nowhere.ts") expect(symbols.length).toBeGreaterThan(0);
     });
   }
@@ -87,17 +96,11 @@ describe("callerFilesOfNative is callerFilesOf", () => {
   ];
   for (const c of cases) {
     test(c.name, () => {
-      const answer = expectNativeParity(
-        shop,
-        BASE_LAYER,
-        (file, layer) => {
-          const db = openGraphDb(repos.shop);
-          const ids = c.ids(db);
-          db.close();
-          return [...callerFilesOfNative(file, layer, ids, new Set(c.excluded))];
-        },
-        (db, layer) => [...callerFilesOf(db, layer, c.ids(db), new Set(c.excluded))],
-      );
+      const db = openGraphDb(repos.shop);
+      const ids = c.ids(db);
+      db.close();
+      const answer = [...callerFilesOfNative(shop, BASE_LAYER, ids, new Set(c.excluded))];
+      frozen.expect(`callerFilesOf ${c.name}`, answer);
       if (c.shows !== undefined) expect(JSON.stringify(answer)).toContain(c.shows);
     });
   }
@@ -109,14 +112,21 @@ describe("symbolCardNative is symbolCard", () => {
     const rows = rowsOf(db, BASE_LAYER);
     db.close();
     expect(rows.some((row) => row.kind === "file")).toBe(true);
-    for (const row of rows) expectNativeParity(shop, BASE_LAYER, (file, layer) => symbolCardNative(file, layer, row), (d, layer) => symbolCard(d, layer, row));
+    // The unused helpers of src/many.ts are frozen as one case, so the fixture stays small.
+    const many = rows.filter((row) => row.path === "src/many.ts" && row.kind !== "file");
+    expect(many.length).toBeGreaterThan(200);
+    frozen.expect("symbolCard of each function of src/many.ts", many.map((row) => symbolCardNative(shop, BASE_LAYER, row)));
+    for (const row of rows.filter((r) => !many.includes(r))) {
+      frozen.expect(`symbolCard ${row.path} ${row.kind} ${row.qualified_name} line ${row.start_line}`, symbolCardNative(shop, BASE_LAYER, row));
+    }
   });
 
   test("a card names its callers, areas and concepts", () => {
     const db = openGraphDb(repos.shop);
     const [total] = pick(db, BASE_LAYER, ["total"]);
     db.close();
-    const card = expectNativeParity(shop, BASE_LAYER, (file, layer) => symbolCardNative(file, layer, total!), (d, layer) => symbolCard(d, layer, total!));
+    const card = symbolCardNative(shop, BASE_LAYER, total!);
+    frozen.expect(`symbolCard ${total!.path} ${total!.kind} ${total!.qualified_name} line ${total!.start_line}`, card);
     expect(JSON.stringify(card)).toContain("checkout");
     expect(JSON.stringify(card)).toContain("billing");
   });
@@ -131,10 +141,12 @@ describe("layerNotReadNative and notReadNoteNative are layerNotRead and notReadN
   for (const [graph, layer] of [["shop", BASE_LAYER], ["plain", BASE_LAYER], ["shop", "task:nope"]] as const) {
     test(`${graph} ${layer}`, () => {
       const file = graph === "shop" ? shop : plain;
-      const notRead = expectNativeParity(file, layer, layerNotReadNative, layerNotRead);
+      const notRead = layerNotReadNative(file, layer);
+      frozen.expect(`layerNotRead ${graph} ${layer}`, notRead);
       if (layer === BASE_LAYER) expect(JSON.stringify(notRead)).toContain("Ruby");
       for (const asked of [undefined, "scripts/tool.rb", "src/shop.ts", "nowhere.rb"]) {
-        const note = expectNativeParity(file, layer, (f, l) => notReadNoteNative(f, l, asked), (db, l) => notReadNote(db, l, asked));
+        const note = notReadNoteNative(file, layer, asked);
+        frozen.expect(`notReadNote ${graph} ${layer} ${asked ?? "(no file)"}`, note);
         if (layer === BASE_LAYER && asked === "scripts/tool.rb") expect(JSON.stringify(note)).toContain("unreadFile");
       }
     });
@@ -146,30 +158,23 @@ describe("recordMissNative writes the row recordMiss writes", () => {
   test("each actor, with and without a detail", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "code-graph-record-miss-"));
     try {
-      // Two empty graphs, made by the TypeScript schema.
-      const ts = openGraphDb(path.join(dir, "ts"));
       openGraphDb(path.join(dir, "rust")).close();
-      const tsFile = graphDbPath(path.join(dir, "ts"));
       const rustFile = graphDbPath(path.join(dir, "rust"));
       const before = Date.now();
       for (const actor of ACTORS) {
-        recordMiss(ts, actor, "symbol", "nothing");
-        recordMiss(ts, actor, "find", "zzz", "no hit");
         recordMissNative(rustFile, actor, "symbol", "nothing");
         recordMissNative(rustFile, actor, "find", "zzz", "no hit");
       }
-      ts.close();
       const rows = (file: string) => {
         const db = new Database(file);
         const all = db.query("SELECT * FROM misses ORDER BY rowid").all() as Record<string, unknown>[];
         db.close();
         return all;
       };
-      const expected = rows(tsFile);
       const actual = rows(rustFile);
       expect(actual.length).toBe(4);
       const withoutTime = (all: Record<string, unknown>[]) => all.map(({ at, id, ...rest }) => rest);
-      expectSameAnswer(withoutTime(actual), withoutTime(expected));
+      frozen.expect("recordMiss rows, their time aside", withoutTime(actual));
       for (const row of actual) {
         const at = row.at as string;
         expect(at).toBe(new Date(at).toISOString());
@@ -186,9 +191,9 @@ describe("recordMissNative writes the row recordMiss writes", () => {
   });
 });
 
-describe("the graph and layer helpers answer as their TypeScript twins", () => {
+describe("the graph and layer helpers answer as their TypeScript twins did", () => {
   test("layerNoteParts", () => {
-    for (const column of [null, "", "one note", '["a","b"]', "[]", '["a",1]', "[not json", '{"a":1}']) expectSameAnswer(layerNotePartsNative(column), layerNoteParts(column));
+    for (const column of [null, "", "one note", '["a","b"]', "[]", '["a",1]', "[not json", '{"a":1}']) frozen.expect(`layerNoteParts ${JSON.stringify(column)}`, layerNotePartsNative(column));
     expect(layerNotePartsNative('["a","b"]')).toEqual(["a", "b"]);
   });
 
@@ -196,13 +201,13 @@ describe("the graph and layer helpers answer as their TypeScript twins", () => {
     const notes = [null, "", "strategy", '["s1","s2"]', '["s1","a1"]'];
     for (const strategy_note of notes) for (const actionable_note of [null, "a1", '["a1"]', '["s2"]']) {
       const layer = { strategy_note, actionable_note };
-      expectSameAnswer(layerInformationalNotePartsNative(layer), layerInformationalNoteParts(layer));
+      frozen.expect(`layerInformationalNoteParts ${JSON.stringify(layer)}`, layerInformationalNotePartsNative(layer));
     }
   });
 
   test("newerGraphRefusal", () => {
     for (const [file, version, program] of [["/a/graph.db", 7, undefined], ["g.db", 12, "tmb"], ["x", 1.5, undefined], ["x", -0, "p"]] as const) {
-      expectSameAnswer(newerGraphRefusalNative(file, version, program), newerGraphRefusal(file, version, program));
+      frozen.expect(`newerGraphRefusal ${JSON.stringify([file, Object.is(version, -0) ? "-0" : version, program ?? null])}`, newerGraphRefusalNative(file, version, program));
     }
   });
 
@@ -216,13 +221,13 @@ describe("the graph and layer helpers answer as their TypeScript twins", () => {
       ["/", "x", ".."],
       ["p//q", "../r", "."],
     ];
-    for (const [dir, repo, dataDir] of cases) expectSameAnswer(graphDbPathNative(dir, repo, dataDir), graphDbPath(dir, repo, dataDir));
+    for (const [dir, repo, dataDir] of cases) frozen.expect(`graphDbPath ${JSON.stringify([dir, repo, dataDir ?? null])}`, graphDbPathNative(dir, repo, dataDir));
   });
 
   test("taskLayer and featureLayer", () => {
     for (const id of ["01M9", "", "a:b"]) {
-      expectSameAnswer(taskLayerNative(id), taskLayer(id));
-      expectSameAnswer(featureLayerNative(id), featureLayer(id));
+      frozen.expect(`taskLayer ${JSON.stringify(id)}`, taskLayerNative(id));
+      frozen.expect(`featureLayer ${JSON.stringify(id)}`, featureLayerNative(id));
     }
   });
 });

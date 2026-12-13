@@ -1,28 +1,34 @@
-// The parity of the Rust build's file choice with the TypeScript (docs/RUST_MIGRATION.md, "Step 2: the
-// build, by name"): for a repo and a ref, `fileChoice` lists each file of the commit with the same
-// path, Linguist languages, reading module (or none, and why not) and vendored and generated marks
-// as `planCommit` in src/build.ts decides them, in value and in JSON text. Cases: this repo at HEAD;
+// The Rust build's file choice (docs/RUST_MIGRATION.md, "Step 2: the build, by name"): for a repo and
+// a ref, `fileChoice` lists each file of the commit with the path, Linguist languages, reading module
+// (or none, and why not) and vendored and generated marks `planCommit` in the deleted src/build.ts
+// decided. The TypeScript answers are frozen in tests/fixtures/expected/unit/native/file-choice.json
+// (tests/lib/frozen.ts). Cases: this repo at the commit the answers were frozen at and its parent;
 // temp repos for `.gitattributes` overrides, names with no extension, shebangs, links, submodules,
-// non-ASCII and spaced paths, large files, an empty repo and a bad ref; the cases of the Linguist
-// unit tests; every heuristic pattern of Linguist's data; and the language list and the modules the
-// choice rests on.
+// non-ASCII and spaced paths, large files, an empty repo and a bad ref; the string literals of the
+// deleted Linguist unit tests and every heuristic pattern of Linguist's data, both saved in
+// tests/fixtures/file-choice/linguist-cases.json; and the language list and the modules the choice
+// rests on.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { LANGUAGES } from "../../../src/languages/registry.ts";
-import { GitAttributes } from "../../../src/linguist/gitattributes.ts";
-import { fileLanguages } from "../../../src/languages/registry.ts";
-import { linguist, Linguist } from "../../../src/linguist/index.ts";
-import { type CommitChoice, type FileChoice, native, nativeFileChoice, typeScriptFileChoice } from "./file-choice.ts";
-import { ensureNativeAddon, expectSameAnswer } from "./parity.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
+import { type CommitChoice, type FileChoice, native, nativeFileChoice } from "./file-choice.ts";
+import { FROZEN_COMMIT, FROZEN_COMMIT_SKIP } from "./frozen-commit.ts";
+import { ensureNativeAddon, ROOT } from "./parity.ts";
 
 setDefaultTimeout(120_000);
 
-const ROOT = path.resolve(import.meta.dir, "..", "..", "..");
-const DATA = path.join(ROOT, "src", "linguist", "data");
-const LINGUIST_TESTS = path.join(ROOT, "tests", "unit", "linguist");
+// Fixed dates make the temp repos' commits the ones whose choice was frozen.
+process.env.GIT_AUTHOR_DATE = "2026-12-01T00:00:00Z";
+process.env.GIT_COMMITTER_DATE = "2026-12-01T00:00:00Z";
+
+const frozen = frozenAnswers(import.meta.path);
+
+/** The deleted Linguist unit tests' double-quoted string literals, as JavaScript read them, and each pattern of heuristics.yml by its YAML source. */
+const LINGUIST_CASES = JSON.parse(readFileSync(path.join(ROOT, "tests", "fixtures", "file-choice", "linguist-cases.json"), "utf8")) as { literals: string[]; patterns: string[] };
 
 let scratch = "";
 
@@ -66,23 +72,25 @@ function repo(files: Record<string, Content> | null): string {
   return dir;
 }
 
-/** Asserts the native choice is the TypeScript one, in value and JSON text, and returns it by path. */
-function expectSameChoice(dir: string, ref?: string): Map<string, FileChoice> {
-  const answer = expectSameAnswer<CommitChoice>(nativeFileChoice(dir, ref), typeScriptFileChoice(dir, ref));
+/** Asserts the native choice is the frozen TypeScript one under `name`, and returns it by path. */
+function expectSameChoice(name: string, dir: string, ref?: string): Map<string, FileChoice> {
+  const answer = nativeFileChoice(dir, ref);
+  frozen.expect(name, answer);
   return new Map(answer.files.map((f) => [f.path, f]));
 }
 
 describe("a commit's files are chosen as the TypeScript chooses them", () => {
-  test("this repo at HEAD", () => {
-    const files = expectSameChoice(ROOT);
+  if (FROZEN_COMMIT_SKIP) console.warn(`skipped: this repo's file choice in file-choice.test.ts: ${FROZEN_COMMIT_SKIP}`);
+  test.skipIf(FROZEN_COMMIT_SKIP !== null)("this repo at the frozen commit", () => {
+    const files = expectSameChoice("this repo at the frozen commit", ROOT, FROZEN_COMMIT);
     expect(files.get("src/build.ts")?.module).toBe("typescript");
     expect(files.get("rust/build/src/lib.rs")?.module).toBe("rust");
     expect(files.get("bun.lock")?.leftOut).toBe("lockfiles");
     expect([...files.values()].some((f) => f.reason === "not code")).toBe(true);
   });
 
-  test("this repo at an earlier commit, named by a ref", () => {
-    const files = expectSameChoice(ROOT, "HEAD~1");
+  test.skipIf(FROZEN_COMMIT_SKIP !== null)("this repo at an earlier commit, named by a ref", () => {
+    const files = expectSameChoice("this repo at the frozen commit's parent", ROOT, `${FROZEN_COMMIT}~1`);
     expect(files.size).toBeGreaterThan(0);
   });
 
@@ -103,7 +111,7 @@ describe("a commit's files are chosen as the TypeScript chooses them", () => {
       "src/strings.ts": `const nodes: Array${"<"}TS.Node> = [];\n`,
       "app/main.py": "def run_app():\n    return 4\n",
     });
-    const files = expectSameChoice(dir);
+    const files = expectSameChoice(".gitattributes overrides", dir);
     expect(files.get("views/page.tpl")).toMatchObject({ languages: ["Python"], module: "python" });
     expect(files.get("third_party/zlib/inflate.py")).toMatchObject({ leftOut: "linguist-vendored", vendored: true });
     expect(files.get("dist/bundle.py")).toMatchObject({ module: "python", vendored: false, leftOut: null });
@@ -143,7 +151,7 @@ describe("a commit's files are chosen as the TypeScript chooses them", () => {
       "styles/site.scss": "a { b: c }\n",
       "out/app.js.map": "{}\n",
     });
-    const files = expectSameChoice(dir);
+    const files = expectSameChoice("names with no extension, shebangs, links and submodules", dir);
     expect(files.get("Makefile")?.languages).toEqual(["Makefile"]);
     expect(files.get("bin/deploy")?.module).toBe("bash");
     expect(files.get("bin/serve")).toMatchObject({ languages: ["JavaScript", "TypeScript"], module: null, reason: "language not read: one of JavaScript, TypeScript" });
@@ -175,7 +183,7 @@ describe("a commit's files are chosen as the TypeScript chooses them", () => {
       "big/table.py": `T = [\n${"  1,\n".repeat(250_000)}]\n`,
       "big/head.h": `@interface Gauge : NSObject\n@end\n${"// pad\n".repeat(200_000)}`,
     });
-    const files = expectSameChoice(dir);
+    const files = expectSameChoice("non-ASCII, spaced and odd paths, malformed UTF-8 and large files", dir);
     expect(files.get("src/héllo wörld.py")?.module).toBe("python");
     expect(files.get("a b/c d.rs")?.module).toBe("rust");
     expect(files.get("emoji/🚀.ts")?.module).toBe("typescript");
@@ -187,8 +195,8 @@ describe("a commit's files are chosen as the TypeScript chooses them", () => {
 
   test("an empty repo has no files, and a ref that names no commit is refused alike", () => {
     const empty = repo(null);
-    expect(expectSameChoice(empty).size).toBe(0);
-    expect(typeScriptFileChoice(empty).commit).toBeNull();
+    expect(expectSameChoice("an empty repo", empty).size).toBe(0);
+    expect(nativeFileChoice(empty).commit).toBeNull();
     const refusal = (run: () => unknown): string => {
       try {
         run();
@@ -202,31 +210,15 @@ describe("a commit's files are chosen as the TypeScript chooses them", () => {
       [ROOT, "no-such-ref-anywhere"],
       [ROOT, "0000000000000000000000000000000000000000"],
     ] as const) {
-      const expected = refusal(() => typeScriptFileChoice(dir, ref));
-      expect(expected).toBe(`${ref} names no commit in ${dir}`);
-      expect(refusal(() => nativeFileChoice(dir, ref))).toBe(expected);
+      const said = refusal(() => nativeFileChoice(dir, ref)).replaceAll(dir, "<repo>");
+      frozen.expect(`the refusal of ref ${ref} in ${dir === ROOT ? "this repo" : "an empty repo"}`, said);
+      expect(said).toBe(`${ref} names no commit in <repo>`);
     }
   });
 });
 
-/** Every double-quoted string literal of the Linguist unit tests, as JavaScript reads it. */
-function linguistTestLiterals(): string[] {
-  const out = new Set<string>();
-  for (const file of readdirSync(LINGUIST_TESTS).filter((f) => f.endsWith(".test.ts"))) {
-    const source = readFileSync(path.join(LINGUIST_TESTS, file), "utf8");
-    for (const [literal] of source.matchAll(/"(?:[^"\\\n]|\\.)*"/g)) {
-      try {
-        out.add(JSON.parse(literal) as string);
-      } catch {
-        // A literal JSON reads otherwise is left out.
-      }
-    }
-  }
-  return [...out];
-}
-
 describe("the Linguist unit tests' cases", () => {
-  const literals = linguistTestLiterals();
+  const literals = LINGUIST_CASES.literals;
   const paths = literals.filter((s) => /^[^\s"]+$/.test(s) && /[./]/.test(s) && !s.startsWith("#") && s.length < 120);
   const texts = ["", ...literals];
 
@@ -235,8 +227,8 @@ describe("the Linguist unit tests' cases", () => {
       expect(paths).toContain(known);
     }
     const files: [string, string | null][] = paths.flatMap((p) => [[p, null] as [string, string | null], ...texts.map((t): [string, string | null] => [p, t])]);
-    const expected = files.map(([file, text]) => fileLanguages(file, text === null ? null : () => text));
-    expectSameAnswer(JSON.parse(native().fileLanguages(files, [])), expected);
+    const answer = JSON.parse(native().fileLanguages(files, []));
+    frozen.expect("the Linguist unit tests' paths with each text: languages", answer);
   });
 
   test(".gitattributes files: their attributes and the languages they name", () => {
@@ -264,29 +256,25 @@ describe("the Linguist unit tests' cases", () => {
       "src/typed.ts", "src/strings.ts", "neg", "q.x", "a/b/q.x", "x/deep/y.c", "deep/z.c", "rooted.c", "a/rooted.c", "sp ace", "a.md", "c.md",
       "axb", "a/b/local.c", "local.c", "folder/a.c", "t.y", "a/b/c/t.y",
     ];
-    for (const set of sets) {
-      const attributes = new GitAttributes(new Map(set));
-      expectSameAnswer(JSON.parse(native().linguistAttributes(set, paths)), paths.map((p) => attributes.of(p)));
+    sets.forEach((set, i) => {
+      frozen.expect(`.gitattributes set ${i}: attributes`, JSON.parse(native().linguistAttributes(set, paths)));
       const files = paths.map((p): [string, string | null] => [p, "int main(void) { return 0; }\n"]);
-      expectSameAnswer(
-        JSON.parse(native().fileLanguages(files, set)),
-        files.map(([p, t]) => fileLanguages(p, () => t!, attributes.of(p))),
-      );
-    }
+      frozen.expect(`.gitattributes set ${i}: languages`, JSON.parse(native().fileLanguages(files, set)));
+    });
   });
 });
 
 describe("what the choice rests on", () => {
   test("Linguist's language list, read from the same data files", () => {
-    const expected = [...linguist().languages.values()];
-    expect(expected.length).toBeGreaterThan(500);
-    expectSameAnswer(JSON.parse(native().linguistLanguages()), expected);
+    const answer = JSON.parse(native().linguistLanguages()) as unknown[];
+    expect(answer.length).toBeGreaterThan(500);
+    frozen.expect("Linguist's language list", answer);
   });
 
   test("the language modules, by the fields that choose their files", () => {
-    const expected = LANGUAGES.map((l) => ({ name: l.name, linguist: l.linguist, endings: l.endings, ...(l.dialects ? { dialects: l.dialects } : {}) }));
-    expect(expected.some((m) => m.dialects !== undefined)).toBe(true);
-    expectSameAnswer(JSON.parse(native().languageModules()), expected);
+    const answer = JSON.parse(native().languageModules()) as { dialects?: unknown }[];
+    expect(answer.some((m) => m.dialects !== undefined)).toBe(true);
+    frozen.expect("the language modules", answer);
   });
 
   test("a data file that cannot be read is refused in the same words, past the YAML parser's own", () => {
@@ -297,44 +285,17 @@ describe("what the choice rests on", () => {
       ["Gauge:\n  type: data\n", "{}\n", "{}\n"],
       ["Gauge:\n  type: data\n", "disambiguations:\n- extensions: ['.g']\n  rules:\n  - language: Gauge\n    named_pattern: nope\n", "{}\n"],
     ];
-    for (const [languages, heuristics, generic] of cases) {
-      let expected = "";
-      try {
-        new Linguist({ languages, heuristics, generic });
-      } catch (error) {
-        expected = (error as Error).message;
-      }
+    cases.forEach(([languages, heuristics, generic], i) => {
+      const expected = frozen.value<string>(`the TypeScript's refusal of data files case ${i}`);
       expect(expected).toContain("could not be read");
       // Each YAML parser words its own syntax errors; what code-graph says of the file is the same.
       const said = expected.startsWith("Linguist's languages.yml could not be read: YAML Parse error") ? "Linguist's languages.yml could not be read: " : expected;
       expect(() => native().detectWith(languages, heuristics, generic, "a.g", [""])).toThrow(said);
-    }
+    });
   });
 });
 
-/** Each pattern of heuristics.yml, by its YAML source: rules' patterns, negative patterns and named patterns. */
-function heuristicPatterns(): string[] {
-  const text = readFileSync(path.join(DATA, "heuristics.yml"), "utf8");
-  const yaml = Bun.YAML.parse(text) as {
-    disambiguations: { rules: Record<string, unknown>[] }[];
-    named_patterns?: Record<string, string | string[]>;
-  };
-  const out: string[] = [];
-  const add = (value: unknown) => {
-    if (typeof value === "string") out.push(value);
-    else if (Array.isArray(value)) for (const v of value) add(v);
-  };
-  const walk = (rule: Record<string, unknown>) => {
-    add(rule.pattern);
-    add(rule.negative_pattern);
-    if (Array.isArray(rule.and)) for (const part of rule.and) walk(part as Record<string, unknown>);
-  };
-  for (const entry of yaml.disambiguations) for (const rule of entry.rules) walk(rule);
-  for (const value of Object.values(yaml.named_patterns ?? {})) add(value);
-  return [...new Set(out)];
-}
-
-/** Texts that make the patterns match: each pattern's own words, the unit tests' texts, and this repo's files. */
+/** Texts that make the patterns match: each pattern's own words and the Linguist unit tests' texts. */
 function probeTexts(patterns: string[]): string[] {
   const texts = new Set<string>(["", "\n", " ", "x", "\r\n", " ", "é", "😀"]);
   for (const p of patterns) {
@@ -343,17 +304,22 @@ function probeTexts(patterns: string[]): string[] {
     texts.add(words.replace(/\s+/g, " ").trim());
     texts.add(`x\n${words.replace(/ +/g, "")}\n`);
   }
-  for (const literal of linguistTestLiterals()) texts.add(literal);
-  const ls = spawnSync("git", ["ls-files"], { cwd: ROOT, encoding: "utf8" }).stdout.split("\n");
-  for (const file of ls.filter((f) => /\.(ts|rs|md|yml|json|sql|py|sh|c|h|pl|go|java)$/.test(f)).slice(0, 120)) {
-    texts.add(readFileSync(path.join(ROOT, file), "utf8").slice(0, 4000));
-  }
+  for (const literal of LINGUIST_CASES.literals) texts.add(literal);
   return [...texts];
+}
+
+/** A pattern's answers over the probe texts: how many name Alpha alone, how many both, and their digest. */
+function summaryOf(answers: string[][]): { alpha: number; both: number; sha256: string } {
+  return {
+    alpha: answers.filter((l) => l.length === 1 && l[0] === "Alpha").length,
+    both: answers.filter((l) => l.length === 2).length,
+    sha256: createHash("sha256").update(JSON.stringify(answers)).digest("hex").slice(0, 16),
+  };
 }
 
 describe("every heuristic pattern answers as JavaScript evaluates it", () => {
   test("each pattern, matched against each probe text, through a disambiguation of its own", () => {
-    const patterns = heuristicPatterns();
+    const patterns = LINGUIST_CASES.patterns;
     expect(patterns.length).toBeGreaterThan(300);
     const texts = probeTexts(patterns);
     const languages = 'Alpha:\n  type: programming\n  extensions: [".zq"]\nBeta:\n  type: programming\n  extensions: [".zq"]\n';
@@ -362,9 +328,10 @@ describe("every heuristic pattern answers as JavaScript evaluates it", () => {
     let refused = 0;
     for (const pattern of patterns) {
       const heuristics = `disambiguations:\n- extensions: ['.zq']\n  rules:\n  - language: Alpha\n    pattern: ${JSON.stringify(pattern)}\n  - language: Beta\n`;
-      const table = new Linguist({ languages, heuristics, generic });
-      const expected = texts.map((text) => table.detect("probe.zq", () => text).languages);
-      expectSameAnswer(JSON.parse(native().detectWith(languages, heuristics, generic, "probe.zq", texts)), expected);
+      const answer = JSON.parse(native().detectWith(languages, heuristics, generic, "probe.zq", texts)) as string[][];
+      // Each pattern's answers are frozen as a count and a digest, to keep the file small.
+      frozen.expect(`heuristic pattern ${JSON.stringify(pattern)}`, summaryOf(answer));
+      const expected = answer;
       if (expected.some((l) => l.length === 1 && l[0] === "Alpha")) matched++;
       if (expected[0]!.length === 2) refused++;
     }

@@ -1,27 +1,25 @@
-// The parity of the type-based build in Rust with the TypeScript (docs/RUST_MIGRATION.md, "Step 3:
-// the build, by type"): `buildLayer` of src/build.ts with the type-based strategy and the addon's
-// `buildLayer` with the same, each building the same commit into its own graph.db with the same
-// places, leave the same sqlite_master rows, the same pragmas and the same rows in every table, and
-// answer the same BuildStats. Python is the one designed difference: the Rust build asks Pyrefly, so
-// the TypeScript build it is compared with asks Pyrefly too, through the addon's adapter
-// (pyrefly-tool.ts). TypeScript and JavaScript have no tool in the Rust build yet (their JS-process
-// adapter has not landed), so no case holds them. Both builds run in a process of their own
+// The type-based build in Rust (docs/RUST_MIGRATION.md, "Step 3: the build, by type"): the addon's
+// `buildLayer` with the type-based strategy builds each case's commit into its graph.db, and its
+// sqlite_master rows, pragmas, rows in every table and BuildStats answer are frozen from the deleted
+// TypeScript `buildLayer` of src/build.ts, as it built the same commit with the same places, in
+// tests/fixtures/expected/unit/native/build-types.json; the places of this machine (the scratch
+// folder, the tools' paths and versions) are written as placeholders. Python is the one designed
+// difference: the Rust build asks Pyrefly, so the TypeScript build was frozen asking Pyrefly too,
+// through the addon's adapter (pyrefly-tool.ts). The build runs in a process of its own
 // (build-types-run.ts), whose environment the case sets: the adapters read the process's own.
 // The cases: a repo per language with its real tool (javac, Go's type checker, rust-analyzer,
-// clangd for C and for C++, Pyrefly), a repo mixing them, a second commit built on the first, a
-// run with every tool missing, a run with tools off by setting, and the benchmark's pinned repos
-// when they are fetched, with Python's recall gate on the Rust graph. A static language is never
-// tested without its compiler: a missing tool fails the test. Each test asserts its case is present.
+// clangd for C and for C++, Pyrefly, the TypeScript compiler), a repo mixing them, a second commit
+// built on the first, a run with every tool missing, a run with tools off by setting, and the
+// benchmark's pinned repos when they are fetched, their answers' counts and each table's row count
+// frozen, with Python's recall gate on the Rust graph. A static language is never tested without its
+// compiler: a missing tool fails the test. Each test asserts its case is present.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { type BuildStats, NAME_BASED_FALLBACK } from "../../../src/build.ts";
-import { BASE_LAYER, graphDbPath, layerNoteParts } from "../../../src/database/index.ts";
-import type { SourceLanguage } from "../../../src/extract.ts";
-import type { CopyPlaces } from "../../../src/tooling/tool-copy.ts";
+import { BASE_LAYER, type BuildStats, type CopyPlaces, layerNoteParts } from "../../../src/index.ts";
 import { languageTexts } from "../../benchmark/graph.ts";
 import { scoreRuntime } from "../../benchmark/python.ts";
 import { readRuntime } from "../../benchmark/python_runtime.ts";
@@ -32,10 +30,17 @@ import { dependencyFolder } from "../../lib/pinned-tools.ts";
 import { commitFiles, gitRepo, RECORD_IGNORE } from "../../lib/project.ts";
 import type { BuildRun } from "./build-types-run.ts";
 import { contentsOf, fileJournalMode, schemaOf } from "./graph-db.ts";
-import { ensureNativeAddon, expectSameAnswer, lines } from "./parity.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
+import { ensureNativeAddon, lines } from "./parity.ts";
 import { pyrefly } from "./pyrefly-tool.ts";
+import { scrubbed } from "./saved-inputs.ts";
 
 setDefaultTimeout(600_000);
+
+/** What the build's note says of a language resolved by name though type-based was asked for (NAME_BASED_FALLBACK of the deleted src/build.ts). */
+const NAME_BASED_FALLBACK = ", so name-based resolution";
+
+const frozen = frozenAnswers(import.meta.path);
 
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const ULID = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
@@ -104,20 +109,69 @@ afterAll(() => {
   rmSync(scratch, { recursive: true, force: true });
 });
 
-type Graphs = { home: string; typeScript: string; native: string };
+type Graphs = { native: string };
 
 function newGraphs(): Graphs {
   const home = path.join(scratch, `case-${++cases}`);
-  mkdirSync(path.join(home, "rs"), { recursive: true });
-  return { home, typeScript: graphDbPath(home, null, "ts"), native: path.join(home, "rs", "graph.db") };
+  mkdirSync(home, { recursive: true });
+  return { native: path.join(home, "graph.db") };
 }
 
 /** The machine's places of a case: the real tools' folders, and the shared state folder. */
 const places = (): CopyPlaces => ({ searchPath, stateDir });
 
-type Built = { typeScript: BuildStats | null; native: BuildStats };
+type Built = { native: BuildStats };
 
-/** Runs both builds in a process of their own, its environment the test's with `env` over it. */
+/** This machine's places, each written as its placeholder in the frozen answers: the scratch folder, the real tools, Cargo's home, the compiler's copy, Bun's folder and the home folder. */
+function machine(): Record<string, string> {
+  return {
+    scratch,
+    ...Object.fromEntries(Object.entries(TOOLS).map(([name, program]) => [name, program])),
+    pyrefly: pyrefly(),
+    "cargo home": cargoHome,
+    compiler: COMPILER,
+    bun: process.execPath,
+    home: homedir(),
+  };
+}
+
+/**
+ * A layer's built_with record (as JSON text, alone or in a row) with what differs by machine written
+ * as placeholders: each tool's own words of its version (`tool`), the digest of what its answers rest
+ * on (`packages`), Go's helper's key and the Go that built it, and the places it read outside the repo and the scratch folder, such as the
+ * system's headers or Python's site-packages.
+ */
+function builtWithFree(text: string): string {
+  return text
+    .replace(/"tool":"(?:[^"\\]|\\.)*"/g, '"tool":"<tool>"')
+    .replace(/"packages":"(?:[^"\\]|\\.)*"/g, '"packages":"<packages>"')
+    // Go's helper: its key and the Go that built it name this machine's Go.
+    .replace(/"key":"[0-9a-f]{64}"/g, '"key":"<helper key>"')
+    .replace(/"builtBy":"(?:[^"\\]|\\.)*"/g, '"builtBy":"<go version>"')
+    .replace(/"places":(\[(?:"(?:[^"\\]|\\.)*",?)*\])/g, (_, list: string) => `"places":${JSON.stringify((JSON.parse(list) as string[]).filter((place) => place.startsWith("<")))}`);
+}
+
+/** `value` with each string's built_with record machine-free. */
+function stringsBuiltWithFree<T>(value: T): T {
+  if (typeof value === "string") return builtWithFree(value) as T;
+  if (Array.isArray(value)) return value.map((v) => stringsBuiltWithFree(v)) as T;
+  if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, stringsBuiltWithFree(v)])) as T;
+  return value;
+}
+
+/** `value` with this machine's places and its tools' versions written as placeholders, as the frozen answers name them. */
+function machineFree<T>(value: T, more: Record<string, string> = {}): T {
+  const text = JSON.stringify(stringsBuiltWithFree(scrubbed(value, { ...machine(), ...more })));
+  return JSON.parse(text) as T;
+}
+
+/** Asserts `native`, machine-free, is the deleted TypeScript's frozen answer of case `name`, and returns `native`. */
+function same<T>(name: string, native: T, more: Record<string, string> = {}): T {
+  frozen.expect(name, machineFree(native, more));
+  return native;
+}
+
+/** Runs the build in a process of its own, its environment the test's with `env` over it. */
 function runBuilds(run: BuildRun, env: Record<string, string> = {}): Built {
   const child = spawnSync(process.execPath, [RUNNER, JSON.stringify(run)], {
     encoding: "utf8",
@@ -126,6 +180,14 @@ function runBuilds(run: BuildRun, env: Record<string, string> = {}): Built {
   });
   if (child.status !== 0) throw new Error(`the builds failed (${child.status}): ${child.stderr}`);
   return JSON.parse(child.stdout.trim().split("\n").at(-1)!) as Built;
+}
+
+/**
+ * Every row of the graph as text, as rowsOf gives it, without the rows of the compile database: it
+ * names the scratch folder, whose path differs by machine and by run, so its blob, size and hashes do.
+ */
+function frozenRowsOf(file: string): Record<string, string[]> {
+  return Object.fromEntries(Object.entries(rowsOf(file)).map(([table, rows]) => [table, rows.filter((row) => !row.includes("compile_commands.json"))]));
 }
 
 /** Every row of the graph as text, with each time stamped now and the tests area's id written as placeholders, once each is checked to be one. */
@@ -153,26 +215,42 @@ function rowsOf(file: string): Record<string, string[]> {
   return out;
 }
 
-/** Asserts both graphs of the case hold the same schema, pragmas and rows. */
-function expectSameGraph(graphs: Graphs): void {
-  expect(schemaOf(graphs.native)).toEqual(schemaOf(graphs.typeScript));
-  expect(fileJournalMode(graphs.native)).toBe(fileJournalMode(graphs.typeScript));
-  const version = (file: string): number => query<{ user_version: number }>(file, "PRAGMA user_version")[0]!.user_version;
-  expect(version(graphs.native)).toBe(version(graphs.typeScript));
-  const rows = rowsOf(graphs.typeScript);
-  const native = rowsOf(graphs.native);
-  expect(Object.keys(native)).toEqual(Object.keys(rows));
-  for (const table of Object.keys(rows)) expect({ table, rows: native[table] }).toEqual({ table, rows: rows[table] });
+const userVersion = (file: string): number => query<{ user_version: number }>(file, "PRAGMA user_version")[0]!.user_version;
+
+/**
+ * Asserts the case's graph holds the schema, pragmas and rows the deleted TypeScript build's held in
+ * case `name`; with `counted`, for a pinned repo, only each table's row count.
+ */
+function expectSameGraph(name: string, graphs: Graphs, counted: boolean, more: Record<string, string>): void {
+  // The schema read first, read-write: the build left the graph in WAL mode with no -shm file, which rowsOf's read-only connection cannot create.
+  const schema = schemaOf(graphs.native);
+  const rows = frozenRowsOf(graphs.native);
+  if (counted) {
+    const count = (of: Record<string, string[]>) => Object.fromEntries(Object.entries(of).map(([table, list]) => [table, list.length]));
+    same(`${name}: each table's rows, counted`, count(rows), more);
+    return;
+  }
+  // One schema and one pair of pragmas for every case: the graph's, whatever it holds.
+  same("the schema of every case", schema, more);
+  same("journal mode and user_version of every case", [fileJournalMode(graphs.native), userVersion(graphs.native)], more);
+  same(`${name}: the tables`, Object.keys(rows), more);
+  for (const table of Object.keys(rows)) same(`${name}: ${table}`, rows[table], more);
 }
 
-/** Builds `commit` type-based into both graphs, asserts both answer and hold the same, and returns the answer. */
-function expectSameBuild(graphs: Graphs, repoDir: string, commit: string, options: { force?: boolean; places?: CopyPlaces; env?: Record<string, string> } = {}): BuildStats {
-  const { typeScript, native } = runBuilds(
-    { repoDir, commit, layer: BASE_LAYER, force: options.force ?? true, strategy: "type-based", places: options.places ?? places(), home: graphs.home, native: graphs.native, typescriptScript: TYPESCRIPT_SCRIPT },
+/**
+ * Builds `commit` type-based into the case's graph, asserts its answer and rows are the deleted
+ * TypeScript build's of case `name`, and returns the answer. `counted`, for a pinned repo: the
+ * answer and each table's row count only, not the whole graph.
+ */
+function expectSameBuild(name: string, graphs: Graphs, repoDir: string, commit: string, options: { force?: boolean; places?: CopyPlaces; env?: Record<string, string>; counted?: boolean } = {}): BuildStats {
+  const { native } = runBuilds(
+    { repoDir, commit, layer: BASE_LAYER, force: options.force ?? true, strategy: "type-based", places: options.places ?? places(), native: graphs.native, typescriptScript: TYPESCRIPT_SCRIPT },
     options.env,
   );
-  const stats = expectSameAnswer(native, typeScript!);
-  expectSameGraph(graphs);
+  // The commit's id names the time it was made, so the frozen answers name it as a placeholder.
+  const more = { repo: repoDir, commit, ...(options.env?.CARGO_HOME ? { "case cargo home": options.env.CARGO_HOME } : {}) };
+  const stats = same(`${name}: the answer`, native, more);
+  expectSameGraph(name, graphs, options.counted === true, more);
   return stats;
 }
 
@@ -502,7 +580,7 @@ describe("a repo per language, its real tool asked", () => {
     test(`${language}: both builds give the same type-based graph and answer`, () => {
       const repo = repoOf(language, files);
       const graphs = newGraphs();
-      const stats = expectSameBuild(graphs, repo.dir, repo.commit);
+      const stats = expectSameBuild(language, graphs, repo.dir, repo.commit);
       // The case is present: the tool ran and resolved calls, with no fallback for the language.
       expect(stats.strategy).toBe("type-based");
       expect(fallbacks(graphs.native, language)).toEqual([]);
@@ -563,7 +641,7 @@ describe("nodes a tool makes", () => {
       ],
     });
     const graphs = newGraphs();
-    expectSameBuild(graphs, repo.dir, repo.commit, { places: { searchPath: `${path.dirname(program)}${path.delimiter}${searchPath}`, stateDir } });
+    expectSameBuild("clangd's functions of a macro's expansion", graphs, repo.dir, repo.commit, { places: { searchPath: `${path.dirname(program)}${path.delimiter}${searchPath}`, stateDir } });
     // The case is present: the stand-in was the clangd asked, and its two functions are nodes of signal.c.
     expect(JSON.parse(query<{ built_with: string }>(graphs.native, "SELECT built_with FROM layers")[0]!.built_with).clangd.path).toBe(program);
     const made = query<{ name: string }>(graphs.native, "SELECT name FROM symbols WHERE path = 'src/signal.c' AND name LIKE 'uv__signal_tree_s_RB_%' ORDER BY id");
@@ -575,7 +653,7 @@ describe("a repo mixing languages, then a second commit on it", () => {
   test("the first commit, then a second built over it without force, give the same graphs", () => {
     const repo = repoOf("mixed", MIXED);
     const graphs = newGraphs();
-    const first = expectSameBuild(graphs, repo.dir, repo.commit);
+    const first = expectSameBuild("mixed, the first commit", graphs, repo.dir, repo.commit);
     for (const [language, ending] of [
       ["java", ".java"],
       ["go", ".go"],
@@ -598,11 +676,11 @@ describe("a repo mixing languages, then a second commit on it", () => {
       "second",
     );
     expect(second).not.toBe(repo.commit);
-    const again = expectSameBuild(graphs, repo.dir, second, { force: false });
+    const again = expectSameBuild("mixed, the second commit", graphs, repo.dir, second, { force: false });
     expect(again.commit).toBe(second);
     expect(query<{ commit_sha: string }>(graphs.native, "SELECT commit_sha FROM layers WHERE layer = ?", BASE_LAYER)[0]!.commit_sha).toBe(second);
     // Built again at the same commit, with the same tools, both keep the layer.
-    const kept = expectSameBuild(graphs, repo.dir, second, { force: false });
+    const kept = expectSameBuild("mixed, the second commit again", graphs, repo.dir, second, { force: false });
     expect(kept.parsed).toBe(0);
   });
 });
@@ -615,7 +693,7 @@ describe("no tool to ask", () => {
     const noCargo = path.join(scratch, "no-cargo");
     mkdirSync(empty, { recursive: true });
     mkdirSync(noCargo, { recursive: true });
-    const stats = expectSameBuild(graphs, repo.dir, repo.commit, { places: { searchPath: "", stateDir: empty }, env: { CARGO_HOME: noCargo } });
+    const stats = expectSameBuild("every tool missing", graphs, repo.dir, repo.commit, { places: { searchPath: "", stateDir: empty }, env: { CARGO_HOME: noCargo } });
     // The case is present: every language with a tool says its tool cannot run, and no edge is a tool's.
     const actionable = noteParts(graphs.native, "actionable_note");
     for (const language of ["typescript, tsx, javascript", "java", "go", "python", "c, cpp"]) expect(actionable.filter((part) => part.startsWith(`${language}: `) && part.includes(" cannot run (") && part.includes("missing"))).toHaveLength(1);
@@ -633,7 +711,7 @@ describe("no tool to ask", () => {
     writeFileSync(path.join(off, "tools.json"), JSON.stringify({ install: false, paths: { go: notGo } }));
     const noCargo = path.join(scratch, "no-cargo-off");
     mkdirSync(noCargo, { recursive: true });
-    const stats = expectSameBuild(graphs, repo.dir, repo.commit, { places: { searchPath: "", stateDir: off }, env: { CARGO_HOME: noCargo } });
+    const stats = expectSameBuild("tools off by setting", graphs, repo.dir, repo.commit, { places: { searchPath: "", stateDir: off }, env: { CARGO_HOME: noCargo } });
     // The case is present: Go's setting names a file that is no program, and installs are off for the rest.
     expect(stats.actionableNote).toContain(`go: Go's type checker (go/types) cannot run (the setting names ${notGo} for \`go\`, which is not a program that runs)${NAME_BASED_FALLBACK}`);
     expect(stats.actionableNote).toContain("installs are off in");
@@ -644,15 +722,15 @@ describe("no tool to ask", () => {
 // ---- The benchmark ----
 
 describe("the benchmark's pinned repos, type-based", () => {
-  // TypeScript, Java, Go, Rust, C and C++: the Rust graph equals the TypeScript one, so every score read from it does.
+  // TypeScript, Java, Go, Rust, C and C++: the Rust graph's answer and row counts are the TypeScript one's.
   for (const r of BENCH_REPOS.filter((r) => ["typescript", "java", "go", "rust", "c", "cpp"].includes(r.language))) {
     const where = locate(r);
     const database = "folder" in where && (r.language === "c" || r.language === "cpp") ? compileDatabase(where.folder, r.fetched.env) : null;
     const ready = "folder" in where && (database === null || "file" in database);
-    test.skipIf(!ready)(`${r.repo} (${r.language}): the Rust graph is the TypeScript one, so its scores are`, () => {
+    test.skipIf(!ready)(`${r.repo} (${r.language}): the Rust graph's answer and row counts are the TypeScript one's`, () => {
       if (!("folder" in where)) throw new Error(where.error);
       const graphs = newGraphs();
-      expectSameBuild(graphs, where.folder, where.ref);
+      expectSameBuild(`${r.repo} (${r.language})`, graphs, where.folder, where.ref, { counted: true });
       // The TypeScript compiler's process answers for TypeScript and JavaScript alike, so none of the three falls back.
       for (const language of r.language === "typescript" ? ["typescript", "tsx", "javascript"] : [r.language]) expect(fallbacks(graphs.native, language)).toEqual([]);
     }, 3_600_000);
@@ -673,7 +751,7 @@ describe("the benchmark's pinned repos, type-based", () => {
     pinned("sanic", "https://github.com/sanic-org/sanic.git", "ef9240ce844472745fa213de216a37e188431fa6"),
     pinned("starlette", "https://github.com/Kludex/starlette.git", "8aa828ceaff764a2e57932fb42fdf105a47c4c83"),
   ];
-  const PYTHON_FILES: ReadonlySet<SourceLanguage> = new Set(["python"]);
+  const PYTHON_FILES = new Set(["python"]) as Parameters<typeof languageTexts>[2];
   const present = RUNTIME_REPOS.every((repo) => "folder" in pinnedRepo(repo) && !("error" in readRuntime(repo.name, repo.commit)));
   test.skipIf(!present)("Python on the Rust graph: pooled runtime recall at least 42.7% and must precision at least 95.1%", () => {
     let n = 0;
@@ -687,7 +765,7 @@ describe("the benchmark's pinned repos, type-based", () => {
       const runtime = readRuntime(repo.name, repo.commit);
       if ("error" in runtime) throw new Error(runtime.error);
       const graphs = newGraphs();
-      runBuilds({ repoDir: at.folder, commit: repo.commit, layer: BASE_LAYER, force: true, strategy: "type-based", places: places(), home: graphs.home, native: graphs.native, typescriptScript: TYPESCRIPT_SCRIPT, nativeOnly: true });
+      runBuilds({ repoDir: at.folder, commit: repo.commit, layer: BASE_LAYER, force: true, strategy: "type-based", places: places(), native: graphs.native, typescriptScript: TYPESCRIPT_SCRIPT });
       // Read-write, as contentsOf opens: the graph is in WAL mode and its build left no -shm file, which a read-only connection cannot create.
       const db = new Database(graphs.native, { create: false });
       try {

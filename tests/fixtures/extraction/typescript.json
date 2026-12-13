@@ -1,0 +1,1247 @@
+{
+ "units": {
+  "tests/unit/minified.test.ts": {
+   "files": [
+    {
+     "file": "src/facets.ts",
+     "text": "export function facetResults() { return 1; }\n"
+    },
+    {
+     "file": "src/shelf/items.ts",
+     "text": "export function shelfItems() { return []; }\nexport function shelfCount() { return 0; }\n"
+    },
+    {
+     "file": "src/shelf/index.ts",
+     "text": "export { shelfItems, shelfCount } from \"./items\"; // every item on the shelf and the count of them, re-exported here so that the readers of the shelf import from one place and never from the files behind it\nexport function shelfHeadlineForTheCatalogPage(title: string, subtitle: string) { const separator = subtitle.length > 0 ? ': ' : ''; return `${title}${separator}${subtitle}`.trim().slice(0, 120); }\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/shelf/view.tsx",
+     "text": "export function ShelfView({ title, subtitle }: { title: string; subtitle: string }) { const heading = title.trim(); return <header className='shelf-view'><h1 title={subtitle}>{heading}</h1><p className='shelf-view-subtitle'>{subtitle}</p></header>; }\n"
+    },
+    {
+     "file": "src/checkout.ts",
+     "text": "import { shelfItems } from \"./shelf\";\nexport function checkout() { return shelfItems(); }\n"
+    },
+    {
+     "file": "static/long-but-readable.js",
+     "text": "export function step0() { return 0; }\nexport function step1() { return 1; }\nexport function step2() { return 2; }\nexport function step3() { return 3; }\nexport function step4() { return 4; }\nexport function step5() { return 5; }\nexport function step6() { return 6; }\nexport function step7() { return 7; }\nexport function step8() { return 8; }\nexport function step9() { return 9; }\nexport function step10() { return 10; }\nexport function step11() { return 11; }\nexport function step12() { return 12; }\nexport function step13() { return 13; }\nexport function step14() { return 14; }\nexport function step15() { return 15; }\nexport function step16() { return 16; }\nexport function step17() { return 17; }\nexport function step18() { return 18; }\nexport function step19() { return 19; }\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/report.ts",
+     "text": "import { facet1 } from \"../static/editor-6.0.1.bundle.js\";\nimport { rows } from \"./data.json\";\nimport { panel } from \"./report.css\";\nimport { gone } from \"./missing\";\nexport function report() { return facet1(rows, panel) + gone(); }\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    }
+   ],
+   "fixtures": [
+    "export { shelfItems, shelfCount } from \"./items\"; // every item on the shelf and the count of them, re-exported here so that the readers of the shelf import from one place and never from the files behind it\nexport function shelfHeadlineForTheCatalogPage(title: string, subtitle: string) { const separator = subtitle.length > 0 ? ': ' : ''; return `${title}${separator}${subtitle}`.trim().slice(0, 120); }\n",
+    "import { facet1 } from \"../static/editor-6.0.1.bundle.js\";\nimport { rows } from \"./data.json\";\nimport { panel } from \"./report.css\";\nimport { gone } from \"./missing\";\nexport function report() { return facet1(rows, panel) + gone(); }\n"
+   ]
+  },
+  "tests/unit/sql-labels.test.ts": {
+   "files": [
+    {
+     "file": "src/labels.ts",
+     "text": "const ROW = \"row\";\nexport function deleteLabel() {\n  return \"Delete row\";\n}\nexport function createLabel() {\n  return \"Create table manually\";\n}\nexport function copyLabel() {\n  return \"Copy name to clipboard\";\n}\nexport function filledLabel() {\n  return `Delete ${ROW}`;\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/complete.ts",
+     "text": "declare const db: { run(s: string): unknown };\nexport function deleteFrom() {\n  return db.run(\"DELETE FROM trays\");\n}\nexport function deleteWhere() {\n  return db.run(\"DELETE trays WHERE id = 1\");\n}\nexport function createColumns() {\n  return db.run(\"CREATE TABLE bins (id INTEGER)\");\n}\nexport function createAs() {\n  return db.run(\"CREATE TABLE bin_copy AS SELECT * FROM bins\");\n}\nexport function copyFile() {\n  return db.run(\"COPY bins FROM '/data/bins.csv'\");\n}\nexport function copyStdin() {\n  return db.run(\"COPY trays FROM STDIN\");\n}\nexport function mixed() {\n  return db.run(\"Delete row; DELETE FROM lids\");\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT s.qualified_name AS src, s.path AS path, e.kind AS kind, d.qualified_name AS name\n           FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id\n          WHERE e.layer = ? AND d.kind = 'data_source'"
+    }
+   ],
+   "fixtures": [
+    "const ROW = \"row\";\nexport function deleteLabel() {\n  return \"Delete row\";\n}\nexport function createLabel() {\n  return \"Create table manually\";\n}\nexport function copyLabel() {\n  return \"Copy name to clipboard\";\n}\nexport function filledLabel() {\n  return `Delete ${ROW}`;\n}\n",
+    "def delete_label():\n    return \"Delete row\"\n\ndef create_label():\n    return \"Create table manually\"\n\ndef copy_label():\n    return \"Copy name to clipboard\"\n",
+    "#!/bin/bash\ndelete_label() {\n  echo \"Delete row\"\n}\ncreate_label() {\n  echo \"Create table manually\"\n}\ncopy_label() {\n  echo \"Copy name to clipboard\"\n}\n",
+    "declare const db: { run(s: string): unknown };\nexport function deleteFrom() {\n  return db.run(\"DELETE FROM trays\");\n}\nexport function deleteWhere() {\n  return db.run(\"DELETE trays WHERE id = 1\");\n}\nexport function createColumns() {\n  return db.run(\"CREATE TABLE bins (id INTEGER)\");\n}\nexport function createAs() {\n  return db.run(\"CREATE TABLE bin_copy AS SELECT * FROM bins\");\n}\nexport function copyFile() {\n  return db.run(\"COPY bins FROM '/data/bins.csv'\");\n}\nexport function copyStdin() {\n  return db.run(\"COPY trays FROM STDIN\");\n}\nexport function mixed() {\n  return db.run(\"Delete row; DELETE FROM lids\");\n}\n",
+    "def delete_from(cur):\n    cur.execute(\"DELETE FROM trays\")\n\ndef copy_file(cur):\n    cur.execute(\"COPY bins TO '/data/bins.csv'\")\n"
+   ]
+  },
+  "tests/unit/sql-shape.test.ts": {
+   "files": [
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    }
+   ],
+   "fixtures": [
+    "CREATE TABLE IF NOT EXISTS shop.lines (\n  order_id INTEGER, n INT, sku TEXT,\n  PRIMARY KEY (order_id, n),\n  FOREIGN KEY (order_id) REFERENCES shop.orders (id),\n  CONSTRAINT by_sku FOREIGN KEY (sku) REFERENCES products\n)"
+   ]
+  },
+  "tests/unit/sql.test.ts": {
+   "files": [
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/catalog.ts",
+     "text": "declare const db: { prepare(s: string): unknown };\nexport function listTables() {\n  return db.prepare(\"SELECT name FROM sqlite_schema WHERE type = 'table'\");\n}\n"
+    },
+    {
+     "file": "src/shelves.ts",
+     "text": "declare const db: { query(s: string): unknown };\nexport function countShelves() {\n  return db.query(\"SELECT count(*) FROM shelves\");\n}\n"
+    },
+    {
+     "file": "src/purge.ts",
+     "text": "declare const db: { run(s: string): unknown };\nexport function purge(table: string) {\n  return db.run(`DELETE FROM ${table} WHERE stale = 1`);\n}\n"
+    },
+    {
+     "file": "src/find.ts",
+     "text": "declare const db: { query(s: string): unknown };\nexport function findCrate(id: number) {\n  return db.query(\"select * from crates where id = \" + id);\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/moves.ts",
+     "text": "declare const pool: { query(s: string, v: unknown[]): unknown };\nexport function forget(id: number) {\n  return pool.query(\"delete from crate_moves where id = $1\", [id]);\n}\n"
+    },
+    {
+     "file": "src/labels.ts",
+     "text": "export const insertLabel = \"Insert row\";\nexport function caption() {\n  return \"Update available\";\n}\n"
+    },
+    {
+     "file": "src/install.ts",
+     "text": "declare const db: { run(s: string): unknown };\ndeclare function shelf_added(): void;\nexport function installShelfTrigger() {\n  shelf_added();\n  return db.run(\"CREATE TRIGGER shelf_added AFTER INSERT ON shelves BEGIN UPDATE crates SET size = 0; END\");\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/vault.ts",
+     "text": "declare const db: { query(s: string): unknown };\nexport function vaultBoxes() {\n  return db.query(\"SELECT * FROM `vault.boxes`\");\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/unparsed.ts",
+     "text": "declare const db: { run(s: string): unknown };\nexport function installTidy(name: string) {\n  db.run(\"CREATE OR REPLACE PROCEDURE tidy_moves() LANGUAGE plpgsql AS $$ BEGIN DELETE FROM crate_moves; END $$\");\n  return db.run(`CREATE OR REPLACE PROCEDURE ${name}() LANGUAGE plpgsql AS $$ BEGIN NULL; END $$`);\n}\n"
+    },
+    {
+     "file": "src/routines.ts",
+     "text": "declare const db: { run(s: string): unknown };\ndeclare function clear_moves(): void;\nexport function installClear() {\n  clear_moves();\n  return db.run(\"CREATE PROCEDURE clear_moves() LANGUAGE SQL BEGIN ATOMIC DELETE FROM crate_moves; END\");\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT s.qualified_name AS src, e.kind AS kind, e.dst_name AS name, d.kind AS dkind, d.signature AS dsig, d.qualified_name AS dname\n           FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id\n          WHERE e.layer = ? AND e.kind NOT IN ('calls', 'imports', 'instantiates', 'sources', 'runs', 'bundles', 'reads_config', 'covers')"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT s.qualified_name AS src, e.kind AS kind, e.dst_name AS name, e.hint AS hint\n           FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id\n          WHERE e.layer = ? AND d.kind = 'data_source'"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT s.kind, s.signature AS sig, s.qualified_name AS name, s.path, p.qualified_name AS parent\n           FROM symbols s LEFT JOIN symbols p ON p.id = s.parent_id\n          WHERE s.layer = ? AND s.kind NOT IN ('file', 'function', 'method', 'type', 'global_variable')"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT s.kind, s.lang, s.qualified_name AS name, s.path, p.qualified_name AS parent\n           FROM symbols s LEFT JOIN symbols p ON p.id = s.parent_id\n          WHERE s.layer = ? AND s.qualified_name IN ('crate_moved', 'shelf_added', 'line_posted')"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT s.kind, s.signature AS sig, s.lang, s.path, s.start_line AS start, s.end_line AS \"end\", p.qualified_name AS parent\n           FROM symbols s LEFT JOIN symbols p ON p.id = s.parent_id\n          WHERE s.layer = ? AND (s.path LIKE '%.sql' OR s.lang = 'sql') AND s.kind <> 'file'"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT e.dst_id AS dst, e.call_state AS state FROM edges e JOIN symbols s ON s.id = e.src_id\n            WHERE e.layer = ? AND s.qualified_name = 'installShelfTrigger' AND e.kind = 'calls' AND e.dst_name = 'shelf_added'"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT e.dst_id AS dst, e.call_state AS state FROM edges e JOIN symbols s ON s.id = e.src_id\n            WHERE e.layer = ? AND s.qualified_name = 'installClear' AND e.kind = 'calls' AND e.dst_name = 'clear_moves'"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT 'é' FROM a; SELECT '😀' FROM b;\nSELECT * FROM c"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "CREATE TRIGGER t AFTER UPDATE ON a\nBEGIN\n  DELETE FROM b;\nEND;\nSELECT * FROM c;"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "CREATE TRIGGER t AFTER UPDATE ON a\nBEGIN\n  DELETE FROM b;\nEND"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "CREATE PROCEDURE p AS\n  INSERT INTO bb VALUES(7);\n  DELETE FROM cc;"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "CREATE PROCEDURE p AS\n  INSERT INTO bb VALUES(7)"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "CREATE PROCEDURE p AS\n  INSERT INTO bb VALUES(7)"
+    }
+   ],
+   "fixtures": [
+    "-- The dock's tables.\nCREATE TABLE crates (id INTEGER PRIMARY KEY, size INTEGER);\nCREATE INDEX crates_by_size ON crates (size);\n",
+    "CREATE TRIGGER crate_moved AFTER UPDATE ON crates\nBEGIN\n  INSERT INTO crate_moves (crate_id) VALUES (new.id);\n  UPDATE pallets SET size = 1 WHERE crate_id = new.id;\nEND;\n",
+    "CREATE TRIGGER IF NOT EXISTS crate_gone AFTER DELETE ON crates\nBEGIN\n  DELETE FROM ledger_lines WHERE crate_id = old.id;\nEND;\nCREATE VIRTUAL TABLE crate_notes USING fts5(body, content='crates');\n",
+    "def mark(cur, crate):\n    cur.execute(\"UPDATE pallets SET size = %s WHERE id = %(id)s\", {\"id\": crate})\n\ndef shelf(cur, x):\n    cur.execute(\"select * from shelves where id = {}\".format(x))\n",
+    "class Ledger:\n    def install(self, cur):\n        cur.execute(\"CREATE TRIGGER line_posted AFTER INSERT ON journal_rows BEGIN INSERT INTO journal_sums (n) VALUES (1); END\")\n",
+    "-- The dock's routines.\nCREATE OR REPLACE FUNCTION public.crate_count(min_size integer) RETURNS bigint\nAS $$ SELECT count(*) FROM crates WHERE size >= min_size $$ LANGUAGE sql;\nCREATE FUNCTION crate_count(label text) RETURNS bigint AS 'SELECT count(*) FROM crate_text WHERE label = $1' LANGUAGE sql;\nCREATE FUNCTION bump_size() RETURNS trigger AS $$\nBEGIN\n  UPDATE crates SET size = size + 1;\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;\nCREATE FUNCTION heaviest(n integer) RETURNS integer LANGUAGE SQL\nRETURN (SELECT max(size) FROM pallets WHERE size > n);\nCREATE PROCEDURE restock(s integer) LANGUAGE SQL\nBEGIN ATOMIC\n  INSERT INTO crates (size) VALUES (s);\n  DELETE FROM crate_moves WHERE crate_id = s;\nEND;\nSELECT id FROM shelves;\n",
+    "CREATE OR ALTER PROCEDURE dbo.purge_crates (@min INT) AS\nBEGIN\n  DELETE FROM crates WHERE size < @min;\n  BEGIN\n    SELECT CASE WHEN size > 1 THEN 1 ELSE 0 END FROM pallets;\n  END;\nEND;\nCREATE FUNCTION dbo.big_crates (@n INT) RETURNS TABLE AS RETURN (SELECT id FROM crates WHERE size > @n);\nCREATE PROCEDURE dbo.list_shelves AS SELECT * FROM shelves;\nINSERT INTO crate_log (crate_id) VALUES (1);\n",
+    "CREATE FUNCTION IF NOT EXISTS dock.crate_weight(x INT64) RETURNS INT64 AS ((SELECT max(size) FROM crates WHERE size < x));\nCREATE TEMP FUNCTION js_add(x FLOAT64) RETURNS FLOAT64 LANGUAGE js AS \"return x + 1;\";\n",
+    "CREATE PROCEDURE move_crate(IN cid INT)\nBEGIN\n  UPDATE crates SET size = 0 WHERE id = cid;\n  IF cid > 0 THEN\n    INSERT INTO crate_moves (crate_id) VALUES (cid);\n  END IF;\n  CASE WHEN cid = 1 THEN SELECT 1; ELSE SELECT 2; END CASE;\nEND;\nCREATE DEFINER=`dock`@`localhost` FUNCTION crate_total(n INT) RETURNS INT DETERMINISTIC\nBEGIN\n  DECLARE t INT;\n  SELECT count(*) INTO t FROM crates WHERE size > n;\n  RETURN t;\nEND;\nCREATE DEFINER=CURRENT_USER PROCEDURE `dock`.`weigh`() BEGIN SELECT 1; END;\nINSERT INTO pallets (id) VALUES (7);\n",
+    "CREATE OR REPLACE PROCEDURE dock.tidy(n integer) LANGUAGE plpgsql AS $$\nBEGIN\n  DELETE FROM crate_moves WHERE crate_id = n;\nEND;\n$$;\nCREATE PROCEDURE \"Dock\".\"Refill\"() LANGUAGE plpgsql AS $$ BEGIN INSERT INTO crates (size) VALUES (1); END $$;\nCREATE FUNCTION IF NOT EXISTS shelf_total() RETURNS bigint AS $$ SELECT count(*) FROM shelves $$ LANGUAGE sql;\nCREATE TEMPORARY PROCEDURE scratch() LANGUAGE plpgsql AS $$ BEGIN NULL; END $$;\nUPDATE shelves SET size = 1;\n",
+    "CREATE OR REPLACE EDITIONABLE PROCEDURE dock.purge_old IS\n  v_count NUMBER;\n  CURSOR c_old IS SELECT id FROM crates;\nBEGIN\n  SELECT count(*) INTO v_count FROM crates;\n  IF v_count > 0 THEN\n    DELETE FROM crates;\n  END IF;\nEND purge_old;\n/\nCREATE OR REPLACE NONEDITIONABLE FUNCTION crate_mass RETURN NUMBER AS\n  t NUMBER := 0;\nBEGIN\n  RETURN t;\nEND;\n/\nDELETE FROM pallets;\n",
+    "CREATE PROCEDURE count_crates (n IN NUMBER) AS\n  v NUMBER;\nBEGIN\n  SELECT count(*) INTO v FROM crates;\nEND;\nCREATE FUNCTION crate_name (n NUMBER) RETURN VARCHAR2 IS BEGIN RETURN 'x'; END;\nSELECT id FROM shelves;\n",
+    "CREATE PROCEDURE [dbo].[move_out] @id INT, @to INT AS\nSET NOCOUNT ON;\nUPDATE crates SET size = @to WHERE id = @id;\nGO\nCREATE OR ALTER PROCEDURE dbo.list_pallets @min INT AS\nSELECT * FROM pallets WHERE size > @min\nGO\nINSERT INTO crate_log (crate_id) VALUES (2)\nGO\n",
+    "CREATE TABLE [dbo].[Procedure] (id INT);\nINSERT INTO [dbo].[Procedure] VALUES (1);\nGO\nCREATE TABLE events (trigger VARCHAR(10), id INT);\nINSERT INTO events VALUES ('a', 1);\nUPDATE counts SET n = n + 1;\nGO\n",
+    "CREATE TABLE Trigger (id INT);\nINSERT INTO Trigger VALUES (1);\n/\nCREATE TABLE \"Function\" (id INT);\nINSERT INTO \"Function\" VALUES (2);\nDELETE FROM docks;\n/\n",
+    "CREATE PROCEDURE dbo.ship_all AS\nBEGIN\n  BEGIN DISTRIBUTED TRANSACTION;\n  UPDATE crates SET size = 2;\n  COMMIT TRANSACTION;\nEND;\nCREATE PROCEDURE dbo.ship_some AS\nBEGIN\n  BEGIN DISTRIBUTED TRAN;\n  UPDATE pallets SET size = 2;\n  COMMIT TRAN;\nEND;\nINSERT INTO ship_log (crate_id) VALUES (5);\n",
+    "CREATE PROC dbo.clear_bins (@min INT) AS\nBEGIN\n  DELETE FROM bins WHERE size < @min;\n  UPDATE crates SET size = 0;\nEND;\nCREATE OR ALTER PROC dbo.count_bins AS SELECT count(*) FROM bins;\nINSERT INTO bin_log (bin_id) VALUES (1);\n",
+    "CREATE PROCEDURE dbo.clear_trays (@min INT) AS\nBEGIN\n  DELETE FROM trays WHERE size < @min;\n  UPDATE crates SET size = 0;\nEND;\nCREATE OR ALTER PROCEDURE dbo.count_trays AS SELECT count(*) FROM trays;\nINSERT INTO tray_log (tray_id) VALUES (1);\n",
+    "CREATE AGGREGATE crate_sum (int) (SFUNC = int4pl, STYPE = int);\nCREATE MACRO plus_one(a) AS a + 1;\nCREATE TYPE crate_size AS ENUM ('s', 'm');\nCREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, FUNCTION = int4eq);\nDO $$ BEGIN PERFORM 1; END $$;\nSELECT crate_count(3) FROM shelves;\nDROP FUNCTION crate_count;\nALTER FUNCTION crate_count(int) OWNER TO dock;\nCALL restock(3);\n",
+    "def install_counts(cur):\n    cur.execute(\"CREATE FUNCTION shelf_count() RETURNS bigint AS $$ SELECT count(*) FROM shelves $$ LANGUAGE sql\")\n",
+    "CREATE TABLE IF NOT EXISTS racks (id INTEGER);\nCREATE TEMP TABLE scratch_racks (id INTEGER);\nCREATE TABLE rack_copy AS SELECT * FROM rack_source;\nCREATE MATERIALIZED VIEW rack_totals AS SELECT id FROM rack_facts;\n",
+    "INSERT INTO racks (id) VALUES (1);\nUPDATE racks SET id = 2;\nDELETE FROM racks;\nALTER TABLE racks ADD COLUMN size INTEGER;\nCREATE INDEX racks_by_id ON racks (id);\nDROP TABLE scratch_racks;\n",
+    "def make_racks(cur):\n    cur.execute(\"CREATE TABLE rack_log (id INTEGER)\")\n    cur.execute(\"CREATE TABLE rack_snap AS SELECT * FROM rack_log\")\n    cur.execute(\"CREATE VIEW rack_view AS SELECT id FROM rack_log\")\n    cur.execute(\"CREATE MATERIALIZED VIEW rack_mv AS SELECT id FROM rack_log\")\n    cur.execute(\"CREATE VIRTUAL TABLE rack_text USING fts5(label)\")\n    cur.execute(\"INSERT INTO rack_log (id) VALUES (1)\")\n"
+   ]
+  },
+  "tests/unit/typescript/callee.test.ts": {
+   "files": [
+    {
+     "file": "src/source.ts",
+     "text": "import { schedule } from \"./queue\";\n\nasync function fetchPage<T>(url: string): Promise<T> {\n  return url as T;\n}\n\nclass Ledger<T> {\n  constructor(public start: T) {}\n}\n\nconst client = {\n  post<T>(body: T): T {\n    return body;\n  },\n};\n\nexport async function refresh() {\n  const page = await fetchPage<string>(\"/home\");\n  await new Ledger<number>(1);\n  await client.post<number>(2);\n  await await fetchPage<string>(\"/twice\");\n  await schedule<number>(() => 3);\n  void fetchPage<string>(\"/void\");\n  return !fetchPage<number>(\"/not\");\n}\n\nexport function* pages() {\n  yield fetchPage<string>(\"/yield\");\n}\n\nexport function described() {\n  const kind = typeof fetchPage<string>(\"/typeof\");\n  return -fetchPage<number>(\"/minus\");\n}\n\nexport function returned() {\n  return fetchPage<string>(\"/return\");\n}\n"
+    }
+   ],
+   "fixtures": []
+  },
+  "tests/unit/typescript/calls.test.ts": {
+   "files": [
+    {
+     "file": "src/source.ts",
+     "text": "import { use } from \"./use\";\nimport * as tools from \"./tools\";\n\nconst store = { save(n: number) { return n; } };\nfunction run() {}\n\nexport function typed(a: import(\"m\").T): import(\"m\").U {\n  let x: import(\"m\").T;\n  const y = a as import(\"m\").T;\n  return y;\n}\n\nexport async function loads() {\n  return await import(\"m\");\n}\n\nexport function generic(a: number) {\n  use<import(\"node:http\").Server>(a);\n  tools.use<import(\"m\").T>(a);\n}\n\nexport function wrapped() {\n  (run)();\n  (store.save)(1);\n  ((run))();\n}\n\nexport function plain() {\n  run();\n  store.save(1);\n  run();\n}\n"
+    }
+   ],
+   "fixtures": []
+  },
+  "tests/unit/typescript/edges.test.ts": {
+   "files": [
+    {
+     "file": "a.ts",
+     "text": "export function render() {\n  return 1;\n}\n"
+    },
+    {
+     "file": "b.ts",
+     "text": "export function render() {\n  return 2;\n}\n"
+    },
+    {
+     "file": "factory.ts",
+     "text": "export class Factory {\n  make = () => 1;\n}\nexport const make = () => 2;\n"
+    },
+    {
+     "file": "index.ts",
+     "text": "export * from './factory';\n"
+    },
+    {
+     "file": "outside.ts",
+     "text": "export const count = parseInt('7', 10);\n"
+    },
+    {
+     "file": "local.ts",
+     "text": "function inner() {\n  return 3;\n}\nexport function outer() {\n  return inner();\n}\n"
+    },
+    {
+     "file": "use.ts",
+     "text": "import { render as renderA } from './a';\nimport { render as renderB } from './b';\nimport { make } from './index';\nexport function use() {\n  renderA();\n  renderB();\n  make();\n  return [renderA, renderB].map((render) => render());\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "store.ts",
+     "text": "export class Store {\n  get() {\n    return 1;\n  }\n}\n"
+    },
+    {
+     "file": "cache.ts",
+     "text": "export class Cache {\n  get() {\n    return 2;\n  }\n}\n"
+    },
+    {
+     "file": "use.ts",
+     "text": "import { Store } from './store';\nimport { Cache } from './cache';\nexport function use(a: Store, b: Cache) {\n  a.get(); b.get();\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "vault.ts",
+     "text": "export interface Vault {\n  read(key: string): string;\n  read(key: number): string;\n}\nexport abstract class Engine {\n  abstract spin(): number;\n  run() {\n    return this.spin();\n  }\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "drive.ts",
+     "text": "import type { Vault } from './vault';\nimport { Engine } from './vault';\nexport function drive(v: Vault, e: Engine) {\n  v.read('k');\n  return e.spin();\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "till.ts",
+     "text": "export type Till = {\n  open(): void;\n};\nexport interface Clock {\n  tick(): void;\n}\nexport class Clock {\n  tick(): void {}\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "shop.ts",
+     "text": "import type { Till } from './till';\nimport { Clock } from './till';\nexport function shop(t: Till, c: Clock) {\n  t.open();\n  c.tick();\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "port.ts",
+     "text": "export class Harbor {\n  dock(berth: import(\"node:net\").Socket): import(\"node:http\").Server | undefined {\n    const crane: import(\"node:http\").Server | null = null;\n    const ropes: Array<import(\"node:http\").Agent> = [];\n    const tide = berth as unknown as import(\"node:events\").EventEmitter;\n    const gauge = tide satisfies import(\"node:events\").EventEmitter;\n    const shelf: Map<string, typeof import(\"node:os\")> | null = null;\n    const depth = parseInt(\"7\", 10);\n    moor();\n    const later = import(\"node:path\");\n    return undefined;\n  }\n}\nexport function anchor(): import(\"node:http\").Server | undefined {\n  const knot = {} as import(\"node:http\").Agent;\n  moor();\n  return undefined;\n}\nfunction moor() {}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "tools.ts",
+     "text": "export function use<T>(a: T) {\n  return a;\n}\nexport class Box {\n  open() {\n    return 1;\n  }\n}\n"
+    },
+    {
+     "file": "main.ts",
+     "text": "import { use, Box } from './tools';\nexport function main(b: Box) {\n  (use)(1);\n  (b.open)();\n  use<import(\"./tools\").Box>(b);\n  use(2);\n  b.open();\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    }
+   ],
+   "fixtures": [
+    "import { render as renderA } from './a';\nimport { render as renderB } from './b';\nimport { make } from './index';\nexport function use() {\n  renderA();\n  renderB();\n  make();\n  return [renderA, renderB].map((render) => render());\n}\n",
+    "let d: import(\"m\").T;\nclass C {\n  n = f();\n  m() {\n    return g(new C());\n  }\n}\n",
+    "import { Store } from './store';\nimport { Cache } from './cache';\nexport function use(a: Store, b: Cache) {\n  a.get(); b.get();\n}\n",
+    "export interface Vault {\n  read(key: string): string;\n  read(key: number): string;\n}\nexport abstract class Engine {\n  abstract spin(): number;\n  run() {\n    return this.spin();\n  }\n}\n",
+    "import type { Vault } from './vault';\nimport { Engine } from './vault';\nexport function drive(v: Vault, e: Engine) {\n  v.read('k');\n  return e.spin();\n}\n",
+    "export type Till = {\n  open(): void;\n};\nexport interface Clock {\n  tick(): void;\n}\nexport class Clock {\n  tick(): void {}\n}\n",
+    "import type { Till } from './till';\nimport { Clock } from './till';\nexport function shop(t: Till, c: Clock) {\n  t.open();\n  c.tick();\n}\n",
+    "export class Harbor {\n  dock(berth: import(\"node:net\").Socket): import(\"node:http\").Server | undefined {\n    const crane: import(\"node:http\").Server | null = null;\n    const ropes: Array<import(\"node:http\").Agent> = [];\n    const tide = berth as unknown as import(\"node:events\").EventEmitter;\n    const gauge = tide satisfies import(\"node:events\").EventEmitter;\n    const shelf: Map<string, typeof import(\"node:os\")> | null = null;\n    const depth = parseInt(\"7\", 10);\n    moor();\n    const later = import(\"node:path\");\n    return undefined;\n  }\n}\nexport function anchor(): import(\"node:http\").Server | undefined {\n  const knot = {} as import(\"node:http\").Agent;\n  moor();\n  return undefined;\n}\nfunction moor() {}\n",
+    "import { use, Box } from './tools';\nexport function main(b: Box) {\n  (use)(1);\n  (b.open)();\n  use<import(\"./tools\").Box>(b);\n  use(2);\n  b.open();\n}\n"
+   ]
+  },
+  "tests/unit/typescript/fields.test.ts": {
+   "files": [
+    {
+     "file": "src/source.ts",
+     "text": "function log(_t: unknown, _k: string) {}\nclass User {}\n\nexport class Cart {\n  items = [];\n  static count = 0;\n  #secret = \"s\";\n  readonly id: string;\n  declare owner2: User;\n  total;\n  private note?: string;\n  @log\n  tagged = 1;\n  /** documented */\n  public static readonly limit: number = make();\n  onChange = () => {};\n  handler = (function () {}) as () => void;\n  [key: string]: unknown;\n  constructor(private owner: User, readonly at: number, plain: string) {\n    this.id = plain;\n  }\n  get size(): number {\n    return this.items.length;\n  }\n}\n\nfunction make(): number {\n  return 3;\n}\n\nexport const Anon = class {\n  hidden = 1;\n};\n\ninterface Shape {\n  width: number;\n}\ntype Box = { height: number };\nconst literal = { notAField: 1 };\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "export class Stock {\n  items = [];\n  static count = 0;\n  #secret;\n  onChange = () => {};\n  run() {\n    return this.#secret;\n  }\n}\n\nconst Nested = class Named {\n  depth = 2;\n};\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/a.ts",
+     "text": "export function run() { return String(parseInt(\"3\")); }\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT e.call_state AS state FROM edges e JOIN symbols s ON s.id = e.src_id\n              WHERE e.layer = 'g' AND e.kind = 'calls' AND e.dst_name = 'parseInt' AND s.path = 'src/a.ts' AND s.qualified_name = 'run' AND e.call_state IS NOT NULL"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "export const Holder = class { parseInt = 1; };\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "export class Cart { parseInt = 1; }\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "export const Holder = class { parseInt = 1; };\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    }
+   ],
+   "fixtures": []
+  },
+  "tests/unit/typescript/functions.test.ts": {
+   "files": [
+    {
+     "file": "src/source.ts",
+     "text": "import { run } from \"./lib\";\n\nexport function topLevel(a: number): number {\n  function innerNamed() {\n    return a;\n  }\n  const innerArrow = () => innerNamed();\n  return [a].map((x) => x + innerArrow()).length;\n}\n\nexport const topArrow = async (s: string) => s.trim();\n\nexport class Shop {\n  private total = 0;\n  onChange = (n: number) => {\n    this.total = n;\n  };\n  constructor(start: number) {\n    this.total = start;\n  }\n  get value(): number {\n    return this.total;\n  }\n  set value(n: number) {\n    this.total = n;\n  }\n  *items() {\n    yield this.total;\n  }\n  load(): void {\n    run(() => this.total);\n  }\n}\n\nexport const handlers = {\n  save(id: string) {\n    return id;\n  },\n  remove: (id: string) => id,\n  [\"computed\"]: function () {\n    return 1;\n  },\n};\n\nexport function makeCounter() {\n  let n = 0;\n  return () => ++n;\n}\n\nexport function overloaded(a: string): string;\nexport function overloaded(a: number): number;\nexport function overloaded(a: unknown): unknown {\n  return a;\n}\n\ndeclare function declaredOnly(): void;\n\nexport abstract class Base {\n  abstract shape(): string;\n  describe() {\n    return this.shape();\n  }\n}\n\n(function () {\n  return 0;\n})();\n\ntest(\"lists open tasks\", () => {\n  expect(topLevel(1)).toBe(1);\n});\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "export function List(props: { items: string[]; onPick: (s: string) => void }) {\n  return (\n    <ul>\n      {props.items.map((item) => (\n        <li key={item} onClick={() => props.onPick(item)}>\n          {item}\n        </li>\n      ))}\n    </ul>\n  );\n}\n\nexport default function () {\n  return <List items={[]} onPick={function (s) { console.log(s); }} />;\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "const express = require(\"express\");\nmodule.exports.start = function start(port) {\n  const app = express();\n  app.get(\"/\", (req, res) => res.send(\"ok\"));\n  app.listen(port, function () {\n    console.log(\"listening\");\n  });\n};\nexports.helper = () => 1;\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "export interface CreateHandlers<E> {\n  <I>(handler1: I): [I]\n\n  // two handlers\n  <\n    I,\n    I2 = I,\n  >(handler1: I, handler2: I2): [I, I2]\n}\n\nexport interface UseState {\n  value: number\n  <T>(initial: T): [T, (t: T) => void]\n  <T = undefined>(): [T | undefined, (t: T) => void]\n}\n\nexport class Factory<E> {\n  #options?: E\n  constructor(init?: E) {\n    this.#options = init\n  }\n  createApp = (options?: E): E | undefined => options ?? this.#options\n  createHandlers: CreateHandlers<E> = (...handlers: any) => {\n    return handlers.filter((handler: unknown) => handler !== undefined)\n  }\n}\n\nexport const createFactory = <E,>(init?: E): Factory<E> => new Factory<E>(init)\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "function cache(): any { return () => {}; }\nfunction inject(): any { return () => {}; }\n@cache()\nexport class Store {\n  @cache()\n  // a comment between two decorators\n  @cache()\n  load(): number {\n    return 1;\n  }\n  @cache()\n  get size(): number { return 0; }\n  @cache()\n  static make(): Store { return new Store(1); }\n  @cache() async fetch(): Promise<number> { return 1; }\n  @cache()\n  label = \"\";\n  constructor(@inject() n: number) {}\n}\n@cache()\nclass Plain {\n  @cache()\n  run() {}\n}\nexport { Plain };\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "function cache() { return () => {}; }\n@cache()\nexport class Store {\n  @cache()\n  // a comment between two decorators\n  @cache()\n  load() {\n    return 1;\n  }\n  @cache()\n  get size() { return 0; }\n  @cache()\n  static make() { return new Store(); }\n  @cache() async fetch() { return 1; }\n  @cache()\n  label = \"\";\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "function bound(): any { return () => {}; }\ndeclare function save(): void;\nclass Form {\n  @bound()\n  onChange = () => { save(); };\n  static readonly reset =\n    () => save();\n  onSubmit: (\n    event: string,\n  ) => void = (event) => save();\n}\nexport const submit =\n  () => save();\nlet clear =\n  function () { save(); };\nfunction outer() {\n  const inner =\n    () => save();\n  return inner;\n}\nexport { Form, clear, outer };\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "function bound() { return () => {}; }\nclass Form {\n  @bound()\n  onChange = () => { save(); };\n  static reset =\n    () => save();\n}\nexport const submit =\n  () => save();\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "export interface Ledger {\n  post(entry: string): void;\n  balance(): number;\n  balance(asOf: Date): number;\n  readonly size: number;\n  get open(): boolean;\n  set open(v: boolean);\n  (raw: string): void;\n  new (seed: number): Ledger;\n}\n\nexport abstract class Shape {\n  abstract area(): number;\n  abstract get sides(): number;\n  scale(by: number): Shape;\n  scale(by: string): Shape;\n  scale(by: unknown): Shape {\n    return this;\n  }\n}\n\ndeclare class Remote {\n  constructor(url: string);\n  fetch(path: string): Promise<string>;\n}\n\ntype Bag = { take(): number };\nexport function useBag(bag: { give(): number }): Bag {\n  return { take: () => bag.give() };\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "export type Till = {\n  open(): void;\n  count(n: number): number;\n  count(n: string): number;\n  readonly id: string;\n};\nexport type Pair = [{ left(): void }];\nexport interface Clock {\n  tick(): void;\n  reset(): void;\n}\nexport class Clock {\n  tick(): void {}\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "declare const db: { exec(s: string): void };\nexport const SCHEMA = `CREATE TABLE bins (id INTEGER);\nCREATE TRIGGER bin_emptied AFTER DELETE ON bins BEGIN DELETE FROM bin_labels WHERE bin = old.id; END;`;\nexport function install() {\n  db.exec(\"CREATE TRIGGER bin_filled AFTER INSERT ON bins BEGIN UPDATE bins SET id = 0; END\");\n}\nexport const drop = () => db.exec(\"DROP TABLE bins\");\nexport class Bins {\n  add() { return 1; }\n  remove() { return 2; }\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "const a = b\n  < c\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "if (x) {\n  <T>(y: T) => y\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    }
+   ],
+   "fixtures": [
+    "Ledger.post\n",
+    "Ledger.balance\n",
+    "Ledger.open\n",
+    "Shape.area\n",
+    "Shape.sides\n",
+    "Shape.scale\n",
+    "Remote.constructor\n",
+    "Remote.fetch\n",
+    "Bag.take\n",
+    "Till.open\n",
+    "Till.count\n",
+    "Clock.tick\n",
+    "Clock.reset\n",
+    "method\nStore.constructor\n",
+    "type\nPlain\n",
+    "method\nPlain.run\n"
+   ]
+  },
+  "tests/unit/typescript/local-may-edges.test.ts": {
+   "files": [
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "node_modules/table-kit/index.d.ts",
+     "text": "export interface Case {\n  (label: string, fn: () => void): void;\n  each(rows: readonly unknown[]): Case;\n  skipIf(cond: boolean): Case;\n}\nexport declare const check: Case;\nexport declare function hand<T>(f: T): T;\nexport declare function outsideMaker(): () => void;\n"
+    },
+    {
+     "file": "src/targets.ts",
+     "text": "export function alpha(): void {}\nexport function beta(): void {}\nexport function gamma(): void {}\nexport function delta(): void {}\nexport function print(s: string): void {}\nexport function pick(): () => void {\n  return alpha;\n}\nexport function identity<T>(f: T): T {\n  return f;\n}\nexport function reader(prefix: string) {\n  return (x: string) => prefix + x;\n}\nexport const maker = (n: number) => () => n;\nexport async function later(): Promise<() => void> {\n  return alpha;\n}\nexport function* many(): Generator<() => void> {\n  yield alpha;\n}\nexport const held = beta;\n"
+    },
+    {
+     "file": "src/param.ts",
+     "text": "import { alpha, beta, delta, gamma, held, identity, pick, reader } from \"./targets\";\nimport { outsideMaker } from \"table-kit\";\nexport function wrapped(cb: () => void) {\n  cb(); // site:wrapped\n}\nexport function useWrapped() {\n  wrapped(alpha as () => void);\n  wrapped(beta!);\n  wrapped(<() => void>gamma);\n  wrapped((delta satisfies () => void));\n}\nexport function either(cb: () => void) {\n  cb(); // site:either\n}\nexport function useEither(o: { f?: () => void }, c: boolean) {\n  either(o.f ?? alpha);\n  either(c ? beta : o.f!);\n  either(undefined || gamma);\n}\nexport function constant(cb: () => void) {\n  cb(); // site:constant\n}\nexport function useConstant() {\n  const h = alpha;\n  constant(h);\n  constant(held);\n}\nexport function result(cb: (...a: never[]) => unknown) {\n  cb(); // site:result\n}\nexport function useResult() {\n  result(pick());\n  result(identity(gamma));\n  result(reader(\"p\"));\n}\nexport function unproven(cb: () => void) {\n  cb(); // site:unproven\n}\nexport function useUnproven(o: { f: () => void }) {\n  unproven(outsideMaker());\n  unproven(o.f ?? o.f);\n  let v = alpha;\n  v = beta;\n  unproven(v);\n}\n"
+    },
+    {
+     "file": "src/member.ts",
+     "text": "import { alpha, beta, delta, gamma, identity, pick } from \"./targets\";\nexport interface Slots {\n  wrapped: () => void;\n  either: () => void;\n  constant: () => void;\n  result: () => void;\n}\nexport function fill(c: boolean, o: { f?: () => void }): Slots {\n  const local = gamma;\n  return { wrapped: alpha!, either: c ? beta : o.f!, constant: local, result: c ? pick() : identity(delta) };\n}\nexport function useSlots(s: Slots) {\n  s.wrapped(); // site:wrapped\n  s.either(); // site:either\n  s.constant(); // site:constant\n  s.result(); // site:result\n}\n"
+    },
+    {
+     "file": "src/locals.ts",
+     "text": "import { alpha, beta, later, maker, many, pick, print, reader } from \"./targets\";\nexport function textual(opts: { prefix: string }) {\n  const textOf = reader(opts.prefix);\n  return textOf(\"x\"); // site:textOf\n}\nexport function logging(opts: { log?: (s: string) => void }) {\n  const log = opts.log ?? print;\n  log(\"x\"); // site:log\n}\nexport function counted() {\n  const next = maker(1);\n  return next(); // site:maker\n}\nexport function assignedOnce(c: boolean) {\n  let f: () => void;\n  f = c ? alpha : beta;\n  f(); // site:assignedOnce\n}\nexport function varOnce() {\n  var g;\n  g = pick();\n  g(); // site:varOnce\n}\nexport function viaParam(cb: () => void) {\n  const k = cb;\n  k(); // site:viaParam\n}\nexport function useViaParam() {\n  viaParam(beta);\n}\nexport function cyclic() {\n  const a: () => void = loop();\n  a(); // site:cycle\n  function loop(): () => void {\n    return a;\n  }\n}\nexport function twice(c: boolean) {\n  let f = alpha;\n  if (c) f = beta;\n  f(); // site:twice\n}\nexport function assignedTwice() {\n  let f: () => void;\n  f = alpha;\n  f = beta;\n  f(); // site:assignedTwice\n}\nexport function unprovenValue(o: { run: () => void }) {\n  const f = o.run;\n  f(); // site:unprovenValue\n}\nexport function asyncValue() {\n  const f = later() as unknown as () => void;\n  f(); // site:asyncValue\n}\nexport function generatorValue() {\n  const f = many() as unknown as () => void;\n  f(); // site:generatorValue\n}\nexport function nested() {\n  let f: (() => void) | undefined;\n  const set = () => {\n    f = alpha;\n  };\n  set();\n  f!(); // site:nested\n}\nexport function compound() {\n  let f: (() => void) | undefined;\n  f ??= alpha;\n  f(); // site:compound\n}\nexport function arrayDestructured() {\n  const [f] = [alpha];\n  f(); // site:arrayDestructured\n}\nexport function letInitialized() {\n  let f = alpha;\n  f(); // site:letInitialized\n}\nexport function looped(fns: Array<() => void>) {\n  for (const f of fns) f(); // site:looped\n}\n"
+    },
+    {
+     "file": "src/iife.ts",
+     "text": "import { alpha, beta } from \"./targets\";\nexport function setup() {\n  (() => { // site:arrowIife\n    alpha();\n  })();\n  (function () { // site:functionIife\n    beta();\n  })();\n  ((() => 1) as () => number)(); // site:wrappedIife\n  (function* () {})(); // site:generatorIife\n}\nexport class Box {\n  value = (() => 2)(); // site:fieldIife\n}\nexport const top = (() => 3)(); // site:moduleIife\n"
+    },
+    {
+     "file": "src/named.ts",
+     "text": "import { alpha } from \"./targets\";\nexport function namedExpr() {\n  return (function inner() { // site:namedIife\n    return alpha();\n  })();\n}\nexport function factorial() {\n  return (function fact(n: number): number { // site:recursiveIife\n    return n <= 1 ? 1 : n * fact(n - 1); // site:recursiveCall\n  })(3);\n}\nexport function wrappedNamed() {\n  return ((function held() { // site:wrappedNamedIife\n    return 1;\n  }) as () => number)();\n}\nexport function namedGenerator() {\n  (function* gen() {})(); // site:namedGeneratorIife\n}\n"
+    },
+    {
+     "file": "src/named.js",
+     "text": "export function jsNamed() {\n  return (function x() { // site:jsNamedIife\n    return 1;\n  })();\n}\nexport function jsRecursive() {\n  return (function count(n) { // site:jsRecursiveIife\n    return n === 0 ? 0 : count(n - 1); // site:jsRecursiveCall\n  })(2);\n}\nexport function jsUnnamed() {\n  return (function () { // site:jsUnnamedIife\n    return 1;\n  })();\n}\n"
+    },
+    {
+     "file": "src/each.ts",
+     "text": "import { check, hand } from \"table-kit\";\nexport function repoFn(): void {}\nexport function suite(cond: boolean) {\n  check.each([1, 2])(\"a\", () => {}); // site:each\n  check.skipIf(cond)(\"b\", () => {}); // site:skipIf\n  hand(repoFn)(); // site:hand\n}\n"
+    },
+    {
+     "file": "src/plain.js",
+     "text": "import { pick } from \"./targets\";\nexport function schedule() {\n  const task = pick();\n  task(); // site:schedule\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT s.path, m.line, d.qualified_name AS dst, m.candidates, m.rule\n       FROM may_edges m JOIN symbols s ON s.id = m.src_id JOIN symbols d ON d.id = m.dst_id\n       WHERE m.layer = 'b' ORDER BY s.path, m.line, d.qualified_name"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT s.qualified_name AS src, e.dst_id, e.call_state, e.resolution FROM edges e JOIN symbols s ON s.id = e.src_id\n        WHERE e.layer = 'b' AND s.path = ? AND e.line = ? AND e.call_state IS NOT NULL ORDER BY e.pos"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT s.qualified_name AS src, d.qualified_name AS dst, e.call_state, e.resolution FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id\n          WHERE e.layer = 'b' AND s.path = ? AND e.line = ? AND e.call_state IS NOT NULL ORDER BY e.pos"
+    }
+   ],
+   "fixtures": [
+    "export interface Case {\n  (label: string, fn: () => void): void;\n  each(rows: readonly unknown[]): Case;\n  skipIf(cond: boolean): Case;\n}\nexport declare const check: Case;\nexport declare function hand<T>(f: T): T;\nexport declare function outsideMaker(): () => void;\n",
+    "export function alpha(): void {}\nexport function beta(): void {}\nexport function gamma(): void {}\nexport function delta(): void {}\nexport function print(s: string): void {}\nexport function pick(): () => void {\n  return alpha;\n}\nexport function identity<T>(f: T): T {\n  return f;\n}\nexport function reader(prefix: string) {\n  return (x: string) => prefix + x;\n}\nexport const maker = (n: number) => () => n;\nexport async function later(): Promise<() => void> {\n  return alpha;\n}\nexport function* many(): Generator<() => void> {\n  yield alpha;\n}\nexport const held = beta;\n",
+    "import { alpha, beta, delta, gamma, held, identity, pick, reader } from \"./targets\";\nimport { outsideMaker } from \"table-kit\";\nexport function wrapped(cb: () => void) {\n  cb(); // site:wrapped\n}\nexport function useWrapped() {\n  wrapped(alpha as () => void);\n  wrapped(beta!);\n  wrapped(<() => void>gamma);\n  wrapped((delta satisfies () => void));\n}\nexport function either(cb: () => void) {\n  cb(); // site:either\n}\nexport function useEither(o: { f?: () => void }, c: boolean) {\n  either(o.f ?? alpha);\n  either(c ? beta : o.f!);\n  either(undefined || gamma);\n}\nexport function constant(cb: () => void) {\n  cb(); // site:constant\n}\nexport function useConstant() {\n  const h = alpha;\n  constant(h);\n  constant(held);\n}\nexport function result(cb: (...a: never[]) => unknown) {\n  cb(); // site:result\n}\nexport function useResult() {\n  result(pick());\n  result(identity(gamma));\n  result(reader(\"p\"));\n}\nexport function unproven(cb: () => void) {\n  cb(); // site:unproven\n}\nexport function useUnproven(o: { f: () => void }) {\n  unproven(outsideMaker());\n  unproven(o.f ?? o.f);\n  let v = alpha;\n  v = beta;\n  unproven(v);\n}\n",
+    "import { alpha, beta, delta, gamma, identity, pick } from \"./targets\";\nexport interface Slots {\n  wrapped: () => void;\n  either: () => void;\n  constant: () => void;\n  result: () => void;\n}\nexport function fill(c: boolean, o: { f?: () => void }): Slots {\n  const local = gamma;\n  return { wrapped: alpha!, either: c ? beta : o.f!, constant: local, result: c ? pick() : identity(delta) };\n}\nexport function useSlots(s: Slots) {\n  s.wrapped(); // site:wrapped\n  s.either(); // site:either\n  s.constant(); // site:constant\n  s.result(); // site:result\n}\n",
+    "import { alpha, beta, later, maker, many, pick, print, reader } from \"./targets\";\nexport function textual(opts: { prefix: string }) {\n  const textOf = reader(opts.prefix);\n  return textOf(\"x\"); // site:textOf\n}\nexport function logging(opts: { log?: (s: string) => void }) {\n  const log = opts.log ?? print;\n  log(\"x\"); // site:log\n}\nexport function counted() {\n  const next = maker(1);\n  return next(); // site:maker\n}\nexport function assignedOnce(c: boolean) {\n  let f: () => void;\n  f = c ? alpha : beta;\n  f(); // site:assignedOnce\n}\nexport function varOnce() {\n  var g;\n  g = pick();\n  g(); // site:varOnce\n}\nexport function viaParam(cb: () => void) {\n  const k = cb;\n  k(); // site:viaParam\n}\nexport function useViaParam() {\n  viaParam(beta);\n}\nexport function cyclic() {\n  const a: () => void = loop();\n  a(); // site:cycle\n  function loop(): () => void {\n    return a;\n  }\n}\nexport function twice(c: boolean) {\n  let f = alpha;\n  if (c) f = beta;\n  f(); // site:twice\n}\nexport function assignedTwice() {\n  let f: () => void;\n  f = alpha;\n  f = beta;\n  f(); // site:assignedTwice\n}\nexport function unprovenValue(o: { run: () => void }) {\n  const f = o.run;\n  f(); // site:unprovenValue\n}\nexport function asyncValue() {\n  const f = later() as unknown as () => void;\n  f(); // site:asyncValue\n}\nexport function generatorValue() {\n  const f = many() as unknown as () => void;\n  f(); // site:generatorValue\n}\nexport function nested() {\n  let f: (() => void) | undefined;\n  const set = () => {\n    f = alpha;\n  };\n  set();\n  f!(); // site:nested\n}\nexport function compound() {\n  let f: (() => void) | undefined;\n  f ??= alpha;\n  f(); // site:compound\n}\nexport function arrayDestructured() {\n  const [f] = [alpha];\n  f(); // site:arrayDestructured\n}\nexport function letInitialized() {\n  let f = alpha;\n  f(); // site:letInitialized\n}\nexport function looped(fns: Array<() => void>) {\n  for (const f of fns) f(); // site:looped\n}\n",
+    "import { alpha, beta } from \"./targets\";\nexport function setup() {\n  (() => { // site:arrowIife\n    alpha();\n  })();\n  (function () { // site:functionIife\n    beta();\n  })();\n  ((() => 1) as () => number)(); // site:wrappedIife\n  (function* () {})(); // site:generatorIife\n}\nexport class Box {\n  value = (() => 2)(); // site:fieldIife\n}\nexport const top = (() => 3)(); // site:moduleIife\n",
+    "import { alpha } from \"./targets\";\nexport function namedExpr() {\n  return (function inner() { // site:namedIife\n    return alpha();\n  })();\n}\nexport function factorial() {\n  return (function fact(n: number): number { // site:recursiveIife\n    return n <= 1 ? 1 : n * fact(n - 1); // site:recursiveCall\n  })(3);\n}\nexport function wrappedNamed() {\n  return ((function held() { // site:wrappedNamedIife\n    return 1;\n  }) as () => number)();\n}\nexport function namedGenerator() {\n  (function* gen() {})(); // site:namedGeneratorIife\n}\n",
+    "export function jsNamed() {\n  return (function x() { // site:jsNamedIife\n    return 1;\n  })();\n}\nexport function jsRecursive() {\n  return (function count(n) { // site:jsRecursiveIife\n    return n === 0 ? 0 : count(n - 1); // site:jsRecursiveCall\n  })(2);\n}\nexport function jsUnnamed() {\n  return (function () { // site:jsUnnamedIife\n    return 1;\n  })();\n}\n",
+    "import { check, hand } from \"table-kit\";\nexport function repoFn(): void {}\nexport function suite(cond: boolean) {\n  check.each([1, 2])(\"a\", () => {}); // site:each\n  check.skipIf(cond)(\"b\", () => {}); // site:skipIf\n  hand(repoFn)(); // site:hand\n}\n",
+    "import { pick } from \"./targets\";\nexport function schedule() {\n  const task = pick();\n  task(); // site:schedule\n}\n"
+   ]
+  },
+  "tests/unit/typescript/member-may-edges.test.ts": {
+   "files": [
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/targets.ts",
+     "text": "export function alpha(): void {}\nexport function beta(): void {}\nexport function gamma(): void {}\nexport function delta(): void {}\nexport function start(): void {}\nexport function makeFn(): () => void {\n  return alpha;\n}\n"
+    },
+    {
+     "file": "src/deps.ts",
+     "text": "import { alpha, beta, gamma } from \"./targets\";\nexport interface Deps {\n  log: (s: string) => void;\n  onDone?: () => void;\n}\nexport const first: Deps = { log: alpha };\nexport const second: Deps = { log: beta };\nexport function useDeps(deps: Deps) {\n  deps.log(\"x\"); // site:log\n  deps[\"log\"](\"y\"); // site:logKey\n  const { log } = deps;\n  log(\"z\"); // site:destructured\n  const { log: renamed } = deps;\n  renamed(\"r\"); // site:renamed\n}\nexport function useDefault(deps: Deps) {\n  const { onDone = gamma } = deps;\n  onDone(); // site:defaulted\n}\nexport function viaParam({ log }: Deps) {\n  log(\"w\"); // site:destructuredParam\n}\nexport function viaArrow() {\n  return ({ log }: Deps) => log(\"a\"); // site:destructuredArrow\n}\n"
+    },
+    {
+     "file": "src/runners.ts",
+     "text": "import { alpha, beta, delta, gamma } from \"./targets\";\nexport type Named = { label: string };\nexport type Runner = Named & { run(input: string): void };\nexport class FastRunner implements Runner {\n  label = \"fast\";\n  run(input: string): void {}\n}\nexport class SlowRunner implements Runner {\n  label = \"slow\";\n  run(input: string): void {}\n}\nexport const inline: Runner = {\n  label: \"inline\",\n  run(input: string) {},\n};\nexport function drive(r: Runner) {\n  r.run(\"go\"); // site:run\n}\nexport interface Sink {\n  write: (s: string) => void;\n}\nexport class FileSink implements Sink {\n  write = gamma;\n}\nexport const memory: Sink = { write: delta };\nexport function flush(sink: Sink) {\n  sink.write(\"x\"); // site:write\n}\nexport class Client {\n  private handler: (x: number) => void;\n  constructor(handler: (x: number) => void) {\n    this.handler = handler;\n  }\n  send(x: number) {\n    this.handler(x); // site:handler\n  }\n}\nexport function makeClients() {\n  new Client(alpha);\n  new Client(gamma);\n}\nexport class Clock {\n  private tick: () => string;\n  constructor() {\n    this.tick = () => \"now\";\n  }\n  read() {\n    return this.tick(); // site:tick\n  }\n}\nexport class Panel {\n  onClick: () => void = alpha;\n}\nexport class Button extends Panel {\n  onClick = beta;\n}\nexport function clickPanel(p: Panel) {\n  p.onClick(); // site:basePanel\n}\nexport function clickButton(b: Button) {\n  b.onClick(); // site:subButton\n}\nexport interface Shared {\n  ping: () => void;\n}\nexport interface Left extends Shared {\n  left: true;\n}\nexport interface Right extends Shared {\n  right: true;\n}\nexport const leftOne: Left = { left: true, ping: delta };\nexport function pingEither(x: Left | Right) {\n  x.ping(); // site:sharedUnion\n}\nexport class Stamp {\n  stamp: () => void = alpha;\n  use() {\n    this.stamp(); // site:stamp\n  }\n}\n"
+    },
+    {
+     "file": "src/hooks.ts",
+     "text": "import { beta, start } from \"./targets\";\nexport interface Hooks {\n  start: () => void;\n}\nexport const fixed: Hooks = { start };\nexport function hooksFrom(start: () => void): Hooks {\n  return { start };\n}\nexport function useHooks(hooks: Hooks) {\n  hooksFrom(beta);\n  hooks.start(); // site:start\n}\n"
+    },
+    {
+     "file": "src/plain.js",
+     "text": "import { alpha } from \"./targets\";\nconst table = { act: alpha };\nexport function fire() {\n  table.act(); // site:act\n}\n"
+    },
+    {
+     "file": "src/keys.ts",
+     "text": "export const tools = {\n  go(): void {},\n};\nexport function keyed() {\n  Math[\"max\"](1, 2); // site:mathKey\n  Math.max(1, 2); // site:mathName\n  tools[\"go\"](); // site:toolsKey\n  tools.go(); // site:toolsName\n}\n"
+    },
+    {
+     "file": "src/globals.ts",
+     "text": "interface AbortSignal {\n  onabort: ((this: AbortSignal, ev: Event) => any) | null;\n}\n"
+    },
+    {
+     "file": "src/none.ts",
+     "text": "import { alpha, beta, gamma, makeFn } from \"./targets\";\nimport type { Deps } from \"./deps\";\nexport function outside(signal: AbortSignal) {\n  signal.onabort = alpha;\n  const ev = new Event(\"x\");\n  signal.onabort!(ev); // site:outside\n}\nexport interface Table {\n  [key: string]: () => void;\n}\nexport const table: Table = { act: alpha };\nexport const record: Record<string, () => void> = { act: alpha };\nexport type Acts = { act: () => void };\nexport const full: Acts = { act: alpha };\nexport function indexed(t: Table, r: Record<string, () => void>, p: Partial<Acts>) {\n  t.act(); // site:indexSignature\n  r.act(); // site:mapped\n  p.act!(); // site:partial\n}\nexport function untyped(deps: any) {\n  deps.log(); // site:any\n}\nexport interface First {\n  act: () => void;\n}\nexport interface Second {\n  act: () => void;\n}\nexport const one: First = { act: alpha };\nexport const two: Second = { act: beta };\nexport function pick(x: First | Second) {\n  x.act(); // site:union\n}\nexport const either: First | Second = { act: gamma };\nexport function onlyFirst(f: First) {\n  f.act(); // site:firstOnly\n}\nexport function computed(deps: Deps, key: \"log\") {\n  deps[key](\"x\"); // site:computed\n}\nexport function reassigned({ log }: Deps) {\n  log = beta;\n  log(\"x\"); // site:reassigned\n}\nexport interface Options {\n  done?: () => void;\n}\nexport const options: Options = { done: alpha };\nexport function unreadDefault(o: Options) {\n  const { done = makeFn() } = o;\n  done(); // site:unreadDefault\n}\nexport function letBound(deps: Deps) {\n  let { log } = deps;\n  log(\"x\"); // site:letBound\n}\nexport interface Late {\n  go: () => void;\n}\nexport const late: Late = { go: makeFn() };\nexport function useLate(l: Late) {\n  l.go(); // site:unproven\n}\nexport class Base {\n  hook: () => void = alpha;\n}\nexport class Derived extends Base {\n  fire() {\n    super.hook(); // site:super\n  }\n}\nexport const resolved = {\n  run: () => {},\n};\nexport function useResolved() {\n  resolved.run(); // site:resolved\n}\ndeclare function opaqueFn(): () => void;\nexport interface Opaque {\n  done?: () => void;\n  go: () => void;\n}\nexport const opaque: Opaque = { done: alpha, go: opaqueFn() };\nexport function useOpaque(o: Opaque) {\n  const { done = opaqueFn() } = o;\n  done(); // site:opaqueDefault\n  o.go(); // site:opaqueStore\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT s.path, m.line, d.qualified_name AS dst, m.candidates, m.rule\n       FROM may_edges m JOIN symbols s ON s.id = m.src_id JOIN symbols d ON d.id = m.dst_id\n       WHERE m.layer = 'b' ORDER BY s.path, m.line, d.qualified_name"
+    }
+   ],
+   "fixtures": [
+    "export function alpha(): void {}\nexport function beta(): void {}\nexport function gamma(): void {}\nexport function delta(): void {}\nexport function start(): void {}\nexport function makeFn(): () => void {\n  return alpha;\n}\n",
+    "import { alpha, beta, gamma } from \"./targets\";\nexport interface Deps {\n  log: (s: string) => void;\n  onDone?: () => void;\n}\nexport const first: Deps = { log: alpha };\nexport const second: Deps = { log: beta };\nexport function useDeps(deps: Deps) {\n  deps.log(\"x\"); // site:log\n  deps[\"log\"](\"y\"); // site:logKey\n  const { log } = deps;\n  log(\"z\"); // site:destructured\n  const { log: renamed } = deps;\n  renamed(\"r\"); // site:renamed\n}\nexport function useDefault(deps: Deps) {\n  const { onDone = gamma } = deps;\n  onDone(); // site:defaulted\n}\nexport function viaParam({ log }: Deps) {\n  log(\"w\"); // site:destructuredParam\n}\nexport function viaArrow() {\n  return ({ log }: Deps) => log(\"a\"); // site:destructuredArrow\n}\n",
+    "import { alpha, beta, delta, gamma } from \"./targets\";\nexport type Named = { label: string };\nexport type Runner = Named & { run(input: string): void };\nexport class FastRunner implements Runner {\n  label = \"fast\";\n  run(input: string): void {}\n}\nexport class SlowRunner implements Runner {\n  label = \"slow\";\n  run(input: string): void {}\n}\nexport const inline: Runner = {\n  label: \"inline\",\n  run(input: string) {},\n};\nexport function drive(r: Runner) {\n  r.run(\"go\"); // site:run\n}\nexport interface Sink {\n  write: (s: string) => void;\n}\nexport class FileSink implements Sink {\n  write = gamma;\n}\nexport const memory: Sink = { write: delta };\nexport function flush(sink: Sink) {\n  sink.write(\"x\"); // site:write\n}\nexport class Client {\n  private handler: (x: number) => void;\n  constructor(handler: (x: number) => void) {\n    this.handler = handler;\n  }\n  send(x: number) {\n    this.handler(x); // site:handler\n  }\n}\nexport function makeClients() {\n  new Client(alpha);\n  new Client(gamma);\n}\nexport class Clock {\n  private tick: () => string;\n  constructor() {\n    this.tick = () => \"now\";\n  }\n  read() {\n    return this.tick(); // site:tick\n  }\n}\nexport class Panel {\n  onClick: () => void = alpha;\n}\nexport class Button extends Panel {\n  onClick = beta;\n}\nexport function clickPanel(p: Panel) {\n  p.onClick(); // site:basePanel\n}\nexport function clickButton(b: Button) {\n  b.onClick(); // site:subButton\n}\nexport interface Shared {\n  ping: () => void;\n}\nexport interface Left extends Shared {\n  left: true;\n}\nexport interface Right extends Shared {\n  right: true;\n}\nexport const leftOne: Left = { left: true, ping: delta };\nexport function pingEither(x: Left | Right) {\n  x.ping(); // site:sharedUnion\n}\nexport class Stamp {\n  stamp: () => void = alpha;\n  use() {\n    this.stamp(); // site:stamp\n  }\n}\n",
+    "import { beta, start } from \"./targets\";\nexport interface Hooks {\n  start: () => void;\n}\nexport const fixed: Hooks = { start };\nexport function hooksFrom(start: () => void): Hooks {\n  return { start };\n}\nexport function useHooks(hooks: Hooks) {\n  hooksFrom(beta);\n  hooks.start(); // site:start\n}\n",
+    "import { alpha } from \"./targets\";\nconst table = { act: alpha };\nexport function fire() {\n  table.act(); // site:act\n}\n",
+    "export const tools = {\n  go(): void {},\n};\nexport function keyed() {\n  Math[\"max\"](1, 2); // site:mathKey\n  Math.max(1, 2); // site:mathName\n  tools[\"go\"](); // site:toolsKey\n  tools.go(); // site:toolsName\n}\n",
+    "interface AbortSignal {\n  onabort: ((this: AbortSignal, ev: Event) => any) | null;\n}\n",
+    "import { alpha, beta, gamma, makeFn } from \"./targets\";\nimport type { Deps } from \"./deps\";\nexport function outside(signal: AbortSignal) {\n  signal.onabort = alpha;\n  const ev = new Event(\"x\");\n  signal.onabort!(ev); // site:outside\n}\nexport interface Table {\n  [key: string]: () => void;\n}\nexport const table: Table = { act: alpha };\nexport const record: Record<string, () => void> = { act: alpha };\nexport type Acts = { act: () => void };\nexport const full: Acts = { act: alpha };\nexport function indexed(t: Table, r: Record<string, () => void>, p: Partial<Acts>) {\n  t.act(); // site:indexSignature\n  r.act(); // site:mapped\n  p.act!(); // site:partial\n}\nexport function untyped(deps: any) {\n  deps.log(); // site:any\n}\nexport interface First {\n  act: () => void;\n}\nexport interface Second {\n  act: () => void;\n}\nexport const one: First = { act: alpha };\nexport const two: Second = { act: beta };\nexport function pick(x: First | Second) {\n  x.act(); // site:union\n}\nexport const either: First | Second = { act: gamma };\nexport function onlyFirst(f: First) {\n  f.act(); // site:firstOnly\n}\nexport function computed(deps: Deps, key: \"log\") {\n  deps[key](\"x\"); // site:computed\n}\nexport function reassigned({ log }: Deps) {\n  log = beta;\n  log(\"x\"); // site:reassigned\n}\nexport interface Options {\n  done?: () => void;\n}\nexport const options: Options = { done: alpha };\nexport function unreadDefault(o: Options) {\n  const { done = makeFn() } = o;\n  done(); // site:unreadDefault\n}\nexport function letBound(deps: Deps) {\n  let { log } = deps;\n  log(\"x\"); // site:letBound\n}\nexport interface Late {\n  go: () => void;\n}\nexport const late: Late = { go: makeFn() };\nexport function useLate(l: Late) {\n  l.go(); // site:unproven\n}\nexport class Base {\n  hook: () => void = alpha;\n}\nexport class Derived extends Base {\n  fire() {\n    super.hook(); // site:super\n  }\n}\nexport const resolved = {\n  run: () => {},\n};\nexport function useResolved() {\n  resolved.run(); // site:resolved\n}\ndeclare function opaqueFn(): () => void;\nexport interface Opaque {\n  done?: () => void;\n  go: () => void;\n}\nexport const opaque: Opaque = { done: alpha, go: opaqueFn() };\nexport function useOpaque(o: Opaque) {\n  const { done = opaqueFn() } = o;\n  done(); // site:opaqueDefault\n  o.go(); // site:opaqueStore\n}\n"
+   ]
+  },
+  "tests/unit/typescript/missing-dependencies.test.ts": {
+   "files": [
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT s.qualified_name AS src, e.dst_name AS dst, e.call_state, e.reason FROM edges e JOIN symbols s ON s.id = e.src_id\n          WHERE e.layer = 'b' AND e.call_state IS NOT NULL ORDER BY s.path, e.pos"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "declare function ghostlyGlobal(): void;\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "export declare function spin(n: number): number;\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "exports.spin = (n) => n;\n"
+    },
+    {
+     "file": "src/a.ts",
+     "text": "export function go(): void {\n  ghostlyGlobal();\n}\n"
+    },
+    {
+     "file": "src/a.ts",
+     "text": "import { readFileSync } from \"node:fs\";\nexport function go(): string {\n  return readFileSync(\"x\", \"utf8\");\n}\n"
+    },
+    {
+     "file": "src/spin.ts",
+     "text": "export function spin(n: number): number {\n  return n;\n}\n"
+    },
+    {
+     "file": "src/a.ts",
+     "text": "import { spin } from \"@here/spin\";\nimport { other } from \"~gone\";\nexport function turn(): number {\n  return spin(1) + other();\n}\n"
+    },
+    {
+     "file": "packages/core/src/index.ts",
+     "text": "export function spin(n: number): number {\n  return n;\n}\n"
+    },
+    {
+     "file": "src/shims.d.ts",
+     "text": "declare module \"spinner-shim\" {\n  export function spin(n: number): number;\n}\n"
+    }
+   ],
+   "fixtures": [
+    "export function go(): void {\n  ghostlyGlobal();\n}\n",
+    "import { readFileSync } from \"node:fs\";\nexport function go(): string {\n  return readFileSync(\"x\", \"utf8\");\n}\n",
+    "export function spin(n: number): number {\n  return n;\n}\n",
+    "import { spin } from \"@here/spin\";\nimport { other } from \"~gone\";\nexport function turn(): number {\n  return spin(1) + other();\n}\n",
+    "declare module \"spinner-shim\" {\n  export function spin(n: number): number;\n}\n"
+   ]
+  },
+  "tests/unit/typescript/outside-produced.test.ts": {
+   "files": [
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "node_modules/tally-kit/index.d.ts",
+     "text": "export declare function counter(start: number): [number, (n: number) => void];\nexport declare function gate(on: boolean): (name: string, body: () => void) => void;\nexport declare const suite: { skipWhen(on: boolean): (name: string, body: () => void) => void };\nexport declare function maker(): () => void;\nexport declare function after(ms: number, then: (done: () => void) => void): void;\nexport declare class Later<T> {\n  constructor(run: (settle: (value: T) => void, fail: (error: unknown) => void) => void);\n}\n"
+    },
+    {
+     "file": "node_modules/spool/main.d.ts",
+     "text": "export interface Tap {\n  (text: string): void;\n}\nexport interface Spool {\n  open(file: string): { write: Tap; close(): void };\n  tap(): Tap;\n  feed(each: (push: Tap) => void): void;\n}\ndeclare const spool: Spool;\nexport default spool;\nexport declare function chain(a: number): (b: number) => (c: number) => void;\n"
+    },
+    {
+     "file": "src/produced.ts",
+     "text": "import { after, counter, gate, Later, maker, suite } from \"tally-kit\";\nimport spool, { chain } from \"spool\";\nexport function work(): void {}\nexport function repoSet(n: number): void {}\nexport function repoAfter(then: (done: () => void) => void): void {\n  then(work);\n}\nexport function tally() {\n  gate(true)(\"x\", () => {}); // site:inPlace\n  suite.skipWhen(false)(\"y\", work); // site:inPlaceMember\n  const run = maker();\n  run(); // site:viaConst\n  const [count, setCount] = counter(0);\n  setCount(count + 1); // site:viaDestructuring\n  after(5, (done) => done()); // site:passedToCall\n  new Later<number>((settle, fail) => {\n    settle(1); // site:passedToNew\n  });\n}\nexport function spooled() {\n  spool.tap()(\"a\"); // site:tapInPlace\n  const { write } = spool.open(\"f\");\n  write(\"b\"); // site:objectDestructuring\n  spool.feed((push) => push(\"c\")); // site:feedParameter\n  chain(1)(2)(3); // site:chain\n}\nexport function counters() {\n  const [, set = repoSet] = counter(0);\n  set(1); // site:withDefault\n  after(5, (done) => {\n    done = work;\n    done(); // site:boundAgain\n  });\n  repoAfter((done) => done()); // site:repoProducer\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT e.dst_name AS name, e.call_state, e.reason FROM edges e JOIN symbols s ON s.id = e.src_id\n        WHERE e.layer = 'b' AND s.path = 'src/produced.ts' AND e.line = ? AND e.call_state IS NOT NULL ORDER BY e.pos"
+    }
+   ],
+   "fixtures": [
+    "export declare function counter(start: number): [number, (n: number) => void];\nexport declare function gate(on: boolean): (name: string, body: () => void) => void;\nexport declare const suite: { skipWhen(on: boolean): (name: string, body: () => void) => void };\nexport declare function maker(): () => void;\nexport declare function after(ms: number, then: (done: () => void) => void): void;\nexport declare class Later<T> {\n  constructor(run: (settle: (value: T) => void, fail: (error: unknown) => void) => void);\n}\n",
+    "export interface Tap {\n  (text: string): void;\n}\nexport interface Spool {\n  open(file: string): { write: Tap; close(): void };\n  tap(): Tap;\n  feed(each: (push: Tap) => void): void;\n}\ndeclare const spool: Spool;\nexport default spool;\nexport declare function chain(a: number): (b: number) => (c: number) => void;\n",
+    "import { after, counter, gate, Later, maker, suite } from \"tally-kit\";\nimport spool, { chain } from \"spool\";\nexport function work(): void {}\nexport function repoSet(n: number): void {}\nexport function repoAfter(then: (done: () => void) => void): void {\n  then(work);\n}\nexport function tally() {\n  gate(true)(\"x\", () => {}); // site:inPlace\n  suite.skipWhen(false)(\"y\", work); // site:inPlaceMember\n  const run = maker();\n  run(); // site:viaConst\n  const [count, setCount] = counter(0);\n  setCount(count + 1); // site:viaDestructuring\n  after(5, (done) => done()); // site:passedToCall\n  new Later<number>((settle, fail) => {\n    settle(1); // site:passedToNew\n  });\n}\nexport function spooled() {\n  spool.tap()(\"a\"); // site:tapInPlace\n  const { write } = spool.open(\"f\");\n  write(\"b\"); // site:objectDestructuring\n  spool.feed((push) => push(\"c\")); // site:feedParameter\n  chain(1)(2)(3); // site:chain\n}\nexport function counters() {\n  const [, set = repoSet] = counter(0);\n  set(1); // site:withDefault\n  after(5, (done) => {\n    done = work;\n    done(); // site:boundAgain\n  });\n  repoAfter((done) => done()); // site:repoProducer\n}\n"
+   ]
+  },
+  "tests/unit/typescript/outside-results.test.ts": {
+   "files": [
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "node_modules/relay-kit/index.d.ts",
+     "text": "export declare function wrap<T>(f: T): T;\nexport declare function make(seed: unknown): () => void;\nexport declare class Emitter {\n  on(event: string, f: () => void): void;\n  listeners(event: string): (() => void)[];\n}\nexport declare const bus: {\n  on(event: string, f: () => void): void;\n  listeners(event: string): (() => void)[];\n  keep(f: () => void): void;\n  current(): () => void;\n};\n"
+    },
+    {
+     "file": "src/results.ts",
+     "text": "import { bus, Emitter, make, wrap } from \"relay-kit\";\nexport function repoFn(): void {}\nexport function load(): void {}\nexport function save(): void {}\nexport function work(): void {}\ntype Handler = () => void;\nexport function keepIt<T>(f: T): T {\n  return f;\n}\nexport function mk(): Handler {\n  return () => work();\n}\nexport function handedIn() {\n  wrap(repoFn)(); // site:handedIn\n}\nexport function loose(seed: any) {\n  make(seed)(); // site:loose\n}\nexport function created() {\n  const e = new Emitter();\n  e.on(\"x\", repoFn);\n  e.listeners(\"x\")[0]!(); // site:createdEmitter\n  [load, save].forEach((f) => f()); // site:createdArray\n}\nexport function repoGeneric() {\n  keepIt(repoFn)(); // site:repoGeneric\n}\nexport function repoReturnType() {\n  mk()(); // site:repoReturnType\n}\nexport function boundAgain() {\n  let run = make(1);\n  run = make(2);\n  run(); // site:boundAgain\n}\nexport function keptElsewhere() {\n  bus.on(\"x\", repoFn);\n  const [first] = bus.listeners(\"x\");\n  first!(); // site:keptListener\n  bus.keep(work);\n  bus.current()(); // site:keptCurrent\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT e.dst_name AS name, e.call_state, e.reason FROM edges e JOIN symbols s ON s.id = e.src_id\n        WHERE e.layer = 'b' AND s.path = 'src/results.ts' AND e.line = ? AND e.call_state IS NOT NULL ORDER BY length(e.dst_name) DESC, e.pos"
+    }
+   ],
+   "fixtures": [
+    "export declare function wrap<T>(f: T): T;\nexport declare function make(seed: unknown): () => void;\nexport declare class Emitter {\n  on(event: string, f: () => void): void;\n  listeners(event: string): (() => void)[];\n}\nexport declare const bus: {\n  on(event: string, f: () => void): void;\n  listeners(event: string): (() => void)[];\n  keep(f: () => void): void;\n  current(): () => void;\n};\n",
+    "import { bus, Emitter, make, wrap } from \"relay-kit\";\nexport function repoFn(): void {}\nexport function load(): void {}\nexport function save(): void {}\nexport function work(): void {}\ntype Handler = () => void;\nexport function keepIt<T>(f: T): T {\n  return f;\n}\nexport function mk(): Handler {\n  return () => work();\n}\nexport function handedIn() {\n  wrap(repoFn)(); // site:handedIn\n}\nexport function loose(seed: any) {\n  make(seed)(); // site:loose\n}\nexport function created() {\n  const e = new Emitter();\n  e.on(\"x\", repoFn);\n  e.listeners(\"x\")[0]!(); // site:createdEmitter\n  [load, save].forEach((f) => f()); // site:createdArray\n}\nexport function repoGeneric() {\n  keepIt(repoFn)(); // site:repoGeneric\n}\nexport function repoReturnType() {\n  mk()(); // site:repoReturnType\n}\nexport function boundAgain() {\n  let run = make(1);\n  run = make(2);\n  run(); // site:boundAgain\n}\nexport function keptElsewhere() {\n  bus.on(\"x\", repoFn);\n  const [first] = bus.listeners(\"x\");\n  first!(); // site:keptListener\n  bus.keep(work);\n  bus.current()(); // site:keptCurrent\n}\n"
+   ]
+  },
+  "tests/unit/typescript/parameter-may-edges.test.ts": {
+   "files": [
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/targets.ts",
+     "text": "export function alpha(): void {}\nexport function beta(): void {}\nexport function gamma(): void {}\nexport class Job {\n  constructor() {}\n}\nexport class Runner {\n  go(): void {}\n}\nexport const holder = alpha;\n"
+    },
+    {
+     "file": "src/calls.ts",
+     "text": "import { alpha, beta, gamma, Job, Runner } from \"./targets\";\nexport function run(callback: () => void) {\n  return callback(); // site:run\n}\nexport function useRun() {\n  run(alpha);\n  run(beta);\n}\nexport class Service {\n  call(this: Service, fn: () => void) {\n    fn(); // site:Service.call\n  }\n}\nexport class Task {\n  constructor(label: string, step: () => void) {\n    step(); // site:Task.constructor\n  }\n}\nexport function useService(s: Service) {\n  s.call(gamma);\n  new Task(\"t\", beta);\n}\nexport function make(kind: new () => object) {\n  return new kind(); // site:make\n}\nexport function useMake(r: Runner) {\n  make(Job);\n  pass(r.go);\n}\nexport function pass(fn: () => void) {\n  fn(); // site:pass\n}\nexport function withDefault(cb: () => void = gamma) {\n  cb(); // site:withDefault\n}\nexport function rebound(value: () => unknown) {\n  value = value() as () => unknown; // site:rebound\n}\nexport function useRebound() {\n  rebound(alpha);\n}\n"
+    },
+    {
+     "file": "src/shapes.ts",
+     "text": "import { alpha, beta, gamma } from \"./targets\";\nexport function pair(first: () => void, second: () => void) {\n  first(); // site:pair.first\n  second(); // site:pair.second\n}\nexport function usePair(list: Array<() => void>) {\n  pair(alpha, ...list);\n  pair(...list);\n}\nexport function all(...fns: any) {\n  fns(); // site:all\n}\nexport function useAll() {\n  all(alpha, beta);\n}\nexport function invoke(fn: (g: () => void) => void, arg: () => void) {\n  fn(arg); // site:invoke\n}\nexport function wrapper(g: () => void) {\n  invoke((h) => h(), alpha);\n  g(); // site:wrapper\n}\nexport function useWrapper() {\n  wrapper(beta);\n}\nexport function apply(cb: () => void) {\n  relay(cb);\n}\nexport function relay(fn: () => void) {\n  fn(); // site:relay\n}\nexport function useApply() {\n  apply(gamma);\n}\nexport function each(fn: () => void) {\n  fn(); // site:each\n}\nexport function drive(cb: (f: () => void) => void, fn: () => void) {\n  cb(fn); // site:drive\n}\nexport function useDrive() {\n  drive(each, alpha);\n}\n"
+    },
+    {
+     "file": "src/chains.ts",
+     "text": "import { alpha, beta } from \"./targets\";\nexport function d0(f: () => void) {\n  f(); // site:d0\n}\nexport function d1(f: () => void) {\n  d0(f);\n}\nexport function d2(f: () => void) {\n  d1(f);\n}\nexport function d3(f: () => void) {\n  d2(f);\n}\nexport function d4(f: () => void) {\n  d3(f);\n}\nexport function e0(f: () => void) {\n  f(); // site:e0\n}\nexport function e1(f: () => void) {\n  e0(f);\n}\nexport function e2(f: () => void) {\n  e1(f);\n}\nexport function e3(f: () => void) {\n  e2(f);\n}\nexport function e4(f: () => void) {\n  e3(f);\n}\nexport function e5(f: () => void) {\n  e4(f);\n}\nexport function ping(f: () => void, n: number): void {\n  f(); // site:ping\n  if (n > 0) pong(f, n - 1);\n}\nexport function pong(f: () => void, n: number): void {\n  ping(f, n);\n}\nexport function useChains() {\n  d4(alpha);\n  d1(beta);\n  e5(alpha);\n  ping(beta, 2);\n}\n"
+    },
+    {
+     "file": "src/none.ts",
+     "text": "import { alpha, beta, holder } from \"./targets\";\nexport function reassigned(cb: () => void) {\n  cb = beta;\n  cb(); // site:reassigned\n}\nexport function looped(cb: () => void) {\n  for (let i = 0; i < 2; i++) {\n    cb(); // site:looped\n    cb = beta;\n  }\n}\nexport function captured(cb: () => void) {\n  const swap = () => {\n    cb = beta;\n  };\n  swap();\n  cb(); // site:captured\n}\nexport function later(cb: () => void) {\n  setTimeout(() => cb(), 1); // site:later\n  cb = beta;\n}\nexport function destructured({ go }: { go: () => void }) {\n  go(); // site:destructured\n}\nexport function viaArguments(cb: () => void) {\n  (arguments[0] as () => void)(); // site:arguments\n  cb(); // site:viaArguments\n}\nexport default (cb: () => void = alpha) => cb(); // site:anonymous\ndeclare const unknownFn: () => void;\nexport function unread(cb: () => void) {\n  cb(); // site:unread\n}\nexport function pick(): () => void {\n  return alpha;\n}\nexport function useNone(o: { dyn: () => void }, c: boolean) {\n  const local = alpha;\n  reassigned(alpha);\n  looped(alpha);\n  captured(alpha);\n  later(alpha);\n  destructured({ go: alpha });\n  viaArguments(alpha);\n  unread(pick());\n  unread(local);\n  unread(o.dyn);\n  unread(holder);\n  unread(unknownFn);\n  unread(c ? alpha : beta);\n}\nexport function opaque(cb: () => void) {\n  cb(); // site:opaque\n}\nexport function useOpaque(o: { dyn: () => void }) {\n  opaque(o.dyn);\n  opaque(unknownFn);\n}\nexport function bound(cb: () => void) {\n  cb(); // site:bound\n}\nexport function useBound() {\n  bound.call(null, alpha);\n  bound.apply(null, [alpha]);\n  bound.bind(null, alpha)();\n}\n"
+    },
+    {
+     "file": "src/plain.js",
+     "text": "import { alpha } from \"./targets\";\nexport function schedule(task) {\n  task(); // site:schedule\n}\nexport function useSchedule() {\n  schedule(alpha);\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT s.path, m.line, d.qualified_name AS dst, m.candidates, m.rule\n       FROM may_edges m JOIN symbols s ON s.id = m.src_id JOIN symbols d ON d.id = m.dst_id\n       WHERE m.layer = 'b' ORDER BY s.path, m.line, d.qualified_name"
+    }
+   ],
+   "fixtures": [
+    "export function alpha(): void {}\nexport function beta(): void {}\nexport function gamma(): void {}\nexport class Job {\n  constructor() {}\n}\nexport class Runner {\n  go(): void {}\n}\nexport const holder = alpha;\n",
+    "import { alpha, beta, gamma, Job, Runner } from \"./targets\";\nexport function run(callback: () => void) {\n  return callback(); // site:run\n}\nexport function useRun() {\n  run(alpha);\n  run(beta);\n}\nexport class Service {\n  call(this: Service, fn: () => void) {\n    fn(); // site:Service.call\n  }\n}\nexport class Task {\n  constructor(label: string, step: () => void) {\n    step(); // site:Task.constructor\n  }\n}\nexport function useService(s: Service) {\n  s.call(gamma);\n  new Task(\"t\", beta);\n}\nexport function make(kind: new () => object) {\n  return new kind(); // site:make\n}\nexport function useMake(r: Runner) {\n  make(Job);\n  pass(r.go);\n}\nexport function pass(fn: () => void) {\n  fn(); // site:pass\n}\nexport function withDefault(cb: () => void = gamma) {\n  cb(); // site:withDefault\n}\nexport function rebound(value: () => unknown) {\n  value = value() as () => unknown; // site:rebound\n}\nexport function useRebound() {\n  rebound(alpha);\n}\n",
+    "import { alpha, beta, gamma } from \"./targets\";\nexport function pair(first: () => void, second: () => void) {\n  first(); // site:pair.first\n  second(); // site:pair.second\n}\nexport function usePair(list: Array<() => void>) {\n  pair(alpha, ...list);\n  pair(...list);\n}\nexport function all(...fns: any) {\n  fns(); // site:all\n}\nexport function useAll() {\n  all(alpha, beta);\n}\nexport function invoke(fn: (g: () => void) => void, arg: () => void) {\n  fn(arg); // site:invoke\n}\nexport function wrapper(g: () => void) {\n  invoke((h) => h(), alpha);\n  g(); // site:wrapper\n}\nexport function useWrapper() {\n  wrapper(beta);\n}\nexport function apply(cb: () => void) {\n  relay(cb);\n}\nexport function relay(fn: () => void) {\n  fn(); // site:relay\n}\nexport function useApply() {\n  apply(gamma);\n}\nexport function each(fn: () => void) {\n  fn(); // site:each\n}\nexport function drive(cb: (f: () => void) => void, fn: () => void) {\n  cb(fn); // site:drive\n}\nexport function useDrive() {\n  drive(each, alpha);\n}\n",
+    "import { alpha, beta } from \"./targets\";\nexport function d0(f: () => void) {\n  f(); // site:d0\n}\nexport function d1(f: () => void) {\n  d0(f);\n}\nexport function d2(f: () => void) {\n  d1(f);\n}\nexport function d3(f: () => void) {\n  d2(f);\n}\nexport function d4(f: () => void) {\n  d3(f);\n}\nexport function e0(f: () => void) {\n  f(); // site:e0\n}\nexport function e1(f: () => void) {\n  e0(f);\n}\nexport function e2(f: () => void) {\n  e1(f);\n}\nexport function e3(f: () => void) {\n  e2(f);\n}\nexport function e4(f: () => void) {\n  e3(f);\n}\nexport function e5(f: () => void) {\n  e4(f);\n}\nexport function ping(f: () => void, n: number): void {\n  f(); // site:ping\n  if (n > 0) pong(f, n - 1);\n}\nexport function pong(f: () => void, n: number): void {\n  ping(f, n);\n}\nexport function useChains() {\n  d4(alpha);\n  d1(beta);\n  e5(alpha);\n  ping(beta, 2);\n}\n",
+    "import { alpha, beta, holder } from \"./targets\";\nexport function reassigned(cb: () => void) {\n  cb = beta;\n  cb(); // site:reassigned\n}\nexport function looped(cb: () => void) {\n  for (let i = 0; i < 2; i++) {\n    cb(); // site:looped\n    cb = beta;\n  }\n}\nexport function captured(cb: () => void) {\n  const swap = () => {\n    cb = beta;\n  };\n  swap();\n  cb(); // site:captured\n}\nexport function later(cb: () => void) {\n  setTimeout(() => cb(), 1); // site:later\n  cb = beta;\n}\nexport function destructured({ go }: { go: () => void }) {\n  go(); // site:destructured\n}\nexport function viaArguments(cb: () => void) {\n  (arguments[0] as () => void)(); // site:arguments\n  cb(); // site:viaArguments\n}\nexport default (cb: () => void = alpha) => cb(); // site:anonymous\ndeclare const unknownFn: () => void;\nexport function unread(cb: () => void) {\n  cb(); // site:unread\n}\nexport function pick(): () => void {\n  return alpha;\n}\nexport function useNone(o: { dyn: () => void }, c: boolean) {\n  const local = alpha;\n  reassigned(alpha);\n  looped(alpha);\n  captured(alpha);\n  later(alpha);\n  destructured({ go: alpha });\n  viaArguments(alpha);\n  unread(pick());\n  unread(local);\n  unread(o.dyn);\n  unread(holder);\n  unread(unknownFn);\n  unread(c ? alpha : beta);\n}\nexport function opaque(cb: () => void) {\n  cb(); // site:opaque\n}\nexport function useOpaque(o: { dyn: () => void }) {\n  opaque(o.dyn);\n  opaque(unknownFn);\n}\nexport function bound(cb: () => void) {\n  cb(); // site:bound\n}\nexport function useBound() {\n  bound.call(null, alpha);\n  bound.apply(null, [alpha]);\n  bound.bind(null, alpha)();\n}\n",
+    "import { alpha } from \"./targets\";\nexport function schedule(task) {\n  task(); // site:schedule\n}\nexport function useSchedule() {\n  schedule(alpha);\n}\n"
+   ]
+  },
+  "tests/unit/typescript/settled-calls.test.ts": {
+   "files": [
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "node_modules/shapes-kit/index.d.ts",
+     "text": "export declare class Shape {\n  constructor(name: string);\n}\nexport declare function scaler(by: number): (n: number) => number;\nexport type Handler = () => void;\nexport interface Plugin {\n  (target: object): void;\n}\nexport declare function inner(n: number): number;\nexport declare function other(n: number): number;\nexport declare function outer(): typeof inner;\nexport declare function getF(): Promise<typeof inner>;\nexport declare function run<T>(f: T): T;\nexport declare function wrap(label: string): typeof run;\nexport declare function shapeMaker(): typeof Shape;\nexport declare function anyMaker(): new () => object;\nexport declare function tag(parts: TemplateStringsArray): string;\nexport declare function tagOf(): typeof tag;\nexport declare function tagType(): (parts: TemplateStringsArray) => string;\n"
+    },
+    {
+     "file": "src/base.ts",
+     "text": "export class Base {\n  constructor(public id: number) {}\n}\nexport namespace kinds {\n  export class Plain {}\n}\nexport function mix<T extends new (...a: any[]) => object>(c: T): T {\n  return c;\n}\n"
+    },
+    {
+     "file": "src/classes.ts",
+     "text": "import { Base, kinds, mix } from \"./base\";\nimport { Shape } from \"shapes-kit\";\nexport function make(): Base {\n  return new Base(1);\n}\nexport class Child extends Base {\n  constructor() {\n    super(2);\n  }\n}\nexport class Qualified extends kinds.Plain {\n  constructor() {\n    super();\n  }\n}\nexport class Failure extends Error {\n  constructor(message: string) {\n    super(message);\n  }\n}\nexport class Square extends Shape {\n  constructor() {\n    super(\"square\");\n  }\n}\nexport class Mixed extends mix(Base) {\n  constructor() {\n    super(3);\n  }\n}\n"
+    },
+    {
+     "file": "src/other.ts",
+     "text": "export const answer = 42;\n"
+    },
+    {
+     "file": "src/loads.ts",
+     "text": "export async function loads() {\n  return await import(\"./other\");\n}\nexport function typed(a: import(\"./other\").Missing): import(\"./other\").Missing {\n  return a;\n}\n"
+    },
+    {
+     "file": "src/unnamed.ts",
+     "text": "import { scaler } from \"shapes-kit\";\nexport function pick(): typeof Math.max {\n  return Math.max;\n}\nexport function pickParse(): typeof parseInt {\n  return parseInt;\n}\nexport function fromLibraryFunction() {\n  return pickParse()(\"1\");\n}\nexport function own(): (n: number) => number {\n  return (n) => n;\n}\nexport function fromLibrary() {\n  return pick()(1, 2);\n}\nexport function byIndex() {\n  return Math[\"max\"](1, 2);\n}\nexport function fromPackage() {\n  return scaler(2)(3);\n}\nexport function fromRepo() {\n  return own()(4);\n}\nexport function untyped(x: any) {\n  return x.y()();\n}\n"
+    },
+    {
+     "file": "src/plain.js",
+     "text": "import { outer, scaler } from \"shapes-kit\";\nexport function jsFunction() {\n  return outer()(1);\n}\nexport function jsType() {\n  return scaler(2)(3);\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT s.path || ':' || s.qualified_name AS src, e.dst_name AS name, e.pos, d.path || ':' || d.qualified_name AS dst, e.call_state AS state\n         FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id\n        WHERE e.layer = ? AND e.kind IN ('calls', 'instantiates')"
+    }
+   ],
+   "fixtures": [
+    "export declare class Shape {\n  constructor(name: string);\n}\nexport declare function scaler(by: number): (n: number) => number;\nexport type Handler = () => void;\nexport interface Plugin {\n  (target: object): void;\n}\nexport declare function inner(n: number): number;\nexport declare function other(n: number): number;\nexport declare function outer(): typeof inner;\nexport declare function getF(): Promise<typeof inner>;\nexport declare function run<T>(f: T): T;\nexport declare function wrap(label: string): typeof run;\nexport declare function shapeMaker(): typeof Shape;\nexport declare function anyMaker(): new () => object;\nexport declare function tag(parts: TemplateStringsArray): string;\nexport declare function tagOf(): typeof tag;\nexport declare function tagType(): (parts: TemplateStringsArray) => string;\n",
+    "export class Base {\n  constructor(public id: number) {}\n}\nexport namespace kinds {\n  export class Plain {}\n}\nexport function mix<T extends new (...a: any[]) => object>(c: T): T {\n  return c;\n}\n",
+    "import { Base, kinds, mix } from \"./base\";\nimport { Shape } from \"shapes-kit\";\nexport function make(): Base {\n  return new Base(1);\n}\nexport class Child extends Base {\n  constructor() {\n    super(2);\n  }\n}\nexport class Qualified extends kinds.Plain {\n  constructor() {\n    super();\n  }\n}\nexport class Failure extends Error {\n  constructor(message: string) {\n    super(message);\n  }\n}\nexport class Square extends Shape {\n  constructor() {\n    super(\"square\");\n  }\n}\nexport class Mixed extends mix(Base) {\n  constructor() {\n    super(3);\n  }\n}\n",
+    "export const answer = 42;\n",
+    "export async function loads() {\n  return await import(\"./other\");\n}\nexport function typed(a: import(\"./other\").Missing): import(\"./other\").Missing {\n  return a;\n}\n",
+    "import { scaler } from \"shapes-kit\";\nexport function pick(): typeof Math.max {\n  return Math.max;\n}\nexport function pickParse(): typeof parseInt {\n  return parseInt;\n}\nexport function fromLibraryFunction() {\n  return pickParse()(\"1\");\n}\nexport function own(): (n: number) => number {\n  return (n) => n;\n}\nexport function fromLibrary() {\n  return pick()(1, 2);\n}\nexport function byIndex() {\n  return Math[\"max\"](1, 2);\n}\nexport function fromPackage() {\n  return scaler(2)(3);\n}\nexport function fromRepo() {\n  return own()(4);\n}\nexport function untyped(x: any) {\n  return x.y()();\n}\n",
+    "import { outer, scaler } from \"shapes-kit\";\nexport function jsFunction() {\n  return outer()(1);\n}\nexport function jsType() {\n  return scaler(2)(3);\n}\n"
+   ]
+  },
+  "tests/unit/typescript/sql-constants.test.ts": {
+   "files": [
+    {
+     "file": "src/source.ts",
+     "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+    },
+    {
+     "file": "src/store.ts",
+     "text": "declare const db: { exec(s: string): unknown };\nconst LEDGER_TABLE = `\nCREATE TABLE IF NOT EXISTS ledgers (id INTEGER PRIMARY KEY);\n`;\nconst STATEMENTS = `\n${LEDGER_TABLE}\nCREATE TABLE IF NOT EXISTS shelves (id INTEGER);\nCREATE TABLE IF NOT EXISTS bins (id INTEGER);\n`;\nexport function migrate() {\n  db.exec(STATEMENTS);\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/nested.ts",
+     "text": "export const CORE = \"CREATE TABLE IF NOT EXISTS cogs (id INTEGER);\";\nconst MIDDLE = `${CORE}\nCREATE TABLE IF NOT EXISTS gears (id INTEGER);`;\nconst OUTER = `${MIDDLE}\nCREATE TABLE IF NOT EXISTS wheels (id INTEGER);`;\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "const MIDDLE = `${CORE}\nCREATE TABLE IF NOT EXISTS gears (id INTEGER);`;"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "const OUTER = `${MIDDLE}\nCREATE TABLE IF NOT EXISTS wheels (id INTEGER);`;"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/joined.ts",
+     "text": "declare const db: { query(s: string): unknown };\nconst PICK = \"SELECT id \" + \"FROM \";\nexport function pickCrates() {\n  return db.query(PICK + \"crates WHERE id = 1\");\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/listed.ts",
+     "text": "declare const db: { query(s: string): unknown };\nconst CRATES_FROM = \"crates LEFT JOIN pallets ON pallets.id = crates.pallet_id\";\nexport function listCrates(where: string) {\n  return db.query(`SELECT crates.id FROM ${CRATES_FROM} ${where} ORDER BY crates.id`);\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/multiline.ts",
+     "text": "declare const db: { exec(s: string): unknown };\nconst COLS = `id,\n name,\n age`;\nexport function shift() {\n  return db.exec(`SELECT ${COLS} FROM people;\nINSERT INTO logs (id) VALUES (1);\nDELETE FROM trash;`);\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/ordered.ts",
+     "text": "declare const db: { query(s: string): unknown };\nconst ORDER = 'name DESC LIMIT';\nexport function ordered() {\n  return db.query(`SELECT * FROM aa ORDER BY ${ORDER}; SELECT * FROM bb;`);\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/spread.ts",
+     "text": "declare const db: { exec(s: string): unknown };\nconst MULTI = 'DELETE FROM y1; DELETE FROM z1';\nconst ORDER = 'name DESC LIMIT';\nexport function spread() {\n  return db.exec(`DELETE FROM x1; ${MULTI}; SELECT * FROM bb2 ORDER BY ${ORDER}`);\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/crossed.ts",
+     "text": "declare const db: { query(s: string): unknown };\nconst X = '1; SELECT * FROM cc';\nconst ORDER = 'name DESC LIMIT';\nexport function crossed() {\n  return db.query(`SELECT * FROM aa WHERE id = ${X}; SELECT * FROM bb ORDER BY ${ORDER};`);\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/separated.ts",
+     "text": "declare const db: { exec(s: string): unknown };\nconst V = '7';\nexport function u() {\n  return db.exec(`CREATE PROCEDURE p AS\n  INSERT INTO bb VALUES(${V});\n  DELETE FROM cc;\nGO\nSELECT * FROM dd\nGO\n`);\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/united.ts",
+     "text": "declare const db: { query(s: string): unknown };\nconst X = '1; DELETE FROM qq';\nconst ORDER = 'name DESC LIMIT';\nexport function united() {\n  return db.query(`SELECT * FROM aa WHERE id = ${X} UNION SELECT * FROM cc ORDER BY ${ORDER}`);\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/cycle.ts",
+     "text": "const LOOP_A = `${LOOP_B}\nCREATE TABLE IF NOT EXISTS loop_a (id INTEGER);`;\nconst LOOP_B = `${LOOP_A}`;\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "const LOOP_A = `${LOOP_B}\nCREATE TABLE IF NOT EXISTS loop_a (id INTEGER);`;"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/shared.ts",
+     "text": "export const SHARED = \"CREATE TABLE IF NOT EXISTS shared_t (id INTEGER);\";\n"
+    },
+    {
+     "file": "src/holes.ts",
+     "text": "import { SHARED } from \"./shared\";\ndeclare const db: { exec(s: string): unknown };\ndeclare function make(): string;\nlet LOOSE = \"CREATE TABLE IF NOT EXISTS loose_t (id INTEGER);\";\nconst COUNT = 3;\nconst SHADOWED = \"CREATE TABLE IF NOT EXISTS outer_t (id INTEGER);\";\nexport const FROM_LET = `${LOOSE}\nCREATE TABLE IF NOT EXISTS after_let (id INTEGER);`;\nexport const FROM_IMPORT = `${SHARED}\nCREATE TABLE IF NOT EXISTS after_import (id INTEGER);`;\nexport const FROM_CALL = `${make()}\nCREATE TABLE IF NOT EXISTS after_call (id INTEGER);`;\nexport const FROM_NUMBER = `${COUNT}\nCREATE TABLE IF NOT EXISTS after_number (id INTEGER);`;\nexport function fromParameter(ddl: string) {\n  return db.exec(`${ddl}\nCREATE TABLE IF NOT EXISTS after_parameter (id INTEGER);`);\n}\nexport function fromShadow() {\n  const SHADOWED = make();\n  return db.exec(`${SHADOWED}\nCREATE TABLE IF NOT EXISTS after_shadow (id INTEGER);`);\n}\nexport function fromShadowParameter(SHADOWED: string) {\n  return db.exec(SHADOWED + `\nCREATE TABLE IF NOT EXISTS after_shadow_parameter (id INTEGER);`);\n}\nexport function purge(table: string) {\n  return db.exec(`DELETE FROM ${table} WHERE stale = 1`);\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "export const FROM_LET = `${LOOSE}\nCREATE TABLE IF NOT EXISTS after_let (id INTEGER);`;"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "export const FROM_IMPORT = `${SHARED}\nCREATE TABLE IF NOT EXISTS after_import (id INTEGER);`;"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "export const FROM_CALL = `${make()}\nCREATE TABLE IF NOT EXISTS after_call (id INTEGER);`;"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "export const FROM_NUMBER = `${COUNT}\nCREATE TABLE IF NOT EXISTS after_number (id INTEGER);`;"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "  return db.exec(`${ddl}\nCREATE TABLE IF NOT EXISTS after_parameter (id INTEGER);`);"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "  return db.exec(`${SHADOWED}\nCREATE TABLE IF NOT EXISTS after_shadow (id INTEGER);`);"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "  return db.exec(SHADOWED + `\nCREATE TABLE IF NOT EXISTS after_shadow_parameter (id INTEGER);`);"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/twice.js",
+     "text": "const TWICE = \"CREATE TABLE IF NOT EXISTS twice_t (id INTEGER);\";\nfunction TWICE() {}\nexport const FROM_TWICE = `${TWICE}\nCREATE TABLE IF NOT EXISTS after_twice (id INTEGER);`;\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "export const FROM_TWICE = `${TWICE}\nCREATE TABLE IF NOT EXISTS after_twice (id INTEGER);`;"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/lines-then-statements.ts",
+     "text": "declare const db: { exec(s: string): unknown };\nconst SETUP = `DELETE FROM m1;\nDELETE FROM m2;`;\nexport function linesThenStatements() {\n  return db.exec(`DELETE FROM m0;\n${SETUP}\nSELECT * FROM m3;\nINSERT INTO m4 VALUES (1);`);\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/begin-go.ts",
+     "text": "declare const db: { exec(s: string): unknown };\nconst W = '8';\nexport function beginGo() {\n  return db.exec(`CREATE PROCEDURE bp AS\nBEGIN\n  INSERT INTO b1 VALUES(${W});\n  DELETE FROM b2;\nEND\nGO\nSELECT * FROM b3\nGO\n`);\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/named-routine.ts",
+     "text": "declare const db: { exec(s: string): unknown };\nconst NAME = 'np';\nexport function namedRoutine() {\n  return db.exec(`CREATE PROCEDURE ${NAME} AS\n  DELETE FROM n1;\nGO\n`);\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/oracle-trigger.ts",
+     "text": "declare const db: { exec(s: string): unknown };\nconst STATUS = \"'done'\";\nexport function oracleTrigger() {\n  return db.exec(`CREATE OR REPLACE TRIGGER audit_t\nAFTER INSERT ON o1\nFOR EACH ROW\nBEGIN\n  INSERT INTO o2 VALUES (${STATUS});\n  DELETE FROM o3;\nEND;\n/\nSELECT * FROM o4\n/\n`);\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT s.path AS path, s.qualified_name AS src, e.kind AS kind, d.qualified_name AS name, e.hint AS hint, e.line AS line\n             FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id\n            WHERE e.layer = ? AND d.kind = 'data_source'"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    }
+   ],
+   "fixtures": [
+    "declare const db: { exec(s: string): unknown };\nconst LEDGER_TABLE = `\nCREATE TABLE IF NOT EXISTS ledgers (id INTEGER PRIMARY KEY);\n`;\nconst STATEMENTS = `\n${LEDGER_TABLE}\nCREATE TABLE IF NOT EXISTS shelves (id INTEGER);\nCREATE TABLE IF NOT EXISTS bins (id INTEGER);\n`;\nexport function migrate() {\n  db.exec(STATEMENTS);\n}\n",
+    "export const CORE = \"CREATE TABLE IF NOT EXISTS cogs (id INTEGER);\";\nconst MIDDLE = `${CORE}\nCREATE TABLE IF NOT EXISTS gears (id INTEGER);`;\nconst OUTER = `${MIDDLE}\nCREATE TABLE IF NOT EXISTS wheels (id INTEGER);`;\n",
+    "declare const db: { query(s: string): unknown };\nconst PICK = \"SELECT id \" + \"FROM \";\nexport function pickCrates() {\n  return db.query(PICK + \"crates WHERE id = 1\");\n}\n",
+    "declare const db: { query(s: string): unknown };\nconst CRATES_FROM = \"crates LEFT JOIN pallets ON pallets.id = crates.pallet_id\";\nexport function listCrates(where: string) {\n  return db.query(`SELECT crates.id FROM ${CRATES_FROM} ${where} ORDER BY crates.id`);\n}\n",
+    "declare const db: { exec(s: string): unknown };\nconst COLS = `id,\n name,\n age`;\nexport function shift() {\n  return db.exec(`SELECT ${COLS} FROM people;\nINSERT INTO logs (id) VALUES (1);\nDELETE FROM trash;`);\n}\n",
+    "declare const db: { query(s: string): unknown };\nconst ORDER = 'name DESC LIMIT';\nexport function ordered() {\n  return db.query(`SELECT * FROM aa ORDER BY ${ORDER}; SELECT * FROM bb;`);\n}\n",
+    "declare const db: { exec(s: string): unknown };\nconst MULTI = 'DELETE FROM y1; DELETE FROM z1';\nconst ORDER = 'name DESC LIMIT';\nexport function spread() {\n  return db.exec(`DELETE FROM x1; ${MULTI}; SELECT * FROM bb2 ORDER BY ${ORDER}`);\n}\n",
+    "declare const db: { query(s: string): unknown };\nconst X = '1; SELECT * FROM cc';\nconst ORDER = 'name DESC LIMIT';\nexport function crossed() {\n  return db.query(`SELECT * FROM aa WHERE id = ${X}; SELECT * FROM bb ORDER BY ${ORDER};`);\n}\n",
+    "declare const db: { exec(s: string): unknown };\nconst V = '7';\nexport function u() {\n  return db.exec(`CREATE PROCEDURE p AS\n  INSERT INTO bb VALUES(${V});\n  DELETE FROM cc;\nGO\nSELECT * FROM dd\nGO\n`);\n}\n",
+    "declare const db: { query(s: string): unknown };\nconst X = '1; DELETE FROM qq';\nconst ORDER = 'name DESC LIMIT';\nexport function united() {\n  return db.query(`SELECT * FROM aa WHERE id = ${X} UNION SELECT * FROM cc ORDER BY ${ORDER}`);\n}\n",
+    "const LOOP_A = `${LOOP_B}\nCREATE TABLE IF NOT EXISTS loop_a (id INTEGER);`;\nconst LOOP_B = `${LOOP_A}`;\n",
+    "import { SHARED } from \"./shared\";\ndeclare const db: { exec(s: string): unknown };\ndeclare function make(): string;\nlet LOOSE = \"CREATE TABLE IF NOT EXISTS loose_t (id INTEGER);\";\nconst COUNT = 3;\nconst SHADOWED = \"CREATE TABLE IF NOT EXISTS outer_t (id INTEGER);\";\nexport const FROM_LET = `${LOOSE}\nCREATE TABLE IF NOT EXISTS after_let (id INTEGER);`;\nexport const FROM_IMPORT = `${SHARED}\nCREATE TABLE IF NOT EXISTS after_import (id INTEGER);`;\nexport const FROM_CALL = `${make()}\nCREATE TABLE IF NOT EXISTS after_call (id INTEGER);`;\nexport const FROM_NUMBER = `${COUNT}\nCREATE TABLE IF NOT EXISTS after_number (id INTEGER);`;\nexport function fromParameter(ddl: string) {\n  return db.exec(`${ddl}\nCREATE TABLE IF NOT EXISTS after_parameter (id INTEGER);`);\n}\nexport function fromShadow() {\n  const SHADOWED = make();\n  return db.exec(`${SHADOWED}\nCREATE TABLE IF NOT EXISTS after_shadow (id INTEGER);`);\n}\nexport function fromShadowParameter(SHADOWED: string) {\n  return db.exec(SHADOWED + `\nCREATE TABLE IF NOT EXISTS after_shadow_parameter (id INTEGER);`);\n}\nexport function purge(table: string) {\n  return db.exec(`DELETE FROM ${table} WHERE stale = 1`);\n}\n",
+    "const TWICE = \"CREATE TABLE IF NOT EXISTS twice_t (id INTEGER);\";\nfunction TWICE() {}\nexport const FROM_TWICE = `${TWICE}\nCREATE TABLE IF NOT EXISTS after_twice (id INTEGER);`;\n",
+    "declare const db: { exec(s: string): unknown };\nconst SETUP = `DELETE FROM m1;\nDELETE FROM m2;`;\nexport function linesThenStatements() {\n  return db.exec(`DELETE FROM m0;\n${SETUP}\nSELECT * FROM m3;\nINSERT INTO m4 VALUES (1);`);\n}\n",
+    "declare const db: { exec(s: string): unknown };\nconst W = '8';\nexport function beginGo() {\n  return db.exec(`CREATE PROCEDURE bp AS\nBEGIN\n  INSERT INTO b1 VALUES(${W});\n  DELETE FROM b2;\nEND\nGO\nSELECT * FROM b3\nGO\n`);\n}\n",
+    "declare const db: { exec(s: string): unknown };\nconst NAME = 'np';\nexport function namedRoutine() {\n  return db.exec(`CREATE PROCEDURE ${NAME} AS\n  DELETE FROM n1;\nGO\n`);\n}\n",
+    "declare const db: { exec(s: string): unknown };\nconst STATUS = \"'done'\";\nexport function oracleTrigger() {\n  return db.exec(`CREATE OR REPLACE TRIGGER audit_t\nAFTER INSERT ON o1\nFOR EACH ROW\nBEGIN\n  INSERT INTO o2 VALUES (${STATUS});\n  DELETE FROM o3;\nEND;\n/\nSELECT * FROM o4\n/\n`);\n}\n",
+    "declare const db: { query(s: string): unknown };\nconst A0 = \"c\";\nconst A1 = `${A0}, ${A0}, ${A0}, ${A0}, ${A0}, ${A0}, ${A0}, ${A0}, ${A0}, ${A0}`;\nconst A2 = `${A1}, ${A1}, ${A1}, ${A1}, ${A1}, ${A1}, ${A1}, ${A1}, ${A1}, ${A1}`;\nconst A3 = `${A2}, ${A2}, ${A2}, ${A2}, ${A2}, ${A2}, ${A2}, ${A2}, ${A2}, ${A2}`;\nconst A4 = `${A3}, ${A3}, ${A3}, ${A3}, ${A3}, ${A3}, ${A3}, ${A3}, ${A3}, ${A3}`;\nconst A5 = `${A4}, ${A4}, ${A4}, ${A4}, ${A4}, ${A4}, ${A4}, ${A4}, ${A4}, ${A4}`;\nconst A6 = `${A5}, ${A5}, ${A5}, ${A5}, ${A5}, ${A5}, ${A5}, ${A5}, ${A5}, ${A5}`;\nconst A7 = `${A6}, ${A6}, ${A6}, ${A6}, ${A6}, ${A6}, ${A6}, ${A6}, ${A6}, ${A6}`;\nexport function grown() {\n  return db.query(`SELECT ${A7} FROM grown_t`);\n}\n"
+   ]
+  },
+  "tests/unit/typescript/unresolved-reasons.test.ts": {
+   "files": [
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "node_modules/sizes-kit/index.d.ts",
+     "text": "export declare function scaler(by: number): (n: number) => number;\nexport declare function sizes(): ((n: number) => number)[];\n"
+    },
+    {
+     "file": "src/reasons.ts",
+     "text": "import { scaler, sizes } from \"sizes-kit\";\nexport function viaParameter(cb: () => void) {\n  cb(); // site:indirect\n}\nexport function viaAny(x: any) {\n  x.grow(); // site:untyped\n}\nexport function viaNothing() {\n  // @ts-ignore\n  missing(); // site:undeclared\n}\nvar twice = () => 1;\nvar twice = () => 2;\nexport function viaTwice() {\n  twice(); // site:ambiguous\n}\nexport function viaOutsideType() {\n  return sizes()[0]!(3); // site:outsideType\n}\nexport function viaOutsideResult() {\n  return scaler(2)(3); // site:outsideProduced\n}\nexport function resolvedOne() {\n  return viaNothing(); // site:resolved\n}\n"
+    },
+    {
+     "file": "src/self.ts",
+     "text": "export function alpha(): number {\n  return 1;\n}\nexport function makeClock(options: { now?: () => Date }) {\n  const clock = options.now ?? (() => new Date());\n  return clock(); // site:clock\n}\nexport function chooser(c: boolean) {\n  const run = c ? alpha : () => 0;\n  return run(); // site:chooser\n}\nexport function visitAll(n: number, next: (n: number, again: any) => void): void {\n  if (n > 0) next(n - 1, next); // site:recursion\n}\nexport function start() {\n  visitAll(3, visitAll);\n}\nexport function poll(during: () => void = () => undefined) {\n  return () => {\n    during(); // site:nested\n  };\n}\nexport function usePoll() {\n  poll();\n}\n"
+    },
+    {
+     "file": "src/ambient.d.ts",
+     "text": "declare function ambient(): void;\ndeclare namespace Shapes {\n  function draw(): void;\n}\n"
+    },
+    {
+     "file": "src/unstated.ts",
+     "text": "/// <reference path=\"./ambient.d.ts\" />\nexport function repoFn(): void {}\nexport function wrap(s: string) {\n  return (f: () => void) => () => f();\n}\nexport function sharedKey() {\n  wrap(\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\")(repoFn)(); // site:shared\n}\nexport function notFound(adapter: { opt?: (d: string) => void }) {\n  return (d: string) => void adapter.opt!(d); // site:notFound\n}\nexport function viaLiteralMethod(out: { write(text: string): unknown }) {\n  out.write(\"x\"); // site:literalMethod\n}\nexport function viaLocalClass() {\n  const Local = class {};\n  return new Local(); // site:localClass\n}\nexport function viaAmbient() {\n  ambient(); // site:ambient\n}\nexport function viaMixedRoots(x: { draw: () => void } | typeof Shapes) {\n  x.draw(); // site:mixedRoots\n}\nexport class Orphan {\n  constructor() {\n    // @ts-ignore\n    super(); // site:noBase\n  }\n}\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "\n"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT s.path, m.line, s.qualified_name AS src, d.qualified_name AS dst, m.candidates, m.rule\n       FROM may_edges m JOIN symbols s ON s.id = m.src_id JOIN symbols d ON d.id = m.dst_id\n       WHERE m.layer = 'b' ORDER BY s.path, m.line, d.qualified_name"
+    },
+    {
+     "file": "src/source.ts",
+     "text": "SELECT s.qualified_name AS src, e.call_state, e.reason FROM edges e JOIN symbols s ON s.id = e.src_id\n        WHERE e.layer = 'b' AND s.path = ? AND e.line = ? AND e.call_state IS NOT NULL ORDER BY e.pos"
+    }
+   ],
+   "fixtures": [
+    "export declare function scaler(by: number): (n: number) => number;\nexport declare function sizes(): ((n: number) => number)[];\n",
+    "import { scaler, sizes } from \"sizes-kit\";\nexport function viaParameter(cb: () => void) {\n  cb(); // site:indirect\n}\nexport function viaAny(x: any) {\n  x.grow(); // site:untyped\n}\nexport function viaNothing() {\n  // @ts-ignore\n  missing(); // site:undeclared\n}\nvar twice = () => 1;\nvar twice = () => 2;\nexport function viaTwice() {\n  twice(); // site:ambiguous\n}\nexport function viaOutsideType() {\n  return sizes()[0]!(3); // site:outsideType\n}\nexport function viaOutsideResult() {\n  return scaler(2)(3); // site:outsideProduced\n}\nexport function resolvedOne() {\n  return viaNothing(); // site:resolved\n}\n",
+    "export function alpha(): number {\n  return 1;\n}\nexport function makeClock(options: { now?: () => Date }) {\n  const clock = options.now ?? (() => new Date());\n  return clock(); // site:clock\n}\nexport function chooser(c: boolean) {\n  const run = c ? alpha : () => 0;\n  return run(); // site:chooser\n}\nexport function visitAll(n: number, next: (n: number, again: any) => void): void {\n  if (n > 0) next(n - 1, next); // site:recursion\n}\nexport function start() {\n  visitAll(3, visitAll);\n}\nexport function poll(during: () => void = () => undefined) {\n  return () => {\n    during(); // site:nested\n  };\n}\nexport function usePoll() {\n  poll();\n}\n",
+    "declare function ambient(): void;\ndeclare namespace Shapes {\n  function draw(): void;\n}\n",
+    "/// <reference path=\"./ambient.d.ts\" />\nexport function repoFn(): void {}\nexport function wrap(s: string) {\n  return (f: () => void) => () => f();\n}\nexport function sharedKey() {\n  wrap(\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\")(repoFn)(); // site:shared\n}\nexport function notFound(adapter: { opt?: (d: string) => void }) {\n  return (d: string) => void adapter.opt!(d); // site:notFound\n}\nexport function viaLiteralMethod(out: { write(text: string): unknown }) {\n  out.write(\"x\"); // site:literalMethod\n}\nexport function viaLocalClass() {\n  const Local = class {};\n  return new Local(); // site:localClass\n}\nexport function viaAmbient() {\n  ambient(); // site:ambient\n}\nexport function viaMixedRoots(x: { draw: () => void } | typeof Shapes) {\n  x.draw(); // site:mixedRoots\n}\nexport class Orphan {\n  constructor() {\n    // @ts-ignore\n    super(); // site:noBase\n  }\n}\n"
+   ]
+  }
+ },
+ "repo": {
+  "scripts/linguist.ts": "// Copies GitHub Linguist's data files, unedited, from a checkout of one Linguist release into\n// src/linguist/data/, and records the release and each file's SHA-256 in RELEASE.json\n// (trustmybot/tmb#154). The build puts the files into the compiled code-graph, as it does the bug form; code-graph\n// keeps no language list of its own and never runs Linguist, which is a Ruby program.\n//\n//   git clone --depth 1 --branch <tag> https://github.com/github-linguist/linguist <dir>\n//   bun scripts/linguist.ts <dir> <tag> <40-character commit of the tag>\n//\n// Linguist is MIT licensed; its LICENSE is copied beside the data.\nimport { createHash } from \"node:crypto\";\nimport { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from \"node:fs\";\nimport path from \"node:path\";\nimport { LINGUIST_FILES } from \"../src/linguist/files.ts\";\n\nconst [checkout, tag, commit] = process.argv.slice(2);\nif (!checkout || !tag || !commit || !/^[0-9a-f]{40}$/.test(commit)) {\n  console.error(\"usage: bun scripts/linguist.ts <linguist checkout> <release tag> <40-character commit>\");\n  process.exit(2);\n}\n\nconst out = path.join(import.meta.dir, \"..\", \"src\", \"linguist\", \"data\");\nmkdirSync(out, { recursive: true });\nconst files: Record<string, string> = {};\nfor (const file of LINGUIST_FILES) {\n  const from = path.join(checkout, file === \"LICENSE\" ? \"\" : path.join(\"lib\", \"linguist\"), file);\n  if (!existsSync(from)) {\n    console.error(`${from} is missing: is ${checkout} a checkout of Linguist?`);\n    process.exit(1);\n  }\n  copyFileSync(from, path.join(out, file));\n  files[file] = createHash(\"sha256\").update(readFileSync(from)).digest(\"hex\");\n}\nwriteFileSync(path.join(out, \"RELEASE.json\"), `${JSON.stringify({ repo: \"github-linguist/linguist\", tag, commit, licence: \"MIT\", files }, null, 1)}\\n`);\nconsole.log(`copied ${LINGUIST_FILES.length} files of Linguist ${tag} to ${out}`);\n",
+  "src/cli/mcp-command.ts": "// `code-graph mcp`: serves the repo's code graph to an agent host as read-only MCP tools over\n// stdio, until the host closes stdin. stdout carries the protocol alone.\nimport { serveTools, type ToolGroup, type ToolName, TOOLS } from \"../mcp/index.ts\";\nimport { repoTop } from \"../read/index.ts\";\nimport { COMMON_USAGE, type Io, parseCommand, PROGRAM, UsageError } from \"./io.ts\";\n\n/** A tool's group, for the read command that answers as that tool: the only file of cli/ that imports mcp/ hands it on. */\nexport const toolGroupOf = (tool: ToolName): ToolGroup => TOOLS[tool].group;\nexport type { ToolGroup, ToolName };\n\nexport const MCP_USAGE = `Usage: ${PROGRAM} mcp [--repo <dir>]\n  Serve the repo's code graph as MCP tools over stdio, for an agent host such as an MCP client.\n  The tools read <repo>/.code-graph/ afresh on each call; they never build or write it: run \\`${PROGRAM} index\\` for that.\n${COMMON_USAGE}`;\n\nexport async function mcpCommand(args: readonly string[], io: Io): Promise<number> {\n  const { values, positionals } = parseCommand(args, {});\n  if (values.help) {\n    io.out(MCP_USAGE);\n    return 0;\n  }\n  if (positionals.length > 0) throw new UsageError(`mcp takes no arguments, got ${positionals.join(\" \")}`);\n  if (values.json) throw new UsageError(\"mcp speaks MCP on stdout and takes no --json\");\n  await serveTools(repoTop(io.cwd, values.repo));\n  return 0;\n}\n",
+  "src/database/index.ts": "// The entry point to the code graph's database: its SQLite schema and layers, opening it, and the\n// resolution strategies it stores. Files outside database/ import it only through this file.\nexport { BASE_LAYER, dropLayer, ensureTestsArea, featureLayer, GRAPH_SCHEMA_VERSION, type GraphFiles, graphDbPath, type LayerRow, layerInformationalNoteParts, layerNoteColumn, layerNoteParts, layerNoteText, layerRow, type MayEdgeRule, newerGraphRefusal, openGraphDb, openGraphDbReadOnly, openGraphFileReadOnly, READ_ONLY_BUSY_TIMEOUT_MS, TESTS_AREA, taskLayer } from \"./db.ts\";\nexport { DEFAULT_RESOLUTION_STRATEGY, NAME_BASED, RESOLUTION_STRATEGIES, type ResolutionStrategy, TYPE_BASED } from \"./strategies.ts\";\n",
+  "src/database/strategies.ts": "// The two resolution strategies that make the code graph's edges (CODE_GRAPH.md, \"Name-based and\n// type-based resolution\"): name-based resolution, and type-based resolution by the language's own checker. The\n// setting `graph_resolution` picks one per repo, and every edge records the resolver that made it, its\n// provenance. This file names the strategies and nothing else, so the settings and the graph share\n// them without loading the graph's parsers.\n\nexport const RESOLUTION_STRATEGIES = [\"name-based\", \"type-based\"] as const;\nexport type ResolutionStrategy = (typeof RESOLUTION_STRATEGIES)[number];\n\n/** Name-based resolution: the syntax tree and code-graph's own lookup rules. */\nexport const NAME_BASED: ResolutionStrategy = \"name-based\";\n/** Type-based resolution: the language's compiler or indexer. */\nexport const TYPE_BASED: ResolutionStrategy = \"type-based\";\n/**\n * The strategy a repo's graph is built by when its setting names none: type-based, where the\n * language has a checker. A language with none, or whose checker cannot run, is resolved by name\n * all the same, and the layer's note says so (trustmybot/tmb#337).\n */\nexport const DEFAULT_RESOLUTION_STRATEGY: ResolutionStrategy = TYPE_BASED;\n",
+  "src/knowledge/glob.ts": "// The glob patterns an area includes and leaves out files by.\n// One compiled matcher per pattern string, returned again for the same pattern: a matcher is a pure\n// function of its pattern, so nothing needs invalidating. A project's patterns are few (those of\n// its areas and databases), so the kept matchers need no eviction.\nconst matchers = new Map<string, (path: string) => boolean>();\n\n/** How many distinct patterns have been compiled into matchers so far. */\nexport function globPatternsCompiled(): number {\n  return matchers.size;\n}\n\n/** A glob over repo paths: `**` crosses folders, `*` and `?` stay within one; the same pattern gets the same matcher. */\nexport function globMatcher(pattern: string): (path: string) => boolean {\n  let matcher = matchers.get(pattern);\n  if (matcher === undefined) {\n    matcher = compileGlob(pattern);\n    matchers.set(pattern, matcher);\n  }\n  return matcher;\n}\n\nfunction compileGlob(pattern: string): (path: string) => boolean {\n  const clean = pattern.trim().replace(/^\\.\\//, \"\").replace(/\\/+$/, \"\");\n  let re = \"\";\n  for (let i = 0; i < clean.length; i++) {\n    const c = clean[i]!;\n    if (c === \"*\" && clean[i + 1] === \"*\") {\n      // `**/` matches no folder too; a trailing `**` matches everything below.\n      if (clean[i + 2] === \"/\") {\n        re += \"(?:.*/)?\";\n        i += 2;\n      } else {\n        re += \".*\";\n        i += 1;\n      }\n    } else if (c === \"*\") re += \"[^/]*\";\n    else if (c === \"?\") re += \"[^/]\";\n    else re += c.replace(/[.+^${}()|[\\]\\\\]/g, \"\\\\$&\");\n  }\n  // A pattern that names a folder holds everything in it.\n  const regex = new RegExp(`^${re}(?:/.*)?$`);\n  return (path) => regex.test(path);\n}\n",
+  "src/knowledge/index.ts": "// The entry point to the project's areas, concepts and named databases, which the planner writes and the graph stores,\n// and the test-path rule that places test files. Files outside knowledge/ import it only\n// through this file.\nexport { type Area, type AreaFlags, areaFilter, areaFlags, areasOf, listAreas, mainAreasOfPaths, recheckAreas, removeArea, TESTS_AREA, testFilesOf, UnknownAreaError, unplacedFiles, upsertArea } from \"./areas.ts\";\nexport { areasOfSymbols, laneOfSymbolAreas, lanesOfSymbols, symbolAreaFilter } from \"./area-symbols.ts\";\nexport { type Placement, placementText } from \"./area-placements.ts\";\nexport { type Concept, CONCEPT_KINDS, type ConceptKind, conceptsOn, getConcept, listConcepts, parseAnchor, recheckConcepts, upsertConcept } from \"./concepts.ts\";\nexport { type LanguageCount, languageCounts } from \"./language-counts.ts\";\nexport { type Lane, laneOf } from \"./test-paths.ts\";\nexport { databaseOfPath, type DatabaseRefusal, getDatabase, listDatabases, type NamedDatabase, removeDatabase, UnknownDatabaseError, upsertDatabase } from \"./databases.ts\";\nexport { anchorsOf, proseLines, slugify } from \"./markdown-headings.ts\";\n",
+  "src/knowledge/language-counts.ts": "// The files of a layer per language (CODE_GRAPH.md, \"What is not read, and a file's language\";\n// trustmybot/tmb#389): every file the graph keeps, read or not, by the language Linguist names it.\nimport type { Database } from \"bun:sqlite\";\n\n/** How many files of a layer are in one language; `language` is null for the files with none. */\nexport type LanguageCount = { language: string | null; files: number };\n\n/** The layer's files per language: most files first, ties by name, the files with no language together and last. */\nexport function languageCounts(db: Database, layer: string): LanguageCount[] {\n  return db\n    .query(\"SELECT language, COUNT(*) AS files FROM files WHERE layer = ? GROUP BY language ORDER BY language IS NULL, files DESC, language\")\n    .all(layer) as LanguageCount[];\n}\n",
+  "src/knowledge/markdown-headings.ts": "// Markdown headings and the anchors GitHub makes for them. The one copy: a concept's design page\n// is matched by it, and the repo's link check and wiki mirror import it from here, since the\n// shipped code may import nothing from the tooling.\n\nconst FENCE = /^\\s{0,3}(`{3,}|~{3,})/;\nconst HEADING = /^\\s{0,3}#{1,6}\\s+(.*?)\\s*#*\\s*$/;\n\n/** GitHub's heading anchor: lowercase, punctuation dropped except hyphens and underscores, spaces to hyphens. */\nexport function slugify(heading: string): string {\n  const text = heading\n    .replace(/!?\\[([^\\]]*)\\]\\([^)]*\\)/g, \"$1\") // a link in a heading keeps only its text\n    .replace(/<[^>]+>/g, \"\");\n  return text\n    .trim()\n    .toLowerCase()\n    .replace(/[^\\p{L}\\p{M}\\p{N}_\\- ]/gu, \"\")\n    .replace(/ /g, \"-\");\n}\n\n/** The lines outside fenced code blocks, with their 1-based numbers. */\nexport function proseLines(markdown: string): { text: string; line: number }[] {\n  const lines: { text: string; line: number }[] = [];\n  let fence: string | null = null;\n  markdown.split(/\\r?\\n/).forEach((text, index) => {\n    const marker = FENCE.exec(text)?.[1];\n    if (fence !== null) {\n      if (marker && marker[0] === fence[0] && marker.length >= fence.length) fence = null;\n      return;\n    }\n    if (marker) {\n      fence = marker;\n      return;\n    }\n    lines.push({ text, line: index + 1 });\n  });\n  return lines;\n}\n\n/** Every anchor a markdown file defines, numbered -1, -2… for repeated headings as GitHub does. */\nexport function anchorsOf(markdown: string): Set<string> {\n  const anchors = new Set<string>();\n  const seen = new Map<string, number>();\n  for (const { text } of proseLines(markdown)) {\n    const heading = HEADING.exec(text)?.[1];\n    if (heading === undefined) continue;\n    const slug = slugify(heading);\n    const count = seen.get(slug) ?? 0;\n    seen.set(slug, count + 1);\n    anchors.add(count === 0 ? slug : `${slug}-${count}`);\n  }\n  return anchors;\n}\n",
+  "src/knowledge/test-paths.ts": "// The test lane: which repo-relative paths hold test code, by the common per-language\n// conventions. Carried over from the plugin's defaults.\n\nexport type Lane = \"test\" | \"product\";\n\nconst TEST_SEGMENTS = new Set([\"test\", \"tests\", \"__tests__\", \"spec\", \"e2e\", \"fixtures\"]);\nconst TEST_BASENAMES = [/\\.(?:test|spec|suite)\\./, /_test\\.go$/, /^test_.*\\.py$/, /_test\\.py$/, /_spec\\.rb$/, /^conftest\\.py$/];\n\nfunction segmentsOf(path: string): string[] {\n  return path.replace(/\\\\/g, \"/\").split(\"/\").filter((s) => s !== \"\" && s !== \".\");\n}\n\nexport function isTestPath(path: string): boolean {\n  const segments = segmentsOf(path);\n  const base = segments.at(-1) ?? \"\";\n  return segments.slice(0, -1).some((s) => TEST_SEGMENTS.has(s)) || TEST_BASENAMES.some((re) => re.test(base));\n}\n\nexport function laneOf(path: string): Lane {\n  return isTestPath(path) ? \"test\" : \"product\";\n}\n",
+  "src/languages/c/index.ts": "// C, read through tree-sitter (trustmybot/tmb#355): its functions, its structures, unions and\n// enumerations, its global variables, and the calls each function makes. The rules are in\n// family.ts, which C++ shares; each names the section of the C standard (ISO/IEC 9899:2011) it reads.\n// Name-based resolution makes only the edges those rules prove inside one file; the rest is the tool's.\nimport cWasm from 'tree-sitter-c/tree-sitter-c.wasm' with { type: 'file' };\nimport type { LanguageModule } from '../contract.ts';\nimport { syntaxTree } from '../kit.ts';\nimport { clangdTool } from './clangd.ts';\nimport { extractFamily, parseFamily } from './family.ts';\n\nexport const c: LanguageModule = {\n  name: 'c',\n  // A `.h` file is C, C++ or Objective-C by Linguist's heuristics for the ending (trustmybot/tmb#154).\n  linguist: ['C'],\n  endings: ['.c', '.cats', '.h', '.idc'],\n  grammar: cWasm,\n  comment: 'slash',\n  parse: parseFamily('c'),\n  // Type-based resolution: clangd, which C++ shares (clangd.ts).\n  tool: clangdTool,\n  extract: (file, out) => extractFamily('c', syntaxTree(file), file.src, out, file.module),\n};\n",
+  "src/languages/go/builtins.ts": "// Generated by builtins.gen.ts from go1.27's universe scope (go/types). Do not edit.\n// Each predeclared function and type: a call can name them.\nexport const BUILTINS_GO_VERSION = \"go1.27\";\n\n/** The names Go predeclares that a call can name: a built-in function, or a type the call converts to. */\nexport const BUILTINS: ReadonlySet<string> = new Set(\"any append bool byte cap clear close comparable complex complex128 complex64 copy delete error float32 float64 imag int int16 int32 int64 int8 len make max min new panic print println real recover rune string uint uint16 uint32 uint64 uint8 uintptr\".split(\" \"));\n",
+  "src/languages/index.ts": "// The entry point to the language modules. The graph files beside this folder import it only through\n// this file; the files inside it import their siblings directly.\nexport {\n  type AccessAnswer,\n  type Bound,\n  type CallMark,\n  Collector,\n  CREATING_WRITE,\n  type EdgeType,\n  type ExtractedEdge,\n  type ExtractedExport,\n  type ExtractedSymbol,\n  type Extraction,\n  type ExternalLookup,\n  FIELD_EDGES,\n  type FoundCopy,\n  type FunctionParams,\n  type LanguageModule,\n  type LanguageTool,\n  type MadeNode,\n  type MayEdgeGroup,\n  type MayEdgeRule,\n  mayCandidates,\n  NODE_LABELS,\n  type NodeLabel,\n  type ParamInfo,\n  type Parsers,\n  REASON_NOT_STATED,\n  type ReleaseAsset,\n  type SourceLanguage,\n  type ToolAnswer,\n  type ToolCall,\n  type ToolCopy,\n  type ToolField,\n  type ToolNode,\n  type ToolRelease,\n  UNRESOLVED_REASONS,\n  type UnresolvedReason,\n  type Whose,\n} from \"./contract.ts\";\nexport { clip, DOC_MAX, isBannerLine, isRuleLine, md5, oneLine, splitWords, STOPWORDS } from \"./kit.ts\";\nexport { endingOwner, fileLanguages, LANGUAGES, languageNamed, moduleReading, readingModule } from \"./registry.ts\";\nexport { atLeast, type CopyPlaces, fileName, machinePlaces, onPath, runnable, TOOLS_FOLDER, toolsFolder, versionNumbers } from \"./tool-kit.ts\";\nexport { settingName } from \"./settings/keys.ts\";\nexport { SQL_DATA } from \"./sql/index.ts\";\nexport { unreadLanguage, unreadLanguageOf } from \"./unread.ts\";\n",
+  "src/languages/npm.ts": "// A tool published as a package of the npm registry, the registry the TypeScript compiler and\n// pyright publish their releases to (CODE_GRAPH.md, \"Where a language's tool comes from\"). The\n// registry serves one archive of a package's version for every machine: a gzipped tar whose files\n// are under `package/`, at `<registry>/<name>/-/<name>-<version>.tgz`, and publishes its integrity,\n// a sha512 in base64 (npm's documentation, \"package-lock.json\", `integrity`).\nimport type { ToolRelease } from \"./contract.ts\";\n\n/** The npm registry, and the page of a package's version there. */\nconst REGISTRY = \"https://registry.npmjs.org\";\nconst PAGES = \"https://www.npmjs.com/package\";\n/** The folder of the archive that holds the package's files. */\nconst PACKAGE_FOLDER = \"package/\";\n\n/** The release of a package at a version, checked against the sha512 the registry publishes for it, in base64. */\nexport function npmRelease(name: string, version: string, sha512: string): ToolRelease {\n  return {\n    version,\n    page: `${PAGES}/${name}/v/${version}`,\n    assets: {},\n    everyMachine: { url: `${REGISTRY}/${name}/-/${name}-${version}.tgz`, sha512, archive: { format: \"tgz\", from: PACKAGE_FOLDER, to: \"\" } },\n  };\n}\n",
+  "src/languages/python/modules/pytest/index.ts": "// The pytest module (README.md, \"The fixture module\"): pytest fills a test's parameter with the\n// fixture of its name, which the code alone does not say. Its reading, fixtures.ts, gives pyright a\n// copy of each test file with its fixture parameters typed, from pytest's discovery settings in its\n// config files, and the fixture each parameter is filled from, which the called-fixture rule\n// (called-fixture.ts) holds; and each collected test's `parametrize` marks, from which the\n// parametrize rule (parametrize.ts) reads what a called parameter may run.\nimport type { PythonModule } from \"../contract.ts\";\nimport { calledFixtureRule } from \"./called-fixture.ts\";\nimport { fixtureFacts, PYTEST_CONFIG_FILES } from \"./fixtures.ts\";\nimport { parametrizeRule } from \"./parametrize.ts\";\n\nexport const pytestModule: PythonModule = {\n  name: \"pytest\",\n  configFiles: PYTEST_CONFIG_FILES,\n  contribute: ({ files, facts, configs }) => {\n    const { overlays, called, parametrized } = fixtureFacts(files, facts, configs);\n    return { overlays, mustEdgeRules: [calledFixtureRule(called)], mayEdgeRules: [parametrizeRule(parametrized)] };\n  },\n};\n",
+  "src/languages/python/rules/definition.ts": "/**\n * The definition rule: a call of a name or an attribute is what pyright's definition provider names\n * at it, turned into nodes (answerFrom): resolved when the declarations are exactly one node of the\n * graph, external when every one is outside the repo, unresolved otherwise. Its answer is the answer\n * so far every later rule reads or adds to.\n *\n * Example: `from app.db import connect` then `connect()` resolves to the node of `connect`.\n *\n * Rule: CODE_GRAPH.md, \"Type-based resolution per language\" (\"The tool's answer stands\").\n */\nimport { type MustEdgeRule, NOT_MINE } from \"./contract.ts\";\nimport { answerFrom } from \"./shared.ts\";\n\nexport const definitionRule: MustEdgeRule = {\n  name: \"the definition pyright names\",\n  final: false,\n  answer: (call, _soFar, ctx) => (call.kind === \"named\" ? answerFrom(ctx, call.decls) : NOT_MINE),\n};\n",
+  "src/languages/python/rules/instance.ts": "/**\n * The instance rule, a may edge rule: a call that no proof resolves and that has no may edge yet,\n * whose callee pyright types where the call is written as an instance of a class of the repo with\n * `__call__`, may run the `__call__` Python's attribute lookup finds on that class, since calling an\n * instance runs its class's `__call__` (Data model, \"Emulating callable objects\"). The type names\n * the class where no proof over every binding does; a subclass instance may run its own `__call__`,\n * so the edge is a may edge, and the call stays unresolved.\n *\n * Example: `class Step: def __call__(self, fn): fn()` and `def run(steps: list[Step]): for step in\n * steps: step(save)`: `step(save)` has a may edge to `Step.__call__`, and is its caller, so `fn()`\n * gets a may edge, rule `parameter`, to `save`. Each member of a union that is such an instance\n * gives its class's `__call__`; a value of unknown type or `Any`, an instance of a class outside the\n * repo or with no `__call__`, one whose `__call__` comes from outside the repo or a `Protocol`, and\n * a function or bound method give nothing (shared.ts, instanceCalls).\n *\n * Rule: CODE_GRAPH.md, \"Edges on proof\".\n */\nimport type { MayEdgeRule } from \"./contract.ts\";\nimport { instanceCalls } from \"./shared.ts\";\n\n/** The rule of the may edges of a call of a value typed as an instance (CODE_GRAPH.md, \"Edges on proof\"). */\nconst INSTANCE_RULE = \"instance\";\n\nexport const instanceRule: MayEdgeRule = {\n  name: INSTANCE_RULE,\n  pass: \"every call\",\n  candidates: (call, soFar, ctx) => {\n    if (call.kind !== \"named\" || call.site === null || !(\"state\" in soFar) || soFar.state !== \"unresolved\" || soFar.may !== undefined) return [];\n    return instanceCalls(ctx, call.file, call.uri, call.callee);\n  },\n};\n",
+  "src/languages/python/rules/parameter.ts": "/**\n * The parameter rule, a may edge rule: a call of a parameter `p` of a def F that no proof resolves\n * may run each function, method or class the repo's callers of F pass for `p`. It runs once every\n * call has its must edges, since F's callers are known only then; the call stays unresolved.\n *\n * Example: `def apply(fn): fn()` with callers `apply(save)` and `apply(load)`: `fn()` has may\n * edges to `save` and `load`. `p` bound again only after the call, `def f(value): value =\n * value()`, keeps them; bound before it, or in a loop that holds the call too, it gives none.\n * A call with a may edge to F that runs F itself is a caller too: `def run(cb, fn): cb(fn)` called\n * as `run(each, save)` makes `cb(fn)` a caller of `each`, so `fn()` in `each` gets `save`.\n * The walk from `p` to what F's callers pass is shared with the attribute rule (shared.ts,\n * parameterCandidates).\n *\n * Rule: CODE_GRAPH.md, \"Edges on proof\".\n */\nimport type { MayEdgeRule } from \"./contract.ts\";\nimport { parameterCandidates, parameterOf } from \"./shared.ts\";\n\n/** The rule of the may edges of a call of a parameter (CODE_GRAPH.md, \"Edges on proof\"). */\nconst PARAMETER_RULE = \"parameter\";\n\nexport const parameterRule: MayEdgeRule = {\n  name: PARAMETER_RULE,\n  pass: \"every call\",\n  candidates: (call, soFar, ctx, answered) => {\n    if (call.kind !== \"named\" || call.site === null || call.callee !== call.name || !(\"state\" in soFar) || soFar.state !== \"unresolved\" || soFar.may !== undefined) return [];\n    const p = parameterOf(ctx, call.uri, call.name, call.site);\n    return p === null ? [] : parameterCandidates(ctx, p, answered);\n  },\n};\n",
+  "src/languages/rust/keywords.ts": "// Rust's keywords, for the words of a macro's input, which the parser reads as tokens.\nimport type { Node } from 'web-tree-sitter';\n\n/**\n * Rust's strict and reserved keywords (The Rust Reference, \"Keywords\"), from the 2018 edition on:\n * no name. A weak keyword, such as `union`, and a word the parser takes as a keyword that Rust does\n * not, such as `default`, is a name.\n */\nexport const RUST_KEYWORDS: ReadonlySet<string> = new Set([\n  'as', 'break', 'const', 'continue', 'crate', 'else', 'enum', 'extern', 'false', 'fn', 'for', 'if', 'impl', 'in', 'let', 'loop',\n  'match', 'mod', 'move', 'mut', 'pub', 'ref', 'return', 'self', 'Self', 'static', 'struct', 'super', 'trait', 'true', 'type',\n  'unsafe', 'use', 'where', 'while', 'async', 'await', 'dyn',\n  'abstract', 'become', 'box', 'do', 'final', 'macro', 'override', 'priv', 'typeof', 'unsized', 'virtual', 'yield', 'try', 'gen',\n  // `_` is no name either (The Rust Reference, \"Identifiers\").\n  '_',\n]);\n\n/** A word of a token tree that is a name: an identifier, or a word the parser makes a keyword that is none of Rust's. */\nexport const isNameToken = (token: Node): boolean =>\n  token.type === 'identifier' || (token.childCount === 0 && token.type === token.text && /^[A-Za-z_][A-Za-z0-9_]*$/.test(token.text) && !RUST_KEYWORDS.has(token.text));\n",
+  "src/languages/settings/dotenv.ts": "// `.env` files (Linguist's \"Dotenv\"), read through tree-sitter's bash grammar, which code-graph carries for\n// bash: each name the file assigns at its top, as `KEY=value` or `export KEY=value`, is a key. A\n// line bash does not read as an assignment, such as `KEY = value` or `KEY=value command`, is none.\nimport bashWasm from 'tree-sitter-bash/tree-sitter-bash.wasm' with { type: 'file' };\nimport type { Node } from 'web-tree-sitter';\nimport { named, startLine, syntaxTree } from '../kit.ts';\nimport { type SettingKey, settingsModule } from './keys.ts';\n\n/** The assignments a statement at the file's top makes: its own, those of a line of several, and those of an `export`. */\nfunction assignments(statement: Node): Node[] {\n  if (statement.type === 'variable_assignment') return [statement];\n  if (statement.type === 'variable_assignments') return named(statement).filter((c) => c.type === 'variable_assignment');\n  if (statement.type === 'declaration_command' && statement.firstChild?.text === 'export') return named(statement).filter((c) => c.type === 'variable_assignment');\n  return [];\n}\n\nfunction dotenvKeys(root: Node): SettingKey[] {\n  return named(root)\n    .flatMap(assignments)\n    .flatMap((assignment) => {\n      const name = assignment.childForFieldName('name');\n      return name === null ? [] : [{ path: [name.text], line: startLine(assignment) }];\n    });\n}\n\nexport const dotenv = settingsModule({\n  name: 'dotenv',\n  linguist: ['Dotenv'],\n  endings: ['.env'],\n  grammar: bashWasm,\n  keys: (file) => dotenvKeys(syntaxTree(file)),\n});\n",
+  "src/languages/settings/ini.ts": "// INI files (Linguist's \"INI\"), read by the shared INI reader: each section is a key, each key in\n// it is `section.key`, and a key before any section is a key at the file's top. A head that does\n// not close, or names nothing, is no section, and the keys under it are none either.\nimport { readIni } from './ini-reader.ts';\nimport { type SettingKey, settingsModule } from './keys.ts';\n\nfunction iniKeys(text: string): SettingKey[] {\n  const ini = readIni(text);\n  const named = (name: string | null): name is string => name !== null && name !== '';\n  const sections = ini.sections.flatMap((s) => (named(s.name) ? [{ path: [s.name], line: s.line }] : []));\n  const keys = ini.keys.flatMap((k) => {\n    if (k.key === '') return [];\n    if (k.section === null) return [{ path: [k.key], line: k.line }];\n    return named(k.section.name) ? [{ path: [k.section.name, k.key], line: k.line }] : [];\n  });\n  return [...sections, ...keys];\n}\n\nexport const ini = settingsModule({\n  name: 'ini',\n  linguist: ['INI'],\n  // `.cfg` is HAProxy's too, and Linguist's rules leave a `setup.cfg` both: the INI module reads it.\n  endings: ['.ini', '.cfg'],\n  keys: (file) => iniKeys(file.src),\n});\n",
+  "src/languages/settings/json.ts": "// JSON files and JSON with Comments (Linguist's \"JSON\" and \"JSON with Comments\"), read through\n// tree-sitter's JSON grammar, which takes comments as extras: each key of an object is a key, its\n// path the keys above it then its own. An array is the one key that holds it, and nothing in it is\n// a key. A file whose top is not an object gives none.\nimport jsonWasm from 'tree-sitter-json/tree-sitter-json.wasm' with { type: 'file' };\nimport type { Node } from 'web-tree-sitter';\nimport { named, startLine, syntaxTree } from '../kit.ts';\nimport { type SettingKey, settingsModule } from './keys.ts';\nimport { unquoted } from './quoted.ts';\n\nfunction objectKeys(object: Node, above: readonly string[]): SettingKey[] {\n  return named(object)\n    .filter((c) => c.type === 'pair')\n    .flatMap((pair) => {\n      const key = pair.childForFieldName('key');\n      if (key?.type !== 'string') return [];\n      const path = [...above, unquoted(key.text)];\n      const value = pair.childForFieldName('value');\n      return [{ path, line: startLine(key) }, ...(value?.type === 'object' ? objectKeys(value, path) : [])];\n    });\n}\n\nexport const json = settingsModule({\n  name: 'json',\n  linguist: ['JSON', 'JSON with Comments'],\n  endings: ['.json', '.jsonc'],\n  grammar: jsonWasm,\n  keys: (file) =>\n    named(syntaxTree(file))\n      .filter((c) => c.type === 'object')\n      .flatMap((object) => objectKeys(object, [])),\n});\n",
+  "src/languages/settings/quoted.ts": "// A quoted key's text as its format reads it, for the formats whose keys may be quoted strings:\n// JSON, YAML and TOML. A double-quoted key's escapes are YAML's, of which JSON's and TOML's are a\n// subset; a single-quoted key has no escapes but YAML's `''` for one quote. An escape none of them\n// knows is kept as written.\n\nconst SINGLE_ESCAPES: Readonly<Record<string, string>> = {\n  '0': '\\0',\n  a: '\\x07',\n  b: '\\b',\n  t: '\\t',\n  '\\t': '\\t',\n  n: '\\n',\n  v: '\\v',\n  f: '\\f',\n  r: '\\r',\n  e: '\\x1b',\n  ' ': ' ',\n  '\"': '\"',\n  '/': '/',\n  '\\\\': '\\\\',\n  N: '\\x85',\n  _: '\\xa0',\n  L: '\\u2028',\n  P: '\\u2029',\n};\n\nconst HEX_DIGITS: Readonly<Record<string, number>> = { x: 2, u: 4, U: 8 };\n\nfunction unescaped(body: string): string {\n  return body.replace(/\\\\(?:([xuU])([0-9A-Fa-f]*)|([\\s\\S]))/g, (whole, hex: string | undefined, digits: string | undefined, single: string | undefined) => {\n    if (single !== undefined) return SINGLE_ESCAPES[single] ?? whole;\n    const width = HEX_DIGITS[hex!]!;\n    if (digits!.length < width) return whole;\n    const code = Number.parseInt(digits!.slice(0, width), 16);\n    return code > 0x10ffff ? whole : String.fromCodePoint(code) + digits!.slice(width);\n  });\n}\n\n/** A quoted key's name: its text without its quotes, its escapes read; a key the grammar left unclosed loses only the quote it opens with. */\nexport function unquoted(text: string): string {\n  const quote = text[0];\n  if (quote !== '\"' && quote !== \"'\") return text;\n  const body = text.length > 1 && text.endsWith(quote) ? text.slice(1, -1) : text.slice(1);\n  return quote === '\"' ? unescaped(body) : body.replaceAll(\"''\", \"'\");\n}\n",
+  "src/languages/typescript/index.ts": "// The TypeScript, TSX and JavaScript modules: one set of rules, three grammars.\nimport typescriptWasm from 'tree-sitter-typescript/tree-sitter-typescript.wasm' with { type: 'file' };\nimport tsxWasm from 'tree-sitter-typescript/tree-sitter-tsx.wasm' with { type: 'file' };\nimport javascriptWasm from 'tree-sitter-javascript/tree-sitter-javascript.wasm' with { type: 'file' };\nimport type { LanguageModule } from '../contract.ts';\nimport { parseRepaired } from './repair.ts';\nimport { extractTs } from './rules.ts';\nimport { typescriptCompiler } from './tool.ts';\n\n// GitHub Linguist's test for a minified JavaScript file: its lines average more than 110\n// characters. A bundle is minified whatever its name, so the name alone is not enough. Only the\n// JavaScript module runs it, on every ending it reads, since bundles ship as .mjs and .cjs too:\n// Linguist runs it only on the endings it names as commonly minified, and TypeScript is written by\n// people and compiled, never shipped minified, so a long-lined .ts or .tsx file, such as an index\n// of long re-exports, is parsed (trustmybot/tmb#717).\nexport function isMinifiedScript(text: string): boolean {\n  const lines = text.split('\\n');\n  return (text.length - (lines.length - 1)) / lines.length > 110;\n}\n\nexport const typescript: LanguageModule = {\n  name: 'typescript',\n  linguist: ['TypeScript'],\n  endings: ['.ts', '.mts', '.cts'],\n  grammar: typescriptWasm,\n  comment: 'slash',\n  parse: parseRepaired,\n  extract: extractTs,\n  tool: typescriptCompiler,\n};\n\nexport const tsx: LanguageModule = {\n  name: 'tsx',\n  linguist: ['TSX'],\n  endings: ['.tsx'],\n  grammar: tsxWasm,\n  comment: 'slash',\n  parse: parseRepaired,\n  extract: extractTs,\n  tool: typescriptCompiler,\n};\n\nexport const javascript: LanguageModule = {\n  name: 'javascript',\n  linguist: ['JavaScript'],\n  endings: ['.js', '.mjs', '.cjs', '.jsx'],\n  grammar: javascriptWasm,\n  comment: 'slash',\n  minified: isMinifiedScript,\n  extract: extractTs,\n  tool: typescriptCompiler,\n};\n",
+  "src/mcp/index.ts": "// The entry point to the code graph's MCP server. Other folders import this folder only through this file,\n// and a host imports it as \"@trustmybot/code-graph/mcp\" (package.json's exports) to serve the tools in its own process.\n// The session, server and tools are the Rust core's (src/native/mcp.ts); the constants are the data Rust uses too.\nexport { createServer, GraphSession, serveTools, TOOLS } from \"../native/mcp.ts\";\nexport { SERVER_NAME, SERVER_VERSION, TOOL_GROUP_KEY, TOOL_GROUPS } from \"../native/constants.ts\";\nexport type { ToolGroup, ToolName } from \"./tools.ts\";\nexport type { GraphSource } from \"../read/index.ts\";\n// The MCP types GraphSession's listTools() and call() return, so a host types its handlers without its own SDK import.\nexport type { CallToolResult, Tool } from \"@modelcontextprotocol/sdk/types.js\";\n",
+  "src/native/mcp.ts": "// The MCP library's exports answered by the Rust core (docs/RUST_MIGRATION.md, \"Step 4: the rest, and\n// the switch\"): the MCP server of rust/cli, the one the standalone binary serves, under the TypeScript\n// names and types src/mcp/index.ts gives. The session, server and tools are Rust's: the server is a\n// connection of one transport to the Rust session rather than the SDK's Server, and each tool of TOOLS\n// holds its group, description and input schema, answered by the session rather than an `answer` of its own.\nimport { createServerNative, GraphSessionNative, serveToolsNative, toolsNative } from \"./index.ts\";\n\ntype Server = typeof import(\"../mcp/server.ts\");\n\nexport const GraphSession = GraphSessionNative as unknown as Server[\"GraphSession\"];\nexport type GraphSession = import(\"../mcp/server.ts\").GraphSession;\nexport const createServer = createServerNative as unknown as Server[\"createServer\"];\nexport const serveTools: Server[\"serveTools\"] = (repo, transport) => serveToolsNative(repo, transport);\nexport const TOOLS = toolsNative() as unknown as typeof import(\"../mcp/tools.ts\").TOOLS;\n",
+  "src/program.ts": "// The names the code graph gives itself. Each is a default: a program that embeds the package\n// passes its own name, data folder or state folder in their place.\nimport { homedir } from \"node:os\";\nimport path from \"node:path\";\n\n/** The program's name: in the commands its messages tell the reader to run, and its state folder's name. */\nexport const PROGRAM_NAME = \"code-graph\";\n\n/** The folder in a repo's top folder that holds its graph files. */\nexport const DATA_DIR_NAME = \".code-graph\";\n\n/**\n * The environment variable that names the code-graph command's machine-wide state folder outright.\n * It moves only code-graph's own state: another program's folder (programStateDir with its name)\n * ignores it, so an embedding program reads its own variable and passes its stateDir in places.\n */\nexport const STATE_DIR_ENV = \"CODE_GRAPH_STATE_DIR\";\n\n/**\n * Where a program keeps its machine-wide state, such as the language tools it installs: for the\n * code-graph command (PROGRAM_NAME), the folder STATE_DIR_ENV names when set; else, and always for\n * any other program, one folder per program under XDG_STATE_HOME (or ~/.local/state), or under\n * LOCALAPPDATA on Windows.\n */\nexport function programStateDir(name: string = PROGRAM_NAME, env: NodeJS.ProcessEnv = process.env, platform: string = process.platform): string {\n  const named = name === PROGRAM_NAME ? env[STATE_DIR_ENV] : undefined;\n  if (named) return named;\n  const home = env.HOME || env.USERPROFILE || homedir();\n  const root = platform === \"win32\" ? env.LOCALAPPDATA || path.join(home, \"AppData\", \"Local\") : env.XDG_STATE_HOME || path.join(home, \".local\", \"state\");\n  return path.join(root, name);\n}\n",
+  "src/read/index.ts": "// The entry point to the read path the command line and the MCP server share: opening a repo's graph\n// for reading, its freshness with the behind and no-graph lines, and its stats. It imports neither of\n// them; other folders import this folder only through this file.\nexport { answerRead, commitOf, type Freshness, freshnessLines, type GraphRead, type GraphSource, indexCommandText, openRead, PROGRAM, type ReadAsked, ReadError, repoTop } from \"./repo.ts\";\nexport { callCountsText, languageCountsLine, statsLines, statsOf, unresolvedCallsText } from \"./stats.ts\";\n",
+  "tests/benchmark/perl.ts": "// The ground truth for Perl's functions (trustmybot/tmb#141): PPI, a Perl parser written apart from the\n// code graph's Perl rules, run by perl_ground_truth.pl. The script only parses the files it is given; it\n// never runs or compiles them.\nimport { spawnSync } from \"node:child_process\";\nimport path from \"node:path\";\n\nconst SCRIPT = path.join(import.meta.dir, \"perl_ground_truth.pl\");\n\n/** The answer of perl_ground_truth.pl for each file: its named subs with a body, as `qualified name@start line`. */\ntype FileAnswer = { functions: string[] } | { error: string };\nexport type PerlGroundTruth = { version: string; files: Record<string, FileAnswer> };\n\n/** True when the `perl` on PATH can load PPI, the ground truth's parser. */\nexport function ppiFound(perl = \"perl\"): boolean {\n  return spawnSync(perl, [\"-MPPI\", \"-e1\"], { encoding: \"utf8\" }).status === 0;\n}\n\n/** PPI's named subs for the files at `files`, paths relative to `root`, read by the `perl` on PATH. */\nexport function perlGroundTruth(root: string, files: readonly string[], perl = \"perl\"): PerlGroundTruth {\n  const run = spawnSync(perl, [SCRIPT, ...files], { cwd: root, encoding: \"utf8\", maxBuffer: 1024 * 1024 * 1024 });\n  if (run.error !== undefined || run.status !== 0) throw new Error(`${perl} ${SCRIPT} failed: ${run.error?.message ?? run.stderr}`);\n  return JSON.parse(run.stdout) as PerlGroundTruth;\n}\n",
+  "tests/benchmark/repos.test.ts": "// The benchmark's set (trustmybot/tmb#244): \"Every repo is at a fixed commit, tmb's own included\"\n// (CODE_GRAPH.md, Benchmark). A repo measured at a moving ref would move its scores with no change\n// to the graph.\nimport { describe, expect, setDefaultTimeout, test } from \"bun:test\";\nimport { BENCH_REPOS, locate, TMB_PIN } from \"./repos.ts\";\n\n// Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).\nsetDefaultTimeout(30_000);\n\nconst FULL_SHA = /^[0-9a-f]{40}$/;\n\ndescribe(\"every repo is at a fixed commit\", () => {\n  test(\"each repo of the set names a full commit, never a branch or HEAD\", () => {\n    for (const r of BENCH_REPOS) expect(r.pinned.commit).toMatch(FULL_SHA);\n  });\n\n  test(\"tmb is measured at its pin, fetched at that commit, not at HEAD\", () => {\n    const tmb = BENCH_REPOS.find((r) => r.repo === \"tmb\");\n    expect(tmb?.pinned).toBe(TMB_PIN);\n    const where = tmb === undefined ? { error: \"no tmb\" } : locate(tmb);\n    // A copy that is missing or at another commit is an error to report, never a fall back to HEAD.\n    if (\"error\" in where) expect(where.error).toContain(TMB_PIN.commit.slice(0, 7));\n    else expect(where.ref).toBe(TMB_PIN.commit);\n  });\n\n  test(\"the Python repos are flask, datasette, requests, rich and httpx, each at its release commit\", () => {\n    const python = Object.fromEntries(BENCH_REPOS.filter((r) => r.language === \"python\").map((r) => [r.repo, r.pinned.commit]));\n    expect(python).toEqual({\n      flask: \"49943b5a94413a530761350f04e896f76e8d620e\",\n      datasette: \"b91f2668004b3c115a8672474739a88f08945605\",\n      requests: \"6e83187b8feb273ed4c6cdab5efd8d54901dfab3\",\n      rich: \"6ac483cbea39cab124dfd3483bba70ffafb71050\",\n      httpx: \"c894c553dbbc6ecc25843d9ea8159a1e826f01d3\",\n    });\n  });\n});\n",
+  "tests/benchmark/sql.ts": "// The ground truth for SQL's routines (trustmybot/tmb#141): sqlglot, an SQL parser written apart from the\n// code graph's SQL rules and sqlparser-rs, run by sql_ground_truth.py. The script only parses the files it\n// is given; it never runs them. sqlglot reads a text in one dialect, which the caller names. sqlglot is\n// installed by the test setup at its pin (tests/lib/pinned-tools.ts), whatever the `python3` on PATH\n// has installed.\nimport { spawnSync } from \"node:child_process\";\nimport path from \"node:path\";\nimport { installSqlglot } from \"../lib/pinned-tools.ts\";\n\nconst SCRIPT = path.join(import.meta.dir, \"sql_ground_truth.py\");\n\n/** sqlglot's answer for each file: its routines as `<kind> <name>@<start line>`, or why it could not parse the file. */\ntype FileAnswer = { routines: string[] } | { error: string };\nexport type SqlGroundTruth = { version: string; files: Record<string, FileAnswer> };\n\n/** True when there is a `python3` on PATH to run the ground truth with. */\nexport function pythonFound(python = \"python3\"): boolean {\n  return spawnSync(python, [\"-I\", \"-c\", \"\"], { encoding: \"utf8\" }).status === 0;\n}\n\n/** The pinned sqlglot's routines for the files at `files`, paths relative to `root`, read in `dialect` (sqlglot's name for it) by the `python3` on PATH. */\nexport async function sqlGroundTruth(root: string, dialect: string, files: readonly string[], python = \"python3\"): Promise<SqlGroundTruth> {\n  const sqlglot = await installSqlglot(python);\n  const run = spawnSync(python, [\"-I\", SCRIPT, sqlglot, dialect, ...files], { cwd: root, encoding: \"utf8\", maxBuffer: 1024 * 1024 * 1024 });\n  if (run.error !== undefined || run.status !== 0) throw new Error(`${python} ${SCRIPT} failed: ${run.error?.message ?? run.stderr}`);\n  return JSON.parse(run.stdout) as SqlGroundTruth;\n}\n",
+  "tests/lib/env.ts": "// Environment variables a test sets for itself: setEnv changes one and remembers what it was, and\n// restoreEnv, called from afterEach, puts every one back.\nconst saved: Record<string, string | undefined> = {};\n\n/** Sets an environment variable for one test; restoreEnv puts it back. */\nexport function setEnv(name: string, value: string): void {\n  if (!(name in saved)) saved[name] = process.env[name];\n  process.env[name] = value;\n}\n\n/** The value a variable had before this test's first setEnv of it. */\nexport function savedEnv(name: string): string | undefined {\n  return name in saved ? saved[name] : process.env[name];\n}\n\n/** Puts back every variable setEnv changed. */\nexport function restoreEnv(): void {\n  for (const [name, value] of Object.entries(saved)) {\n    if (value === undefined) delete process.env[name];\n    else process.env[name] = value;\n    delete saved[name];\n  }\n}\n\n/** Whether this test has already set the variable with setEnv. */\nexport function envChanged(name: string): boolean {\n  return name in saved;\n}\n",
+  "tests/lib/git.ts": "// git as the tests run it: in a folder, as the test author, failing loudly.\nimport { spawnSync } from \"node:child_process\";\nimport { TEST_AUTHOR } from \"./values.ts\";\n\n/** Runs git in `cwd` as the test author and returns its trimmed output; throws with git's error when it fails. */\nexport function git(cwd: string, ...args: string[]): string {\n  const result = spawnSync(\"git\", [\"-c\", `user.name=${TEST_AUTHOR.name}`, \"-c\", `user.email=${TEST_AUTHOR.email}`, ...args], { cwd, encoding: \"utf8\", timeout: 10_000 });\n  if (result.status !== 0) throw new Error(`git ${args.join(\" \")}: ${result.stderr}`);\n  return result.stdout.trim();\n}\n",
+  "tests/lib/isolate-state.ts": "// Loaded before every test file (bunfig.toml): the tools the tests install, in this process or in a\n// child, go to a state folder of their own, never the person's real code-graph state folder. A test\n// that names its own state folder still does.\n//\n// The folder is removed by a global afterAll, which bun runs once after the last test file. bun\n// test does not fire process \"exit\" handlers, so an exit handler alone left every folder behind.\nimport { afterAll } from \"bun:test\";\nimport { mkdtempSync, rmSync } from \"node:fs\";\nimport { tmpdir } from \"node:os\";\nimport path from \"node:path\";\n\nif (process.env.CODE_GRAPH_STATE_DIR === undefined) {\n  const stateDir = mkdtempSync(path.join(tmpdir(), \"code-graph-test-state-\"));\n  process.env.CODE_GRAPH_STATE_DIR = stateDir;\n  afterAll(() => rmSync(stateDir, { recursive: true, force: true }));\n}\n",
+  "tests/lib/jdk.ts": "// The Java tests that compare the code graph with javac's own parser need a JDK on PATH. A\n// developer machine with none skips them; CI sets CODE_GRAPH_REQUIRE_JDK so a missing JDK fails them\n// instead of letting them skip unseen.\nimport { beforeEach, describe, test } from \"bun:test\";\nimport { spawnSync } from \"node:child_process\";\n\n/** Whether `java -version` runs. */\nexport const javaFound: boolean = spawnSync(\"java\", [\"-version\"], { encoding: \"utf8\" }).status === 0;\n\n/** Whether this run must have a JDK: CODE_GRAPH_REQUIRE_JDK set to any non-empty value. */\nexport const jdkRequired: boolean = (process.env.CODE_GRAPH_REQUIRE_JDK ?? \"\") !== \"\";\n\nif (!javaFound && !jdkRequired) console.warn(\"skipped: the tests that compare with javac: no JDK on PATH (`java -version` fails)\");\n\nconst MISSING = \"CODE_GRAPH_REQUIRE_JDK is set but `java -version` fails: no JDK on PATH. Install a JDK, or unset CODE_GRAPH_REQUIRE_JDK to skip the javac tests.\";\n\n/**\n * A test that needs java on PATH. With java it runs when `ready` holds (default true), and skips\n * otherwise. Without java it skips, unless CODE_GRAPH_REQUIRE_JDK is set: then it fails, naming the\n * missing JDK.\n */\nexport function jdkTest(name: string, fn: () => void | Promise<void>, ready = true): void {\n  const runs = javaFound ? ready : jdkRequired;\n  test.skipIf(!runs)(name, () => {\n    if (!javaFound) {\n      throw new Error(MISSING);\n    }\n    return fn();\n  });\n}\n\n/**\n * A describe block whose tests all need java on PATH. With java it runs; without java it skips,\n * unless CODE_GRAPH_REQUIRE_JDK is set: then each of its tests fails, naming the missing JDK.\n */\nexport function jdkDescribe(name: string, fn: () => void): void {\n  describe.skipIf(!javaFound && !jdkRequired)(name, () => {\n    if (!javaFound) {\n      beforeEach(() => {\n        throw new Error(MISSING);\n      });\n    }\n    fn();\n  });\n}\n",
+  "tests/lib/native-addon.ts": "// Loaded before every test file (bunfig.toml): the package's exports are the Rust core's\n// (src/index.ts, src/mcp/index.ts), so every test that imports them needs the addon. It is built\n// here when missing or older than its Rust sources, as `bun test` runs before `bun run build:native`\n// at a task's close.\nimport path from \"node:path\";\nimport { nativeAddonIsStale } from \"../../scripts/build-native.ts\";\n\nif (nativeAddonIsStale()) {\n  const root = path.resolve(import.meta.dir, \"..\", \"..\");\n  const build = Bun.spawnSync([\"bun\", path.join(root, \"scripts\", \"build-native.ts\")], { cwd: root, stdout: \"inherit\", stderr: \"inherit\" });\n  if (build.exitCode !== 0) throw new Error(`bun run build:native failed with exit code ${build.exitCode}`);\n}\n",
+  "tests/lib/project.ts": "// Projects the tests build: files written into a folder and committed as the test author.\nimport { mkdirSync, writeFileSync } from \"node:fs\";\nimport path from \"node:path\";\nimport { git } from \"./git.ts\";\n\n/** The `.gitignore` line that keeps code-graph's record out of git, as `code-graph init` writes it. */\nexport const RECORD_IGNORE = \".code-graph/\\n\";\n\n/** Writes each file under `dir`, making its folders. */\nexport function writeFiles(dir: string, files: Record<string, string>): void {\n  for (const [file, text] of Object.entries(files)) {\n    mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });\n    writeFileSync(path.join(dir, file), text);\n  }\n}\n\n/** Writes the files, commits everything in `dir` and returns the new commit. */\nexport function commitFiles(dir: string, files: Record<string, string>, message = \"first\"): string {\n  writeFiles(dir, files);\n  git(dir, \"add\", \"-A\");\n  git(dir, \"commit\", \"-q\", \"-m\", message);\n  return git(dir, \"rev-parse\", \"HEAD\");\n}\n\n/** A new repo in `dir` on `branch`, with the files as its first commit; returns that commit. */\nexport function gitRepo(dir: string, files: Record<string, string>, branch = \"main\"): string {\n  mkdirSync(dir, { recursive: true });\n  git(dir, \"init\", \"-q\", \"-b\", branch);\n  return commitFiles(dir, files);\n}\n",
+  "tests/unit/language-fixture/toy/index.ts": "// A fixture language for the registry's test (trustmybot/tmb#157): it claims Linguist's Janet\n// (`.janet` files, a language no real module reads, trustmybot/tmb#154) and reads it by toy\n// patterns. Each `fn NAME` line opens a function and each `call NAME` line inside it calls one.\nimport type { LanguageModule } from \"../../../../src/languages/contract.ts\";\nimport { md5 } from \"../../../../src/languages/kit.ts\";\n\nexport const toy: LanguageModule = {\n  name: \"toy\",\n  linguist: [\"Janet\"],\n  endings: [\".janet\"],\n  comment: \"hash\",\n  extract(file, out) {\n    let current: number | null = null;\n    file.src.split(\"\\n\").forEach((line, i) => {\n      const def = /^fn\\s+(\\w+)/.exec(line);\n      if (def) {\n        current = out.symbol({\n          kind: \"function\",\n          qualified_name: def[1]!,\n          signature: line.trim(),\n          doc: \"\",\n          start_line: i + 1,\n          end_line: i + 1,\n          body_hash: md5(line),\n          exported: 1,\n          parent: file.module,\n        });\n        return;\n      }\n      const call = /^\\s+call\\s+(\\w+)/.exec(line);\n      if (call && current !== null) out.edge(current, \"calls\", call[1]!, i + 1);\n    });\n  },\n};\n",
+  "tests/unit/native/rust-tools-no-tool.ts": "// Run by rust-tools.test.ts in a process of its own, whose environment holds no rust-analyzer: an\n// empty PATH, and a Cargo home with no `bin`. The find order reads Cargo's home from the process's\n// environment, which the addon reads from the process itself, so both halves are asked here, in one\n// environment, and their answers are printed as JSON: the TypeScript one's, then the addon's.\nimport { createRequire } from \"node:module\";\nimport { nativeAddonPath } from \"../../../src/native/index.ts\";\nimport { rustAnalyzer } from \"../../../src/languages/rust/tool.ts\";\nimport { type CopyPlaces, findCopy } from \"../../../src/tooling/tool-copy.ts\";\nimport { missingTools } from \"../../../src/tooling/tool-install.ts\";\nimport { toolLine, toolRows } from \"../../../src/tooling/tool-report.ts\";\n\ntype Addon = {\n  toolsFindCopy(copy: string, places: string): string;\n  toolsMissing(languages: string[], places: string): string;\n  toolsRows(languages: string[], places: string): string;\n  toolsLine(row: string): string;\n};\n\nconst addon = createRequire(import.meta.url)(nativeAddonPath()) as Addon;\nconst places: CopyPlaces = JSON.parse(process.argv[2]!);\nconst languages = [\"rust\", \"toml\"];\n\nconst rows = toolRows(languages, places);\nconst missing = missingTools(languages, places);\nconst nativeRows = JSON.parse(addon.toolsRows(languages, JSON.stringify(places)));\nconsole.log(\n  JSON.stringify({\n    typeScript: {\n      found: findCopy(rustAnalyzer.copy, places),\n      rows,\n      lines: rows.map((row) => toolLine(row)),\n      missing: { offers: missing.offers.map(({ tool, languages, why }) => ({ tool, languages, why })), notes: missing.notes },\n    },\n    native: {\n      found: JSON.parse(addon.toolsFindCopy(JSON.stringify({ tool: \"rust-analyzer\" }), JSON.stringify(places))),\n      rows: nativeRows,\n      lines: nativeRows.map((row: unknown) => addon.toolsLine(JSON.stringify(row))),\n      missing: JSON.parse(addon.toolsMissing(languages, JSON.stringify(places))),\n    },\n  }),\n);\n",
+  "tests/unit/package-root-exports.test.ts": "// The package root exports what an embedding program needs to match the graph: the markdown anchors a\n// concept's design page is matched by (so its own link check uses the same ones), and the Actor type\n// its writes are recorded under.\nimport { expect, setDefaultTimeout, test } from \"bun:test\";\nimport { type Actor, anchorsOf, proseLines, slugify } from \"../../src/index.ts\";\nimport { AREA_EDGE_KINDS, type AreaEdges, areaEdges, AREA_EDGES_LIMIT, AREA_EDGES_LIMIT_MAX } from \"../../src/index.ts\";\n\nsetDefaultTimeout(30_000);\n\ntest(\"anchorsOf, proseLines and slugify from the package root give GitHub's anchors, skipping fenced code\", () => {\n  const markdown = [\"# Where a language's tool comes from\", \"```\", \"# not a heading\", \"```\", \"## Edges on proof\", \"## Edges on proof\"].join(\"\\n\");\n  expect(slugify(\"Where a language's tool comes from\")).toBe(\"where-a-languages-tool-comes-from\");\n  expect(proseLines(markdown).map((line) => line.line)).toEqual([1, 5, 6]);\n  expect([...anchorsOf(markdown)]).toEqual([\"where-a-languages-tool-comes-from\", \"edges-on-proof\", \"edges-on-proof-1\"]);\n});\n\ntest(\"the Actor type from the package root names a human, an agent or a program\", () => {\n  const actors: Actor[] = [{ kind: \"human\" }, { kind: \"agent\", role: \"worker\", host: \"claude-code\" }, { kind: \"program\", source: \"acme\" }];\n  expect(actors.map((actor) => actor.kind)).toEqual([\"human\", \"agent\", \"program\"]);\n});\n\ntest(\"areaEdges and its kinds and page bounds come from the package root\", () => {\n  expect(typeof areaEdges).toBe(\"function\");\n  expect([AREA_EDGE_KINDS, AREA_EDGES_LIMIT, AREA_EDGES_LIMIT_MAX]).toEqual([[\"call\", \"import\"], 20, 100]);\n  const views: AreaEdges[\"view\"][] = [\"pairs\", \"from\", \"to\", \"matrix\"];\n  expect(views).toHaveLength(4);\n});\n",
+  "tests/unit/pinned-packages.test.ts": "// The test setup takes the TypeScript compiler and pyright from development dependencies instead of\n// downloading them (tests/lib/pinned-tools.ts). That is the same copy only while bun.lock pins each\n// dependency to the version and the sha512 code-graph's own pin carries, which `bun install` checks.\nimport { describe, expect, setDefaultTimeout, test } from \"bun:test\";\nimport { readFileSync } from \"node:fs\";\nimport path from \"node:path\";\nimport { REPO_ROOT } from \"../lib/paths.ts\";\nimport { PINNED_PACKAGES } from \"../lib/pinned-tools.ts\";\n\nsetDefaultTimeout(30_000);\n\n/** bun.lock's entry for a dependency: the package it resolves to and its integrity. */\nfunction lockEntry(dependency: string): { resolved: string; integrity: string } {\n  const text = readFileSync(path.join(REPO_ROOT, \"bun.lock\"), \"utf8\");\n  const match = new RegExp(`^ {4}\"${dependency}\": \\\\[\"([^\"]+)\",.*\"(sha512-[^\"]+)\"\\\\],?$`, \"m\").exec(text);\n  if (match === null) throw new Error(`bun.lock has no entry for ${dependency}`);\n  return { resolved: match[1]!, integrity: match[2]! };\n}\n\ndescribe(\"the pinned tools the tests install\", () => {\n  for (const { copy, dependency } of PINNED_PACKAGES) {\n    test(`${dependency} in bun.lock is ${copy.what} at code-graph's pin, with the pin's sha512`, () => {\n      const release = copy.release!;\n      const asset = release.everyMachine!;\n      const entry = lockEntry(dependency);\n      expect(entry.resolved).toBe(`${\"library\" in copy ? copy.library : copy.program}@${release.version}`);\n      expect(\"sha512\" in asset && `sha512-${asset.sha512}`).toBe(entry.integrity);\n    });\n  }\n});\n"
+ }
+}

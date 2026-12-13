@@ -1,35 +1,31 @@
-// The parity of C and C++'s Rust adapter (rust/tools/src/clangd.rs) with src/languages/c/clangd.ts
-// (docs/RUST_MIGRATION.md, "Step 3: the build, by type"): both halves find the same compile
-// database, or give the same reason there is none to use, and the Rust adapter answers each call of
-// a repo as the TypeScript one does, in value and in JSON text, with the same headers read, the same
-// macro-made nodes and the same notes. The cases: the C and C++ tool unit tests' repos (c-tool,
-// cpp-may-edges, read from their text) and c-macro-functions' stand-in clangd, the benchmark's
-// pinned libuv and leveldb, small repos for functions across files with a header, a function-like
-// macro expanding to a call, overloads, virtual methods with several overrides, templates,
-// namespaces, lambdas, the C and C++ standard libraries, a missing header and a compile error, a repo
-// with its compile database at its root and one in build/, repos with none or a partial one, a run
-// with no clangd on the PATH, and a program that does not start, for C/C++ and for Java. Every
-// answer is clangd's own, run with a real clangd: these tests fail, never skip, without one (the
-// pinned repos skip when their copy is missing, as the benchmark does). Each test asserts its case
-// is present.
+// C and C++'s Rust adapter (rust/tools/src/clangd.rs; docs/RUST_MIGRATION.md, "Step 3: the build,
+// by type"): it finds the compile database, or gives the reason there is none to use, and answers
+// each call of a repo, with the headers read, the macro-made nodes and the notes. Every answer is
+// frozen from the deleted TypeScript (src/languages/c/clangd.ts), as it answered the same case, in
+// tests/fixtures/expected/unit/native/c-cpp-tools.json; a header read outside the repo is left out,
+// as the system's headers differ by machine. The cases: the C and C++ tool unit tests' repos
+// (c-tool, cpp-may-edges, saved in tests/fixtures/saved-inputs) and c-macro-functions' stand-in
+// clangd, the benchmark's pinned libuv and leveldb (their counts only), small repos for functions
+// across files with a header, a function-like macro expanding to a call, overloads, virtual methods
+// with several overrides, templates, namespaces, lambdas, the C and C++ standard libraries, a
+// missing header and a compile error, a repo with its compile database at its root and one in
+// build/, repos with none or a partial one, a run with no clangd on the PATH, and a program that
+// does not start, for C/C++ and for Java. Every answer is clangd's own, run with a real clangd:
+// these tests fail, never skip, without one (the pinned repos skip when their copy is missing, as
+// the benchmark does). Each test asserts its case is present.
 import { afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { isToolNode } from "../../../src/build.ts";
-import { extractFile, languageOf } from "../../../src/extract.ts";
-import { clangdTool, DATABASE_PLACES, supportedClangd, UNTAGGED_NOTE } from "../../../src/languages/c/clangd.ts";
+import type { CopyPlaces, ToolRow } from "../../../src/index.ts";
 import type { MadeNode, MayEdgeGroup, ToolAnswer, ToolCall, ToolNode } from "../../../src/languages/contract.ts";
-import { javacTool } from "../../../src/languages/java/tool.ts";
-import { loadParsers, type Parsers } from "../../../src/loader.ts";
-import { nativeAddonPath } from "../../../src/native/index.ts";
-import { type CopyPlaces, findCopy } from "../../../src/tooling/tool-copy.ts";
-import { missingTools } from "../../../src/tooling/tool-install.ts";
-import { toolLine, type ToolRow, toolRows } from "../../../src/tooling/tool-report.ts";
+import { extractFileNative, nativeAddonPath } from "../../../src/native/index.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
 import { PINNED_LEVELDB, PINNED_LIBUV, type PinnedRepo, pinnedRepo } from "../../lib/pinned-repo.ts";
-import { ensureNativeAddon, expectSameAnswer, lines, ROOT } from "./parity.ts";
+import { ensureNativeAddon, lines } from "./parity.ts";
+import { savedInput, scrubbed } from "./saved-inputs.ts";
 
 setDefaultTimeout(300_000);
 
@@ -43,12 +39,21 @@ type ClangdAddon = {
   clangdAnswer(input: string, program: string, repoDir: string): string;
   clangdBuiltWith(repoDir: string, places: string[]): string;
   javaAnswer(input: string, program: string): string;
+  fileLanguages(files: [string, string | null][], gitattributes: [string, string][]): string;
 };
 
 const addon = (): ClangdAddon => createRequire(import.meta.url)(nativeAddonPath()) as ClangdAddon;
 
-/** clangd, named as the addon names it. */
-const CLANGD_TOOL = JSON.stringify({ tool: clangdTool.name });
+const frozen = frozenAnswers(import.meta.path);
+
+/** clangd, named as the addon names it (clangdTool.name of the deleted src/languages/c/clangd.ts). */
+const CLANGD_TOOL = JSON.stringify({ tool: "clangd" });
+
+/** Where a repo's compile database is looked for (DATABASE_PLACES of the deleted src/languages/c/clangd.ts). */
+const DATABASE_PLACES = ["compile_commands.json", "build/compile_commands.json"] as const;
+
+/** The note of document symbols with no tags (UNTAGGED_NOTE of the deleted src/languages/c/clangd.ts). */
+const UNTAGGED_NOTE = "its document symbols carry no tags, which tell a definition from a declaration, so no function a macro's expansion defines is a node";
 
 /** The real clangd: the one on PATH when it runs, else Homebrew's LLVM's. None found fails the test. */
 const realClangd: string = (() => {
@@ -67,10 +72,8 @@ function clangd(): string {
   return realClangd;
 }
 
-let parsers: Parsers;
-beforeAll(async () => {
+beforeAll(() => {
   ensureNativeAddon();
-  parsers = await loadParsers(["c", "cpp"]);
 });
 
 let scratch: string;
@@ -80,6 +83,25 @@ beforeEach(() => {
 afterEach(() => {
   rmSync(scratch, { recursive: true, force: true });
 });
+
+/** `value` with this run's scratch folder and the real clangd written as placeholders, as the frozen answers name them. */
+const scrub = <T>(value: T): T => scrubbed(value, { scratch, clangd: realClangd });
+
+/** Asserts `native`, scrubbed, is the deleted TypeScript's frozen answer of case `name`, and returns `native`. */
+function same<T>(name: string, native: T): T {
+  frozen.expect(name, scrub(native));
+  return native;
+}
+
+/** The language module that reads a C or C++ file: the first Linguist language the Rust file choice gives it. */
+function cLanguageOf(file: string, text: string): "c" | "cpp" | null {
+  const [first] = (JSON.parse(addon().fileLanguages([[file, text]], [])) as string[][])[0]!;
+  const language = first === "C" ? "c" : first === "C++" ? "cpp" : null;
+  return language;
+}
+
+/** A node a language's tool may answer with (isToolNode of the deleted src/build.ts): no file, field, unnamed or unreachable symbol. */
+const isToolNodeOf = (s: { kind: string; unnamed?: number; reach?: string }): boolean => s.kind !== "file" && s.kind !== "field" && s.unnamed !== 1 && s.reach !== "none";
 
 /** Writes the files into a folder, each under its path. */
 function write(folder: string, files: Record<string, string>): void {
@@ -99,60 +121,56 @@ const entry = (repo: string, directory: string, file: string, driver: string, ..
 type ClangdInput = { files: [string, string][]; nodes: ToolNode[]; calls: ToolCall[] };
 type Answer = { answers: ToolAnswer[]; readFrom: string[]; made: MadeNode[]; notes: string[] };
 
-/** What the build hands clangd for the repo: each C and C++ file's text, the graph's nodes and calls (toolEdges in src/build.ts). */
+/** What the build hands clangd for the repo: each C and C++ file's text, the graph's nodes and calls (toolEdges of the build), from the Rust extraction. */
 function toolInput(repo: Record<string, string>): ClangdInput {
   const nodes: ToolNode[] = [];
   const calls: ToolCall[] = [];
   const files: [string, string][] = [];
   for (const [file, text] of Object.entries(repo)) {
-    const language = languageOf(file, () => text);
-    if (language !== "c" && language !== "cpp") continue;
+    const language = cLanguageOf(file, text);
+    if (language === null) continue;
     files.push([file, text]);
-    const { symbols, edges } = extractFile(parsers, file, language, text);
-    for (const s of symbols) if (isToolNode(s)) nodes.push({ path: file, name: s.qualified_name.slice(s.qualified_name.lastIndexOf(".") + 1), start: s.start_line, end: s.end_line });
+    const { symbols, edges } = extractFileNative(language, file, text);
+    for (const s of symbols) if (isToolNodeOf(s)) nodes.push({ path: file, name: s.qualified_name.slice(s.qualified_name.lastIndexOf(".") + 1), start: s.start_line, end: s.end_line });
     for (const e of edges) if (e.call === 1 && e.pos !== undefined) calls.push({ path: file, pos: e.pos, name: e.dst_name, ...(e.inMacro === 1 ? { inMacro: true as const } : {}) });
   }
   return { files, nodes, calls };
 }
 
-/** The TypeScript adapter's answers, the headers it read, the nodes it made and its notes, opened with `program` on the repo as the build opens it. */
-async function typeScriptClangd(input: ClangdInput, program: string, repoDir: string): Promise<Answer | { unavailable: string }> {
-  const opened = await clangdTool.open(repoDir, { whose: "user", path: program, version: "" }, loadParsers, { searchPath: "", stateDir: path.join(scratch, "state") });
-  if ("unavailable" in opened) return { unavailable: opened.unavailable };
-  const readFrom: string[] = [];
-  const made: MadeNode[] = [];
-  const notes: string[] = [];
-  const answered = await opened.answer(
-    { files: new Map(input.files), configs: new Map(), read: () => undefined, nodes: input.nodes, calls: input.calls },
-    (text) => notes.push(text),
-    (places) => readFrom.push(...places),
-    (nodes) => made.push(...nodes),
-  );
-  if ("unavailable" in answered) return { unavailable: answered.unavailable };
-  return { answers: answered, readFrom, made, notes };
-}
-
 type Result = { answer: Answer; input: ClangdInput };
 
-/** Asserts clangd's Rust adapter answers the repo's calls as the TypeScript one, run with `program`, and returns the answer beside the calls. */
-async function expectSameClangd(repoDir: string, repo: Record<string, string>, program = clangd()): Promise<Result> {
-  const input = toolInput(repo);
-  expect(input.calls.length).toBeGreaterThan(0);
-  const expected = await typeScriptClangd(input, program, repoDir);
-  const native = addon().clangdAnswer(JSON.stringify(input), program, repoDir);
-  expect(native).toBe(JSON.stringify(expected));
-  expectSameAnswer(JSON.parse(native), expected);
-  if ("unavailable" in expected) throw new Error(expected.unavailable);
-  return { answer: expected, input };
+/** The message `run` fails with, or "" when it does not fail. */
+async function failureOf(run: () => Promise<unknown>): Promise<string> {
+  try {
+    await run();
+    return "";
+  } catch (error) {
+    return (error as Error).message;
+  }
 }
 
-/** Asserts both halves find no compile database to use in the repo, for the same reason, and returns it. */
-async function expectSameUnavailable(repoDir: string, repo: Record<string, string>): Promise<string> {
+/** An answer as it is frozen: the headers read outside the repo, the system's, differ by machine and are left out. */
+const frozenForm = (answer: Answer | { unavailable: string }, repoDir: string): unknown =>
+  "unavailable" in answer ? answer : { ...answer, readFrom: answer.readFrom.filter((p) => p.startsWith(`${repoDir}/`)) };
+
+/** Asserts clangd's Rust adapter, run with `program`, answers the repo's calls as the deleted TypeScript one did in case `name`, and returns the answer beside the calls. */
+async function expectSameClangd(name: string, repoDir: string, repo: Record<string, string>, program = clangd()): Promise<Result> {
   const input = toolInput(repo);
-  const expected = await typeScriptClangd(input, clangd(), repoDir);
-  expect(addon().clangdAnswer(JSON.stringify(input), clangd(), repoDir)).toBe(JSON.stringify(expected));
-  if (!("unavailable" in expected)) throw new Error("the repo's compile database opened");
-  return expected.unavailable;
+  expect(input.calls.length).toBeGreaterThan(0);
+  const text = addon().clangdAnswer(JSON.stringify(input), program, repoDir);
+  const native = JSON.parse(text) as Answer | { unavailable: string };
+  same(name, frozenForm(native, repoDir));
+  if ("unavailable" in native) throw new Error(native.unavailable);
+  return { answer: native, input };
+}
+
+/** Asserts the Rust adapter finds no compile database to use in the repo, for the reason the deleted TypeScript gave in case `name`, and returns it. */
+async function expectSameUnavailable(name: string, repoDir: string, repo: Record<string, string>): Promise<string> {
+  const input = toolInput(repo);
+  const native = JSON.parse(addon().clangdAnswer(JSON.stringify(input), clangd(), repoDir)) as Answer | { unavailable: string };
+  same(name, native);
+  if (!("unavailable" in native)) throw new Error("the repo's compile database opened");
+  return native.unavailable;
 }
 
 /** Every answer of the calls of `name`, written in `file` when given. */
@@ -173,47 +191,10 @@ const groupsOf = (answer: ToolAnswer): readonly MayEdgeGroup[] => ("may" in answ
 const mayOf = (result: Result, answer: ToolAnswer): string[] =>
   groupsOf(answer).flatMap((group) => group.nodes.map((n) => `${group.rule} ${result.input.nodes[n]!.path}:${result.input.nodes[n]!.name}`));
 
-// ---- The unit tests' repos, read from their text ----
+// ---- The unit tests' repos, saved from their text ----
 
-/** The index after the bracket that closes the one at `open`, past strings and comments. */
-function closing(text: string, open: number): number {
-  const pairs: Record<string, string> = { "(": ")", "[": "]", "{": "}" };
-  const stack: string[] = [];
-  for (let i = open; i < text.length; i++) {
-    const c = text[i]!;
-    if (c === '"' || c === "'" || c === "`") {
-      for (i++; i < text.length && text[i] !== c; i++) if (text[i] === "\\") i++;
-    } else if (c === "/" && text[i + 1] === "/") {
-      while (i < text.length && text[i] !== "\n") i++;
-    } else if (pairs[c]) {
-      stack.push(pairs[c]!);
-    } else if (c === ")" || c === "]" || c === "}") {
-      if (stack.pop() !== c) throw new Error(`unbalanced ${c} at ${i}`);
-      if (stack.length === 0) return i + 1;
-    }
-  }
-  throw new Error(`no close for ${open}`);
-}
-
-/**
- * The repo a unit test writes, read from its text: its `FILES` object and the constants it names,
- * each `lines(…)` of string literals. A constant of any other form is an error, so the test sees a
- * fixture it cannot read.
- */
-function repoOf(testFile: string): Record<string, string> {
-  const text = readFileSync(path.join(ROOT, testFile), "utf8");
-  const statement = (name: string): string => {
-    const at = text.indexOf(`\nconst ${name} = `);
-    if (at < 0) throw new Error(`${testFile} has no constant ${name}`);
-    const open = text.indexOf(name === "FILES" ? "{" : "(", at);
-    return text.slice(at + 1, closing(text, open));
-  };
-  const files = statement("FILES");
-  const names = [...files.matchAll(/:\s*([A-Z_]+)/g)].map((m) => m[1]!);
-  for (const name of names) if (!/^const [A-Z_]+ = lines\(/.test(statement(name))) throw new Error(`${testFile}: ${name} is not lines(…)`);
-  const body = `${names.map(statement).join(";\n")};\n${files};\nreturn FILES;`;
-  return new Function("lines", body)(lines) as Record<string, string>;
-}
+/** The repo a unit test writes: its `FILES` object with the constants it names, saved from its text in tests/fixtures/saved-inputs. */
+const repoOf = (testFile: string): Record<string, string> => savedInput(`unit-tests/${path.basename(testFile, ".test.ts")}`);
 
 describe("clangd's support and record", () => {
   test("the `clangd --version` reports the tool layer reads: the same supported versions", () => {
@@ -229,14 +210,17 @@ describe("clangd's support and record", () => {
       "",
     ];
     const answers = reports.map((r) => addon().clangdSupported(r));
-    expect(answers).toEqual(reports.map((r) => supportedClangd(r)));
+    frozen.expect("the clangd reports supported", answers);
     expect(answers.filter(Boolean)).toHaveLength(4);
   });
 
   test("the real clangd is found alike, and is supported", () => {
     const folder = path.dirname(clangd());
     const places: CopyPlaces = { searchPath: folder, stateDir: path.join(scratch, "state") };
-    const found = expectSameAnswer(JSON.parse(addon().toolsFindCopy(CLANGD_TOOL, JSON.stringify(places))), findCopy(clangdTool.copy, places));
+    const found = JSON.parse(addon().toolsFindCopy(CLANGD_TOOL, JSON.stringify(places))) as { whose: string; path: string; version: string };
+    // clangd's version differs by machine, so the frozen answer names it as a placeholder.
+    const version = (f: { version?: string }) => ({ ...f, version: "<version>" });
+    same("the real clangd found", version(found));
     expect(found).toMatchObject({ whose: "user", path: path.join(folder, "clangd") });
   });
 
@@ -246,12 +230,10 @@ describe("clangd's support and record", () => {
     write(scratch, { "held.h": "int f(void);\n" });
     const places = [held, path.join(scratch, "gone.h")];
     mkdirSync(repo);
-    const none = clangdTool.builtWith(repo, places, { whose: "user", path: clangd(), version: "" }, { searchPath: "", stateDir: scratch });
-    expect(addon().clangdBuiltWith(repo, places)).toBe(JSON.stringify(none));
+    const none = same("what the answers rest on with no compile database", JSON.parse(addon().clangdBuiltWith(repo, places)) as { packages: string });
     expect(none.packages).toBe(`compile database: none\n${held}: held\n${places[1]}: not held`);
     write(repo, { "build/compile_commands.json": "[]" });
-    const some = clangdTool.builtWith(repo, [], { whose: "user", path: clangd(), version: "" }, { searchPath: "", stateDir: scratch });
-    expect(addon().clangdBuiltWith(repo, [])).toBe(JSON.stringify(some));
+    const some = same("what the answers rest on with a compile database", JSON.parse(addon().clangdBuiltWith(repo, [])) as { packages: string });
     expect(some.packages).toMatch(/^compile database: build\/compile_commands\.json sha256:[0-9a-f]{64}$/);
   });
 });
@@ -271,7 +253,7 @@ describe("clangd's answers", () => {
         entry(scratch, build, "yard/survey.cc", "c++", "-std=c++17"),
       ]),
     });
-    const result = await expectSameClangd(scratch, repo);
+    const result = await expectSameClangd("the repo of tests/unit/c-tool.test.ts, its database in build/: every call answered alike / 1", scratch, repo);
     // Across files with a header; into libc; through a pointer; a call with an error at it.
     expect(answersFor(result, "ripen", "orchard/grove.c").map((a) => ("nodes" in a ? nodeOf(result, a) : "state" in a ? a.state : "own"))).toEqual([
       "orchard/tree.c:ripen",
@@ -293,7 +275,7 @@ describe("clangd's answers", () => {
     const build = path.join(scratch, "build");
     const entries = ["circle.cc", "use.cc", "family.cc", "templates.cc"].map((f) => entry(scratch, build, f, "c++", "-std=c++17"));
     write(scratch, { "build/compile_commands.json": JSON.stringify(entries) });
-    const result = await expectSameClangd(scratch, repo);
+    const result = await expectSameClangd("the repo of tests/unit/cpp-may-edges.test.ts: virtual methods with several overrides and templates, may edges alike / 1", scratch, repo);
     const withMay = result.answer.answers.filter((a) => groupsOf(a).length > 0);
     expect(withMay.length).toBeGreaterThan(3);
     expect(withMay.some((a) => groupsOf(a)[0]!.nodes.length >= 2)).toBe(true);
@@ -347,7 +329,7 @@ describe("clangd's answers", () => {
     write(scratch, {
       "compile_commands.json": JSON.stringify(["zoo/animals.cc", "zoo/keeper.cc", "zoo/broken.cc"].map((f) => entry(scratch, scratch, f, "c++", "-std=c++17"))),
     });
-    const result = await expectSameClangd(scratch, repo);
+    const result = await expectSameClangd("a small C++ repo, its database at its root: overloads, namespaces, templates, lambdas, virtual dispatch, the standard library, a missing header and a compile error / 1", scratch, repo);
     expect(answersFor(result, "feed", "zoo/keeper.cc").map((a) => nodeOf(result, a)).sort()).toEqual(["zoo/animals.cc:feed", "zoo/animals.cc:feed"]);
     expect(answersFor(result, "twice").map((a) => nodeOf(result, a))).toEqual(["zoo/animals.hpp:twice"]);
     expect(answersFor(result, "sort")).toEqual([{ state: "external" }]);
@@ -364,7 +346,7 @@ describe("clangd's answers", () => {
     };
     write(scratch, repo);
     write(scratch, { "compile_commands.json": JSON.stringify([entry(scratch, scratch, "m/m.c", "cc", "-std=c11")]) });
-    const result = await expectSameClangd(scratch, repo);
+    const result = await expectSameClangd("a function-like macro that expands to a call, in C, its database at the root / 1", scratch, repo);
     // The macro's call is the parser's, and the function its expansion defines is called by name.
     expect(result.input.calls.map((c) => c.name)).toEqual(["DEFINE_GETTER", "BUMP_TWICE", "seven"]);
   });
@@ -388,7 +370,7 @@ describe("clangd's answers", () => {
       ["untagged", untagged],
     ] as const) {
       const program = standIn(path.join(scratch, name), { "src/signal.c": symbols });
-      const result = await expectSameClangd(scratch, repo, program);
+      const result = await expectSameClangd(`the stand-in clangd of tests/unit/c-macro-functions.test.ts: macro-made nodes alike, and the untagged note alike / ${name}`, scratch, repo, program);
       if (name === "tagged") expect(result.answer.made.length).toBe(2);
       else expect(result.answer.notes).toEqual([UNTAGGED_NOTE]);
     }
@@ -398,7 +380,7 @@ describe("clangd's answers", () => {
     const repo = { "a.c": lines("int f(void) { return f(); }") };
     write(scratch, repo);
     const reasons: string[] = [];
-    reasons.push(await expectSameUnavailable(scratch, repo));
+    reasons.push(await expectSameUnavailable("without a compile database, or with a partial one, both halves give the same reason / 1", scratch, repo));
     const cases: [string, string][] = [
       ["build/compile_commands.json", JSON.stringify([{ directory: scratch, file: "gone.c", command: "cc -c gone.c" }])],
       ["build/compile_commands.json", JSON.stringify([{ directory: scratch, file: "a.c" }])],
@@ -407,11 +389,11 @@ describe("clangd's answers", () => {
       ["build/compile_commands.json", "{}"],
       ["compile_commands.json", "[{"],
     ];
-    for (const [place, text] of cases) {
+    for (const [i, [place, text]] of cases.entries()) {
       rmSync(path.join(scratch, "build"), { recursive: true, force: true });
       rmSync(path.join(scratch, "compile_commands.json"), { force: true });
       write(scratch, { [place]: text });
-      reasons.push(await expectSameUnavailable(scratch, repo));
+      reasons.push(await expectSameUnavailable(`without a compile database, or with a partial one, both halves give the same reason / ${i + 2}`, scratch, repo));
     }
     expect(reasons).toEqual([
       `no compile database: no ${DATABASE_PLACES.join(" or ")} in the repo`,
@@ -457,9 +439,9 @@ describe("clangd's answers", () => {
       '["a\tb"]',
       "[] x",
     ];
-    for (const text of texts) {
+    for (const [i, text] of texts.entries()) {
       write(scratch, { "compile_commands.json": text });
-      const why = await expectSameUnavailable(scratch, repo);
+      const why = await expectSameUnavailable(`a compile database that is not JSON: the runtime's own message, word for word, in both halves / ${i + 1}`, scratch, repo);
       expect(why).toStartWith("the compile database compile_commands.json is partial: it is not JSON (JSON Parse error: ");
     }
   });
@@ -518,11 +500,23 @@ for (const repo of [PINNED_LIBUV, PINNED_LEVELDB] as PinnedRepo[]) {
           .map((f) => [f, readFileSync(path.join(found.folder, f), "utf8")]),
       );
       expect(Object.keys(files).length).toBeGreaterThan(50);
+      // A pinned repo's answers are frozen as counts: how many calls, answers of each kind, headers, made nodes and notes.
+      const input = toolInput(files);
+      const counts = (answer: Answer | { unavailable: string }): unknown => {
+        if ("unavailable" in answer) return answer;
+        const kinds: Record<string, number> = {};
+        for (const a of answer.answers) {
+          const kind = "nodes" in a ? ("may" in a && a.may !== undefined ? "nodes with may edges" : "nodes") : "state" in a ? a.state : "other";
+          kinds[kind] = (kinds[kind] ?? 0) + 1;
+        }
+        return { calls: input.calls.length, answers: kinds, readFrom: answer.readFrom.filter((p) => p.startsWith(`${found.folder}/`)).length, made: answer.made.length, notes: answer.notes };
+      };
+      const native = JSON.parse(addon().clangdAnswer(JSON.stringify(input), clangd(), found.folder)) as Answer | { unavailable: string };
+      frozen.expect(`the benchmark's ${repo.name}`, counts(native));
       if (DATABASE_PLACES.some((p) => existsSync(path.join(found.folder, p)))) {
-        const result = await expectSameClangd(found.folder, files);
-        expect(result.answer.answers.some((a) => "nodes" in a)).toBe(true);
+        expect("answers" in native && native.answers.some((a) => "nodes" in a)).toBe(true);
       } else {
-        expect(await expectSameUnavailable(found.folder, files)).toStartWith("no compile database");
+        expect("unavailable" in native && native.unavailable).toStartWith("no compile database");
       }
     },
     3_600_000,
@@ -532,16 +526,14 @@ for (const repo of [PINNED_LIBUV, PINNED_LEVELDB] as PinnedRepo[]) {
 describe("with no clangd on the PATH", () => {
   test("the find order, the tools report and the missing tools answer alike: type-based resolution for C and C++ cannot run", () => {
     const empty: CopyPlaces = { searchPath: path.join(scratch, "empty"), stateDir: path.join(scratch, "state") };
-    const found = expectSameAnswer(JSON.parse(addon().toolsFindCopy(CLANGD_TOOL, JSON.stringify(empty))), findCopy(clangdTool.copy, empty));
+    const found = same("no clangd: found", JSON.parse(addon().toolsFindCopy(CLANGD_TOOL, JSON.stringify(empty))));
     expect(found).toEqual({ missing: "clangd is missing: no `clangd` on PATH or in code-graph's tools folder; `code-graph tools install` installs it" });
     const languages = ["c", "cpp", "go", "json"];
-    const rows = expectSameAnswer<ToolRow[]>(JSON.parse(addon().toolsRows(languages, JSON.stringify(empty))), toolRows(languages, empty));
+    const rows = same("no clangd: rows", JSON.parse(addon().toolsRows(languages, JSON.stringify(empty))) as ToolRow[]);
     expect(rows.map((r) => r.language)).toEqual(["c", "cpp", "go"]);
-    const written = rows.map((row) => toolLine(row));
-    expect(rows.map((row) => addon().toolsLine(JSON.stringify(row)))).toEqual(written);
+    const written = same("no clangd: lines", rows.map((row) => addon().toolsLine(JSON.stringify(row))));
     expect(written[0]).toStartWith("c: clangd is missing");
-    const missing = missingTools(languages, empty);
-    expect(JSON.parse(addon().toolsMissing(languages, JSON.stringify(empty)))).toEqual({ offers: missing.offers.map(({ tool, languages, why }) => ({ tool, languages, why })), notes: missing.notes });
+    const missing = same("no clangd: missing tools", JSON.parse(addon().toolsMissing(languages, JSON.stringify(empty))) as { offers: { tool: string }[]; notes: string[] });
     expect(missing.offers.map((o) => o.tool)).toContain("clangd");
   });
 
@@ -551,14 +543,8 @@ describe("with no clangd on the PATH", () => {
     write(scratch, { "compile_commands.json": JSON.stringify([entry(scratch, scratch, "a.c", "cc")]) });
     const gone = path.join(scratch, "gone", "clangd");
     const input = toolInput(repo);
-    let expected = "";
-    try {
-      await typeScriptClangd(input, gone, scratch);
-    } catch (error) {
-      expected = (error as Error).message;
-    }
-    expect(expected).toBe(`ENOENT: no such file or directory, posix_spawn '${gone}'`);
-    expect(() => addon().clangdAnswer(JSON.stringify(input), gone, scratch)).toThrow(expected);
+    const native = same("a clangd that is not there", await failureOf(async () => addon().clangdAnswer(JSON.stringify(input), gone, scratch)));
+    expect(native).toBe(`ENOENT: no such file or directory, posix_spawn '${gone}'`);
   });
 });
 
@@ -567,24 +553,15 @@ describe("a program that does not start, worded alike by every adapter", () => {
     const gone = path.join(scratch, "gone", "java");
     const file = "a/A.java";
     const text = lines("package a;", "class A { void f() { f(); } }");
-    const java = await loadParsers(["java"]);
-    const { symbols, edges } = extractFile(java, file, "java", text);
+    const { symbols, edges } = extractFileNative("java", file, text);
     const input = {
       files: [[file, text]] as [string, string][],
-      nodes: symbols.filter(isToolNode).map((s) => ({ path: file, name: s.qualified_name.slice(s.qualified_name.lastIndexOf(".") + 1), start: s.start_line, end: s.end_line })),
+      nodes: symbols.filter(isToolNodeOf).map((s) => ({ path: file, name: s.qualified_name.slice(s.qualified_name.lastIndexOf(".") + 1), start: s.start_line, end: s.end_line })),
       calls: edges.filter((e) => e.call === 1 && e.pos !== undefined).map((e) => ({ path: file, pos: e.pos!, name: e.dst_name })),
     };
     expect(input.calls.length).toBe(1);
-    let expected = "";
-    try {
-      const opened = await javacTool.open(ROOT, { whose: "user", path: gone, version: "" }, loadParsers);
-      if ("unavailable" in opened) throw new Error(opened.unavailable);
-      await opened.answer({ files: new Map(input.files), configs: new Map(), read: () => undefined, nodes: input.nodes, calls: input.calls }, () => {}, () => {});
-    } catch (error) {
-      expected = (error as Error).message;
-    }
-    expect(expected).toBe(`the javac adapter failed: ENOENT: no such file or directory, posix_spawn '${gone}'`);
-    expect(() => addon().javaAnswer(JSON.stringify(input), gone)).toThrow(expected);
+    const native = same("a java that is not there", await failureOf(async () => addon().javaAnswer(JSON.stringify(input), gone)));
+    expect(native).toBe(`the javac adapter failed: ENOENT: no such file or directory, posix_spawn '${gone}'`);
   });
 
   test("C and C++: a clangd that is a folder fails both halves with the runtime's own words", async () => {
@@ -594,13 +571,7 @@ describe("a program that does not start, worded alike by every adapter", () => {
     const folder = path.join(scratch, "folder");
     mkdirSync(folder);
     const input = toolInput(repo);
-    let expected = "";
-    try {
-      await typeScriptClangd(input, folder, scratch);
-    } catch (error) {
-      expected = (error as Error).message;
-    }
-    expect(expected).toBe(`EACCES: permission denied, posix_spawn '${folder}'`);
-    expect(() => addon().clangdAnswer(JSON.stringify(input), folder, scratch)).toThrow(expected);
+    const native = same("a clangd that is a folder", await failureOf(async () => addon().clangdAnswer(JSON.stringify(input), folder, scratch)));
+    expect(native).toBe(`EACCES: permission denied, posix_spawn '${folder}'`);
   });
 });

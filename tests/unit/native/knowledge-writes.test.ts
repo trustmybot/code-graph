@@ -1,35 +1,18 @@
 // The knowledge writes and reads of the planner's tools from the Rust addon (docs/RUST_MIGRATION.md,
 // "Step 4: the rest, and the switch"): upsertArea, removeArea, areasOf, mainAreasOfPaths, areaFlags,
 // listDatabases, getDatabase, upsertDatabase, removeDatabase, parseAnchor and proseLines. Each write
-// runs on one copy of a graph built by today's TypeScript indexer through the TypeScript API and on
-// another through the addon, in the same order; each answer must be the same, down to its JSON text,
-// and so must the rows both copies hold after it. A new id or the time now is written as <id> or
-// <now> once checked to be one. Each case also asserts what it claims, so no parity passes on a
+// runs through the addon on a copy of a graph built through the package's exports, in order; each
+// answer, and the rows the copy holds after it, must be what the deleted TypeScript API answered and
+// left on another copy, frozen in tests/fixtures/expected/unit/native/knowledge-writes.json
+// (tests/lib/frozen.ts). A new id or the time now is written as <id> or <now>, and a commit as
+// <commit 1> (stable-answer.ts). Each case also asserts what it claims, so no parity passes on a
 // refusal where a write was meant. Runs against a real git repository.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { BASE_LAYER } from "../../../src/database/db.ts";
-import {
-  areaFlags,
-  areasOf,
-  areasOfSymbols,
-  getDatabase,
-  laneOf,
-  lanesOfSymbols,
-  listDatabases,
-  mainAreasOfPaths,
-  parseAnchor,
-  proseLines,
-  removeArea,
-  removeDatabase,
-  TESTS_AREA,
-  upsertArea,
-  upsertConcept,
-  upsertDatabase,
-} from "../../../src/knowledge/index.ts";
+import { BASE_LAYER, TESTS_AREA } from "../../../src/index.ts";
 import {
   areaFlagsNative,
   areasOfNative,
@@ -47,10 +30,12 @@ import {
   upsertConceptNative,
   upsertDatabaseNative,
 } from "../../../src/native/index.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
 import { git } from "../../lib/git.ts";
 import { graphDbPath, indexProject, openProjectStore, writeSetting } from "../../lib/workspace.ts";
 import type { Actor, Store } from "../../lib/workspace.ts";
-import { ensureNativeAddon, expectSameAnswer } from "./parity.ts";
+import { ensureNativeAddon } from "./parity.ts";
+import { stableAnswer } from "./stable-answer.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(120_000);
@@ -58,6 +43,7 @@ setDefaultTimeout(120_000);
 const HUMAN: Actor = { kind: "human" };
 const PLANNER: Actor = { kind: "agent", role: "planner", host: "host-a" };
 const lines = (...l: string[]) => [...l, ""].join("\n");
+const frozen = frozenAnswers(import.meta.path);
 
 const FILES: Record<string, string> = {
   ".gitignore": ".code-graph/\n",
@@ -79,8 +65,7 @@ let store: Store;
 let dbFile: string;
 let commit: string;
 let scratch: string;
-/** The copy the TypeScript writes run on, and the one the addon's run on. */
-let ts: string;
+/** The copy the addon's writes run on, and, while freezing, the one the TypeScript's ran on. */
 let rs: string;
 
 beforeAll(async () => {
@@ -104,11 +89,9 @@ beforeAll(async () => {
   await indexProject(project, store, { rebuild: false });
   dbFile = graphDbPath(project);
   commit = git(project, "rev-parse", "HEAD");
-  ts = path.join(scratch, "ts.db");
   rs = path.join(scratch, "rs.db");
   const source = new Database(dbFile, { readonly: true });
   try {
-    source.run("VACUUM INTO ?", [ts]);
     source.run("VACUUM INTO ?", [rs]);
   } finally {
     source.close();
@@ -148,60 +131,44 @@ function tablesOf(file: string): string {
   }
 }
 
-/** Runs `typeScript` on its copy and `native` on the other, asserts the same answer and rows, and returns the answer. */
-function sameWrite<T>(typeScript: (db: Database) => T, native: (file: string) => T): T {
-  const db = new Database(ts, { strict: true });
-  let expected: T;
-  try {
-    expected = db.transaction(() => typeScript(db)).immediate();
-  } finally {
-    db.close();
-  }
+/** `answer` as it is frozen: each new id and time as <id> and <now>, each commit as <commit 1>. */
+const settled = (answer: unknown): unknown => stableAnswer(JSON.parse(stable(JSON.stringify(answer) ?? "null")));
+
+/** The TypeScript twin's answer to `run` on its copy, while freezing; a write runs in a transaction. */
+
+/** The writes so far, numbering each: each builds on the rows the one before left. */
+let writes = 0;
+
+/**
+ * Runs `native` on the addon's copy and asserts its answer and the rows the copy then holds are the
+ * TypeScript's, frozen as case `write <n> <name>`; returns the answer.
+ */
+function sameWrite<T>(name: string, native: (file: string) => T): T {
   const actual = native(rs);
-  expect(stable(JSON.stringify(actual))).toBe(stable(JSON.stringify(expected)));
-  expect(tablesOf(rs)).toBe(tablesOf(ts));
-  return expected;
+  frozen.expect(`write ${++writes} ${name}`, settled({ answer: actual, tables: JSON.parse(tablesOf(rs)) }));
+  return actual;
 }
 
-/** Runs a read on the TypeScript copy and on the addon's, asserting the same answer. */
-function sameRead<T>(typeScript: (db: Database) => T, native: (file: string) => T): T {
-  const db = new Database(ts, { readonly: true });
-  let expected: T;
-  try {
-    expected = typeScript(db);
-  } finally {
-    db.close();
-  }
-  return expectSameAnswer(native(rs), expected);
+/** Runs a read on the addon's copy, asserting the TypeScript's answer, frozen as case `name`. */
+function sameRead<T>(name: string, native: (file: string) => T): T {
+  return frozen.expect(name, native(rs));
 }
 
-/** `sameRead` for an answer holding ids and times each copy made on its own: compared as stable JSON text. */
-function sameStableRead<T>(typeScript: (db: Database) => T, native: (file: string) => T): T {
-  const db = new Database(ts, { readonly: true });
-  let expected: T;
-  try {
-    expected = typeScript(db);
-  } finally {
-    db.close();
-  }
-  expect(stable(JSON.stringify(native(rs)))).toBe(stable(JSON.stringify(expected)));
-  return expected;
+/** `sameRead` for an answer holding ids and times each copy made on its own: compared settled. */
+function sameStableRead<T>(name: string, native: (file: string) => T): T {
+  const actual = native(rs);
+  frozen.expect(name, settled(actual));
+  return actual;
 }
 
-type AreaInput = Parameters<typeof upsertArea>[2];
+type AreaInput = Parameters<typeof upsertAreaNative>[2];
 const area = (actor: Actor, input: AreaInput) =>
-  sameWrite(
-    (db) => upsertArea(db, actor, input, commit),
-    (file) => upsertAreaNative(file, actor, input, commit),
-  );
+  sameWrite(`upsertArea ${actor.kind} ${JSON.stringify(input)}`, (file) => upsertAreaNative(file, actor, input, commit));
 const remove = (name: string) =>
-  sameWrite(
-    (db) => removeArea(db, name),
-    (file) => removeAreaNative(file, name),
-  );
+  sameWrite(`removeArea ${name}`, (file) => removeAreaNative(file, name));
 const reason = (answer: object): string => (answer as { reason: string }).reason;
 
-// The writes run in order on both copies: each test builds on the rows the one before left.
+// The writes run in order: each test builds on the rows the one before left.
 describe("upsertAreaNative and removeAreaNative", () => {
   test("write areas, nested, placed by name, with each placement once", () => {
     const core = area(HUMAN, {
@@ -264,15 +231,9 @@ describe("areasOfNative, mainAreasOfPathsNative and areaFlagsNative", () => {
   test("answer the areas of paths, the main ones and the flags as their twins do", () => {
     area(PLANNER, { name: "misc", purpose: "Misc.", include: [], exclude: [], placements: [{ path: "src/misc/placed.ts", qualifiedName: "placedFn" }] });
     const paths = ["src/core/price.ts", "src/misc/placed.ts", "src/core/price.ts", "tests/price.test.ts", "nowhere.ts", "qa/check.ts"];
-    const of = sameRead(
-      (db) => [...areasOf(db, paths)],
-      (file) => [...areasOfNative(file, paths)],
-    );
+    const of = sameRead("areasOf", (file) => [...areasOfNative(file, paths)]);
     expect(of.find(([p]) => p === "src/misc/placed.ts")?.[1]).toEqual(["misc"]);
-    const main = sameRead(
-      (db) => mainAreasOfPaths(db, ["src", "tests", "qa/check.ts", "src/co"]),
-      (file) => mainAreasOfPathsNative(file, ["src", "tests", "qa/check.ts", "src/co"]),
-    );
+    const main = sameRead("mainAreasOfPaths", (file) => mainAreasOfPathsNative(file, ["src", "tests", "qa/check.ts", "src/co"]));
     expect(main).toContain("core");
     const symbols = [
       { path: "src/misc/placed.ts", qualifiedName: "placedFn" },
@@ -281,27 +242,18 @@ describe("areasOfNative, mainAreasOfPathsNative and areaFlagsNative", () => {
       { path: "qa/check.ts", qualifiedName: "check" },
       { path: "nowhere.ts", qualifiedName: "x" },
     ];
-    const held = sameRead(
-      (db) => areasOfSymbols(db, BASE_LAYER, symbols),
-      (file) => areasOfSymbolsNative(file, BASE_LAYER, symbols),
-    );
+    const held = sameRead("areasOfSymbols", (file) => areasOfSymbolsNative(file, BASE_LAYER, symbols));
     expect(held[0]).toEqual(["misc"]);
-    expect(sameRead((db) => lanesOfSymbols(db, BASE_LAYER, symbols), (file) => lanesOfSymbolsNative(file, BASE_LAYER, symbols))).toContain("test");
-    for (const p of ["src/a.ts", "a/__tests__/b.ts", "x_test.go", "conftest.py", "spec"]) expectSameAnswer(laneOfNative(p), laneOf(p));
-    const flags = sameRead(
-      (db) => areaFlags(db, BASE_LAYER),
-      (file) => areaFlagsNative(file, BASE_LAYER),
-    );
+    expect(sameRead("lanesOfSymbols", (file) => lanesOfSymbolsNative(file, BASE_LAYER, symbols))).toContain("test");
+    for (const p of ["src/a.ts", "a/__tests__/b.ts", "x_test.go", "conftest.py", "spec"]) frozen.expect(`laneOf ${p}`, laneOfNative(p));
+    const flags = sameRead("areaFlags", (file) => areaFlagsNative(file, BASE_LAYER));
     expect(flags.unplaced).toBeGreaterThan(0);
   });
 });
 
-type DatabaseInput = Parameters<typeof upsertDatabase>[2];
+type DatabaseInput = Parameters<typeof upsertDatabaseNative>[2];
 const database = (input: DatabaseInput) =>
-  sameWrite(
-    (db) => upsertDatabase(db, PLANNER, input),
-    (file) => upsertDatabaseNative(file, PLANNER, input),
-  );
+  sameWrite(`upsertDatabase ${JSON.stringify(input)}`, (file) => upsertDatabaseNative(file, PLANNER, input));
 
 describe("the named databases' natives", () => {
   test("write, refuse, list, get and remove databases as their twins do", () => {
@@ -318,35 +270,20 @@ describe("the named databases' natives", () => {
     expect(reason(database({ name: "audit", purpose: "Audit.", include: ["db/audit.sql"] }))).toContain("the databases audit and shop would both hold db/audit.sql");
     expect("database" in database({ name: "shop", purpose: "The shop, rewritten.", include: ["db/**"], exclude: ["db/audit.sql"] })).toBe(true);
     expect("database" in database({ name: "audit", purpose: "Audit.", include: ["db/audit.sql"] })).toBe(true);
-    const all = sameStableRead(listDatabases, listDatabasesNative);
+    const all = sameStableRead("listDatabases", listDatabasesNative);
     expect(all.map((d) => d.name)).toEqual(["audit", "shop"]);
-    const id = all[0]!.id;
-    const nativeId = listDatabasesNative(rs)[0]!.id;
-    const byId = getDatabaseNative(rs, nativeId);
-    const db = new Database(ts, { readonly: true });
-    try {
-      expect(stable(JSON.stringify(byId))).toBe(stable(JSON.stringify(getDatabase(db, id))));
-    } finally {
-      db.close();
-    }
-    sameStableRead((d) => getDatabase(d, "shop"), (file) => getDatabaseNative(file, "shop"));
-    expect(sameRead((d) => getDatabase(d, "none"), (file) => getDatabaseNative(file, "none"))).toBeNull();
-    const removed = (name: string) =>
-      sameWrite(
-        (d) => removeDatabase(d, name),
-        (file) => removeDatabaseNative(file, name),
-      );
+    sameStableRead("getDatabase by the id of audit", (file) => getDatabaseNative(file, listDatabasesNative(file)[0]!.id));
+    sameStableRead("getDatabase shop", (file) => getDatabaseNative(file, "shop"));
+    expect(sameRead("getDatabase none", (file) => getDatabaseNative(file, "none"))).toBeNull();
+    const removed = (name: string) => sameWrite(`removeDatabase ${name}`, (file) => removeDatabaseNative(file, name));
     expect(reason(removed("none"))).toBe("no database none in the code graph");
     expect(removed(" shop ")).toEqual({ removed: "shop" });
   });
 });
 
-type ConceptInput = Parameters<typeof upsertConcept>[2];
+type ConceptInput = Parameters<typeof upsertConceptNative>[2];
 const concept = (input: ConceptInput) =>
-  sameWrite(
-    (db) => upsertConcept(db, PLANNER, input, { repoDir: project, commit }),
-    (file) => upsertConceptNative(file, PLANNER, input, { repoDir: project, commit }),
-  );
+  sameWrite(`upsertConcept ${JSON.stringify(input)}`, (file) => upsertConceptNative(file, PLANNER, input, { repoDir: project, commit }));
 
 describe("upsertConceptNative", () => {
   test("write, refuse and rewrite concepts as upsertConcept does", () => {
@@ -363,9 +300,9 @@ describe("upsertConceptNative", () => {
 
 describe("parseAnchorNative and proseLinesNative", () => {
   test("answer as parseAnchor and proseLines do", () => {
-    for (const text of [" ./src/a.ts # A.b ", "docs/x.md", "a#b#c", "", "#x"]) expectSameAnswer(parseAnchorNative(text), parseAnchor(text));
+    for (const text of [" ./src/a.ts # A.b ", "docs/x.md", "a#b#c", "", "#x"]) frozen.expect(`parseAnchor ${JSON.stringify(text)}`, parseAnchorNative(text));
     const markdown = "# A\r\n```ts\ncode\n````\nstill code\n```\n## B\n~~~\nx\n~~~\ntail";
-    const prose = expectSameAnswer(proseLinesNative(markdown), proseLines(markdown));
+    const prose = frozen.expect("proseLines", proseLinesNative(markdown));
     // A longer fence closes a shorter one of its kind, and the next fence runs to the end.
     expect(prose.map((l) => l.text)).toEqual(["# A", "still code"]);
   });

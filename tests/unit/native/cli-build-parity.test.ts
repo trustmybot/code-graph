@@ -1,14 +1,16 @@
 // The standalone code-graph binary's build commands (docs/RUST_MIGRATION.md, "Step 4: the rest, and
 // the switch"): `index` and `tools` run in Rust, with no Bun, and write exactly the stdout and stderr
-// the TypeScript command line writes, with the same exit code. Each step runs on twin repos, one
-// built by each, so neither reads the other's graph; the repo's path and its commit are the only
-// words that differ, and both are set to placeholders before the two are compared.
+// the deleted TypeScript command line wrote, with the same exit code. The TypeScript runs were made on
+// a twin repo, so neither read the other's graph, and are frozen in
+// tests/fixtures/expected/unit/native/cli-build-parity.json (tests/lib/frozen.ts) with the repo's
+// path, its commit and the scratch folder set to placeholders, the only words that differ.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { frozenAnswers } from "../../lib/frozen.ts";
 import { gitRepo, RECORD_IGNORE } from "../../lib/project.ts";
-import { ensureCliBinary, TS_MAIN } from "./cli-binary.ts";
+import { ensureCliBinary } from "./cli-binary.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(120_000);
@@ -26,6 +28,7 @@ const SHOP: Record<string, string> = {
 
 let binary: string;
 let scratch: string;
+const frozen = frozenAnswers(import.meta.path);
 /** The state folder both runs use: no tool installed, and installs off, so no step downloads. */
 let stateDir: string;
 
@@ -54,9 +57,9 @@ function gitHead(repo: string): string | null {
   return done.exitCode === 0 ? done.stdout.toString().trim() : null;
 }
 
-/** The text with the repo's path and its commit set to placeholders. */
+/** The text with the repo's path, its commit and the scratch folder set to placeholders. */
 function neutral(text: string, repo: string): string {
-  let out = text.split(repo).join("<repo>");
+  let out = text.split(repo).join("<repo>").split(scratch).join("<scratch>");
   const commit = gitHead(repo);
   if (commit !== null) out = out.split(commit).join("<commit>").split(commit.slice(0, 12)).join("<commit>");
   return out;
@@ -64,40 +67,37 @@ function neutral(text: string, repo: string): string {
 
 let twins = 0;
 
-/** Two repos holding the same files: one for each command line. */
-function twinRepos(files: Record<string, string> | null): [string, string] {
-  twins += 1;
-  const make = (side: string) => {
-    const dir = path.join(scratch, `${twins}-${side}`);
-    mkdirSync(dir, { recursive: true });
-    if (files === null) Bun.spawnSync(["git", "init", "-q", "-b", "main"], { cwd: dir });
-    else gitRepo(dir, files);
-    return dir;
-  };
-  return [make("ts"), make("rust")];
+/** A repo holding `files`, or none and no commit; `side` names it apart from its twin. */
+function makeRepo(files: Record<string, string> | null, side: string): string {
+  const dir = path.join(scratch, `${twins}-${side}`);
+  mkdirSync(dir, { recursive: true });
+  if (files === null) Bun.spawnSync(["git", "init", "-q", "-b", "main"], { cwd: dir });
+  else gitRepo(dir, files);
+  return dir;
 }
 
-/** One step: its args, its exit code, and what the TypeScript run must show. */
+/** The run with the repo's path, its commit and the scratch folder set to placeholders. */
+const neutralRun = (done: Run, repo: string): Run => ({ stdout: neutral(done.stdout, repo), stderr: neutral(done.stderr, repo), code: done.code });
+
+/** One step: its args, its exit code, and what the run must show. */
 type Step = { args: string[]; code: number; shows: string };
 
-/** Runs each step on both twins in turn, the graph of each kept from step to step. */
+/** Runs each step in turn on one repo, its graph kept from step to step, against the TypeScript run of the step frozen as `<name> step <n>`. */
 function steps(name: string, files: Record<string, string> | null, list: Step[]): void {
   test(name, () => {
-    const [tsRepo, rustRepo] = twinRepos(files);
-    for (const step of list) {
-      const expected = run(["bun", TS_MAIN, ...step.args], tsRepo);
-      const actual = run([binary, ...step.args], rustRepo);
+    twins += 1;
+    const repo = makeRepo(files, "rust");
+    list.forEach((step, i) => {
       const shown = `code-graph ${step.args.join(" ")}`;
-      expect(`${shown}: ${expected.code}`).toBe(`${shown}: ${step.code}`);
-      expect(`${expected.stdout}${expected.stderr}`.toLowerCase()).toContain(step.shows.toLowerCase());
-      expect(`${shown}\n${neutral(actual.stderr, rustRepo)}`).toBe(`${shown}\n${neutral(expected.stderr, tsRepo)}`);
-      expect(`${shown}\n${neutral(actual.stdout, rustRepo)}`).toBe(`${shown}\n${neutral(expected.stdout, tsRepo)}`);
-      expect(`${shown}: ${actual.code}`).toBe(`${shown}: ${expected.code}`);
-    }
+      const actual = run([binary, ...step.args], repo);
+      frozen.expect(`${name} step ${i + 1}: ${shown}`, neutralRun(actual, repo));
+      expect(`${shown}: ${actual.code}`).toBe(`${shown}: ${step.code}`);
+      expect(`${actual.stdout}${actual.stderr}`.toLowerCase()).toContain(step.shows.toLowerCase());
+    });
   });
 }
 
-describe("the binary's index answers as the TypeScript command line", () => {
+describe("the binary's index answers as the TypeScript command line did", () => {
   steps("a repo built by name, then by type, and kept when current", SHOP, [
     { args: ["index", "--strategy", "name-based"], code: 0, shows: "Indexed HEAD at" },
     { args: ["index", "--strategy", "name-based"], code: 0, shows: "is current" },
@@ -123,7 +123,7 @@ describe("the binary's index answers as the TypeScript command line", () => {
   ]);
 });
 
-describe("the binary's tools answers as the TypeScript command line", () => {
+describe("the binary's tools answers as the TypeScript command line did", () => {
   steps("installs refused, named and from the indexed languages", SHOP, [
     { args: ["tools", "install"], code: 1, shows: "no indexed code" },
     { args: ["tools", "install", "--json"], code: 1, shows: "no indexed code" },
@@ -148,26 +148,24 @@ describe("the binary's tools answers as the TypeScript command line", () => {
       .join("\n");
 
   test("the list of tools, but Python's", () => {
-    const [tsRepo, rustRepo] = twinRepos(SHOP);
-    const expected = run(["bun", TS_MAIN, "tools"], tsRepo);
-    const actual = run([binary, "tools"], rustRepo);
-    expect(expected.code).toBe(0);
-    expect(expected.stdout).toContain("typescript: ");
-    expect(actual.code).toBe(expected.code);
-    expect(actual.stderr).toBe(expected.stderr);
-    expect(withoutPython(actual.stdout)).toBe(withoutPython(expected.stdout));
+    twins += 1;
+    const repo = makeRepo(SHOP, "rust");
+    const actual = run([binary, "tools"], repo);
+    const shown = (done: Run) => ({ ...neutralRun(done, repo), stdout: withoutPython(neutral(done.stdout, repo)) });
+    frozen.expect("code-graph tools, but Python's row", shown(actual));
+    expect(actual.code).toBe(0);
+    expect(actual.stdout).toContain("typescript: ");
     expect(actual.stdout).toContain("python: Pyrefly");
   });
 
   test("the list of tools as JSON, but Python's", () => {
-    const [tsRepo, rustRepo] = twinRepos(SHOP);
-    const expected = run(["bun", TS_MAIN, "tools", "--json"], tsRepo);
-    const actual = run([binary, "tools", "--json"], rustRepo);
-    expect(actual.code).toBe(expected.code);
+    twins += 1;
+    const repo = makeRepo(SHOP, "rust");
+    const actual = run([binary, "tools", "--json"], repo);
     type Row = { language: string; tool: string | null };
     const rows = (text: string) => JSON.parse(text) as Row[];
-    const others = (list: Row[]) => list.filter((row) => row.language !== "python");
-    expect(JSON.stringify(others(rows(actual.stdout)), null, 2)).toBe(JSON.stringify(others(rows(expected.stdout)), null, 2));
+    const others = (done: Run, at: string) => ({ code: done.code, rows: rows(neutral(done.stdout, at)).filter((row) => row.language !== "python") });
+    frozen.expect("code-graph tools --json, but Python's row", others(actual, repo));
     expect(rows(actual.stdout).find((row) => row.language === "python")?.tool).toBe("Pyrefly");
   });
 });

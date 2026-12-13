@@ -2,35 +2,37 @@
 // and the switch"): areaFilter and symbolAreaFilter on nested and overlapping areas, placementText,
 // conceptsOn, databaseOfPath, getArea, and the database diagrams (databaseDiagram, databaseOverview,
 // diagramMermaid) on a graph with several named databases; and the small helpers
-// isUnresolvedCallReason, normalizeSignature and languageNamed. Each native answer must be the
-// TypeScript one, down to its JSON text; a filter must keep and drop the same paths and symbols, and
-// a refusal must be in the same words. Runs against a real git repository.
+// isUnresolvedCallReason, normalizeSignature and languageNamed. Each native answer must be the one the
+// deleted TypeScript gave, down to its JSON text, frozen in
+// tests/fixtures/expected/unit/native/rest-knowledge.json (tests/lib/frozen.ts; ids, commits and times
+// named by stable-answer.ts); a filter must keep and drop the same paths and symbols, and a refusal must
+// be in the same words. The graph is built and its knowledge written through the package's exports.
+// Runs against a real git repository.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer } from "../../../src/build.ts";
-import { BASE_LAYER, graphDbPath, openGraphDb } from "../../../src/database/db.ts";
-import { type DatabaseDiagram, databaseDiagram, databaseOverview, diagramMermaid } from "../../../src/diagrams.ts";
-import { getArea } from "../../../src/knowledge/areas.ts";
 import {
   areaFilter,
-  conceptsOn,
-  databaseOfPath,
+  BASE_LAYER,
+  buildLayer,
+  databaseDiagram,
+  type DatabaseDiagram,
+  databaseOverview,
+  diagramMermaid,
+  graphDbPath,
+  LANGUAGES,
   listDatabases,
   type NamedDatabase,
+  openGraphDb,
   type Placement,
-  placementText,
   symbolAreaFilter,
+  UNRESOLVED_CALL_REASONS,
   upsertArea,
   upsertConcept,
   upsertDatabase,
-} from "../../../src/knowledge/index.ts";
-// The TypeScript side is each export's own module: the package's exports are the Rust core's since the switch.
-import { isUnresolvedCallReason, UNRESOLVED_CALL_REASONS } from "../../../src/audits/unresolved.ts";
-import { normalizeSignature } from "../../../src/audits/duplicates.ts";
-import { LANGUAGES, languageNamed } from "../../../src/languages/index.ts";
+} from "../../../src/index.ts";
 import {
   areaFilterNative,
   conceptsOnNative,
@@ -45,15 +47,19 @@ import {
   placementTextNative,
   symbolAreaFilterNative,
 } from "../../../src/native/index.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
 import { git } from "../../lib/git.ts";
 import type { Actor } from "../../lib/workspace.ts";
-import { ensureNativeAddon, expectSameAnswer } from "./parity.ts";
+import { ensureNativeAddon } from "./parity.ts";
+import { stableFrozen } from "./stable-answer.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(120_000);
 
 const PLANNER: Actor = { kind: "agent", role: "planner", host: "host-a" };
 const lines = (...l: string[]) => [...l, ""].join("\n");
+const frozen = frozenAnswers(import.meta.path);
+const same = stableFrozen(import.meta.path);
 
 const FILES: Record<string, string> = {
   ".gitignore": ".code-graph/\n",
@@ -157,16 +163,14 @@ describe("areaFilterNative and symbolAreaFilterNative", () => {
     const paths = [...layerPaths(), "src/none.ts", ""];
     let kept = 0;
     for (const options of cases) {
-      const expected = outcome(() => {
-        const filter = areaFilter(db, BASE_LAYER, options);
-        return filter === null ? null : paths.map(filter);
-      });
-      const actual = outcome(() => {
-        const filter = areaFilterNative(dbFile, BASE_LAYER, options);
-        return filter === null ? null : paths.map(filter);
-      });
-      expectSameAnswer(actual, expected);
-      if ("ok" in expected && expected.ok !== null) kept += expected.ok.filter(Boolean).length;
+      const actual = frozen.expect(
+        `areaFilter ${JSON.stringify(options)}`,
+        outcome(() => {
+          const filter = areaFilterNative(dbFile, BASE_LAYER, options);
+          return filter === null ? null : paths.map(filter);
+        }),
+      );
+      if ("ok" in actual && actual.ok !== null) kept += actual.ok.filter(Boolean).length;
     }
     // The cases are present: filters that keep some files, and refusals naming the areas.
     expect(kept).toBeGreaterThan(0);
@@ -178,15 +182,13 @@ describe("areaFilterNative and symbolAreaFilterNative", () => {
   test("keep and drop the same symbols as symbolAreaFilter, a placed class's member included", () => {
     const symbols = [...layerSymbols(), { path: "src/none.ts", qualifiedName: "x" }];
     for (const options of cases) {
-      const expected = outcome(() => {
-        const filter = symbolAreaFilter(db, BASE_LAYER, options);
-        return filter === null ? null : symbols.map(filter);
-      });
-      const actual = outcome(() => {
-        const filter = symbolAreaFilterNative(dbFile, BASE_LAYER, options);
-        return filter === null ? null : symbols.map(filter);
-      });
-      expectSameAnswer(actual, expected);
+      frozen.expect(
+        `symbolAreaFilter ${JSON.stringify(options)}`,
+        outcome(() => {
+          const filter = symbolAreaFilterNative(dbFile, BASE_LAYER, options);
+          return filter === null ? null : symbols.map(filter);
+        }),
+      );
     }
     const pricing = symbolAreaFilter(db, BASE_LAYER, { area: "pricing" })!;
     expect([{ path: "src/core/price.ts", qualifiedName: "Pricer.price" }, { path: "src/core/price.ts", qualifiedName: "round" }].map(pricing)).toEqual([true, false]);
@@ -194,22 +196,23 @@ describe("areaFilterNative and symbolAreaFilterNative", () => {
 });
 
 describe("placementTextNative, conceptsOnNative and getAreaNative", () => {
-  test("answer as placementText, conceptsOn and getArea do", () => {
+  test("answer as placementText, conceptsOn and getArea did", () => {
     for (const placement of [{ path: "src/a.ts", qualifiedName: "A.b" }, { path: "src/a.ts", qualifiedName: "" }, { path: "", qualifiedName: "x#y" }]) {
-      expect(placementTextNative(placement)).toBe(placementText(placement));
+      frozen.expect(`placementText ${JSON.stringify(placement)}`, placementTextNative(placement));
     }
     for (const paths of [[], ["src/core/price.ts"], ["src/core/price.ts", "src/billing/invoice.ts", "src/core/tax.ts"], ["src/none.ts"]]) {
-      expectSameAnswer(conceptsOnNative(dbFile, paths), conceptsOn(db, paths));
+      same(`conceptsOn ${JSON.stringify(paths)}`, conceptsOnNative(dbFile, paths));
     }
-    expect(conceptsOn(db, ["src/core/price.ts"]).map((c) => c.name)).toEqual(["billing", "rounding"]);
-    const tax = getArea(db, "tax")!;
-    for (const idOrName of ["tax", tax.id, "tests", "pricing", "none", ""]) expectSameAnswer(getAreaNative(dbFile, idOrName), getArea(db, idOrName));
+    expect(conceptsOnNative(dbFile, ["src/core/price.ts"]).map((c) => c.name)).toEqual(["billing", "rounding"]);
+    const tax = getAreaNative(dbFile, "tax")!;
+    for (const name of ["tax", "tests", "pricing", "none", ""]) same(`getArea ${JSON.stringify(name)}`, getAreaNative(dbFile, name));
+    same("getArea by the id of tax", getAreaNative(dbFile, tax.id));
     expect(tax.parent).toBe("core");
   });
 });
 
 describe("databaseOfPathNative", () => {
-  test("gives each path the database databaseOfPath gives it, the first by name when two hold it", () => {
+  test("gives each path the database databaseOfPath gave it, the first by name when two hold it", () => {
     const named = (name: string, include: string[], exclude: string[] = []): NamedDatabase => ({ id: name, name, purpose: "", include, exclude, updatedAt: "" });
     const sets: NamedDatabase[][] = [
       [],
@@ -218,27 +221,26 @@ describe("databaseOfPathNative", () => {
       [named("a", ["db/**"]), named("B", ["db/x.sql"]), named("c", ["*.sql"])],
     ];
     const paths = ["db/shop/001.sql", "db/audit/001.sql", "db/audit/002.sql", "db/x.sql", "x.sql", "src/app.ts", "db/shop/001.sql"];
-    for (const databases of sets) {
-      expect(paths.map(databaseOfPathNative(databases))).toEqual(paths.map(databaseOfPath(databases)));
+    for (const [i, databases] of sets.entries()) {
+      frozen.expect(`databaseOfPath set ${i}`, paths.map(databaseOfPathNative(databases)));
     }
-    expect(databaseOfPath(sets[2]!)("db/x.sql")).toBe("B");
+    expect(databaseOfPathNative(sets[2]!)("db/x.sql")).toBe("B");
   });
 });
 
 describe("the database diagrams", () => {
-  const sameDiagrams = (): void => {
+  const sameDiagrams = (stage: string): void => {
     const names = [undefined, ...listDatabases(db).map((d) => d.name), "nope"];
     for (const name of names) {
-      const expected = outcome(() => databaseDiagram(db, BASE_LAYER, name));
-      expectSameAnswer(outcome(() => databaseDiagramNative(dbFile, BASE_LAYER, name)), expected);
-      if ("ok" in expected) expect(diagramMermaidNative(expected.ok)).toBe(diagramMermaid(expected.ok));
+      const actual = frozen.expect(`databaseDiagram ${stage} ${name ?? "all"}`, outcome(() => databaseDiagramNative(dbFile, BASE_LAYER, name)));
+      if ("ok" in actual) frozen.expect(`diagramMermaid ${stage} ${name ?? "all"}`, diagramMermaidNative(actual.ok));
     }
-    expectSameAnswer(databaseOverviewNative(dbFile, BASE_LAYER), databaseOverview(db, BASE_LAYER));
+    same(`databaseOverview ${stage}`, databaseOverviewNative(dbFile, BASE_LAYER));
   };
 
-  test("with no database named, one diagram of every table, as the TypeScript draws it", () => {
+  test("with no database named, one diagram of every table, as the TypeScript drew it", () => {
     expect(listDatabases(db)).toEqual([]);
-    sameDiagrams();
+    sameDiagrams("none named");
     expect(outcome(() => databaseDiagramNative(dbFile, BASE_LAYER, "nope"))).toEqual({ error: "no database nope in the code graph; none is named yet" });
   });
 
@@ -249,7 +251,7 @@ describe("the database diagrams", () => {
     ] as const) {
       expect("database" in upsertDatabase(db, PLANNER, { name, purpose: `The ${name} database.`, include: [...include] })).toBe(true);
     }
-    sameDiagrams();
+    sameDiagrams("shop and audit named");
     // The cases are present: marks of each kind, a table only linked to, and names Mermaid cannot hold.
     const shop = databaseDiagram(db, BASE_LAYER, "shop");
     const marks = new Set([...shop.tables, ...databaseDiagram(db, BASE_LAYER, "audit").tables].flatMap((t) => t.marks));
@@ -267,19 +269,19 @@ describe("the database diagrams", () => {
       ],
       links: [{ from: 'a "quoted"\nname', columns: ["ok_id", "123"], to: "empty", referred: [] }],
     };
-    expect(diagramMermaidNative(diagram)).toBe(diagramMermaid(diagram));
-    expect(diagramMermaidNative({ tables: [], links: [] })).toBe(diagramMermaid({ tables: [], links: [] }));
+    frozen.expect("diagramMermaid of names Mermaid cannot hold", diagramMermaidNative(diagram));
+    frozen.expect("diagramMermaid of no table", diagramMermaidNative({ tables: [], links: [] }));
   });
 });
 
 describe("the small helpers", () => {
-  test("isUnresolvedCallReasonNative answers as isUnresolvedCallReason", () => {
+  test("isUnresolvedCallReasonNative answers as isUnresolvedCallReason did", () => {
     for (const reason of [...UNRESOLVED_CALL_REASONS, "", "Indirect", "not stated", "other"]) {
-      expect(isUnresolvedCallReasonNative(reason)).toBe(isUnresolvedCallReason(reason));
+      frozen.expect(`isUnresolvedCallReason ${JSON.stringify(reason)}`, isUnresolvedCallReasonNative(reason));
     }
   });
 
-  test("normalizeSignatureNative answers as normalizeSignature", () => {
+  test("normalizeSignatureNative answers as normalizeSignature did", () => {
     const cases: [string, string | undefined][] = [
       ["function isRecord(v: unknown): v is Record<string, unknown>", undefined],
       ["const asTable = (x: unknown): x is Record<string, unknown> =>", "typescript"],
@@ -291,14 +293,12 @@ describe("the small helpers", () => {
       ["f(a: int", undefined],
       ["", ""],
     ];
-    for (const [signature, lang] of cases) expect(normalizeSignatureNative(signature, lang)).toBe(normalizeSignature(signature, lang));
+    for (const [signature, lang] of cases) frozen.expect(`normalizeSignature ${JSON.stringify([signature, lang ?? null])}`, normalizeSignatureNative(signature, lang));
   });
 
   test("languageNamedNative answers languageNamed's module by the fields that choose its files", () => {
     for (const name of [...LANGUAGES.map((l) => l.name), "none", "TypeScript", ""]) {
-      const module = languageNamed(name);
-      const expected = module === null ? null : { name: module.name, linguist: module.linguist, endings: module.endings, ...(module.dialects ? { dialects: module.dialects } : {}) };
-      expectSameAnswer(languageNamedNative(name), expected);
+      frozen.expect(`languageNamed ${JSON.stringify(name)}`, languageNamedNative(name));
     }
   });
 });

@@ -1,34 +1,30 @@
-// The parity of the TypeScript compiler's Rust adapter (rust/tools/src/typescript.rs) with
-// src/languages/typescript/tool.ts (docs/RUST_MIGRATION.md, "Step 3: the build, by type"): the
-// adapter runs tool.ts in its own JS process (src/languages/typescript/process.ts) and answers each
-// call of a repo as tool.ts does in the build's process, in value and in JSON text, with the same
-// notes and the same places read. The cases: the TypeScript tool unit tests' fixtures
-// (tests/unit/typescript/*.test.ts, read from their text), small repos for imports through tsconfig
-// paths, a workspace package, classes with overrides, interfaces, generics, JSX, a .js file with
-// JSDoc types, a call into an installed package and into a missing one, and a type error; the
-// benchmark's hono at its pinned commit (skipped when it was not fetched); a compiler that does not
-// load, a runtime that is not there and a script that exits early. Each case runs its process on
-// Bun, the small repos on Node too. Each test asserts its case is present.
+// The TypeScript compiler's Rust adapter (rust/tools/src/typescript.rs; docs/RUST_MIGRATION.md,
+// "Step 3: the build, by type"): the adapter runs src/languages/typescript/tool.ts in its own JS
+// process (src/languages/typescript/process.ts) and answers each call of a repo, with notes and the
+// places read. Every answer is frozen from the deleted TypeScript, tool.ts as the build's own process
+// ran it, in tests/fixtures/expected/unit/native/typescript-tools.json, compared in value and in JSON
+// text. The cases: the TypeScript tool unit tests' fixtures (tests/unit/typescript/*.test.ts, read
+// from their text once and saved in tests/fixtures/saved-inputs), small repos for imports through
+// tsconfig paths, a workspace package, classes with overrides, interfaces, generics, JSX, a .js file
+// with JSDoc types, a call into an installed package and into a missing one, and a type error; the
+// benchmark's hono at its pinned commit, its answers' counts frozen (skipped when it was not
+// fetched); a compiler that does not load, a runtime that is not there and a script that exits
+// early. Each case runs its process on Bun, the small repos on Node too. Each test asserts its case
+// is present.
 import { afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { Node as TreeNode } from "web-tree-sitter";
-import { isToolNode } from "../../../src/build.ts";
-import { extractFile } from "../../../src/extract.ts";
+import type { CopyPlaces, ToolRow } from "../../../src/index.ts";
 import type { ToolAnswer, ToolCall, ToolNode } from "../../../src/languages/contract.ts";
-import { javascript, tsx, typescript } from "../../../src/languages/typescript/index.ts";
-import { typescriptCompiler } from "../../../src/languages/typescript/tool.ts";
-import { loadParsers, type Parsers } from "../../../src/loader.ts";
-import { nativeAddonPath } from "../../../src/native/index.ts";
-import { type CopyPlaces, findCopy } from "../../../src/tooling/tool-copy.ts";
-import { missingTools } from "../../../src/tooling/tool-install.ts";
-import { toolLine, type ToolRow, toolRows } from "../../../src/tooling/tool-report.ts";
+import { extractFileNative, nativeAddonPath } from "../../../src/native/index.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
 import { PINNED_HONO, pinnedRepo } from "../../lib/pinned-repo.ts";
 import { dependencyFolder } from "../../lib/pinned-tools.ts";
-import { ensureNativeAddon, expectSameAnswer, lines, ROOT } from "./parity.ts";
+import { ensureNativeAddon, lines, ROOT } from "./parity.ts";
+import { savedInput, scrubbed } from "./saved-inputs.ts";
 
 setDefaultTimeout(600_000);
 
@@ -59,13 +55,21 @@ function node(): string {
 }
 
 type Language = "typescript" | "tsx" | "javascript";
-const MODULES = [typescript, tsx, javascript];
-const languageOf = (file: string): Language | undefined => MODULES.find((m) => m.endings.some((e) => file.endsWith(e)))?.name as Language | undefined;
+/** The endings of the compiler's languages (the language modules of the deleted src/languages/typescript/index.ts). */
+const ENDINGS: [Language, string[]][] = [
+  ["typescript", [".ts", ".mts", ".cts"]],
+  ["tsx", [".tsx"]],
+  ["javascript", [".js", ".mjs", ".cjs", ".jsx"]],
+];
+const languageOf = (file: string): Language | undefined => ENDINGS.find(([, endings]) => endings.some((e) => file.endsWith(e)))?.[0];
 
-let parsers: Parsers;
-beforeAll(async () => {
+/** A node a language's tool may answer with (isToolNode of the deleted src/build.ts): no file, field, unnamed or unreachable symbol. */
+const isToolNodeOf = (s: { kind: string; unnamed?: number; reach?: string }): boolean => s.kind !== "file" && s.kind !== "field" && s.unnamed !== 1 && s.reach !== "none";
+
+const frozen = frozenAnswers(import.meta.path);
+
+beforeAll(() => {
   ensureNativeAddon();
-  parsers = await loadParsers(["typescript", "tsx", "javascript"]);
 });
 
 let scratch: string;
@@ -76,6 +80,15 @@ afterEach(() => {
   rmSync(scratch, { recursive: true, force: true });
 });
 
+/** `value` with this run's scratch folder, the compiler's copy and the repo's folder written as placeholders, as the frozen answers name them. */
+const scrub = <T>(value: T, more: Record<string, string> = {}): T => scrubbed(value, { scratch, compiler: COMPILER, root: ROOT, ...more });
+
+/** Asserts `native`, scrubbed, is the deleted TypeScript's frozen answer of case `name`, and returns `native`. */
+function same<T>(name: string, native: T, typeScript?: () => unknown): T {
+  frozen.expect(name, scrub(native), typeScript && (() => scrub(typeScript())));
+  return native;
+}
+
 /** A repo: its files by path. A file under a `node_modules` folder is installed, on disk alone, never the commit's. */
 type Repo = Record<string, string>;
 
@@ -84,7 +97,7 @@ const isInstalled = (file: string): boolean => file.split("/").includes("node_mo
 /** What the build hands the compiler: the files of its languages, the settings files, every other file of the commit to read, the graph's nodes and calls. */
 type Input = { files: [string, string][]; configs: [string, string][]; commit: Record<string, string>; nodes: ToolNode[]; calls: ToolCall[] };
 
-/** The input for a repo's files (toolEdges in src/build.ts). */
+/** The input for a repo's files (toolEdges of the build), from the native extraction. */
 function toolInput(repo: Repo): Input {
   const input: Input = { files: [], configs: [], commit: {}, nodes: [], calls: [] };
   for (const [file, text] of Object.entries(repo)) {
@@ -96,8 +109,8 @@ function toolInput(repo: Repo): Input {
       continue;
     }
     input.files.push([file, text]);
-    const { symbols, edges } = extractFile(parsers, file, language, text);
-    for (const s of symbols) if (isToolNode(s)) input.nodes.push({ path: file, name: s.qualified_name.slice(s.qualified_name.lastIndexOf(".") + 1), start: s.start_line, end: s.end_line });
+    const { symbols, edges } = extractFileNative(language, file, text);
+    for (const s of symbols) if (isToolNodeOf(s)) input.nodes.push({ path: file, name: s.qualified_name.slice(s.qualified_name.lastIndexOf(".") + 1), start: s.start_line, end: s.end_line });
     for (const e of edges) if (e.call === 1 && e.pos !== undefined) input.calls.push({ path: file, pos: e.pos, name: e.dst_name, ...(e.inMacro === 1 ? { inMacro: true as const } : {}) });
   }
   return input;
@@ -115,25 +128,6 @@ function writeRepo(dir: string, repo: Repo): void {
 /** What a run of the compiler tells the build: its answers, notes and places read, or that it cannot run, or the error it throws. */
 type Heard = { answers: ToolAnswer[]; notes: string[]; readFrom: string[] } | { unavailable: string } | { error: string };
 
-/** tool.ts's answers in this process, as the build opens and runs it. */
-async function inProcess(input: Input, repoDir: string, compiler: string = COMPILER): Promise<Heard> {
-  const opened = await typescriptCompiler.open(repoDir, { whose: "code-graph", path: compiler, version: "" }, loadParsers);
-  if ("unavailable" in opened) return { unavailable: opened.unavailable };
-  const notes: string[] = [];
-  const readFrom: string[] = [];
-  try {
-    const answered = await opened.answer(
-      { files: new Map(input.files), configs: new Map(input.configs), read: (rel) => input.commit[rel], nodes: input.nodes, calls: input.calls },
-      (text) => notes.push(text),
-      (places) => readFrom.push(...places),
-    );
-    if ("unavailable" in answered) return { unavailable: answered.unavailable };
-    return { answers: answered, notes, readFrom };
-  } catch (error) {
-    return { error: error instanceof Error ? error.message : String(error) };
-  }
-}
-
 /** The adapter's answers, its process run on `runtime`: its JSON text, or the error it throws. */
 function native(input: Input, repoDir: string, runtime: string, script = SCRIPT, compiler = COMPILER): { text: string } | { error: string } {
   try {
@@ -145,30 +139,44 @@ function native(input: Input, repoDir: string, runtime: string, script = SCRIPT,
 
 type Result = { heard: Heard; input: Input; repo: Repo };
 
-/** Asserts the adapter answers the input as tool.ts does, on each runtime, in value and in JSON text. */
-async function expectSameInput(input: Input, repoDir: string, runtimes: string[]): Promise<Heard> {
-  expect(input.calls.length).toBeGreaterThan(0);
-  const expected = await inProcess(input, repoDir);
-  for (const runtime of runtimes) {
-    const got = native(input, repoDir, runtime);
-    if ("error" in expected) {
-      expect(got).toEqual({ error: expected.error });
-      continue;
-    }
-    if ("error" in got) throw new Error(`the adapter on ${runtime} failed: ${got.error}`);
-    expectSameAnswer(JSON.parse(got.text), expected);
-    // The same JSON text, key order and all.
-    expect(got.text).toBe(JSON.stringify(expected));
-  }
-  return expected;
+/**
+ * A scrubbed answer without the places read outside the repo, the scratch folder and the compiler:
+ * the installed packages' folders of the scratch folder's parents, which differ by machine.
+ */
+function placed<T>(heard: T): T {
+  if (heard === null || typeof heard !== "object" || !("readFrom" in heard) || !Array.isArray(heard.readFrom)) return heard;
+  return { ...heard, readFrom: (heard.readFrom as string[]).filter((place) => place.startsWith("<")) };
 }
 
-/** Writes the repo to the scratch folder and asserts the adapter answers its calls as tool.ts does, on Bun and on Node. */
-async function expectSameTypeScript(repo: Repo, runtimes: string[] = [BUN, node()]): Promise<Result> {
+/** What the adapter heard on `runtime`: its answers, or the error it threw. */
+function heardOn(input: Input, repoDir: string, runtime: string): Heard {
+  const got = native(input, repoDir, runtime);
+  if ("error" in got) return { error: got.error };
+  // The same JSON text, key order and all: frozen.expect compares the JSON text.
+  return JSON.parse(got.text) as Heard;
+}
+
+/**
+ * Asserts the adapter answers the input as the deleted tool.ts in the build's process did in case
+ * `name`, on each runtime, in value and in JSON text; `summary` freezes a part of the answer only,
+ * for a repo too big to freeze whole.
+ */
+async function expectSameInput(name: string, input: Input, repoDir: string, runtimes: string[], summary: (heard: Heard) => unknown = (heard) => heard): Promise<Heard> {
+  expect(input.calls.length).toBeGreaterThan(0);
+  let heard: Heard | undefined;
+  for (const runtime of runtimes) {
+    heard = heardOn(input, repoDir, runtime);
+    frozen.expect(name, placed(scrub(summary(heard), { repo: repoDir })));
+  }
+  return heard!;
+}
+
+/** Writes the repo to the scratch folder and asserts the adapter answers its calls as tool.ts did, on Bun and on Node. */
+async function expectSameTypeScript(name: string, repo: Repo, runtimes: string[] = [BUN, node()]): Promise<Result> {
   const dir = path.join(scratch, "repo");
   writeRepo(dir, repo);
   const input = toolInput(repo);
-  return { heard: await expectSameInput(input, dir, runtimes), input, repo };
+  return { heard: await expectSameInput(name, input, dir, runtimes), input, repo };
 }
 
 /** The answers of a run that answered. */
@@ -199,61 +207,16 @@ const mayOf = (result: Result, answer: ToolAnswer): string[] => ("may" in answer
 const TSCONFIG = (options: Record<string, unknown> = {}, more: Record<string, unknown> = {}): string =>
   JSON.stringify({ compilerOptions: { target: "es2022", module: "esnext", moduleResolution: "bundler", strict: true, ...options }, ...more });
 
-/**
- * The repos the TypeScript tool unit tests write: each object literal of a test file whose keys are
- * paths, at least one of them TypeScript or JavaScript, evaluated with `lines`, `JSON` and the file's
- * top-level constants made of those alone, such as a tsconfig maker or the installed packages.
- */
-function fixtureRepos(testFile: string): Repo[] {
-  const source = readFileSync(path.join(ROOT, testFile), "utf8");
-  const tree = parsers.get("typescript")!.parse(source);
-  if (!tree) throw new Error(`no tree for ${testFile}`);
-  const known: Record<string, unknown> = { lines };
-  const evaluate = (text: string): unknown => new Function(...Object.keys(known), `"use strict"; return (${text});`)(...Object.values(known));
-  for (const statement of tree.rootNode.namedChildren) {
-    if (statement?.type !== "lexical_declaration") continue;
-    for (const declarator of statement.namedChildren) {
-      const name = declarator?.childForFieldName("name");
-      const value = declarator?.childForFieldName("value");
-      if (name?.type !== "identifier" || value == null) continue;
-      try {
-        known[name.text] = evaluate(value.text);
-      } catch {
-        // A constant made of names the test imports.
-      }
-    }
-  }
-  const repos: Repo[] = [];
-  const walk = (node: TreeNode): void => {
-    if (node.type === "object") {
-      try {
-        const value = evaluate(node.text);
-        if (value !== null && typeof value === "object") {
-          const entries = Object.entries(value as Record<string, unknown>);
-          const isRepo = entries.length > 0 && entries.every(([k, v]) => typeof v === "string" && /^[\w@.\-/]+\.\w+$/.test(k));
-          if (isRepo && entries.some(([k]) => !isInstalled(k) && languageOf(k) !== undefined)) repos.push(value as Repo);
-        }
-      } catch {
-        // An object of names the test makes at run time.
-      }
-    }
-    for (const child of node.namedChildren) if (child) walk(child);
-  };
-  walk(tree.rootNode);
-  return repos;
-}
-
 describe("the TypeScript compiler's copy", () => {
   test("with no copy installed: the find order, the tools report and the missing tools answer alike", () => {
     const empty: CopyPlaces = { searchPath: path.join(scratch, "empty"), stateDir: path.join(scratch, "state") };
-    const found = expectSameAnswer(JSON.parse(addon().toolsFindCopy(JSON.stringify({ tool: "the TypeScript compiler" }), JSON.stringify(empty))), findCopy(typescriptCompiler.copy, empty));
+    const found = same("no copy: found", JSON.parse(addon().toolsFindCopy(JSON.stringify({ tool: "the TypeScript compiler" }), JSON.stringify(empty))));
     expect(found).toMatchObject({ missing: expect.stringContaining("the TypeScript compiler") });
     const languages = ["typescript", "tsx", "javascript", "json"];
-    const rows = expectSameAnswer<ToolRow[]>(JSON.parse(addon().toolsRows(languages, JSON.stringify(empty))), toolRows(languages, empty));
+    const rows = same<ToolRow[]>("no copy: the tools report's rows", JSON.parse(addon().toolsRows(languages, JSON.stringify(empty))));
     expect(rows.map((r) => r.language)).toEqual(["typescript", "tsx", "javascript"]);
-    expect(rows.map((row) => addon().toolsLine(JSON.stringify(row)))).toEqual(rows.map((row) => toolLine(row)));
-    const missing = missingTools(languages, empty);
-    expect(JSON.parse(addon().toolsMissing(languages, JSON.stringify(empty)))).toEqual({ offers: missing.offers.map(({ tool, languages, why }) => ({ tool, languages, why })), notes: missing.notes });
+    same("no copy: the tools report's lines", rows.map((row) => addon().toolsLine(JSON.stringify(row))));
+    const missing = same<{ offers: { languages: string[] }[] }>("no copy: the missing tools", JSON.parse(addon().toolsMissing(languages, JSON.stringify(empty))));
     expect(missing.offers.map((o) => o.languages)).toEqual([["typescript", "tsx", "javascript"]]);
   });
 
@@ -263,7 +226,7 @@ describe("the TypeScript compiler's copy", () => {
     mkdirSync(path.dirname(folder), { recursive: true });
     symlinkSync(COMPILER, folder, "dir");
     const where: CopyPlaces = { searchPath: "", stateDir: state };
-    const found = expectSameAnswer(JSON.parse(addon().toolsFindCopy(JSON.stringify({ tool: "the TypeScript compiler" }), JSON.stringify(where))), findCopy(typescriptCompiler.copy, where));
+    const found = same("code-graph's copy: found", JSON.parse(addon().toolsFindCopy(JSON.stringify({ tool: "the TypeScript compiler" }), JSON.stringify(where))));
     expect(found).toMatchObject({ version: "5.9.3" });
   });
 
@@ -278,28 +241,27 @@ describe("the TypeScript compiler's copy", () => {
       "node_modules/.bin/x": "",
     });
     const places = [folder, path.join(scratch, "nowhere", "node_modules")];
-    const expected = typescriptCompiler.builtWith(scratch, places, { whose: "code-graph", path: COMPILER, version: "" }).packages;
-    expect(addon().typescriptBuiltWith(places)).toBe(expected);
-    expect(expected).toBe(`${folder}: @scope/inner@2.1.0 Alpha@? broken@? numbered@3 zed@1.0.0\n${places[1]}: none`);
+    const builtWith = same("what the answers rest on", addon().typescriptBuiltWith(places));
+    expect(builtWith).toBe(`${folder}: @scope/inner@2.1.0 Alpha@? broken@? numbered@3 zed@1.0.0\n${places[1]}: none`);
   });
 });
 
 describe("the TypeScript tool unit tests' fixtures", () => {
-  const files = readdirSync(path.join(ROOT, "tests", "unit", "typescript"))
-    .filter((f) => f.endsWith(".test.ts"))
-    .map((f) => `tests/unit/typescript/${f}`);
+  /** Each test file's repos, read once from its text (the object literals whose keys are paths), saved. */
+  const fixtures = (): [string, Repo[]][] =>
+    savedInput<[string, Repo[]][]>("unit-tests/typescript-tools");
 
   test("every fixture repo of every test file is answered alike on Bun, and the first of each on Node", async () => {
     let repos = 0;
     let calls = 0;
     const from = new Set<string>();
-    for (const file of files) {
-      for (const [i, repo] of fixtureRepos(file).entries()) {
+    for (const [file, written] of fixtures()) {
+      for (const [i, repo] of written.entries()) {
         const input = toolInput(repo);
         if (input.calls.length === 0) continue;
         const dir = path.join(scratch, `${path.basename(file, ".test.ts")}-${i}`);
         writeRepo(dir, repo);
-        await expectSameInput(input, dir, i === 0 ? [BUN, node()] : [BUN]);
+        await expectSameInput(`${file} / ${i}`, input, dir, i === 0 ? [BUN, node()] : [BUN]);
         repos++;
         calls += input.calls.length;
         from.add(file);
@@ -316,7 +278,7 @@ describe("the TypeScript tool unit tests' fixtures", () => {
 
 describe("the TypeScript compiler's answers", () => {
   test("imports through tsconfig paths", async () => {
-    const result = await expectSameTypeScript({
+    const result = await expectSameTypeScript("imports through tsconfig paths", {
       "tsconfig.json": TSCONFIG({ baseUrl: ".", paths: { "@lib/*": ["src/lib/*"] } }, { include: ["src"] }),
       "src/lib/math.ts": lines("export function add(a: number, b: number): number {", "  return a + b;", "}"),
       "src/app.ts": lines('import { add } from "@lib/math";', "export function run(): number {", "  return add(1, 2);", "}"),
@@ -335,13 +297,13 @@ describe("the TypeScript compiler's answers", () => {
     const dir = path.join(scratch, "repo");
     mkdirSync(path.join(dir, "node_modules", "@acme"), { recursive: true });
     symlinkSync(path.join(dir, "packages", "core"), path.join(dir, "node_modules", "@acme", "core"), "dir");
-    const result = await expectSameTypeScript(repo);
+    const result = await expectSameTypeScript("a workspace package, installed as a link to its folder", repo);
     expect(targetsOf(result, answerFor(result, "greet"))).toEqual(["packages/core/src/index.ts:greet@1"]);
   });
 
   test("classes with overrides, and a member with no body that the repo fills: may edges", async () => {
     const file = "src/shapes.ts";
-    const result = await expectSameTypeScript({
+    const result = await expectSameTypeScript("classes with overrides, and a member with no body that the repo fills: may edges", {
       "tsconfig.json": TSCONFIG(),
       [file]: lines(
         "export abstract class Shape {", //                    1
@@ -391,7 +353,7 @@ describe("the TypeScript compiler's answers", () => {
   });
 
   test("interfaces, generics and JSX", async () => {
-    const result = await expectSameTypeScript({
+    const result = await expectSameTypeScript("interfaces, generics and JSX", {
       "tsconfig.json": TSCONFIG({ jsx: "preserve" }),
       "src/store.ts": lines(
         "export interface Store {",
@@ -435,7 +397,7 @@ describe("the TypeScript compiler's answers", () => {
 
   test("a .js file with JSDoc types", async () => {
     const file = "src/run.js";
-    const result = await expectSameTypeScript({
+    const result = await expectSameTypeScript("a .js file with JSDoc types", {
       "jsconfig.json": TSCONFIG({ allowJs: true, checkJs: true }),
       [file]: lines(
         "export class Runner {", //                      1
@@ -454,7 +416,7 @@ describe("the TypeScript compiler's answers", () => {
   });
 
   test("a call into an installed package is external; into a missing one, unresolved", async () => {
-    const result = await expectSameTypeScript({
+    const result = await expectSameTypeScript("a call into an installed package is external; into a missing one, unresolved", {
       "tsconfig.json": TSCONFIG(),
       "node_modules/pad-kit/package.json": JSON.stringify({ name: "pad-kit", version: "1.2.0", types: "index.d.ts" }),
       "node_modules/pad-kit/index.d.ts": "export declare function pad(s: string): string;\n",
@@ -467,7 +429,7 @@ describe("the TypeScript compiler's answers", () => {
   });
 
   test("a type error", async () => {
-    const result = await expectSameTypeScript({
+    const result = await expectSameTypeScript("a type error", {
       "tsconfig.json": TSCONFIG(),
       "src/bad.ts": lines("export function f(n: number): number {", "  return n;", "}", "export function g(): number {", '  return f("no") + h();', "}"),
     });
@@ -475,6 +437,18 @@ describe("the TypeScript compiler's answers", () => {
     expect(answerFor(result, "h")).toMatchObject({ state: "unresolved" });
   });
 });
+
+/** How many answers a run gave of each kind, how many notes, and how many places it read in the repo `folder`: what is frozen of a pinned repo. */
+const counted = (folder: string) => (heard: Heard): unknown => {
+  if (!("answers" in heard)) return heard;
+  const counts: Record<string, number> = {};
+  for (const answer of heard.answers) {
+    const kind = "nodes" in answer ? "nodes" : "call" in answer ? `call ${String(answer.call)}` : "reason" in answer ? `${answer.state} ${answer.reason}` : "state" in answer ? answer.state : "other";
+    counts[kind] = (counts[kind] ?? 0) + 1;
+    if ("may" in answer && answer.may !== undefined) counts["with may edges"] = (counts["with may edges"] ?? 0) + 1;
+  }
+  return { answers: heard.answers.length, counts, notes: heard.notes.length, placesInRepo: heard.readFrom.filter((place) => place.startsWith(folder)).length };
+};
 
 {
   const found = pinnedRepo(PINNED_HONO);
@@ -487,7 +461,8 @@ describe("the TypeScript compiler's answers", () => {
     for (const file of listed) if (file !== "" && (languageOf(file) !== undefined || file.endsWith(".json"))) repo[file] = readFileSync(path.join(found.folder, file), "utf8");
     const input = toolInput(repo);
     expect(input.calls.length).toBeGreaterThan(1000);
-    const heard = await expectSameInput(input, found.folder, [BUN]);
+    // Its answers' counts, frozen: the whole answers are too many to freeze.
+    const heard = await expectSameInput("hono's answers, counted", input, found.folder, [BUN], counted(found.folder));
     expect("answers" in heard).toBe(true);
   });
 }
@@ -498,12 +473,11 @@ describe("when the process cannot answer", () => {
     writeRepo(scratch, repo);
     const input = toolInput(repo);
     const gone = path.join(scratch, "no-compiler");
-    const expected = await inProcess(input, scratch, gone);
-    if (!("unavailable" in expected)) throw new Error(`the compiler loaded from ${gone}`);
-    expect(expected.unavailable).toStartWith(`the compiler at ${gone} did not load (`);
     const got = native(input, scratch, BUN, SCRIPT, gone);
     if (!("text" in got)) throw new Error(got.error);
-    expect(got.text).toBe(JSON.stringify(expected));
+    const heard = same("a compiler that does not load", JSON.parse(got.text) as Heard);
+    if (!("unavailable" in heard)) throw new Error(`the compiler loaded from ${gone}`);
+    expect(heard.unavailable).toStartWith(`the compiler at ${gone} did not load (`);
   });
 
   test("a runtime that is not there fails, worded as every adapter words a program that does not start", () => {

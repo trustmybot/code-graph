@@ -1,29 +1,33 @@
 // The git source and tooling exports from the Rust addon (docs/RUST_MIGRATION.md, "Step 4: the rest,
 // and the switch"): resolveCommit, hasNoCommit and baseCommit on repositories with local and
-// origin branches, diverged ones and none; stillBuiltWith, the same as the TypeScript's for every
-// tool but Python's, which is Pyrefly on the Rust side and pyright on the TypeScript one; installsOff;
-// and programStateDir. Runs against real git repositories.
+// origin branches, diverged ones and none; stillBuiltWith; installsOff; and programStateDir. Each
+// answer is the one the deleted TypeScript gave, frozen in
+// tests/fixtures/expected/unit/native/rest-tooling.json (tests/lib/frozen.ts; commits named by
+// stable-answer.ts), but where it hangs on this machine: the tools a built-with record names, and the
+// state folder of this process's own environment. Those are checked on the Rust side alone: a record
+// the Rust build wrote is still built with, and the defaults are this process's environment and
+// platform. Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-// The TypeScript side is each export's own module: the package's exports are the Rust core's since the switch.
-import { stillBuiltWith } from "../../../src/build.ts";
-import { baseCommit, hasNoCommit, resolveCommit } from "../../../src/git-source.ts";
-import { LANGUAGES } from "../../../src/languages/index.ts";
-import { PROGRAM_NAME, programStateDir, STATE_DIR_ENV } from "../../../src/program.ts";
-import { installsOff } from "../../../src/tooling/index.ts";
-import type { LanguageTool } from "../../../src/languages/contract.ts";
+import { BASE_LAYER, buildLayer, openGraphDb, PROGRAM_NAME, STATE_DIR_ENV } from "../../../src/index.ts";
 import { baseCommitNative, hasNoCommitNative, installsOffNative, programStateDirNative, resolveCommitNative, stillBuiltWithNative } from "../../../src/native/index.ts";
-import { findCopy } from "../../../src/tooling/index.ts";
-import { type CopyPlaces, TOOL_PATHS_FILE } from "../../../src/tooling/tool-copy.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
 import { git } from "../../lib/git.ts";
+import { installPinnedTools } from "../../lib/pinned-tools.ts";
 import { ensureNativeAddon } from "./parity.ts";
-import { pyreflyLanguageTool, realPyrefly } from "./pyrefly-tool.ts";
+import { stableFrozen } from "./stable-answer.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(120_000);
+
+/** The file of a state folder that holds the tool settings: TOOL_PATHS_FILE of the deleted src/tooling/tool-copy.ts. */
+const TOOL_PATHS_FILE = "tools.json";
+/** The name the TypeScript compiler's entry has in a built-with record. */
+const TYPESCRIPT_COMPILER = "the TypeScript compiler";
+const frozen = frozenAnswers(import.meta.path);
+const same = stableFrozen(import.meta.path);
 
 let scratch: string;
 
@@ -49,7 +53,7 @@ function newRepo(name: string, commits: number): string {
 }
 
 describe("the git source", () => {
-  test("resolveCommitNative, hasNoCommitNative and baseCommitNative answer as the TypeScript does", () => {
+  test("resolveCommitNative, hasNoCommitNative and baseCommitNative answer as the TypeScript did", () => {
     const empty = newRepo("empty", 0);
     const notRepo = path.join(scratch, "not-a-repo");
     mkdirSync(notRepo, { recursive: true });
@@ -84,111 +88,102 @@ describe("the git source", () => {
     git(clone, "branch", "local-only");
     git(clone, "checkout", "-q", "main");
 
-    for (const repo of [empty, notRepo, origin, clone, path.join(scratch, "gone")]) {
-      expect(hasNoCommitNative(repo)).toBe(hasNoCommit(repo));
-      for (const ref of ["HEAD", "main", "origin/main", "refs/heads/diverged", "HEAD~1", "nope", "", "a.txt", "HEAD:a.txt"]) {
-        expect(resolveCommitNative(repo, ref)).toBe(resolveCommit(repo, ref));
-      }
-      for (const branch of ["main", "behind", "ahead", "diverged", "local-only", "remote-only", "nope"]) {
-        expect(baseCommitNative(repo, branch)).toBe(baseCommit(repo, branch));
-      }
-    }
+    const repos: Record<string, string> = { empty, "not a repo": notRepo, origin, clone, gone: path.join(scratch, "gone") };
+    const refs = ["HEAD", "main", "origin/main", "refs/heads/diverged", "HEAD~1", "nope", "", "a.txt", "HEAD:a.txt"];
+    const branches = ["main", "behind", "ahead", "diverged", "local-only", "remote-only", "nope"];
+    /** Every answer of the three on every repo, ref and branch, keyed by the repo's label. */
+    const answers = (source: { hasNoCommit: (repo: string) => boolean; resolveCommit: (repo: string, ref: string) => string | null; baseCommit: (repo: string, branch: string) => string | null }) =>
+      Object.fromEntries(
+        Object.entries(repos).map(([label, repo]) => [
+          label,
+          {
+            hasNoCommit: source.hasNoCommit(repo),
+            resolveCommit: Object.fromEntries(refs.map((ref) => [ref, source.resolveCommit(repo, ref)])),
+            baseCommit: Object.fromEntries(branches.map((branch) => [branch, source.baseCommit(repo, branch)])),
+          },
+        ]),
+      );
+    same("the git source", answers({ hasNoCommit: hasNoCommitNative, resolveCommit: resolveCommitNative, baseCommit: baseCommitNative }));
     // The cases are present: a repo with no commit, and each way the base branch is chosen.
-    expect([hasNoCommit(empty), hasNoCommit(notRepo), hasNoCommit(clone)]).toEqual([true, false, false]);
-    expect(baseCommit(clone, "main")).toBe(resolveCommit(clone, "origin/main"));
-    expect(baseCommit(clone, "ahead")).toBe(resolveCommit(clone, "ahead"));
-    expect(baseCommit(clone, "diverged")).toBe(resolveCommit(clone, "diverged"));
-    expect(resolveCommit(clone, "diverged")).not.toBe(resolveCommit(clone, "origin/diverged"));
-    expect(baseCommit(clone, "remote-only")).toBe(resolveCommit(clone, "origin/remote-only"));
-    expect(baseCommit(clone, "nope")).toBeNull();
+    expect([hasNoCommitNative(empty), hasNoCommitNative(notRepo), hasNoCommitNative(clone)]).toEqual([true, false, false]);
+    expect(baseCommitNative(clone, "main")).toBe(resolveCommitNative(clone, "origin/main"));
+    expect(baseCommitNative(clone, "ahead")).toBe(resolveCommitNative(clone, "ahead"));
+    expect(baseCommitNative(clone, "diverged")).toBe(resolveCommitNative(clone, "diverged"));
+    expect(resolveCommitNative(clone, "diverged")).not.toBe(resolveCommitNative(clone, "origin/diverged"));
+    expect(baseCommitNative(clone, "remote-only")).toBe(resolveCommitNative(clone, "origin/remote-only"));
+    expect(baseCommitNative(clone, "nope")).toBeNull();
   });
 });
 
 describe("stillBuiltWithNative", () => {
-  /** A tool's entry of a built-with record, as the build makes it with the copy the find order finds now. */
-  function entryOf(tool: LanguageTool, repoDir: string, places: CopyPlaces): Record<string, unknown> {
-    const found = findCopy(tool.copy, places);
-    const copy = "missing" in found ? { whose: "missing", path: null, tool: `missing: ${found.missing}` } : { whose: found.whose, path: found.path, tool: found.version };
-    const packages = "missing" in found ? "" : tool.builtWith(repoDir, [], found, places).packages;
-    const helper = "missing" in found ? null : (tool.helper?.(found, places.stateDir) ?? null);
-    return {
-      ...copy,
-      packages: createHash("sha256").update(packages).digest("hex"),
-      places: [],
-      ...(helper === null ? {} : { helper: { key: helper.key, source: helper.source, builtBy: helper.builtBy } }),
-    };
+  /** The built-with record a type-based Rust build of a TypeScript and Python repo writes, with the copies the find order finds now. */
+  async function builtRecord(repo: string): Promise<Record<string, Record<string, unknown>>> {
+    writeFileSync(path.join(repo, "a.ts"), "export function f(): number { return 1; }\n");
+    writeFileSync(path.join(repo, "b.py"), "def g():\n    return 1\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-q", "-m", "typed");
+    const db = openGraphDb(repo);
+    try {
+      await buildLayer(db, repo, git(repo, "rev-parse", "HEAD"), BASE_LAYER, { force: true, strategy: "type-based" });
+      const row = db.query("SELECT built_with FROM layers WHERE layer = ?").get(BASE_LAYER) as { built_with: string | null };
+      return JSON.parse(row.built_with ?? "{}") as Record<string, Record<string, unknown>>;
+    } finally {
+      db.close();
+    }
   }
 
-  const tools = [...new Map(LANGUAGES.flatMap((language) => (language.tool ? [[language.tool.name, language.tool] as const] : []))).values()];
-
-  test("answers as stillBuiltWith for every tool but Python's, whose record each side reads as stale", () => {
+  test("a record the Rust build wrote is still built with, each tool's entry alone and all at once", async () => {
+    // The TypeScript compiler comes from code-graph's tools folder, so every machine's record names it.
+    await installPinnedTools();
     const repo = newRepo("built", 1);
-    const stateDir = path.join(scratch, "state");
-    mkdirSync(stateDir, { recursive: true });
-    const places: CopyPlaces = { searchPath: "", stateDir };
-    expect(tools.map((tool) => tool.name)).toContain("pyright");
-    for (const tool of tools) {
-      const record = JSON.stringify({ [tool.name]: entryOf(tool, repo, places) });
-      // The record is the one the TypeScript build makes now.
-      expect({ tool: tool.name, still: stillBuiltWith(repo, record, places) }).toEqual({ tool: tool.name, still: true });
-      // The one designed difference: the Rust build has no pyright, so its record of pyright is stale there.
-      expect({ tool: tool.name, still: stillBuiltWithNative(repo, record, places) }).toEqual({ tool: tool.name, still: tool.name !== "pyright" });
+    const record = await builtRecord(repo);
+    expect(Object.keys(record)).toContain(TYPESCRIPT_COMPILER);
+    for (const [tool, entry] of Object.entries(record)) {
+      expect({ tool, still: stillBuiltWithNative(repo, JSON.stringify({ [tool]: entry })) }).toEqual({ tool, still: true });
     }
-    // Every tool at once but pyright: the same answer on both sides.
-    const all = Object.fromEntries(tools.filter((tool) => tool.name !== "pyright").map((tool) => [tool.name, entryOf(tool, repo, places)]));
-    expect(stillBuiltWithNative(repo, JSON.stringify(all), places)).toBe(true);
-    expect(stillBuiltWith(repo, JSON.stringify(all), places)).toBe(true);
-    // The Rust build's record of Python's tool: Pyrefly, which the TypeScript build has not.
-    const pyreflyPlaces: CopyPlaces[] = [places, ...(realPyrefly === "" ? [] : [{ searchPath: path.dirname(realPyrefly), stateDir }])];
-    for (const where of pyreflyPlaces) {
-      const record = JSON.stringify({ Pyrefly: entryOf(pyreflyLanguageTool({ userPlaces: false }), repo, where) });
-      expect(stillBuiltWithNative(repo, record, where)).toBe(true);
-      expect(stillBuiltWith(repo, record, where)).toBe(false);
-    }
+    expect(stillBuiltWithNative(repo, JSON.stringify(record))).toBe(true);
   });
 
-  test("answers as stillBuiltWith for no record, one not JSON, a tool code-graph has not, and a changed entry", () => {
+  test("answers as stillBuiltWith did for no record, one not JSON, a tool code-graph has not, and a changed entry", async () => {
+    await installPinnedTools();
     const repo = newRepo("stale", 1);
-    const stateDir = path.join(scratch, "state-stale");
-    mkdirSync(stateDir, { recursive: true });
-    const places: CopyPlaces = { searchPath: "", stateDir };
-    const go = tools.find((tool) => tool.name !== "pyright")!;
-    const entry = entryOf(go, repo, places);
-    const records: (string | null)[] = [
-      null,
-      "",
-      "not json",
-      "{}",
-      JSON.stringify({ nope: entry }),
-      JSON.stringify({ [go.name]: { ...entry, packages: "0" } }),
-      JSON.stringify({ [go.name]: { ...entry, whose: "user" } }),
-      JSON.stringify({ [go.name]: { ...entry, tool: "other" } }),
-      JSON.stringify({ [go.name]: { ...entry, helper: { key: "k", source: "s", builtBy: "b" } } }),
+    const entry = (await builtRecord(repo))[TYPESCRIPT_COMPILER]!;
+    const records: [string, string | null][] = [
+      ["no record", null],
+      ["empty", ""],
+      ["not json", "not json"],
+      ["no tool", "{}"],
+      ["the entry", JSON.stringify({ [TYPESCRIPT_COMPILER]: entry })],
+      ["a tool code-graph has not", JSON.stringify({ nope: entry })],
+      ["other packages", JSON.stringify({ [TYPESCRIPT_COMPILER]: { ...entry, packages: "0" } })],
+      ["the user's copy", JSON.stringify({ [TYPESCRIPT_COMPILER]: { ...entry, whose: "user" } })],
+      ["another version", JSON.stringify({ [TYPESCRIPT_COMPILER]: { ...entry, tool: "other" } })],
+      ["a helper", JSON.stringify({ [TYPESCRIPT_COMPILER]: { ...entry, helper: { key: "k", source: "s", builtBy: "b" } } })],
     ];
-    for (const recorded of records) expect({ recorded, still: stillBuiltWithNative(repo, recorded, places) }).toEqual({ recorded, still: stillBuiltWith(repo, recorded, places) });
-    expect(stillBuiltWith(repo, "{}", places)).toBe(true);
-    expect(stillBuiltWith(repo, null, places)).toBe(false);
+    for (const [label, recorded] of records) frozen.expect(`stillBuiltWith ${label}`, stillBuiltWithNative(repo, recorded));
+    expect(stillBuiltWithNative(repo, "{}")).toBe(true);
+    expect(stillBuiltWithNative(repo, null)).toBe(false);
   });
 
-  test("with no places given, finds the copies at the machine's places as stillBuiltWith does", () => {
+  test("with no places given, finds the copies at the machine's places as stillBuiltWith did", () => {
     const repo = newRepo("machine", 1);
-    for (const recorded of [null, "{}", JSON.stringify({ nope: {} })]) expect(stillBuiltWithNative(repo, recorded)).toBe(stillBuiltWith(repo, recorded));
+    for (const recorded of [null, "{}", JSON.stringify({ nope: {} })]) frozen.expect(`stillBuiltWith at the machine's places ${JSON.stringify(recorded)}`, stillBuiltWithNative(repo, recorded));
   });
 });
 
 describe("installsOffNative and programStateDirNative", () => {
-  test("installsOffNative reads the tool settings as installsOff does", () => {
+  test("installsOffNative reads the tool settings as installsOff did", () => {
     const settings: (string | null)[] = [null, "", "not json", "null", "[]", "{}", '{"install":false}', '{"install":true}', '{"install":"false"}', '{"install":0}', '{"paths":{},"install":false}'];
     settings.forEach((text, i) => {
       const stateDir = path.join(scratch, `settings-${i}`);
       mkdirSync(stateDir, { recursive: true });
       if (text !== null) writeFileSync(path.join(stateDir, TOOL_PATHS_FILE), text);
-      expect({ text, off: installsOffNative(stateDir) }).toEqual({ text, off: installsOff(stateDir) });
+      frozen.expect(`installsOff ${JSON.stringify(text)}`, installsOffNative(stateDir));
     });
-    expect(installsOffNative(path.join(scratch, "no-such-folder"))).toBe(installsOff(path.join(scratch, "no-such-folder")));
+    frozen.expect("installsOff of no folder", installsOffNative(path.join(scratch, "no-such-folder")));
   });
 
-  test("programStateDirNative answers as programStateDir, with its defaults", () => {
+  test("programStateDirNative answers as programStateDir did, with its defaults", () => {
     const envs: Record<string, string | undefined>[] = [
       {},
       { HOME: "/h" },
@@ -200,14 +195,17 @@ describe("installsOffNative and programStateDirNative", () => {
       { HOME: "/h", [STATE_DIR_ENV]: "" },
       { HOME: "/h", [STATE_DIR_ENV]: undefined },
     ];
-    for (const env of envs) {
+    /** A folder under this machine's home, which an environment with no HOME falls back to, as <home>/…. */
+    const home = (dir: string): string => (dir.startsWith(homedir()) ? `<home>${dir.slice(homedir().length)}` : dir);
+    envs.forEach((env, i) => {
       for (const name of [PROGRAM_NAME, "tmb"]) {
         for (const platform of ["darwin", "linux", "win32"]) {
-          expect(programStateDirNative(name, env, platform)).toBe(programStateDir(name, env, platform));
+          frozen.expect(`programStateDir env ${i} ${name} ${platform}`, home(programStateDirNative(name, env, platform)));
         }
       }
-    }
-    expect(programStateDirNative()).toBe(programStateDir());
-    expect(programStateDirNative("tmb")).toBe(programStateDir("tmb"));
+    });
+    // The defaults hang on this process's environment and platform, so they are checked against them.
+    expect(programStateDirNative()).toBe(programStateDirNative(PROGRAM_NAME, process.env, process.platform));
+    expect(programStateDirNative("tmb")).toBe(programStateDirNative("tmb", process.env, process.platform));
   });
 });

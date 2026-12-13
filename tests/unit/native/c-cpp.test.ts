@@ -1,55 +1,67 @@
-// The parity of the Rust build's C and C++ with the TypeScript modules (docs/RUST_MIGRATION.md,
+// The parity of the Rust build's C and C++ with the deleted TypeScript modules (docs/RUST_MIGRATION.md,
 // "Step 2: the build, by name"): for each language, the extraction `extractFileNative` gives a file
-// equals the one `extractFile` gives the same file, as parseOne in src/build.ts stores it, in value
-// and in JSON text. The cases: every source fixture of the C and C++ unit tests (tests/unit/c*.test.ts
-// and cpp*.test.ts, read from their text, each read as both languages, as a header may be), the C and
-// C++ benchmark corpora (libuv and leveldb at their pinned commits, tests/lib/pinned-repo.ts), every
-// git-tracked C and C++ file of this repo, and cases of their own: macros that define functions,
-// classes, namespaces, templates, empty and broken files, CRLF and non-ASCII text. `macroFunctions`,
-// the rule that reads the functions a macro's expansion defines, answers the same on both sides, and
-// both halves hold the same grammar versions.
+// equals, in value and in JSON text, the one `extractFile` gave the same file, as parseOne in
+// src/build.ts stored it, frozen in tests/fixtures/expected/unit/native/c-cpp.json before the
+// TypeScript was deleted (tests/lib/frozen.ts). The cases: every source fixture of the C and C++ unit
+// tests at the delete (tests/unit/c*.test.ts and cpp*.test.ts, each read as both languages, as a
+// header may be), saved in tests/fixtures/extraction/c-cpp.json; the C and C++ benchmark corpora
+// (libuv and leveldb at their pinned commits, tests/lib/pinned-repo.ts), frozen as a digest and counts
+// per file; every git-tracked C and C++ file of this repo (none at the delete); and cases of their own:
+// macros that define functions, classes, namespaces, templates, empty and broken files, CRLF and
+// non-ASCII text. `extractMacroFunctions`, the rule that reads the functions a macro's expansion
+// defines, answers as the TypeScript `macroFunctions` did, and the grammar versions are those
+// package.json pinned.
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { c } from "../../../src/languages/c/index.ts";
-import { type DocumentSymbol, macroFunctions, type ParserNode } from "../../../src/languages/c/macro-functions.ts";
-import { type Extraction, NODE_LABELS } from "../../../src/languages/contract.ts";
-import { cpp } from "../../../src/languages/cpp/index.ts";
-import { loadParsers, type Parsers } from "../../../src/loader.ts";
+import { NODE_LABELS } from "../../../src/index.ts";
 import { extractFileNative, nativeAddonPath } from "../../../src/native/index.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
 import { PINNED_LEVELDB, PINNED_LIBUV, type PinnedRepo, pinnedRepo } from "../../lib/pinned-repo.ts";
-import { ensureNativeAddon, expectSameAnswer, fixturesOf, lines, ROOT, trackedFiles, typeScriptExtraction, unitTests } from "./parity.ts";
+import { corpus, ensureNativeAddon, extractionSummary, lines, ROOT, trackedFiles } from "./parity.ts";
 
 setDefaultTimeout(600_000);
 
-let parsers: Parsers;
-beforeAll(async () => {
+const frozen = frozenAnswers(import.meta.path);
+
+beforeAll(() => {
   ensureNativeAddon();
-  parsers = await loadParsers(["c", "cpp"]);
 });
 
-/** Asserts the Rust extraction of the file equals the TypeScript one, and returns it. */
-function expectParity(language: "c" | "cpp", file: string, text: string): Extraction {
-  return expectSameAnswer(extractFileNative(language, file, text), typeScriptExtraction(parsers, language, file, text));
+type Extraction = ReturnType<typeof extractFileNative>;
+
+/** Asserts the Rust extraction of the file is the frozen TypeScript one of case `name`, and returns it. */
+function expectParity(name: string, language: "c" | "cpp", file: string, text: string): Extraction {
+  return frozen.expect(`${name} as ${language}`, extractFileNative(language, file, text));
 }
 
-/** Asserts both languages read the text as their TypeScript modules do. */
-function expectParityAsBoth(file: string, text: string): { c: Extraction; cpp: Extraction } {
-  return { c: expectParity("c", file, text), cpp: expectParity("cpp", file, text) };
+/** Asserts both languages read the text as their TypeScript modules did. */
+function expectParityAsBoth(name: string, file: string, text: string): { c: Extraction; cpp: Extraction } {
+  return { c: expectParity(name, "c", file, text), cpp: expectParity(name, "cpp", file, text) };
 }
+
+/** Asserts the Rust extraction of a big file has the frozen digest and counts of the TypeScript one, and returns it. */
+function expectSummary(name: string, language: "c" | "cpp", file: string, text: string): Extraction {
+  const extraction = extractFileNative(language, file, text);
+  frozen.expect(`${name} as ${language}`, extractionSummary(extraction));
+  return extraction;
+}
+
+/** The saved fixtures of the C and C++ unit tests, by test file. */
+const FIXTURES = corpus<Record<string, string[]>>("c-cpp");
 
 /** The qualified names of an extraction's symbols of `kind`. */
 const namesOf = (extraction: Extraction, kind: string): string[] => extraction.symbols.filter((s) => s.kind === kind).map((s) => s.qualified_name);
 
-/** Every ending either module reads. */
-const ENDINGS: string[] = [...new Set([...c.endings, ...cpp.endings])];
+/** Every ending either module read (the endings of the deleted src/languages/c and cpp modules). */
+const ENDINGS: string[] = [".c", ".cats", ".h", ".idc", ".cpp", ".c++", ".cc", ".cp", ".cppm", ".cxx", ".h++", ".hh", ".hpp", ".hxx", ".inl", ".ino", ".ipp", ".ixx", ".re", ".tcc", ".tpp", ".txx"];
 
 describe("the grammars", () => {
   test("the grammar crates are the grammar versions package.json pins", () => {
-    const packageJson = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8")) as { dependencies?: Record<string, string>; devDependencies?: Record<string, string> };
-    const pins = { ...packageJson.dependencies, ...packageJson.devDependencies };
+    // The versions package.json pinned for the deleted TypeScript modules' grammars.
+    const pins = frozen.value("the grammar versions package.json pinned") as Record<string, string>;
     const cargo = readFileSync(path.join(ROOT, "rust", "extract", "Cargo.toml"), "utf8");
     const lock = readFileSync(path.join(ROOT, "rust", "Cargo.lock"), "utf8");
     for (const grammar of ["tree-sitter-c", "tree-sitter-cpp"]) {
@@ -62,20 +74,20 @@ describe("the grammars", () => {
 });
 
 describe("the fixtures of the unit tests", () => {
-  const tests = [...unitTests("c"), ...unitTests("cpp")];
+  const tests = Object.keys(FIXTURES);
 
   test("the C and C++ unit tests are found and give fixtures", () => {
     expect(tests).toEqual(expect.arrayContaining(["tests/unit/c.test.ts", "tests/unit/cpp.test.ts", "tests/unit/c-family-fields.test.ts"]));
-    const all = tests.flatMap(fixturesOf);
+    const all = Object.values(FIXTURES).flat();
     expect(all.filter((t) => /\bstruct \w+/.test(t)).length).toBeGreaterThan(5);
     expect(all.filter((t) => /\bclass \w+/.test(t)).length).toBeGreaterThan(5);
   });
 
   for (const testFile of tests) {
-    test(`the fixtures of ${testFile}, read as C and as C++, extract as the TypeScript modules extract them`, () => {
-      const fixtures = fixturesOf(testFile);
+    test(`the fixtures of ${testFile}, read as C and as C++, extract as the TypeScript modules extracted them`, () => {
+      const fixtures = FIXTURES[testFile]!;
       expect(fixtures.length).toBeGreaterThan(0);
-      for (const [i, text] of fixtures.entries()) expectParityAsBoth(`fixture/${i}.h`, text);
+      for (const [i, text] of fixtures.entries()) expectParityAsBoth(`${testFile} fixture ${i}`, `fixture/${i}.h`, text);
     });
   }
 });
@@ -97,20 +109,24 @@ for (const [repo, language] of [
     let calls = 0;
     for (const file of files) {
       const text = readFileSync(path.join(found.folder, file), "utf8");
-      const { c: asC, cpp: asCpp } = expectParityAsBoth(file, text);
+      const asC = expectSummary(`${repo.name}: ${file}`, "c", file, text);
+      const asCpp = expectSummary(`${repo.name}: ${file}`, "cpp", file, text);
       calls += (language === "c" ? asC : asCpp).edges.filter((e) => e.kind === "calls").length;
     }
     expect(calls).toBeGreaterThan(1000);
   });
 }
 
-test("every git-tracked C and C++ file of this repo extracts as the TypeScript modules extract it", () => {
+test("every git-tracked C and C++ file of this repo extracts, as each language", () => {
   const files = trackedFiles(...ENDINGS);
   // This repo tracks none today; the list is git's own, so a file added later is read here.
   const listed = spawnSync("git", ["ls-files"], { cwd: ROOT, encoding: "utf8" }).stdout.split("\n");
   expect(files).toEqual(listed.filter((f) => ENDINGS.some((e) => f.endsWith(e))));
   for (const file of files) {
-    const { c: asC } = expectParityAsBoth(file, readFileSync(path.join(ROOT, file), "utf8"));
+    // None was tracked at the delete, so none has a frozen answer: each is only read.
+    const text = readFileSync(path.join(ROOT, file), "utf8");
+    const asC = extractFileNative("c", file, text);
+    extractFileNative("cpp", file, text);
     expect(asC.symbols[0]).toMatchObject({ kind: NODE_LABELS.file, qualified_name: file });
   }
 });
@@ -274,8 +290,14 @@ const CASES: { name: string; file: string; text: string; check: (e: { c: Extract
 ];
 
 describe("cases of their own", () => {
-  for (const c of CASES) test(c.name, () => c.check(expectParityAsBoth(c.file, c.text)));
+  for (const c of CASES) test(c.name, () => c.check(expectParityAsBoth(c.name, c.file, c.text)));
 });
+
+// The shapes the deleted src/languages/c/macro-functions.ts read: the LSP's document symbols, and the
+// parser's function nodes a macro's body may rename.
+type DocumentSymbol = { name: string; kind: number; detail?: string; range: { start: { line: number; character: number }; end: { line: number; character: number } }; tags?: number[]; children?: DocumentSymbol[] };
+type ParserNode = { index: number; name: string; start: number; end: number };
+type MacroFunctions = { made: ({ node: number } | { path: string })[]; untagged: boolean };
 
 describe("the functions a macro's expansion defines", () => {
   const range = (from: number, to: number) => ({ start: { line: from, character: 0 }, end: { line: to, character: 1 } });
@@ -309,15 +331,16 @@ describe("the functions a macro's expansion defines", () => {
   ];
   const addon = (): { extractMacroFunctions(path: string, symbols: string, nodes: string): string } => createRequire(import.meta.url)(nativeAddonPath());
 
+  const answerOf = (c: (typeof cases)[number]): MacroFunctions => JSON.parse(addon().extractMacroFunctions("db/db_test.cc", JSON.stringify(c.symbols), JSON.stringify(c.nodes))) as MacroFunctions;
+
   for (const c of cases) {
     test(c.name, () => {
-      const expected = macroFunctions("db/db_test.cc", c.symbols, c.nodes);
-      expectSameAnswer(JSON.parse(addon().extractMacroFunctions("db/db_test.cc", JSON.stringify(c.symbols), JSON.stringify(c.nodes))), expected);
+      frozen.expect(`macro functions: ${c.name}`, answerOf(c));
     });
   }
 
   test("the cases cover renamed, new and no nodes, and an untagged answer", () => {
-    const answers = cases.map((c) => macroFunctions("db/db_test.cc", c.symbols, c.nodes));
+    const answers = cases.map(answerOf);
     const made = answers.flatMap((a) => a.made);
     expect(made.some((m) => "node" in m)).toBe(true);
     expect(made.some((m) => "path" in m)).toBe(true);

@@ -1,28 +1,27 @@
 // The speed probe of the Rust read side (docs/RUST_MIGRATION.md, the benchmark gate): a fixed mix of
-// lookups, find, lookupSymbol, scope and impact, runs ROUNDS times on one graph built by today's
-// TypeScript indexer, from the TypeScript lookups on a graph.db opened once and from the addon, which
-// keeps graph.db open across calls. Rust must take no longer in total. Both times are logged. Each
-// side warms up first, so neither total counts a first open or a cold cache; each round's answers are
-// also checked for parity, so the probe never times two different answers. Runs against a real git
-// repository.
+// lookups, find, lookupSymbol, scope and impact, runs ROUNDS times on one graph from the addon, which
+// keeps graph.db open across calls, after WARM_UP rounds that are not counted. The mix's answers are
+// those the deleted TypeScript lookups answered, frozen in tests/fixtures/expected/unit/native/speed.json
+// (tests/lib/frozen.ts), so the probe never times a different answer. The TypeScript side's time was
+// frozen too, on the machine that froze it; a time from another machine is no fair bound, so Rust's time
+// is logged beside it and not asserted against it. Runs against a real git repository.
 import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { Database } from "bun:sqlite";
-import { BASE_LAYER, openGraphFileReadOnly } from "../../../src/database/db.ts";
-import { impact } from "../../../src/impact.ts";
-import { find, lookupSymbol, scope } from "../../../src/lookups.ts";
+import { BASE_LAYER } from "../../../src/index.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
 import { findNative, impactNative, lookupSymbolNative, scopeNative } from "../../../src/native/index.ts";
 import { git } from "../../lib/git.ts";
 import { graphDbPath, indexProject, openProjectStore, writeSetting } from "../../lib/workspace.ts";
 import type { Actor, Store } from "../../lib/workspace.ts";
-import { ensureNativeAddon, expectSameAnswer } from "./parity.ts";
+import { ensureNativeAddon } from "./parity.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(60_000);
 
 const HUMAN: Actor = { kind: "human" };
+const frozen = frozenAnswers(import.meta.path);
 /** How many times each side runs the mix. */
 const ROUNDS = 200;
 /** Rounds each side runs before its timed ones. */
@@ -58,15 +57,6 @@ function fixtureFiles(): Record<string, string> {
 type Mix = { find: unknown; symbol: unknown; scope: unknown; impact: unknown };
 
 const SCOPE_INPUT = { objective: "add up the prices of the steps", anchors: [`src/mod${pad(MODULES - 1)}.ts`, fn(MODULES / 2, 0)] };
-
-function typeScriptMix(db: Database): Mix {
-  return {
-    find: find(db, BASE_LAYER, "prices step", 10),
-    symbol: lookupSymbol(db, BASE_LAYER, fn(MODULES / 2, 1)),
-    scope: scope(db, BASE_LAYER, SCOPE_INPUT),
-    impact: impact(db, BASE_LAYER, fn(MODULES - 5, 2)),
-  };
-}
 
 function nativeMix(dbFile: string): Mix {
   return {
@@ -115,22 +105,17 @@ afterAll(() => {
   if (project) rmSync(project, { recursive: true, force: true });
 });
 
-test(`the Rust read side is no slower than the TypeScript one on ${ROUNDS} rounds of find, symbol, scope and impact`, () => {
-  const db = openGraphFileReadOnly(dbFile);
-  try {
-    const expected = typeScriptMix(db);
-    expectSameAnswer(nativeMix(dbFile), expected);
-    // The mix finds something in each lookup, so neither side is timed on an empty answer.
-    expect((expected.find as unknown[]).length).toBeGreaterThan(0);
-    expect((expected.symbol as { cards: unknown[] }).cards.length).toBe(1);
-    expect((expected.scope as { files: unknown[] }).files.length).toBeGreaterThan(0);
-    expect((expected.impact as { callers: unknown[] }).callers.length).toBeGreaterThan(0);
+test(`the Rust read side answers the frozen mix and is timed on ${ROUNDS} rounds of find, symbol, scope and impact`, () => {
+  const answer = frozen.expect("the mix", nativeMix(dbFile));
+  // The mix finds something in each lookup, so the probe is not timed on an empty answer.
+  expect((answer.find as unknown[]).length).toBeGreaterThan(0);
+  expect((answer.symbol as { cards: unknown[] }).cards.length).toBe(1);
+  expect((answer.scope as { files: unknown[] }).files.length).toBeGreaterThan(0);
+  expect((answer.impact as { callers: unknown[] }).callers.length).toBeGreaterThan(0);
 
-    const typeScriptMs = timed(() => typeScriptMix(db));
-    const rustMs = timed(() => nativeMix(dbFile));
-    console.log(`speed probe, ${ROUNDS} rounds of find, symbol, scope and impact: TypeScript ${typeScriptMs.toFixed(1)} ms, Rust ${rustMs.toFixed(1)} ms (${(typeScriptMs / rustMs).toFixed(2)}x)`);
-    expect(rustMs).toBeLessThanOrEqual(typeScriptMs);
-  } finally {
-    db.close();
-  }
+  const typeScriptMs = frozen.value<number>("the TypeScript side's ms");
+  const rustMs = timed(() => nativeMix(dbFile));
+  console.log(`speed probe, ${ROUNDS} rounds of find, symbol, scope and impact: Rust ${rustMs.toFixed(1)} ms; the TypeScript side took ${typeScriptMs.toFixed(1)} ms when frozen`);
+  expect(rustMs).toBeGreaterThan(0);
 });
+

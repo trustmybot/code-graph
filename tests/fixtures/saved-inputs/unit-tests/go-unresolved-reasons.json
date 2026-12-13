@@ -1,0 +1,9 @@
+[
+ "module example.test/grove\n\ngo 1.22\n\nrequire example.test/faraway v1.0.0\n",
+ "package grove\n\nimport \"example.test/faraway\"\n\ntype Hook struct{ Cb func() int }\n\nfunc one() int { return 1 }\n\nfunc bake(n int) int { return n }\n\nfunc maker() func() int { return one }\n\nvar client faraway.Client\n\nfunc Run(f func() int, h Hook, fns map[string]func() int, p *func() int) int {\n\tgot := maker()\n\ta := f() + h.Cb() + got() + fns[\"k\"]() + (*p)()\n\tb := bake(1, 2) + nowhere()\n\tc := faraway.Reach() + client.Do()\n\td := len([]byte(\"s\")) + one()\n\ttype local int\n\t_ = local(1)\n\t_ = (*Hook)(nil)\n\treturn a + b + c + d\n}\n",
+ "//go:build ignore\n\npackage grove\n\nfunc Skipped() int { return one() }\n",
+ "package torn\n\nfunc A() int { return B() }\n",
+ "package torn\n\nfunc B() int { return 1\n",
+ "package one\n\nfunc Z() int { return Y() }\n\nfunc Y() int { return 1 }\n",
+ "package two\n\nfunc W() int { return 2 }\n"
+]

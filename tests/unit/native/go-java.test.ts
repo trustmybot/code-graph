@@ -1,41 +1,47 @@
-// The parity of the Rust build's Go and Java with the TypeScript modules (docs/RUST_MIGRATION.md,
+// The parity of the Rust build's Go and Java with the deleted TypeScript modules (docs/RUST_MIGRATION.md,
 // "Step 2: the build, by name"): for each language, the extraction `extractFileNative` gives a file
-// equals the one `extractFile` gives the same file, as parseOne in src/build.ts stores it, in value and
-// in JSON text. The cases: every source fixture of the Go and Java unit tests (tests/unit/go*.test.ts
-// and java*.test.ts, read from their text, each read as both languages), tests/benchmark/go_ground_truth.go
-// and java_ground_truth.java, every git-tracked .go and .java file of this repo, and empty and broken
-// files. Both halves also hold the same grammar versions and the same lists of built-in names.
+// equals, in value and in JSON text, the one `extractFile` gave the same file, as parseOne in
+// src/build.ts stored it, frozen in tests/fixtures/expected/unit/native/go-java.json before the
+// TypeScript was deleted (tests/lib/frozen.ts). The cases: every source fixture of the Go and Java unit
+// tests at the delete (tests/unit/go*.test.ts and java*.test.ts, each read as both languages) and the
+// .go and .java files of this repo outside tests/benchmark, all saved in
+// tests/fixtures/extraction/go-java.json; tests/benchmark/go_ground_truth.go and java_ground_truth.java;
+// and empty and broken files. Both halves also hold the same grammar versions and the same lists of
+// built-in names, frozen from package.json and the TypeScript lists.
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { type Extraction, NODE_LABELS } from "../../../src/languages/contract.ts";
-import { BUILTINS } from "../../../src/languages/go/builtins.ts";
-import { INHERITED, JAVA_LANG_TYPES } from "../../../src/languages/java/builtins.ts";
-import { loadParsers, type Parsers } from "../../../src/loader.ts";
+import { NODE_LABELS } from "../../../src/index.ts";
 import { extractFileNative, nativeAddonPath } from "../../../src/native/index.ts";
-import { ensureNativeAddon, expectSameAnswer, fixturesOf, lines, ROOT, trackedFiles, typeScriptExtraction, unitTests } from "./parity.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
+import { corpus, ensureNativeAddon, lines, ROOT } from "./parity.ts";
 
 setDefaultTimeout(120_000);
 
-let parsers: Parsers;
-beforeAll(async () => {
+const frozen = frozenAnswers(import.meta.path);
+
+beforeAll(() => {
   ensureNativeAddon();
-  parsers = await loadParsers(["go", "java"]);
 });
 
-/** Asserts the Rust extraction of the file equals the TypeScript one, and returns it. */
-function expectParity(language: string, file: string, text: string): Extraction {
-  return expectSameAnswer(extractFileNative(language, file, text), typeScriptExtraction(parsers, language, file, text));
+type Extraction = ReturnType<typeof extractFileNative>;
+
+/** Asserts the Rust extraction of the file is the frozen TypeScript one of case `name`, and returns it. */
+function expectParity(name: string, language: string, file: string, text: string): Extraction {
+  return frozen.expect(`${language}: ${name}`, extractFileNative(language, file, text));
 }
+
+/** The saved inputs: the unit tests' fixtures by language and test file, and this repo's own .go and .java files. */
+const CORPUS = corpus<{ fixtures: Record<"go" | "java", Record<string, string[]>>; files: Record<string, string> }>("go-java");
 
 /** The qualified names of an extraction's symbols of `kind`. */
 const namesOf = (extraction: Extraction, kind: string): string[] => extraction.symbols.filter((s) => s.kind === kind).map((s) => s.qualified_name);
 
 describe("the grammars and the built-in names", () => {
   test("the grammar crates are the grammar versions package.json pins", () => {
-    const packageJson = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8")) as { dependencies?: Record<string, string>; devDependencies?: Record<string, string> };
-    const pins = { ...packageJson.dependencies, ...packageJson.devDependencies };
+    // The versions package.json pinned for the deleted TypeScript modules' grammars.
+    const pins = frozen.value("the grammar versions package.json pinned") as Record<string, string>;
     const cargo = readFileSync(path.join(ROOT, "rust", "extract", "Cargo.toml"), "utf8");
     for (const grammar of ["tree-sitter-go", "tree-sitter-java"]) {
       const crate = cargo.match(new RegExp(`^${grammar} = "=([^"]+)"$`, "m"))?.[1];
@@ -47,13 +53,13 @@ describe("the grammars and the built-in names", () => {
   test("the Rust lists of built-in names are the TypeScript lists", () => {
     const addon = createRequire(import.meta.url)(nativeAddonPath()) as { extractBuiltins(language: string): string };
     const go = JSON.parse(addon.extractBuiltins("go")) as { BUILTINS: string[] };
-    expect(go.BUILTINS).toEqual([...BUILTINS]);
+    frozen.expect("go BUILTINS", go.BUILTINS);
     expect(go.BUILTINS).toContain("len");
     const java = JSON.parse(addon.extractBuiltins("java")) as { JAVA_LANG_TYPES: string[]; INHERITED: Record<string, { methods: string[]; types: string[]; fields: string[] }> };
-    expect(java.JAVA_LANG_TYPES).toEqual([...JAVA_LANG_TYPES]);
+    frozen.expect("java JAVA_LANG_TYPES", java.JAVA_LANG_TYPES);
     expect(java.JAVA_LANG_TYPES).toContain("String");
-    const inherited = Object.fromEntries(Object.entries(INHERITED).map(([kind, i]) => [kind, { methods: [...i.methods], types: [...i.types], fields: [...i.fields] }]));
-    expect(java.INHERITED).toEqual(inherited);
+    // By kind in name order: the TypeScript object listed its kinds in another order, which no answer shows.
+    frozen.expect("java INHERITED", Object.fromEntries(Object.entries(java.INHERITED).sort(([a], [b]) => a.localeCompare(b))));
     expect(Object.keys(java.INHERITED).sort()).toEqual(["annotation", "class", "enum", "interface", "record"]);
     expect(() => addon.extractBuiltins("bash")).toThrow("no built-in lists for bash in rust/extract");
   });
@@ -66,27 +72,26 @@ for (const [language, prefix, ending] of [
   describe(`${language} through the Rust build`, () => {
     test(`tests/benchmark/${language}_ground_truth${ending} extracts as the TypeScript module extracts it`, () => {
       const file = `tests/benchmark/${language}_ground_truth${ending}`;
-      const extraction = expectParity(language, file, readFileSync(path.join(ROOT, file), "utf8"));
+      const extraction = expectParity(file, language, file, readFileSync(path.join(ROOT, file), "utf8"));
       expect(extraction.symbols.length).toBeGreaterThan(5);
       expect(extraction.edges.some((e) => e.kind === "calls")).toBe(true);
     });
 
-    test(`every git-tracked ${ending} file of this repo extracts as the TypeScript module extracts it`, () => {
-      const files = trackedFiles(ending);
-      expect(files).toContain(`tests/benchmark/${language}_ground_truth${ending}`);
+    test(`every ${ending} file of this repo at the delete extracts as the TypeScript module extracted it`, () => {
+      const files = Object.keys(CORPUS.files).filter((f) => f.endsWith(ending));
+      expect(files.length).toBeGreaterThan(0);
       for (const file of files) {
-        const extraction = expectParity(language, file, readFileSync(path.join(ROOT, file), "utf8"));
+        const extraction = expectParity(file, language, file, CORPUS.files[file]!);
         expect(extraction.symbols[0]).toMatchObject({ kind: NODE_LABELS.file, qualified_name: file });
       }
     });
 
-    for (const testFile of unitTests(prefix)) {
-      test(`the fixtures of ${testFile}, read as Go and as Java, extract as the TypeScript modules extract them`, () => {
-        const fixtures = fixturesOf(testFile);
+    for (const [testFile, fixtures] of Object.entries(CORPUS.fixtures[prefix])) {
+      test(`the fixtures of ${testFile}, read as Go and as Java, extract as the TypeScript modules extracted them`, () => {
         expect(fixtures.length).toBeGreaterThan(0);
         for (const [i, text] of fixtures.entries()) {
-          expectParity("go", `fixture/${i}.go`, text);
-          expectParity("java", `fixture/${i}.java`, text);
+          expectParity(`${testFile} fixture ${i}`, "go", `fixture/${i}.go`, text);
+          expectParity(`${testFile} fixture ${i}`, "java", `fixture/${i}.java`, text);
         }
       });
     }
@@ -94,8 +99,8 @@ for (const [language, prefix, ending] of [
 }
 
 test("the unit tests of both languages give fixtures", () => {
-  const go = unitTests("go").flatMap(fixturesOf);
-  const java = unitTests("java").flatMap(fixturesOf);
+  const go = Object.values(CORPUS.fixtures.go).flat();
+  const java = Object.values(CORPUS.fixtures.java).flat();
   expect(go.filter((t) => /^package \w+\n/m.test(t)).length).toBeGreaterThan(20);
   expect(java.filter((t) => /\bclass \w+/.test(t)).length).toBeGreaterThan(10);
 });
@@ -219,8 +224,8 @@ const JAVA_CASES: { name: string; file: string; text: string; check: (e: Extract
 ];
 
 describe("cases of their own", () => {
-  for (const c of GO_CASES) test(`Go: ${c.name}`, () => c.check(expectParity("go", c.file, c.text)));
-  for (const c of JAVA_CASES) test(`Java: ${c.name}`, () => c.check(expectParity("java", c.file, c.text)));
+  for (const c of GO_CASES) test(`Go: ${c.name}`, () => c.check(expectParity(c.name, "go", c.file, c.text)));
+  for (const c of JAVA_CASES) test(`Java: ${c.name}`, () => c.check(expectParity(c.name, "java", c.file, c.text)));
 });
 
 test("a language rust/extract does not port throws naming those it does", () => {

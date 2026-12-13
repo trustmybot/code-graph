@@ -20,7 +20,7 @@ export const EXPECTED_DIR = path.resolve(import.meta.dir, "..", "fixtures", "exp
 export const FREEZING = process.env.CODE_GRAPH_FREEZE === "1";
 
 /** Answers longer than this, as JSON text, are saved as their digest. */
-export const DIGEST_OVER = 16_000;
+export const DIGEST_OVER = 4_000;
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 

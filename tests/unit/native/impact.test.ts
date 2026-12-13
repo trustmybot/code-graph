@@ -1,27 +1,27 @@
 // impact, testsFor and callPaths from the Rust addon (docs/RUST_MIGRATION.md, "Step 1: the read
-// side"): each answers exactly what its twin in src/impact.ts answers on the same graph.db and layer,
-// through expectNativeParity. The graph is built by today's TypeScript indexer with type-based
-// resolution, so member calls get may edges; a test function placed in a production file is written
-// with the TypeScript API. Each test also asserts the case it claims is in the answer, so no parity
+// side"): each answers exactly what its twin in the deleted src/impact.ts answered on the same graph.db
+// and layer, frozen in tests/fixtures/expected/unit/native/impact.json (tests/lib/frozen.ts). The graph
+// is built with type-based resolution, so member calls get may edges; a test function placed in a
+// production file is written with the package's area API. Each test also asserts the case it claims is in the answer, so no parity
 // passes on an empty list. Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { BASE_LAYER, openGraphDb } from "../../../src/database/db.ts";
-import { callPaths, impact, type ImpactAnswer, IMPACT_LIMIT, IMPACT_LIMIT_MAX, type PathAnswer, PATH_MAX_DEPTH_CAP, PATHS_MAX, testsFor, type TestsForAnswer } from "../../../src/impact.ts";
-import { TESTS_AREA, upsertArea } from "../../../src/knowledge/index.ts";
+import { BASE_LAYER, type ImpactAnswer, IMPACT_LIMIT, IMPACT_LIMIT_MAX, openGraphDb, type PathAnswer, PATH_MAX_DEPTH_CAP, PATHS_MAX, TESTS_AREA, type TestsForAnswer, upsertArea } from "../../../src/index.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
 import { callPathsNative, type ImpactOptions, impactNative, testsForNative } from "../../../src/native/index.ts";
 import { git } from "../../lib/git.ts";
 import { installPinnedTools } from "../../lib/pinned-tools.ts";
 import { graphDbPath, indexProject, openProjectStore, writeSetting } from "../../lib/workspace.ts";
 import type { Actor, Store } from "../../lib/workspace.ts";
-import { ensureNativeAddon, expectNativeParity } from "./parity.ts";
+import { ensureNativeAddon } from "./parity.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(60_000);
 
 const HUMAN: Actor = { kind: "human" };
+const frozen = frozenAnswers(import.meta.path);
 const lines = (...l: string[]) => [...l, ""].join("\n");
 const pad = (i: number) => String(i).padStart(2, "0");
 /** More callers of one function than an impact page lists by default. */
@@ -145,14 +145,9 @@ afterAll(() => {
 type Found = Extract<ImpactAnswer, { symbol: object }>;
 type PathsFound = Extract<PathAnswer, { paths: unknown }>;
 
-/** Asserts impactNative deep-equals impact for `name` and `options`, and returns the answer. */
+/** Asserts impactNative answers what impact answered for `name` and `options`, and returns the answer. */
 function impactParity(name: string, options?: ImpactOptions): ImpactAnswer {
-  return expectNativeParity(
-    dbFile,
-    BASE_LAYER,
-    (graph, layer) => impactNative(graph, layer, name, options),
-    (db, layer) => impact(db, layer, name, options),
-  );
+  return frozen.expect(`impact ${JSON.stringify([name, options ?? null])}`, impactNative(dbFile, BASE_LAYER, name, options));
 }
 
 /** The answer of an impact in parity that found its symbol. */
@@ -163,21 +158,11 @@ function foundParity(name: string, options?: ImpactOptions): Found {
 }
 
 function testsForParity(names: string[]): TestsForAnswer {
-  return expectNativeParity(
-    dbFile,
-    BASE_LAYER,
-    (graph, layer) => testsForNative(graph, layer, names),
-    (db, layer) => testsFor(db, layer, names),
-  );
+  return frozen.expect(`testsFor ${JSON.stringify(names)}`, testsForNative(dbFile, BASE_LAYER, names));
 }
 
 function pathsParity(from: string, to: string, maxDepth?: number): PathAnswer {
-  return expectNativeParity(
-    dbFile,
-    BASE_LAYER,
-    (graph, layer) => callPathsNative(graph, layer, from, to, maxDepth),
-    (db, layer) => callPaths(db, layer, from, to, maxDepth),
-  );
+  return frozen.expect(`callPaths ${JSON.stringify([from, to, maxDepth ?? null])}`, callPathsNative(dbFile, BASE_LAYER, from, to, maxDepth));
 }
 
 function foundPaths(from: string, to: string, maxDepth?: number): PathsFound {

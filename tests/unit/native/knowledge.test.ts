@@ -1,25 +1,27 @@
 // listAreas, unplacedFiles, listConcepts and getConcept from the Rust addon (docs/RUST_MIGRATION.md,
-// "Step 1: the read side"): each answers exactly what its twin in src/knowledge answers on the same
-// graph.db and layer, through expectNativeParity. The graph is built by today's TypeScript indexer;
-// areas and concepts are written with the TypeScript API, then a second commit and rebuild marks
+// "Step 1: the read side"): each answers exactly what its twin in the deleted src/knowledge answered on
+// the same graph.db and layer, frozen in tests/fixtures/expected/unit/native/knowledge.json
+// (tests/lib/frozen.ts, ids, commits and times named by stable-answer.ts). The graph is built and its
+// areas and concepts written through the package's exports, then a second commit and rebuild marks
 // some broken or for review. Each test also asserts the case it claims is in the answer, so no
 // parity passes on an empty list. Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { BASE_LAYER, openGraphDb } from "../../../src/database/db.ts";
-import { type Area, type Concept, getConcept, listAreas, listConcepts, TESTS_AREA, unplacedFiles, upsertArea, upsertConcept } from "../../../src/knowledge/index.ts";
+import { type Area, BASE_LAYER, type Concept, openGraphDb, TESTS_AREA, upsertArea, upsertConcept } from "../../../src/index.ts";
 import { getConceptNative, listAreasNative, listConceptsNative, unplacedFilesNative } from "../../../src/native/index.ts";
 import { git } from "../../lib/git.ts";
 import { graphDbPath, indexProject, openProjectStore, writeSetting } from "../../lib/workspace.ts";
 import type { Actor, Store } from "../../lib/workspace.ts";
-import { ensureNativeAddon, expectNativeParity } from "./parity.ts";
+import { ensureNativeAddon } from "./parity.ts";
+import { stableFrozen } from "./stable-answer.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(60_000);
 
 const HUMAN: Actor = { kind: "human" };
+const same = stableFrozen(import.meta.path);
 const PLANNER: Actor = { kind: "agent", role: "planner", host: "host-a" };
 const lines = (...l: string[]) => [...l, ""].join("\n");
 /** Files no area holds, more than the smaller limits list. */
@@ -99,6 +101,8 @@ beforeAll(async () => {
   await indexProject(project, store, { rebuild: true });
 }, 600_000);
 
+/** The TypeScript twin's answer to `run` on the graph, read-only, while freezing. */
+
 afterAll(() => {
   store?.close();
   if (project) rmSync(project, { recursive: true, force: true });
@@ -106,12 +110,7 @@ afterAll(() => {
 
 describe("listAreasNative", () => {
   test("lists every area as listAreas does: nested, built in, broken, for review, with placements", () => {
-    const areas = expectNativeParity(
-      dbFile,
-      BASE_LAYER,
-      (file) => listAreasNative(file),
-      (db) => listAreas(db),
-    );
+    const areas = same("listAreas", listAreasNative(dbFile));
     const named = (name: string): Area => areas.find((a) => a.name === name)!;
     expect(named(TESTS_AREA)).toMatchObject({ builtin: true, parent: null });
     expect(named("core-tax").parent).toBe("core");
@@ -125,12 +124,7 @@ describe("listAreasNative", () => {
 
 describe("unplacedFilesNative", () => {
   const unplacedParity = (limit?: number) =>
-    expectNativeParity(
-      dbFile,
-      BASE_LAYER,
-      (file, layer) => unplacedFilesNative(file, layer, limit),
-      (db, layer) => unplacedFiles(db, layer, limit),
-    );
+    same(`unplacedFiles limit ${limit}`, unplacedFilesNative(dbFile, BASE_LAYER, limit));
 
   test("with no limit, lists the files in no area as unplacedFiles does, a placed file left out", () => {
     const unplaced = unplacedParity();
@@ -155,19 +149,10 @@ describe("unplacedFilesNative", () => {
 
 describe("listConceptsNative and getConceptNative", () => {
   const listParity = (query?: string): Concept[] =>
-    expectNativeParity(
-      dbFile,
-      BASE_LAYER,
-      (file) => listConceptsNative(file, query),
-      (db) => listConcepts(db, query),
-    );
-  const getParity = (idOrName: string): Concept | null =>
-    expectNativeParity(
-      dbFile,
-      BASE_LAYER,
-      (file) => getConceptNative(file, idOrName),
-      (db) => getConcept(db, idOrName),
-    );
+    same(`listConcepts ${JSON.stringify(query ?? null)}`, listConceptsNative(dbFile, query));
+  /** `idOrName` is named in the case by `label`, as an id changes from run to run. */
+  const getParity = (idOrName: string, label = idOrName): Concept | null =>
+    same(`getConcept ${label}`, getConceptNative(dbFile, idOrName));
 
   test("lists every concept, broken ones first, with anchors stale, missing and fine", () => {
     const concepts = listParity();
@@ -191,7 +176,7 @@ describe("listConceptsNative and getConceptNative", () => {
   test("reads one concept by name and by id, and null for a missing one", () => {
     const byName = getParity("taxing");
     expect(byName?.name).toBe("taxing");
-    const byId = getParity(byName!.id);
+    const byId = getParity(byName!.id, "by the id of taxing");
     expect(byId?.name).toBe("taxing");
     expect(getParity("no such concept")).toBeNull();
   });

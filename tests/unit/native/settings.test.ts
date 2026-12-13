@@ -1,34 +1,30 @@
-// The parity of the Rust build's settings formats with the TypeScript modules (docs/RUST_MIGRATION.md,
-// "Step 2: the build, by name"): for each format, the extraction `extractSettingsNative` gives a file
-// equals the one `extractFile` gives the same file, in value and in JSON text, on the cases of
-// settings-keys.test.ts, settings-reads.test.ts and settings-coverage.test.ts and on every settings
-// file of this repo.
+// The parity of the Rust build's settings formats with the deleted TypeScript modules
+// (docs/RUST_MIGRATION.md, "Step 2: the build, by name"): for each format, the extraction
+// `extractSettingsNative` gives a file equals, in value and in JSON text, the one `extractFile` gave
+// the same file, frozen in tests/fixtures/expected/unit/native/settings.json before the TypeScript was
+// deleted (tests/lib/frozen.ts). The cases: those of settings-keys.test.ts, settings-reads.test.ts
+// and settings-coverage.test.ts, and the settings files of this repo at the delete, saved in
+// tests/fixtures/extraction/repo-settings.json, whose answers are frozen as digests.
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import path from "node:path";
-import { languageOf } from "../../../src/extract.ts";
-import { NODE_LABELS } from "../../../src/languages/contract.ts";
-import { GitAttributes } from "../../../src/linguist/index.ts";
-import { loadParsers, type Parsers } from "../../../src/loader.ts";
+import { NODE_LABELS } from "../../../src/index.ts";
 import { extractSettingsNative } from "../../../src/native/index.ts";
-import { ensureNativeAddon, expectSameAnswer, lines, ROOT, typeScriptExtraction } from "./parity.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
+import { corpus, digestOf, ensureNativeAddon, lines } from "./parity.ts";
 
 setDefaultTimeout(120_000);
 
+const frozen = frozenAnswers(import.meta.path);
+
 const FORMATS = ["dotenv", "ini", "json", "toml", "yaml"];
 
-let parsers: Parsers;
-beforeAll(async () => {
+beforeAll(() => {
   ensureNativeAddon();
-  parsers = await loadParsers(["dotenv", "json", "yaml", "toml"]);
 });
 
-/** Asserts the Rust extraction of the file equals the TypeScript one, and returns the names of its setting nodes. */
-function expectParity(language: string, file: string, text: string): string[] {
-  const extraction = expectSameAnswer(extractSettingsNative(language, file, text), typeScriptExtraction(parsers, language, file, text));
-  return extraction.symbols.filter((s) => s.kind === NODE_LABELS.setting).map((s) => s.qualified_name);
-}
+type Extraction = ReturnType<typeof extractSettingsNative>;
+
+/** The names of an extraction's setting nodes. */
+const settingNames = (extraction: Extraction): string[] => extraction.symbols.filter((s) => s.kind === NODE_LABELS.setting).map((s) => s.qualified_name);
 
 type Case = { name: string; file: string; text: string; keys: string[] };
 
@@ -331,7 +327,7 @@ for (const format of FORMATS) {
   describe(`${format}: extractSettingsNative equals extractFile`, () => {
     for (const c of CASES[format]!) {
       test(c.name, () => {
-        const keys = expectParity(format, c.file, c.text);
+        const keys = settingNames(frozen.expect(`${format}: ${c.name}`, extractSettingsNative(format, c.file, c.text)));
         if (c.keys.length === 0) expect(keys).toEqual([]);
         else expect(keys).toEqual(expect.arrayContaining(c.keys));
       });
@@ -339,24 +335,18 @@ for (const format of FORMATS) {
   });
 }
 
-describe("every settings file of this repo", () => {
-  const tracked = spawnSync("git", ["ls-files", "-z"], { cwd: ROOT, encoding: "utf8" }).stdout.split("\0").filter((f) => f !== "");
-  const attributes = new GitAttributes(new Map([[".gitattributes", readFileSync(path.join(ROOT, ".gitattributes"), "utf8")]]));
-  const read = (file: string): string => readFileSync(path.join(ROOT, file), "utf8");
-  const settingsFiles = tracked.flatMap((file) => {
-    const language = languageOf(file, () => read(file), attributes.of(file));
-    return language !== null && FORMATS.includes(language) ? [{ file, language }] : [];
-  });
+describe("the settings files of this repo at the delete", () => {
+  const files = corpus<{ file: string; language: string; text: string }[]>("repo-settings");
 
-  test("holds a file of each format but dotenv and ini, which the repo has none of", () => {
-    expect(settingsFiles.map((f) => f.file)).toEqual(expect.arrayContaining(["package.json", "tsconfig.json", ".github/workflows/ci.yml", "rust/Cargo.toml"]));
+  test("hold a file of each format but dotenv and ini, which the repo had none of", () => {
+    expect(files.map((f) => f.file)).toEqual(expect.arrayContaining(["package.json", "tsconfig.json", ".github/workflows/ci.yml", "rust/Cargo.toml"]));
   });
 
   test("each one's Rust extraction equals its TypeScript extraction", () => {
-    for (const { file, language } of settingsFiles) {
-      const keys = expectParity(language, file, read(file));
-      if (file === "package.json") expect(keys).toEqual(expect.arrayContaining(["name", "scripts", "scripts.test:rust"]));
-    }
+    const digests = Object.fromEntries(files.map(({ file, language, text }) => [file, digestOf(extractSettingsNative(language, file, text))]));
+    frozen.expect("the repo's settings files", digests);
+    const packageJson = files.find((f) => f.file === "package.json")!;
+    expect(settingNames(extractSettingsNative(packageJson.language, packageJson.file, packageJson.text))).toEqual(expect.arrayContaining(["name", "scripts", "scripts.test:rust"]));
   });
 });
 

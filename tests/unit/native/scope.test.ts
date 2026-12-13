@@ -1,27 +1,30 @@
 // scope from the Rust addon (docs/RUST_MIGRATION.md, "Step 1: the read side"): each scope answers
-// exactly what scope in src/lookups.ts answers on the same graph.db and layer, through
-// expectNativeParity, the TypeScript filter built by areaFilter and symbolAreaFilter as src/mcp/tools.ts
-// builds it. The graph is built by today's TypeScript indexer; areas and concepts are written with the
-// TypeScript API. Each test also asserts the case it claims is in the answer, so no parity passes on
+// exactly what scope in the deleted src/lookups.ts answered on the same graph.db and layer, its filter
+// built as the deleted src/mcp/tools.ts built it; those answers are frozen in
+// tests/fixtures/expected/unit/native/scope.json (tests/lib/frozen.ts). Areas and concepts are written
+// with the package's API. Each test also asserts the case it claims is in the answer, so no parity passes on
 // an empty scope. Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { Database } from "bun:sqlite";
-import { BASE_LAYER, openGraphDb } from "../../../src/database/db.ts";
-import { areaFilter, symbolAreaFilter, upsertArea, upsertConcept } from "../../../src/knowledge/index.ts";
-import { type AreaFilters, scope, type ScopeFile, type ScopeResult, TABLE_DEFINERS_MAX } from "../../../src/lookups.ts";
-import { type AreaOptions, type ScopeOptions, scopeNative } from "../../../src/native/index.ts";
+import { BASE_LAYER, openGraphDb, type ScopeResult, upsertArea, upsertConcept } from "../../../src/index.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
+import { type ScopeOptions, scopeNative } from "../../../src/native/index.ts";
 import { git } from "../../lib/git.ts";
 import { graphDbPath, indexProject, openProjectStore, writeSetting } from "../../lib/workspace.ts";
 import type { Actor, Store } from "../../lib/workspace.ts";
-import { ensureNativeAddon, expectNativeParity } from "./parity.ts";
+import { ensureNativeAddon } from "./parity.ts";
+
+type ScopeFile = ScopeResult["files"][number];
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(60_000);
 
 const HUMAN: Actor = { kind: "human" };
+const frozen = frozenAnswers(import.meta.path);
+/** The most defining files a table brings into a scope (TABLE_DEFINERS_MAX of the deleted src/lookups.ts). */
+const TABLE_DEFINERS_MAX = 5;
 const PLANNER: Actor = { kind: "agent", role: "planner", host: "host-a" };
 const lines = (...l: string[]) => [...l, ""].join("\n");
 const pad = (i: number) => String(i).padStart(2, "0");
@@ -96,22 +99,10 @@ afterAll(() => {
   if (project) rmSync(project, { recursive: true, force: true });
 });
 
-/** The filter of `areas` as src/mcp/tools.ts builds it: null unless both halves are asked. */
-function filterOf(db: Database, layer: string, areas: AreaOptions): AreaFilters | null {
-  const path = areaFilter(db, layer, areas);
-  const symbol = symbolAreaFilter(db, layer, areas);
-  return path === null || symbol === null ? null : { path, symbol };
-}
-
-/** Asserts scopeNative deep-equals scope for `options`, with the filter of its areas, and returns the scope. */
+/** Asserts scopeNative answers what scope answered for `options`, with the filter of its areas, and returns the scope. */
 function scopeParity(options: Partial<ScopeOptions>): ScopeResult {
   const { objective = "", anchors = [], k, area, skip } = options;
-  return expectNativeParity(
-    dbFile,
-    BASE_LAYER,
-    (file, layer) => scopeNative(file, layer, { objective, anchors, k, area, skip }),
-    (db, layer) => scope(db, layer, { objective, anchors, k, filter: filterOf(db, layer, { area, skip }) }),
-  );
+  return frozen.expect(`scope ${JSON.stringify(options)}`, scopeNative(dbFile, BASE_LAYER, { objective, anchors, k, area, skip }));
 }
 
 const all = (result: ScopeResult): ScopeFile[] => [...result.files, ...result.tests];

@@ -1,27 +1,29 @@
 // lookupSymbol and symbolCard from the Rust addon (docs/RUST_MIGRATION.md, "Step 1: the read side"):
-// each lookup answers exactly what lookupSymbol in src/lookups.ts answers on the same graph.db and
-// layer, through expectNativeParity. The graph is built by today's TypeScript indexer with type-based
-// resolution, so calls carry states and reasons and member calls get may edges; areas and concepts
-// are written with the TypeScript API. Each test also asserts the case it claims is in the answer,
+// each lookup answers exactly what lookupSymbol in the deleted src/lookups.ts answered on the same
+// graph.db and layer, frozen in tests/fixtures/expected/unit/native/lookup-symbol.json
+// (tests/lib/frozen.ts). The graph is built with type-based resolution, so calls carry states and
+// reasons and member calls get may edges; areas and concepts are written with the package's API. Each test also asserts the case it claims is in the answer,
 // so no parity passes on an empty list. Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { BASE_LAYER, openGraphDb } from "../../../src/database/db.ts";
-import { TESTS_AREA, upsertArea, upsertConcept } from "../../../src/knowledge/index.ts";
-import { CARD_LIST_MAX, lookupSymbol, type SymbolCard } from "../../../src/lookups.ts";
+import { BASE_LAYER, openGraphDb, type SymbolCard, TESTS_AREA, upsertArea, upsertConcept } from "../../../src/index.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
 import { lookupSymbolNative, type SymbolLookup } from "../../../src/native/index.ts";
 import { git } from "../../lib/git.ts";
 import { installPinnedTools } from "../../lib/pinned-tools.ts";
 import { graphDbPath, indexProject, openProjectStore, writeSetting } from "../../lib/workspace.ts";
 import type { Actor, Store } from "../../lib/workspace.ts";
-import { ensureNativeAddon, expectNativeParity } from "./parity.ts";
+import { ensureNativeAddon } from "./parity.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(60_000);
 
 const HUMAN: Actor = { kind: "human" };
+const frozen = frozenAnswers(import.meta.path);
+/** The most rows a card lists (CARD_LIST_MAX of the deleted src/lookups.ts). */
+const CARD_LIST_MAX = 50;
 const PLANNER: Actor = { kind: "agent", role: "planner", host: "host-a" };
 const lines = (...l: string[]) => [...l, ""].join("\n");
 const pad = (i: number) => String(i).padStart(2, "0");
@@ -166,14 +168,9 @@ afterAll(() => {
   if (project) rmSync(project, { recursive: true, force: true });
 });
 
-/** Asserts lookupSymbolNative deep-equals lookupSymbol for `name` and `file`, and returns the answer. */
+/** Asserts lookupSymbolNative answers what lookupSymbol answered for `name` and `file`, and returns the answer. */
 function lookupParity(name: string, file?: string): SymbolLookup {
-  return expectNativeParity(
-    dbFile,
-    BASE_LAYER,
-    (graph, layer) => lookupSymbolNative(graph, layer, name, file),
-    (db, layer) => lookupSymbol(db, layer, name, file),
-  );
+  return frozen.expect(`lookupSymbol ${JSON.stringify([name, file ?? null])}`, lookupSymbolNative(dbFile, BASE_LAYER, name, file));
 }
 
 /** The one card of a lookup in parity. */

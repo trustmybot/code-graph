@@ -1,0 +1,15 @@
+[
+ "package geo;\n\npublic interface Shape {\n  double area();\n}\n",
+ "package geo;\n\npublic class Circle implements Shape {\n  public double area() { return 3.0; }\n}\n",
+ "package geo;\n\npublic class Square implements Shape {\n  public double area() { return 4.0; }\n}\n",
+ "package geo;\n\nimport java.io.InputStream;\n\npublic class Src extends InputStream {\n  public int read() { return -1; }\n}\n",
+ "package geo;\n\npublic class Base {\n  public Base() {}\n  public void step() {}\n  public static void util() {}\n  private void hidden() {}\n  public final void fixed() {}\n  public void run() {\n    step();\n    util();\n    hidden();\n    fixed();\n    new Base();\n  }\n}\n",
+ "package geo;\n\npublic class Mid extends Base {\n  public Mid() { super(); }\n  public void step() { super.step(); }\n}\n",
+ "package geo;\n\npublic class Plain extends Base {}\n",
+ "package geo;\n\npublic class Leaf extends Plain {\n  public void step() {}\n}\n",
+ "package geo;\n\npublic class Deep extends Mid {\n  public void step() {}\n}\n",
+ "package geo;\n\npublic interface Box<T> {\n  void put(T t);\n}\n",
+ "package geo;\n\npublic class IntBox implements Box<Integer> {\n  public void put(Integer i) {}\n}\n",
+ "package geo;\n\npublic enum Mood {\n  HAPPY {\n    String hi() { return \"yay\"; }\n  },\n  SAD;\n\n  String hi() { return \"hm\"; }\n}\n",
+ "package geo;\n\nimport java.io.IOException;\nimport java.io.InputStream;\n\npublic class Use {\n  double total(Shape s) {\n    return s.area();\n  }\n  int first(InputStream in) throws IOException {\n    return in.read();\n  }\n  void walk(Mid m, Leaf l) {\n    m.step();\n    l.step();\n  }\n  void put(Box<Integer> b) {\n    b.put(1);\n  }\n  String feel(Mood m) {\n    return m.hi();\n  }\n  double circle(Circle c) {\n    return c.area();\n  }\n  Runnable later() {\n    return new Runnable() {\n      public void run() { total(new Circle()); }\n    };\n  }\n}\n"
+]

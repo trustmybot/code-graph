@@ -1,25 +1,25 @@
 // The knowledge re-check a build runs after writing a commit, from the Rust addon (docs/RUST_MIGRATION.md,
-// "Step 2: the build, by name"): recheckAreas, recheckConcepts and testFilesOf of src/knowledge, callsOf
-// of src/build.ts and countsOf of src/lookups.ts. Each graph is built by today's TypeScript build; the
-// re-check runs on two copies of it, the TypeScript one on one and the Rust one on the other, and the
-// rows of the area, placement and concept tables must then be the same, compared as JSON text. The
-// marks are cleared on the copies first, so each re-check writes every one of them. Each test also
+// "Step 2: the build, by name"): recheckAreas, recheckConcepts and testFilesOf of the deleted src/knowledge,
+// callsOf of the deleted src/build.ts and countsOf of the deleted src/lookups.ts. Each graph is built through
+// the package's exports; the Rust re-check runs on a copy of it, and the rows of the area, placement and
+// concept tables must then be the rows the TypeScript re-check left on a copy of the same graph, frozen in
+// tests/fixtures/expected/unit/native/knowledge-recheck.json (tests/lib/frozen.ts, ids, commits and times
+// named by stable-answer.ts). The marks are cleared on the copies first, so each re-check writes every one
+// of them. This repo's own graph is built at OWN_COMMIT, the last commit with the TypeScript, so its answers
+// stay the frozen ones; those tests are skipped in a clone without that commit. Each test also
 // asserts the case it is there for, so no parity passes on an empty table. Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer, callsOf } from "../../../src/build.ts";
-import { BASE_LAYER, graphDbPath, openGraphDb } from "../../../src/database/db.ts";
-import { anchorsOf, recheckAreas, recheckConcepts, slugify, TESTS_AREA, testFilesOf, upsertArea, upsertConcept } from "../../../src/knowledge/index.ts";
-import { countsOf } from "../../../src/lookups.ts";
+import { BASE_LAYER, buildLayer, type CallState, graphDbPath, openGraphDb, TESTS_AREA, upsertArea, upsertConcept } from "../../../src/index.ts";
 import { nativeAddonPath } from "../../../src/native/index.ts";
-import type { CallState } from "../../../src/resolve.ts";
 import { git } from "../../lib/git.ts";
 import type { Actor } from "../../lib/workspace.ts";
-import { ensureNativeAddon, expectSameAnswer, ROOT, trackedFiles } from "./parity.ts";
+import { ensureNativeAddon, ROOT } from "./parity.ts";
+import { stableFrozen } from "./stable-answer.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(120_000);
@@ -37,6 +37,12 @@ type RecheckAddon = {
 const addon = (): RecheckAddon => createRequire(import.meta.url)(nativeAddonPath()) as RecheckAddon;
 
 const PLANNER: Actor = { kind: "agent", role: "planner", host: "host-a" };
+const same = stableFrozen(import.meta.path);
+
+/** The last commit of this repo with the TypeScript the answers were frozen from: its own graph is built there. */
+const OWN_COMMIT = "fcc6f0f83269329e546b99bcd08bf0abe40135ec";
+/** Whether this clone has OWN_COMMIT, which a shallow clone may not. */
+const HAS_OWN_COMMIT = Bun.spawnSync(["git", "cat-file", "-e", `${OWN_COMMIT}^{commit}`], { cwd: ROOT }).exitCode === 0;
 const lines = (...l: string[]) => [...l, ""].join("\n");
 
 let scratch: string;
@@ -65,7 +71,8 @@ let copies = 0;
 /** A copy of the graph at `dbFile`, with `change` run on it; with `clear`, every mark a re-check writes is cleared first. */
 function copyOf(dbFile: string, options: { clear?: boolean; change?: (db: Database) => void } = {}): string {
   const copy = path.join(scratch, `graph-${++copies}.db`);
-  const source = new Database(dbFile, { readonly: true });
+  // Not read-only: the Rust build leaves the graph in WAL mode without a -shm file, which a read-only connection cannot open.
+  const source = new Database(dbFile);
   try {
     source.run("VACUUM INTO ?", [copy]);
   } finally {
@@ -127,50 +134,28 @@ function tablesOf(file: string): string {
 
 type Tables = { areas: Record<string, unknown>[]; placements: Record<string, unknown>[]; concepts: Record<string, unknown>[]; anchors: Record<string, unknown>[] };
 
+
 /**
- * Runs the TypeScript re-check on one copy of the graph and the Rust one on another, as the build runs
- * them (concepts, then areas) or one of them alone, and asserts both leave the same rows; returns them.
+ * Runs the Rust re-check on a copy of the graph, as the build runs it (concepts, then areas) or one of
+ * them alone, and asserts it leaves the rows the TypeScript one left, case `name`; returns them.
  */
 function expectSameRecheck(
+  name: string,
   dbFile: string,
   at: { dir: string; commit: string },
   options: { only?: "areas" | "concepts"; program?: string; clear?: boolean; change?: (db: Database) => void } = {},
 ): Tables {
-  const typeScript = copyOf(dbFile, options);
   const native = copyOf(dbFile, options);
-  expect(tablesOf(native)).toBe(tablesOf(typeScript));
-  onCopy(typeScript, (db) => {
-    if (options.only !== "areas") recheckConcepts(db, { repoDir: at.dir, commit: at.commit });
-    if (options.only !== "concepts") recheckAreas(db, at.commit, options.program);
-  });
   if (options.only !== "areas") addon().recheckConcepts(native, at.dir, at.commit);
   if (options.only !== "concepts") addon().recheckAreas(native, at.commit, options.program);
-  const rows = tablesOf(typeScript);
-  expect(tablesOf(native)).toBe(rows);
-  return JSON.parse(rows) as Tables;
+  return same(name, JSON.parse(tablesOf(native)) as Tables);
 }
 
-const testFilesParity = (dbFile: string, paths: string[]): string[] => {
-  const db = new Database(dbFile, { readonly: true });
-  let expected: string[];
-  try {
-    expected = [...testFilesOf(db, paths)];
-  } finally {
-    db.close();
-  }
-  return expectSameAnswer(addon().testFilesOf(dbFile, paths), expected);
-};
+const testFilesParity = (name: string, dbFile: string, paths: string[]): string[] =>
+  same(`testFilesOf ${name}`, addon().testFilesOf(dbFile, paths));
 
-const callsParity = (dbFile: string, layer: string) => {
-  const db = new Database(dbFile, { readonly: true });
-  let expected: ReturnType<typeof callsOf>;
-  try {
-    expected = callsOf(db, layer);
-  } finally {
-    db.close();
-  }
-  return expectSameAnswer(JSON.parse(addon().callsOf(dbFile, layer)) as ReturnType<typeof callsOf>, expected);
-};
+const callsParity = (name: string, dbFile: string, layer: string): { resolved: number; external: number; unresolved: number } =>
+  same(`callsOf ${name}`, JSON.parse(addon().callsOf(dbFile, layer)));
 
 const area = (tables: Tables, name: string) => tables.areas.find((a) => a.name === name)!;
 const concept = (tables: Tables, name: string) => tables.concepts.find((c) => c.name === name)!;
@@ -245,10 +230,11 @@ beforeAll(async () => {
   }
   fixture = { dir, dbFile: graphDbPath(dir), commit: second };
 
-  // This repo, at its HEAD, in a shared clone so its graph is written outside the repo.
+  // This repo, at OWN_COMMIT, in a shared clone so its graph is written outside the repo.
+  if (!HAS_OWN_COMMIT) return;
   const clone = path.join(scratch, "own");
   git(scratch, "clone", "-q", "--shared", "--no-checkout", ROOT, clone);
-  const commit = git(ROOT, "rev-parse", "HEAD");
+  const commit = OWN_COMMIT;
   const ownDb = openGraphDb(clone);
   try {
     await buildLayer(ownDb, clone, commit, BASE_LAYER, { force: true });
@@ -275,7 +261,7 @@ afterAll(() => {
 
 describe("the re-check of a fixture repo's graph", () => {
   test("areas that match, match nothing, grew, place a symbol gone or hold placements alone are marked as recheckAreas marks them", () => {
-    const tables = expectSameRecheck(fixture.dbFile, fixture, { only: "areas" });
+    const tables = expectSameRecheck("fixture areas", fixture.dbFile, fixture, { only: "areas" });
     expect(area(tables, "core")).toMatchObject({ status: "ok", status_reason: null, file_count: 2 });
     expect(area(tables, "billing")).toMatchObject({ status: "broken", file_count: 0, status_reason: `matches no file at ${fixture.commit.slice(0, 12)}` });
     expect(area(tables, "core-tax")).toMatchObject({ status: "broken", status_reason: `places symbols gone: src/core/tax.ts#tax at ${fixture.commit.slice(0, 12)}` });
@@ -287,7 +273,7 @@ describe("the re-check of a fixture repo's graph", () => {
   });
 
   test("concepts whose anchors or design pages moved or vanished, non-ASCII headings among them, are marked as recheckConcepts marks them", () => {
-    const tables = expectSameRecheck(fixture.dbFile, fixture, { only: "concepts" });
+    const tables = expectSameRecheck("fixture concepts", fixture.dbFile, fixture, { only: "concepts" });
     const at = fixture.commit.slice(0, 12);
     expect(concept(tables, "pricing")).toMatchObject({ status: "broken", status_reason: `design page gone at ${at}: no heading #prices in README.md`, checked_at: "<now>" });
     expect(concept(tables, "accents")).toMatchObject({ status: "verified", status_reason: null, design_page: "README.md#été-naïf--日本語-titre" });
@@ -299,21 +285,21 @@ describe("the re-check of a fixture repo's graph", () => {
   });
 
   test("both, in the build's order, leave the same rows", () => {
-    const tables = expectSameRecheck(fixture.dbFile, fixture);
+    const tables = expectSameRecheck("fixture both", fixture.dbFile, fixture);
     expect(tables.concepts.filter((c) => c.status === "broken").length).toBe(4);
     expect(tables.areas.filter((a) => a.status === "broken").length).toBe(2);
   });
 
   test("a graph with no tests area gets it, written as the program named or code-graph", () => {
     const dropTests = (db: Database) => db.run("DELETE FROM areas WHERE name = ?", [TESTS_AREA]);
-    const named = expectSameRecheck(fixture.dbFile, fixture, { only: "areas", program: "tmb", change: dropTests });
+    const named = expectSameRecheck("fixture no tests area, tmb", fixture.dbFile, fixture, { only: "areas", program: "tmb", change: dropTests });
     expect(area(named, TESTS_AREA)).toMatchObject({ id: "<id>", builtin: 1, include: "[]", created_by: '"tmb"', updated_by: '"tmb"', created_at: "<now>", file_count: 1 });
-    const unnamed = expectSameRecheck(fixture.dbFile, fixture, { only: "areas", change: dropTests });
+    const unnamed = expectSameRecheck("fixture no tests area, code-graph", fixture.dbFile, fixture, { only: "areas", change: dropTests });
     expect(area(unnamed, TESTS_AREA)).toMatchObject({ id: "<id>", created_by: '"code-graph"' });
   });
 
   test("a re-check of marks already right changes nothing", () => {
-    const tables = expectSameRecheck(fixture.dbFile, fixture, { clear: false });
+    const tables = expectSameRecheck("fixture marks already right", fixture.dbFile, fixture, { clear: false });
     expect(tables.areas.length).toBe(6);
     expect(area(tables, "billing")).toMatchObject({ status: "broken" });
   });
@@ -348,35 +334,35 @@ describe("testFilesOf", () => {
 
   test("by the test rule alone, on a graph whose tests area has no patterns", () => {
     const file = copyOf(fixture.dbFile, { change: (db) => db.run("UPDATE areas SET include = '[]', exclude = '[]' WHERE name = ?", [TESTS_AREA]) });
-    const tests = testFilesParity(file, PATHS);
+    const tests = testFilesParity("by the rule", file, PATHS);
     expect(tests).toEqual(["tests/legacy/old.ts", "src/new.test.ts", "src/billing/invoice.test.ts", "__tests__/login.ts", "py/tests/test_tax.py", "py/shop/tax_test.py", "py/conftest.py", "rb/cart_spec.rb", "go/cart/cart_test.go", "lib\\tests\\win.ts", "./e2e/flow.ts"]);
-    expect(testFilesParity(file, [])).toEqual([]);
+    expect(testFilesParity("of no paths", file, [])).toEqual([]);
   });
 
   test("by the tests area's include and exclude patterns, globs of every kind", () => {
     const patterns = (include: string[], exclude: string[]) =>
       copyOf(fixture.dbFile, { change: (db) => db.run("UPDATE areas SET include = ?, exclude = ? WHERE name = ?", [JSON.stringify(include), JSON.stringify(exclude), TESTS_AREA]) });
-    const checks = testFilesParity(patterns(["src/checks"], ["tests/legacy"]), PATHS);
+    const checks = testFilesParity("include src/checks", patterns(["src/checks"], ["tests/legacy"]), PATHS);
     expect(checks).toContain("src/checks/smoke.ts");
     expect(checks).not.toContain("tests/legacy/old.ts");
-    const globs = testFilesParity(patterns(["src/**/*.ts", "./src/billing/"], ["src/billing-old", "**/*.test.ts"]), PATHS);
+    const globs = testFilesParity("globs", patterns(["src/**/*.ts", "./src/billing/"], ["src/billing-old", "**/*.test.ts"]), PATHS);
     expect(globs).toEqual(expect.arrayContaining(["src/a/b/c.ts", "src/c.ts", "src/billing/x/y.ts", "src/latest.ts"]));
     expect(globs).not.toContain("src/billing-old/y.ts");
     expect(globs).not.toContain("src/new.test.ts");
-    const questions = testFilesParity(patterns(["src/?.ts", "go/*/cart.go"], []), PATHS);
+    const questions = testFilesParity("question marks", patterns(["src/?.ts", "go/*/cart.go"], []), PATHS);
     expect(questions).toEqual(expect.arrayContaining(["src/c.ts", "go/cart/cart.go"]));
   });
 
   test("on a graph with no tests area, by the test rule", () => {
     const file = copyOf(fixture.dbFile, { change: (db) => db.run("DELETE FROM areas WHERE name = ?", [TESTS_AREA]) });
-    expect(testFilesParity(file, PATHS)).toContain("go/cart/cart_test.go");
+    expect(testFilesParity("no tests area", file, PATHS)).toContain("go/cart/cart_test.go");
   });
 
-  test("on every file of this repo's graph", () => {
-    const db = new Database(own.dbFile, { readonly: true });
+  test.skipIf(!HAS_OWN_COMMIT)("on every file of this repo's graph", () => {
+    const db = new Database(own.dbFile);
     const files = (db.query("SELECT path FROM files WHERE layer = ? ORDER BY path").all(BASE_LAYER) as { path: string }[]).map((r) => r.path);
     db.close();
-    const tests = testFilesParity(own.dbFile, files);
+    const tests = testFilesParity("this repo's files", own.dbFile, files);
     expect(tests).toContain("scripts/test-rust.ts");
     expect(tests).toContain("rust/knowledge/tests/recheck.rs");
     expect(tests.some((t) => t.startsWith("tests/fixtures/"))).toBe(false);
@@ -384,12 +370,16 @@ describe("testFilesOf", () => {
 });
 
 describe("callsOf and countsOf", () => {
-  test("callsOf counts the calls of a layer by state, on the fixture's graph and this repo's", () => {
-    expect(callsParity(fixture.dbFile, BASE_LAYER).resolved).toBeGreaterThan(0);
-    const calls = callsParity(own.dbFile, BASE_LAYER);
+  test("callsOf counts the calls of a layer by state, on the fixture's graph", () => {
+    expect(callsParity("fixture", fixture.dbFile, BASE_LAYER).resolved).toBeGreaterThan(0);
+    expect(callsParity("fixture, no such layer", fixture.dbFile, "no-such-layer")).toEqual({ resolved: 0, external: 0, unresolved: 0 });
+  });
+
+  test.skipIf(!HAS_OWN_COMMIT)("callsOf counts the calls of a layer by state, on this repo's graph", () => {
+    const calls = callsParity("this repo", own.dbFile, BASE_LAYER);
     expect(calls.resolved).toBeGreaterThan(0);
     expect(calls.unresolved + calls.external).toBeGreaterThan(0);
-    expect(callsParity(own.dbFile, "no-such-layer")).toEqual({ resolved: 0, external: 0, unresolved: 0 });
+    expect(callsParity("this repo, no such layer", own.dbFile, "no-such-layer")).toEqual({ resolved: 0, external: 0, unresolved: 0 });
   });
 
   test("countsOf takes each state's first row and counts a state with none as 0", () => {
@@ -404,7 +394,7 @@ describe("callsOf and countsOf", () => {
         { state: "external", n: 0 },
       ],
     ];
-    for (const rows of cases) expectSameAnswer(JSON.parse(addon().countsOf(JSON.stringify(rows))), countsOf(rows));
+    for (const [i, rows] of cases.entries()) same(`countsOf case ${i}`, JSON.parse(addon().countsOf(JSON.stringify(rows))));
     expect(JSON.parse(addon().countsOf(JSON.stringify(cases[2])))).toEqual({ resolved: 3, external: 0, unresolved: 2 });
   });
 });
@@ -412,28 +402,29 @@ describe("callsOf and countsOf", () => {
 describe("the anchors of markdown headings", () => {
   test("slugify and anchorsOf answer the links and design-page tests' cases and non-ASCII headings as the TypeScript does", () => {
     const headings = ["Build order", "The gate: what it checks?", "`tmb init` and [links](x.md)", "Pre-merge snake_case", "Été naïf — 日本語 <b>titre</b>", "  ΣΟΦΟΣ  ", "İstanbul", "emoji 🎉 ok", "![img](a.png) text"];
-    for (const heading of headings) expectSameAnswer(addon().slugify(heading), slugify(heading));
+    for (const heading of headings) same(`slugify ${heading}`, addon().slugify(heading));
     expect(addon().slugify("Été naïf — 日本語 <b>titre</b>")).toBe("été-naïf--日本語-titre");
     const texts = ["# Intro\n## Intro\n```\n# not a heading\n```\n", README_FIRST, README_SECOND, "~~~\n# hidden\n```\n# hidden too\n~~~~\n# shown #\r\n####### seven\n   ### three spaces\n    #### four spaces\n"];
-    for (const text of texts) expectSameAnswer(addon().anchorsOf(text), [...anchorsOf(text)]);
+    for (const [i, text] of texts.entries()) same(`anchorsOf text ${i}`, addon().anchorsOf(text));
     expect(addon().anchorsOf(texts[0]!)).toEqual(["intro", "intro-1"]);
   });
 
-  test("every markdown file of this repo has the same anchors", () => {
-    const files = trackedFiles(".md");
+  test.skipIf(!HAS_OWN_COMMIT)("every markdown file of this repo at OWN_COMMIT has the same anchors", () => {
+    const listed = Bun.spawnSync(["git", "ls-tree", "-r", "-z", "--name-only", OWN_COMMIT], { cwd: ROOT });
+    const files = listed.stdout.toString().split("\0").filter((file) => file.endsWith(".md"));
     expect(files.length).toBeGreaterThan(10);
     let anchors = 0;
     for (const file of files) {
-      const text = readFileSync(path.join(ROOT, file), "utf8");
-      anchors += expectSameAnswer(addon().anchorsOf(text), [...anchorsOf(text)]).length;
+      const text = Bun.spawnSync(["git", "show", `${OWN_COMMIT}:${file}`], { cwd: ROOT }).stdout.toString();
+      anchors += same(`anchorsOf ${file}`, addon().anchorsOf(text)).length;
     }
     expect(anchors).toBeGreaterThan(100);
   });
 });
 
 describe("this repo's own graph", () => {
-  test("the re-check leaves the same rows, an area and a concept marked broken among them", () => {
-    const tables = expectSameRecheck(own.dbFile, own);
+  test.skipIf(!HAS_OWN_COMMIT)("the re-check leaves the same rows, an area and a concept marked broken among them", () => {
+    const tables = expectSameRecheck("this repo", own.dbFile, own);
     const at = own.commit.slice(0, 12);
     expect(area(tables, "knowledge")).toMatchObject({ status: "broken", status_reason: `places symbols gone: src/build.ts#callsOfGone at ${at}` });
     expect(area(tables, "rust-knowledge")).toMatchObject({ status: "ok" });

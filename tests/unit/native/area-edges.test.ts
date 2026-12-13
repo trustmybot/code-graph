@@ -1,26 +1,25 @@
 // areaEdges from the Rust addon (docs/RUST_MIGRATION.md, "Step 1: the read side"): each answer is
-// exactly what areaEdges in src/audits/area-edges.ts answers on the same graph.db and layer, through
-// expectNativeParity, on every option code_graph_edges takes: from, to, kind, limit and offset, and
-// each refusal. The graph is built by today's TypeScript indexer, areas written with the TypeScript
-// API. Each test also asserts the case it claims is in the answer, so no parity passes on an empty
+// exactly what areaEdges in the deleted src/audits/area-edges.ts answered on the same graph.db and layer,
+// frozen in tests/fixtures/expected/unit/native/area-edges.json (tests/lib/frozen.ts), on every option
+// code_graph_edges takes: from, to, kind, limit and offset, and each refusal. The graph is built and its
+// areas written through the package's exports. Each test also asserts the case it claims is in the answer, so no parity passes on an empty
 // list. Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { Actor } from "../../../src/actor.ts";
-import { AREA_EDGE_SAMPLES, type AreaEdges, areaEdges, type AreaEdgesOptions, AREA_EDGES_LIMIT_MAX } from "../../../src/audits/area-edges.ts";
-import { runCli } from "../../../src/cli/run.ts";
-import { BASE_LAYER, graphDbPath, openGraphDb } from "../../../src/database/db.ts";
-import { upsertArea } from "../../../src/knowledge/index.ts";
+import { type Actor, AREA_EDGE_SAMPLES, type AreaEdges, type AreaEdgesOptions, AREA_EDGES_LIMIT_MAX, BASE_LAYER, openGraphDb, upsertArea } from "../../../src/index.ts";
 import { areaEdgesNative } from "../../../src/native/index.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
 import { gitRepo } from "../../lib/project.ts";
-import { ensureNativeAddon, expectNativeParity } from "./parity.ts";
+import { indexNameBased } from "./name-based-graph.ts";
+import { ensureNativeAddon } from "./parity.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(60_000);
 
 const HUMAN: Actor = { kind: "human" };
+const frozen = frozenAnswers(import.meta.path);
 const lines = (...l: string[]) => [...l, ""].join("\n");
 /** More calls from one file into another than a pair lists as samples. */
 const SAVES = Array.from({ length: AREA_EDGE_SAMPLES + 2 }, (_, i) => `  save(${i});`);
@@ -65,10 +64,7 @@ beforeAll(async () => {
   scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-native-area-edges-")));
   repo = path.join(scratch, "repo");
   const commit = gitRepo(repo, FILES);
-  const err: string[] = [];
-  expect(await runCli(["index", "--strategy", "name-based"], { out: () => {}, err: (t) => err.push(t), cwd: repo })).toBe(0);
-  expect(err.join("\n")).toBe("");
-  dbFile = graphDbPath(repo);
+  dbFile = await indexNameBased(repo, commit);
   const db = openGraphDb(repo);
   try {
     for (const [name, include] of [
@@ -91,14 +87,11 @@ afterAll(() => {
   if (scratch) rmSync(scratch, { recursive: true, force: true });
 });
 
-/** Asserts areaEdgesNative deep-equals areaEdges for `options`, and returns the answer. */
+/** The TypeScript twin's answer to `run` on the graph, read-only, while freezing. */
+
+/** Asserts areaEdgesNative answers for `options` what areaEdges answered, and returns the answer. */
 function edgesParity(options?: AreaEdgesOptions): AreaEdges {
-  return expectNativeParity(
-    dbFile,
-    BASE_LAYER,
-    (graph, layer) => areaEdgesNative(graph, layer, options),
-    (db, layer) => areaEdges(db, layer, options),
-  );
+  return frozen.expect(`areaEdges ${JSON.stringify(options ?? null)}`, areaEdgesNative(dbFile, BASE_LAYER, options));
 }
 
 function pairsOf(options: AreaEdgesOptions): Extract<AreaEdges, { view: "pairs" }> {
@@ -113,7 +106,7 @@ function rowsOf(options: AreaEdgesOptions): Extract<AreaEdges, { view: "from" | 
   return answer;
 }
 
-/** The message `run` throws, or none: a refusal compared through expectNativeParity. */
+/** The message `run` throws, or none: a refusal compared with the frozen one. */
 function refusal(run: () => unknown): string | null {
   try {
     run();
@@ -124,11 +117,9 @@ function refusal(run: () => unknown): string | null {
 }
 
 function refusalParity(options: AreaEdgesOptions): string | null {
-  return expectNativeParity(
-    dbFile,
-    BASE_LAYER,
-    (graph, layer) => refusal(() => areaEdgesNative(graph, layer, options)),
-    (db, layer) => refusal(() => areaEdges(db, layer, options)),
+  return frozen.expect(
+    `refusal ${JSON.stringify(options)}`,
+    refusal(() => areaEdgesNative(dbFile, BASE_LAYER, options)),
   );
 }
 

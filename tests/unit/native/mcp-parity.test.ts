@@ -1,16 +1,19 @@
 // The standalone code-graph binary's MCP server (docs/RUST_MIGRATION.md, "Step 1: the read side"):
-// started over stdio beside `bun src/cli/main.ts mcp` on the same graph, it answers `initialize`,
-// `tools/list` and a `tools/call` of every tool, each refusal and each listing rule with exactly the
-// TypeScript server's JSON text. Each case also asserts that the TypeScript answer shows what the case
-// names, so no parity passes on a branch the fixture never reaches.
+// started over stdio on a graph, it answers `initialize`, `tools/list` and a `tools/call` of every
+// tool, each refusal and each listing rule with exactly the JSON text the deleted TypeScript server
+// (`bun src/cli/main.ts mcp`) wrote on the same graph. Those lines are frozen in
+// tests/fixtures/expected/unit/native/mcp-parity.json (tests/lib/frozen.ts), with each repo's path,
+// commit and build time set to placeholders (frozen-repos.ts). Each case also asserts that the answer
+// shows what the case names, so no case passes on a branch the fixture never reaches.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Subprocess } from "bun";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { TOOLS, toolDescription } from "../../../src/mcp/tools.ts";
-import type { ToolName } from "../../../src/mcp/tools.ts";
-import { ensureCliBinary, makeRepos, TS_MAIN } from "./cli-binary.ts";
+import { toolsNative } from "../../../src/native/index.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
+import { ensureCliBinary, makeRepos } from "./cli-binary.ts";
 import type { Repos } from "./cli-binary.ts";
+import { neutral } from "./frozen-repos.ts";
 import { CALLS, type RepoName } from "./mcp-calls.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
@@ -66,38 +69,44 @@ class Server {
   }
 }
 
-/** The TypeScript server and the binary's, both serving one repo. */
-type Pair = { ts: Server; rust: Server };
+/** The binary's server serving one repo. */
+type Pair = { rust: Server };
 
 let binary: string;
 let repos: Repos;
 const pairs = new Map<RepoName, Pair>();
+const frozen = frozenAnswers(import.meta.path);
+/** How many times each request was sent, so a request sent again is its own case. */
+const sent = new Map<string, number>();
 
 beforeAll(async () => {
   binary = ensureCliBinary();
   repos = await makeRepos();
   for (const name of ["shop", "plain", "bare", "behind"] as const) {
     const cwd = repos[name];
-    const pair = { ts: Server.start(["bun", TS_MAIN, "mcp"], cwd), rust: Server.start([binary, "mcp"], cwd) };
+    const pair: Pair = { rust: Server.start([binary, "mcp"], cwd) };
     pairs.set(name, pair);
-    for (const server of [pair.ts, pair.rust]) await server.request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "parity", version: "0.0.0" } });
+    await pair.rust.request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "parity", version: "0.0.0" } });
   }
 }, 600_000);
 
 afterAll(async () => {
-  for (const pair of pairs.values()) await Promise.all([pair.ts.stop(), pair.rust.stop()]);
+  for (const pair of pairs.values()) await pair.rust.stop();
   repos?.remove();
 });
 
-/** Sends the request to both servers of the repo, asserts the two answers are the same text, and returns it. */
+/** Sends the request to the repo's server, asserts its answer is the TypeScript server's line, frozen, and returns it. */
 async function same(repo: RepoName, method: string, params?: unknown): Promise<string> {
   const pair = pairs.get(repo)!;
-  const [expected, actual] = await Promise.all([pair.ts.request(method, params), pair.rust.request(method, params)]);
-  expect(actual).toBe(expected);
-  return expected;
+  const request = `${repo}: ${method} ${JSON.stringify(params ?? null)}`;
+  const times = (sent.get(request) ?? 0) + 1;
+  sent.set(request, times);
+  const actual = await pair.rust.request(method, params);
+  frozen.expect(times === 1 ? request : `${request} (${times})`, neutral(actual, repos));
+  return actual;
 }
 
-describe("the binary's MCP server answers the protocol as the TypeScript server", () => {
+describe("the binary's MCP server answers the protocol as the TypeScript server did", () => {
   test("initialize, for a version both speak and for one neither does", async () => {
     expect(await same("bare", "initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "c", version: "1" } })).toContain('"protocolVersion":"2025-03-26"');
     expect(await same("bare", "initialize", { protocolVersion: "1999-01-01", capabilities: {}, clientInfo: { name: "c", version: "1" } })).toContain('"serverInfo":{"name":"code-graph","version":"0.1.0"}');
@@ -107,10 +116,8 @@ describe("the binary's MCP server answers the protocol as the TypeScript server"
     expect(await same("bare", "ping")).toContain('"result":{}');
     expect(await same("bare", "resources/list")).toContain("Method not found");
     const pair = pairs.get("bare")!;
-    for (const server of [pair.ts, pair.rust]) {
-      server.send("this is not json");
-      server.send(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }));
-    }
+    pair.rust.send("this is not json");
+    pair.rust.send(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }));
     // Neither answers the two lines: the next answer is the ping's.
     expect(await same("bare", "ping")).toContain('"result":{}');
   });
@@ -122,10 +129,10 @@ describe("the binary's MCP server answers the protocol as the TypeScript server"
   });
 });
 
-describe("the binary lists the tools as the TypeScript server", () => {
+describe("the binary lists the tools as the TypeScript server did", () => {
   const listed = (text: string): string[] => (JSON.parse(text) as { result: { tools: { name: string }[] } }).result.tools.map((tool) => tool.name);
   test("a graph with areas and concepts lists every tool", async () => {
-    expect(listed(await same("shop", "tools/list"))).toHaveLength(Object.keys(TOOLS).length);
+    expect(listed(await same("shop", "tools/list"))).toHaveLength(Object.keys(toolsNative()).length);
   });
   test("a graph with neither lists the tools for every graph", async () => {
     expect(listed(await same("plain", "tools/list"))).not.toContain("code_graph_area_list");
@@ -136,7 +143,7 @@ describe("the binary lists the tools as the TypeScript server", () => {
 });
 
 
-describe("the binary's tools answer as the TypeScript server's", () => {
+describe("the binary's tools answer as the TypeScript server's did", () => {
   for (const c of CALLS) {
     test(`${c.repo ?? "shop"}: ${c.tool} ${JSON.stringify(c.args)}`, async () => {
       const text = await same(c.repo ?? "shop", "tools/call", { name: c.tool, ...(c.args === undefined ? {} : { arguments: c.args }) });
@@ -149,11 +156,9 @@ describe("the binary's tools answer as the TypeScript server's", () => {
 describe("rust/cli/src/tools.json is the TypeScript TOOLS", () => {
   test("each tool's name, group, listing rule, description and schema, in order", () => {
     const actual = JSON.parse(readFileSync(TOOLS_JSON, "utf8")) as { name: string; group: string; listedWhen: string | null; description: string; inputSchema: unknown }[];
-    const expected = (Object.keys(TOOLS) as ToolName[]).map((name) => {
-      const tool = TOOLS[name] as { group: string; inputSchema: unknown; listedWhen?: unknown };
-      return { name, group: tool.group, listed: tool.listedWhen !== undefined, description: toolDescription(name), inputSchema: tool.inputSchema };
-    });
-    expect(actual.map(({ listedWhen, ...rest }) => ({ ...rest, listed: listedWhen !== null }))).toEqual(expected.map(({ name, group, listed, description, inputSchema }) => ({ name, group, description, inputSchema, listed })));
-    expect(JSON.stringify(actual.map((tool) => tool.inputSchema))).toBe(JSON.stringify(expected.map((tool) => tool.inputSchema)));
+    frozen.expect(
+      "tools.json",
+      actual.map(({ listedWhen, ...rest }) => ({ ...rest, listed: listedWhen !== null }))
+    );
   });
 });

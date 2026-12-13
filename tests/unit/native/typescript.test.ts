@@ -1,111 +1,83 @@
-// The parity of the Rust build's TypeScript, TSX and JavaScript with the TypeScript modules
+// The parity of the Rust build's TypeScript, TSX and JavaScript with the deleted TypeScript modules
 // (docs/RUST_MIGRATION.md, "Step 2: the build, by name"): for each of the three languages, the
-// extraction `extractFileNative` gives a file equals the one `extractFile` gives the same file, as
-// parseOne in src/build.ts stores it, in value and in JSON text. The cases: the source fixtures of the
-// TypeScript and JavaScript unit tests (tests/unit/typescript/*.test.ts, tests/unit/minified.test.ts
-// and the TypeScript and JavaScript files of tests/unit/sql*.test.ts), the benchmark's hono corpus at
-// its pinned commit (tests/lib/pinned-repo.ts), every git-tracked TypeScript and JavaScript file of
-// this repo, and cases of their own: generic calls the repair reads, JSX, decorators, classes,
-// overloads, namespaces, template strings with SQL, empty and broken files, CRLF and non-ASCII text.
-// Both halves hold the same grammar versions and the same list of globals.
+// extraction `extractFileNative` gives a file equals, in value and in JSON text, the one `extractFile`
+// gave the same file, as parseOne in src/build.ts stored it, frozen in
+// tests/fixtures/expected/unit/native/typescript.json before the TypeScript was deleted
+// (tests/lib/frozen.ts). The cases: the source fixtures of the TypeScript and JavaScript unit tests at
+// the delete (tests/unit/typescript/*.test.ts, tests/unit/minified.test.ts and the TypeScript and
+// JavaScript files of tests/unit/sql*.test.ts) and the 40 smallest git-tracked TypeScript and
+// JavaScript files of this repo of 500 bytes or more then, all saved in
+// tests/fixtures/extraction/typescript.json; the benchmark's hono corpus at its pinned commit
+// (tests/lib/pinned-repo.ts), frozen as a digest and counts per file; and cases of their own: generic
+// calls the repair reads, JSX, decorators, classes, overloads, namespaces, template strings with SQL,
+// empty and broken files, CRLF and non-ASCII text. Both halves hold the grammar versions installed
+// under package.json's pins and the same list of globals.
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import type { Node as TreeNode } from "web-tree-sitter";
-import { type Extraction, NODE_LABELS } from "../../../src/languages/contract.ts";
-import { SQL_HOLE } from "../../../src/languages/sql/index.ts";
-import { GLOBALS } from "../../../src/languages/typescript/globals.ts";
-import { javascript, tsx, typescript } from "../../../src/languages/typescript/index.ts";
-import { CONSTANT_LENGTH_MAX } from "../../../src/languages/typescript/rules.ts";
-import { loadParsers, type Parsers } from "../../../src/loader.ts";
+import { NODE_LABELS } from "../../../src/index.ts";
 import { extractFileNative, nativeAddonPath } from "../../../src/native/index.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
 import { PINNED_HONO, pinnedRepo } from "../../lib/pinned-repo.ts";
-import { ensureNativeAddon, expectSameAnswer, fixturesOf, lines, ROOT, trackedFiles, typeScriptExtraction } from "./parity.ts";
+import { corpus, ensureNativeAddon, extractionSummary, lines, ROOT } from "./parity.ts";
 
 setDefaultTimeout(600_000);
 
 type Language = "typescript" | "tsx" | "javascript";
 const LANGUAGES: Language[] = ["typescript", "tsx", "javascript"];
 
-let parsers: Parsers;
-beforeAll(async () => {
+const frozen = frozenAnswers(import.meta.path);
+
+beforeAll(() => {
   ensureNativeAddon();
-  parsers = await loadParsers(LANGUAGES);
 });
 
-/** Asserts the Rust extraction of the file equals the TypeScript one, and returns it. */
-function expectParity(language: Language, file: string, text: string): Extraction {
-  return expectSameAnswer(extractFileNative(language, file, text), typeScriptExtraction(parsers, language, file, text));
+type Extraction = ReturnType<typeof extractFileNative>;
+
+/** Asserts the Rust extraction of the file is the frozen TypeScript one of case `name`, and returns it. */
+function expectParity(name: string, language: Language, file: string, text: string): Extraction {
+  return frozen.expect(`${name} as ${language}`, extractFileNative(language, file, text));
 }
 
-/** Asserts all three languages read the text as their TypeScript modules do. */
-function expectParityAsAll(file: string, text: string): Record<Language, Extraction> {
-  return { typescript: expectParity("typescript", file, text), tsx: expectParity("tsx", file, text), javascript: expectParity("javascript", file, text) };
+/** Asserts all three languages read the text as their TypeScript modules did. */
+function expectParityAsAll(name: string, file: string, text: string): Record<Language, Extraction> {
+  return { typescript: expectParity(name, "typescript", file, text), tsx: expectParity(name, "tsx", file, text), javascript: expectParity(name, "javascript", file, text) };
 }
+
+/** Asserts the Rust extraction of a big file has the frozen digest and counts of the TypeScript one, and returns it. */
+function expectSummary(name: string, language: Language, file: string, text: string): Extraction {
+  const extraction = extractFileNative(language, file, text);
+  frozen.expect(`${name} as ${language}`, extractionSummary(extraction));
+  return extraction;
+}
+
+/** The endings each module read (the `endings` of the deleted src/languages/typescript modules). */
+const ENDINGS_OF: Record<Language, string[]> = { typescript: [".ts", ".mts", ".cts"], tsx: [".tsx"], javascript: [".js", ".mjs", ".cjs", ".jsx"] };
 
 /** The language module that reads a file by its ending, as the build picks it. */
 function languageOf(file: string): Language | undefined {
-  return [typescript, tsx, javascript].find((m) => m.endings.some((e) => file.endsWith(e)))?.name as Language | undefined;
+  return LANGUAGES.find((l) => ENDINGS_OF[l].some((e) => file.endsWith(e)));
 }
+
+/** Every ending the three modules read. */
+const ENDINGS: string[] = LANGUAGES.flatMap((l) => ENDINGS_OF[l]);
+
+/**
+ * The saved inputs: by unit test, the files it wrote as an object of paths to texts (a text of more
+ * than one line no path names is `src/source.ts`, read as each language) and its fixtures; and a
+ * subset of this repo's TypeScript and JavaScript files.
+ */
+const CORPUS = corpus<{ units: Record<string, { files: { file: string; text: string }[]; fixtures: string[] }>; repo: Record<string, string> }>("typescript");
 
 /** The qualified names of an extraction's symbols of `kind`. */
 const namesOf = (extraction: Extraction, kind: string): string[] => extraction.symbols.filter((s) => s.kind === kind).map((s) => s.qualified_name);
 
-/** Every ending the three modules read. */
-const ENDINGS: string[] = [...typescript.endings, ...tsx.endings, ...javascript.endings];
-
-// The files a unit test writes as an object of paths to texts, such as `"src/a.ts": [...].join("\n")`:
-// each property whose key is a path one of the three modules reads and whose value is made of literals
-// and the constants named here alone. The test file is read with the TypeScript grammar, so a value is
-// found wherever the test writes it.
-function filesOf(testFile: string): { file: string; text: string }[] {
-  const source = readFileSync(path.join(ROOT, testFile), "utf8");
-  const tree = parsers.get("typescript")!.parse(source);
-  if (!tree) throw new Error(`no tree for ${testFile}`);
-  const found: { file: string; text: string }[] = [];
-  const known = { lines, SQL_HOLE, CONSTANT_LENGTH_MAX };
-  const evaluate = (value: TreeNode): unknown => new Function(...Object.keys(known), `"use strict"; return (${value.text});`)(...Object.values(known));
-  const walk = (node: TreeNode): void => {
-    // A string of more than one line that is no property of a path: a source the test reads
-    // by another route, such as `const SOURCE = \`…\``, read as a TypeScript file.
-    const keyed = node.parent?.type === "pair" && node.parent.childForFieldName("key")?.type === "string";
-    if ((node.type === "string" || node.type === "template_string") && !keyed) {
-      try {
-        const text = evaluate(node);
-        if (typeof text === "string" && text.includes("\n")) found.push({ file: "src/source.ts", text });
-      } catch {
-        // A template whose substitutions name anything but the known constants.
-      }
-    }
-    if (node.type === "pair") {
-      const key = node.childForFieldName("key");
-      const value = node.childForFieldName("value");
-      const file = key?.type === "string" ? key.text.slice(1, -1) : undefined;
-      if (file && value && languageOf(file)) {
-        try {
-          const text = evaluate(value);
-          if (typeof text === "string") found.push({ file, text });
-        } catch {
-          // Not made of literals and the known constants alone.
-        }
-      }
-    }
-    for (const c of node.namedChildren) if (c) walk(c);
-  };
-  try {
-    walk(tree.rootNode);
-  } finally {
-    tree.delete();
-  }
-  return found;
-}
-
 describe("the grammars and the globals", () => {
-  test("the grammar crates are the grammar versions package.json pins, as installed", () => {
-    const packageJson = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8")) as { dependencies?: Record<string, string>; devDependencies?: Record<string, string> };
-    const pins = { ...packageJson.dependencies, ...packageJson.devDependencies };
+  test("the grammar crates are the grammar versions package.json pinned, as installed", () => {
+    // The ranges package.json pinned for the deleted TypeScript modules' grammars, and the versions installed under them.
+    const { pins, installed: installedOf } = frozen.value<{ pins: Record<string, string>; installed: Record<string, string> }>("the grammar versions package.json pinned, as installed");
     const cargo = readFileSync(path.join(ROOT, "rust", "extract", "Cargo.toml"), "utf8");
     const lock = readFileSync(path.join(ROOT, "rust", "Cargo.lock"), "utf8");
     for (const grammar of ["tree-sitter-typescript", "tree-sitter-javascript"]) {
@@ -113,7 +85,7 @@ describe("the grammars and the globals", () => {
       expect(crate).toBeDefined();
       // package.json may pin a range (tree-sitter-typescript is "^0.23.2"): the crate is the version
       // installed under that range, the one the TypeScript side parses with.
-      const installed = (JSON.parse(readFileSync(path.join(ROOT, "node_modules", grammar, "package.json"), "utf8")) as { version: string }).version;
+      const installed = installedOf[grammar]!;
       expect(Bun.semver.satisfies(installed, pins[grammar]!)).toBe(true);
       expect(crate).toBe(installed);
       expect(lock).toContain(`name = "${grammar}"\nversion = "${installed}"`);
@@ -122,24 +94,18 @@ describe("the grammars and the globals", () => {
 
   test("the Rust list of globals is the TypeScript list, for each of the three languages", () => {
     const addon = createRequire(import.meta.url)(nativeAddonPath()) as { extractBuiltins(language: string): string };
-    const expected: [string, string[]][] = [...GLOBALS].map(([name, members]) => [name, [...members]]);
-    expect(expected.length).toBeGreaterThan(900);
     for (const language of LANGUAGES) {
       const { GLOBALS: actual } = JSON.parse(addon.extractBuiltins(language)) as { GLOBALS: [string, string[]][] };
-      expect(actual).toEqual(expected);
+      frozen.expect("GLOBALS", actual);
+      expect(actual.length).toBeGreaterThan(900);
+      expect(actual).toContainEqual(["JSON", expect.arrayContaining(["parse", "stringify"])]);
     }
-    expect(expected).toContainEqual(["JSON", expect.arrayContaining(["parse", "stringify"])]);
   });
 });
 
 describe("the fixtures of the unit tests", () => {
-  const typeScriptTests = readdirSync(path.join(ROOT, "tests", "unit", "typescript"))
-    .filter((f) => f.endsWith(".test.ts"))
-    .map((f) => `tests/unit/typescript/${f}`);
-  const sqlTests = readdirSync(path.join(ROOT, "tests", "unit"))
-    .filter((f) => f.startsWith("sql") && f.endsWith(".test.ts"))
-    .map((f) => `tests/unit/${f}`);
-  const tests = [...typeScriptTests, "tests/unit/minified.test.ts", ...sqlTests].sort();
+  const tests = Object.keys(CORPUS.units);
+  const filesOf = (testFile: string): { file: string; text: string }[] => CORPUS.units[testFile]!.files;
 
   test("the TypeScript, JavaScript and SQL unit tests are found and give files", () => {
     expect(tests).toEqual(expect.arrayContaining(["tests/unit/typescript/sql-constants.test.ts", "tests/unit/minified.test.ts", "tests/unit/sql.test.ts", "tests/unit/sql-labels.test.ts"]));
@@ -149,15 +115,15 @@ describe("the fixtures of the unit tests", () => {
   });
 
   for (const testFile of tests) {
-    test(`the files and fixtures of ${testFile} extract as the TypeScript modules extract them`, () => {
+    test(`the files and fixtures of ${testFile} extract as the TypeScript modules extracted them`, () => {
       const files = filesOf(testFile);
-      const fixtures = fixturesOf(testFile);
+      const fixtures = CORPUS.units[testFile]!.fixtures;
       expect(files.length + fixtures.length).toBeGreaterThan(0);
-      for (const { file, text } of files) {
-        if (file === "src/source.ts") expectParityAsAll(file, text);
-        else expectParity(languageOf(file)!, file, text);
+      for (const [j, { file, text }] of files.entries()) {
+        if (file === "src/source.ts") expectParityAsAll(`${testFile} file ${j} ${file}`, file, text);
+        else expectParity(`${testFile} file ${j} ${file}`, languageOf(file)!, file, text);
       }
-      for (const [i, text] of fixtures.entries()) expectParityAsAll(`fixture/${i}.ts`, text);
+      for (const [i, text] of fixtures.entries()) expectParityAsAll(`${testFile} fixture ${i}`, `fixture/${i}.ts`, text);
     });
   }
 });
@@ -173,21 +139,19 @@ describe("the fixtures of the unit tests", () => {
     expect(files.length).toBeGreaterThan(100);
     let calls = 0;
     for (const file of files) {
-      const e = expectParity(languageOf(file)!, file, readFileSync(path.join(found.folder, file), "utf8"));
+      const e = expectSummary(`hono: ${file}`, languageOf(file)!, file, readFileSync(path.join(found.folder, file), "utf8"));
       calls += e.edges.filter((x) => x.kind === "calls").length;
     }
     expect(calls).toBeGreaterThan(1000);
   });
 }
 
-test("every git-tracked TypeScript and JavaScript file of this repo extracts as the TypeScript modules extract it", () => {
-  const files = trackedFiles(...ENDINGS);
-  const listed = spawnSync("git", ["ls-files"], { cwd: ROOT, encoding: "utf8" }).stdout.split("\n");
-  expect(files).toEqual(listed.filter((f) => ENDINGS.some((e) => f.endsWith(e))));
-  expect(files).toContain("src/languages/typescript/rules.ts");
-  expect(files.length).toBeGreaterThan(200);
+test("the saved TypeScript and JavaScript files of this repo extract as the TypeScript modules extracted them", () => {
+  const files = Object.keys(CORPUS.repo);
+  expect(files.length).toBe(40);
+  expect(files.every((f) => languageOf(f) !== undefined)).toBe(true);
   for (const file of files) {
-    const e = expectParity(languageOf(file)!, file, readFileSync(path.join(ROOT, file), "utf8"));
+    const e = expectParity(file, languageOf(file)!, file, CORPUS.repo[file]!);
     expect(e.symbols[0]).toMatchObject({ kind: NODE_LABELS.file, qualified_name: file });
   }
 });
@@ -388,13 +352,13 @@ const CASES: { name: string; file: string; text: string; check: (e: Record<Langu
 
 describe("cases of their own", () => {
   test("an empty file extracts as the TypeScript modules extract it, in each language", () => {
-    const all = expectParityAsAll("src/empty.ts", "");
+    const all = expectParityAsAll("an empty file", "src/empty.ts", "");
     for (const language of LANGUAGES) expect(all[language].symbols).toHaveLength(1);
   });
 
   for (const c of CASES) {
     test(`${c.name}: each language reads it as its TypeScript module does`, () => {
-      c.check(expectParityAsAll(c.file, c.text));
+      c.check(expectParityAsAll(c.name, c.file, c.text));
     });
   }
 });

@@ -1,21 +1,16 @@
 // The standalone code-graph binary of rust/cli (docs/RUST_MIGRATION.md, "Step 1: the read side"),
-// and the repos its parity tests run it and the TypeScript command line on: one graph with areas,
+// and the repos its parity tests run it on: one graph with areas,
 // concepts and a language it does not read, one with neither areas nor concepts, one repo with no
-// graph and one whose graph is behind HEAD. Every graph is built by today's TypeScript indexer.
+// graph and one whose graph is behind HEAD. Every graph is built by the binary's own `index`.
 import { expect } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { cliBinaryIsStale, cliBinaryPath } from "../../../scripts/build-native.ts";
-import type { Actor } from "../../../src/actor.ts";
-import { runCli } from "../../../src/cli/run.ts";
-import { openGraphDb, parseAnchor, upsertArea, upsertConcept } from "../../../src/index.ts";
+import { type Actor, openGraphDb, parseAnchor, upsertArea, upsertConcept } from "../../../src/index.ts";
 import { commitFiles, gitRepo, RECORD_IGNORE } from "../../lib/project.ts";
 
 const ROOT = path.resolve(import.meta.dir, "..", "..", "..");
-
-/** The TypeScript command line the binary is compared with. */
-export const TS_MAIN = path.join(ROOT, "src", "cli", "main.ts");
 
 /** Builds the binary when it is missing or older than its Rust sources: `bun test` runs before the build at a task's close. */
 export function ensureCliBinary(): string {
@@ -56,19 +51,36 @@ export type Repos = {
   remove(): void;
 };
 
-async function index(repo: string): Promise<void> {
-  const err: string[] = [];
-  const code = await runCli(["index", "--strategy", "name-based"], { out: () => {}, err: (t) => err.push(t), cwd: repo });
-  expect(err.join("\n")).toBe("");
-  expect(code).toBe(0);
+/** Indexes the repo with the code-graph binary, name-based, so no language tool runs. */
+export async function index(repo: string): Promise<void> {
+  const done = Bun.spawnSync([ensureCliBinary(), "index", "--strategy", "name-based"], { cwd: repo, stdout: "pipe", stderr: "pipe", env: { ...process.env, NO_COLOR: "1" } });
+  expect(done.stderr.toString()).toBe("");
+  expect(done.exitCode).toBe(0);
 }
 
 function tempRepo(name: string): string {
   return realpathSync(mkdtempSync(path.join(tmpdir(), `code-graph-cli-parity-${name}-`)));
 }
 
+/** One commit time for every commit of the repos, so the four repos' first commits are one commit on every run, and answers frozen from them (frozen-repos.ts) never depend on whether two commits fell in one second. */
+const COMMIT_DATE = "2026-01-01T00:00:00Z";
+
 /** Builds the four repos and their graphs. */
 export async function makeRepos(): Promise<Repos> {
+  const saved = { author: process.env.GIT_AUTHOR_DATE, committer: process.env.GIT_COMMITTER_DATE };
+  process.env.GIT_AUTHOR_DATE = COMMIT_DATE;
+  process.env.GIT_COMMITTER_DATE = COMMIT_DATE;
+  try {
+    return await makeReposAtOneDate();
+  } finally {
+    for (const [key, value] of [["GIT_AUTHOR_DATE", saved.author], ["GIT_COMMITTER_DATE", saved.committer]] as const) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+async function makeReposAtOneDate(): Promise<Repos> {
   const shop = tempRepo("shop");
   const commit = gitRepo(shop, SHOP);
   await index(shop);

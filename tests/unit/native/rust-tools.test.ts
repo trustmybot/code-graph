@@ -1,29 +1,28 @@
-// The parity of Rust's adapter in rust/tools with src/languages/rust/tool.ts (docs/RUST_MIGRATION.md,
-// "Step 3: the build, by type"): rust-analyzer's Rust adapter answers each call of a repo as the
-// TypeScript one does, in value and in JSON text, tells the build the same notes and the same places
-// it read, and reads the same packages it rests on. The cases: the Rust tool unit tests' fixtures
-// (rust-tool.test.ts, read from their text), the in-repo crate src/languages/sql/parser with its
-// registry crates in Cargo's cache (the benchmark's Rust repo, ripgrep, is fetched over the network,
-// which the tests never use), small crates for inherent and trait methods, a trait with several
-// implementations, generics with trait bounds, macros that expand to calls, closures, a workspace of
-// two crates, a call into the standard library, a registry crate in the cache and one not in it, a
-// type error, a failing rust-analyzer, and a run with no rust-analyzer found. Every answer is the real
-// rust-analyzer's: these tests fail, never skip, without one. Each test asserts its case is present.
+// Rust's adapter in rust/tools (docs/RUST_MIGRATION.md, "Step 3: the build, by type"):
+// rust-analyzer's Rust adapter answers each call of a repo, tells the build its notes and the places
+// it read, and reads the packages it rests on. Every answer is frozen from the deleted TypeScript
+// (src/languages/rust/tool.ts), as it answered the same case, in
+// tests/fixtures/expected/unit/native/rust-tools.json. The cases: the Rust tool unit tests' fixtures
+// (rust-tool.test.ts, saved in tests/fixtures/saved-inputs), the in-repo crate
+// src/languages/sql/parser with its registry crates in Cargo's cache (the benchmark's Rust repo,
+// ripgrep, is fetched over the network, which the tests never use), small crates for inherent and
+// trait methods, a trait with several implementations, generics with trait bounds, macros that
+// expand to calls, closures, a workspace of two crates, a call into the standard library, a registry
+// crate in the cache and one not in it, a type error, a failing rust-analyzer, and a run with no
+// rust-analyzer found. Every answer is the real rust-analyzer's: these tests fail, never skip,
+// without one. Each test asserts its case is present.
 import { afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { isToolNode } from "../../../src/build.ts";
-import { extractFile } from "../../../src/extract.ts";
 import type { ToolAnswer, ToolCall, ToolNode } from "../../../src/languages/contract.ts";
-import { rustAnalyzer, supportedRustAnalyzer } from "../../../src/languages/rust/tool.ts";
-import { loadParsers, type Parsers } from "../../../src/loader.ts";
-import { nativeAddonPath } from "../../../src/native/index.ts";
-import { findCopy } from "../../../src/tooling/tool-copy.ts";
+import { extractFileNative, nativeAddonPath } from "../../../src/native/index.ts";
 import { restoreEnv, setEnv } from "../../lib/env.ts";
-import { ensureNativeAddon, expectSameAnswer, fixturesOf, lines, ROOT } from "./parity.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
+import { ensureNativeAddon, lines, ROOT } from "./parity.ts";
+import { savedInput, scrubbed } from "./saved-inputs.ts";
 
 setDefaultTimeout(300_000);
 
@@ -55,11 +54,21 @@ function ra(): string {
 /** Cargo's home the tests start with, which holds the registry crates the machine fetched. */
 const machineCargoHome = process.env.CARGO_HOME?.trim() ? path.resolve(process.env.CARGO_HOME.trim()) : path.join(homedir(), ".cargo");
 
-let parsers: Parsers;
-beforeAll(async () => {
+const frozen = frozenAnswers(import.meta.path);
+
+beforeAll(() => {
   ensureNativeAddon();
-  parsers = await loadParsers(["rust"]);
 });
+
+/** The settings files of a Rust repo the build hands rust-analyzer (MANIFESTS of the deleted src/languages/rust/tool.ts). */
+const MANIFESTS = ["Cargo.toml", "Cargo.lock"];
+const isManifest = (file: string): boolean => MANIFESTS.includes(path.posix.basename(file));
+
+/** The toolchain and its sysroot `rustBuiltWith` names differ by machine, so the frozen answers name them as placeholders. */
+const toolchainLess = (packages: string): string => packages.replace(/^toolchain: .*$/m, "toolchain: <toolchain>").replace(/^sysroot: .*$/m, "sysroot: <sysroot>");
+
+/** A node a language's tool may answer with (isToolNode of the deleted src/build.ts): no file, field, unnamed or unreachable symbol. */
+const isToolNodeOf = (s: { kind: string; unnamed?: number; reach?: string }): boolean => s.kind !== "file" && s.kind !== "field" && s.unnamed !== 1 && s.reach !== "none";
 
 let scratch: string;
 let emptyCargoHome: string;
@@ -77,25 +86,34 @@ afterEach(() => {
   rmSync(scratch, { recursive: true, force: true });
 });
 
+/** `value` with this run's scratch folder, the real rust-analyzer and Cargo's home written as placeholders, as the frozen answers name them. */
+const scrub = <T>(value: T): T => scrubbed(value, { scratch, "rust-analyzer": realRustAnalyzer, "cargo home": machineCargoHome });
+
+/** Asserts `native`, scrubbed, is the deleted TypeScript's frozen answer of case `name`, and returns `native`. */
+function same<T>(name: string, native: T): T {
+  frozen.expect(name, scrub(native));
+  return native;
+}
+
 /** A repo: its Rust files, and its Cargo manifests, which the build hands the tool as settings files. */
 type Repo = Record<string, string>;
 
 type Input = { files: [string, string][]; configs: [string, string][]; nodes: ToolNode[]; calls: ToolCall[] };
 
-/** What the build hands rust-analyzer for the repo (toolEdges in src/build.ts). */
+/** What the build hands rust-analyzer for the repo (toolEdges of the build), from the Rust extraction. */
 function toolInput(repo: Repo): Input {
   const nodes: ToolNode[] = [];
   const calls: ToolCall[] = [];
   const files: [string, string][] = [];
   const configs: [string, string][] = [];
   for (const [file, text] of Object.entries(repo)) {
-    if (rustAnalyzer.reads?.(file)) {
+    if (isManifest(file)) {
       configs.push([file, text]);
       continue;
     }
     files.push([file, text]);
-    const { symbols, edges } = extractFile(parsers, file, "rust", text);
-    for (const s of symbols) if (isToolNode(s)) nodes.push({ path: file, name: s.qualified_name.slice(s.qualified_name.lastIndexOf(".") + 1), start: s.start_line, end: s.end_line });
+    const { symbols, edges } = extractFileNative("rust", file, text);
+    for (const s of symbols) if (isToolNodeOf(s)) nodes.push({ path: file, name: s.qualified_name.slice(s.qualified_name.lastIndexOf(".") + 1), start: s.start_line, end: s.end_line });
     for (const e of edges) if (e.call === 1 && e.pos !== undefined) calls.push({ path: file, pos: e.pos, name: e.dst_name, ...(e.inMacro === 1 ? { inMacro: true as const } : {}) });
   }
   return { files, configs, nodes, calls };
@@ -104,36 +122,16 @@ function toolInput(repo: Repo): Input {
 /** What a run of the tool tells the build. */
 type Heard = { answers: ToolAnswer[]; notes: string[]; readFrom: string[] };
 
-/** The TypeScript rust-analyzer's answers, opened with `program` as the build opens it, in the process's environment. */
-async function typeScriptRust(input: Input, program: string): Promise<Heard> {
-  const opened = await rustAnalyzer.open(ROOT, { whose: "user", path: program, version: "" }, loadParsers);
-  if ("unavailable" in opened) throw new Error(opened.unavailable);
-  const notes: string[] = [];
-  const readFrom: string[] = [];
-  const answered = await opened.answer(
-    { files: new Map(input.files), configs: new Map(input.configs), read: () => undefined, nodes: input.nodes, calls: input.calls },
-    (note) => notes.push(note),
-    (places) => readFrom.push(...places),
-  );
-  if ("unavailable" in answered) throw new Error(answered.unavailable);
-  return { answers: answered, notes, readFrom };
-}
-
-/** The addon's answers, in the same environment. */
-const nativeRust = (input: Input, program: string): Heard => JSON.parse(addon().rustAnswer(JSON.stringify(input), program, JSON.stringify(process.env))) as Heard;
-
 type Result = Heard & { input: Input; repo: Repo };
 
-/** Asserts rust-analyzer's Rust adapter answers the repo's calls as the TypeScript one, with the real rust-analyzer, and returns the answers beside the calls. */
-async function expectSameRust(repo: Repo, program: string = ra()): Promise<Result> {
+/** Asserts rust-analyzer's Rust adapter, run with `program` in the process's environment, answers the repo's calls as the deleted TypeScript one did in case `name`, and returns the answers beside the calls. */
+async function expectSameRust(name: string, repo: Repo, program: string = ra()): Promise<Result> {
   const input = toolInput(repo);
   expect(input.calls.length).toBeGreaterThan(0);
-  const expected = await typeScriptRust(input, program);
   const text = addon().rustAnswer(JSON.stringify(input), program, JSON.stringify(process.env));
-  expectSameAnswer(JSON.parse(text), expected);
-  // The same JSON text, key order and all.
-  expect(text).toBe(JSON.stringify({ answers: expected.answers, notes: expected.notes, readFrom: expected.readFrom }));
-  return { ...expected, input, repo };
+  // The same JSON text, key order and all: frozen.expect compares the JSON text.
+  const native = same(name, JSON.parse(text) as Heard);
+  return { ...native, input, repo };
 }
 
 /** The 1-based line of a call. */
@@ -178,13 +176,16 @@ describe("rust-analyzer's reports", () => {
       "nothing",
     ];
     const native = reports.map((r) => addon().rustSupported(r));
-    expect(native).toEqual(reports.map((r) => supportedRustAnalyzer(r)));
+    frozen.expect("the reports supported", native);
     expect(native).toEqual([true, true, false, true, false, true, false]);
   });
 
   test("the real rust-analyzer is found alike, and is supported", () => {
     const where = { searchPath: path.dirname(ra()), stateDir: path.join(scratch, "state") };
-    const found = expectSameAnswer(JSON.parse(addon().toolsFindCopy(JSON.stringify({ tool: "rust-analyzer" }), JSON.stringify(where))), findCopy(rustAnalyzer.copy, where));
+    const found = JSON.parse(addon().toolsFindCopy(JSON.stringify({ tool: "rust-analyzer" }), JSON.stringify(where))) as { whose: string; path: string; version: string };
+    // rust-analyzer's version differs by machine, so the frozen answer names it as a placeholder.
+    const version = (f: { version?: string }) => ({ ...f, version: "<version>" });
+    same("the real rust-analyzer found", version(found));
     expect(found).toMatchObject({ whose: "user", path: ra() });
   });
 });
@@ -201,7 +202,7 @@ function fixtureRepo(): Repo {
     [/^fn main\(\) \{\n {4}grove::/, "src/main.rs"],
   ];
   const repo: Repo = {};
-  for (const text of fixturesOf("tests/unit/rust-tool.test.ts")) {
+  for (const text of savedInput<string[]>("unit-tests/rust-tool")) {
     const file = at.find(([pattern]) => pattern.test(text))?.[1];
     if (file !== undefined && !(file in repo)) repo[file] = text;
   }
@@ -213,7 +214,7 @@ describe("rust-analyzer's answers", () => {
   test("the Rust tool unit tests' fixtures: every call answered alike", async () => {
     // An empty Cargo home: the crate `faraway` the package depends on is not on disk.
     setEnv("CARGO_HOME", emptyCargoHome);
-    const result = await expectSameRust(fixtureRepo());
+    const result = await expectSameRust("the Rust tool unit tests' fixtures: every call answered alike / 1", fixtureRepo());
     const { answers } = result;
     expect(targetOf(result, answerFor(result, "stack"))).toBe("src/crates.rs:stack@1");
     expect(targetOf(result, answerFor(result, "Bushel"))).toBe("src/orchard.rs:Crop@23");
@@ -232,7 +233,7 @@ describe("rust-analyzer's answers", () => {
 
   test("inherent and trait methods, a trait with several implementations, generics with trait bounds, and the standard library", async () => {
     const lib = "src/lib.rs";
-    const result = await expectSameRust({
+    const result = await expectSameRust("inherent and trait methods, a trait with several implementations, generics with trait bounds, and the standard library / 1", {
       "Cargo.toml": CARGO("shapes"),
       [lib]: lines(
         "pub trait Shape {", //                                                 1
@@ -290,7 +291,7 @@ describe("rust-analyzer's answers", () => {
 
   test("a trait of the standard library implemented in the repo: an external call with may edges to the repo's implementations", async () => {
     const lib = "src/lib.rs";
-    const result = await expectSameRust({
+    const result = await expectSameRust("a trait of the standard library implemented in the repo: an external call with may edges to the repo's implementations / 1", {
       "Cargo.toml": CARGO("shown"),
       [lib]: lines(
         "use std::fmt;", //                                                                                  1
@@ -312,7 +313,7 @@ describe("rust-analyzer's answers", () => {
 
   test("macros that expand to calls, and closures", async () => {
     const lib = "src/lib.rs";
-    const result = await expectSameRust({
+    const result = await expectSameRust("macros that expand to calls, and closures / 1", {
       "Cargo.toml": CARGO("mac"),
       [lib]: lines(
         "macro_rules! call_twice {", //                         1
@@ -346,7 +347,7 @@ describe("rust-analyzer's answers", () => {
   });
 
   test("a workspace of two crates, one calling into the other; a crate in no workspace's members is not loaded", async () => {
-    const result = await expectSameRust({
+    const result = await expectSameRust("a workspace of two crates, one calling into the other; a crate in no workspace's members is not loaded / 1", {
       "Cargo.toml": lines("[workspace]", 'members = ["base", "app"]', 'resolver = "2"'),
       "base/Cargo.toml": CARGO("base"),
       "base/src/lib.rs": lines("pub trait Hook {", "    fn fire(&self) -> u32;", "}", "pub fn call(h: &dyn Hook) -> u32 {", "    h.fire()", "}"),
@@ -363,7 +364,7 @@ describe("rust-analyzer's answers", () => {
   });
 
   test("two workspaces side by side, each run in its own folder", async () => {
-    const result = await expectSameRust({
+    const result = await expectSameRust("two workspaces side by side, each run in its own folder / 1", {
       "left/Cargo.toml": CARGO("left"),
       "left/src/lib.rs": lines("pub fn a() -> u32 {", "    b()", "}", "fn b() -> u32 {", "    0", "}"),
       "right/Cargo.toml": CARGO("right"),
@@ -375,7 +376,7 @@ describe("rust-analyzer's answers", () => {
 
   test("a type error leaves a method call unresolved; a free function by its path keeps its answer", async () => {
     const lib = "src/lib.rs";
-    const result = await expectSameRust({
+    const result = await expectSameRust("a type error leaves a method call unresolved; a free function by its path keeps its answer / 1", {
       "Cargo.toml": CARGO("typed"),
       [lib]: lines(
         "pub struct W;", //                          1
@@ -401,24 +402,23 @@ describe("rust-analyzer's answers", () => {
     const dir = "src/languages/sql/parser";
     const repo: Repo = {};
     for (const file of ["Cargo.toml", "Cargo.lock", ...readdirSync(path.join(ROOT, dir, "src")).map((f) => `src/${f}`)]) repo[file] = readFileSync(path.join(ROOT, dir, file), "utf8");
-    const held = await expectSameRust(repo);
+    const held = await expectSameRust("a registry crate in Cargo's cache and one not in it: the crate src/languages/sql/parser, then its lock with a crate the cache lacks / 1", repo);
     expect(held.readFrom).toContain("sqlparser-0.64.0");
     expect(held.answers.some((a) => isState(a, "external"))).toBe(true);
     expect(held.answers.some((a) => "nodes" in a)).toBe(true);
     expect(held.notes).toEqual([]);
     // What the answers rest on: the crates held, and the toolchain.
-    const builtWith = rustAnalyzer.builtWith!(ROOT, held.readFrom, { whose: "user", path: ra(), version: "" }, { searchPath: "", stateDir: scratch });
     const nativeBuiltWith = addon().rustBuiltWith(held.readFrom, JSON.stringify(process.env));
-    expect(nativeBuiltWith).toBe(builtWith.packages);
+    same("what the answers rest on, the crates held", toolchainLess(nativeBuiltWith));
     expect(nativeBuiltWith).toContain("sqlparser-0.64.0: held");
     expect(nativeBuiltWith).toContain("toolchain: ");
 
     // The same lock in an empty Cargo home: no crate is held, and a call into one is unresolved.
     setEnv("CARGO_HOME", emptyCargoHome);
-    const lacking = await expectSameRust(repo);
+    const lacking = await expectSameRust("a registry crate in Cargo's cache and one not in it: the crate src/languages/sql/parser, then its lock with a crate the cache lacks / 2", repo);
     expect(lacking.answers.some((a) => isState(a, "unresolved"))).toBe(true);
     const none = addon().rustBuiltWith(lacking.readFrom, JSON.stringify(process.env));
-    expect(none).toBe(rustAnalyzer.builtWith!(ROOT, lacking.readFrom, { whose: "user", path: ra(), version: "" }, { searchPath: "", stateDir: scratch }).packages);
+    same("what the answers rest on, no crate held", toolchainLess(none));
     expect(none).toContain("sqlparser-0.64.0: not held");
   });
 
@@ -428,12 +428,12 @@ describe("rust-analyzer's answers", () => {
     setEnv("CARGO_HOME", home);
     const places = ["git:far-0.2.0#0123abcdef", "git:near-0.1.0#ffff", "serde-1.0.0"];
     const native = addon().rustBuiltWith(places, JSON.stringify(process.env));
-    expect(native).toBe(rustAnalyzer.builtWith!(ROOT, places, { whose: "user", path: ra(), version: "" }, { searchPath: "", stateDir: scratch }).packages);
+    same("a lock's git packages", toolchainLess(native));
     expect(native).toContain("git:far-0.2.0#0123abcdef: held\ngit:near-0.1.0#ffff: not held\nserde-1.0.0: not held");
   });
 
   test("no Cargo.toml: rust-analyzer loads no file, and says so alike", async () => {
-    const result = await expectSameRust({ "src/lone.rs": lines("fn a() {", "    b();", "}", "fn b() {}") });
+    const result = await expectSameRust("no Cargo.toml: rust-analyzer loads no file, and says so alike / 1", { "src/lone.rs": lines("fn a() {", "    b();", "}", "fn b() {}") });
     expect(result.notes).toEqual(["no Cargo.toml: rust-analyzer loads no file"]);
     expect(result.answers).toEqual([{ state: "unresolved", reason: "no-declaration" }]);
   });
@@ -444,12 +444,12 @@ describe("rust-analyzer's answers", () => {
     writeFileSync(failing, ["#!/bin/sh", "echo 'warming up' >&2", "echo 'Error: no workspace' >&2", "echo 'Caused by: nothing' >&2", "exit 3", ""].join("\n"));
     chmodSync(failing, 0o755);
     const repo = { "Cargo.toml": CARGO("broken"), "src/lib.rs": lines("pub fn a() {", "    b();", "}", "fn b() {}") };
-    const failed = await expectSameRust(repo, failing);
+    const failed = await expectSameRust("a rust-analyzer that fails, and one that is not there, fail alike: each workspace's call is a tool error / 1", repo, failing);
     expect(failed.notes).toEqual([".: `rust-analyzer scip` failed (Error: no workspace Caused by: nothing)"]);
     expect(failed.answers).toEqual([{ state: "unresolved", reason: "tool-error" }]);
-    const gone = await expectSameRust(repo, path.join(scratch, "nowhere", "rust-analyzer"));
+    const gone = await expectSameRust("a rust-analyzer that fails, and one that is not there, fail alike: each workspace's call is a tool error / 2", repo, path.join(scratch, "nowhere", "rust-analyzer"));
     expect(gone.notes).toEqual([`.: \`rust-analyzer scip\` failed (ENOENT: no such file or directory, posix_spawn '${path.join(scratch, "nowhere", "rust-analyzer")}')`]);
-    const unnamed = await expectSameRust(repo, "rust-analyzer-nowhere");
+    const unnamed = await expectSameRust("a rust-analyzer that fails, and one that is not there, fail alike: each workspace's call is a tool error / 3", repo, "rust-analyzer-nowhere");
     expect(unnamed.notes).toEqual(['.: `rust-analyzer scip` failed (Executable not found in $PATH: "rust-analyzer-nowhere")']);
   });
 });
@@ -465,11 +465,11 @@ describe("with no rust-analyzer found", () => {
     });
     expect(run.stderr).toBe("");
     expect(run.status).toBe(0);
-    const { typeScript, native } = JSON.parse(run.stdout);
-    expectSameAnswer(native, typeScript);
-    expect(typeScript.found).toEqual({ missing: `rust-analyzer is missing: no \`rust-analyzer\` on PATH or in ${path.join(emptyCargoHome, "bin")} or in code-graph's tools folder; \`code-graph tools install\` installs it` });
-    expect(typeScript.lines[0]).toStartWith("rust: rust-analyzer is missing (");
-    expect(typeScript.missing.offers.map((o: { tool: string }) => o.tool)).toEqual(["rust-analyzer"]);
+    const { native } = JSON.parse(run.stdout);
+    same("no rust-analyzer found", native);
+    expect(native.found).toEqual({ missing: `rust-analyzer is missing: no \`rust-analyzer\` on PATH or in ${path.join(emptyCargoHome, "bin")} or in code-graph's tools folder; \`code-graph tools install\` installs it` });
+    expect(native.lines[0]).toStartWith("rust: rust-analyzer is missing (");
+    expect(native.missing.offers.map((o: { tool: string }) => o.tool)).toEqual(["rust-analyzer"]);
     expect(existsSync(path.join(where.stateDir, "tools"))).toBe(false);
   });
 });

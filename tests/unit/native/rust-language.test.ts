@@ -1,41 +1,52 @@
-// The parity of the Rust build's Rust language with the TypeScript module (docs/RUST_MIGRATION.md,
-// "Step 2: the build, by name"): the extraction `extractFileNative` gives a .rs file equals the one
-// `extractFile` gives the same file, as parseOne in src/build.ts stores it, in value and in JSON
-// text. The cases: every source fixture of the Rust unit tests (tests/unit/rust*.test.ts, read from
-// their text), every git-tracked .rs file of this repo, rust/ among them, the benchmark's pinned
-// ripgrep corpus when it is fetched, and cases of their own: macros, nested modules, impl and trait
-// blocks, empty and broken files, CRLF and non-ASCII text. Both halves also parse with the same
-// grammar version and hold the same keywords.
+// The parity of the Rust build's Rust language with the deleted TypeScript module (docs/RUST_MIGRATION.md,
+// "Step 2: the build, by name"): the extraction `extractFileNative` gives a .rs file equals, in value
+// and in JSON text, the one `extractFile` gave the same file, as parseOne in src/build.ts stored it,
+// frozen in tests/fixtures/expected/unit/native/rust-language.json before the TypeScript was deleted
+// (tests/lib/frozen.ts). The cases: every source fixture of the Rust unit tests at the delete
+// (tests/unit/rust*.test.ts) and the 40 smallest git-tracked .rs files of this repo then, all of them
+// under rust/, saved in tests/fixtures/extraction/rust.json; the benchmark's pinned ripgrep corpus when
+// it is fetched, frozen as a digest and counts per file; and cases of their own: macros, nested
+// modules, impl and trait blocks, empty and broken files, CRLF and non-ASCII text. Both halves also
+// parse with the grammar version package.json pinned and hold the same keywords.
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { type Extraction, NODE_LABELS } from "../../../src/languages/contract.ts";
-import { RUST_KEYWORDS } from "../../../src/languages/rust/keywords.ts";
-import { loadParsers, type Parsers } from "../../../src/loader.ts";
+import { NODE_LABELS } from "../../../src/index.ts";
 import { extractFileNative, nativeAddonPath } from "../../../src/native/index.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
 import { PINNED_RIPGREP, pinnedRepo } from "../../lib/pinned-repo.ts";
-import { ensureNativeAddon, expectSameAnswer, fixturesOf, lines, ROOT, trackedFiles, typeScriptExtraction, unitTests } from "./parity.ts";
+import { corpus, ensureNativeAddon, extractionSummary, lines, ROOT } from "./parity.ts";
 
 setDefaultTimeout(120_000);
 
-let parsers: Parsers;
-beforeAll(async () => {
+const frozen = frozenAnswers(import.meta.path);
+
+beforeAll(() => {
   ensureNativeAddon();
-  parsers = await loadParsers(["rust"]);
 });
 
-/** Asserts the Rust extraction of the file equals the TypeScript one, and returns it. */
-const expectParity = (file: string, text: string): Extraction => expectSameAnswer(extractFileNative("rust", file, text), typeScriptExtraction(parsers, "rust", file, text));
+type Extraction = ReturnType<typeof extractFileNative>;
+
+/** Asserts the Rust extraction of the file is the frozen TypeScript one of case `name`, and returns it. */
+const expectParity = (name: string, file: string, text: string): Extraction => frozen.expect(name, extractFileNative("rust", file, text));
+
+/** Asserts the Rust extraction of a big file has the frozen digest and counts of the TypeScript one. */
+const expectSummary = (name: string, file: string, text: string): void => {
+  frozen.expect(name, extractionSummary(extractFileNative("rust", file, text)));
+};
+
+/** The saved inputs: the unit tests' fixtures by test file, and a subset of this repo's .rs files. */
+const CORPUS = corpus<{ fixtures: Record<string, string[]>; files: Record<string, string> }>("rust");
 
 /** The qualified names of an extraction's symbols of `kind`. */
 const namesOf = (e: Extraction, kind: string): string[] => e.symbols.filter((s) => s.kind === kind).map((s) => s.qualified_name);
 
 describe("the grammar and the keywords", () => {
   test("the grammar crate is the grammar version package.json pins", () => {
-    const packageJson = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8")) as { dependencies?: Record<string, string>; devDependencies?: Record<string, string> };
-    const pin = { ...packageJson.dependencies, ...packageJson.devDependencies }["tree-sitter-rust"];
+    // The version package.json pinned for the deleted TypeScript module's grammar.
+    const pin = frozen.value<Record<string, string>>("the grammar versions package.json pinned")["tree-sitter-rust"];
     expect(pin).toBeDefined();
     const cargo = readFileSync(path.join(ROOT, "rust", "extract", "Cargo.toml"), "utf8");
     expect(cargo.match(/^tree-sitter-rust = "=([^"]+)"$/m)?.[1]).toBe(pin!);
@@ -46,40 +57,39 @@ describe("the grammar and the keywords", () => {
   test("the Rust keywords are the TypeScript keywords", () => {
     const addon = createRequire(import.meta.url)(nativeAddonPath()) as { extractBuiltins(language: string): string };
     const rust = JSON.parse(addon.extractBuiltins("rust")) as { RUST_KEYWORDS: string[] };
-    expect(rust.RUST_KEYWORDS).toEqual([...RUST_KEYWORDS]);
+    frozen.expect("RUST_KEYWORDS", rust.RUST_KEYWORDS);
     expect(rust.RUST_KEYWORDS).toContain("fn");
     expect(rust.RUST_KEYWORDS).toContain("_");
   });
 });
 
 describe("rust through the Rust build", () => {
-  test("every git-tracked .rs file of this repo, rust/ among them, extracts as the TypeScript module extracts it", () => {
-    const files = trackedFiles(".rs");
-    expect(files).toContain("rust/extract/src/lib.rs");
+  test("the saved .rs files of this repo, under rust/, extract as the TypeScript module extracted them", () => {
+    const files = Object.keys(CORPUS.files);
     expect(files.filter((f) => f.startsWith("rust/")).length).toBeGreaterThan(10);
     let calls = 0;
     for (const file of files) {
-      const extraction = expectParity(file, readFileSync(path.join(ROOT, file), "utf8"));
+      const extraction = expectParity(file, file, CORPUS.files[file]!);
       expect(extraction.symbols[0]).toMatchObject({ kind: NODE_LABELS.file, qualified_name: file });
       calls += extraction.edges.filter((e) => e.kind === "calls").length;
     }
     expect(calls).toBeGreaterThan(100);
   });
 
-  const unit = unitTests("rust");
+  const unit = Object.keys(CORPUS.fixtures);
   test("the Rust unit tests are read", () => {
     expect(unit).toContain("tests/unit/rust.test.ts");
     expect(unit).toContain("tests/unit/rust-fields.test.ts");
   });
   for (const testFile of unit) {
-    test(`the fixtures of ${testFile} extract as the TypeScript module extracts them`, () => {
-      const fixtures = fixturesOf(testFile);
+    test(`the fixtures of ${testFile} extract as the TypeScript module extracted them`, () => {
+      const fixtures = CORPUS.fixtures[testFile]!;
       expect(fixtures.length).toBeGreaterThan(0);
-      for (const [i, text] of fixtures.entries()) expectParity(`fixture/${i}.rs`, text);
+      for (const [i, text] of fixtures.entries()) expectParity(`${testFile} fixture ${i}`, `fixture/${i}.rs`, text);
     });
   }
   test("the unit tests give Rust fixtures", () => {
-    const rust = unit.flatMap(fixturesOf).filter((t) => /^\s*(pub )?(fn|struct|impl|mod|trait) /m.test(t));
+    const rust = Object.values(CORPUS.fixtures).flat().filter((t) => /^\s*(pub )?(fn|struct|impl|mod|trait) /m.test(t));
     expect(rust.length).toBeGreaterThan(10);
   });
 
@@ -93,7 +103,7 @@ describe("rust through the Rust build", () => {
     const run = spawnSync("git", ["ls-files", "-z", "*.rs"], { cwd: ripgrep.folder, encoding: "utf8" });
     const files = run.stdout.split("\0").filter((f) => f !== "");
     expect(files.length).toBeGreaterThan(50);
-    for (const file of files) expectParity(file, readFileSync(path.join(ripgrep.folder, file), "utf8"));
+    for (const file of files) expectSummary(`ripgrep: ${file}`, file, readFileSync(path.join(ripgrep.folder, file), "utf8"));
   });
 });
 
@@ -234,5 +244,5 @@ const CASES: { name: string; file: string; text: string; check: (e: Extraction) 
 ];
 
 describe("cases of their own", () => {
-  for (const c of CASES) test(`Rust: ${c.name}`, () => c.check(expectParity(c.file, c.text)));
+  for (const c of CASES) test(`Rust: ${c.name}`, () => c.check(expectParity(`Rust: ${c.name}`, c.file, c.text)));
 });

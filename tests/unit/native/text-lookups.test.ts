@@ -1,26 +1,40 @@
 // The text answers of the lookups from the Rust addon (docs/RUST_MIGRATION.md, "Step 1: the read
 // side"): findLines, cardLines, symbolLines, scopeLines, impactLines, testsForLines and pathLines
-// write exactly the lines their twins in src/cli/format.ts write, for the same answer from the
-// TypeScript lookup on a graph today's TypeScript indexer built with type-based resolution. Each
-// test also asserts that the branch it names is in the lines, so no parity passes on a branch the
-// fixture never reaches. Runs against real git repositories.
+// write exactly the lines their twins in the deleted src/cli/format.ts wrote, for the same answer from
+// the package's lookup on a graph built with type-based resolution. The TypeScript lines are frozen in
+// tests/fixtures/expected/unit/native/text-lookups.json (tests/lib/frozen.ts). Each test also asserts
+// that the branch it names is in the lines, so no case passes on a branch the fixture never reaches.
+// Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { cardLines, findLines, impactLines, pathLines, scopeLines, symbolLines, testsForLines } from "../../../src/cli/format.ts";
-import { BASE_LAYER, openGraphDb, openGraphFileReadOnly } from "../../../src/database/db.ts";
-import { callPaths, impact, IMPACT_LIMIT, PATHS_MAX, testsFor } from "../../../src/impact.ts";
-import { TESTS_AREA, upsertArea, upsertConcept } from "../../../src/knowledge/index.ts";
-import { CARD_LIST_MAX, find, lookupSymbol, nearestNames, scope } from "../../../src/lookups.ts";
+import {
+  BASE_LAYER,
+  callPaths,
+  find,
+  impact,
+  IMPACT_LIMIT,
+  lookupSymbol,
+  nearestNames,
+  notReadNote,
+  openGraphDb,
+  openGraphFileReadOnly,
+  PATHS_MAX,
+  scope,
+  testsFor,
+  TESTS_AREA,
+  upsertArea,
+  upsertConcept,
+} from "../../../src/index.ts";
 import { cardLinesNative, findLinesNative, impactLinesNative, pathLinesNative, scopeLinesNative, symbolLinesNative, testsForLinesNative } from "../../../src/native/index.ts";
-import { notReadNote } from "../../../src/not-read.ts";
 import { git } from "../../lib/git.ts";
 import { installPinnedTools } from "../../lib/pinned-tools.ts";
 import { graphDbPath, indexProject, openProjectStore, writeSetting } from "../../lib/workspace.ts";
 import type { Actor, Store } from "../../lib/workspace.ts";
-import { ensureNativeAddon, expectTextParity } from "./parity.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
+import { ensureNativeAddon } from "./parity.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(60_000);
@@ -28,6 +42,8 @@ setDefaultTimeout(60_000);
 const HUMAN: Actor = { kind: "human" };
 const PLANNER: Actor = { kind: "agent", role: "planner", host: "host-a" };
 const lines = (...l: string[]) => [...l, ""].join("\n");
+/** The most callers, callees and tests a card lists (CARD_LIST_MAX of the deleted src/lookups.ts). */
+const CARD_LIST_MAX = 50;
 const pad = (i: number) => String(i).padStart(2, "0");
 /** More callers of one function than a card and an impact page list. */
 const OVER_PAGE = Math.max(CARD_LIST_MAX, IMPACT_LIMIT) + 5;
@@ -173,7 +189,16 @@ afterAll(() => {
   if (project) rmSync(project, { recursive: true, force: true });
 });
 
-/** The TypeScript lookup's answer on the fixture's graph, opened read-only. */
+const frozen = frozenAnswers(import.meta.path);
+
+/** The lines `native` writes for `answer`, asserted equal to the lines the TypeScript formatter wrote for it, frozen as `name`. */
+function textParity<T>(name: string, answer: T, native: (answer: T) => string[]): string[] {
+  const got = native(answer);
+  frozen.expect(name, got);
+  return got;
+}
+
+/** The package lookup's answer on the fixture's graph, opened read-only. */
 function answer<T>(lookup: (db: Database) => T): T {
   const db = openGraphFileReadOnly(dbFile);
   try {
@@ -210,66 +235,66 @@ const cardOf = (name: string, file?: string) => {
 };
 
 describe("findLines from the Rust addon", () => {
-  test("writes symbol hits with signatures and areas, file hits and dir hits as findLines does", () => {
-    const symbols = expectTextParity(answer((db) => findAnswer(db, "price")), findLines, findLinesNative);
+  test("writes symbol hits with signatures and areas, file hits and dir hits as findLines did", () => {
+    const symbols = textParity('findLines findAnswer("price")', answer((db) => findAnswer(db, "price")), findLinesNative);
     expect(symbols.some((l) => l.startsWith("function  price  src/core/price.ts:") && l.includes("[core]") && l.includes("\n  "))).toBe(true);
     expect(symbols.some((l) => l.startsWith("file      src/core/price.ts  [core]"))).toBe(true);
-    const dirs = expectTextParity(answer((db) => findAnswer(db, "handlers")), findLines, findLinesNative);
+    const dirs = textParity('findLines findAnswer("handlers")', answer((db) => findAnswer(db, "handlers")), findLinesNative);
     expect(dirs.some((l) => l.startsWith("dir       src/handlers"))).toBe(true);
   });
 
-  test("writes a miss with the languages the graph does not read as findLines does", () => {
-    const miss = expectTextParity(answer((db) => findAnswer(db, "zzqqxx")), findLines, findLinesNative);
+  test("writes a miss with the languages the graph does not read as findLines did", () => {
+    const miss = textParity('findLines findAnswer("zzqqxx")', answer((db) => findAnswer(db, "zzqqxx")), findLinesNative);
     expect(miss).toEqual(["No matches.", "The code graph does not read Ruby (1 file); what is there is not searched."]);
   });
 });
 
 describe("cardLines and symbolLines from the Rust addon", () => {
   test("a card with callers, importers, callees of every state, call counts, tests, areas and concepts", () => {
-    const card = expectTextParity(cardOf("price", "src/core/price.ts"), cardLines, cardLinesNative);
+    const card = textParity('cardLines cardOf("price", "src/core/price.ts")', cardOf("price", "src/core/price.ts"), cardLinesNative);
     for (const section of ["  areas: core", "  called by:", "  imported by:", "  calls:", "  tests:", "  concepts: pricing (verified)"]) expect(card).toContain(section);
     expect(card.some((l) => l.startsWith("  calls written: "))).toBe(true);
     expect(card.some((l) => l.includes("  external  at ") || l.includes("  unresolved  at "))).toBe(true);
   });
 
   test("a card with more callers than it lists", () => {
-    const card = expectTextParity(cardOf("round"), cardLines, cardLinesNative);
+    const card = textParity('cardLines cardOf("round")', cardOf("round"), cardLinesNative);
     expect(card.some((l) => /^ {4}…and \d+ more$/.test(l))).toBe(true);
   });
 
   test("cards with may labels, on both sides of a may edge", () => {
-    const run = expectTextParity(cardOf("FastRunner.run"), cardLines, cardLinesNative);
+    const run = textParity('cardLines cardOf("FastRunner.run")', cardOf("FastRunner.run"), cardLinesNative);
     expect(run).toContain("  may be called by:");
-    const go = expectTextParity(cardOf("go"), cardLines, cardLinesNative);
+    const go = textParity('cardLines cardOf("go")', cardOf("go"), cardLinesNative);
     expect(go).toContain("  may call:");
   });
 
   test("cards of a setting read and not, of a settings file, of a reader of settings and of a table's writer", () => {
-    expect(expectTextParity(cardOf("server.port"), cardLines, cardLinesNative)).toContain("  read by:");
-    expect(expectTextParity(cardOf("version"), cardLines, cardLinesNative)).toContain(
+    expect(textParity('cardLines cardOf("server.port")', cardOf("server.port"), cardLinesNative)).toContain("  read by:");
+    expect(textParity('cardLines cardOf("version")', cardOf("version"), cardLinesNative)).toContain(
       "  read by: no read of it or of a key below it is proven; code may still read it in a way the graph does not prove.",
     );
-    expect(expectTextParity(cardOf("config/app.json"), cardLines, cardLinesNative)).toContain("  read by:");
-    expect(expectTextParity(cardOf("readPort"), cardLines, cardLinesNative)).toContain("  settings it reads:");
-    expect(expectTextParity(cardOf("saveOrder"), cardLines, cardLinesNative)).toContain("  tables it writes are read by:");
+    expect(textParity('cardLines cardOf("config/app.json")', cardOf("config/app.json"), cardLinesNative)).toContain("  read by:");
+    expect(textParity('cardLines cardOf("readPort")', cardOf("readPort"), cardLinesNative)).toContain("  settings it reads:");
+    expect(textParity('cardLines cardOf("saveOrder")', cardOf("saveOrder"), cardLinesNative)).toContain("  tables it writes are read by:");
   });
 
   test("symbolLines on more symbols of one name than it answers", () => {
-    const handle = expectTextParity(answer((db) => symbolAnswer(db, "handle")), symbolLines, symbolLinesNative);
+    const handle = textParity('symbolLines symbolAnswer("handle")', answer((db) => symbolAnswer(db, "handle")), symbolLinesNative);
     expect(handle.at(-1)).toMatch(/^…and \d+ more with that name; pass --path\.$/);
   });
 
   test("symbolLines on calls to a name the project does not define", () => {
-    const log = expectTextParity(answer((db) => symbolAnswer(db, "log")), symbolLines, symbolLinesNative);
+    const log = textParity('symbolLines symbolAnswer("log")', answer((db) => symbolAnswer(db, "log")), symbolLinesNative);
     expect(log[0]).toMatch(/^No symbol log is defined; the project calls it \d+ times \(/);
   });
 
   test("symbolLines on a miss, and on a file in a language the graph does not read", () => {
-    expect(expectTextParity(answer((db) => symbolAnswer(db, "zzqqxx")), symbolLines, symbolLinesNative)).toEqual([
+    expect(textParity('symbolLines symbolAnswer("zzqqxx")', answer((db) => symbolAnswer(db, "zzqqxx")), symbolLinesNative)).toEqual([
       "No such symbol or file.",
       "The code graph does not read Ruby (1 file); what is there is not searched.",
     ]);
-    expect(expectTextParity(answer((db) => symbolAnswer(db, "scripts/tool.rb")), symbolLines, symbolLinesNative)).toEqual([
+    expect(textParity('symbolLines symbolAnswer("scripts/tool.rb")', answer((db) => symbolAnswer(db, "scripts/tool.rb")), symbolLinesNative)).toEqual([
       "No symbols.",
       "scripts/tool.rb is in the graph, but the code graph does not read Ruby, so it has no symbols.",
     ]);
@@ -278,13 +303,13 @@ describe("cardLines and symbolLines from the Rust addon", () => {
 
 describe("scopeLines from the Rust addon", () => {
   test("files, tests, anchors not found and concepts", () => {
-    const scoped = expectTextParity(answer((db) => scopeAnswer(db, "price", ["src/core/price.ts", "src/nowhere.ts"])), scopeLines, scopeLinesNative);
+    const scoped = textParity('scopeLines scopeAnswer("price", ["src/core/price.ts", "src/nowhere.ts"])', answer((db) => scopeAnswer(db, "price", ["src/core/price.ts", "src/nowhere.ts"])), scopeLinesNative);
     expect(scoped[0]).toBe("Files:");
     for (const line of ["Tests:", "Not found: src/nowhere.ts", "Concepts: pricing (verified)"]) expect(scoped).toContain(line);
   });
 
   test("an empty scope with the note of what is not read", () => {
-    expect(expectTextParity(answer((db) => scopeAnswer(db, "zzqqxx", [])), scopeLines, scopeLinesNative)).toEqual([
+    expect(textParity('scopeLines scopeAnswer("zzqqxx", [])', answer((db) => scopeAnswer(db, "zzqqxx", [])), scopeLinesNative)).toEqual([
       "No files in scope.",
       "The code graph does not read Ruby (1 file); what is there is not searched.",
     ]);
@@ -293,71 +318,71 @@ describe("scopeLines from the Rust addon", () => {
 
 describe("impactLines from the Rust addon", () => {
   test("callers at every depth with their tests, and a depth asked for", () => {
-    const leaf = expectTextParity(answer((db) => impact(db, BASE_LAYER, "leaf")), impactLines, impactLinesNative);
+    const leaf = textParity('impactLines impact("leaf")', answer((db) => impact(db, BASE_LAYER, "leaf")), impactLinesNative);
     expect(leaf[0]).toMatch(/^Impact of function leaf {2}src\/chain\.ts:1:$/);
     expect(leaf.some((l) => l.startsWith("Tests (") && !l.startsWith("Tests (0)"))).toBe(true);
-    const deep = expectTextParity(answer((db) => impact(db, BASE_LAYER, "leaf", { maxDepth: 2 })), impactLines, impactLinesNative);
+    const deep = textParity('impactLines impact("leaf", { maxDepth: 2 })', answer((db) => impact(db, BASE_LAYER, "leaf", { maxDepth: 2 })), impactLinesNative);
     expect(deep[0]).toEndWith(", to depth 2:");
   });
 
   test("more callers than a page lists", () => {
-    const round = expectTextParity(answer((db) => impact(db, BASE_LAYER, "round")), impactLines, impactLinesNative);
+    const round = textParity('impactLines impact("round")', answer((db) => impact(db, BASE_LAYER, "round")), impactLinesNative);
     expect(round.some((l) => /^ {2}…and \d+ more; pass --offset \d+\.$/.test(l))).toBe(true);
   });
 
   test("no callers and no tests", () => {
-    const apex = expectTextParity(answer((db) => impact(db, BASE_LAYER, "apex")), impactLines, impactLinesNative);
+    const apex = textParity('impactLines impact("apex")', answer((db) => impact(db, BASE_LAYER, "apex")), impactLinesNative);
     expect(apex).toContain("  none proven");
     expect(apex).toContain("  none found");
   });
 
   test("may callers with their labels, and may tests", () => {
-    const run = expectTextParity(answer((db) => impact(db, BASE_LAYER, "FastRunner.run", { may: true })), impactLines, impactLinesNative);
+    const run = textParity('impactLines impact("FastRunner.run", { may: true })', answer((db) => impact(db, BASE_LAYER, "FastRunner.run", { may: true })), impactLinesNative);
     expect(run.some((l) => l.startsWith("May callers, reached only through a may edge ("))).toBe(true);
     expect(run.some((l) => /\[[^\]]+\]$/.test(l))).toBe(true);
     expect(run.some((l) => l.startsWith("May tests ("))).toBe(true);
   });
 
   test("a name of several symbols lists its candidates, and an unknown name its nearest names", () => {
-    const twin = expectTextParity(answer((db) => impact(db, BASE_LAYER, "twin")), impactLines, impactLinesNative);
+    const twin = textParity('impactLines impact("twin")', answer((db) => impact(db, BASE_LAYER, "twin")), impactLinesNative);
     expect(twin[0]).toBe("twin names 2 symbols; pick one with --path <file> or path#name:");
-    const near = expectTextParity(answer((db) => impact(db, BASE_LAYER, "leafy")), impactLines, impactLinesNative);
+    const near = textParity('impactLines impact("leafy")', answer((db) => impact(db, BASE_LAYER, "leafy")), impactLinesNative);
     expect(near).toContain("Nearest names:");
   });
 });
 
 describe("testsForLines from the Rust addon", () => {
   test("tests for several names with misses among them", () => {
-    const tests = expectTextParity(answer((db) => testsFor(db, BASE_LAYER, ["leaf", "twin", "zzqqxx"])), testsForLines, testsForLinesNative);
+    const tests = textParity('testsForLines testsFor(["leaf", "twin", "zzqqxx"])', answer((db) => testsFor(db, BASE_LAYER, ["leaf", "twin", "zzqqxx"])), testsForLinesNative);
     expect(tests[0]).toBe("twin names 2 symbols; pick one with --path <file> or path#name:");
     expect(tests).toContain("No symbol or file zzqqxx in the graph.");
     expect(tests.some((l) => l.startsWith("Tests for leaf (") && !l.endsWith("(0):"))).toBe(true);
   });
 
   test("a symbol no test covers, and misses alone", () => {
-    expect(expectTextParity(answer((db) => testsFor(db, BASE_LAYER, ["dRight"])), testsForLines, testsForLinesNative)).toEqual(["Tests for dRight (0):", "  none found"]);
-    expect(expectTextParity(answer((db) => testsFor(db, BASE_LAYER, ["twin"])), testsForLines, testsForLinesNative)[0]).toBe("twin names 2 symbols; pick one with --path <file> or path#name:");
+    expect(textParity('testsForLines testsFor(["dRight"])', answer((db) => testsFor(db, BASE_LAYER, ["dRight"])), testsForLinesNative)).toEqual(["Tests for dRight (0):", "  none found"]);
+    expect(textParity('testsForLines testsFor(["twin"])', answer((db) => testsFor(db, BASE_LAYER, ["twin"])), testsForLinesNative)[0]).toBe("twin names 2 symbols; pick one with --path <file> or path#name:");
   });
 });
 
 describe("pathLines from the Rust addon", () => {
   test("paths of one and of several calls", () => {
-    const one = expectTextParity(answer((db) => callPaths(db, BASE_LAYER, "dLeft", "dBottom")), pathLines, pathLinesNative);
+    const one = textParity('pathLines callPaths("dLeft", "dBottom")', answer((db) => callPaths(db, BASE_LAYER, "dLeft", "dBottom")), pathLinesNative);
     expect(one[0]).toBe("Path 1 (1 call):");
-    const two = expectTextParity(answer((db) => callPaths(db, BASE_LAYER, "dTop", "dBottom")), pathLines, pathLinesNative);
+    const two = textParity('pathLines callPaths("dTop", "dBottom")', answer((db) => callPaths(db, BASE_LAYER, "dTop", "dBottom")), pathLinesNative);
     expect(two).toContain("Path 2 (2 calls):");
   });
 
   test("more paths than an answer lists, and a search cut by its budget", () => {
-    const fan = expectTextParity(answer((db) => callPaths(db, BASE_LAYER, "fanStart", "fanEnd")), pathLines, pathLinesNative);
+    const fan = textParity('pathLines callPaths("fanStart", "fanEnd")', answer((db) => callPaths(db, BASE_LAYER, "fanStart", "fanEnd")), pathLinesNative);
     expect(fan.at(-1)).toBe(`…cut at ${PATHS_MAX} paths.`);
     const wide = answer((db) => callPaths(db, BASE_LAYER, "wStart", "wEnd"));
     expect("cut" in wide && wide.cut && wide.paths.length === 0 && wide.note === undefined).toBe(true);
-    expect(expectTextParity(wide, pathLines, pathLinesNative)[0]).toMatch(/^No call path within \d+ calls\.$/);
+    expect(textParity('pathLines callPaths("wStart", "wEnd")', wide, pathLinesNative)[0]).toMatch(/^No call path within \d+ calls\.$/);
   });
 
   test("no path, and names that resolve to no single symbol", () => {
-    expect(expectTextParity(answer((db) => callPaths(db, BASE_LAYER, "leaf", "apex")), pathLines, pathLinesNative)[0]).toStartWith("No call path from leaf to apex within ");
-    expect(expectTextParity(answer((db) => callPaths(db, BASE_LAYER, "twin", "zzqqxx")), pathLines, pathLinesNative)).toContain("No symbol or file zzqqxx in the graph.");
+    expect(textParity('pathLines callPaths("leaf", "apex")', answer((db) => callPaths(db, BASE_LAYER, "leaf", "apex")), pathLinesNative)[0]).toStartWith("No call path from leaf to apex within ");
+    expect(textParity('pathLines callPaths("twin", "zzqqxx")', answer((db) => callPaths(db, BASE_LAYER, "twin", "zzqqxx")), pathLinesNative)).toContain("No symbol or file zzqqxx in the graph.");
   });
 });

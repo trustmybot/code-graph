@@ -1,28 +1,32 @@
-// The parity of the Rust build's bash and Perl with the TypeScript modules (docs/RUST_MIGRATION.md,
+// The parity of the Rust build's bash and Perl with the deleted TypeScript modules (docs/RUST_MIGRATION.md,
 // "Step 2: the build, by name"): for each language, the extraction `extractFileNative` gives a file
-// equals the one `extractFile` gives the same file, as parseOne in src/build.ts stores it, in value and
-// in JSON text. The cases: every file of tests/benchmark/bash-corpus, tests/benchmark/perl_ground_truth.pl,
-// the fixtures of tests/unit/bash.test.ts and tests/unit/perl.test.ts, every git-tracked .sh, .bash, .pl
-// and .pm file of this repo, and empty and broken files. Each case also asserts what it is there for.
+// equals, in value and in JSON text, the one `extractFile` gave the same file, as parseOne in
+// src/build.ts stored it, frozen in tests/fixtures/expected/unit/native/code-languages.json before the
+// TypeScript was deleted (tests/lib/frozen.ts). The cases: every file of tests/benchmark/bash-corpus,
+// tests/benchmark/perl_ground_truth.pl, the fixtures of tests/unit/bash.test.ts and
+// tests/unit/perl.test.ts, every git-tracked .sh, .bash, .pl and .pm file of this repo, and empty and
+// broken files. Each case also asserts what it is there for.
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { type Extraction, NODE_LABELS } from "../../../src/languages/contract.ts";
-import { loadParsers, type Parsers } from "../../../src/loader.ts";
+import { NODE_LABELS } from "../../../src/index.ts";
 import { extractFileNative, extractSqlNative } from "../../../src/native/index.ts";
-import { ensureNativeAddon, expectSameAnswer, lines, ROOT, trackedFiles, typeScriptExtraction } from "./parity.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
+import { ensureNativeAddon, lines, ROOT, trackedFiles } from "./parity.ts";
 
 setDefaultTimeout(120_000);
 
-let parsers: Parsers;
-beforeAll(async () => {
+const frozen = frozenAnswers(import.meta.path);
+
+beforeAll(() => {
   ensureNativeAddon();
-  parsers = await loadParsers(["bash"]);
 });
 
-/** Asserts the Rust extraction of the file equals the TypeScript one, and returns it. */
-function expectParity(language: string, file: string, text: string): Extraction {
-  return expectSameAnswer(extractFileNative(language, file, text), typeScriptExtraction(parsers, language, file, text));
+type Extraction = ReturnType<typeof extractFileNative>;
+
+/** Asserts the Rust extraction of the file is the frozen TypeScript one of case `name`, and returns it. */
+function expectParity(name: string, language: string, file: string, text: string): Extraction {
+  return frozen.expect(`${language}: ${name}`, extractFileNative(language, file, text));
 }
 
 /** The qualified names of an extraction's symbols of `kind`. */
@@ -37,7 +41,7 @@ type Case = { name: string; file: string; text: string; functions?: string[]; co
 
 /** Asserts parity on a case and what the case is there for. */
 function expectCase(language: string, c: Case): void {
-  const extraction = expectParity(language, c.file, c.text);
+  const extraction = expectParity(c.name, language, c.file, c.text);
   if (c.functions) expect(named(extraction)).toEqual(c.functions);
   for (const name of c.contains ?? []) expect(named(extraction)).toContain(name);
   for (const [kind, expected] of Object.entries(c.edges ?? {})) expect(edgesOf(extraction, kind)).toEqual(expect.arrayContaining(expected));
@@ -258,13 +262,13 @@ describe("bash through the Rust build", () => {
     const files = trackedFiles(".sh", ".bash");
     expect(files.length).toBeGreaterThan(0);
     for (const file of files) {
-      const extraction = expectParity("bash", file, readFileSync(path.join(ROOT, file), "utf8"));
+      const extraction = expectParity(file, "bash", file, readFileSync(path.join(ROOT, file), "utf8"));
       expect(extraction.symbols[0]).toMatchObject({ kind: NODE_LABELS.file, qualified_name: file });
     }
   });
 
   test("a string that starts like SQL is read by the SQL module, as the TypeScript module reads it", () => {
-    const extraction = expectParity("bash", "seed.sh", 'sqlite3 dock.db "insert into crate_moves (crate_id) values (1)"\n');
+    const extraction = expectParity("a string that starts like SQL", "bash", "seed.sh", 'sqlite3 dock.db "insert into crate_moves (crate_id) values (1)"\n');
     expect(extraction.edges).toContainEqual({ src: 0, kind: "writes_data", dst_name: "crate_moves", line: 1, hint: null, data: "table" });
   });
 });
@@ -430,7 +434,7 @@ describe("Perl through the Rust build", () => {
     const files = trackedFiles(".pl", ".pm");
     expect(files.length).toBeGreaterThan(0);
     for (const file of files) {
-      const extraction = expectParity("perl", file, readFileSync(path.join(ROOT, file), "utf8"));
+      const extraction = expectParity(file, "perl", file, readFileSync(path.join(ROOT, file), "utf8"));
       expect(extraction.symbols[0]).toMatchObject({ kind: NODE_LABELS.file, qualified_name: file });
     }
   });

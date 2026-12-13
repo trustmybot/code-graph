@@ -1,27 +1,33 @@
 // The text answers of the build, the stats, the map and the audits from the Rust addon
 // (docs/RUST_MIGRATION.md, "Step 1: the read side"): indexedLine, statsLines, notReadSummary,
-// mapLines, deadLines, duplicatesLines, unresolvedLines and areaEdgesLines write exactly the lines
-// their twins write, for the same answer from the TypeScript build or lookup on a graph today's
-// TypeScript indexer built by name. A layer copied with its notes and stored counts rewritten, and
-// with no files, gives the stats' notes and the empty answers. Each test also asserts that the
-// branch it names is in the lines. Runs against real git repositories.
+// mapLines, deadLines, duplicatesLines, unresolvedLines and areaEdgesLines write, for the Rust build's
+// or lookup's answer on a graph built by name through the package's exports, exactly the lines their
+// deleted TypeScript twins wrote for the TypeScript lookup's answer on the same graph (the build's
+// headline: for the same build's counts), frozen in tests/fixtures/expected/unit/native/text-audits.json
+// (tests/lib/frozen.ts). A layer copied with its notes and stored counts rewritten, and with no files,
+// gives the stats' notes and the empty answers. Each test also asserts that the branch it names is in
+// the lines. Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { areaEdgesLines, deadLines, duplicatesLines, indexedLine, mapLines, unresolvedLines } from "../../../src/cli/format.ts";
-import { BASE_LAYER, graphDbPath, layerRow, openGraphDb, openGraphFileReadOnly } from "../../../src/database/db.ts";
-// The TypeScript side is each export's own module: the package's exports are the Rust core's since the switch.
-import { areaEdges } from "../../../src/audits/area-edges.ts";
-import { deadCode, DEAD_CODE_LIMIT_MAX } from "../../../src/audits/dead-code.ts";
-import { duplicates, DUPLICATE_MEMBERS_MAX } from "../../../src/audits/duplicates.ts";
-import { unresolvedCalls } from "../../../src/audits/unresolved.ts";
-import { buildLayer, type BuildStats } from "../../../src/build.ts";
-import { upsertArea } from "../../../src/knowledge/index.ts";
-import { projectMap } from "../../../src/lookups.ts";
-import { notReadSummary } from "../../../src/not-read.ts";
-import { CARD_LIST_MAX, MAP_MAX_NODES } from "../../../src/lookups.ts";
+import {
+  areaEdges,
+  BASE_LAYER,
+  buildLayer,
+  type BuildStats,
+  DEAD_CODE_LIMIT_MAX,
+  deadCode,
+  DUPLICATE_MEMBERS_MAX,
+  duplicates,
+  graphDbPath,
+  openGraphDb,
+  openGraphFileReadOnly,
+  projectMap,
+  unresolvedCalls,
+  upsertArea,
+} from "../../../src/index.ts";
 import {
   areaEdgesLinesNative,
   deadLinesNative,
@@ -30,12 +36,13 @@ import {
   mapLinesNative,
   notReadSummaryNative,
   statsLinesNative,
+  statsNative,
   unresolvedLinesNative,
 } from "../../../src/native/index.ts";
-import { statsLines, statsOf } from "../../../src/read/index.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
 import type { Actor } from "../../lib/workspace.ts";
 import { gitRepo, RECORD_IGNORE } from "../../lib/project.ts";
-import { ensureNativeAddon, expectTextParity } from "./parity.ts";
+import { ensureNativeAddon } from "./parity.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(60_000);
@@ -43,6 +50,11 @@ setDefaultTimeout(60_000);
 const HUMAN: Actor = { kind: "human" };
 const lines = (...l: string[]) => [...l, ""].join("\n");
 const pad = (i: number) => String(i).padStart(3, "0");
+const frozen = frozenAnswers(import.meta.path);
+/** The most sites, calls or members a card lists: CARD_LIST_MAX of the deleted src/lookups.ts. */
+const CARD_LIST_MAX = 50;
+/** The most files and directories a map shows: MAP_MAX_NODES of the deleted src/lookups.ts. */
+const MAP_MAX_NODES = 500;
 /** A layer with no files, rewritten notes and statements not parsed. */
 const NOTED = "noted";
 /** More members of one duplicate group than it lists. */
@@ -101,6 +113,7 @@ let scratch: string;
 let repo: string;
 let dbFile: string;
 let built: BuildStats;
+let commit: string;
 
 /** A copy of the base layer's row under `layer`, with the columns in `set` written straight into it; the layer has no files. */
 function writeLayer(db: Database, layer: string, set: Record<string, string | null>): void {
@@ -115,7 +128,7 @@ beforeAll(async () => {
   ensureNativeAddon();
   scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-native-text-audits-")));
   repo = path.join(scratch, "shop");
-  const commit = gitRepo(repo, FILES);
+  commit = gitRepo(repo, FILES);
   const db = openGraphDb(repo);
   try {
     built = await buildLayer(db, repo, commit, BASE_LAYER, { force: true, strategy: "name-based" });
@@ -139,7 +152,7 @@ afterAll(() => {
   if (scratch) rmSync(scratch, { recursive: true, force: true });
 });
 
-/** The TypeScript lookup's answer on the fixture's graph, opened read-only. */
+/** The lookup's answer on the fixture's graph, opened read-only. */
 function answer<T>(lookup: (db: Database) => T): T {
   const db = openGraphFileReadOnly(dbFile);
   try {
@@ -149,24 +162,39 @@ function answer<T>(lookup: (db: Database) => T): T {
   }
 }
 
-const statsOfLayer = (layer: string) => answer((db) => statsOf(db, layerRow(db, layer)!));
+const statsOfLayer = (layer: string) => statsNative(dbFile, layer);
+
+/** `lines` with the fixture's commit, in full or shortened, and a time named <commit>, <commit short> and <time>: each run makes its own. */
+const settled = (lines: string[]): string[] =>
+  lines.map((line) =>
+    line
+      .replaceAll(commit, "<commit>")
+      .replaceAll(commit.slice(0, 12), "<commit short>")
+      .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, "<time>"),
+  );
+
+/** Asserts `native` writes for `rustAnswer` the lines the TypeScript wrote, case `name`, settled, and returns them. */
+function text<T>(name: string, rustAnswer: T, native: (answer: T) => string[]): string[] {
+  const written = native(rustAnswer);
+  frozen.expect(name, settled(written));
+  return written;
+}
 
 describe("indexedLine, statsLines and notReadSummary from the Rust addon", () => {
   test("the headline of a build with unresolved calls, a language not read and a path left out", () => {
-    const expected = indexedLine("main", built);
-    expect(indexedLineNative("main", built)).toBe(expected);
+    const [expected] = text("indexedLine", built, (stats) => [indexedLineNative("main", stats)]);
     expect(expected).toContain("; not read: Ruby 1 file; left out: dist/ 1 file.");
     expect(expected).toContain("unresolved; unresolved calls by reason: ");
   });
 
   test("the stats of the build", () => {
-    const stats = expectTextParity(statsOfLayer(BASE_LAYER), statsLines, statsLinesNative);
+    const stats = text("statsLines base", statsOfLayer(BASE_LAYER), statsLinesNative);
     expect(stats).toContain("Not read: Ruby 1 file; left out: dist/ 1 file.");
     expect(stats.some((l) => l.startsWith("Languages: ") && l !== "Languages: none.")).toBe(true);
   });
 
   test("the stats of a layer with notes of both kinds, statements not parsed and no files", () => {
-    const stats = expectTextParity(statsOfLayer(NOTED), statsLines, statsLinesNative);
+    const stats = text("statsLines noted", statsOfLayer(NOTED), statsLinesNative);
     expect(stats).toContain("Languages: none.");
     expect(stats).toContain("Not read: Ruby 1 file, Go 2 files; left out: dist/ 1 file; statements not parsed: 3.");
     expect(stats).toContain("Note (actionable): act on this");
@@ -174,94 +202,94 @@ describe("indexedLine, statsLines and notReadSummary from the Rust addon", () =>
   });
 
   test("notReadSummary of counts of each kind, and of none", () => {
-    for (const notRead of [statsOfLayer(NOTED).notRead, statsOfLayer(BASE_LAYER).notRead, { languages: [], leftOut: [] }]) {
-      expect(notReadSummaryNative(notRead)).toBe(notReadSummary(notRead));
+    const cases = { noted: NOTED, base: BASE_LAYER };
+    for (const [label, layer] of Object.entries(cases)) {
+      frozen.expect(`notReadSummary ${label}`, notReadSummaryNative(statsOfLayer(layer).notRead));
     }
-    expect(notReadSummary({ languages: [], leftOut: [] })).toBe("");
+    expect(frozen.expect("notReadSummary of none", notReadSummaryNative({ languages: [], leftOut: [] }))).toBe("");
   });
 });
 
 describe("mapLines from the Rust addon", () => {
   test("a map cut short, and the map of a dir the graph lacks", () => {
-    const cut = expectTextParity(answer((db) => projectMap(db, BASE_LAYER, { depth: 3 })), mapLines, mapLinesNative);
+    const cut = text("mapLines projectMap base { depth: 3 }", answer((db) => projectMap(db, BASE_LAYER, { depth: 3 })), mapLinesNative);
     expect(cut.at(-1)).toBe("…cut short; pass a directory or a smaller --depth.");
-    const src = expectTextParity(answer((db) => projectMap(db, BASE_LAYER, { path: "src" })), mapLines, mapLinesNative);
+    const src = text("mapLines projectMap base { path: \"src\" }", answer((db) => projectMap(db, BASE_LAYER, { path: "src" })), mapLinesNative);
     expect(src.some((l) => l.endsWith(" symbols]"))).toBe(true);
-    expect(expectTextParity(answer((db) => projectMap(db, BASE_LAYER, { path: "nowhere" })), mapLines, mapLinesNative)).toEqual(["No directory nowhere in the graph."]);
+    expect(text("mapLines projectMap base { path: \"nowhere\" }", answer((db) => projectMap(db, BASE_LAYER, { path: "nowhere" })), mapLinesNative)).toEqual(["No directory nowhere in the graph."]);
   });
 });
 
 describe("deadLines from the Rust addon", () => {
   test("every dead-code category, with a row whose name an unresolved call uses", () => {
-    const dead = answer((db) => deadCode(db, BASE_LAYER, { limit: DEAD_CODE_LIMIT_MAX }));
-    const written = expectTextParity(dead, deadLines, deadLinesNative);
+    const written = text("deadLines all", answer((db) => deadCode(db, BASE_LAYER, { limit: DEAD_CODE_LIMIT_MAX })), deadLinesNative);
     for (const category of ["unused:", "test-only:", "file-local:", "unwritten-table:"]) expect(written).toContain(category);
     expect(written.some((l) => / \(\d+ unresolved calls? shares? its name\)$/.test(l))).toBe(true);
   });
 
   test("more rows than a page holds, and a page past the rows", () => {
-    expect(expectTextParity(answer((db) => deadCode(db, BASE_LAYER, { limit: 1 })), deadLines, deadLinesNative).at(-1)).toMatch(/^…and \d+ more; pass --offset 1\.$/);
-    expect(expectTextParity(answer((db) => deadCode(db, BASE_LAYER, { offset: 10_000 })), deadLines, deadLinesNative)).toContain("No rows.");
+    expect(text("deadLines deadCode base { limit: 1 }", answer((db) => deadCode(db, BASE_LAYER, { limit: 1 })), deadLinesNative).at(-1)).toMatch(/^…and \d+ more; pass --offset 1\.$/);
+    expect(text("deadLines deadCode base { offset: 10_000 }", answer((db) => deadCode(db, BASE_LAYER, { offset: 10_000 })), deadLinesNative)).toContain("No rows.");
   });
 });
 
 describe("duplicatesLines from the Rust addon", () => {
   test("name and signature groups with more members than they list, and more groups than a page holds", () => {
-    const groups = expectTextParity(answer((db) => duplicates(db, BASE_LAYER, {})), duplicatesLines, duplicatesLinesNative);
+    const groups = text("duplicatesLines duplicates base {}", answer((db) => duplicates(db, BASE_LAYER, {})), duplicatesLinesNative);
     expect(groups.some((l) => l.startsWith("name same ("))).toBe(true);
     expect(groups.some((l) => l.startsWith("signature "))).toBe(true);
     expect(groups).toContain("  …and 2 more");
-    expect(expectTextParity(answer((db) => duplicates(db, BASE_LAYER, { limit: 1 })), duplicatesLines, duplicatesLinesNative).at(-1)).toMatch(/^…\d+ more groups; pass --offset 1\.$/);
+    expect(text("duplicatesLines duplicates base { limit: 1 }", answer((db) => duplicates(db, BASE_LAYER, { limit: 1 })), duplicatesLinesNative).at(-1)).toMatch(/^…\d+ more groups; pass --offset 1\.$/);
   });
 
   test("a page past the groups, and no duplicates", () => {
-    expect(expectTextParity(answer((db) => duplicates(db, BASE_LAYER, { offset: 500 })), duplicatesLines, duplicatesLinesNative)[0]).toMatch(/^No groups past 500; there are \d+\.$/);
-    expect(expectTextParity(answer((db) => duplicates(db, BASE_LAYER, { min: 1000 })), duplicatesLines, duplicatesLinesNative)).toEqual(["No duplicates."]);
+    expect(text("duplicatesLines duplicates base { offset: 500 }", answer((db) => duplicates(db, BASE_LAYER, { offset: 500 })), duplicatesLinesNative)[0]).toMatch(/^No groups past 500; there are \d+\.$/);
+    expect(text("duplicatesLines duplicates base { min: 1000 }", answer((db) => duplicates(db, BASE_LAYER, { min: 1000 })), duplicatesLinesNative)).toEqual(["No duplicates."]);
   });
 });
 
 describe("unresolvedLines from the Rust addon", () => {
   test("groups by reason with more names and sites than they list", () => {
-    const byReason = expectTextParity(answer((db) => unresolvedCalls(db, BASE_LAYER, { by: "reason" })), unresolvedLines, unresolvedLinesNative);
+    const byReason = text("unresolvedLines unresolvedCalls base { by: \"reason\" }", answer((db) => unresolvedCalls(db, BASE_LAYER, { by: "reason" })), unresolvedLinesNative);
     expect(byReason.some((l) => l.startsWith("  names: ") && / \(\+\d+ more\)$/.test(l))).toBe(true);
     expect(byReason.some((l) => /^ {4}…and \d+ more$/.test(l))).toBe(true);
   });
 
   test("groups by name, and a next page", () => {
-    const byName = expectTextParity(answer((db) => unresolvedCalls(db, BASE_LAYER, { by: "name", limit: 1 })), unresolvedLines, unresolvedLinesNative);
+    const byName = text("unresolvedLines unresolvedCalls base { by: \"name\", limit: 1 }", answer((db) => unresolvedCalls(db, BASE_LAYER, { by: "name", limit: 1 })), unresolvedLinesNative);
     expect(byName.some((l) => l.startsWith("  reasons: "))).toBe(true);
     expect(byName.at(-1)).toBe("…more groups; pass --offset 1.");
   });
 
   test("a page past the groups, and no unresolved calls", () => {
-    expect(expectTextParity(answer((db) => unresolvedCalls(db, BASE_LAYER, { offset: 1000 })), unresolvedLines, unresolvedLinesNative)[0]).toEndWith("; showing none on this page.");
-    expect(expectTextParity(answer((db) => unresolvedCalls(db, NOTED, {})), unresolvedLines, unresolvedLinesNative)).toEqual(["No unresolved calls."]);
+    expect(text("unresolvedLines unresolvedCalls base { offset: 1000 }", answer((db) => unresolvedCalls(db, BASE_LAYER, { offset: 1000 })), unresolvedLinesNative)[0]).toEndWith("; showing none on this page.");
+    expect(text("unresolvedLines unresolvedCalls noted {}", answer((db) => unresolvedCalls(db, NOTED, {})), unresolvedLinesNative)).toEqual(["No unresolved calls."]);
   });
 });
 
 describe("areaEdgesLines from the Rust addon", () => {
   test("file pairs with more edges than they sample, and a page of them", () => {
-    const pairs = expectTextParity(answer((db) => areaEdges(db, BASE_LAYER, { from: "shop", to: "core" })), areaEdgesLines, areaEdgesLinesNative);
+    const pairs = text("areaEdgesLines areaEdges base { from: \"shop\", to: \"core\" }", answer((db) => areaEdges(db, BASE_LAYER, { from: "shop", to: "core" })), areaEdgesLinesNative);
     expect(pairs[0]).toStartWith("calls and imports from shop to core: ");
     expect(pairs.some((l) => /^ {4}…and \d+ more$/.test(l))).toBe(true);
-    const page = expectTextParity(answer((db) => areaEdges(db, BASE_LAYER, { from: "shop", to: "core", kind: "call", limit: 1 })), areaEdgesLines, areaEdgesLinesNative);
+    const page = text("areaEdgesLines areaEdges base { from: \"shop\", to: \"core\", kind: \"call\", limit: 1 }", answer((db) => areaEdges(db, BASE_LAYER, { from: "shop", to: "core", kind: "call", limit: 1 })), areaEdgesLinesNative);
     expect(page[0]).toMatch(/^calls from shop to core: .*; showing 1-1 of \d+ \(--offset, --limit\)$/);
-    const past = expectTextParity(answer((db) => areaEdges(db, BASE_LAYER, { from: "shop", to: "core", offset: 50 })), areaEdgesLines, areaEdgesLinesNative);
+    const past = text("areaEdgesLines areaEdges base { from: \"shop\", to: \"core\", offset: 50 }", answer((db) => areaEdges(db, BASE_LAYER, { from: "shop", to: "core", offset: 50 })), areaEdgesLinesNative);
     expect(past[0]).toContain("; showing none of ");
   });
 
   test("the edges from an area and into one, with files in no area", () => {
-    const from = expectTextParity(answer((db) => areaEdges(db, BASE_LAYER, { from: "shop" })), areaEdgesLines, areaEdgesLinesNative);
+    const from = text("areaEdgesLines areaEdges base { from: \"shop\" }", answer((db) => areaEdges(db, BASE_LAYER, { from: "shop" })), areaEdgesLinesNative);
     expect(from.some((l) => l.startsWith("  to (no area)  "))).toBe(true);
-    const into = expectTextParity(answer((db) => areaEdges(db, BASE_LAYER, { to: "core", kind: "import" })), areaEdgesLines, areaEdgesLinesNative);
+    const into = text("areaEdgesLines areaEdges base { to: \"core\", kind: \"import\" }", answer((db) => areaEdges(db, BASE_LAYER, { to: "core", kind: "import" })), areaEdgesLinesNative);
     expect(into[0]).toStartWith("imports into core from other areas: ");
     expect(into.some((l) => l.startsWith("  from (no area)  "))).toBe(true);
   });
 
   test("the matrix between areas, and with no edges", () => {
-    const matrix = expectTextParity(answer((db) => areaEdges(db, BASE_LAYER, {})), areaEdgesLines, areaEdgesLinesNative);
+    const matrix = text("areaEdgesLines areaEdges base {}", answer((db) => areaEdges(db, BASE_LAYER, {})), areaEdgesLinesNative);
     expect(matrix[0]).toStartWith("calls and imports between areas: ");
     expect(matrix.some((l) => l.startsWith("  shop -> core  "))).toBe(true);
-    expect(expectTextParity(answer((db) => areaEdges(db, NOTED, {})), areaEdgesLines, areaEdgesLinesNative)).toEqual(["No calls and imports between areas."]);
+    expect(text("areaEdgesLines areaEdges noted {}", answer((db) => areaEdges(db, NOTED, {})), areaEdgesLinesNative)).toEqual(["No calls and imports between areas."]);
   });
 });

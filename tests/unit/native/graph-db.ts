@@ -1,10 +1,10 @@
-// The TypeScript side of graph.db's writing side (docs/RUST_MIGRATION.md, "Step 2: the build, by
-// name"), for the parity tests: the addon's exports for it, a graph's schema and every table's
-// contents as text to set side by side, the rows of a layer the TypeScript build wrote as the Rust
-// writers take them, and graphs of each older schema the TypeScript upgrades from.
+// graph.db's writing side (docs/RUST_MIGRATION.md, "Step 2: the build, by name"), for the tests
+// whose answers are frozen from the deleted TypeScript: the addon's exports for it, a graph's schema
+// and every table's contents as text to set side by side, the rows of a layer as the Rust writers
+// take them, and graphs of each older schema the upgrade starts from.
 import { Database } from "bun:sqlite";
 import { createRequire } from "node:module";
-import { GRAPH_SCHEMA_VERSION, layerRow } from "../../../src/database/db.ts";
+import { GRAPH_SCHEMA_VERSION, layerRow } from "../../../src/index.ts";
 import { nativeAddonPath } from "../../../src/native/index.ts";
 
 /** The addon's exports this step adds. */

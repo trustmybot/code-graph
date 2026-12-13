@@ -1,0 +1,4 @@
+[
+ "module example.test/shapes\n\ngo 1.22\n",
+ "package shapes\n\nimport \"fmt\"\n\ntype Shape interface{ Area() float64 }\n\ntype Circle struct{ r float64 }\n\nfunc (c Circle) Area() float64 { return c.r * c.r * 3 }\n\ntype Square struct{ s float64 }\n\nfunc (q *Square) Area() float64 { return q.s * q.s }\n\nfunc (q *Square) String() string { return \"square\" }\n\ntype Blob struct{}\n\nfunc (b Blob) Area() int { return 0 }\n\ntype Dot struct{}\n\ntype Box[T any] struct{ v T }\n\nfunc (b Box[T]) Get() T { return b.v }\n\ntype Getter interface{ Get() int }\n\nfunc Total(s Shape) float64 {\n\treturn s.Area()\n}\n\nfunc Name() string {\n\tvar s fmt.Stringer = &Square{}\n\treturn s.String()\n}\n\nfunc Concrete(c Circle, q *Square) float64 {\n\treturn c.Area() + q.Area()\n}\n\nfunc Pick(g Getter) int {\n\treturn g.Get()\n}\n\nvar _ = Dot{}\nvar _ = Blob{}\nvar _ = fmt.Sprint(Box[int]{})\n"
+]

@@ -1,9 +1,11 @@
-// The parity of Go's Rust adapter (rust/tools/src/go.rs) with src/languages/go/tool.ts
-// (docs/RUST_MIGRATION.md, "Step 3: the build, by type"): both halves build the gotypes helper under
-// the same key at the same path, each reuses a helper the other built, and the Rust adapter answers
-// each call of a repo as the TypeScript one does, in value and in JSON text, with the same places read
-// from the module cache. The cases: the Go tool unit tests' fixtures (go-*.test.ts, read from their
-// text), the Go benchmark's ground-truth file, small modules for methods on values and pointers, an
+// The parity of Go's Rust adapter (rust/tools/src/go.rs) with the deleted src/languages/go/tool.ts
+// (docs/RUST_MIGRATION.md, "Step 3: the build, by type"): the Rust adapter answers each call of a repo
+// as the TypeScript one did, in value and in JSON text, with the same places read from the module
+// cache; those answers were frozen from the TypeScript before its delete, in
+// tests/fixtures/expected/unit/native/go-tools.json (tests/lib/frozen.ts), with this machine's scratch
+// folders and programs written as placeholders. The helper is built under the key the TypeScript gave
+// for the same parts, and a built helper is reused, never built again. The cases: the fixtures of the
+// deleted Go tool unit tests (go-*.test.ts, saved in tests/fixtures/saved-inputs), the Go benchmark's ground-truth file, small modules for methods on values and pointers, an
 // interface with several implementations, embedded structs, generics, a closure held in a local, a
 // call into the standard library, a call into a module missing from the module cache, a file left out
 // by build constraints and a type error, and a run with no Go on the PATH. Every Go answer is
@@ -15,16 +17,12 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { isToolNode } from "../../../src/build.ts";
-import { extractFile } from "../../../src/extract.ts";
+import type { CopyPlaces, ToolRow } from "../../../src/index.ts";
 import type { BuiltHelper, ToolAnswer, ToolCall, ToolNode } from "../../../src/languages/contract.ts";
-import { BUILD_ENV, BUILD_FLAGS, BUILD_GO_MOD, builtHelper, goHelper, goTypeChecker, HELPER_SOURCE, helperKey } from "../../../src/languages/go/tool.ts";
-import { loadParsers, type Parsers } from "../../../src/loader.ts";
-import { nativeAddonPath } from "../../../src/native/index.ts";
-import { type CopyPlaces, findCopy } from "../../../src/tooling/tool-copy.ts";
-import { missingTools } from "../../../src/tooling/tool-install.ts";
-import { toolLine, type ToolRow, toolRows } from "../../../src/tooling/tool-report.ts";
-import { ensureNativeAddon, expectSameAnswer, fixturesOf, lines, ROOT } from "./parity.ts";
+import { extractFileNative, nativeAddonPath } from "../../../src/native/index.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
+import { ensureNativeAddon, lines, ROOT } from "./parity.ts";
+import { savedInput, scrubbed } from "./saved-inputs.ts";
 
 setDefaultTimeout(300_000);
 
@@ -42,9 +40,10 @@ type GoAddon = {
 };
 
 const addon = (): GoAddon => createRequire(import.meta.url)(nativeAddonPath()) as GoAddon;
+const frozen = frozenAnswers(import.meta.path);
 
-/** Go's type checker, named as the addon names it. */
-const GO_TOOL = JSON.stringify({ tool: goTypeChecker.name });
+/** Go's type checker, named as the addon names it (goTypeChecker.name of the deleted src/languages/go/tool.ts). */
+const GO_TOOL = JSON.stringify({ tool: "Go's type checker (go/types)" });
 
 /**
  * The real `go`: the one on PATH when it runs, else Homebrew's or the official installer's. None
@@ -60,18 +59,19 @@ const realGo: string = (() => {
   return "";
 })();
 
+/** What the real `go` reports as its version. */
+const realGoVersion = realGo === "" ? "" : spawnSync(realGo, ["version"], { encoding: "utf8" }).stdout.trim();
+
 /** The real `go`, or a failure naming the missing Go. */
 function go(): string {
   if (realGo === "") throw new Error("no Go found: `go version` fails on PATH and in Homebrew's and the installer's folders; these tests need a real Go");
   return realGo;
 }
 
-let parsers: Parsers;
 /** A state folder the whole file shares, so the helper is built once for the answer tests. */
 let sharedState: string;
 beforeAll(async () => {
   ensureNativeAddon();
-  parsers = await loadParsers(["go"]);
   sharedState = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-native-go-state-")));
 });
 
@@ -83,10 +83,27 @@ afterEach(() => {
   rmSync(scratch, { recursive: true, force: true });
 });
 
+/** The real Go's module cache, and its release as a helper's builtBy names it. */
+const realModuleCache = realGo === "" ? "" : spawnSync(realGo, ["env", "GOMODCACHE"], { encoding: "utf8" }).stdout.trim();
+const realGoRelease = realGoVersion.split(" ")[2] ?? "";
+
+/**
+ * `value` with this run's scratch and state folders, the real `go`, its version, release and module
+ * cache, and a helper's key (a digest of the real Go's version) written as placeholders, as the
+ * frozen answers name them.
+ */
+const scrub = <T>(value: T): T => {
+  const text = JSON.stringify(scrubbed(value, { scratch, state: sharedState, go: realGo, "go version": realGoVersion, "go release": realGoRelease, "module cache": realModuleCache }));
+  return text === undefined ? value : (JSON.parse(text.replace(/gotypes\/[0-9a-f]{64}/g, "gotypes/<key>")) as T);
+};
+
 type GoInput = { files: [string, string][]; reads: Record<string, string>; nodes: ToolNode[]; calls: ToolCall[] };
 type Answer = { answers: ToolAnswer[]; readFrom: string[] };
 
-/** What the build hands Go's type checker for the repo: each Go file's text, every file to read, the graph's nodes and calls (toolEdges in src/build.ts). */
+/** A node a language's tool may answer with (isToolNode of the deleted src/build.ts): no file, field, unnamed or unreachable symbol. */
+const isToolNodeOf = (s: { kind: string; unnamed?: number; reach?: string }): boolean => s.kind !== "file" && s.kind !== "field" && s.unnamed !== 1 && s.reach !== "none";
+
+/** What the build hands Go's type checker for the repo: each Go file's text, every file to read, the graph's nodes and calls (toolEdges of the build), from the Rust extraction. */
 function toolInput(repo: Record<string, string>): GoInput {
   const nodes: ToolNode[] = [];
   const calls: ToolCall[] = [];
@@ -94,39 +111,23 @@ function toolInput(repo: Record<string, string>): GoInput {
   for (const [file, text] of Object.entries(repo)) {
     if (!file.endsWith(".go")) continue;
     files.push([file, text]);
-    const { symbols, edges } = extractFile(parsers, file, "go", text);
-    for (const s of symbols) if (isToolNode(s)) nodes.push({ path: file, name: s.qualified_name.slice(s.qualified_name.lastIndexOf(".") + 1), start: s.start_line, end: s.end_line });
+    const { symbols, edges } = extractFileNative("go", file, text);
+    for (const s of symbols) if (isToolNodeOf(s)) nodes.push({ path: file, name: s.qualified_name.slice(s.qualified_name.lastIndexOf(".") + 1), start: s.start_line, end: s.end_line });
     for (const e of edges) if (e.call === 1 && e.pos !== undefined) calls.push({ path: file, pos: e.pos, name: e.dst_name, ...(e.inMacro === 1 ? { inMacro: true as const } : {}) });
   }
   return { files, reads: repo, nodes, calls };
 }
 
-/** The TypeScript type checker's answers and the places it read, opened with `program` as the build opens it. */
-async function typeScriptGo(input: GoInput, program: string, state: string): Promise<Answer | { unavailable: string }> {
-  const opened = await goTypeChecker.open(ROOT, { whose: "user", path: program, version: "" }, loadParsers, { searchPath: "", stateDir: state });
-  if ("unavailable" in opened) return { unavailable: opened.unavailable };
-  const readFrom: string[] = [];
-  const answered = await opened.answer(
-    { files: new Map(input.files), configs: new Map(), read: (rel) => input.reads[rel], nodes: input.nodes, calls: input.calls },
-    () => {},
-    (places) => readFrom.push(...places),
-  );
-  if ("unavailable" in answered) return { unavailable: answered.unavailable };
-  return { answers: answered, readFrom };
-}
-
 type Result = { answers: ToolAnswer[]; input: GoInput };
 
-/** Asserts Go's Rust adapter answers the repo's calls as the TypeScript one, run with the real Go, and returns the answers beside the calls. */
-async function expectSameGo(repo: Record<string, string>): Promise<Result> {
+/** Asserts Go's Rust adapter answers the repo's calls, run with the real Go, as the TypeScript one did in case `name`, and returns the answers beside the calls. */
+async function expectSameGo(name: string, repo: Record<string, string>): Promise<Result> {
   const input = toolInput(repo);
   expect(input.calls.length).toBeGreaterThan(0);
-  const expected = await typeScriptGo(input, go(), sharedState);
-  const native = addon().goAnswer(JSON.stringify(input), go(), sharedState);
-  expect(native).toBe(JSON.stringify(expected));
-  expectSameAnswer(JSON.parse(native), expected);
-  if ("unavailable" in expected) throw new Error(expected.unavailable);
-  return { answers: expected.answers, input };
+  const native = JSON.parse(addon().goAnswer(JSON.stringify(input), go(), sharedState)) as Answer | { unavailable: string };
+  frozen.expect(name, scrub(native));
+  if ("unavailable" in native) throw new Error(native.unavailable);
+  return { answers: native.answers, input };
 }
 
 /** The answer for the one call of `name`, written in `file` when given. */
@@ -160,7 +161,8 @@ const GO_MOD = (module: string): string => lines(`module ${module}`, "", "go 1.2
  */
 function fixtureRepo(testFile: string): Record<string, string> {
   const repo: Record<string, string> = { "go.mod": GO_MOD("example.test/fixtures") };
-  fixturesOf(testFile).forEach((text, i) => {
+  const name = path.basename(testFile, ".test.ts");
+  savedInput<string[]>(`unit-tests/${name}`).forEach((text, i) => {
     const pkg = /^package\s+(\w+)/m.exec(text)?.[1];
     if (pkg === undefined) return;
     repo[`f${i}/${pkg}.go`] = text;
@@ -168,73 +170,75 @@ function fixtureRepo(testFile: string): Record<string, string> {
   return repo;
 }
 
+/** The parts of the deleted TypeScript's helper key besides Go's version and host: its source digest, go.mod and build recipe. */
+const helperKeyParts = (): { source: string; goMod: string; recipe: string } =>
+  frozen.value("helper key parts");
+
 const stateOf = (a: ToolAnswer): string => ("nodes" in a ? "resolved" : "state" in a ? a.state : "call" in a ? `call:${String(a.call)}` : "?");
 
 describe("Go's helper", () => {
   test("the `go version` reports the tool layer reads: the same supported versions", () => {
     const reports = ["go version go1.22.0 darwin/arm64", "go version go1.27.5 linux/amd64", "go version go1.21.13 linux/amd64", "go version devel go1.24-abc123 linux/amd64", "nothing", "ergo1.30", "go version go2 x/y"];
     const native = reports.map((r) => addon().goSupported(r));
-    expect(native).toEqual(reports.map((r) => (goTypeChecker.copy as { supported(r: string): boolean }).supported(r)));
+    frozen.expect("supported go version reports", native);
     expect(native).toEqual([true, true, false, true, false, false, true]);
   });
 
   test("the real Go is found alike, and is supported", () => {
     const where: CopyPlaces = { searchPath: path.dirname(go()), stateDir: sharedState };
-    const found = expectSameAnswer(JSON.parse(addon().toolsFindCopy(GO_TOOL, JSON.stringify(where))), findCopy(goTypeChecker.copy, where));
-    expect(found).toMatchObject({ whose: "user", path: go() });
+    const found = frozen.expect("the real go found", scrub(JSON.parse(addon().toolsFindCopy(GO_TOOL, JSON.stringify(where)))));
+    expect(found).toMatchObject({ whose: "user", path: "<go>" });
   });
 
   test("the helper's key is the same digest of the same parts", () => {
-    const recipe = JSON.stringify({ flags: BUILD_FLAGS, env: BUILD_ENV });
+    // The parts of the deleted TypeScript's key: its source digest, go.mod and build recipe.
+    const fixed = helperKeyParts();
     for (const goVersion of ["go1.22.0", "go1.27.5", "devel go1.24-é\"x\\"]) {
-      const parts = { source: HELPER_SOURCE, goMod: BUILD_GO_MOD, recipe, goVersion, host: "darwin/arm64" };
-      expect(addon().goHelperKey(parts.source, parts.goMod, parts.recipe, parts.goVersion, parts.host)).toBe(helperKey(parts));
+      const parts = { ...fixed, goVersion, host: "darwin/arm64" };
+      frozen.expect(`helper key for ${goVersion}`, addon().goHelperKey(parts.source, parts.goMod, parts.recipe, parts.goVersion, parts.host));
     }
   });
 
   test("the helper's key and path are the same strings in both halves, before it is built", () => {
     const state = path.join(scratch, "state");
-    const expected = goHelper(go(), state);
-    expect(expected).not.toBeNull();
-    expect(expected!.built).toBe(false);
-    expect(expected!.path).toBe(path.join(state, "tools", "gotypes", expected!.key, "gotypes"));
-    expect(addon().goHelper(go(), state)).toBe(JSON.stringify(expected));
+    const native = addon().goHelper(go(), state);
+    const helper = JSON.parse(native!) as BuiltHelper;
+    expect(helper.built).toBe(false);
+    expect(helper.path).toBe(path.join(state, "tools", "gotypes", helper.key, "gotypes"));
+    // The key is the digest of the frozen parts with this machine's Go, as the TypeScript's was.
+    const parts = helperKeyParts();
+    const [, goVersion, host] = /^go version (.+) (\S+)$/.exec(realGoVersion)!;
+    expect(helper.key).toBe(addon().goHelperKey(parts.source, parts.goMod, parts.recipe, goVersion!, host!));
+    frozen.expect("the helper not built yet", scrub({ ...helper, key: "<key>" }));
   });
 
-  test("a helper the TypeScript half built is reused by the Rust half, and the other way round", async () => {
+  test("a helper built once is reused without building again, and a helper of another key is removed", async () => {
     const input = toolInput({ "go.mod": GO_MOD("example.test/reuse"), "a/a.go": lines("package a", "", "func F() int { return G() }", "", "func G() int { return 1 }") });
-    // TypeScript builds; Rust reads it as built and runs it without building again.
-    const first = path.join(scratch, "first");
-    const tsBuilt = builtHelper(go(), first);
-    const built = statSync(tsBuilt).mtimeMs;
-    const seen = JSON.parse(addon().goHelper(go(), first)!) as BuiltHelper;
-    expect(seen).toMatchObject({ built: true, path: tsBuilt });
-    const native = JSON.parse(addon().goAnswer(JSON.stringify(input), go(), first)) as Answer;
-    expect(native.answers.some((a) => "nodes" in a)).toBe(true);
-    expect(statSync(tsBuilt).mtimeMs).toBe(built);
-    // Rust builds, and removes a helper of another key; TypeScript reads it as built and reuses it.
-    const second = path.join(scratch, "second");
-    const stale = path.join(second, "tools", "gotypes", "an-older-key");
+    // The first answer builds the helper, and removes a helper of another key.
+    const state = path.join(scratch, "state");
+    const stale = path.join(state, "tools", "gotypes", "an-older-key");
     mkdirSync(stale, { recursive: true });
     writeFileSync(path.join(stale, "gotypes"), "");
-    const answered = JSON.parse(addon().goAnswer(JSON.stringify(input), go(), second)) as Answer;
-    expect(answered).toEqual(native);
+    const first = JSON.parse(addon().goAnswer(JSON.stringify(input), go(), state)) as Answer;
+    expect(first.answers.some((a) => "nodes" in a)).toBe(true);
     expect(existsSync(stale)).toBe(false);
-    const rustBuilt = goHelper(go(), second)!;
-    expect(rustBuilt).toMatchObject({ built: true, path: tsBuilt.replace(first, second) });
-    const rustMtime = statSync(rustBuilt.path).mtimeMs;
-    expect(builtHelper(go(), second)).toBe(rustBuilt.path);
-    expect(statSync(rustBuilt.path).mtimeMs).toBe(rustMtime);
-    expect(await typeScriptGo(input, go(), second)).toEqual(native);
+    const built = JSON.parse(addon().goHelper(go(), state)!) as BuiltHelper;
+    expect(built.built).toBe(true);
+    const mtime = statSync(built.path).mtimeMs;
+    // The second answer runs that helper, and answers alike.
+    const again = JSON.parse(addon().goAnswer(JSON.stringify(input), go(), state)) as Answer;
+    expect(again).toEqual(first);
+    expect(statSync(built.path).mtimeMs).toBe(mtime);
   });
 
   test("what the answers rest on: the module cache, each place held or not, and the Go settings", async () => {
-    const found = { whose: "user", path: go(), version: "" };
     const places = ["example.test/faraway@v1.0.0", "golang.org/x/!never@v0.0.1"];
-    const expected = await goTypeChecker.builtWith!(ROOT, places, found);
-    expect(addon().goBuiltWith(places, go())).toBe(JSON.stringify(expected));
-    expect(expected.packages).toContain("example.test/faraway@v1.0.0: not held");
-    expect(expected.packages).toContain("go env GOOS: ");
+    const native = JSON.parse(addon().goBuiltWith(places, go())) as { packages: string };
+    // Of Go's settings, only those the helper's build fixes are the same on every machine.
+    const fixed = native.packages.split("\n").filter((line) => !line.startsWith("go env ") || /^go env (CGO_ENABLED|GOFLAGS|GOTOOLCHAIN|GOWORK):/.test(line));
+    frozen.expect("what the answers rest on", scrub(fixed));
+    expect(native.packages).toContain("example.test/faraway@v1.0.0: not held");
+    expect(native.packages).toContain("go env GOOS: ");
   });
 });
 
@@ -243,7 +247,7 @@ describe("Go's answers", () => {
     test(`the fixtures of tests/unit/${testFile}.test.ts: every call answered alike`, async () => {
       const repo = fixtureRepo(`tests/unit/${testFile}.test.ts`);
       expect(Object.keys(repo).length).toBeGreaterThan(1);
-      const { answers } = await expectSameGo(repo);
+      const { answers } = await expectSameGo(`the fixtures of ${testFile}`, repo);
       expect(answers.length).toBeGreaterThan(0);
     });
   }
@@ -253,7 +257,7 @@ describe("Go's answers", () => {
     for (const testFile of ["go-types", "go-may-edges", "go-own-calls", "go-unresolved-reasons"]) {
       for (const [file, text] of Object.entries(fixtureRepo(`tests/unit/${testFile}.test.ts`))) if (file !== "go.mod") repo[`${testFile}/${file}`] = text;
     }
-    const { answers } = await expectSameGo(repo);
+    const { answers } = await expectSameGo("the unit tests' fixtures together", repo);
     const states = new Set(answers.map(stateOf));
     expect([...states].sort()).toEqual(["call:own", "external", "resolved", "unresolved"]);
     expect(answers.some((a) => "may" in a && a.may !== undefined)).toBe(true);
@@ -261,7 +265,7 @@ describe("Go's answers", () => {
 
   test("the Go benchmark's ground-truth file", async () => {
     const file = "tests/benchmark/go_ground_truth.go";
-    const { answers } = await expectSameGo({ "go.mod": GO_MOD("example.test/truth"), "truth/main.go": readFileSync(path.join(ROOT, file), "utf8") });
+    const { answers } = await expectSameGo("the Go benchmark's ground-truth file", { "go.mod": GO_MOD("example.test/truth"), "truth/main.go": readFileSync(path.join(ROOT, file), "utf8") });
     expect(answers.length).toBeGreaterThan(20);
     expect(answers.some((a) => "nodes" in a)).toBe(true);
     expect(answers.some((a) => "state" in a && a.state === "external")).toBe(true);
@@ -269,7 +273,7 @@ describe("Go's answers", () => {
 
   test("methods on values and on pointers", async () => {
     const file = "shop/shop.go";
-    const result = await expectSameGo({
+    const result = await expectSameGo("methods on values and on pointers", {
       "go.mod": GO_MOD("example.test/shop"),
       [file]: lines(
         "package shop", //                                         1
@@ -294,7 +298,7 @@ describe("Go's answers", () => {
 
   test("an interface with several implementations: the call is the interface's method, with may edges to each", async () => {
     const file = "shapes/shapes.go";
-    const result = await expectSameGo({
+    const result = await expectSameGo("an interface with several implementations", {
       "go.mod": GO_MOD("example.test/shapes"),
       [file]: lines(
         "package shapes", //                                          1
@@ -321,7 +325,7 @@ describe("Go's answers", () => {
 
   test("embedded structs: a promoted method resolves to the embedded type's", async () => {
     const file = "zoo/zoo.go";
-    const result = await expectSameGo({
+    const result = await expectSameGo("embedded structs", {
       "go.mod": GO_MOD("example.test/zoo"),
       [file]: lines(
         "package zoo", //                                   1
@@ -340,7 +344,7 @@ describe("Go's answers", () => {
 
   test("generics: a call of a generic function and of a method of a generic type", async () => {
     const file = "box/box.go";
-    const result = await expectSameGo({
+    const result = await expectSameGo("generics", {
       "go.mod": GO_MOD("example.test/box"),
       [file]: lines(
         "package box", //                                                    1
@@ -363,7 +367,7 @@ describe("Go's answers", () => {
 
   test("a closure held in a local is resolved with no edge; a call into the standard library is external", async () => {
     const file = "lamp/lamp.go";
-    const result = await expectSameGo({
+    const result = await expectSameGo("a closure and the standard library", {
       "go.mod": GO_MOD("example.test/lamp"),
       [file]: lines(
         "package lamp", //                                   1
@@ -388,8 +392,7 @@ describe("Go's answers", () => {
       "grove/grove.go": lines("package grove", "", 'import "example.test/faraway"', "", "func Fetch() int { return faraway.Pull() }"),
     };
     const input = toolInput(repo);
-    const expected = await typeScriptGo(input, go(), sharedState);
-    expect(addon().goAnswer(JSON.stringify(input), go(), sharedState)).toBe(JSON.stringify(expected));
+    const expected = frozen.expect("a module missing from the module cache", JSON.parse(addon().goAnswer(JSON.stringify(input), go(), sharedState)) as Answer | { unavailable: string });
     if ("unavailable" in expected) throw new Error(expected.unavailable);
     expect(expected.readFrom).toEqual(["example.test/faraway@v1.0.0"]);
     const pull = expected.answers[input.calls.findIndex((c) => c.name === "Pull")]!;
@@ -398,7 +401,7 @@ describe("Go's answers", () => {
   });
 
   test("a file left out by build constraints: its calls are unresolved, with no declaration", async () => {
-    const result = await expectSameGo({
+    const result = await expectSameGo("a file left out by build constraints", {
       "go.mod": GO_MOD("example.test/tags"),
       "tags/kept.go": lines("package tags", "", "func Kept() int { return Helper() }", "", "func Helper() int { return 1 }"),
       "tags/skipped.go": lines("//go:build never", "", "package tags", "", "func Skipped() int { return Helper() }"),
@@ -408,7 +411,7 @@ describe("Go's answers", () => {
   });
 
   test("a type error leaves its call unresolved, a tool error", async () => {
-    const result = await expectSameGo({
+    const result = await expectSameGo("a type error", {
       "go.mod": GO_MOD("example.test/broken"),
       "broken/broken.go": lines("package broken", "", "func Take(n int) int { return n }", "", 'func Use() int { return Take("x") }'),
     });
@@ -420,28 +423,25 @@ describe("Go's answers", () => {
 describe("with no Go on the PATH", () => {
   test("the find order, the tools report and the missing tools answer alike: type-based resolution for Go cannot run", () => {
     const empty: CopyPlaces = { searchPath: path.join(scratch, "empty"), stateDir: path.join(scratch, "state") };
-    const found = expectSameAnswer(JSON.parse(addon().toolsFindCopy(GO_TOOL, JSON.stringify(empty))), findCopy(goTypeChecker.copy, empty));
+    const found = frozen.expect("no go: found", scrub(JSON.parse(addon().toolsFindCopy(GO_TOOL, JSON.stringify(empty)))));
     expect(found).toEqual({ missing: "the `go` command is missing: no `go` on PATH" });
     const languages = ["go", "java", "json"];
-    const rows = expectSameAnswer<ToolRow[]>(JSON.parse(addon().toolsRows(languages, JSON.stringify(empty))), toolRows(languages, empty));
+    const rows = frozen.expect("no go: rows", scrub(JSON.parse(addon().toolsRows(languages, JSON.stringify(empty))) as ToolRow[]));
     expect(rows.map((r) => r.language)).toEqual(["go", "java"]);
-    const written = rows.map((row) => toolLine(row));
-    expect(rows.map((row) => addon().toolsLine(JSON.stringify(row)))).toEqual(written);
+    const written = frozen.expect("no go: lines", rows.map((row) => addon().toolsLine(JSON.stringify(row))));
     expect(written[0]).toBe("go: Go's type checker (go/types) is missing (the `go` command is missing: no `go` on PATH); name-based resolution makes its edges");
-    const missing = missingTools(languages, empty);
-    expect(JSON.parse(addon().toolsMissing(languages, JSON.stringify(empty)))).toEqual({ offers: missing.offers.map(({ tool, languages, why }) => ({ tool, languages, why })), notes: missing.notes });
+    const missing = frozen.expect("no go: missing tools", scrub(JSON.parse(addon().toolsMissing(languages, JSON.stringify(empty))) as { offers: unknown[]; notes: string[] }));
     expect(missing.notes[0]).toBe("go: the `go` command is missing: no `go` on PATH; code-graph installs no language");
   });
 
   test("a `go` that is not there: no helper, and the tool opens unavailable with the same reason", async () => {
     const gone = path.join(scratch, "gone", "go");
     const state = path.join(scratch, "state");
-    expect(goHelper(gone, state)).toBeNull();
     expect(addon().goHelper(gone, state)).toBeNull();
     const input = toolInput({ "go.mod": GO_MOD("example.test/a"), "a/a.go": lines("package a", "", "func F() { F() }") });
-    const expected = await typeScriptGo(input, gone, state);
-    expect(expected).toEqual({ unavailable: `the Go helper could not be built: ENOENT: no such file or directory, posix_spawn '${gone}'` });
-    expect(addon().goAnswer(JSON.stringify(input), gone, state)).toBe(JSON.stringify(expected));
+    const native = addon().goAnswer(JSON.stringify(input), gone, state);
+    frozen.expect("a go that is not there", scrub(native));
+    expect(JSON.parse(native)).toEqual({ unavailable: `the Go helper could not be built: ENOENT: no such file or directory, posix_spawn '${gone}'` });
   });
 
   test("a supported Go on the PATH, as the tools report lists it, with its helper not built yet, then built", () => {
@@ -452,11 +452,13 @@ describe("with no Go on the PATH", () => {
     writeFileSync(fake, ["#!/bin/sh", `if [ "$1" = "version" ]; then echo 'go version go1.22.0 darwin/arm64'; exit 0; fi`, `exec '${go()}' "$@"`, ""].join("\n"));
     chmodSync(fake, 0o755);
     const where: CopyPlaces = { searchPath: bin, stateDir: path.join(scratch, "state") };
+    const input = toolInput({ "go.mod": GO_MOD("example.test/a"), "a/a.go": lines("package a", "", "func F() { F() }") });
     for (const built of [false, true]) {
-      if (built) builtHelper(fake, where.stateDir);
-      const rows = expectSameAnswer<ToolRow[]>(JSON.parse(addon().toolsRows(["go"], JSON.stringify(where))), toolRows(["go"], where));
+      // The Rust adapter builds the helper of the reported Go when it first answers.
+      if (built) addon().goAnswer(JSON.stringify(input), fake, where.stateDir);
+      const rows = frozen.expect(`a supported go, helper built ${built}: rows`, scrub(JSON.parse(addon().toolsRows(["go"], JSON.stringify(where))) as ToolRow[]));
       expect(rows[0]).toMatchObject({ whose: "user", version: "go version go1.22.0 darwin/arm64", helper: { name: "gotypes", built } });
-      expect(addon().toolsLine(JSON.stringify(rows[0]))).toBe(toolLine(rows[0]!));
+      frozen.expect(`a supported go, helper built ${built}: line`, scrub(addon().toolsLine(JSON.stringify(JSON.parse(addon().toolsRows(["go"], JSON.stringify(where)))[0]))));
     }
   });
 });

@@ -1,19 +1,17 @@
 // The standalone code-graph binary's command line (docs/RUST_MIGRATION.md, "Step 1: the read side"):
 // for every read command and its flags, a bad flag, a missing graph and --help, the binary writes
-// exactly the stdout and stderr the TypeScript command line writes, with the same exit code, on the
-// same graph. Each case also asserts that the TypeScript run shows what the case names, so no parity
-// passes on a branch the fixture never reaches.
+// exactly the stdout and stderr the deleted TypeScript command line wrote, with the same exit code, on
+// the same graph. Those runs are frozen in tests/fixtures/expected/unit/native/cli-parity.json
+// (tests/lib/frozen.ts), with each repo's path, commit and build time set to placeholders
+// (frozen-repos.ts). Each case also asserts that the run shows what the case names, so no case passes
+// on a branch the fixture never reaches.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { EXTRACTOR_VERSION } from "../../../src/build.ts";
-import * as readCommands from "../../../src/cli/read-commands.ts";
-import { INDEX_USAGE } from "../../../src/cli/index-command.ts";
-import { MCP_USAGE } from "../../../src/cli/mcp-command.ts";
-import { USAGE } from "../../../src/cli/run.ts";
-import { TOOLS_USAGE } from "../../../src/cli/tools-command.ts";
-import { ensureCliBinary, makeRepos, TS_MAIN } from "./cli-binary.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
+import { ensureCliBinary, makeRepos } from "./cli-binary.ts";
 import type { Repos } from "./cli-binary.ts";
+import { neutral } from "./frozen-repos.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(60_000);
@@ -22,6 +20,7 @@ const RUST = path.resolve(import.meta.dir, "..", "..", "..", "rust");
 
 let binary: string;
 let repos: Repos;
+const frozen = frozenAnswers(import.meta.path);
 
 beforeAll(async () => {
   binary = ensureCliBinary();
@@ -151,17 +150,18 @@ const CASES: Case[] = [
   { args: ["mcp", "--repo", "/nonexistent-code-graph-repo"], code: 1, shows: "nonexistent" },
 ];
 
-describe("the binary's command line answers as the TypeScript command line", () => {
+/** The run with each repo's path, commit and build time set to placeholders. */
+const neutralRun = (done: Run): Run => ({ stdout: neutral(done.stdout, repos), stderr: neutral(done.stderr, repos), code: done.code });
+
+describe("the binary's command line answers as the TypeScript command line did", () => {
   for (const c of CASES) {
-    test(`${c.repo ?? "shop"}: code-graph ${c.args.join(" ")}`, () => {
+    const name = `${c.repo ?? "shop"}: code-graph ${c.args.join(" ")}`;
+    test(name, () => {
       const cwd = repos[c.repo ?? "shop"];
-      const expected = run(["bun", TS_MAIN, ...c.args], cwd);
-      expect(expected.code).toBe(c.code);
-      expect(`${expected.stdout}${expected.stderr}`.toLowerCase()).toContain(c.shows.toLowerCase());
       const actual = run([binary, ...c.args], cwd);
-      expect(actual.stderr).toBe(expected.stderr);
-      expect(actual.stdout).toBe(expected.stdout);
-      expect(actual.code).toBe(expected.code);
+      frozen.expect(name, neutralRun(actual));
+      expect(actual.code).toBe(c.code);
+      expect(`${actual.stdout}${actual.stderr}`.toLowerCase()).toContain(c.shows.toLowerCase());
     });
   }
 });
@@ -172,19 +172,17 @@ function rustStrings(file: string): Map<string, string> {
   return new Map([...text.matchAll(/pub const (\w+): &str = r#"([\s\S]*?)"#;/g)].map((m) => [m[1]!, m[2]!]));
 }
 
-describe("the binary's texts are the TypeScript ones", () => {
-  test("every usage in rust/cli/src/usage.rs is its TypeScript twin, word for word", () => {
-    const expected = new Map<string, string>([["USAGE", USAGE], ["MCP_USAGE", MCP_USAGE], ["INDEX_USAGE", INDEX_USAGE], ["TOOLS_USAGE", TOOLS_USAGE]]);
-    for (const [name, value] of Object.entries(readCommands)) if (name.endsWith("_USAGE")) expected.set(name, value as string);
+describe("the binary's texts are the TypeScript ones as they were", () => {
+  test("every usage in rust/cli/src/usage.rs is its TypeScript twin as it was, word for word", () => {
     const actual = rustStrings(path.join(RUST, "cli", "src", "usage.rs"));
-    expect([...actual.keys()].sort()).toEqual([...expected.keys()].sort());
-    for (const [name, value] of expected) expect(actual.get(name)).toBe(value);
+    const sorted = (usages: Map<string, string>) => Object.fromEntries([...usages].sort(([a], [b]) => a.localeCompare(b)));
+    frozen.expect("the usages", sorted(actual));
   });
 
-  test("the reader's EXTRACTOR_VERSION is src/build.ts's", () => {
+  test("the reader's EXTRACTOR_VERSION is the deleted src/build.ts's", () => {
     const text = readFileSync(path.join(RUST, "read", "src", "layer.rs"), "utf8");
     const match = /pub const EXTRACTOR_VERSION: i64 = (\d+);/.exec(text);
     expect(match).not.toBeNull();
-    expect(Number(match![1])).toBe(EXTRACTOR_VERSION);
+    frozen.expect("EXTRACTOR_VERSION", Number(match![1]));
   });
 });
