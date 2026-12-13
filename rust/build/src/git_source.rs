@@ -71,6 +71,33 @@ pub fn has_no_commit(repo_dir: &str) -> bool {
     !output.status.success() && output.status.code().is_some() && stderr.trim().is_empty()
 }
 
+/// `isAncestor`: whether `ancestor` is reachable from `descendant`.
+pub fn is_ancestor(repo_dir: &str, ancestor: &str, descendant: &str) -> bool {
+    git(
+        repo_dir,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+        None,
+    )
+    .is_some()
+}
+
+/// `baseCommit`: the newest commit of the base branch: the local branch or origin's copy of it,
+/// whichever holds the other; the local branch when they have diverged. `None` when neither exists.
+pub fn base_commit(repo_dir: &str, base_branch: &str) -> Option<String> {
+    let local = resolve_commit(repo_dir, &format!("refs/heads/{base_branch}"));
+    let remote = resolve_commit(repo_dir, &format!("refs/remotes/origin/{base_branch}"));
+    match (local, remote) {
+        (Some(local), Some(remote)) => {
+            if local != remote && is_ancestor(repo_dir, &local, &remote) {
+                Some(remote)
+            } else {
+                Some(local)
+            }
+        }
+        (local, remote) => local.or(remote),
+    }
+}
+
 /// `listTree`: every file of the commit's tree; submodules and links are left out.
 pub fn list_tree(repo_dir: &str, commit: &str) -> Result<Vec<TreeEntry>, String> {
     let out = git(repo_dir, &["ls-tree", "-r", "-l", "-z", commit], None)

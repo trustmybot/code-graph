@@ -7,6 +7,7 @@ pub mod areas;
 mod clock;
 pub mod concepts;
 pub mod databases;
+pub mod diagrams;
 pub mod markdown;
 pub mod writes;
 

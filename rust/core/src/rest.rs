@@ -1,0 +1,296 @@
+//! The knowledge, tooling and git exports of src/index.ts that had no Rust twin yet
+//! (docs/RUST_MIGRATION.md, "Step 4: the rest, and the switch"): the area helpers, the database
+//! diagrams, the git source, `stillBuiltWith` and the small helpers. Each answers what its
+//! TypeScript twin answers; an object crosses as JSON text its wrapper in src/native parses, and a
+//! filter the TypeScript gives as a function is a handle whose method its wrapper calls.
+use code_graph_build::git_source;
+use code_graph_build::languages::LANGUAGES;
+use code_graph_build::tool_edges::still_built_with;
+use code_graph_knowledge::databases::{NamedDatabase, database_of_path};
+use code_graph_knowledge::diagrams::{
+    DatabaseDiagram, database_diagram, database_overview, diagram_mermaid,
+};
+use code_graph_read::areas::{AreaFilter, AreaFilterError};
+use code_graph_read::{area_list, concepts, duplicates};
+use code_graph_tools::{CopyPlaces, PROGRAM_NAME, REASON_NOT_STATED, UNRESOLVED_REASONS, kit};
+use napi::bindgen_prelude::{Error, Result, Status};
+use napi_derive::napi;
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::time::Duration;
+
+fn failure(error: impl std::fmt::Display) -> Error {
+    Error::new(Status::GenericFailure, error.to_string())
+}
+
+fn invalid(what: &str, error: impl std::fmt::Display) -> Error {
+    Error::new(
+        Status::InvalidArg,
+        format!("{what} must be JSON of its shape: {error}"),
+    )
+}
+
+fn json<T: Serialize + ?Sized>(value: &T) -> Result<String> {
+    serde_json::to_string(value).map_err(failure)
+}
+
+/// The graph at `db_file`, opened to read; a missing file is refused.
+fn open(db_file: &str) -> Result<Connection> {
+    let db = Connection::open_with_flags(
+        db_file,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| {
+        failure(format!(
+            "could not open the code graph at {db_file}: {error}"
+        ))
+    })?;
+    db.busy_timeout(Duration::from_secs(5)).map_err(failure)?;
+    Ok(db)
+}
+
+// The area helpers.
+
+/// The area filters of a search over the graph it was built on: `areaFilter`'s predicate over
+/// paths and `symbolAreaFilter`'s over symbols.
+#[napi]
+pub struct NativeAreaFilter {
+    filter: AreaFilter,
+    db: Connection,
+    layer: String,
+}
+
+#[napi]
+impl NativeAreaFilter {
+    /// Whether the file at `path` stays, as `areaFilter`'s predicate answers.
+    #[napi(js_name = "keepsPath")]
+    pub fn keeps_path(&self, path: String) -> bool {
+        self.filter.keeps_path(&path)
+    }
+
+    /// Whether the symbol stays by its own areas, as `symbolAreaFilter`'s predicate answers.
+    #[napi(js_name = "keepsSymbol")]
+    pub fn keeps_symbol(&self, path: String, qualified_name: String) -> Result<bool> {
+        self.filter
+            .keeps_symbol(&self.db, &self.layer, &path, &qualified_name)
+            .map_err(failure)
+    }
+}
+
+/// The filter of `area` (with its nested areas) and `skip` over `layer` of the graph at `db_file`,
+/// or null when neither is asked: `areaFilter` and `symbolAreaFilter`. An area the graph lacks is
+/// refused in the words of `UnknownAreaError`.
+#[napi(js_name = "areaFilter")]
+pub fn area_filter(
+    db_file: String,
+    layer: String,
+    area: Option<String>,
+    skip: Option<Vec<String>>,
+) -> Result<Option<NativeAreaFilter>> {
+    let db = open(&db_file)?;
+    let skip = skip.unwrap_or_default();
+    let filter = match AreaFilter::new(&db, &layer, area.as_deref(), &skip) {
+        Ok(filter) => filter,
+        Err(AreaFilterError::UnknownArea(message)) => return Err(failure(message)),
+        Err(AreaFilterError::Read(error)) => return Err(failure(error)),
+    };
+    Ok(filter.map(|filter| NativeAreaFilter { filter, db, layer }))
+}
+
+/// `placementText(placement)`: `path#QualifiedName`.
+#[napi(js_name = "placementText")]
+pub fn placement_text(path: String, qualified_name: String) -> String {
+    format!("{path}#{qualified_name}")
+}
+
+/// `conceptsOn(db, paths)` on the graph at `db_file`, as JSON text.
+#[napi(js_name = "conceptsOn")]
+pub fn concepts_on(db_file: String, paths: Vec<String>) -> Result<String> {
+    json(&concepts::concepts_on(&open(&db_file)?, &paths).map_err(failure)?)
+}
+
+/// `getArea(db, idOrName)` on the graph at `db_file`, as JSON text: the area or null.
+#[napi(js_name = "getArea")]
+pub fn get_area(db_file: String, id_or_name: String) -> Result<String> {
+    json(&area_list::area_answer(&open(&db_file)?, &id_or_name).map_err(failure)?)
+}
+
+/// A named database as `databaseOfPath` reads it: its name and patterns; the rest is not asked.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DatabaseGiven {
+    #[serde(default)]
+    id: String,
+    name: String,
+    #[serde(default)]
+    purpose: String,
+    include: Vec<String>,
+    exclude: Vec<String>,
+    #[serde(default)]
+    updated_at: String,
+}
+
+/// What `databaseOfPath` answers for a path: the database that holds its statements, if any.
+type OwnerOf = Box<dyn FnMut(&str) -> Option<String>>;
+
+/// `databaseOfPath(databases)`'s function: the database each path's statements belong to.
+#[napi]
+pub struct NativeDatabaseOwner {
+    owner_of: OwnerOf,
+}
+
+#[napi]
+impl NativeDatabaseOwner {
+    /// The database whose statements the file at `path` holds, or null.
+    #[napi(js_name = "ownerOf")]
+    pub fn owner_of(&mut self, path: String) -> Option<String> {
+        (self.owner_of)(&path)
+    }
+}
+
+/// `databaseOfPath(databases)`, the databases as JSON text of `NamedDatabase[]`.
+#[napi(js_name = "databaseOfPath")]
+pub fn database_of_path_export(databases: String) -> Result<NativeDatabaseOwner> {
+    let given: Vec<DatabaseGiven> =
+        serde_json::from_str(&databases).map_err(|error| invalid("databases", error))?;
+    let databases: Vec<NamedDatabase> = given
+        .into_iter()
+        .map(|d| NamedDatabase {
+            id: d.id,
+            name: d.name,
+            purpose: d.purpose,
+            include: d.include,
+            exclude: d.exclude,
+            updated_at: d.updated_at,
+        })
+        .collect();
+    Ok(NativeDatabaseOwner {
+        owner_of: Box::new(database_of_path(&databases)),
+    })
+}
+
+// The database diagrams.
+
+/// `databaseDiagram(db, layer, database)` on the graph at `db_file`, as JSON text; a name no
+/// database has is refused in the words of `UnknownDatabaseError`.
+#[napi(js_name = "databaseDiagram")]
+pub fn database_diagram_export(
+    db_file: String,
+    layer: String,
+    database: Option<String>,
+) -> Result<String> {
+    json(&database_diagram(&open(&db_file)?, &layer, database.as_deref()).map_err(failure)?)
+}
+
+/// `databaseOverview(db, layer)` on the graph at `db_file`, as JSON text.
+#[napi(js_name = "databaseOverview")]
+pub fn database_overview_export(db_file: String, layer: String) -> Result<String> {
+    json(&database_overview(&open(&db_file)?, &layer).map_err(failure)?)
+}
+
+/// `diagramMermaid(diagram)`, the diagram as JSON text of `DatabaseDiagram`.
+#[napi(js_name = "diagramMermaid")]
+pub fn diagram_mermaid_export(diagram: String) -> Result<String> {
+    let diagram: DatabaseDiagram =
+        serde_json::from_str(&diagram).map_err(|error| invalid("diagram", error))?;
+    Ok(diagram_mermaid(&diagram))
+}
+
+// The git source.
+
+/// `resolveCommit(repoDir, ref)`: the commit a ref names, or null.
+#[napi(js_name = "resolveCommit")]
+pub fn resolve_commit(repo_dir: String, reference: String) -> Option<String> {
+    git_source::resolve_commit(&repo_dir, &reference)
+}
+
+/// `hasNoCommit(repoDir)`: whether the repository has no commit yet.
+#[napi(js_name = "hasNoCommit")]
+pub fn has_no_commit(repo_dir: String) -> bool {
+    git_source::has_no_commit(&repo_dir)
+}
+
+/// `baseCommit(repoDir, baseBranch)`: the newest commit of the base branch, or null.
+#[napi(js_name = "baseCommit")]
+pub fn base_commit(repo_dir: String, base_branch: String) -> Option<String> {
+    git_source::base_commit(&repo_dir, &base_branch)
+}
+
+// The tooling.
+
+/// The environment of this process, as a map.
+fn process_env() -> HashMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
+}
+
+/// `stillBuiltWith(repoDir, recorded, places)`, `places` as JSON text of `CopyPlaces`; the
+/// machine's places of code-graph when absent. Python's tool is Pyrefly here, where the TypeScript
+/// build's is pyright (docs/RUST_MIGRATION.md, "Step 3: the build, by type").
+#[napi(js_name = "stillBuiltWith")]
+pub fn still_built_with_export(
+    repo_dir: String,
+    recorded: Option<String>,
+    places: Option<String>,
+) -> Result<bool> {
+    let places: CopyPlaces = match places {
+        Some(text) => serde_json::from_str(&text).map_err(|error| invalid("places", error))?,
+        None => kit::machine_places(&process_env(), PROGRAM_NAME),
+    };
+    Ok(still_built_with(&repo_dir, recorded.as_deref(), &places))
+}
+
+/// `installsOff(stateDir)`: whether the machine's tool settings turn installs off.
+#[napi(js_name = "installsOff")]
+pub fn installs_off(state_dir: String) -> bool {
+    code_graph_tools::installs_off(&state_dir)
+}
+
+/// `programStateDir(name, env, platform)`, `env` as JSON text of a string record; each defaults as
+/// the TypeScript's does: code-graph, this process's environment and its platform.
+#[napi(js_name = "programStateDir")]
+pub fn program_state_dir(
+    name: Option<String>,
+    env: Option<String>,
+    platform: Option<String>,
+) -> Result<String> {
+    let env: HashMap<String, String> = match env {
+        Some(text) => {
+            let all: HashMap<String, Option<String>> =
+                serde_json::from_str(&text).map_err(|error| invalid("env", error))?;
+            all.into_iter()
+                .filter_map(|(key, value)| Some((key, value?)))
+                .collect()
+        }
+        None => process_env(),
+    };
+    Ok(kit::program_state_dir(
+        name.as_deref().unwrap_or(PROGRAM_NAME),
+        &env,
+        platform.as_deref().unwrap_or(kit::platform()),
+    ))
+}
+
+// The small helpers.
+
+/// `isUnresolvedCallReason(reason)`: whether an unresolved call can have this reason.
+#[napi(js_name = "isUnresolvedCallReason")]
+pub fn is_unresolved_call_reason(reason: String) -> bool {
+    reason == REASON_NOT_STATED || UNRESOLVED_REASONS.contains(&reason.as_str())
+}
+
+/// `normalizeSignature(signature, lang)`, `lang` "" when absent.
+#[napi(js_name = "normalizeSignature")]
+pub fn normalize_signature(signature: String, lang: Option<String>) -> Option<String> {
+    duplicates::normalize_signature(&signature, lang.as_deref().unwrap_or(""))
+}
+
+/// `languageNamed(name)` by the fields that choose a module's files, as JSON text: `{ name,
+/// linguist, endings, dialects? }`, or null. A module's grammar, tool and functions stay in its
+/// language's crate.
+#[napi(js_name = "languageNamed")]
+pub fn language_named(name: String) -> Result<String> {
+    json(&LANGUAGES.iter().find(|module| module.name == name))
+}

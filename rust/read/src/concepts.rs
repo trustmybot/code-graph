@@ -1,5 +1,5 @@
 //! The concepts as code_graph_concept_list reads them, as graph.db stores them and never written:
-//! `listConcepts` and `getConcept` in src/knowledge/concepts.ts.
+//! `listConcepts`, `getConcept` and `conceptsOn` in src/knowledge/concepts.ts.
 use crate::js_text::is_js_space;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -73,6 +73,29 @@ pub fn concept(db: &Connection, id_or_name: &str) -> rusqlite::Result<Option<Con
         .query_row(params![id_or_name, id_or_name], concept_row)
         .optional()?;
     found.map(|concept| with_anchors(db, concept)).transpose()
+}
+
+/// `conceptsOn`: the concepts anchored to any of `paths`, by name; none for no path.
+pub fn concepts_on(db: &Connection, paths: &[String]) -> rusqlite::Result<Vec<ConceptAnswer>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let columns = CONCEPT_COLUMNS
+        .split(", ")
+        .map(|column| format!("c.{column}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let marks = vec!["?"; paths.len()].join(", ");
+    let mut statement = db.prepare(&format!(
+        "SELECT DISTINCT {columns} FROM concepts c JOIN concept_anchors a ON a.concept_id = c.id WHERE a.path IN ({marks}) ORDER BY c.name"
+    ))?;
+    let found: Vec<ConceptAnswer> = statement
+        .query_map(rusqlite::params_from_iter(paths), concept_row)?
+        .collect::<rusqlite::Result<_>>()?;
+    found
+        .into_iter()
+        .map(|concept| with_anchors(db, concept))
+        .collect()
 }
 
 /// `query.toLowerCase().split(/\s+/).filter(Boolean)`: the words a concept must hold.

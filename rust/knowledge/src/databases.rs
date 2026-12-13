@@ -1,16 +1,17 @@
 //! The project's named SQL databases as the planner writes and reads them: `listDatabases`,
-//! `getDatabase`, `upsertDatabase` and `removeDatabase` in src/knowledge/databases.ts, each writing
+//! `getDatabase`, `upsertDatabase`, `removeDatabase` and `databaseOfPath` in src/knowledge/databases.ts, each writing
 //! the rows its TypeScript twin writes and answering what it answers, refusals in the same words.
 use crate::BASE_LAYER;
 use crate::clock::{new_id, now_iso};
 use crate::writes::Written;
 use code_graph_read::areas::{glob_matcher, layer_files, patterns};
 use code_graph_read::js_json;
-use code_graph_read::js_text::js_trim;
+use code_graph_read::js_text::{js_trim, utf16_compare};
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 
 /// A named database: `NamedDatabase` in src/knowledge/databases.ts.
 #[derive(Serialize)]
@@ -78,6 +79,29 @@ impl Holds {
     fn path(&self, path: &str) -> bool {
         self.include.iter().any(|m| m.is_match(path))
             && !self.exclude.iter().any(|m| m.is_match(path))
+    }
+}
+
+/// `databaseOfPath`: the database each path's statements belong to, or none: the first by name
+/// (as JavaScript's `<` orders them) whose patterns hold it, each path matched once.
+pub fn database_of_path(databases: &[NamedDatabase]) -> impl FnMut(&str) -> Option<String> + use<> {
+    let mut by_name: Vec<&NamedDatabase> = databases.iter().collect();
+    by_name.sort_by(|a, b| utf16_compare(&a.name, &b.name));
+    let holds: Vec<(String, Holds)> = by_name
+        .into_iter()
+        .map(|d| (d.name.clone(), Holds::new(&d.include, &d.exclude)))
+        .collect();
+    let mut cache: HashMap<String, Option<String>> = HashMap::new();
+    move |path| {
+        cache
+            .entry(path.to_string())
+            .or_insert_with(|| {
+                holds
+                    .iter()
+                    .find(|(_, h)| h.path(path))
+                    .map(|(name, _)| name.clone())
+            })
+            .clone()
     }
 }
 

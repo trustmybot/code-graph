@@ -487,3 +487,128 @@ export function areasOfSymbolsNative(dbFile: string, layer: string, symbols: rea
 export function lanesOfSymbolsNative(dbFile: string, layer: string, symbols: readonly import("../knowledge/index.ts").Placement[]): import("../knowledge/index.ts").Lane[] {
   return lanesAddon().lanesOfSymbols(dbFile, layer, JSON.stringify(symbols));
 }
+
+// The rest of src/index.ts's knowledge, tooling and git exports (docs/RUST_MIGRATION.md, "Step 4:
+// the rest, and the switch"): an object crosses as JSON text, and a filter TypeScript gives as a
+// function is a handle in the addon whose method the returned function calls.
+type RestAddon = {
+  areaFilter(dbFile: string, layer: string, area?: string, skip?: string[]): { keepsPath(path: string): boolean; keepsSymbol(path: string, qualifiedName: string): boolean } | null;
+  placementText(path: string, qualifiedName: string): string;
+  conceptsOn(dbFile: string, paths: string[]): string;
+  getArea(dbFile: string, idOrName: string): string;
+  databaseOfPath(databases: string): { ownerOf(path: string): string | null };
+  databaseDiagram(dbFile: string, layer: string, database?: string): string;
+  databaseOverview(dbFile: string, layer: string): string;
+  diagramMermaid(diagram: string): string;
+  resolveCommit(repoDir: string, ref: string): string | null;
+  hasNoCommit(repoDir: string): boolean;
+  baseCommit(repoDir: string, baseBranch: string): string | null;
+  stillBuiltWith(repoDir: string, recorded: string | null, places?: string): boolean;
+  installsOff(stateDir: string): boolean;
+  programStateDir(name?: string, env?: string, platform?: string): string;
+  isUnresolvedCallReason(reason: string): boolean;
+  normalizeSignature(signature: string, lang?: string): string | null;
+  languageNamed(name: string): string;
+};
+
+const restAddon = (): RestAddon => loadAddon() as unknown as RestAddon;
+
+type Placement = import("../knowledge/index.ts").Placement;
+type Diagrams = typeof import("../diagrams.ts");
+
+/** A filter over the paths of `layer` of graph.db at `dbFile`: only the files in `area` (with its nested areas), none in `skip`; null when neither is asked: the Rust twin of areaFilter. */
+export function areaFilterNative(dbFile: string, layer: string, options: AreaOptions): ((path: string) => boolean) | null {
+  const filter = restAddon().areaFilter(dbFile, layer, options.area, options.skip);
+  return filter === null ? null : (path) => filter.keepsPath(path);
+}
+
+/** A filter over the symbols of `layer` of graph.db at `dbFile` by their own areas; null when neither `area` nor `skip` is asked: the Rust twin of symbolAreaFilter. */
+export function symbolAreaFilterNative(dbFile: string, layer: string, options: AreaOptions): ((symbol: Placement) => boolean) | null {
+  const filter = restAddon().areaFilter(dbFile, layer, options.area, options.skip);
+  return filter === null ? null : (symbol) => filter.keepsSymbol(symbol.path, symbol.qualifiedName);
+}
+
+/** `path#QualifiedName`: the Rust twin of placementText. */
+export function placementTextNative(placement: Placement): string {
+  return restAddon().placementText(placement.path, placement.qualifiedName);
+}
+
+/** The concepts of graph.db at `dbFile` anchored to any of `paths`, by name: the Rust twin of conceptsOn. */
+export function conceptsOnNative(dbFile: string, paths: readonly string[]): Concept[] {
+  return JSON.parse(restAddon().conceptsOn(dbFile, [...paths]));
+}
+
+/** The area of graph.db at `dbFile` whose id or name is `idOrName`, or null: the Rust twin of getArea. */
+export function getAreaNative(dbFile: string, idOrName: string): Area | null {
+  return JSON.parse(restAddon().getArea(dbFile, idOrName));
+}
+
+/** The database each path's statements belong to, or null: the Rust twin of databaseOfPath. */
+export function databaseOfPathNative(databases: readonly import("../knowledge/index.ts").NamedDatabase[]): (path: string) => string | null {
+  const owner = restAddon().databaseOfPath(JSON.stringify(databases));
+  return (path) => owner.ownerOf(path);
+}
+
+/** The diagram of `layer`'s tables of graph.db at `dbFile` in the named database, or in none: the Rust twin of databaseDiagram. */
+export function databaseDiagramNative(dbFile: string, layer: string, database?: string): ReturnType<Diagrams["databaseDiagram"]> {
+  return JSON.parse(restAddon().databaseDiagram(dbFile, layer, database));
+}
+
+/** The named databases of graph.db at `dbFile` with their tables at `layer`, and the tables in none: the Rust twin of databaseOverview. */
+export function databaseOverviewNative(dbFile: string, layer: string): ReturnType<Diagrams["databaseOverview"]> {
+  return JSON.parse(restAddon().databaseOverview(dbFile, layer));
+}
+
+/** A diagram as Mermaid `erDiagram` text: the Rust twin of diagramMermaid. */
+export function diagramMermaidNative(diagram: Parameters<Diagrams["diagramMermaid"]>[0]): string {
+  return restAddon().diagramMermaid(JSON.stringify(diagram));
+}
+
+/** The commit a ref names in the repo at `repoDir`, or null: the Rust twin of resolveCommit. */
+export function resolveCommitNative(repoDir: string, ref: string): string | null {
+  return restAddon().resolveCommit(repoDir, ref);
+}
+
+/** Whether the git repository at `repoDir` has no commit yet: the Rust twin of hasNoCommit. */
+export function hasNoCommitNative(repoDir: string): boolean {
+  return restAddon().hasNoCommit(repoDir);
+}
+
+/** The newest commit of the base branch, local or origin's, or null: the Rust twin of baseCommit. */
+export function baseCommitNative(repoDir: string, baseBranch: string): string | null {
+  return restAddon().baseCommit(repoDir, baseBranch);
+}
+
+/**
+ * Whether what a type-based layer was built with is what it would be built with now: the Rust twin
+ * of stillBuiltWith. Python's tool is Pyrefly here, where the TypeScript's is pyright, so a record
+ * of either answers false on the other side.
+ */
+export function stillBuiltWithNative(repoDir: string, recorded: string | null, places?: import("../tooling/tool-copy.ts").CopyPlaces): boolean {
+  return restAddon().stillBuiltWith(repoDir, recorded, places === undefined ? undefined : JSON.stringify(places));
+}
+
+/** Whether the machine's tool settings in `stateDir` turn installs off: the Rust twin of installsOff. */
+export function installsOffNative(stateDir: string): boolean {
+  return restAddon().installsOff(stateDir);
+}
+
+/** Where a program keeps its machine-wide state: the Rust twin of programStateDir, with the same defaults. */
+export function programStateDirNative(name?: string, env?: NodeJS.ProcessEnv, platform?: string): string {
+  return restAddon().programStateDir(name, env === undefined ? undefined : JSON.stringify(env), platform);
+}
+
+/** Whether an unresolved call can have this reason: the Rust twin of isUnresolvedCallReason. */
+export function isUnresolvedCallReasonNative(reason: string): boolean {
+  return restAddon().isUnresolvedCallReason(reason);
+}
+
+/** The signature with its head and parameter names set aside, or null: the Rust twin of normalizeSignature. */
+export function normalizeSignatureNative(signature: string, lang?: string): string | null {
+  return restAddon().normalizeSignature(signature, lang);
+}
+
+/** The language module named `name` by the fields that choose its files (`name`, `linguist`, `endings`, `dialects`), or null: the Rust twin of languageNamed. */
+export function languageNamedNative(name: string): { name: string; linguist: string[]; endings: string[]; dialects?: string[] } | null {
+  return JSON.parse(restAddon().languageNamed(name));
+}
