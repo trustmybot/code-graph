@@ -4,8 +4,8 @@
 //! folder; a deeper file wins over a shallower one, and a later line over an earlier one.
 use crate::text::{JS_SPACE_CLASS, is_js_space};
 use regex::Regex;
-use serde::Serialize;
-use std::collections::BTreeMap;
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
 
 /// The Linguist attributes code-graph reads (Linguist's LazyBlob::GIT_ATTR).
 pub const LINGUIST_ATTRIBUTES: [&str; 3] = [
@@ -25,8 +25,50 @@ pub enum AttributeValue {
     Value(String),
 }
 
-/// A path's Linguist attributes, by name; an attribute no line names is absent.
-pub type Attributes = BTreeMap<&'static str, AttributeValue>;
+/// A path's Linguist attributes, by name; an attribute no line names is absent. Kept in the order a
+/// JavaScript object keeps its keys: the order they were first set, an attribute made unspecified
+/// and set again going last.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Attributes(Vec<(&'static str, AttributeValue)>);
+
+impl Attributes {
+    pub fn new() -> Attributes {
+        Attributes::default()
+    }
+
+    /// The value of the attribute `name`, or `None` when it is unspecified.
+    pub fn get(&self, name: &str) -> Option<&AttributeValue> {
+        self.0.iter().find(|(n, _)| *n == name).map(|(_, v)| v)
+    }
+
+    /// Sets the attribute `name`, in its place when it is set already.
+    pub fn insert(&mut self, name: &'static str, value: AttributeValue) {
+        match self.0.iter_mut().find(|(n, _)| *n == name) {
+            Some(slot) => slot.1 = value,
+            None => self.0.push((name, value)),
+        }
+    }
+
+    /// Whether no attribute is set.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Makes the attribute `name` unspecified.
+    pub fn remove(&mut self, name: &str) {
+        self.0.retain(|(n, _)| *n != name);
+    }
+}
+
+impl Serialize for Attributes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (name, value) in &self.0 {
+            map.serialize_entry(name, value)?;
+        }
+        map.end()
+    }
+}
 
 struct Line {
     dir: String,
@@ -328,10 +370,10 @@ mod tests {
             Some(&AttributeValue::Flag(true))
         );
         assert!(set.of("dist/a.js").is_empty());
-        assert!(set.of("top.js").contains_key("linguist-generated"));
-        assert!(!set.of("a/top.js").contains_key("linguist-generated"));
-        assert!(set.of("a/b/gen/x.c").contains_key("linguist-generated"));
-        assert!(set.of("gen/x.c").contains_key("linguist-generated"));
+        assert!(set.of("top.js").get("linguist-generated").is_some());
+        assert!(set.of("a/top.js").get("linguist-generated").is_none());
+        assert!(set.of("a/b/gen/x.c").get("linguist-generated").is_some());
+        assert!(set.of("gen/x.c").get("linguist-generated").is_some());
         assert_eq!(
             set.of("d/xa.h").get("linguist-vendored"),
             Some(&AttributeValue::Flag(false))
@@ -344,8 +386,11 @@ mod tests {
             ".gitattributes",
             "# c\n[attr]bin -diff\n!neg linguist-vendored\n*.js linguist-vendored\nlib/*.js !linguist-vendored\n",
         )]);
-        assert!(set.of("a.js").contains_key("linguist-vendored"));
-        assert!(set.of("lib/a.js").is_empty());
+        assert!(set.of("a.js").get("linguist-vendored").is_some());
+        assert!(
+            set.of("lib/a.js").get("linguist-vendored").is_none()
+                && set.of("dist/a.js").get("linguist-generated").is_none()
+        );
     }
 
     #[test]

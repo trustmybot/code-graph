@@ -3,6 +3,7 @@
 //! graph.db and never writing to it (docs/RUST_MIGRATION.md, "Step 1: the read side"). The graphs
 //! stay open across calls, one per path, and are opened again once the indexer replaces the file.
 pub mod extract;
+pub mod file_choice;
 pub mod settings;
 pub mod sql;
 

@@ -11,11 +11,14 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
+code-graph-build = { path = "../build" }
 code-graph-extract = { path = "../extract" }
+code-graph-linguist = { path = "../linguist" }
 code-graph-read = { path = "../read" }
 napi = { version = "3", default-features = false, features = ["napi4", "serde-json"] }
 napi-derive = "3"
 serde = "1"
+serde_json = "1"
 
 [build-dependencies]
 napi-build = "2"
