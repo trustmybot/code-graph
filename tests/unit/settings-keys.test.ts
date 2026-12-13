@@ -7,16 +7,12 @@ import type { Database } from "bun:sqlite";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer } from "../../src/build.ts";
-import { graphDbPath, openGraphDb } from "../../src/database/db.ts";
-import { extractFile, leftOutRule } from "../../src/extract.ts";
+import { extractFile, loadParsers, type Parsers } from "../fixtures/d1/extract-native.ts";
 import { NODE_LABELS } from "../../src/languages/contract.ts";
-import { readIni } from "../../src/languages/settings/ini-reader.ts";
 import { settingName } from "../../src/languages/settings/keys.ts";
-import { loadParsers, type Parsers } from "../../src/loader.ts";
-import { GitAttributes } from "../../src/linguist/index.ts";
 import { git } from "../lib/git.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
+import { buildLayer, graphDbPath, openGraphDb } from "../../src/index.ts";
 
 setDefaultTimeout(30_000);
 
@@ -50,24 +46,6 @@ describe("a key's name", () => {
     expect(settingName([""])).toBe('""');
     const paths = [["a.b", "c"], ["a", "b.c"], ["a", "b", "c"], ['"a', "b"], ['"a.b"'], ["a.b.c"]];
     expect(new Set(paths.map(settingName)).size).toBe(paths.length);
-  });
-});
-
-describe("the INI reader", () => {
-  test("gives sections, keys and lines as pytest's iniconfig reads them", () => {
-    const ini = readIni(lines("top = 1", "[pytest]", "addopts = -q", "  -x", "; note", "python_files: check_*.py", "[broken", "k = v", "[tool:pytest] # c", "a = b"));
-    expect(ini.sections).toEqual([
-      { name: "pytest", line: 2 },
-      { name: null, line: 7 },
-      { name: "tool:pytest", line: 9 },
-    ]);
-    expect(ini.keys.map((k) => [k.section?.name, k.key, k.value, k.line])).toEqual([
-      [undefined, "top", "1", 1],
-      ["pytest", "addopts", "-q\n-x", 3],
-      ["pytest", "python_files", "check_*.py", 6],
-      [null, "k", "v", 8],
-      ["tool:pytest", "a", "b", 10],
-    ]);
   });
 });
 
@@ -309,21 +287,5 @@ describe("settings in the graph", () => {
     const states = db.query("SELECT call_state FROM edges WHERE layer = ? AND dst_name = 'type'").all(LAYER) as { call_state: string }[];
     expect(states).toEqual([{ call_state: "external" }]);
     db.close();
-  });
-});
-
-describe("files left out by Linguist's own lists", () => {
-  test("pnpm's lockfile is left out by the lockfiles rule, wherever it is", () => {
-    expect(leftOutRule("pnpm-lock.yaml")).toBe("lockfiles");
-    expect(leftOutRule("web/pnpm-lock.yaml")).toBe("lockfiles");
-    expect(leftOutRule("config/pnpm.yaml")).toBeNull();
-  });
-
-  test("code-graph's vendored copy of Linguist's language list is left out through .gitattributes, and no other data file is", () => {
-    const repo = path.resolve(import.meta.dir, "../..");
-    const attributes = new GitAttributes(new Map([[".gitattributes", readFileSync(path.join(repo, ".gitattributes"), "utf8")]]));
-    const vendored = "src/linguist/data/languages.yml";
-    expect(leftOutRule(vendored, attributes.of(vendored))).toBe("linguist-vendored");
-    for (const other of ["src/linguist/data/heuristics.yml", "data/languages.yml", "config/big.json"]) expect(leftOutRule(other, attributes.of(other))).toBeNull();
   });
 });

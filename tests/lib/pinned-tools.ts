@@ -1,10 +1,14 @@
-// The test setup's copies of the tools type-based resolution loads from code-graph's tools folder (CODE_GRAPH.md,
-// "Where a language's tool comes from"): the TypeScript compiler and pyright, each at code-graph's pin.
-// Both are development dependencies at the pinned versions (typescript5 and pyright in package.json),
-// so `bun install` has already checked each against the same sha512 the pin carries (bun.lock holds
-// it; pinned-tools.test.ts checks the two agree). The setup links each installed package into the
-// state folder the tests run with (isolate-state.ts sets it), the one the find order reads. A test
-// run downloads nothing.
+// The test setup's copy of the TypeScript compiler, the tool type-based resolution loads from
+// code-graph's tools folder (CODE_GRAPH.md, "Where a language's tool comes from"), at code-graph's
+// pin. It is a development dependency at the pinned version (typescript5 in package.json), so
+// `bun install` has already checked it against the same sha512 the pin carries (bun.lock holds it;
+// pinned-packages.test.ts checks the two agree). The setup links the installed package into the
+// state folder the tests run with (isolate-state.ts sets it), the one the find order reads, and the
+// Rust build's own find order (the addon's toolsFindCopy) checks it there. A test run downloads
+// nothing.
+//
+// pyright is no tool of code-graph's since Python's type-based layer moved to Pyrefly; it stays the
+// benchmark's judge of Python's edges, read from its development dependency (pyrightFolder).
 //
 // The benchmark's second judge of Python's edges, Jedi (trustmybot/tmb#427), and its second parser
 // for SQL, sqlglot (trustmybot/tmb#141), are no tools of code-graph's: `bun run fetch` downloads them
@@ -14,22 +18,51 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import path from "node:path";
-import type { ToolCopy } from "../../src/languages/contract.ts";
-import { pyright } from "../../src/languages/python/tool.ts";
-import { typescriptCompiler } from "../../src/languages/typescript/tool.ts";
-import { copyName, findCopy, machinePlaces, toolFolder } from "../../src/tooling/tool-copy.ts";
+import { type CopyPlaces, languageNamed, machinePlaces } from "../../src/index.ts";
+import { nativeAddonPath } from "../../src/native/index.ts";
 import { REPO_ROOT } from "./paths.ts";
 
+/**
+ * A pinned copy as the tests check it: the package, how a reader names it, and its release. The
+ * TypeScript compiler's is rust/tools/src/typescript.rs's TYPESCRIPT_PACKAGE, TYPESCRIPT_VERSION and
+ * TYPESCRIPT_SHA512, which the addon does not export.
+ */
+type PinnedRelease = { version: string; everyMachine: { sha512: string } };
+export type PinnedCopy = { library: string; what: string; release: PinnedRelease } | { program: string; what: string; release: PinnedRelease };
+
 /** Each tool code-graph installs that type-based resolution loads from its tools folder, with the development dependency that holds it. */
-export const PINNED_PACKAGES: readonly { copy: ToolCopy; dependency: string }[] = [
-  { copy: typescriptCompiler.copy, dependency: "typescript5" },
-  { copy: pyright.copy, dependency: "pyright" },
+export const PINNED_PACKAGES: readonly { copy: PinnedCopy; dependency: string; language: string }[] = [
+  {
+    copy: { library: "typescript", what: "the TypeScript compiler", release: { version: "5.9.3", everyMachine: { sha512: "jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==" } } },
+    dependency: "typescript5",
+    language: "typescript",
+  },
 ];
 
 /** The folder of an installed development dependency. */
 export const dependencyFolder = (dependency: string): string => path.join(REPO_ROOT, "node_modules", dependency);
+
+/** The folder of pyright, the benchmark's judge of Python's edges: its development dependency, at the version package.json pins. */
+export const pyrightFolder = (): string => dependencyFolder("pyright");
+
+/** The addon's tool lookups the package does not export (rust/core/src/tools.rs). */
+type ToolsAddon = {
+  toolsFindCopy(copy: string, places: string): string;
+  toolsFolders(stateDir: string, name: string): string[];
+};
+
+let tools: ToolsAddon | undefined;
+const toolsAddon = (): ToolsAddon => (tools ??= createRequire(import.meta.url)(nativeAddonPath()) as ToolsAddon);
+
+/** What the Rust build's find order finds for a language's tool: its copy, or why it is missing. */
+export function findToolCopy(language: string, places: CopyPlaces = machinePlaces()): { path: string; version: string } | { missing: string } {
+  const copy = languageNamed(language)?.tool?.copy;
+  if (copy === undefined) throw new Error(`code-graph has no tool for ${language}`);
+  return JSON.parse(toolsAddon().toolsFindCopy(JSON.stringify(copy), JSON.stringify(places))) as { path: string; version: string } | { missing: string };
+}
 
 /** Where `bun run fetch` keeps its downloads: CODE_GRAPH_TOOL_DOWNLOADS, else code-graph's cache folder, beside the pinned repos. */
 export const downloads = (): string => process.env.CODE_GRAPH_TOOL_DOWNLOADS ?? path.join(homedir(), ".cache", "code-graph", "downloads");
@@ -60,17 +93,17 @@ let installing: Promise<void> | undefined;
 export function installPinnedTools(): Promise<void> {
   installing ??= (async () => {
     const places = machinePlaces();
-    for (const { copy, dependency } of PINNED_PACKAGES) {
-      if (!("missing" in findCopy(copy, places))) continue;
+    for (const { copy, dependency, language } of PINNED_PACKAGES) {
+      if (!("missing" in findToolCopy(language, places))) continue;
       const from = dependencyFolder(dependency);
       const version = existsSync(path.join(from, "package.json")) ? (JSON.parse(readFileSync(path.join(from, "package.json"), "utf8")) as { version?: string }).version : undefined;
-      const pin = copy.release?.version;
-      if (pin === undefined || version !== pin) throw new Error(`the test setup needs ${dependency} ${pin} in ${from}, and found ${version ?? "none"}; run \`bun install\``);
-      const folder = toolFolder(places.stateDir, copyName(copy));
+      const pin = copy.release.version;
+      if (version !== pin) throw new Error(`the test setup needs ${dependency} ${pin} in ${from}, and found ${version ?? "none"}; run \`bun install\``);
+      const folder = toolsAddon().toolsFolders(places.stateDir, "library" in copy ? copy.library : copy.program)[1]!;
       mkdirSync(path.dirname(folder), { recursive: true });
       rmSync(folder, { recursive: true, force: true });
       symlinkSync(from, folder, "dir");
-      const found = findCopy(copy, places);
+      const found = findToolCopy(language, places);
       if ("missing" in found) throw new Error(`the test setup could not link ${dependency}: ${found.missing}`);
     }
   })();

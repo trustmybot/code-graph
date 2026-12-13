@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { resolveCommit } from "../../src/git-source.ts";
+import { resolveCommit } from "../../src/index.ts";
 import { compilerProgram } from "./typescript_edges.ts";
 import { missedTypes as missedPythonTypes, pythonGroundTruth, groundTruthCounts, TYPE_CAUSES, typeFalseNegativesByCause } from "./python.ts";
 import { CAUSES, causeOf, compilerTypes, declaresANode, missedTypes, TYPE_CONSTRUCTS, type TypeConstruct, typeMissesByConstruct } from "./typescript.ts";

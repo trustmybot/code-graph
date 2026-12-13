@@ -5,12 +5,8 @@ import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { GRAPH_SCHEMA_VERSION, openGraphDb } from "../../src/database/db.ts";
-import { fileLanguages, leftOutRule } from "../../src/extract.ts";
 import { type GraphView, indexProject, openView } from "../lib/workspace.ts";
-import { unreadLanguage, unreadLanguageOf } from "../../src/languages/unread.ts";
-import { notReadLines, notReadSummary } from "../../src/not-read.ts";
-import { find, lookupSymbol, notReadNote, scope } from "../../src/index.ts";
+import { find, GRAPH_SCHEMA_VERSION, lookupSymbol, notReadLines, notReadNote, notReadSummary, openGraphDb, scope } from "../../src/index.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
 import { git } from "../lib/git.ts";
@@ -57,58 +53,9 @@ afterEach(() => {
   rmSync(project, { recursive: true, force: true });
 });
 
-test("a file is counted under the language Linguist names for it when it is code no module reads (trustmybot/tmb#154)", () => {
-  const unread = (file: string, text = "") => unreadLanguage(fileLanguages(file, () => text), file);
-  expect(unread("cmd/Root.kt")).toBe("Kotlin");
-  expect(unread("src/main.rb")).toBe("Ruby");
-  expect(unread("lib/x.m", "@interface Gauge : NSObject\n@end\n")).toBe("Objective-C");
-  // Vue is markup to Linguist, but holds script.
-  expect(unread("App.vue")).toBe("Vue");
-  expect(unread("src/a.ts")).toBeNull();
-  // C and C++ are read (trustmybot/tmb#355).
-  expect(unread("include/x.h", "int x(void);\n")).toBeNull();
-  expect(unread("src/x.cc")).toBeNull();
-  expect(unread("README.md", "# demo\n")).toBeNull();
-  // Linguist's rules leave a `.pl` file with neither Perl's nor Prolog's marks undecided: Perl's module reads it.
-  expect(unread("logic/facts.pl", "x.\n")).toBeNull();
-  // Undecided between languages no module reads: one of them.
-  expect(unread("lib/facts.ecl", "x\n")).toBe("one of ECL, ECLiPSe");
-});
-
-test("by its name alone, a path is in the first of its languages that the layer counted", () => {
-  const counted = new Set(["Kotlin", "Objective-C"]);
-  expect(unreadLanguageOf("cmd/Root.kt", counted)).toBe("Kotlin");
-  expect(unreadLanguageOf("lib/x.m", counted)).toBe("Objective-C");
-  expect(unreadLanguageOf("src/main.rb", counted)).toBeNull();
-  expect(unreadLanguageOf("README.md", counted)).toBeNull();
-});
-
-test("Linguist's vendor rules: dist/ and vendor/ are left out, build/ is not", () => {
-  expect(leftOutRule("dist/app.js")).toBe("dist/");
-  expect(leftOutRule("web/node_modules/x/index.js")).toBe("node_modules/");
-  expect(leftOutRule("vendor/lib.go")).toBe("vendor/");
-  expect(leftOutRule("build/script.ts")).toBeNull();
-});
-
-test("Linguist's lockfiles and minified names are left out at any depth; the wider .lock and .map rules stay", () => {
-  for (const dir of ["", "web/", "infra/env/"]) {
-    expect(leftOutRule(`${dir}npm-shrinkwrap.json`)).toBe("lockfiles");
-    expect(leftOutRule(`${dir}apm.lock.yaml`)).toBe("lockfiles");
-    expect(leftOutRule(`${dir}.terraform.lock.hcl`)).toBe("lockfiles");
-    expect(leftOutRule(`${dir}lib/a-min.js`)).toBe("minified");
-    expect(leftOutRule(`${dir}lib/a.min.css`)).toBe("minified");
-    expect(leftOutRule(`${dir}lib/a.min.js`)).toBe("minified");
-    expect(leftOutRule(`${dir}yarn.lock`)).toBe("lockfiles");
-    expect(leftOutRule(`${dir}Gemfile.lock`)).toBe("lockfiles");
-    expect(leftOutRule(`${dir}bun.lockb`)).toBe("lockfiles");
-    expect(leftOutRule(`${dir}app.js.map`)).toBe("source maps");
-  }
-  // Only the whole name: a file that merely ends like one is read.
-  expect(leftOutRule("my-npm-shrinkwrap.json")).toBeNull();
-  expect(leftOutRule("lib/admin.js")).toBeNull();
-  expect(leftOutRule("src/admin.ts")).toBeNull();
-  expect(leftOutRule("build/x.ts")).toBeNull();
-});
+// Which language a file is counted under, and which rules leave a file out, are the Rust build's:
+// rust/build/src/languages.rs (code_no_module_reads_is_named), rust/read/src/linguist.rs,
+// rust/build/src/lib.rs (rules_leave_out_what_the_typescript_does) and tests/unit/native/file-choice.test.ts.
 
 test("the index names the languages it does not read and the files it left out, with counts", async () => {
   const stats = await indexProject(project, store, { rebuild: false });

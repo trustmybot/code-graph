@@ -5,22 +5,26 @@ import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { BASE_LAYER, openGraphDb } from "../../src/database/db.ts";
 import { type GraphView, indexProject, openView } from "../lib/workspace.ts";
-import { countMisses, find, lookupSymbol, projectMap, scope } from "../../src/lookups.ts";
 import { type Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import {
+  BASE_LAYER,
   baseCommit,
   buildLayer,
   dropLayer,
   featureLayer,
+  find,
   getConcept,
   type Hit,
   layerRow,
   listConcepts,
+  lookupSymbol,
+  openGraphDb,
   parseAnchor,
+  projectMap,
   recordMiss,
+  scope,
   taskLayer,
   TYPE_BASED,
   UNTRUSTED_NOTE,
@@ -29,6 +33,9 @@ import {
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
 import { git } from "../lib/git.ts";
+
+/** The misses recorded in a graph (countMisses of the deleted src/lookups.ts). */
+const countMisses = (db: Database): number => (db.query("SELECT count(*) AS n FROM misses").get() as { n: number }).n;
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);

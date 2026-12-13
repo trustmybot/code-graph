@@ -5,12 +5,12 @@ import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { NODE_LABELS } from "../../src/languages/index.ts";
-import { find, type Hit, lookupSymbol, scope } from "../../src/lookups.ts";
+import { NODE_LABELS } from "../../src/index.ts";
 import { indexProject, openView } from "../lib/workspace.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
 import { git } from "../lib/git.ts";
+import { find, type Hit, lookupSymbol, scope } from "../../src/index.ts";
 
 setDefaultTimeout(30_000);
 

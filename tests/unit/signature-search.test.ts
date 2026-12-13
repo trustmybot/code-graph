@@ -6,9 +6,7 @@ import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { EXTRACTOR_VERSION } from "../../src/build.ts";
-import { GRAPH_SCHEMA_VERSION } from "../../src/database/db.ts";
-import { find, type Hit } from "../../src/lookups.ts";
+import { EXTRACTOR_VERSION, find, GRAPH_SCHEMA_VERSION, type Hit } from "../../src/index.ts";
 import { git } from "../lib/git.ts";
 import { type Actor, graphDbPath, indexProject, openProjectStore, openView, type Store, writeSetting } from "../lib/workspace.ts";
 

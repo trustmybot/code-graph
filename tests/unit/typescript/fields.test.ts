@@ -7,14 +7,13 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer } from "../../../src/build.ts";
-import { openGraphDb } from "../../../src/database/db.ts";
-import { type ExtractedSymbol, extractFile, inSymbolScope } from "../../../src/extract.ts";
-import { loadParsers, type Parsers } from "../../../src/loader.ts";
-import { compilerFields, compilerFunctions, coveredLanguage, graphFields, graphFunctions, surplus } from "../../../src/languages/typescript/coverage.ts";
+import { extractFile, filesReadAs, loadParsers, type Parsers } from "../../fixtures/d1/extract-native.ts";
+import { type ExtractedSymbol } from "../../../src/languages/contract.ts";
+import { compilerFields, compilerFunctions, coveredLanguage, graphFields, graphFunctions, surplus } from "../../fixtures/d1/coverage.ts";
 import { git } from "../../lib/git.ts";
 import { pinnedTmbSource } from "../../lib/pinned-repo.ts";
 import { commitFiles, RECORD_IGNORE } from "../../lib/project.ts";
+import { buildLayer, openGraphDb } from "../../../src/index.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);
@@ -229,9 +228,7 @@ describe("the field coverage test on tmb's own repo, pinned", () => {
   test(name, () => {
     if ("error" in own) throw new Error(own.error);
     const REPO_ROOT = own.folder;
-    const files = spawnSync("git", ["ls-files"], { cwd: REPO_ROOT, encoding: "utf8" })
-      .stdout.split("\n")
-      .filter((file) => file !== "" && inSymbolScope(file) && coveredLanguage(file) !== null);
+    const files = filesReadAs(REPO_ROOT, ["typescript", "tsx", "javascript"]);
     let total = 0;
     const misses: string[] = [];
     for (const file of files) {

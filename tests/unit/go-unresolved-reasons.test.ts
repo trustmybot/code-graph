@@ -18,12 +18,10 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer } from "../../src/build.ts";
-import { openGraphDb } from "../../src/database/db.ts";
-import { answerCalls, type HelperOutput } from "../../src/languages/go/tool.ts";
 import { git } from "../lib/git.ts";
 import { restoreEnv, setEnv } from "../lib/env.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
+import { buildLayer, openGraphDb } from "../../src/index.ts";
 
 setDefaultTimeout(30_000);
 
@@ -172,31 +170,4 @@ describe.skipIf(!HAS_GO)("type-based resolution for Go: why a call is unresolved
     const none = rows.filter((r) => r.call_state === "unresolved" && r.reason === null).map((r) => `${r.dst_name}:${r.line}`);
     expect(none.sort()).toEqual(["(*Hook):23", "local:22"]);
   });
-});
-
-test("a declaration two nodes of its name hold alike is ambiguous; one no node holds states no reason", () => {
-  const out: HelperOutput = {
-    go: "go1.22",
-    modules: ["."],
-    errors: 0,
-    firstErrors: [],
-    cannotCheck: [],
-    loaded: ["a.go"],
-    calls: [
-      { file: "a.go", pos: 10, off: 10, line: 2, name: "f", callee: "name", kind: "call", answer: { repo: { file: "b.go", line: 3, name: "f", what: "func" } } },
-      { file: "a.go", pos: 20, off: 20, line: 2, name: "g", callee: "name", kind: "call", answer: { repo: { file: "b.go", line: 9, name: "g", what: "func" } } },
-    ],
-  };
-  const nodes = [
-    { path: "b.go", name: "f", start: 3, end: 5 },
-    { path: "b.go", name: "f", start: 3, end: 5 },
-  ];
-  const calls = [
-    { path: "a.go", pos: 10, name: "f" },
-    { path: "a.go", pos: 20, name: "g" },
-  ];
-  expect(answerCalls({ files: new Map(), configs: new Map(), read: () => undefined, nodes, calls } as never, out)).toEqual([
-    { state: "unresolved", reason: "ambiguous" },
-    { state: "unresolved" },
-  ]);
 });

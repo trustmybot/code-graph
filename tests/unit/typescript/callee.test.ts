@@ -5,8 +5,7 @@
 // after such an operator as a call of the operator's expression, `(await f)<T>()`; the callee's
 // name must still be `f`. Every expectation is written from that rule, by hand.
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { extractFile } from "../../../src/extract.ts";
-import { loadParsers, type Parsers } from "../../../src/loader.ts";
+import { extractFile, loadParsers, type Parsers } from "../../fixtures/d1/extract-native.ts";
 import type { ExtractedEdge, ExtractedSymbol } from "../../../src/languages/contract.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).

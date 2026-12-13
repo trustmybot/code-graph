@@ -1,6 +1,6 @@
 // The benchmark's measure of a Rust repo (trustmybot/tmb#354): each strategy's graph against Rust's own
 // tools. rust-analyzer's parser (`rust-analyzer parse`) is the ground truth for the functions, the
-// calls and the fields; rust-analyzer itself, run as type-based resolution runs it (languages/rust/tool.ts), is the ground truth for
+// calls and the fields; rust-analyzer itself, run as type-based resolution runs it (rust_analyzer.ts), is the ground truth for
 // the edges. Type-based resolution's edges are made by that same tool, so its edge precision is no proof of type-based resolution.
 //
 // What the ground truth counts, by its syntax tree:
@@ -23,11 +23,9 @@
 import type { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
-import type { BuildOptions } from "../../src/build.ts";
-import { BASE_LAYER } from "../../src/database/db.ts";
-import type { SourceLanguage } from "../../src/extract.ts";
-import { loadParsers } from "../../src/loader.ts";
-import { type Answer, identifierName, MANIFESTS, readAnswers, runRustAnalyzer } from "../../src/languages/rust/tool.ts";
+import { BASE_LAYER, type BuildOptions } from "../../src/index.ts";
+import type { SourceLanguage } from "../../src/languages/contract.ts";
+import { type Answer, identifierName, MANIFESTS, readAnswers, runRustAnalyzer, rustParser } from "./rust_analyzer.ts";
 import { graphCallCounts, graphFunctionLines, languageTexts, parsedFiles, withGraph } from "./graph.ts";
 import { classifiedCallSites, functionRecall, type GraphCall, edgeRecall, resolvedCallSites, type GroundTruthCall, type Strategy, type StrategyScores } from "./score.ts";
 import type { Measured } from "./typescript.ts";
@@ -380,8 +378,7 @@ function examples(missed: readonly GroundTruthCall[]): string[] {
 
 /** Measures one strategy on the repo at `sha`. */
 export async function measureRust(repoDir: string, sha: string, strategy: Strategy): Promise<Measured & { groundTruth: string }> {
-  const parser = (await loadParsers(["rust"])).get("rust");
-  if (parser === undefined) throw new Error("the Rust grammar did not load");
+  const parser = await rustParser();
   return withGraph(repoDir, sha, BUILD[strategy], (db, graphMs) => {
     const t = performance.now();
     const texts = languageTexts(repoDir, sha, LANGUAGES);

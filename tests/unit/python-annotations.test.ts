@@ -5,8 +5,7 @@
 // `from __future__ import annotations` only defers when, or whether, an annotation runs, not where it
 // is written, so the owner stays the same. Every expectation is read off those rules, not off the graph.
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { extractFile } from "../../src/extract.ts";
-import { loadParsers, type Parsers } from "../../src/loader.ts";
+import { extractFile, loadParsers, type Parsers } from "../fixtures/d1/extract-native.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);

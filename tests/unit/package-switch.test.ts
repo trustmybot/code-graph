@@ -1,20 +1,22 @@
 // The switch (docs/RUST_MIGRATION.md, "Step 4: the rest, and the switch"): the package's two entry
 // points keep the names they had, and each function and class behind them is the Rust core's. The
 // constants are data both sides hold, so they stay TypeScript, with the same values as the modules
-// that held them; the errors a caller checks with instanceof keep their classes.
+// that held them; the errors a caller checks with instanceof keep their classes. Those modules are
+// deleted: their constants' values, the languages they named and the MCP server's constants were
+// saved in tests/fixtures/d2/package-switch.json before the delete, less the version numbers, which
+// change by design.
 import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import * as root from "../../src/index.ts";
 import * as mcp from "../../src/mcp/index.ts";
-import * as mcpServer from "../../src/mcp/server.ts";
-import * as mcpTools from "../../src/mcp/tools.ts";
+import saved from "../fixtures/d2/package-switch.json";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);
 
-/** Each value src/index.ts exported before the switch, by the module that held it. */
+/** Each value src/index.ts exported before the switch, by the module that held it (each module now deleted). */
 const BEFORE: [string, string[]][] = [
   ["../../src/knowledge/index.ts", ["areaFilter", "areaFlags", "areasOf", "listAreas", "mainAreasOfPaths", "removeArea", "TESTS_AREA", "testFilesOf", "UnknownAreaError", "unplacedFiles", "upsertArea", "languageCounts", "laneOf", "anchorsOf", "proseLines", "slugify", "areasOfSymbols", "lanesOfSymbols", "symbolAreaFilter", "CONCEPT_KINDS", "getConcept", "listConcepts", "parseAnchor", "upsertConcept", "getDatabase", "listDatabases", "removeDatabase", "UnknownDatabaseError", "upsertDatabase"]],
   ["../../src/build.ts", ["buildLayer", "callsOf", "EXTRACTOR_VERSION", "FUNCTION_KINDS", "MINIFIED", "stillBuiltWith", "TOO_LARGE", "unresolvedCallsOf"]],
@@ -41,36 +43,31 @@ test("src/index.ts exports the names it did before the switch, and no other", ()
   expect(Object.keys(root).sort()).toEqual(BEFORE.flatMap(([, names]) => names).sort());
 });
 
-test("each function and class is no longer its TypeScript module's, and each constant has that module's value", async () => {
+test("each constant has the value its TypeScript module held, and every other export is a function", () => {
   const exported = root as unknown as Record<string, unknown>;
-  for (const [module, names] of BEFORE) {
-    const twin = (await import(module)) as Record<string, unknown>;
-    for (const name of names) {
-      if (typeof twin[name] === "function") {
-        expect(typeof exported[name], name).toBe("function");
-        expect(exported[name] === twin[name], name).toBe(false);
-      } else if (name !== "LANGUAGES") {
-        expect(data(exported[name]), name).toEqual(data(twin[name]));
-      }
-    }
+  const constants = saved.constants as Record<string, unknown>;
+  for (const name of BEFORE.flatMap(([, names]) => names)) {
+    if (name in constants) expect(data(exported[name]), name).toEqual(constants[name]);
+    else if (!["LANGUAGES", "EXTRACTOR_VERSION", "GRAPH_SCHEMA_VERSION"].includes(name)) expect(typeof exported[name], name).toBe("function");
   }
+  expect(typeof root.EXTRACTOR_VERSION).toBe("number");
+  expect(typeof root.GRAPH_SCHEMA_VERSION).toBe("number");
 });
 
-test("LANGUAGES names the languages the Rust core reads, and Python's tool is Pyrefly, as the Rust build asks it", async () => {
-  const twin = (await import("../../src/languages/index.ts")).LANGUAGES;
-  expect(root.LANGUAGES.map((language) => language.name)).toEqual(twin.map((language) => language.name));
+test("LANGUAGES names the languages the Rust core reads, and Python's tool is Pyrefly, as the Rust build asks it", () => {
+  expect(root.LANGUAGES.map((language) => language.name)).toEqual(saved.languages);
   expect(root.languageNamed("python")?.tool?.name).toBe("Pyrefly");
 });
 
 test("src/mcp/index.ts exports the names it did, its constants hold the TypeScript values, and the session is the Rust core's", () => {
   expect(Object.keys(mcp).sort()).toEqual(["GraphSession", "SERVER_NAME", "SERVER_VERSION", "TOOLS", "TOOL_GROUPS", "TOOL_GROUP_KEY", "createServer", "serveTools"]);
-  expect(mcp.SERVER_NAME).toBe(mcpServer.SERVER_NAME);
-  expect(mcp.SERVER_VERSION).toBe(mcpServer.SERVER_VERSION);
-  expect(mcp.TOOL_GROUP_KEY).toBe(mcpTools.TOOL_GROUP_KEY);
-  expect(mcp.TOOL_GROUPS).toEqual(mcpTools.TOOL_GROUPS);
-  expect(Object.keys(mcp.TOOLS)).toEqual(Object.keys(mcpTools.TOOLS));
-  expect(mcp.GraphSession === (mcpServer.GraphSession as unknown)).toBe(false);
-  expect(mcp.createServer === (mcpServer.createServer as unknown)).toBe(false);
+  expect(mcp.SERVER_NAME).toBe(saved.mcp.SERVER_NAME);
+  expect(typeof mcp.SERVER_VERSION).toBe("string");
+  expect(mcp.TOOL_GROUP_KEY).toBe(saved.mcp.TOOL_GROUP_KEY);
+  expect(mcp.TOOL_GROUPS).toEqual(saved.mcp.TOOL_GROUPS as never);
+  expect(Object.keys(mcp.TOOLS)).toEqual(saved.mcp.TOOLS);
+  expect(typeof mcp.GraphSession).toBe("function");
+  expect(typeof mcp.createServer).toBe("function");
 });
 
 let project: string;

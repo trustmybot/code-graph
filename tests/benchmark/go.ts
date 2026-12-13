@@ -1,6 +1,6 @@
 // The benchmark's measure of a Go repo (trustmybot/tmb#352): each strategy's graph against Go's own
 // tools. Go's parser, go/parser, is the ground truth for the functions, the calls and the fields; Go's type
-// checker, go/types, run by the helper type-based resolution carries (languages/go/tool.ts), is the ground truth for
+// checker, go/types, run by the helper type-based resolution carries (go_types.ts), is the ground truth for
 // the edges. Type-based resolution's edges are made by that same type checker, so its edge precision is no proof of
 // type-based resolution. The type checker is run with an empty module cache unless one is given, so the scores do
 // not depend on what the machine has downloaded: a call into a module is then unresolved.
@@ -9,12 +9,12 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { type BuildOptions, MAX_PARSE_BYTES } from "../../src/build.ts";
-import { BASE_LAYER } from "../../src/database/db.ts";
-import { languageOf, leftOutRule, NODE_MODULES_RULE, type SourceLanguage } from "../../src/extract.ts";
-import { commitReader, listTree, readBlobs } from "../../src/git-source.ts";
-import { type HelperCall, type HelperOutput, NODE_DECLARATIONS, runHelper } from "../../src/languages/go/tool.ts";
-import { graphCallCounts, graphFunctionLines, languageTexts, parsedFiles, withGraph } from "./graph.ts";
+import { BASE_LAYER, type BuildOptions } from "../../src/index.ts";
+import type { SourceLanguage } from "../../src/languages/contract.ts";
+import { fileLanguages } from "./addon.ts";
+import { commitReader, listTree, readBlobs } from "./git-tree.ts";
+import { type HelperCall, type HelperOutput, NODE_DECLARATIONS, runHelper } from "./go_types.ts";
+import { graphCallCounts, graphFunctionLines, languageTexts, MAX_PARSE_BYTES, parsedFiles, withGraph } from "./graph.ts";
 import { classifiedCallSites, functionRecall, type GraphCall, edgeRecall, resolvedCallSites, type GroundTruthCall, type Strategy, type StrategyScores } from "./score.ts";
 import type { Measured } from "./typescript.ts";
 
@@ -68,7 +68,12 @@ export function groundTruthCounts(ref: GoGroundTruth): { functions: Map<string, 
 /** Go's type checker's answer for every call of the repo at `sha`, given the files type-based resolution's tool is given, with the module cache `modules`. */
 export function typeCheckerGroundTruth(repoDir: string, sha: string, modules: string): HelperOutput {
   const tree = listTree(repoDir, sha);
-  const entries = tree.filter((e) => e.size <= MAX_PARSE_BYTES && leftOutRule(e.path) !== NODE_MODULES_RULE && languageOf(e.path, () => "") === "go");
+  // Type-based resolution's tool is given every Go file by its name, but those under node_modules/,
+  // the first rule that leaves a path out being that one (dist/ comes before it), and those larger than the graph parses.
+  const inNodeModules = (file: string) => /(^|\/)node_modules\//.test(file) && !/(^|\/)dist\//.test(file);
+  const sized = tree.filter((e) => e.size <= MAX_PARSE_BYTES && !inNodeModules(e.path));
+  const named = fileLanguages(sized.map((e) => [e.path, null]));
+  const entries = sized.filter((_, i) => named[i]!.includes("Go") && (named[i]!.length === 1 || sized[i]!.path.endsWith(".go")));
   const blobs = readBlobs(
     repoDir,
     entries.map((e) => e.blob),

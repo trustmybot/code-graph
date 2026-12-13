@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { resolveCommit } from "../../src/git-source.ts";
+import { resolveCommit } from "../../src/index.ts";
 import { installPinnedTools } from "../lib/pinned-tools.ts";
 import { type ExtraCall, extraCalls, seededSample, withExtras } from "./python-extras.ts";
 import { checkerAnswers, EDGE_CAUSES, pythonGroundTruth } from "./python.ts";

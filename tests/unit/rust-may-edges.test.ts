@@ -10,35 +10,16 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer } from "../../src/build.ts";
-import { openGraphDb } from "../../src/database/db.ts";
-import { traitImplMethodDescriptor } from "../../src/languages/rust/scip.ts";
 import { git } from "../lib/git.ts";
 import { restoreEnv, setEnv } from "../lib/env.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
+import { buildLayer, openGraphDb } from "../../src/index.ts";
 
 setDefaultTimeout(30_000);
 
 const HAS_RUST_ANALYZER = spawnSync("rust-analyzer", ["--version"]).status === 0;
 const REQUIRED = (process.env.CODE_GRAPH_REQUIRE_RUST_ANALYZER ?? "") !== "";
 if (!HAS_RUST_ANALYZER && !REQUIRED) console.warn("skipped: the tests of rust-may-edges.test.ts that need rust-analyzer: none on PATH");
-
-describe("the method descriptor of a trait implementation's method", () => {
-  const PKG = "rust-analyzer cargo shapes 0.1.0 ";
-
-  test("an implementation's method gives its descriptor, whatever type it is for", () => {
-    expect(traitImplMethodDescriptor(`${PKG}impl#[Circle][Shape]area().`)).toBe("area().");
-    expect(traitImplMethodDescriptor(`${PKG}geo/impl#[T][Blank]area().`)).toBe("area().");
-    expect(traitImplMethodDescriptor(`${PKG}impl#[\`&Circle\`][\`Add<Self>\`]add().`)).toBe("add().");
-  });
-
-  test("any other symbol gives none: a trait's own method, a type, an inherent implementation's method, a local", () => {
-    expect(traitImplMethodDescriptor(`${PKG}Shape#area().`)).toBeNull();
-    expect(traitImplMethodDescriptor(`${PKG}impl#[Counter][Iterator]Item#`)).toBeNull();
-    expect(traitImplMethodDescriptor(`${PKG}impl#[Circle]new().`)).toBeNull();
-    expect(traitImplMethodDescriptor("local 3")).toBeNull();
-  });
-});
 
 test("rust-analyzer is on PATH when CODE_GRAPH_REQUIRE_RUST_ANALYZER is set", () => {
   expect(HAS_RUST_ANALYZER || !REQUIRED).toBe(true);

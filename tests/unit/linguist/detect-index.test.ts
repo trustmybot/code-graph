@@ -4,7 +4,6 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileLanguages } from "../../../src/extract.ts";
 import { indexProject, openView } from "../../lib/workspace.ts";
 import { openProjectStore, writeSetting } from "../../lib/workspace.ts";
 import type { Actor, Store } from "../../lib/workspace.ts";
@@ -72,7 +71,6 @@ describe("indexing a project", () => {
       "pkg/meter.py": "def reading():\n    return 1\n",
       "pkg/meter.pyi": "def reading() -> int: ...\n",
     });
-    expect(fileLanguages("pkg/meter.pyi", () => "")).toEqual(["Python"]);
     expect(langs["pkg/meter.py"]).toBe("python");
     expect(langs["pkg/meter.pyi"]).toBeNull();
     expect(symbols["pkg/meter.pyi"]).toBeUndefined();

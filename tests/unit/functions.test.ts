@@ -6,13 +6,12 @@ import { afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, 
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { extractFile } from "../../src/extract.ts";
+import { extractFile, loadParsers, type Parsers } from "../fixtures/d1/extract-native.ts";
 import { indexProject, openView } from "../lib/workspace.ts";
-import { loadParsers, type Parsers } from "../../src/loader.ts";
-import { find, lookupSymbol } from "../../src/lookups.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
 import { git } from "../lib/git.ts";
+import { find, lookupSymbol } from "../../src/index.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);

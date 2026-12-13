@@ -6,17 +6,13 @@
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer } from "../../src/build.ts";
-import { layerNoteText, layerRow, openGraphDb } from "../../src/database/db.ts";
-import { readAnswers, runRustAnalyzer, rustAnalyzer } from "../../src/languages/rust/tool.ts";
-import { loadParsers } from "../../src/loader.ts";
-import { groundTruthCounts, rustGroundTruth } from "../benchmark/rust.ts";
 import { git } from "../lib/git.ts";
 import { setEnv, restoreEnv } from "../lib/env.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
+import { buildLayer, layerNoteText, layerRow, openGraphDb } from "../../src/index.ts";
 
 setDefaultTimeout(30_000);
 
@@ -414,43 +410,6 @@ describe.skipIf(!HAS_RUST_ANALYZER)("type-based resolution for Rust: a call in a
       db.close();
     }
   });
-
-  // CODE_GRAPH.md, Benchmark: calls accounted for, "resolved plus external plus unresolved equals the
-  // calls the compiler finds", counts the calls in a macro's input the tool answers as calls.
-  test("the benchmark's reference counts the calls in a macro's input the tool answers as calls, in their functions, and type-based resolution has each one", async () => {
-    const { db } = await built();
-    try {
-      const texts = new Map<string, string>();
-      for (const file of git(project, "ls-files", "*.rs").split("\n")) texts.set(file, readFileSync(path.join(project, file), "utf8"));
-      const parser = (await loadParsers(["rust"])).get("rust")!;
-      const ra = runRustAnalyzer({ files: texts, configs: new Map(), read: (file) => (file === "Cargo.toml" ? CARGO_TOML : undefined) });
-      const answers = readAnswers(texts, ra, parser);
-      try {
-        const want = groundTruthCounts(rustGroundTruth(texts), answers).calls;
-        // sift's own: `each`, `len` four times on line 33; in macros, `weigh` and `tare` on 24,
-        // `weigh` and `len` on 25, `tare` on 31, `weigh` on 32.
-        expect(want.get(`${SIEVE_FILE}:23-34`)).toBe(11);
-        // `Bran::default()` in `assert_eq!`.
-        expect(want.get(`${SIEVE_FILE}:53-56`)).toBe(1);
-        expect(want.get(`${SIEVE_FILE}:30-30`)).toBe(1);
-        expect(want.get(`${SIEVE_FILE}:`)).toBe(1);
-        const rows = db
-          .query("SELECT s.path AS path, s.kind AS kind, s.start_line AS start, s.end_line AS end FROM edges e JOIN symbols s ON s.id = e.src_id WHERE e.layer = 'b' AND e.call_state IS NOT NULL")
-          .all() as { path: string; kind: string; start: number; end: number }[];
-        const graph = new Map<string, number>();
-        for (const r of rows) {
-          const key = `${r.path}:${r.kind === "function" || r.kind === "method" ? `${r.start}-${r.end}` : ""}`;
-          graph.set(key, (graph.get(key) ?? 0) + 1);
-        }
-        expect(Object.fromEntries(graph)).toEqual(Object.fromEntries(want));
-      } finally {
-        answers.close();
-      }
-    } finally {
-      db.close();
-    }
-  });
-
 });
 
 // CODE_GRAPH.md, "Inside a macro, the tool says what is a call", edge cases 1 and 2: the built-in
@@ -504,19 +463,4 @@ test("without rust-analyzer on PATH, type-based resolution for Rust does not run
   } finally {
     rmSync(empty, { recursive: true, force: true });
   }
-});
-
-test("opening rust-analyzer loads the Rust parser through the loader it is handed, and only then", async () => {
-  const found = { whose: "user" as const, path: "rust-analyzer", version: "test" };
-  const asked: string[][] = [];
-  // A loader whose grammar does not load: the tool says it cannot run.
-  const none = await rustAnalyzer.open(project, found, async (names) => {
-    asked.push([...names]);
-    return new Map();
-  });
-  expect(asked).toEqual([["rust"]]);
-  expect(none).toEqual({ unavailable: "the Rust grammar did not load" });
-  // The graph's own loader: the tool opens with the Rust parser.
-  const opened = await rustAnalyzer.open(project, found, loadParsers);
-  expect("answer" in opened).toBe(true);
 });

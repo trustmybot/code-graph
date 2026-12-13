@@ -7,13 +7,13 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { BuildStats } from "../../src/build.ts";
 import { CREATING_WRITE } from "../../src/languages/contract.ts";
 import { readSql } from "../../src/languages/sql/parser.ts";
 import { indexProject, openView } from "../lib/workspace.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
 import { git } from "../lib/git.ts";
+import { type BuildStats } from "../../src/index.ts";
 
 setDefaultTimeout(30_000);
 

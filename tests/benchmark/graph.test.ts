@@ -6,8 +6,8 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { SourceLanguage } from "../../src/extract.ts";
-import { resolveCommit } from "../../src/git-source.ts";
+import type { SourceLanguage } from "../../src/languages/contract.ts";
+import { resolveCommit } from "../../src/index.ts";
 import { graphFunctionLines, graphTypeLines, withGraph } from "./graph.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).

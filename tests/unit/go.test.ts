@@ -9,13 +9,10 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer } from "../../src/build.ts";
-import { openGraphDb } from "../../src/database/db.ts";
-import { BUILTINS_FILE, builtinsText, goBuiltins } from "../../src/languages/go/builtins.gen.ts";
-import { BUILTINS_GO_VERSION } from "../../src/languages/go/builtins.ts";
 import { goGroundTruth } from "../benchmark/go.ts";
 import { git } from "../lib/git.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
+import { buildLayer, openGraphDb } from "../../src/index.ts";
 
 setDefaultTimeout(30_000);
 
@@ -469,12 +466,5 @@ describe("Go's own parser", () => {
     } finally {
       db.close();
     }
-  });
-
-  const builtins = goBuiltins();
-  const same = builtins !== null && builtins.version === BUILTINS_GO_VERSION;
-  // The list follows one Go release; another, or none on PATH, cannot check it.
-  test.skipIf(!same)(`the Go built-ins are what ${BUILTINS_GO_VERSION}'s universe scope declares (skipped without that Go on PATH)`, () => {
-    expect(readFileSync(BUILTINS_FILE, "utf8")).toBe(builtinsText(builtins!));
   });
 });

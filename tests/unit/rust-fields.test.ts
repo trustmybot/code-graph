@@ -8,8 +8,8 @@
 // when rust-analyzer runs, the graph's field lines are also matched one to one against its own
 // parser (tests/benchmark/rust.ts).
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { type ExtractedSymbol, extractFile } from "../../src/extract.ts";
-import { loadParsers, type Parsers } from "../../src/loader.ts";
+import { extractFile, loadParsers, type Parsers } from "../fixtures/d1/extract-native.ts";
+import { type ExtractedSymbol } from "../../src/languages/contract.ts";
 import { fileAnswer, rustAnalyzerVersion, rustGroundTruth } from "../benchmark/rust.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).

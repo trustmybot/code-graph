@@ -10,9 +10,9 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { runCli } from "../../src/cli/run.ts";
-import { BASE_LAYER, openGraphDb } from "../../src/index.ts";
-import { CARD_LIST_MAX, type CallsTo, lookupSymbol } from "../../src/lookups.ts";
+import { ensureCliBinary } from "./native/cli-binary.ts";
+import { BASE_LAYER, openGraphDb, type CallsTo, lookupSymbol } from "../../src/index.ts";
+import { CARD_LIST_MAX } from "../fixtures/d1/lookups.ts";
 import { createServer } from "../../src/mcp/index.ts";
 import { gitRepo } from "../lib/project.ts";
 
@@ -43,10 +43,9 @@ let repo: string;
 let db: Database;
 
 async function cg(args: string[]): Promise<{ code: number; out: string; err: string }> {
-  const out: string[] = [];
-  const err: string[] = [];
-  const code = await runCli(args, { out: (t) => out.push(t), err: (t) => err.push(t), cwd: repo });
-  return { code, out: out.join("\n"), err: err.join("\n") };
+  // The code-graph binary of rust/cli, which replaced src/cli.
+  const run = Bun.spawnSync([ensureCliBinary(), ...args], { cwd: repo, stdout: "pipe", stderr: "pipe" });
+  return { code: run.exitCode ?? 1, out: run.stdout.toString(), err: run.stderr.toString() };
 }
 
 beforeAll(async () => {

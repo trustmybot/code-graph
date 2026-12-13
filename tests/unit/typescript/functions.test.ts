@@ -5,11 +5,10 @@ import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { type ExtractedSymbol, extractFile, inSymbolScope } from "../../../src/extract.ts";
-import { loadParsers, type Parsers } from "../../../src/loader.ts";
+import { extractFile, filesReadAs, loadParsers, type Parsers } from "../../fixtures/d1/extract-native.ts";
+import { type ExtractedSymbol } from "../../../src/languages/contract.ts";
 import { pinnedHono, pinnedTmbSource } from "../../lib/pinned-repo.ts";
-import { parseErrors, parseRepaired } from "../../../src/languages/typescript/repair.ts";
-import { compilerFunctions, coveredLanguage, graphFunctions, surplus } from "../../../src/languages/typescript/coverage.ts";
+import { compilerFunctions, coveredLanguage, graphFunctions, surplus } from "../../fixtures/d1/coverage.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);
@@ -504,22 +503,6 @@ describe("every function is a node", () => {
     expect(jsAt("submit")).toEqual([8, 9]);
   });
 
-  test("the repair keeps every line and column, and touches a file it cannot improve not at all", () => {
-    const parser = parsers.get("typescript")!;
-    const repaired = parseRepaired(parser, CALL_SIGNATURES)!;
-    expect(repaired.src.length).toBe(CALL_SIGNATURES.length);
-    expect(repaired.src.split("\n").length).toBe(CALL_SIGNATURES.split("\n").length);
-    expect(repaired.tree.rootNode.hasError).toBe(false);
-    repaired.tree.delete();
-    for (const text of [KINDS, "const a = b\n  < c\n", "if (x) {\n  <T>(y: T) => y\n}\n"]) {
-      const plain = parsers.get("typescript")!.parse(text)!;
-      const kept = parseRepaired(parser, text)!;
-      expect(kept.src === text || parseErrors(kept.tree.rootNode) < parseErrors(plain.rootNode)).toBe(true);
-      plain.delete();
-      kept.tree.delete();
-    }
-  });
-
   test("a function assigned to a property takes the property's name", () => {
     const all = symbols("web/server.js", JS);
     expect(fn(all, "start").reach).toBe("member");
@@ -562,9 +545,7 @@ describe("every symbol has a container", () => {
 
 /** Each function of a repo's TypeScript and JavaScript the graph misses or adds, and how many the compiler finds. */
 function repoCoverage(repo: string): { total: number; misses: string[] } {
-  const files = spawnSync("git", ["ls-files"], { cwd: repo, encoding: "utf8" })
-    .stdout.split("\n")
-    .filter((file) => file !== "" && inSymbolScope(file) && coveredLanguage(file) !== null);
+  const files = filesReadAs(repo, ["typescript", "tsx", "javascript"]);
   let total = 0;
   const misses: string[] = [];
   for (const file of files) {

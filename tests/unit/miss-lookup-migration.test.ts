@@ -1,11 +1,14 @@
 // Schema 16 follows the rename of the code graph's tools to the code_graph_ prefix: a miss a
 // schema-15 code-graph stored under a lookup's old tool name reads and counts under its new one.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import type { Database } from "bun:sqlite";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { GRAPH_SCHEMA_VERSION, openGraphDb } from "../../src/database/db.ts";
-import { countMisses, recordMiss } from "../../src/lookups.ts";
+import { GRAPH_SCHEMA_VERSION, openGraphDb, recordMiss } from "../../src/index.ts";
+
+/** The misses recorded in a graph (countMisses of the deleted src/lookups.ts). */
+const countMisses = (db: Database): number => (db.query("SELECT count(*) AS n FROM misses").get() as { n: number }).n;
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);

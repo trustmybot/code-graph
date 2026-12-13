@@ -4,11 +4,11 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
-import { anchorsOf, proseLines } from "../../src/knowledge/markdown-headings.ts";
+import { anchorsOf, proseLines } from "../../src/index.ts";
 
 // Ported from trustmybot/tmb's tests/lint/links.ts. The heading anchors are the code graph's own
-// (src/knowledge/markdown-headings.ts), re-exported for this checker's tests.
-export { anchorsOf, slugify } from "../../src/knowledge/markdown-headings.ts";
+// (the package's anchorsOf and slugify), re-exported for this checker's tests.
+export { anchorsOf, slugify } from "../../src/index.ts";
 
 // [text](target) and ![alt](target); the target may be <bracketed> and carry a "title".
 const INLINE_LINK = /!?\[(?:[^\]\\]|\\.)*\]\(\s*(<[^>]*>|[^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g;

@@ -6,8 +6,8 @@ import type { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import type { Actor } from "../../src/actor.ts";
 import {
+  type Actor,
   BASE_LAYER,
   baseCommit,
   buildLayer,
@@ -23,7 +23,7 @@ import {
   TYPE_BASED,
 } from "../../src/index.ts";
 
-export type { Actor } from "../../src/actor.ts";
+export type { Actor } from "../../src/index.ts";
 export { graphDbPath, hasNoCommit } from "../../src/index.ts";
 
 /** One repo's settings, inside `repos`. */

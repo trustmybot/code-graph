@@ -7,18 +7,27 @@
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer, madeExtraction } from "../../src/build.ts";
-import { openGraphDb } from "../../src/database/db.ts";
-import { UNTAGGED_NOTE } from "../../src/languages/c/clangd.ts";
-import { type DocumentSymbol, macroFunctions, type ParserNode } from "../../src/languages/c/macro-functions.ts";
-import type { Extraction } from "../../src/languages/contract.ts";
+import { buildLayer, openGraphDb } from "../../src/index.ts";
 import { git } from "../lib/git.ts";
 import { restoreEnv, setEnv } from "../lib/env.ts";
 
 setDefaultTimeout(30_000);
+
+/** What the layer says when clangd sends no tags (rust/tools/src/clangd.rs, `UNTAGGED_NOTE`). */
+const UNTAGGED_NOTE = "its document symbols carry no tags, which tell a definition from a declaration, so no function a macro's expansion defines is a node";
+
+/** A symbol of clangd's `textDocument/documentSymbol` answer. */
+type DocumentSymbol = {
+  name: string;
+  kind: number;
+  detail?: string;
+  range: { start: { line: number; character: number }; end: { line: number; character: number } };
+  tags?: readonly number[];
+  children?: readonly DocumentSymbol[];
+};
 
 /** A range over lines `from` to `to`, from 0 as clangd counts them, to column `endColumn` of the last. */
 const span = (from: number, to: number, endColumn = 1) => ({ start: { line: from, character: 0 }, end: { line: to, character: endColumn } });
@@ -70,87 +79,6 @@ const untagged = (symbols: readonly DocumentSymbol[]): DocumentSymbol[] =>
   symbols.map(({ tags: _tags, children, ...s }) => ({ ...s, ...(children ? { children: untagged(children) } : {}) }));
 
 const NAMESPACE = (children: DocumentSymbol[]): DocumentSymbol => ({ name: "leveldb", kind: 3, range: span(0, 9), tags: [18], children });
-
-describe("macroFunctions", () => {
-  test("a test macro's body, defined directly under the call, renames the parser's node over the same lines, named after the macro; no member of its class is a node", () => {
-    const nodes: ParserNode[] = [{ index: 4, name: "TEST_F", start: 3, end: 6 }];
-    const { made, untagged: none } = macroFunctions("db/db_test.cc", [NAMESPACE([testMacro("TEST_F", "DBTest_Empty_Test", 2, 5)])], nodes);
-    expect(none).toBe(false);
-    expect(made).toEqual([{ node: 4, name: "DBTest_Empty_Test.TestBody", kind: "method" }]);
-  });
-
-  test("with no parser node over its lines, a test macro's body is a new node with clangd's name and lines", () => {
-    const { made } = macroFunctions("db/db_test.cc", [testMacro("TEST_F", "DBTest_Empty_Test", 2, 5)], []);
-    expect(made).toEqual([{ path: "db/db_test.cc", name: "DBTest_Empty_Test.TestBody", kind: "method", start: 3, end: 6, signature: "DBTest_Empty_Test::TestBody void ()" }]);
-  });
-
-  test("a generator macro's nine functions are nine nodes, each over the whole call", () => {
-    const { made } = macroFunctions("src/unix/signal.c", [generatorMacro("RB_GENERATE_STATIC", 57, 59)], [{ index: 0, name: "uv__signal_handler", start: 62, end: 80 }]);
-    expect(made.map((m) => ("path" in m ? [m.name, m.kind, m.start, m.end] : m))).toEqual(GENERATED.map((fn) => [fn, "function", 58, 60]));
-  });
-
-  test("when the parser read the call as one function over the same lines, it is renamed once and the other functions are added: none doubled", () => {
-    const { made } = macroFunctions("src/unix/signal.c", [generatorMacro("RB_GENERATE_STATIC", 57, 59)], [{ index: 2, name: "RB_GENERATE_STATIC", start: 58, end: 60 }]);
-    expect(made[0]).toEqual({ node: 2, name: GENERATED[0]!, kind: "function" });
-    expect(made.slice(1).map((m) => ("path" in m ? m.name : null))).toEqual(GENERATED.slice(1));
-  });
-
-  test("a symbol under a macro call tagged only a declaration is no node", () => {
-    const prototypes: DocumentSymbol = {
-      name: "RB_PROTOTYPE_STATIC",
-      kind: 15,
-      range: span(10, 10, 40),
-      children: GENERATED.map((fn) => ({ name: fn, kind: 12, range: span(10, 10, 40), tags: [8, 18] })),
-    };
-    expect(macroFunctions("src/unix/signal.c", [prototypes], []).made).toEqual([]);
-  });
-
-  test("a function defined under a symbol that is no macro call is no node: the parser reads it", () => {
-    const written: DocumentSymbol = { name: "BuildTable", kind: 12, range: span(16, 79), tags: [18, 19] };
-    expect(macroFunctions("db/builder.cc", [NAMESPACE([written])], []).made).toEqual([]);
-  });
-
-  test("a parser node of the same name that starts on the function's first line is kept alone: nothing is added", () => {
-    const wrap: DocumentSymbol = { name: "WRAP", kind: 15, range: span(4, 8), children: [{ name: "ripen", kind: 12, range: span(4, 8), tags: [18, 19] }] };
-    expect(macroFunctions("orchard/tree.c", [wrap], [{ index: 1, name: "ripen", start: 5, end: 8 }]).made).toEqual([]);
-  });
-
-  test("an answer with no tags, as from a clangd that sends none, adds nothing and says so", () => {
-    const answer = untagged([NAMESPACE([testMacro("TEST_F", "DBTest_Empty_Test", 2, 5)]), generatorMacro("RB_GENERATE_STATIC", 20, 22)]);
-    expect(macroFunctions("db/db_test.cc", answer, [{ index: 0, name: "TEST_F", start: 3, end: 6 }])).toEqual({ made: [], untagged: true });
-  });
-
-  test("an empty answer, and none, add nothing and are not untagged", () => {
-    expect(macroFunctions("a.c", [], [])).toEqual({ made: [], untagged: false });
-    expect(macroFunctions("a.c", null, [])).toEqual({ made: [], untagged: false });
-  });
-
-  test("the rule names no macro: it reads only kinds, tags, nesting and ranges", () => {
-    const source = readFileSync(path.join(import.meta.dir, "../../src/languages/c/macro-functions.ts"), "utf8");
-    const code = source.replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
-    expect(code).not.toMatch(/TEST|GENERATE|RB_|MATCHER|gtest/i);
-  });
-});
-
-describe("madeExtraction", () => {
-  const extraction: Extraction = {
-    symbols: [
-      { kind: "file", qualified_name: "db/db_test.cc", signature: "", doc: "", start_line: 1, end_line: 9, body_hash: "", exported: 0 },
-      { kind: "type", qualified_name: "leveldb", signature: "", doc: "", start_line: 1, end_line: 8, body_hash: "", exported: 1, parent: 0 },
-      { kind: "function", qualified_name: "leveldb.TEST_F", signature: "TEST_F(DBTest, Empty)", doc: "", start_line: 3, end_line: 6, body_hash: "h", exported: 1, parent: 1 },
-    ],
-    edges: [],
-  } as unknown as Extraction;
-
-  test("a renamed symbol takes the new name and kind on its own lines; an added one follows the file's symbols, held by the file", () => {
-    const made = madeExtraction(extraction, new Map([[2, { name: "DBTest_Empty_Test.TestBody", kind: "method" as const }]]), [
-      { path: "db/db_test.cc", name: "uv_f", kind: "function", start: 8, end: 8, signature: "uv_f void ()" },
-    ]);
-    expect(made.symbols[2]).toMatchObject({ kind: "method", qualified_name: "DBTest_Empty_Test.TestBody", start_line: 3, end_line: 6, parent: 1 });
-    expect(made.symbols[3]).toMatchObject({ kind: "function", qualified_name: "uv_f", start_line: 8, end_line: 8, parent: 0, signature: "uv_f void ()" });
-    expect(extraction.symbols[2]!.qualified_name).toBe("leveldb.TEST_F");
-  });
-});
 
 // A stand-in for clangd: it reports a supported version and answers each request as clangd 23.1.0
 // did, with the document symbols given by file.

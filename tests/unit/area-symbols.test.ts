@@ -7,13 +7,15 @@ import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { areaFilter, areasOf, areasOfSymbols, symbolAreaFilter, TESTS_AREA, UnknownAreaError, unplacedFiles, upsertArea } from "../../src/knowledge/index.ts";
-import { getArea } from "../../src/knowledge/areas.ts";
-import { BASE_LAYER, graphDbPath, openGraphDb } from "../../src/database/index.ts";
+import { areaFilter, areasOf, areasOfSymbols, BASE_LAYER, graphDbPath, openGraphDb, symbolAreaFilter, TESTS_AREA, UnknownAreaError, unplacedFiles, upsertArea } from "../../src/index.ts";
+import { getAreaNative } from "../../src/native/index.ts";
 import { indexProject, openView } from "../lib/workspace.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
 import { git } from "../lib/git.ts";
+
+/** An area by id or name, with its placements: the Rust core's getArea (getArea of the deleted src/knowledge/areas.ts). */
+const getArea = (db: Database, idOrName: string) => getAreaNative(db.filename, idOrName);
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);

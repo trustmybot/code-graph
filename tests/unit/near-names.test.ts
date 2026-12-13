@@ -2,14 +2,17 @@
 // that guessed a name close to a real one is pointed at it instead of falling back to text search.
 // Ported from tmb's handler tests to the package's own lookupSymbol, find and nearestNames.
 import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
+import type { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { areaFilter, type AreaFilters, find, lookupSymbol, nearestNames, recordMiss, symbolAreaFilter, upsertArea } from "../../src/index.ts";
-import { countMisses } from "../../src/lookups.ts";
 import { type GraphView, openProjectStore, openView, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
 import { git } from "../lib/git.ts";
+
+/** The misses recorded in a graph (countMisses of the deleted src/lookups.ts). */
+const countMisses = (db: Database): number => (db.query("SELECT count(*) AS n FROM misses").get() as { n: number }).n;
 
 const HUMAN: Actor = { kind: "human" };
 const PLANNER: Actor = { kind: "agent", role: "planner", host: "host-a" };

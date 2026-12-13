@@ -10,7 +10,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Database } from "bun:sqlite";
-import { resolveCommit } from "../../src/git-source.ts";
+import { resolveCommit } from "../../src/index.ts";
 import { compilerCalls } from "./typescript_edges.ts";
 import { withGraph } from "./graph.ts";
 import { pythonGroundTruth, groundTruthCounts } from "./python.ts";

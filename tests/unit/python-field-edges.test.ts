@@ -2,27 +2,21 @@
 // symbol that owns the access, as it owns a call, to the field node, only when the object's class is
 // proven. A write is an assignment's target, an augmented assignment's or what `del` deletes; any
 // other access is a read, `self.items.append(v)` and `self.d[k] = v` among them. A method call and a
-// method are never a field; a property's access is, in type-based resolution, a call to its accessor.
+// method are never a field. Name-based resolution alone: the type-based cases tested pyright's answers,
+// retired at step 3 for Pyrefly (docs/RUST_MIGRATION.md), and went with the TypeScript build.
 // The fixture is a small program of its own; each expectation is read off Python's attribute rules,
 // not off the graph's output. Each access is found by the comment on its line.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer } from "../../src/build.ts";
-import { openGraphDb } from "../../src/database/db.ts";
-import { lookupSymbol, type SymbolCard } from "../../src/lookups.ts";
-import { dependencyFolder, installPinnedTools } from "../lib/pinned-tools.ts";
 import { git } from "../lib/git.ts";
 import { restoreEnv, setEnv } from "../lib/env.ts";
+import { buildLayer, openGraphDb, lookupSymbol, type SymbolCard } from "../../src/index.ts";
 
 setDefaultTimeout(60_000);
-
-/** Type-based tests need the pinned pyright, a development dependency; they skip without it. */
-const NO_PYRIGHT = !existsSync(path.join(dependencyFolder("pyright"), "package.json"));
-if (NO_PYRIGHT) console.warn("skipped: the type-based tests of python-field-edges.test.ts: pyright is not installed");
 
 const lines = (...l: string[]) => `${l.join("\n")}\n`;
 
@@ -89,7 +83,6 @@ let bin: string;
 let gitOnly: string;
 
 beforeAll(async () => {
-  if (!NO_PYRIGHT) await installPinnedTools();
   project = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-field-edges-")));
   bin = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-field-edges-bin-")));
   gitOnly = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-field-edges-git-")));
@@ -114,11 +107,11 @@ afterAll(() => {
   for (const dir of [project, bin, gitOnly]) if (dir) rmSync(dir, { recursive: true, force: true });
 });
 
-async function built(strategy: "name-based" | "type-based"): Promise<{ db: Database; edges: EdgeRow[] }> {
+async function built(strategy: "name-based"): Promise<{ db: Database; edges: EdgeRow[] }> {
   const db = openGraphDb(project, null);
   const sha = git(project, "rev-parse", "HEAD");
   const stats = await buildLayer(db, project, sha, "b", { force: true, strategy });
-  if (strategy === "type-based") expect(stats.strategyNote).toBeNull();
+  expect(stats.strategyNote).toBeNull();
   const edges = db
     .query(
       `SELECT s.qualified_name AS src, e.kind, d.qualified_name AS dst, e.line, e.strategy FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
@@ -136,9 +129,9 @@ function cardOf(db: Database, name: string): SymbolCard {
   return card;
 }
 
-// Both strategies prove what they share: `self`, a class's own name, and a field a parent holds.
-for (const strategy of ["name-based", "type-based"] as const) {
-  describe.skipIf(strategy === "type-based" && NO_PYRIGHT)(`${strategy} resolution`, () => {
+// Name-based resolution proves `self`, a class's own name, and a field a parent holds.
+for (const strategy of ["name-based"] as const) {
+  describe(`${strategy} resolution`, () => {
     let db: Database;
     let edges: EdgeRow[];
     beforeAll(async () => {
@@ -218,17 +211,5 @@ describe("name-based resolution alone", () => {
     const { edges } = await built("name-based");
     expect(fieldEdges(edges, lineOf("annotated-param"))).toEqual([]);
     expect(edges.filter((e) => e.line === lineOf("property"))).toEqual([]);
-  });
-});
-
-describe.skipIf(NO_PYRIGHT)("type-based resolution alone", () => {
-  test("an annotated parameter's class is proven by pyright: its field is linked, never another class's field of that name", async () => {
-    const { edges } = await built("type-based");
-    expect(fieldEdges(edges, lineOf("annotated-param"))).toEqual(["checkout reads_field Cart.items"]);
-  });
-
-  test("a property's access is a call to its accessor method, and no field edge", async () => {
-    const { edges } = await built("type-based");
-    expect(edges.filter((e) => e.line === lineOf("property")).map((e) => `${e.src} ${e.kind} ${e.dst}`)).toEqual(["Cart.save calls Cart.total"]);
   });
 });

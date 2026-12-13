@@ -11,11 +11,10 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { Actor } from "../../src/actor.ts";
-import { runCli } from "../../src/cli/run.ts";
+import type { Actor } from "../../src/index.ts";
+import { runCli } from "./rust-cli.ts";
 import { BASE_LAYER, buildLayer, deadCode, type DeadCodeAnswer, type DeadCodeRow, EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, layerRow, lookupSymbol, OlderExtractorError, openGraphDb, openGraphDbReadOnly, upsertArea } from "../../src/index.ts";
 import { createServer } from "../../src/mcp/index.ts";
-import { tablesOf } from "../../src/lookups.ts";
 import { gitRepo } from "../lib/project.ts";
 
 setDefaultTimeout(30_000);
@@ -423,7 +422,9 @@ describe("classes, constructors and the catalog", () => {
     // The graph holds them as tables production code reads and nothing writes: only the catalog rule leaves them out.
     const db = openGraphDb(langRepo);
     try {
-      expect(tablesOf(db, BASE_LAYER).map((table) => table.qualified_name)).toEqual(expect.arrayContaining(["sqlite_master", "sqlite_schema", "pragma_database_list"]));
+      // The tables the graph holds: data_source symbols whose signature is `table` (tablesOf of the deleted src/lookups.ts).
+      const tables = db.query("SELECT qualified_name FROM symbols WHERE layer = ? AND kind = 'data_source' AND signature = 'table'").all(BASE_LAYER) as { qualified_name: string }[];
+      expect(tables.map((table) => table.qualified_name)).toEqual(expect.arrayContaining(["sqlite_master", "sqlite_schema", "pragma_database_list"]));
     } finally {
       db.close();
     }

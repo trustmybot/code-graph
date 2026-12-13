@@ -10,15 +10,10 @@
 //
 // Shown, not enforced: nothing here is stored in scores.json.
 import type { Database } from "bun:sqlite";
-import { type BuildOptions, NAME_BASED_FALLBACK } from "../../src/build.ts";
-import { BASE_LAYER, layerNoteParts, layerRow } from "../../src/database/db.ts";
-import type { SourceLanguage } from "../../src/extract.ts";
-import { resolveCommit } from "../../src/git-source.ts";
-import { NODE_LABELS } from "../../src/languages/contract.ts";
-import { coveredLanguage } from "../../src/languages/typescript/coverage.ts";
-import { typescriptCompiler } from "../../src/languages/typescript/tool.ts";
-import { findCopy, machinePlaces } from "../../src/tooling/tool-copy.ts";
-import { languageTexts, parsedFiles, withGraph } from "./graph.ts";
+import { BASE_LAYER, type BuildOptions, layerNoteParts, layerRow, NODE_LABELS, resolveCommit } from "../../src/index.ts";
+import type { SourceLanguage } from "../../src/languages/contract.ts";
+import { coveredLanguage } from "./ts_coverage.ts";
+import { languageTexts, NAME_BASED_FALLBACK, parsedFiles, withGraph } from "./graph.ts";
 import { CONSTRUCTORS as PYTHON_CONSTRUCTORS, type RuntimeNode, runtimeCallee, runtimeEndNode, runtimeNodes } from "./python.ts";
 import { seededSample } from "./python-extras.ts";
 import { type RuntimeEdge, type RuntimeFile, readRuntime } from "./python_runtime.ts";
@@ -26,6 +21,7 @@ import { BENCH_REPOS, type BenchRepo, locate } from "./repos.ts";
 import { format, type Language, type Ratio, STRATEGIES, type Strategy } from "./score.ts";
 import { compilerProgram, commitTexts } from "./typescript_edges.ts";
 import { declaresANode, GROUND_TRUTH } from "./typescript.ts";
+import { findToolCopy } from "../lib/pinned-tools.ts";
 
 /**
  * A node of the graph, as plain data: what the roll-up and the line lookup need. `named` is the
@@ -1057,7 +1053,7 @@ async function main(args: string[]): Promise<number> {
   const typescript = present.filter((p) => p.language === "typescript");
   if (typescript.length === 0) return failed || missing.length > 0 ? 1 : 0;
   // The compiler type-based resolution loads: reported when missing, never installed here.
-  const tool = findCopy(typescriptCompiler.copy, machinePlaces());
+  const tool = findToolCopy("typescript");
   if ("missing" in tool) {
     console.error(tool.missing);
     return 1;

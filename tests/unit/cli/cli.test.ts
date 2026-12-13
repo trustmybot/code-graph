@@ -1,8 +1,9 @@
 // The `code-graph` command: every command run against a small git repo in a temp folder. `index`
 // builds from HEAD or --ref into <repo>/.code-graph/ and builds nothing when the graph is current;
 // the reads answer from that graph in text and JSON, and say when there is no graph or it is
-// behind; `tools` lists and installs into the code-graph state folder. No test uses the network:
-// the one install is served by a fetch the test gives.
+// behind; `tools` lists the language tools. Each runs the Rust binary (tests/unit/rust-cli.ts), which
+// replaced the TypeScript command line of the deleted src/cli. An install with a download handed in
+// is held by tests/unit/native/java-tools.test.ts (toolsInstall); no test here uses the network.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
@@ -11,15 +12,15 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
-import { runCli, type Io } from "../../../src/cli/run.ts";
+import { runCli, type Io } from "../rust-cli.ts";
 import { graphDbPath, layerNoteText, openGraphDb, upsertArea } from "../../../src/index.ts";
-import type { ToolRelease } from "../../../src/languages/contract.ts";
 import { restoreEnv, setEnv } from "../../lib/env.ts";
 import { commitFiles, gitRepo, writeFiles } from "../../lib/project.ts";
 
 setDefaultTimeout(30_000);
 
-const MAIN = path.join(import.meta.dir, "..", "..", "..", "src", "cli", "main.ts");
+/** The `code-graph` command package.json's bin names: the launcher of the Rust binary. */
+const LAUNCHER = path.join(import.meta.dir, "..", "..", "..", "bin", "code-graph.js");
 
 const SHOP = {
   "src/shop.ts": ["export function total(prices: number[]): number {", "  return prices.reduce((a, b) => a + b, 0) + tax(prices.length);", "}", "", "export function tax(items: number): number {", "  return items * 2;", "}", ""].join("\n"),
@@ -45,10 +46,10 @@ afterEach(() => {
 type Run = { code: number; out: string; err: string };
 
 /** Runs the command line in `cwd` (the repo unless given), collecting what it writes. */
-async function cg(args: string[], cwd = repo, install?: Io["install"]): Promise<Run> {
+async function cg(args: string[], cwd = repo): Promise<Run> {
   const out: string[] = [];
   const err: string[] = [];
-  const code = await runCli(args, { out: (t) => out.push(t), err: (t) => err.push(t), cwd, install });
+  const code = await runCli(args, { out: (t) => out.push(t), err: (t) => err.push(t), cwd });
   return { code, out: out.join("\n"), err: err.join("\n") };
 }
 
@@ -501,49 +502,13 @@ describe("code-graph tools", () => {
     expect(go.code).toBe(1);
     expect(go.err).toContain("code-graph installs a tool, never a language");
   });
-
-  // The package's installTool is the Rust core's, which downloads the pinned release itself: the
-  // release and fetch this test hands in are not asked (an intended difference, named in the switch's report).
-  // The Rust install, with a download handed in, is held by tests/unit/native/java-tools.test.ts (toolsInstall).
-  test.skip("tools install installs into the code-graph state folder CODE_GRAPH_STATE_DIR names", async () => {
-    const state = path.join(scratch, "state");
-    const emptyBin = path.join(scratch, "bin");
-    mkdirSync(emptyBin);
-    setEnv("CODE_GRAPH_STATE_DIR", state);
-    setEnv("PATH", emptyBin);
-    const program = gzipSync(new TextEncoder().encode("#!/bin/sh\necho 'clangd version 23.1.0'\n"));
-    const sha256 = createHash("sha256").update(program).digest("hex");
-    const here = `${process.platform}-${process.arch}`;
-    const release: ToolRelease = { version: "23.1.0", page: "https://example.invalid/", assets: { [here]: { url: "https://example.invalid/clangd.gz", sha256, archive: { format: "gzip" } } } };
-    const asked: string[] = [];
-    const install: Io["install"] = {
-      releaseOf: () => release,
-      fetch: async (url) => {
-        asked.push(url);
-        return new Response(program);
-      },
-    };
-    const run = await cg(["tools", "install", "c", "cpp"], repo, install);
-    expect(run.err).toBe("");
-    expect(run.code).toBe(0);
-    const installed = path.join(state, "tools", "clangd", "bin", "clangd");
-    expect(run.out).toBe(`Installed clangd for c, cpp at ${installed}`);
-    expect(asked).toEqual(["https://example.invalid/clangd.gz"]);
-    expect(readFileSync(installed, "utf8")).toContain("clangd version 23.1.0");
-    // Now the list finds code-graph's own copy, and a second install has nothing to do.
-    const rows = JSON.parse((await cg(["tools", "--json"])).out) as { language: string; whose: string; path: string }[];
-    expect(rows.find((r) => r.language === "c")).toMatchObject({ whose: "code-graph", path: installed });
-    const again = JSON.parse((await cg(["tools", "install", "c", "--json"], repo, install)).out);
-    expect(again.installed).toEqual([]);
-    expect(again.notes[0]).toStartWith("Nothing to install");
-  });
 });
 
 describe("the program", () => {
-  const bin = (args: string[], cwd: string) => spawnSync("bun", [MAIN, ...args], { cwd, encoding: "utf8", timeout: 60_000 });
+  const bin = (args: string[], cwd: string) => spawnSync("node", [LAUNCHER, ...args], { cwd, encoding: "utf8", timeout: 60_000 });
 
-  test("main.ts runs with bun, and package.json's bin is the Rust binary's launcher, not it", () => {
-    expect(readFileSync(MAIN, "utf8").split("\n")[0]).toBe("#!/usr/bin/env bun");
+  test("the command is the launcher, run by node, and package.json's bin names it", () => {
+    expect(readFileSync(LAUNCHER, "utf8").split("\n")[0]).toBe("#!/usr/bin/env node");
     const pkg = JSON.parse(readFileSync(path.join(import.meta.dir, "..", "..", "..", "package.json"), "utf8"));
     expect(pkg.bin).toEqual({ "code-graph": "bin/code-graph.js" });
   });

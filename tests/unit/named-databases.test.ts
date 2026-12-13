@@ -11,8 +11,7 @@ import type { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer } from "../../src/build.ts";
-import { BASE_LAYER, openGraphDb } from "../../src/database/db.ts";
+import { BASE_LAYER, buildLayer, openGraphDb } from "../../src/index.ts";
 import {
   type DatabaseDiagram,
   databaseDiagram,

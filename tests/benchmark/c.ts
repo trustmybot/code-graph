@@ -9,11 +9,9 @@ import type { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { NAME_BASED_FALLBACK, type BuildOptions } from "../../src/build.ts";
-import { BASE_LAYER, layerNoteParts, layerRow } from "../../src/database/db.ts";
-import { DATABASE_PLACES } from "../../src/languages/c/clangd.ts";
-import type { SourceLanguage } from "../../src/extract.ts";
-import { graphCallCounts, graphFunctionLines, languageTexts, parsedFiles, withGraph } from "./graph.ts";
+import { BASE_LAYER, type BuildOptions, layerNoteParts, layerRow } from "../../src/index.ts";
+import type { SourceLanguage } from "../../src/languages/contract.ts";
+import { graphCallCounts, graphFunctionLines, languageTexts, NAME_BASED_FALLBACK, parsedFiles, withGraph } from "./graph.ts";
 import { classifiedCallSites, functionRecall, type GraphCall, edgeRecall, resolvedCallSites, type GroundTruthCall, type Strategy, type StrategyScores } from "./score.ts";
 import type { Measured } from "./typescript.ts";
 
@@ -35,6 +33,9 @@ export const SAME_COMPILER = "clang, the compiler clangd is built on, is the gro
  * 3: each file gives its fields (trustmybot/tmb#312).
  */
 export const GROUND_TRUTH_VERSION = 3;
+
+/** Where type-based resolution reads the repo's compile database (rust/tools/src/clangd.rs, DATABASE_PLACES). */
+const DATABASE_PLACES = ["compile_commands.json", "build/compile_commands.json"] as const;
 
 const PROGRAM = path.join(import.meta.dir, "c_ground_truth.py");
 

@@ -7,57 +7,14 @@ import type { Database } from "bun:sqlite";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { type BuildStats, buildLayer } from "../../src/build.ts";
-import { openGraphDb } from "../../src/database/db.ts";
-import { Collector, NODE_LABELS } from "../../src/languages/contract.ts";
-import { type Candidate, Resolver } from "../../src/resolve.ts";
 import { git } from "../lib/git.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
+import { type BuildStats, buildLayer, openGraphDb } from "../../src/index.ts";
 
 setDefaultTimeout(30_000);
 
 const LAYER = "base";
 const lines = (...l: string[]): string => `${l.join("\n")}\n`;
-
-describe("the build resolves a settings read any language states", () => {
-  // A hand-built extraction: a file of no particular language reads keys of a YAML file beside it.
-  const candidates: Candidate[] = [
-    { id: 0, path: "app/conf.yaml", kind: NODE_LABELS.file, qualified_name: "app/conf.yaml" },
-    { id: 1, path: "app/conf.yaml", kind: NODE_LABELS.setting, qualified_name: "db", parent: 0 },
-    { id: 2, path: "app/conf.yaml", kind: NODE_LABELS.setting, qualified_name: "db.url", parent: 1 },
-    { id: 3, path: "app/run.any", kind: NODE_LABELS.file, qualified_name: "app/run.any" },
-    { id: 4, path: "app/other.any", kind: NODE_LABELS.file, qualified_name: "app/other.any" },
-    // A key named like a function: a call of that name never resolves to it.
-    { id: 5, path: "app/conf.yaml", kind: NODE_LABELS.setting, qualified_name: "start", parent: 0 },
-  ];
-  const read = (key: string[], file = "./conf.yaml") => {
-    const out = new Collector();
-    out.settingRead(0, file, key, key.join("."), 1, 0);
-    return out.edges[0]!;
-  };
-  const resolver = new Resolver(candidates, []);
-
-  test("a read of a key resolves to that key's node", () => {
-    expect(read(["db", "url"])).toMatchObject({ kind: "reads_config", hint: "./conf.yaml", key: ["db", "url"] });
-    expect(resolver.resolve("app/run.any", read(["db", "url"]))).toEqual({ dst: 2, how: "exact" });
-    expect(resolver.resolve("app/run.any", read(["db"]))).toEqual({ dst: 1, how: "exact" });
-  });
-
-  test("a path past the keys resolves to the deepest leading part that is a key", () => {
-    expect(resolver.resolve("app/run.any", read(["db", "url", "host", "x"]))).toEqual({ dst: 2, how: "exact" });
-  });
-
-  test("no target when no leading part is a key, or the file is no settings file the graph reads", () => {
-    expect(resolver.resolve("app/run.any", read(["cache", "db"]))).toBeNull();
-    expect(resolver.resolve("app/run.any", read(["db"], "./other.any"))).toBeNull();
-    expect(resolver.resolve("app/run.any", read(["db"], "./missing.yaml"))).toBeNull();
-  });
-
-  test("a setting is never a call's target", () => {
-    expect(resolver.resolve("app/conf.yaml", { src: 0, kind: "calls", dst_name: "start", line: 1, hint: null, call: 1, pos: 0 })).toBeNull();
-    expect(resolver.declaresAtTop("start")).toBe(false);
-  });
-});
 
 describe("TypeScript reads of a JSON file's keys", () => {
   let project: string;

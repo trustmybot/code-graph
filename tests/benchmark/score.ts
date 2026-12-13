@@ -1,7 +1,7 @@
 // The benchmark's scores and their arithmetic (trustmybot/tmb#244), as CODE_GRAPH.md's Benchmark
 // section defines them. Nothing here reads a repo: the measures in typescript.ts, python.ts, go.ts, java.ts and c.ts
 // count, and this file turns counts into shares and compares a run with the stored one.
-import { surplus } from "../../src/languages/typescript/coverage.ts";
+import { surplus } from "./ts_coverage.ts";
 
 /** A share: n of `of`. Kept as counts, so two shares compare exactly. `note` says what a reader must know to read it. */
 export type Ratio = { n: number; of: number; note?: string; fallAccepted?: FallAccepted };

@@ -12,15 +12,12 @@ import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer } from "../../../src/build.ts";
-import { BASE_LAYER, openGraphDb } from "../../../src/database/db.ts";
-import { resolveCommit } from "../../../src/git-source.ts";
 import { CREATING_WRITE } from "../../../src/languages/contract.ts";
 import { SQL_HOLE } from "../../../src/languages/sql/index.ts";
 import { CONSTANT_LENGTH_MAX } from "../../../src/languages/typescript/rules.ts";
-import { scope } from "../../../src/lookups.ts";
 import { pinnedTmbSource } from "../../lib/pinned-repo.ts";
 import { gitRepo } from "../../lib/project.ts";
+import { buildLayer, BASE_LAYER, openGraphDb, resolveCommit, scope } from "../../../src/index.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);

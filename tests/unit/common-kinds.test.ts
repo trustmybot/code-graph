@@ -8,11 +8,9 @@ import type { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer } from "../../src/build.ts";
-import { GRAPH_SCHEMA_VERSION, openGraphDb } from "../../src/database/db.ts";
-import { find, lookupSymbol } from "../../src/lookups.ts";
 import { git } from "../lib/git.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
+import { buildLayer, GRAPH_SCHEMA_VERSION, openGraphDb, find, lookupSymbol } from "../../src/index.ts";
 
 setDefaultTimeout(30_000);
 

@@ -11,13 +11,12 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer, isToolNode } from "../../src/build.ts";
-import { openGraphDb } from "../../src/database/db.ts";
-import { type ExtractedSymbol, extractFile } from "../../src/extract.ts";
-import { loadParsers, type Parsers } from "../../src/loader.ts";
+import { extractFile, loadParsers, type Parsers } from "../fixtures/d1/extract-native.ts";
+import { type ExtractedSymbol } from "../../src/languages/contract.ts";
 import { cGroundTruth } from "../benchmark/c.ts";
 import { git } from "../lib/git.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
+import { buildLayer, openGraphDb } from "../../src/index.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);
@@ -216,11 +215,6 @@ describe("every C++ field is a node", () => {
     expect([lambda.kind, symbols[lambda.parent!]!.qualified_name]).toEqual(["function", "shop.Cart"]);
     const callables = symbols.filter((s) => s.kind === "function" || s.kind === "method").map((s) => s.qualified_name);
     expect(callables.sort()).toEqual(["function at line 19", "shop.Cart.Seed", "shop.Cart.size"].sort());
-  });
-
-  test("no field goes to the language tools as a node a call may land on", () => {
-    const { symbols } = extractCpp();
-    expect(fieldsOf(symbols).filter(isToolNode)).toEqual([]);
   });
 });
 
