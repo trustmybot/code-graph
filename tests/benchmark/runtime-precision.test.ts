@@ -215,18 +215,20 @@ describe("must edges right by the class's own constructor or through a decorator
     expect(got.withMay).toMatchObject({ rightByConstructor: 0, notJudged: { unnamedClass: 4 } });
   });
 
-  test("a contradicted edge to a decorated def is right through its decorator's wrapper when a call of the same node and line was followed to it", () => {
+  test("an edge to a decorated def is right through its decorator's wrapper, as judged too, when a call of the same node and line was followed to it", () => {
     // `fill(1)` on line 3 reached the wrapper 51 nested in decorator 50; the runtime followed it to fill (60).
     const must = [{ src: 1, line: 3, dst: 60 }];
     const got = mustEdgeVerdicts(must, [], [call(1, 3, [51])], [], new Map([[51, 50]]), NONE, { throughWrapper: [call(1, 3, [60])] });
-    expect(got.asJudged).toEqual({ right: 0, contradicted: 1, unseen: 0 });
+    expect(got.asJudged).toEqual({ right: 1, contradicted: 0, unseen: 0 });
     expect(got.withMay).toMatchObject({ rightThroughWrapper: 1, contradicted: 0 });
   });
 
   test("with no call followed through a wrapper to the target, or one of another node or line, it stays contradicted", () => {
     const must = [{ src: 1, line: 3, dst: 60 }];
     for (const throughWrapper of [[], [call(2, 3, [60])], [call(1, 4, [60])], [call(1, 3, [61])]]) {
-      expect(mustEdgeVerdicts(must, [], [call(1, 3, [51])], [], NO_ROLL, NONE, { throughWrapper }).withMay).toMatchObject({ rightThroughWrapper: 0, contradicted: 1 });
+      const got = mustEdgeVerdicts(must, [], [call(1, 3, [51])], [], NO_ROLL, NONE, { throughWrapper });
+      expect(got.asJudged).toEqual({ right: 0, contradicted: 1, unseen: 0 });
+      expect(got.withMay).toMatchObject({ rightThroughWrapper: 0, contradicted: 1 });
     }
   });
 
@@ -257,7 +259,7 @@ describe("must edges right by the class's own constructor or through a decorator
       { src: 1, line: 5, dst: 62 },
     ];
     const got = mustEdgeVerdicts(must, [], [call(1, 3, [51]), call(1, 4, [51]), call(1, 5, [51])], [], NO_ROLL, NONE, { throughWrapper });
-    expect(got.asJudged).toEqual({ right: 0, contradicted: 3, unseen: 0 });
+    expect(got.asJudged).toEqual({ right: 3, contradicted: 0, unseen: 0 });
     expect(got.withMay).toMatchObject({ rightThroughWrapper: 3, throughWrapperUnsure: 2, contradicted: 0 });
   });
 
@@ -766,10 +768,10 @@ describe("scoreRuntime counts must edges right by the class's own constructor an
 
   test("Part and Shard, classes defined inside a function, are right by the class constructed, and fill through logged's wrapper is right; drain, with no record of the wrapper calling it, and peak, under a decorator from outside the repo, stay contradicted", async () => {
     const got = await score(EDGES);
-    // logged twice, probe, Part and Shard are right; fill, drain and peak are contradicted.
-    expect(got.must.asJudged).toEqual({ right: 5, contradicted: 3, unseen: 0 });
+    // logged twice, probe, Part, Shard and fill, through logged's wrapper, are right; drain and peak are contradicted.
+    expect(got.must.asJudged).toEqual({ right: 6, contradicted: 2, unseen: 0 });
     expect(got.must.withMay).toEqual({ right: 5, rightByMay: 0, rightByConstructor: 0, rightThroughWrapper: 1, throughWrapperUnsure: 0, notJudged: { variable: 0, protocol: 0, abstract: 0, unnamedClass: 0 }, contradicted: 2, implicitConfirms: 0, unseen: 0 });
-    expect(got.detail).toContain("runtime must-edge precision, as judged: 5 right, 3 contradicted, 62.5% (5/8) right; 0 unseen, on lines where no call from their node was seen, not judged");
+    expect(got.detail).toContain("runtime must-edge precision, as judged: 6 right, 2 contradicted, 75.0% (6/8) right; 0 unseen, on lines where no call from their node was seen, not judged");
     expect(got.detail).toContain(
       "runtime must-edge precision, judged with may edges and without targets that cannot run: 5 right, 0 right by a may edge, 0 right by the class's own constructor, 1 right through its decorator's wrapper (0 of them where the runtime cannot tell the target from a same-named decorated def), 2 still contradicted (0 of them confirmed by an implicit call), 75.0% (6/8) right; 0 not judged, a target that is never what runs; 0 unseen, not judged",
     );
@@ -778,7 +780,7 @@ describe("scoreRuntime counts must edges right by the class's own constructor an
   test("Part, a class defined inside a function with its own __init__, stays contradicted when a call stood on its line and Part was never constructed; Shard stays right", async () => {
     const PART_LINE = 42;
     const got = await score([...EDGES.filter((e) => !(e.caller === BUILD && e.line === PART_LINE)), explicit(BUILD, ["works.py", 25, "probe"], PART_LINE)]);
-    expect(got.must.asJudged).toEqual({ right: 4, contradicted: 4, unseen: 0 });
+    expect(got.must.asJudged).toEqual({ right: 5, contradicted: 3, unseen: 0 });
     expect(got.must.withMay).toMatchObject({ rightByConstructor: 0, rightThroughWrapper: 1, notJudged: { unnamedClass: 0 }, contradicted: 3 });
   });
 
@@ -858,8 +860,8 @@ describe("scoreRuntime counts the wrapper edges whose target the runtime cannot 
 
   test("the two saves, one name under one decorator in two classes, are right through traced's wrapper and unsure; seal, the only decorated def of its name, is right and not unsure", async () => {
     const got = await score(EDGES);
-    // The three applications of `@traced` are right; the two `self.save()` and `seal()` are contradicted as judged.
-    expect(got.must.asJudged).toEqual({ right: 3, contradicted: 3, unseen: 0 });
+    // The three applications of `@traced` are right, and so are the two `self.save()` and `seal()`, through traced's wrapper.
+    expect(got.must.asJudged).toEqual({ right: 6, contradicted: 0, unseen: 0 });
     expect(got.must.withMay).toEqual({ right: 3, rightByMay: 0, rightByConstructor: 0, rightThroughWrapper: 3, throughWrapperUnsure: 2, notJudged: { variable: 0, protocol: 0, abstract: 0, unnamedClass: 0 }, contradicted: 0, implicitConfirms: 0, unseen: 0 });
     expect(got.detail).toContain(
       "runtime must-edge precision, judged with may edges and without targets that cannot run: 3 right, 0 right by a may edge, 0 right by the class's own constructor, 3 right through its decorator's wrapper (2 of them where the runtime cannot tell the target from a same-named decorated def), 0 still contradicted (0 of them confirmed by an implicit call), 100.0% (6/6) right; 0 not judged, a target that is never what runs; 0 unseen, not judged",
