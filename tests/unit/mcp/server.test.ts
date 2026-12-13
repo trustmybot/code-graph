@@ -653,9 +653,10 @@ describe("a GraphSession a host mounts in its own process", () => {
   });
 
   test("a host imports it from @trustmybot/code-graph/mcp, through package.json's exports, and it lists the tools code-graph mcp serves", async () => {
-    const packageJson = JSON.parse(readFileSync(path.join(import.meta.dir, "..", "..", "..", "package.json"), "utf8")) as { name: string; exports: Record<string, string> };
-    expect(packageJson.exports["./mcp"]).toBe("./src/mcp/index.ts");
-    expect(packageJson.exports["."]).toBe("./src/index.ts");
+    const packageJson = JSON.parse(readFileSync(path.join(import.meta.dir, "..", "..", "..", "package.json"), "utf8")) as { name: string; exports: Record<string, Record<string, string>> };
+    // Bun reads the TypeScript entries; Node reads their bundles in dist/ (`bun run build:package`).
+    expect(packageJson.exports["./mcp"]).toEqual({ types: "./src/mcp/index.ts", bun: "./src/mcp/index.ts", default: "./dist/mcp/index.js" });
+    expect(packageJson.exports["."]).toEqual({ types: "./src/index.ts", bun: "./src/index.ts", default: "./dist/index.js" });
     // Resolved by the package's own name, as a host that installed it resolves it.
     const specifier = `${packageJson.name}/mcp`;
     expect(Bun.resolveSync(specifier, import.meta.dir)).toBe(path.join(import.meta.dir, "..", "..", "..", "src", "mcp", "index.ts"));

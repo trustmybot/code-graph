@@ -3,12 +3,16 @@
 // binary and the TypeScript compiler's process script; the addon's loader and the command's launcher
 // pick the same package for a machine.
 import { expect, setDefaultTimeout, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import pkg from "../../../package.json" with { type: "json" };
+import { cliBinaryPath } from "../../../scripts/build-native.ts";
 import { anchorAssets, platformFiles, platformFolder } from "../../../scripts/build-package.ts";
 import { addonCandidates } from "../../../src/native/index.ts";
 import { PLATFORM_TARGETS, platformPackage } from "../../../src/native/platform.ts";
+import { ensureCliBinary } from "./cli-binary.ts";
+import { ROOT } from "./parity.ts";
 // @ts-expect-error bin/code-graph.js is plain JavaScript, with no declarations.
 import * as launcher from "../../../bin/code-graph.js";
 
@@ -67,4 +71,15 @@ test("a bundled script finds the wasm files it ships from its own folder, not th
   expect(anchored).toContain('var other = "./elsewhere.txt";');
   expect(anchored.startsWith('import { fileURLToPath as __codeGraphPath } from "node:url";\n')).toBe(true);
   expect(anchorAssets(bundle, [])).toBe(bundle);
+});
+
+test("bin/code-graph.js runs the binary on Node with the same arguments, output and exit code", () => {
+  ensureCliBinary();
+  const launch = (args: string[]) => spawnSync("node", [path.join(ROOT, "bin", "code-graph.js"), ...args], { encoding: "utf8", timeout: 60_000 });
+  const direct = (args: string[]) => spawnSync(cliBinaryPath(), args, { encoding: "utf8", timeout: 60_000 });
+  for (const args of [["--help"], ["no-such-command"]]) {
+    const [viaLauncher, viaBinary] = [launch(args), direct(args)];
+    expect({ status: viaLauncher.status, stdout: viaLauncher.stdout, stderr: viaLauncher.stderr }).toEqual({ status: viaBinary.status, stdout: viaBinary.stdout, stderr: viaBinary.stderr });
+  }
+  expect(direct(["no-such-command"]).status).toBe(2);
 });

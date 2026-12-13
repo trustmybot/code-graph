@@ -542,10 +542,10 @@ describe("code-graph tools", () => {
 describe("the program", () => {
   const bin = (args: string[], cwd: string) => spawnSync("bun", [MAIN, ...args], { cwd, encoding: "utf8", timeout: 60_000 });
 
-  test("main.ts runs with bun, wired as package.json's bin", () => {
+  test("main.ts runs with bun, and package.json's bin is the Rust binary's launcher, not it", () => {
     expect(readFileSync(MAIN, "utf8").split("\n")[0]).toBe("#!/usr/bin/env bun");
     const pkg = JSON.parse(readFileSync(path.join(import.meta.dir, "..", "..", "..", "package.json"), "utf8"));
-    expect(pkg.bin).toEqual({ "code-graph": "src/cli/main.ts" });
+    expect(pkg.bin).toEqual({ "code-graph": "bin/code-graph.js" });
   });
 
   test("exits 0 on success, 1 on an explained failure and 2 on a usage error", () => {
