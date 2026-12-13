@@ -14,11 +14,10 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { GRAPH_SCHEMA_VERSION, PROGRAM_NAME, READ_ONLY_BUSY_TIMEOUT_MS } from "./constants.ts";
 import { classifying } from "./errors.ts";
 import * as native from "./index.ts";
-import { platformPackage } from "./platform.ts";
+import { typescriptProcessScript } from "./typescript-process-path.ts";
 
 type Database = import("bun:sqlite").Database;
 type Build = typeof import("../types.ts");
@@ -137,25 +136,8 @@ export const featureLayer: Db["featureLayer"] = (featureId) => native.featureLay
 
 // ---- the build
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-
-/**
- * The TypeScript compiler's process script the build runs: `typescript-process.js` of this platform's
- * package, else src/languages/typescript/process.ts of a checkout; undefined when neither is there,
- * and TypeScript and JavaScript keep their name-based edges.
- */
-export function typescriptScript(): string | undefined {
-  const packageName = platformPackage();
-  if (packageName !== null) {
-    try {
-      const shipped = path.join(path.dirname(createRequire(import.meta.url).resolve(`${packageName}/package.json`)), "typescript-process.js");
-      if (existsSync(shipped)) return shipped;
-    } catch {
-      // No platform package: a checkout, where the script is the source.
-    }
-  }
-  return [path.join(here, "..", "languages", "typescript", "process.ts"), path.join(here, "..", "src", "languages", "typescript", "process.ts")].find((file) => existsSync(file));
-}
+/** The TypeScript compiler's process script the build runs, found as typescript-process-path.ts says. */
+export const typescriptScript = (): string | undefined => typescriptProcessScript();
 
 export const buildLayer: Build["buildLayer"] = async (db, repoDir, commit, layer, options = {}) => {
   // The machine's places as JavaScript sees its environment, as the TypeScript build reads them when none are given.

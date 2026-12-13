@@ -3,7 +3,9 @@
 // (src/native/package.ts) call them under the TypeScript names. The lookups live in the plain crate
 // rust/read; the addon keeps each graph.db open across calls and opens it again once the indexer has
 // replaced or rewritten the file. The addon is loaded from a local build first (development), then
-// from this platform's package (npm/<target>), the way @swc/core ships its binaries.
+// from this platform's package (npm/<target>), the way @swc/core ships its binaries. Each platform
+// package is required by its name written out, as napi-rs's generated loader does, so a bundler
+// follows it: `bun build --compile` embeds the addon of the target it compiles for.
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -18,7 +20,7 @@ import type { Area, Concept } from "../types.ts";
 import type * as format from "../types.ts";
 import { TOOL_ANSWER_CAP } from "./constants.ts";
 import type { notReadLines, notReadSummary } from "../types.ts";
-import { platformPackage } from "./platform.ts";
+import { platformPackage, platformTarget, type PlatformTarget } from "./platform.ts";
 
 /** The areas a search looks in (`area`, with the areas nested in it) and leaves out (`skip`), as tmb's tools give them. */
 export type AreaOptions = { area?: string; skip?: string[] };
@@ -84,22 +86,48 @@ function loadAddon(): NativeAddon {
 
 function loadAddonOnce(): NativeAddon {
   if (addon) return addon;
-  const require = createRequire(import.meta.url);
-  const { local, packageName } = addonCandidates();
+  const { local } = addonCandidates();
   const built = local.find((file) => existsSync(file));
   if (built !== undefined) {
-    addon = require(built) as NativeAddon;
+    addon = createRequire(import.meta.url)(built) as NativeAddon;
     return addon;
   }
-  if (packageName === null) {
+  const target = platformTarget();
+  if (target === null) {
     throw new Error(`the code graph has no native build for ${process.platform}-${process.arch}; build it from source with \`bun run build:native\``);
   }
   try {
-    addon = require(packageName) as NativeAddon;
+    addon = requirePlatformPackage(target.target) as NativeAddon;
   } catch (error) {
-    throw new Error(`the code graph's native addon for ${process.platform}-${process.arch} is not installed: ${packageName} did not load (${(error as Error).message}); reinstall @trustmybot/code-graph with its optional dependencies, or run \`bun run build:native\` in a checkout`);
+    throw new Error(`the code graph's native addon for ${process.platform}-${process.arch} is not installed: @trustmybot/code-graph-${target.target} did not load (${(error as Error).message}); reinstall @trustmybot/code-graph with its optional dependencies, or run \`bun run build:native\` in a checkout`);
   }
   return addon;
+}
+
+/**
+ * The platform package of `target`, each required by its literal name so a bundler sees the require
+ * and embeds the package's addon (tests/unit/native/packaging.test.ts holds the list to PLATFORM_TARGETS).
+ * The requires sit in a try so a bundler leaves the other targets' packages, not installed, to run time.
+ */
+export function requirePlatformPackage(target: PlatformTarget["target"]): unknown {
+  try {
+    switch (target) {
+      case "darwin-arm64":
+        return require("@trustmybot/code-graph-darwin-arm64");
+      case "darwin-x64":
+        return require("@trustmybot/code-graph-darwin-x64");
+      case "linux-x64-gnu":
+        return require("@trustmybot/code-graph-linux-x64-gnu");
+      case "linux-arm64-gnu":
+        return require("@trustmybot/code-graph-linux-arm64-gnu");
+      case "linux-x64-musl":
+        return require("@trustmybot/code-graph-linux-x64-musl");
+      case "win32-x64-msvc":
+        return require("@trustmybot/code-graph-win32-x64-msvc");
+    }
+  } catch (error) {
+    throw error;
+  }
 }
 
 /** The environment the addon was last given, as JSON; null until the first call. */

@@ -12,6 +12,7 @@ import path from "node:path";
 import { buildCli, buildNative, cliBinaryIsStale, cliBinaryPath, nativeAddonIsStale } from "./build-native.ts";
 import { nativeAddonPath } from "../src/native/index.ts";
 import { PLATFORM_TARGETS, platformTarget, type PlatformTarget } from "../src/native/platform.ts";
+import { SHIPPED_TYPESCRIPT_SCRIPT } from "../src/native/typescript-process-path.ts";
 
 /** This repo's root folder. */
 const ROOT = path.resolve(import.meta.dir, "..");
@@ -26,7 +27,7 @@ export function platformFolder(target: PlatformTarget): string {
 
 /** The files a target's platform package holds besides its package.json and the wasm files of its script. */
 export function platformFiles(target: PlatformTarget): { addon: string; binary: string; script: string } {
-  return { addon: `code-graph.${target.target}.node`, binary: target.os === "win32" ? "code-graph.exe" : "code-graph", script: "typescript-process.js" };
+  return { addon: `code-graph.${target.target}.node`, binary: target.os === "win32" ? "code-graph.exe" : "code-graph", script: SHIPPED_TYPESCRIPT_SCRIPT };
 }
 
 /**
@@ -48,10 +49,26 @@ async function bundle(entrypoints: string[], outdir: string, rootFolder: string,
   return built.outputs.map((output) => output.path);
 }
 
-/** Bundles src/index.ts and src/mcp/index.ts for Node into dist/. */
-export async function buildDist(): Promise<string[]> {
-  rmSync(DIST, { recursive: true, force: true });
-  return bundle([path.join(ROOT, "src", "index.ts"), path.join(ROOT, "src", "mcp", "index.ts")], DIST, path.join(ROOT, "src"), ["bun:sqlite"]);
+/** Bundles src/index.ts and src/mcp/index.ts for Node into `outdir`, dist/ when absent, emptied first. */
+export async function buildDist(outdir: string = DIST): Promise<string[]> {
+  rmSync(outdir, { recursive: true, force: true });
+  return bundle([path.join(ROOT, "src", "index.ts"), path.join(ROOT, "src", "mcp", "index.ts")], outdir, path.join(ROOT, "src"), ["bun:sqlite"]);
+}
+
+/**
+ * Bundles the TypeScript compiler's process (src/languages/typescript/process.ts) into `folder` as
+ * typescript-process.js, with the wasm files it loads beside it, found from the script's own folder;
+ * returns the script's path. A host compiled with `bun build --compile` ships these files beside its
+ * binary (docs/RUST_MIGRATION.md, "A host compiled into one binary").
+ */
+export async function bundleTypescriptProcess(folder: string): Promise<string> {
+  const written = await bundle([path.join(ROOT, "src", "languages", "typescript", "process.ts")], folder, path.join(ROOT, "src", "languages", "typescript"), []);
+  const script = written.find((file) => file.endsWith(".js"))!;
+  const assets = written.filter((file) => file !== script).map((file) => path.basename(file));
+  const shipped = path.join(folder, SHIPPED_TYPESCRIPT_SCRIPT);
+  writeFileSync(shipped, anchorAssets(readFileSync(script, "utf8"), assets));
+  if (path.resolve(script) !== shipped) rmSync(script);
+  return shipped;
 }
 
 /** Assembles this machine's platform package in npm/<target>/ from the local build. */
@@ -67,11 +84,7 @@ export async function buildPlatformPackage(target: PlatformTarget): Promise<stri
   const files = platformFiles(target);
   copyFileSync(nativeAddonPath(), path.join(folder, files.addon));
   copyFileSync(cliBinaryPath(), path.join(folder, files.binary));
-  const written = await bundle([path.join(ROOT, "src", "languages", "typescript", "process.ts")], folder, path.join(ROOT, "src", "languages", "typescript"), []);
-  const script = written.find((file) => file.endsWith(".js"))!;
-  const assets = written.filter((file) => file !== script).map((file) => path.basename(file));
-  writeFileSync(path.join(folder, files.script), anchorAssets(readFileSync(script, "utf8"), assets));
-  if (path.basename(script) !== files.script) rmSync(script);
+  await bundleTypescriptProcess(folder);
   return readdirSync(folder).sort();
 }
 

@@ -4,15 +4,19 @@
 // pick the same package for a machine.
 import { expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import pkg from "../../../package.json" with { type: "json" };
 import { cliBinaryPath } from "../../../scripts/build-native.ts";
 import { anchorAssets, platformFiles, platformFolder } from "../../../scripts/build-package.ts";
-import { addonCandidates } from "../../../src/native/index.ts";
+import { BASE_LAYER, buildLayer, openGraphDb } from "../../../src/index.ts";
+import { addonCandidates, requirePlatformPackage } from "../../../src/native/index.ts";
 import { PLATFORM_TARGETS, platformPackage } from "../../../src/native/platform.ts";
 import { ensureCliBinary } from "./cli-binary.ts";
+import { installPackage, SHOP_FILES } from "./installed-package.ts";
 import { ROOT } from "./parity.ts";
+import { gitRepo } from "../../lib/project.ts";
 // @ts-expect-error bin/code-graph.js is plain JavaScript, with no declarations.
 import * as launcher from "../../../bin/code-graph.js";
 
@@ -82,4 +86,35 @@ test("bin/code-graph.js runs the binary on Node with the same arguments, output 
     expect({ status: viaLauncher.status, stdout: viaLauncher.stdout, stderr: viaLauncher.stderr }).toEqual({ status: viaBinary.status, stdout: viaBinary.stdout, stderr: viaBinary.stderr });
   }
   expect(direct(["no-such-command"]).status).toBe(2);
+});
+
+test("the loader requires each target's platform package by its name written out, so a bundler can embed it", () => {
+  const source = readFileSync(path.join(ROOT, "src", "native", "index.ts"), "utf8");
+  for (const target of PLATFORM_TARGETS) expect(source).toContain(`require("@trustmybot/code-graph-${target.target}")`);
+  expect(() => requirePlatformPackage("win32-x64-msvc")).toThrow("@trustmybot/code-graph-win32-x64-msvc");
+});
+
+test("the installed package on Node loads this platform's addon from its package and answers a lookup", async () => {
+  const scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-installed-node-")));
+  try {
+    const repo = path.join(scratch, "shop");
+    const commit = gitRepo(repo, SHOP_FILES);
+    const db = openGraphDb(repo);
+    try {
+      await buildLayer(db, repo, commit, BASE_LAYER, { strategy: "name-based" });
+    } finally {
+      db.close();
+    }
+    const host = path.join(scratch, "host");
+    await installPackage(host, { dist: true });
+    writeFileSync(
+      path.join(host, "host.mjs"),
+      'import * as cg from "@trustmybot/code-graph";\nconst db = cg.openGraphDb(process.argv[2]);\nconsole.log(JSON.stringify(cg.find(db, cg.BASE_LAYER, "total").map((hit) => hit.name)));\ndb.close();\n',
+    );
+    const run = spawnSync("node", [path.join(host, "host.mjs"), repo], { cwd: host, encoding: "utf8", timeout: 60_000 });
+    expect({ status: run.status, stderr: run.stderr }).toEqual({ status: 0, stderr: expect.any(String) });
+    expect(JSON.parse(run.stdout)).toContain("total");
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });
