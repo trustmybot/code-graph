@@ -17,6 +17,7 @@ pub mod js_json;
 pub mod kit;
 pub mod lsp;
 pub mod pyrefly;
+pub mod pytest_fixtures;
 pub mod python_env;
 pub mod report;
 pub mod rust;

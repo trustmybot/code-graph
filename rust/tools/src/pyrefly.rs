@@ -251,6 +251,8 @@ pub struct Report {
     checked: HashSet<String>,
     /// The name of every module Pyrefly loaded.
     loaded: HashSet<String>,
+    /// Each checked file of the repo: the module name Pyrefly gives it.
+    pub(crate) names: HashMap<String, String>,
     defs: HashMap<(u64, String), Def>,
     classes: HashMap<(u64, u64), Class>,
     sites: HashMap<String, Vec<Site>>,
@@ -339,6 +341,9 @@ impl Report {
                 continue;
             }
             report.modules.insert(id, rel.to_string());
+            if let Some(name) = m.get("module_name").and_then(Value::as_str) {
+                report.names.insert(rel.to_string(), name.to_string());
+            }
             report.checked.insert(rel.to_string());
             infos.push((id, rel.to_string(), info.to_string()));
         }
@@ -564,6 +569,56 @@ struct Place<'a> {
     name: &'a str,
     start: u32,
     end: u32,
+}
+
+/// The node of a method of the repo that a call of `method` on an instance of the class `class`,
+/// written at the top of `file`, runs: the method the class or the first class of its method
+/// resolution order defines, written in the repo; none when the class is not one class of Pyrefly's
+/// report or no class there defines it, or several nodes are alike.
+pub(crate) fn method_node(
+    nodes: &[ToolNode],
+    report: &Report,
+    file: &str,
+    class: &str,
+    method: &str,
+) -> Option<usize> {
+    let classes: Vec<(u64, u64)> = report
+        .classes
+        .iter()
+        .filter(|(c, k)| k.name == class && report.modules.get(&c.0).is_some_and(|f| f == file))
+        .map(|(c, _)| *c)
+        .collect();
+    let [class] = classes[..] else {
+        return None;
+    };
+    let mut order = vec![class];
+    order.extend(report.classes[&class].mro.iter().copied());
+    for c in order {
+        let Some(file) = report.modules.get(&c.0) else {
+            continue;
+        };
+        let Some(line) = report
+            .defs
+            .values()
+            .find(|d| d.name == method && d.class == Some(c))
+            .and_then(|d| d.line)
+        else {
+            continue;
+        };
+        let fit: Vec<(usize, &ToolNode)> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.path == *file && n.name == method && n.start <= line && n.end >= line)
+            .collect();
+        let size = fit.iter().map(|(_, n)| n.end - n.start).min()?;
+        let smallest: Vec<usize> = fit
+            .iter()
+            .filter(|(_, n)| n.end - n.start == size)
+            .map(|(i, _)| *i)
+            .collect();
+        return (smallest.len() == 1).then(|| smallest[0]);
+    }
+    None
 }
 
 /// The answers for the graph's calls, one per call, in order, from Pyrefly's report on the files.
@@ -1099,12 +1154,12 @@ impl OpenedTool for OpenedPyrefly {
             ));
         }
         sink.read_from(&checked.site_packages);
-        Ok(Answered::Answers(answer_calls(
-            &input.nodes,
-            &input.calls,
-            &input.files,
-            &checked.report,
-        )))
+        let mut answers = answer_calls(&input.nodes, &input.calls, &input.files, &checked.report);
+        let again = |files: &[(String, String)]| {
+            run_pyrefly(files, input.read, &self.program, &self.environment).map(|c| c.report)
+        };
+        crate::pytest_fixtures::answer_fixtures(input, &checked.report, &again, &mut answers);
+        Ok(Answered::Answers(answers))
     }
 }
 
