@@ -12,6 +12,7 @@ mod kit;
 mod md5_hex;
 mod module_doc;
 pub mod perl;
+pub mod rust;
 pub mod settings;
 pub mod sql;
 mod tree;
@@ -20,7 +21,7 @@ mod tree16;
 pub use contract::{ExtractedEdge, ExtractedSymbol, Extraction};
 
 /// The code languages ported so far, as their TypeScript modules name them.
-pub const CODE_LANGUAGES: [&str; 5] = ["bash", "go", "java", "perl", "sql"];
+pub const CODE_LANGUAGES: [&str; 6] = ["bash", "go", "java", "perl", "rust", "sql"];
 
 /// The extraction of the file at `rel_path` with text `src`, read as the language named `language`:
 /// what `extractFile` in src/extract.ts gives for that language's module. A language not ported yet
@@ -31,6 +32,7 @@ pub fn extract_file(language: &str, rel_path: &str, src: &str) -> Result<Extract
         "go" => go::extract_go(rel_path, src),
         "java" => java::extract_java(rel_path, src),
         "perl" => Ok(perl::extract_perl(rel_path, src)),
+        "rust" => rust::extract_rust(rel_path, src),
         "sql" => Ok(sql::extract_sql(rel_path, src)),
         _ if settings::FORMATS.contains(&language) => {
             settings::extract_settings(language, rel_path, src)
@@ -45,7 +47,8 @@ pub fn extract_file(language: &str, rel_path: &str, src: &str) -> Result<Extract
 
 /// The lists of built-in names a language's rules read, as JSON text in the shape its TypeScript
 /// builtins.ts exports them, for the test that both halves hold the same lists: Go's `BUILTINS`,
-/// Java's `JAVA_LANG_TYPES` and `INHERITED`. A language with no lists is an error.
+/// Java's `JAVA_LANG_TYPES` and `INHERITED`, Rust's `RUST_KEYWORDS`. A language with no lists is an
+/// error.
 pub fn builtins_json(language: &str) -> Result<String, String> {
     let value = match language {
         "go" => serde_json::json!({ "BUILTINS": go::builtins::builtin_names() }),
@@ -61,9 +64,10 @@ pub fn builtins_json(language: &str) -> Result<String, String> {
                 .collect();
             serde_json::json!({ "JAVA_LANG_TYPES": lists.java_lang_types, "INHERITED": inherited })
         }
+        "rust" => serde_json::json!({ "RUST_KEYWORDS": rust::keywords::keyword_names() }),
         _ => {
             return Err(format!(
-                "no built-in lists for {language} in rust/extract; go and java have them"
+                "no built-in lists for {language} in rust/extract; go, java and rust have them"
             ));
         }
     };

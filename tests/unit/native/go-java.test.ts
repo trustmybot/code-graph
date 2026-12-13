@@ -6,8 +6,7 @@
 // and java_ground_truth.java, every git-tracked .go and .java file of this repo, and empty and broken
 // files. Both halves also hold the same grammar versions and the same lists of built-in names.
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { spawnSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { extractFile } from "../../../src/extract.ts";
@@ -16,12 +15,11 @@ import { BUILTINS } from "../../../src/languages/go/builtins.ts";
 import { INHERITED, JAVA_LANG_TYPES } from "../../../src/languages/java/builtins.ts";
 import { loadParsers, type Parsers } from "../../../src/loader.ts";
 import { extractFileNative, nativeAddonPath } from "../../../src/native/index.ts";
-import { ensureNativeAddon, expectSameAnswer } from "./parity.ts";
+import { ensureNativeAddon, expectSameAnswer, fixturesOf, lines, trackedFiles, unitTests } from "./parity.ts";
 
 setDefaultTimeout(120_000);
 
 const ROOT = path.resolve(import.meta.dir, "..", "..", "..");
-const lines = (...l: string[]): string => `${l.join("\n")}\n`;
 
 let parsers: Parsers;
 beforeAll(async () => {
@@ -48,69 +46,6 @@ function expectParity(language: string, file: string, text: string): Extraction 
 
 /** The qualified names of an extraction's symbols of `kind`. */
 const namesOf = (extraction: Extraction, kind: string): string[] => extraction.symbols.filter((s) => s.kind === kind).map((s) => s.qualified_name);
-
-/** The git-tracked files of this repo with one of the endings. */
-function trackedFiles(...endings: string[]): string[] {
-  const run = spawnSync("git", ["ls-files", "-z", ...endings.map((e) => `*${e}`)], { cwd: ROOT, encoding: "utf8" });
-  if (run.status !== 0) throw new Error(`git ls-files failed: ${run.stderr}`);
-  return run.stdout.split("\0").filter((f) => f !== "");
-}
-
-/** The index after the bracket that closes the one at `open`, past strings and comments; -1 when it does not close. */
-function closing(text: string, open: number): number {
-  const pairs: Record<string, string> = { "(": ")", "[": "]", "{": "}" };
-  const stack: string[] = [];
-  for (let i = open; i < text.length; i++) {
-    const c = text[i]!;
-    if (c === '"' || c === "'" || c === "`") {
-      for (i++; i < text.length && text[i] !== c; i++) if (text[i] === "\\") i++;
-    } else if (c === "/" && text[i + 1] === "/") {
-      while (i < text.length && text[i] !== "\n") i++;
-    } else if (c === "/" && text[i + 1] === "*") {
-      i = text.indexOf("*/", i + 2);
-      if (i < 0) return -1;
-      i++;
-    } else if (pairs[c]) {
-      stack.push(pairs[c]!);
-    } else if (c === ")" || c === "]" || c === "}") {
-      if (stack.pop() !== c) return -1;
-      if (stack.length === 0) return i + 1;
-    }
-  }
-  return -1;
-}
-
-// The source texts a test file writes as `lines(…)` or `[…].join("\n")` of string literals alone,
-// the two forms the Go and Java unit tests write their fixtures in. A form that names anything but
-// `lines`, such as a constant or a template's value, is left out.
-function fixturesOf(testFile: string): string[] {
-  const text = readFileSync(path.join(ROOT, testFile), "utf8");
-  const found = new Set<string>();
-  const evaluate = (expression: string): void => {
-    try {
-      const value: unknown = new Function("lines", `"use strict"; return (${expression});`)(lines);
-      if (typeof value === "string") found.add(value);
-    } catch {
-      // Not a fixture of literals alone.
-    }
-  };
-  for (const m of text.matchAll(/\blines\(/g)) {
-    const end = closing(text, m.index + "lines".length);
-    if (end > 0) evaluate(text.slice(m.index, end));
-  }
-  for (let open = text.indexOf("["); open >= 0; open = text.indexOf("[", open + 1)) {
-    const end = closing(text, open);
-    if (end > 0 && text.startsWith('.join("\\n")', end)) evaluate(text.slice(open, end + '.join("\\n")'.length));
-  }
-  return [...found];
-}
-
-/** The unit tests of a language, by the start of their file names. */
-const unitTests = (prefix: string): string[] =>
-  readdirSync(path.join(ROOT, "tests", "unit"))
-    .filter((f) => (f === `${prefix}.test.ts` || f.startsWith(`${prefix}-`)) && f.endsWith(".test.ts"))
-    .map((f) => `tests/unit/${f}`)
-    .sort();
 
 describe("the grammars and the built-in names", () => {
   test("the grammar crates are the grammar versions package.json pins", () => {
@@ -304,5 +239,5 @@ describe("cases of their own", () => {
 });
 
 test("a language rust/extract does not port throws naming those it does", () => {
-  expect(() => extractFileNative("python", "x.py", "")).toThrow("no language module for python in rust/extract; it reads bash, go, java, perl, sql");
+  expect(() => extractFileNative("python", "x.py", "")).toThrow("no language module for python in rust/extract; it reads bash, go, java, perl, rust, sql");
 });

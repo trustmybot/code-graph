@@ -72,6 +72,9 @@ pub struct ExtractedEdge {
     /// On a call: the one symbol of the file the language's rules prove it goes to (`target`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<usize>,
+    /// 1 on a name written as a call inside a macro's input, which the parser cannot see as code (`inMacro`).
+    #[serde(rename = "inMacro", skip_serializing_if = "Option::is_none")]
+    pub in_macro: Option<u32>,
 }
 
 /// Where a call's lookup ends outside the file's own definitions (`ExternalLookup`): the languages

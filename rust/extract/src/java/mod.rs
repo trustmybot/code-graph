@@ -704,6 +704,7 @@ impl<'a, 't> Java<'a, 't> {
                     pos: start(name),
                     external: mark.external,
                     target: mark.target,
+                    ..Default::default()
                 },
             ));
         }

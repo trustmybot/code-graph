@@ -3,6 +3,8 @@
 // the TypeScript lookup answers on the same graph.db and layer.
 import { expect } from "bun:test";
 import type { Database } from "bun:sqlite";
+import { spawnSync } from "node:child_process";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { openGraphFileReadOnly } from "../../../src/database/db.ts";
 import { nativeAddonIsStale } from "../../../scripts/build-native.ts";
@@ -56,3 +58,72 @@ export function expectTextParity<T>(answer: T, typeScript: (answer: T) => string
   expect(native(answer)).toEqual(expected);
   return expected;
 }
+
+// The helpers of the build's parity tests (docs/RUST_MIGRATION.md, "Step 2: the build, by name"),
+// which read their cases from this repo's files and its unit tests' text.
+
+/** A file's lines, each ended by a newline, as the language unit tests write their fixtures. */
+export const lines = (...l: string[]): string => `${l.join("\n")}\n`;
+
+/** The git-tracked files of this repo with one of the endings. */
+export function trackedFiles(...endings: string[]): string[] {
+  const run = spawnSync("git", ["ls-files", "-z", ...endings.map((e) => `*${e}`)], { cwd: ROOT, encoding: "utf8" });
+  if (run.status !== 0) throw new Error(`git ls-files failed: ${run.stderr}`);
+  return run.stdout.split("\0").filter((f) => f !== "");
+}
+
+/** The index after the bracket that closes the one at `open`, past strings and comments; -1 when it does not close. */
+function closing(text: string, open: number): number {
+  const pairs: Record<string, string> = { "(": ")", "[": "]", "{": "}" };
+  const stack: string[] = [];
+  for (let i = open; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === '"' || c === "'" || c === "`") {
+      for (i++; i < text.length && text[i] !== c; i++) if (text[i] === "\\") i++;
+    } else if (c === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+    } else if (c === "/" && text[i + 1] === "*") {
+      i = text.indexOf("*/", i + 2);
+      if (i < 0) return -1;
+      i++;
+    } else if (pairs[c]) {
+      stack.push(pairs[c]!);
+    } else if (c === ")" || c === "]" || c === "}") {
+      if (stack.pop() !== c) return -1;
+      if (stack.length === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+// The source texts a test file writes as `lines(…)` or `[…].join("\n")` of string literals alone,
+// the two forms the language unit tests write their fixtures in. A form that names anything but
+// `lines`, such as a constant or a template's value, is left out.
+export function fixturesOf(testFile: string): string[] {
+  const text = readFileSync(path.join(ROOT, testFile), "utf8");
+  const found = new Set<string>();
+  const evaluate = (expression: string): void => {
+    try {
+      const value: unknown = new Function("lines", `"use strict"; return (${expression});`)(lines);
+      if (typeof value === "string") found.add(value);
+    } catch {
+      // Not a fixture of literals alone.
+    }
+  };
+  for (const m of text.matchAll(/\blines\(/g)) {
+    const end = closing(text, m.index + "lines".length);
+    if (end > 0) evaluate(text.slice(m.index, end));
+  }
+  for (let open = text.indexOf("["); open >= 0; open = text.indexOf("[", open + 1)) {
+    const end = closing(text, open);
+    if (end > 0 && text.startsWith('.join("\\n")', end)) evaluate(text.slice(open, end + '.join("\\n")'.length));
+  }
+  return [...found];
+}
+
+/** The unit tests of a language, by the start of their file names. */
+export const unitTests = (prefix: string): string[] =>
+  readdirSync(path.join(ROOT, "tests", "unit"))
+    .filter((f) => (f === `${prefix}.test.ts` || f.startsWith(`${prefix}-`)) && f.endsWith(".test.ts"))
+    .map((f) => `tests/unit/${f}`)
+    .sort();

@@ -13,6 +13,8 @@ pub struct CallAt {
     pub pos: usize,
     pub external: Option<ExternalLookup>,
     pub target: Option<usize>,
+    /// 1 on a name written as a call in a macro's input (`inMacro`).
+    pub in_macro: Option<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -74,6 +76,7 @@ impl Collector {
             pos: Some(at.pos),
             external: at.external,
             target: at.target,
+            in_macro: at.in_macro,
             ..Default::default()
         });
     }
