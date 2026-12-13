@@ -3,7 +3,7 @@
 // "One SQLite library per process"). The other process opens graph.db with bun:sqlite, a SQLite
 // library of its own, as another program on the machine would; this process never does.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { areasOfNative, listAreasNative } from "../../../src/native/index.ts";
@@ -30,13 +30,15 @@ beforeAll(async () => {
     db.close();
   }
   file = graphDbPath(project);
-  // Another process's writer: bun:sqlite, a SQLite library of its own, waiting `wait` ms on a lock.
+  // Another process's reader and writer: bun:sqlite, a SQLite library of its own, waiting `wait` ms on a lock.
   other = path.join(scratch, "other.ts");
   writeFileSync(
     other,
     [
       'import { Database } from "bun:sqlite";',
       "const [file, tag, wait] = process.argv.slice(2);",
+      "// Read-only first, before a connection of this process could make the -shm file.",
+      'if (tag === "read-only") { try { const r = new Database(file!, { readonly: true }); console.log(`schema ${(r.query("PRAGMA user_version").get() as { user_version: number }).user_version}`); r.close(); } catch (e) { console.log(`refused: ${(e as Error).message}`); } process.exit(0); }',
       "const d = new Database(file!);",
       "d.exec(`PRAGMA busy_timeout = ${Number(wait)}`);",
       "try {",
@@ -177,5 +179,11 @@ describe("the locks of one SQLite library", () => {
       db.close();
     }
     expect(otherProcess("read")).toBe("handle,elsewhere");
+  });
+
+  test("graph.db's -wal and -shm files stay once the handle closes, so another program opens it read-only", () => {
+    openGraphDb(project).close();
+    expect(existsSync(`${file}-wal`) && existsSync(`${file}-shm`)).toBe(true);
+    expect(otherProcess("read-only")).toMatch(/^schema \d+$/);
   });
 });

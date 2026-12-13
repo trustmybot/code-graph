@@ -424,3 +424,41 @@ pub(crate) fn in_write<T>(
     }
     done
 }
+
+/// Keeps graph.db's `-wal` and `-shm` files when its last connection closes (SQLite's
+/// `SQLITE_FCNTL_PERSIST_WAL`), set on every connection the addon's SQLite library opens. Without
+/// them, a reader that opens the file read-only, as another program on the machine may, cannot open
+/// a WAL file at all. macOS's own SQLite keeps them by default, and graph.db was made with it before
+/// the addon's library was its only one in the process.
+unsafe extern "C" fn persist_wal(
+    db: *mut rusqlite::ffi::sqlite3,
+    _error: *mut *mut std::os::raw::c_char,
+    _api: *const rusqlite::ffi::sqlite3_api_routines,
+) -> std::os::raw::c_int {
+    let mut on: std::os::raw::c_int = 1;
+    // SAFETY: SQLite calls an auto-extension with a connection it has just opened, whose main
+    // database is open; the file control only sets a flag on that database's file.
+    unsafe {
+        rusqlite::ffi::sqlite3_file_control(
+            db,
+            c"main".as_ptr(),
+            rusqlite::ffi::SQLITE_FCNTL_PERSIST_WAL,
+            (&raw mut on).cast(),
+        );
+    }
+    rusqlite::ffi::SQLITE_OK
+}
+
+/// Registers `persist_wal` once for every connection the library opens after it.
+pub fn keep_wal_files() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: `persist_wal` has the entry point's signature and only sets a file control.
+    ONCE.call_once(|| unsafe {
+        rusqlite::ffi::sqlite3_auto_extension(Some(persist_wal));
+    });
+}
+
+#[napi_derive::module_init]
+fn init() {
+    keep_wal_files();
+}
