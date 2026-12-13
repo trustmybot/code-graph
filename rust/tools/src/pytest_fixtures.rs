@@ -1070,8 +1070,21 @@ impl<'a> Fixtures<'a> {
         }
         match n.kind() {
             "call" => {
-                let callee = dotted(p, n.child_by_field_name("function")?)?;
-                match self.resolve(id.file, Some(id.start), &callee, depth + 1)? {
+                let function = n.child_by_field_name("function")?;
+                let callee = dotted(p, function)?;
+                let on = function.child_by_field_name("object").zip(function.child_by_field_name("attribute"));
+                let on = on.map(|(o, m)| (o.start_byte(), o.end_byte(), p.src(m).to_string()));
+                let named_callee = self.resolve(id.file, Some(id.start), &callee, depth + 1);
+                if named_callee.is_none()
+                    && let Some((s, e, method)) = on
+                {
+                    // `x.m(...)`: the method `m` of the class `x` is, by what it returns.
+                    let class = self.value_type(id, s, e, depth + 1)?;
+                    let file = self.file_of(class.file.as_deref()?)?;
+                    let def = self.method_def(file, &class.qual, &method)?;
+                    return self.type_at(def, depth + 1);
+                }
+                match named_callee? {
                     Named::Class(c) => Some(c),
                     // A def of the repo: by its annotation, else by what it returns.
                     Named::Def(file, start) => self.type_at(FixtureId { file, start }, depth + 1),
@@ -1126,6 +1139,24 @@ impl<'a> Fixtures<'a> {
         def.parent()
             .and_then(definition_parts)
             .is_some_and(|ds| ds.iter().any(|d| fixture_decorator(p, *d).is_some()))
+    }
+
+    /// The def of a method a class written at the top of `file` defines in its own body.
+    fn method_def(&self, file: usize, qual: &str, method: &str) -> Option<FixtureId> {
+        let p = self.parsed[file].as_ref()?;
+        let mut block = p.tree.root_node();
+        for part in qual.split('.') {
+            let c = named(block).into_iter().filter_map(definition).map(|(d, _)| d).find(|d| {
+                d.kind() == "class_definition" && d.child_by_field_name("name").map(|n| p.src(n)) == Some(part)
+            })?;
+            block = c.child_by_field_name("body")?;
+        }
+        named(block)
+            .into_iter()
+            .filter_map(definition)
+            .map(|(d, _)| d)
+            .find(|d| d.kind() == "function_definition" && d.child_by_field_name("name").map(|n| p.src(n)) == Some(method))
+            .map(|d| FixtureId { file, start: d.start_byte() })
     }
 
     /// The class an attribute of the instances of a class written at the top of `file` holds: a

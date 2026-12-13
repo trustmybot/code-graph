@@ -4,8 +4,9 @@
 // written by hand from Pyrefly's own output. The cases: functions across modules; methods on self
 // and on typed receivers; inheritance with overrides, as may edges; constructions (`__init__`,
 // `__new__`, a dataclass); a decorator that keeps the signature; a call into the standard library,
-// into an installed package and into a missing one; a type error; an untyped receiver; a pytest
-// fixture, the documented gap; a run with no Pyrefly on the PATH; and the recall gate on the 11
+// into an installed package and into a missing one; a type error; an untyped receiver; a called
+// pytest fixture, answered by the fixture module (rust/tools/src/pytest_fixtures.rs, whose own
+// cases are in python-fixtures.test.ts); a run with no Pyrefly on the PATH; and the recall gate on the 11
 // Python runtime keys, which runs when the pinned repos and their runtime keys are present, on the
 // Rust build (tests/benchmark/graph.ts), whose Python tool is Pyrefly. The calls Pyrefly is asked
 // about are read by the addon's own Python extraction, as the Rust build reads them. Every
@@ -232,8 +233,9 @@ describe("Pyrefly answers each call shape", () => {
     expect(answerFor(result, "count")).toEqual({ state: "unresolved", reason: "tool-error" });
   });
 
-  test("a pytest fixture is unresolved, indirect: the documented gap", () => {
-    expect(answerFor(result, "maker", "tests/test_fixture.py")).toEqual({ state: "unresolved", reason: "indirect" });
+  test("a called pytest fixture that returns a lambda resolves to the fixture function", () => {
+    const answer = answerFor(result, "maker", "tests/test_fixture.py");
+    expect(read(result, answer)).toEqual({ nodes: ["tests/test_fixture.py:maker@4"] });
   });
 
   test("the answers rest on Pyrefly's version, the settings file read, the environment chosen and the site-packages folders read", () => {

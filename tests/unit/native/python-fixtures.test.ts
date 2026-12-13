@@ -1,0 +1,199 @@
+// The pytest fixture module on Pyrefly (rust/tools/src/pytest_fixtures.rs; docs/RUST_MIGRATION.md,
+// "Step 5: Python's modules on Pyrefly"), the cases of the deleted TypeScript module's tests
+// (tests/unit/python-fixtures*.test.ts before the delete) rewritten for the Rust build: a call on a
+// parameter pytest fills with a fixture, which Pyrefly alone leaves unresolved, is answered by the
+// fixture pytest's lookup finds, at each step of its order (the class, the module, the conftest.py
+// of the folder and of each folder above, the plugins), typed by its annotation or by what it
+// returns or yields; a parameter pytest does not fill stays unresolved. Every answer comes from a
+// real `pyrefly`: these tests fail, never skip, without one.
+import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { createRequire } from "node:module";
+import type { ToolAnswer, ToolCall, ToolNode } from "../../../src/languages/contract.ts";
+import { extractFileNative, nativeAddonPath } from "../../../src/native/index.ts";
+import { ensureNativeAddon, lines } from "./parity.ts";
+import { pyrefly } from "./pyrefly-tool.ts";
+
+setDefaultTimeout(300_000);
+
+type Input = { files: [string, string][]; reads: Record<string, string>; nodes: ToolNode[]; calls: ToolCall[] };
+type PyreflyAddon = { pyreflyAnswer(input: string, program: string): string };
+
+/** The input the build hands Pyrefly for the repo: each Python file, its nodes and calls. */
+function toolInput(repo: Record<string, string>): Input {
+  const nodes: ToolNode[] = [];
+  const calls: ToolCall[] = [];
+  const files: [string, string][] = [];
+  for (const [file, text] of Object.entries(repo)) {
+    if (!file.endsWith(".py")) continue;
+    files.push([file, text]);
+    const { symbols, edges } = extractFileNative("python", file, text);
+    for (const s of symbols) {
+      if (s.kind !== "file" && s.kind !== "field" && s.unnamed !== 1) nodes.push({ path: file, name: s.qualified_name.slice(s.qualified_name.lastIndexOf(".") + 1), start: s.start_line, end: s.end_line });
+    }
+    for (const e of edges) if (e.call === 1 && e.pos !== undefined) calls.push({ path: file, pos: e.pos, name: e.dst_name });
+  }
+  return { files, reads: repo, nodes, calls };
+}
+
+const KINDS = ["ClassApp", "ModuleApp", "ConftestApp", "OuterApp", "InnerApp", "PluginApp", "NamedApp"];
+
+/** The repo: shop's classes, and tests that take them from fixtures at each step of pytest's lookup. */
+const SHOP: Record<string, string> = {
+  "shop/__init__.py": "",
+  "shop/app.py": lines(
+    "class Client:",
+    "    def get(self, path):",
+    "        return path",
+    "",
+    "",
+    "class App:",
+    "    def route(self, path):",
+    "        return path",
+    "",
+    '    def test_client(self) -> "Client":',
+    "        return Client()",
+  ),
+  // One class per lookup step, each with its own `which`, so the node answered names the step.
+  "shop/kinds.py": KINDS.map((k) => lines(`class ${k}:`, "    def which(self):", "        return 1", "", "")).join(""),
+  "shop/plugin.py": lines("import pytest", "from shop.kinds import PluginApp", "", "", "@pytest.fixture", "def plugged():", "    return PluginApp()"),
+  "conftest.py": lines("import pytest", "from shop.kinds import OuterApp", "", "pytest_plugins = ['shop.plugin']", "", "", "@pytest.fixture", "def outer():", "    return OuterApp()"),
+  "tests/conftest.py": lines(
+    "import pytest",
+    "from shop.app import App",
+    "from shop.kinds import ConftestApp, InnerApp",
+    "",
+    "",
+    "@pytest.fixture",
+    "def app() -> App:",
+    "    return make_app()",
+    "",
+    "",
+    "@pytest.fixture",
+    "def client(app):",
+    "    return app.test_client()",
+    "",
+    "",
+    "@pytest.fixture",
+    "def kind():",
+    "    return ConftestApp()",
+    "",
+    "",
+    "@pytest.fixture",
+    "def inner():",
+    "    return ConftestApp()",
+  ),
+  "tests/sub/conftest.py": lines("import pytest", "from shop.kinds import InnerApp", "", "", "@pytest.fixture", "def inner():", "    yield InnerApp()"),
+  "tests/sub/test_inner.py": lines("def test_inner(inner, outer):", "    inner.which()", "    outer.which()"),
+  "tests/test_order.py": lines(
+    "import pytest",
+    "from shop.kinds import ClassApp, ModuleApp, NamedApp",
+    "",
+    "",
+    "@pytest.fixture",
+    "def kind():",
+    "    k = ModuleApp()",
+    "    return k",
+    "",
+    "",
+    '@pytest.fixture(name="named")',
+    "def _named_fixture():",
+    "    yield NamedApp()",
+    "",
+    "",
+    "def test_module(kind, named, plugged):",
+    "    kind.which()",
+    "    named.which()",
+    "    plugged.which()",
+    "",
+    "",
+    "class TestInClass:",
+    "    @pytest.fixture",
+    "    def kind(self):",
+    "        return ClassApp()",
+    "",
+    "    def test_class(self, kind):",
+    "        kind.which()",
+  ),
+  "tests/test_conftest.py": lines(
+    "import pytest",
+    "",
+    "",
+    "def build():",
+    "    return 1",
+    "",
+    "",
+    "@pytest.fixture",
+    "def maker():",
+    "    return build",
+    "",
+    "",
+    "def test_conftest(app, client, kind, maker):",
+    '    app.route("/")',
+    '    client.get("/")',
+    "    kind.which()",
+    "    maker()",
+    "",
+    "",
+    "def test_not_filled(app=None):",
+    '    app.route("/")',
+  ),
+  // Not a test file: pytest fills no parameter here.
+  "tests/check_app.py": lines("def check(app):", '    app.route("/")'),
+};
+
+describe("a call on a fixture parameter resolves by the fixture pytest's lookup finds", () => {
+  let input: Input;
+  let answers: ToolAnswer[];
+  beforeAll(() => {
+    ensureNativeAddon();
+    input = toolInput(SHOP);
+    const addon = createRequire(import.meta.url)(nativeAddonPath()) as PyreflyAddon;
+    const out = JSON.parse(addon.pyreflyAnswer(JSON.stringify(input), pyrefly())) as { answers: ToolAnswer[] } | { unavailable: string };
+    if ("unavailable" in out) throw new Error(out.unavailable);
+    answers = out.answers;
+    expect(answers).toHaveLength(input.calls.length);
+  });
+
+  /** The nodes each call of `name` in `file` resolves to, as `file:name@line`, in the order written; "unresolved" for one that does not. */
+  const targets = (file: string, name: string): string[] =>
+    input.calls.flatMap((c, i) => {
+      if (c.path !== file || c.name !== name) return [];
+      const a = answers[i]!;
+      if (!("nodes" in a)) return ["state" in a ? a.state : "no call"];
+      return [a.nodes.map((n) => `${input.nodes[n]!.path}:${input.nodes[n]!.name}@${input.nodes[n]!.start}`).join(" ")];
+    });
+  /** The node of the `which` of a class of shop/kinds.py. */
+  const which = (kind: string): string => `shop/kinds.py:which@${KINDS.indexOf(kind) * 5 + 2}`;
+
+  test("a conftest.py fixture typed by its return annotation: Pyrefly answers the call on it", () => {
+    expect(targets("tests/test_conftest.py", "route")).toEqual(["shop/app.py:route@7", "unresolved"]);
+  });
+
+  test("a parameter pytest does not fill stays unresolved: one with a default, one outside a test file", () => {
+    expect(targets("tests/test_conftest.py", "route")[1]).toBe("unresolved");
+    expect(targets("tests/check_app.py", "route")).toEqual(["unresolved"]);
+  });
+
+  test("a fixture that takes a fixture: typed by what it returns, and its own call resolves", () => {
+    expect(targets("tests/test_conftest.py", "get")).toEqual(["shop/app.py:get@2"]);
+    expect(targets("tests/conftest.py", "test_client")).toEqual(["shop/app.py:test_client@10"]);
+  });
+
+  test("the class's fixture shadows the module's, and the module's shadows the conftest.py's", () => {
+    expect(targets("tests/test_order.py", "which")[0]).toBe(which("ModuleApp"));
+    expect(targets("tests/test_order.py", "which")[3]).toBe(which("ClassApp"));
+    expect(targets("tests/test_conftest.py", "which")).toEqual([which("ConftestApp")]);
+  });
+
+  test("the nearest conftest.py shadows one above it, and a conftest.py above the folder is read", () => {
+    expect(targets("tests/sub/test_inner.py", "which")).toEqual([which("InnerApp"), which("OuterApp")]);
+  });
+
+  test("a fixture named by name=, typed by what it yields, and a plugin's fixture, from pytest_plugins", () => {
+    expect(targets("tests/test_order.py", "which").slice(1, 3)).toEqual([which("NamedApp"), which("PluginApp")]);
+  });
+
+  test("a called fixture parameter resolves to the def the fixture returns", () => {
+    expect(targets("tests/test_conftest.py", "maker")).toEqual(["tests/test_conftest.py:build@4"]);
+  });
+});
