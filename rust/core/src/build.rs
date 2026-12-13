@@ -31,6 +31,7 @@ pub fn build_layer_by_name(
         .as_deref()
         .unwrap_or(code_graph_read::PROGRAM_NAME)
         .to_string();
+    crate::forget_stale_graph(&db_file);
     let mut db = open_graph_db(Path::new(&db_file), &writer).map_err(failure)?;
     let options = BuildOptions {
         force: force.unwrap_or(false),
@@ -79,6 +80,7 @@ pub fn build_layer_with(
         .program
         .or_else(|| options.places.as_ref().and_then(|p| p.program.clone()))
         .unwrap_or_else(|| code_graph_read::PROGRAM_NAME.to_string());
+    crate::forget_stale_graph(&db_file);
     let mut db = open_graph_db(Path::new(&db_file), &writer).map_err(failure)?;
     let build = BuildOptions {
         force: options.force,

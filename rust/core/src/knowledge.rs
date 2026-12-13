@@ -17,6 +17,7 @@ fn failure(error: impl std::fmt::Display) -> Error {
 
 /// The graph at `db_file`, opened to read and write but never made: a missing file is refused.
 fn open(db_file: &str) -> Result<Connection> {
+    crate::forget_stale_graph(db_file);
     let db = Connection::open_with_flags(
         db_file,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,

@@ -22,6 +22,7 @@ fn json<T: Serialize + ?Sized>(value: &T) -> Result<String> {
 }
 
 fn open(file: &str, program: Option<&str>) -> Result<Connection> {
+    crate::forget_stale_graph(file);
     database::open_graph_db(
         Path::new(file),
         program.unwrap_or(code_graph_read::PROGRAM_NAME),

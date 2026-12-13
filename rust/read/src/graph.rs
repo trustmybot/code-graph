@@ -106,15 +106,15 @@ impl Graph {
 /// What tells one file at a path from another: the file's device and inode, which a replacement by
 /// rename changes, and its modification time, which a rewrite in place changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct FileStamp {
+struct FileId {
     device: u64,
     inode: u64,
     modified: Option<SystemTime>,
 }
 
-impl FileStamp {
-    /// The stamp of the file at `file`, or `None` when it cannot be read.
-    fn of(file: &str) -> Option<FileStamp> {
+impl FileId {
+    /// The id of the file at `file`, or `None` when it cannot be read.
+    fn of(file: &str) -> Option<FileId> {
         let metadata = std::fs::metadata(Path::new(file)).ok()?;
         #[cfg(unix)]
         let (device, inode) = {
@@ -123,10 +123,45 @@ impl FileStamp {
         };
         #[cfg(not(unix))]
         let (device, inode) = (0, metadata.len());
-        Some(FileStamp {
+        Some(FileId {
             device,
             inode,
             modified: metadata.modified().ok(),
+        })
+    }
+
+    /// The id without its modification time, for a file whose content changes on every write.
+    fn identity(self) -> FileId {
+        FileId {
+            modified: None,
+            ..self
+        }
+    }
+}
+
+/// What a kept connection was opened on: graph.db, and the WAL and shared-memory files beside it.
+///
+/// The WAL files count by identity alone. Once the last connection to the graph closes, SQLite
+/// deletes graph.db-wal and graph.db-shm, and the next connection makes them anew while graph.db
+/// keeps its inode and modification time. A connection kept open across that still maps the old
+/// shared memory, and so does every connection this process opens on the file while it stays open:
+/// none of them sees a write committed to the new WAL. That happens when SQLite's locks on the
+/// files are dropped under it, as when another SQLite library in the same process, such as Bun's,
+/// closes its own handle on them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    graph: FileId,
+    wal: Option<FileId>,
+    shm: Option<FileId>,
+}
+
+impl FileStamp {
+    /// The stamp of the graph at `file`, or `None` when graph.db itself cannot be read.
+    fn of(file: &str) -> Option<FileStamp> {
+        Some(FileStamp {
+            graph: FileId::of(file)?,
+            wal: FileId::of(&format!("{file}-wal")).map(FileId::identity),
+            shm: FileId::of(&format!("{file}-shm")).map(FileId::identity),
         })
     }
 }
@@ -191,6 +226,15 @@ impl GraphCache {
         Ok(graph)
     }
 
+    /// Closes the graph kept open at `file` when its file, or the WAL beside it, is no longer the
+    /// one it was opened on, so a connection opened on `file` next does not share its stale view
+    /// of the WAL. Call it before opening `file` outside the cache.
+    pub fn forget_stale(&mut self, file: &str) {
+        let stamp = FileStamp::of(file);
+        self.entries
+            .retain(|(path, kept, _)| path != file || stamp.as_ref() == Some(kept));
+    }
+
     /// Keeps a graph `take` handed out open again, as the most recently used.
     pub fn put(&mut self, mut graph: Graph) {
         let stamp = graph.stamp.take().unwrap_or_else(never_matched);
@@ -215,9 +259,13 @@ impl Default for GraphCache {
 /// A stamp no file has, for a graph whose file could not be stamped.
 fn never_matched() -> FileStamp {
     FileStamp {
-        device: u64::MAX,
-        inode: u64::MAX,
-        modified: None,
+        graph: FileId {
+            device: u64::MAX,
+            inode: u64::MAX,
+            modified: None,
+        },
+        wal: None,
+        shm: None,
     }
 }
 
@@ -405,6 +453,98 @@ mod tests {
         cache.put(graph);
         assert_eq!(build_of(cache.graph(&file).unwrap()), "second");
         assert_eq!(cache.opens(), 2);
+    }
+
+    /// Writes a WAL-mode graph file at `file` that holds `build`, closed so its WAL files are gone.
+    fn write_wal_graph(file: &str, build: &str) {
+        write_graph(file, GRAPH_SCHEMA_VERSION, build);
+        let db = Connection::open(file).unwrap();
+        db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+            .unwrap();
+    }
+
+    /// Deletes the graph's WAL files under a connection kept open, as SQLite does once its locks
+    /// are dropped under it, and commits `build` in WAL files made anew; the writer is kept open so
+    /// the write stays in the WAL, never checkpointed into graph.db.
+    fn commit_in_new_wal(file: &str, build: &str) -> Connection {
+        let before = std::fs::metadata(file).unwrap();
+        for side in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{file}{side}"));
+        }
+        let writer = Connection::open(file).unwrap();
+        writer
+            .execute("UPDATE build SET name = ?", [build])
+            .unwrap();
+        let after = std::fs::metadata(file).unwrap();
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        assert_eq!(after.len(), before.len());
+        writer
+    }
+
+    #[test]
+    fn a_graph_whose_wal_is_made_anew_is_opened_again() {
+        let dir = TempDir::new();
+        let file = dir.file("graph.db");
+        write_wal_graph(&file, "first");
+        let mut cache = GraphCache::default();
+        assert_eq!(build_of(cache.graph(&file).unwrap()), "first");
+        assert_eq!(build_of(cache.graph(&file).unwrap()), "first");
+        let opens = cache.opens();
+        let _writer = commit_in_new_wal(&file, "second");
+        assert_eq!(build_of(cache.graph(&file).unwrap()), "second");
+        assert_eq!(cache.opens(), opens + 1);
+        let graph = cache.take(&file).unwrap();
+        assert_eq!(build_of(&graph), "second");
+        cache.put(graph);
+    }
+
+    #[test]
+    fn a_write_committed_to_the_wal_on_another_connection_is_read_at_once() {
+        let dir = TempDir::new();
+        let file = dir.file("graph.db");
+        write_wal_graph(&file, "first");
+        let writer = Connection::open(&file).unwrap();
+        let mut cache = GraphCache::default();
+        assert_eq!(build_of(cache.graph(&file).unwrap()), "first");
+        assert_eq!(build_of(cache.graph(&file).unwrap()), "first");
+        let opens = cache.opens();
+        writer
+            .execute("UPDATE build SET name = 'second'", [])
+            .unwrap();
+        assert_eq!(build_of(cache.graph(&file).unwrap()), "second");
+        // A rolled-back write is never read.
+        writer
+            .execute_batch("BEGIN IMMEDIATE; UPDATE build SET name = 'undone'; ROLLBACK;")
+            .unwrap();
+        assert_eq!(build_of(cache.graph(&file).unwrap()), "second");
+        assert_eq!(
+            cache.opens(),
+            opens,
+            "a write to the WAL alone keeps the graph open"
+        );
+    }
+
+    #[test]
+    fn forgetting_closes_a_graph_whose_wal_is_made_anew_and_keeps_an_unchanged_one() {
+        let dir = TempDir::new();
+        let file = dir.file("graph.db");
+        write_wal_graph(&file, "first");
+        let mut cache = GraphCache::default();
+        cache.graph(&file).unwrap();
+        cache.graph(&file).unwrap();
+        let opens = cache.opens();
+        cache.forget_stale(&file);
+        cache.graph(&file).unwrap();
+        assert_eq!(cache.opens(), opens, "an unchanged graph stays open");
+        let _writer = commit_in_new_wal(&file, "second");
+        cache.forget_stale(&file);
+        let fresh = super::open_read_only(&file).unwrap();
+        let build: String = fresh
+            .query_row("SELECT name FROM build", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(build, "second");
+        assert_eq!(build_of(cache.graph(&file).unwrap()), "second");
+        assert_eq!(cache.opens(), opens + 1, "the stale graph was closed");
     }
 
     #[test]

@@ -28,6 +28,16 @@ use std::sync::{LazyLock, Mutex};
 /// The graphs open for lookups, by path, shared by every export.
 static GRAPHS: LazyLock<Mutex<GraphCache>> = LazyLock::new(|| Mutex::new(GraphCache::default()));
 
+/// Closes the graph the lookups keep open at `db_file` when the file or the WAL beside it is no longer
+/// the one it was opened on (`GraphCache::forget_stale` says why). Every connection the addon opens
+/// on a graph outside the cache calls it first, so none shares a kept connection's stale view.
+pub(crate) fn forget_stale_graph(db_file: &str) {
+    GRAPHS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .forget_stale(db_file);
+}
+
 /// A lookup's answer, handed to JavaScript as the object its serde form describes: keys in the
 /// order the TypeScript lookup builds them, a key it leaves out absent and a key it sets to null null.
 pub struct Js<T>(T);

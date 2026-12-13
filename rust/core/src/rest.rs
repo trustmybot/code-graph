@@ -37,6 +37,7 @@ fn json<T: Serialize + ?Sized>(value: &T) -> Result<String> {
 
 /// The graph at `db_file`, opened to read; a missing file is refused.
 fn open(db_file: &str) -> Result<Connection> {
+    crate::forget_stale_graph(db_file);
     let db = Connection::open_with_flags(
         db_file,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,

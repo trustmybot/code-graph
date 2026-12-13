@@ -9,14 +9,16 @@
 // <commit 1> (stable-answer.ts). Each case also asserts what it claims, so no parity passes on a
 // refusal where a write was meant. The last tests run each write while the caller holds BEGIN
 // IMMEDIATE on the handle openGraphDb answered, as tmb runs them: the write must not wait on the
-// caller's lock, and commits or rolls back with the caller's transaction. Runs against a real git
-// repository.
+// caller's lock, and commits or rolls back with the caller's transaction. The last ones commit writes
+// on other connections and in other processes while the addon's read cache is warm: the next lookups
+// must show each committed write at once, with no checkpoint, and never a rolled-back one. Runs
+// against a real git repository.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { BASE_LAYER, openGraphDb, removeArea, removeDatabase, TESTS_AREA, upsertArea, upsertConcept, upsertDatabase } from "../../../src/index.ts";
+import { BASE_LAYER, listAreas, listConcepts, listDatabases, openGraphDb, removeArea, removeDatabase, TESTS_AREA, upsertArea, upsertConcept, upsertDatabase } from "../../../src/index.ts";
 import {
   areaFlagsNative,
   areasOfNative,
@@ -414,5 +416,165 @@ describe("the writes inside the caller's transaction", () => {
     expect(written.concept?.name).toBe("tx-signin");
     expect(conceptNamed("tx-signin")).toBe(1);
     expect(anchorsOfConcept("tx-signin")).toBe(1);
+  });
+});
+
+describe("a warm read cache and writes committed elsewhere", () => {
+  const SRC_INDEX = path.join(import.meta.dir, "..", "..", "..", "src", "index.ts");
+
+  /** The names the package's lookups answer now, through the addon's read cache, on a handle opened as tmb's dashboard opens one per request. */
+  function seen(): { areas: string[]; concepts: string[]; databases: string[] } {
+    const db = openGraphDb(project);
+    try {
+      return {
+        areas: listAreas(db).map((a) => a.name),
+        concepts: listConcepts(db).map((c) => c.name),
+        databases: listDatabases(db).map((d) => d.name),
+      };
+    } finally {
+      db.close();
+    }
+  }
+
+  /** Names `suffix`'s area, concept and database inside BEGIN IMMEDIATE on a connection of this process, then ends it with `end`; no checkpoint. */
+  function writeHere(suffix: string, end: "COMMIT" | "ROLLBACK"): void {
+    const db = openGraphDb(project);
+    try {
+      db.exec("PRAGMA wal_autocheckpoint = 0");
+      db.exec("BEGIN IMMEDIATE");
+      upsertDatabase(db, PLANNER, { name: `db-${suffix}`, purpose: "x", include: ["db/shop.sql"] });
+      upsertArea(db, PLANNER, { name: `area-${suffix}`, purpose: "x", include: ["src/login/**"], exclude: [] }, commit);
+      upsertConcept(db, PLANNER, { name: `concept-${suffix}`, kind: "flow", body: "x", anchors: [] }, { repoDir: project, commit });
+      db.exec(end);
+    } finally {
+      db.close();
+    }
+  }
+
+  const named = (suffix: string) => ({ area: `area-${suffix}`, concept: `concept-${suffix}`, database: `db-${suffix}` });
+  function expectSeen(suffix: string, visible: boolean): void {
+    const now = seen();
+    const n = named(suffix);
+    expect(now.areas.includes(n.area)).toBe(visible);
+    expect(now.concepts.includes(n.concept)).toBe(visible);
+    expect(now.databases.includes(n.database)).toBe(visible);
+  }
+
+  test("a write committed on another connection shows in the next lookups", () => {
+    seen();
+    expectSeen("here", false);
+    writeHere("here", "COMMIT");
+    expectSeen("here", true);
+  });
+
+  test("a write committed by another process shows in the next lookups of a long-running reader", async () => {
+    // Both sides in processes of their own, on a copy of the graph this process never opens, as tmb
+    // runs them: a reader that opens the graph per request, as its dashboard does, with the addon's
+    // read cache warm across requests, and writers that each open the graph, write and close it.
+    // Bun's SQLite closing its handle drops the addon's locks on the graph, so a writer's connection
+    // closes as the last one open and deletes graph.db-wal and graph.db-shm; the next makes them
+    // anew, while graph.db keeps its inode and modification time.
+    const copy = path.join(scratch, "elsewhere");
+    cpSync(project, copy, { recursive: true });
+    const file = graphDbPath(copy);
+    for (const side of ["-wal", "-shm"]) rmSync(file + side, { force: true });
+    const reader = path.join(scratch, "read-elsewhere.ts");
+    writeFileSync(
+      reader,
+      lines(
+        `import { listAreas, listConcepts, listDatabases, openGraphDb } from ${JSON.stringify(SRC_INDEX)};`,
+        "const [project] = process.argv.slice(2);",
+        "function seen() {",
+        "  const db = openGraphDb(project);",
+        "  try {",
+        "    return { areas: listAreas(db).map((a) => a.name), concepts: listConcepts(db).map((c) => c.name), databases: listDatabases(db).map((d) => d.name) };",
+        "  } finally {",
+        "    db.close();",
+        "  }",
+        "}",
+        "console.log(JSON.stringify(seen()));",
+        "for await (const line of console) {",
+        '  if (line === "end") break;',
+        "  console.log(JSON.stringify(seen()));",
+        "}",
+      ),
+    );
+    const writer = path.join(scratch, "write-elsewhere.ts");
+    writeFileSync(
+      writer,
+      lines(
+        'import { Database } from "bun:sqlite";',
+        `import { graphDbPath, openGraphDb, upsertArea, upsertConcept, upsertDatabase } from ${JSON.stringify(SRC_INDEX)};`,
+        "const [project, commit] = process.argv.slice(2);",
+        'const actor = { kind: "agent", role: "planner", host: "host-b" } as const;',
+        "const db = openGraphDb(project);",
+        "// A second connection held open, so the writes stay in the WAL, never checkpointed into graph.db.",
+        "const holder = new Database(graphDbPath(project));",
+        'holder.query("SELECT count(*) FROM areas").get();',
+        'db.exec("BEGIN IMMEDIATE");',
+        'upsertDatabase(db, actor, { name: "db-there", purpose: "x", include: ["db/audit.sql"] });',
+        'upsertArea(db, actor, { name: "area-there", purpose: "x", include: ["src/billing/**"], exclude: [] }, commit);',
+        'upsertConcept(db, actor, { name: "concept-there", kind: "flow", body: "x", anchors: [] }, { repoDir: project, commit });',
+        'db.exec("COMMIT");',
+        "db.close();",
+        'console.log("written");',
+        "for await (const _ of console) break;",
+        "holder.close();",
+      ),
+    );
+    const child = Bun.spawn(["bun", reader, copy], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    const answers = child.stdout.pipeThrough(new TextDecoderStream()).getReader();
+    let pending = "";
+    /** The reader's next answer. */
+    const nextAnswer = async (): Promise<{ areas: string[]; concepts: string[]; databases: string[] }> => {
+      while (!pending.includes("\n")) {
+        const { value, done } = await answers.read();
+        if (done) throw new Error(`the reader ended: ${await new Response(child.stderr).text()}`);
+        pending += value;
+      }
+      const at = pending.indexOf("\n");
+      const line = pending.slice(0, at);
+      pending = pending.slice(at + 1);
+      return JSON.parse(line);
+    };
+    const ask = () => {
+      child.stdin.write("\n");
+      child.stdin.flush();
+      return nextAnswer();
+    };
+    try {
+      const warm = await nextAnswer();
+      expect(warm.databases).not.toContain("db-there");
+      expect((await ask()).areas).not.toContain("area-there");
+      const before = statSync(file);
+      const writing = Bun.spawn(["bun", writer, copy, commit], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+      try {
+        const { value } = await writing.stdout.pipeThrough(new TextDecoderStream()).getReader().read();
+        expect(value).toBe("written\n");
+        const after = statSync(file);
+        expect([after.ino, after.mtimeMs, after.size]).toEqual([before.ino, before.mtimeMs, before.size]);
+        const now = await ask();
+        expect(now.databases).toContain("db-there");
+        expect(now.areas).toContain("area-there");
+        expect(now.concepts).toContain("concept-there");
+      } finally {
+        writing.stdin.write("\n");
+        writing.stdin.end();
+        await writing.exited;
+      }
+      expect(await new Response(writing.stderr).text()).toBe("");
+      expect(writing.exitCode).toBe(0);
+    } finally {
+      child.stdin.write("end\n");
+      child.stdin.end();
+      await child.exited;
+    }
+    expect(child.exitCode).toBe(0);
+  });
+
+  test("a rolled-back write stays invisible", () => {
+    seen();
+    writeHere("undone", "ROLLBACK");
+    expectSeen("undone", false);
   });
 });

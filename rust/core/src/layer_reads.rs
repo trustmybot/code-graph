@@ -106,6 +106,7 @@ pub fn record_miss(
             format!("could not record the miss in the code graph at {db_file}: {error}"),
         )
     };
+    crate::forget_stale_graph(&db_file);
     let db = Connection::open_with_flags(
         &db_file,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
