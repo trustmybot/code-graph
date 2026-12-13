@@ -5,7 +5,7 @@
 // tests/fixtures/expected/unit/native/cli-build-parity.json (tests/lib/frozen.ts) with the repo's
 // path, its commit and the scratch folder set to placeholders, the only words that differ.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { frozenAnswers } from "../../lib/frozen.ts";
@@ -46,8 +46,8 @@ afterAll(() => {
 
 type Run = { stdout: string; stderr: string; code: number };
 
-function run(command: string[], cwd: string): Run {
-  const env = { ...process.env, NO_COLOR: "1", CODE_GRAPH_STATE_DIR: stateDir };
+function run(command: string[], cwd: string, more: Record<string, string> = {}): Run {
+  const env = { ...process.env, NO_COLOR: "1", CODE_GRAPH_STATE_DIR: stateDir, ...more };
   const done = Bun.spawnSync(command, { cwd, stdout: "pipe", stderr: "pipe", env });
   return { stdout: done.stdout.toString(), stderr: done.stderr.toString(), code: done.exitCode ?? -1 };
 }
@@ -123,6 +123,33 @@ describe("the binary's index answers as the TypeScript command line did", () => 
   ]);
 });
 
+/**
+ * The machine's tools as the TypeScript run met them, so the list of tools reads the same on every
+ * machine: stand-ins on the PATH, before the machine's own, that report the go, clangd and
+ * rust-analyzer the TypeScript run found and fail as its `java` did; and an empty Cargo home, so no
+ * rust-analyzer of the machine's is found there. The TypeScript run's own paths are frozen as the
+ * stand-ins' (`<scratch>/bin`).
+ */
+function frozenMachineTools(): Record<string, string> {
+  const bin = path.join(scratch, "bin");
+  const cargoHome = path.join(scratch, "cargo-home");
+  mkdirSync(bin, { recursive: true });
+  mkdirSync(cargoHome, { recursive: true });
+  const program = (name: string, body: string[]) => {
+    writeFileSync(path.join(bin, name), ["#!/bin/sh", ...body, ""].join("\n"));
+    chmodSync(path.join(bin, name), 0o755);
+  };
+  program("go", [
+    `if [ "$1" = "version" ]; then echo 'go version go1.27.5 darwin/arm64'; exit 0; fi`,
+    `if [ "$1" = "env" ] && [ "$2" = "-json" ]; then echo '{"GOVERSION": "go1.27.5", "GOHOSTOS": "darwin", "GOHOSTARCH": "arm64"}'; exit 0; fi`,
+    "exit 1",
+  ]);
+  program("java", ["echo 'The operation couldn’t be completed. Unable to locate a Java Runtime.' >&2", "echo 'Please visit http://www.java.com for information on installing Java.' >&2", "exit 1"]);
+  program("clangd", [`if [ "$1" = "--version" ]; then echo 'Apple clangd version 17.0.0 (clang-1700.0.13.5)'; exit 0; fi`, "exit 1"]);
+  program("rust-analyzer", [`if [ "$1" = "--version" ]; then echo 'rust-analyzer 1.100.1 (20ddd0171 2026-11-25)'; exit 0; fi`, "exit 1"]);
+  return { PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`, CARGO_HOME: cargoHome };
+}
+
 describe("the binary's tools answers as the TypeScript command line did", () => {
   steps("installs refused, named and from the indexed languages", SHOP, [
     { args: ["tools", "install"], code: 1, shows: "no indexed code" },
@@ -150,7 +177,7 @@ describe("the binary's tools answers as the TypeScript command line did", () => 
   test("the list of tools, but Python's", () => {
     twins += 1;
     const repo = makeRepo(SHOP, "rust");
-    const actual = run([binary, "tools"], repo);
+    const actual = run([binary, "tools"], repo, frozenMachineTools());
     const shown = (done: Run) => ({ ...neutralRun(done, repo), stdout: withoutPython(neutral(done.stdout, repo)) });
     frozen.expect("code-graph tools, but Python's row", shown(actual));
     expect(actual.code).toBe(0);
@@ -161,7 +188,7 @@ describe("the binary's tools answers as the TypeScript command line did", () => 
   test("the list of tools as JSON, but Python's", () => {
     twins += 1;
     const repo = makeRepo(SHOP, "rust");
-    const actual = run([binary, "tools", "--json"], repo);
+    const actual = run([binary, "tools", "--json"], repo, frozenMachineTools());
     type Row = { language: string; tool: string | null };
     const rows = (text: string) => JSON.parse(text) as Row[];
     const others = (done: Run, at: string) => ({ code: done.code, rows: rows(neutral(done.stdout, at)).filter((row) => row.language !== "python") });

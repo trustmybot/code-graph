@@ -256,6 +256,17 @@ const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes)
 const sha512 = (bytes: Uint8Array): string => createHash("sha512").update(bytes).digest("base64");
 const programText = (report: string): Uint8Array => new TextEncoder().encode(["#!/bin/sh", `if [ "$1" = "--version" ]; then echo '${report}'; exit 0; fi`, "exit 1", ""].join("\n"));
 
+/**
+ * The gzip of `data`, the same bytes on every machine: zlib writes the machine's operating system in
+ * the header's tenth byte (3 on Linux, 19 on macOS), which a download's checksum reads. The answers
+ * were frozen on macOS, so the byte is macOS's.
+ */
+function gzipped(data: Uint8Array): Uint8Array {
+  const bytes = gzipSync(data);
+  bytes[9] = 19;
+  return bytes;
+}
+
 /** A gzipped tar of the folder's files, as `tar` packs it in ustar format. */
 function tgz(files: Record<string, string | Uint8Array>): Uint8Array {
   const dir = mkdtempSync(path.join(scratch, "pack-"));
@@ -310,7 +321,7 @@ const released = (asset: ToolRelease["assets"][string]): Described => ({ ...WIDG
 
 describe("an install", () => {
   test("a gzip of the program: installed under the tool's own folder, found as code-graph's copy by either half", async () => {
-    const bytes = gzipSync(programText("widget 2.5"));
+    const bytes = gzipped(programText("widget 2.5"));
     const tool = released({ url: "https://example.com/widget.gz", sha256: sha256(bytes), archive: { format: "gzip" } });
     const { result, files } = await expectSameInstall("a gzip of the program: installed under the tool's own folder, found as code-graph's copy by either half / 1", tool, { status: 200, body: bytes });
     expect(result).toEqual({ installed: ownCopyOf("widget") });
@@ -345,7 +356,7 @@ describe("an install", () => {
   });
 
   test("a checksum that does not match, a page that answers 404 and a download that fails install nothing", async () => {
-    const bytes = gzipSync(programText("widget 2.5"));
+    const bytes = gzipped(programText("widget 2.5"));
     const tool = released({ url: "https://example.com/widget.gz", sha256: "0".repeat(64), archive: { format: "gzip" } });
     expect((await expectSameInstall("a checksum that does not match, a page that answers 404 and a download that fails install nothing / 1", tool, { status: 200, body: bytes })).result.failed).toContain("checksum mismatch");
     expect((await expectSameInstall("a checksum that does not match, a page that answers 404 and a download that fails install nothing / 2", tool, { status: 404, body: new Uint8Array() })).result.failed).toBe("https://example.com/widget.gz answered 404; nothing is installed");
@@ -353,7 +364,7 @@ describe("an install", () => {
   });
 
   test("installs off, a machine with no release and a language's own command download nothing", async () => {
-    const bytes = gzipSync(programText("widget 2.5"));
+    const bytes = gzipped(programText("widget 2.5"));
     const tool = released({ url: "https://example.com/widget.gz", sha256: sha256(bytes), archive: { format: "gzip" } });
     const plan9 = await expectSameInstall("installs off, a machine with no release and a language's own command download nothing / 1", tool, { status: 200, body: bytes }, "plan9-mips");
     expect(plan9.result.failed).toContain("has no release of widget for plan9-mips");
