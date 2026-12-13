@@ -1,7 +1,8 @@
 // The TypeScript twins' answers, frozen before the TypeScript was deleted (docs/RUST_MIGRATION.md,
 // "Step 4: the rest, and the switch"). The parity tests compared each Rust answer with its TypeScript
 // twin's on the same input; each now compares it with the twin's answer saved in
-// tests/fixtures/expected/<test file>.json, one entry per named case.
+// tests/fixtures/expected/<test file's path below tests/>.json, such as unit/native/find.json, one
+// entry per named case.
 //
 // The answers were saved by running the tests with CODE_GRAPH_FREEZE=1 while the TypeScript still
 // existed: then `typeScript` is called and its answer written. Without it, the saved answer is read,
@@ -44,7 +45,9 @@ class Answers {
   private readonly frozenNow = new Set<string>();
 
   constructor(testFile: string) {
-    this.file = path.join(EXPECTED_DIR, `${path.basename(testFile).replace(/\.test\.ts$|\.ts$/, "")}.json`);
+    const below = path.relative(path.resolve(import.meta.dir, ".."), testFile);
+    if (below.startsWith("..")) throw new Error(`${testFile} is not a file under tests/`);
+    this.file = path.join(EXPECTED_DIR, `${below.replace(/\.test\.ts$|\.ts$/, "")}.json`);
     this.saved = existsSync(this.file) ? (JSON.parse(readFileSync(this.file, "utf8")) as Record<string, Json>) : {};
   }
 
@@ -59,7 +62,7 @@ class Answers {
       this.frozenNow.add(name);
       this.saved[name] = answer;
       const sorted = Object.fromEntries(Object.keys(this.saved).sort().map((key) => [key, this.saved[key]!]));
-      mkdirSync(EXPECTED_DIR, { recursive: true });
+      mkdirSync(path.dirname(this.file), { recursive: true });
       // One case a line, so a re-freeze's diff names the cases that changed.
       const body = Object.entries(sorted).map(([key, value]) => `  ${JSON.stringify(key)}: ${JSON.stringify(value)}`);
       writeFileSync(this.file, `{\n${body.join(",\n")}\n}\n`);
