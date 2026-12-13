@@ -1,6 +1,6 @@
 # Java
 
-The code graph's rules for `.java` files. They are read through tree-sitter's Java grammar ([index.ts](index.ts)). Each rule names the section of the [Java Language Specification, Java SE 21](https://docs.oracle.com/javase/specs/jls/se21/html/) it reads.
+The code graph's rules for `.java` files. They are read through tree-sitter's Java grammar ([java/mod.rs](../../../rust/extract/src/java/mod.rs)). Each rule names the section of the [Java Language Specification, Java SE 21](https://docs.oracle.com/javase/specs/jls/se21/html/) it reads.
 
 ## What it reads
 
@@ -22,7 +22,7 @@ The code graph's rules for `.java` files. They are read through tree-sitter's Ja
 
 ## Type-based resolution: javac
 
-When a repo asks for the language's tool, javac makes the edges of the calls ([tool.ts](tool.ts)). code-graph carries a small adapter, [javac_links.java](javac_links.java), that uses only the JDK's compiler API, and runs it with the user's own `java`. It asks javac which declaration each call names; it does not imitate it.
+When a repo asks for the language's tool, javac makes the edges of the calls ([java.rs](../../../rust/tools/src/java.rs)). code-graph carries a small adapter, [javac_links.java](javac_links.java), that uses only the JDK's compiler API, and runs it with the user's own `java`. It asks javac which declaration each call names; it does not imitate it.
 
 - javac reads the repo's files at the commit. It reads no class path, runs no annotation processor (`-proc:none`) and downloads nothing, so no code of the repo runs, and a call into a library is unresolved.
 - The source roots are found from each file's package declaration and its path (7.4.1). A module declaration is left out, so every file is read in the unnamed module (7.7.5). The language level is the JDK's own default.

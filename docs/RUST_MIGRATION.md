@@ -6,7 +6,7 @@ Decided by the Human on 2026-12-12, on the issue "✨ feat: switch code-graph to
 
 ## The boundary: graph.db
 
-The SQLite schema in `src/database/db.ts` is the contract between the Rust and TypeScript halves while both exist. A graph built by either one can be read by the other. The benchmark scripts read `graph.db`, so they score both builds unchanged and stay in TypeScript.
+The SQLite schema was the contract between the Rust and TypeScript halves while both existed: a graph built by either one could be read by the other. It now lives in `rust/build/src/database/schema.rs`. The benchmark scripts read `graph.db`, so they scored both builds unchanged and stay in TypeScript.
 
 ## The boundary with tmb: a Node-API addon
 
@@ -64,6 +64,11 @@ Code that has not moved yet is called as a separate process that speaks JSON ove
   - finding and installing the language tools (`src/tooling`, `src/languages/tool-kit.ts`).
 - **Still in TypeScript:** the TypeScript resolution process and the benchmark scripts.
 - **Ends when:** the Rust build is the one users get, and the TypeScript code it replaced is deleted. The scores are those of step 3.
+- **Done, 2026-12-13,** in two parts:
+  1. **The switch** (commit `fcc6f0f`): the package's exports and the `code-graph` command run on the Rust core.
+  2. **The delete:** the TypeScript the Rust core replaced is gone. That covers the build, extraction, resolution and language modules, `src/knowledge`, the audits, `src/tooling`, `src/read`, the lookups and `src/cli`.
+     - Before the delete, each parity test's TypeScript answer was saved in `tests/fixtures/expected` (`tests/lib/frozen.ts`). The parity tests now compare Rust with those frozen answers.
+     - The tree-sitter grammar packages left `package.json`, except `tree-sitter-rust`, which stays as a dev dependency because the benchmark's Rust judge parses with it.
 
 ### Step 5: Python's modules on Pyrefly
 
@@ -75,13 +80,29 @@ Code that has not moved yet is called as a separate process that speaks JSON ove
 The Cargo workspace in `rust/` holds these crates. `bun run build:native` builds the addon and the binary, and `bun run test:rust` runs the crates' own tests.
 
 - **`core`**: the Node-API addon that `src/native/index.ts` loads. It is a thin layer over the other crates and keeps each `graph.db` open across calls.
-- **`read`**: the lookups that read `graph.db` and never write it, each answering as its TypeScript twin does. It has no Node-API, so the addon and the binary both use it.
+- **`read`**: the lookups that read `graph.db` and never write it, each answering as its deleted TypeScript twin did, as the frozen parity answers hold. It has no Node-API, so the addon and the binary both use it.
 - **`extract`**: a file's path and text in, its `Extraction` out, one module per language: the settings formats, bash, SQL, Perl, Go, Java, Rust, C, C++, Python and TypeScript. SQL's tables come from the `sql-tables` crate in `src/languages/sql/parser`.
 - **`linguist`**: Linguist's languages and rules, read from the same data files in `src/linguist/data`, which are compiled into the crate.
-- **`build`**: the build's choice of files, the part of `planCommit` in `src/build.ts` that decides which files of a commit are read and as what.
-- **`resolve`**: name-based resolution, the twin of `src/resolve.ts` and `src/import-config.ts`.
-- **`knowledge`**: the twin of `src/knowledge` that a build needs: the re-check of areas, placements and concepts after a base layer is written, the rule for which files are test files, the named databases, and the database diagrams of `src/diagrams.ts`.
-- **`tools`**: the shared tool layer of type-based resolution, the twin of `src/tooling` and of the tool contract in `src/languages/contract.ts`: the find order, installs, the tools report, and each language's adapter. Python's adapter runs Pyrefly, where the TypeScript runs pyright.
+- **`build`**: the build's choice of files, the part of the build that decides which files of a commit are read and as what.
+- **`resolve`**: name-based resolution, with the import settings (`tsconfig.json` paths and the like) it reads.
+- **`knowledge`**: the areas and concepts that a build needs: the re-check of areas, placements and concepts after a base layer is written, the rule for which files are test files, the named databases, and the database diagrams.
+- **`tools`**: the shared tool layer of type-based resolution, with the tool contract: the find order, installs, the tools report, and each language's adapter. Python's adapter runs Pyrefly, where the deleted TypeScript ran pyright.
 - **`cli`**: the standalone `code-graph` binary, at `rust/target/release/code-graph`. It runs the read commands and the MCP server over stdio with no Node or Bun, and runs `index` and `tools` in Rust too. For a TypeScript project's type-based layer it starts the TypeScript compiler's process on Node or Bun, and finds that process's script in this order: the file `CODE_GRAPH_TYPESCRIPT_SCRIPT` names, then `typescript-process.js` beside the binary, then the package's `src/languages/typescript/process.ts`.
 
-**Still in TypeScript today:** the TypeScript compiler's process (`src/languages/typescript/process.ts`, shipped bundled as `typescript-process.js` beside the binary in each platform package), which the Rust build runs on Node when `node` is on `PATH`, else on Bun, because the compiler has no Rust equivalent; and the benchmark and test scripts (`tests/`, `scripts/`). The package's exports (`src/index.ts`, `src/mcp/index.ts`) keep their names and types, and each function and class behind them is the Rust core's, through the addon (`src/native`); their constants are data both sides hold. The `code-graph` command is the Rust binary, run by a Node launcher (`bin/code-graph.js`). The rest of `src/` stays until it is deleted, held by the parity tests in `tests/unit/native`.
+**Still in TypeScript today,** and why:
+
+- **The entry points** (`src/index.ts`, `src/mcp/index.ts`). These are thin wrappers that keep the package's export names and types, so tmb's imports do not change. Each function and class behind them is the Rust core's.
+- **`src/native`**:
+  - it loads the addon;
+  - it holds the package's constants, which are data the Rust core holds too;
+  - it holds the MCP glue that serves a `GraphSession` through the MCP SDK.
+- **`src/types.ts`**: the exported types the package's d.ts needs, in one place.
+- **The TypeScript compiler's process** (`src/languages/typescript/process.ts` and what it imports). The TypeScript compiler has no Rust equivalent, so the type-based TypeScript tool runs the real compiler in this process. It ships bundled as `typescript-process.js` beside the binary in each platform package. The Rust build runs it on Node when `node` is on `PATH`, and on Bun otherwise.
+- **The data files the Rust crates compile in**:
+  - Linguist's data (`src/linguist/data`);
+  - the lists of built-in names (`src/languages/{go,java,python}/builtins.ts`, `src/languages/rust/keywords.ts`, `src/languages/typescript/globals.ts`);
+  - the Go and Java helper programs (`src/languages/go/gotypes.go`, `src/languages/java/javac_links.java`);
+  - the SQL parser (`src/languages/sql/parser`).
+- **The benchmark and test scripts** (`tests/`, `scripts/`).
+
+The `code-graph` command is the Rust binary, run by a Node launcher (`bin/code-graph.js`).

@@ -25,7 +25,7 @@ flowchart TD
 | rc | `X.Y.Z-rc.N` | a pushed tag `vX.Y.Z-rc.N` (`release.yml`) | `rc` | a prerelease, never marked latest | `bun add -g @trustmybot/code-graph@rc` |
 | stable | `X.Y.Z` | a pushed tag `vX.Y.Z` (`release.yml`) | `latest` | a release, marked latest only when it is the highest version | `bun add -g @trustmybot/code-graph` |
 
-The `code-graph` program is `src/cli/main.ts` with a Bun shebang, so the package needs [Bun](https://bun.sh) to run, whichever tool installs it.
+The `code-graph` program is the Rust binary from this platform's package, an optional dependency, run by a Node launcher (`bin/code-graph.js`), so the command needs no Bun.
 
 - **Example 1.** A pull request is squash-merged into `dev`. The `dev` dist-tag moves to a new build; `rc` and `latest` do not change.
 - **Example 2.** A maintainer pushes the tag `v0.2.0-rc.1`. The `rc` dist-tag gets `0.2.0-rc.1`.
