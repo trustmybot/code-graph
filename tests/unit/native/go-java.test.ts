@@ -9,17 +9,14 @@ import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { extractFile } from "../../../src/extract.ts";
 import { type Extraction, NODE_LABELS } from "../../../src/languages/contract.ts";
 import { BUILTINS } from "../../../src/languages/go/builtins.ts";
 import { INHERITED, JAVA_LANG_TYPES } from "../../../src/languages/java/builtins.ts";
 import { loadParsers, type Parsers } from "../../../src/loader.ts";
 import { extractFileNative, nativeAddonPath } from "../../../src/native/index.ts";
-import { ensureNativeAddon, expectSameAnswer, fixturesOf, lines, trackedFiles, unitTests } from "./parity.ts";
+import { ensureNativeAddon, expectSameAnswer, fixturesOf, lines, ROOT, trackedFiles, typeScriptExtraction, unitTests } from "./parity.ts";
 
 setDefaultTimeout(120_000);
-
-const ROOT = path.resolve(import.meta.dir, "..", "..", "..");
 
 let parsers: Parsers;
 beforeAll(async () => {
@@ -27,21 +24,9 @@ beforeAll(async () => {
   parsers = await loadParsers(["go", "java"]);
 });
 
-/** The TypeScript extraction of a file, as the build stores it (parseOne in src/build.ts). */
-function typeScriptExtraction(language: string, file: string, text: string): Extraction {
-  const { symbols, edges, exports, statementsNotRead, shapes } = extractFile(parsers, file, language, text);
-  return {
-    symbols,
-    edges,
-    ...(exports && exports.length > 0 ? { exports } : {}),
-    ...(statementsNotRead ? { statementsNotRead } : {}),
-    ...(shapes && shapes.length > 0 ? { shapes } : {}),
-  };
-}
-
 /** Asserts the Rust extraction of the file equals the TypeScript one, and returns it. */
 function expectParity(language: string, file: string, text: string): Extraction {
-  return expectSameAnswer(extractFileNative(language, file, text), typeScriptExtraction(language, file, text));
+  return expectSameAnswer(extractFileNative(language, file, text), typeScriptExtraction(parsers, language, file, text));
 }
 
 /** The qualified names of an extraction's symbols of `kind`. */

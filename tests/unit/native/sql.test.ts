@@ -6,35 +6,21 @@ import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { extractFile } from "../../../src/extract.ts";
 import type { Extraction } from "../../../src/languages/contract.ts";
 import { extractSqlNative } from "../../../src/native/index.ts";
-import { ensureNativeAddon, expectSameAnswer } from "./parity.ts";
+import { ensureNativeAddon, expectSameAnswer, ROOT, typeScriptExtraction } from "./parity.ts";
 
 setDefaultTimeout(120_000);
 
-const ROOT = path.resolve(import.meta.dir, "..", "..", "..");
 const CORPUS = path.join(ROOT, "tests", "benchmark", "sql-corpus");
 
 beforeAll(() => {
   ensureNativeAddon();
 });
 
-/** The TypeScript extraction of an .sql file, as the build stores it (parseOne in src/build.ts). */
-function typeScriptExtraction(file: string, text: string): Extraction {
-  const { symbols, edges, exports, statementsNotRead, shapes } = extractFile(null, file, "sql", text);
-  return {
-    symbols,
-    edges,
-    ...(exports && exports.length > 0 ? { exports } : {}),
-    ...(statementsNotRead ? { statementsNotRead } : {}),
-    ...(shapes && shapes.length > 0 ? { shapes } : {}),
-  };
-}
-
 /** Asserts the Rust extraction of the file equals the TypeScript one, and returns it. */
 function expectParity(file: string, text: string): Extraction {
-  return expectSameAnswer(extractSqlNative(file, text), typeScriptExtraction(file, text));
+  return expectSameAnswer(extractSqlNative(file, text), typeScriptExtraction(null, "sql", file, text));
 }
 
 /**

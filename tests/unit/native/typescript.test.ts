@@ -22,8 +22,7 @@ import { CONSTANT_LENGTH_MAX } from "../../../src/languages/typescript/rules.ts"
 import { loadParsers, type Parsers } from "../../../src/loader.ts";
 import { extractFileNative, nativeAddonPath } from "../../../src/native/index.ts";
 import { PINNED_HONO, pinnedRepo } from "../../lib/pinned-repo.ts";
-import { fixturesOf, lines, ROOT, trackedFiles, typeScriptExtraction } from "./extraction.ts";
-import { ensureNativeAddon, expectSameAnswer } from "./parity.ts";
+import { ensureNativeAddon, expectSameAnswer, fixturesOf, lines, ROOT, trackedFiles, typeScriptExtraction } from "./parity.ts";
 
 setDefaultTimeout(600_000);
 

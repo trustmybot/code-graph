@@ -5,19 +5,14 @@
 // the fixtures of tests/unit/bash.test.ts and tests/unit/perl.test.ts, every git-tracked .sh, .bash, .pl
 // and .pm file of this repo, and empty and broken files. Each case also asserts what it is there for.
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { extractFile } from "../../../src/extract.ts";
 import { type Extraction, NODE_LABELS } from "../../../src/languages/contract.ts";
 import { loadParsers, type Parsers } from "../../../src/loader.ts";
 import { extractFileNative, extractSqlNative } from "../../../src/native/index.ts";
-import { ensureNativeAddon, expectSameAnswer } from "./parity.ts";
+import { ensureNativeAddon, expectSameAnswer, lines, ROOT, trackedFiles, typeScriptExtraction } from "./parity.ts";
 
 setDefaultTimeout(120_000);
-
-const ROOT = path.resolve(import.meta.dir, "..", "..", "..");
-const lines = (...l: string[]): string => `${l.join("\n")}\n`;
 
 let parsers: Parsers;
 beforeAll(async () => {
@@ -25,21 +20,9 @@ beforeAll(async () => {
   parsers = await loadParsers(["bash"]);
 });
 
-/** The TypeScript extraction of a file, as the build stores it (parseOne in src/build.ts). */
-function typeScriptExtraction(language: string, file: string, text: string): Extraction {
-  const { symbols, edges, exports, statementsNotRead, shapes } = extractFile(parsers, file, language, text);
-  return {
-    symbols,
-    edges,
-    ...(exports && exports.length > 0 ? { exports } : {}),
-    ...(statementsNotRead ? { statementsNotRead } : {}),
-    ...(shapes && shapes.length > 0 ? { shapes } : {}),
-  };
-}
-
 /** Asserts the Rust extraction of the file equals the TypeScript one, and returns it. */
 function expectParity(language: string, file: string, text: string): Extraction {
-  return expectSameAnswer(extractFileNative(language, file, text), typeScriptExtraction(language, file, text));
+  return expectSameAnswer(extractFileNative(language, file, text), typeScriptExtraction(parsers, language, file, text));
 }
 
 /** The qualified names of an extraction's symbols of `kind`. */
@@ -49,13 +32,6 @@ const named = (extraction: Extraction, kind: string = NODE_LABELS.function): str
 /** An extraction's edges of `kind`, as `owner -> name`, `<file>` for the file's own row. */
 const edgesOf = (extraction: Extraction, kind: string): string[] =>
   extraction.edges.filter((e) => e.kind === kind).map((e) => `${e.src === 0 ? "<file>" : extraction.symbols[e.src]!.qualified_name} -> ${e.dst_name}`);
-
-/** The git-tracked files of this repo with one of the endings. */
-function trackedFiles(...endings: string[]): string[] {
-  const run = spawnSync("git", ["ls-files", "-z", ...endings.map((e) => `*${e}`)], { cwd: ROOT, encoding: "utf8" });
-  if (run.status !== 0) throw new Error(`git ls-files failed: ${run.stderr}`);
-  return run.stdout.split("\0").filter((f) => f !== "");
-}
 
 type Case = { name: string; file: string; text: string; functions?: string[]; contains?: string[]; edges?: Record<string, string[]>; globals?: string[] };
 

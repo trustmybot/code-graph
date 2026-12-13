@@ -7,18 +7,16 @@ import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { extractFile, languageOf } from "../../../src/extract.ts";
-import { type Extraction, NODE_LABELS } from "../../../src/languages/contract.ts";
+import { languageOf } from "../../../src/extract.ts";
+import { NODE_LABELS } from "../../../src/languages/contract.ts";
 import { GitAttributes } from "../../../src/linguist/index.ts";
 import { loadParsers, type Parsers } from "../../../src/loader.ts";
 import { extractSettingsNative } from "../../../src/native/index.ts";
-import { ensureNativeAddon, expectSameAnswer } from "./parity.ts";
+import { ensureNativeAddon, expectSameAnswer, lines, ROOT, typeScriptExtraction } from "./parity.ts";
 
 setDefaultTimeout(120_000);
 
-const ROOT = path.resolve(import.meta.dir, "..", "..", "..");
 const FORMATS = ["dotenv", "ini", "json", "toml", "yaml"];
-const lines = (...l: string[]): string => `${l.join("\n")}\n`;
 
 let parsers: Parsers;
 beforeAll(async () => {
@@ -26,21 +24,9 @@ beforeAll(async () => {
   parsers = await loadParsers(["dotenv", "json", "yaml", "toml"]);
 });
 
-/** The TypeScript extraction of a file, as the build stores it (parseOne in src/build.ts). */
-function typeScriptExtraction(language: string, file: string, text: string): Extraction {
-  const { symbols, edges, exports, statementsNotRead, shapes } = extractFile(parsers, file, language, text);
-  return {
-    symbols,
-    edges,
-    ...(exports && exports.length > 0 ? { exports } : {}),
-    ...(statementsNotRead ? { statementsNotRead } : {}),
-    ...(shapes && shapes.length > 0 ? { shapes } : {}),
-  };
-}
-
 /** Asserts the Rust extraction of the file equals the TypeScript one, and returns the names of its setting nodes. */
 function expectParity(language: string, file: string, text: string): string[] {
-  const extraction = expectSameAnswer(extractSettingsNative(language, file, text), typeScriptExtraction(language, file, text));
+  const extraction = expectSameAnswer(extractSettingsNative(language, file, text), typeScriptExtraction(parsers, language, file, text));
   return extraction.symbols.filter((s) => s.kind === NODE_LABELS.setting).map((s) => s.qualified_name);
 }
 

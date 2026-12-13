@@ -20,8 +20,7 @@ import { cpp } from "../../../src/languages/cpp/index.ts";
 import { loadParsers, type Parsers } from "../../../src/loader.ts";
 import { extractFileNative, nativeAddonPath } from "../../../src/native/index.ts";
 import { PINNED_LEVELDB, PINNED_LIBUV, type PinnedRepo, pinnedRepo } from "../../lib/pinned-repo.ts";
-import { fixturesOf, lines, ROOT, trackedFiles, typeScriptExtraction, unitTests } from "./extraction.ts";
-import { ensureNativeAddon, expectSameAnswer } from "./parity.ts";
+import { ensureNativeAddon, expectSameAnswer, fixturesOf, lines, ROOT, trackedFiles, typeScriptExtraction, unitTests } from "./parity.ts";
 
 setDefaultTimeout(600_000);
 

@@ -7,9 +7,13 @@ import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { openGraphFileReadOnly } from "../../../src/database/db.ts";
+import { extractFile } from "../../../src/extract.ts";
+import type { Extraction, SourceLanguage } from "../../../src/languages/contract.ts";
+import type { Parsers } from "../../../src/loader.ts";
 import { nativeAddonIsStale } from "../../../scripts/build-native.ts";
 
-const ROOT = path.resolve(import.meta.dir, "..", "..", "..");
+/** This repo's root folder. */
+export const ROOT = path.resolve(import.meta.dir, "..", "..", "..");
 
 /** Builds the addon when it is missing or older than its Rust sources: `bun test` runs before `bun run build:native` at a task's close. */
 export function ensureNativeAddon(): void {
@@ -61,6 +65,18 @@ export function expectTextParity<T>(answer: T, typeScript: (answer: T) => string
 
 // The helpers of the build's parity tests (docs/RUST_MIGRATION.md, "Step 2: the build, by name"),
 // which read their cases from this repo's files and its unit tests' text.
+
+/** The TypeScript extraction of a file, as the build stores it (parseOne in src/build.ts); `parsers` is null for a language that needs none, such as SQL. */
+export function typeScriptExtraction(parsers: Parsers | null, language: SourceLanguage, file: string, text: string): Extraction {
+  const { symbols, edges, exports, statementsNotRead, shapes } = extractFile(parsers, file, language, text);
+  return {
+    symbols,
+    edges,
+    ...(exports && exports.length > 0 ? { exports } : {}),
+    ...(statementsNotRead ? { statementsNotRead } : {}),
+    ...(shapes && shapes.length > 0 ? { shapes } : {}),
+  };
+}
 
 /** A file's lines, each ended by a newline, as the language unit tests write their fixtures. */
 export const lines = (...l: string[]): string => `${l.join("\n")}\n`;
