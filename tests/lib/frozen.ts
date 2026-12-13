@@ -9,8 +9,10 @@
 // and `typeScript` is never called. An answer longer than DIGEST_OVER characters of JSON is saved as
 // its SHA-256 digest and length, which keeps the files small; a mismatch then names no difference.
 import { expect } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 
 /** Where the frozen answers live, one file per test file. */
@@ -115,4 +117,67 @@ export function frozenAnswers(testFile: string): {
 
 function isDigest(value: Json): value is { $sha256: string; $length: number } {
   return typeof value === "object" && value !== null && !Array.isArray(value) && typeof value.$sha256 === "string";
+}
+
+/**
+ * Where the commits whose files some cases read are frozen, one git bundle per commit: the commit
+ * with its history, so a clone that lacks it (a shallow clone, or one where a squash merge left the
+ * commit unreachable) still runs those cases.
+ */
+export const FROZEN_COMMITS_DIR = path.resolve(import.meta.dir, "..", "fixtures", "frozen-commits");
+
+/** The ref a commit's bundle holds it under. */
+const BUNDLE_REF = "refs/heads/frozen";
+
+/** The bundle file of `commit`. */
+export function commitBundlePath(commit: string, dir: string = FROZEN_COMMITS_DIR): string {
+  return path.join(dir, `${commit}.bundle`);
+}
+
+/** Runs git in `cwd`, failing loudly with git's error. */
+function gitIn(cwd: string, args: string[]): string {
+  const run = spawnSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  if (run.status !== 0) throw new Error(`git ${args.join(" ")} in ${cwd} failed: ${run.stderr}`);
+  return run.stdout;
+}
+
+/** Whether the repo at `repo` holds `commit`. */
+export function hasCommit(repo: string, commit: string): boolean {
+  return spawnSync("git", ["cat-file", "-e", `${commit}^{commit}`], { cwd: repo }).status === 0;
+}
+
+/** Writes the bundle of `commit` and its history from the repo at `repo`, through a scratch repo so `repo` gains no ref; returns its path. */
+export function writeCommitBundle(repo: string, commit: string, dir: string = FROZEN_COMMITS_DIR): string {
+  const scratch = mkdtempSync(path.join(tmpdir(), "code-graph-bundle-"));
+  try {
+    gitIn(scratch, ["init", "-q", "--bare"]);
+    gitIn(scratch, ["fetch", "-q", repo, `${commit}:${BUNDLE_REF}`]);
+    mkdirSync(dir, { recursive: true });
+    const file = commitBundlePath(commit, dir);
+    gitIn(scratch, ["bundle", "create", "-q", file, BUNDLE_REF]);
+    return file;
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+/**
+ * A repo that holds `commit`: `repo` itself when it does; otherwise a new repo in `scratch`, with no
+ * work tree checked out, fetched from the commit's frozen bundle. Null when `repo` lacks the commit
+ * and no bundle of it is frozen. When freezing, the bundle is written from `repo` first.
+ */
+export function repoWithCommit(repo: string, commit: string, scratch: string, dir: string = FROZEN_COMMITS_DIR): string | null {
+  const bundle = commitBundlePath(commit, dir);
+  if (hasCommit(repo, commit)) {
+    if (FREEZING && !existsSync(bundle)) writeCommitBundle(repo, commit, dir);
+    return repo;
+  }
+  if (!existsSync(bundle)) return null;
+  const clone = path.join(scratch, commit);
+  if (!hasCommit(clone, commit)) {
+    mkdirSync(clone, { recursive: true });
+    gitIn(clone, ["init", "-q"]);
+    gitIn(clone, ["fetch", "-q", bundle, `${BUNDLE_REF}:${BUNDLE_REF}`]);
+  }
+  return clone;
 }

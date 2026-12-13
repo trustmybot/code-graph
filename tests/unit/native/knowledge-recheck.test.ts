@@ -6,7 +6,7 @@
 // tests/fixtures/expected/unit/native/knowledge-recheck.json (tests/lib/frozen.ts, ids, commits and times
 // named by stable-answer.ts). The marks are cleared on the copies first, so each re-check writes every one
 // of them. This repo's own graph is built at OWN_COMMIT, the last commit with the TypeScript, so its answers
-// stay the frozen ones; those tests are skipped in a clone without that commit. Each test also
+// stay the frozen ones; a clone without that commit reads it from its frozen bundle (frozen-commit.ts). Each test also
 // asserts the case it is there for, so no parity passes on an empty table. Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -18,7 +18,8 @@ import { BASE_LAYER, buildLayer, type CallState, graphDbPath, openGraphDb, TESTS
 import { nativeAddonPath } from "../../../src/native/index.ts";
 import { git } from "../../lib/git.ts";
 import type { Actor } from "../../lib/workspace.ts";
-import { ensureNativeAddon, ROOT } from "./parity.ts";
+import { FROZEN_COMMIT, FROZEN_REPO, frozenRepo } from "./frozen-commit.ts";
+import { ensureNativeAddon } from "./parity.ts";
 import { stableFrozen } from "./stable-answer.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
@@ -40,9 +41,9 @@ const PLANNER: Actor = { kind: "agent", role: "planner", host: "host-a" };
 const same = stableFrozen(import.meta.path);
 
 /** The last commit of this repo with the TypeScript the answers were frozen from: its own graph is built there. */
-const OWN_COMMIT = "fcc6f0f83269329e546b99bcd08bf0abe40135ec";
-/** Whether this clone has OWN_COMMIT, which a shallow clone may not. */
-const HAS_OWN_COMMIT = Bun.spawnSync(["git", "cat-file", "-e", `${OWN_COMMIT}^{commit}`], { cwd: ROOT }).exitCode === 0;
+const OWN_COMMIT = FROZEN_COMMIT;
+/** Whether OWN_COMMIT can be read: from this clone, or from its frozen bundle (frozen-commit.ts). */
+const HAS_OWN_COMMIT = FROZEN_REPO !== null;
 const lines = (...l: string[]) => [...l, ""].join("\n");
 
 let scratch: string;
@@ -233,7 +234,7 @@ beforeAll(async () => {
   // This repo, at OWN_COMMIT, in a shared clone so its graph is written outside the repo.
   if (!HAS_OWN_COMMIT) return;
   const clone = path.join(scratch, "own");
-  git(scratch, "clone", "-q", "--shared", "--no-checkout", ROOT, clone);
+  git(scratch, "clone", "-q", "--shared", "--no-checkout", frozenRepo(), clone);
   const commit = OWN_COMMIT;
   const ownDb = openGraphDb(clone);
   try {
@@ -410,12 +411,12 @@ describe("the anchors of markdown headings", () => {
   });
 
   test.skipIf(!HAS_OWN_COMMIT)("every markdown file of this repo at OWN_COMMIT has the same anchors", () => {
-    const listed = Bun.spawnSync(["git", "ls-tree", "-r", "-z", "--name-only", OWN_COMMIT], { cwd: ROOT });
+    const listed = Bun.spawnSync(["git", "ls-tree", "-r", "-z", "--name-only", OWN_COMMIT], { cwd: frozenRepo() });
     const files = listed.stdout.toString().split("\0").filter((file) => file.endsWith(".md"));
     expect(files.length).toBeGreaterThan(10);
     let anchors = 0;
     for (const file of files) {
-      const text = Bun.spawnSync(["git", "show", `${OWN_COMMIT}:${file}`], { cwd: ROOT }).stdout.toString();
+      const text = Bun.spawnSync(["git", "show", `${OWN_COMMIT}:${file}`], { cwd: frozenRepo() }).stdout.toString();
       anchors += same(`anchorsOf ${file}`, addon().anchorsOf(text)).length;
     }
     expect(anchors).toBeGreaterThan(100);

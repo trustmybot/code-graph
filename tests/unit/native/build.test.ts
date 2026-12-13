@@ -23,7 +23,7 @@ import { git } from "../../lib/git.ts";
 import { PINNED_DATASETTE, PINNED_FLASK, PINNED_HONO, PINNED_HTTPX, PINNED_LEVELDB, PINNED_LIBUV, PINNED_REQUESTS, PINNED_RICH, PINNED_RIPGREP, pinnedRepo } from "../../lib/pinned-repo.ts";
 import { commitFiles, gitRepo, RECORD_IGNORE, writeFiles } from "../../lib/project.ts";
 import type { Actor } from "../../lib/workspace.ts";
-import { FROZEN_COMMIT, FROZEN_COMMIT_SKIP } from "./frozen-commit.ts";
+import { FROZEN_COMMIT, FROZEN_COMMIT_SKIP, frozenRepo } from "./frozen-commit.ts";
 import { contentsOf, fileJournalMode, schemaOf } from "./graph-db.ts";
 import { ensureNativeAddon, lines, ROOT } from "./parity.ts";
 
@@ -390,7 +390,7 @@ describe("areas and concepts set before the build", () => {
 describe("this repo", () => {
   if (FROZEN_COMMIT_SKIP) console.warn(`skipped: this repo's build in build.test.ts: ${FROZEN_COMMIT_SKIP}`);
   test.skipIf(FROZEN_COMMIT_SKIP !== null)("this repo at the commit the TypeScript was frozen at builds the same graph", async () => {
-    const { stats } = await expectFrozenBuild("this repo", newGraphs(), ROOT, FROZEN_COMMIT, BASE_LAYER, true, true);
+    const { stats } = await expectFrozenBuild("this repo", newGraphs(), frozenRepo(), FROZEN_COMMIT, BASE_LAYER, true, true);
     expect(stats.files).toBeGreaterThan(500);
     expect(query(newestGraph(), "SELECT 1 FROM files WHERE path = 'rust/build/src/layer.rs'").length).toBe(1);
   });

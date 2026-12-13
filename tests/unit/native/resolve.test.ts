@@ -14,8 +14,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { NODE_LABELS } from "../../../src/index.ts";
 import { frozenAnswers } from "../../lib/frozen.ts";
-import { FROZEN_COMMIT, FROZEN_COMMIT_SKIP } from "./frozen-commit.ts";
-import { ensureNativeAddon, lines, ROOT } from "./parity.ts";
+import { FROZEN_COMMIT, FROZEN_COMMIT_SKIP, frozenRepo } from "./frozen-commit.ts";
+import { ensureNativeAddon, lines } from "./parity.ts";
 import { LANGUAGE_CASES, SCOPE_CASES } from "./resolve-cases.ts";
 import { addon, answersFor, type Candidate, type ExtractedEdge, nativeAnswers, planFiles, type Reference, type ResolveAnswer, type ResolveInput, resolveInput } from "./resolution.ts";
 
@@ -396,9 +396,9 @@ describe("this repo end to end", () => {
   if (FROZEN_COMMIT_SKIP) console.warn(`skipped: this repo end to end in resolve.test.ts: ${FROZEN_COMMIT_SKIP}`);
   test.skipIf(FROZEN_COMMIT_SKIP !== null)("every reference of every file of the frozen commit the Rust build extracts resolves as the TypeScript did", () => {
     const tree = path.join(scratch, "this-repo");
-    const archive = spawnSync("sh", ["-c", `mkdir -p "${tree}" && git archive ${FROZEN_COMMIT} | tar -x -C "${tree}"`], { cwd: ROOT, encoding: "utf8" });
+    const archive = spawnSync("sh", ["-c", `mkdir -p "${tree}" && git archive ${FROZEN_COMMIT} | tar -x -C "${tree}"`], { cwd: frozenRepo(), encoding: "utf8" });
     if (archive.status !== 0) throw new Error(`git archive failed: ${archive.stderr}`);
-    const choice = JSON.parse(addon().fileChoice(ROOT, FROZEN_COMMIT)) as { files: { path: string; size: number; module: string | null }[] };
+    const choice = JSON.parse(addon().fileChoice(frozenRepo(), FROZEN_COMMIT)) as { files: { path: string; size: number; module: string | null }[] };
     const files = new Map<string, string>();
     const modules = new Map<string, string | null>();
     for (const file of choice.files) {

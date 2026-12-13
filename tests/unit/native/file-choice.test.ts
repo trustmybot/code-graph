@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { frozenAnswers } from "../../lib/frozen.ts";
 import { type CommitChoice, type FileChoice, native, nativeFileChoice } from "./file-choice.ts";
-import { FROZEN_COMMIT, FROZEN_COMMIT_SKIP } from "./frozen-commit.ts";
+import { FROZEN_COMMIT, FROZEN_COMMIT_SKIP, frozenRepo } from "./frozen-commit.ts";
 import { ensureNativeAddon, ROOT } from "./parity.ts";
 
 setDefaultTimeout(120_000);
@@ -82,7 +82,7 @@ function expectSameChoice(name: string, dir: string, ref?: string): Map<string, 
 describe("a commit's files are chosen as the TypeScript chooses them", () => {
   if (FROZEN_COMMIT_SKIP) console.warn(`skipped: this repo's file choice in file-choice.test.ts: ${FROZEN_COMMIT_SKIP}`);
   test.skipIf(FROZEN_COMMIT_SKIP !== null)("this repo at the frozen commit", () => {
-    const files = expectSameChoice("this repo at the frozen commit", ROOT, FROZEN_COMMIT);
+    const files = expectSameChoice("this repo at the frozen commit", frozenRepo(), FROZEN_COMMIT);
     expect(files.get("src/build.ts")?.module).toBe("typescript");
     expect(files.get("rust/build/src/lib.rs")?.module).toBe("rust");
     expect(files.get("bun.lock")?.leftOut).toBe("lockfiles");
@@ -90,7 +90,7 @@ describe("a commit's files are chosen as the TypeScript chooses them", () => {
   });
 
   test.skipIf(FROZEN_COMMIT_SKIP !== null)("this repo at an earlier commit, named by a ref", () => {
-    const files = expectSameChoice("this repo at the frozen commit's parent", ROOT, `${FROZEN_COMMIT}~1`);
+    const files = expectSameChoice("this repo at the frozen commit's parent", frozenRepo(), `${FROZEN_COMMIT}~1`);
     expect(files.size).toBeGreaterThan(0);
   });
 
