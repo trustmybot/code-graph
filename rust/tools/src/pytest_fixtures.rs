@@ -148,6 +148,19 @@ pub struct Use {
     pub name: String,
 }
 
+/// A def that requests fixtures: its start, the classes around it, its own fixture, its requested
+/// parameters and each one's uses.
+type Requesting = (
+    usize,
+    Vec<usize>,
+    Option<FixtureId>,
+    Vec<(String, usize)>,
+    Vec<(String, Vec<Use>)>,
+);
+
+/// Runs Pyrefly on the files given and reads its report.
+pub type RunAgain<'a> = &'a dyn Fn(&[(String, String)]) -> Result<Report, String>;
+
 /// A parameter pytest fills with a fixture, with its uses.
 #[derive(Debug)]
 pub struct Request {
@@ -271,7 +284,9 @@ fn parametrized(p: &Parsed, decorators: &[Node<'_>]) -> HashSet<String> {
         let Some(expr) = named(*d).into_iter().next().filter(|e| e.kind() == "call") else {
             continue;
         };
-        let callee = expr.child_by_field_name("function").and_then(|f| dotted(p, f));
+        let callee = expr
+            .child_by_field_name("function")
+            .and_then(|f| dotted(p, f));
         if callee.is_none_or(|c| !c.ends_with("parametrize")) {
             continue;
         }
@@ -359,9 +374,10 @@ fn imports_of(p: &Parsed, block: Node<'_>, into: &mut HashMap<String, Import>) {
                             );
                         }
                         "aliased_import" => {
-                            if let (Some(a), Some(b)) =
-                                (n.child_by_field_name("name"), n.child_by_field_name("alias"))
-                            {
+                            if let (Some(a), Some(b)) = (
+                                n.child_by_field_name("name"),
+                                n.child_by_field_name("alias"),
+                            ) {
                                 into.insert(
                                     p.src(b).to_string(),
                                     Import::Module {
@@ -391,7 +407,12 @@ fn imports_of(p: &Parsed, block: Node<'_>, into: &mut HashMap<String, Import>) {
 }
 
 /// The plain parameters of a def that pytest fills, by name and the byte the name ends at.
-fn requested(p: &Parsed, def: Node<'_>, method: bool, skip: &HashSet<String>) -> Vec<(String, usize)> {
+fn requested(
+    p: &Parsed,
+    def: Node<'_>,
+    method: bool,
+    skip: &HashSet<String>,
+) -> Vec<(String, usize)> {
     let Some(params) = def.child_by_field_name("parameters") else {
         return Vec::new();
     };
@@ -484,9 +505,10 @@ fn uses_of(p: &Parsed, body: Node<'_>, param: &str) -> Vec<Use> {
                 name: param.to_string(),
             }),
             "attribute" => {
-                let (Some(object), Some(attr)) =
-                    (f.child_by_field_name("object"), f.child_by_field_name("attribute"))
-                else {
+                let (Some(object), Some(attr)) = (
+                    f.child_by_field_name("object"),
+                    f.child_by_field_name("attribute"),
+                ) else {
                     continue;
                 };
                 let mut root = object;
@@ -686,7 +708,9 @@ impl<'a> Fixtures<'a> {
                         continue;
                     };
                     if def.kind() == "class_definition" {
-                        let name = def.child_by_field_name("name").map(|n| p.src(n).to_string());
+                        let name = def
+                            .child_by_field_name("name")
+                            .map(|n| p.src(n).to_string());
                         let bases = def
                             .child_by_field_name("superclasses")
                             .map(|s| named(s).into_iter().filter_map(|b| dotted(p, b)).collect())
@@ -699,7 +723,8 @@ impl<'a> Fixtures<'a> {
                         }
                         continue;
                     }
-                    let Some(given) = decorators.iter().find_map(|d| fixture_decorator(p, *d)) else {
+                    let Some(given) = decorators.iter().find_map(|d| fixture_decorator(p, *d))
+                    else {
                         continue;
                     };
                     let Some(own) = def.child_by_field_name("name") else {
@@ -831,7 +856,11 @@ impl<'a> Fixtures<'a> {
             let mut i = 0;
             while i < order.len() && i < 32 {
                 let facts = self.facts(file)?;
-                let bases = facts.classes.get(&order[i]).map(|c| c.1.clone()).unwrap_or_default();
+                let bases = facts
+                    .classes
+                    .get(&order[i])
+                    .map(|c| c.1.clone())
+                    .unwrap_or_default();
                 for base in bases {
                     let found = facts
                         .classes
@@ -848,7 +877,11 @@ impl<'a> Fixtures<'a> {
                 i += 1;
             }
             for c in order {
-                let found = self.facts(file)?.class_fixtures.get(&c).and_then(|f| f.get(name).copied());
+                let found = self
+                    .facts(file)?
+                    .class_fixtures
+                    .get(&c)
+                    .and_then(|f| f.get(name).copied());
                 if let Some(id) = found.filter(|id| ok(*id)) {
                     return Some(id);
                 }
@@ -903,12 +936,12 @@ impl<'a> Fixtures<'a> {
                 continue;
             }
             // The defs that request fixtures: (def start, classes around it, its fixture).
-            let mut found: Vec<(usize, Vec<usize>, Option<FixtureId>, Vec<(String, usize)>, Vec<(String, Vec<Use>)>)> =
-                Vec::new();
+            let mut found: Vec<Requesting> = Vec::new();
             {
                 let p = self.parsed[file].as_ref().expect("parsed");
                 let facts = self.facts[file].as_ref().expect("facts");
-                let mut stack: Vec<(Node, Vec<usize>, bool)> = vec![(p.tree.root_node(), Vec::new(), true)];
+                let mut stack: Vec<(Node, Vec<usize>, bool)> =
+                    vec![(p.tree.root_node(), Vec::new(), true)];
                 while let Some((block, classes, collected)) = stack.pop() {
                     for stmt in named(block) {
                         let Some((def, decorators)) = definition(stmt) else {
@@ -1031,10 +1064,8 @@ impl<'a> Fixtures<'a> {
             match n.kind() {
                 "yield" => {
                     yields = true;
-                    match named(n).into_iter().next() {
-                        Some(v) => values.push((v.start_byte(), v.end_byte())),
-                        None => return None,
-                    }
+                    let v = named(n).into_iter().next()?;
+                    values.push((v.start_byte(), v.end_byte()));
                 }
                 "return_statement" => {
                     if let Some(v) = named(n).into_iter().next() {
@@ -1062,7 +1093,13 @@ impl<'a> Fixtures<'a> {
     }
 
     /// The class of the value an expression of a fixture's body is.
-    fn value_type(&mut self, id: FixtureId, start: usize, end: usize, depth: u32) -> Option<ClassRef> {
+    fn value_type(
+        &mut self,
+        id: FixtureId,
+        start: usize,
+        end: usize,
+        depth: u32,
+    ) -> Option<ClassRef> {
         let p = self.parsed[id.file].as_ref()?;
         let mut n = p.tree.root_node().descendant_for_byte_range(start, end)?;
         while n.kind() == "await" || n.kind() == "parenthesized_expression" {
@@ -1072,7 +1109,9 @@ impl<'a> Fixtures<'a> {
             "call" => {
                 let function = n.child_by_field_name("function")?;
                 let callee = dotted(p, function)?;
-                let on = function.child_by_field_name("object").zip(function.child_by_field_name("attribute"));
+                let on = function
+                    .child_by_field_name("object")
+                    .zip(function.child_by_field_name("attribute"));
                 let on = on.map(|(o, m)| (o.start_byte(), o.end_byte(), p.src(m).to_string()));
                 let named_callee = self.resolve(id.file, Some(id.start), &callee, depth + 1);
                 if named_callee.is_none()
@@ -1112,7 +1151,9 @@ impl<'a> Fixtures<'a> {
                     })
                     .collect();
                 let is_param = def.child_by_field_name("parameters").is_some_and(|ps| {
-                    named(ps).iter().any(|x| x.kind() == "identifier" && p.src(*x) == name)
+                    named(ps)
+                        .iter()
+                        .any(|x| x.kind() == "identifier" && p.src(*x) == name)
                 });
                 match (assigned.len(), is_param) {
                     (0, true) if self.is_fixture(id) => {
@@ -1146,23 +1187,40 @@ impl<'a> Fixtures<'a> {
         let p = self.parsed[file].as_ref()?;
         let mut block = p.tree.root_node();
         for part in qual.split('.') {
-            let c = named(block).into_iter().filter_map(definition).map(|(d, _)| d).find(|d| {
-                d.kind() == "class_definition" && d.child_by_field_name("name").map(|n| p.src(n)) == Some(part)
-            })?;
+            let c = named(block)
+                .into_iter()
+                .filter_map(definition)
+                .map(|(d, _)| d)
+                .find(|d| {
+                    d.kind() == "class_definition"
+                        && d.child_by_field_name("name").map(|n| p.src(n)) == Some(part)
+                })?;
             block = c.child_by_field_name("body")?;
         }
         named(block)
             .into_iter()
             .filter_map(definition)
             .map(|(d, _)| d)
-            .find(|d| d.kind() == "function_definition" && d.child_by_field_name("name").map(|n| p.src(n)) == Some(method))
-            .map(|d| FixtureId { file, start: d.start_byte() })
+            .find(|d| {
+                d.kind() == "function_definition"
+                    && d.child_by_field_name("name").map(|n| p.src(n)) == Some(method)
+            })
+            .map(|d| FixtureId {
+                file,
+                start: d.start_byte(),
+            })
     }
 
     /// The class an attribute of the instances of a class written at the top of `file` holds: a
     /// property's, by its annotation or what it returns; else the one value its methods assign
     /// `self.<attr>`; else its annotation in the class body.
-    fn attribute_type(&mut self, file: usize, qual: &str, attr: &str, depth: u32) -> Option<ClassRef> {
+    fn attribute_type(
+        &mut self,
+        file: usize,
+        qual: &str,
+        attr: &str,
+        depth: u32,
+    ) -> Option<ClassRef> {
         if depth > MAX_DEPTH {
             return None;
         }
@@ -1195,7 +1253,10 @@ impl<'a> Fixtures<'a> {
                     t == "property" || t.ends_with("cached_property")
                 });
                 if property && name == Some(attr) {
-                    let id = FixtureId { file, start: def.start_byte() };
+                    let id = FixtureId {
+                        file,
+                        start: def.start_byte(),
+                    };
                     return self.type_at(id, depth + 1);
                 }
                 let Some(body) = def.child_by_field_name("body") else {
@@ -1205,7 +1266,10 @@ impl<'a> Fixtures<'a> {
                     if a.kind() != "assignment" {
                         continue;
                     }
-                    let Some(left) = a.child_by_field_name("left").filter(|l| l.kind() == "attribute") else {
+                    let Some(left) = a
+                        .child_by_field_name("left")
+                        .filter(|l| l.kind() == "attribute")
+                    else {
                         continue;
                     };
                     let target = (
@@ -1239,7 +1303,13 @@ impl<'a> Fixtures<'a> {
     }
 
     /// The class an annotation's text names, written in `file`, inside the def at `scope` when given.
-    fn annotated(&mut self, file: usize, scope: Option<usize>, text: &str, depth: u32) -> Option<ClassRef> {
+    fn annotated(
+        &mut self,
+        file: usize,
+        scope: Option<usize>,
+        text: &str,
+        depth: u32,
+    ) -> Option<ClassRef> {
         let (base, args) = annotation_parts(text)?;
         let last = base.rsplit('.').next().unwrap_or(&base);
         if ITERATORS.contains(&last) {
@@ -1258,7 +1328,13 @@ impl<'a> Fixtures<'a> {
     /// What a dotted name written in `file` names, inside the def at `scope` when given: a class or a
     /// def of the repo, or a class of an installed module (only a name an annotation writes is taken
     /// for an installed class, as a call of it may be a function).
-    fn resolve(&mut self, file: usize, scope: Option<usize>, name: &str, depth: u32) -> Option<Named> {
+    fn resolve(
+        &mut self,
+        file: usize,
+        scope: Option<usize>,
+        name: &str,
+        depth: u32,
+    ) -> Option<Named> {
         if depth > MAX_DEPTH {
             return None;
         }
@@ -1310,7 +1386,11 @@ impl<'a> Fixtures<'a> {
             }
         }
         if !imports.contains_key(head) {
-            imports_of(self.parsed[file].as_ref()?, self.parsed[file].as_ref()?.tree.root_node(), &mut imports);
+            imports_of(
+                self.parsed[file].as_ref()?,
+                self.parsed[file].as_ref()?.tree.root_node(),
+                &mut imports,
+            );
         }
         let rel = self.files[file].0.clone();
         let (module, name_in) = match imports.get(head)? {
@@ -1354,7 +1434,7 @@ impl<'a> Fixtures<'a> {
                 // An installed module's name: a class only as an annotation's, the caller's check.
                 let last = name_in.rsplit('.').next().unwrap_or("");
                 last.starts_with(|c: char| c.is_ascii_uppercase())
-                    .then(|| {
+                    .then_some({
                         Named::Class(ClassRef {
                             file: None,
                             module,
@@ -1440,7 +1520,10 @@ impl<'a> Fixtures<'a> {
 /// A file's text with each typed request annotated by its class in place, and one import per module
 /// of those classes appended at its end: the overlay Pyrefly checks the second time. With the
 /// UTF-16 insertions, `(position, length)`, that shift the positions after them on their line.
-pub fn overlay(text: &str, typed: &[(usize, &ClassRef, Option<&str>)]) -> (String, Vec<(u32, u32)>) {
+pub fn overlay(
+    text: &str,
+    typed: &[(usize, &ClassRef, Option<&str>)],
+) -> (String, Vec<(u32, u32)>) {
     let mut modules: Vec<String> = Vec::new();
     let mut inserts: Vec<(usize, String)> = Vec::new();
     for (name_end, class, module) in typed {
@@ -1478,7 +1561,9 @@ pub fn overlay(text: &str, typed: &[(usize, &ClassRef, Option<&str>)]) -> (Strin
             out.push('\n');
         }
         for (k, m) in modules.iter().enumerate() {
-            out.push_str(&format!("import {m} as {OVERLAY_ALIAS}{k}  # code-graph fixture overlay\n"));
+            out.push_str(&format!(
+                "import {m} as {OVERLAY_ALIAS}{k}  # code-graph fixture overlay\n"
+            ));
         }
     }
     (out, shifts)
@@ -1499,7 +1584,7 @@ pub fn shifted(pos: u32, shifts: &[(u32, u32)]) -> u32 {
 pub fn answer_fixtures(
     input: &ToolInput,
     report: &Report,
-    again: &dyn Fn(&[(String, String)]) -> Result<Report, String>,
+    again: RunAgain,
     answers: &mut [ToolAnswer],
 ) {
     let unresolved = |a: &ToolAnswer| matches!(a, ToolAnswer::Unresolved { .. });
@@ -1539,11 +1624,17 @@ pub fn answer_fixtures(
                 .nodes
                 .iter()
                 .enumerate()
-                .filter(|(_, n)| n.path == file && n.name == name && n.start <= line && n.end >= line)
+                .filter(|(_, n)| {
+                    n.path == file && n.name == name && n.start <= line && n.end >= line
+                })
                 .map(|(i, n)| (i, n.end - n.start))
                 .collect();
             let size = fit.iter().map(|(_, s)| *s).min();
-            let smallest: Vec<usize> = fit.iter().filter(|(_, s)| Some(*s) == size).map(|(i, _)| *i).collect();
+            let smallest: Vec<usize> = fit
+                .iter()
+                .filter(|(_, s)| Some(*s) == size)
+                .map(|(i, _)| *i)
+                .collect();
             if let [node] = smallest[..] {
                 for (i, u) in &open {
                     if u.called {
@@ -1583,14 +1674,22 @@ pub fn answer_fixtures(
             .map(|(at, c)| {
                 let module = match &c.file {
                     Some(f) if f == rel => None,
-                    Some(f) => Some(report.names.get(f).cloned().unwrap_or_else(|| module_name_of(f))),
+                    Some(f) => Some(
+                        report
+                            .names
+                            .get(f)
+                            .cloned()
+                            .unwrap_or_else(|| module_name_of(f)),
+                    ),
                     None => Some(c.module.clone()),
                 };
                 (*at, c, module)
             })
             .collect();
-        let refs: Vec<(usize, &ClassRef, Option<&str>)> =
-            with_modules.iter().map(|(a, c, m)| (*a, *c, m.as_deref())).collect();
+        let refs: Vec<(usize, &ClassRef, Option<&str>)> = with_modules
+            .iter()
+            .map(|(a, c, m)| (*a, *c, m.as_deref()))
+            .collect();
         let (new_text, s) = overlay(text, &refs);
         *text = new_text;
         shifts.insert(rel.clone(), s);
@@ -1644,7 +1743,10 @@ mod tests {
     use super::*;
 
     fn repo(files: &[(&str, &str)]) -> Vec<(String, String)> {
-        files.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+        files
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
     }
 
     fn no_read(_: &str) -> Option<String> {
@@ -1674,7 +1776,11 @@ mod tests {
             .collect()
     }
 
-    fn one(rows: &[(String, String, Option<String>, Option<String>)], file: &str, param: &str) -> (Option<String>, Option<String>) {
+    fn one(
+        rows: &[(String, String, Option<String>, Option<String>)],
+        file: &str,
+        param: &str,
+    ) -> (Option<String>, Option<String>) {
         let r = rows
             .iter()
             .find(|r| r.0 == file && r.1 == param)
@@ -1688,7 +1794,10 @@ mod tests {
     fn a_conftest_fixture_is_found_and_typed_by_its_annotation() {
         let rows = found(&[
             ("shop/app.py", APP),
-            ("tests/conftest.py", "import pytest\nfrom shop.app import App\n\n@pytest.fixture\ndef app() -> App:\n    return make()\n"),
+            (
+                "tests/conftest.py",
+                "import pytest\nfrom shop.app import App\n\n@pytest.fixture\ndef app() -> App:\n    return make()\n",
+            ),
             ("tests/test_a.py", "def test_x(app):\n    app.route()\n"),
         ]);
         assert_eq!(
@@ -1701,7 +1810,10 @@ mod tests {
     fn the_class_shadows_the_module_and_the_module_shadows_the_conftest() {
         let rows = found(&[
             ("shop/app.py", APP),
-            ("tests/conftest.py", "import pytest\nfrom shop.app import Other\n@pytest.fixture\ndef app():\n    return Other()\n"),
+            (
+                "tests/conftest.py",
+                "import pytest\nfrom shop.app import Other\n@pytest.fixture\ndef app():\n    return Other()\n",
+            ),
             (
                 "tests/test_a.py",
                 "import pytest\nfrom shop.app import App\n@pytest.fixture\ndef app():\n    return App()\n\ndef test_m(app):\n    pass\n\nclass TestK:\n    @pytest.fixture\n    def app(self):\n        return 1\n    def test_k(self, app):\n        pass\n",
@@ -1710,7 +1822,9 @@ mod tests {
         ]);
         assert_eq!(one(&rows, "tests/test_a.py", "app").1, Some("App".into()));
         assert_eq!(one(&rows, "tests/test_b.py", "app").1, Some("Other".into()));
-        let class = rows.iter().find(|r| r.1 == "app" && r.0 == "tests/test_a.py" && r.3.is_none());
+        let class = rows
+            .iter()
+            .find(|r| r.1 == "app" && r.0 == "tests/test_a.py" && r.3.is_none());
         assert!(class.is_some(), "{rows:?}");
     }
 
@@ -1718,12 +1832,21 @@ mod tests {
     fn the_nearest_conftest_shadows_an_outer_one() {
         let rows = found(&[
             ("shop/app.py", APP),
-            ("conftest.py", "import pytest\nfrom shop.app import Other\n@pytest.fixture\ndef app():\n    return Other()\n"),
-            ("tests/sub/conftest.py", "import pytest\nfrom shop.app import App\n@pytest.fixture\ndef app():\n    yield App()\n"),
+            (
+                "conftest.py",
+                "import pytest\nfrom shop.app import Other\n@pytest.fixture\ndef app():\n    return Other()\n",
+            ),
+            (
+                "tests/sub/conftest.py",
+                "import pytest\nfrom shop.app import App\n@pytest.fixture\ndef app():\n    yield App()\n",
+            ),
             ("tests/sub/test_a.py", "def test_x(app):\n    pass\n"),
             ("tests/test_b.py", "def test_y(app):\n    pass\n"),
         ]);
-        assert_eq!(one(&rows, "tests/sub/test_a.py", "app").1, Some("App".into()));
+        assert_eq!(
+            one(&rows, "tests/sub/test_a.py", "app").1,
+            Some("App".into())
+        );
         assert_eq!(one(&rows, "tests/test_b.py", "app").1, Some("Other".into()));
     }
 
@@ -1731,23 +1854,38 @@ mod tests {
     fn a_plugin_fixture_is_found_last_and_a_fixture_asking_its_own_name_gets_the_next() {
         let rows = found(&[
             ("shop/app.py", APP),
-            ("shop/plugin.py", "import pytest\nfrom shop.app import App\n@pytest.fixture\ndef app():\n    return App()\n"),
-            ("tests/conftest.py", "import pytest\npytest_plugins = ['shop.plugin']\n@pytest.fixture\ndef app(app):\n    return app\n"),
+            (
+                "shop/plugin.py",
+                "import pytest\nfrom shop.app import App\n@pytest.fixture\ndef app():\n    return App()\n",
+            ),
+            (
+                "tests/conftest.py",
+                "import pytest\npytest_plugins = ['shop.plugin']\n@pytest.fixture\ndef app(app):\n    return app\n",
+            ),
             ("tests/test_a.py", "def test_x(app):\n    pass\n"),
         ]);
         assert_eq!(
             one(&rows, "tests/test_a.py", "app"),
             (Some("tests/conftest.py:app".into()), Some("App".into()))
         );
-        assert_eq!(one(&rows, "tests/conftest.py", "app").0, Some("shop/plugin.py:app".into()));
+        assert_eq!(
+            one(&rows, "tests/conftest.py", "app").0,
+            Some("shop/plugin.py:app".into())
+        );
     }
 
     #[test]
     fn an_imported_fixture_is_its_modules_and_name_is_the_fixture_name() {
         let rows = found(&[
             ("shop/app.py", APP),
-            ("shop/fixtures.py", "import pytest\nfrom shop.app import App\n@pytest.fixture(name='app')\ndef make_app():\n    a = App()\n    return a\n"),
-            ("tests/test_a.py", "from shop.fixtures import make_app\ndef test_x(app):\n    pass\n"),
+            (
+                "shop/fixtures.py",
+                "import pytest\nfrom shop.app import App\n@pytest.fixture(name='app')\ndef make_app():\n    a = App()\n    return a\n",
+            ),
+            (
+                "tests/test_a.py",
+                "from shop.fixtures import make_app\ndef test_x(app):\n    pass\n",
+            ),
         ]);
         assert_eq!(
             one(&rows, "tests/test_a.py", "app"),
@@ -1766,22 +1904,36 @@ mod tests {
         ]);
         assert_eq!(one(&rows, "tests/test_a.py", "two").1, None);
         assert_eq!(one(&rows, "tests/test_a.py", "s").1, None);
-        let params: Vec<&str> = rows.iter().filter(|r| r.0 == "tests/test_a.py").map(|r| r.1.as_str()).collect();
-        assert!(!params.contains(&"p") && !params.contains(&"d") && !params.contains(&"a"), "{params:?}");
+        let params: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.0 == "tests/test_a.py")
+            .map(|r| r.1.as_str())
+            .collect();
+        assert!(
+            !params.contains(&"p") && !params.contains(&"d") && !params.contains(&"a"),
+            "{params:?}"
+        );
     }
 
     #[test]
     fn a_generator_annotation_types_by_its_item() {
         let rows = found(&[
             ("shop/app.py", APP),
-            ("tests/test_a.py", "import pytest\nfrom typing import Iterator\nimport shop.app\n@pytest.fixture\ndef app() -> Iterator[shop.app.App]:\n    yield make()\ndef test_x(app):\n    pass\n"),
+            (
+                "tests/test_a.py",
+                "import pytest\nfrom typing import Iterator\nimport shop.app\n@pytest.fixture\ndef app() -> Iterator[shop.app.App]:\n    yield make()\ndef test_x(app):\n    pass\n",
+            ),
         ]);
         assert_eq!(one(&rows, "tests/test_a.py", "app").1, Some("App".into()));
     }
 
     #[test]
     fn the_overlay_inserts_on_the_line_and_shifts_positions_after_it() {
-        let class = ClassRef { file: Some("shop/app.py".into()), module: String::new(), qual: "App".into() };
+        let class = ClassRef {
+            file: Some("shop/app.py".into()),
+            module: String::new(),
+            qual: "App".into(),
+        };
         let text = "def test_x(app, b):\n    app.route()\n";
         let (out, shifts) = overlay(text, &[(14, &class, Some("shop.app"))]);
         assert_eq!(
@@ -1795,16 +1947,23 @@ mod tests {
 
     #[test]
     fn a_called_fixture_resolves_to_the_def_it_returns_or_to_itself() {
-        let files = repo(&[
-            ("tests/test_a.py", "import pytest\ndef build():\n    pass\n@pytest.fixture\ndef maker():\n    return build\n@pytest.fixture\ndef lam():\n    return lambda: 1\ndef test_x(maker, lam):\n    maker()\n    lam()\n"),
-        ]);
+        let files = repo(&[(
+            "tests/test_a.py",
+            "import pytest\ndef build():\n    pass\n@pytest.fixture\ndef maker():\n    return build\n@pytest.fixture\ndef lam():\n    return lambda: 1\ndef test_x(maker, lam):\n    maker()\n    lam()\n",
+        )]);
         let mut f = Fixtures::new(&files, &no_read);
         let requests = f.requests();
         let maker = requests.iter().find(|r| r.param == "maker").expect("maker");
         assert!(maker.uses[0].called);
-        assert_eq!(f.called_def(maker.fixture.expect("fixture")), Some(("tests/test_a.py".into(), "build".into(), 2)));
+        assert_eq!(
+            f.called_def(maker.fixture.expect("fixture")),
+            Some(("tests/test_a.py".into(), "build".into(), 2))
+        );
         let lam = requests.iter().find(|r| r.param == "lam").expect("lam");
-        assert_eq!(f.called_def(lam.fixture.expect("fixture")), Some(("tests/test_a.py".into(), "lam".into(), 8)));
+        assert_eq!(
+            f.called_def(lam.fixture.expect("fixture")),
+            Some(("tests/test_a.py".into(), "lam".into(), 8))
+        );
     }
 
     #[test]
@@ -1814,13 +1973,19 @@ mod tests {
                 "shop/app.py",
                 "class Client:\n    pass\n\nclass App:\n    def __init__(self):\n        self.client = Client()\n\n    @property\n    def other(self) -> 'Client':\n        return self.client\n",
             ),
-            ("tests/fixtures.py", "from shop.app import App\n\nasync def make_app(x=None):\n    app = App()\n    return app\n"),
+            (
+                "tests/fixtures.py",
+                "from shop.app import App\n\nasync def make_app(x=None):\n    app = App()\n    return app\n",
+            ),
             (
                 "tests/conftest.py",
                 "import pytest\n\n@pytest.fixture\nasync def client():\n    from .fixtures import make_app\n    app = await make_app()\n    yield app.client\n\n@pytest.fixture\ndef other(client):\n    return make().other\n",
             ),
             ("tests/test_a.py", "def test_x(client):\n    pass\n"),
         ]);
-        assert_eq!(one(&rows, "tests/test_a.py", "client").1, Some("Client".into()));
+        assert_eq!(
+            one(&rows, "tests/test_a.py", "client").1,
+            Some("Client".into())
+        );
     }
 }

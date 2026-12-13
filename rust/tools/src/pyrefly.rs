@@ -608,7 +608,9 @@ pub(crate) fn method_node(
         let fit: Vec<(usize, &ToolNode)> = nodes
             .iter()
             .enumerate()
-            .filter(|(_, n)| n.path == *file && n.name == method && n.start <= line && n.end >= line)
+            .filter(|(_, n)| {
+                n.path == *file && n.name == method && n.start <= line && n.end >= line
+            })
             .collect();
         let size = fit.iter().map(|(_, n)| n.end - n.start).min()?;
         let smallest: Vec<usize> = fit
