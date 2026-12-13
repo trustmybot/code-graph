@@ -27,20 +27,14 @@ static README: LazyLock<Regex> =
 fn is_js_space(c: char) -> bool {
     matches!(
         c,
-        '\t' | '\n'
-            | '\u{0B}'
-            | '\u{0C}'
-            | '\r'
-            | ' '
-            | '\u{A0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200A}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202F}'
-            | '\u{205F}'
-            | '\u{3000}'
-            | '\u{FEFF}'
+        '\t' | '\n' | '\u{0B}' | '\u{0C}' | '\r' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
     )
 }
 
@@ -149,7 +143,11 @@ fn strip_markup(text: &str) -> String {
 /// `text` on one line, each run of white space one space, trimmed, and cut to `max` UTF-16 code
 /// units with an ellipsis when longer: `clip`.
 fn clip(text: &str, max: usize) -> String {
-    let line = text.split(is_js_space).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    let line = text
+        .split(is_js_space)
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     if line.encode_utf16().count() > max {
         format!("{}…", utf16_prefix(&line, max - 1))
     } else {
@@ -211,7 +209,10 @@ pub fn readme_summary(raw: &str) -> String {
     match blocks.iter().find(|b| is_heading(b)) {
         Some(heading) => {
             let rest = heading.trim_start_matches(is_js_space);
-            clip(rest.trim_start_matches('#').trim_start_matches(is_js_space), SUMMARY_MAX)
+            clip(
+                rest.trim_start_matches('#').trim_start_matches(is_js_space),
+                SUMMARY_MAX,
+            )
         }
         None => String::new(),
     }
@@ -246,7 +247,10 @@ mod tests {
 
     #[test]
     fn a_readme_with_no_prose_gives_its_heading_or_nothing() {
-        assert_eq!(readme_summary("## Only a heading\n\n```\ncode\n```"), "Only a heading");
+        assert_eq!(
+            readme_summary("## Only a heading\n\n```\ncode\n```"),
+            "Only a heading"
+        );
         assert_eq!(readme_summary("| a | b |\n\n123"), "");
     }
 
@@ -267,7 +271,10 @@ mod tests {
 
     #[test]
     fn a_file_s_summary_is_its_header_else_a_markdown_heading() {
-        assert_eq!(file_summary("a.ts", Some("  The   header. "), None), "The header.");
+        assert_eq!(
+            file_summary("a.ts", Some("  The   header. "), None),
+            "The header."
+        );
         assert_eq!(file_summary("a.MD", None, Some("# Head")), "Head");
         assert_eq!(file_summary("a.ts", None, Some("# Head")), "");
         assert_eq!(file_summary("a.md", Some(""), None), "");

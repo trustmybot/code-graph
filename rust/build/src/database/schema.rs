@@ -413,9 +413,8 @@ const SCHEMA_1_TO_2: &[&str] = &[
 ];
 
 /// Schema 16: a miss names its lookup by the tool's code_graph_ name.
-const SCHEMA_15_TO_16: &[&str] = &[
-    "UPDATE misses SET lookup = 'code_' || lookup WHERE lookup LIKE 'graph\\_%' ESCAPE '\\'",
-];
+const SCHEMA_15_TO_16: &[&str] =
+    &["UPDATE misses SET lookup = 'code_' || lookup WHERE lookup LIKE 'graph\\_%' ESCAPE '\\'"];
 
 /// Schema 17: a concept's design page.
 const SCHEMA_16_TO_17: &[&str] = &["ALTER TABLE concepts ADD COLUMN design_page TEXT"];

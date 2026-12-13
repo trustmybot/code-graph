@@ -45,7 +45,12 @@ pub fn write_dir(db: &Connection, layer: &str, dir: &DirRow) -> rusqlite::Result
     db.prepare_cached("INSERT INTO dirs (layer, path, parent, depth, summary, summary_source, file_count) VALUES (?, ?, ?, ?, ?, ?, ?)")?
         .execute(params![layer, dir.path, parent, depth, dir.summary, source, dir.file_count])?;
     db.prepare_cached("INSERT INTO dirs_fts (layer, path, terms, summary) VALUES (?, ?, ?, ?)")?
-        .execute(params![layer, dir.path, split_words(&dir.path), dir.summary])?;
+        .execute(params![
+            layer,
+            dir.path,
+            split_words(&dir.path),
+            dir.summary
+        ])?;
     Ok(())
 }
 

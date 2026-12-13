@@ -276,7 +276,10 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!((name.as_str(), writer.as_str()), ("tests", "\"code-graph\""));
+        assert_eq!(
+            (name.as_str(), writer.as_str()),
+            ("tests", "\"code-graph\"")
+        );
         drop(db);
         // Opened again, it is neither upgraded nor given a second tests area.
         let db = open_graph(&file).unwrap();
@@ -311,7 +314,10 @@ mod tests {
         let column = layer_note_column(&parts);
         assert_eq!(column.as_deref(), Some(r#"["a; b","c"]"#));
         assert_eq!(layer_note_parts(column.as_deref()), parts);
-        assert_eq!(layer_note_text(column.as_deref()).as_deref(), Some("a; b; c"));
+        assert_eq!(
+            layer_note_text(column.as_deref()).as_deref(),
+            Some("a; b; c")
+        );
         assert_eq!(layer_note_column(&[]), None);
         assert_eq!(layer_note_text(None), None);
         assert_eq!(layer_note_parts(Some("[prose")), ["[prose"]);

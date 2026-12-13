@@ -31,9 +31,9 @@ pub fn id_time(id: &str) -> Result<i64, String> {
             serde_json::to_string(id).expect("a string is JSON")
         ));
     }
-    Ok(id.as_bytes()[..TIME_LENGTH]
-        .iter()
-        .fold(0, |time, &char| time * 32 + i64::from(digit_of(char).unwrap_or(0))))
+    Ok(id.as_bytes()[..TIME_LENGTH].iter().fold(0, |time, &char| {
+        time * 32 + i64::from(digit_of(char).unwrap_or(0))
+    }))
 }
 
 fn encode_time(time: i64) -> String {
@@ -112,7 +112,11 @@ impl IdFactory {
             return Err("id time is past the year 10889".to_string());
         }
         let mut id = encode_time(self.last_time);
-        id.extend(self.last_digits.iter().map(|&d| ALPHABET[d as usize] as char));
+        id.extend(
+            self.last_digits
+                .iter()
+                .map(|&d| ALPHABET[d as usize] as char),
+        );
         self.last_id.clone_from(&id);
         Ok(id)
     }
@@ -164,6 +168,9 @@ mod tests {
         assert!(!is_id("000"));
         assert_eq!(id_time("nope").unwrap_err(), r#"not an id: "nope""#);
         let mut ids = IdFactory::new(|| MAX_TIME + 1);
-        assert_eq!(ids.next(None).unwrap_err(), "id time is past the year 10889");
+        assert_eq!(
+            ids.next(None).unwrap_err(),
+            "id time is past the year 10889"
+        );
     }
 }
