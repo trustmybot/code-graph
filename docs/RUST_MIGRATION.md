@@ -87,6 +87,35 @@ So only one SQLite library ever touches graph.db in a process: the one the addon
 - **Moves to Rust:** the patterns our Python modules resolve, rebuilt on Pyrefly's answers: pytest fixtures, decorators, parametrize and construction.
 - **Ends when:** Python's pooled runtime recall is back to at least 82.5%, today's level with pyright.
 
+#### First part: the pytest fixture module
+
+`rust/tools/src/pytest_fixtures.rs` rebuilds the deleted TypeScript fixture module on Pyrefly's answers. It parses the test files, `conftest.py` files and declared plugins with the tree-sitter Python grammar. For each parameter of a test function or a fixture, it finds the fixture in pytest's lookup order: the class, the module, the `conftest.py` files up the folders, then the plugins (`pytest_plugins` and `pytest11` entry points). It types the fixture by its return annotation, or else by the one class it returns or yields. It then answers the calls on that parameter that Pyrefly left unresolved. The first source is a second Pyrefly run on an overlay that annotates each typed parameter in place. Calls `p.m(...)` still unresolved after that go to the class's method `m` in the graph. A called fixture `p(...)` resolves to the def the fixture returns, or to the fixture function itself for a lambda, as the deleted module's called-fixture rule did. Every fixture edge is a must edge: values of two classes leave the fixture untyped, so a typed fixture's class is certain.
+
+Scored on 2026-12-13 on the 11 runtime keys, each repo built on its own (`withGraph` in tests/benchmark/graph.ts, type-based), with Pyrefly 1.5.3. Index time is the build's wall time. Peak memory is the benchmark process's peak resident memory, which includes Pyrefly's runs.
+
+- **Pooled runtime recall:** 46.1% with Pyrefly alone, 49.8% with the fixture module (18,861 and 20,370 of 40,877 runtime edges).
+- **Pooled must precision:** 96.4% with Pyrefly alone, 96.3% with the fixture module (23,061 of 23,921 and 24,559 of 25,515 judged edges right).
+- **Index time:** 22.4 s with Pyrefly alone, 31.1 s with the fixture module, summed over the 11 repos. The second Pyrefly run costs this time; it runs only when a test file has a typed fixture parameter with an unresolved call.
+- **Peak memory:** 363 MB with Pyrefly alone, 454 MB with the fixture module, both on datasette.
+
+| Repo | Recall, Pyrefly | Recall, + fixtures | Must precision, Pyrefly | Must precision, + fixtures | Index time, Pyrefly | Index time, + fixtures | Peak memory, Pyrefly | Peak memory, + fixtures |
+|---|---|---|---|---|---|---|---|---|
+| flask | 38.1% | 41.7% | 89.3% | 84.2% | 1.4 s | 2.5 s | 227 MB | 231 MB |
+| datasette | 5.1% | 12.5% | 100.0% | 100.0% | 3.7 s | 5.0 s | 363 MB | 454 MB |
+| requests | 81.2% | 81.2% | 99.8% | 99.8% | 1.2 s | 1.3 s | 184 MB | 186 MB |
+| rich | 93.0% | 93.2% | 96.6% | 96.6% | 4.0 s | 5.2 s | 313 MB | 305 MB |
+| httpx | 91.0% | 91.7% | 99.2% | 99.2% | 1.4 s | 2.3 s | 183 MB | 200 MB |
+| attrs | 84.4% | 84.4% | 99.8% | 99.8% | 1.3 s | 2.3 s | 190 MB | 209 MB |
+| click | 74.9% | 83.4% | 99.4% | 99.5% | 1.6 s | 2.7 s | 215 MB | 252 MB |
+| marshmallow | 11.9% | 11.9% | 98.6% | 98.6% | 1.2 s | 2.2 s | 192 MB | 204 MB |
+| pluggy | 85.7% | 85.7% | 100.0% | 100.0% | 1.0 s | 1.1 s | 159 MB | 165 MB |
+| sanic | 23.4% | 28.7% | 97.9% | 98.3% | 3.9 s | 5.1 s | 300 MB | 353 MB |
+| starlette | 64.2% | 64.2% | 88.5% | 88.5% | 1.5 s | 1.6 s | 205 MB | 230 MB |
+
+The gates in `tests/unit/native/python-tools.test.ts` and `tests/unit/native/build-types.test.ts` now require 49.8% recall and 96.2% must precision.
+
+Flask's must precision drops from 89.3% to 84.2%. Most of its new contradicted edges are calls such as `app.register_blueprint` and `app.add_url_rule`, on methods Flask decorates with `@setupmethod`. That decorator returns its own `wrapper_func`, so the runtime likely records the wrapper as the callee, not the method the edge names. This explanation is not checked against the runtime key.
+
 ## The workspace today
 
 The Cargo workspace in `rust/` holds these crates. `bun run build:native` builds the addon and the binary, and `bun run test:rust` runs the crates' own tests.

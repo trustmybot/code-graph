@@ -287,9 +287,9 @@ const RUNTIME_REPOS: readonly PinnedRepo[] = [
   pinned("starlette", "https://github.com/Kludex/starlette.git", "8aa828ceaff764a2e57932fb42fdf105a47c4c83"),
 ];
 
-/** The floor of the gate, docs/RUST_MIGRATION.md "Step 3": Pyrefly's own call graph, scored on 2026-12-12. Measured by hand on 2026-12-12 with this adapter: 46.1% recall, 96.4% must precision. */
-const RECALL_FLOOR = 0.427;
-const MUST_PRECISION_FLOOR = 0.951;
+/** The floor of the gate, docs/RUST_MIGRATION.md "Step 5": Pyrefly with the pytest fixture module, measured on 2026-12-13 and rounded down to 0.1% (49.83% recall, 96.25% must precision; Pyrefly alone was 46.1% and 96.4%). */
+const RECALL_FLOOR = 0.498;
+const MUST_PRECISION_FLOOR = 0.962;
 
 const PYTHON_FILES: ReadonlySet<SourceLanguage> = new Set(["python"]);
 
