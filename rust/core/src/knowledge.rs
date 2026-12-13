@@ -123,3 +123,124 @@ pub fn anchors_of(markdown: String) -> Vec<String> {
 pub fn slugify(heading: String) -> String {
     knowledge::slugify(&heading)
 }
+
+// The writes and reads of the planner's knowledge tools (docs/RUST_MIGRATION.md, "Step 4: the rest,
+// and the switch"): each takes the actor and its input as JSON text, as JavaScript's JSON.stringify
+// writes them, runs in one transaction, and answers JSON text its wrapper in src/native parses.
+
+/// Runs `work` on the graph at `db_file` in one immediate transaction, committed when it succeeds,
+/// and answers its value as JSON text.
+fn json_in_transaction<T: serde::Serialize>(
+    db_file: &str,
+    work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+) -> Result<String> {
+    let mut db = open(db_file)?;
+    let transaction = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(failure)?;
+    let answer = work(&transaction).map_err(failure)?;
+    transaction.commit().map_err(failure)?;
+    serde_json::to_string(&answer).map_err(failure)
+}
+
+fn input_of<T: serde::de::DeserializeOwned>(input: &str, shape: &str) -> Result<T> {
+    serde_json::from_str(input).map_err(|error| {
+        Error::new(
+            Status::InvalidArg,
+            format!("input must be JSON of {shape}: {error}"),
+        )
+    })
+}
+
+/// `upsertArea(db, actor, input, commit)` on the graph at `db_file`, as JSON text.
+#[napi(js_name = "upsertArea")]
+pub fn upsert_area(
+    db_file: String,
+    actor: String,
+    input: String,
+    commit: String,
+) -> Result<String> {
+    let input: knowledge::writes::AreaInput = input_of(
+        &input,
+        "{ name, purpose, include, exclude, parent?, placements? }",
+    )?;
+    json_in_transaction(&db_file, |db| {
+        knowledge::writes::upsert_area(db, &actor, &input, &commit)
+    })
+}
+
+/// `removeArea(db, name)` on the graph at `db_file`, as JSON text.
+#[napi(js_name = "removeArea")]
+pub fn remove_area(db_file: String, name: String) -> Result<String> {
+    json_in_transaction(&db_file, |db| knowledge::writes::remove_area(db, &name))
+}
+
+/// `[...areasOf(db, paths)]` on the graph at `db_file`: each path and its areas, as JSON text.
+#[napi(js_name = "areasOf")]
+pub fn areas_of(db_file: String, paths: Vec<String>) -> Result<String> {
+    let answer = knowledge::writes::areas_of(&open(&db_file)?, &paths).map_err(failure)?;
+    serde_json::to_string(&answer).map_err(failure)
+}
+
+/// `mainAreasOfPaths(db, paths)` on the graph at `db_file`.
+#[napi(js_name = "mainAreasOfPaths")]
+pub fn main_areas_of_paths(db_file: String, paths: Vec<String>) -> Result<Vec<String>> {
+    knowledge::writes::main_areas_of_paths(&open(&db_file)?, &paths).map_err(failure)
+}
+
+/// `areaFlags(db, layer)` on the graph at `db_file`, as JSON text.
+#[napi(js_name = "areaFlags")]
+pub fn area_flags(db_file: String, layer: String) -> Result<String> {
+    let flags = knowledge::writes::area_flags(&open(&db_file)?, &layer).map_err(failure)?;
+    serde_json::to_string(&flags).map_err(failure)
+}
+
+/// `listDatabases(db)` on the graph at `db_file`, as JSON text.
+#[napi(js_name = "listDatabases")]
+pub fn list_databases(db_file: String) -> Result<String> {
+    let all = knowledge::databases::list_databases(&open(&db_file)?).map_err(failure)?;
+    serde_json::to_string(&all).map_err(failure)
+}
+
+/// `getDatabase(db, idOrName)` on the graph at `db_file`, as JSON text: `null` for none.
+#[napi(js_name = "getDatabase")]
+pub fn get_database(db_file: String, id_or_name: String) -> Result<String> {
+    let one = knowledge::databases::get_database(&open(&db_file)?, &id_or_name).map_err(failure)?;
+    serde_json::to_string(&one).map_err(failure)
+}
+
+/// `upsertDatabase(db, actor, input)` on the graph at `db_file`, as JSON text.
+#[napi(js_name = "upsertDatabase")]
+pub fn upsert_database(db_file: String, actor: String, input: String) -> Result<String> {
+    let input: knowledge::databases::DatabaseInput =
+        input_of(&input, "{ name, purpose, include, exclude? }")?;
+    json_in_transaction(&db_file, |db| {
+        knowledge::databases::upsert_database(db, &actor, &input)
+    })
+}
+
+/// `removeDatabase(db, name)` on the graph at `db_file`, as JSON text.
+#[napi(js_name = "removeDatabase")]
+pub fn remove_database(db_file: String, name: String) -> Result<String> {
+    json_in_transaction(&db_file, |db| {
+        knowledge::databases::remove_database(db, &name)
+    })
+}
+
+/// `parseAnchor(text)` of src/knowledge/concepts.ts, as JSON text of `{ path, qualifiedName }`.
+#[napi(js_name = "parseAnchor")]
+pub fn parse_anchor(text: String) -> Result<String> {
+    let (path, qualified_name) = knowledge::parse_anchor(&text);
+    serde_json::to_string(&serde_json::json!({ "path": path, "qualifiedName": qualified_name }))
+        .map_err(failure)
+}
+
+/// `proseLines(markdown)` of src/knowledge/markdown-headings.ts, as JSON text of `[{ text, line }]`.
+#[napi(js_name = "proseLines")]
+pub fn prose_lines(markdown: String) -> Result<String> {
+    let lines: Vec<serde_json::Value> = knowledge::prose_lines(&markdown)
+        .into_iter()
+        .map(|(text, line)| serde_json::json!({ "text": text, "line": line }))
+        .collect();
+    serde_json::to_string(&lines).map_err(failure)
+}

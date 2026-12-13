@@ -61,6 +61,11 @@ impl Area {
         &self.name
     }
 
+    /// The name of the area it is nested in, none for a top-level one.
+    pub fn parent(&self) -> Option<&str> {
+        self.parent.as_deref()
+    }
+
     /// Whether it has a pattern to include files by.
     pub fn includes_any(&self) -> bool {
         !self.include.is_empty()

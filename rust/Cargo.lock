@@ -201,6 +201,7 @@ dependencies = [
  "code-graph-read",
  "regex",
  "rusqlite",
+ "serde",
  "serde_json",
 ]
 

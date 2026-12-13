@@ -6,7 +6,9 @@
 pub mod areas;
 mod clock;
 pub mod concepts;
+pub mod databases;
 pub mod markdown;
+pub mod writes;
 
 pub use areas::{ensure_tests_area, recheck_areas, test_files_of};
 pub use concepts::{parse_anchor, recheck_concepts};

@@ -381,3 +381,81 @@ type SqlAddon = { extractSql(path: string, text: string): string };
 export function extractSqlNative(path: string, text: string): import("../languages/contract.ts").Extraction {
   return JSON.parse((loadAddon() as NativeAddon & SqlAddon).extractSql(path, text));
 }
+
+// The knowledge writes and reads of the planner's tools (docs/RUST_MIGRATION.md, "Step 4: the rest,
+// and the switch"): the addon takes the actor and input as JSON text and answers JSON text, so each
+// wrapper stringifies and parses, and a write runs in one transaction on graph.db at `dbFile`.
+type KnowledgeWritesAddon = {
+  upsertArea(dbFile: string, actor: string, input: string, commit: string): string;
+  removeArea(dbFile: string, name: string): string;
+  areasOf(dbFile: string, paths: string[]): string;
+  mainAreasOfPaths(dbFile: string, paths: string[]): string[];
+  areaFlags(dbFile: string, layer: string): string;
+  listDatabases(dbFile: string): string;
+  getDatabase(dbFile: string, idOrName: string): string;
+  upsertDatabase(dbFile: string, actor: string, input: string): string;
+  removeDatabase(dbFile: string, name: string): string;
+  parseAnchor(text: string): string;
+  proseLines(markdown: string): string;
+};
+
+type Knowledge = typeof import("../knowledge/index.ts");
+
+function knowledgeWritesAddon(): KnowledgeWritesAddon {
+  return loadAddon() as NativeAddon & KnowledgeWritesAddon;
+}
+
+/** Writes an area on graph.db at `dbFile`, replacing the one of the same name and its placements: the Rust twin of upsertArea. */
+export function upsertAreaNative(dbFile: string, actor: import("../actor.ts").Actor, input: Parameters<Knowledge["upsertArea"]>[2], commit: string): ReturnType<Knowledge["upsertArea"]> {
+  return JSON.parse(knowledgeWritesAddon().upsertArea(dbFile, JSON.stringify(actor), JSON.stringify(input), commit));
+}
+
+/** Removes an area of graph.db at `dbFile` by id or name: the Rust twin of removeArea. */
+export function removeAreaNative(dbFile: string, name: string): ReturnType<Knowledge["removeArea"]> {
+  return JSON.parse(knowledgeWritesAddon().removeArea(dbFile, name));
+}
+
+/** The areas of each path of graph.db at `dbFile`, its main area first: the Rust twin of areasOf. */
+export function areasOfNative(dbFile: string, paths: readonly string[]): Map<string, string[]> {
+  return new Map(JSON.parse(knowledgeWritesAddon().areasOf(dbFile, [...paths])) as [string, string[]][]);
+}
+
+/** The main area of each base-layer file at or under the paths, each once: the Rust twin of mainAreasOfPaths. */
+export function mainAreasOfPathsNative(dbFile: string, paths: readonly string[]): string[] {
+  return knowledgeWritesAddon().mainAreasOfPaths(dbFile, [...paths]);
+}
+
+/** How many files of `layer` are in no area, and the areas broken or for review: the Rust twin of areaFlags. */
+export function areaFlagsNative(dbFile: string, layer: string): ReturnType<Knowledge["areaFlags"]> {
+  return JSON.parse(knowledgeWritesAddon().areaFlags(dbFile, layer));
+}
+
+/** The named databases of graph.db at `dbFile`, by name: the Rust twin of listDatabases. */
+export function listDatabasesNative(dbFile: string): ReturnType<Knowledge["listDatabases"]> {
+  return JSON.parse(knowledgeWritesAddon().listDatabases(dbFile));
+}
+
+/** The named database of graph.db at `dbFile` whose id or name is `idOrName`, or null: the Rust twin of getDatabase. */
+export function getDatabaseNative(dbFile: string, idOrName: string): ReturnType<Knowledge["getDatabase"]> {
+  return JSON.parse(knowledgeWritesAddon().getDatabase(dbFile, idOrName));
+}
+
+/** Writes a named database on graph.db at `dbFile`, replacing the one of the same name: the Rust twin of upsertDatabase. */
+export function upsertDatabaseNative(dbFile: string, actor: import("../actor.ts").Actor, input: Parameters<Knowledge["upsertDatabase"]>[2]): ReturnType<Knowledge["upsertDatabase"]> {
+  return JSON.parse(knowledgeWritesAddon().upsertDatabase(dbFile, JSON.stringify(actor), JSON.stringify(input)));
+}
+
+/** Removes a named database of graph.db at `dbFile` by name or id: the Rust twin of removeDatabase. */
+export function removeDatabaseNative(dbFile: string, name: string): ReturnType<Knowledge["removeDatabase"]> {
+  return JSON.parse(knowledgeWritesAddon().removeDatabase(dbFile, name));
+}
+
+/** `path` or `path#QualifiedName`, both trimmed: the Rust twin of parseAnchor. */
+export function parseAnchorNative(text: string): ReturnType<Knowledge["parseAnchor"]> {
+  return JSON.parse(knowledgeWritesAddon().parseAnchor(text));
+}
+
+/** The lines of markdown outside fenced code blocks, with their 1-based numbers: the Rust twin of proseLines. */
+export function proseLinesNative(markdown: string): ReturnType<Knowledge["proseLines"]> {
+  return JSON.parse(knowledgeWritesAddon().proseLines(markdown));
+}

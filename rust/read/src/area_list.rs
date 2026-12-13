@@ -60,15 +60,37 @@ fn placements_of(db: &Connection, area_id: &str) -> rusqlite::Result<Vec<AreaPla
     .collect()
 }
 
-/// `listAreas`: every area, the built-in one first, then by name.
-fn areas(db: &Connection) -> rusqlite::Result<Vec<AreaAnswer>> {
-    let mut statement = db.prepare(
-        "SELECT a.id, a.name, a.purpose, (SELECT p.name FROM areas p WHERE p.id = a.parent_id),
+/// The columns of an area as `load` reads them.
+const AREA_COLUMNS: &str =
+    "SELECT a.id, a.name, a.purpose, (SELECT p.name FROM areas p WHERE p.id = a.parent_id),
            a.include, a.exclude, a.builtin, a.status, a.status_reason, a.file_count,
            a.written_count, a.checked_sha, a.updated_at
-         FROM areas a ORDER BY a.builtin DESC, a.name",
-    )?;
-    let rows = statement.query_map([], |row| {
+         FROM areas a";
+
+/// `listAreas`: every area, the built-in one first, then by name.
+pub fn area_answers(db: &Connection) -> rusqlite::Result<Vec<AreaAnswer>> {
+    area_rows(
+        db,
+        &format!("{AREA_COLUMNS} ORDER BY a.builtin DESC, a.name"),
+        [],
+    )
+}
+
+/// `getArea`: the area whose id or name is `id_or_name`, or none.
+pub fn area_answer(db: &Connection, id_or_name: &str) -> rusqlite::Result<Option<AreaAnswer>> {
+    let sql = format!("{AREA_COLUMNS} WHERE a.id = ? OR a.name = ?");
+    Ok(area_rows(db, &sql, params![id_or_name, id_or_name])?
+        .into_iter()
+        .next())
+}
+
+fn area_rows(
+    db: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> rusqlite::Result<Vec<AreaAnswer>> {
+    let mut statement = db.prepare(sql)?;
+    let rows = statement.query_map(params, |row| {
         Ok(AreaAnswer {
             id: row.get(0)?,
             name: row.get(1)?,
@@ -114,7 +136,7 @@ fn js_slice_end(len: usize, limit: f64) -> usize {
 }
 
 /// `unplacedFiles`: the files of the layer no area's rule holds and no area places a symbol in.
-fn unplaced(db: &Connection, layer: &str, limit: f64) -> rusqlite::Result<UnplacedFiles> {
+pub fn unplaced(db: &Connection, layer: &str, limit: f64) -> rusqlite::Result<UnplacedFiles> {
     let areas = list_areas(db)?;
     let files = layer_files(db, layer)?;
     let placed: HashSet<String> = db
@@ -137,7 +159,7 @@ fn unplaced(db: &Connection, layer: &str, limit: f64) -> rusqlite::Result<Unplac
 
 /// Every area of the graph, as `listAreas(db)` answers.
 pub fn list_areas_of(graph: &crate::Graph) -> Result<Vec<AreaAnswer>, crate::LookupError> {
-    graph.read(|db| areas(db).map_err(|error| crate::LookupError::read(graph.file(), error)))
+    graph.read(|db| area_answers(db).map_err(|error| crate::LookupError::read(graph.file(), error)))
 }
 
 /// The files of `layer` in no area and how many there are, at most `limit` listed (50 when

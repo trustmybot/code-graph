@@ -56,7 +56,11 @@ pub fn test_files_of(db: &Connection, paths: &[String]) -> rusqlite::Result<Vec<
 }
 
 /// `symbolPresent` on the base layer: whether it holds a symbol of the path and exact qualified name.
-fn symbol_present(db: &Connection, path: &str, qualified_name: &str) -> rusqlite::Result<bool> {
+pub(crate) fn symbol_present(
+    db: &Connection,
+    path: &str,
+    qualified_name: &str,
+) -> rusqlite::Result<bool> {
     if qualified_name.is_empty() {
         return Ok(false);
     }
