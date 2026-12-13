@@ -99,6 +99,45 @@ pub fn stringify(value: &Value) -> String {
     out
 }
 
+/// `JSON.stringify(value, null, indent)`: each item and key on a line of its own, `indent` deeper
+/// than its container; an empty array or object stays `[]` or `{}`.
+pub fn stringify_indented(value: &Value, indent: &str) -> String {
+    let mut out = String::new();
+    write_indented(value, indent, "", &mut out);
+    out
+}
+
+fn write_indented(value: &Value, indent: &str, at: &str, out: &mut String) {
+    let inner = format!("{at}{indent}");
+    match value {
+        Value::Array(items) if !items.is_empty() => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                out.push_str(if index > 0 { ",\n" } else { "\n" });
+                out.push_str(&inner);
+                write_indented(item, indent, &inner, out);
+            }
+            out.push('\n');
+            out.push_str(at);
+            out.push(']');
+        }
+        Value::Object(object) if !object.is_empty() => {
+            out.push('{');
+            for (index, (key, child)) in object.iter().enumerate() {
+                out.push_str(if index > 0 { ",\n" } else { "\n" });
+                out.push_str(&inner);
+                write_string(key, out);
+                out.push_str(": ");
+                write_indented(child, indent, &inner, out);
+            }
+            out.push('\n');
+            out.push_str(at);
+            out.push('}');
+        }
+        other => write_json(other, out),
+    }
+}
+
 /// The length of `JSON.stringify(value)` in UTF-16 code units, as JavaScript counts it.
 pub fn stringify_len(value: &Value) -> usize {
     utf16_len(&stringify(value))
@@ -199,7 +238,7 @@ pub fn truthy(value: Option<&Value>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{display, number_text, parse, stringify, truthy};
+    use super::{display, number_text, parse, stringify, stringify_indented, truthy};
     use serde_json::json;
 
     #[test]
@@ -226,6 +265,17 @@ mod tests {
             stringify(&value),
             r#"{"1":2000,"2":{},"b":1,"a":[true,null,"x\"\\\n\u0001😀"]}"#
         );
+    }
+
+    #[test]
+    fn stringify_indented_matches_json_stringify_with_an_indent() {
+        let value = parse(r#"{"a":[1,{"b":null}],"c":{},"d":[],"e":"x"}"#).unwrap();
+        assert_eq!(
+            stringify_indented(&value, "  "),
+            "{\n  \"a\": [\n    1,\n    {\n      \"b\": null\n    }\n  ],\n  \"c\": {},\n  \"d\": [],\n  \"e\": \"x\"\n}"
+        );
+        assert_eq!(stringify_indented(&parse("[]").unwrap(), "  "), "[]");
+        assert_eq!(stringify_indented(&parse("2.0").unwrap(), "  "), "2");
     }
 
     #[test]

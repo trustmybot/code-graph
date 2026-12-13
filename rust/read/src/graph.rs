@@ -23,11 +23,6 @@ pub fn open_read_only(file: &str) -> rusqlite::Result<Connection> {
 
 /// Why the graph at `file` cannot be read by this build, in the words of src/database/db.ts; `None`
 /// when its schema is this build's.
-pub fn schema_refusal(db: &Connection, file: &str) -> rusqlite::Result<Option<String>> {
-    let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    Ok(schema_refusal_of(file, version))
-}
-
 fn schema_refusal_of(file: &str, version: i64) -> Option<String> {
     if version > GRAPH_SCHEMA_VERSION {
         // newerGraphRefusal
@@ -48,6 +43,7 @@ fn schema_refusal_of(file: &str, version: i64) -> Option<String> {
 pub struct Graph {
     file: String,
     db: Connection,
+    version: i64,
     refusal: Option<String>,
 }
 
@@ -55,17 +51,26 @@ impl Graph {
     /// Opens the graph file at `file` for reading only; a missing file is an error, never created.
     pub fn open(file: &str) -> Result<Graph, LookupError> {
         let db = open_read_only(file).map_err(|error| LookupError::read(file, error))?;
-        let refusal = schema_refusal(&db, file).map_err(|error| LookupError::read(file, error))?;
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|error| LookupError::read(file, error))?;
         Ok(Graph {
             file: file.to_string(),
             db,
-            refusal,
+            version,
+            refusal: schema_refusal_of(file, version),
         })
     }
 
     /// The path the graph was opened at, as lookups name it in what they say.
     pub fn file(&self) -> &str {
         &self.file
+    }
+
+    /// The schema the graph file was written in (its `user_version`), for a reader that words its
+    /// own refusal of another schema.
+    pub fn schema_version(&self) -> i64 {
+        self.version
     }
 
     /// The connection with no check of its schema, for the reads that take a graph of any schema.
