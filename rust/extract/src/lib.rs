@@ -24,7 +24,9 @@ mod tree16;
 pub use contract::{ExtractedEdge, ExtractedSymbol, Extraction};
 
 /// The code languages ported so far, as their TypeScript modules name them.
-pub const CODE_LANGUAGES: [&str; 9] = ["bash", "c", "cpp", "go", "java", "perl", "python", "rust", "sql"];
+pub const CODE_LANGUAGES: [&str; 9] = [
+    "bash", "c", "cpp", "go", "java", "perl", "python", "rust", "sql",
+];
 
 /// The extraction of the file at `rel_path` with text `src`, read as the language named `language`:
 /// what `extractFile` in src/extract.ts gives for that language's module. A language not ported yet
