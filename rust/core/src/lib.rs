@@ -9,6 +9,7 @@ pub mod knowledge;
 pub mod resolve;
 pub mod settings;
 pub mod sql;
+pub mod tools;
 
 use code_graph_read::{
     self as read, ErrorKind, Graph, GraphCache, LookupError, answer_cap, area_edges, area_list,

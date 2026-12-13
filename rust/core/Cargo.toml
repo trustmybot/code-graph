@@ -17,6 +17,7 @@ code-graph-knowledge = { path = "../knowledge" }
 code-graph-linguist = { path = "../linguist" }
 code-graph-read = { path = "../read" }
 code-graph-resolve = { path = "../resolve" }
+code-graph-tools = { path = "../tools" }
 napi = { version = "3", default-features = false, features = ["napi4", "serde-json"] }
 napi-derive = "3"
 rusqlite = { version = "0.44", features = ["bundled"] }

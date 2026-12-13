@@ -1,0 +1,357 @@
+//! The shared tool layer and Java's adapter through the addon (docs/RUST_MIGRATION.md, "Step 3: the
+//! build, by type"): code-graph-tools' find order, installs, tools report and javac, for the parity
+//! tests to set beside src/tooling and src/languages/java/tool.ts. Inputs and answers cross as JSON
+//! text. A tool's facts hold functions, so a test names a tool the crate has (`{"tool":"javac"}`)
+//! or describes one: a program whose report is its standard output, trimmed, supported from the
+//! first version number it prints at or above `lowestVersion`; or a library.
+use std::collections::HashMap;
+
+use code_graph_extract::settings::FORMATS;
+use code_graph_tools::{
+    self as tools, Answered, CopyPlaces, Fetched, LanguageTool, LibraryCopy, Opened, ProgramCopy,
+    ToolCall, ToolCopy, ToolInput, ToolNode, ToolOf, ToolRelease, ToolRow,
+    java::{self, JAVAC_TOOL},
+    kit,
+};
+use napi::bindgen_prelude::{Buffer, Error, Result, Status};
+use napi_derive::napi;
+use serde::{Deserialize, Serialize};
+
+fn invalid(what: &str, error: impl std::fmt::Display) -> Error {
+    Error::new(
+        Status::InvalidArg,
+        format!("{what} is not valid JSON of its shape: {error}"),
+    )
+}
+
+fn to_json<T: Serialize>(value: &T) -> String {
+    serde_json::to_string(value).expect("an answer holds only strings, numbers and booleans")
+}
+
+fn parse<'a, T: Deserialize<'a>>(what: &str, text: &'a str) -> Result<T> {
+    serde_json::from_str(text).map_err(|error| invalid(what, error))
+}
+
+/// A tool's facts as a test gives them.
+#[derive(Deserialize)]
+#[serde(untagged, rename_all = "camelCase")]
+enum DescribedCopy {
+    Named {
+        tool: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Program {
+        program: String,
+        what: String,
+        version_args: Vec<String>,
+        #[serde(default)]
+        env: HashMap<String, String>,
+        lowest: String,
+        lowest_version: String,
+        program_installs: bool,
+        #[serde(default)]
+        release: Option<ToolRelease>,
+        #[serde(default)]
+        user_places: Option<Vec<String>>,
+    },
+    Library {
+        library: String,
+        what: String,
+        holds: Vec<String>,
+        release: ToolRelease,
+    },
+}
+
+/// The first version number a report prints, as `\d+(\.\d+)*` finds it.
+fn first_version(report: &str) -> Option<&str> {
+    let start = report.find(|c: char| c.is_ascii_digit())?;
+    let rest = &report[start..];
+    let bytes = rest.as_bytes();
+    let mut end = 0;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_digit()
+            || (bytes[end] == b'.' && bytes.get(end + 1).is_some_and(u8::is_ascii_digit)))
+    {
+        end += 1;
+    }
+    Some(&rest[..end])
+}
+
+/// A tool the crate has, by name, or one made from a test's description.
+enum CopyOf {
+    Javac,
+    Owned(Box<ToolCopy>),
+}
+
+impl CopyOf {
+    fn get(&self) -> &ToolCopy {
+        match self {
+            CopyOf::Javac => JAVAC_TOOL.copy(),
+            CopyOf::Owned(copy) => copy,
+        }
+    }
+}
+
+fn copy_of(text: &str) -> Result<CopyOf> {
+    Ok(match parse::<DescribedCopy>("copy", text)? {
+        DescribedCopy::Named { tool } if tool == JAVAC_TOOL.name() => CopyOf::Javac,
+        DescribedCopy::Named { tool } => {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!("code-graph-tools has no tool named {tool}"),
+            ));
+        }
+        DescribedCopy::Program {
+            program,
+            what,
+            version_args,
+            env,
+            lowest,
+            lowest_version,
+            program_installs,
+            release,
+            user_places,
+        } => CopyOf::Owned(Box::new(ToolCopy::Program(ProgramCopy {
+            program,
+            what,
+            version_args,
+            env: env.into_iter().collect(),
+            report: Box::new(|output| output.stdout.trim().to_string()),
+            lowest,
+            supported: Box::new(move |report| {
+                first_version(report).is_some_and(|version| {
+                    kit::at_least(
+                        &kit::version_numbers(version),
+                        &kit::version_numbers(&lowest_version),
+                    )
+                })
+            }),
+            user_places: user_places.map(|places| {
+                Box::new(move || places.clone()) as Box<dyn Fn() -> Vec<String> + Send + Sync>
+            }),
+            program_installs,
+            release,
+        }))),
+        DescribedCopy::Library {
+            library,
+            what,
+            holds,
+            release,
+        } => CopyOf::Owned(Box::new(ToolCopy::Library(LibraryCopy {
+            library,
+            what,
+            holds,
+            release,
+        }))),
+    })
+}
+
+/// The tools the Rust half has, by language: javac for Java; a settings format waits on no tool;
+/// every other language has none here yet (its adapter is a later task).
+fn ported_tool_of(language: &str) -> ToolOf {
+    if language == "java" {
+        ToolOf::Tool(&*JAVAC_TOOL)
+    } else if FORMATS.contains(&language) {
+        ToolOf::KeysOnly
+    } else {
+        ToolOf::NoTool
+    }
+}
+
+/// The copy the find order finds for the tool, as `findCopy` answers: JSON text of a found copy or
+/// of `{ missing }`.
+#[napi(js_name = "toolsFindCopy")]
+pub fn tools_find_copy(copy: String, places: String) -> Result<String> {
+    let copy = copy_of(&copy)?;
+    let places: CopyPlaces = parse("places", &places)?;
+    Ok(to_json(&tools::find_copy(copy.get(), &places)))
+}
+
+/// Installs the tool as `installTool` does, every download answered with `status` and `body`, or
+/// failing with `error` when given; `platform` is the machine's kind when not this one's. JSON
+/// text of `{ installed }` or `{ failed }`.
+#[napi(js_name = "toolsInstall")]
+pub fn tools_install(
+    copy: String,
+    places: String,
+    platform: Option<String>,
+    status: u32,
+    body: Buffer,
+    error: Option<String>,
+) -> Result<String> {
+    let copy = copy_of(&copy)?;
+    let places: CopyPlaces = parse("places", &places)?;
+    let body: Vec<u8> = body.to_vec();
+    let fetch = |_url: &str| match &error {
+        Some(message) => Fetched::Failed(message.clone()),
+        None => Fetched::Response {
+            status: u16::try_from(status).unwrap_or(u16::MAX),
+            body: body.clone(),
+        },
+    };
+    Ok(to_json(&tools::install_tool(
+        copy.get(),
+        &places,
+        platform.as_deref(),
+        None,
+        &fetch,
+    )))
+}
+
+#[derive(Serialize)]
+struct Missing {
+    offers: Vec<tools::Offer>,
+    notes: Vec<String>,
+}
+
+/// The tools the languages given miss, as `missingTools` answers, each offer without its copy:
+/// JSON text of `{ offers: [{ tool, languages, why }], notes }`.
+#[napi(js_name = "toolsMissing")]
+pub fn tools_missing(languages: Vec<String>, places: String) -> Result<String> {
+    let places: CopyPlaces = parse("places", &places)?;
+    let tool_of = |language: &str| match ported_tool_of(language) {
+        ToolOf::Tool(tool) => Some(tool),
+        _ => None,
+    };
+    let (offers, notes) = tools::missing_tools(&languages, &tool_of, &places);
+    Ok(to_json(&Missing { offers, notes }))
+}
+
+/// Each language's tool and the copy found for it now, as `toolRows` answers: JSON text.
+#[napi(js_name = "toolsRows")]
+pub fn tools_rows(languages: Vec<String>, places: String) -> Result<String> {
+    let places: CopyPlaces = parse("places", &places)?;
+    Ok(to_json(&tools::tool_rows(
+        &languages,
+        &ported_tool_of,
+        &places,
+    )))
+}
+
+/// One row as a line of `<program> tools`, as `toolLine` writes it.
+#[napi(js_name = "toolsLine")]
+pub fn tools_line(row: String) -> Result<String> {
+    let row: ToolRow = parse("row", &row)?;
+    Ok(tools::tool_line(&row))
+}
+
+/// The languages of the indexed base branch of the graph at `db_file`, as `baseLanguages` answers.
+#[napi(js_name = "toolsBaseLanguages")]
+pub fn tools_base_languages(db_file: String) -> Result<Vec<String>> {
+    let db =
+        rusqlite::Connection::open_with_flags(&db_file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| Error::new(Status::GenericFailure, error.to_string()))?;
+    tools::base_languages(&db)
+        .map_err(|error| Error::new(Status::GenericFailure, error.to_string()))
+}
+
+/// The machine's places for `program` from the environment given (JSON text of its variables), as
+/// `machinePlaces` answers: JSON text.
+#[napi(js_name = "toolsMachinePlaces")]
+pub fn tools_machine_places(env: String, program: String) -> Result<String> {
+    let env: HashMap<String, String> = parse("env", &env)?;
+    Ok(to_json(&tools::machine_places(&env, &program)))
+}
+
+/// The tools folder and one tool's folder in a state folder, as `toolsFolder` and `toolFolder` name them.
+#[napi(js_name = "toolsFolders")]
+pub fn tools_folders(state_dir: String, name: String) -> Vec<String> {
+    vec![
+        tools::tools_folder(&state_dir),
+        tools::tool_folder(&state_dir, &name),
+    ]
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Contract {
+    reason_not_stated: &'static str,
+    unresolved_reasons: [&'static str; 7],
+    tools_folder: &'static str,
+    tool_paths_file: &'static str,
+    platforms: [&'static str; 6],
+    machine_kind: String,
+}
+
+/// The contract's names: REASON_NOT_STATED, UNRESOLVED_REASONS, TOOLS_FOLDER, TOOL_PATHS_FILE,
+/// PLATFORMS and this machine's kind, as JSON text.
+#[napi(js_name = "toolsContract")]
+pub fn tools_contract() -> String {
+    to_json(&Contract {
+        reason_not_stated: tools::REASON_NOT_STATED,
+        unresolved_reasons: tools::UNRESOLVED_REASONS,
+        tools_folder: tools::TOOLS_FOLDER,
+        tool_paths_file: tools::copy::TOOL_PATHS_FILE,
+        platforms: tools::install::PLATFORMS,
+        machine_kind: tools::machine_kind(),
+    })
+}
+
+/// How many may edges a call has, as `mayCandidates` counts them, from JSON text of its groups.
+#[napi(js_name = "toolsMayCandidates")]
+pub fn tools_may_candidates(may: String) -> Result<u32> {
+    let may: Vec<tools::MayEdgeGroup> = parse("may", &may)?;
+    Ok(tools::may_candidates(&may) as u32)
+}
+
+/// Whether a `java -version` report is a JDK code-graph supports, as `supportedJdk` answers.
+#[napi(js_name = "javaSupported")]
+pub fn java_supported(report: String) -> bool {
+    java::supported_jdk(&report)
+}
+
+/// What javac's adapter is given: the repo's files and the graph's nodes and calls.
+#[derive(Deserialize)]
+struct JavaInput {
+    files: Vec<(String, String)>,
+    #[serde(default)]
+    configs: Vec<(String, String)>,
+    nodes: Vec<ToolNode>,
+    calls: Vec<ToolCall>,
+}
+
+/// javac's answers for the calls, opened with the `java` at `program` and run as the build runs it:
+/// JSON text of the answers, in order. A failure is thrown with the TypeScript error's message.
+#[napi(js_name = "javaAnswer")]
+pub fn java_answer(input: String, program: String) -> Result<String> {
+    let input: JavaInput = parse("input", &input)?;
+    let found = tools::FoundCopy {
+        whose: "user".to_string(),
+        path: program,
+        version: String::new(),
+        note: None,
+    };
+    let places = CopyPlaces::default();
+    let Opened::Tool(opened) = JAVAC_TOOL.open(std::path::Path::new("."), &found, &places) else {
+        return Err(Error::new(Status::GenericFailure, "javac did not open"));
+    };
+    let read = |_: &str| None;
+    let tool_input = ToolInput {
+        files: input.files,
+        configs: input.configs,
+        read: &read,
+        nodes: input.nodes,
+        calls: input.calls,
+        fields: None,
+        accesses: None,
+    };
+    match opened
+        .answer(&tool_input, &mut tools::contract::NoSink)
+        .map_err(|message| Error::new(Status::GenericFailure, message))?
+    {
+        Answered::Answers(answers) => Ok(to_json(&answers)),
+        Answered::Unavailable(why) => Ok(to_json(&serde_json::json!({ "unavailable": why }))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_version;
+
+    #[test]
+    fn the_first_version_a_report_prints() {
+        assert_eq!(first_version("widget 2.5"), Some("2.5"));
+        assert_eq!(first_version("widget 3.1. built"), Some("3.1"));
+        assert_eq!(first_version("none"), None);
+    }
+}

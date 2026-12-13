@@ -107,6 +107,7 @@ dependencies = [
  "code-graph-linguist",
  "code-graph-read",
  "code-graph-resolve",
+ "code-graph-tools",
  "napi",
  "napi-build",
  "napi-derive",
