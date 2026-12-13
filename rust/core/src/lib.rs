@@ -100,7 +100,7 @@ pub fn language_counts(
     with_graph(&db, |graph| read::language_counts(graph, &layer))
 }
 
-/// What the layer of the graph at `db_file` holds, as `statsOf` answers it. A layer the graph lacks
+/// What the layer of the graph `db` holds, as `statsOf` answers it. A layer the graph lacks
 /// and a graph of another schema are refused in the TypeScript read's words.
 #[napi]
 pub fn stats(db: crate::handle::GraphRef, layer: String) -> Result<Js<read::Stats>> {
@@ -123,7 +123,7 @@ impl From<AreaOptions> for read::AreaOptions {
     }
 }
 
-/// Where `query` lives in `layer` of the graph at `db_file`, as `find(db, layer, query, k, filter)`
+/// Where `query` lives in `layer` of the graph `db`, as `find(db, layer, query, k, filter)`
 /// answers it with the filter of `areas`; `k` (10 when absent) is clamped to 1 through 50 and must
 /// be a whole number.
 #[napi]
@@ -282,7 +282,7 @@ pub fn call_paths(
     })
 }
 
-/// Every area of the graph at `db_file`, as `listAreas(db)` answers.
+/// Every area of the graph `db`, as `listAreas(db)` answers.
 #[napi(js_name = "listAreas")]
 pub fn list_areas(db: crate::handle::GraphRef) -> Result<Js<Vec<read::AreaAnswer>>> {
     with_graph(&db, area_list::list_areas_of)
@@ -299,7 +299,7 @@ pub fn unplaced_files(
     with_graph(&db, |graph| area_list::unplaced_files(graph, &layer, limit))
 }
 
-/// Every concept of the graph at `db_file`, or those whose name or body holds each word of `query`,
+/// Every concept of the graph `db`, or those whose name or body holds each word of `query`,
 /// as `listConcepts(db, query)` answers.
 #[napi(js_name = "listConcepts")]
 pub fn list_concepts(
@@ -311,7 +311,7 @@ pub fn list_concepts(
     })
 }
 
-/// The concept of the graph at `db_file` whose id or name is `id_or_name`, or null, as
+/// The concept of the graph `db` whose id or name is `id_or_name`, or null, as
 /// `getConcept(db, idOrName)` answers.
 #[napi(js_name = "getConcept")]
 pub fn get_concept(
@@ -333,7 +333,7 @@ pub struct DuplicatesOptions {
     pub offset: Option<f64>,
 }
 
-/// Groups of named symbols in `layer` of the graph at `db_file` that look like copies, as
+/// Groups of named symbols in `layer` of the graph `db` that look like copies, as
 /// `duplicates(db, layer, options)` answers them; an unknown kind or area is refused in the words of
 /// `UnknownKindError` and `UnknownAreaError`.
 #[napi(js_name = "duplicates")]
@@ -368,7 +368,7 @@ pub struct AreaEdgesOptions {
     pub offset: Option<f64>,
 }
 
-/// The resolved calls and imports of `layer` of the graph at `db_file` from one area into another,
+/// The resolved calls and imports of `layer` of the graph `db` from one area into another,
 /// as `areaEdges(db, layer, options)` answers them; an unknown area and a limit or offset out of
 /// range are refused in the words of `UnknownAreaError` and the TypeScript `RangeError`.
 #[napi(js_name = "areaEdges")]
@@ -403,7 +403,7 @@ pub struct UnresolvedOptions {
     pub offset: Option<f64>,
 }
 
-/// The unresolved calls of `layer` of the graph at `db_file`, as `unresolvedCalls(db, layer,
+/// The unresolved calls of `layer` of the graph `db`, as `unresolvedCalls(db, layer,
 /// options)` answers them; an unknown reason and an unknown area are refused in the TypeScript's words.
 #[napi(js_name = "unresolvedCalls")]
 pub fn unresolved_calls_of(
@@ -438,7 +438,7 @@ pub struct DeadCodeOptions {
     pub offset: Option<f64>,
 }
 
-/// The dead code of `layer` of the graph at `db_file`, as code_graph_dead answers it from
+/// The dead code of `layer` of the graph `db`, as code_graph_dead answers it from
 /// `deadCode(db, layer, { category, kind, filter, limit, offset })` with the filter of `area` and
 /// `skip`; an unknown area and a layer built by an older extractor are refused in the TypeScript's words.
 #[napi(js_name = "deadCode")]

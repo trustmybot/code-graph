@@ -60,7 +60,7 @@ fn lazy_commit_reader(
     }
 }
 
-/// `recheckAreas(db, commit, program)` on the graph at `db_file`.
+/// `recheckAreas(db, commit, program)` on the graph `db`.
 #[napi(js_name = "recheckAreas")]
 pub fn recheck_areas(db: GraphRef, commit: String, program: Option<String>) -> Result<()> {
     in_transaction(&db, |db| {
@@ -68,7 +68,7 @@ pub fn recheck_areas(db: GraphRef, commit: String, program: Option<String>) -> R
     })
 }
 
-/// `recheckConcepts(db, { repoDir, commit })` on the graph at `db_file`.
+/// `recheckConcepts(db, { repoDir, commit })` on the graph `db`.
 #[napi(js_name = "recheckConcepts")]
 pub fn recheck_concepts(db: GraphRef, repo_dir: String, commit: String) -> Result<()> {
     let mut read = lazy_commit_reader(repo_dir, commit.clone());
@@ -77,7 +77,7 @@ pub fn recheck_concepts(db: GraphRef, repo_dir: String, commit: String) -> Resul
     })
 }
 
-/// `[...testFilesOf(db, paths)]` on the graph at `db_file`.
+/// `[...testFilesOf(db, paths)]` on the graph `db`.
 #[napi(js_name = "testFilesOf")]
 pub fn test_files_of(db: GraphRef, paths: Vec<String>) -> Result<Vec<String>> {
     db.on(open, |db| {
@@ -85,7 +85,7 @@ pub fn test_files_of(db: GraphRef, paths: Vec<String>) -> Result<Vec<String>> {
     })
 }
 
-/// `callsOf(db, layer)` of src/build.ts on the graph at `db_file`, as JSON text.
+/// `callsOf(db, layer)` of src/build.ts on the graph `db`, as JSON text.
 #[napi(js_name = "callsOf")]
 pub fn calls_of(db: GraphRef, layer: String) -> Result<String> {
     let counts = db.on(open, |db| {
@@ -149,7 +149,7 @@ fn input_of<T: serde::de::DeserializeOwned>(input: &str, shape: &str) -> Result<
     })
 }
 
-/// `upsertArea(db, actor, input, commit)` on the graph at `db_file`, as JSON text.
+/// `upsertArea(db, actor, input, commit)` on the graph `db`, as JSON text.
 #[napi(js_name = "upsertArea")]
 pub fn upsert_area(db: GraphRef, actor: String, input: String, commit: String) -> Result<String> {
     let input: knowledge::writes::AreaInput = input_of(
@@ -161,13 +161,13 @@ pub fn upsert_area(db: GraphRef, actor: String, input: String, commit: String) -
     })
 }
 
-/// `removeArea(db, name)` on the graph at `db_file`, as JSON text.
+/// `removeArea(db, name)` on the graph `db`, as JSON text.
 #[napi(js_name = "removeArea")]
 pub fn remove_area(db: GraphRef, name: String) -> Result<String> {
     json_in_transaction(&db, |db| knowledge::writes::remove_area(db, &name))
 }
 
-/// `[...areasOf(db, paths)]` on the graph at `db_file`: each path and its areas, as JSON text.
+/// `[...areasOf(db, paths)]` on the graph `db`: each path and its areas, as JSON text.
 #[napi(js_name = "areasOf")]
 pub fn areas_of(db: GraphRef, paths: Vec<String>) -> Result<String> {
     let answer = db.on(open, |db| {
@@ -176,7 +176,7 @@ pub fn areas_of(db: GraphRef, paths: Vec<String>) -> Result<String> {
     serde_json::to_string(&answer).map_err(failure)
 }
 
-/// `mainAreasOfPaths(db, paths)` on the graph at `db_file`.
+/// `mainAreasOfPaths(db, paths)` on the graph `db`.
 #[napi(js_name = "mainAreasOfPaths")]
 pub fn main_areas_of_paths(db: GraphRef, paths: Vec<String>) -> Result<Vec<String>> {
     db.on(open, |db| {
@@ -184,7 +184,7 @@ pub fn main_areas_of_paths(db: GraphRef, paths: Vec<String>) -> Result<Vec<Strin
     })
 }
 
-/// `areaFlags(db, layer)` on the graph at `db_file`, as JSON text.
+/// `areaFlags(db, layer)` on the graph `db`, as JSON text.
 #[napi(js_name = "areaFlags")]
 pub fn area_flags(db: GraphRef, layer: String) -> Result<String> {
     let flags = db.on(open, |db| {
@@ -193,7 +193,7 @@ pub fn area_flags(db: GraphRef, layer: String) -> Result<String> {
     serde_json::to_string(&flags).map_err(failure)
 }
 
-/// `listDatabases(db)` on the graph at `db_file`, as JSON text.
+/// `listDatabases(db)` on the graph `db`, as JSON text.
 #[napi(js_name = "listDatabases")]
 pub fn list_databases(db: GraphRef) -> Result<String> {
     let all = db.on(open, |db| {
@@ -202,7 +202,7 @@ pub fn list_databases(db: GraphRef) -> Result<String> {
     serde_json::to_string(&all).map_err(failure)
 }
 
-/// `getDatabase(db, idOrName)` on the graph at `db_file`, as JSON text: `null` for none.
+/// `getDatabase(db, idOrName)` on the graph `db`, as JSON text: `null` for none.
 #[napi(js_name = "getDatabase")]
 pub fn get_database(db: GraphRef, id_or_name: String) -> Result<String> {
     let one = db.on(open, |db| {
@@ -211,7 +211,7 @@ pub fn get_database(db: GraphRef, id_or_name: String) -> Result<String> {
     serde_json::to_string(&one).map_err(failure)
 }
 
-/// `upsertDatabase(db, actor, input)` on the graph at `db_file`, as JSON text.
+/// `upsertDatabase(db, actor, input)` on the graph `db`, as JSON text.
 #[napi(js_name = "upsertDatabase")]
 pub fn upsert_database(db: GraphRef, actor: String, input: String) -> Result<String> {
     let input: knowledge::databases::DatabaseInput =
@@ -221,7 +221,7 @@ pub fn upsert_database(db: GraphRef, actor: String, input: String) -> Result<Str
     })
 }
 
-/// `removeDatabase(db, name)` on the graph at `db_file`, as JSON text.
+/// `removeDatabase(db, name)` on the graph `db`, as JSON text.
 #[napi(js_name = "removeDatabase")]
 pub fn remove_database(db: GraphRef, name: String) -> Result<String> {
     json_in_transaction(&db, |db| knowledge::databases::remove_database(db, &name))
@@ -245,7 +245,7 @@ pub fn prose_lines(markdown: String) -> Result<String> {
     serde_json::to_string(&lines).map_err(failure)
 }
 
-/// `upsertConcept(db, actor, input, { repoDir, commit })` on the graph at `db_file`, as JSON text.
+/// `upsertConcept(db, actor, input, { repoDir, commit })` on the graph `db`, as JSON text.
 #[napi(js_name = "upsertConcept")]
 pub fn upsert_concept(
     db: GraphRef,
@@ -294,13 +294,13 @@ fn areas_of_symbols_on(db: &GraphRef, layer: &str, symbols: &str) -> Result<Vec<
     })
 }
 
-/// `areasOfSymbols(db, layer, symbols)` on the graph at `db_file`, the symbols as JSON text.
+/// `areasOfSymbols(db, layer, symbols)` on the graph `db`, the symbols as JSON text.
 #[napi(js_name = "areasOfSymbols")]
 pub fn areas_of_symbols(db: GraphRef, layer: String, symbols: String) -> Result<Vec<Vec<String>>> {
     areas_of_symbols_on(&db, &layer, &symbols)
 }
 
-/// `lanesOfSymbols(db, layer, symbols)` on the graph at `db_file`, the symbols as JSON text.
+/// `lanesOfSymbols(db, layer, symbols)` on the graph `db`, the symbols as JSON text.
 #[napi(js_name = "lanesOfSymbols")]
 pub fn lanes_of_symbols(db: GraphRef, layer: String, symbols: String) -> Result<Vec<String>> {
     Ok(areas_of_symbols_on(&db, &layer, &symbols)?

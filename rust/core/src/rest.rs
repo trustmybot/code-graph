@@ -88,7 +88,7 @@ impl NativeAreaFilter {
     }
 }
 
-/// The filter of `area` (with its nested areas) and `skip` over `layer` of the graph at `db_file`,
+/// The filter of `area` (with its nested areas) and `skip` over `layer` of the graph `db`,
 /// or null when neither is asked: `areaFilter` and `symbolAreaFilter`. An area the graph lacks is
 /// refused in the words of `UnknownAreaError`.
 #[napi(js_name = "areaFilter")]
@@ -125,7 +125,7 @@ pub fn placement_text(path: String, qualified_name: String) -> String {
     format!("{path}#{qualified_name}")
 }
 
-/// `conceptsOn(db, paths)` on the graph at `db_file`, as JSON text.
+/// `conceptsOn(db, paths)` on the graph `db`, as JSON text.
 #[napi(js_name = "conceptsOn")]
 pub fn concepts_on(db: GraphRef, paths: Vec<String>) -> Result<String> {
     db.on(open, |db| {
@@ -133,7 +133,7 @@ pub fn concepts_on(db: GraphRef, paths: Vec<String>) -> Result<String> {
     })
 }
 
-/// `getArea(db, idOrName)` on the graph at `db_file`, as JSON text: the area or null.
+/// `getArea(db, idOrName)` on the graph `db`, as JSON text: the area or null.
 #[napi(js_name = "getArea")]
 pub fn get_area(db: GraphRef, id_or_name: String) -> Result<String> {
     db.on(open, |db| {
@@ -197,7 +197,7 @@ pub fn database_of_path_export(databases: String) -> Result<NativeDatabaseOwner>
 
 // The database diagrams.
 
-/// `databaseDiagram(db, layer, database)` on the graph at `db_file`, as JSON text; a name no
+/// `databaseDiagram(db, layer, database)` on the graph `db`, as JSON text; a name no
 /// database has is refused in the words of `UnknownDatabaseError`.
 #[napi(js_name = "databaseDiagram")]
 pub fn database_diagram_export(
@@ -210,7 +210,7 @@ pub fn database_diagram_export(
     })
 }
 
-/// `databaseOverview(db, layer)` on the graph at `db_file`, as JSON text.
+/// `databaseOverview(db, layer)` on the graph `db`, as JSON text.
 #[napi(js_name = "databaseOverview")]
 pub fn database_overview_export(db: GraphRef, layer: String) -> Result<String> {
     db.on(open, |db| {
