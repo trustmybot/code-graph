@@ -20,3 +20,12 @@ pub fn extract_builtins(language: String) -> Result<String> {
     code_graph_extract::builtins_json(&language)
         .map_err(|message| Error::new(Status::InvalidArg, message))
 }
+
+/// The functions a C or C++ file's macro calls define, from clangd's document symbols, as JSON text
+/// `{ made, untagged }`: the Rust twin of `macroFunctions` in src/languages/c/macro-functions.ts.
+/// `symbols` is clangd's answer as JSON text, `nodes` the parser's nodes in the file as JSON text.
+#[napi(js_name = "extractMacroFunctions")]
+pub fn extract_macro_functions(path: String, symbols: String, nodes: String) -> Result<String> {
+    code_graph_extract::c::macro_functions::macro_functions(&path, &symbols, &nodes)
+        .map_err(|message| Error::new(Status::InvalidArg, message))
+}

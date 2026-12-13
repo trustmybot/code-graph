@@ -1,0 +1,420 @@
+//! `parseFamily` of src/languages/c/family.ts: a C or C++ file parsed, then each span the grammar
+//! cannot read blanked, keeping every line and column, and the file parsed again. The spans are the
+//! macros around a function's head, the dialect's own (C++'s class-head macros), and the
+//! conditionals the grammar cannot place, read with their first group.
+use std::collections::HashSet;
+
+use tree_sitter::{Node, Parser, Tree};
+
+use crate::js::{is_space_unit, is_word};
+use crate::tree16::{self, Source16, children, descendants_of_type, end, named, start};
+
+/// A span of the text to blank: start and end offsets, in UTF-16 code units.
+pub type Blank = (usize, usize);
+
+/// What the rules read of a conditional the grammar cannot place: the spans kept of its first
+/// group, and the macros the groups it drops define (`ConditionalReading`).
+#[derive(Debug, Default)]
+pub struct ConditionalReading {
+    pub kept: Vec<Blank>,
+    pub dropped: HashSet<String>,
+}
+
+/// The containers a function definition at file or namespace level sits in: not a class's body.
+pub const OUTSIDE_CLASSES: &[&str] = &[
+    "translation_unit",
+    "declaration_list",
+    "preproc_if",
+    "preproc_ifdef",
+    "preproc_else",
+    "preproc_elif",
+    "preproc_elifdef",
+    "linkage_specification",
+];
+
+/// The directives that open a conditional, start another group, and close it (C11 6.10.1; C++ [cpp.cond]).
+const OPENING_DIRECTIVES: &[&str] = &["if", "ifdef", "ifndef"];
+const GROUP_DIRECTIVES: &[&str] = &["elif", "elifdef", "elifndef", "else"];
+const CLOSING_DIRECTIVE: &str = "endif";
+
+/// The grammar's nodes for a conditional, and for each group after its first.
+const CONDITIONAL_OPENERS: &[&str] = &["preproc_if", "preproc_ifdef"];
+const CONDITIONAL_ALTERNATIVES: &[&str] = &["preproc_elif", "preproc_elifdef", "preproc_else"];
+
+/// How many times the macros around heads are blanked, each pass finding what the last one's blanks uncovered.
+const MACRO_PASSES: usize = 8;
+
+const NL: u16 = b'\n' as u16;
+const CR: u16 = b'\r' as u16;
+
+/// The parse `parseFamily` gives: the tree, the text it read, and the reading of the conditionals it blanked.
+pub struct Parsed {
+    pub tree: Tree,
+    pub src: Source16,
+    pub reading: ConditionalReading,
+}
+
+/// `parseFamily`: parses the file, blanking each span `find` gives and the macros around a
+/// function's head, and parsing again until none is left (at most `MACRO_PASSES` times); then, the
+/// same way, reading each conditional the grammar cannot place with its first group.
+pub fn parse_family(
+    parser: &mut Parser,
+    text: &str,
+    cpp: bool,
+    find: fn(Node<'_>, &Source16) -> Vec<Blank>,
+) -> Option<Parsed> {
+    let mut src = Source16::new(text);
+    let mut tree = tree16::parse(parser, &src, &[])?;
+    let mut reading = ConditionalReading::default();
+    let mut macro_passes = 0;
+    loop {
+        let root = tree.root_node();
+        let mut blanks = if macro_passes < MACRO_PASSES {
+            let mut found = find(root, &src);
+            found.extend(macros_around_heads(root, &src, cpp));
+            found
+        } else {
+            Vec::new()
+        };
+        if blanks.is_empty() {
+            let (cut, kept, dropped) = conditionals_cut(root, &src.units);
+            blanks = cut;
+            reading.kept.extend(kept);
+            reading.dropped.extend(dropped);
+        } else {
+            macro_passes += 1;
+        }
+        if blanks.is_empty() {
+            break;
+        }
+        for span in blanks {
+            blank(&mut src.units, span);
+        }
+        tree = tree16::parse(parser, &src, &[])?;
+    }
+    Some(Parsed { tree, src, reading })
+}
+
+/// Blanks a span, keeping its line breaks, so every line and column stays where it is.
+fn blank(units: &mut [u16], (from, to): Blank) {
+    let to = to.min(units.len());
+    for unit in units.iter_mut().take(to).skip(from) {
+        if *unit != CR && *unit != NL {
+            *unit = b' ' as u16;
+        }
+    }
+}
+
+/// A node's `(` and its last child, a `)`.
+fn parens(n: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+    let all = children(n);
+    let open = all.iter().find(|c| c.kind() == "(")?;
+    let close = all.last().filter(|c| c.kind() == ")")?;
+    Some((*open, *close))
+}
+
+/// Whether `units` ends with `)` and blanks after it (`/\)\s*$/`).
+fn ends_with_paren(units: &[u16]) -> bool {
+    let trimmed = units.iter().rposition(|&u| !is_space_unit(u));
+    trimmed.is_some_and(|i| units[i] == b')' as u16)
+}
+
+/// A node's type, or `''` for none.
+pub fn kind_of<'t>(n: Option<Node<'t>>) -> &'t str {
+    n.map_or("", |n| n.kind())
+}
+
+/// `macrosAroundHeads`: the macro calls around a function's head the grammar cannot read, and C++'s
+/// annotation macros between a declarator and a body.
+fn macros_around_heads(root: Node<'_>, src: &Source16, cpp: bool) -> Vec<Blank> {
+    let mut blanks = Vec::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        let outside = OUTSIDE_CLASSES.contains(&kind_of(n.parent()));
+        if !cpp
+            && n.kind() == "macro_type_specifier"
+            && kind_of(n.next_named_sibling()) == "compound_statement"
+            && outside
+            && let (Some(name), Some((open, close))) = (n.child_by_field_name("name"), parens(n))
+            && ends_with_paren(src.slice(start(n), start(close)))
+        {
+            blanks.push((start(name), end(open)));
+            blanks.push((start(close), end(close)));
+        }
+        if cpp && n.kind() == "function_definition" && n.child_by_field_name("type").is_none() {
+            let declarator = n.child_by_field_name("declarator");
+            let name = declarator
+                .filter(|d| d.kind() == "function_declarator")
+                .and_then(|d| d.child_by_field_name("declarator"));
+            if outside {
+                let params = declarator.and_then(|d| d.child_by_field_name("parameters"));
+                let only = params.map(named).unwrap_or_default();
+                if kind_of(name) == "identifier"
+                    && let Some((open, close)) = params.and_then(parens)
+                    && only.len() == 1
+                    && only[0].kind() == "parameter_declaration"
+                    && !descendants_of_type(only[0], &["function_declarator"]).is_empty()
+                {
+                    let name = name.expect("checked above");
+                    blanks.push((start(name), end(open)));
+                    blanks.push((start(close), end(close)));
+                }
+            }
+            // `int f(int a) M(x) { … }`: a word after a declarator and before a body, as an
+            // annotation macro writes it; a declaration ends with `;` ([dcl.dcl]), so `M(x)` is blanked.
+            let before = n.prev_sibling();
+            let last = before.and_then(|b| b.child(b.child_count().saturating_sub(1) as u32));
+            if let Some(declarator) = declarator
+                && matches!(kind_of(name), "identifier" | "field_identifier")
+                && matches!(kind_of(before), "declaration" | "field_declaration")
+                && last.is_some_and(|e| e.kind() == ";" && e.is_missing())
+                && kind_of(before.and_then(|b| b.child_by_field_name("declarator")))
+                    == "function_declarator"
+            {
+                blanks.push((start(declarator), end(declarator)));
+            }
+        }
+        stack.extend(named(n).into_iter().rev());
+    }
+    blanks
+}
+
+/// One directive line: the word after its `#`, where the `#` is, where its line starts, and where
+/// it ends, with the lines a backslash continues it onto.
+struct Directive {
+    word: String,
+    hash: usize,
+    start: usize,
+    end: usize,
+}
+
+/// `conditionalsOf`: the conditionals of a file from its text, each directive from the one that
+/// opens it to its `#endif`; one the text does not close is left out.
+fn conditionals_of(text: &[u16]) -> Vec<Vec<Directive>> {
+    let mut out: Vec<Vec<Directive>> = Vec::new();
+    let mut open: Vec<Vec<Directive>> = Vec::new();
+    let mut i = 0;
+    let mut line_start = true;
+    let is = |at: usize, c: u8| text.get(at) == Some(&u16::from(c));
+    while i < text.len() {
+        let ch = text[i];
+        if ch == NL {
+            line_start = true;
+            i += 1;
+            continue;
+        }
+        if [b' ', b'\t', b'\r', 0x0C, 0x0B].iter().any(|&c| ch == u16::from(c)) {
+            i += 1;
+            continue;
+        }
+        if ch == u16::from(b'/') && is(i + 1, b'*') {
+            i = index_of(text, &[u16::from(b'*'), u16::from(b'/')], i + 2).map_or(text.len(), |c| c + 2);
+            continue;
+        }
+        if ch == u16::from(b'/') && is(i + 1, b'/') {
+            i = end_of_logical_line(text, i);
+            continue;
+        }
+        if ch == u16::from(b'#') && line_start {
+            let line = if i == 0 { None } else { text[..i].iter().rposition(|&u| u == NL) };
+            let start = line.map_or(0, |p| p + 1);
+            let end = end_of_logical_line(text, i);
+            let d = Directive {
+                word: directive_word(&text[i..end]),
+                hash: i,
+                start,
+                end,
+            };
+            if OPENING_DIRECTIVES.contains(&d.word.as_str()) {
+                open.push(vec![d]);
+            } else if GROUP_DIRECTIVES.contains(&d.word.as_str()) {
+                if let Some(c) = open.last_mut() {
+                    c.push(d);
+                }
+            } else if d.word == CLOSING_DIRECTIVE
+                && let Some(mut c) = open.pop()
+            {
+                c.push(d);
+                out.push(c);
+            }
+            i = end;
+            continue;
+        }
+        line_start = false;
+        if ch == u16::from(b'"') || ch == u16::from(b'\'') {
+            // A literal ends at its unescaped quote, and never past its line.
+            let mut j = i + 1;
+            while j < text.len() && text[j] != ch && text[j] != NL {
+                j += if text[j] == u16::from(b'\\') { 2 } else { 1 };
+            }
+            i = j + 1;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `/^#\s*([A-Za-z_]+)/`'s word, or `''`.
+fn directive_word(line: &[u16]) -> String {
+    let rest = &line[1..];
+    let lead = rest.iter().take_while(|&&u| is_space_unit(u)).count();
+    let word: Vec<u16> = rest[lead..]
+        .iter()
+        .copied()
+        .take_while(|&u| u < 128 && (u8::try_from(u).is_ok_and(|b| b.is_ascii_alphabetic() || b == b'_')))
+        .collect();
+    String::from_utf16_lossy(&word)
+}
+
+/// `text.indexOf(needle, from)`.
+fn index_of(text: &[u16], needle: &[u16], from: usize) -> Option<usize> {
+    if from > text.len() {
+        return None;
+    }
+    text[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|p| p + from)
+}
+
+/// `endOfLogicalLine`: before the newline after `i` that no backslash escapes.
+fn end_of_logical_line(text: &[u16], i: usize) -> usize {
+    let mut at = i;
+    loop {
+        let Some(nl) = index_of(text, &[NL], at) else {
+            return text.len();
+        };
+        let line = &text[at..nl];
+        let line = line.strip_suffix(&[CR]).unwrap_or(line);
+        if line.last() != Some(&u16::from(b'\\')) {
+            return nl;
+        }
+        at = nl + 1;
+    }
+}
+
+/// `readAsWritten`: whether the grammar read the conditional as the text writes it.
+fn read_as_written(root: Node<'_>, c: &[Directive]) -> bool {
+    let first = &c[0];
+    let last = &c[c.len() - 1];
+    let mut node = root.descendant_for_byte_range(first.hash * 2, first.hash * 2);
+    while let Some(n) = node {
+        if CONDITIONAL_OPENERS.contains(&n.kind()) && start(n) == first.hash {
+            break;
+        }
+        node = n.parent();
+    }
+    let Some(node) = node else {
+        return false;
+    };
+    let mut groups: Vec<usize> = Vec::new();
+    let mut n = Some(node);
+    while let Some(at) = n {
+        let next = children(at)
+            .into_iter()
+            .find(|ch| CONDITIONAL_ALTERNATIVES.contains(&ch.kind()));
+        if let Some(next) = next {
+            groups.push(start(next));
+        }
+        n = next;
+    }
+    let middle: Vec<usize> = c[1..c.len() - 1].iter().map(|d| d.hash).collect();
+    let endif = children(node).into_iter().find(|ch| ch.kind() == "#endif");
+    endif.is_some_and(|e| start(e) == last.hash) && groups == middle
+}
+
+/// `conditionalsCut`: the conditionals the grammar cannot place, innermost first, each read with its
+/// first group: the spans to blank, the spans kept, and the macros the dropped groups define.
+fn conditionals_cut(root: Node<'_>, text: &[u16]) -> (Vec<Blank>, Vec<Blank>, Vec<String>) {
+    let all = conditionals_of(text);
+    let cut: Vec<&Vec<Directive>> = all.iter().filter(|c| !read_as_written(root, c)).collect();
+    let inside = |a: &Vec<Directive>, b: &Vec<Directive>| {
+        !std::ptr::eq(a, b)
+            && a[0].start > b[0].start
+            && a[a.len() - 1].end < b[b.len() - 1].end
+    };
+    let mut blanks = Vec::new();
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    for c in cut.iter().filter(|c| !cut.iter().any(|d| inside(d, c))) {
+        let (first, second, last) = (&c[0], &c[1], &c[c.len() - 1]);
+        blanks.push((first.start, first.end));
+        kept.push((first.end, second.start));
+        blanks.push((second.start, last.end));
+        dropped.extend(defines(&text[second.start..last.end]));
+    }
+    (blanks, kept, dropped)
+}
+
+/// The names `/^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)/gm` finds: a line starts the text and
+/// follows each line terminator.
+fn defines(text: &[u16]) -> Vec<String> {
+    let blank = |u: &u16| *u == u16::from(b' ') || *u == u16::from(b'\t');
+    let is_terminator = |u: u16| u == NL || u == CR || u == 0x2028 || u == 0x2029;
+    let mut out = Vec::new();
+    for at in 0..text.len() {
+        if at > 0 && !is_terminator(text[at - 1]) {
+            continue;
+        }
+        let mut i = at + text[at..].iter().take_while(|u| blank(u)).count();
+        if text.get(i) != Some(&u16::from(b'#')) {
+            continue;
+        }
+        i += 1;
+        i += text[i..].iter().take_while(|u| blank(u)).count();
+        let define: Vec<u16> = "define".encode_utf16().collect();
+        if !text[i..].starts_with(&define) {
+            continue;
+        }
+        i += define.len();
+        let gap = text[i..].iter().take_while(|u| blank(u)).count();
+        if gap == 0 {
+            continue;
+        }
+        i += gap;
+        let word_unit = |u: &u16| char::from_u32(u32::from(*u)).is_some_and(is_word);
+        let first = text.get(i).and_then(|&u| char::from_u32(u32::from(u)));
+        if !first.is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
+            continue;
+        }
+        let len = text[i..].iter().take_while(|u| word_unit(u)).count();
+        out.push(String::from_utf16_lossy(&text[i..i + len]));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{conditionals_of, defines, end_of_logical_line};
+
+    fn units(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn a_conditional_runs_from_its_opening_directive_to_its_endif() {
+        let text = units("#if A\nx\n#elif B\ny\n#else\nz\n#endif\n#ifdef OPEN\n");
+        let found = conditionals_of(&text);
+        assert_eq!(found.len(), 1);
+        let words: Vec<&str> = found[0].iter().map(|d| d.word.as_str()).collect();
+        assert_eq!(words, ["if", "elif", "else", "endif"]);
+    }
+
+    #[test]
+    fn a_directive_in_a_comment_or_after_code_is_none() {
+        let text = units("/* #if A */ x; // #if B\n\"#if\" #if C\n#endif\n");
+        assert!(conditionals_of(&text).is_empty());
+    }
+
+    #[test]
+    fn a_backslash_continues_a_logical_line() {
+        let text = units("#if A \\\r\n  && B\nx");
+        assert_eq!(end_of_logical_line(&text, 0), 15);
+    }
+
+    #[test]
+    fn the_defines_of_a_dropped_group_are_read_line_by_line() {
+        assert_eq!(defines(&units("#else\n  # define TWO 2\n#define\tX(a)\n#defineY\n")), ["TWO", "X"]);
+    }
+}

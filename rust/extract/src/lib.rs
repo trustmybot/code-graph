@@ -2,8 +2,10 @@
 //! name"): a file's path and text in, the `Extraction` its language's rules find out, the Rust twin
 //! of `extractFile` in src/extract.ts. One module per language, over the shared contract types.
 pub mod bash;
+pub mod c;
 mod collector;
 pub mod contract;
+pub mod cpp;
 pub mod go;
 pub mod java;
 mod js;
@@ -21,7 +23,7 @@ mod tree16;
 pub use contract::{ExtractedEdge, ExtractedSymbol, Extraction};
 
 /// The code languages ported so far, as their TypeScript modules name them.
-pub const CODE_LANGUAGES: [&str; 6] = ["bash", "go", "java", "perl", "rust", "sql"];
+pub const CODE_LANGUAGES: [&str; 8] = ["bash", "c", "cpp", "go", "java", "perl", "rust", "sql"];
 
 /// The extraction of the file at `rel_path` with text `src`, read as the language named `language`:
 /// what `extractFile` in src/extract.ts gives for that language's module. A language not ported yet
@@ -29,6 +31,8 @@ pub const CODE_LANGUAGES: [&str; 6] = ["bash", "go", "java", "perl", "rust", "sq
 pub fn extract_file(language: &str, rel_path: &str, src: &str) -> Result<Extraction, String> {
     match language {
         "bash" => bash::extract_bash(rel_path, src),
+        "c" => c::extract_c(rel_path, src),
+        "cpp" => cpp::extract_cpp(rel_path, src),
         "go" => go::extract_go(rel_path, src),
         "java" => java::extract_java(rel_path, src),
         "perl" => Ok(perl::extract_perl(rel_path, src)),
