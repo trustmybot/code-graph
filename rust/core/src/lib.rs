@@ -4,6 +4,7 @@
 //! stay open across calls, one per path, and are opened again once the indexer replaces the file.
 pub mod extract;
 pub mod file_choice;
+pub mod resolve;
 pub mod settings;
 pub mod sql;
 

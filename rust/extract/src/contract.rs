@@ -1,7 +1,7 @@
 //! The contract every language of the code graph meets, as src/languages/contract.ts gives it: a
 //! file's definitions and its references out. Fields serialize in the TypeScript objects' key order
 //! and an optional field is left out when absent, so the JSON text is the TypeScript side's.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// The node labels a language module writes (`NODE_LABELS`).
 pub mod labels {
@@ -63,7 +63,7 @@ pub struct ExtractedSymbol {
 }
 
 /// One reference of a file (`ExtractedEdge`), with the fields the languages ported so far write.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedEdge {
     pub src: usize,
     pub kind: String,
@@ -103,7 +103,7 @@ pub struct ExtractedEdge {
 /// Where a call's lookup ends outside the file's own definitions (`ExternalLookup`): a built-in by
 /// its name, or an import of `module`, with the paths the language finds that module at when it
 /// gives them (`searched`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ExternalLookup {
     Builtin {
@@ -126,7 +126,7 @@ impl ExternalLookup {
 }
 
 /// A name a file gives other files without declaring it under that name (`ExtractedExport`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ExtractedExport {
     /// `name` is `original` from `source`.

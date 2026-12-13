@@ -2,7 +2,7 @@
 # Node-API addon src/native loads; tested by scripts/test-rust.ts.
 [workspace]
 resolver = "3"
-members = ["build", "cli", "core", "extract", "linguist", "read"]
+members = ["build", "cli", "core", "extract", "linguist", "read", "resolve"]
 
 [profile.release]
 lto = true

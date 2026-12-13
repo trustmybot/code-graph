@@ -1,0 +1,13 @@
+# Name-based resolution (docs/RUST_MIGRATION.md, "Step 2: the build, by name"): the Rust twin of
+# src/resolve.ts and src/import-config.ts, which tie each reference an extraction writes to its
+# definition only on proof. The build crate calls it once both halves give the same answers.
+[package]
+name = "code-graph-resolve"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+code-graph-extract = { path = "../extract" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
