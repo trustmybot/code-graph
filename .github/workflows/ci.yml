@@ -71,3 +71,8 @@ jobs:
       - run: bun run test:rust
       - run: bun run build:native
       - run: bun test tests/unit/native
+
+  # The six platform packages, each built on its own runner and smoke-tested there
+  # (build-packages.yml), so a target that does not build fails a pull request, not a release.
+  packages:
+    uses: ./.github/workflows/build-packages.yml

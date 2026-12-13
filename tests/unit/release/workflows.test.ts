@@ -10,16 +10,40 @@ import { PLATFORM_TARGETS } from "../../../src/native/platform.ts";
 setDefaultTimeout(30_000);
 
 type Step = { uses?: string; run?: string; "working-directory"?: string; with?: Record<string, unknown>; env?: Record<string, string> };
-type Job = { needs?: string | string[]; if?: string; permissions?: Record<string, string>; steps: Step[]; env?: Record<string, string> };
+/** A job runs its own steps, or calls a reusable workflow with `uses` and `with`. */
+type Job = {
+  needs?: string | string[];
+  if?: string;
+  permissions?: Record<string, string>;
+  steps: Step[];
+  env?: Record<string, string>;
+  uses?: string;
+  with?: Record<string, unknown>;
+};
 type Workflow = { on: Record<string, unknown>; permissions?: Record<string, string>; jobs: Record<string, Job> };
 
 const WORKFLOWS = path.join(REPO_ROOT, ".github", "workflows");
 const text = (name: string): string => readFileSync(path.join(WORKFLOWS, name), "utf8");
-const parse = (name: string): Workflow => Bun.YAML.parse(text(name)) as Workflow;
+/** A workflow, each job given an empty step list when it calls a reusable workflow instead. */
+function parse(name: string): Workflow {
+  const workflow = Bun.YAML.parse(text(name)) as Workflow;
+  for (const job of Object.values(workflow.jobs)) job.steps ??= [];
+  return workflow;
+}
 const runs = (job: Job): string[] => job.steps.map((step) => step.run ?? "").filter((run) => run !== "");
 
-/** The actions the repo's Actions policy allows, the Human's setting: GitHub-owned actions/* and oven-sh/setup-bun. */
-const ALLOWED_ACTION = /^(actions\/[\w.-]+|oven-sh\/setup-bun)@/;
+/**
+ * What the repo's Actions policy allows, the Human's setting: GitHub-owned actions/* and
+ * oven-sh/setup-bun, and the repo's own reusable workflows, which a `./` path names.
+ */
+const ALLOWED_ACTION = /^((actions\/[\w.-]+|oven-sh\/setup-bun)@|\.\/\.github\/workflows\/[\w.-]+\.yml$)/;
+
+/** The reusable workflow that builds and smoke-tests the six platform packages. */
+const BUILD_PACKAGES = "./.github/workflows/build-packages.yml";
+
+/** Every `uses` of a workflow: each step's action and each job's reusable workflow. */
+const usesOf = (workflow: Workflow): string[] =>
+  Object.values(workflow.jobs).flatMap((job) => [...(job.uses ? [job.uses] : []), ...job.steps.flatMap((step) => (step.uses ? [step.uses] : []))]);
 
 /** The command that installs rust/rust-toolchain.toml's pin with the runner's own rustup. */
 const INSTALL_RUST = "rustup show active-toolchain || rustup toolchain install";
@@ -45,12 +69,19 @@ describe("ci.yml", () => {
     expect(ci.on.push).toEqual({ branches: ["dev", "main"] });
   });
 
-  test("has the job named test, the check the rulesets require, and the native job of the Rust core", () => {
-    expect(Object.keys(ci.jobs)).toEqual(["test", "native"]);
+  test("has the job named test, the check the rulesets require, the native job of the Rust core and the packages job", () => {
+    expect(Object.keys(ci.jobs)).toEqual(["test", "native", "packages"]);
   });
 
-  test("uses only GitHub-owned actions and oven-sh/setup-bun, the ones the repo's Actions policy allows", () => {
-    const actions = Object.values(ci.jobs).flatMap((job) => job.steps.flatMap((step) => (step.uses ? [step.uses] : [])));
+  test("builds and smoke-tests all six platform packages on every pull request and push, uploading nothing", () => {
+    const packages = ci.jobs.packages!;
+    expect(packages.uses).toBe(BUILD_PACKAGES);
+    expect(packages.with?.upload).toBeUndefined();
+    expect(packages.if).toBeUndefined();
+  });
+
+  test("uses only GitHub-owned actions, oven-sh/setup-bun and the repo's own reusable workflow, the ones the repo's Actions policy allows", () => {
+    const actions = usesOf(ci);
     expect(actions.length).toBeGreaterThan(0);
     for (const action of actions) expect(action).toMatch(ALLOWED_ACTION);
   });
@@ -95,8 +126,13 @@ describe("ci.yml", () => {
 describe("every workflow", () => {
   const names = readdirSync(WORKFLOWS).filter((name) => name.endsWith(".yml"));
 
-  test("the three workflows are there", () => {
-    expect(names.sort()).toEqual(["ci.yml", "dev-release.yml", "release.yml"]);
+  test("the four workflows are there", () => {
+    expect(names.sort()).toEqual(["build-packages.yml", "ci.yml", "dev-release.yml", "release.yml"]);
+  });
+
+  test("only build-packages.yml builds a platform package: the six-target matrix lives in one file", () => {
+    const building = names.filter((name) => text(name).includes("scripts/build-package.ts \"$TARGET\"") || text(name).includes("matrix.target"));
+    expect(building).toEqual(["build-packages.yml"]);
   });
 
   for (const name of names) {
@@ -106,11 +142,13 @@ describe("every workflow", () => {
       expect(new Set(versions)).toEqual(new Set(["1.4"]));
     });
 
-    test(`${name} uses only actions/* and oven-sh/setup-bun, the ones the repo's Actions policy allows`, () => {
-      const actions = Object.values(parse(name).jobs).flatMap((job) => job.steps.flatMap((step) => (step.uses ? [step.uses] : [])));
+    test(`${name} uses only actions/*, oven-sh/setup-bun and the repo's own reusable workflows, the ones the repo's Actions policy allows`, () => {
+      const actions = usesOf(parse(name));
       expect(actions.length).toBeGreaterThan(0);
       for (const action of actions) expect(action).toMatch(ALLOWED_ACTION);
-      expect(text(name)).not.toMatch(/uses:\s*(?!actions\/|oven-sh\/setup-bun@)\S/);
+      expect(text(name)).not.toMatch(/uses:\s*(?!actions\/|oven-sh\/setup-bun@|\.\/\.github\/workflows\/)\S/);
+      // A local reusable workflow is one of this repo's own files.
+      for (const local of actions.filter((action) => action.startsWith("./"))) expect(names).toContain(path.basename(local));
     });
 
     test(`${name} uses no npm token: trusted publishing authenticates`, () => {
@@ -146,13 +184,18 @@ const RUNNERS: Record<string, string> = {
 /** The step index of the first step whose run command contains `part`, -1 when none does. */
 const stepContaining = (job: Job, part: string): number => job.steps.findIndex((step) => (step.run ?? "").includes(part));
 
-/** The build and publish jobs of a release workflow, as both release workflows hold them. */
-function describeBuildAndPublish(name: string, distTag: string): void {
-  const workflow = parse(name);
+describe("build-packages.yml", () => {
+  const workflow = parse("build-packages.yml");
   const build = workflow.jobs.build as BuildJob;
-  const publish = workflow.jobs.publish!;
 
-  test("a build job builds each of the six platform packages in npm/ on a runner of its own target", () => {
+  test("is a reusable workflow whose caller chooses whether the packages are uploaded, by default not", () => {
+    expect(Object.keys(workflow.on)).toEqual(["workflow_call"]);
+    expect(workflow.on.workflow_call).toMatchObject({ inputs: { upload: { type: "boolean", default: false } } });
+    expect(Object.keys(workflow.jobs)).toEqual(["build"]);
+    expect(workflow.permissions).toEqual({ contents: "read" });
+  });
+
+  test("builds each of the six platform packages in npm/ on a runner of its own target", () => {
     const targets = build.strategy.matrix.include.map((entry) => entry.target);
     expect(targets.sort()).toEqual(PLATFORM_TARGETS.map((t) => t.target).sort());
     expect(targets.sort()).toEqual(readdirSync(path.join(REPO_ROOT, "npm")).sort());
@@ -165,23 +208,45 @@ function describeBuildAndPublish(name: string, distTag: string): void {
     for (const entry of build.strategy.matrix.include) expect({ target: entry.target, alpine: entry.container.startsWith("alpine:") }).toEqual({ target: entry.target, alpine: entry.target === "linux-x64-musl" });
   });
 
-  test("each build job installs the pinned Rust, builds its own target's package with the repo's script, runs the binary's --help and uploads the package", () => {
+  test("each target installs the pinned Rust, builds its package with the repo's script, runs the binary's --help, smoke-tests the package and then uploads it", () => {
     const order = [
       rustInstall(build),
       stepRunning(build, "bun install --frozen-lockfile"),
       stepRunning(build, 'bun scripts/build-package.ts "$TARGET"'),
       stepRunning(build, "./npm/$TARGET/$BINARY --help"),
+      stepRunning(build, 'bun scripts/smoke-package.ts "$TARGET"'),
       build.steps.findIndex((step) => step.uses?.startsWith("actions/upload-artifact@")),
     ];
     expect(order.every((index) => index >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     expect(build.steps[order[2]!]!.env).toEqual({ TARGET: "${{ matrix.target }}" });
-    const upload = build.steps[order[4]!]!;
-    expect(upload.with).toMatchObject({ name: "${{ matrix.target }}", path: "npm/${{ matrix.target }}", "if-no-files-found": "error" });
+    expect(build.steps[order[4]!]!.env).toEqual({ TARGET: "${{ matrix.target }}" });
+    // The smoke step runs for every target: neither it nor its job is conditional.
+    expect((build.steps[order[4]!] as Step & { if?: string }).if).toBeUndefined();
+    expect(build.if).toBeUndefined();
     for (const entry of build.strategy.matrix.include) {
       const target = PLATFORM_TARGETS.find((t) => t.target === entry.target)!;
       expect(entry.binary).toBe(platformFiles(target).binary);
     }
+  });
+
+  test("uploads each package only when the caller asks", () => {
+    const upload = build.steps.find((step) => step.uses?.startsWith("actions/upload-artifact@")) as Step & { if?: string };
+    expect(upload.if).toBe("inputs.upload");
+    expect(upload.with).toMatchObject({ name: "${{ matrix.target }}", path: "npm/${{ matrix.target }}", "if-no-files-found": "error" });
+  });
+});
+
+/** The build and publish jobs of a release workflow, as both release workflows hold them. */
+function describeBuildAndPublish(name: string, distTag: string): void {
+  const workflow = parse(name);
+  const build = workflow.jobs.build!;
+  const publish = workflow.jobs.publish!;
+
+  test("the build job calls build-packages.yml, asking it to upload the six packages, and runs no step of its own", () => {
+    expect(build.uses).toBe(BUILD_PACKAGES);
+    expect(build.with).toEqual({ upload: true });
+    expect(build.steps).toEqual([]);
   });
 
   test("publish needs every build", () => {
@@ -245,7 +310,7 @@ describe("dev-release.yml", () => {
 });
 
 describe("both release workflows", () => {
-  test("build the platform packages with the same build job", () => {
+  test("build the platform packages with the same call of build-packages.yml", () => {
     const strip = ({ needs: _needs, if: _if, ...job }: Job): Omit<Job, "needs" | "if"> => job;
     expect(strip(parse("release.yml").jobs.build!)).toEqual(strip(parse("dev-release.yml").jobs.build!));
   });

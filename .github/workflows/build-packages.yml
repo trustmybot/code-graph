@@ -1,0 +1,87 @@
+name: build packages
+
+# Builds and smoke-tests the six platform packages (npm/<target>, docs/RELEASE.md section 3a), one
+# job per target. Called by ci.yml on every pull request and push, so a target that does not build
+# fails a pull request rather than a release, and by dev-release.yml and release.yml, whose publish
+# job needs it. Only a release asks for `upload`: the packages then go up as artifacts, one per
+# target, for its publish job to download.
+
+on:
+  workflow_call:
+    inputs:
+      upload:
+        description: Upload each target's npm/<target> as an artifact named after the target.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  # Each target builds on a runner of its own os and cpu, so build:package builds the addon, the
+  # binary and typescript-process.js natively and the smoke test can run them. linux-x64-musl builds
+  # in an Alpine container on x64 Linux.
+  build:
+    name: ${{ matrix.target }}
+    strategy:
+      # Every target runs to the end, so one run shows each target that fails.
+      fail-fast: false
+      matrix:
+        include:
+          - { target: darwin-arm64, os: macos-latest, container: "", binary: code-graph }
+          - { target: darwin-x64, os: macos-15-intel, container: "", binary: code-graph }
+          - { target: linux-x64-gnu, os: ubuntu-latest, container: "", binary: code-graph }
+          - { target: linux-arm64-gnu, os: ubuntu-24.04-arm, container: "", binary: code-graph }
+          - { target: linux-x64-musl, os: ubuntu-latest, container: "alpine:3.22", binary: code-graph }
+          - { target: win32-x64-msvc, os: windows-latest, container: "", binary: code-graph.exe }
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      # A Node-API addon is a shared library, which musl's default static C runtime cannot build.
+      RUSTFLAGS: ${{ matrix.target == 'linux-x64-musl' && '-C target-feature=-crt-static' || '' }}
+    steps:
+      # Alpine has no bash, git, compiler, Node or rustup; setup-bun installs glibc's Bun, so Bun
+      # comes from npm, whose bun package picks the musl build.
+      - name: Install the Alpine container's tools
+        if: matrix.container != ''
+        shell: sh
+        run: |
+          apk add --no-cache bash build-base git nodejs npm rustup
+          rustup-init -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          npm install -g bun@1.4
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        if: matrix.container == ''
+        with:
+          bun-version: "1.4"
+      # The toolchain rust/rust-toolchain.toml pins, installed with the runner's own rustup: the
+      # repo's Actions policy allows only GitHub-owned actions and oven-sh/setup-bun.
+      - name: Install the pinned Rust toolchain
+        working-directory: rust
+        run: rustup show active-toolchain || rustup toolchain install
+      - run: bun install --frozen-lockfile
+      # Refuses a target other than the runner's own, so a runner that is not the target fails here.
+      - run: bun scripts/build-package.ts "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+      - name: Run the binary
+        run: "./npm/$TARGET/$BINARY --help"
+        env:
+          TARGET: ${{ matrix.target }}
+          BINARY: ${{ matrix.binary }}
+      # The binary indexes a fixture repo, then Node loads the addon and answers a lookup from it.
+      - run: bun scripts/smoke-package.ts "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+      # The artifact keeps no file mode: the publish job makes the binaries executable again.
+      - uses: actions/upload-artifact@v4
+        if: inputs.upload
+        with:
+          name: ${{ matrix.target }}
+          path: npm/${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 1
