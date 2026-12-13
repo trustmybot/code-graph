@@ -1368,6 +1368,7 @@ impl<'t> Family<'t, '_> {
                 pos: start(p.name),
                 external: None,
                 target,
+                in_macro: None,
             };
             let called = called_text(p.name, self.src);
             self.out.call(p.scope, &called, start_line(p.name), at);
