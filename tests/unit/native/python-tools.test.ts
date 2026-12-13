@@ -27,6 +27,7 @@ import { languageTexts, withGraph } from "../../benchmark/graph.ts";
 import { scoreRuntime } from "../../benchmark/python.ts";
 import { readRuntime } from "../../benchmark/python_runtime.ts";
 import { ensureNativeAddon, lines } from "./parity.ts";
+import { pyrefly, pyreflyLanguageTool } from "./pyrefly-tool.ts";
 
 setDefaultTimeout(300_000);
 
@@ -45,26 +46,6 @@ const addon = (): PyreflyAddon => createRequire(import.meta.url)(nativeAddonPath
 
 /** Pyrefly, named as the addon names it. */
 const PYREFLY_TOOL = JSON.stringify({ tool: "Pyrefly" });
-
-/**
- * The real `pyrefly`: the one on PATH when it runs, else Homebrew's or a user install's. None found
- * fails the test: Python's adapter is never tested without Pyrefly.
- */
-const realPyrefly: string = (() => {
-  const runs = (program: string): boolean => spawnSync(program, ["--version"], { encoding: "utf8" }).status === 0;
-  for (const candidate of ["pyrefly", "/opt/homebrew/bin/pyrefly", "/usr/local/bin/pyrefly", path.join(process.env.HOME ?? "", ".local", "bin", "pyrefly")]) {
-    if (!runs(candidate)) continue;
-    if (candidate !== "pyrefly") return candidate;
-    return spawnSync("sh", ["-c", "command -v pyrefly"], { encoding: "utf8" }).stdout.trim();
-  }
-  return "";
-})();
-
-/** The real `pyrefly`, or a failure naming the missing Pyrefly. */
-function pyrefly(): string {
-  if (realPyrefly === "") throw new Error("no Pyrefly found: `pyrefly --version` fails on PATH and in Homebrew's and a user install's folders; these tests need a real Pyrefly");
-  return realPyrefly;
-}
 
 let parsers: Parsers;
 let scratch: string;
@@ -310,45 +291,6 @@ const RECALL_FLOOR = 0.427;
 const MUST_PRECISION_FLOOR = 0.951;
 
 const PYTHON_FILES: ReadonlySet<SourceLanguage> = new Set(["python"]);
-
-/** Python's tool for the build: Pyrefly through the addon, found by the find order as the Rust adapter is. */
-function pyreflyLanguageTool(): LanguageTool {
-  const settings = (rel: string): boolean => rel === "pyrefly.toml" || rel === "pyproject.toml" || rel.endsWith("/pyrefly.toml") || rel.endsWith("/pyproject.toml");
-  return {
-    name: "Pyrefly",
-    copy: {
-      program: "pyrefly",
-      what: "the `pyrefly` command",
-      versionArgs: ["--version"],
-      report: (output) => output.stdout.trim(),
-      lowest: "Pyrefly 1.5",
-      supported: (report) => addon().pyreflySupported(report),
-      userPlaces: () => [path.dirname(pyrefly())],
-      programInstalls: false,
-    },
-    reads: settings,
-    open: (_repoDir, found) => ({
-      answer: (input, _note, readFrom) => {
-        const files = [...input.files];
-        const reads: Record<string, string> = {};
-        const folders = new Set<string>(["."]);
-        for (const [rel] of files) for (let dir = path.posix.dirname(rel); dir !== "." && !folders.has(dir); dir = path.posix.dirname(dir)) folders.add(dir);
-        for (const dir of folders) {
-          for (const name of ["pyrefly.toml", "pyproject.toml"]) {
-            const rel = dir === "." ? name : `${dir}/${name}`;
-            const text = input.read(rel);
-            if (text !== undefined) reads[rel] = text;
-          }
-        }
-        const out = JSON.parse(addon().pyreflyAnswer(JSON.stringify({ files, reads, nodes: input.nodes, calls: input.calls }), found.path)) as Answer | { unavailable: string };
-        if ("unavailable" in out) return out;
-        readFrom(out.readFrom);
-        return out.answers;
-      },
-    }),
-    builtWith: (repoDir, places, found) => JSON.parse(addon().pyreflyBuiltWith(repoDir, [...places], found.path)) as { packages: string },
-  };
-}
 
 /** Each repo's pooled runtime score with Pyrefly's answers, or why it cannot be scored. */
 async function pyreflyRuntimeScores(): Promise<{ scores: { repo: string; n: number; of: number; right: number; contradicted: number }[]; missing: string[] }> {
