@@ -317,9 +317,10 @@ pub fn find_database(repo_dir: &Path) -> Result<Database, String> {
     };
     let file = join(&[&root, place]);
     let partial = |why: String| format!("the compile database {place} is partial: {why}");
-    let entries = std::fs::read_to_string(&file)
+    // As Node reads it as UTF-8: a byte that is not UTF-8 becomes U+FFFD.
+    let entries = std::fs::read(&file)
         .map_err(|error| error.to_string())
-        .and_then(|text| js_json::parse(&text))
+        .and_then(|bytes| js_json::parse(&String::from_utf8_lossy(&bytes)))
         .map_err(|why| partial(format!("it is not JSON ({why})")))?;
     let entries = match entries {
         Value::Array(entries) if !entries.is_empty() => entries,

@@ -1,7 +1,7 @@
-//! The shared tool layer and the Java and Go adapters through the addon (docs/RUST_MIGRATION.md,
-//! "Step 3: the build, by type"): code-graph-tools' find order, installs, tools report, javac and
-//! Go's type checker, for the parity tests to set beside src/tooling, src/languages/java/tool.ts and
-//! src/languages/go/tool.ts. Inputs and answers cross as JSON
+//! The shared tool layer and the Java, Go and C/C++ adapters through the addon
+//! (docs/RUST_MIGRATION.md, "Step 3: the build, by type"): code-graph-tools' find order, installs,
+//! tools report, javac, Go's type checker and clangd, for the parity tests to set beside
+//! src/tooling, src/languages/java/tool.ts, src/languages/go/tool.ts and src/languages/c/clangd.ts. Inputs and answers cross as JSON
 //! text. A tool's facts hold functions, so a test names a tool the crate has (`{"tool":"javac"}`)
 //! or describes one: a program whose report is its standard output, trimmed, supported from the
 //! first version number it prints at or above `lowestVersion`; or a library.
@@ -11,6 +11,7 @@ use code_graph_extract::settings::FORMATS;
 use code_graph_tools::{
     self as tools, Answered, CopyPlaces, Fetched, LanguageTool, LibraryCopy, Opened, ProgramCopy,
     ToolCall, ToolCopy, ToolInput, ToolNode, ToolOf, ToolRelease, ToolRow,
+    clangd::{self, CLANGD_TOOL},
     go::{self, GO_TYPE_CHECKER},
     java::{self, JAVAC_TOOL},
     kit,
@@ -83,6 +84,7 @@ fn first_version(report: &str) -> Option<&str> {
 enum CopyOf {
     Javac,
     Go,
+    Clangd,
     Owned(Box<ToolCopy>),
 }
 
@@ -91,6 +93,7 @@ impl CopyOf {
         match self {
             CopyOf::Javac => JAVAC_TOOL.copy(),
             CopyOf::Go => GO_TYPE_CHECKER.copy(),
+            CopyOf::Clangd => CLANGD_TOOL.copy(),
             CopyOf::Owned(copy) => copy,
         }
     }
@@ -100,6 +103,7 @@ fn copy_of(text: &str) -> Result<CopyOf> {
     Ok(match parse::<DescribedCopy>("copy", text)? {
         DescribedCopy::Named { tool } if tool == JAVAC_TOOL.name() => CopyOf::Javac,
         DescribedCopy::Named { tool } if tool == GO_TYPE_CHECKER.name() => CopyOf::Go,
+        DescribedCopy::Named { tool } if tool == CLANGD_TOOL.name() => CopyOf::Clangd,
         DescribedCopy::Named { tool } => {
             return Err(Error::new(
                 Status::InvalidArg,
@@ -151,7 +155,8 @@ fn copy_of(text: &str) -> Result<CopyOf> {
     })
 }
 
-/// The tools the Rust half has, by language: javac for Java and Go's type checker for Go; a
+/// The tools the Rust half has, by language: javac for Java, Go's type checker for Go and clangd
+/// for C and C++; a
 /// settings format waits on no tool; every other language has none here yet (its adapter is a later
 /// task).
 fn ported_tool_of(language: &str) -> ToolOf {
@@ -159,6 +164,8 @@ fn ported_tool_of(language: &str) -> ToolOf {
         ToolOf::Tool(&*JAVAC_TOOL)
     } else if language == "go" {
         ToolOf::Tool(&*GO_TYPE_CHECKER)
+    } else if language == "c" || language == "cpp" {
+        ToolOf::Tool(&*CLANGD_TOOL)
     } else if FORMATS.contains(&language) {
         ToolOf::KeysOnly
     } else {
@@ -460,6 +467,103 @@ pub fn go_built_with(places: Vec<String>, program: String) -> String {
     };
     to_json(&GO_TYPE_CHECKER.built_with(
         std::path::Path::new("."),
+        &places,
+        &found,
+        &CopyPlaces::default(),
+    ))
+}
+
+/// Whether a `clangd --version` report is a clangd code-graph supports, as `supportedClangd` answers.
+#[napi(js_name = "clangdSupported")]
+pub fn clangd_supported(report: String) -> bool {
+    clangd::supported_clangd(&report)
+}
+
+/// What clangd's adapter is given: the repo's files and the graph's nodes and calls.
+#[derive(Deserialize)]
+struct ClangdInput {
+    files: Vec<(String, String)>,
+    nodes: Vec<ToolNode>,
+    calls: Vec<ToolCall>,
+}
+
+/// What clangd tells beside its answers: its notes, the headers outside the repo it read, and the
+/// nodes its macros' expansions define.
+#[derive(Default)]
+struct ClangdSink {
+    notes: Vec<String>,
+    read_from: Vec<String>,
+    made: Vec<tools::MadeNode>,
+}
+impl tools::ToolSink for ClangdSink {
+    fn note(&mut self, text: &str) {
+        self.notes.push(text.to_string());
+    }
+    fn read_from(&mut self, places: &[String]) {
+        self.read_from.extend_from_slice(places);
+    }
+    fn made(&mut self, nodes: Vec<tools::MadeNode>) {
+        self.made.extend(nodes);
+    }
+}
+
+/// clangd's answers for the calls of the repo at `repo_dir`, opened with the clangd at `program` and
+/// run as the build runs it: JSON text of `{ answers, readFrom, made, notes }`, or of
+/// `{ unavailable }` when the repo has no compile database to use. A failure is thrown with the
+/// TypeScript error's message.
+#[napi(js_name = "clangdAnswer")]
+pub fn clangd_answer(input: String, program: String, repo_dir: String) -> Result<String> {
+    let input: ClangdInput = parse("input", &input)?;
+    let found = tools::FoundCopy {
+        whose: "user".to_string(),
+        path: program,
+        version: String::new(),
+        note: None,
+    };
+    let places = CopyPlaces::default();
+    let opened = match CLANGD_TOOL.open(std::path::Path::new(&repo_dir), &found, &places) {
+        Opened::Tool(opened) => opened,
+        Opened::Unavailable(why) => {
+            return Ok(to_json(&serde_json::json!({ "unavailable": why })));
+        }
+    };
+    let read = |_: &str| None;
+    let tool_input = ToolInput {
+        files: input.files,
+        configs: Vec::new(),
+        read: &read,
+        nodes: input.nodes,
+        calls: input.calls,
+        fields: None,
+        accesses: None,
+    };
+    let mut sink = ClangdSink::default();
+    match opened
+        .answer(&tool_input, &mut sink)
+        .map_err(|message| Error::new(Status::GenericFailure, message))?
+    {
+        Answered::Answers(answers) => Ok(to_json(&serde_json::json!({
+            "answers": answers,
+            "readFrom": sink.read_from,
+            "made": sink.made,
+            "notes": sink.notes,
+        }))),
+        Answered::Unavailable(why) => Ok(to_json(&serde_json::json!({ "unavailable": why }))),
+    }
+}
+
+/// What clangd's answers rest on, as `clangdTool.builtWith` answers for the repo at `repo_dir` and
+/// the places read: JSON text of `{ packages }`.
+#[napi(js_name = "clangdBuiltWith")]
+pub fn clangd_built_with(repo_dir: String, places: Vec<String>) -> String {
+    let found = tools::FoundCopy {
+        whose: "user".to_string(),
+        path: clangd::CLANGD.to_string(),
+        version: String::new(),
+        note: None,
+    };
+    to_json(&CLANGD_TOOL.built_with(
+        std::path::Path::new(&repo_dir),
         &places,
         &found,
         &CopyPlaces::default(),
