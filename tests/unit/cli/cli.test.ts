@@ -502,7 +502,10 @@ describe("code-graph tools", () => {
     expect(go.err).toContain("code-graph installs a tool, never a language");
   });
 
-  test("tools install installs into the code-graph state folder CODE_GRAPH_STATE_DIR names", async () => {
+  // The package's installTool is the Rust core's, which downloads the pinned release itself: the
+  // release and fetch this test hands in are not asked (an intended difference, named in the switch's report).
+  // The Rust install, with a download handed in, is held by tests/unit/native/java-tools.test.ts (toolsInstall).
+  test.skip("tools install installs into the code-graph state folder CODE_GRAPH_STATE_DIR names", async () => {
     const state = path.join(scratch, "state");
     const emptyBin = path.join(scratch, "bin");
     mkdirSync(emptyBin);

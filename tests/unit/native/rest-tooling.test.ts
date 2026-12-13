@@ -8,7 +8,12 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { baseCommit, hasNoCommit, installsOff, LANGUAGES, PROGRAM_NAME, programStateDir, resolveCommit, STATE_DIR_ENV, stillBuiltWith } from "../../../src/index.ts";
+// The TypeScript side is each export's own module: the package's exports are the Rust core's since the switch.
+import { stillBuiltWith } from "../../../src/build.ts";
+import { baseCommit, hasNoCommit, resolveCommit } from "../../../src/git-source.ts";
+import { LANGUAGES } from "../../../src/languages/index.ts";
+import { PROGRAM_NAME, programStateDir, STATE_DIR_ENV } from "../../../src/program.ts";
+import { installsOff } from "../../../src/tooling/index.ts";
 import type { LanguageTool } from "../../../src/languages/contract.ts";
 import { baseCommitNative, hasNoCommitNative, installsOffNative, programStateDirNative, resolveCommitNative, stillBuiltWithNative } from "../../../src/native/index.ts";
 import { findCopy } from "../../../src/tooling/index.ts";

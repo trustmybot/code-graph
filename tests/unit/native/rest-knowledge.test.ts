@@ -27,7 +27,10 @@ import {
   upsertConcept,
   upsertDatabase,
 } from "../../../src/knowledge/index.ts";
-import { isUnresolvedCallReason, LANGUAGES, languageNamed, normalizeSignature, UNRESOLVED_CALL_REASONS } from "../../../src/index.ts";
+// The TypeScript side is each export's own module: the package's exports are the Rust core's since the switch.
+import { isUnresolvedCallReason, UNRESOLVED_CALL_REASONS } from "../../../src/audits/unresolved.ts";
+import { normalizeSignature } from "../../../src/audits/duplicates.ts";
+import { LANGUAGES, languageNamed } from "../../../src/languages/index.ts";
 import {
   areaFilterNative,
   conceptsOnNative,

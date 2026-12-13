@@ -1,11 +1,13 @@
-// The Node-API addon of the Rust core (rust/, docs/RUST_MIGRATION.md, "Step 1: the read side"),
-// built by `bun run build:native`. Each export is the Rust twin of a TypeScript lookup and sits
-// beside it until a later step switches the package's export to it. The lookups live in the plain
-// crate rust/read; the addon keeps each graph.db open across calls and opens it again once the
-// indexer has replaced or rewritten the file.
+// The Node-API addon of the Rust core (rust/, docs/RUST_MIGRATION.md), built by `bun run
+// build:native`. Each export is the Rust twin of a TypeScript lookup; the package's exports
+// (src/native/package.ts) call them under the TypeScript names. The lookups live in the plain crate
+// rust/read; the addon keeps each graph.db open across calls and opens it again once the indexer has
+// replaced or rewritten the file. The addon is loaded from a local build first (development), then
+// from this platform's package (npm/<target>), the way @swc/core ships its binaries.
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { DeadCodeAnswer, DeadCodeOptions } from "../audits/dead-code.ts";
 import type { UnresolvedCalls, UnresolvedOptions } from "../audits/unresolved.ts";
 import type { ImpactAnswer, PathAnswer, TestsForAnswer } from "../impact.ts";
@@ -16,6 +18,7 @@ import type { Area, Concept } from "../knowledge/index.ts";
 import type * as format from "../cli/format.ts";
 import { TOOL_ANSWER_CAP } from "../mcp/answer-cap.ts";
 import type { notReadLines, notReadSummary } from "../not-read.ts";
+import { platformPackage } from "./platform.ts";
 
 /** The areas a search looks in (`area`, with the areas nested in it) and leaves out (`skip`), as tmb's tools give them. */
 export type AreaOptions = { area?: string; skip?: string[] };
@@ -53,21 +56,71 @@ type NativeAddon = {
   deadCode(dbFile: string, layer: string, options?: DeadCodeNativeOptions): DeadCodeAnswer;
 };
 
-/** Where the addon for this platform and architecture lies: src/native/code-graph.<platform>-<arch>.node. */
+/** This module's folder: src/native, or the folder the package's bundle lies in. */
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+
+/** Where a local build of the addon for this platform and architecture lies: src/native/code-graph.<platform>-<arch>.node. */
 export function nativeAddonPath(platform: string = process.platform, arch: string = process.arch): string {
-  return path.join(import.meta.dir, `code-graph.${platform}-${arch}.node`);
+  return path.join(HERE, `code-graph.${platform}-${arch}.node`);
+}
+
+/**
+ * The places the addon is looked for, in order: a local build beside this module, or beside
+ * src/native/index.ts when this module is the package's bundle in dist/; then this platform's package.
+ */
+export function addonCandidates(here: string = HERE, platform: string = process.platform, arch: string = process.arch): { local: string[]; packageName: string | null } {
+  const name = `code-graph.${platform}-${arch}.node`;
+  return { local: [path.join(here, name), path.join(here, "..", "src", "native", name)], packageName: platformPackage(platform, arch) };
 }
 
 let addon: NativeAddon | null = null;
 
+/** The addon, loaded once, with JavaScript's environment given to it before each call. */
 function loadAddon(): NativeAddon {
+  const loaded = loadAddonOnce();
+  syncEnvironment(loaded);
+  return loaded;
+}
+
+function loadAddonOnce(): NativeAddon {
   if (addon) return addon;
-  const file = nativeAddonPath();
-  if (!existsSync(file)) {
-    throw new Error(`the code graph's native addon is not built for ${process.platform}-${process.arch} (${file}); run \`bun run build:native\``);
+  const require = createRequire(import.meta.url);
+  const { local, packageName } = addonCandidates();
+  const built = local.find((file) => existsSync(file));
+  if (built !== undefined) {
+    addon = require(built) as NativeAddon;
+    return addon;
   }
-  addon = createRequire(import.meta.url)(file) as NativeAddon;
+  if (packageName === null) {
+    throw new Error(`the code graph has no native build for ${process.platform}-${process.arch}; build it from source with \`bun run build:native\``);
+  }
+  try {
+    addon = require(packageName) as NativeAddon;
+  } catch (error) {
+    throw new Error(`the code graph's native addon for ${process.platform}-${process.arch} is not installed: ${packageName} did not load (${(error as Error).message}); reinstall @trustmybot/code-graph with its optional dependencies, or run \`bun run build:native\` in a checkout`);
+  }
   return addon;
+}
+
+/** The environment the addon was last given, as JSON; null until the first call. */
+let environmentGiven: string | null = null;
+
+/**
+ * Gives the addon JavaScript's environment when it changed since the last call. On Bun,
+ * `process.env` is a copy the C environment never sees, so the Rust code would read the
+ * environment the process started with; on Node, `process.env` writes through by itself.
+ */
+function syncEnvironment(loaded: NativeAddon): void {
+  if (process.versions.bun === undefined) return;
+  const environment = JSON.stringify(process.env);
+  if (environment === environmentGiven) return;
+  (loaded as unknown as { syncEnvironment(environment: Record<string, string>): void }).syncEnvironment(JSON.parse(environment) as Record<string, string>);
+  environmentGiven = environment;
+}
+
+/** The addon itself, loaded once, for the package's exports that call its methods by their own names. */
+export function nativeAddon(): Record<string, (...args: never[]) => unknown> {
+  return loadAddon() as unknown as Record<string, (...args: never[]) => unknown>;
 }
 
 /** The layer's files per language from graph.db at `dbFile`, opened read-only: the Rust twin of languageCounts. */

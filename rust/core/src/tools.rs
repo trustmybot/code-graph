@@ -821,3 +821,102 @@ mod tests {
         assert_eq!(first_version("none"), None);
     }
 }
+
+/// The tool of a language as the build uses it, `languageNamed(name).tool` without its functions:
+/// JSON text of `{ name, copy }`, the copy's facts a caller reads (`program`, `what`,
+/// `versionArgs`, `lowest` and `programInstalls` of a program; `library`, `what` and `holds` of a
+/// library) and `tool`, the name `toolsInstallNamed` takes; null for a language with no tool.
+#[napi(js_name = "languageTool")]
+pub fn language_tool(language: String) -> Option<String> {
+    let tool = code_graph_build::tool_edges::tool_of(&language)?;
+    let copy = match tool.copy() {
+        ToolCopy::Program(program) => serde_json::json!({
+            "tool": tool.name(),
+            "program": program.program,
+            "what": program.what,
+            "versionArgs": program.version_args,
+            "lowest": program.lowest,
+            "programInstalls": program.program_installs,
+        }),
+        ToolCopy::Library(library) => serde_json::json!({
+            "tool": tool.name(),
+            "library": library.library,
+            "what": library.what,
+            "holds": library.holds,
+        }),
+    };
+    Some(to_json(
+        &serde_json::json!({ "name": tool.name(), "copy": copy }),
+    ))
+}
+
+/// Downloads an address for an install, as the `code-graph tools install` command does.
+fn download(url: &str) -> Fetched {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    match agent.get(url).call() {
+        Ok(mut response) => {
+            let status = response.status().as_u16();
+            match response
+                .body_mut()
+                .with_config()
+                .limit(u64::MAX)
+                .read_to_vec()
+            {
+                Ok(body) => Fetched::Response { status, body },
+                Err(error) => Fetched::Failed(error.to_string()),
+            }
+        }
+        Err(error) => Fetched::Failed(error.to_string()),
+    }
+}
+
+/// Installs the tool named `tool` (a name `languageTool` gives) into the places given (JSON text of
+/// `CopyPlaces`), downloading its release, as `installTool` does; `platform` is the machine's kind
+/// when not this one's. JSON text of `{ installed }` or `{ failed }`.
+#[napi(js_name = "toolsInstallNamed")]
+pub fn tools_install_named(
+    tool: String,
+    places: String,
+    platform: Option<String>,
+) -> Result<String> {
+    let copy = copy_of(&to_json(&serde_json::json!({ "tool": tool })))?;
+    let places: CopyPlaces = parse("places", &places)?;
+    Ok(to_json(&tools::install_tool(
+        copy.get(),
+        &places,
+        platform.as_deref(),
+        None,
+        &download,
+    )))
+}
+
+/// Makes the process environment the one given: each variable set as given, and each one the map
+/// leaves out removed. Bun's `process.env` is a copy the C environment never sees, so the
+/// package's wrappers call this on Bun before a call whose answer reads the environment (the
+/// PATH, the state folder, Go's and Cargo's caches), as Node's `process.env` does by itself.
+#[napi(js_name = "syncEnvironment")]
+pub fn sync_environment(environment: HashMap<String, String>) {
+    let stale: Vec<std::ffi::OsString> = std::env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| {
+            name.to_str()
+                .is_none_or(|name| !environment.contains_key(name))
+        })
+        .collect();
+    for name in stale {
+        // SAFETY: called on the JavaScript thread, between calls, while no thread of the addon runs.
+        unsafe { std::env::remove_var(name) };
+    }
+    for (name, value) in environment {
+        if name.is_empty() || name.contains('=') || name.contains('\0') || value.contains('\0') {
+            continue;
+        }
+        if std::env::var_os(&name).is_none_or(|held| held != *value) {
+            // SAFETY: as above.
+            unsafe { std::env::set_var(&name, &value) };
+        }
+    }
+}

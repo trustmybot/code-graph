@@ -2,7 +2,7 @@
 // default an embedding program passes in its place): buildLayer and stillBuiltWith find the
 // language tools on the PATH and in the state folder given, keep the helpers they build there, and
 // name the program given; with no places they read the machine's, as the code-graph command does.
-// No language tool is needed: the `go` is a stub on the PATH given, and pyright is missing.
+// No language tool is needed: the `go` is a stub on the PATH given, and Pyrefly, Python's tool in the Rust build, is missing.
 import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -10,7 +10,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { type BuildOptions, buildLayer, type CopyPlaces, machinePlaces, openGraphDb, PROGRAM_NAME, programStateDir, STATE_DIR_ENV, stillBuiltWith, TESTS_AREA } from "../../src/index.ts";
 import { goTypeChecker, HELPER } from "../../src/languages/go/tool.ts";
-import { pyright } from "../../src/languages/python/tool.ts";
 import { TOOL_PATHS_FILE, toolsFolder } from "../../src/tooling/tool-copy.ts";
 import { restoreEnv, setEnv } from "../lib/env.ts";
 import { git } from "../lib/git.ts";
@@ -70,6 +69,8 @@ const FILES = {
   "go.mod": "module example.test/loom\n\ngo 1.22\n",
   "loom/loom.go": "package loom\n\nfunc Weave() int { return knot() }\n\nfunc knot() int { return 1 }\n",
   "orchard.py": "def pick():\n    return 1\n\n\ndef gather():\n    return pick()\n",
+  // The TypeScript compiler is a tool code-graph installs, missing from both tools folders: the note names the install command.
+  "spool.ts": "export function spin(): number {\n  return 1;\n}\n",
 };
 
 /** Builds the base layer type-based with the options given, on a graph that has no tests area yet; the layer's note and record, and the tests area's creator. */
@@ -107,8 +108,8 @@ test("a build given places finds its tools and keeps its helper only there, name
   expect(helpers.length).toBe(1);
   expect(helpers[0]!.startsWith(path.join(path.basename(toolsFolder(embedderState)), HELPER, key!))).toBe(true);
   expect(filesUnder(machineState)).toEqual([]);
-  // pyright is missing from the embedder's tools folder, and the note names the embedder's install command.
-  expect(record[pyright.name]).toMatchObject({ whose: "missing", path: null });
+  // Pyrefly is missing from the embedder's PATH, and the note names the embedder's install command.
+  expect(record.Pyrefly).toMatchObject({ whose: "missing", path: null });
   expect(note).toContain("`acme tools install`");
   expect(note).not.toContain(`\`${PROGRAM_NAME} tools install\``);
   expect(testsCreatedBy).toBe("acme");

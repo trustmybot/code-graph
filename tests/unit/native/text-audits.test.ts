@@ -12,7 +12,15 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { areaEdgesLines, deadLines, duplicatesLines, indexedLine, mapLines, unresolvedLines } from "../../../src/cli/format.ts";
 import { BASE_LAYER, graphDbPath, layerRow, openGraphDb, openGraphFileReadOnly } from "../../../src/database/db.ts";
-import { areaEdges, buildLayer, type BuildStats, deadCode, DEAD_CODE_LIMIT_MAX, duplicates, DUPLICATE_MEMBERS_MAX, notReadSummary, projectMap, unresolvedCalls, upsertArea } from "../../../src/index.ts";
+// The TypeScript side is each export's own module: the package's exports are the Rust core's since the switch.
+import { areaEdges } from "../../../src/audits/area-edges.ts";
+import { deadCode, DEAD_CODE_LIMIT_MAX } from "../../../src/audits/dead-code.ts";
+import { duplicates, DUPLICATE_MEMBERS_MAX } from "../../../src/audits/duplicates.ts";
+import { unresolvedCalls } from "../../../src/audits/unresolved.ts";
+import { buildLayer, type BuildStats } from "../../../src/build.ts";
+import { upsertArea } from "../../../src/knowledge/index.ts";
+import { projectMap } from "../../../src/lookups.ts";
+import { notReadSummary } from "../../../src/not-read.ts";
 import { CARD_LIST_MAX, MAP_MAX_NODES } from "../../../src/lookups.ts";
 import {
   areaEdgesLinesNative,
