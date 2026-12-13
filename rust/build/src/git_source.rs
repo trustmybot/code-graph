@@ -103,7 +103,7 @@ pub fn list_tree(repo_dir: &str, commit: &str) -> Result<Vec<TreeEntry>, String>
 pub fn commit_reader(
     repo_dir: &str,
     entries: &[TreeEntry],
-) -> impl FnMut(&str) -> Result<Option<String>, String> {
+) -> impl FnMut(&str) -> Result<Option<String>, String> + use<> {
     let repo_dir = repo_dir.to_string();
     let blob_of: HashMap<String, String> = entries
         .iter()

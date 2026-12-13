@@ -3,13 +3,12 @@
 //! code-graph-read's `callsOf` and `countsOf`, for the parity tests to set beside the TypeScript's.
 //! A re-check opens graph.db for writing and runs in one transaction, as the build runs it; the
 //! commit's files are read from git as src/git-source.ts reads them.
-use code_graph_build::git_source::{TreeEntry, list_tree, read_blobs};
+use code_graph_build::git_source::{TreeEntry, commit_reader, list_tree};
 use code_graph_knowledge as knowledge;
 use napi::bindgen_prelude::{Error, Result, Status};
 use napi_derive::napi;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::time::Duration;
 
 fn failure(error: impl std::fmt::Display) -> Error {
@@ -44,27 +43,20 @@ fn in_transaction(
     transaction.commit().map_err(failure)
 }
 
-/// `commitReader` over a tree listed when the first file is asked for, as `readerAt` reads it.
-fn commit_reader(
+/// The build's `commit_reader` over a tree listed when the first file is asked for, as `readerAt`
+/// reads it: a re-check that reads no file never lists the tree.
+fn lazy_commit_reader(
     repo_dir: String,
     commit: String,
 ) -> impl FnMut(&str) -> std::result::Result<Option<String>, String> {
-    let mut tree: Option<HashMap<String, String>> = None;
-    let mut read: HashMap<String, Option<String>> = HashMap::new();
+    let mut reader: Option<Box<dyn FnMut(&str) -> std::result::Result<Option<String>, String>>> =
+        None;
     move |path| {
-        if let Some(text) = read.get(path) {
-            return Ok(text.clone());
-        }
-        if tree.is_none() {
+        if reader.is_none() {
             let entries: Vec<TreeEntry> = list_tree(&repo_dir, &commit)?;
-            tree = Some(entries.into_iter().map(|e| (e.path, e.blob)).collect());
+            reader = Some(Box::new(commit_reader(&repo_dir, &entries)));
         }
-        let text = match tree.as_ref().and_then(|blobs| blobs.get(path)) {
-            Some(blob) => read_blobs(&repo_dir, &[blob])?.remove(blob),
-            None => None,
-        };
-        read.insert(path.to_string(), text.clone());
-        Ok(text)
+        reader.as_mut().expect("the reader was just made")(path)
     }
 }
 
@@ -79,7 +71,7 @@ pub fn recheck_areas(db_file: String, commit: String, program: Option<String>) -
 /// `recheckConcepts(db, { repoDir, commit })` on the graph at `db_file`.
 #[napi(js_name = "recheckConcepts")]
 pub fn recheck_concepts(db_file: String, repo_dir: String, commit: String) -> Result<()> {
-    let mut read = commit_reader(repo_dir, commit.clone());
+    let mut read = lazy_commit_reader(repo_dir, commit.clone());
     in_transaction(&db_file, |db| {
         knowledge::recheck_concepts(db, &commit, &mut read)
     })
