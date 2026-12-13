@@ -22,7 +22,7 @@ type RepoName = keyof Omit<Repos, "remove">;
 /** One MCP server over stdio, read a line at a time. */
 class Server {
   private buffer = "";
-  private readonly reader: ReadableStreamDefaultReader<Uint8Array>;
+  private readonly reader: { read(): Promise<{ value?: Uint8Array; done: boolean }> };
   private readonly decoder = new TextDecoder();
   private nextId = 1;
 
