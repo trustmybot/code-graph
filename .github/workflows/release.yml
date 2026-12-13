@@ -60,10 +60,8 @@ jobs:
           path: ${{ runner.temp }}/pinned/hono
           key: pinned-hono-75ff8e3ea18485589816881c6278bc9783e56602
       - run: bun tests/lib/pinned-repo.ts "$RUNNER_TEMP/pinned/hono"
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
+      # Every language tool bun test runs, from the one definition ci.yml's test job shares.
+      - uses: ./.github/actions/test-tools
       - run: bun test
         env:
           CODE_GRAPH_PINNED_HONO: ${{ runner.temp }}/pinned/hono

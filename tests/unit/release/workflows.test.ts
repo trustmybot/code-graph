@@ -1,5 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { PINNED_HONO } from "../../lib/pinned-repo.ts";
 import { REPO_ROOT } from "../../lib/paths.ts";
@@ -34,9 +34,12 @@ const runs = (job: Job): string[] => job.steps.map((step) => step.run ?? "").fil
 
 /**
  * What the repo's Actions policy allows, the Human's setting: GitHub-owned actions/* and
- * oven-sh/setup-bun, and the repo's own reusable workflows, which a `./` path names.
+ * oven-sh/setup-bun, and the repo's own reusable workflows and composite actions, which a `./` path names.
  */
-const ALLOWED_ACTION = /^((actions\/[\w.-]+|oven-sh\/setup-bun)@|\.\/\.github\/workflows\/[\w.-]+\.yml$)/;
+const ALLOWED_ACTION = /^((actions\/[\w.-]+|oven-sh\/setup-bun)@|\.\/\.github\/workflows\/[\w.-]+\.yml$|\.\/\.github\/actions\/[\w.-]+$)/;
+
+/** The composite action that installs every language tool `bun test` runs. */
+const TEST_TOOLS = "./.github/actions/test-tools";
 
 /** The reusable workflow that builds and smoke-tests the six platform packages. */
 const BUILD_PACKAGES = "./.github/workflows/build-packages.yml";
@@ -102,12 +105,6 @@ describe("ci.yml", () => {
     expect([...order].sort((a, b) => a - b)).toEqual(order);
   });
 
-  test("the test job installs the pinned toolchain before bun test, which builds the addon", () => {
-    const job = ci.jobs.test!;
-    expect(rustInstall(job)).toBeGreaterThanOrEqual(0);
-    expect(rustInstall(job)).toBeLessThan(stepRunning(job, "bun test"));
-  });
-
   test("the test job installs from the lockfile, typechecks, lints the boundaries, runs the tests and checks the links, in that order", () => {
     const commands = runs(ci.jobs.test!);
     const order = ["bun install --frozen-lockfile", "bun run typecheck", "bun run lint:boundaries", "bun test", "bun tests/lint/links.ts"].map((command) =>
@@ -146,13 +143,75 @@ describe("every workflow", () => {
       const actions = usesOf(parse(name));
       expect(actions.length).toBeGreaterThan(0);
       for (const action of actions) expect(action).toMatch(ALLOWED_ACTION);
-      expect(text(name)).not.toMatch(/uses:\s*(?!actions\/|oven-sh\/setup-bun@|\.\/\.github\/workflows\/)\S/);
-      // A local reusable workflow is one of this repo's own files.
-      for (const local of actions.filter((action) => action.startsWith("./"))) expect(names).toContain(path.basename(local));
+      expect(text(name)).not.toMatch(/uses:\s*(?!actions\/|oven-sh\/setup-bun@|\.\/\.github\/(workflows|actions)\/)\S/);
+      // A local reusable workflow or composite action is one of this repo's own files.
+      for (const local of actions.filter((action) => action.startsWith("./.github/workflows/"))) expect(names).toContain(path.basename(local));
+      for (const local of actions.filter((action) => action.startsWith("./.github/actions/"))) expect(existsSync(path.join(REPO_ROOT, local, "action.yml"))).toBe(true);
     });
 
     test(`${name} uses no npm token: trusted publishing authenticates`, () => {
       expect(text(name)).not.toMatch(/NPM_TOKEN|NODE_AUTH_TOKEN|_authToken/);
+    });
+  }
+});
+
+type CompositeAction = { runs: { using: string; steps: (Step & { shell?: string })[] } };
+
+describe("the test tools action", () => {
+  const action = Bun.YAML.parse(readFileSync(path.join(REPO_ROOT, TEST_TOOLS, "action.yml"), "utf8")) as CompositeAction;
+  const steps = action.runs.steps;
+  const job: Job = { steps };
+  const setup = (name: string): Step | undefined => steps.find((step) => step.uses?.startsWith(`actions/${name}@`));
+
+  test("is a composite action using only actions/* and shell installs, each shell step naming its shell", () => {
+    expect(action.runs.using).toBe("composite");
+    for (const step of steps) {
+      if (step.uses) expect(step.uses).toMatch(/^actions\/[\w.-]+@/);
+      else expect(step.shell).toBe("bash");
+    }
+  });
+
+  test("sets up temurin 27, Go 1.27 and Python 3.13 with Pyrefly 1.5.3, the versions the frozen answers were made with", () => {
+    expect(setup("setup-java")?.with).toEqual({ distribution: "temurin", "java-version": "27" });
+    expect(setup("setup-go")?.with).toMatchObject({ "go-version": "1.27" });
+    expect(setup("setup-python")?.with).toEqual({ "python-version": "3.13" });
+    expect(stepRunning(job, "python -m pip install pyrefly==1.5.3")).toBeGreaterThan(steps.indexOf(setup("setup-python")!));
+  });
+
+  test("installs clangd through apt", () => {
+    expect(stepRunning(job, "sudo apt-get update && sudo apt-get install -y clangd")).toBeGreaterThanOrEqual(0);
+  });
+
+  test("installs the pinned Rust toolchain, then adds its rust-analyzer, makes it the default and fetches the SQL parser's crates", () => {
+    const install = rustInstall(job);
+    const analyzer = stepContaining(job, "rustup component add rust-analyzer");
+    expect(install).toBeGreaterThanOrEqual(0);
+    expect(analyzer).toBeGreaterThan(install);
+    const script = steps[analyzer]!.run!;
+    expect(steps[analyzer]!["working-directory"]).toBe("rust");
+    expect(script).toContain('rustup default "$toolchain"');
+    expect(script).toContain("cargo fetch --locked --manifest-path ../src/languages/sql/parser/Cargo.toml");
+  });
+});
+
+describe("every test job", () => {
+  /** Each workflow's job that runs `bun test`, the whole suite. */
+  const testJobs = readdirSync(WORKFLOWS)
+    .filter((name) => name.endsWith(".yml"))
+    .flatMap((name) => Object.entries(parse(name).jobs).filter(([, job]) => runs(job).includes("bun test")).map(([id, job]) => ({ name, id, job })));
+
+  test("ci.yml's and release.yml's test jobs are the ones that run the whole suite; dev-release.yml runs no tests", () => {
+    expect(testJobs.map(({ name, id }) => `${name}:${id}`).sort()).toEqual(["ci.yml:test", "release.yml:test"]);
+  });
+
+  for (const { name, id, job } of testJobs) {
+    test(`${name}'s ${id} job sets up its tools from the shared action alone, before bun test`, () => {
+      const tools = job.steps.findIndex((step) => step.uses === TEST_TOOLS);
+      expect(tools).toBeGreaterThan(job.steps.findIndex((step) => step.uses?.startsWith("actions/checkout@")));
+      expect(tools).toBeLessThan(stepRunning(job, "bun test"));
+      // No language tool set up beside the action, where it could drift from the other test job.
+      expect(job.steps.filter((step) => /^actions\/setup-(java|go|python)@/.test(step.uses ?? ""))).toEqual([]);
+      expect(runs(job).filter((run) => /rustup|apt-get|pip install/.test(run))).toEqual([]);
     });
   }
 });

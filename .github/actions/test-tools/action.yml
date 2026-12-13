@@ -1,0 +1,49 @@
+name: test tools
+description: >-
+  Installs every language tool `bun test` runs, at the versions its frozen answers were made with.
+  The one definition ci.yml's test job and release.yml's test job share, so the two cannot drift.
+
+# The language tools type-based resolution runs, each test of a static language run with its real
+# compiler or tool, never skipped: at the versions the frozen answers of tests/fixtures/expected
+# were made with, where an answer can differ by version. Only GitHub-owned actions and shell
+# installs: the repo's Actions policy allows no other action but oven-sh/setup-bun. Runs on Linux.
+
+runs:
+  using: composite
+  steps:
+    # The Java tests compare the code graph with javac's own parser; javac's answers differ by JDK
+    # (JDK 21 resolves a call in a class whose superclass is missing, 27 does not).
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: "27"
+    - uses: actions/setup-go@v5
+      with:
+        go-version: "1.27"
+        cache: false
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.13"
+    - name: Install Pyrefly
+      shell: bash
+      run: python -m pip install pyrefly==1.5.3
+    - name: Install clangd
+      shell: bash
+      run: sudo apt-get update && sudo apt-get install -y clangd
+    # bun test includes tests/unit/native, which builds the Rust addon first. The toolchain
+    # rust/rust-toolchain.toml pins, installed with the runner's own rustup.
+    - name: Install the pinned Rust toolchain
+      shell: bash
+      working-directory: rust
+      run: rustup show active-toolchain || rustup toolchain install
+    # Its rust-analyzer, and the toolchain made the default, so the rust-analyzer the tests run in
+    # their own folders outside rust/ is the pinned one; and the registry crates of
+    # src/languages/sql/parser in Cargo's cache, which the rust-analyzer tests read.
+    - name: Add rust-analyzer to the pinned toolchain, made the default
+      shell: bash
+      working-directory: rust
+      run: |
+        toolchain="$(rustup show active-toolchain | cut -d' ' -f1)"
+        rustup component add rust-analyzer --toolchain "$toolchain"
+        rustup default "$toolchain"
+        cargo fetch --locked --manifest-path ../src/languages/sql/parser/Cargo.toml
