@@ -19,6 +19,7 @@ use crate::kit::{
     self, CopyPlaces, PATH_DELIMITER, PROGRAM_NAME, file_name, join, on_path, runnable,
     tools_folder,
 };
+use crate::spawn::spawn_failure;
 
 /// The machine's tool settings, a file in the state folder the user edits.
 pub const TOOL_PATHS_FILE: &str = "tools.json";
@@ -158,25 +159,13 @@ fn find_library(tool: &LibraryCopy, whole: &ToolCopy, places: &CopyPlaces) -> Co
     })
 }
 
-/// The `code` Node gives a failed spawn, from the system's error.
-fn spawn_code(error: &std::io::Error) -> String {
-    match error.kind() {
-        std::io::ErrorKind::NotFound => "ENOENT".to_string(),
-        std::io::ErrorKind::PermissionDenied => "EACCES".to_string(),
-        _ => match error.raw_os_error() {
-            Some(8) => "ENOEXEC".to_string(),
-            _ => error.to_string(),
-        },
-    }
-}
-
 /// A copy's version, as it reports it, or why it does not run.
 fn report_of(tool: &ProgramCopy, file: &str) -> Result<String, String> {
     let output = Command::new(file)
         .args(&tool.version_args)
         .envs(tool.env.iter().map(|(k, v)| (k, v)))
         .output()
-        .map_err(|error| format!("spawnSync {file} {}", spawn_code(&error)))?;
+        .map_err(|error| spawn_failure(file, &error))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {

@@ -22,6 +22,7 @@ use crate::contract::{
     ToolAnswer, ToolCopy, ToolInput, ToolNode, ToolSink,
 };
 use crate::kit::{CopyPlaces, at_least, join, version_numbers};
+use crate::spawn::spawn_failure;
 
 /// The adapter javac runs, the very file the TypeScript adapter runs.
 pub const ADAPTER: &str = include_str!("../../../src/languages/java/javac_links.java");
@@ -183,12 +184,8 @@ fn run_in(
     let output = match run {
         Err(error) => {
             return Err(format!(
-                "the javac adapter failed: spawnSync {program} {}",
-                match error.kind() {
-                    std::io::ErrorKind::NotFound => "ENOENT".to_string(),
-                    std::io::ErrorKind::PermissionDenied => "EACCES".to_string(),
-                    _ => error.to_string(),
-                }
+                "the javac adapter failed: {}",
+                spawn_failure(program, &error)
             ));
         }
         Ok(output) => output,

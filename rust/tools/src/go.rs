@@ -28,6 +28,7 @@ use crate::contract::{
     ProgramCopy, ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode, ToolSink, UnresolvedReason,
 };
 use crate::kit::{CopyPlaces, at_least, file_name, join, tools_folder, version_numbers};
+use crate::spawn::spawn_failure;
 
 /// The helper's source, the very file the TypeScript adapter builds.
 pub const GOTYPES: &str = include_str!("../../../src/languages/go/gotypes.go");
@@ -215,23 +216,6 @@ fn dirname(path: &str) -> String {
         None => ".".to_string(),
         Some(0) => "/".to_string(),
         Some(at) => trimmed[..at].trim_end_matches('/').to_string(),
-    }
-}
-
-/// Why a program could not be started, in the words of the runtime the TypeScript half runs on
-/// (Bun's `spawnSync` error message), so both halves give the same reason.
-fn spawn_failure(program: &str, error: &std::io::Error) -> String {
-    match error.kind() {
-        std::io::ErrorKind::NotFound if !program.contains('/') => {
-            format!("Executable not found in $PATH: \"{program}\"")
-        }
-        std::io::ErrorKind::NotFound => {
-            format!("ENOENT: no such file or directory, posix_spawn '{program}'")
-        }
-        std::io::ErrorKind::PermissionDenied => {
-            format!("EACCES: permission denied, posix_spawn '{program}'")
-        }
-        _ => error.to_string(),
     }
 }
 
