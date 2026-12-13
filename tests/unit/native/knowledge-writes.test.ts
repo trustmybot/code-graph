@@ -14,7 +14,7 @@
 // must show each committed write at once, with no checkpoint, and never a rolled-back one. Runs
 // against a real git repository.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -36,6 +36,7 @@ import {
 } from "../../../src/native/index.ts";
 import { frozenAnswers } from "../../lib/frozen.ts";
 import { git } from "../../lib/git.ts";
+import { openGraphFile, withGraphFile } from "../../lib/graph-file.ts";
 import { graphDbPath, indexProject, openProjectStore, writeSetting } from "../../lib/workspace.ts";
 import type { Actor, Store } from "../../lib/workspace.ts";
 import { ensureNativeAddon } from "./parity.ts";
@@ -94,12 +95,7 @@ beforeAll(async () => {
   dbFile = graphDbPath(project);
   commit = git(project, "rev-parse", "HEAD");
   rs = path.join(scratch, "rs.db");
-  const source = new Database(dbFile, { readonly: true });
-  try {
-    source.run("VACUUM INTO ?", [rs]);
-  } finally {
-    source.close();
-  }
+  withGraphFile(dbFile, (source) => source.run("VACUUM INTO ?", [rs]));
 }, 600_000);
 
 afterAll(() => {
@@ -114,7 +110,7 @@ const stable = (text: string): string => text.replace(ULID, '"<id>"').replace(IS
 
 /** The rows the writes touch on the graph at `file`, as stable JSON text. */
 function tablesOf(file: string): string {
-  const db = new Database(file, { readonly: true });
+  const db = openGraphFile(file, { readOnly: true });
   try {
     return stable(
       JSON.stringify(
@@ -140,14 +136,7 @@ const settled = (answer: unknown): unknown => stableAnswer(JSON.parse(stable(JSO
 
 /** `write` run on a handle of its own on the graph at `file`, opened as openGraphDb opens one. */
 function onHandle<T>(file: string, write: (db: Database) => T): T {
-  const db = new Database(file, { strict: true });
-  try {
-    db.exec("PRAGMA busy_timeout = 30000");
-    db.exec("PRAGMA foreign_keys = ON");
-    return write(db);
-  } finally {
-    db.close();
-  }
+  return withGraphFile(file, write);
 }
 
 /** The writes so far, numbering each: each builds on the rows the one before left. */
@@ -224,7 +213,7 @@ describe("upsertAreaNative and removeAreaNative", () => {
     expect("area" in core && core.area.purpose).toBe("Prices, rewritten.");
     const tests = area(HUMAN, { name: TESTS_AREA, purpose: "Tests and qa.", include: ["qa/**"], exclude: [] });
     expect("area" in tests && tests.area.builtin).toBe(true);
-    const db = new Database(rs, { readonly: true });
+    const db = openGraphFile(rs, { readOnly: true });
     try {
       expect(db.query("SELECT lane FROM files WHERE layer = ? AND path = 'qa/check.ts'").get(BASE_LAYER)).toEqual({ lane: "test" });
     } finally {
@@ -347,7 +336,7 @@ describe("the writes inside the caller's transaction", () => {
 
   /** How many rows `sql` counts on another connection: what the caller's transaction left committed. */
   function committed(sql: string, ...params: string[]): number {
-    const db = new Database(graphDbPath(project), { readonly: true });
+    const db = openGraphFile(graphDbPath(project), { readOnly: true });
     try {
       return (db.query(sql).get(...params) as { n: number }).n;
     } finally {
@@ -503,13 +492,12 @@ describe("a warm read cache and writes committed elsewhere", () => {
     writeFileSync(
       writer,
       lines(
-        'import { Database } from "bun:sqlite";',
-        `import { graphDbPath, openGraphDb, upsertArea, upsertConcept, upsertDatabase } from ${JSON.stringify(SRC_INDEX)};`,
+        `import { graphDbPath, openGraphDb, openGraphFileReadOnly, upsertArea, upsertConcept, upsertDatabase } from ${JSON.stringify(SRC_INDEX)};`,
         "const [project, commit] = process.argv.slice(2);",
         'const actor = { kind: "agent", role: "planner", host: "host-b" } as const;',
         "const db = openGraphDb(project);",
         "// A second connection held open, so the writes stay in the WAL, never checkpointed into graph.db.",
-        "const holder = new Database(graphDbPath(project));",
+        "const holder = openGraphFileReadOnly(graphDbPath(project));",
         'holder.query("SELECT count(*) FROM areas").get();',
         'db.exec("BEGIN IMMEDIATE");',
         'upsertDatabase(db, actor, { name: "db-there", purpose: "x", include: ["db/audit.sql"] });',
