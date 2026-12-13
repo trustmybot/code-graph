@@ -112,9 +112,56 @@ Scored on 2026-12-13 on the 11 runtime keys, each repo built on its own (`withGr
 | sanic | 23.4% | 28.7% | 97.9% | 98.3% | 3.9 s | 5.1 s | 300 MB | 353 MB |
 | starlette | 64.2% | 64.2% | 88.5% | 88.5% | 1.5 s | 1.6 s | 205 MB | 230 MB |
 
-The gates in `tests/unit/native/python-tools.test.ts` and `tests/unit/native/build-types.test.ts` now require 49.8% recall and 96.2% must precision.
+These gates were raised to 49.8% recall and 96.2% must precision, then again by the second part below.
 
-Flask's must precision drops from 89.3% to 84.2%. Most of its new contradicted edges are calls such as `app.register_blueprint` and `app.add_url_rule`, on methods Flask decorates with `@setupmethod`. That decorator returns its own `wrapper_func`, so the runtime likely records the wrapper as the callee, not the method the edge names. This explanation is not checked against the runtime key.
+Flask's must precision drops from 89.3% to 84.2%. The second part below checks this against the runtime key: the scorer was wrong, not the graph.
+
+#### Second part: unannotated defs, and the second run's answers widened
+
+Pyrefly skips the body of a def with no annotation, and most tests have none. Both Pyrefly runs, the main run and the fixture module's second run, now pass `--check-unannotated-defs=true` (`CHECK_SETTINGS` in `rust/tools/src/pyrefly.rs`). The setting is a line of Pyrefly's tool record, `check: --check-unannotated-defs=true`, so a change to it makes the layer stale.
+
+The second run checks again each body where the overlay types a fixture parameter. It used to take answers only for calls on that parameter. It now also answers every other call the first run left unresolved in those bodies, such as `held = client` then `held.get("/")`. This raised recall by 1.7 points and must precision by 0.04 points, so it is kept.
+
+**Flask's precision drop.** Of the 96 must edges the fixture module added to flask's contradicted ones, 92 are calls such as `app.register_blueprint(bp)` and `app.add_url_rule(...)`. Both are methods under `@setupmethod`, which returns its own nested `wrapper_func` through `functools.update_wrapper`. The runtime key records each such call as reaching `setupmethod.<locals>.wrapper_func`, and `wrapper_func` calling the method. The method does run, so the edge is right. The deleted TypeScript decorators module (`src/languages/python/decorators.ts` before fae2bcc) also kept the edge to the decorated def, and added a second edge to `setupmethod`. The scorer's "as judged" row had counted the edge to the method as contradicted, while its second row already credited it as "right through its decorator's wrapper". The fix is in the scorer (`mustEdgeVerdicts` in `tests/benchmark/python.ts`). The "as judged" row now also counts an edge right when the runtime followed a call from the same node and line through a decorator's wrapper to the edge's target. The other 4 new contradicted edges are calls on a fixture annotated `JSONProvider` that ran `DefaultJSONProvider`'s override; each has a may edge to the override.
+
+Must precision below is by the new rule. By the old rule, pooled must precision is 96.3% for all three setups (35,681 of 37,039; 37,468 of 38,922; 37,978 of 39,451), and flask's is 89.3%, 84.2% and 84.2%.
+
+Scored on 2026-12-13 on the 11 runtime keys, measured as in the first part:
+
+- **Pooled runtime recall:** 70.5% with the flag, 74.9% with the fixture module, 76.6% with the second run widened (28,822, 30,620 and 31,329 of 40,877 runtime edges).
+- **Pooled must precision:** 96.6%, 96.8% and 96.8% (35,798 of 37,039; 37,677 of 38,922; 38,206 of 39,451 judged edges right).
+- **Index time:** 24.2 s, 33.5 s and 33.1 s, summed over the 11 repos.
+- **Peak memory:** 379 MB, 487 MB and 509 MB, each on datasette.
+
+| Repo | Recall, flag | Recall, + fixtures | Recall, + widened | Must precision, flag | Must precision, + fixtures | Must precision, + widened |
+|---|---|---|---|---|---|---|
+| flask | 38.1% | 41.7% | 45.7% | 98.2% | 98.1% | 98.3% |
+| datasette | 58.3% | 68.8% | 68.8% | 92.8% | 93.8% | 93.8% |
+| requests | 81.2% | 81.2% | 81.2% | 99.8% | 99.8% | 99.8% |
+| rich | 93.0% | 93.2% | 93.2% | 96.7% | 96.7% | 96.7% |
+| httpx | 91.0% | 91.7% | 91.7% | 99.2% | 99.2% | 99.2% |
+| attrs | 84.4% | 84.4% | 84.4% | 99.8% | 99.8% | 99.8% |
+| click | 74.9% | 83.4% | 83.4% | 99.4% | 99.5% | 99.5% |
+| marshmallow | 84.5% | 84.5% | 84.5% | 99.5% | 99.5% | 99.5% |
+| pluggy | 85.7% | 85.7% | 85.7% | 100.0% | 100.0% | 100.0% |
+| sanic | 60.7% | 66.0% | 76.4% | 99.0% | 99.0% | 99.1% |
+| starlette | 64.2% | 64.2% | 64.2% | 88.5% | 88.5% | 88.5% |
+
+| Repo | Index time, flag | Index time, + fixtures | Index time, + widened | Peak memory, flag | Peak memory, + fixtures | Peak memory, + widened |
+|---|---|---|---|---|---|---|
+| flask | 1.4 s | 2.5 s | 2.6 s | 227 MB | 229 MB | 224 MB |
+| datasette | 4.4 s | 5.9 s | 5.5 s | 379 MB | 487 MB | 509 MB |
+| requests | 1.3 s | 1.4 s | 1.4 s | 186 MB | 192 MB | 194 MB |
+| rich | 4.4 s | 5.5 s | 5.3 s | 315 MB | 317 MB | 306 MB |
+| httpx | 1.4 s | 2.4 s | 2.4 s | 192 MB | 207 MB | 210 MB |
+| attrs | 1.3 s | 2.4 s | 2.5 s | 194 MB | 213 MB | 209 MB |
+| click | 1.7 s | 2.7 s | 2.7 s | 231 MB | 254 MB | 260 MB |
+| marshmallow | 1.4 s | 2.4 s | 2.4 s | 210 MB | 226 MB | 222 MB |
+| pluggy | 1.1 s | 1.1 s | 1.1 s | 160 MB | 168 MB | 163 MB |
+| sanic | 4.2 s | 5.6 s | 5.5 s | 321 MB | 377 MB | 373 MB |
+| starlette | 1.6 s | 1.6 s | 1.6 s | 211 MB | 236 MB | 237 MB |
+
+The gates in `tests/unit/native/python-tools.test.ts` and `tests/unit/native/build-types.test.ts` now require 76.6% recall and 96.8% must precision. Recall is still short of the 82.5% this step ends at.
 
 ## The workspace today
 

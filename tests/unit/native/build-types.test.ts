@@ -783,7 +783,7 @@ describe("the benchmark's pinned repos, type-based", () => {
   ];
   const PYTHON_FILES = new Set(["python"]) as Parameters<typeof languageTexts>[2];
   const present = RUNTIME_REPOS.every((repo) => "folder" in pinnedRepo(repo) && !("error" in readRuntime(repo.name, repo.commit)));
-  test.skipIf(!present)("Python on the Rust graph: pooled runtime recall at least 49.8% and must precision at least 96.2%", () => {
+  test.skipIf(!present)("Python on the Rust graph: pooled runtime recall at least 76.6% and must precision at least 96.8%", () => {
     let n = 0;
     let of = 0;
     let right = 0;
@@ -812,7 +812,7 @@ describe("the benchmark's pinned repos, type-based", () => {
     const recall = n / of;
     const precision = right / (right + contradicted);
     console.log(`${report.join("\n")}\npooled: recall ${(recall * 100).toFixed(1)}%, must precision ${(precision * 100).toFixed(1)}%`);
-    expect(recall).toBeGreaterThanOrEqual(0.498);
-    expect(precision).toBeGreaterThanOrEqual(0.962);
+    expect(recall).toBeGreaterThanOrEqual(0.766);
+    expect(precision).toBeGreaterThanOrEqual(0.968);
   }, 3_600_000);
 });
