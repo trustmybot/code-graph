@@ -12,8 +12,8 @@ use crate::contract::{ExtractedSymbol, labels};
 use crate::js::{is_space, trim};
 use crate::kit::member_hint;
 use crate::tree16::{
-    Source16, children, descendants_of_type, doc_of, end, end_line, field_children, named,
-    normalized_hash, signature_of, start, start_line, COMMENT_TYPES,
+    COMMENT_TYPES, Source16, children, descendants_of_type, doc_of, end, end_line, field_children,
+    named, normalized_hash, signature_of, start, start_line,
 };
 
 /// The nodes a declarator names its entity by (C11 6.7.6; [dcl.decl]).
@@ -63,7 +63,12 @@ const CONDITIONAL_GROUPS: &[&str] = &[
 ];
 
 /// The C++ casts written like a function's call that are operators, not calls ([expr.cast]).
-const CAST_KEYWORDS: &[&str] = &["static_cast", "dynamic_cast", "const_cast", "reinterpret_cast"];
+const CAST_KEYWORDS: &[&str] = &[
+    "static_cast",
+    "dynamic_cast",
+    "const_cast",
+    "reinterpret_cast",
+];
 
 /// The declarations that bind a name in a block or a parameter list (C11 6.2.1 p4; [basic.scope.block]).
 const DECLARATION_HOLDERS: &[&str] = &[
@@ -440,7 +445,11 @@ impl<'t> Family<'t, '_> {
                 continue;
             }
             let entry = NsEntry {
-                kind: if fn_ { EntryKind::Declaration } else { EntryKind::Other },
+                kind: if fn_ {
+                    EntryKind::Declaration
+                } else {
+                    EntryKind::Other
+                },
                 node: decl,
                 symbol: None,
                 template: kind_of(decl.parent()) == "template_declaration",
@@ -480,7 +489,15 @@ impl<'t> Family<'t, '_> {
             let own = last_part(name, self.src);
             if !own.is_empty() {
                 let field = format!("{}.{own}", holder.0);
-                self.symbol_of(labels::FIELD, &field, decl, anchor, holder.1, exported, None);
+                self.symbol_of(
+                    labels::FIELD,
+                    &field,
+                    decl,
+                    anchor,
+                    holder.1,
+                    exported,
+                    None,
+                );
             }
         }
     }
@@ -489,7 +506,10 @@ impl<'t> Family<'t, '_> {
     fn visit_type(&mut self, node: Node<'t>, ctx: &Ctx, access: Option<&str>) {
         let body = node.child_by_field_name("body");
         let statement = node.parent().filter(|h| {
-            matches!(h.kind(), "type_definition" | "declaration" | "field_declaration")
+            matches!(
+                h.kind(),
+                "type_definition" | "declaration" | "field_declaration"
+            )
         });
         let mut own: Option<Vec<String>> = None;
         if let Some(name) = node.child_by_field_name("name") {
@@ -524,7 +544,15 @@ impl<'t> Family<'t, '_> {
             name.clone()
         };
         let reach = ctx.local.then_some("nested");
-        let symbol = self.symbol_of(labels::TYPE, &label, node, anchor, ctx.container, exported, reach);
+        let symbol = self.symbol_of(
+            labels::TYPE,
+            &label,
+            node,
+            anchor,
+            ctx.container,
+            exported,
+            reach,
+        );
         if self.cpp && node.kind() != "enum_specifier" {
             self.out.symbol_mut(symbol).makes_objects = Some(1);
         }
@@ -670,8 +698,15 @@ impl<'t> Family<'t, '_> {
                     if pure {
                         let name = format!("{}.{own}", self.class_infos[cls].full);
                         let parent = self.class_infos[cls].symbol;
-                        let symbol =
-                            self.symbol_of(labels::METHOD, &name, m, span_of(m), parent, public, None);
+                        let symbol = self.symbol_of(
+                            labels::METHOD,
+                            &name,
+                            m,
+                            span_of(m),
+                            parent,
+                            public,
+                            None,
+                        );
                         self.symbol_by_node.insert(m.id(), symbol);
                     }
                 }
@@ -780,7 +815,12 @@ impl<'t> Family<'t, '_> {
             }
             if let Some(found_ns) = found_ns {
                 let key = found_ns.join("::");
-                name = found_ns.iter().chain([&own]).cloned().collect::<Vec<_>>().join(".");
+                name = found_ns
+                    .iter()
+                    .chain([&own])
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(".");
                 parent = self.namespaces[&key];
                 ns = key.clone();
                 qualified_ns = Some(key);
@@ -791,7 +831,11 @@ impl<'t> Family<'t, '_> {
                     Some(f) => format!("{}.{own}", self.class_infos[f].full),
                     None => {
                         let head: &[String] = if global { &[] } else { &ctx.prefix };
-                        head.iter().chain(&parts).cloned().collect::<Vec<_>>().join(".")
+                        head.iter()
+                            .chain(&parts)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(".")
                     }
                 };
                 parent = found.map_or(self.module_symbol, |f| self.class_infos[f].symbol);
@@ -799,7 +843,12 @@ impl<'t> Family<'t, '_> {
             exported = !ctx.internal;
         } else {
             name = if self.cpp && !friend {
-                ctx.prefix.iter().chain([&own]).cloned().collect::<Vec<_>>().join(".")
+                ctx.prefix
+                    .iter()
+                    .chain([&own])
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(".")
             } else {
                 own.clone()
             };
@@ -820,7 +869,10 @@ impl<'t> Family<'t, '_> {
             && let Some(c) = cls
         {
             let key = format!("{}\u{0}{own}", self.class_infos[c].full);
-            self.out_of_line.entry(key).or_default().push((symbol, anchor));
+            self.out_of_line
+                .entry(key)
+                .or_default()
+                .push((symbol, anchor));
         }
         if !is_member && !friend && !ctx.local && (kind == labels::FUNCTION || !self.cpp) {
             let entry = NsEntry {
@@ -881,7 +933,15 @@ impl<'t> Family<'t, '_> {
             None
         };
         if file_level && let Some(lambda) = lambda.filter(|l| l.kind() == "lambda_expression") {
-            let symbol = self.symbol_of(labels::FUNCTION, &data[0].0, node, node, ctx.container, exported, None);
+            let symbol = self.symbol_of(
+                labels::FUNCTION,
+                &data[0].0,
+                node,
+                node,
+                ctx.container,
+                exported,
+                None,
+            );
             let inner = Ctx {
                 container: symbol,
                 scope: symbol,
@@ -895,7 +955,15 @@ impl<'t> Family<'t, '_> {
             let made: Vec<usize> = data
                 .iter()
                 .map(|(name, _)| {
-                    self.symbol_of(labels::GLOBAL_VARIABLE, name, node, node, ctx.container, exported, None)
+                    self.symbol_of(
+                        labels::GLOBAL_VARIABLE,
+                        name,
+                        node,
+                        node,
+                        ctx.container,
+                        exported,
+                        None,
+                    )
                 })
                 .collect();
             if made.len() == 1 {
@@ -903,8 +971,22 @@ impl<'t> Family<'t, '_> {
             }
         } else {
             for (name, _) in &data {
-                let field = ctx.prefix.iter().chain([name]).cloned().collect::<Vec<_>>().join(".");
-                self.symbol_of(labels::FIELD, &field, node, span_of(node), ctx.container, exported, None);
+                let field = ctx
+                    .prefix
+                    .iter()
+                    .chain([name])
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(".");
+                self.symbol_of(
+                    labels::FIELD,
+                    &field,
+                    node,
+                    span_of(node),
+                    ctx.container,
+                    exported,
+                    None,
+                );
             }
         }
         let inner = Ctx {
@@ -945,7 +1027,15 @@ impl<'t> Family<'t, '_> {
                 }
                 key_parts.extend(parts);
                 let key = key_parts.join("::");
-                let symbol = self.symbol_of(labels::TYPE, &full.join("."), node, node, ctx.container, !ctx.internal, None);
+                let symbol = self.symbol_of(
+                    labels::TYPE,
+                    &full.join("."),
+                    node,
+                    node,
+                    ctx.container,
+                    !ctx.internal,
+                    None,
+                );
                 self.namespaces.entry(full.join("::")).or_insert(symbol);
                 if let Some(body) = body {
                     let inner = Ctx {
@@ -982,9 +1072,9 @@ impl<'t> Family<'t, '_> {
             }
             "type_definition" | "alias_declaration" => {
                 if !ctx.local && ctx.cls.is_none() {
-                    let n = node
-                        .child_by_field_name("name")
-                        .or_else(|| declared(node.child_by_field_name("declarator")).map(|(n, _)| n));
+                    let n = node.child_by_field_name("name").or_else(|| {
+                        declared(node.child_by_field_name("declarator")).map(|(n, _)| n)
+                    });
                     if let Some(n) = n {
                         let text = self.text(n);
                         self.add_entry(&ctx.ns, &text, Self::other_entry(node));
@@ -1007,7 +1097,9 @@ impl<'t> Family<'t, '_> {
                     owner: Some(ctx.owner),
                     ..Default::default()
                 };
-                let symbol = self.out.symbol(symbol, Some(format!("lambda\u{0}{}", start(node))));
+                let symbol = self
+                    .out
+                    .symbol(symbol, Some(format!("lambda\u{0}{}", start(node))));
                 let inner = Ctx {
                     container: symbol,
                     scope: symbol,
@@ -1032,7 +1124,10 @@ impl<'t> Family<'t, '_> {
                 // leaves the `*` right after the expression.
                 let name = node.child_by_field_name("type").and_then(type_name);
                 let after = self.src.slice(end(node), end(node) + 64);
-                let lead = after.iter().take_while(|&&u| crate::js::is_space_unit(u)).count();
+                let lead = after
+                    .iter()
+                    .take_while(|&&u| crate::js::is_space_unit(u))
+                    .count();
                 let pointer = after.get(lead) == Some(&u16::from(b'*'));
                 if let Some(name) = name.filter(|_| !pointer) {
                     self.pending.push(Pending {
@@ -1051,7 +1146,10 @@ impl<'t> Family<'t, '_> {
 
     /// `lambdaLabel`: the name of a call's callee as a lambda's label.
     fn lambda_label(&self, lambda: Node<'t>) -> String {
-        let call = lambda.parent().filter(|a| a.kind() == "argument_list").and_then(|a| a.parent());
+        let call = lambda
+            .parent()
+            .filter(|a| a.kind() == "argument_list")
+            .and_then(|a| a.parent());
         let callee = call
             .filter(|c| c.kind() == "call_expression")
             .and_then(|c| callee_of(c, true, self.src))
@@ -1059,7 +1157,11 @@ impl<'t> Family<'t, '_> {
         let created = call
             .filter(|c| c.kind() == "new_expression")
             .and_then(|c| type_name(c.child_by_field_name("type").unwrap_or(c)));
-        match callee.or(created).map(|n| self.text(n)).filter(|n| !n.is_empty()) {
+        match callee
+            .or(created)
+            .map(|n| self.text(n))
+            .filter(|n| !n.is_empty())
+        {
             Some(name) => format!("callback of `{name}`"),
             None => format!("function at line {}", start_line(lambda)),
         }
@@ -1094,7 +1196,10 @@ impl<'t> Family<'t, '_> {
                 if let Some(q) = q {
                     names.insert(last_part(q, self.src));
                 }
-            } else if matches!(kind, "structured_binding_declarator" | "lambda_capture_initializer") {
+            } else if matches!(
+                kind,
+                "structured_binding_declarator" | "lambda_capture_initializer"
+            ) {
                 for c in named(n) {
                     if c.kind() == "identifier" {
                         names.insert(self.text(c));
@@ -1109,7 +1214,10 @@ impl<'t> Family<'t, '_> {
     /// `oneDefinition`: the one node of `entries` that is a definition the rules can resolve to,
     /// compiled whenever the call is.
     fn one_definition(&self, entries: &[NsEntry<'t>], call: Node<'t>) -> Option<usize> {
-        let defs: Vec<&NsEntry<'t>> = entries.iter().filter(|e| e.kind == EntryKind::Definition).collect();
+        let defs: Vec<&NsEntry<'t>> = entries
+            .iter()
+            .filter(|e| e.kind == EntryKind::Definition)
+            .collect();
         if defs.len() != 1 || entries.iter().any(|e| e.kind == EntryKind::Other) {
             return None;
         }
@@ -1152,7 +1260,10 @@ impl<'t> Family<'t, '_> {
             if kind_of(callee) != "identifier" {
                 return None;
             }
-            let entries = self.ns_entries.get(&format!("\u{0}{text}")).unwrap_or(&no_entries);
+            let entries = self
+                .ns_entries
+                .get(&format!("\u{0}{text}"))
+                .unwrap_or(&no_entries);
             return self.one_definition(entries, call);
         }
         let plain = kind_of(callee) == "identifier";
@@ -1179,7 +1290,9 @@ impl<'t> Family<'t, '_> {
                 }
                 let defs = self.out_of_line.get(&format!("{}\u{0}{text}", cls.full));
                 return match defs.map(Vec::as_slice) {
-                    Some([(symbol, node)]) if compiled_with(*node, call, self.kept) => Some(*symbol),
+                    Some([(symbol, node)]) if compiled_with(*node, call, self.kept) => {
+                        Some(*symbol)
+                    }
                     _ => None,
                 };
             }
@@ -1311,7 +1424,9 @@ fn callee_of<'t>(call: Node<'t>, cpp: bool, src: &Source16) -> Option<(Node<'t>,
     let mut f = call.child_by_field_name("function");
     let mut hint = None;
     if let Some(fe) = f.filter(|f| f.kind() == "field_expression") {
-        hint = fe.child_by_field_name("argument").map(|o| member_hint(&src.text(o)));
+        hint = fe
+            .child_by_field_name("argument")
+            .map(|o| member_hint(&src.text(o)));
         f = fe.child_by_field_name("field");
     }
     for _ in 0..8 {

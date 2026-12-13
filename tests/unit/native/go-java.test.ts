@@ -239,5 +239,5 @@ describe("cases of their own", () => {
 });
 
 test("a language rust/extract does not port throws naming those it does", () => {
-  expect(() => extractFileNative("python", "x.py", "")).toThrow("no language module for python in rust/extract; it reads bash, go, java, perl, rust, sql");
+  expect(() => extractFileNative("python", "x.py", "")).toThrow("no language module for python in rust/extract; it reads bash, c, cpp, go, java, perl, rust, sql");
 });

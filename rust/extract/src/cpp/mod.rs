@@ -14,7 +14,13 @@ const CLASS_KEYS: &[&str] = &["class_specifier", "struct_specifier", "union_spec
 
 /// The extraction of the C++ file at `rel_path` with text `text`, as `extractFile` gives it for `cpp`.
 pub fn extract_cpp(rel_path: &str, text: &str) -> Result<Extraction, String> {
-    extract_dialect(&tree_sitter_cpp::LANGUAGE.into(), true, class_head_macros, rel_path, text)
+    extract_dialect(
+        &tree_sitter_cpp::LANGUAGE.into(),
+        true,
+        class_head_macros,
+        rel_path,
+        text,
+    )
 }
 
 /// `classHeadMacros`: a class head names one class ([class.pre] p1), so in `class M N {` the word
@@ -28,7 +34,9 @@ fn class_head_macros(root: Node<'_>, _src: &Source16) -> Vec<Blank> {
             let ty = n.child_by_field_name("type");
             let declarator = n.child_by_field_name("declarator");
             let name = ty
-                .filter(|t| CLASS_KEYS.contains(&t.kind()) && t.child_by_field_name("body").is_none())
+                .filter(|t| {
+                    CLASS_KEYS.contains(&t.kind()) && t.child_by_field_name("body").is_none()
+                })
                 .and_then(|t| t.child_by_field_name("name"));
             if let Some(name) = name.filter(|n| n.kind() == "type_identifier")
                 && declarator.is_some_and(|d| matches!(d.kind(), "identifier" | "field_identifier"))

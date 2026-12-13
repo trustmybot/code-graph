@@ -15,7 +15,13 @@ use parse::Blank;
 
 /// The extraction of the C file at `rel_path` with text `text`, as `extractFile` gives it for `c`.
 pub fn extract_c(rel_path: &str, text: &str) -> Result<Extraction, String> {
-    extract_dialect(&tree_sitter_c::LANGUAGE.into(), false, |_, _| Vec::new(), rel_path, text)
+    extract_dialect(
+        &tree_sitter_c::LANGUAGE.into(),
+        false,
+        |_, _| Vec::new(),
+        rel_path,
+        text,
+    )
 }
 
 /// A C or C++ file's extraction: `parseFamily` with the dialect's own spans to blank, then
@@ -31,6 +37,12 @@ pub(crate) fn extract_dialect(
     let parsed = parse::parse_family(&mut parser, text, cpp, find)
         .ok_or_else(|| format!("tree-sitter returned no tree for {rel_path}"))?;
     let mut out = Collector::with_file(slash_file_row(rel_path, text));
-    family::extract_family(cpp, parsed.tree.root_node(), &parsed.src, &parsed.reading, &mut out);
+    family::extract_family(
+        cpp,
+        parsed.tree.root_node(),
+        &parsed.src,
+        &parsed.reading,
+        &mut out,
+    );
     Ok(out.finish())
 }

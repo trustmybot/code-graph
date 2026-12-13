@@ -163,7 +163,7 @@ fn macros_around_heads(root: Node<'_>, src: &Source16, cpp: bool) -> Vec<Blank> 
             // `int f(int a) M(x) { … }`: a word after a declarator and before a body, as an
             // annotation macro writes it; a declaration ends with `;` ([dcl.dcl]), so `M(x)` is blanked.
             let before = n.prev_sibling();
-            let last = before.and_then(|b| b.child(b.child_count().saturating_sub(1) as u32));
+            let last = before.and_then(|b| b.child(b.child_count().saturating_sub(1)));
             if let Some(declarator) = declarator
                 && matches!(kind_of(name), "identifier" | "field_identifier")
                 && matches!(kind_of(before), "declaration" | "field_declaration")
@@ -203,12 +203,16 @@ fn conditionals_of(text: &[u16]) -> Vec<Vec<Directive>> {
             i += 1;
             continue;
         }
-        if [b' ', b'\t', b'\r', 0x0C, 0x0B].iter().any(|&c| ch == u16::from(c)) {
+        if [b' ', b'\t', b'\r', 0x0C, 0x0B]
+            .iter()
+            .any(|&c| ch == u16::from(c))
+        {
             i += 1;
             continue;
         }
         if ch == u16::from(b'/') && is(i + 1, b'*') {
-            i = index_of(text, &[u16::from(b'*'), u16::from(b'/')], i + 2).map_or(text.len(), |c| c + 2);
+            i = index_of(text, &[u16::from(b'*'), u16::from(b'/')], i + 2)
+                .map_or(text.len(), |c| c + 2);
             continue;
         }
         if ch == u16::from(b'/') && is(i + 1, b'/') {
@@ -216,7 +220,11 @@ fn conditionals_of(text: &[u16]) -> Vec<Vec<Directive>> {
             continue;
         }
         if ch == u16::from(b'#') && line_start {
-            let line = if i == 0 { None } else { text[..i].iter().rposition(|&u| u == NL) };
+            let line = if i == 0 {
+                None
+            } else {
+                text[..i].iter().rposition(|&u| u == NL)
+            };
             let start = line.map_or(0, |p| p + 1);
             let end = end_of_logical_line(text, i);
             let d = Directive {
@@ -262,7 +270,9 @@ fn directive_word(line: &[u16]) -> String {
     let word: Vec<u16> = rest[lead..]
         .iter()
         .copied()
-        .take_while(|&u| u < 128 && (u8::try_from(u).is_ok_and(|b| b.is_ascii_alphabetic() || b == b'_')))
+        .take_while(|&u| {
+            u < 128 && (u8::try_from(u).is_ok_and(|b| b.is_ascii_alphabetic() || b == b'_'))
+        })
         .collect();
     String::from_utf16_lossy(&word)
 }
@@ -330,9 +340,7 @@ fn conditionals_cut(root: Node<'_>, text: &[u16]) -> (Vec<Blank>, Vec<Blank>, Ve
     let all = conditionals_of(text);
     let cut: Vec<&Vec<Directive>> = all.iter().filter(|c| !read_as_written(root, c)).collect();
     let inside = |a: &Vec<Directive>, b: &Vec<Directive>| {
-        !std::ptr::eq(a, b)
-            && a[0].start > b[0].start
-            && a[a.len() - 1].end < b[b.len() - 1].end
+        !std::ptr::eq(a, b) && a[0].start > b[0].start && a[a.len() - 1].end < b[b.len() - 1].end
     };
     let mut blanks = Vec::new();
     let mut kept = Vec::new();
@@ -415,6 +423,9 @@ mod tests {
 
     #[test]
     fn the_defines_of_a_dropped_group_are_read_line_by_line() {
-        assert_eq!(defines(&units("#else\n  # define TWO 2\n#define\tX(a)\n#defineY\n")), ["TWO", "X"]);
+        assert_eq!(
+            defines(&units("#else\n  # define TWO 2\n#define\tX(a)\n#defineY\n")),
+            ["TWO", "X"]
+        );
     }
 }

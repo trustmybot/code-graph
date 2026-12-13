@@ -71,10 +71,12 @@ const DEFINITION: i64 = 19;
 /// `symbols` is clangd's answer for the file as JSON text (an array or `null`), `nodes` the parser's
 /// nodes in it as a JSON array. Text that is not those shapes is an error naming which.
 pub fn macro_functions(path: &str, symbols: &str, nodes: &str) -> Result<String, String> {
-    let symbols: Option<Vec<DocumentSymbol>> = serde_json::from_str(symbols)
-        .map_err(|e| format!("the document symbols are no array of clangd's DocumentSymbol: {e}"))?;
-    let nodes: Vec<ParserNode> = serde_json::from_str(nodes)
-        .map_err(|e| format!("the parser nodes are no array of {{ index, name, start, end }}: {e}"))?;
+    let symbols: Option<Vec<DocumentSymbol>> = serde_json::from_str(symbols).map_err(|e| {
+        format!("the document symbols are no array of clangd's DocumentSymbol: {e}")
+    })?;
+    let nodes: Vec<ParserNode> = serde_json::from_str(nodes).map_err(|e| {
+        format!("the parser nodes are no array of {{ index, name, start, end }}: {e}")
+    })?;
     let answer = macro_nodes(path, symbols.unwrap_or_default(), &nodes);
     Ok(serde_json::to_string(&answer).expect("the answer holds only strings and numbers"))
 }
@@ -89,10 +91,16 @@ fn macro_nodes(path: &str, symbols: Vec<DocumentSymbol>, nodes: &[ParserNode]) -
         stack.extend(s.children.iter().flatten().rev());
     }
     if all.is_empty() {
-        return Answer { made: Vec::new(), untagged: false };
+        return Answer {
+            made: Vec::new(),
+            untagged: false,
+        };
     }
     if !all.iter().any(|s| s.tags.is_some()) {
-        return Answer { made: Vec::new(), untagged: true };
+        return Answer {
+            made: Vec::new(),
+            untagged: true,
+        };
     }
     let mut made = Vec::new();
     let mut renamed: Vec<i64> = Vec::new();
@@ -113,23 +121,41 @@ fn macro_nodes(path: &str, symbols: Vec<DocumentSymbol>, nodes: &[ParserNode]) -
                 continue;
             }
             let name = s.name.split("::").collect::<Vec<_>>().join(".");
-            let kind = if s.kind == FUNCTION { "function" } else { "method" };
+            let kind = if s.kind == FUNCTION {
+                "function"
+            } else {
+                "method"
+            };
             let same = nodes.iter().find(|n| {
                 n.start == start && n.end == end && n.name != own && !renamed.contains(&n.index)
             });
             if let Some(same) = same {
                 renamed.push(same.index);
-                made.push(MadeNode::Renamed { node: same.index, name, kind });
+                made.push(MadeNode::Renamed {
+                    node: same.index,
+                    name,
+                    kind,
+                });
             } else {
                 let signature = match &s.detail {
                     Some(detail) => format!("{} {detail}", s.name),
                     None => s.name.clone(),
                 };
-                made.push(MadeNode::New { path: path.to_string(), name, kind, start, end, signature });
+                made.push(MadeNode::New {
+                    path: path.to_string(),
+                    name,
+                    kind,
+                    start,
+                    end,
+                    signature,
+                });
             }
         }
     }
-    Answer { made, untagged: false }
+    Answer {
+        made,
+        untagged: false,
+    }
 }
 
 #[cfg(test)]
@@ -148,14 +174,28 @@ mod tests {
 
     #[test]
     fn no_answer_and_an_untagged_answer_add_nothing() {
-        assert_eq!(macro_functions("x.c", "null", "[]").unwrap(), r#"{"made":[],"untagged":false}"#);
+        assert_eq!(
+            macro_functions("x.c", "null", "[]").unwrap(),
+            r#"{"made":[],"untagged":false}"#
+        );
         let untagged = r#"[{"name":"f","kind":12,"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}}]"#;
-        assert_eq!(macro_functions("x.c", untagged, "[]").unwrap(), r#"{"made":[],"untagged":true}"#);
+        assert_eq!(
+            macro_functions("x.c", untagged, "[]").unwrap(),
+            r#"{"made":[],"untagged":true}"#
+        );
     }
 
     #[test]
     fn text_of_another_shape_is_an_error() {
-        assert!(macro_functions("x.c", "{}", "[]").unwrap_err().contains("document symbols"));
-        assert!(macro_functions("x.c", "[]", "[1]").unwrap_err().contains("parser nodes"));
+        assert!(
+            macro_functions("x.c", "{}", "[]")
+                .unwrap_err()
+                .contains("document symbols")
+        );
+        assert!(
+            macro_functions("x.c", "[]", "[1]")
+                .unwrap_err()
+                .contains("parser nodes")
+        );
     }
 }
