@@ -5,7 +5,7 @@
 // replaced the TypeScript command line of the deleted src/cli. An install with a download handed in
 // is held by tests/unit/native/java-tools.test.ts (toolsInstall); no test here uses the network.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -16,6 +16,7 @@ import { runCli, type Io } from "../rust-cli.ts";
 import { graphDbPath, layerNoteText, openGraphDb, upsertArea } from "../../../src/index.ts";
 import { restoreEnv, setEnv } from "../../lib/env.ts";
 import { commitFiles, gitRepo, writeFiles } from "../../lib/project.ts";
+import { openSqlite } from "../../lib/graph-file.ts";
 
 setDefaultTimeout(30_000);
 
@@ -264,7 +265,7 @@ describe("the reads", () => {
     expect(fresh.json.informational).toEqual([]);
     expect(fresh.lines).toEqual([`Note (actionable): ${note}`]);
     // A graph an older build wrote holds each column as prose, its parts joined by "; ": each column reads as one part.
-    const db = new Database(graphDbPath(repo), { strict: true });
+    const db = openSqlite(graphDbPath(repo), { strict: true });
     try {
       const row = db.query("SELECT strategy_note, actionable_note FROM layers WHERE layer = 'base'").get() as { strategy_note: string; actionable_note: string };
       db.run("UPDATE layers SET strategy_note = ?, actionable_note = ? WHERE layer = 'base'", [layerNoteText(row.strategy_note), layerNoteText(row.actionable_note)]);
@@ -281,7 +282,7 @@ describe("the reads", () => {
     const [actionable] = JSON.parse((await cg(["stats", "--json"])).out).notes.actionable as string[];
     // An older build wrote the informational parts first, then the actionable ones, all as one prose line.
     const informational = "bash: no language tool, so name-based resolution";
-    const db = new Database(graphDbPath(repo), { strict: true });
+    const db = openSqlite(graphDbPath(repo), { strict: true });
     try {
       db.run("UPDATE layers SET strategy_note = ?, actionable_note = ? WHERE layer = 'base'", [`${informational}; ${actionable}`, actionable!]);
     } finally {

@@ -5,7 +5,7 @@
 // tests/fixtures/expected/unit/native/layer-reads.json (tests/lib/frozen.ts). Each case also asserts
 // what it claims is in the answer, so no case passes on an empty list.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -29,6 +29,7 @@ import { makeRepos } from "./cli-binary.ts";
 import type { Repos } from "./cli-binary.ts";
 import { ensureNativeAddon } from "./parity.ts";
 import { frozenAnswers } from "../../lib/frozen.ts";
+import { openSqlite } from "../../lib/graph-file.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(60_000);
@@ -166,7 +167,7 @@ describe("recordMissNative writes the row recordMiss writes", () => {
         recordMissNative(rustFile, actor, "find", "zzz", "no hit");
       }
       const rows = (file: string) => {
-        const db = new Database(file);
+        const db = openSqlite(file);
         const all = db.query("SELECT * FROM misses ORDER BY rowid").all() as Record<string, unknown>[];
         db.close();
         return all;

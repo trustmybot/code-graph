@@ -10,7 +10,7 @@
 // The fixtures use names of their own; each expectation is read off the page, not off the graph's
 // output. Type-based resolution, the compiler, is the second judge of every TypeScript edge expected here.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";

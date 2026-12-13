@@ -11,7 +11,7 @@
 // and unresolved calls with reasons, calls with several targets and may edges. An id or a time made at
 // the moment is written as a placeholder before it is compared. Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -20,6 +20,7 @@ import { frozenAnswers } from "../../lib/frozen.ts";
 import { FROZEN_COMMIT_SKIP, filesAtFrozenCommit, textAtFrozenCommit } from "./frozen-commit.ts";
 import { contentsOf, fileJournalMode, makeOldGraph, native, OLDER_SCHEMAS, schemaOf } from "./graph-db.ts";
 import { ensureNativeAddon, ROOT } from "./parity.ts";
+import { openSqlite } from "../../lib/graph-file.ts";
 
 setDefaultTimeout(120_000);
 
@@ -68,7 +69,7 @@ function newGraphFile(): string {
 
 /** A copy of the graph at `file`, its write-ahead log folded in first. */
 function copyOf(file: string): string {
-  const db = new Database(file);
+  const db = openSqlite(file);
   db.run("PRAGMA wal_checkpoint(TRUNCATE)");
   db.close();
   const copy = newGraphFile();
@@ -125,7 +126,7 @@ describe("a new graph", () => {
   test("the tests area is written as the program that opens the graph", () => {
     const rust = newGraphFile();
     native().graphDbOpen(rust, "tmb");
-    const db = new Database(rust, { create: false });
+    const db = openSqlite(rust, { create: false });
     try {
       const area = db.query("SELECT id, created_by, created_at, updated_at FROM areas").get() as { id: string; created_by: string; created_at: string; updated_at: string };
       expect(area.created_by).toBe('"tmb"');
@@ -153,7 +154,7 @@ describe("a new graph", () => {
     for (const program of [undefined, "tmb"]) {
       const file = newGraphFile();
       mkdirSync(path.dirname(file), { recursive: true });
-      const db = new Database(file);
+      const db = openSqlite(file);
       db.run(`PRAGMA user_version = ${GRAPH_SCHEMA_VERSION + 1}`);
       db.close();
       const refusal = errorOf(() => native().graphDbOpen(file, program)).replaceAll(file, "<file>");
@@ -208,7 +209,7 @@ describe("a layer's rows", () => {
     for (const table of ["dirs", "dirs_fts", "files", "files_fts", "symbols", "symbols_fts", "edges", "may_edges", "table_shapes", "shape_columns", "shape_foreign_keys", "layers"]) {
       expect(written[table]!.length).toBeGreaterThan(0);
     }
-    const all = new Database(rust, { create: false });
+    const all = openSqlite(rust, { create: false });
     try {
       const count = (sql: string): number => (all.query(sql).get() as { n: number }).n;
       expect(count("SELECT count(*) AS n FROM symbols WHERE kind = 'data_source'")).toBeGreaterThan(0);

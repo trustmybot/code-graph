@@ -21,7 +21,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { BASE_LAYER, GRAPH_SCHEMA_VERSION, graphDbPath, layerRow, openGraphDb } from "../../src/index.ts";
 import { type GraphView, openView } from "../lib/workspace.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
@@ -31,6 +31,7 @@ import { installPinnedTools } from "../lib/pinned-tools.ts";
 import { git } from "../lib/git.ts";
 import { envChanged, restoreEnv, savedEnv, setEnv } from "../lib/env.ts";
 import { jdkDescribe } from "../lib/jdk.ts";
+import { openSqlite } from "../lib/graph-file.ts";
 
 setDefaultTimeout(30_000);
 
@@ -651,7 +652,7 @@ describe("the graph's store", () => {
   test("a schema-8 graph gains what each layer was built with; a type-based resolution layer that predates it is stale and rebuilt", async () => {
     const file = graphDbPath(project, null);
     mkdirSync(path.dirname(file), { recursive: true });
-    const old = new Database(file, { create: true });
+    const old = openSqlite(file, { create: true });
     old.run(
       "CREATE TABLE layers (layer TEXT PRIMARY KEY, commit_sha TEXT NOT NULL, extractor INTEGER NOT NULL, built_at TEXT NOT NULL, files INTEGER NOT NULL DEFAULT 0, symbols INTEGER NOT NULL DEFAULT 0, edges INTEGER NOT NULL DEFAULT 0, unresolved INTEGER NOT NULL DEFAULT 0, unresolved_imports INTEGER NOT NULL DEFAULT 0, functions INTEGER NOT NULL DEFAULT 0, not_parsed INTEGER NOT NULL DEFAULT 0, not_read TEXT NOT NULL DEFAULT '{}', links TEXT NOT NULL DEFAULT 'built-in', links_note TEXT)",
     );

@@ -9,7 +9,7 @@
 // stay the frozen ones; a clone without that commit reads it from its frozen bundle (frozen-commit.ts). Each test also
 // asserts the case it is there for, so no parity passes on an empty table. Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -21,6 +21,7 @@ import type { Actor } from "../../lib/workspace.ts";
 import { FROZEN_COMMIT, FROZEN_REPO, frozenRepo } from "./frozen-commit.ts";
 import { ensureNativeAddon } from "./parity.ts";
 import { stableFrozen } from "./stable-answer.ts";
+import { openSqlite } from "../../lib/graph-file.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(120_000);
@@ -73,13 +74,13 @@ let copies = 0;
 function copyOf(dbFile: string, options: { clear?: boolean; change?: (db: Database) => void } = {}): string {
   const copy = path.join(scratch, `graph-${++copies}.db`);
   // Not read-only: the Rust build leaves the graph in WAL mode without a -shm file, which a read-only connection cannot open.
-  const source = new Database(dbFile);
+  const source = openSqlite(dbFile);
   try {
     source.run("VACUUM INTO ?", [copy]);
   } finally {
     source.close();
   }
-  const db = new Database(copy, { strict: true });
+  const db = openSqlite(copy, { strict: true });
   try {
     if (options.clear !== false) {
       db.run("UPDATE areas SET status = 'ok', status_reason = NULL, file_count = -1, checked_sha = NULL");
@@ -96,7 +97,7 @@ function copyOf(dbFile: string, options: { clear?: boolean; change?: (db: Databa
 
 /** Runs `write` on the graph at `file` in one transaction, as the build runs the re-check. */
 function onCopy<T>(file: string, write: (db: Database) => T): T {
-  const db = new Database(file, { strict: true });
+  const db = openSqlite(file, { strict: true });
   try {
     return db.transaction(() => write(db)).immediate();
   } finally {
@@ -113,7 +114,7 @@ const ULID = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
  * once each is checked to be one.
  */
 function tablesOf(file: string): string {
-  const db = new Database(file, { readonly: true });
+  const db = openSqlite(file, { readonly: true });
   try {
     const areas = (db.query("SELECT * FROM areas ORDER BY name").all() as Record<string, unknown>[]).map((row) => ({
       ...row,
@@ -360,7 +361,7 @@ describe("testFilesOf", () => {
   });
 
   test.skipIf(!HAS_OWN_COMMIT)("on every file of this repo's graph", () => {
-    const db = new Database(own.dbFile);
+    const db = openSqlite(own.dbFile);
     const files = (db.query("SELECT path FROM files WHERE layer = ? ORDER BY path").all(BASE_LAYER) as { path: string }[]).map((r) => r.path);
     db.close();
     const tests = testFilesParity("this repo's files", own.dbFile, files);

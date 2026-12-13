@@ -14,7 +14,7 @@
 // frozen, with Python's recall gate on the Rust graph. A static language is never tested without its
 // compiler: a missing tool fails the test. Each test asserts its case is present.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -34,6 +34,7 @@ import { frozenAnswers } from "../../lib/frozen.ts";
 import { ensureNativeAddon, lines } from "./parity.ts";
 import { pyrefly } from "./pyrefly-tool.ts";
 import { scrubbed } from "./saved-inputs.ts";
+import { openSqlite } from "../../lib/graph-file.ts";
 
 setDefaultTimeout(600_000);
 
@@ -192,7 +193,7 @@ function frozenRowsOf(file: string): Record<string, string[]> {
 
 /** Every row of the graph as text, with each time stamped now and the tests area's id written as placeholders, once each is checked to be one. */
 function rowsOf(file: string): Record<string, string[]> {
-  const db = new Database(file, { readonly: true });
+  const db = openSqlite(file, { readonly: true });
   const stamped = new Map<string, string>();
   try {
     const mark = (value: unknown, form: RegExp, placeholder: string): void => {
@@ -255,7 +256,7 @@ function expectSameBuild(name: string, graphs: Graphs, repoDir: string, commit: 
 }
 
 function query<T>(file: string, sql: string, ...values: (string | number)[]): T[] {
-  const db = new Database(file, { readonly: true });
+  const db = openSqlite(file, { readonly: true });
   try {
     return db.query(sql).all(...values) as T[];
   } finally {
@@ -767,7 +768,7 @@ describe("the benchmark's pinned repos, type-based", () => {
       const graphs = newGraphs();
       runBuilds({ repoDir: at.folder, commit: repo.commit, layer: BASE_LAYER, force: true, strategy: "type-based", places: places(), native: graphs.native, typescriptScript: TYPESCRIPT_SCRIPT });
       // Read-write, as contentsOf opens: the graph is in WAL mode and its build left no -shm file, which a read-only connection cannot create.
-      const db = new Database(graphs.native, { create: false });
+      const db = openSqlite(graphs.native, { create: false });
       try {
         const score = scoreRuntime(db, runtime, languageTexts(at.folder, repo.commit, PYTHON_FILES));
         n += score.recall.n;

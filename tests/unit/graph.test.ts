@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { type GraphView, indexProject, openView } from "../lib/workspace.ts";
-import { type Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import {
   BASE_LAYER,

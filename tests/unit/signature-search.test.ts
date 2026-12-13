@@ -1,7 +1,7 @@
 // `find` searches a symbol's signature words, so a planner finds functions by what they take and
 // return without knowing their names; a name match still ranks above a match through the signature
 // alone, and a layer or a graph file made before the signature was indexed is rebuilt.
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,6 +9,7 @@ import path from "node:path";
 import { EXTRACTOR_VERSION, find, GRAPH_SCHEMA_VERSION, type Hit } from "../../src/index.ts";
 import { git } from "../lib/git.ts";
 import { type Actor, graphDbPath, indexProject, openProjectStore, openView, type Store, writeSetting } from "../lib/workspace.ts";
+import { openSqlite } from "../lib/graph-file.ts";
 
 setDefaultTimeout(30_000);
 
@@ -89,7 +90,7 @@ test("a symbol matched by its name ranks above symbols matched only through thei
 
 test("a layer built by the extractor before signatures were indexed is judged stale and re-indexed", async () => {
   expect(EXTRACTOR_VERSION).toBeGreaterThan(VERSION_BEFORE_SIGNATURES);
-  const db = new Database(graphDbPath(project, null));
+  const db = openSqlite(graphDbPath(project, null));
   // As the older extractor left it: no signature words in the index.
   db.run("UPDATE symbols_fts SET signature = NULL");
   db.run("UPDATE layers SET extractor = ?", [VERSION_BEFORE_SIGNATURES]);
@@ -101,7 +102,7 @@ test("a layer built by the extractor before signatures were indexed is judged st
 
 test("a graph file of the schema before signatures were indexed opens, upgrades and is rebuilt without error", async () => {
   const file = graphDbPath(project, null);
-  const db = new Database(file);
+  const db = openSqlite(file);
   db.run("DROP TABLE symbols_fts");
   db.run("CREATE VIRTUAL TABLE symbols_fts USING fts5(symbol_id UNINDEXED, layer UNINDEXED, terms, doc)");
   db.run("INSERT INTO symbols_fts (symbol_id, layer, terms, doc) SELECT id, layer, name, '' FROM symbols");
@@ -111,7 +112,7 @@ test("a graph file of the schema before signatures were indexed opens, upgrades 
   const { hits, readerChanged } = await found("value is Record<string, unknown>");
   expect(readerChanged).toBe(true);
   expect(symbolNames(hits)).toEqual(expect.arrayContaining(["isRecord", "isPlainObject"]));
-  const upgraded = new Database(file, { readonly: true });
+  const upgraded = openSqlite(file, { readonly: true });
   try {
     expect(upgraded.query("PRAGMA user_version").get()).toEqual({ user_version: GRAPH_SCHEMA_VERSION });
     expect(upgraded.query("SELECT 1 AS present FROM pragma_table_info('symbols_fts') WHERE name = 'signature'").get()).toEqual({ present: 1 });

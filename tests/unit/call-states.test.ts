@@ -5,7 +5,7 @@
 // function around it. The fixtures are small programs of their own; each count below is read off
 // the rule, call by call, not off the graph's output.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -15,6 +15,7 @@ import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
 import { git } from "../lib/git.ts";
 import { GRAPH_SCHEMA_VERSION, openGraphDb, type CallCounts, lookupSymbol } from "../../src/index.ts";
+import { openSqlite } from "../lib/graph-file.ts";
 
 setDefaultTimeout(30_000);
 
@@ -215,7 +216,7 @@ describe("schema", () => {
     // Open once to learn the file's place, then wind it back to schema 5 without the column.
     openGraphDb(project).close();
     const file = path.join(dir, "graph.db");
-    const old = new Database(file);
+    const old = openSqlite(file);
     old.run("ALTER TABLE edges DROP COLUMN call_state");
     old.run("PRAGMA user_version = 5");
     old.close();

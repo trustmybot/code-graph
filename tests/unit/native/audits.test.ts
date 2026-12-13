@@ -7,7 +7,7 @@
 // Each test also asserts the case it claims is in the answer, so no parity passes on an empty list.
 // Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -32,6 +32,7 @@ import { installPinnedTools } from "../../lib/pinned-tools.ts";
 import { graphDbPath, indexProject, openProjectStore, writeSetting } from "../../lib/workspace.ts";
 import type { Actor, Store } from "../../lib/workspace.ts";
 import { ensureNativeAddon } from "./parity.ts";
+import { openSqlite } from "../../lib/graph-file.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(60_000);
@@ -403,13 +404,13 @@ describe("deadCode from the Rust addon", () => {
 /** A copy of the graph whose base layer claims an older extractor. */
 function olderCopy(): string {
   const copy = path.join(scratch, `older-${crypto.randomUUID()}.db`);
-  const source = new Database(dbFile, { readonly: true });
+  const source = openSqlite(dbFile, { readonly: true });
   try {
     source.run(`VACUUM INTO '${copy}'`);
   } finally {
     source.close();
   }
-  const db = new Database(copy);
+  const db = openSqlite(copy);
   try {
     db.run("UPDATE layers SET extractor = ? WHERE layer = ?", [EXTRACTOR_VERSION - 1, BASE_LAYER]);
   } finally {

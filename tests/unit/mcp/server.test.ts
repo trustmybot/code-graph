@@ -3,7 +3,7 @@
 // its schema and its read-only annotations, and called for an answer and for a failure: no graph,
 // bad input, a graph behind HEAD. No call builds or writes the graph, and none uses the network.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -19,6 +19,7 @@ import { BASE_LAYER, buildLayer, graphDbPath, layerNoteText, layerRow, openGraph
 import { createServer, GraphSession, SERVER_NAME, SERVER_VERSION, TOOL_GROUP_KEY, TOOL_GROUPS, TOOLS } from "../../../src/mcp/index.ts";
 import { restoreEnv, setEnv } from "../../lib/env.ts";
 import { commitFiles, gitRepo } from "../../lib/project.ts";
+import { openSqlite } from "../../lib/graph-file.ts";
 
 setDefaultTimeout(30_000);
 
@@ -457,7 +458,7 @@ describe("code_graph_stats and a note that holds \"; \"", () => {
     expect(fresh[0]).toContain("; `code-graph tools install` installs it");
     expect(fresh[0]).toEndWith("so name-based resolution");
     // A graph an older build wrote holds each column as prose, its parts joined by "; ": each column reads as one part.
-    const db = new Database(graphDbPath(repo), { strict: true });
+    const db = openSqlite(graphDbPath(repo), { strict: true });
     try {
       const row = db.query("SELECT strategy_note, actionable_note FROM layers WHERE layer = 'base'").get() as { strategy_note: string; actionable_note: string };
       db.run("UPDATE layers SET strategy_note = ?, actionable_note = ? WHERE layer = 'base'", [layerNoteText(row.strategy_note), layerNoteText(row.actionable_note)]);
@@ -476,7 +477,7 @@ describe("code_graph_stats and a note that holds \"; \"", () => {
     expect(await runCli(["index", "--strategy", "type-based"], { out: () => {}, err: () => {}, cwd: repo })).toBe(0);
     // An older build wrote the informational parts first, then the actionable ones, all as one prose line.
     const informational = "bash: no language tool, so name-based resolution";
-    const db = new Database(graphDbPath(repo), { strict: true });
+    const db = openSqlite(graphDbPath(repo), { strict: true });
     let actionable: string;
     try {
       actionable = layerNoteText((db.query("SELECT actionable_note FROM layers WHERE layer = 'base'").get() as { actionable_note: string }).actionable_note)!;
@@ -637,7 +638,7 @@ describe("a GraphSession a host mounts in its own process", () => {
 
   test("given an open database and a layer, it answers from them and leaves the database open", async () => {
     const { repo, second } = await twoLayers();
-    const db = new Database(graphDbPath(repo), { readwrite: true, create: false, strict: true });
+    const db = openSqlite(graphDbPath(repo), { readwrite: true, create: false, strict: true });
     try {
       const session = new GraphSession(repo, { db, layer: TASK_LAYER });
       expect(session.listTools().map((t) => t.name)).toEqual(BASE_TOOLS);

@@ -8,7 +8,7 @@
 // (frozen-repos.ts). Each case also asserts that the answer shows what the case names, so no case
 // passes on a branch the fixture never reaches.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
@@ -22,6 +22,7 @@ import type { Repos } from "./cli-binary.ts";
 import { neutral } from "./frozen-repos.ts";
 import { CALLS, type RepoName } from "./mcp-calls.ts";
 import { ensureNativeAddon, ROOT } from "./parity.ts";
+import { openSqlite } from "../../lib/graph-file.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(60_000);
@@ -99,7 +100,7 @@ describe("GraphSessionNative answers from the graph and layer a source names", (
   });
 
   test("an open graph database, answered from its file and left open", async () => {
-    const db = new Database(graphDbPath(repos.shop), { readonly: true });
+    const db = openSqlite(graphDbPath(repos.shop), { readonly: true });
     try {
       const pair = sessions(repos.shop, { db });
       expect(await sameCall("shop, its graph open: code_graph_symbol tax", pair, "code_graph_symbol", { name: "tax" })).toContain("total");

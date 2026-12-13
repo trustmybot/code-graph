@@ -5,11 +5,26 @@
 import { GraphDatabase } from "../../src/native/graph-database.ts";
 import { nativeAddon, type NativeGraphConnection } from "../../src/native/index.ts";
 
-type Opener = { openGraphConnection(file: string, program?: string, readOnly?: boolean, busyTimeoutMs?: number): NativeGraphConnection };
+type Opener = {
+  openGraphConnection(file: string, program?: string, readOnly?: boolean, busyTimeoutMs?: number): NativeGraphConnection;
+  openSqliteConnection(file: string, create?: boolean, readOnly?: boolean): NativeGraphConnection;
+};
+
+/** bun:sqlite's open options this module takes; `strict` and `readwrite` change nothing, as binding is always strict. */
+export type SqliteOptions = { create?: boolean; readonly?: boolean; readwrite?: boolean; strict?: boolean };
 
 /** The graph file at `file`, made or upgraded when written; read-only, it must exist and is never changed. */
 export function openGraphFile(file: string, options: { readOnly?: boolean } = {}): GraphDatabase {
   return new GraphDatabase((nativeAddon() as unknown as Opener).openGraphConnection(file, undefined, options.readOnly ?? false));
+}
+
+/**
+ * The SQLite file at `file` as bun:sqlite's `new Database(file, options)` opens it, but on the
+ * addon's own SQLite library: no schema made or upgraded, for a graph of an older schema or one read
+ * as it lies. A missing file is made unless `create` is false or it is opened `readonly`.
+ */
+export function openSqlite(file: string, options: SqliteOptions = {}): GraphDatabase {
+  return new GraphDatabase((nativeAddon() as unknown as Opener).openSqliteConnection(file, options.create ?? true, options.readonly ?? false));
 }
 
 /** Runs `use` on the graph file at `file`, opened as `openGraphFile` opens it, and closes it. */

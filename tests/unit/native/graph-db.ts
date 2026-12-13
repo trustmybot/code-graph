@@ -2,10 +2,11 @@
 // whose answers are frozen from the deleted TypeScript: the addon's exports for it, a graph's schema
 // and every table's contents as text to set side by side, the rows of a layer as the Rust writers
 // take them, and graphs of each older schema the upgrade starts from.
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { createRequire } from "node:module";
 import { GRAPH_SCHEMA_VERSION, layerRow } from "../../../src/index.ts";
 import { nativeAddonPath } from "../../../src/native/index.ts";
+import { openSqlite } from "../../lib/graph-file.ts";
 
 /** The addon's exports this step adds. */
 export type GraphDbAddon = {
@@ -37,7 +38,7 @@ type SchemaRow = { type: string; name: string; tbl_name: string; sql: string | n
 
 /** The graph's `sqlite_master` rows: type, name, table and creating statement, by type and name. */
 export function schemaOf(file: string): SchemaRow[] {
-  const db = new Database(file, { create: false });
+  const db = openSqlite(file, { create: false });
   try {
     return db.query("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name").all() as SchemaRow[];
   } finally {
@@ -61,7 +62,7 @@ export function pragmasOf(db: Database): Pragmas {
 
 /** The graph's journal mode as a new connection finds it: the one pragma kept in the file besides user_version. */
 export function fileJournalMode(file: string): string {
-  const db = new Database(file);
+  const db = openSqlite(file);
   try {
     return (db.query("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode;
   } finally {
@@ -88,7 +89,7 @@ function columnsOf(db: Database, table: string): { columns: string[]; key: strin
  * left out. `leaveOut` names columns, as `table.column`, a test does not compare.
  */
 export function contentsOf(file: string, leaveOut: readonly string[] = []): Record<string, string[]> {
-  const db = new Database(file, { create: false });
+  const db = openSqlite(file, { create: false });
   try {
     const tables = db.query("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as { name: string; sql: string }[];
     const shadows = new Set(tables.filter((t) => /^CREATE VIRTUAL TABLE/i.test(t.sql)).flatMap((t) => tables.filter((s) => s.name.startsWith(`${t.name}_`)).map((s) => s.name)));
@@ -213,7 +214,7 @@ function insert(db: Database, table: string, row: Row): void {
  * on an odd schema, so the step of schema 23 both marks and leaves its layers.
  */
 export function makeOldGraph(file: string, version: number): void {
-  const db = new Database(file);
+  const db = openSqlite(file);
   try {
     db.transaction(() => {
       if (version < 28) for (const column of ["makes_objects", "constructs"]) db.run(`ALTER TABLE symbols DROP COLUMN ${column}`);

@@ -285,6 +285,34 @@ pub fn open_graph_connection(
     })
 }
 
+/// A plain connection to the SQLite file at `file`, on the addon's own SQLite library: no schema
+/// made or upgraded and no pragma set, for the tests that write a graph of an older schema or read
+/// one as it lies (docs/RUST_MIGRATION.md, "One SQLite library per process"). With `create`, makes
+/// a missing file; read-only, opens it read-only.
+#[napi(js_name = "openSqliteConnection")]
+pub fn open_sqlite_connection(
+    file: String,
+    create: Option<bool>,
+    read_only: Option<bool>,
+) -> Result<GraphConnection> {
+    crate::forget_stale_graph(&file);
+    let mut flags = OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
+    if read_only.unwrap_or(false) {
+        flags |= OpenFlags::SQLITE_OPEN_READ_ONLY;
+    } else {
+        flags |= OpenFlags::SQLITE_OPEN_READ_WRITE;
+        if create.unwrap_or(true) {
+            flags |= OpenFlags::SQLITE_OPEN_CREATE;
+        }
+    }
+    let db = Connection::open_with_flags(&file, flags)
+        .map_err(|error| failure(format!("could not open {file}: {error}")))?;
+    let graph = Graph::on(&file, db).map_err(js_error)?;
+    Ok(GraphConnection {
+        shared: Arc::new(SharedGraph::new(graph)),
+    })
+}
+
 /// The graph an export is given: the path of a graph file, or a handle the host holds open.
 #[derive(Clone)]
 pub enum GraphRef {

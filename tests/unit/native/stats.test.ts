@@ -7,7 +7,7 @@
 // unresolved states and unresolved reasons in graph.db, so the fixture has them without Rust tools.
 // Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -18,6 +18,7 @@ import { restoreEnv, setEnv } from "../../lib/env.ts";
 import { git } from "../../lib/git.ts";
 import { commitFiles, RECORD_IGNORE } from "../../lib/project.ts";
 import { ensureNativeAddon } from "./parity.ts";
+import { openSqlite } from "../../lib/graph-file.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);
@@ -138,7 +139,7 @@ function graphOfSchema(dir: string, version: number): string {
   const file = graphDbPath(dir);
   mkdirSync(path.dirname(file), { recursive: true });
   copyFileSync(dbFile, file);
-  const db = new Database(file);
+  const db = openSqlite(file);
   db.run(`PRAGMA user_version = ${version}`);
   db.close();
   return file;

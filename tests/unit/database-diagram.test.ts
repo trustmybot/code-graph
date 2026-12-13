@@ -6,7 +6,7 @@
 // created twice with different columns is marked. Re-indexing replaces a file's shapes, and no lookup
 // of the code graph sees a column or a foreign key.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -28,6 +28,7 @@ import {
 } from "../../src/index.ts";
 import { extractFileNative } from "../../src/native/index.ts";
 import { git } from "../lib/git.ts";
+import { openSqlite } from "../lib/graph-file.ts";
 
 setDefaultTimeout(30_000);
 
@@ -272,7 +273,7 @@ describe("shapes are stored apart and replaced on re-index", () => {
 describe(`graph schema ${GRAPH_SCHEMA_VERSION}`, () => {
   test("a graph at schema 20 opens with the shape tables, and its layers are rebuilt at the next read", () => {
     db.close();
-    const old = new Database(graphDbPath(repo));
+    const old = openSqlite(graphDbPath(repo));
     for (const table of ["table_shapes", "shape_columns", "shape_foreign_keys"]) old.run(`DROP TABLE ${table}`);
     old.run("PRAGMA user_version = 20");
     old.close();

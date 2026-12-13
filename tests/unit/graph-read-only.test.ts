@@ -1,11 +1,12 @@
 // The read-only opener of a code graph file: it never makes the file, never changes its journal mode,
 // never upgrades its schema, and waits at most a short, named time on another's lock.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { graphDbPath, openGraphDb, openGraphDbReadOnly, READ_ONLY_BUSY_TIMEOUT_MS } from "../../src/index.ts";
+import { openSqlite } from "../lib/graph-file.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);
@@ -30,7 +31,7 @@ function currentGraph(repo: string | null = null): number {
 
 /** Runs `use` on a plain read-write connection to the graph file, outside the graph's openers. */
 function raw<T>(repo: string | null, use: (db: Database) => T): T {
-  const db = new Database(graphDbPath(dir, repo));
+  const db = openSqlite(graphDbPath(dir, repo));
   try {
     return use(db);
   } finally {
@@ -140,7 +141,7 @@ describe("openGraphDbReadOnly", () => {
     currentGraph();
     // As on a system whose SQLite deletes them at the last close: absent before the writer opens.
     dropWalFiles();
-    const writer = new Database(graphDbPath(dir));
+    const writer = openSqlite(graphDbPath(dir));
     try {
       // In WAL mode only an exclusive locking mode keeps readers out, as a writer mid-upgrade can.
       writer.run("PRAGMA locking_mode = EXCLUSIVE");

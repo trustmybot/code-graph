@@ -10,7 +10,7 @@
 // at the commit the TypeScript was frozen at, and the benchmark's pinned repos when they are fetched,
 // whose tables are frozen as row counts and digests. Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -26,6 +26,7 @@ import type { Actor } from "../../lib/workspace.ts";
 import { FROZEN_COMMIT, FROZEN_COMMIT_SKIP, frozenRepo } from "./frozen-commit.ts";
 import { contentsOf, fileJournalMode, schemaOf } from "./graph-db.ts";
 import { ensureNativeAddon, lines, ROOT } from "./parity.ts";
+import { openSqlite } from "../../lib/graph-file.ts";
 
 setDefaultTimeout(600_000);
 
@@ -74,7 +75,7 @@ function rowsOf(file: string): Record<string, string[]> {
 
 /** The graph's schema, its journal mode and its schema version. */
 function schemaAndPragmas(file: string): unknown {
-  const db = new Database(file, { create: false });
+  const db = openSqlite(file, { create: false });
   let version: number;
   try {
     version = (db.query("PRAGMA user_version").get() as { user_version: number }).user_version;
@@ -120,7 +121,7 @@ async function expectFrozenBuild(
 
 /** One SQL query's rows on a graph, read-only. */
 function query<T>(file: string, sql: string, ...values: (string | number)[]): T[] {
-  const db = new Database(file, { readonly: true });
+  const db = openSqlite(file, { readonly: true });
   try {
     return db.query(sql).all(...values) as T[];
   } finally {
