@@ -12,9 +12,10 @@ use tree_sitter::Node;
 
 use crate::collector::Collector;
 use crate::contract::{ExtractedSymbol, Extraction, labels};
-use crate::js::{is_space, is_word, one_line};
+use crate::js::{is_word, one_line};
 use crate::kit::hash_file_row;
 use crate::md5_hex::md5_hex;
+use crate::sql::{SQL_HOLE, sql_in_code};
 use crate::tree::named;
 use crate::tree16::{self, Source16, doc_of, end, normalized_hash, start};
 use repair::{Head, UnparsedHead, parse_repaired, unparsed_heads};
@@ -30,25 +31,6 @@ const EXPANSIONS: [&str; 5] = [
     "arithmetic_expansion",
     "process_substitution",
 ];
-
-/// The word a language puts in a string where code interpolates a value (`SQL_HOLE`).
-const SQL_HOLE: &str = "code_graph_hole_";
-
-/// The first words of the statements that read or write a table (`STATEMENT_STARTS` of the SQL module).
-const STATEMENT_STARTS: [&str; 13] = [
-    "SELECT", "WITH", "VALUES", "INSERT", "REPLACE", "UPDATE", "DELETE", "MERGE", "CREATE",
-    "ALTER", "DROP", "TRUNCATE", "COPY",
-];
-
-/// `startsLikeStatement` of the SQL module: whether a string starts like a statement that reads or
-/// writes a table, the strings it hands to the SQL parser.
-fn starts_like_statement(text: &str) -> bool {
-    let rest = text.trim_start_matches(is_space);
-    let letters = rest.chars().take_while(char::is_ascii_alphabetic).count();
-    letters > 0
-        && !rest[letters..].starts_with(is_word)
-        && STATEMENT_STARTS.contains(&rest[..letters].to_ascii_uppercase().as_str())
-}
 
 /// `s.replace(/^["']|["']$/g, '')`.
 fn strip_quotes(s: &str) -> &str {
@@ -81,7 +63,6 @@ struct Walk<'a, 't> {
     unparsed_ids: Vec<usize>,
     head_names: HashSet<usize>,
     builtins: HashSet<&'static str>,
-    rel_path: &'a str,
 }
 
 impl<'t> Walk<'_, 't> {
@@ -175,13 +156,11 @@ impl<'t> Walk<'_, 't> {
             "command" => self.command(node, scope),
             "string" | "raw_string" | "heredoc_body" => {
                 let value = self.string_value(node);
-                if starts_like_statement(&value) {
-                    return Err(format!(
-                        "{}:{}: SQL in a string of bash is read by the SQL module, which rust/extract does not port yet",
-                        self.rel_path,
-                        node.start_position().row + 1
-                    ));
-                }
+                let (first, last) = (
+                    row_line(node.start_position().row),
+                    row_line(node.end_position().row),
+                );
+                sql_in_code(&value, scope, first, last, &mut self.out);
             }
             _ => {}
         }
@@ -249,7 +228,7 @@ fn row_line(row: usize) -> u32 {
 }
 
 /// The extraction of the bash file at `rel_path` with text `src`, as `extractFile` gives it for the
-/// bash module. A string that starts like an SQL statement is an error: its SQL is the SQL module's.
+/// bash module, with the SQL of its strings read by the SQL module.
 pub fn extract_bash(rel_path: &str, src: &str) -> Result<Extraction, String> {
     let source = Source16::new(src);
     let mut parser = tree16::parser(&tree_sitter_bash::LANGUAGE.into(), rel_path)?;
@@ -271,7 +250,6 @@ pub fn extract_bash(rel_path: &str, src: &str) -> Result<Extraction, String> {
         unparsed_ids: Vec::new(),
         head_names,
         builtins: SH_BUILTINS.split(' ').collect(),
-        rel_path,
     };
     walk.visit(root, 0, None)?;
     walk.make_unparsed_up_to(usize::MAX);
@@ -280,7 +258,7 @@ pub fn extract_bash(rel_path: &str, src: &str) -> Result<Extraction, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{basename, extract_bash, starts_like_statement, strip_quotes};
+    use super::{basename, extract_bash, strip_quotes};
 
     fn functions(src: &str) -> Vec<(String, u32, u32)> {
         let extraction = extract_bash("x.sh", src).expect("bash reads");
@@ -350,15 +328,18 @@ mod tests {
     }
 
     #[test]
-    fn a_string_that_starts_like_sql_names_the_sql_module() {
-        let error = extract_bash("db.sh", "sqlite3 x.db \"select * from t\"\n").unwrap_err();
-        assert!(
-            error.starts_with("db.sh:1: SQL in a string of bash"),
-            "{error}"
-        );
-        assert!(starts_like_statement("  Insert into"));
-        assert!(!starts_like_statement("select1"));
-        assert!(!starts_like_statement("selected"));
+    fn the_sql_in_a_string_is_read_from_the_function_that_holds_it() {
+        let src = "seed() {\n  sqlite3 x.db \"insert into moves (id) values ($1)\"\n}\n";
+        let extraction = extract_bash("db.sh", src).expect("bash reads");
+        let data: Vec<_> = extraction
+            .edges
+            .iter()
+            .filter(|e| e.data.is_some())
+            .map(|e| (e.src, e.kind.as_str(), e.dst_name.as_str(), e.line))
+            .collect();
+        assert_eq!(data, vec![(1, "writes_data", "moves", 2)]);
+        let label = extract_bash("db.sh", "echo 'Delete row'\n").expect("bash reads");
+        assert!(label.edges.is_empty());
     }
 
     #[test]

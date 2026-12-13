@@ -37,12 +37,21 @@ pub struct ExtractedSymbol {
     /// How far a function's bare name reaches (`reach`): `none` on code a store runs on its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reach: Option<String>,
+    /// The node's own language when it differs from its file's (`lang`): SQL in a string of code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
     /// 1 on a type whose objects are made from it, a class (`makesObjects`).
     #[serde(rename = "makesObjects", skip_serializing_if = "Option::is_none")]
     pub makes_objects: Option<u32>,
     /// 1 on a method a construction of its class runs, a constructor (`constructs`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub constructs: Option<u32>,
+    /// A class's bases by the names its file gives them, '' for one that is no plain name (`bases`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bases: Option<Vec<String>>,
+    /// The names a class's own body binds to anything but a method (`fields`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<String>>,
 }
 
 /// One reference of a file (`ExtractedEdge`), with the fields the languages ported so far write.
@@ -56,6 +65,9 @@ pub struct ExtractedEdge {
     /// Where the language finds the name before the file's own names and imports (`bound`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound: Option<String>,
+    /// On an `imports` edge, the name the import binds when it is not the imported one (`local`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local: Option<String>,
     /// 1 on a call written in the symbol it starts from (`call`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call: Option<u32>,
@@ -77,22 +89,45 @@ pub struct ExtractedEdge {
     pub in_macro: Option<u32>,
 }
 
-/// Where a call's lookup ends outside the file's own definitions (`ExternalLookup`): the languages
-/// ported so far give only a built-in, by its name.
+/// Where a call's lookup ends outside the file's own definitions (`ExternalLookup`): a built-in by
+/// its name, or an import of `module`, with the paths the language finds that module at when it
+/// gives them (`searched`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ExternalLookup {
-    pub kind: String,
-    pub name: String,
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ExternalLookup {
+    Builtin {
+        name: String,
+    },
+    Import {
+        module: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        searched: Option<Vec<String>>,
+    },
 }
 
 impl ExternalLookup {
     /// `{ kind: 'builtin', name }`.
     pub fn builtin(name: &str) -> Self {
-        Self {
-            kind: "builtin".to_string(),
+        Self::Builtin {
             name: name.to_string(),
         }
     }
+}
+
+/// A name a file gives other files without declaring it under that name (`ExtractedExport`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ExtractedExport {
+    /// `name` is `original` from `source`.
+    Name {
+        name: String,
+        original: String,
+        source: Option<String>,
+    },
+    /// Every name of `source` its language's star rule gives.
+    Star { source: String },
+    /// A Python module's `__all__`: its names, `None` when code builds it.
+    All { names: Option<Vec<String>> },
 }
 
 /// One column of a table's shape (`ShapeColumn`).
@@ -126,13 +161,15 @@ pub struct ExtractedShape {
     pub reshapes: Option<bool>,
 }
 
-/// A file's symbols, the file's own row first, and its references (`Extraction`), with the
-/// statements its parser could not read and the table shapes it states, each absent when there
-/// are none. Exports are absent: no language ported so far has them.
+/// A file's symbols, the file's own row first, and its references (`Extraction`), with the names
+/// it gives other files, the statements its parser could not read and the table shapes it states,
+/// each absent when there are none.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Extraction {
     pub symbols: Vec<ExtractedSymbol>,
     pub edges: Vec<ExtractedEdge>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exports: Vec<ExtractedExport>,
     #[serde(rename = "statementsNotRead", skip_serializing_if = "is_zero")]
     pub statements_not_read: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]

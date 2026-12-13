@@ -287,10 +287,9 @@ describe("bash through the Rust build", () => {
     }
   });
 
-  test("a string that starts like SQL throws naming the SQL module, which rust/extract does not port yet", () => {
-    expect(() => extractFileNative("bash", "seed.sh", 'sqlite3 dock.db "insert into crate_moves (crate_id) values (1)"\n')).toThrow(
-      "seed.sh:1: SQL in a string of bash is read by the SQL module",
-    );
+  test("a string that starts like SQL is read by the SQL module, as the TypeScript module reads it", () => {
+    const extraction = expectParity("bash", "seed.sh", 'sqlite3 dock.db "insert into crate_moves (crate_id) values (1)"\n');
+    expect(extraction.edges).toContainEqual({ src: 0, kind: "writes_data", dst_name: "crate_moves", line: 1, hint: null, data: "table" });
   });
 });
 
