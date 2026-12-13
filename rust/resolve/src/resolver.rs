@@ -1006,3 +1006,137 @@ pub fn call_state(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(id: u64, path: &str, kind: &str, name: &str) -> Candidate {
+        Candidate {
+            id,
+            path: path.to_string(),
+            kind: kind.to_string(),
+            qualified_name: name.to_string(),
+            reach: None,
+            within: None,
+            parent: None,
+            line: Some(1),
+            makes_objects: None,
+            bases: None,
+            fields: None,
+        }
+    }
+
+    fn call(name: &str, line: u32) -> ExtractedEdge {
+        ExtractedEdge {
+            kind: "calls".to_string(),
+            dst_name: name.to_string(),
+            line,
+            call: Some(1),
+            ..ExtractedEdge::default()
+        }
+    }
+
+    fn import(name: &str, spec: &str) -> ExtractedEdge {
+        ExtractedEdge {
+            kind: "imports".to_string(),
+            dst_name: name.to_string(),
+            hint: Some(spec.to_string()),
+            ..ExtractedEdge::default()
+        }
+    }
+
+    fn resolver(candidates: Vec<Candidate>, pending: &[(&str, ExtractedEdge)]) -> Resolver {
+        let pending: Vec<Pending> = pending
+            .iter()
+            .map(|(from, edge)| Pending {
+                from: from.to_string(),
+                edge: edge.clone(),
+            })
+            .collect();
+        Resolver::new(
+            candidates,
+            &pending,
+            ImportConfig::default(),
+            HashMap::new(),
+            &HashSet::new(),
+        )
+    }
+
+    fn files() -> Vec<Candidate> {
+        vec![
+            candidate(0, "a.ts", labels::FILE, "a.ts"),
+            candidate(1, "a.ts", labels::FUNCTION, "main"),
+            candidate(2, "b.ts", labels::FILE, "b.ts"),
+            candidate(3, "b.ts", labels::FUNCTION, "helper"),
+            candidate(4, "a.ts", labels::FUNCTION, "local"),
+        ]
+    }
+
+    #[test]
+    fn a_bare_name_defined_elsewhere_stays_unresolved() {
+        let r = resolver(files(), &[]);
+        assert_eq!(r.resolve("a.ts", &call("helper", 2)), None);
+        assert_eq!(
+            call_state(&r, "a.ts", &call("helper", 2), None),
+            CallState::Unresolved
+        );
+    }
+
+    #[test]
+    fn the_same_file_and_an_import_are_proof() {
+        let r = resolver(files(), &[("a.ts", import("helper", "./b"))]);
+        assert_eq!(r.resolve("a.ts", &call("local", 2)), exact(Some(4)));
+        assert_eq!(r.resolve("a.ts", &call("helper", 2)), exact(Some(3)));
+        assert_eq!(r.resolve("a.ts", &import("helper", "./b")), exact(Some(3)));
+        assert_eq!(r.unresolved_imports, 0);
+    }
+
+    #[test]
+    fn a_missing_relative_import_is_counted() {
+        let r = resolver(files(), &[("a.ts", import("gone", "./missing"))]);
+        assert_eq!(r.unresolved_imports, 1);
+        assert_eq!(r.resolve("a.ts", &call("gone", 2)), None);
+    }
+
+    #[test]
+    fn a_nested_function_is_named_only_inside_its_parent() {
+        let mut nested = candidate(5, "a.ts", labels::FUNCTION, "inner");
+        nested.reach = Some("nested".to_string());
+        nested.within = Some([10, 20]);
+        let mut all = files();
+        all.push(nested);
+        let r = resolver(all, &[]);
+        assert_eq!(r.resolve("a.ts", &call("inner", 15)), exact(Some(5)));
+        assert_eq!(r.resolve("a.ts", &call("inner", 25)), None);
+    }
+
+    #[test]
+    fn a_builtin_is_external_unless_a_file_declares_it() {
+        let mut edge = call("print", 2);
+        edge.external = Some(ExternalLookup::builtin("print"));
+        let r = resolver(files(), &[]);
+        assert_eq!(call_state(&r, "a.ts", &edge, None), CallState::External);
+        edge.external = Some(ExternalLookup::builtin("helper"));
+        assert_eq!(call_state(&r, "a.ts", &edge, None), CallState::Unresolved);
+    }
+
+    #[test]
+    fn short_names_and_python_imports() {
+        assert_eq!(short_name(labels::METHOD, "a.Box.open"), "open");
+        assert_eq!(short_name(labels::FUNCTION, "a.b"), "a.b");
+        let files: HashSet<String> = ["pkg/__init__.py", "pkg/util.py"]
+            .iter()
+            .map(|f| f.to_string())
+            .collect();
+        assert_eq!(
+            resolve_python_import("pkg/x.py", Some(".util"), &files).as_deref(),
+            Some("pkg/util.py")
+        );
+        assert_eq!(
+            resolve_python_import("x.py", Some("pkg"), &files).as_deref(),
+            Some("pkg/__init__.py")
+        );
+        assert_eq!(resolve_python_import("x.py", Some("..up"), &files), None);
+    }
+}

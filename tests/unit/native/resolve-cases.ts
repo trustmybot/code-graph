@@ -1,0 +1,175 @@
+// The small multi-file repos the resolver's parity test runs both resolvers on (docs/RUST_MIGRATION.md,
+// "Step 2: the build, by name"): one per language's way of naming another file, and the cases of
+// nested functions, members and names with no proof.
+import { lines } from "./parity.ts";
+
+export type Case = { name: string; files: Record<string, string> };
+
+export const LANGUAGE_CASES: Case[] = [
+  {
+    name: "Python imports and relative imports",
+    files: {
+      "pkg/__init__.py": "",
+      "pkg/util.py": lines("def helper():", "    return 1", "", "class Base:", "    def run(self):", "        return 2"),
+      "pkg/sub/__init__.py": "",
+      "pkg/sub/deep.py": lines("from ..util import helper", "from . import sibling", "", "def deep():", "    sibling.near()", "    return helper()"),
+      "pkg/sub/sibling.py": lines("def near():", "    return 3"),
+      "pkg/reexport.py": lines("from .util import *", "__all__ = ['helper']"),
+      "app.py": lines(
+        "import pkg.util",
+        "from pkg.reexport import helper",
+        "from pkg.util import Base",
+        "",
+        "class Child(Base):",
+        "    def go(self):",
+        "        self.run()",
+        "        return helper()",
+      ),
+    },
+  },
+  {
+    name: "TypeScript path aliases and index files",
+    files: {
+      "tsconfig.json": lines("{", "  // the alias", '  "compilerOptions": { "baseUrl": ".", "paths": { "@lib/*": ["src/lib/*"], }, },', "}"),
+      "package.json": JSON.stringify({ name: "shop", exports: { ".": "./src/index.ts", "./money": "./src/lib/money.ts" } }),
+      "src/lib/money.ts": lines("export function cents(n: number) { return n * 100; }", "export class Wallet { pay() { return cents(1); } }"),
+      "src/widgets/index.ts": lines("export function widget() { return 1; }", 'export * from "./more";', 'export * as tools from "./tools";'),
+      "src/widgets/more.ts": lines("export function more() { return 2; }"),
+      "src/widgets/tools.ts": lines("export function hammer() { return 3; }"),
+      "src/index.ts": lines("export { cents as toCents } from './lib/money';"),
+      "src/app.ts": lines(
+        'import { cents, Wallet } from "@lib/money";',
+        'import { widget, more, tools } from "./widgets";',
+        'import { toCents } from "shop";',
+        'import { cents as c2 } from "shop/money";',
+        'import { gone } from "@lib/gone";',
+        'import React from "react";',
+        "export function main() {",
+        "  const w: Wallet = new Wallet();",
+        "  w.pay();",
+        "  tools.hammer();",
+        "  React.render();",
+        "  return cents(widget()) + more() + toCents(1) + c2(2) + gone();",
+        "}",
+      ),
+    },
+  },
+  {
+    name: "Go packages",
+    files: {
+      "go.mod": lines("module example.com/shop", "", "go 1.22"),
+      "money/money.go": lines("package money", "", "func Cents(n int) int { return n * 100 }", "", "type Wallet struct{}", "", "func (w Wallet) Pay() int { return Cents(1) }"),
+      "main.go": lines(
+        "package main",
+        "",
+        'import "example.com/shop/money"',
+        'import "fmt"',
+        "",
+        "func helper() int { return 1 }",
+        "",
+        "func main() {",
+        "\tfmt.Println(money.Cents(helper()))",
+        "\tw := money.Wallet{}",
+        "\tw.Pay()",
+        "}",
+      ),
+    },
+  },
+  {
+    name: "Java packages",
+    files: {
+      "src/com/shop/money/Money.java": lines("package com.shop.money;", "", "public class Money {", "  public static int cents(int n) { return n * 100; }", "  public int pay() { return cents(1); }", "}"),
+      "src/com/shop/App.java": lines(
+        "package com.shop;",
+        "",
+        "import com.shop.money.Money;",
+        "",
+        "public class App {",
+        "  static int helper() { return 1; }",
+        "  public static void main(String[] args) {",
+        "    Money m = new Money();",
+        "    m.pay();",
+        "    System.out.println(Money.cents(helper()));",
+        "  }",
+        "}",
+      ),
+    },
+  },
+  {
+    name: "Rust use and mod",
+    files: {
+      "Cargo.toml": lines("[package]", 'name = "shop"', 'version = "0.1.0"'),
+      "src/lib.rs": lines("pub mod money;", "mod util;", "", "use crate::money::cents;", "", "pub fn total() -> u32 {", "    util::helper() + cents(2) + money::Wallet::new().pay()", "}"),
+      "src/money.rs": lines("pub fn cents(n: u32) -> u32 { n * 100 }", "", "pub struct Wallet;", "", "impl Wallet {", "    pub fn new() -> Self { Wallet }", "    pub fn pay(&self) -> u32 { cents(1) }", "}"),
+      "src/util.rs": lines("pub fn helper() -> u32 { 1 }"),
+    },
+  },
+  {
+    name: "C and C++ includes",
+    files: {
+      "include/money.h": lines("#ifndef MONEY_H", "#define MONEY_H", "int cents(int n);", "#endif"),
+      "src/money.c": lines('#include "../include/money.h"', "", "int cents(int n) { return n * 100; }"),
+      "src/main.c": lines('#include "../include/money.h"', "#include <stdio.h>", "", "static int helper(void) { return 1; }", "", "int main(void) {", '  printf("%d", cents(helper()));', "  return 0;", "}"),
+      "src/wallet.hpp": lines("#pragma once", "class Wallet {", " public:", "  int pay();", "};"),
+      "src/wallet.cpp": lines('#include "wallet.hpp"', "", "int Wallet::pay() { return 1; }", "", "int use() {", "  Wallet w;", "  return w.pay();", "}"),
+    },
+  },
+  {
+    name: "bash source",
+    files: {
+      "lib/common.sh": lines("#!/bin/bash", "log() {", '  echo "$1"', "}"),
+      "bin/run.sh": lines("#!/bin/bash", "source ../lib/common.sh", ". lib/common.sh", "main() {", '  log "start"', "  ./bin/other.sh", "}", "main"),
+      "bin/other.sh": lines("#!/bin/bash", "echo other"),
+    },
+  },
+];
+
+/** Nested functions (`reach` and `within`), members, and names with no proof. */
+export const SCOPE_CASES: Case[] = [
+  {
+    name: "nested functions, members and names with no proof",
+    files: {
+      "src/a.ts": lines(
+        "export function outer() {",
+        "  function inner() { return 1; }",
+        "  function other() {",
+        "    function inner() { return 2; }",
+        "    return inner();",
+        "  }",
+        "  return inner() + other();",
+        "}",
+        "export function after() {",
+        "  return inner();",
+        "}",
+        "const obj = { member() { return 1; } };",
+        "export function useObj() {",
+        "  obj.member();",
+        "  return member() + elsewhere();",
+        "}",
+        "class Box {",
+        "  open() { return this.close(); }",
+        "  close() { return 1; }",
+        "}",
+      ),
+      "src/b.ts": lines("export function elsewhere() { return 1; }", "export function member() { return 2; }"),
+      "py/mod.py": lines(
+        "def outer():",
+        "    def inner():",
+        "        return 1",
+        "    return inner()",
+        "",
+        "def after():",
+        "    return inner() + elsewhere()",
+        "",
+        "class Box:",
+        "    size = 3",
+        "    def open(self):",
+        "        self.size",
+        "        return self.close()",
+        "    def close(self):",
+        "        return 1",
+      ),
+      "py/other.py": lines("def elsewhere():", "    return 1", "", "def inner():", "    return 2"),
+    },
+  },
+];
