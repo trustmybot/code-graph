@@ -1,0 +1,755 @@
+//! The code graph's MCP server over stdio: the twin of src/mcp/server.ts, tools.ts and input.ts.
+//! One repo's graph, read fresh on each call, served as read-only tools; a fixable failure is an
+//! isError answer that names the fix. The JSON-RPC is written by hand, not with rmcp: rmcp writes a
+//! response's keys as `jsonrpc, id, result` and a tool's in its own struct order, and the answers
+//! here must be the TypeScript server's text, `{"result":…,"jsonrpc":"2.0","id":…}`, key for key.
+use crate::commands::{self, Fail};
+use crate::repo::{self, BASE_LAYER, GraphRead};
+use code_graph_read::{
+    self as read, AreaEdgesOptions, DeadCodeOptions, DuplicatesOptions, ImpactOptions,
+    UnresolvedOptions, answer_cap, area_edges, area_list, concepts, dead_code, duplicates, js_json,
+    text as lines, unresolved,
+};
+use serde_json::{Map, Value, json};
+use std::io::{BufRead, Write};
+use std::sync::LazyLock;
+
+/// The server's name and version: the package's, as src/mcp/server.ts gives them.
+pub const SERVER_NAME: &str = "code-graph";
+pub const SERVER_VERSION: &str = "0.1.0";
+
+/// The protocol versions the TypeScript SDK speaks, newest first: an `initialize` asking for
+/// another is answered with the newest.
+const PROTOCOL_VERSIONS: [&str; 5] = [
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+    "2024-10-07",
+];
+
+/// The tools' groups in the order they are listed: `TOOL_GROUPS` of src/mcp/tools.ts.
+const TOOL_GROUPS: [&str; 3] = ["planning", "coding", "debugging-review"];
+
+/// Each tool as src/mcp/tools.ts declares it, in `TOOLS` order: name, group, when it is listed, its
+/// description with its group lead's pointer, and its input schema. tests/unit/native compares this
+/// file with `TOOLS`, so the two cannot drift.
+const TOOLS_JSON: &str = include_str!("tools.json");
+
+/// A tool: its declaration from tools.json.
+pub struct Tool {
+    pub name: String,
+    group: String,
+    listed_when: Option<String>,
+    description: String,
+    input_schema: Value,
+}
+
+impl Tool {
+    fn fields(&self) -> Vec<String> {
+        self.properties().keys().cloned().collect()
+    }
+
+    fn properties(&self) -> Map<String, Value> {
+        self.input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+pub static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
+    let Some(Value::Array(items)) = js_json::parse(TOOLS_JSON) else {
+        panic!("tools.json is not a JSON list");
+    };
+    items
+        .into_iter()
+        .map(|item| Tool {
+            name: item["name"].as_str().unwrap_or_default().to_string(),
+            group: item["group"].as_str().unwrap_or_default().to_string(),
+            listed_when: item["listedWhen"].as_str().map(str::to_string),
+            description: item["description"].as_str().unwrap_or_default().to_string(),
+            input_schema: item["inputSchema"].clone(),
+        })
+        .collect()
+});
+
+/// `NOT_BLANK` of src/mcp/input.ts: text with a character that is not white space.
+const NOT_BLANK: &str = "\\S";
+
+fn describe_text(field: &Value) -> String {
+    if let Some(choices) = field.get("enum").and_then(Value::as_array) {
+        return format!("one of {}", js_json::join(choices, ", "));
+    }
+    match field.get("pattern").and_then(Value::as_str) {
+        Some(NOT_BLANK) => "text that is not blank".into(),
+        Some(pattern) => format!("text matching /{pattern}/"),
+        None => "text".into(),
+    }
+}
+
+fn describe_field(name: &str, field: &Value) -> String {
+    match field.get("type").and_then(Value::as_str) {
+        Some("integer") => format!(
+            "{name} must be an integer from {} to {}",
+            js_json::display(field.get("minimum")),
+            js_json::display(field.get("maximum"))
+        ),
+        Some("boolean") => format!("{name} must be true or false"),
+        Some("array") => format!(
+            "{name} must be a list, each item {}",
+            describe_text(field.get("items").unwrap_or(&Value::Null))
+        ),
+        _ => format!("{name} must be {}", describe_text(field)),
+    }
+}
+
+fn text_matches(field: &Value, value: &Value) -> bool {
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    if let Some(choices) = field.get("enum").and_then(Value::as_array)
+        && !choices.iter().any(|choice| choice.as_str() == Some(text))
+    {
+        return false;
+    }
+    match field.get("pattern").and_then(Value::as_str) {
+        None => true,
+        Some(NOT_BLANK) => text.chars().any(|c| !repo::is_js_space(c)),
+        // The tools take no other pattern; one would need a regex engine of JavaScript's kind.
+        Some(_) => false,
+    }
+}
+
+fn field_ok(field: &Value, value: &Value) -> bool {
+    match field.get("type").and_then(Value::as_str) {
+        Some("integer") => value.as_f64().is_some_and(|n| {
+            n.is_finite()
+                && n.fract() == 0.0
+                && field
+                    .get("minimum")
+                    .and_then(Value::as_f64)
+                    .is_none_or(|min| n >= min)
+                && field
+                    .get("maximum")
+                    .and_then(Value::as_f64)
+                    .is_none_or(|max| n <= max)
+        }),
+        Some("boolean") => value.is_boolean(),
+        Some("array") => value.as_array().is_some_and(|items| {
+            let each = field.get("items").unwrap_or(&Value::Null);
+            items.iter().all(|item| text_matches(each, item))
+        }),
+        _ => text_matches(field, value),
+    }
+}
+
+/// `validateInput(tool, schema, input)`: the input when it fits the schema, else what was wrong.
+fn validate(tool: &Tool, input: &Value) -> Result<Map<String, Value>, String> {
+    let fields = tool.fields();
+    let Value::Object(given) = input else {
+        return Err(format!(
+            "{} takes an object with {}, got {}",
+            tool.name,
+            fields.join(", "),
+            js_json::stringify(input)
+        ));
+    };
+    let properties = tool.properties();
+    let unknown: Vec<&str> = given
+        .keys()
+        .filter(|key| !properties.contains_key(*key))
+        .map(String::as_str)
+        .collect();
+    if !unknown.is_empty() {
+        let allowed = if fields.is_empty() {
+            "no fields".to_string()
+        } else {
+            fields.join(", ")
+        };
+        return Err(format!(
+            "{} does not take {}; allowed: {allowed}",
+            tool.name,
+            unknown.join(", ")
+        ));
+    }
+    let required: Vec<&str> = tool
+        .input_schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|names| names.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let missing: Vec<&str> = required
+        .into_iter()
+        .filter(|key| !given.contains_key(*key))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!("{} needs {}", tool.name, missing.join(", ")));
+    }
+    for (name, value) in given {
+        let field = &properties[name];
+        if !field_ok(field, value) {
+            return Err(format!(
+                "{}, got {}",
+                describe_field(name, field),
+                js_json::stringify(value)
+            ));
+        }
+    }
+    Ok(given.clone())
+}
+
+/// How a tool answers: JSON, or text as the command line prints it.
+enum Answer {
+    Json(Value),
+    Text(Vec<String>),
+}
+
+fn text_of(input: &Map<String, Value>, key: &str) -> Option<String> {
+    input.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+fn number_of(input: &Map<String, Value>, key: &str) -> Option<f64> {
+    input.get(key).and_then(Value::as_f64)
+}
+
+fn texts_of(input: &Map<String, Value>, key: &str) -> Option<Vec<String>> {
+    input.get(key).and_then(Value::as_array).map(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    })
+}
+
+fn to_value<T: serde::Serialize>(answer: T) -> Result<Value, String> {
+    serde_json::to_value(answer)
+        .map_err(|error| format!("could not write the answer as JSON: {error}"))
+}
+
+fn fail_text(fail: Fail) -> String {
+    match fail {
+        Fail::Usage(message) | Fail::Failure(message) => message,
+    }
+}
+
+/// `areaAnswer(area)` of src/mcp/tools.ts: each placement by path and name, marked gone when its
+/// symbol was not found, and how many it places.
+fn area_answer(area: Value) -> Value {
+    let Value::Object(mut area) = area else {
+        return area;
+    };
+    let placements: Vec<Value> = area
+        .get("placements")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|p| {
+                    let mut placement = Map::new();
+                    placement.insert("path".into(), p["path"].clone());
+                    placement.insert("name".into(), p["qualifiedName"].clone());
+                    if p["present"] != Value::Bool(true) {
+                        placement.insert("gone".into(), Value::Bool(true));
+                    }
+                    Value::Object(placement)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let placed = placements.len();
+    area.insert("placements".into(), Value::Array(placements));
+    area.insert("placed".into(), json!(placed));
+    Value::Object(area)
+}
+
+/// Whether the graph holds an area of its own, not only the built-in ones.
+fn has_own_areas(read: &GraphRead) -> Result<bool, String> {
+    let areas = to_value(area_list::list_areas_of(&read.graph).map_err(|e| e.message)?)?;
+    Ok(areas.as_array().is_some_and(|areas| {
+        areas
+            .iter()
+            .any(|area| area["builtin"] != Value::Bool(true))
+    }))
+}
+
+fn has_concepts(read: &GraphRead) -> Result<bool, String> {
+    Ok(!concepts::list_concepts(&read.graph, None)
+        .map_err(|e| e.message)?
+        .is_empty())
+}
+
+fn areas_of(input: &Map<String, Value>) -> read::AreaOptions {
+    read::AreaOptions {
+        area: text_of(input, "area"),
+        skip: texts_of(input, "skip_areas"),
+    }
+}
+
+/// The tool's answer from the graph, for the checked input.
+fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<Answer, String> {
+    let graph = &read.graph;
+    let json = match name {
+        "code_graph_map" => to_value(
+            read::project_map(
+                graph,
+                BASE_LAYER,
+                text_of(input, "path").as_deref(),
+                number_of(input, "depth"),
+            )
+            .map_err(|e| e.message)?,
+        )?,
+        "code_graph_find" => {
+            let query = text_of(input, "query").unwrap_or_default();
+            commands::find_answer(read, &query, number_of(input, "k"), Some(&areas_of(input)))
+                .map_err(fail_text)?
+        }
+        "code_graph_symbol" => {
+            let name = text_of(input, "name").unwrap_or_default();
+            commands::symbol_answer(read, &name, text_of(input, "path").as_deref())
+                .map_err(fail_text)?
+        }
+        "code_graph_scope" => {
+            let objective = text_of(input, "objective").unwrap_or_default();
+            let anchors = texts_of(input, "anchors").unwrap_or_default();
+            if repo::js_trim(&objective).is_empty() && anchors.is_empty() {
+                return Err(format!(
+                    "code_graph_scope needs an objective or at least one anchor, got objective {} and no anchors",
+                    js_json::stringify(&Value::String(objective))
+                ));
+            }
+            let options = read::ScopeOptions {
+                objective,
+                anchors,
+                k: number_of(input, "k"),
+                area: text_of(input, "area"),
+                skip: texts_of(input, "skip_areas"),
+            };
+            commands::scope_answer(read, &options).map_err(fail_text)?
+        }
+        "code_graph_stats" => {
+            let stats = commands::stats_answer(read).map_err(fail_text)?;
+            return Ok(Answer::Text(lines::stats_lines(&stats)));
+        }
+        "code_graph_unresolved" => {
+            let options = UnresolvedOptions {
+                by: text_of(input, "by"),
+                reason: text_of(input, "reason"),
+                name: text_of(input, "name"),
+                area: text_of(input, "area"),
+                skip_areas: texts_of(input, "skip_areas"),
+                limit: number_of(input, "limit"),
+                offset: number_of(input, "offset"),
+            };
+            let result =
+                unresolved::unresolved_calls_of(graph, BASE_LAYER, &options).map_err(|e| {
+                    if e.message.starts_with("no area ") {
+                        format!("{}; call code_graph_area_list to see them", e.message)
+                    } else {
+                        e.message
+                    }
+                })?;
+            to_value(result)?
+        }
+        "code_graph_duplicates" => {
+            let options = DuplicatesOptions {
+                by: text_of(input, "by"),
+                kind: text_of(input, "kind"),
+                min: number_of(input, "min"),
+                area: text_of(input, "area"),
+                skip_areas: texts_of(input, "skip_areas"),
+                limit: number_of(input, "limit"),
+                offset: number_of(input, "offset"),
+            };
+            to_value(
+                duplicates::duplicates_of(graph, BASE_LAYER, &options).map_err(|e| e.message)?,
+            )?
+        }
+        "code_graph_dead" => {
+            let options = DeadCodeOptions {
+                category: text_of(input, "category"),
+                kind: text_of(input, "kind"),
+                area: text_of(input, "area"),
+                skip: texts_of(input, "skip_areas"),
+                limit: number_of(input, "limit"),
+                offset: number_of(input, "offset"),
+            };
+            to_value(dead_code::dead_code_of(graph, BASE_LAYER, &options).map_err(|e| e.message)?)?
+        }
+        "code_graph_impact" => {
+            let name = text_of(input, "name").unwrap_or_default();
+            let options = ImpactOptions {
+                path: text_of(input, "path"),
+                max_depth: number_of(input, "depth"),
+                may: input.get("may").and_then(Value::as_bool),
+                limit: number_of(input, "limit"),
+                offset: number_of(input, "offset"),
+            };
+            commands::impact_answer(read, &name, &options).map_err(fail_text)?
+        }
+        "code_graph_tests_for" => {
+            let names = texts_of(input, "names").unwrap_or_default();
+            if names.is_empty() {
+                return Err("code_graph_tests_for needs at least one name in names, got []".into());
+            }
+            to_value(read::tests_for(graph, BASE_LAYER, &names).map_err(|e| e.message)?)?
+        }
+        "code_graph_path" => {
+            let from = text_of(input, "from").unwrap_or_default();
+            let to = text_of(input, "to").unwrap_or_default();
+            to_value(
+                read::call_paths(graph, BASE_LAYER, &from, &to, number_of(input, "max_depth"))
+                    .map_err(|e| e.message)?,
+            )?
+        }
+        "code_graph_area_list" => {
+            let unplaced = number_of(input, "unplaced").unwrap_or(50.0);
+            let areas = to_value(area_list::list_areas_of(graph).map_err(|e| e.message)?)?;
+            let areas: Vec<Value> = match areas {
+                Value::Array(items) => items.into_iter().map(area_answer).collect(),
+                _ => Vec::new(),
+            };
+            let files = to_value(
+                area_list::unplaced_files(graph, BASE_LAYER, Some(unplaced))
+                    .map_err(|e| e.message)?,
+            )?;
+            json!({ "areas": areas, "unplaced": files })
+        }
+        "code_graph_edges" => {
+            let options = AreaEdgesOptions {
+                from: text_of(input, "from"),
+                to: text_of(input, "to"),
+                kind: text_of(input, "kind"),
+                limit: number_of(input, "limit"),
+                offset: number_of(input, "offset"),
+            };
+            let result = area_edges::area_edges_of(graph, BASE_LAYER, &options).map_err(|e| {
+                if e.message.starts_with("no area ") {
+                    format!(
+                        "{}; call code_graph_area_list to see each area with its files",
+                        e.message
+                    )
+                } else {
+                    e.message
+                }
+            })?;
+            to_value(result)?
+        }
+        "code_graph_concept_list" => match text_of(input, "name") {
+            None => {
+                let query = text_of(input, "query");
+                json!({ "concepts": to_value(concepts::list_concepts(graph, query.as_deref()).map_err(|e| e.message)?)? })
+            }
+            Some(name) => match concepts::get_concept(graph, &name).map_err(|e| e.message)? {
+                Some(concept) => json!({ "concepts": [to_value(concept)?] }),
+                None => {
+                    return Err(format!(
+                        "no concept {} in the code graph; call code_graph_concept_list without name to see the concepts it has",
+                        js_json::stringify(&Value::String(name))
+                    ));
+                }
+            },
+        },
+        other => return Err(format!("no answer for {other}")),
+    };
+    Ok(Answer::Json(json))
+}
+
+/// One repo's tools: `GraphSession` of src/mcp/server.ts.
+pub struct Session {
+    pub repo: String,
+}
+
+fn text_result(texts: Vec<String>, is_error: bool) -> Value {
+    let content: Vec<Value> = texts
+        .into_iter()
+        .map(|text| json!({ "type": "text", "text": text }))
+        .collect();
+    if is_error {
+        json!({ "content": content, "isError": true })
+    } else {
+        json!({ "content": content })
+    }
+}
+
+impl Session {
+    fn open(&self) -> Result<GraphRead, String> {
+        repo::open_read(&self.repo, None, true, true)
+    }
+
+    /// The names of the tools listed now; with no graph to read, those for every graph.
+    fn listed_now(&self) -> Result<Vec<&'static Tool>, String> {
+        let always = || {
+            TOOLS
+                .iter()
+                .filter(|tool| tool.listed_when.is_none())
+                .collect()
+        };
+        let Ok(read) = self.open() else {
+            return Ok(always());
+        };
+        let areas = has_own_areas(&read)?;
+        let concepts = has_concepts(&read)?;
+        Ok(TOOLS
+            .iter()
+            .filter(|tool| match tool.listed_when.as_deref() {
+                None => true,
+                Some("areas") => areas,
+                Some("concepts") => concepts,
+                Some(_) => false,
+            })
+            .collect())
+    }
+
+    /// `listTools()`: the tools to list, ordered by group, each with its group in `_meta`.
+    pub fn list_tools(&self) -> Result<Value, String> {
+        let mut listed = self.listed_now()?;
+        let rank = |tool: &Tool| {
+            TOOL_GROUPS
+                .iter()
+                .position(|g| *g == tool.group)
+                .unwrap_or(usize::MAX)
+        };
+        listed.sort_by_key(|tool| rank(tool));
+        let tools: Vec<Value> = listed
+            .into_iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+                    "_meta": { "trustmybot/group": tool.group },
+                    "inputSchema": tool.input_schema,
+                })
+            })
+            .collect();
+        Ok(json!({ "tools": tools }))
+    }
+
+    /// `call(name, args)`: the tool's answer, or an isError answer saying what was wrong.
+    pub fn call(&self, name: &str, args: Option<&Value>) -> Value {
+        let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) else {
+            let names: Vec<&str> = TOOLS.iter().map(|tool| tool.name.as_str()).collect();
+            return text_result(
+                vec![format!(
+                    "unknown tool {name}; the tools are {}",
+                    names.join(", ")
+                )],
+                true,
+            );
+        };
+        let empty = Value::Object(Map::new());
+        let input = args.unwrap_or(&empty);
+        match self.answer(tool, input) {
+            Ok(texts) => text_result(texts, false),
+            Err(message) => text_result(vec![message], true),
+        }
+    }
+
+    fn answer(&self, tool: &Tool, input: &Value) -> Result<Vec<String>, String> {
+        // Bad input is named before the graph is opened, so it is said whatever state the graph is in.
+        let checked = validate(tool, input)?;
+        let read = self.open()?;
+        let answer = answer(&tool.name, &read, &checked)?;
+        let lines = read.freshness.lines(true);
+        let fields = tool.fields();
+        let offset = checked.get("offset").and_then(Value::as_f64);
+        match answer {
+            Answer::Text(text) => {
+                let all: Vec<String> = lines.into_iter().chain(text).collect();
+                Ok(vec![answer_cap::cap_answer(
+                    &all.join("\n"),
+                    &fields,
+                    answer_cap::TOOL_ANSWER_CAP,
+                    offset,
+                )])
+            }
+            Answer::Json(json) => {
+                let text = js_json::stringify(&read.answer(json));
+                let capped =
+                    answer_cap::cap_answer(&text, &fields, answer_cap::TOOL_ANSWER_CAP, offset);
+                // A graph behind HEAD, or built by another reader, still answers, with the lines
+                // the command line prints and the index that fixes it.
+                let stale = &lines[1..];
+                Ok(if stale.is_empty() {
+                    vec![capped]
+                } else {
+                    vec![capped, stale.join("\n")]
+                })
+            }
+        }
+    }
+}
+
+/// zod's name for the type of a value it refused.
+fn received(value: Option<&Value>) -> &'static str {
+    match value {
+        None => "undefined",
+        Some(Value::Null) => "null",
+        Some(Value::Bool(_)) => "boolean",
+        Some(Value::Number(_)) => "number",
+        Some(Value::String(_)) => "string",
+        Some(Value::Array(_)) => "array",
+        Some(Value::Object(_)) => "object",
+    }
+}
+
+fn issue(expected: &str, path: &[&str], value: Option<&Value>) -> Value {
+    json!({
+        "expected": expected,
+        "code": "invalid_type",
+        "path": path,
+        "message": format!("Invalid input: expected {expected}, received {}", received(value)),
+    })
+}
+
+/// The `tools/call` params as the SDK's schema checks them: the zod issues when they do not fit.
+fn call_params(params: Option<&Value>) -> Result<(String, Option<Value>), Vec<Value>> {
+    let Some(Value::Object(params)) = params else {
+        return Err(vec![issue("object", &["params"], params)]);
+    };
+    let mut issues = Vec::new();
+    let name = params.get("name");
+    if !matches!(name, Some(Value::String(_))) {
+        issues.push(issue("string", &["params", "name"], name));
+    }
+    let arguments = params.get("arguments");
+    if arguments.is_some_and(|args| !args.is_object()) {
+        issues.push(issue("record", &["params", "arguments"], arguments));
+    }
+    if !issues.is_empty() {
+        return Err(issues);
+    }
+    Ok((
+        name.and_then(Value::as_str).unwrap_or_default().to_string(),
+        arguments.cloned(),
+    ))
+}
+
+/// The response to one request, as the TypeScript SDK writes it.
+fn respond(session: &Session, method: &str, params: Option<&Value>, id: &Value) -> String {
+    let result = match method {
+        "initialize" => {
+            let asked = params
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(Value::as_str)
+                .filter(|v| PROTOCOL_VERSIONS.contains(v))
+                .unwrap_or(PROTOCOL_VERSIONS[0]);
+            Ok(json!({
+                "protocolVersion": asked,
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": { "name": SERVER_NAME, "version": SERVER_VERSION },
+            }))
+        }
+        "ping" => Ok(json!({})),
+        "tools/list" => session.list_tools().map_err(|message| (-32603, message)),
+        "tools/call" => match call_params(params) {
+            Ok((name, args)) => Ok(session.call(&name, args.as_ref())),
+            Err(issues) => Err((
+                -32603,
+                js_json::stringify_indented(&Value::Array(issues), "  "),
+            )),
+        },
+        _ => Err((-32601, "Method not found".to_string())),
+    };
+    let mut message = Map::new();
+    match result {
+        Ok(result) => {
+            message.insert("result".into(), result);
+            message.insert("jsonrpc".into(), json!("2.0"));
+            message.insert("id".into(), id.clone());
+        }
+        Err((code, text)) => {
+            message.insert("jsonrpc".into(), json!("2.0"));
+            message.insert("id".into(), id.clone());
+            message.insert("error".into(), json!({ "code": code, "message": text }));
+        }
+    }
+    js_json::stringify(&Value::Object(message))
+}
+
+/// Serves the repo's tools on stdin and stdout, one JSON-RPC message a line, until stdin ends.
+/// A line that is no request, a notification and a response are read and left unanswered.
+pub fn serve(repo: String) -> std::io::Result<()> {
+    let session = Session { repo };
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    let mut line = Vec::new();
+    let mut input = stdin.lock();
+    loop {
+        line.clear();
+        if input.read_until(b'\n', &mut line)? == 0 {
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim_end_matches('\n').trim_end_matches('\r');
+        let Some(Value::Object(message)) = js_json::parse(text) else {
+            continue;
+        };
+        if message.get("jsonrpc") != Some(&json!("2.0")) {
+            continue;
+        }
+        let (Some(Value::String(method)), Some(id)) = (message.get("method"), message.get("id"))
+        else {
+            continue;
+        };
+        if !(id.is_string() || id.is_number()) {
+            continue;
+        }
+        let response = respond(&session, method, message.get("params"), id);
+        stdout.write_all(response.as_bytes())?;
+        stdout.write_all(b"\n")?;
+        stdout.flush()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TOOLS, Tool, call_params, validate};
+    use serde_json::json;
+
+    fn tool(name: &str) -> &'static Tool {
+        TOOLS.iter().find(|tool| tool.name == name).unwrap()
+    }
+
+    #[test]
+    fn every_tool_is_read_from_tools_json() {
+        assert_eq!(TOOLS.len(), 14);
+        assert_eq!(TOOLS[0].name, "code_graph_map");
+    }
+
+    #[test]
+    fn input_is_refused_in_the_typescript_words() {
+        let find = tool("code_graph_find");
+        assert_eq!(
+            validate(find, &json!(3)).unwrap_err(),
+            "code_graph_find takes an object with query, k, area, skip_areas, got 3"
+        );
+        assert_eq!(
+            validate(find, &json!({})).unwrap_err(),
+            "code_graph_find needs query"
+        );
+        assert_eq!(
+            validate(find, &json!({"query": "x", "z": 1})).unwrap_err(),
+            "code_graph_find does not take z; allowed: query, k, area, skip_areas"
+        );
+        assert_eq!(
+            validate(find, &json!({"query": " "})).unwrap_err(),
+            "query must be text that is not blank, got \" \""
+        );
+        assert!(validate(find, &json!({"query": "a", "k": 2})).is_ok());
+    }
+
+    #[test]
+    fn call_params_are_checked_as_the_sdk_checks_them() {
+        let issues = call_params(Some(&json!({"arguments": 1}))).unwrap_err();
+        assert_eq!(issues.len(), 2);
+        assert_eq!(
+            issues[0]["message"],
+            "Invalid input: expected string, received undefined"
+        );
+        assert_eq!(issues[1]["expected"], "record");
+    }
+}

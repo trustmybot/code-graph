@@ -18,14 +18,16 @@ struct Table {
     generic: Vec<String>,
 }
 
-static TABLE: LazyLock<Result<Table, String>> =
-    LazyLock::new(|| table(LANGUAGES_YML, GENERIC_YML));
+static TABLE: LazyLock<Result<Table, String>> = LazyLock::new(|| table(LANGUAGES_YML, GENERIC_YML));
 
 /// A list item of extensions or filenames: a double-quoted name with no escape in it, or a plain
 /// one of letters, digits and `_.+-`, the two forms Linguist's list writes them in. Any other form
 /// is refused, never guessed at.
 fn scalar(item: &str) -> Option<String> {
-    if let Some(inner) = item.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
+    if let Some(inner) = item
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
         return (!inner.contains(['"', '\\'])).then(|| inner.to_string());
     }
     let plain = !item.is_empty()
@@ -37,7 +39,9 @@ fn scalar(item: &str) -> Option<String> {
 }
 
 fn refusal(file: &str, line: &str) -> String {
-    format!("Linguist's {file} could not be read: the line {line:?} is not in a form code-graph reads")
+    format!(
+        "Linguist's {file} could not be read: the line {line:?} is not in a form code-graph reads"
+    )
 }
 
 /// Reads languages.yml's names, file names and extensions, and generic.yml's extensions.
@@ -69,7 +73,11 @@ fn table(languages: &str, generic: &str) -> Result<Table, String> {
             };
             let value = scalar(item).ok_or_else(|| refusal("languages.yml", line))?;
             if key == "filenames" {
-                table.by_filename.entry(value).or_default().push(name.clone());
+                table
+                    .by_filename
+                    .entry(value)
+                    .or_default()
+                    .push(name.clone());
             } else {
                 let entries = table.by_extension.entry(value.to_lowercase()).or_default();
                 if !entries.contains(name) {

@@ -1,0 +1,18 @@
+# The standalone `code-graph` binary (docs/RUST_MIGRATION.md, "Step 1: the read side"): the read
+# commands of the command line and the MCP server over stdio, answering through code-graph-read
+# (../read) exactly as src/cli and src/mcp answer, with no Node or Bun. The commands that build
+# the graph, index and tools, stay in TypeScript: the binary hands them to `bun src/cli/main.ts`.
+[package]
+name = "code-graph-cli"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "code-graph"
+path = "src/main.rs"
+
+[dependencies]
+code-graph-read = { path = "../read" }
+serde = "1"
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }

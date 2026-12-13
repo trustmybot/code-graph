@@ -65,9 +65,11 @@ impl Graph {
     ) -> Result<Map<String, Value>, LookupError> {
         self.read(|db| {
             let stored: Option<String> = db
-                .query_row("SELECT not_read FROM layers WHERE layer = ?", [layer], |row| {
-                    row.get(0)
-                })
+                .query_row(
+                    "SELECT not_read FROM layers WHERE layer = ?",
+                    [layer],
+                    |row| row.get(0),
+                )
                 .optional()
                 .map_err(|error| LookupError::read(self.file(), error))?
                 .flatten();
@@ -129,7 +131,9 @@ mod tests {
 
     #[test]
     fn the_stored_languages_pass_through() {
-        let items = stored_languages(Some(r#"{"languages":[{"name":"Go","files":2}],"leftOut":[]}"#));
+        let items = stored_languages(Some(
+            r#"{"languages":[{"name":"Go","files":2}],"leftOut":[]}"#,
+        ));
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["name"], "Go");
         assert!(stored_languages(Some("not json")).is_empty());
