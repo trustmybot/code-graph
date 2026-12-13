@@ -160,9 +160,38 @@ function stringsBuiltWithFree<T>(value: T): T {
   return value;
 }
 
+/**
+ * The folders that hold the repo, from its parent up to the file system's root, short of the scratch
+ * folder and the folders in it: where the checkout sits on this machine, as CODE_GRAPH_PINNED_*
+ * names it. A pinned repo under the home folder, as on CI or in the default cache folder, would
+ * otherwise keep their places as `<home>/…`, and one elsewhere drop them.
+ */
+function foldersAbove(repo: string): Set<string> {
+  const above = new Set<string>();
+  for (let folder = path.dirname(repo); ; folder = path.dirname(folder)) {
+    if (folder === scratch || folder.startsWith(`${scratch}${path.sep}`)) break;
+    above.add(folder);
+    if (path.dirname(folder) === folder) break;
+  }
+  return above;
+}
+
+/** `value` with each built_with record's places in a folder that holds the repo left out: see foldersAbove. */
+function placesAboveRepoFree<T>(value: T, repo: string | undefined): T {
+  if (repo === undefined) return value;
+  const above = foldersAbove(path.resolve(repo));
+  const free = (v: unknown): unknown => {
+    if (typeof v === "string") return v.replace(/"places":(\[(?:"(?:[^"\\]|\\.)*",?)*\])/g, (_, list: string) => `"places":${JSON.stringify((JSON.parse(list) as string[]).filter((place) => !above.has(path.dirname(place))))}`);
+    if (Array.isArray(v)) return v.map(free);
+    if (v !== null && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, free(x)]));
+    return v;
+  };
+  return free(value) as T;
+}
+
 /** `value` with this machine's places and its tools' versions written as placeholders, as the frozen answers name them. */
 function machineFree<T>(value: T, more: Record<string, string> = {}): T {
-  const text = JSON.stringify(stringsBuiltWithFree(scrubbed(value, { ...machine(), ...more })));
+  const text = JSON.stringify(stringsBuiltWithFree(scrubbed(placesAboveRepoFree(value, more.repo), { ...machine(), ...more })));
   return JSON.parse(text) as T;
 }
 
