@@ -16,17 +16,26 @@ describe("package.json for npm", () => {
     expect(pkg.bugs).toEqual({ url: "https://github.com/trustmybot/code-graph/issues" });
   });
 
-  test("ships the source, the docs, the license and the readme, and no tests or scripts", () => {
-    expect(pkg.files).toEqual(["src", "docs", "LICENSE.md", "README.md"]);
-    for (const entry of pkg.files) expect(existsSync(path.join(REPO_ROOT, entry))).toBe(true);
+  test("ships the command's launcher, the Node bundles, the source, the docs, the license and the readme, and no tests or scripts", () => {
+    expect(pkg.files).toEqual(["bin", "dist", "src", "docs", "LICENSE.md", "README.md"]);
+    // dist/ is what `bun run build:package` bundles before a pack; every other entry is in the repo.
+    for (const entry of pkg.files.filter((entry) => entry !== "dist")) expect(existsSync(path.join(REPO_ROOT, entry))).toBe(true);
   });
 
-  test("the bin and the entry point are inside the shipped files", () => {
-    for (const target of [pkg.bin["code-graph"], pkg.exports["."]]) {
+  test("the bin and each entry point's files are inside the shipped files; the bin and the TypeScript entries are in the repo", () => {
+    const entries = Object.values(pkg.exports).flatMap((conditions) => Object.values(conditions));
+    for (const target of [pkg.bin["code-graph"], ...entries]) {
       const relative = path.normalize(target);
       expect(pkg.files.some((entry) => relative === entry || relative.startsWith(`${entry}/`))).toBe(true);
-      expect(existsSync(path.join(REPO_ROOT, relative))).toBe(true);
+      if (!relative.startsWith("dist/")) expect(existsSync(path.join(REPO_ROOT, relative))).toBe(true);
     }
+  });
+
+  test("Bun and the types read the TypeScript entries; every other runtime reads their Node bundles in dist/", () => {
+    expect(pkg.exports).toEqual({
+      ".": { types: "./src/index.ts", bun: "./src/index.ts", default: "./dist/index.js" },
+      "./mcp": { types: "./src/mcp/index.ts", bun: "./src/mcp/index.ts", default: "./dist/mcp/index.js" },
+    });
   });
 
   test("no bin path starts with ./, which npm 11 drops from the published package", () => {

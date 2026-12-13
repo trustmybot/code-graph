@@ -1,0 +1,29 @@
+{
+  "name": "@trustmybot/code-graph-linux-x64-gnu",
+  "version": "0.1.0",
+  "description": "The code graph's native addon and `code-graph` binary for linux-x64-gnu; installed by @trustmybot/code-graph.",
+  "license": "FSL-1.1-ALv2",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/trustmybot/code-graph.git"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "main": "code-graph.linux-x64-gnu.node",
+  "files": [
+    "code-graph.linux-x64-gnu.node",
+    "code-graph",
+    "typescript-process.js",
+    "*.wasm"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

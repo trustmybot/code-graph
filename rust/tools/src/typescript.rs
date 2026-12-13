@@ -708,4 +708,31 @@ mod tests {
         assert_eq!(find_runtime(&dir.to_string_lossy()), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A runnable stand-in for a program in a folder.
+    #[cfg(unix)]
+    fn stand_in(dir: &Path, program: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let file = dir.join(program);
+        std::fs::write(&file, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        file.to_string_lossy().into_owned()
+    }
+
+    /// The compiler's process runs on Node when the search path has `node`, wherever `bun` is;
+    /// on Bun only when it has no `node`.
+    #[cfg(unix)]
+    #[test]
+    fn the_process_runs_on_node_when_found_else_on_bun() {
+        let dir = scratch("runtimes");
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let path = format!("{}{PATH_DELIMITER}{}", first.display(), second.display());
+        let bun = stand_in(&first, "bun");
+        assert_eq!(find_runtime(&path), Some(bun));
+        let node = stand_in(&second, "node");
+        assert_eq!(find_runtime(&path), Some(node));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
