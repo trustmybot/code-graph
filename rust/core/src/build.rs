@@ -42,21 +42,26 @@ pub fn build_layer_by_name(
 }
 
 /// The options of `buildLayer` in src/build.ts, as JSON: `{ force?, strategy?, places? }`, with
-/// `program` naming the program that builds.
+/// `program` naming the program that builds and `typescriptScript` the TypeScript compiler's
+/// process script.
 #[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 struct LayerOptions {
     #[serde(default)]
     force: bool,
     strategy: Option<String>,
     places: Option<CopyPlaces>,
     program: Option<String>,
+    typescript_script: Option<String>,
 }
 
 /// Builds `layer` of the graph file at `db_file` from the repo at `repo_dir` at `commit`, as
 /// `buildLayer(db, repoDir, commit, layer, options)` does on a graph opened by `openGraphDb`.
 /// `options` is JSON text: `force`, `strategy` (name-based when absent; type-based asks each
 /// language's tool), `places` (`{ searchPath, stateDir, program? }`, where the tools' copies are
-/// found; this machine's when absent) and `program` (the writer, code-graph when absent). Answers
+/// found; this machine's when absent), `program` (the writer, code-graph when absent) and
+/// `typescriptScript` (src/languages/typescript/process.ts, which the TypeScript compiler's
+/// process runs; without it, TypeScript and JavaScript keep name-based edges). Answers
 /// the build's `BuildStats` as JSON text, in the TypeScript's key order.
 #[napi(js_name = "buildLayer")]
 pub fn build_layer_with(
@@ -80,6 +85,7 @@ pub fn build_layer_with(
         program: Some(writer),
         strategy: options.strategy,
         places: options.places,
+        typescript_script: options.typescript_script,
     };
     let stats = build_layer(&mut db, &repo_dir, &commit, &layer, &build).map_err(failure)?;
     serde_json::to_string(&stats).map_err(failure)

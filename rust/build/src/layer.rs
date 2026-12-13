@@ -1033,6 +1033,9 @@ pub struct BuildOptions {
     /// Where the tools' copies are found and their helpers kept, for a type-based layer: this
     /// machine's places, for `program`, when not given.
     pub places: Option<CopyPlaces>,
+    /// The TypeScript compiler's process script (src/languages/typescript/process.ts), for a
+    /// type-based layer of TypeScript, TSX and JavaScript: without it, the compiler cannot run.
+    pub typescript_script: Option<String>,
 }
 
 /// `buildLayer` with name-based resolution: indexes the repo at `commit` into `layer`, replacing it
@@ -1057,7 +1060,12 @@ pub fn build_layer(
         machine_places(&env, program)
     });
     let by_tool = if strategy == TYPE_BASED {
-        tool_edges(repo_dir, &mut planned, &places)?
+        tool_edges(
+            repo_dir,
+            &mut planned,
+            &places,
+            options.typescript_script.as_deref(),
+        )?
     } else {
         ToolEdges::default()
     };

@@ -15,7 +15,7 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { type BuildStats, NAME_BASED_FALLBACK } from "../../../src/build.ts";
@@ -28,6 +28,7 @@ import { readRuntime } from "../../benchmark/python_runtime.ts";
 import { BENCH_REPOS, locate } from "../../benchmark/repos.ts";
 import { compileDatabase } from "../../benchmark/c.ts";
 import { type PinnedRepo, pinnedRepo, PINNED_DATASETTE, PINNED_FLASK, PINNED_HTTPX, PINNED_REQUESTS, PINNED_RICH } from "../../lib/pinned-repo.ts";
+import { dependencyFolder } from "../../lib/pinned-tools.ts";
 import { commitFiles, gitRepo, RECORD_IGNORE } from "../../lib/project.ts";
 import type { BuildRun } from "./build-types-run.ts";
 import { contentsOf, fileJournalMode, schemaOf } from "./graph-db.ts";
@@ -39,6 +40,9 @@ setDefaultTimeout(600_000);
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const ULID = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
 const RUNNER = path.join(import.meta.dir, "build-types-run.ts");
+/** The TypeScript compiler's process script, and the copy of the compiler at code-graph's pin, put in the tools folder as `code-graph tools install` puts it. */
+const TYPESCRIPT_SCRIPT = path.join(import.meta.dir, "..", "..", "..", "src", "languages", "typescript", "process.ts");
+const COMPILER = dependencyFolder("typescript5");
 
 // ---- The real tools ----
 
@@ -91,8 +95,10 @@ beforeAll(() => {
   scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-native-build-types-")));
   // One state folder for every case, so Go's helper is built once, and both builds use the same.
   stateDir = path.join(scratch, "state");
-  mkdirSync(stateDir);
-  searchPath = [...toolFolders(), "/usr/bin", "/bin"].join(path.delimiter);
+  mkdirSync(path.join(stateDir, "tools"), { recursive: true });
+  symlinkSync(COMPILER, path.join(stateDir, "tools", "typescript"), "dir");
+  // Bun's folder too: the TypeScript compiler's process runs on the first of Node or Bun found.
+  searchPath = [...toolFolders(), path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter);
 });
 afterAll(() => {
   rmSync(scratch, { recursive: true, force: true });
@@ -162,7 +168,7 @@ function expectSameGraph(graphs: Graphs): void {
 /** Builds `commit` type-based into both graphs, asserts both answer and hold the same, and returns the answer. */
 function expectSameBuild(graphs: Graphs, repoDir: string, commit: string, options: { force?: boolean; places?: CopyPlaces; env?: Record<string, string> } = {}): BuildStats {
   const { typeScript, native } = runBuilds(
-    { repoDir, commit, layer: BASE_LAYER, force: options.force ?? true, strategy: "type-based", places: options.places ?? places(), home: graphs.home, native: graphs.native },
+    { repoDir, commit, layer: BASE_LAYER, force: options.force ?? true, strategy: "type-based", places: options.places ?? places(), home: graphs.home, native: graphs.native, typescriptScript: TYPESCRIPT_SCRIPT },
     options.env,
   );
   const stats = expectSameAnswer(native, typeScript!);
@@ -442,6 +448,20 @@ const PYTHON = (): Record<string, string> => ({
   ),
 });
 
+const TYPESCRIPT = (): Record<string, string> => ({
+  "tsconfig.json": JSON.stringify({ compilerOptions: { target: "es2022", module: "nodenext", strict: true, allowJs: true } }),
+  "src/shapes.ts": lines(
+    "export interface Shape { area(): number }",
+    "export class Square implements Shape {",
+    "  constructor(private side: number) {}",
+    "  area(): number { return this.side * this.side; }",
+    "}",
+    "export const describe = (s: Shape): string => `area ${s.area()}`;",
+  ),
+  "src/main.ts": lines('import { Square, describe } from "./shapes.js";', "const s = new Square(2);", "console.log(describe(s), s.area());", "unknownThing();"),
+  "src/util.js": lines("export function twice(f) { return f() + f(); }", "twice(() => 1);"),
+});
+
 /** Each language's case: its fixture, and the ending of its files. */
 const LANGUAGE_CASES: { language: string; ending: string; files: (dir: string) => Record<string, string> }[] = [
   { language: "java", ending: ".java", files: JAVA },
@@ -450,6 +470,7 @@ const LANGUAGE_CASES: { language: string; ending: string; files: (dir: string) =
   { language: "c", ending: ".c", files: C },
   { language: "cpp", ending: ".cpp", files: CPP },
   { language: "python", ending: ".py", files: PYTHON },
+  { language: "typescript", ending: ".ts", files: TYPESCRIPT },
 ];
 
 /** Every language's files in one repo, each in a folder of its own, with one compile database for C and C++. */
@@ -459,6 +480,7 @@ const MIXED = (dir: string): Record<string, string> => {
     ...under("java/", JAVA()),
     ...GO(),
     ...under("py/", PYTHON()),
+    ...under("web/", TYPESCRIPT()),
     ...C_FILES("native/c/"),
     ...CPP_FILES("native/cpp/"),
     "compile_commands.json": JSON.stringify(
@@ -560,6 +582,7 @@ describe("a repo mixing languages, then a second commit on it", () => {
       ["python", ".py"],
       ["c", ".c"],
       ["cpp", ".cpp"],
+      ["typescript", ".ts"],
     ] as const) {
       expect(fallbacks(graphs.native, language)).toEqual([]);
       expect(toolResolved(graphs.native, ending)).toBeGreaterThan(0);
@@ -595,7 +618,7 @@ describe("no tool to ask", () => {
     const stats = expectSameBuild(graphs, repo.dir, repo.commit, { places: { searchPath: "", stateDir: empty }, env: { CARGO_HOME: noCargo } });
     // The case is present: every language with a tool says its tool cannot run, and no edge is a tool's.
     const actionable = noteParts(graphs.native, "actionable_note");
-    for (const language of ["java", "go", "python", "c, cpp"]) expect(actionable.filter((part) => part.startsWith(`${language}: `) && part.includes(" cannot run (") && part.includes("missing"))).toHaveLength(1);
+    for (const language of ["typescript, tsx, javascript", "java", "go", "python", "c, cpp"]) expect(actionable.filter((part) => part.startsWith(`${language}: `) && part.includes(" cannot run (") && part.includes("missing"))).toHaveLength(1);
     expect(query<{ n: number }>(graphs.native, "SELECT count(*) AS n FROM edges WHERE strategy = 'type-based'")[0]!.n).toBe(0);
     expect(Object.values(JSON.parse(stats.builtWith!) as Record<string, { whose: string }>).every((entry) => entry.whose === "missing")).toBe(true);
   });
@@ -663,7 +686,7 @@ describe("the benchmark's pinned repos, type-based", () => {
       const runtime = readRuntime(repo.name, repo.commit);
       if ("error" in runtime) throw new Error(runtime.error);
       const graphs = newGraphs();
-      runBuilds({ repoDir: at.folder, commit: repo.commit, layer: BASE_LAYER, force: true, strategy: "type-based", places: places(), home: graphs.home, native: graphs.native, nativeOnly: true });
+      runBuilds({ repoDir: at.folder, commit: repo.commit, layer: BASE_LAYER, force: true, strategy: "type-based", places: places(), home: graphs.home, native: graphs.native, typescriptScript: TYPESCRIPT_SCRIPT, nativeOnly: true });
       const db = new Database(graphs.native, { readonly: true });
       try {
         const score = scoreRuntime(db, runtime, languageTexts(at.folder, repo.commit, PYTHON_FILES));

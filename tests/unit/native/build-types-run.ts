@@ -25,6 +25,8 @@ export type BuildRun = {
   home: string;
   /** The Rust graph's file. */
   native: string;
+  /** The TypeScript compiler's process script, which the Rust build's adapter runs. */
+  typescriptScript: string;
   /** Builds the Rust graph alone, as the benchmark gate scores it. */
   nativeOnly?: boolean;
 };
@@ -44,5 +46,5 @@ if (run.nativeOnly !== true) {
   }
 }
 const addon = createRequire(import.meta.url)(nativeAddonPath()) as Addon;
-const native = JSON.parse(addon.buildLayer(run.native, run.repoDir, run.commit, run.layer, JSON.stringify({ force: run.force, strategy: run.strategy, places: run.places }))) as BuildStats;
+const native = JSON.parse(addon.buildLayer(run.native, run.repoDir, run.commit, run.layer, JSON.stringify({ force: run.force, strategy: run.strategy, places: run.places, typescriptScript: run.typescriptScript }))) as BuildStats;
 console.log(JSON.stringify({ typeScript, native }));

@@ -5,8 +5,9 @@
 //!
 //! The tools are the adapters of code-graph-tools: javac, Go's type checker, clangd, rust-analyzer
 //! and, for Python, Pyrefly, where the TypeScript build asks pyright (docs/RUST_MIGRATION.md,
-//! "Step 3: the build, by type"). TypeScript and JavaScript have no tool here yet: `tool_of` is the
-//! one place their JS-process adapter is named once it lands.
+//! "Step 3: the build, by type"). TypeScript, TSX and JavaScript go to the TypeScript compiler's
+//! JS-process adapter, which runs the process script the build is given; with none given, it
+//! cannot run, and their edges stay name-based (where a program ships the script is step 4).
 use crate::git_source::commit_reader;
 use crate::languages::{LANGUAGES, file_languages, module_of_languages};
 use crate::layer::{Extraction, FilePlan, Planned, Symbol};
@@ -20,6 +21,7 @@ use code_graph_tools::go::GO_TYPE_CHECKER;
 use code_graph_tools::java::JAVAC_TOOL;
 use code_graph_tools::pyrefly::PYREFLY_TOOL;
 use code_graph_tools::rust::RUST_ANALYZER_TOOL;
+use code_graph_tools::typescript::{TYPESCRIPT_COMPILER, TypeScriptCompiler};
 use code_graph_tools::{
     AccessAnswer, Answered, CopyPlaces, CopySearch, FoundCopy, LanguageTool, MadeNode,
     MayEdgeGroup, Opened, ToolAnswer, ToolCall, ToolField, ToolInput, ToolNode, ToolSink,
@@ -41,8 +43,8 @@ const MAX_ERROR_CHARS: usize = 200;
 const FILE: &str = "file";
 const FIELD: &str = "field";
 
-/// The tool that answers for a language's calls in the Rust build. TypeScript, TSX and JavaScript
-/// have none until their JS-process adapter lands; a settings format holds no code.
+/// The tool that answers for a language's calls in the Rust build, as `toolOf` in src/build.ts; a
+/// settings format holds no code.
 pub fn tool_of(language: &str) -> Option<&'static dyn LanguageTool> {
     match language {
         "python" => Some(&*PYREFLY_TOOL),
@@ -50,16 +52,23 @@ pub fn tool_of(language: &str) -> Option<&'static dyn LanguageTool> {
         "java" => Some(&*JAVAC_TOOL),
         "c" | "cpp" => Some(&*CLANGD_TOOL),
         "rust" => Some(&*RUST_ANALYZER_TOOL),
+        "typescript" | "tsx" | "javascript" => Some(&*TYPESCRIPT_COMPILER),
         _ => None,
     }
 }
 
-/// Each tool with the languages it answers for, in the order LANGUAGES lists their first language.
-fn language_tools() -> Vec<(&'static dyn LanguageTool, Vec<&'static str>)> {
-    let mut tools: Vec<(&'static dyn LanguageTool, Vec<&'static str>)> = Vec::new();
+/// Each tool with the languages it answers for, in the order LANGUAGES lists their first language;
+/// the TypeScript compiler is `typescript`, the one that runs the build's process script.
+fn language_tools(typescript: &TypeScriptCompiler) -> Vec<(&dyn LanguageTool, Vec<&'static str>)> {
+    let mut tools: Vec<(&dyn LanguageTool, Vec<&'static str>)> = Vec::new();
     for module in &LANGUAGES {
         let Some(tool) = tool_of(module.name) else {
             continue;
+        };
+        let tool: &dyn LanguageTool = if tool.name() == typescript.name() {
+            typescript
+        } else {
+            tool
         };
         match tools.iter_mut().find(|(t, _)| t.name() == tool.name()) {
             Some((_, langs)) => langs.push(module.name),
@@ -332,7 +341,10 @@ pub(crate) fn tool_edges(
     repo_dir: &str,
     planned: &mut Planned,
     places: &CopyPlaces,
+    typescript_script: Option<&str>,
 ) -> Result<ToolEdges, String> {
+    let with_script = typescript_script.map(TypeScriptCompiler::with_script);
+    let typescript = with_script.as_ref().unwrap_or(&*TYPESCRIPT_COMPILER);
     let table = linguist()?;
     let plans = &planned.plans;
     let mut present: Vec<&'static str> = Vec::new();
@@ -368,7 +380,7 @@ pub(crate) fn tool_edges(
     let mut added: HashMap<String, Vec<AddedNode>> = HashMap::new();
     let rows = layer_rows(plans);
     let no_attributes = Attributes::default();
-    for (tool, langs) in language_tools() {
+    for (tool, langs) in language_tools(typescript) {
         if !langs.iter().any(|lang| present.contains(lang)) {
             continue;
         }
@@ -708,13 +720,17 @@ mod tests {
 
     #[test]
     fn each_tool_answers_for_its_languages_in_the_registry_s_order() {
-        let tools: Vec<(String, Vec<&str>)> = language_tools()
+        let tools: Vec<(String, Vec<&str>)> = language_tools(&TYPESCRIPT_COMPILER)
             .into_iter()
             .map(|(tool, langs)| (tool.name().to_string(), langs))
             .collect();
         assert_eq!(
             tools,
             [
+                (
+                    "the TypeScript compiler".to_string(),
+                    vec!["typescript", "tsx", "javascript"]
+                ),
                 ("Pyrefly".to_string(), vec!["python"]),
                 ("Go's type checker (go/types)".to_string(), vec!["go"]),
                 ("javac".to_string(), vec!["java"]),
@@ -722,8 +738,7 @@ mod tests {
                 ("rust-analyzer".to_string(), vec!["rust"]),
             ]
         );
-        assert!(tool_of("typescript").is_none());
-        assert!(tool_of("json").is_none());
+        assert!(tool_of("bash").is_none());
     }
 
     #[test]
