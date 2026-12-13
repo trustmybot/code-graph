@@ -644,16 +644,17 @@ describe("no tool to ask", () => {
 // ---- The benchmark ----
 
 describe("the benchmark's pinned repos, type-based", () => {
-  // Java, Go, Rust, C and C++: the Rust graph equals the TypeScript one, so every score read from it does.
-  for (const r of BENCH_REPOS.filter((r) => ["java", "go", "rust", "c", "cpp"].includes(r.language))) {
+  // TypeScript, Java, Go, Rust, C and C++: the Rust graph equals the TypeScript one, so every score read from it does.
+  for (const r of BENCH_REPOS.filter((r) => ["typescript", "java", "go", "rust", "c", "cpp"].includes(r.language))) {
     const where = locate(r);
     const database = "folder" in where && (r.language === "c" || r.language === "cpp") ? compileDatabase(where.folder, r.fetched.env) : null;
     const ready = "folder" in where && (database === null || "file" in database);
     test.skipIf(!ready)(`${r.repo} (${r.language}): the Rust graph is the TypeScript one, so its scores are`, () => {
       if (!("folder" in where)) throw new Error(where.error);
       const graphs = newGraphs();
-      const stats = expectSameBuild(graphs, where.folder, where.ref);
-      expect(fallbacks(graphs.native, r.language)).toEqual([]);
+      expectSameBuild(graphs, where.folder, where.ref);
+      // The TypeScript compiler's process answers for TypeScript and JavaScript alike, so none of the three falls back.
+      for (const language of r.language === "typescript" ? ["typescript", "tsx", "javascript"] : [r.language]) expect(fallbacks(graphs.native, language)).toEqual([]);
     }, 3_600_000);
   }
 
@@ -687,7 +688,8 @@ describe("the benchmark's pinned repos, type-based", () => {
       if ("error" in runtime) throw new Error(runtime.error);
       const graphs = newGraphs();
       runBuilds({ repoDir: at.folder, commit: repo.commit, layer: BASE_LAYER, force: true, strategy: "type-based", places: places(), home: graphs.home, native: graphs.native, typescriptScript: TYPESCRIPT_SCRIPT, nativeOnly: true });
-      const db = new Database(graphs.native, { readonly: true });
+      // Read-write, as contentsOf opens: the graph is in WAL mode and its build left no -shm file, which a read-only connection cannot create.
+      const db = new Database(graphs.native, { create: false });
       try {
         const score = scoreRuntime(db, runtime, languageTexts(at.folder, repo.commit, PYTHON_FILES));
         n += score.recall.n;
