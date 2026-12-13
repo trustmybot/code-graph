@@ -446,6 +446,19 @@ unsafe extern "C" fn persist_wal(
             (&raw mut on).cast(),
         );
     }
+    // With a size limit, the last close truncates the kept -wal file to empty, never leaving frames
+    // in it: a file left with frames would turn a graph whose journal mode was set back to DELETE
+    // into WAL again at its next open.
+    // SAFETY: the statement is a constant, run on the connection SQLite gave.
+    unsafe {
+        rusqlite::ffi::sqlite3_exec(
+            db,
+            c"PRAGMA journal_size_limit = 0".as_ptr(),
+            None,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+    }
     rusqlite::ffi::SQLITE_OK
 }
 
