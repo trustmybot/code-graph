@@ -54,14 +54,16 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y clangd
       # bun test includes tests/unit/native, which builds the Rust addon first.
       # The toolchain rust/rust-toolchain.toml pins, installed with the runner's own rustup: the
-      # repo's Actions policy allows only GitHub-owned actions and oven-sh/setup-bun. With its
-      # rust-analyzer, made the default, so the rust-analyzer the tests run in their own folders
-      # outside rust/ is the pinned one; and the registry crates of src/languages/sql/parser in
-      # Cargo's cache, which the rust-analyzer tests read.
-      - name: Install the pinned Rust toolchain, with rust-analyzer, as the default
+      # repo's Actions policy allows only GitHub-owned actions and oven-sh/setup-bun.
+      - name: Install the pinned Rust toolchain
+        working-directory: rust
+        run: rustup show active-toolchain || rustup toolchain install
+      # Its rust-analyzer, and the toolchain made the default, so the rust-analyzer the tests run in
+      # their own folders outside rust/ is the pinned one; and the registry crates of
+      # src/languages/sql/parser in Cargo's cache, which the rust-analyzer tests read.
+      - name: Add rust-analyzer to the pinned toolchain, made the default
         working-directory: rust
         run: |
-          rustup show active-toolchain || rustup toolchain install
           toolchain="$(rustup show active-toolchain | cut -d' ' -f1)"
           rustup component add rust-analyzer --toolchain "$toolchain"
           rustup default "$toolchain"
@@ -86,14 +88,16 @@ jobs:
         with:
           bun-version: "1.4"
       # The toolchain rust/rust-toolchain.toml pins, installed with the runner's own rustup: the
-      # repo's Actions policy allows only GitHub-owned actions and oven-sh/setup-bun. With its
-      # rust-analyzer, made the default, so the rust-analyzer the tests run in their own folders
-      # outside rust/ is the pinned one; and the registry crates of src/languages/sql/parser in
-      # Cargo's cache, which the rust-analyzer tests read.
-      - name: Install the pinned Rust toolchain, with rust-analyzer, as the default
+      # repo's Actions policy allows only GitHub-owned actions and oven-sh/setup-bun.
+      - name: Install the pinned Rust toolchain
+        working-directory: rust
+        run: rustup show active-toolchain || rustup toolchain install
+      # Its rust-analyzer, and the toolchain made the default, so the rust-analyzer the tests run in
+      # their own folders outside rust/ is the pinned one; and the registry crates of
+      # src/languages/sql/parser in Cargo's cache, which the rust-analyzer tests read.
+      - name: Add rust-analyzer to the pinned toolchain, made the default
         working-directory: rust
         run: |
-          rustup show active-toolchain || rustup toolchain install
           toolchain="$(rustup show active-toolchain | cut -d' ' -f1)"
           rustup component add rust-analyzer --toolchain "$toolchain"
           rustup default "$toolchain"
