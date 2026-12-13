@@ -1,0 +1,711 @@
+//! The TypeScript compiler's adapter (docs/RUST_MIGRATION.md, "Step 3: the build, by type"): the
+//! compiler has no Rust equivalent, so type-based resolution for TypeScript, TSX and JavaScript
+//! stays in a JS process that runs src/languages/typescript/tool.ts unchanged. This adapter starts
+//! that process (src/languages/typescript/process.ts) on Node or on Bun, writes it the repo's files
+//! and the graph's calls, answers each file of the commit it asks for, and reads its answers: the
+//! same ToolAnswers, notes and places tool.ts gives the build in its own process. A runtime that
+//! does not start, a process that ends before it answers and one that runs past its time are each
+//! the adapter's failure, worded as the other adapters word theirs.
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::LazyLock;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::contract::{
+    Answered, BuiltWith, FoundCopy, LanguageTool, LibraryCopy, MayEdgeGroup, Opened, OpenedTool,
+    ReleaseArchive, ReleaseAsset, ToolAnswer, ToolCopy, ToolInput, ToolRelease, ToolSink,
+    UnresolvedReason,
+};
+use crate::kit::{CopyPlaces, PATH_DELIMITER, join, on_path};
+use crate::spawn::spawn_failure;
+
+/// The compiler's package and the version code-graph pins, as TYPESCRIPT_PIN in tool.ts.
+pub const TYPESCRIPT_PACKAGE: &str = "typescript";
+pub const TYPESCRIPT_VERSION: &str = "5.9.3";
+const TYPESCRIPT_SHA512: &str =
+    "jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==";
+
+/// The files of its package a copy of the compiler must hold to be loaded, as COMPILER_HOLDS in load.ts.
+pub const COMPILER_HOLDS: [&str; 2] = ["lib/typescript.js", "lib/lib.es5.d.ts"];
+
+/// The JS runtimes that can run the process, in the order the find order tries them.
+pub const RUNTIMES: [&str; 2] = ["node", "bun"];
+
+/// How long the process may run before it is stopped.
+pub const PROCESS_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The release of an npm package at a version, as `npmRelease` in src/languages/npm.ts makes it.
+fn npm_release(name: &str, version: &str, sha512: &str) -> ToolRelease {
+    ToolRelease {
+        version: version.to_string(),
+        page: format!("https://www.npmjs.com/package/{name}/v/{version}"),
+        assets: Default::default(),
+        every_machine: Some(ReleaseAsset {
+            url: format!("https://registry.npmjs.org/{name}/-/{name}-{version}.tgz"),
+            archive: ReleaseArchive::Tgz {
+                from: "package/".to_string(),
+                to: String::new(),
+            },
+            sha256: None,
+            sha512: Some(sha512.to_string()),
+        }),
+    }
+}
+
+/// The first JS runtime the search path holds, `node` before `bun`.
+pub fn find_runtime(search_path: &str) -> Option<String> {
+    let folders: Vec<String> = search_path
+        .split(PATH_DELIMITER)
+        .map(str::to_string)
+        .collect();
+    RUNTIMES
+        .iter()
+        .find_map(|runtime| on_path(runtime, &folders))
+}
+
+/// The compiler opened for one repo: the runtime that runs the process, the process's script, the
+/// compiler's folder, the repo's folder (where its installed packages are read) and how long the
+/// process may run.
+pub struct OpenedTypeScript {
+    pub runtime: String,
+    pub script: String,
+    pub compiler: String,
+    pub repo_dir: String,
+    pub timeout: Duration,
+}
+
+/// What the process answers in its last line.
+enum Reply {
+    Answers {
+        answers: Vec<ToolAnswer>,
+        notes: Vec<String>,
+        read_from: Vec<String>,
+    },
+    Unavailable(String),
+    Error(String),
+}
+
+/// The may edge groups of an answer the process wrote; none when absent.
+fn may_of(object: &serde_json::Map<String, Value>) -> Result<Vec<MayEdgeGroup>, String> {
+    match object.get("may") {
+        None => Ok(Vec::new()),
+        Some(may) => serde_json::from_value(may.clone()).map_err(|error| error.to_string()),
+    }
+}
+
+/// One ToolAnswer from the JSON the process wrote for it.
+pub fn answer_of(value: &Value) -> Result<ToolAnswer, String> {
+    let unknown = || format!("an answer of no known shape: {value}");
+    let object = value.as_object().ok_or_else(unknown)?;
+    if let Some(nodes) = object.get("nodes") {
+        let nodes: Vec<usize> =
+            serde_json::from_value(nodes.clone()).map_err(|error| error.to_string())?;
+        return Ok(ToolAnswer::Resolved {
+            nodes,
+            may: may_of(object)?,
+        });
+    }
+    match (object.get("state"), object.get("call")) {
+        (Some(Value::String(state)), _) if state == "external" => Ok(ToolAnswer::External {
+            may: may_of(object)?,
+        }),
+        (Some(Value::String(state)), _) if state == "unresolved" => {
+            let reason: Option<UnresolvedReason> = match object.get("reason") {
+                None => None,
+                Some(reason) => Some(
+                    serde_json::from_value(reason.clone()).map_err(|error| error.to_string())?,
+                ),
+            };
+            Ok(ToolAnswer::Unresolved {
+                reason,
+                may: may_of(object)?,
+            })
+        }
+        (None, Some(Value::Bool(false))) => Ok(ToolAnswer::NotACall),
+        (None, Some(Value::String(call))) if call == "own" => Ok(ToolAnswer::Own),
+        _ => Err(unknown()),
+    }
+}
+
+/// The strings of a list the process wrote.
+fn strings_of(value: Option<&Value>) -> Result<Vec<String>, String> {
+    match value {
+        None => Ok(Vec::new()),
+        Some(value) => serde_json::from_value(value.clone()).map_err(|error| error.to_string()),
+    }
+}
+
+/// The process's last line, read.
+fn reply_of(value: &Value) -> Result<Reply, String> {
+    let unknown = || format!("it answered no reply of a known shape: {value}");
+    let object = value.as_object().ok_or_else(unknown)?;
+    if let Some(Value::String(why)) = object.get("unavailable") {
+        return Ok(Reply::Unavailable(why.clone()));
+    }
+    if let Some(Value::String(message)) = object.get("error") {
+        return Ok(Reply::Error(message.clone()));
+    }
+    let Some(Value::Array(answers)) = object.get("answers") else {
+        return Err(unknown());
+    };
+    Ok(Reply::Answers {
+        answers: answers.iter().map(answer_of).collect::<Result<_, _>>()?,
+        notes: strings_of(object.get("notes"))?,
+        read_from: strings_of(object.get("readFrom"))?,
+    })
+}
+
+/// What the process's standard output carried: a line, or the end of it.
+enum Heard {
+    Line(String),
+    Ended,
+}
+
+/// Why the process failed, as the build words a failed tool: the adapter's name, then why.
+fn failed(why: &str) -> String {
+    format!("the TypeScript compiler's process failed: {why}")
+}
+
+impl OpenedTypeScript {
+    /// The request's line: the compiler's folder, the repo's folder, its files and settings files,
+    /// and the graph's nodes and calls.
+    fn request(&self, input: &ToolInput) -> String {
+        json!({
+            "compiler": self.compiler,
+            "repoDir": self.repo_dir,
+            "files": input.files,
+            "configs": input.configs,
+            "nodes": input.nodes,
+            "calls": input.calls,
+        })
+        .to_string()
+    }
+
+    /// Runs the process on the input and reads its last line; every file of the commit it asks
+    /// for is answered from the input's reader.
+    fn run(&self, input: &ToolInput) -> Result<Reply, String> {
+        let mut child = Command::new(&self.runtime)
+            .arg(&self.script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| failed(&spawn_failure(&self.runtime, &error)))?;
+        let deadline = Instant::now() + self.timeout;
+        let mut stdin = child.stdin.take().expect("its input is piped");
+        let stdout = child.stdout.take().expect("its output is piped");
+        let stderr = child.stderr.take().expect("its errors are piped");
+        let (lines, heard) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                match line {
+                    Ok(line) => {
+                        if lines.send(Heard::Line(line)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = lines.send(Heard::Ended);
+        });
+        let errors = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = std::io::Read::read_to_string(&mut BufReader::new(stderr), &mut text);
+            text
+        });
+        // A process that ends before it reads the request is heard ending below.
+        let _ = writeln!(stdin, "{}", self.request(input)).and_then(|()| stdin.flush());
+        let outcome = loop {
+            let line = match heard.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(Heard::Line(line)) => line,
+                Ok(Heard::Ended) | Err(RecvTimeoutError::Disconnected) => break None,
+                Err(RecvTimeoutError::Timeout) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(failed(&format!(
+                        "it ran past {} seconds and was stopped",
+                        self.timeout.as_secs()
+                    )));
+                }
+            };
+            let value: Value = serde_json::from_str(&line)
+                .map_err(|error| failed(&format!("it wrote a line that is no JSON ({error})")))?;
+            match value.get("read") {
+                Some(Value::String(rel)) => {
+                    let text = (input.read)(rel);
+                    let reply = match text {
+                        Some(text) => json!({ "text": text }),
+                        None => json!({}),
+                    };
+                    let _ = writeln!(stdin, "{reply}").and_then(|()| stdin.flush());
+                }
+                _ => break Some(value),
+            }
+        };
+        drop(stdin);
+        match outcome {
+            Some(value) => {
+                let _ = child.wait();
+                reply_of(&value).map_err(|why| failed(&why))
+            }
+            None => {
+                let status = child.wait().map_err(|error| failed(&error.to_string()))?;
+                let text = errors.join().unwrap_or_default();
+                let said = text.trim();
+                Err(failed(&if said.is_empty() {
+                    format!("it ended with {status} before it answered")
+                } else {
+                    format!("it ended with {status} before it answered ({said})")
+                }))
+            }
+        }
+    }
+}
+
+impl OpenedTool for OpenedTypeScript {
+    fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
+        match self.run(input)? {
+            Reply::Answers {
+                answers,
+                notes,
+                read_from,
+            } => {
+                for note in &notes {
+                    sink.note(note);
+                }
+                if !read_from.is_empty() {
+                    sink.read_from(&read_from);
+                }
+                Ok(Answered::Answers(answers))
+            }
+            Reply::Unavailable(why) => Ok(Answered::Unavailable(why)),
+            Reply::Error(message) => Err(message),
+        }
+    }
+}
+
+/// A folder's entries in the order JavaScript's default sort gives them, by UTF-16 code units, or
+/// none when it cannot be read.
+fn entries_of(dir: &str) -> Vec<String> {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = read
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    names
+}
+
+/// A `package.json`'s version as JavaScript's `String(json.version ?? "?")` writes it.
+fn version_text(value: &Value) -> String {
+    match value.get("version") {
+        None | Some(Value::Null) => "?".to_string(),
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Bool(flag)) => flag.to_string(),
+        Some(Value::Number(number)) => match number.as_f64() {
+            Some(f) if f.fract() == 0.0 && f.abs() < 1e21 => format!("{f:.0}"),
+            _ => number.to_string(),
+        },
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| match item {
+                Value::Null => String::new(),
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        Some(Value::Object(_)) => "[object Object]".to_string(),
+    }
+}
+
+/// The packages installed in one installed packages' folder, as `installedIn` in tool.ts lists
+/// them: each `<name>@<version>`, a scoped package under its `@scope`, nothing whose name starts
+/// with a dot; "none" for a folder that holds none.
+pub fn installed_in(folder: &str) -> String {
+    let names: Vec<String> = entries_of(folder)
+        .into_iter()
+        .filter(|name| !name.starts_with('.'))
+        .flat_map(|name| {
+            if name.starts_with('@') {
+                entries_of(&join(&[folder, &name]))
+                    .into_iter()
+                    .map(|inner| format!("{name}/{inner}"))
+                    .collect()
+            } else {
+                vec![name]
+            }
+        })
+        .collect();
+    let each: Vec<String> = names
+        .iter()
+        .map(|name| {
+            let mut parts = vec![folder];
+            parts.extend(name.split('/'));
+            parts.push("package.json");
+            let version = std::fs::read_to_string(join(&parts))
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .map_or_else(|| "?".to_string(), |value| version_text(&value));
+            format!("{name}@{version}")
+        })
+        .collect();
+    format!(
+        "{folder}: {}",
+        if each.is_empty() {
+            "none".to_string()
+        } else {
+            each.join(" ")
+        }
+    )
+}
+
+/// What the compiler's answers rest on: the packages of each installed packages' folder it looked in.
+pub fn built_with(places: &[String]) -> BuiltWith {
+    BuiltWith {
+        packages: places
+            .iter()
+            .map(|place| installed_in(place))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+/// The TypeScript compiler, the type-based tool for TypeScript, TSX and JavaScript: code-graph's
+/// pinned copy in its tools folder, run by a JS runtime through the process's script.
+pub struct TypeScriptCompiler {
+    copy: ToolCopy,
+    /// The process's script; where a program ships it is its own (step 4).
+    script: Option<String>,
+}
+
+impl TypeScriptCompiler {
+    /// The compiler run through the script at `script`.
+    pub fn with_script(script: &str) -> Self {
+        TypeScriptCompiler {
+            copy: typescript_copy(),
+            script: Some(script.to_string()),
+        }
+    }
+}
+
+fn typescript_copy() -> ToolCopy {
+    ToolCopy::Library(LibraryCopy {
+        library: TYPESCRIPT_PACKAGE.to_string(),
+        what: "the TypeScript compiler".to_string(),
+        holds: COMPILER_HOLDS.iter().map(|s| (*s).to_string()).collect(),
+        release: npm_release(TYPESCRIPT_PACKAGE, TYPESCRIPT_VERSION, TYPESCRIPT_SHA512),
+    })
+}
+
+impl LanguageTool for TypeScriptCompiler {
+    fn name(&self) -> &str {
+        "the TypeScript compiler"
+    }
+
+    fn copy(&self) -> &ToolCopy {
+        &self.copy
+    }
+
+    /// The process runs on the first JS runtime the search path holds.
+    fn open(&self, repo_dir: &Path, found: &FoundCopy, places: &CopyPlaces) -> Opened {
+        let Some(script) = &self.script else {
+            return Opened::Unavailable(
+                "the TypeScript compiler's process script is not set".to_string(),
+            );
+        };
+        let Some(runtime) = find_runtime(&places.search_path) else {
+            return Opened::Unavailable(format!(
+                "no `{}` on PATH to run the TypeScript compiler",
+                RUNTIMES.join("` or `")
+            ));
+        };
+        Opened::Tool(Box::new(OpenedTypeScript {
+            runtime,
+            script: script.clone(),
+            compiler: found.path.clone(),
+            repo_dir: repo_dir.to_string_lossy().into_owned(),
+            timeout: PROCESS_TIMEOUT,
+        }))
+    }
+
+    fn built_with(
+        &self,
+        _repo_dir: &Path,
+        places: &[String],
+        _found: &FoundCopy,
+        _copy_places: &CopyPlaces,
+    ) -> BuiltWith {
+        built_with(places)
+    }
+}
+
+/// The TypeScript compiler for the find order, the tools report and the missing tools answer.
+pub static TYPESCRIPT_COMPILER: LazyLock<TypeScriptCompiler> =
+    LazyLock::new(|| TypeScriptCompiler {
+        copy: typescript_copy(),
+        script: None,
+    });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{NoSink, ToolCall, ToolNode};
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "code-graph-typescript-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A shell script standing in for the process: `sh <script>`.
+    fn opened(dir: &Path, body: &str, timeout: Duration) -> OpenedTypeScript {
+        let script = dir.join("process.sh");
+        std::fs::write(&script, body).unwrap();
+        OpenedTypeScript {
+            runtime: "/bin/sh".to_string(),
+            script: script.to_string_lossy().into_owned(),
+            compiler: "/compiler".to_string(),
+            repo_dir: dir.to_string_lossy().into_owned(),
+            timeout,
+        }
+    }
+
+    fn answer(
+        opened: &OpenedTypeScript,
+        read: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Answered, String> {
+        let input = ToolInput {
+            files: vec![("a.ts".into(), "a()".into())],
+            configs: vec![],
+            read,
+            nodes: vec![ToolNode {
+                path: "a.ts".into(),
+                name: "a".into(),
+                start: 1,
+                end: 1,
+            }],
+            calls: vec![ToolCall {
+                path: "a.ts".into(),
+                pos: 0,
+                name: "a".into(),
+                in_macro: false,
+            }],
+            fields: None,
+            accesses: None,
+        };
+        opened.answer(&input, &mut NoSink)
+    }
+
+    #[test]
+    fn answers_of_every_shape_are_read_back_as_written() {
+        for text in [
+            r#"{"nodes":[1,2],"may":[{"rule":"override","nodes":[3]}]}"#,
+            r#"{"state":"external"}"#,
+            r#"{"state":"unresolved","reason":"tool-error"}"#,
+            r#"{"state":"unresolved"}"#,
+            r#"{"call":false}"#,
+            r#"{"call":"own"}"#,
+        ] {
+            let value: Value = serde_json::from_str(text).unwrap();
+            let answer = answer_of(&value).unwrap();
+            assert_eq!(serde_json::to_string(&answer).unwrap(), text);
+        }
+        assert!(answer_of(&json!({ "state": "elsewhere" })).is_err());
+    }
+
+    #[test]
+    fn a_read_is_answered_and_the_last_line_is_the_answer() {
+        let dir = scratch("read");
+        let tool = opened(
+            &dir,
+            concat!(
+                "read request\n",
+                "echo '{\"read\":\"tsconfig.base.json\"}'\n",
+                "read reply\n",
+                "echo '{\"read\":\"absent.json\"}'\n",
+                "read none\n",
+                "if [ \"$reply\" = '{\"text\":\"{}\"}' ] && [ \"$none\" = '{}' ]; then\n",
+                "  echo '{\"answers\":[{\"state\":\"external\"}],\"notes\":[\"n\"],\"readFrom\":[\"/p\"]}'\n",
+                "else\n",
+                "  echo \"{\\\"error\\\":\\\"replies $reply $none\\\"}\"\n",
+                "fi\n",
+            ),
+            PROCESS_TIMEOUT,
+        );
+        let read = |rel: &str| (rel == "tsconfig.base.json").then(|| "{}".to_string());
+        let input = ToolInput {
+            files: vec![],
+            configs: vec![],
+            read: &read,
+            nodes: vec![],
+            calls: vec![],
+            fields: None,
+            accesses: None,
+        };
+        #[derive(Default)]
+        struct Heard(Vec<String>, Vec<String>);
+        impl ToolSink for Heard {
+            fn note(&mut self, text: &str) {
+                self.0.push(text.to_string());
+            }
+            fn read_from(&mut self, places: &[String]) {
+                self.1.extend_from_slice(places);
+            }
+        }
+        let mut heard = Heard::default();
+        assert_eq!(
+            tool.answer(&input, &mut heard),
+            Ok(Answered::Answers(vec![ToolAnswer::External {
+                may: vec![]
+            }]))
+        );
+        assert_eq!(heard.0, vec!["n"]);
+        assert_eq!(heard.1, vec!["/p"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_runtime_not_there_is_worded_by_the_spawn_helper() {
+        let dir = scratch("gone");
+        let mut tool = opened(&dir, "", PROCESS_TIMEOUT);
+        tool.runtime = "/nowhere/node".to_string();
+        assert_eq!(
+            answer(&tool, &|_| None),
+            Err("the TypeScript compiler's process failed: ENOENT: no such file or directory, posix_spawn '/nowhere/node'".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_process_that_exits_early_names_its_status_and_errors() {
+        let dir = scratch("early");
+        let tool = opened(&dir, "echo 'out of memory' >&2\nexit 3\n", PROCESS_TIMEOUT);
+        assert_eq!(
+            answer(&tool, &|_| None),
+            Err("the TypeScript compiler's process failed: it ended with exit status: 3 before it answered (out of memory)".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_process_that_runs_past_its_time_is_stopped() {
+        let dir = scratch("slow");
+        let tool = opened(&dir, "sleep 30\n", Duration::from_secs(1));
+        let started = Instant::now();
+        assert_eq!(
+            answer(&tool, &|_| None),
+            Err(
+                "the TypeScript compiler's process failed: it ran past 1 seconds and was stopped"
+                    .to_string()
+            )
+        );
+        assert!(started.elapsed() < Duration::from_secs(20));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_error_and_an_unavailable_compiler_are_told_as_tool_ts_tells_them() {
+        let dir = scratch("error");
+        let tool = opened(
+            &dir,
+            "read request\necho '{\"error\":\"boom\"}'\n",
+            PROCESS_TIMEOUT,
+        );
+        assert_eq!(answer(&tool, &|_| None), Err("boom".to_string()));
+        let tool = opened(
+            &dir,
+            "read request\necho '{\"unavailable\":\"no copy\"}'\n",
+            PROCESS_TIMEOUT,
+        );
+        assert_eq!(
+            answer(&tool, &|_| None),
+            Ok(Answered::Unavailable("no copy".to_string()))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn installed_packages_are_listed_by_name_and_version() {
+        let dir = scratch("installed");
+        let folder = dir.join("node_modules");
+        for (name, json) in [
+            ("zed", r#"{"version":"1.0.0"}"#),
+            ("@scope/inner", r#"{"version":"2.1.0"}"#),
+            ("Alpha", r#"{"name":"alpha"}"#),
+            ("noversion", "not json"),
+        ] {
+            let at = folder.join(name);
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(at.join("package.json"), json).unwrap();
+        }
+        std::fs::create_dir_all(folder.join(".bin")).unwrap();
+        let folder = folder.to_string_lossy().into_owned();
+        assert_eq!(
+            installed_in(&folder),
+            format!("{folder}: @scope/inner@2.1.0 Alpha@? noversion@? zed@1.0.0")
+        );
+        let missing = dir.join("none").to_string_lossy().into_owned();
+        assert_eq!(installed_in(&missing), format!("{missing}: none"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_static_tool_has_no_script_and_the_pin_is_tool_ts_pin() {
+        let found = FoundCopy {
+            whose: "code-graph".into(),
+            path: "/c".into(),
+            version: String::new(),
+            note: None,
+        };
+        assert!(matches!(
+            TYPESCRIPT_COMPILER.open(Path::new("."), &found, &CopyPlaces::default()),
+            Opened::Unavailable(_)
+        ));
+        let release = TYPESCRIPT_COMPILER.copy().release().unwrap();
+        assert_eq!(release.version, "5.9.3");
+        assert_eq!(
+            release.every_machine.as_ref().unwrap().url,
+            "https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz"
+        );
+    }
+
+    #[test]
+    fn no_runtime_on_the_search_path_opens_unavailable() {
+        let dir = scratch("noruntime");
+        let tool = TypeScriptCompiler::with_script("/s.ts");
+        let found = FoundCopy {
+            whose: "code-graph".into(),
+            path: "/c".into(),
+            version: String::new(),
+            note: None,
+        };
+        let places = CopyPlaces {
+            search_path: dir.to_string_lossy().into_owned(),
+            ..CopyPlaces::default()
+        };
+        match tool.open(Path::new("."), &found, &places) {
+            Opened::Unavailable(why) => {
+                assert_eq!(
+                    why,
+                    "no `node` or `bun` on PATH to run the TypeScript compiler"
+                )
+            }
+            Opened::Tool(_) => panic!("opened with no runtime"),
+        }
+        assert_eq!(find_runtime(&dir.to_string_lossy()), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -2,7 +2,9 @@
 //! type"): the Rust twin of src/tooling (the find order, installs and the tools report) and of the
 //! tool contract in src/languages/contract.ts, with Java's adapter (src/languages/java/tool.ts),
 //! Go's (src/languages/go/tool.ts), C and C++'s (src/languages/c/clangd.ts) and Rust's
-//! (src/languages/rust/tool.ts), and Python's on Pyrefly, which has no TypeScript twin.
+//! (src/languages/rust/tool.ts), Python's on Pyrefly, which has no TypeScript twin, and the
+//! TypeScript compiler's, which runs src/languages/typescript/tool.ts in a JS process
+//! (src/languages/typescript/process.ts).
 //! Each half finds the same copy, keeps a tool under the same folder of the same tools folder and
 //! gives the same answers, so a graph built by either can be read by the other.
 pub mod clangd;
@@ -19,6 +21,7 @@ pub mod report;
 pub mod rust;
 pub mod spawn;
 pub mod tar;
+pub mod typescript;
 pub mod zip;
 
 pub use contract::{

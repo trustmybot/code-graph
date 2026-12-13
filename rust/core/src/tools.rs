@@ -1,12 +1,13 @@
-//! The shared tool layer and the Java, Go, C/C++, Rust and Python adapters through the addon
-//! (docs/RUST_MIGRATION.md, "Step 3: the build, by type"): code-graph-tools' find order, installs,
-//! tools report, javac, Go's type checker, clangd, rust-analyzer and Pyrefly, for the parity tests
-//! to set beside src/tooling, src/languages/java/tool.ts, src/languages/go/tool.ts,
-//! src/languages/c/clangd.ts and src/languages/rust/tool.ts, and for Pyrefly's own tests, which
-//! have no TypeScript twin. Inputs and answers cross as JSON text. A tool's facts hold functions,
-//! so a test names a tool the crate has (`{"tool":"javac"}`) or describes one: a program whose
-//! report is its standard output, trimmed, supported from the first version number it prints at or
-//! above `lowestVersion`; or a library.
+//! The shared tool layer and the Java, Go, C/C++, Rust, Python and TypeScript adapters through
+//! the addon (docs/RUST_MIGRATION.md, "Step 3: the build, by type"): code-graph-tools' find order,
+//! installs, tools report, javac, Go's type checker, clangd, rust-analyzer, Pyrefly and the
+//! TypeScript compiler's process, for the parity tests to set beside src/tooling,
+//! src/languages/java/tool.ts, src/languages/go/tool.ts, src/languages/c/clangd.ts,
+//! src/languages/rust/tool.ts and src/languages/typescript/tool.ts, and for Pyrefly's own tests,
+//! which have no TypeScript twin. Inputs and answers cross as JSON text. A tool's facts hold
+//! functions, so a test names a tool the crate has (`{"tool":"javac"}`) or describes one: a program
+//! whose report is its standard output, trimmed, supported from the first version number it prints
+//! at or above `lowestVersion`; or a library.
 use std::collections::HashMap;
 
 use code_graph_extract::settings::FORMATS;
@@ -19,6 +20,7 @@ use code_graph_tools::{
     kit,
     pyrefly::{self, PYREFLY_TOOL},
     rust::{self as rust_tool, RUST_ANALYZER_TOOL},
+    typescript::{self as typescript_tool, TYPESCRIPT_COMPILER},
 };
 use napi::bindgen_prelude::{Buffer, Error, Result, Status};
 use napi_derive::napi;
@@ -91,6 +93,7 @@ enum CopyOf {
     Clangd,
     RustAnalyzer,
     Pyrefly,
+    TypeScript,
     Owned(Box<ToolCopy>),
 }
 
@@ -102,6 +105,7 @@ impl CopyOf {
             CopyOf::Clangd => CLANGD_TOOL.copy(),
             CopyOf::RustAnalyzer => RUST_ANALYZER_TOOL.copy(),
             CopyOf::Pyrefly => PYREFLY_TOOL.copy(),
+            CopyOf::TypeScript => TYPESCRIPT_COMPILER.copy(),
             CopyOf::Owned(copy) => copy,
         }
     }
@@ -114,6 +118,7 @@ fn copy_of(text: &str) -> Result<CopyOf> {
         DescribedCopy::Named { tool } if tool == CLANGD_TOOL.name() => CopyOf::Clangd,
         DescribedCopy::Named { tool } if tool == RUST_ANALYZER_TOOL.name() => CopyOf::RustAnalyzer,
         DescribedCopy::Named { tool } if tool == PYREFLY_TOOL.name() => CopyOf::Pyrefly,
+        DescribedCopy::Named { tool } if tool == TYPESCRIPT_COMPILER.name() => CopyOf::TypeScript,
         DescribedCopy::Named { tool } => {
             return Err(Error::new(
                 Status::InvalidArg,
@@ -166,8 +171,9 @@ fn copy_of(text: &str) -> Result<CopyOf> {
 }
 
 /// The tools the Rust half has, by language: javac for Java, Go's type checker for Go, clangd for C
-/// and C++, rust-analyzer for Rust and Pyrefly for Python; a settings format waits on no tool; every
-/// other language has none here yet (its adapter is a later task).
+/// and C++, rust-analyzer for Rust, Pyrefly for Python and the TypeScript compiler for TypeScript,
+/// TSX and JavaScript; a settings format waits on no tool; every other language has none here yet
+/// (its adapter is a later task).
 fn ported_tool_of(language: &str) -> ToolOf {
     if language == "java" {
         ToolOf::Tool(&*JAVAC_TOOL)
@@ -179,6 +185,8 @@ fn ported_tool_of(language: &str) -> ToolOf {
         ToolOf::Tool(&*RUST_ANALYZER_TOOL)
     } else if language == "python" {
         ToolOf::Tool(&*PYREFLY_TOOL)
+    } else if matches!(language, "typescript" | "tsx" | "javascript") {
+        ToolOf::Tool(&*TYPESCRIPT_COMPILER)
     } else if FORMATS.contains(&language) {
         ToolOf::KeysOnly
     } else {
@@ -735,6 +743,71 @@ pub fn pyrefly_built_with(repo_dir: String, places: Vec<String>, program: String
         &found,
         &CopyPlaces::default(),
     ))
+}
+
+/// What the TypeScript compiler is given: the repo's files and settings files, the other files of
+/// the commit it may read, and the graph's nodes and calls.
+#[derive(Deserialize)]
+struct TypeScriptInput {
+    files: Vec<(String, String)>,
+    #[serde(default)]
+    configs: Vec<(String, String)>,
+    #[serde(default)]
+    commit: HashMap<String, String>,
+    nodes: Vec<ToolNode>,
+    calls: Vec<ToolCall>,
+}
+
+/// The TypeScript compiler's answers for the calls of the repo at `repo_dir`: its process runs the
+/// script at `script` on the JS runtime at `runtime` (Bun's own `process.execPath`, or Node) with the
+/// compiler's copy in the folder `compiler`. JSON text of `{ answers, notes, readFrom }`, or of
+/// `{ unavailable }` when the compiler cannot load. A failure is thrown with its message: tool.ts's
+/// own, or the process's that did not start, ended early or ran past its time.
+#[napi(js_name = "typescriptAnswer")]
+pub fn typescript_answer(
+    input: String,
+    runtime: String,
+    script: String,
+    compiler: String,
+    repo_dir: String,
+) -> Result<String> {
+    let input: TypeScriptInput = parse("input", &input)?;
+    let opened = typescript_tool::OpenedTypeScript {
+        runtime,
+        script,
+        compiler,
+        repo_dir,
+        timeout: typescript_tool::PROCESS_TIMEOUT,
+    };
+    let commit = input.commit;
+    let read = move |path: &str| commit.get(path).cloned();
+    let tool_input = ToolInput {
+        files: input.files,
+        configs: input.configs,
+        read: &read,
+        nodes: input.nodes,
+        calls: input.calls,
+        fields: None,
+        accesses: None,
+    };
+    let mut heard = HeardSink::default();
+    match tools::OpenedTool::answer(&opened, &tool_input, &mut heard)
+        .map_err(|message| Error::new(Status::GenericFailure, message))?
+    {
+        Answered::Answers(answers) => Ok(to_json(&serde_json::json!({
+            "answers": answers,
+            "notes": heard.notes,
+            "readFrom": heard.read_from,
+        }))),
+        Answered::Unavailable(why) => Ok(to_json(&serde_json::json!({ "unavailable": why }))),
+    }
+}
+
+/// What the TypeScript compiler's answers rest on, for the places it read, as
+/// `typescriptCompiler.builtWith` answers: its packages text.
+#[napi(js_name = "typescriptBuiltWith")]
+pub fn typescript_built_with(places: Vec<String>) -> String {
+    typescript_tool::built_with(&places).packages
 }
 
 #[cfg(test)]
