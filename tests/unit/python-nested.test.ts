@@ -10,7 +10,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, 
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { extractFile, loadParsers, type Parsers } from "../fixtures/d1/extract-native.ts";
+import { extractFile, loadParsers, type Parsers } from "./helpers/extract-native.ts";
 import { git } from "../lib/git.ts";
 import type { Database } from "bun:sqlite";
 import { buildLayer, lookupSymbol, openGraphDb } from "../../src/index.ts";

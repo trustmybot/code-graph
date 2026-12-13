@@ -3,7 +3,7 @@
 // `extractFile(parsers, file, language, text)`, so those tests read as before; the Rust core needs
 // no parsers loaded first, so `loadParsers` answers null.
 import { extractFileNative } from "../../../src/native/index.ts";
-import { nativeFileChoice } from "../../unit/native/file-choice.ts";
+import { nativeFileChoice } from "../native/file-choice.ts";
 
 /** A file's extraction: its symbols and edges, and what the language module adds. */
 export type Extraction = ReturnType<typeof extractFileNative>;

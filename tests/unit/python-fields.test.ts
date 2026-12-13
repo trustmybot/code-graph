@@ -6,7 +6,7 @@ import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { extractFile, filesReadAs, loadParsers, type Parsers } from "../fixtures/d1/extract-native.ts";
+import { extractFile, filesReadAs, loadParsers, type Parsers } from "./helpers/extract-native.ts";
 import { type ExtractedSymbol } from "../../src/languages/contract.ts";
 import { pythonGroundTruth } from "../benchmark/python.ts";
 import { pinnedTmbSource } from "../lib/pinned-repo.ts";

@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { ensureCliBinary } from "./native/cli-binary.ts";
 import { BASE_LAYER, openGraphDb, type CallsTo, lookupSymbol } from "../../src/index.ts";
-import { CARD_LIST_MAX } from "../fixtures/d1/lookups.ts";
+import { CARD_LIST_MAX } from "./helpers/lookups.ts";
 import { createServer } from "../../src/mcp/index.ts";
 import { gitRepo } from "../lib/project.ts";
 

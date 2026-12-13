@@ -7,7 +7,7 @@ import type { Database } from "bun:sqlite";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { extractFile, loadParsers, type Parsers } from "../fixtures/d1/extract-native.ts";
+import { extractFile, loadParsers, type Parsers } from "./helpers/extract-native.ts";
 import { NODE_LABELS } from "../../src/languages/contract.ts";
 import { settingName } from "../../src/languages/settings/keys.ts";
 import { git } from "../lib/git.ts";

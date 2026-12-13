@@ -16,7 +16,7 @@ import type { Database } from "bun:sqlite";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { callCounts } from "../../fixtures/d1/lookups.ts";
+import { callCounts } from "../helpers/lookups.ts";
 import { checkLayer, commitTexts, compilerProgram } from "../../benchmark/typescript_edges.ts";
 import { installPinnedTools } from "../../lib/pinned-tools.ts";
 import { git } from "../../lib/git.ts";

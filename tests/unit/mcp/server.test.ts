@@ -13,6 +13,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Actor } from "../../../src/index.ts";
+import { ensureCliBinary } from "../native/cli-binary.ts";
 import { runCli } from "../rust-cli.ts";
 import { BASE_LAYER, buildLayer, graphDbPath, layerNoteText, layerRow, openGraphDb, parseAnchor, upsertArea, upsertConcept } from "../../../src/index.ts";
 import { createServer, GraphSession, SERVER_NAME, SERVER_VERSION, TOOL_GROUP_KEY, TOOL_GROUPS, TOOLS } from "../../../src/mcp/index.ts";
@@ -21,7 +22,6 @@ import { commitFiles, gitRepo } from "../../lib/project.ts";
 
 setDefaultTimeout(30_000);
 
-const MAIN = path.join(import.meta.dir, "..", "..", "..", "src", "cli", "main.ts");
 const PACKAGE_VERSION = (JSON.parse(readFileSync(path.join(import.meta.dir, "..", "..", "..", "package.json"), "utf8")) as { version: string }).version;
 
 const SHOP = {
@@ -497,7 +497,7 @@ describe("code-graph mcp over stdio", () => {
     const repo = path.join(scratch, "shop");
     gitRepo(repo, SHOP);
     await index(repo);
-    const transport = new StdioClientTransport({ command: process.execPath, args: [MAIN, "mcp", "--repo", repo], env: process.env as Record<string, string>, stderr: "pipe" });
+    const transport = new StdioClientTransport({ command: ensureCliBinary(), args: ["mcp", "--repo", repo], env: process.env as Record<string, string>, stderr: "pipe" });
     const client = new Client({ name: "test", version: "0.0.0" });
     await client.connect(transport);
     expect(client.getServerVersion()?.name).toBe("code-graph");

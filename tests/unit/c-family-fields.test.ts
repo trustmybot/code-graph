@@ -11,7 +11,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { extractFile, loadParsers, type Parsers } from "../fixtures/d1/extract-native.ts";
+import { extractFile, loadParsers, type Parsers } from "./helpers/extract-native.ts";
 import { type ExtractedSymbol } from "../../src/languages/contract.ts";
 import { cGroundTruth } from "../benchmark/c.ts";
 import { git } from "../lib/git.ts";

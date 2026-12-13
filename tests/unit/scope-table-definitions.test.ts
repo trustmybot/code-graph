@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { TABLE_DEFINERS_MAX } from "../fixtures/d1/lookups.ts";
+import { TABLE_DEFINERS_MAX } from "./helpers/lookups.ts";
 import { areaFilter, scope, type ScopeResult, symbolAreaFilter, upsertArea } from "../../src/index.ts";
 import { indexProject, openView } from "../lib/workspace.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";

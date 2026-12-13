@@ -4,7 +4,7 @@
 // The expectations are written by hand from the language's rules; when a JDK runs, the graph's field
 // lines are also matched one to one against javac's own parser (tests/benchmark/java_ground_truth.java).
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { extractFile, loadParsers, type Parsers } from "../fixtures/d1/extract-native.ts";
+import { extractFile, loadParsers, type Parsers } from "./helpers/extract-native.ts";
 import { type ExtractedSymbol } from "../../src/languages/contract.ts";
 import { javaGroundTruth } from "../benchmark/java.ts";
 import { jdkTest } from "../lib/jdk.ts";

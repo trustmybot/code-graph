@@ -8,7 +8,7 @@
 // when rust-analyzer runs, the graph's field lines are also matched one to one against its own
 // parser (tests/benchmark/rust.ts).
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { extractFile, loadParsers, type Parsers } from "../fixtures/d1/extract-native.ts";
+import { extractFile, loadParsers, type Parsers } from "./helpers/extract-native.ts";
 import { type ExtractedSymbol } from "../../src/languages/contract.ts";
 import { fileAnswer, rustAnalyzerVersion, rustGroundTruth } from "../benchmark/rust.ts";
 

@@ -6,7 +6,7 @@
 // parser (tests/benchmark/go_ground_truth.go).
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { extractFile, loadParsers, type Parsers } from "../fixtures/d1/extract-native.ts";
+import { extractFile, loadParsers, type Parsers } from "./helpers/extract-native.ts";
 import { type ExtractedSymbol } from "../../src/languages/contract.ts";
 import { goGroundTruth } from "../benchmark/go.ts";
 

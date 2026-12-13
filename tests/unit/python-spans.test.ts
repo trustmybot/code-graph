@@ -2,7 +2,7 @@
 // parser gives as `end_lineno`: a comment after the last statement, however it is indented, is no
 // part of it. Every expectation is read off that rule, not off the graph.
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { extractFile, loadParsers, type Parsers } from "../fixtures/d1/extract-native.ts";
+import { extractFile, loadParsers, type Parsers } from "./helpers/extract-native.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);

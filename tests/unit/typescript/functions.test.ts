@@ -5,10 +5,10 @@ import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { extractFile, filesReadAs, loadParsers, type Parsers } from "../../fixtures/d1/extract-native.ts";
+import { extractFile, filesReadAs, loadParsers, type Parsers } from "../helpers/extract-native.ts";
 import { type ExtractedSymbol } from "../../../src/languages/contract.ts";
 import { pinnedHono, pinnedTmbSource } from "../../lib/pinned-repo.ts";
-import { compilerFunctions, coveredLanguage, graphFunctions, surplus } from "../../fixtures/d1/coverage.ts";
+import { compilerFunctions, coveredLanguage, graphFunctions, surplus } from "../helpers/coverage.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);

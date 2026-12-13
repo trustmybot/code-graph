@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { CARD_LIST_MAX } from "../fixtures/d1/lookups.ts";
+import { CARD_LIST_MAX } from "./helpers/lookups.ts";
 import { lookupSymbol, type SymbolCard } from "../../src/index.ts";
 import { indexProject, openView } from "../lib/workspace.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";

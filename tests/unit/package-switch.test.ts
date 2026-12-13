@@ -3,7 +3,7 @@
 // constants are data both sides hold, so they stay TypeScript, with the same values as the modules
 // that held them; the errors a caller checks with instanceof keep their classes. Those modules are
 // deleted: their constants' values, the languages they named and the MCP server's constants were
-// saved in tests/fixtures/d2/package-switch.json before the delete, less the version numbers, which
+// saved in tests/fixtures/package-switch.json before the delete, less the version numbers, which
 // change by design.
 import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import * as root from "../../src/index.ts";
 import * as mcp from "../../src/mcp/index.ts";
-import saved from "../fixtures/d2/package-switch.json";
+import saved from "../fixtures/package-switch.json";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);
