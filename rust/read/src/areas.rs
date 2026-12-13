@@ -30,18 +30,16 @@ pub struct Area {
     builtin: bool,
 }
 
-impl Area {
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-}
-
-/// The refusal of an area the graph lacks, in the words of `UnknownAreaError`.
-pub fn unknown_area_message(name: &str, known: &[&str]) -> String {
-    format!(
-        "no area {name} in the code graph; the areas are {}",
-        known.join(", ")
-    )
+/// The area of `areas` named `name`, or the refusal of an area the graph lacks, in the words of
+/// `UnknownAreaError`, naming the areas it has.
+pub fn named_area<'a>(areas: &'a [Area], name: &str) -> Result<&'a Area, String> {
+    areas.iter().find(|a| a.name == name).ok_or_else(|| {
+        let known: Vec<&str> = areas.iter().map(|a| a.name.as_str()).collect();
+        format!(
+            "no area {name} in the code graph; the areas are {}",
+            known.join(", ")
+        )
+    })
 }
 
 /// Every area, as `listAreas` lists them: the built-in one first, then by name.
@@ -87,7 +85,7 @@ pub fn list_areas(db: &Connection) -> rusqlite::Result<Vec<Area>> {
 }
 
 /// An area's patterns, stored as a JSON array of strings.
-fn patterns(json: &str) -> rusqlite::Result<Vec<String>> {
+pub(crate) fn patterns(json: &str) -> rusqlite::Result<Vec<String>> {
     serde_json::from_str(json).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
     })
@@ -405,12 +403,7 @@ impl AreaFilter {
         }
         let areas = list_areas(db)?;
         let with_children = |name: &str| -> Result<Vec<&Area>, AreaFilterError> {
-            let Some(named) = areas.iter().find(|a| a.name == name) else {
-                let known: Vec<&str> = areas.iter().map(|a| a.name.as_str()).collect();
-                return Err(AreaFilterError::UnknownArea(unknown_area_message(
-                    name, &known,
-                )));
-            };
+            let named = named_area(&areas, name).map_err(AreaFilterError::UnknownArea)?;
             Ok(std::iter::once(named)
                 .chain(areas.iter().filter(|a| a.parent.as_deref() == Some(name)))
                 .collect())

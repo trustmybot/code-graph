@@ -242,13 +242,8 @@ pub fn area_edges(
     let offset = options.offset.unwrap_or(0.0);
     check_page(limit, offset)?;
     let all_areas: Vec<Area> = areas::list_areas(db)?;
-    let known: Vec<&str> = all_areas.iter().map(Area::name).collect();
     for name in [from, to].into_iter().flatten() {
-        if !known.contains(&name) {
-            return Err(AreaEdgesError::UnknownArea(areas::unknown_area_message(
-                name, &known,
-            )));
-        }
+        areas::named_area(&all_areas, name).map_err(AreaEdgesError::UnknownArea)?;
     }
 
     let edges = read_edges(db, layer, &edge_kinds_of(options.kind.as_deref()))?;

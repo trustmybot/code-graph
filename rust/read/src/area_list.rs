@@ -1,7 +1,7 @@
 //! The areas as code_graph_area_list lists them, read as graph.db stores them and never written:
 //! `listAreas` and `unplacedFiles` in src/knowledge/areas.ts, with `placementsOf` and the
 //! `filesPlacedIn` of every area in src/knowledge/area-placements.ts.
-use crate::areas::{holds, layer_files, list_areas};
+use crate::areas::{holds, layer_files, list_areas, patterns};
 use rusqlite::{Connection, params};
 use std::collections::HashSet;
 
@@ -43,13 +43,6 @@ pub struct AreaAnswer {
 pub struct UnplacedFiles {
     pub count: i64,
     pub files: Vec<String>,
-}
-
-/// An area's patterns, stored as a JSON array of strings.
-fn patterns(json: &str) -> rusqlite::Result<Vec<String>> {
-    serde_json::from_str(json).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
-    })
 }
 
 /// `placementsOf`: the area's placements in the order written.
