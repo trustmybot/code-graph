@@ -7,7 +7,8 @@
 //   (src/languages/typescript/process.ts) bundled with the wasm files it loads.
 // The addon and the binary are built first when missing or older than their Rust sources. Only this
 // machine's target is assembled: the others are built on their own machines. With the argument
-// `dist`, only dist/ is built.
+// `dist`, only dist/ is built; with `verify`, nothing is built and every platform package is
+// checked for its addon, binary and script.
 import { copyFileSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { buildCli, buildNative, cliBinaryIsStale, cliBinaryPath, nativeAddonIsStale } from "./build-native.ts";
@@ -72,6 +73,11 @@ export async function bundleTypescriptProcess(folder: string): Promise<string> {
   return shipped;
 }
 
+/** The files of a target's platform package missing from `folder`, npm/<target> when absent: its addon, binary and script. */
+export function missingPlatformFiles(target: PlatformTarget, folder: string = platformFolder(target)): string[] {
+  return Object.values(platformFiles(target)).filter((file) => !existsSync(path.join(folder, file)));
+}
+
 /** Assembles this machine's platform package in npm/<target>/ from the local build. */
 export async function buildPlatformPackage(target: PlatformTarget): Promise<string[]> {
   const folder = platformFolder(target);
@@ -89,7 +95,16 @@ export async function buildPlatformPackage(target: PlatformTarget): Promise<stri
   return readdirSync(folder).sort();
 }
 
-if (import.meta.main && process.argv[2] === "dist") {
+if (import.meta.main && process.argv[2] === "verify") {
+  // `bun scripts/build-package.ts verify`: every platform package holds its addon, binary and
+  // script, as a release's publish job checks once the build jobs' packages are in npm/.
+  const missing = PLATFORM_TARGETS.flatMap((target) => missingPlatformFiles(target).map((file) => `npm/${target.target}/${file}`));
+  if (missing.length > 0) {
+    console.error(`the platform packages are incomplete; missing: ${missing.join(", ")}`);
+    process.exit(1);
+  }
+  console.log(`npm: ${PLATFORM_TARGETS.map((target) => target.target).join(", ")} hold their addon, binary and script`);
+} else if (import.meta.main && process.argv[2] === "dist") {
   // `bun scripts/build-package.ts dist`: dist/ alone, as a release's publish job builds it for the
   // main package once every platform package has been built on its own machine.
   const dist = await buildDist();
