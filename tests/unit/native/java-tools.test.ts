@@ -619,7 +619,7 @@ describe("with no Java on the PATH", () => {
     const found = expectSameAnswer(JSON.parse(addon().toolsFindCopy(JSON.stringify({ tool: "javac" }), JSON.stringify(empty))), findCopy(javacTool.copy, empty));
     expect(found).toEqual({ missing: "a JDK is missing: no `java` on PATH" });
     const languages = ["bash", "java", "json", "toml"];
-    const rows = expectSameAnswer(JSON.parse(addon().toolsRows(languages, JSON.stringify(empty))), toolRows(languages, empty));
+    const rows = expectSameAnswer<ToolRow[]>(JSON.parse(addon().toolsRows(languages, JSON.stringify(empty))), toolRows(languages, empty));
     expect(rows.map((r) => r.language)).toEqual(["bash", "java"]);
     const lines = rows.map((row) => toolLine(row));
     expect(rows.map((row) => addon().toolsLine(JSON.stringify(row)))).toEqual(lines);
@@ -631,10 +631,10 @@ describe("with no Java on the PATH", () => {
 
   test("an older JDK and a supported one, as the tools report lists them", () => {
     fakeProgram(path.join(userBin, "java"), "-version", 'java version "1.8.0_202"', "err");
-    const older = expectSameAnswer(JSON.parse(addon().toolsRows(["java"], JSON.stringify(places()))), toolRows(["java"], places()));
+    const older = expectSameAnswer<ToolRow[]>(JSON.parse(addon().toolsRows(["java"], JSON.stringify(places()))), toolRows(["java"], places()));
     expect(older[0]!.note).toContain("older than JDK 11, the lowest code-graph supports, and code-graph installs no language");
     fakeProgram(path.join(userBin, "java"), "-version", 'openjdk version "21.0.1" 2023-10-17', "err");
-    const rows = expectSameAnswer(JSON.parse(addon().toolsRows(["java"], JSON.stringify(places()))), toolRows(["java"], places()));
+    const rows = expectSameAnswer<ToolRow[]>(JSON.parse(addon().toolsRows(["java"], JSON.stringify(places()))), toolRows(["java"], places()));
     expect(rows[0]).toMatchObject({ whose: "user", version: 'openjdk version "21.0.1" 2023-10-17' });
     expect(addon().toolsLine(JSON.stringify(rows[0]))).toBe(toolLine(rows[0]!));
   });
