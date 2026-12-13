@@ -11,9 +11,10 @@
 //! - resolved, to each target in the repo, `call_targets` of kind `Function` or `Overrides` and the
 //!   `__init__` and `__new__` of a construction (`init_targets`, `new_targets`), as the one node of
 //!   the graph of its name, in its file, the innermost whose lines hold its definition's name; a
-//!   construction of a class of the repo also reaches the class, first, as the parser's
-//!   `instantiates` names it, and a method Pyrefly makes (a dataclass's `__init__`) is its class;
-//! - external, when every target is outside the repo: the standard library or an installed package;
+//!   construction that runs an `__init__` or `__new__` written in the repo also reaches the class,
+//!   first, as the parser's `instantiates` names it;
+//! - external, when every target is outside the repo: the standard library, an installed package, or
+//!   a method Pyrefly makes, as a dataclass's `__init__`, which runs no code written in the repo;
 //! - unresolved, otherwise, with the reason Pyrefly's facts at the call give ([`reason_of`]).
 //!
 //! A call of a method Pyrefly marks `Overrides`, a method a subclass may override, also gets a may
@@ -684,8 +685,18 @@ pub fn answer_calls(
         let mut may: Vec<usize> = Vec::new();
         let mut ambiguous = false;
         let mut in_repo = false;
-        // A construction of a class of the repo reaches the class first.
-        for t in site.targets.iter().filter(|t| t.constructs) {
+        // A method written in the repo: Pyrefly makes some, as a dataclass's `__init__` or a
+        // NamedTuple's `__new__`, which have no text and run no code of the repo.
+        let written = |t: &Target| {
+            report.modules.contains_key(&t.module)
+                && report
+                    .defs
+                    .get(&(t.module, t.function.clone()))
+                    .is_some_and(|d| d.line.is_some())
+        };
+        // A construction that runs an `__init__` or `__new__` written in the repo reaches its class
+        // first; one that runs only methods Pyrefly makes or from outside the repo is external.
+        for t in site.targets.iter().filter(|t| t.constructs && written(t)) {
             let class = t.receiver.or_else(|| {
                 report
                     .defs
@@ -698,7 +709,7 @@ pub fn answer_calls(
             }
         }
         for t in &site.targets {
-            if report.modules.contains_key(&t.module) {
+            if report.modules.contains_key(&t.module) && (!t.constructs || written(t)) {
                 in_repo = true;
                 add(def_nodes(t.module, &t.function), &mut must, &mut ambiguous);
             }

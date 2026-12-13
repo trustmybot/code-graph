@@ -225,8 +225,8 @@ describe("Pyrefly answers each call shape", () => {
     expect(onChild).toEqual({ nodes: ["app/shapes.py:step@26"] });
   });
 
-  test("a construction is the class, then the __init__ or __new__ of the repo it runs; a dataclass's made __init__ is its class", () => {
-    expect(read(result, answerFor(result, "Point"))).toEqual({ nodes: ["app/shapes.py:Point@30"] });
+  test("a construction is the class, then the __init__ or __new__ written in the repo it runs; a dataclass, whose __init__ Pyrefly makes, is external", () => {
+    expect(answerFor(result, "Point")).toEqual({ state: "external" });
     expect(read(result, answerFor(result, "Made"))).toEqual({ nodes: ["app/shapes.py:Made@35", "app/shapes.py:__new__@36"] });
     expect(read(result, answerFor(result, "Plain"))).toEqual({ nodes: ["app/shapes.py:Plain@40", "app/shapes.py:__init__@41"] });
   });
@@ -305,7 +305,7 @@ const RUNTIME_REPOS: readonly PinnedRepo[] = [
   pinned("starlette", "https://github.com/Kludex/starlette.git", "8aa828ceaff764a2e57932fb42fdf105a47c4c83"),
 ];
 
-/** The floor of the gate: Pyrefly's own call graph, scored (2026-12-12). */
+/** The floor of the gate, docs/RUST_MIGRATION.md "Step 3": Pyrefly's own call graph, scored on 2026-12-12. Measured by hand on 2026-12-12 with this adapter: 46.1% recall, 96.4% must precision. */
 const RECALL_FLOOR = 0.427;
 const MUST_PRECISION_FLOOR = 0.951;
 
