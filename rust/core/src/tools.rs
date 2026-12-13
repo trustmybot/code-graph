@@ -1,11 +1,12 @@
-//! The shared tool layer and the Java, Go, C/C++ and Rust adapters through the addon
+//! The shared tool layer and the Java, Go, C/C++, Rust and Python adapters through the addon
 //! (docs/RUST_MIGRATION.md, "Step 3: the build, by type"): code-graph-tools' find order, installs,
-//! tools report, javac, Go's type checker, clangd and rust-analyzer, for the parity tests to set
-//! beside src/tooling, src/languages/java/tool.ts, src/languages/go/tool.ts,
-//! src/languages/c/clangd.ts and src/languages/rust/tool.ts. Inputs and answers cross as JSON
-//! text. A tool's facts hold functions, so a test names a tool the crate has (`{"tool":"javac"}`)
-//! or describes one: a program whose report is its standard output, trimmed, supported from the
-//! first version number it prints at or above `lowestVersion`; or a library.
+//! tools report, javac, Go's type checker, clangd, rust-analyzer and Pyrefly, for the parity tests
+//! to set beside src/tooling, src/languages/java/tool.ts, src/languages/go/tool.ts,
+//! src/languages/c/clangd.ts and src/languages/rust/tool.ts, and for Pyrefly's own tests, which
+//! have no TypeScript twin. Inputs and answers cross as JSON text. A tool's facts hold functions,
+//! so a test names a tool the crate has (`{"tool":"javac"}`) or describes one: a program whose
+//! report is its standard output, trimmed, supported from the first version number it prints at or
+//! above `lowestVersion`; or a library.
 use std::collections::HashMap;
 
 use code_graph_extract::settings::FORMATS;
@@ -16,6 +17,7 @@ use code_graph_tools::{
     go::{self, GO_TYPE_CHECKER},
     java::{self, JAVAC_TOOL},
     kit,
+    pyrefly::{self, PYREFLY_TOOL},
     rust::{self as rust_tool, RUST_ANALYZER_TOOL},
 };
 use napi::bindgen_prelude::{Buffer, Error, Result, Status};
@@ -88,6 +90,7 @@ enum CopyOf {
     Go,
     Clangd,
     RustAnalyzer,
+    Pyrefly,
     Owned(Box<ToolCopy>),
 }
 
@@ -98,6 +101,7 @@ impl CopyOf {
             CopyOf::Go => GO_TYPE_CHECKER.copy(),
             CopyOf::Clangd => CLANGD_TOOL.copy(),
             CopyOf::RustAnalyzer => RUST_ANALYZER_TOOL.copy(),
+            CopyOf::Pyrefly => PYREFLY_TOOL.copy(),
             CopyOf::Owned(copy) => copy,
         }
     }
@@ -109,6 +113,7 @@ fn copy_of(text: &str) -> Result<CopyOf> {
         DescribedCopy::Named { tool } if tool == GO_TYPE_CHECKER.name() => CopyOf::Go,
         DescribedCopy::Named { tool } if tool == CLANGD_TOOL.name() => CopyOf::Clangd,
         DescribedCopy::Named { tool } if tool == RUST_ANALYZER_TOOL.name() => CopyOf::RustAnalyzer,
+        DescribedCopy::Named { tool } if tool == PYREFLY_TOOL.name() => CopyOf::Pyrefly,
         DescribedCopy::Named { tool } => {
             return Err(Error::new(
                 Status::InvalidArg,
@@ -161,8 +166,8 @@ fn copy_of(text: &str) -> Result<CopyOf> {
 }
 
 /// The tools the Rust half has, by language: javac for Java, Go's type checker for Go, clangd for C
-/// and C++ and rust-analyzer for Rust; a settings format waits on no tool; every other language has
-/// none here yet (its adapter is a later task).
+/// and C++, rust-analyzer for Rust and Pyrefly for Python; a settings format waits on no tool; every
+/// other language has none here yet (its adapter is a later task).
 fn ported_tool_of(language: &str) -> ToolOf {
     if language == "java" {
         ToolOf::Tool(&*JAVAC_TOOL)
@@ -172,6 +177,8 @@ fn ported_tool_of(language: &str) -> ToolOf {
         ToolOf::Tool(&*CLANGD_TOOL)
     } else if language == "rust" {
         ToolOf::Tool(&*RUST_ANALYZER_TOOL)
+    } else if language == "python" {
+        ToolOf::Tool(&*PYREFLY_TOOL)
     } else if FORMATS.contains(&language) {
         ToolOf::KeysOnly
     } else {
@@ -661,6 +668,73 @@ pub fn rust_answer(input: String, program: String, env: String) -> Result<String
 #[napi(js_name = "rustBuiltWith")]
 pub fn rust_built_with(places: Vec<String>, env: String) -> Result<String> {
     Ok(rust_tool::built_with_in(&env_of(&env)?, &places).packages)
+}
+
+/// Whether a `pyrefly --version` report is a Pyrefly code-graph supports.
+#[napi(js_name = "pyreflySupported")]
+pub fn pyrefly_supported(report: String) -> bool {
+    pyrefly::supported_pyrefly(&report)
+}
+
+/// Pyrefly's answers for the calls, opened with the `pyrefly` at `program` and run as the build
+/// runs it: JSON text of `{ answers, readFrom }`, `readFrom` being the site-packages folders it
+/// read. The input is Go's: the repo's Python files, every other file of the commit it may read
+/// (its settings files), and the graph's nodes and calls. A failure is thrown with its message.
+#[napi(js_name = "pyreflyAnswer")]
+pub fn pyrefly_answer(input: String, program: String) -> Result<String> {
+    let input: GoInput = parse("input", &input)?;
+    let found = tools::FoundCopy {
+        whose: "user".to_string(),
+        path: program,
+        version: String::new(),
+        note: None,
+    };
+    let opened = match PYREFLY_TOOL.open(std::path::Path::new("."), &found, &CopyPlaces::default())
+    {
+        Opened::Tool(opened) => opened,
+        Opened::Unavailable(why) => {
+            return Ok(to_json(&serde_json::json!({ "unavailable": why })));
+        }
+    };
+    let reads = input.reads;
+    let read = move |rel: &str| reads.get(rel).cloned();
+    let tool_input = ToolInput {
+        files: input.files,
+        configs: Vec::new(),
+        read: &read,
+        nodes: input.nodes,
+        calls: input.calls,
+        fields: None,
+        accesses: None,
+    };
+    let mut sink = ReadFrom::default();
+    match opened
+        .answer(&tool_input, &mut sink)
+        .map_err(|message| Error::new(Status::GenericFailure, message))?
+    {
+        Answered::Answers(answers) => Ok(to_json(
+            &serde_json::json!({ "answers": answers, "readFrom": sink.0 }),
+        )),
+        Answered::Unavailable(why) => Ok(to_json(&serde_json::json!({ "unavailable": why }))),
+    }
+}
+
+/// What Pyrefly's answers rest on for the repo at `repo_dir`, the site-packages folders read and
+/// the `pyrefly` at `program`: JSON text of `{ packages }`.
+#[napi(js_name = "pyreflyBuiltWith")]
+pub fn pyrefly_built_with(repo_dir: String, places: Vec<String>, program: String) -> String {
+    let found = tools::FoundCopy {
+        whose: "user".to_string(),
+        path: program,
+        version: String::new(),
+        note: None,
+    };
+    to_json(&PYREFLY_TOOL.built_with(
+        std::path::Path::new(&repo_dir),
+        &places,
+        &found,
+        &CopyPlaces::default(),
+    ))
 }
 
 #[cfg(test)]

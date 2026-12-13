@@ -274,7 +274,7 @@ pub fn go_helper(program: &str, state_dir: &str) -> Option<BuiltHelper> {
 }
 
 /// A new, empty folder in `base` whose name starts with `prefix`, as Node's `mkdtemp`.
-fn new_folder(base: &Path, prefix: &str) -> Result<std::path::PathBuf, String> {
+pub(crate) fn new_folder(base: &Path, prefix: &str) -> Result<std::path::PathBuf, String> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())

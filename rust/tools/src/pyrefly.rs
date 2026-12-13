@@ -1,0 +1,1177 @@
+//! Type-based resolution for Python on Pyrefly (docs/RUST_MIGRATION.md, "Step 3: the build, by
+//! type"): Pyrefly's batch export, `pyrefly check --report-pysa`, is Python's type-based source.
+//! The user's own `pyrefly` is found by the find order, as a language's own command, and run on a
+//! scratch copy of the commit's tracked `.py` files and the Pyrefly settings files above them
+//! (`pyrefly.toml`, `pyproject.toml`); it runs no code of the repo and downloads nothing. Its Pysa
+//! report (format version 1) holds, per module, the call graph of each function: each call site,
+//! keyed by the place of the call expression, with the functions it may call.
+//!
+//! Each call the built-in parser found is matched to its site, the one whose callee name is written
+//! at the call's position and whose argument list ends where the site ends, and answered:
+//! - resolved, to each target in the repo, `call_targets` of kind `Function` or `Overrides` and the
+//!   `__init__` and `__new__` of a construction (`init_targets`, `new_targets`), as the one node of
+//!   the graph of its name, in its file, the innermost whose lines hold its definition's name; a
+//!   construction of a class of the repo also reaches the class, first, as the parser's
+//!   `instantiates` names it, and a method Pyrefly makes (a dataclass's `__init__`) is its class;
+//! - external, when every target is outside the repo: the standard library or an installed package;
+//! - unresolved, otherwise, with the reason Pyrefly's facts at the call give ([`reason_of`]).
+//!
+//! A call of a method Pyrefly marks `Overrides`, a method a subclass may override, also gets a may
+//! edge, rule `override`, to each override in the repo of a class at or below the receiver's class.
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::LazyLock;
+
+use crate::contract::{
+    Answered, BuiltWith, FoundCopy, LanguageTool, MayEdgeGroup, Opened, OpenedTool, ProgramCopy,
+    ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode, ToolSink, UnresolvedReason,
+};
+use crate::go::{folders_of, new_folder};
+use crate::kit::{CopyPlaces, at_least, join, version_numbers};
+use crate::spawn::spawn_failure;
+
+/// The program type-based resolution for Python runs: the user's own `pyrefly`.
+pub const PYREFLY: &str = "pyrefly";
+
+/// The lowest Pyrefly code-graph supports: the first whose Pysa report it was written against.
+pub const LOWEST_PYREFLY: &str = "1.5";
+
+/// The Pysa report's format version this adapter reads.
+pub const PYSA_FORMAT_VERSION: u64 = 1;
+
+/// The settings files Pyrefly reads beside the code, in the order it prefers them in one folder.
+pub const CONFIG_FILES: [&str; 2] = ["pyrefly.toml", "pyproject.toml"];
+
+/// The rule a may edge to an override of a called method is made by.
+pub const OVERRIDE_RULE: &str = "override";
+
+/// The tag of the call Pysa adds for a decorator applied to the def or class below it.
+const DECORATOR_TAG: &str = "artificial-call|for-decorated-target";
+
+/// The kinds of error Pyrefly reports at a callee that names nothing: a name never bound, or an
+/// attribute a known type does not have.
+const NO_DECLARATION_ERRORS: [&str; 2] = ["unknown-name", "missing-attribute"];
+
+/// Whether a `pyrefly --version` report, such as `pyrefly 1.5.3`, is a Pyrefly code-graph supports.
+pub fn supported_pyrefly(report: &str) -> bool {
+    let mut words = report.split_whitespace();
+    while let Some(word) = words.next() {
+        if word != PYREFLY {
+            continue;
+        }
+        if let Some(version) = words
+            .next()
+            .filter(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+        {
+            return at_least(&version_numbers(version), &version_numbers(LOWEST_PYREFLY));
+        }
+    }
+    false
+}
+
+/// Whether the commit's file at `path` is one Pyrefly reads beside the code: a settings file.
+pub fn reads_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    CONFIG_FILES.contains(&name)
+}
+
+/// A file's text, by character: where each character starts in UTF-16 units and where each line
+/// starts, to place Pysa's line and UTF-8 byte columns and the graph's UTF-16 positions alike.
+struct Text {
+    chars: Vec<char>,
+    units: Vec<u32>,
+    lines: Vec<usize>,
+}
+
+impl Text {
+    fn new(text: &str) -> Text {
+        let chars: Vec<char> = text.chars().collect();
+        let mut units = Vec::with_capacity(chars.len() + 1);
+        let mut lines = vec![0];
+        let mut at = 0u32;
+        for (i, c) in chars.iter().enumerate() {
+            units.push(at);
+            at += c.len_utf16() as u32;
+            if *c == '\n' {
+                lines.push(i + 1);
+            }
+        }
+        units.push(at);
+        Text {
+            chars,
+            units,
+            lines,
+        }
+    }
+
+    /// The character at a 1-based line and 1-based UTF-8 byte column.
+    fn at(&self, line: u32, column: u32) -> Option<usize> {
+        let start = *self.lines.get((line as usize).checked_sub(1)?)?;
+        let mut bytes = column.checked_sub(1)? as usize;
+        let mut i = start;
+        while bytes > 0 {
+            let c = self.chars.get(i)?;
+            bytes = bytes.saturating_sub(c.len_utf8());
+            i += 1;
+        }
+        Some(i)
+    }
+
+    /// The character at a UTF-16 position.
+    fn of_unit(&self, pos: u32) -> Option<usize> {
+        self.units.binary_search(&pos).ok()
+    }
+
+    /// The character after the argument list that follows `from`, past spaces and comments: the
+    /// end of a call written with its arguments there; None when no `(` follows.
+    fn arguments_end(&self, from: usize) -> Option<usize> {
+        let c = &self.chars;
+        let mut i = from;
+        loop {
+            match c.get(i)? {
+                ' ' | '\t' | '\r' | '\n' | '\x0c' => i += 1,
+                '\\' if c.get(i + 1) == Some(&'\n') => i += 2,
+                '#' => {
+                    while c.get(i).is_some_and(|x| *x != '\n') {
+                        i += 1;
+                    }
+                }
+                '(' => break,
+                _ => return None,
+            }
+        }
+        let mut depth = 0usize;
+        while i < c.len() {
+            match c[i] {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(i + 1);
+                    }
+                }
+                '#' => {
+                    while c.get(i + 1).is_some_and(|x| *x != '\n') {
+                        i += 1;
+                    }
+                }
+                q @ ('\'' | '"') => {
+                    let triple = c.get(i + 1) == Some(&q) && c.get(i + 2) == Some(&q);
+                    i += if triple { 3 } else { 1 };
+                    while i < c.len() {
+                        if c[i] == '\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if c[i] == q
+                            && (!triple || (c.get(i + 1) == Some(&q) && c.get(i + 2) == Some(&q)))
+                        {
+                            i += if triple { 2 } else { 0 };
+                            break;
+                        }
+                        if !triple && c[i] == '\n' {
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+/// A function or method of the repo Pyrefly defines: its name, the line of its name (none for a
+/// method Pyrefly makes, as a dataclass's `__init__`), the class that defines it and the method it
+/// overrides.
+struct Def {
+    name: String,
+    line: Option<u32>,
+    class: Option<(u64, u64)>,
+    overrides: Option<(u64, String)>,
+}
+
+/// A class of the repo: its name, the line of its name and its method resolution order.
+struct Class {
+    name: String,
+    line: u32,
+    mro: Vec<(u64, u64)>,
+}
+
+/// One target of a call site: the function, whether a subclass may override it, the receiver's
+/// class Pyrefly gives, and whether it is what a construction runs.
+struct Target {
+    module: u64,
+    function: String,
+    overrides: bool,
+    receiver: Option<(u64, u64)>,
+    constructs: bool,
+}
+
+/// What a site of Pysa's call graph is: a call; the call Pysa adds for a decorator; or a name or
+/// an attribute that is no call there, with what it would call if called, which answers a bare
+/// decorator Pysa adds no call for.
+#[derive(Clone, Copy, PartialEq)]
+enum SiteKind {
+    Call,
+    Decorator,
+    Value,
+}
+
+/// A call site of a file, as characters of its text: where the call starts and ends, what it is,
+/// and its targets, none when Pyrefly leaves it unresolved.
+struct Site {
+    start: usize,
+    end: usize,
+    kind: SiteKind,
+    targets: Vec<Target>,
+}
+
+/// One error Pyrefly reports, as characters of its file's text.
+struct Error {
+    start: usize,
+    end: usize,
+    kind: String,
+}
+
+/// What Pyrefly's report says of the repo's files.
+#[derive(Default)]
+pub struct Report {
+    /// Each module of the repo by its id: its file.
+    modules: HashMap<u64, String>,
+    /// The files of the repo Pyrefly checked.
+    checked: HashSet<String>,
+    /// The name of every module Pyrefly loaded.
+    loaded: HashSet<String>,
+    defs: HashMap<(u64, String), Def>,
+    classes: HashMap<(u64, u64), Class>,
+    sites: HashMap<String, Vec<Site>>,
+    /// Per file, the type of each expression Pyrefly gives, by its start and end.
+    types: HashMap<String, HashMap<(usize, usize), String>>,
+    errors: HashMap<String, Vec<Error>>,
+}
+
+/// `L:C-L:C`, 1-based lines and UTF-8 byte columns.
+fn range_of(text: &str) -> Option<((u32, u32), (u32, u32))> {
+    let (a, b) = text.split_once('-')?;
+    let point = |p: &str| -> Option<(u32, u32)> {
+        let (l, c) = p.split_once(':')?;
+        Some((l.parse().ok()?, c.parse().ok()?))
+    };
+    Some((point(a)?, point(b)?))
+}
+
+fn read_json(path: &Path) -> Result<Value, String> {
+    let text = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn id_of(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_str()?.parse().ok())
+}
+
+/// A function reference, `{module_id, function_id}`.
+fn function_of(v: &Value) -> Option<(u64, String)> {
+    Some((
+        id_of(v.get("module_id")?)?,
+        v.get("function_id")?.as_str()?.to_string(),
+    ))
+}
+
+/// A class reference, `{module_id, class_id}`.
+fn class_of(v: &Value) -> Option<(u64, u64)> {
+    Some((id_of(v.get("module_id")?)?, id_of(v.get("class_id")?)?))
+}
+
+impl Report {
+    /// Reads the Pysa report in `out` of the files given, copied under `root`.
+    pub fn read(out: &Path, root: &Path, files: &[(String, String)]) -> Result<Report, String> {
+        let index = read_json(&out.join("pyrefly.pysa.json"))?;
+        let version = index.get("format_version").and_then(Value::as_u64);
+        if version != Some(PYSA_FORMAT_VERSION) {
+            return Err(format!(
+                "Pyrefly's Pysa report is format version {}; code-graph reads version {PYSA_FORMAT_VERSION}",
+                version.map_or("none".to_string(), |v| v.to_string())
+            ));
+        }
+        let texts: HashMap<&str, Text> = files
+            .iter()
+            .map(|(rel, text)| (rel.as_str(), Text::new(text)))
+            .collect();
+        let roots: Vec<String> = [root.to_path_buf(), root.canonicalize().unwrap_or_default()]
+            .iter()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| format!("{}/", p.to_string_lossy().trim_end_matches('/')))
+            .collect();
+        let mut report = Report::default();
+        let mut infos: Vec<(u64, String, String)> = Vec::new();
+        let modules: Vec<&Value> = match index.get("modules") {
+            Some(Value::Object(m)) => m.values().collect(),
+            Some(Value::Array(m)) => m.iter().collect(),
+            _ => Vec::new(),
+        };
+        for m in modules {
+            if let Some(name) = m.get("module_name").and_then(Value::as_str) {
+                report.loaded.insert(name.to_string());
+            }
+            if m.get("is_internal").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            let (Some(id), Some(source), Some(info)) = (
+                m.get("module_id").and_then(id_of),
+                m.pointer("/source_path/FileSystem").and_then(Value::as_str),
+                m.get("info_filename").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let Some(rel) = roots.iter().find_map(|r| source.strip_prefix(r.as_str())) else {
+                continue;
+            };
+            if !texts.contains_key(rel) {
+                continue;
+            }
+            report.modules.insert(id, rel.to_string());
+            report.checked.insert(rel.to_string());
+            infos.push((id, rel.to_string(), info.to_string()));
+        }
+        for (id, rel, info) in &infos {
+            let text = &texts[rel.as_str()];
+            let defs = out.join("definitions").join(info);
+            if defs.exists() {
+                report.read_definitions(*id, &read_json(&defs)?);
+            }
+            let graphs = out.join("call_graphs").join(info);
+            if graphs.exists() {
+                let sites = sites_of(&read_json(&graphs)?, text);
+                report.sites.entry(rel.clone()).or_default().extend(sites);
+            }
+            let types = out.join("type_of_expressions").join(info);
+            if types.exists() {
+                let types = types_of(&read_json(&types)?, text);
+                report.types.entry(rel.clone()).or_default().extend(types);
+            }
+        }
+        let errors = out.join("errors.json");
+        if errors.exists() {
+            let errors = read_json(&errors)?;
+            for e in errors
+                .get("errors")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let (Some(source), Some(location), Some(kind)) = (
+                    e.pointer("/module_path/FileSystem").and_then(Value::as_str),
+                    e.get("location").and_then(Value::as_str),
+                    e.get("kind").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                let Some(rel) = roots.iter().find_map(|r| source.strip_prefix(r.as_str())) else {
+                    continue;
+                };
+                let (Some(text), Some(((l1, c1), (l2, c2)))) = (texts.get(rel), range_of(location))
+                else {
+                    continue;
+                };
+                let (Some(start), Some(end)) = (text.at(l1, c1), text.at(l2, c2)) else {
+                    continue;
+                };
+                report
+                    .errors
+                    .entry(rel.to_string())
+                    .or_default()
+                    .push(Error {
+                        start,
+                        end,
+                        kind: kind.to_string(),
+                    });
+            }
+        }
+        Ok(report)
+    }
+
+    fn read_definitions(&mut self, module: u64, defs: &Value) {
+        let line_of =
+            |v: &Value| -> Option<u32> { Some(range_of(v.get("name_location")?.as_str()?)?.0.0) };
+        if let Some(functions) = defs.get("function_definitions").and_then(Value::as_object) {
+            for (fid, f) in functions {
+                let Some(name) = f.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                self.defs.insert(
+                    (module, fid.clone()),
+                    Def {
+                        name: name.to_string(),
+                        line: line_of(f),
+                        class: f.get("defining_class").and_then(class_of),
+                        overrides: f.get("overridden_base_method").and_then(function_of),
+                    },
+                );
+            }
+        }
+        if let Some(classes) = defs.get("class_definitions").and_then(Value::as_object) {
+            for c in classes.values() {
+                let (Some(id), Some(name), Some(line)) = (
+                    c.get("class_id").and_then(id_of),
+                    c.get("name").and_then(Value::as_str),
+                    line_of(c),
+                ) else {
+                    continue;
+                };
+                let mro = c
+                    .pointer("/mro/Resolved")
+                    .and_then(Value::as_array)
+                    .map(|m| m.iter().filter_map(class_of).collect())
+                    .unwrap_or_default();
+                self.classes.insert(
+                    (module, id),
+                    Class {
+                        name: name.to_string(),
+                        line,
+                        mro,
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Each call site of a module's call graphs: a call, a decorator's call, or what a name or an
+/// attribute would call.
+fn sites_of(graphs: &Value, text: &Text) -> Vec<Site> {
+    let mut out = Vec::new();
+    let Some(functions) = graphs.get("call_graphs").and_then(Value::as_object) else {
+        return out;
+    };
+    for sites in functions.values().filter_map(Value::as_object) {
+        for (key, value) in sites {
+            let (place, tag) = key.split_once('|').unwrap_or((key, ""));
+            let (kind, call) = if let Some(call) = value.get("Call") {
+                if !tag.is_empty() && tag != DECORATOR_TAG {
+                    continue;
+                }
+                let kind = if tag.is_empty() {
+                    SiteKind::Call
+                } else {
+                    SiteKind::Decorator
+                };
+                (kind, call)
+            } else if let Some(called) = value
+                .get("Identifier")
+                .or_else(|| value.get("AttributeAccess"))
+                .and_then(|v| v.get("if_called"))
+            {
+                (SiteKind::Value, called)
+            } else {
+                continue;
+            };
+            let Some(((l1, c1), (l2, c2))) = range_of(place) else {
+                continue;
+            };
+            let (Some(start), Some(end)) = (text.at(l1, c1), text.at(l2, c2)) else {
+                continue;
+            };
+            let mut targets = Vec::new();
+            for (field, constructs) in [
+                ("call_targets", false),
+                ("init_targets", true),
+                ("new_targets", true),
+            ] {
+                for t in call
+                    .get(field)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let receiver = t.get("receiver_class").and_then(class_of);
+                    let (target, overrides) = match (
+                        t.pointer("/target/Function"),
+                        t.pointer("/target/Overrides"),
+                    ) {
+                        (Some(f), _) => (f, false),
+                        (None, Some(f)) => (f, true),
+                        _ => continue,
+                    };
+                    let Some((module, function)) = function_of(target) else {
+                        continue;
+                    };
+                    targets.push(Target {
+                        module,
+                        function,
+                        overrides,
+                        receiver,
+                        constructs,
+                    });
+                }
+            }
+            out.push(Site {
+                start,
+                end,
+                kind,
+                targets,
+            });
+        }
+    }
+    out
+}
+
+/// The type Pyrefly gives each expression of a module, by its place.
+fn types_of(types: &Value, text: &Text) -> Vec<((usize, usize), String)> {
+    let mut out = Vec::new();
+    let Some(functions) = types.get("functions").and_then(Value::as_object) else {
+        return out;
+    };
+    for f in functions.values() {
+        let table = f.get("type_table").and_then(Value::as_array);
+        let Some(locations) = f.get("locations").and_then(Value::as_object) else {
+            continue;
+        };
+        for (place, index) in locations {
+            let ty = index
+                .as_u64()
+                .and_then(|i| table?.get(i as usize)?.get("string")?.as_str());
+            let (Some(ty), Some(((l1, c1), (l2, c2)))) = (ty, range_of(place)) else {
+                continue;
+            };
+            if let (Some(start), Some(end)) = (text.at(l1, c1), text.at(l2, c2)) {
+                out.push(((start, end), ty.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// Whether a callee name is a Python identifier; the parser names a call whose callee is no name by
+/// its text.
+fn is_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c == '_' || c.is_alphanumeric())
+}
+
+/// A node of one file, by its index among all the input's nodes.
+struct Place<'a> {
+    index: usize,
+    name: &'a str,
+    start: u32,
+    end: u32,
+}
+
+/// The answers for the graph's calls, one per call, in order, from Pyrefly's report on the files.
+pub fn answer_calls(
+    nodes: &[ToolNode],
+    calls: &[ToolCall],
+    files: &[(String, String)],
+    report: &Report,
+) -> Vec<ToolAnswer> {
+    let mut by_file: HashMap<&str, Vec<Place>> = HashMap::new();
+    for (index, node) in nodes.iter().enumerate() {
+        by_file.entry(node.path.as_str()).or_default().push(Place {
+            index,
+            name: &node.name,
+            start: node.start,
+            end: node.end,
+        });
+    }
+    let texts: HashMap<&str, Text> = files
+        .iter()
+        .map(|(rel, text)| (rel.as_str(), Text::new(text)))
+        .collect();
+    // Each file's sites by the character they end at.
+    let mut ends: HashMap<&str, HashMap<usize, Vec<&Site>>> = HashMap::new();
+    for (rel, sites) in &report.sites {
+        let at = ends.entry(rel.as_str()).or_default();
+        for s in sites {
+            at.entry(s.end).or_default().push(s);
+        }
+    }
+    // The methods of the repo that override each method, directly.
+    let mut overridden_by: HashMap<(u64, &str), Vec<(u64, &str)>> = HashMap::new();
+    for ((module, fid), def) in &report.defs {
+        if let Some((base_module, base)) = &def.overrides {
+            overridden_by
+                .entry((*base_module, base.as_str()))
+                .or_default()
+                .push((*module, fid.as_str()));
+        }
+    }
+    // The innermost nodes of a name, in a file, whose lines hold a line; several alike: no proof
+    // picks one.
+    let innermost = |file: &str, name: &str, line: u32| -> Vec<usize> {
+        let fit: Vec<&Place> = by_file
+            .get(file)
+            .map(|nodes| {
+                nodes
+                    .iter()
+                    .filter(|n| n.name == name && n.start <= line && n.end >= line)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Some(size) = fit.iter().map(|n| n.end - n.start).min() else {
+            return Vec::new();
+        };
+        fit.iter()
+            .filter(|n| n.end - n.start == size)
+            .map(|n| n.index)
+            .collect()
+    };
+    let class_nodes = |class: (u64, u64)| -> Vec<usize> {
+        match (report.modules.get(&class.0), report.classes.get(&class)) {
+            (Some(file), Some(c)) => innermost(file, &c.name, c.line),
+            _ => Vec::new(),
+        }
+    };
+    let def_nodes = |module: u64, fid: &str| -> Vec<usize> {
+        let (Some(file), Some(def)) = (
+            report.modules.get(&module),
+            report.defs.get(&(module, fid.to_string())),
+        ) else {
+            return Vec::new();
+        };
+        match (def.line, def.class) {
+            (Some(line), _) => innermost(file, &def.name, line),
+            (None, Some(class)) => class_nodes(class),
+            (None, None) => Vec::new(),
+        }
+    };
+    // Whether a class of the repo is the receiver's class or below it.
+    let at_or_below = |class: Option<(u64, u64)>, receiver: Option<(u64, u64)>| -> bool {
+        let Some(receiver) = receiver else {
+            return true;
+        };
+        let Some(class) = class else {
+            return false;
+        };
+        class == receiver
+            || report
+                .classes
+                .get(&class)
+                .is_some_and(|c| c.mro.contains(&receiver))
+    };
+    // Each override in the repo of a method, at any depth, of a class at or below the receiver's.
+    let overrides_of = |t: &Target| -> Vec<(u64, String)> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<(u64, &str)> = HashSet::new();
+        let mut next = vec![(t.module, t.function.as_str())];
+        while let Some(at) = next.pop() {
+            for &o in overridden_by.get(&at).into_iter().flatten() {
+                if !seen.insert(o) {
+                    continue;
+                }
+                next.push(o);
+                let class = report
+                    .defs
+                    .get(&(o.0, o.1.to_string()))
+                    .and_then(|d| d.class);
+                if at_or_below(class, t.receiver) {
+                    out.push((o.0, o.1.to_string()));
+                }
+            }
+        }
+        out.sort();
+        out
+    };
+    let answer_site = |site: &Site| -> Option<ToolAnswer> {
+        if site.targets.is_empty() {
+            return None;
+        }
+        let mut must: Vec<usize> = Vec::new();
+        let mut may: Vec<usize> = Vec::new();
+        let mut ambiguous = false;
+        let mut in_repo = false;
+        // A construction of a class of the repo reaches the class first.
+        for t in site.targets.iter().filter(|t| t.constructs) {
+            let class = t.receiver.or_else(|| {
+                report
+                    .defs
+                    .get(&(t.module, t.function.clone()))
+                    .and_then(|d| d.class)
+            });
+            if let Some(class) = class.filter(|c| report.modules.contains_key(&c.0)) {
+                in_repo = true;
+                add(class_nodes(class), &mut must, &mut ambiguous);
+            }
+        }
+        for t in &site.targets {
+            if report.modules.contains_key(&t.module) {
+                in_repo = true;
+                add(def_nodes(t.module, &t.function), &mut must, &mut ambiguous);
+            }
+            if t.overrides {
+                for (module, fid) in overrides_of(t) {
+                    let mut none = false;
+                    add(def_nodes(module, &fid), &mut may, &mut none);
+                }
+            }
+        }
+        may.retain(|n| !must.contains(n));
+        let may = if may.is_empty() {
+            Vec::new()
+        } else {
+            vec![MayEdgeGroup {
+                rule: OVERRIDE_RULE.to_string(),
+                nodes: may,
+            }]
+        };
+        Some(if !must.is_empty() {
+            ToolAnswer::Resolved { nodes: must, may }
+        } else if ambiguous {
+            ToolAnswer::Unresolved {
+                reason: Some(UnresolvedReason::Ambiguous),
+                may,
+            }
+        } else if in_repo {
+            // A target of the repo that is no node: no reason is true of it.
+            ToolAnswer::Unresolved { reason: None, may }
+        } else {
+            ToolAnswer::External { may }
+        })
+    };
+    calls
+        .iter()
+        .map(|call| {
+            let file = call.path.as_str();
+            if !is_name(&call.name) {
+                return unresolved(UnresolvedReason::Indirect);
+            }
+            let Some(text) = texts.get(file).filter(|_| report.checked.contains(file)) else {
+                // A file Pyrefly did not check.
+                return unresolved(UnresolvedReason::ToolError);
+            };
+            let none = HashMap::new();
+            let sites = ends.get(file).unwrap_or(&none);
+            let Some(name_start) = text.of_unit(call.pos) else {
+                return unresolved(UnresolvedReason::NoDeclaration);
+            };
+            let name_end = name_start + call.name.chars().count();
+            let arguments_end = text.arguments_end(name_end);
+            let pick = |end: usize, kind: SiteKind| -> Option<&Site> {
+                sites
+                    .get(&end)?
+                    .iter()
+                    .filter(|s| s.kind == kind && s.start <= name_start)
+                    .max_by_key(|s| s.start)
+                    .copied()
+            };
+            // A call ends with its arguments; a bare decorator, `@d`, ends with its name.
+            let site = match arguments_end {
+                Some(end) => pick(end, SiteKind::Call).or_else(|| pick(end, SiteKind::Decorator)),
+                None => {
+                    pick(name_end, SiteKind::Decorator).or_else(|| pick(name_end, SiteKind::Value))
+                }
+            };
+            if let Some(answer) = site.and_then(answer_site) {
+                return answer;
+            }
+            let start = site.map_or(name_start, |s| s.start);
+            let end = site.map_or(arguments_end.unwrap_or(name_end), |s| s.end);
+            unresolved(reason_of(
+                report,
+                file,
+                (start, end),
+                name_start,
+                name_end,
+                site.is_some(),
+            ))
+        })
+        .collect()
+}
+
+/// Adds the one node found to `to`, once; several found mark the answer ambiguous.
+fn add(found: Vec<usize>, to: &mut Vec<usize>, ambiguous: &mut bool) {
+    if found.len() == 1 {
+        if !to.contains(&found[0]) {
+            to.push(found[0]);
+        }
+    } else if found.len() > 1 {
+        *ambiguous = true;
+    }
+}
+
+fn unresolved(reason: UnresolvedReason) -> ToolAnswer {
+    ToolAnswer::Unresolved {
+        reason: Some(reason),
+        may: Vec::new(),
+    }
+}
+
+/// Why a call Pyrefly gives no target has none, by Pyrefly's facts at the call (`call` is its
+/// start and end, the callee name ends at `name_end`):
+/// - an error Pyrefly reports at the callee that it names nothing, a name never bound or an
+///   attribute its known type lacks: no-declaration;
+/// - any other error Pyrefly reports inside the call, a type error: tool-error;
+/// - a call of an attribute whose receiver's type is unknown to Pyrefly, `Unknown` or `Any`, or a
+///   module it could not find: untyped-receiver;
+/// - a call of a bare name that is bound, a parameter or a variable, whose value Pyrefly takes no
+///   function from: indirect;
+/// - otherwise, and for a call Pyrefly has no site for: no-declaration.
+fn reason_of(
+    report: &Report,
+    file: &str,
+    call: (usize, usize),
+    name_start: usize,
+    name_end: usize,
+    has_site: bool,
+) -> UnresolvedReason {
+    let errors: Vec<&Error> = report
+        .errors
+        .get(file)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.start >= call.0 && e.end <= call.1)
+        .collect();
+    if errors
+        .iter()
+        .any(|e| e.end <= name_end && NO_DECLARATION_ERRORS.contains(&e.kind.as_str()))
+    {
+        return UnresolvedReason::NoDeclaration;
+    }
+    if !errors.is_empty() {
+        return UnresolvedReason::ToolError;
+    }
+    if !has_site {
+        return UnresolvedReason::NoDeclaration;
+    }
+    if name_start == call.0 {
+        return UnresolvedReason::Indirect;
+    }
+    // The receiver: the longest expression from the call's start that ends before the name.
+    let receiver = report.types.get(file).and_then(|types| {
+        types
+            .iter()
+            .filter(|((start, end), _)| *start == call.0 && *end < name_start)
+            .max_by_key(|((_, end), _)| *end)
+            .map(|(_, ty)| ty.as_str())
+    });
+    let untyped = receiver.is_some_and(|ty| {
+        ty == "Unknown"
+            || ty == "Any"
+            || ty == "typing.Any"
+            || ty
+                .strip_prefix("Module[")
+                .and_then(|m| m.strip_suffix(']'))
+                .is_some_and(|m| !report.loaded.contains(m))
+    });
+    if untyped {
+        UnresolvedReason::UntypedReceiver
+    } else {
+        UnresolvedReason::NoDeclaration
+    }
+}
+
+/// What a Pyrefly run read: its report on the files, and the site-packages folders it read from.
+pub struct Checked {
+    pub report: Report,
+    pub site_packages: Vec<String>,
+}
+
+/// The settings files of every folder that holds Python code and of each folder above it.
+fn configs_of(
+    files: &[(String, String)],
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for dir in folders_of(files.iter().map(|(rel, _)| rel.as_str())) {
+        for name in CONFIG_FILES {
+            let rel = if dir == "." {
+                name.to_string()
+            } else {
+                format!("{dir}/{name}")
+            };
+            if let Some(text) = read(&rel) {
+                out.push((rel, text));
+            }
+        }
+    }
+    out
+}
+
+/// The site-packages folders a `pyrefly dump-config` report names.
+pub fn site_packages_of(dump: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in dump.lines() {
+        let Some((lead, list)) = line.split_once(": ") else {
+            continue;
+        };
+        if !lead.contains("Site packages path") {
+            continue;
+        }
+        if let Ok(paths) = serde_json::from_str::<Vec<String>>(list.trim()) {
+            for p in paths {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn run_in(
+    scratch: &Path,
+    files: &[(String, String)],
+    read: &dyn Fn(&str) -> Option<String>,
+    program: &str,
+) -> Result<Checked, String> {
+    let io = |error: std::io::Error| error.to_string();
+    let repo = scratch.join("repo");
+    let out = scratch.join("pysa");
+    let write = |rel: &str, text: &str| -> Result<(), String> {
+        let file = PathBuf::from(join(&[&repo.to_string_lossy(), rel]));
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).map_err(io)?;
+        }
+        std::fs::write(&file, text).map_err(io)
+    };
+    let python: Vec<&(String, String)> = files
+        .iter()
+        .filter(|(rel, _)| rel.ends_with(".py"))
+        .collect();
+    for (rel, text) in &python {
+        write(rel, text)?;
+    }
+    for (rel, text) in configs_of(files, read) {
+        write(&rel, &text)?;
+    }
+    let mut check = Command::new(program);
+    check
+        .arg("check")
+        .args(python.iter().map(|(rel, _)| rel.as_str()))
+        .arg("--report-pysa")
+        .arg(&out)
+        .args([
+            "--report-pysa-format",
+            "json",
+            "--output-format",
+            "omit-errors",
+            "--progress-bar",
+            "no",
+        ])
+        .current_dir(&repo);
+    let output = check
+        .output()
+        .map_err(|error| format!("Pyrefly failed: {}", spawn_failure(program, &error)))?;
+    if !out.join("pyrefly.pysa.json").exists() {
+        return Err(format!(
+            "Pyrefly failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let report = Report::read(&out, &repo, files)?;
+    let site_packages = match python.first() {
+        Some((first, _)) => Command::new(program)
+            .args(["dump-config", first.as_str()])
+            .current_dir(&repo)
+            .output()
+            .map(|o| {
+                site_packages_of(&format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                ))
+            })
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    Ok(Checked {
+        report,
+        site_packages,
+    })
+}
+
+/// Runs Pyrefly on the repo's Python files, written to a scratch folder with the settings files
+/// above them, and reads its report.
+pub fn run_pyrefly(
+    files: &[(String, String)],
+    read: &dyn Fn(&str) -> Option<String>,
+    program: &str,
+) -> Result<Checked, String> {
+    let scratch = new_folder(&std::env::temp_dir(), "code-graph-pyrefly-")?;
+    let checked = run_in(&scratch, files, read, program);
+    let _ = std::fs::remove_dir_all(&scratch);
+    checked
+}
+
+/// The settings file Pyrefly reads at the repo's root, as it chooses: `pyrefly.toml`, else a
+/// `pyproject.toml` with a `[tool.pyrefly]` table; None for Pyrefly's defaults.
+pub fn config_of(repo_dir: &Path) -> Option<&'static str> {
+    if repo_dir.join("pyrefly.toml").is_file() {
+        return Some("pyrefly.toml");
+    }
+    let pyproject = std::fs::read_to_string(repo_dir.join("pyproject.toml")).ok()?;
+    pyproject
+        .lines()
+        .any(|l| l.trim().starts_with("[tool.pyrefly"))
+        .then_some("pyproject.toml")
+}
+
+/// The installed distributions a site-packages folder lists, by their metadata folders' names.
+fn distributions(place: &str) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(place)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .filter(|n| n.ends_with(".dist-info") || n.ends_with(".egg-info"))
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+/// Pyrefly, the type-based tool for Python.
+pub struct PyreflyTool {
+    copy: ToolCopy,
+}
+
+/// Pyrefly opened with the `pyrefly` the find order found.
+struct OpenedPyrefly {
+    program: String,
+}
+
+impl OpenedTool for OpenedPyrefly {
+    fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
+        let checked = run_pyrefly(&input.files, input.read, &self.program)?;
+        sink.read_from(&checked.site_packages);
+        Ok(Answered::Answers(answer_calls(
+            &input.nodes,
+            &input.calls,
+            &input.files,
+            &checked.report,
+        )))
+    }
+}
+
+impl LanguageTool for PyreflyTool {
+    fn name(&self) -> &str {
+        "Pyrefly"
+    }
+
+    fn copy(&self) -> &ToolCopy {
+        &self.copy
+    }
+
+    fn reads(&self, path: &str) -> bool {
+        reads_file(path)
+    }
+
+    fn open(&self, _repo_dir: &Path, found: &FoundCopy, _places: &CopyPlaces) -> Opened {
+        Opened::Tool(Box::new(OpenedPyrefly {
+            program: found.path.clone(),
+        }))
+    }
+
+    /// Pyrefly's version, the settings file it reads at the repo's root, and each site-packages
+    /// folder it read with the distributions installed there.
+    fn built_with(
+        &self,
+        repo_dir: &Path,
+        places: &[String],
+        found: &FoundCopy,
+        _copy_places: &CopyPlaces,
+    ) -> BuiltWith {
+        let version = Command::new(&found.path)
+            .arg("--version")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|v| !v.is_empty());
+        let mut lines = vec![
+            format!("pyrefly: {}", version.as_deref().unwrap_or("none")),
+            format!(
+                "config: {}",
+                config_of(repo_dir).unwrap_or("none (Pyrefly's defaults)")
+            ),
+        ];
+        for place in places {
+            let held = distributions(place);
+            lines.push(format!(
+                "site-packages {place}: {}",
+                if held.is_empty() {
+                    "none".to_string()
+                } else {
+                    held.join(", ")
+                }
+            ));
+        }
+        BuiltWith {
+            packages: lines.join("\n"),
+        }
+    }
+}
+
+/// Pyrefly: the user's own `pyrefly`, never a copy of code-graph's.
+pub static PYREFLY_TOOL: LazyLock<PyreflyTool> = LazyLock::new(|| PyreflyTool {
+    copy: ToolCopy::Program(ProgramCopy {
+        program: PYREFLY.to_string(),
+        what: "the `pyrefly` command".to_string(),
+        version_args: vec!["--version".to_string()],
+        env: Vec::new(),
+        report: Box::new(|output| output.stdout.trim().to_string()),
+        lowest: format!("Pyrefly {LOWEST_PYREFLY}"),
+        supported: Box::new(supported_pyrefly),
+        user_places: None,
+        program_installs: false,
+        release: None,
+    }),
+});
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supported_pyreflys_start_at_1_5() {
+        assert!(supported_pyrefly("pyrefly 1.5.3"));
+        assert!(supported_pyrefly("pyrefly 2.0.0"));
+        assert!(!supported_pyrefly("pyrefly 0.44.1"));
+        assert!(!supported_pyrefly("pyrefly"));
+        assert!(!supported_pyrefly("something 1.9"));
+    }
+
+    #[test]
+    fn pysa_places_are_utf8_bytes_and_calls_utf16() {
+        let text = Text::new("é = 1\n  𝔸(x)\n");
+        // `𝔸` is 4 bytes and 2 UTF-16 units: line 2, byte column 3 is it.
+        let at = text.at(2, 3).unwrap();
+        assert_eq!(text.chars[at], '𝔸');
+        assert_eq!(text.of_unit(text.units[at]), Some(at));
+        assert_eq!(text.arguments_end(at + 1), Some(at + 4));
+    }
+
+    #[test]
+    fn an_argument_list_ends_past_its_strings_and_comments() {
+        let text = Text::new("f (a, ')', \"\"\"(\"\"\", # (\n b)  \n");
+        assert_eq!(text.arguments_end(1), Some(text.chars.len() - 3));
+        assert_eq!(Text::new("deco\ndef f(): pass").arguments_end(4), None);
+    }
+
+    #[test]
+    fn site_packages_from_a_dump_config_report() {
+        let dump = "  Site packages path from user: [\"/a\"]\n  Site packages path queried from interpreter: [\"/b\", \"/a\"]\n";
+        assert_eq!(site_packages_of(dump), ["/a", "/b"]);
+    }
+
+    #[test]
+    fn settings_files_are_read() {
+        assert!(reads_file("pyrefly.toml"));
+        assert!(reads_file("a/b/pyproject.toml"));
+        assert!(!reads_file("setup.cfg"));
+    }
+
+    #[test]
+    fn pyrefly_is_the_users_never_installed() {
+        let ToolCopy::Program(copy) = PYREFLY_TOOL.copy() else {
+            panic!("a program");
+        };
+        assert_eq!(copy.program, "pyrefly");
+        assert!(!copy.program_installs);
+        assert!(copy.release.is_none());
+    }
+}
