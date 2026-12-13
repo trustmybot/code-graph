@@ -1,0 +1,16 @@
+# The shared tool layer of type-based resolution (docs/RUST_MIGRATION.md, "Step 3: the build, by
+# type"): the Rust twin of src/tooling and of the tool contract in src/languages/contract.ts, with
+# Java's adapter (src/languages/java/tool.ts). Every later type-based adapter builds on it.
+[package]
+name = "code-graph-tools"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+flate2 = "1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
