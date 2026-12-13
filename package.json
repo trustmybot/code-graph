@@ -34,6 +34,7 @@
     "test:benchmark": "bun tests/benchmark/run.ts",
     "test:rust": "bun scripts/test-rust.ts",
     "build:native": "bun scripts/build-native.ts",
+    "build:cli": "bun scripts/build-native.ts cli",
     "fetch": "bun tests/lib/fetch.ts",
     "lint:boundaries": "depcruise src tests scripts"
   },

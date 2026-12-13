@@ -1,6 +1,8 @@
 // Builds the Node-API addon of the Rust core (rust/, docs/RUST_MIGRATION.md) and copies it to
-// src/native/code-graph.<platform>-<arch>.node, where src/native/index.ts loads it.
+// src/native/code-graph.<platform>-<arch>.node, where src/native/index.ts loads it; the same cargo
+// run builds the standalone code-graph binary of rust/cli at rust/target/release/code-graph.
 //   bun run build:native
+//   bun run build:cli      the binary alone
 // cargo is looked for on PATH, then in $CARGO_HOME/bin, then in ~/.cargo/bin: tmb's check runner
 // has no ~/.cargo/bin on its PATH. scripts/test-rust.ts finds it the same way, through findCargo.
 import { spawnSync } from "node:child_process";
@@ -49,6 +51,16 @@ export function nativeAddonIsStale(addon: string = nativeAddonPath(), workspace:
   return addonSources(workspace).some((file) => (statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0) > built.mtimeMs);
 }
 
+/** Where cargo puts the standalone code-graph binary of rust/cli, built in release mode. */
+export function cliBinaryPath(workspace: string = RUST_WORKSPACE): string {
+  return path.join(workspace, "target", "release", "code-graph");
+}
+
+/** Whether the binary must be built: it is missing, or older than a file of the workspace it is built from. */
+export function cliBinaryIsStale(binary: string = cliBinaryPath(), workspace: string = RUST_WORKSPACE): boolean {
+  return nativeAddonIsStale(binary, workspace);
+}
+
 /** Finds cargo, or prints why not and exits 1. */
 export function cargoOrExit(): string {
   try {
@@ -92,4 +104,14 @@ export function buildNative(): void {
   console.log(`${path.relative(path.resolve(import.meta.dir, ".."), addon)}: built from ${path.relative(RUST_WORKSPACE, built)}`);
 }
 
-if (import.meta.main) buildNative();
+/** Builds the standalone code-graph binary in release mode, where cliBinaryPath() names it. */
+export function buildCli(): void {
+  const cargo = cargoOrExit();
+  runCargo(cargo, ["build", "--release", "--locked", "-p", "code-graph-cli"]);
+  console.log(`${path.relative(path.resolve(import.meta.dir, ".."), cliBinaryPath())}: built`);
+}
+
+if (import.meta.main) {
+  if (process.argv[2] === "cli") buildCli();
+  else buildNative();
+}
