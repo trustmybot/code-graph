@@ -6,7 +6,8 @@
 //   addon, the `code-graph` binary, and typescript-process.js, the TypeScript compiler's process
 //   (src/languages/typescript/process.ts) bundled with the wasm files it loads.
 // The addon and the binary are built first when missing or older than their Rust sources. Only this
-// machine's target is assembled: the others are built on their own machines.
+// machine's target is assembled: the others are built on their own machines. With the argument
+// `dist`, only dist/ is built.
 import { copyFileSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { buildCli, buildNative, cliBinaryIsStale, cliBinaryPath, nativeAddonIsStale } from "./build-native.ts";
@@ -88,7 +89,12 @@ export async function buildPlatformPackage(target: PlatformTarget): Promise<stri
   return readdirSync(folder).sort();
 }
 
-if (import.meta.main) {
+if (import.meta.main && process.argv[2] === "dist") {
+  // `bun scripts/build-package.ts dist`: dist/ alone, as a release's publish job builds it for the
+  // main package once every platform package has been built on its own machine.
+  const dist = await buildDist();
+  console.log(`dist: ${dist.map((file) => path.relative(DIST, path.resolve(DIST, file))).join(", ")}`);
+} else if (import.meta.main) {
   const asked = process.argv[2];
   const here = platformTarget();
   const target = asked === undefined ? here : (PLATFORM_TARGETS.find((t) => t.target === asked) ?? null);

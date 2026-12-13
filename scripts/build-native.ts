@@ -15,14 +15,14 @@ import { nativeAddonPath } from "../src/native/index.ts";
 export const RUST_WORKSPACE = path.resolve(import.meta.dir, "..", "rust");
 
 /** The path of cargo from PATH, $CARGO_HOME/bin or ~/.cargo/bin, the first that has it; throws naming the three when none does. */
-export function findCargo(env: Record<string, string | undefined> = process.env, home: string = homedir()): string {
+export function findCargo(env: Record<string, string | undefined> = process.env, home: string = homedir(), platform: string = process.platform): string {
   const places = [
     ...(env.PATH ?? "").split(path.delimiter).filter((dir) => dir !== ""),
     ...(env.CARGO_HOME ? [path.join(env.CARGO_HOME, "bin")] : []),
     path.join(home, ".cargo", "bin"),
   ];
   for (const dir of places) {
-    const cargo = path.join(dir, "cargo");
+    const cargo = path.join(dir, platform === "win32" ? "cargo.exe" : "cargo");
     if (statSync(cargo, { throwIfNoEntry: false })?.isFile()) return cargo;
   }
   throw new Error("cargo was not found on PATH, in $CARGO_HOME/bin or in ~/.cargo/bin; install Rust with rustup (https://rustup.rs) and run again");
@@ -84,9 +84,9 @@ export function nativeAddonIsStale(addon: string = nativeAddonPath(), workspace:
   return addonSources(workspace).some((file) => (statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0) > built.mtimeMs);
 }
 
-/** Where cargo puts the standalone code-graph binary of rust/cli, built in release mode. */
-export function cliBinaryPath(workspace: string = RUST_WORKSPACE): string {
-  return path.join(workspace, "target", "release", "code-graph");
+/** Where cargo puts the standalone code-graph binary of rust/cli, built in release mode: code-graph.exe on Windows. */
+export function cliBinaryPath(workspace: string = RUST_WORKSPACE, platform: string = process.platform): string {
+  return path.join(workspace, "target", "release", platform === "win32" ? "code-graph.exe" : "code-graph");
 }
 
 /** Whether the binary must be built: it is missing, or older than a file of the workspace it is built from. */
@@ -115,15 +115,17 @@ export function runCargo(cargo: string, args: string[]): void {
   if (result.status !== 0) process.exit(result.status ?? 1);
 }
 
-/** The file name cargo gives the crate's shared library on this platform. */
-function builtLibrary(): string {
-  switch (process.platform) {
+/** The file name cargo gives the crate's shared library on a platform. */
+export function builtLibrary(platform: string = process.platform): string {
+  switch (platform) {
     case "darwin":
       return "libcode_graph_core.dylib";
     case "linux":
       return "libcode_graph_core.so";
+    case "win32":
+      return "code_graph_core.dll";
     default:
-      throw new Error(`no native build for platform ${process.platform}; build:native supports macOS and Linux`);
+      throw new Error(`no native build for platform ${platform}; build:native supports macOS, Linux and Windows`);
   }
 }
 
