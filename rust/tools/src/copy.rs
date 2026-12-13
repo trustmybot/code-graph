@@ -159,7 +159,7 @@ fn find_library(tool: &LibraryCopy, whole: &ToolCopy, places: &CopyPlaces) -> Co
 }
 
 /// The `code` Node gives a failed spawn, from the system's error.
-pub(crate) fn spawn_code(error: &std::io::Error) -> String {
+fn spawn_code(error: &std::io::Error) -> String {
     match error.kind() {
         std::io::ErrorKind::NotFound => "ENOENT".to_string(),
         std::io::ErrorKind::PermissionDenied => "EACCES".to_string(),

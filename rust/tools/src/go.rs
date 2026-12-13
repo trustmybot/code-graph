@@ -27,7 +27,6 @@ use crate::contract::{
     Answered, BuiltHelper, BuiltWith, FoundCopy, LanguageTool, MayEdgeGroup, Opened, OpenedTool,
     ProgramCopy, ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode, ToolSink, UnresolvedReason,
 };
-use crate::copy::spawn_code;
 use crate::kit::{CopyPlaces, at_least, file_name, join, tools_folder, version_numbers};
 
 /// The helper's source, the very file the TypeScript adapter builds.
@@ -219,6 +218,23 @@ fn dirname(path: &str) -> String {
     }
 }
 
+/// Why a program could not be started, in the words of the runtime the TypeScript half runs on
+/// (Bun's `spawnSync` error message), so both halves give the same reason.
+fn spawn_failure(program: &str, error: &std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::NotFound if !program.contains('/') => {
+            format!("Executable not found in $PATH: \"{program}\"")
+        }
+        std::io::ErrorKind::NotFound => {
+            format!("ENOENT: no such file or directory, posix_spawn '{program}'")
+        }
+        std::io::ErrorKind::PermissionDenied => {
+            format!("EACCES: permission denied, posix_spawn '{program}'")
+        }
+        _ => error.to_string(),
+    }
+}
+
 /// What `go env` reports of a `go`, run as the helper runs it, with the user's own settings.
 type GoEnv = HashMap<String, String>;
 
@@ -228,7 +244,7 @@ fn go_env(program: &str) -> Result<GoEnv, String> {
         .args(["env", "-json"])
         .envs(HELPER_ENV)
         .output()
-        .map_err(|error| format!("spawnSync {program} {}", spawn_code(&error)))?;
+        .map_err(|error| spawn_failure(program, &error))?;
     if !output.status.success() {
         return Err(format!(
             "`go env` failed: {}",
@@ -323,10 +339,7 @@ fn build_in(work: &Path, program: &str, env: &GoEnv, helper_path: &str) -> Resul
     let failed = |why: String| format!("the Go helper could not be built: {why}");
     match run {
         Err(error) => {
-            return Err(failed(format!(
-                "spawnSync {program} {}",
-                spawn_code(&error)
-            )));
+            return Err(failed(spawn_failure(program, &error)));
         }
         Ok(output) if !output.status.success() => {
             return Err(failed(
@@ -466,8 +479,8 @@ fn run_in(
     let output = match run {
         Err(error) => {
             return Err(format!(
-                "the Go helper failed: spawnSync {helper} {}",
-                spawn_code(&error)
+                "the Go helper failed: {}",
+                spawn_failure(helper, &error)
             ));
         }
         Ok(output) => output,
@@ -1017,7 +1030,7 @@ mod tests {
         };
         assert_eq!(
             why,
-            "the Go helper could not be built: spawnSync /nowhere/go ENOENT"
+            "the Go helper could not be built: ENOENT: no such file or directory, posix_spawn '/nowhere/go'"
         );
     }
 }
