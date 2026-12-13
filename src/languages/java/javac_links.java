@@ -337,7 +337,10 @@ public final class javac_links {
           public Void visitIdentifier(IdentifierTree t, Void v) {
             if (failed.contains(t.getName().toString())) {
               Element e = trees.getElement(getCurrentPath());
-              if (e instanceof TypeElement && e.getEnclosingElement() instanceof PackageElement) found[0] = true;
+              // JDK 27's javac names the missing type itself, an error type in the missing
+              // package, where earlier JDKs named nothing that passes here: that is the type the
+              // import names, not another one javac finds.
+              if (e instanceof TypeElement && e.getEnclosingElement() instanceof PackageElement && !hasError(e.asType())) found[0] = true;
             }
             return null;
           }
