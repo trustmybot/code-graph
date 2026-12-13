@@ -267,3 +267,52 @@ pub fn upsert_concept(
     transaction.commit().map_err(failure)?;
     serde_json::to_string(&answer).map_err(failure)
 }
+
+/// `laneOf(path)` of src/knowledge/test-paths.ts: "test" or "product" by the test rule alone.
+#[napi(js_name = "laneOf")]
+pub fn lane_of(path: String) -> String {
+    let lane = if code_graph_read::areas::is_test_path(&path) {
+        code_graph_read::areas::TEST_LANE
+    } else {
+        code_graph_read::areas::PRODUCT_LANE
+    };
+    lane.to_string()
+}
+
+/// One symbol as `areasOfSymbols` is given it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SymbolAt {
+    path: String,
+    qualified_name: String,
+}
+
+fn areas_of_symbols_on(db_file: &str, layer: &str, symbols: &str) -> Result<Vec<Vec<String>>> {
+    let symbols: Vec<SymbolAt> = input_of(symbols, "[{ path, qualifiedName }]")?;
+    let db = open(db_file)?;
+    let areas = code_graph_read::areas::list_areas(&db).map_err(failure)?;
+    let pairs: Vec<(&str, &str)> = symbols
+        .iter()
+        .map(|s| (s.path.as_str(), s.qualified_name.as_str()))
+        .collect();
+    code_graph_read::areas::areas_of_symbols(&db, &areas, layer, &pairs).map_err(failure)
+}
+
+/// `areasOfSymbols(db, layer, symbols)` on the graph at `db_file`, the symbols as JSON text.
+#[napi(js_name = "areasOfSymbols")]
+pub fn areas_of_symbols(
+    db_file: String,
+    layer: String,
+    symbols: String,
+) -> Result<Vec<Vec<String>>> {
+    areas_of_symbols_on(&db_file, &layer, &symbols)
+}
+
+/// `lanesOfSymbols(db, layer, symbols)` on the graph at `db_file`, the symbols as JSON text.
+#[napi(js_name = "lanesOfSymbols")]
+pub fn lanes_of_symbols(db_file: String, layer: String, symbols: String) -> Result<Vec<String>> {
+    Ok(areas_of_symbols_on(&db_file, &layer, &symbols)?
+        .iter()
+        .map(|areas| code_graph_read::areas::lane_of_symbol_areas(areas).to_string())
+        .collect())
+}

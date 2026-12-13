@@ -15,7 +15,10 @@ import { BASE_LAYER } from "../../../src/database/db.ts";
 import {
   areaFlags,
   areasOf,
+  areasOfSymbols,
   getDatabase,
+  laneOf,
+  lanesOfSymbols,
   listDatabases,
   mainAreasOfPaths,
   parseAnchor,
@@ -30,7 +33,10 @@ import {
 import {
   areaFlagsNative,
   areasOfNative,
+  areasOfSymbolsNative,
   getDatabaseNative,
+  laneOfNative,
+  lanesOfSymbolsNative,
   listDatabasesNative,
   mainAreasOfPathsNative,
   parseAnchorNative,
@@ -268,6 +274,20 @@ describe("areasOfNative, mainAreasOfPathsNative and areaFlagsNative", () => {
       (file) => mainAreasOfPathsNative(file, ["src", "tests", "qa/check.ts", "src/co"]),
     );
     expect(main).toContain("core");
+    const symbols = [
+      { path: "src/misc/placed.ts", qualifiedName: "placedFn" },
+      { path: "src/misc/placed.ts", qualifiedName: "other" },
+      { path: "src/core/price.ts", qualifiedName: "Pricer.price" },
+      { path: "qa/check.ts", qualifiedName: "check" },
+      { path: "nowhere.ts", qualifiedName: "x" },
+    ];
+    const held = sameRead(
+      (db) => areasOfSymbols(db, BASE_LAYER, symbols),
+      (file) => areasOfSymbolsNative(file, BASE_LAYER, symbols),
+    );
+    expect(held[0]).toEqual(["misc"]);
+    expect(sameRead((db) => lanesOfSymbols(db, BASE_LAYER, symbols), (file) => lanesOfSymbolsNative(file, BASE_LAYER, symbols))).toContain("test");
+    for (const p of ["src/a.ts", "a/__tests__/b.ts", "x_test.go", "conftest.py", "spec"]) expectSameAnswer(laneOfNative(p), laneOf(p));
     const flags = sameRead(
       (db) => areaFlags(db, BASE_LAYER),
       (file) => areaFlagsNative(file, BASE_LAYER),

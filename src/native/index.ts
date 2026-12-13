@@ -464,3 +464,26 @@ export function proseLinesNative(markdown: string): ReturnType<Knowledge["proseL
 export function upsertConceptNative(dbFile: string, actor: import("../actor.ts").Actor, input: Parameters<Knowledge["upsertConcept"]>[2], at: { repoDir: string; commit: string }): ReturnType<Knowledge["upsertConcept"]> {
   return JSON.parse((loadAddon() as unknown as { upsertConcept(dbFile: string, actor: string, input: string, repoDir: string, commit: string): string }).upsertConcept(dbFile, JSON.stringify(actor), JSON.stringify(input), at.repoDir, at.commit));
 }
+
+type LanesAddon = {
+  laneOf(path: string): import("../knowledge/index.ts").Lane;
+  areasOfSymbols(dbFile: string, layer: string, symbols: string): string[][];
+  lanesOfSymbols(dbFile: string, layer: string, symbols: string): import("../knowledge/index.ts").Lane[];
+};
+
+const lanesAddon = (): LanesAddon => loadAddon() as unknown as LanesAddon;
+
+/** "test" or "product" for a path by the test rule alone: the Rust twin of laneOf. */
+export function laneOfNative(path: string): import("../knowledge/index.ts").Lane {
+  return lanesAddon().laneOf(path);
+}
+
+/** The areas of each symbol of `layer` of graph.db at `dbFile`, in the order given, its main area first: the Rust twin of areasOfSymbols. */
+export function areasOfSymbolsNative(dbFile: string, layer: string, symbols: readonly import("../knowledge/index.ts").Placement[]): string[][] {
+  return lanesAddon().areasOfSymbols(dbFile, layer, JSON.stringify(symbols));
+}
+
+/** The lane of each symbol of `layer` of graph.db at `dbFile`, in the order given: the Rust twin of lanesOfSymbols. */
+export function lanesOfSymbolsNative(dbFile: string, layer: string, symbols: readonly import("../knowledge/index.ts").Placement[]): import("../knowledge/index.ts").Lane[] {
+  return lanesAddon().lanesOfSymbols(dbFile, layer, JSON.stringify(symbols));
+}
