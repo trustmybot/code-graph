@@ -21,7 +21,7 @@ import path from "node:path";
 import { isToolNode } from "../../../src/build.ts";
 import { extractFile, languageOf } from "../../../src/extract.ts";
 import { clangdTool, DATABASE_PLACES, supportedClangd, UNTAGGED_NOTE } from "../../../src/languages/c/clangd.ts";
-import type { MadeNode, ToolAnswer, ToolCall, ToolNode } from "../../../src/languages/contract.ts";
+import type { MadeNode, MayEdgeGroup, ToolAnswer, ToolCall, ToolNode } from "../../../src/languages/contract.ts";
 import { javacTool } from "../../../src/languages/java/tool.ts";
 import { loadParsers, type Parsers } from "../../../src/loader.ts";
 import { nativeAddonPath } from "../../../src/native/index.ts";
@@ -166,9 +166,12 @@ const nodeOf = (result: Result, answer: ToolAnswer): string => {
   return `${node.path}:${node.name}`;
 };
 
+/** An answer's may edge groups, or none. */
+const groupsOf = (answer: ToolAnswer): readonly MayEdgeGroup[] => ("may" in answer ? (answer.may ?? []) : []);
+
 /** The nodes of an answer's may edges, as `path:name`, by rule. */
 const mayOf = (result: Result, answer: ToolAnswer): string[] =>
-  (answer.may ?? []).flatMap((group) => group.nodes.map((n) => `${group.rule} ${result.input.nodes[n]!.path}:${result.input.nodes[n]!.name}`));
+  groupsOf(answer).flatMap((group) => group.nodes.map((n) => `${group.rule} ${result.input.nodes[n]!.path}:${result.input.nodes[n]!.name}`));
 
 // ---- The unit tests' repos, read from their text ----
 
@@ -270,7 +273,7 @@ describe("clangd's answers", () => {
     });
     const result = await expectSameClangd(scratch, repo);
     // Across files with a header; into libc; through a pointer; a call with an error at it.
-    expect(answersFor(result, "ripen", "orchard/grove.c").map((a) => ("nodes" in a ? nodeOf(result, a) : a.state))).toEqual([
+    expect(answersFor(result, "ripen", "orchard/grove.c").map((a) => ("nodes" in a ? nodeOf(result, a) : "state" in a ? a.state : "own"))).toEqual([
       "orchard/tree.c:ripen",
       "orchard/tree.c:ripen",
       "unresolved",
@@ -291,9 +294,9 @@ describe("clangd's answers", () => {
     const entries = ["circle.cc", "use.cc", "family.cc", "templates.cc"].map((f) => entry(scratch, build, f, "c++", "-std=c++17"));
     write(scratch, { "build/compile_commands.json": JSON.stringify(entries) });
     const result = await expectSameClangd(scratch, repo);
-    const withMay = result.answer.answers.filter((a) => (a.may ?? []).length > 0);
+    const withMay = result.answer.answers.filter((a) => groupsOf(a).length > 0);
     expect(withMay.length).toBeGreaterThan(3);
-    expect(withMay.some((a) => (a.may ?? [])[0]!.nodes.length >= 2)).toBe(true);
+    expect(withMay.some((a) => groupsOf(a)[0]!.nodes.length >= 2)).toBe(true);
     expect(withMay.every((a) => mayOf(result, a).every((m) => m.startsWith("override ")))).toBe(true);
   });
 
