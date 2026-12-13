@@ -503,7 +503,7 @@ type RestAddon = {
   resolveCommit(repoDir: string, ref: string): string | null;
   hasNoCommit(repoDir: string): boolean;
   baseCommit(repoDir: string, baseBranch: string): string | null;
-  stillBuiltWith(repoDir: string, recorded: string | null, places?: string): boolean;
+  stillBuiltWith(repoDir: string, recorded: string | null, places?: string, env?: string): boolean;
   installsOff(stateDir: string): boolean;
   programStateDir(name?: string, env?: string, platform?: string): string;
   isUnresolvedCallReason(reason: string): boolean;
@@ -581,11 +581,12 @@ export function baseCommitNative(repoDir: string, baseBranch: string): string | 
 
 /**
  * Whether what a type-based layer was built with is what it would be built with now: the Rust twin
- * of stillBuiltWith. Python's tool is Pyrefly here, where the TypeScript's is pyright, so a record
- * of either answers false on the other side.
+ * of stillBuiltWith, the machine's places read from this process's environment as JavaScript sees
+ * it when none are given. Python's tool is Pyrefly here, where the TypeScript's is pyright, so a
+ * record of either answers false on the other side.
  */
 export function stillBuiltWithNative(repoDir: string, recorded: string | null, places?: import("../tooling/tool-copy.ts").CopyPlaces): boolean {
-  return restAddon().stillBuiltWith(repoDir, recorded, places === undefined ? undefined : JSON.stringify(places));
+  return places === undefined ? restAddon().stillBuiltWith(repoDir, recorded, undefined, JSON.stringify(process.env)) : restAddon().stillBuiltWith(repoDir, recorded, JSON.stringify(places));
 }
 
 /** Whether the machine's tool settings in `stateDir` turn installs off: the Rust twin of installsOff. */
@@ -593,9 +594,9 @@ export function installsOffNative(stateDir: string): boolean {
   return restAddon().installsOff(stateDir);
 }
 
-/** Where a program keeps its machine-wide state: the Rust twin of programStateDir, with the same defaults. */
-export function programStateDirNative(name?: string, env?: NodeJS.ProcessEnv, platform?: string): string {
-  return restAddon().programStateDir(name, env === undefined ? undefined : JSON.stringify(env), platform);
+/** Where a program keeps its machine-wide state: the Rust twin of programStateDir, with the same defaults (the environment as JavaScript sees it). */
+export function programStateDirNative(name?: string, env: NodeJS.ProcessEnv = process.env, platform?: string): string {
+  return restAddon().programStateDir(name, JSON.stringify(env), platform);
 }
 
 /** Whether an unresolved call can have this reason: the Rust twin of isUnresolvedCallReason. */
