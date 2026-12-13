@@ -1,18 +1,22 @@
 // The knowledge writes and reads of the planner's tools from the Rust addon (docs/RUST_MIGRATION.md,
 // "Step 4: the rest, and the switch"): upsertArea, removeArea, areasOf, mainAreasOfPaths, areaFlags,
 // listDatabases, getDatabase, upsertDatabase, removeDatabase, parseAnchor and proseLines. Each write
-// runs through the addon on a copy of a graph built through the package's exports, in order; each
+// runs through the package's export, on a handle of its own, on a copy of a graph built through the
+// package's exports, in order; each
 // answer, and the rows the copy holds after it, must be what the deleted TypeScript API answered and
 // left on another copy, frozen in tests/fixtures/expected/unit/native/knowledge-writes.json
 // (tests/lib/frozen.ts). A new id or the time now is written as <id> or <now>, and a commit as
 // <commit 1> (stable-answer.ts). Each case also asserts what it claims, so no parity passes on a
-// refusal where a write was meant. Runs against a real git repository.
+// refusal where a write was meant. The last tests run each write while the caller holds BEGIN
+// IMMEDIATE on the handle openGraphDb answered, as tmb runs them: the write must not wait on the
+// caller's lock, and commits or rolls back with the caller's transaction. Runs against a real git
+// repository.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { BASE_LAYER, TESTS_AREA } from "../../../src/index.ts";
+import { BASE_LAYER, openGraphDb, removeArea, removeDatabase, TESTS_AREA, upsertArea, upsertConcept, upsertDatabase } from "../../../src/index.ts";
 import {
   areaFlagsNative,
   areasOfNative,
@@ -24,11 +28,9 @@ import {
   mainAreasOfPathsNative,
   parseAnchorNative,
   proseLinesNative,
-  removeAreaNative,
-  removeDatabaseNative,
-  upsertAreaNative,
-  upsertConceptNative,
-  upsertDatabaseNative,
+  type upsertAreaNative,
+  type upsertConceptNative,
+  type upsertDatabaseNative,
 } from "../../../src/native/index.ts";
 import { frozenAnswers } from "../../lib/frozen.ts";
 import { git } from "../../lib/git.ts";
@@ -134,7 +136,17 @@ function tablesOf(file: string): string {
 /** `answer` as it is frozen: each new id and time as <id> and <now>, each commit as <commit 1>. */
 const settled = (answer: unknown): unknown => stableAnswer(JSON.parse(stable(JSON.stringify(answer) ?? "null")));
 
-/** The TypeScript twin's answer to `run` on its copy, while freezing; a write runs in a transaction. */
+/** `write` run on a handle of its own on the graph at `file`, opened as openGraphDb opens one. */
+function onHandle<T>(file: string, write: (db: Database) => T): T {
+  const db = new Database(file, { strict: true });
+  try {
+    db.exec("PRAGMA busy_timeout = 30000");
+    db.exec("PRAGMA foreign_keys = ON");
+    return write(db);
+  } finally {
+    db.close();
+  }
+}
 
 /** The writes so far, numbering each: each builds on the rows the one before left. */
 let writes = 0;
@@ -163,9 +175,9 @@ function sameStableRead<T>(name: string, native: (file: string) => T): T {
 
 type AreaInput = Parameters<typeof upsertAreaNative>[2];
 const area = (actor: Actor, input: AreaInput) =>
-  sameWrite(`upsertArea ${actor.kind} ${JSON.stringify(input)}`, (file) => upsertAreaNative(file, actor, input, commit));
+  sameWrite(`upsertArea ${actor.kind} ${JSON.stringify(input)}`, (file) => onHandle(file, (db) => upsertArea(db, actor, input, commit)));
 const remove = (name: string) =>
-  sameWrite(`removeArea ${name}`, (file) => removeAreaNative(file, name));
+  sameWrite(`removeArea ${name}`, (file) => onHandle(file, (db) => removeArea(db, name)));
 const reason = (answer: object): string => (answer as { reason: string }).reason;
 
 // The writes run in order: each test builds on the rows the one before left.
@@ -253,7 +265,7 @@ describe("areasOfNative, mainAreasOfPathsNative and areaFlagsNative", () => {
 
 type DatabaseInput = Parameters<typeof upsertDatabaseNative>[2];
 const database = (input: DatabaseInput) =>
-  sameWrite(`upsertDatabase ${JSON.stringify(input)}`, (file) => upsertDatabaseNative(file, PLANNER, input));
+  sameWrite(`upsertDatabase ${JSON.stringify(input)}`, (file) => onHandle(file, (db) => upsertDatabase(db, PLANNER, input)));
 
 describe("the named databases' natives", () => {
   test("write, refuse, list, get and remove databases as their twins do", () => {
@@ -275,7 +287,7 @@ describe("the named databases' natives", () => {
     sameStableRead("getDatabase by the id of audit", (file) => getDatabaseNative(file, listDatabasesNative(file)[0]!.id));
     sameStableRead("getDatabase shop", (file) => getDatabaseNative(file, "shop"));
     expect(sameRead("getDatabase none", (file) => getDatabaseNative(file, "none"))).toBeNull();
-    const removed = (name: string) => sameWrite(`removeDatabase ${name}`, (file) => removeDatabaseNative(file, name));
+    const removed = (name: string) => sameWrite(`removeDatabase ${name}`, (file) => onHandle(file, (db) => removeDatabase(db, name)));
     expect(reason(removed("none"))).toBe("no database none in the code graph");
     expect(removed(" shop ")).toEqual({ removed: "shop" });
   });
@@ -283,7 +295,7 @@ describe("the named databases' natives", () => {
 
 type ConceptInput = Parameters<typeof upsertConceptNative>[2];
 const concept = (input: ConceptInput) =>
-  sameWrite(`upsertConcept ${JSON.stringify(input)}`, (file) => upsertConceptNative(file, PLANNER, input, { repoDir: project, commit }));
+  sameWrite(`upsertConcept ${JSON.stringify(input)}`, (file) => onHandle(file, (db) => upsertConcept(db, PLANNER, input, { repoDir: project, commit })));
 
 describe("upsertConceptNative", () => {
   test("write, refuse and rewrite concepts as upsertConcept does", () => {
@@ -305,5 +317,102 @@ describe("parseAnchorNative and proseLinesNative", () => {
     const prose = frozen.expect("proseLines", proseLinesNative(markdown));
     // A longer fence closes a shorter one of its kind, and the next fence runs to the end.
     expect(prose.map((l) => l.text)).toEqual(["# A", "still code"]);
+  });
+});
+
+describe("the writes inside the caller's transaction", () => {
+  /** Runs `write` while the caller holds BEGIN IMMEDIATE on the handle openGraphDb answers, then ends the transaction with `end`. */
+  function inCallerTransaction<T>(end: "COMMIT" | "ROLLBACK", write: (db: Database) => T): T {
+    const db = openGraphDb(project);
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      const started = performance.now();
+      let answer: T;
+      try {
+        answer = write(db);
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+      expect(performance.now() - started).toBeLessThan(1000);
+      expect(answer as object).not.toHaveProperty("reason");
+      db.exec(end);
+      return answer;
+    } finally {
+      db.close();
+    }
+  }
+
+  /** How many rows `sql` counts on another connection: what the caller's transaction left committed. */
+  function committed(sql: string, ...params: string[]): number {
+    const db = new Database(graphDbPath(project), { readonly: true });
+    try {
+      return (db.query(sql).get(...params) as { n: number }).n;
+    } finally {
+      db.close();
+    }
+  }
+
+  const areaNamed = (name: string) => committed("SELECT count(*) AS n FROM areas WHERE name = ?", name);
+  const databaseNamed = (name: string) => committed("SELECT count(*) AS n FROM databases WHERE name = ?", name);
+  const conceptNamed = (name: string) => committed("SELECT count(*) AS n FROM concepts WHERE name = ?", name);
+  const placementsOf = (name: string) => committed("SELECT count(*) AS n FROM area_placements p JOIN areas a ON a.id = p.area_id WHERE a.name = ?", name);
+  const anchorsOfConcept = (name: string) => committed("SELECT count(*) AS n FROM concept_anchors a JOIN concepts c ON c.id = a.concept_id WHERE c.name = ?", name);
+
+  test("upsertArea and removeArea commit and roll back with the caller", () => {
+    const input = { name: "tx-login", purpose: "Sign-in.", include: ["src/login/**"], exclude: [], placements: [{ path: "src/misc/placed.ts", qualifiedName: "placedFn" }] };
+    inCallerTransaction("ROLLBACK", (db) => upsertArea(db, PLANNER, input, commit));
+    expect(areaNamed("tx-login")).toBe(0);
+    const written = inCallerTransaction("COMMIT", (db) => upsertArea(db, PLANNER, input, commit));
+    expect("area" in written && written.area.files).toBe(1);
+    expect(areaNamed("tx-login")).toBe(1);
+    expect(placementsOf("tx-login")).toBe(1);
+    inCallerTransaction("ROLLBACK", (db) => removeArea(db, "tx-login"));
+    expect(areaNamed("tx-login")).toBe(1);
+    expect(inCallerTransaction("COMMIT", (db) => removeArea(db, "tx-login"))).toEqual({ removed: "tx-login" });
+    expect(areaNamed("tx-login")).toBe(0);
+    expect(placementsOf("tx-login")).toBe(0);
+  });
+
+  test("a write reads what the caller's transaction wrote and has not committed", () => {
+    const input = { name: "tx-unsaid", purpose: "x", include: ["src/login/**"], exclude: [] };
+    const removed = inCallerTransaction("COMMIT", (db) => {
+      upsertArea(db, PLANNER, input, commit);
+      const nested = upsertArea(db, PLANNER, { name: "tx-nested", purpose: "y", include: ["src/login/**"], exclude: [], parent: "tx-unsaid" }, commit);
+      expect("area" in nested && nested.area.parent).toBe("tx-unsaid");
+      removeArea(db, "tx-nested");
+      return removeArea(db, "tx-unsaid");
+    });
+    expect(removed).toEqual({ removed: "tx-unsaid" });
+    expect(areaNamed("tx-unsaid") + areaNamed("tx-nested")).toBe(0);
+  });
+
+  test("writing the tests area rolls its lanes back with the caller", () => {
+    const lane = () => committed("SELECT count(*) AS n FROM files WHERE layer = ? AND path = 'src/misc/loose.ts' AND lane = 'test'", BASE_LAYER);
+    expect(lane()).toBe(0);
+    inCallerTransaction("ROLLBACK", (db) => upsertArea(db, HUMAN, { name: TESTS_AREA, purpose: "Tests.", include: ["src/misc/loose.ts"], exclude: [] }, commit));
+    expect(lane()).toBe(0);
+  });
+
+  test("upsertDatabase and removeDatabase commit and roll back with the caller", () => {
+    const input = { name: "tx-shop", purpose: "The shop.", include: ["db/shop.sql"] };
+    inCallerTransaction("ROLLBACK", (db) => upsertDatabase(db, PLANNER, input));
+    expect(databaseNamed("tx-shop")).toBe(0);
+    inCallerTransaction("COMMIT", (db) => upsertDatabase(db, PLANNER, input));
+    expect(databaseNamed("tx-shop")).toBe(1);
+    inCallerTransaction("ROLLBACK", (db) => removeDatabase(db, "tx-shop"));
+    expect(databaseNamed("tx-shop")).toBe(1);
+    expect(inCallerTransaction("COMMIT", (db) => removeDatabase(db, "tx-shop"))).toEqual({ removed: "tx-shop" });
+    expect(databaseNamed("tx-shop")).toBe(0);
+  });
+
+  test("upsertConcept commits and rolls back with the caller", () => {
+    const input = { name: "tx-signin", kind: "flow" as const, body: "Users sign in.", anchors: [{ path: "src/login/login.ts", qualifiedName: "login" }] };
+    inCallerTransaction("ROLLBACK", (db) => upsertConcept(db, PLANNER, input, { repoDir: project, commit }));
+    expect(conceptNamed("tx-signin")).toBe(0);
+    const written = inCallerTransaction("COMMIT", (db) => upsertConcept(db, PLANNER, input, { repoDir: project, commit }));
+    expect(written.concept?.name).toBe("tx-signin");
+    expect(conceptNamed("tx-signin")).toBe(1);
+    expect(anchorsOfConcept("tx-signin")).toBe(1);
   });
 });

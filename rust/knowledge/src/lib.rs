@@ -9,6 +9,7 @@ pub mod concepts;
 pub mod databases;
 pub mod diagrams;
 pub mod markdown;
+pub mod plan;
 pub mod writes;
 
 pub use areas::{ensure_tests_area, recheck_areas, test_files_of};

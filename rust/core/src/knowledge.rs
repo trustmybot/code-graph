@@ -268,6 +268,131 @@ pub fn upsert_concept(
     serde_json::to_string(&answer).map_err(failure)
 }
 
+// The same writes as plans for the caller's own connection (code-graph-knowledge's plan.rs): tmb
+// runs a write inside a transaction it holds on graph.db, whose write lock a connection of the
+// addon's own would wait on. A planned write is given the rows of the tables it changes, as the
+// caller's connection reads them inside its transaction, runs on temporary copies of those tables
+// without writing graph.db, and answers JSON text of `{ answer, plan }`: what the write answers, and
+// the statements, each `{ sql, params }`, that its wrapper in src/native runs on the caller's
+// connection.
+
+/// The rows of each table a planned write is given, by table name, each row an object by column.
+type GivenRows = std::collections::HashMap<String, Vec<serde_json::Map<String, serde_json::Value>>>;
+
+/// Runs `work` on copies of the tables `given` (holding the rows given for them) and `copied`
+/// (holding graph.db's committed rows), and answers its value and the plan that makes its changes.
+fn planned<T: serde::Serialize, E: std::fmt::Display>(
+    db_file: &str,
+    rows: &str,
+    given: &[&str],
+    copied: &[&str],
+    work: impl FnOnce(&Connection) -> std::result::Result<T, E>,
+) -> Result<String> {
+    let mut rows: GivenRows = input_of(rows, "{ [table]: [row] }")?;
+    let mut db = open(db_file)?;
+    db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY")
+        .map_err(failure)?;
+    // Deferred: it reads graph.db and writes only the temporary copies, so it never takes the write lock.
+    let transaction = db.transaction().map_err(failure)?;
+    let mut shadows = knowledge::plan::Shadows::default();
+    for &table in given {
+        let Some(table_rows) = rows.remove(table) else {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!("rows must hold the rows of {table}, which this write changes"),
+            ));
+        };
+        shadows
+            .given(&transaction, table, &table_rows)
+            .map_err(failure)?;
+    }
+    for &table in copied {
+        shadows.copied(&transaction, table).map_err(failure)?;
+    }
+    let answer = work(&transaction).map_err(failure)?;
+    let plan = shadows.plan(&transaction).map_err(failure)?;
+    transaction.rollback().map_err(failure)?;
+    serde_json::to_string(&serde_json::json!({ "answer": answer, "plan": plan })).map_err(failure)
+}
+
+const AREA_TABLES: &[&str] = &["areas", "area_placements"];
+const CONCEPT_TABLES: &[&str] = &["concepts", "concept_anchors"];
+const DATABASE_TABLES: &[&str] = &["databases"];
+
+/// `upsertArea(db, actor, input, commit)` as a plan, given the rows of `areas` and `area_placements`.
+/// Writing the "tests" area rewrites every file's lane, so its plan copies `files` as committed.
+#[napi(js_name = "planUpsertArea")]
+pub fn plan_upsert_area(
+    db_file: String,
+    rows: String,
+    actor: String,
+    input: String,
+    commit: String,
+) -> Result<String> {
+    let input: knowledge::writes::AreaInput = input_of(
+        &input,
+        "{ name, purpose, include, exclude, parent?, placements? }",
+    )?;
+    let copied: &[&str] = if input.name == code_graph_read::areas::TESTS_AREA {
+        &["files"]
+    } else {
+        &[]
+    };
+    planned(&db_file, &rows, AREA_TABLES, copied, |db| {
+        knowledge::writes::upsert_area(db, &actor, &input, &commit)
+    })
+}
+
+/// `removeArea(db, name)` as a plan, given the rows of `areas` and `area_placements`.
+#[napi(js_name = "planRemoveArea")]
+pub fn plan_remove_area(db_file: String, rows: String, name: String) -> Result<String> {
+    planned(&db_file, &rows, AREA_TABLES, &[], |db| {
+        knowledge::writes::remove_area(db, &name)
+    })
+}
+
+/// `upsertConcept(db, actor, input, { repoDir, commit })` as a plan, given the rows of `concepts`
+/// and `concept_anchors`.
+#[napi(js_name = "planUpsertConcept")]
+pub fn plan_upsert_concept(
+    db_file: String,
+    rows: String,
+    actor: String,
+    input: String,
+    repo_dir: String,
+    commit: String,
+) -> Result<String> {
+    let input: knowledge::concepts::ConceptInput =
+        input_of(&input, "{ name, kind, body, anchors, designPage? }")?;
+    let mut read = lazy_commit_reader(repo_dir, commit.clone());
+    planned(&db_file, &rows, CONCEPT_TABLES, &[], |db| {
+        knowledge::concepts::upsert_concept(db, &actor, &input, &commit, &mut read)
+    })
+}
+
+/// `upsertDatabase(db, actor, input)` as a plan, given the rows of `databases`.
+#[napi(js_name = "planUpsertDatabase")]
+pub fn plan_upsert_database(
+    db_file: String,
+    rows: String,
+    actor: String,
+    input: String,
+) -> Result<String> {
+    let input: knowledge::databases::DatabaseInput =
+        input_of(&input, "{ name, purpose, include, exclude? }")?;
+    planned(&db_file, &rows, DATABASE_TABLES, &[], |db| {
+        knowledge::databases::upsert_database(db, &actor, &input)
+    })
+}
+
+/// `removeDatabase(db, name)` as a plan, given the rows of `databases`.
+#[napi(js_name = "planRemoveDatabase")]
+pub fn plan_remove_database(db_file: String, rows: String, name: String) -> Result<String> {
+    planned(&db_file, &rows, DATABASE_TABLES, &[], |db| {
+        knowledge::databases::remove_database(db, &name)
+    })
+}
+
 /// `laneOf(path)` of src/knowledge/test-paths.ts: "test" or "product" by the test rule alone.
 #[napi(js_name = "laneOf")]
 pub fn lane_of(path: String) -> String {

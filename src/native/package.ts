@@ -58,6 +58,11 @@ const addon = native.nativeAddon as unknown as () => {
   toolsLine(row: string): string;
   toolsBaseLanguages(file: string): string[];
   toolsMachinePlaces(env: string, program: string): string;
+  planUpsertArea(file: string, rows: string, actor: string, input: string, commit: string): string;
+  planRemoveArea(file: string, rows: string, name: string): string;
+  planUpsertConcept(file: string, rows: string, actor: string, input: string, repoDir: string, commit: string): string;
+  planUpsertDatabase(file: string, rows: string, actor: string, input: string): string;
+  planRemoveDatabase(file: string, rows: string, name: string): string;
 };
 
 /** The file of an open graph, which the addon opens itself. */
@@ -151,6 +156,49 @@ export const stillBuiltWith: Build["stillBuiltWith"] = (repoDir, recorded, place
 
 // ---- areas and concepts
 
+// The knowledge writes run on the caller's connection (rust/knowledge/src/plan.rs): tmb calls them
+// inside a transaction it holds on the graph, whose write lock a connection of the addon's own would
+// wait on until it failed as "database is locked". Rust is given the rows of the tables a write
+// changes, read here inside the caller's transaction so it sees the caller's uncommitted rows, and
+// answers the write's answer with the statements that make its change, which run here on `db`.
+// Other tables, such as the base layer's files and symbols, Rust reads as committed: they are
+// written by builds, which run on the addon's own connection and so never inside a caller's
+// transaction.
+
+const AREA_TABLES = ["areas", "area_placements"] as const;
+const CONCEPT_TABLES = ["concepts", "concept_anchors"] as const;
+const DATABASE_TABLES = ["databases"] as const;
+
+type Statement = { sql: string; params: (string | number | null)[] };
+type Prepared = { all(...params: unknown[]): unknown[]; run(...params: unknown[]): unknown };
+const prepare = (db: Database, sql: string): Prepared => (db as unknown as { prepare(sql: string): Prepared }).prepare(sql);
+
+/** Whether `db` is inside a transaction: bun:sqlite says it as `inTransaction`, node:sqlite as `isTransaction`; undefined when neither does. */
+function inTransaction(db: Database): boolean | undefined {
+  const handle = db as unknown as { inTransaction?: boolean; isTransaction?: boolean };
+  return handle.inTransaction ?? handle.isTransaction;
+}
+
+/**
+ * Runs a knowledge write planned by `plan` on `db`: inside the caller's transaction when one is open,
+ * as a savepoint that rolls back with it, else in a transaction of its own that holds the write lock
+ * from the first read, as the write ran before.
+ */
+function onCaller<T>(db: Database, tables: readonly string[], plan: (rows: string) => string): T {
+  const own = inTransaction(db) === false;
+  db.exec(own ? "BEGIN IMMEDIATE" : "SAVEPOINT code_graph_knowledge_write");
+  try {
+    const rows = Object.fromEntries(tables.map((table) => [table, prepare(db, `SELECT * FROM "${table}"`).all()]));
+    const planned = JSON.parse(plan(JSON.stringify(rows))) as { answer: T; plan: Statement[] };
+    for (const { sql, params } of planned.plan) prepare(db, sql).run(...params);
+    db.exec(own ? "COMMIT" : "RELEASE code_graph_knowledge_write");
+    return planned.answer;
+  } catch (error) {
+    db.exec(own ? "ROLLBACK" : "ROLLBACK TO code_graph_knowledge_write; RELEASE code_graph_knowledge_write");
+    throw error;
+  }
+}
+
 /** The areas each filter areaFilter and symbolAreaFilter made was made from. */
 const FILTER_AREAS = new WeakMap<object, AreaOptions>();
 
@@ -173,10 +221,11 @@ export const areaFlags: Knowledge["areaFlags"] = (db, layer) => native.areaFlags
 export const areasOf: Knowledge["areasOf"] = (db, paths) => native.areasOfNative(fileOf(db), paths);
 export const listAreas: Knowledge["listAreas"] = (db) => native.listAreasNative(fileOf(db));
 export const mainAreasOfPaths: Knowledge["mainAreasOfPaths"] = (db, paths) => native.mainAreasOfPathsNative(fileOf(db), paths);
-export const removeArea: Knowledge["removeArea"] = (db, name) => native.removeAreaNative(fileOf(db), name);
+export const removeArea: Knowledge["removeArea"] = (db, name) => onCaller(db, AREA_TABLES, (rows) => addon().planRemoveArea(fileOf(db), rows, name));
 export const testFilesOf: Knowledge["testFilesOf"] = (db, paths) => new Set(addon().testFilesOf(fileOf(db), [...paths]));
 export const unplacedFiles: Knowledge["unplacedFiles"] = (db, layer, limit = 50) => native.unplacedFilesNative(fileOf(db), layer, limit);
-export const upsertArea: Knowledge["upsertArea"] = (db, actor, input, commit) => classifying(() => native.upsertAreaNative(fileOf(db), actor, input, commit));
+export const upsertArea: Knowledge["upsertArea"] = (db, actor, input, commit) =>
+  onCaller(db, AREA_TABLES, (rows) => classifying(() => addon().planUpsertArea(fileOf(db), rows, JSON.stringify(actor), JSON.stringify(input), commit)));
 export const languageCounts: Knowledge["languageCounts"] = (db, layer) => native.languageCountsNative(fileOf(db), layer);
 export const laneOf: Knowledge["laneOf"] = (filePath) => native.laneOfNative(filePath);
 export const anchorsOf: Knowledge["anchorsOf"] = (markdown) => new Set(addon().anchorsOf(markdown));
@@ -187,11 +236,13 @@ export const lanesOfSymbols: Knowledge["lanesOfSymbols"] = (db, layer, symbols) 
 export const getConcept: Knowledge["getConcept"] = (db, idOrName) => native.getConceptNative(fileOf(db), idOrName);
 export const listConcepts: Knowledge["listConcepts"] = (db, query) => native.listConceptsNative(fileOf(db), query);
 export const parseAnchor: Knowledge["parseAnchor"] = (text) => native.parseAnchorNative(text);
-export const upsertConcept: Knowledge["upsertConcept"] = (db, actor, input, at) => classifying(() => native.upsertConceptNative(fileOf(db), actor, input, at));
+export const upsertConcept: Knowledge["upsertConcept"] = (db, actor, input, at) =>
+  onCaller(db, CONCEPT_TABLES, (rows) => classifying(() => addon().planUpsertConcept(fileOf(db), rows, JSON.stringify(actor), JSON.stringify(input), at.repoDir, at.commit)));
 export const getDatabase: Knowledge["getDatabase"] = (db, idOrName) => native.getDatabaseNative(fileOf(db), idOrName);
 export const listDatabases: Knowledge["listDatabases"] = (db) => native.listDatabasesNative(fileOf(db));
-export const removeDatabase: Knowledge["removeDatabase"] = (db, name) => native.removeDatabaseNative(fileOf(db), name);
-export const upsertDatabase: Knowledge["upsertDatabase"] = (db, actor, input) => classifying(() => native.upsertDatabaseNative(fileOf(db), actor, input));
+export const removeDatabase: Knowledge["removeDatabase"] = (db, name) => onCaller(db, DATABASE_TABLES, (rows) => addon().planRemoveDatabase(fileOf(db), rows, name));
+export const upsertDatabase: Knowledge["upsertDatabase"] = (db, actor, input) =>
+  onCaller(db, DATABASE_TABLES, (rows) => classifying(() => addon().planUpsertDatabase(fileOf(db), rows, JSON.stringify(actor), JSON.stringify(input))));
 export const databaseDiagram: Diagrams["databaseDiagram"] = (db, layer, database) => classifying(() => native.databaseDiagramNative(fileOf(db), layer, database));
 export const databaseOverview: Diagrams["databaseOverview"] = (db, layer) => native.databaseOverviewNative(fileOf(db), layer);
 export const diagramMermaid: Diagrams["diagramMermaid"] = (diagram) => native.diagramMermaidNative(diagram);
