@@ -84,11 +84,13 @@ dependencies = [
  "code-graph-linguist",
  "code-graph-read",
  "code-graph-resolve",
+ "code-graph-tools",
  "getrandom",
  "regex",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

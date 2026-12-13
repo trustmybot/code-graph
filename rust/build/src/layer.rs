@@ -4,23 +4,27 @@
 //! one transaction (`applyLayer`), then, for the base layer, the knowledge re-check. Every row is
 //! written in the TypeScript's order, so both builds give the same graph.db, row ids included.
 use crate::database::write::{
-    self, DirRow, EdgeRow, FileRow, ShapeColumn, ShapeForeignKey, ShapeRow, SymbolRow, dir_of,
+    self, DirRow, EdgeRow, FileRow, MayEdgeRow, ShapeColumn, ShapeForeignKey, ShapeRow, SymbolRow,
+    dir_of,
 };
 use crate::database::{
-    BASE_LAYER, LayerRow, NAME_BASED, drop_layer, iso_time, layer_note_text, layer_row, now_millis,
+    BASE_LAYER, LayerRow, NAME_BASED, TYPE_BASED, drop_layer, iso_time, layer_note_text, layer_row,
+    now_millis,
 };
 use crate::git_source::{TreeEntry, commit_reader, list_tree, read_blobs};
 use crate::languages::{file_languages, module_of_languages, unread_language};
 use crate::summary::{file_summary, is_readme, readme_summary};
+use crate::tool_edges::{ToolEdges, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
 use code_graph_extract::contract::{ExtractedEdge, ExtractedExport};
-use code_graph_linguist::{HEURISTICS_CONSIDER, linguist, utf16_prefix};
+use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
 use code_graph_read::js_text::locale_compare;
 use code_graph_read::{CallCounts, EXTRACTOR_VERSION, calls_of};
 use code_graph_resolve::{
     CallState, Candidate, FIELD_EDGES, How, ImportConfig, NAME_ONLY_EDGES, PROOF_ONLY_EDGES,
     Pending, ResolvedTarget, Resolver, call_state, is_import_config_path, short_name,
 };
+use code_graph_tools::{CopyPlaces, ToolAnswer, machine_places, may_candidates};
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -39,28 +43,28 @@ static MARKDOWN: LazyLock<Regex> =
 
 /// One symbol of a stored extraction, with the fields the build reads.
 #[derive(Debug, Deserialize)]
-struct Symbol {
-    kind: String,
-    qualified_name: String,
-    signature: String,
-    doc: String,
-    start_line: i64,
-    end_line: i64,
-    exported: i64,
-    parent: Option<usize>,
-    unnamed: Option<i64>,
-    owner: Option<usize>,
-    reach: Option<String>,
-    lang: Option<String>,
+pub(crate) struct Symbol {
+    pub(crate) kind: String,
+    pub(crate) qualified_name: String,
+    pub(crate) signature: String,
+    pub(crate) doc: String,
+    pub(crate) start_line: i64,
+    pub(crate) end_line: i64,
+    pub(crate) exported: i64,
+    pub(crate) parent: Option<usize>,
+    pub(crate) unnamed: Option<i64>,
+    pub(crate) owner: Option<usize>,
+    pub(crate) reach: Option<String>,
+    pub(crate) lang: Option<String>,
     #[serde(rename = "makesObjects")]
-    makes_objects: Option<i64>,
-    constructs: Option<i64>,
-    bases: Option<Vec<String>>,
-    fields: Option<Vec<String>>,
+    pub(crate) makes_objects: Option<i64>,
+    pub(crate) constructs: Option<i64>,
+    pub(crate) bases: Option<Vec<String>>,
+    pub(crate) fields: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
-struct Column {
+pub(crate) struct Column {
     name: String,
     #[serde(rename = "type")]
     data_type: String,
@@ -69,14 +73,14 @@ struct Column {
 }
 
 #[derive(Debug, Deserialize)]
-struct Foreign {
+pub(crate) struct Foreign {
     columns: Vec<String>,
     table: String,
     referred: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
-struct Shape {
+pub(crate) struct Shape {
     line: i64,
     op: String,
     table: String,
@@ -88,25 +92,25 @@ struct Shape {
 /// A file's `Extraction` as the `parsed` cache stores it, read back: the build works from the
 /// stored form alone, so a cached parse and a new one give the same rows.
 #[derive(Debug, Deserialize)]
-struct Extraction {
-    symbols: Vec<Symbol>,
-    edges: Vec<ExtractedEdge>,
+pub(crate) struct Extraction {
+    pub(crate) symbols: Vec<Symbol>,
+    pub(crate) edges: Vec<ExtractedEdge>,
     #[serde(default)]
-    exports: Vec<ExtractedExport>,
+    pub(crate) exports: Vec<ExtractedExport>,
     #[serde(default, rename = "statementsNotRead")]
-    statements_not_read: i64,
+    pub(crate) statements_not_read: i64,
     #[serde(default)]
-    shapes: Vec<Shape>,
+    pub(crate) shapes: Vec<Shape>,
 }
 
 /// One file of the commit as the build plans it: `FilePlan`.
-struct FilePlan {
-    entry: TreeEntry,
-    languages: Vec<String>,
-    lang: Option<&'static str>,
-    extraction: Option<Extraction>,
-    error: Option<String>,
-    summary: String,
+pub(crate) struct FilePlan {
+    pub(crate) entry: TreeEntry,
+    pub(crate) languages: Vec<String>,
+    pub(crate) lang: Option<&'static str>,
+    pub(crate) extraction: Option<Extraction>,
+    pub(crate) error: Option<String>,
+    pub(crate) summary: String,
 }
 
 /// A parse the `parsed` cache holds: its extraction or why there is none.
@@ -168,7 +172,7 @@ fn parse_one(lang: &str, path: &str, text: &str) -> Result<String, String> {
 
 /// A map that keeps the order its keys were first set in, as JavaScript's `Map` does.
 #[derive(Default)]
-struct Counts {
+pub(crate) struct Counts {
     order: Vec<(String, i64)>,
     at: HashMap<String, usize>,
 }
@@ -197,14 +201,15 @@ fn as_refs(blobs: &[String]) -> Vec<&str> {
 }
 
 /// What `planCommit` gives.
-struct Planned {
-    plans: Vec<FilePlan>,
-    readmes: HashMap<String, String>,
-    configs: Vec<(String, String)>,
-    parsed: i64,
-    reused: i64,
-    left_out: Counts,
-    tree: Vec<TreeEntry>,
+pub(crate) struct Planned {
+    pub(crate) plans: Vec<FilePlan>,
+    pub(crate) readmes: HashMap<String, String>,
+    pub(crate) configs: Vec<(String, String)>,
+    pub(crate) parsed: i64,
+    pub(crate) reused: i64,
+    pub(crate) left_out: Counts,
+    pub(crate) tree: Vec<TreeEntry>,
+    pub(crate) attributes: GitAttributes,
 }
 
 /// `planCommit`: reads and parses every file of `commit`, reusing the parse of each blob seen
@@ -357,6 +362,7 @@ fn plan_commit(db: &Connection, repo_dir: &str, commit: &str) -> Result<Planned,
         reused,
         left_out,
         tree,
+        attributes,
     })
 }
 
@@ -491,12 +497,15 @@ struct Applied {
     not_read: NotRead,
 }
 
-/// `applyLayer` for a name-based layer: writes one whole layer, replacing what it held.
+/// `applyLayer`: writes one whole layer, replacing what it held, built by `strategy`; a call or an
+/// access a tool answered (`by_tool`) takes the tool's answer.
 fn apply_layer(
     db: &Connection,
     layer: &str,
     commit: &str,
     planned: &Planned,
+    strategy: &str,
+    by_tool: &ToolEdges,
 ) -> Result<Applied, String> {
     let sql = |e: rusqlite::Error| e.to_string();
     let plans = &planned.plans;
@@ -746,26 +755,62 @@ fn apply_layer(
         reason: None,
     };
     // Each field edge stored, by its source, kind, target and line: repeated accesses on one line are one edge.
-    let mut field_edges: HashSet<(usize, &str, u64, u32)> = HashSet::new();
-    for (file, symbol_index, edge) in &pending {
+    let mut field_edges: HashSet<(usize, &str, usize, u32)> = HashSet::new();
+    let mut field_edge = |src: usize,
+                          kind: &'static str,
+                          dst: usize,
+                          edge: &ExtractedEdge,
+                          provenance: &str|
+     -> Result<bool, String> {
+        if !field_edges.insert((src, kind, dst, edge.line)) {
+            return Ok(false);
+        }
+        write::write_edge(
+            db,
+            layer,
+            &EdgeRow {
+                dst_id: Some(ids[dst]),
+                kind: kind.to_string(),
+                resolution: "exact".to_string(),
+                call_state: (kind == "calls").then(|| "resolved".to_string()),
+                strategy: Some(provenance.to_string()),
+                ..edge_row(src, edge)
+            },
+        )
+        .map_err(sql)?;
+        Ok(true)
+    };
+    for (index, (file, symbol_index, edge)) in pending.iter().enumerate() {
         let kind = edge.kind.as_str();
-        if FIELD_EDGES.contains(&kind) {
-            if let Some(proof) = resolver.resolve(file, edge)
-                && field_edges.insert((*symbol_index, kind, proof.dst, edge.line))
+        let answer = by_tool.answers.get(&index);
+        // A name written as a call in a macro's input that its tool answers is no call is dropped.
+        if edge.in_macro == Some(1) && answer == Some(&ToolAnswer::NotACall) {
+            continue;
+        }
+        if let Some(field_kind) = FIELD_EDGES.iter().copied().find(|k| *k == kind) {
+            if let Some(access) = by_tool.accesses.get(&index) {
+                // The tool's answer decides an access it answered: each field it reaches, and each
+                // accessor it runs instead, as a call.
+                for dst in &access.fields {
+                    if field_edge(*symbol_index, field_kind, *dst, edge, TYPE_BASED)? {
+                        written += 1;
+                    }
+                }
+                for dst in &access.accessors {
+                    if field_edge(*symbol_index, "calls", *dst, edge, TYPE_BASED)? {
+                        written += 1;
+                    }
+                }
+            } else if let Some(proof) = resolver.resolve(file, edge)
+                && field_edge(
+                    *symbol_index,
+                    field_kind,
+                    proof.dst as usize,
+                    edge,
+                    NAME_BASED,
+                )?
             {
                 written += 1;
-                let call = kind == "calls";
-                write::write_edge(
-                    db,
-                    layer,
-                    &EdgeRow {
-                        dst_id: Some(ids[proof.dst as usize]),
-                        resolution: "exact".to_string(),
-                        call_state: call.then(|| "resolved".to_string()),
-                        ..edge_row(*symbol_index, edge)
-                    },
-                )
-                .map_err(sql)?;
             }
             continue;
         }
@@ -802,39 +847,122 @@ fn apply_layer(
             .map_err(sql)?;
             continue;
         }
+        // A call its language's tool answered takes the tool's answer, and nothing else.
+        let targets: Option<&[usize]> = match answer {
+            Some(ToolAnswer::Resolved { nodes, .. }) => Some(nodes),
+            _ => None,
+        };
+        // A call proven to run code of its own named symbol is resolved with no edge.
+        let own = answer == Some(&ToolAnswer::Own);
         // A call the language's own rules prove goes to a symbol of its file has an edge to it.
         let proven = edge.target.map(|t| ResolvedTarget {
             dst: (symbol_index - edge.src + t) as u64,
             how: How::Exact,
         });
-        let unasked = edge.in_macro == Some(1);
+        let unasked = edge.in_macro == Some(1) && answer.is_none();
         let target = if unasked {
             None
-        } else {
+        } else if answer.is_none() {
             proven.or_else(|| resolver.resolve(file, edge))
+        } else {
+            targets.and_then(|t| t.first()).map(|dst| ResolvedTarget {
+                dst: *dst as u64,
+                how: How::Exact,
+            })
         };
-        if target.is_none() && !NAME_ONLY_EDGES.contains(&kind) {
+        if target.is_none() && !own && !NAME_ONLY_EDGES.contains(&kind) {
             unresolved += 1;
         }
         // A call written in a function records its state; any other reference has none.
         let state = if unasked {
             Some(CallState::Unresolved)
+        } else if let Some(answer) = answer {
+            Some(match answer {
+                ToolAnswer::External { .. } => CallState::External,
+                ToolAnswer::Unresolved { .. } => CallState::Unresolved,
+                _ => CallState::Resolved,
+            })
         } else if edge.call == Some(1) {
             Some(call_state(&resolver, file, edge, target))
         } else {
             None
+        };
+        // The edge's provenance: the resolver that made it.
+        let provenance = if answer.is_none() {
+            NAME_BASED
+        } else {
+            TYPE_BASED
+        };
+        // Why an unresolved call has no target, as its tool states it.
+        let reason = match answer {
+            Some(ToolAnswer::Unresolved {
+                reason: Some(reason),
+                ..
+            }) => serde_json::to_value(reason)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string)),
+            _ => None,
         };
         write::write_edge(
             db,
             layer,
             &EdgeRow {
                 dst_id: target.map(|t| ids[t.dst as usize]),
-                resolution: target.map_or("unresolved", |t| how_text(t.how)).to_string(),
+                resolution: match target {
+                    Some(t) => how_text(t.how),
+                    None if own => "exact",
+                    None => "unresolved",
+                }
+                .to_string(),
                 call_state: state.map(|s| state_text(s).to_string()),
+                strategy: Some(provenance.to_string()),
+                reason,
                 ..edge_row(*symbol_index, edge)
             },
         )
         .map_err(sql)?;
+        // A call that can go to more than one node has an edge to each, its state on its first row alone.
+        for dst in targets.map_or(&[][..], |t| &t[1..]) {
+            write::write_edge(
+                db,
+                layer,
+                &EdgeRow {
+                    dst_id: Some(ids[*dst]),
+                    resolution: "exact".to_string(),
+                    strategy: Some(provenance.to_string()),
+                    ..edge_row(*symbol_index, edge)
+                },
+            )
+            .map_err(sql)?;
+        }
+        // The call's may edges, in their own table: one row per candidate of each rule.
+        let may = match answer {
+            Some(
+                ToolAnswer::Resolved { may, .. }
+                | ToolAnswer::External { may }
+                | ToolAnswer::Unresolved { may, .. },
+            ) => may.as_slice(),
+            _ => &[],
+        };
+        let candidates = may_candidates(may) as i64;
+        for group in may {
+            for dst in &group.nodes {
+                write::write_may_edge(
+                    db,
+                    layer,
+                    &MayEdgeRow {
+                        src_id: ids[*symbol_index],
+                        dst_id: ids[*dst],
+                        kind: edge.kind.clone(),
+                        line: Some(i64::from(edge.line)),
+                        pos: edge.pos.map(|p| p as i64),
+                        candidates,
+                        rule: group.rule.clone(),
+                    },
+                )
+                .map_err(sql)?;
+            }
+        }
     }
     let unresolved_imports = resolver.unresolved_imports as i64;
     let mut unread = Counts::default();
@@ -884,10 +1012,10 @@ fn apply_layer(
             functions: applied.functions,
             not_parsed: applied.not_parsed,
             not_read: serde_json::to_string(&applied.not_read).map_err(|e| e.to_string())?,
-            strategy: NAME_BASED.to_string(),
-            strategy_note: None,
-            built_with: None,
-            actionable_note: None,
+            strategy: strategy.to_string(),
+            strategy_note: by_tool.note.clone(),
+            built_with: by_tool.built_with.clone(),
+            actionable_note: by_tool.actionable_note.clone(),
         },
     )
     .map_err(sql)?;
@@ -900,6 +1028,11 @@ fn apply_layer(
 pub struct BuildOptions {
     pub force: bool,
     pub program: Option<String>,
+    /// The layer's resolution strategy: name-based when not given.
+    pub strategy: Option<String>,
+    /// Where the tools' copies are found and their helpers kept, for a type-based layer: this
+    /// machine's places, for `program`, when not given.
+    pub places: Option<CopyPlaces>,
 }
 
 /// `buildLayer` with name-based resolution: indexes the repo at `commit` into `layer`, replacing it
@@ -912,7 +1045,22 @@ pub fn build_layer(
     layer: &str,
     options: &BuildOptions,
 ) -> Result<BuildStats, String> {
-    let planned = plan_commit(db, repo_dir, commit)?;
+    let mut planned = plan_commit(db, repo_dir, commit)?;
+    // Name-based when not named: the callers that read settings apply graph_resolution.
+    let strategy = options.strategy.as_deref().unwrap_or(NAME_BASED);
+    let program = options
+        .program
+        .as_deref()
+        .unwrap_or(code_graph_read::PROGRAM_NAME);
+    let places = options.places.clone().unwrap_or_else(|| {
+        let env: HashMap<String, String> = std::env::vars().collect();
+        machine_places(&env, program)
+    });
+    let by_tool = if strategy == TYPE_BASED {
+        tool_edges(repo_dir, &mut planned, &places)?
+    } else {
+        ToolEdges::default()
+    };
     let sql = |e: rusqlite::Error| e.to_string();
     let transaction = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -929,8 +1077,8 @@ pub fn build_layer(
         !options.force
             && c.commit_sha == commit
             && c.extractor == EXTRACTOR_VERSION
-            && c.strategy == NAME_BASED
-            && c.built_with.is_none()
+            && c.strategy == strategy
+            && c.built_with == by_tool.built_with
     }) {
         let (unresolved_calls, calls) = calls_and_reasons(&transaction)?;
         transaction.commit().map_err(sql)?;
@@ -947,7 +1095,7 @@ pub fn build_layer(
             functions: current.functions,
             not_parsed: current.not_parsed,
             not_read: parse_not_read(&current.not_read),
-            strategy: NAME_BASED.to_string(),
+            strategy: strategy.to_string(),
             strategy_note: layer_note_text(current.strategy_note.as_deref()),
             actionable_note: layer_note_text(current.actionable_note.as_deref()),
             built_with: current.built_with,
@@ -955,16 +1103,13 @@ pub fn build_layer(
             reused: planned.reused,
         });
     }
-    let applied = apply_layer(&transaction, layer, commit, &planned)?;
+    let applied = apply_layer(&transaction, layer, commit, &planned, strategy, &by_tool)?;
     if layer == BASE_LAYER {
         let mut read = commit_reader(repo_dir, &planned.tree);
         code_graph_knowledge::recheck_concepts(&transaction, commit, &mut read)
             .map_err(|e| e.to_string())?;
-        let program = options
-            .program
-            .as_deref()
-            .unwrap_or(code_graph_read::PROGRAM_NAME);
-        code_graph_knowledge::recheck_areas(&transaction, commit, Some(program)).map_err(sql)?;
+        code_graph_knowledge::recheck_areas(&transaction, commit, places.program.as_deref())
+            .map_err(sql)?;
     }
     let (unresolved_calls, calls) = calls_and_reasons(&transaction)?;
     transaction.commit().map_err(sql)?;
@@ -981,10 +1126,10 @@ pub fn build_layer(
         functions: applied.functions,
         not_parsed: applied.not_parsed,
         not_read: applied.not_read,
-        strategy: NAME_BASED.to_string(),
-        strategy_note: None,
-        actionable_note: None,
-        built_with: None,
+        strategy: strategy.to_string(),
+        strategy_note: layer_note_text(by_tool.note.as_deref()),
+        actionable_note: layer_note_text(by_tool.actionable_note.as_deref()),
+        built_with: by_tool.built_with,
         parsed: planned.parsed,
         reused: planned.reused,
     })

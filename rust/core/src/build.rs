@@ -1,10 +1,12 @@
-//! The name-based build through the Rust core (docs/RUST_MIGRATION.md, "Step 2: the build, by
-//! name"): code-graph-build's `build_layer`, the twin of `buildLayer` in src/build.ts for a layer
-//! built by name-based resolution, for the parity tests to set beside the TypeScript build.
+//! The build through the Rust core (docs/RUST_MIGRATION.md, "Step 2: the build, by name" and "Step
+//! 3: the build, by type"): code-graph-build's `build_layer`, the twin of `buildLayer` in
+//! src/build.ts, for the parity tests to set beside the TypeScript build.
 use code_graph_build::database::open_graph_db;
 use code_graph_build::layer::{BuildOptions, build_layer};
+use code_graph_tools::CopyPlaces;
 use napi::bindgen_prelude::{Error, Result, Status};
 use napi_derive::napi;
+use serde::Deserialize;
 use std::path::Path;
 
 fn failure(message: impl ToString) -> Error {
@@ -33,7 +35,52 @@ pub fn build_layer_by_name(
     let options = BuildOptions {
         force: force.unwrap_or(false),
         program: Some(writer),
+        ..BuildOptions::default()
     };
     let stats = build_layer(&mut db, &repo_dir, &commit, &layer, &options).map_err(failure)?;
+    serde_json::to_string(&stats).map_err(failure)
+}
+
+/// The options of `buildLayer` in src/build.ts, as JSON: `{ force?, strategy?, places? }`, with
+/// `program` naming the program that builds.
+#[derive(Deserialize, Default)]
+struct LayerOptions {
+    #[serde(default)]
+    force: bool,
+    strategy: Option<String>,
+    places: Option<CopyPlaces>,
+    program: Option<String>,
+}
+
+/// Builds `layer` of the graph file at `db_file` from the repo at `repo_dir` at `commit`, as
+/// `buildLayer(db, repoDir, commit, layer, options)` does on a graph opened by `openGraphDb`.
+/// `options` is JSON text: `force`, `strategy` (name-based when absent; type-based asks each
+/// language's tool), `places` (`{ searchPath, stateDir, program? }`, where the tools' copies are
+/// found; this machine's when absent) and `program` (the writer, code-graph when absent). Answers
+/// the build's `BuildStats` as JSON text, in the TypeScript's key order.
+#[napi(js_name = "buildLayer")]
+pub fn build_layer_with(
+    db_file: String,
+    repo_dir: String,
+    commit: String,
+    layer: String,
+    options: Option<String>,
+) -> Result<String> {
+    let options: LayerOptions = match options {
+        Some(text) => serde_json::from_str(&text).map_err(failure)?,
+        None => LayerOptions::default(),
+    };
+    let writer = options
+        .program
+        .or_else(|| options.places.as_ref().and_then(|p| p.program.clone()))
+        .unwrap_or_else(|| code_graph_read::PROGRAM_NAME.to_string());
+    let mut db = open_graph_db(Path::new(&db_file), &writer).map_err(failure)?;
+    let build = BuildOptions {
+        force: options.force,
+        program: Some(writer),
+        strategy: options.strategy,
+        places: options.places,
+    };
+    let stats = build_layer(&mut db, &repo_dir, &commit, &layer, &build).map_err(failure)?;
     serde_json::to_string(&stats).map_err(failure)
 }

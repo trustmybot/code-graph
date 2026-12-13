@@ -8,6 +8,7 @@ pub mod id;
 pub mod languages;
 pub mod layer;
 pub mod summary;
+pub mod tool_edges;
 
 use code_graph_linguist::{
     AttributeValue, Attributes, GITATTRIBUTES, GitAttributes, HEURISTICS_CONSIDER, attribute_flag,
