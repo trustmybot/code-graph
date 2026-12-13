@@ -1,6 +1,7 @@
-//! The shared tool layer and Java's adapter through the addon (docs/RUST_MIGRATION.md, "Step 3: the
-//! build, by type"): code-graph-tools' find order, installs, tools report and javac, for the parity
-//! tests to set beside src/tooling and src/languages/java/tool.ts. Inputs and answers cross as JSON
+//! The shared tool layer and the Java and Go adapters through the addon (docs/RUST_MIGRATION.md,
+//! "Step 3: the build, by type"): code-graph-tools' find order, installs, tools report, javac and
+//! Go's type checker, for the parity tests to set beside src/tooling, src/languages/java/tool.ts and
+//! src/languages/go/tool.ts. Inputs and answers cross as JSON
 //! text. A tool's facts hold functions, so a test names a tool the crate has (`{"tool":"javac"}`)
 //! or describes one: a program whose report is its standard output, trimmed, supported from the
 //! first version number it prints at or above `lowestVersion`; or a library.
@@ -10,6 +11,7 @@ use code_graph_extract::settings::FORMATS;
 use code_graph_tools::{
     self as tools, Answered, CopyPlaces, Fetched, LanguageTool, LibraryCopy, Opened, ProgramCopy,
     ToolCall, ToolCopy, ToolInput, ToolNode, ToolOf, ToolRelease, ToolRow,
+    go::{self, GO_TYPE_CHECKER},
     java::{self, JAVAC_TOOL},
     kit,
 };
@@ -80,6 +82,7 @@ fn first_version(report: &str) -> Option<&str> {
 /// A tool the crate has, by name, or one made from a test's description.
 enum CopyOf {
     Javac,
+    Go,
     Owned(Box<ToolCopy>),
 }
 
@@ -87,6 +90,7 @@ impl CopyOf {
     fn get(&self) -> &ToolCopy {
         match self {
             CopyOf::Javac => JAVAC_TOOL.copy(),
+            CopyOf::Go => GO_TYPE_CHECKER.copy(),
             CopyOf::Owned(copy) => copy,
         }
     }
@@ -95,6 +99,7 @@ impl CopyOf {
 fn copy_of(text: &str) -> Result<CopyOf> {
     Ok(match parse::<DescribedCopy>("copy", text)? {
         DescribedCopy::Named { tool } if tool == JAVAC_TOOL.name() => CopyOf::Javac,
+        DescribedCopy::Named { tool } if tool == GO_TYPE_CHECKER.name() => CopyOf::Go,
         DescribedCopy::Named { tool } => {
             return Err(Error::new(
                 Status::InvalidArg,
@@ -146,11 +151,14 @@ fn copy_of(text: &str) -> Result<CopyOf> {
     })
 }
 
-/// The tools the Rust half has, by language: javac for Java; a settings format waits on no tool;
-/// every other language has none here yet (its adapter is a later task).
+/// The tools the Rust half has, by language: javac for Java and Go's type checker for Go; a
+/// settings format waits on no tool; every other language has none here yet (its adapter is a later
+/// task).
 fn ported_tool_of(language: &str) -> ToolOf {
     if language == "java" {
         ToolOf::Tool(&*JAVAC_TOOL)
+    } else if language == "go" {
+        ToolOf::Tool(&*GO_TYPE_CHECKER)
     } else if FORMATS.contains(&language) {
         ToolOf::KeysOnly
     } else {
@@ -342,6 +350,120 @@ pub fn java_answer(input: String, program: String) -> Result<String> {
         Answered::Answers(answers) => Ok(to_json(&answers)),
         Answered::Unavailable(why) => Ok(to_json(&serde_json::json!({ "unavailable": why }))),
     }
+}
+
+/// Whether a `go version` report is a Go code-graph supports, as `supportedGo` answers.
+#[napi(js_name = "goSupported")]
+pub fn go_supported(report: String) -> bool {
+    go::supported_go(&report)
+}
+
+/// The helper the `go` at `program` builds and whether it is built in the state folder, as
+/// `goHelper` answers: JSON text of it, or null when the `go` does not say what it is.
+#[napi(js_name = "goHelper")]
+pub fn go_helper(program: String, state_dir: String) -> Option<String> {
+    go::go_helper(&program, &state_dir).map(|helper| to_json(&helper))
+}
+
+/// The helper's key from its parts, as `helperKey` makes it.
+#[napi(js_name = "goHelperKey")]
+pub fn go_helper_key(
+    source: String,
+    go_mod: String,
+    recipe: String,
+    go_version: String,
+    host: String,
+) -> String {
+    go::helper_key(&go::HelperParts {
+        source: &source,
+        go_mod: &go_mod,
+        recipe: &recipe,
+        go_version: &go_version,
+        host: &host,
+    })
+}
+
+/// What Go's type checker is given: the repo's Go files, every other file of the commit it may
+/// read (its module settings files), and the graph's nodes and calls.
+#[derive(Deserialize)]
+struct GoInput {
+    files: Vec<(String, String)>,
+    #[serde(default)]
+    reads: HashMap<String, String>,
+    nodes: Vec<ToolNode>,
+    calls: Vec<ToolCall>,
+}
+
+/// The places a tool read installed packages from.
+#[derive(Default)]
+struct ReadFrom(Vec<String>);
+impl tools::ToolSink for ReadFrom {
+    fn read_from(&mut self, places: &[String]) {
+        self.0.extend_from_slice(places);
+    }
+}
+
+/// Go's answers for the calls, opened with the `go` at `program` and the state folder `state_dir`
+/// and run as the build runs it: JSON text of `{ answers, readFrom }`, or of `{ unavailable }` when
+/// the helper cannot be built. A failure is thrown with the TypeScript error's message.
+#[napi(js_name = "goAnswer")]
+pub fn go_answer(input: String, program: String, state_dir: String) -> Result<String> {
+    let input: GoInput = parse("input", &input)?;
+    let found = tools::FoundCopy {
+        whose: "user".to_string(),
+        path: program,
+        version: String::new(),
+        note: None,
+    };
+    let places = CopyPlaces {
+        state_dir,
+        ..CopyPlaces::default()
+    };
+    let opened = match GO_TYPE_CHECKER.open(std::path::Path::new("."), &found, &places) {
+        Opened::Tool(opened) => opened,
+        Opened::Unavailable(why) => {
+            return Ok(to_json(&serde_json::json!({ "unavailable": why })));
+        }
+    };
+    let reads = input.reads;
+    let read = move |rel: &str| reads.get(rel).cloned();
+    let tool_input = ToolInput {
+        files: input.files,
+        configs: Vec::new(),
+        read: &read,
+        nodes: input.nodes,
+        calls: input.calls,
+        fields: None,
+        accesses: None,
+    };
+    let mut sink = ReadFrom::default();
+    match opened
+        .answer(&tool_input, &mut sink)
+        .map_err(|message| Error::new(Status::GenericFailure, message))?
+    {
+        Answered::Answers(answers) => Ok(to_json(
+            &serde_json::json!({ "answers": answers, "readFrom": sink.0 }),
+        )),
+        Answered::Unavailable(why) => Ok(to_json(&serde_json::json!({ "unavailable": why }))),
+    }
+}
+
+/// What Go's answers rest on, as `goTypeChecker.builtWith` answers for the places read and the `go`
+/// at `program`: JSON text of `{ packages }`.
+#[napi(js_name = "goBuiltWith")]
+pub fn go_built_with(places: Vec<String>, program: String) -> String {
+    let found = tools::FoundCopy {
+        whose: "user".to_string(),
+        path: program,
+        version: String::new(),
+        note: None,
+    };
+    to_json(&GO_TYPE_CHECKER.built_with(
+        std::path::Path::new("."),
+        &places,
+        &found,
+        &CopyPlaces::default(),
+    ))
 }
 
 #[cfg(test)]
