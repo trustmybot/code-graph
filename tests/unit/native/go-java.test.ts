@@ -70,7 +70,7 @@ describe("the grammars and the built-in names", () => {
     const inherited = Object.fromEntries(Object.entries(INHERITED).map(([kind, i]) => [kind, { methods: [...i.methods], types: [...i.types], fields: [...i.fields] }]));
     expect(java.INHERITED).toEqual(inherited);
     expect(Object.keys(java.INHERITED).sort()).toEqual(["annotation", "class", "enum", "interface", "record"]);
-    expect(() => addon.extractBuiltins("python")).toThrow("no built-in lists for python in rust/extract");
+    expect(() => addon.extractBuiltins("typescript")).toThrow("no built-in lists for typescript in rust/extract");
   });
 });
 
@@ -239,5 +239,5 @@ describe("cases of their own", () => {
 });
 
 test("a language rust/extract does not port throws naming those it does", () => {
-  expect(() => extractFileNative("python", "x.py", "")).toThrow("no language module for python in rust/extract; it reads bash, c, cpp, go, java, perl, rust, sql");
+  expect(() => extractFileNative("typescript", "x.ts", "")).toThrow("no language module for typescript in rust/extract; it reads bash, c, cpp, go, java, perl, python, rust, sql");
 });

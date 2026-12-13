@@ -14,6 +14,7 @@ mod kit;
 mod md5_hex;
 mod module_doc;
 pub mod perl;
+pub mod python;
 pub mod rust;
 pub mod settings;
 pub mod sql;
@@ -23,7 +24,7 @@ mod tree16;
 pub use contract::{ExtractedEdge, ExtractedSymbol, Extraction};
 
 /// The code languages ported so far, as their TypeScript modules name them.
-pub const CODE_LANGUAGES: [&str; 8] = ["bash", "c", "cpp", "go", "java", "perl", "rust", "sql"];
+pub const CODE_LANGUAGES: [&str; 9] = ["bash", "c", "cpp", "go", "java", "perl", "python", "rust", "sql"];
 
 /// The extraction of the file at `rel_path` with text `src`, read as the language named `language`:
 /// what `extractFile` in src/extract.ts gives for that language's module. A language not ported yet
@@ -36,6 +37,7 @@ pub fn extract_file(language: &str, rel_path: &str, src: &str) -> Result<Extract
         "go" => go::extract_go(rel_path, src),
         "java" => java::extract_java(rel_path, src),
         "perl" => Ok(perl::extract_perl(rel_path, src)),
+        "python" => python::extract_python(rel_path, src),
         "rust" => rust::extract_rust(rel_path, src),
         "sql" => Ok(sql::extract_sql(rel_path, src)),
         _ if settings::FORMATS.contains(&language) => {
@@ -68,10 +70,11 @@ pub fn builtins_json(language: &str) -> Result<String, String> {
                 .collect();
             serde_json::json!({ "JAVA_LANG_TYPES": lists.java_lang_types, "INHERITED": inherited })
         }
+        "python" => serde_json::json!({ "BUILTINS": python::builtins::entries() }),
         "rust" => serde_json::json!({ "RUST_KEYWORDS": rust::keywords::keyword_names() }),
         _ => {
             return Err(format!(
-                "no built-in lists for {language} in rust/extract; go, java and rust have them"
+                "no built-in lists for {language} in rust/extract; go, java, python and rust have them"
             ));
         }
     };

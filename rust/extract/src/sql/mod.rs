@@ -184,7 +184,10 @@ fn add_routine(
             lang: lang.map(str::to_string),
             ..Default::default()
         },
-        Some(format!("{}\u{0}{}\u{0}{}", routine.kind, routine.name, line)),
+        Some(format!(
+            "{}\u{0}{}\u{0}{}",
+            routine.kind, routine.name, line
+        )),
     );
     if let Some(Place::Table { name }) = &routine.on {
         out.data_link(id, "triggers_on", DATA_TABLE, name, line, None);
