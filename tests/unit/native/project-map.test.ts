@@ -1,23 +1,26 @@
 // projectMap from the Rust addon (docs/RUST_MIGRATION.md, "Step 1: the read side"): each map answers
-// exactly what projectMap in src/lookups.ts answers on the same graph.db and layer, through
-// expectNativeParity, on a graph built by today's TypeScript indexer. Each test also asserts the case
+// exactly what projectMap in the deleted src/lookups.ts answered on the same graph.db and layer, frozen
+// in tests/fixtures/expected/project-map.json (tests/lib/frozen.ts). Each test also asserts the case
 // it claims is in the answer, so no parity passes on an empty map. Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { BASE_LAYER } from "../../../src/database/db.ts";
-import { MAP_MAX_NODES, type MapResult, projectMap } from "../../../src/lookups.ts";
+import { BASE_LAYER, type MapResult } from "../../../src/index.ts";
 import { type MapOptions, projectMapNative } from "../../../src/native/index.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
 import { git } from "../../lib/git.ts";
 import { graphDbPath, indexProject, openProjectStore, writeSetting } from "../../lib/workspace.ts";
 import type { Actor, Store } from "../../lib/workspace.ts";
-import { ensureNativeAddon, expectNativeParity } from "./parity.ts";
+import { ensureNativeAddon } from "./parity.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(60_000);
 
 const HUMAN: Actor = { kind: "human" };
+const frozen = frozenAnswers(import.meta.path);
+/** The most nodes a map holds (MAP_MAX_NODES of the deleted src/lookups.ts). */
+const MAP_MAX_NODES = 500;
 /** More files in one dir than a map has room for. */
 const BIG = MAP_MAX_NODES + 100;
 
@@ -71,14 +74,9 @@ afterAll(() => {
   if (project) rmSync(project, { recursive: true, force: true });
 });
 
-/** Asserts projectMapNative deep-equals projectMap for `options`, and returns the map. */
+/** Asserts projectMapNative answers for `options` what projectMap answered, and returns the map. */
 function mapParity(options: MapOptions): MapResult {
-  return expectNativeParity(
-    dbFile,
-    BASE_LAYER,
-    (file, layer) => projectMapNative(file, layer, options),
-    (db, layer) => projectMap(db, layer, options),
-  );
+  return frozen.expect(`projectMap ${JSON.stringify(options)}`, projectMapNative(dbFile, BASE_LAYER, options));
 }
 
 const dirPaths = (map: MapResult) => map.dirs.map((dir) => dir.path);
