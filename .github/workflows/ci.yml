@@ -31,18 +31,41 @@ jobs:
           path: ${{ runner.temp }}/pinned/hono
           key: pinned-hono-75ff8e3ea18485589816881c6278bc9783e56602
       - run: bun tests/lib/pinned-repo.ts "$RUNNER_TEMP/pinned/hono"
-      # The Java tests compare the code graph with javac's own parser. CODE_GRAPH_REQUIRE_JDK makes
-      # them fail, not skip, when no JDK is on PATH (tests/lib/jdk.ts).
+      # The language tools type-based resolution runs, each test of a static language run with its
+      # real compiler or tool, never skipped: at the versions the frozen answers of tests/fixtures/
+      # expected were made with, where an answer can differ by version. Only GitHub-owned actions
+      # and shell installs: the repo's Actions policy allows no other action but oven-sh/setup-bun.
+      # The Java tests compare the code graph with javac's own parser; javac's answers differ by
+      # JDK (JDK 21 resolves a call in a class whose superclass is missing, 27 does not).
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "27"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install Pyrefly
+        run: python -m pip install pyrefly==1.5.3
+      - name: Install clangd
+        run: sudo apt-get update && sudo apt-get install -y clangd
       # bun test includes tests/unit/native, which builds the Rust addon first.
       # The toolchain rust/rust-toolchain.toml pins, installed with the runner's own rustup: the
-      # repo's Actions policy allows only GitHub-owned actions and oven-sh/setup-bun.
-      - name: Install the pinned Rust toolchain
+      # repo's Actions policy allows only GitHub-owned actions and oven-sh/setup-bun. With its
+      # rust-analyzer, made the default, so the rust-analyzer the tests run in their own folders
+      # outside rust/ is the pinned one; and the registry crates of src/languages/sql/parser in
+      # Cargo's cache, which the rust-analyzer tests read.
+      - name: Install the pinned Rust toolchain, with rust-analyzer, as the default
         working-directory: rust
-        run: rustup show active-toolchain || rustup toolchain install
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          toolchain="$(rustup show active-toolchain | cut -d' ' -f1)"
+          rustup component add rust-analyzer --toolchain "$toolchain"
+          rustup default "$toolchain"
+          cargo fetch --locked --manifest-path ../src/languages/sql/parser/Cargo.toml
       - run: bun test
         env:
           CODE_GRAPH_PINNED_HONO: ${{ runner.temp }}/pinned/hono
@@ -63,14 +86,47 @@ jobs:
         with:
           bun-version: "1.4"
       # The toolchain rust/rust-toolchain.toml pins, installed with the runner's own rustup: the
-      # repo's Actions policy allows only GitHub-owned actions and oven-sh/setup-bun.
-      - name: Install the pinned Rust toolchain
+      # repo's Actions policy allows only GitHub-owned actions and oven-sh/setup-bun. With its
+      # rust-analyzer, made the default, so the rust-analyzer the tests run in their own folders
+      # outside rust/ is the pinned one; and the registry crates of src/languages/sql/parser in
+      # Cargo's cache, which the rust-analyzer tests read.
+      - name: Install the pinned Rust toolchain, with rust-analyzer, as the default
         working-directory: rust
-        run: rustup show active-toolchain || rustup toolchain install
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          toolchain="$(rustup show active-toolchain | cut -d' ' -f1)"
+          rustup component add rust-analyzer --toolchain "$toolchain"
+          rustup default "$toolchain"
+          cargo fetch --locked --manifest-path ../src/languages/sql/parser/Cargo.toml
+      # The language tools type-based resolution runs, each test of a static language run with its
+      # real compiler or tool, never skipped: at the versions the frozen answers of tests/fixtures/
+      # expected were made with, where an answer can differ by version. Only GitHub-owned actions
+      # and shell installs: the repo's Actions policy allows no other action but oven-sh/setup-bun.
+      # The Java tests compare the code graph with javac's own parser; javac's answers differ by
+      # JDK (JDK 21 resolves a call in a class whose superclass is missing, 27 does not).
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "27"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install Pyrefly
+        run: python -m pip install pyrefly==1.5.3
+      # macOS has Xcode's clangd on the PATH.
+      - name: Install clangd
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clangd
       - run: bun install --frozen-lockfile
       - run: bun run test:rust
       - run: bun run build:native
       - run: bun test tests/unit/native
+        env:
+          CODE_GRAPH_REQUIRE_JDK: "1"
 
   # The six platform packages, each built on its own runner and smoke-tested there
   # (build-packages.yml), so a target that does not build fails a pull request, not a release.
