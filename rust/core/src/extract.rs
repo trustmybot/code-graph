@@ -12,3 +12,11 @@ pub fn extract_file(language: String, path: String, text: String) -> Result<Stri
         .map(|extraction| extraction.to_json())
         .map_err(|message| Error::new(Status::InvalidArg, message))
 }
+
+/// The built-in names rust/extract reads for `language`, as JSON text in the shape of the
+/// language's builtins.ts exports, for the test that both halves hold the same lists.
+#[napi(js_name = "extractBuiltins")]
+pub fn extract_builtins(language: String) -> Result<String> {
+    code_graph_extract::builtins_json(&language)
+        .map_err(|message| Error::new(Status::InvalidArg, message))
+}

@@ -2,7 +2,18 @@
 //! language's rules find them, and `withParents` in src/extract.ts, which gives every symbol a container.
 use std::collections::HashMap;
 
-use crate::contract::{ExtractedEdge, ExtractedSymbol, Extraction};
+use crate::contract::{ExternalLookup, ExtractedEdge, ExtractedSymbol, Extraction};
+
+/// What a call edge carries besides its source, name and line: its receiver hint, where its name is
+/// bound, its position (`CallAt`) and what the rules prove of it.
+#[derive(Debug, Default)]
+pub struct CallAt {
+    pub hint: Option<String>,
+    pub bound: Option<&'static str>,
+    pub pos: usize,
+    pub external: Option<ExternalLookup>,
+    pub target: Option<usize>,
+}
 
 #[derive(Debug, Default)]
 pub struct Collector {
@@ -40,6 +51,29 @@ impl Collector {
             line,
             hint: None,
             pos,
+            ..Default::default()
+        });
+    }
+
+    /// The symbol at row `index`, to mark after it is made, as a class's `makesObjects`.
+    pub fn symbol_mut(&mut self, index: usize) -> &mut ExtractedSymbol {
+        &mut self.symbols[index]
+    }
+
+    /// A `calls` edge from row `src` (`edge` with a `CallAt`): `pos` is where the name it calls is
+    /// written, `external` and `target` what the language's rules prove of it.
+    pub fn call(&mut self, src: usize, dst_name: &str, line: u32, at: CallAt) {
+        self.edges.push(ExtractedEdge {
+            src,
+            kind: "calls".to_string(),
+            dst_name: dst_name.to_string(),
+            line,
+            hint: at.hint,
+            bound: at.bound.map(str::to_string),
+            call: Some(1),
+            pos: Some(at.pos),
+            external: at.external,
+            target: at.target,
             ..Default::default()
         });
     }

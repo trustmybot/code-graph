@@ -6,7 +6,10 @@ use serde::Serialize;
 /// The node labels a language module writes (`NODE_LABELS`).
 pub mod labels {
     pub const FILE: &str = "file";
+    pub const TYPE: &str = "type";
     pub const FUNCTION: &str = "function";
+    pub const METHOD: &str = "method";
+    pub const FIELD: &str = "field";
     pub const GLOBAL_VARIABLE: &str = "global_variable";
     pub const SETTING: &str = "setting";
 }
@@ -25,9 +28,21 @@ pub struct ExtractedSymbol {
     /// What contains it, as an index into `Extraction::symbols`; absent only on the file's own row.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<usize>,
+    /// 1 on a function with no name of its own (`unnamed`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unnamed: Option<u32>,
+    /// The nearest named symbol around an unnamed function, which lookups name in its place (`owner`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<usize>,
     /// How far a function's bare name reaches (`reach`): `none` on code a store runs on its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reach: Option<String>,
+    /// 1 on a type whose objects are made from it, a class (`makesObjects`).
+    #[serde(rename = "makesObjects", skip_serializing_if = "Option::is_none")]
+    pub makes_objects: Option<u32>,
+    /// 1 on a method a construction of its class runs, a constructor (`constructs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub constructs: Option<u32>,
 }
 
 /// One reference of a file (`ExtractedEdge`), with the fields the languages ported so far write.
@@ -38,6 +53,12 @@ pub struct ExtractedEdge {
     pub dst_name: String,
     pub line: u32,
     pub hint: Option<String>,
+    /// Where the language finds the name before the file's own names and imports (`bound`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound: Option<String>,
+    /// 1 on a call written in the symbol it starts from (`call`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call: Option<u32>,
     /// On an edge to a data source, its kind (`data`), such as a table.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<String>,
@@ -45,6 +66,30 @@ pub struct ExtractedEdge {
     /// the language does not say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pos: Option<usize>,
+    /// On a call: where the language's lookup ends outside the file's definitions (`external`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external: Option<ExternalLookup>,
+    /// On a call: the one symbol of the file the language's rules prove it goes to (`target`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<usize>,
+}
+
+/// Where a call's lookup ends outside the file's own definitions (`ExternalLookup`): the languages
+/// ported so far give only a built-in, by its name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalLookup {
+    pub kind: String,
+    pub name: String,
+}
+
+impl ExternalLookup {
+    /// `{ kind: 'builtin', name }`.
+    pub fn builtin(name: &str) -> Self {
+        Self {
+            kind: "builtin".to_string(),
+            name: name.to_string(),
+        }
+    }
 }
 
 /// One column of a table's shape (`ShapeColumn`).

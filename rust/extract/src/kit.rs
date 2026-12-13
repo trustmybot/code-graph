@@ -1,7 +1,7 @@
 //! The helpers of src/languages/kit.ts and src/extract.ts that read text alone: banner lines, the
 //! file's leading comment and the file's own row, which every code language's extraction starts with.
 use crate::contract::{ExtractedSymbol, labels};
-use crate::js::{DOC_MAX, clip, is_line_terminator, is_space, trim};
+use crate::js::{DOC_MAX, clip, is_line_terminator, is_space, is_word, trim};
 use crate::md5_hex::md5_hex;
 
 /// The text after a comment line's marker, `/*`, `/**`, `//`, `#` or `*`, with the blanks before it
@@ -105,6 +105,69 @@ pub fn hash_module_doc(src: &str) -> String {
     clip(&out.join(" "), DOC_MAX)
 }
 
+/// The text of a comment line as `moduleDoc`'s `^\s*(?:\/\/[/!]?|\/\*[*!]?|\*)\s?(.*?)(\*\/)?$`
+/// captures it, or `None` when the line is no `//`, `/*` or `*` comment. `.` reaches no line
+/// terminator, so a line holding one after the marker's one optional blank is none.
+fn slash_comment(line: &str) -> Option<&str> {
+    let rest = line.trim_start_matches(is_space);
+    let after = if let Some(r) = rest.strip_prefix("//") {
+        r.strip_prefix(['/', '!']).unwrap_or(r)
+    } else if let Some(r) = rest.strip_prefix("/*") {
+        r.strip_prefix(['*', '!']).unwrap_or(r)
+    } else {
+        rest.strip_prefix('*')?
+    };
+    let mut chars = after.chars();
+    let text = match chars.next() {
+        Some(c) if is_space(c) && !chars.as_str().chars().any(is_line_terminator) => chars.as_str(),
+        _ if !after.chars().any(is_line_terminator) => after,
+        _ => return None,
+    };
+    Some(text.strip_suffix("*/").unwrap_or(text))
+}
+
+/// `moduleDoc` for a language whose comments are `//` and `/* */`: the comment lines at the top of
+/// the file, a shebang skipped, up to the first line of code.
+pub fn slash_module_doc(src: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for line in src.split('\n') {
+        if line.starts_with("#!") {
+            continue;
+        }
+        match slash_comment(line) {
+            Some(text) => {
+                let text = trim(text);
+                if !text.is_empty() {
+                    out.push(text);
+                }
+            }
+            None if !out.is_empty() || !trim(line).is_empty() => break,
+            None => {}
+        }
+    }
+    clip(&out.join(" "), DOC_MAX)
+}
+
+/// `memberHint`: a receiver's text, clipped to 39 code units and an ellipsis when it is 40 or
+/// longer and more than one run of `[\w$]`.
+pub fn member_hint(receiver: &str) -> String {
+    let units: Vec<u16> = receiver.encode_utf16().collect();
+    if units.len() < 40 || receiver.chars().all(|c| is_word(c) || c == '$') {
+        return receiver.to_string();
+    }
+    let mut out = String::from_utf16_lossy(&units[..39]);
+    out.push('…');
+    out
+}
+
+/// The file's own row, as `extractFile` writes it, with the leading comment of a `//` language as its doc.
+pub fn slash_file_row(rel_path: &str, src: &str) -> ExtractedSymbol {
+    ExtractedSymbol {
+        doc: slash_module_doc(src),
+        ..hash_file_row(rel_path, src)
+    }
+}
+
 /// The file's own row, as `extractFile` writes it, with the leading comment of a `#` language as its doc.
 pub fn hash_file_row(rel_path: &str, src: &str) -> ExtractedSymbol {
     ExtractedSymbol {
@@ -123,7 +186,28 @@ pub fn hash_file_row(rel_path: &str, src: &str) -> ExtractedSymbol {
 
 #[cfg(test)]
 mod tests {
-    use super::{hash_module_doc, is_banner_line, is_rule_line};
+    use super::{hash_module_doc, is_banner_line, is_rule_line, member_hint, slash_module_doc};
+
+    #[test]
+    fn the_slash_module_doc_reads_line_and_block_comments() {
+        assert_eq!(
+            slash_module_doc("// Package a does.\n/** More. */\n *  star\n\npackage a\n// later"),
+            "Package a does. More. star"
+        );
+        assert_eq!(slash_module_doc("//! inner\n/*! bang */"), "inner bang");
+        assert_eq!(slash_module_doc("// crlf\r\n// kept\r\n"), "");
+        assert_eq!(slash_module_doc("//\r\n// next"), "next");
+        assert_eq!(slash_module_doc("package a\n// late"), "");
+    }
+
+    #[test]
+    fn a_long_receiver_is_clipped_unless_it_is_one_word() {
+        let word = "a".repeat(50);
+        assert_eq!(member_hint(&word), word);
+        assert_eq!(member_hint("short.call()"), "short.call()");
+        let long = format!("{}.b()", "x".repeat(40));
+        assert_eq!(member_hint(&long), format!("{}…", "x".repeat(39)));
+    }
 
     #[test]
     fn rule_and_banner_lines_are_told_from_comment_text() {

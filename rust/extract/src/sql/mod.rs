@@ -185,6 +185,7 @@ impl Collector {
                 exported: 0,
                 parent: Some(owner),
                 reach: Some("none".to_string()),
+                ..Default::default()
             },
             format!("{}\u{0}{}\u{0}{}", routine.kind, routine.name, line),
         );

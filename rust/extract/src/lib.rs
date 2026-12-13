@@ -4,6 +4,8 @@
 pub mod bash;
 mod collector;
 pub mod contract;
+pub mod go;
+pub mod java;
 mod js;
 mod js_text;
 mod kit;
@@ -18,7 +20,7 @@ mod tree16;
 pub use contract::{ExtractedEdge, ExtractedSymbol, Extraction};
 
 /// The code languages ported so far, as their TypeScript modules name them.
-pub const CODE_LANGUAGES: [&str; 3] = ["bash", "perl", "sql"];
+pub const CODE_LANGUAGES: [&str; 5] = ["bash", "go", "java", "perl", "sql"];
 
 /// The extraction of the file at `rel_path` with text `src`, read as the language named `language`:
 /// what `extractFile` in src/extract.ts gives for that language's module. A language not ported yet
@@ -26,6 +28,8 @@ pub const CODE_LANGUAGES: [&str; 3] = ["bash", "perl", "sql"];
 pub fn extract_file(language: &str, rel_path: &str, src: &str) -> Result<Extraction, String> {
     match language {
         "bash" => bash::extract_bash(rel_path, src),
+        "go" => go::extract_go(rel_path, src),
+        "java" => java::extract_java(rel_path, src),
         "perl" => Ok(perl::extract_perl(rel_path, src)),
         "sql" => Ok(sql::extract_sql(rel_path, src)),
         _ if settings::FORMATS.contains(&language) => {
@@ -37,4 +41,31 @@ pub fn extract_file(language: &str, rel_path: &str, src: &str) -> Result<Extract
             settings::FORMATS.join(", ")
         )),
     }
+}
+
+/// The lists of built-in names a language's rules read, as JSON text in the shape its TypeScript
+/// builtins.ts exports them, for the test that both halves hold the same lists: Go's `BUILTINS`,
+/// Java's `JAVA_LANG_TYPES` and `INHERITED`. A language with no lists is an error.
+pub fn builtins_json(language: &str) -> Result<String, String> {
+    let value = match language {
+        "go" => serde_json::json!({ "BUILTINS": go::builtins::builtin_names() }),
+        "java" => {
+            let lists = &*java::builtins::BUILTINS;
+            let inherited: serde_json::Map<String, serde_json::Value> = lists
+                .inherited
+                .iter()
+                .map(|(kind, i)| {
+                    let entry = serde_json::json!({ "methods": i.methods, "types": i.types, "fields": i.fields });
+                    (kind.clone(), entry)
+                })
+                .collect();
+            serde_json::json!({ "JAVA_LANG_TYPES": lists.java_lang_types, "INHERITED": inherited })
+        }
+        _ => {
+            return Err(format!(
+                "no built-in lists for {language} in rust/extract; go and java have them"
+            ));
+        }
+    };
+    Ok(value.to_string())
 }

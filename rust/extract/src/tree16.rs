@@ -119,6 +119,14 @@ fn before(node: Node<'_>) -> Option<Node<'_>> {
 /// `docOf` with `comment` as the one comment type: the comment block right above a definition,
 /// with no blank row between, from after its last banner line on.
 pub fn doc_of(node: Node<'_>, src: &Source16) -> String {
+    doc_of_with(node, src, COMMENT_TYPES)
+}
+
+/// The node type most grammars give a comment (`COMMENT_TYPES` in kit.ts).
+pub const COMMENT_TYPES: &[&str] = &["comment"];
+
+/// `docOf` with `comment_types` as the grammar's node types for a comment.
+pub fn doc_of_with(node: Node<'_>, src: &Source16, comment_types: &[&str]) -> String {
     let anchor = match node.parent() {
         Some(parent) if parent.kind() == "export_statement" => parent,
         _ => node,
@@ -130,7 +138,9 @@ pub fn doc_of(node: Node<'_>, src: &Source16) -> String {
         edge = p.start_position().row;
         prev = before(p);
     }
-    while let Some(p) = prev.filter(|p| p.kind() == "comment" && p.end_position().row + 1 == edge) {
+    while let Some(p) =
+        prev.filter(|p| comment_types.contains(&p.kind()) && p.end_position().row + 1 == edge)
+    {
         blocks.insert(0, src.text(p));
         edge = p.start_position().row;
         prev = before(p);
@@ -182,8 +192,16 @@ fn marker_at(chars: &[char], is_space: fn(char) -> bool) -> Option<usize> {
 /// `normalizedHash` with `comment` as the one comment type: the MD5 of the node's text, its
 /// comments cut out, on one line.
 pub fn normalized_hash(node: Node<'_>, src: &Source16) -> String {
-    let mut comments = Vec::new();
-    collect_comments(node, &mut comments);
+    normalized_hash_with(node, src, COMMENT_TYPES)
+}
+
+/// `normalizedHash` with `comment_types` as the grammar's node types for a comment.
+pub fn normalized_hash_with(node: Node<'_>, src: &Source16, comment_types: &[&str]) -> String {
+    let comments: Vec<(usize, usize)> = descendants_of_type(node, comment_types)
+        .into_iter()
+        .map(|c| (start(c), end(c)))
+        .collect();
+    let mut comments = comments;
     comments.sort_by_key(|c: &(usize, usize)| std::cmp::Reverse(c.0));
     let base = start(node);
     let mut text: Vec<u16> = src.slice(base, end(node)).to_vec();
@@ -194,13 +212,62 @@ pub fn normalized_hash(node: Node<'_>, src: &Source16) -> String {
     md5_hex(&one_line(&String::from_utf16_lossy(&text)))
 }
 
-fn collect_comments(node: Node<'_>, out: &mut Vec<(usize, usize)>) {
-    for child in children(node) {
-        if child.kind() == "comment" {
-            out.push((start(child), end(child)));
+/// `descendantsOfType`: every node below `node`, named or not, of one of `kinds`, in the order of the text.
+pub fn descendants_of_type<'t>(node: Node<'t>, kinds: &[&str]) -> Vec<Node<'t>> {
+    let mut out = Vec::new();
+    let mut stack: Vec<Node<'t>> = children(node).into_iter().rev().collect();
+    while let Some(at) = stack.pop() {
+        if kinds.contains(&at.kind()) {
+            out.push(at);
         }
-        collect_comments(child, out);
+        stack.extend(children(at).into_iter().rev());
     }
+    out
+}
+
+/// A node's named children, in order (`named` in kit.ts).
+pub fn named(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor).collect()
+}
+
+/// A node's children under the field `field` (`childrenForFieldName`).
+pub fn field_children<'t>(node: Node<'t>, field: &str) -> Vec<Node<'t>> {
+    let mut cursor = node.walk();
+    node.children_by_field_name(field, &mut cursor).collect()
+}
+
+/// A node's first line, counted from 1 (`startLine`).
+pub fn start_line(node: Node<'_>) -> u32 {
+    u32::try_from(node.start_position().row + 1).unwrap_or(u32::MAX)
+}
+
+/// A node's last line, counted from 1 (`endLine`).
+pub fn end_line(node: Node<'_>) -> u32 {
+    u32::try_from(node.end_position().row + 1).unwrap_or(u32::MAX)
+}
+
+/// `signatureOf`: a definition's text up to its body, else its first 160 code units, on one line
+/// and clipped to 200, without the comments among its own children before that end.
+pub fn signature_of(node: Node<'_>, src: &Source16, comment_types: &[&str]) -> String {
+    let stop = match node.child_by_field_name("body") {
+        Some(body) => start(body),
+        None => end(node).min(start(node) + 160),
+    };
+    let mut text: Vec<u16> = Vec::new();
+    let mut at = start(node);
+    for c in named(node) {
+        if start(c) >= stop {
+            break;
+        }
+        if !comment_types.contains(&c.kind()) {
+            continue;
+        }
+        text.extend_from_slice(src.slice(at, start(c)));
+        at = end(c);
+    }
+    text.extend_from_slice(src.slice(at, stop));
+    clip(&one_line(&String::from_utf16_lossy(&text)), 200)
 }
 
 /// A node's children, named or not, in order.

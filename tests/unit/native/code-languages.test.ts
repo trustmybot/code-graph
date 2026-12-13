@@ -462,7 +462,7 @@ describe("Perl through the Rust build", () => {
 });
 
 test("a language rust/extract does not port throws naming those it does", () => {
-  expect(() => extractFileNative("python", "x.py", "")).toThrow("no language module for python in rust/extract; it reads bash, perl, sql and dotenv, ini, json, toml, yaml");
+  expect(() => extractFileNative("python", "x.py", "")).toThrow("no language module for python in rust/extract; it reads bash, go, java, perl, sql and dotenv, ini, json, toml, yaml");
 });
 
 test("extractFile reads sql as extractSql does", () => {
