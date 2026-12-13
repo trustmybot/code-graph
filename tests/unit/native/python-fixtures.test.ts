@@ -4,7 +4,8 @@
 // parameter pytest fills with a fixture, which Pyrefly alone leaves unresolved, is answered by the
 // fixture pytest's lookup finds, at each step of its order (the class, the module, the conftest.py
 // of the folder and of each folder above, the plugins), typed by its annotation or by what it
-// returns or yields; a parameter pytest does not fill stays unresolved. Every answer comes from a
+// returns or yields; any other call the first run left unresolved in a body the second run checks
+// again takes the second run's answer; a parameter pytest does not fill stays unresolved. Every answer comes from a
 // real `pyrefly`: these tests fail, never skip, without one.
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { createRequire } from "node:module";
@@ -195,5 +196,31 @@ describe("a call on a fixture parameter resolves by the fixture pytest's lookup 
 
   test("a called fixture parameter resolves to the def the fixture returns", () => {
     expect(targets("tests/test_conftest.py", "maker")).toEqual(["tests/test_conftest.py:build@4"]);
+  });
+});
+
+describe("the second run's answers in the bodies it checks again", () => {
+  // Pyrefly names a module by the search path its settings give: with none, it would name shop/app.py `app`, which the overlay's import cannot find.
+  const HELD: Record<string, string> = {
+    "pyrefly.toml": 'search-path = ["."]\n',
+    "shop/__init__.py": "",
+    "shop/app.py": lines("class Client:", "    def get(self, path):", "        return path"),
+    "tests/conftest.py": lines("import pytest", "from shop.app import Client", "", "", "@pytest.fixture", "def client() -> Client:", "    return Client()"),
+    // A call on a value the typed parameter gives, in the body the second run checks again; and one in a def pytest does not fill.
+    "tests/test_held.py": lines("def test_held(client):", '    client.get("/")', "    held = client", '    held.get("/x")', "", "", "def helper(c):", "    held = c", '    held.get("/y")'),
+  };
+
+  test("any call the first run left unresolved in a body the second run checks again takes its answer; a body it does not check stays unresolved", () => {
+    ensureNativeAddon();
+    const input = toolInput(HELD);
+    const addon = createRequire(import.meta.url)(nativeAddonPath()) as PyreflyAddon;
+    const out = JSON.parse(addon.pyreflyAnswer(JSON.stringify(input), pyrefly())) as { answers: ToolAnswer[] } | { unavailable: string };
+    if ("unavailable" in out) throw new Error(out.unavailable);
+    const got = input.calls.flatMap((c, i) => {
+      if (c.path !== "tests/test_held.py" || c.name !== "get") return [];
+      const a = out.answers[i]!;
+      return "nodes" in a ? [a.nodes.map((n) => `${input.nodes[n]!.path}:${input.nodes[n]!.name}@${input.nodes[n]!.start}`).join(" ")] : ["state" in a ? a.state : "no call"];
+    });
+    expect(got).toEqual(["shop/app.py:get@2", "shop/app.py:get@2", "unresolved"]);
   });
 });

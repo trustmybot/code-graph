@@ -149,13 +149,14 @@ pub struct Use {
 }
 
 /// A def that requests fixtures: its start, the classes around it, its own fixture, its requested
-/// parameters and each one's uses.
+/// parameters and each one's uses, and its body's UTF-16 span.
 type Requesting = (
     usize,
     Vec<usize>,
     Option<FixtureId>,
     Vec<(String, usize)>,
     Vec<(String, Vec<Use>)>,
+    (u32, u32),
 );
 
 /// Runs Pyrefly on the files given and reads its report.
@@ -169,6 +170,8 @@ pub struct Request {
     /// The byte the parameter's name ends at, where the overlay writes its annotation.
     pub name_end: usize,
     pub uses: Vec<Use>,
+    /// The UTF-16 span of the requesting def's body, which the second run checks again.
+    pub body: (u32, u32),
     fixture: Option<FixtureId>,
 }
 
@@ -993,11 +996,12 @@ impl<'a> Fixtures<'a> {
                             .filter(|(n, _)| !rebinds(p, body, n))
                             .map(|(n, _)| (n.clone(), uses_of(p, body, n)))
                             .collect();
-                        found.push((def.start_byte(), classes.clone(), own, params, uses));
+                        let span = (p.to16[body.start_byte()], p.to16[body.end_byte()]);
+                        found.push((def.start_byte(), classes.clone(), own, params, uses, span));
                     }
                 }
             }
-            for (_, classes, own, params, mut uses) in found {
+            for (_, classes, own, params, mut uses, body) in found {
                 for (param, name_end) in params {
                     let Some(at) = uses.iter().position(|(n, _)| *n == param) else {
                         continue;
@@ -1009,6 +1013,7 @@ impl<'a> Fixtures<'a> {
                         param,
                         name_end,
                         uses,
+                        body,
                         fixture,
                     });
                 }
@@ -1581,6 +1586,8 @@ pub fn shifted(pos: u32, shifts: &[(u32, u32)]) -> u32 {
 /// Answers again the calls on and of fixture parameters that Pyrefly's first answers leave
 /// unresolved: a called fixture by the def it returns; a call on a typed parameter by Pyrefly's
 /// answer on the overlay (`again` runs Pyrefly on the files given), else by the class's method.
+/// Any other call the first answers leave unresolved in a body the overlay types a parameter of
+/// takes the second run's answer too, as a value the typed parameter gives is typed there.
 pub fn answer_fixtures(
     input: &ToolInput,
     report: &Report,
@@ -1603,6 +1610,8 @@ pub fn answer_fixtures(
     let requests = fixtures.requests();
     // Per file, the typed requests the overlay annotates; per call, the use and the class.
     let mut typed: HashMap<String, Vec<(usize, ClassRef)>> = HashMap::new();
+    // Per file, the bodies the overlay types a parameter of, which the second run checks again.
+    let mut rechecked: HashMap<&str, Vec<(u32, u32)>> = HashMap::new();
     let mut asked: Vec<(usize, bool, String, ClassRef)> = Vec::new();
     for r in &requests {
         let Some(fixture) = r.fixture else {
@@ -1653,6 +1662,7 @@ pub fn answer_fixtures(
             .entry(r.file.clone())
             .or_default()
             .push((r.name_end, class.clone()));
+        rechecked.entry(r.file.as_str()).or_default().push(r.body);
         for (i, u) in open {
             if !u.called {
                 asked.push((i, u.direct, u.name.clone(), class.clone()));
@@ -1696,9 +1706,23 @@ pub fn answer_fixtures(
     }
     let second = again(&files).ok();
     if let Some(second) = &second {
-        let calls: Vec<_> = asked
+        // Every other call the first run left unresolved in a body checked again.
+        let on_parameter: HashSet<usize> = asked.iter().map(|(i, ..)| *i).collect();
+        let others = input.calls.iter().enumerate().filter(|(i, c)| {
+            !on_parameter.contains(i)
+                && unresolved(&answers[*i])
+                && rechecked
+                    .get(c.path.as_str())
+                    .is_some_and(|spans| spans.iter().any(|(a, b)| *a <= c.pos && c.pos < *b))
+        });
+        let wanted: Vec<usize> = asked
             .iter()
-            .map(|(i, ..)| {
+            .map(|(i, ..)| *i)
+            .chain(others.map(|(i, _)| i))
+            .collect();
+        let calls: Vec<_> = wanted
+            .iter()
+            .map(|i| {
                 let mut c = input.calls[*i].clone();
                 if let Some(s) = shifts.get(&c.path) {
                     c.pos = shifted(c.pos, s);
@@ -1707,7 +1731,7 @@ pub fn answer_fixtures(
             })
             .collect();
         let again_answers = answer_calls(&input.nodes, &calls, &files, second);
-        for ((i, ..), a) in asked.iter().zip(again_answers) {
+        for (i, a) in wanted.iter().zip(again_answers) {
             if matches!(a, ToolAnswer::Resolved { .. } | ToolAnswer::External { .. }) {
                 answers[*i] = a;
             }
