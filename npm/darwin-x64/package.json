@@ -1,0 +1,26 @@
+{
+  "name": "@trustmybot/code-graph-darwin-x64",
+  "version": "0.1.0",
+  "description": "The code graph's native addon and `code-graph` binary for darwin-x64; installed by @trustmybot/code-graph.",
+  "license": "FSL-1.1-ALv2",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/trustmybot/code-graph.git"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "main": "code-graph.darwin-x64.node",
+  "files": [
+    "code-graph.darwin-x64.node",
+    "code-graph",
+    "typescript-process.js",
+    "*.wasm"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

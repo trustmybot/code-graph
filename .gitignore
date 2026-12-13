@@ -1,2 +1,10 @@
 node_modules/
 .code-graph/
+rust/target/
+# The Node-API addon scripts/build-native.ts builds from rust/.
+src/native/*.node
+
+# What `bun run build:package` assembles: the Node bundles and each platform package's built files.
+dist/
+npm/*/*
+!npm/*/package.json

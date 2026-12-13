@@ -5,9 +5,8 @@ import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { areasOf, globMatcher, TESTS_AREA } from "../../src/knowledge/areas.ts";
 import { type GraphView, indexProject, openView } from "../lib/workspace.ts";
-import { type Area, areaFilter, type AreaFilters, find, listAreas, lookupSymbol, removeArea, scope, symbolAreaFilter, UnknownAreaError, unplacedFiles, upsertArea } from "../../src/index.ts";
+import { type Area, areaFilter, areasOf, type AreaFilters, find, listAreas, lookupSymbol, removeArea, scope, symbolAreaFilter, TESTS_AREA, UnknownAreaError, unplacedFiles, upsertArea } from "../../src/index.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
 import { git } from "../lib/git.ts";
@@ -213,14 +212,5 @@ describe("areas", () => {
     await area({ name: "shop", purpose: "Everything under src.", include: ["src", "py", "go"] });
     expect(await onGraph((view) => unplacedFiles(view.db, view.layer, 10))).toEqual({ count: 2, files: [".gitignore", "README.md"] });
     expect(await onGraph((view) => unplacedFiles(view.db, view.layer, 0))).toEqual({ count: 2, files: [] });
-  });
-
-  test("a glob pattern: ** crosses folders, * stays in one, a folder holds its contents", () => {
-    expect(globMatcher("src/**/*.ts")("src/a/b/c.ts")).toBe(true);
-    expect(globMatcher("src/**/*.ts")("src/c.ts")).toBe(true);
-    expect(globMatcher("src/*.ts")("src/a/c.ts")).toBe(false);
-    expect(globMatcher("src/billing")("src/billing/x/y.ts")).toBe(true);
-    expect(globMatcher("src/billing")("src/billing-old/y.ts")).toBe(false);
-    expect(globMatcher("./src/billing/")("src/billing/y.ts")).toBe(true);
   });
 });

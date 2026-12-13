@@ -8,12 +8,11 @@ import type { Database } from "bun:sqlite";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer } from "../../../src/build.ts";
-import { openGraphDb } from "../../../src/database/db.ts";
-import { callCounts, lookupSymbol, type SymbolCard } from "../../../src/lookups.ts";
+import { callCounts } from "../helpers/lookups.ts";
 import { installPinnedTools } from "../../lib/pinned-tools.ts";
 import { git } from "../../lib/git.ts";
 import { commitFiles, RECORD_IGNORE } from "../../lib/project.ts";
+import { buildLayer, lookupSymbol, openGraphDb, type SymbolCard } from "../../../src/index.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);

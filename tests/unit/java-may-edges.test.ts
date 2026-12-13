@@ -8,15 +8,15 @@ import type { Database } from "bun:sqlite";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer } from "../../src/build.ts";
-import { openGraphDb } from "../../src/database/db.ts";
-import type { ToolCall, ToolNode } from "../../src/languages/contract.ts";
-import { type AdapterCall, answerCalls, OVERRIDE_RULE, runAdapter } from "../../src/languages/java/tool.ts";
 import { git } from "../lib/git.ts";
 import { jdkDescribe } from "../lib/jdk.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
+import { buildLayer, openGraphDb } from "../../src/index.ts";
 
 setDefaultTimeout(30_000);
+
+/** The rule a may edge to an override carries (rust/tools/src/java.rs). */
+const OVERRIDE_RULE = "override";
 
 let project: string;
 
@@ -203,49 +203,4 @@ jdkDescribe("Java may edges: dispatch to an override", () => {
     expect(hi.may?.split("|")).toHaveLength(1);
     expect(hi.may).toMatch(new RegExp(`^${geo("Mood.java")}:\\S*hi@5 ${OVERRIDE_RULE} 1$`));
   });
-
-  test("the adapter lists the overriders of a call as repo declarations, and no type that only inherits the method", () => {
-    const out = runAdapter({ files: new Map(Object.entries(FILES)) });
-    const step = out.calls.find((c) => c.file === geo("Base.java") && c.name === "step" && c.line === 10)!;
-    expect(step.answer.repo).toEqual({ file: geo("Base.java"), name: "step", start: 5, end: 5 });
-    expect((step.may ?? []).map((d) => d.file).sort()).toEqual([geo("Deep.java"), geo("Leaf.java"), geo("Mid.java")]);
-    // The anonymous Runnable's run() calls Use.total through the outer instance: no override of total exists.
-    const total = out.calls.find((c) => c.file === geo("Use.java") && c.name === "total")!;
-    expect(total.may).toBeUndefined();
-    const unresolved = out.calls.filter((c) => c.answer.unresolved !== undefined && c.may !== undefined);
-    expect(unresolved).toEqual([]);
-  });
-});
-
-// answerCalls maps the adapter's declarations to nodes; it needs no JDK.
-const FILE = "A.java";
-const nodes: ToolNode[] = [
-  { path: FILE, name: "area", start: 2, end: 2 },
-  { path: FILE, name: "area", start: 5, end: 5 },
-  { path: FILE, name: "area", start: 8, end: 8 },
-];
-const calls: ToolCall[] = [
-  { path: FILE, pos: 100, name: "area" },
-  { path: FILE, pos: 200, name: "read" },
-  { path: FILE, pos: 300, name: "area" },
-];
-const decl = (start: number) => ({ file: FILE, name: "area", start, end: start });
-
-test("answerCalls: may edges keep the call's state, drop a declaration with no node, repeat no node and never the must edge's", () => {
-  const javac: AdapterCall[] = [
-    // Resolved to line 2; the may list names line 2 again, line 5 twice, and a line no node covers.
-    { file: FILE, pos: 100, line: 10, name: "area", callee: "qualified", answer: { repo: decl(2) }, may: [decl(2), decl(5), decl(5), decl(40)] },
-    // External, with an override in the repo.
-    { file: FILE, pos: 200, line: 11, name: "read", callee: "qualified", answer: { external: "java.io.InputStream.read" }, may: [{ file: FILE, name: "area", start: 8, end: 8 }] },
-    // Unresolved: no may edges, whatever the list.
-    { file: FILE, pos: 300, line: 12, name: "area", callee: "qualified", answer: { unresolved: "why" }, may: [decl(5)] },
-  ];
-  const answers = answerCalls({ files: new Map(), configs: new Map(), read: () => undefined, nodes, calls }, { java: "21", errors: 0, firstErrors: [], calls: javac });
-  expect(answers).toEqual([{ nodes: [0], may: [{ rule: OVERRIDE_RULE, nodes: [1] }] }, { state: "external", may: [{ rule: OVERRIDE_RULE, nodes: [2] }] }, { state: "unresolved" }]);
-});
-
-test("answerCalls: a call whose overriders all have no node, or are its own target, has no may edges", () => {
-  const javac: AdapterCall[] = [{ file: FILE, pos: 100, line: 10, name: "area", callee: "qualified", answer: { repo: decl(2) }, may: [decl(2), decl(40)] }];
-  const answers = answerCalls({ files: new Map(), configs: new Map(), read: () => undefined, nodes, calls: [calls[0]!] }, { java: "21", errors: 0, firstErrors: [], calls: javac });
-  expect(answers).toEqual([{ nodes: [0] }]);
 });

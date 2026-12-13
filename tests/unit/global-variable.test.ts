@@ -14,12 +14,11 @@ import type { Database } from "bun:sqlite";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer } from "../../src/build.ts";
-import { openGraphDb } from "../../src/database/db.ts";
 import { checkLayer, commitTexts, compilerProgram } from "../benchmark/typescript_edges.ts";
 import { installPinnedTools } from "../lib/pinned-tools.ts";
 import { git } from "../lib/git.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
+import { buildLayer, openGraphDb } from "../../src/index.ts";
 
 setDefaultTimeout(30_000);
 

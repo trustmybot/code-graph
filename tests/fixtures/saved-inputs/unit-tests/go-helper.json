@@ -1,0 +1,4 @@
+[
+ "package shuttle\n\nfunc Weave(n int) int { return thread(n) + knot() }\n\nfunc thread(n int) int { return n }\n\nfunc Tangle() int { return thread(1, 2) }\n",
+ "package shuttle\n\nfunc knot() int { return 3 }\n"
+]

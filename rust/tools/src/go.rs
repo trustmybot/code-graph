@@ -1,0 +1,1020 @@
+//! Type-based resolution for Go: the twin of src/languages/go/tool.ts. Go's own type checker,
+//! go/types, makes the edges of the graph's calls. code-graph carries a small helper,
+//! src/languages/go/gotypes.go, that uses only Go's standard library; it is built once with the
+//! user's own `go` into `<state>/tools/gotypes/<key>/gotypes`, under the same key as the TypeScript
+//! half builds it, so a helper either half built is the other's too. `go list` lays the repo's
+//! packages out and go/types checks them. For each call the built-in parser found, the declaration
+//! go/types names is:
+//! - resolved, when it is in the repo and exactly one node of the graph: of its name, in its file,
+//!   the innermost whose lines hold the declaration's name;
+//! - external, when it is outside the repo: the standard library, a module on disk, or a
+//!   predeclared name;
+//! - resolved with no edge, when the callee is a local variable the helper proves holds one
+//!   function literal of the call's own function declaration;
+//! - unresolved, otherwise, with the reason the helper reads off the type checker's facts.
+//!
+//! A call of an interface method also gets a may edge, rule `override`, to the method of each repo
+//! type that implements the interface, and keeps its state. It runs no code of the repo and
+//! downloads nothing (GOPROXY=off).
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use std::process::Command;
+use std::sync::LazyLock;
+
+use crate::contract::{
+    Answered, BuiltHelper, BuiltWith, FoundCopy, LanguageTool, MayEdgeGroup, Opened, OpenedTool,
+    ProgramCopy, ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode, ToolSink, UnresolvedReason,
+};
+use crate::kit::{CopyPlaces, at_least, file_name, join, tools_folder, version_numbers};
+use crate::spawn::spawn_failure;
+
+/// The helper's source, the very file the TypeScript adapter builds.
+pub const GOTYPES: &str = include_str!("../../../src/languages/go/gotypes.go");
+
+/// The settings files of a Go module or workspace that the go command reads beside the code.
+pub const SETTINGS_FILES: [&str; 5] = [
+    "go.mod",
+    "go.sum",
+    "go.work",
+    "go.work.sum",
+    "vendor/modules.txt",
+];
+
+/// The environment the helper runs in: no module is downloaded, no other Go toolchain is fetched,
+/// no C compiler runs and no workspace takes over.
+pub const HELPER_ENV: [(&str, &str); 4] = [
+    ("GOPROXY", "off"),
+    ("GOTOOLCHAIN", "local"),
+    ("CGO_ENABLED", "0"),
+    ("GOWORK", "off"),
+];
+
+/// The rule a may edge to a method that implements a called interface method is made by.
+pub const OVERRIDE_RULE: &str = "override";
+
+/// What a declaration in the repo must be to be a node of the graph: no local, parameter or field.
+pub const NODE_DECLARATIONS: [&str; 6] =
+    ["func", "method", "interface method", "type", "var", "const"];
+
+/// The program type-based resolution for Go runs: the user's own `go`.
+pub const GO: &str = "go";
+
+/// The lowest Go code-graph supports: the helper calls go/ast's Unparen, which Go 1.22 added.
+pub const LOWEST_GO: &str = "1.22";
+
+/// The files that list the module versions a module or a workspace needs, with their checksums.
+const SUM_FILES: [&str; 2] = ["go.sum", "go.work.sum"];
+
+/// The helper's name: its folder in code-graph's tools folder, and its program's name there.
+pub const HELPER: &str = "gotypes";
+
+/// The go.mod the helper is built under, in a folder of its own.
+pub const BUILD_GO_MOD: &str = "module code-graph.invalid/gotypes\n\ngo 1.22\n";
+
+/// How the helper is built: with no build paths and no version control facts in it.
+pub const BUILD_FLAGS: [&str; 2] = ["-trimpath", "-buildvcs=false"];
+
+/// The environment the helper is built in, over the user's with every Go setting taken out.
+pub const BUILD_ENV: [(&str, &str); 6] = [
+    ("GOENV", "off"),
+    ("GOPROXY", "off"),
+    ("GOTOOLCHAIN", "local"),
+    ("GOWORK", "off"),
+    ("CGO_ENABLED", "0"),
+    ("GOFLAGS", ""),
+];
+
+/// The build's recipe, as the key reads it: its flags and environment, the TypeScript
+/// `JSON.stringify({ flags: BUILD_FLAGS, env: BUILD_ENV })`.
+pub fn build_recipe() -> String {
+    let env: serde_json::Map<String, serde_json::Value> = BUILD_ENV
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), serde_json::Value::from(*v)))
+        .collect();
+    serde_json::json!({ "flags": BUILD_FLAGS, "env": env }).to_string()
+}
+
+fn sha256_hex(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The digest of the helper's source code-graph carries.
+pub static HELPER_SOURCE: LazyLock<String> = LazyLock::new(|| sha256_hex(GOTYPES));
+
+/// What a built helper rests on: its source, the build's go.mod and recipe, the Go that builds it,
+/// exactly, and the machine's kind.
+pub struct HelperParts<'a> {
+    pub source: &'a str,
+    pub go_mod: &'a str,
+    pub recipe: &'a str,
+    pub go_version: &'a str,
+    pub host: &'a str,
+}
+
+/// The helper's key: a digest of all it rests on, as the TypeScript `helperKey` makes it.
+pub fn helper_key(parts: &HelperParts) -> String {
+    let all = [
+        parts.source,
+        parts.go_mod,
+        parts.recipe,
+        parts.go_version,
+        parts.host,
+    ];
+    sha256_hex(&serde_json::to_string(&all).expect("strings serialize"))
+}
+
+/// Whether a `go version` report is at or above the lowest Go code-graph supports: its first
+/// `go<digits>(.<digits>)*` at a word's start, after a leading `go version `.
+pub fn supported_go(report: &str) -> bool {
+    let report = report.strip_prefix("go version ").unwrap_or(report);
+    let word_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    for (at, _) in report.match_indices("go") {
+        if report[..at].chars().next_back().is_some_and(word_char) {
+            continue;
+        }
+        let bytes = &report.as_bytes()[at + 2..];
+        let mut end = 0;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end == 0 {
+            continue;
+        }
+        while end + 1 < bytes.len() && bytes[end] == b'.' && bytes[end + 1].is_ascii_digit() {
+            end += 1;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+        }
+        let version = &report[at + 2..at + 2 + end];
+        return at_least(&version_numbers(version), &version_numbers(LOWEST_GO));
+    }
+    false
+}
+
+/// A module path or version as the module cache writes it: each capital letter as `!` and the
+/// letter in lower case.
+fn case_encoded(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_ascii_uppercase() {
+            out.push('!');
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The module cache's folder for each module version the go.sum files list: `<module>@<version>`,
+/// case-encoded, sorted; a line for a module's go.mod alone names no folder.
+pub fn cache_folders<'a>(sums: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for text in sums {
+        for line in text.split('\n') {
+            let mut words = line.split_whitespace();
+            let (Some(module), Some(version)) = (words.next(), words.next()) else {
+                continue;
+            };
+            if version.ends_with("/go.mod") {
+                continue;
+            }
+            out.insert(format!(
+                "{}@{}",
+                case_encoded(module),
+                case_encoded(version)
+            ));
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Every folder that holds one of the files, and each folder above it, up to the root ("."), in
+/// the order the TypeScript `foldersOf` adds them.
+pub fn folders_of<'a>(files: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out = vec![".".to_string()];
+    for file in files {
+        let mut dir = dirname(file);
+        while dir != "." && !out.contains(&dir) {
+            out.push(dir.clone());
+            dir = dirname(&dir);
+        }
+    }
+    out
+}
+
+/// The folder of a relative POSIX path, as `path.posix.dirname`: "." for none.
+fn dirname(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        None => ".".to_string(),
+        Some(0) => "/".to_string(),
+        Some(at) => trimmed[..at].trim_end_matches('/').to_string(),
+    }
+}
+
+/// What `go env` reports of a `go`, run as the helper runs it, with the user's own settings.
+type GoEnv = HashMap<String, String>;
+
+/// The `go`'s environment as it reports it, or why it does not say.
+fn go_env(program: &str) -> Result<GoEnv, String> {
+    let output = Command::new(program)
+        .args(["env", "-json"])
+        .envs(HELPER_ENV)
+        .output()
+        .map_err(|error| spawn_failure(program, &error))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`go env` failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let values: HashMap<String, serde_json::Value> = serde_json::from_slice(&output.stdout)
+        .map_err(|_| "`go env -json` gave no settings".to_string())?;
+    Ok(values
+        .into_iter()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
+        .collect())
+}
+
+/// The helper the `go` builds and where it is kept in the tools folder, from what `go env` reports.
+fn helper_of(env: &GoEnv, state_dir: &str) -> BuiltHelper {
+    let get = |name: &str| env.get(name).cloned().unwrap_or_default();
+    let built_by = get("GOVERSION");
+    let host = format!("{}/{}", get("GOHOSTOS"), get("GOHOSTARCH"));
+    let recipe = build_recipe();
+    let key = helper_key(&HelperParts {
+        source: &HELPER_SOURCE,
+        go_mod: BUILD_GO_MOD,
+        recipe: &recipe,
+        go_version: &built_by,
+        host: &host,
+    });
+    let path = join(&[&tools_folder(state_dir), HELPER, &key, &file_name(HELPER)]);
+    let built = Path::new(&path).exists();
+    BuiltHelper {
+        name: HELPER.to_string(),
+        key,
+        source: HELPER_SOURCE.clone(),
+        built_by,
+        path,
+        built,
+    }
+}
+
+/// The helper the `go` builds, and whether it is built; None when the `go` does not say what it is.
+pub fn go_helper(program: &str, state_dir: &str) -> Option<BuiltHelper> {
+    go_env(program).ok().map(|env| helper_of(&env, state_dir))
+}
+
+/// A new, empty folder in `base` whose name starts with `prefix`, as Node's `mkdtemp`.
+pub(crate) fn new_folder(base: &Path, prefix: &str) -> Result<std::path::PathBuf, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0..100u32 {
+        let folder = base.join(format!(
+            "{prefix}{:06x}",
+            (stamp as u64 ^ (u64::from(std::process::id()) << 20)).wrapping_add(u64::from(attempt))
+                & 0xff_ffff
+        ));
+        match std::fs::create_dir(&folder) {
+            Ok(()) => return Ok(folder),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err(format!(
+        "no folder {prefix}* could be made in {}",
+        base.display()
+    ))
+}
+
+/// Builds the helper in `work` and moves it to `helper_path`.
+fn build_in(work: &Path, program: &str, env: &GoEnv, helper_path: &str) -> Result<(), String> {
+    let io = |error: std::io::Error| error.to_string();
+    std::fs::write(work.join(format!("{HELPER}.go")), GOTYPES).map_err(io)?;
+    std::fs::write(work.join("go.mod"), BUILD_GO_MOD).map_err(io)?;
+    // None of the user's Go settings; the user's build cache, and the `go`'s own root.
+    let user = std::env::vars_os()
+        .filter(|(name, _)| name.to_str().is_none_or(|name| !env.contains_key(name)));
+    let out = work.join(file_name(HELPER));
+    let get = |name: &str| env.get(name).cloned().unwrap_or_default();
+    let run = Command::new(program)
+        .arg("build")
+        .args(BUILD_FLAGS)
+        .arg("-o")
+        .arg(&out)
+        .arg(".")
+        .current_dir(work)
+        .env_clear()
+        .envs(user)
+        .envs(BUILD_ENV)
+        .env("GOCACHE", get("GOCACHE"))
+        .env("GOROOT", get("GOROOT"))
+        .output();
+    let failed = |why: String| format!("the Go helper could not be built: {why}");
+    match run {
+        Err(error) => {
+            return Err(failed(spawn_failure(program, &error)));
+        }
+        Ok(output) if !output.status.success() => {
+            return Err(failed(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
+        }
+        Ok(_) => {}
+    }
+    std::fs::rename(&out, helper_path).map_err(io)
+}
+
+/// The helper the `go` builds: built once, the first time it is asked for, in a folder of its own
+/// under a temporary name and moved into place; then each helper of another key is removed.
+pub fn built_helper(program: &str, state_dir: &str) -> Result<String, String> {
+    let env = go_env(program).map_err(|why| format!("the Go helper could not be built: {why}"))?;
+    let helper = helper_of(&env, state_dir);
+    if helper.built {
+        return Ok(helper.path);
+    }
+    let path = Path::new(&helper.path);
+    let folder = path.parent().expect("the helper sits in its key's folder");
+    std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    let work = new_folder(folder, ".build-")?;
+    let built = build_in(&work, program, &env, &helper.path);
+    let _ = std::fs::remove_dir_all(&work);
+    built?;
+    let all = folder
+        .parent()
+        .expect("the key's folder sits in the helper's folder");
+    if let Ok(entries) = std::fs::read_dir(all) {
+        for entry in entries.flatten() {
+            let other = entry.path();
+            if entry.file_name().to_string_lossy() != helper.key
+                && other.join(file_name(HELPER)).exists()
+            {
+                let _ = std::fs::remove_dir_all(other);
+            }
+        }
+    }
+    Ok(helper.path)
+}
+
+/// A declaration in a file of the repo, as the helper names it.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct HelperPlace {
+    pub file: String,
+    pub line: u32,
+    pub name: String,
+    pub what: String,
+}
+
+/// What go/types names for one call; see gotypes.go.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct HelperAnswer {
+    pub repo: Option<HelperPlace>,
+    pub external: Option<String>,
+    #[serde(default)]
+    pub own: bool,
+    pub unresolved: Option<String>,
+    pub reason: Option<UnresolvedReason>,
+}
+
+/// The helper's answer for one call; see gotypes.go.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct HelperCall {
+    pub file: String,
+    pub pos: u32,
+    #[serde(default)]
+    pub line: u32,
+    pub name: String,
+    #[serde(default)]
+    pub callee: String,
+    #[serde(default)]
+    pub kind: String,
+    pub answer: HelperAnswer,
+    /// For a call of an interface method: each repo method it may run by dispatch.
+    #[serde(default)]
+    pub may: Option<Vec<HelperPlace>>,
+}
+
+/// The helper's output; see gotypes.go. `cannot_check` names each package the type checker could
+/// not check at all, with why.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HelperOutput {
+    #[serde(default)]
+    pub go: String,
+    #[serde(default)]
+    pub errors: u64,
+    #[serde(default)]
+    pub cannot_check: Option<Vec<String>>,
+    #[serde(default)]
+    pub calls: Option<Vec<HelperCall>>,
+}
+
+/// Writes the repo's Go files and the settings files of every folder that holds them under
+/// `scratch`, runs the helper and reads its answer.
+fn run_in(
+    scratch: &Path,
+    files: &[(String, String)],
+    read: &dyn Fn(&str) -> Option<String>,
+    program: &str,
+    helper: &str,
+) -> Result<HelperOutput, String> {
+    let io = |error: std::io::Error| error.to_string();
+    let repo = scratch.join("repo");
+    let write = |rel: &str, text: &str| -> Result<(), String> {
+        let file = Path::new(&join(&[&repo.to_string_lossy(), rel])).to_path_buf();
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).map_err(io)?;
+        }
+        std::fs::write(&file, text).map_err(io)
+    };
+    for (rel, text) in files {
+        if rel.ends_with(".go") {
+            write(rel, text)?;
+        }
+    }
+    for dir in folders_of(files.iter().map(|(rel, _)| rel.as_str())) {
+        for name in SETTINGS_FILES {
+            let rel = if dir == "." {
+                name.to_string()
+            } else {
+                format!("{dir}/{name}")
+            };
+            if let Some(text) = read(&rel) {
+                write(&rel, &text)?;
+            }
+        }
+    }
+    let run = Command::new(helper)
+        .arg(program)
+        .arg(&repo)
+        .current_dir(scratch)
+        .envs(HELPER_ENV)
+        .output();
+    let output = match run {
+        Err(error) => {
+            return Err(format!(
+                "the Go helper failed: {}",
+                spawn_failure(helper, &error)
+            ));
+        }
+        Ok(output) => output,
+    };
+    if !output.status.success() {
+        return Err(format!(
+            "the Go helper failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let out: HelperOutput =
+        serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())?;
+    let cannot = out.cannot_check.as_deref().unwrap_or_default();
+    if !cannot.is_empty() {
+        return Err(format!("go/types could not check {}", cannot.join("; ")));
+    }
+    Ok(out)
+}
+
+/// Runs the helper on the repo's files, written to a scratch folder with the module settings files
+/// of every folder that holds Go code, and returns its answer. A package it could not check at all
+/// makes the whole answer no answer.
+pub fn run_helper(
+    files: &[(String, String)],
+    read: &dyn Fn(&str) -> Option<String>,
+    program: &str,
+    helper: &str,
+) -> Result<HelperOutput, String> {
+    let scratch = new_folder(&std::env::temp_dir(), "code-graph-gotypes-")?;
+    let answer = run_in(&scratch, files, read, program, helper);
+    let _ = std::fs::remove_dir_all(&scratch);
+    answer
+}
+
+/// A node of one file, by its index among all the input's nodes.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    index: usize,
+    name: &'a str,
+    start: u32,
+    end: u32,
+}
+
+fn unresolved(reason: Option<UnresolvedReason>, may: Vec<MayEdgeGroup>) -> ToolAnswer {
+    ToolAnswer::Unresolved { reason, may }
+}
+
+/// The answers for the graph's calls, one per call, in order.
+pub fn answer_calls(nodes: &[ToolNode], calls: &[ToolCall], out: &HelperOutput) -> Vec<ToolAnswer> {
+    let mut by_file: HashMap<&str, Vec<Place>> = HashMap::new();
+    for (index, node) in nodes.iter().enumerate() {
+        by_file.entry(node.path.as_str()).or_default().push(Place {
+            index,
+            name: &node.name,
+            start: node.start,
+            end: node.end,
+        });
+    }
+    // A later answer at one place stands, as a later `Map.set` does. A call whose callee is no
+    // name: the graph names it by its callee's text, the helper by none.
+    let mut by_place: HashMap<(&str, u32, &str), &HelperCall> = HashMap::new();
+    let mut nameless: HashMap<(&str, u32), &HelperCall> = HashMap::new();
+    for c in out.calls.iter().flatten() {
+        if c.name.is_empty() {
+            nameless.insert((c.file.as_str(), c.pos), c);
+        } else {
+            by_place.insert((c.file.as_str(), c.pos, c.name.as_str()), c);
+        }
+    }
+    // The declaration is the innermost node of its name, in its file, that holds its line; several
+    // alike: no proof picks one.
+    let innermost_of = |place: &HelperPlace| -> Vec<usize> {
+        let fit: Vec<&Place> = by_file
+            .get(place.file.as_str())
+            .map(|nodes| {
+                nodes
+                    .iter()
+                    .filter(|n| {
+                        n.name == place.name && n.start <= place.line && n.end >= place.line
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Some(size) = fit
+            .iter()
+            .map(|n| i64::from(n.end) - i64::from(n.start))
+            .min()
+        else {
+            return Vec::new();
+        };
+        fit.iter()
+            .filter(|n| i64::from(n.end) - i64::from(n.start) == size)
+            .map(|n| n.index)
+            .collect()
+    };
+    // The call's may edges: each implementing method that is one node, once, never the must edge's.
+    let may_of = |c: &HelperCall, must: Option<usize>| -> Vec<MayEdgeGroup> {
+        let mut nodes: Vec<usize> = Vec::new();
+        for place in c.may.iter().flatten() {
+            let found = innermost_of(place);
+            if found.len() == 1 && Some(found[0]) != must && !nodes.contains(&found[0]) {
+                nodes.push(found[0]);
+            }
+        }
+        if nodes.is_empty() {
+            return Vec::new();
+        }
+        vec![MayEdgeGroup {
+            rule: OVERRIDE_RULE.to_string(),
+            nodes,
+        }]
+    };
+    let answer_of = |c: &HelperCall| -> ToolAnswer {
+        let a = &c.answer;
+        if a.external.is_some() {
+            return ToolAnswer::External {
+                may: may_of(c, None),
+            };
+        }
+        if a.own {
+            return ToolAnswer::Own;
+        }
+        let Some(repo) = a
+            .repo
+            .as_ref()
+            .filter(|r| NODE_DECLARATIONS.contains(&r.what.as_str()))
+        else {
+            return unresolved(a.reason, may_of(c, None));
+        };
+        let innermost = innermost_of(repo);
+        if innermost.len() == 1 {
+            return ToolAnswer::Resolved {
+                nodes: vec![innermost[0]],
+                may: may_of(c, Some(innermost[0])),
+            };
+        }
+        // None: a declaration that is no node has no reason that is true of it.
+        let reason = (innermost.len() > 1).then_some(UnresolvedReason::Ambiguous);
+        unresolved(reason, may_of(c, None))
+    };
+    calls
+        .iter()
+        .map(|call| {
+            if let Some(c) = by_place.get(&(call.path.as_str(), call.pos, call.name.as_str())) {
+                return answer_of(c);
+            }
+            // A nameless call at its place gives its reason; any other has no declaration.
+            match nameless.get(&(call.path.as_str(), call.pos)) {
+                Some(at) => unresolved(at.answer.reason, Vec::new()),
+                None => unresolved(Some(UnresolvedReason::NoDeclaration), Vec::new()),
+            }
+        })
+        .collect()
+}
+
+/// The go.sum files of every folder that holds Go code, and of each folder above it.
+fn sums_of(files: &[(String, String)], read: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for dir in folders_of(files.iter().map(|(rel, _)| rel.as_str())) {
+        for name in SUM_FILES {
+            let rel = if dir == "." {
+                name.to_string()
+            } else {
+                format!("{dir}/{name}")
+            };
+            if let Some(text) = read(&rel) {
+                out.push(text);
+            }
+        }
+    }
+    out
+}
+
+/// Where the go command keeps the module cache, as `go env` reports it; None when it does not say.
+fn module_cache(program: &str) -> Option<String> {
+    let output = Command::new(program)
+        .args(["env", "GOMODCACHE"])
+        .envs(HELPER_ENV)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (output.status.success() && !text.is_empty()).then_some(text)
+}
+
+/// The `go env` settings that select which files and packages the helper loads (the TypeScript
+/// RECORDED_GO_SETTINGS says why each).
+pub const RECORDED_GO_SETTINGS: [&str; 20] = [
+    "CGO_ENABLED",
+    "GO111MODULE",
+    "GO386",
+    "GOAMD64",
+    "GOARCH",
+    "GOARM",
+    "GOARM64",
+    "GOEXPERIMENT",
+    "GOFIPS140",
+    "GOFLAGS",
+    "GOMIPS",
+    "GOMIPS64",
+    "GOOS",
+    "GOPATH",
+    "GOPPC64",
+    "GORISCV64",
+    "GOROOT",
+    "GOTOOLCHAIN",
+    "GOWASM",
+    "GOWORK",
+];
+
+/// One line per recorded setting `go env` reports, `go env <NAME>: <value>`, sorted by name.
+pub fn go_settings(env: &HashMap<String, String>) -> Vec<String> {
+    let mut names = RECORDED_GO_SETTINGS.to_vec();
+    names.sort_unstable();
+    names
+        .into_iter()
+        .filter_map(|name| env.get(name).map(|value| format!("go env {name}: {value}")))
+        .collect()
+}
+
+/// Go's type checker, the type-based tool for Go.
+pub struct GoTypeChecker {
+    copy: ToolCopy,
+}
+
+/// The type checker opened with the `go` the find order found and the helper it built.
+struct OpenedGo {
+    program: String,
+    helper: String,
+}
+
+impl OpenedTool for OpenedGo {
+    fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
+        sink.read_from(&cache_folders(
+            sums_of(&input.files, input.read).iter().map(String::as_str),
+        ));
+        let out = run_helper(&input.files, input.read, &self.program, &self.helper)?;
+        Ok(Answered::Answers(answer_calls(
+            &input.nodes,
+            &input.calls,
+            &out,
+        )))
+    }
+}
+
+impl LanguageTool for GoTypeChecker {
+    fn name(&self) -> &str {
+        "Go's type checker (go/types)"
+    }
+
+    fn copy(&self) -> &ToolCopy {
+        &self.copy
+    }
+
+    /// The first index of a Go repo builds the helper; a failed build means name-based resolution.
+    fn open(&self, _repo_dir: &Path, found: &FoundCopy, places: &CopyPlaces) -> Opened {
+        match built_helper(&found.path, &places.state_dir) {
+            Ok(helper) => Opened::Tool(Box::new(OpenedGo {
+                program: found.path.clone(),
+                helper,
+            })),
+            Err(why) => Opened::Unavailable(why),
+        }
+    }
+
+    /// The module cache: of each module version go.sum lists, whether the cache holds it; then the
+    /// Go settings that select what is loaded.
+    fn built_with(
+        &self,
+        _repo_dir: &Path,
+        places: &[String],
+        found: &FoundCopy,
+        _copy_places: &CopyPlaces,
+    ) -> BuiltWith {
+        let program = &found.path;
+        let cache = module_cache(program);
+        let mut lines = vec![format!(
+            "module cache: {}",
+            cache.as_deref().unwrap_or("none")
+        )];
+        for place in places {
+            let held = cache.as_ref().is_some_and(|cache| {
+                let mut parts = vec![cache.as_str()];
+                parts.extend(place.split('/'));
+                Path::new(&join(&parts)).exists()
+            });
+            lines.push(format!(
+                "{place}: {}",
+                if held { "held" } else { "not held" }
+            ));
+        }
+        match go_env(program) {
+            Ok(env) => lines.extend(go_settings(&env)),
+            Err(_) => lines.push("go env: none".to_string()),
+        }
+        BuiltWith {
+            packages: lines.join("\n"),
+        }
+    }
+
+    fn helper(&self, found: &FoundCopy, state_dir: &str) -> Option<BuiltHelper> {
+        go_helper(&found.path, state_dir)
+    }
+}
+
+/// Go's type checker: the user's own `go`, never a copy of code-graph's.
+pub static GO_TYPE_CHECKER: LazyLock<GoTypeChecker> = LazyLock::new(|| GoTypeChecker {
+    copy: ToolCopy::Program(ProgramCopy {
+        program: GO.to_string(),
+        what: "the `go` command".to_string(),
+        version_args: vec!["version".to_string()],
+        env: HELPER_ENV
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect(),
+        report: Box::new(|output| output.stdout.trim().to_string()),
+        lowest: format!("Go {LOWEST_GO}"),
+        supported: Box::new(supported_go),
+        user_places: None,
+        program_installs: false,
+        release: None,
+    }),
+});
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supported_gos_start_at_1_22() {
+        assert!(supported_go("go version go1.22.0 darwin/arm64"));
+        assert!(supported_go("go version go1.27.5 linux/amd64"));
+        assert!(supported_go("go version devel go1.23-abc linux/amd64"));
+        assert!(!supported_go("go version go1.21.9 linux/amd64"));
+        assert!(!supported_go("nothing"));
+        assert!(!supported_go("ergo1.30"));
+    }
+
+    #[test]
+    fn the_key_digests_every_part_and_the_recipe_is_the_typescript_json() {
+        assert_eq!(
+            build_recipe(),
+            r#"{"flags":["-trimpath","-buildvcs=false"],"env":{"GOENV":"off","GOPROXY":"off","GOTOOLCHAIN":"local","GOWORK":"off","CGO_ENABLED":"0","GOFLAGS":""}}"#
+        );
+        let parts = |go_version| HelperParts {
+            source: "s",
+            go_mod: "m",
+            recipe: "r",
+            go_version,
+            host: "darwin/arm64",
+        };
+        assert_eq!(
+            helper_key(&parts("go1.22")),
+            sha256_hex(r#"["s","m","r","go1.22","darwin/arm64"]"#)
+        );
+        assert_ne!(helper_key(&parts("go1.22")), helper_key(&parts("go1.23")));
+    }
+
+    #[test]
+    fn cache_folders_are_case_encoded_and_skip_go_mod_lines() {
+        let sums = [
+            "github.com/BurntSushi/toml v1.2.0 h1:x=\ngithub.com/BurntSushi/toml v1.2.0/go.mod h1:y=\n\n",
+            "a.test/b v0.1.0 h1:z=\n",
+        ];
+        assert_eq!(
+            cache_folders(sums),
+            ["a.test/b@v0.1.0", "github.com/!burnt!sushi/toml@v1.2.0"]
+        );
+    }
+
+    #[test]
+    fn folders_of_lists_each_folder_up_to_the_root() {
+        assert_eq!(
+            folders_of(["a/b/c.go", "a/d.go", "e.go"]),
+            [".", "a/b", "a"]
+        );
+    }
+
+    fn node(path: &str, name: &str, start: u32, end: u32) -> ToolNode {
+        ToolNode {
+            path: path.into(),
+            name: name.into(),
+            start,
+            end,
+        }
+    }
+
+    fn place(file: &str, line: u32, name: &str, what: &str) -> HelperPlace {
+        HelperPlace {
+            file: file.into(),
+            line,
+            name: name.into(),
+            what: what.into(),
+        }
+    }
+
+    fn call(
+        pos: u32,
+        name: &str,
+        answer: HelperAnswer,
+        may: Option<Vec<HelperPlace>>,
+    ) -> HelperCall {
+        HelperCall {
+            file: "m.go".into(),
+            pos,
+            line: 1,
+            name: name.into(),
+            callee: "name".into(),
+            kind: "call".into(),
+            answer,
+            may,
+        }
+    }
+
+    fn tool_call(pos: u32, name: &str) -> ToolCall {
+        ToolCall {
+            path: "m.go".into(),
+            pos,
+            name: name.into(),
+            in_macro: false,
+        }
+    }
+
+    #[test]
+    fn calls_map_to_innermost_nodes_with_reasons_and_may_edges() {
+        let nodes = vec![
+            node("a.go", "Fruit", 6, 8),
+            node("a.go", "Ripen", 7, 7),
+            node("a.go", "Ripen", 12, 12),
+            node("b.go", "Twin", 1, 3),
+            node("b.go", "Twin", 1, 3),
+        ];
+        let calls = vec![
+            tool_call(10, "Ripen"),
+            tool_call(20, "ToUpper"),
+            tool_call(30, "pluck"),
+            tool_call(40, "f"),
+            tool_call(50, "Twin"),
+            tool_call(60, "gone"),
+            tool_call(70, "(x)"),
+        ];
+        let out = HelperOutput {
+            go: "go1.27".into(),
+            errors: 0,
+            cannot_check: Some(vec![]),
+            calls: Some(vec![
+                call(
+                    10,
+                    "Ripen",
+                    HelperAnswer {
+                        repo: Some(place("a.go", 7, "Ripen", "interface method")),
+                        ..Default::default()
+                    },
+                    Some(vec![
+                        place("a.go", 12, "Ripen", "method"),
+                        place("a.go", 7, "Ripen", "method"),
+                    ]),
+                ),
+                call(
+                    20,
+                    "ToUpper",
+                    HelperAnswer {
+                        external: Some("strings.ToUpper".into()),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                call(
+                    30,
+                    "pluck",
+                    HelperAnswer {
+                        own: true,
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                call(
+                    40,
+                    "f",
+                    HelperAnswer {
+                        repo: Some(place("a.go", 18, "f", "local")),
+                        reason: Some(UnresolvedReason::Indirect),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                call(
+                    50,
+                    "Twin",
+                    HelperAnswer {
+                        repo: Some(place("b.go", 2, "Twin", "func")),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                call(
+                    70,
+                    "",
+                    HelperAnswer {
+                        unresolved: Some("the callee is no name".into()),
+                        reason: Some(UnresolvedReason::Indirect),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+            ]),
+        };
+        let json: Vec<String> = answer_calls(&nodes, &calls, &out)
+            .iter()
+            .map(|a| serde_json::to_string(a).unwrap())
+            .collect();
+        assert_eq!(
+            json,
+            [
+                r#"{"nodes":[1],"may":[{"rule":"override","nodes":[2]}]}"#,
+                r#"{"state":"external"}"#,
+                r#"{"call":"own"}"#,
+                r#"{"state":"unresolved","reason":"indirect"}"#,
+                r#"{"state":"unresolved","reason":"ambiguous"}"#,
+                r#"{"state":"unresolved","reason":"no-declaration"}"#,
+                r#"{"state":"unresolved","reason":"indirect"}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn go_is_the_users_never_installed() {
+        let ToolCopy::Program(copy) = GO_TYPE_CHECKER.copy() else {
+            panic!("go is a program");
+        };
+        assert_eq!(copy.program, "go");
+        assert!(!copy.program_installs);
+        assert_eq!(GO_TYPE_CHECKER.name(), "Go's type checker (go/types)");
+    }
+
+    #[test]
+    fn no_go_found_opens_unavailable() {
+        let found = FoundCopy {
+            whose: "user".into(),
+            path: "/nowhere/go".into(),
+            version: String::new(),
+            note: None,
+        };
+        let Opened::Unavailable(why) =
+            GO_TYPE_CHECKER.open(Path::new("."), &found, &CopyPlaces::default())
+        else {
+            panic!("no go opens nothing");
+        };
+        assert_eq!(
+            why,
+            "the Go helper could not be built: ENOENT: no such file or directory, posix_spawn '/nowhere/go'"
+        );
+    }
+}

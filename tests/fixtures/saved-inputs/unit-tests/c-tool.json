@@ -1,0 +1,11 @@
+{
+ "orchard/tree.h": "#ifndef ORCHARD_TREE_H\n#define ORCHARD_TREE_H\nint ripen(int days);\nint wither(void);\nstruct crate {\n  int (*sort)(int);\n};\n#endif\n",
+ "orchard/tree.c": "#include \"tree.h\"\n\nint ripen(int days) {\n  return days * 2;\n}\n",
+ "orchard/grove.c": "#include <string.h>\n#include \"tree.h\"\n\n#define TWICE(e) ((e) + (e))\n#define LABEL(e) #e\n\nint harvest(struct crate *c) {\n  int a = ripen(3);\n  int b = (int)strlen(\"plum\");\n  int d = c->sort(a);\n  int e = TWICE(ripen(1));\n  const char *f = LABEL(ripen(2));\n  int g = wither();\n  int h = ripen(no_such_day);\n  return a + b + d + e + g + h + (f != 0);\n}\n",
+ "orchard/frost.c": "#include \"tree.h\"\n\nint thaw(void) {\n  return ripen(4);\n}\n",
+ "orchard/scale.c": "static int weigh(int n) { return n; }\nstatic double weigh(double n) { return n / 2; }\n\ndouble balance(void) {\n  return weigh(2.5);\n}\n",
+ "yard/shapes.h": "#pragma once\nnamespace yard {\nclass Plot {\n public:\n  virtual ~Plot() = default;\n  virtual double acres() const = 0;\n};\n\nclass Field : public Plot {\n public:\n  explicit Field(double side);\n  double acres() const override;\n\n private:\n  double side_;\n};\n}  // namespace yard\n",
+ "yard/shapes.cc": "#include \"shapes.h\"\n\nnamespace yard {\nField::Field(double side) : side_(side) {}\n\ndouble Field::acres() const { return side_ * side_; }\n}  // namespace yard\n",
+ "yard/survey.cc": "#include <cstdlib>\n#include \"shapes.h\"\n#include \"sizes.h\"\ndouble measure(const yard::Plot& p) {\n  return p.acres();\n}\n\ndouble survey() {\n  yard::Field* f = new yard::Field(3);\n  double a = f->acres();\n  double b = measure(*f);\n  int c = std::abs(-2);\n  delete f;\n  return a + b + c;\n}\n",
+ "yard/sizes.h": "static inline int span(int n) { return n; }\nstatic inline double span(double n) { return n * 2; }\nstatic inline double stretch(void) { return span(1.5); }\n"
+}

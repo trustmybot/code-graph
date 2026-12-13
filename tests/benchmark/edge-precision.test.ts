@@ -8,10 +8,8 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { BASE_LAYER } from "../../src/database/db.ts";
-import { resolveCommit } from "../../src/git-source.ts";
+import { BASE_LAYER, resolveCommit } from "../../src/index.ts";
 import { checkLayer, commitTexts, compilerProgram } from "./typescript_edges.ts";
-import { NAME_BASED } from "../../src/database/strategies.ts";
 import { withGraph } from "./graph.ts";
 import { edgePrecision } from "./typescript.ts";
 
@@ -61,7 +59,7 @@ function rateEdges(db: Database): Row[] {
 describe("edge precision judges every edge, in the same file too, by position", () => {
   test("each same-file edge that names the compiler's declaration for its call is right", async () => {
     const program = compilerProgram(repo, commit);
-    const got = await withGraph(repo, commit, { strategy: NAME_BASED }, (db) => edgePrecision(db, program.lookup));
+    const got = await withGraph(repo, commit, { strategy: "name-based" }, (db) => edgePrecision(db, program.lookup));
     // `rate()` in inner, `rate()` in price, and `inner()`: three calls, each to a function of the file.
     expect(got.wrong).toEqual([]);
     expect({ edges: got.edges, right: got.right }).toEqual({ edges: 3, right: 3 });
@@ -69,7 +67,7 @@ describe("edge precision judges every edge, in the same file too, by position", 
 
   test("a same-file edge to another declaration than the compiler's, for the call at its position, is wrong", async () => {
     const program = compilerProgram(repo, commit);
-    const got = await withGraph(repo, commit, { strategy: NAME_BASED }, (db) => {
+    const got = await withGraph(repo, commit, { strategy: "name-based" }, (db) => {
       const [nested, outer] = rateEdges(db);
       expect([nested?.start, outer?.start]).toEqual([4, 1]);
       // Swap the targets of the two `rate` calls on line 4. Both names are on the line, so only
@@ -111,7 +109,7 @@ describe("a call put outside the repo is checked at its position", () => {
   test("a call into the repo marked external is named, though another call of its name on the line is external", async () => {
     const program = compilerProgram(maxRepo, maxCommit);
     const texts = commitTexts(maxRepo, maxCommit);
-    const got = await withGraph(maxRepo, maxCommit, { strategy: NAME_BASED }, (db) => {
+    const got = await withGraph(maxRepo, maxCommit, { strategy: "name-based" }, (db) => {
       const states = db
         .query("SELECT call_state AS state FROM edges WHERE layer = ? AND dst_name = 'max' AND line = 2 AND call_state IS NOT NULL ORDER BY pos")
         .all(BASE_LAYER) as { state: string }[];

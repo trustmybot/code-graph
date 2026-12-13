@@ -1,0 +1,529 @@
+//! Where X lives: the twin of `find` in src/lookups.ts, its helpers ported beside it with the same
+//! SQL and order.
+use crate::areas::{self, Area, AreaFilter};
+use crate::js_text::js_trim;
+use crate::words::query_words;
+use rusqlite::{Connection, params};
+use std::collections::HashSet;
+
+/// The most hits a search returns: `FIND_MAX` in src/lookups.ts.
+pub const FIND_MAX: i64 = 50;
+/// Below this many hits for all the words, a search takes any of them: `MIN_AND_HITS`.
+const MIN_AND_HITS: usize = 3;
+/// The constant of reciprocal rank fusion: `RRF_K`.
+const RRF_K: f64 = 60.0;
+
+/// `NODE_LABELS.file` and `NODE_LABELS.setting` in src/languages/contract.ts.
+pub const FILE_KIND: &str = "file";
+pub const SETTING_KIND: &str = "setting";
+
+/// A symbol's columns as a search reads them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SymbolHit {
+    pub name: String,
+    pub qualified_name: String,
+    pub kind: String,
+    pub path: String,
+    pub line: Option<i64>,
+    pub signature: String,
+    pub doc: String,
+}
+
+/// A hit of `find`, before its areas: `Hit` in src/lookups.ts.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Hit {
+    Symbol(SymbolHit),
+    File {
+        path: String,
+        summary: String,
+        lane: String,
+    },
+    Dir {
+        path: String,
+        summary: String,
+    },
+}
+
+/// A hit as `find` answers it: a symbol with its areas and lane, a file with its areas, a directory bare.
+#[derive(Debug, PartialEq)]
+pub enum Found {
+    Symbol {
+        hit: SymbolHit,
+        areas: Vec<String>,
+        lane: &'static str,
+    },
+    File {
+        path: String,
+        summary: String,
+        lane: String,
+        areas: Vec<String>,
+    },
+    Dir {
+        path: String,
+        summary: String,
+    },
+}
+
+impl Hit {
+    /// `hitKey`: a symbol by its file and qualified name, a file or a directory by its path.
+    fn key(&self) -> String {
+        match self {
+            Hit::Symbol(symbol) => format!("s:{}#{}", symbol.path, symbol.qualified_name),
+            Hit::File { path, .. } => format!("file:{path}"),
+            Hit::Dir { path, .. } => format!("dir:{path}"),
+        }
+    }
+
+    fn is_setting(&self) -> bool {
+        matches!(self, Hit::Symbol(symbol) if symbol.kind == SETTING_KIND)
+    }
+}
+
+const SYMBOL_COLUMNS: &str =
+    "s.name, s.qualified_name, s.kind, s.path, s.start_line, s.signature, s.doc";
+
+fn symbol_hit(row: &rusqlite::Row) -> rusqlite::Result<SymbolHit> {
+    Ok(SymbolHit {
+        name: row.get(0)?,
+        qualified_name: row.get(1)?,
+        kind: row.get(2)?,
+        path: row.get(3)?,
+        line: row.get(4)?,
+        signature: row.get(5)?,
+        doc: row.get(6)?,
+    })
+}
+
+/// A symbol's row as the lookups read it: `SymbolRow` in src/lookups.ts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SymbolRow {
+    pub id: i64,
+    pub path: String,
+    pub kind: String,
+    pub qualified_name: String,
+    pub name: String,
+    pub signature: String,
+    pub doc: String,
+    pub start_line: Option<i64>,
+    pub end_line: Option<i64>,
+    pub exported: i64,
+}
+
+/// The columns of a `SymbolRow`, of the symbol aliased `s`: `SYMBOL_COLUMNS` in src/lookups.ts.
+pub const SYMBOL_ROW_COLUMNS: &str = "s.id, s.path, s.kind, s.qualified_name, s.name, s.signature, s.doc, s.start_line, s.end_line, s.exported";
+
+/// A `SymbolRow` from a row read with `SYMBOL_ROW_COLUMNS` first.
+pub fn symbol_row(row: &rusqlite::Row) -> rusqlite::Result<SymbolRow> {
+    Ok(SymbolRow {
+        id: row.get(0)?,
+        path: row.get(1)?,
+        kind: row.get(2)?,
+        qualified_name: row.get(3)?,
+        name: row.get(4)?,
+        signature: row.get(5)?,
+        doc: row.get(6)?,
+        start_line: row.get(7)?,
+        end_line: row.get(8)?,
+        exported: row.get(9)?,
+    })
+}
+
+/// `symbolsNamed` with no path: symbols by qualified or short name, case ignored, files and unnamed
+/// functions left out; settings last.
+pub fn symbol_rows_named(
+    db: &Connection,
+    layer: &str,
+    name: &str,
+) -> rusqlite::Result<Vec<SymbolRow>> {
+    let sql = format!(
+        "SELECT {SYMBOL_ROW_COLUMNS} FROM symbols s WHERE s.layer = ? AND s.kind <> '{FILE_KIND}' AND s.unnamed = 0
+           AND (s.qualified_name = ? COLLATE NOCASE OR s.name = ? COLLATE NOCASE)
+         ORDER BY s.kind = '{SETTING_KIND}', s.qualified_name = ? DESC, s.name = ? DESC, s.exported DESC, s.path"
+    );
+    db.prepare(&sql)?
+        .query_map(params![layer, name, name, name, name], symbol_row)?
+        .collect()
+}
+
+/// `symbolsNamed` as a search's hits.
+fn symbols_named(db: &Connection, layer: &str, name: &str) -> rusqlite::Result<Vec<SymbolHit>> {
+    Ok(symbol_rows_named(db, layer, name)?
+        .into_iter()
+        .map(|row| SymbolHit {
+            name: row.name,
+            qualified_name: row.qualified_name,
+            kind: row.kind,
+            path: row.path,
+            line: row.start_line,
+            signature: row.signature,
+            doc: row.doc,
+        })
+        .collect())
+}
+
+/// `likeEscaped`: `\`, `%` and `_` escaped for a LIKE pattern with ESCAPE '\'.
+fn like_escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Which table `rowsEndingWith` reads.
+#[derive(Clone, Copy)]
+enum PathTable {
+    Files,
+    Dirs,
+}
+
+/// Whether a row stays in a search narrowed to areas.
+type KeptRow<'a> = &'a dyn Fn(&Hit) -> rusqlite::Result<bool>;
+
+/// `rowsEndingWith`: the first `max` rows by path whose path equals `end` or ends with it after a
+/// folder boundary, case ignored. With `kept`, the first `max` such rows it keeps, read unlimited.
+fn rows_ending_with(
+    db: &Connection,
+    layer: &str,
+    table: PathTable,
+    end: &str,
+    max: i64,
+    kept: Option<KeptRow>,
+) -> rusqlite::Result<Vec<Hit>> {
+    if end.is_empty() || end == "." {
+        return Ok(Vec::new());
+    }
+    let wanted = end.to_lowercase();
+    let boundary_end = format!("/{wanted}");
+    // LIKE ignores case for ASCII only, so the boundary and the case are checked here too.
+    let ends_at_boundary = |path: &str| {
+        let lower = path.to_lowercase();
+        lower == wanted || lower.ends_with(&boundary_end)
+    };
+    let (columns, name) = match table {
+        PathTable::Files => ("path, summary, lane", "files"),
+        PathTable::Dirs => ("path, summary", "dirs"),
+    };
+    let sql = format!(
+        "SELECT {columns} FROM {name} WHERE layer = ? AND (path = ? COLLATE NOCASE OR path LIKE ? ESCAPE '\\') ORDER BY path LIMIT ?"
+    );
+    let pattern = format!("%/{}", like_escaped(end));
+    let mut statement = db.prepare(&sql)?;
+    // A filter may drop any number of rows, so the rows are read in order, unlimited (-1), until `max` pass it.
+    let read_max = if kept.is_some() { -1 } else { max };
+    let rows = statement.query_map(params![layer, end, pattern, read_max], |row| {
+        let path: String = row.get(0)?;
+        let summary: String = row.get(1)?;
+        Ok(match table {
+            PathTable::Files => Hit::File {
+                path,
+                summary,
+                lane: row.get(2)?,
+            },
+            PathTable::Dirs => Hit::Dir { path, summary },
+        })
+    })?;
+    let mut hits = Vec::new();
+    for hit in rows {
+        let hit = hit?;
+        let (Hit::File { path, .. } | Hit::Dir { path, .. }) = &hit else {
+            unreachable!("a path row is a file or a directory");
+        };
+        if !ends_at_boundary(path) {
+            continue;
+        }
+        let Some(kept) = kept else {
+            hits.push(hit);
+            continue;
+        };
+        if !kept(&hit)? {
+            continue;
+        }
+        hits.push(hit);
+        if i64::try_from(hits.len()).unwrap_or(i64::MAX) >= max {
+            break;
+        }
+    }
+    Ok(hits)
+}
+
+/// `ftsQuery`: each word as a prefix, joined by `joiner`.
+fn fts_query(words: &[String], joiner: &str) -> String {
+    words
+        .iter()
+        .map(|word| format!("\"{word}\"*"))
+        .collect::<Vec<_>>()
+        .join(&format!(" {joiner} "))
+}
+
+/// `ftsHits`: the full-text hits of symbols, files and directories, each ranked by its own bm25, the
+/// three lists merged by reciprocal rank fusion.
+fn fts_hits(
+    db: &Connection,
+    layer: &str,
+    words: &[String],
+    joiner: &str,
+    limit: i64,
+) -> rusqlite::Result<Vec<Hit>> {
+    let matching = fts_query(words, joiner);
+    let symbol_sql = format!(
+        "SELECT {SYMBOL_COLUMNS}, bm25(symbols_fts, 0, 0, 1, 1, 0) AS rank FROM symbols_fts JOIN symbols s ON s.id = symbols_fts.symbol_id
+         WHERE symbols_fts MATCH ? AND symbols_fts.layer = ? ORDER BY rank, bm25(symbols_fts) LIMIT ?"
+    );
+    let symbols: Vec<Hit> = db
+        .prepare(&symbol_sql)?
+        .query_map(params![matching, layer, limit], symbol_hit)?
+        .filter(|row| !matches!(row, Ok(symbol) if symbol.kind == FILE_KIND))
+        .map(|row| row.map(Hit::Symbol))
+        .collect::<rusqlite::Result<_>>()?;
+    let files: Vec<Hit> = db
+        .prepare(
+            "SELECT f.path, f.summary, f.lane, bm25(files_fts) AS rank FROM files_fts JOIN files f ON f.layer = files_fts.layer AND f.path = files_fts.path
+             WHERE files_fts MATCH ? AND files_fts.layer = ? ORDER BY rank LIMIT ?",
+        )?
+        .query_map(params![matching, layer, limit], |row| {
+            Ok(Hit::File {
+                path: row.get(0)?,
+                summary: row.get(1)?,
+                lane: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let dirs: Vec<Hit> = db
+        .prepare(
+            "SELECT d.path, d.summary, bm25(dirs_fts) AS rank FROM dirs_fts JOIN dirs d ON d.layer = dirs_fts.layer AND d.path = dirs_fts.path
+             WHERE dirs_fts MATCH ? AND dirs_fts.layer = ? ORDER BY rank LIMIT ?",
+        )?
+        .query_map(params![matching, layer, limit], |row| {
+            Ok(Hit::Dir {
+                path: row.get(0)?,
+                summary: row.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(fuse_ranks(vec![symbols, files, dirs]))
+}
+
+/// `fuseRanks`: each list ranked best first, merged by reciprocal rank fusion; the sort is stable,
+/// so a tie keeps the lists' order. Only each hit's rank in its list counts, never its bm25 score.
+fn fuse_ranks(lists: Vec<Vec<Hit>>) -> Vec<Hit> {
+    let mut scored: Vec<(f64, Hit)> = lists
+        .into_iter()
+        .flat_map(|list| {
+            list.into_iter()
+                .enumerate()
+                .map(|(i, hit)| (1.0 / (RRF_K + i as f64 + 1.0), hit))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.into_iter().map(|(_, hit)| hit).collect()
+}
+
+/// `settingsAfterCode`: each settings key moved after every other symbol hit, files and directories
+/// kept in place, each group in its order.
+fn settings_after_code(hits: Vec<Hit>) -> Vec<Hit> {
+    let (settings, code): (Vec<&Hit>, Vec<&Hit>) = hits
+        .iter()
+        .filter(|hit| matches!(hit, Hit::Symbol(_)))
+        .partition(|hit| hit.is_setting());
+    let mut reordered = code.into_iter().chain(settings).cloned();
+    hits.iter()
+        .map(|hit| match hit {
+            Hit::Symbol(_) => reordered
+                .next()
+                .expect("as many symbols reordered as there are"),
+            other => other.clone(),
+        })
+        .collect()
+}
+
+/// The number of hits a search returns for `k`: `Math.min(Math.max(k, 1), FIND_MAX)`.
+pub fn clamped_limit(k: i64) -> i64 {
+    k.clamp(1, FIND_MAX)
+}
+
+/// `keptByAreas`: whether a hit stays in a search narrowed to areas; a directory is in no area, so it never does.
+fn kept_by_areas(
+    db: &Connection,
+    layer: &str,
+    filter: &AreaFilter,
+    hit: &Hit,
+) -> rusqlite::Result<bool> {
+    match hit {
+        Hit::Dir { .. } => Ok(false),
+        Hit::File { path, .. } => Ok(filter.keeps_path(path)),
+        Hit::Symbol(symbol) => filter.keeps_symbol(db, layer, &symbol.path, &symbol.qualified_name),
+    }
+}
+
+/// `find(db, layer, query, k, filter)`.
+pub fn find(
+    db: &Connection,
+    layer: &str,
+    query: &str,
+    k: i64,
+    filter: Option<&AreaFilter>,
+) -> rusqlite::Result<Vec<Found>> {
+    let limit = clamped_limit(k);
+    // A filter drops hits after ranking, so it ranks more of them to fill the list.
+    let ranked = if filter.is_some() {
+        limit * 8
+    } else {
+        limit * 2
+    };
+    let kept = |hit: &Hit| match filter {
+        Some(filter) => kept_by_areas(db, layer, filter, hit),
+        None => Ok(true),
+    };
+    let mut seen = HashSet::new();
+    let mut candidates: Vec<Hit> = Vec::new();
+    let mut add = |hit: Hit| -> rusqlite::Result<()> {
+        let key = hit.key();
+        if !seen.contains(&key) && kept(&hit)? {
+            seen.insert(key);
+            candidates.push(hit);
+        }
+        Ok(())
+    };
+    let trimmed = js_trim(query);
+    for symbol in symbols_named(db, layer, trimmed)? {
+        add(Hit::Symbol(symbol))?;
+    }
+    let path_end = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    // The filter applies before the cap, so an area's files that sort after other areas' still fill the list.
+    let row_kept: Option<KeptRow> = filter.is_some().then_some(&kept);
+    for hit in rows_ending_with(db, layer, PathTable::Files, path_end, ranked, row_kept)? {
+        add(hit)?;
+    }
+    let dir_end = path_end.trim_end_matches('/');
+    for hit in rows_ending_with(db, layer, PathTable::Dirs, dir_end, ranked, row_kept)? {
+        add(hit)?;
+    }
+    let words = query_words(trimmed);
+    if !words.is_empty() {
+        let mut found = fts_hits(db, layer, &words, "AND", ranked)?;
+        if found.len() < MIN_AND_HITS && words.len() > 1 {
+            found.extend(fts_hits(db, layer, &words, "OR", ranked)?);
+        }
+        for hit in found {
+            add(hit)?;
+        }
+    }
+    let mut hits = settings_after_code(candidates);
+    hits.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    with_areas(db, layer, hits)
+}
+
+/// The hits with the areas a search shows: a file's by `areasOf`, a symbol's by `areasOfSymbols` with its lane.
+fn with_areas(db: &Connection, layer: &str, hits: Vec<Hit>) -> rusqlite::Result<Vec<Found>> {
+    let all: Vec<Area> = areas::list_areas(db)?;
+    let mut file_paths: Vec<&str> = Vec::new();
+    let mut symbols: Vec<(&str, &str)> = Vec::new();
+    for hit in &hits {
+        match hit {
+            Hit::File { path, .. } if !file_paths.contains(&path.as_str()) => file_paths.push(path),
+            Hit::Symbol(symbol) => symbols.push((&symbol.path, &symbol.qualified_name)),
+            _ => {}
+        }
+    }
+    let file_areas = areas::areas_of(db, &all, &file_paths)?;
+    let mut symbol_areas = areas::areas_of_symbols(db, &all, layer, &symbols)?.into_iter();
+    Ok(hits
+        .into_iter()
+        .map(|hit| match hit {
+            Hit::Dir { path, summary } => Found::Dir { path, summary },
+            Hit::File {
+                path,
+                summary,
+                lane,
+            } => {
+                let areas = file_areas.get(&path).cloned().unwrap_or_default();
+                Found::File {
+                    path,
+                    summary,
+                    lane,
+                    areas,
+                }
+            }
+            Hit::Symbol(hit) => {
+                let areas = symbol_areas.next().unwrap_or_default();
+                let lane = areas::lane_of_symbol_areas(&areas);
+                Found::Symbol { hit, areas, lane }
+            }
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Hit, SymbolHit, clamped_limit, fuse_ranks, like_escaped, settings_after_code};
+
+    fn symbol(name: &str, kind: &str) -> Hit {
+        Hit::Symbol(SymbolHit {
+            name: name.into(),
+            qualified_name: name.into(),
+            kind: kind.into(),
+            path: "a.ts".into(),
+            line: None,
+            signature: String::new(),
+            doc: String::new(),
+        })
+    }
+
+    fn dir(path: &str) -> Hit {
+        Hit::Dir {
+            path: path.into(),
+            summary: String::new(),
+        }
+    }
+
+    #[test]
+    fn k_is_clamped_to_one_through_find_max() {
+        assert_eq!(clamped_limit(0), 1);
+        assert_eq!(clamped_limit(-3), 1);
+        assert_eq!(clamped_limit(7), 7);
+        assert_eq!(clamped_limit(500), 50);
+    }
+
+    #[test]
+    fn like_metacharacters_are_escaped() {
+        assert_eq!(like_escaped(r"a_b%c\d"), r"a\_b\%c\\d");
+    }
+
+    #[test]
+    fn fused_ties_keep_the_lists_order() {
+        let fused = fuse_ranks(vec![
+            vec![symbol("s1", "function"), symbol("s2", "function")],
+            vec![],
+            vec![dir("d1")],
+        ]);
+        assert_eq!(
+            fused,
+            [
+                symbol("s1", "function"),
+                dir("d1"),
+                symbol("s2", "function")
+            ]
+        );
+    }
+
+    #[test]
+    fn settings_move_after_code_symbols_and_paths_stay_put() {
+        let hits = vec![
+            symbol("key", "setting"),
+            dir("d"),
+            symbol("code", "function"),
+        ];
+        assert_eq!(
+            settings_after_code(hits),
+            [
+                symbol("code", "function"),
+                dir("d"),
+                symbol("key", "setting")
+            ]
+        );
+    }
+}

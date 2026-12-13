@@ -11,13 +11,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import ts from "typescript5";
-import { buildLayer, FUNCTION_KINDS } from "../../src/build.ts";
-import { BASE_LAYER, openGraphDb } from "../../src/database/db.ts";
-import { commitReader, listTree, readBlobs, resolveCommit } from "../../src/git-source.ts";
-import { isImportConfigPath } from "../../src/import-config.ts";
+import { BASE_LAYER, buildLayer, FUNCTION_KINDS, openGraphDb, resolveCommit } from "../../src/index.ts";
 import { calleeOf as calleeIn, isCallNode, originalNames as originalIn } from "../../src/languages/typescript/compiler.ts";
-import { coveredLanguage, functionStartLine, scriptKind } from "../../src/languages/typescript/coverage.ts";
+import { coveredLanguage, functionStartLine, scriptKind } from "./ts_coverage.ts";
 import { projectsOf } from "../../src/languages/typescript/projects.ts";
+import { isImportConfigPath } from "./addon.ts";
+import { commitReader, listTree, readBlobs } from "./git-tree.ts";
 
 /** Files larger than this the graph does not parse, so the compiler does not read them either. */
 const MAX_BYTES = 1_000_000;

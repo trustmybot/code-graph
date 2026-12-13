@@ -7,7 +7,8 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { scope, type ScopeResult, TABLE_DEFINERS_MAX } from "../../src/lookups.ts";
+import { TABLE_DEFINERS_MAX } from "./helpers/lookups.ts";
+import { areaFilter, scope, type ScopeResult, symbolAreaFilter, upsertArea } from "../../src/index.ts";
 import { indexProject, openView } from "../lib/workspace.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
@@ -100,12 +101,14 @@ afterAll(() => {
   if (project) rmSync(project, { recursive: true, force: true });
 });
 
-async function scoped(input: { objective?: string; anchors?: string[]; filter?: (path: string) => boolean }): Promise<ScopeResult> {
+async function scoped(input: { objective?: string; anchors?: string[]; skip?: string[] }): Promise<ScopeResult> {
   const view = await openView(project, store);
   try {
-    // A path filter here: a symbol is kept by its file, as the tests below need no placement.
-    const { filter } = input;
-    const filters = filter === undefined ? null : { path: filter, symbol: (symbol: { path: string }) => filter(symbol.path) };
+    // An area filter: the code graph filters by its areas alone.
+    const { skip } = input;
+    const path = skip === undefined ? null : areaFilter(view.db, view.layer, { skip });
+    const symbol = skip === undefined ? null : symbolAreaFilter(view.db, view.layer, { skip });
+    const filters = path === null || symbol === null ? null : { path, symbol };
     return scope(view.db, view.layer, { objective: input.objective ?? "", anchors: input.anchors ?? [], filter: filters });
   } finally {
     view.db.close();
@@ -165,7 +168,11 @@ describe("what a table does not bring in", () => {
   });
 
   test("the area filter keeps a defining file out, as it does a caller", async () => {
-    const result = await scoped({ anchors: ["countOrders"], filter: (file) => !file.startsWith("db/") });
+    const view = await openView(project, store);
+    const commit = git(project, "rev-parse", "HEAD");
+    expect("area" in upsertArea(view.db, HUMAN, { name: "schema", purpose: "The SQL schema.", include: ["db/**"], exclude: [] }, commit)).toBe(true);
+    view.db.close();
+    const result = await scoped({ anchors: ["countOrders"], skip: ["schema"] });
     expect(viaOf(result, "db/schema.sql")).toBeUndefined();
     expect(viaOf(result, "src/report.ts")).toEqual(["anchor"]);
   });

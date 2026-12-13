@@ -8,13 +8,15 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildLayer, EXTRACTOR_VERSION, find, lookupSymbol, scope, type SymbolCard, testFilesOf } from "../../src/index.ts";
-import { getArea } from "../../src/knowledge/areas.ts";
-import { lanesOfSymbols, TESTS_AREA, upsertArea } from "../../src/knowledge/index.ts";
-import { BASE_LAYER, GRAPH_SCHEMA_VERSION, openGraphDb, taskLayer } from "../../src/database/db.ts";
+import { BASE_LAYER, GRAPH_SCHEMA_VERSION, lanesOfSymbols, openGraphDb, taskLayer, TESTS_AREA, upsertArea } from "../../src/index.ts";
+import { getAreaNative } from "../../src/native/index.ts";
 import { indexProject, openView } from "../lib/workspace.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
 import { git } from "../lib/git.ts";
+
+/** An area by id or name, with its placements: the Rust core's getArea (getArea of the deleted src/knowledge/areas.ts). */
+const getArea = (db: Database, idOrName: string) => getAreaNative(db.filename, idOrName);
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);

@@ -10,12 +10,16 @@ import { afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, 
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer } from "../../src/build.ts";
-import { openGraphDb } from "../../src/database/index.ts";
-import { extractFile } from "../../src/extract.ts";
-import { loadParsers, type Parsers } from "../../src/loader.ts";
-import { lookupSymbol, symbolsNamed } from "../../src/lookups.ts";
+import { extractFile, loadParsers, type Parsers } from "./helpers/extract-native.ts";
 import { git } from "../lib/git.ts";
+import type { Database } from "bun:sqlite";
+import { buildLayer, lookupSymbol, openGraphDb } from "../../src/index.ts";
+
+/** The named nodes called `name` in `layer`, by their own or qualified name. */
+const symbolsNamed = (db: Database, layer: string, name: string): { start_line: number | null }[] =>
+  db
+    .query("SELECT start_line FROM symbols WHERE layer = ? AND kind <> 'file' AND unnamed = 0 AND (qualified_name = ? COLLATE NOCASE OR name = ? COLLATE NOCASE)")
+    .all(layer, name, name) as { start_line: number | null }[];
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);

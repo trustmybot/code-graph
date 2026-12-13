@@ -1,0 +1,10 @@
+[
+ "package pantry\n\nimport \"strings\"\n\n// Shelf holds jars.\ntype Shelf[K comparable] struct {\n\tjars []int\n}\n\ntype (\n\tLabeler interface {\n\t\tLabel(n int) string\n\t\tWidth() int\n\t}\n\tCount = int\n)\n\nvar opener = func() int { return weigh(1) }\n\nvar top, bottom = level(), level()\n\nvar depth = level()\n\nvar _ = level()\n\nconst Grams = 1\n\nfunc weigh(n int) int {\n\treturn n + len(strings.Repeat(\"a\", n))\n}\n\nfunc level() int { return 1 }\n\nfunc (s *Shelf[K]) Stock() int {\n\tfill := func(v int) int { return weigh(v) }\n\treturn fill(1) + weigh(2) + opener()\n}\n\nfunc (Shelf[K]) Bare() bool { return false }\n",
+ "package pantry\n\nfunc (s *Shelf[K]) Restock() int {\n\treturn level() + weigh(3)\n}\n",
+ "package pantry\n\nfunc hide(len func(string) int, weigh int) int {\n\tlevel := func() int { return 2 }\n\treturn len(\"x\") + level() + weigh\n}\n\nfunc cast[T ~int](v int) T {\n\treturn T(v)\n}\n",
+ "package pantry\n\nfunc grow(xs []int) []int {\n\tys := make([]int, 0)\n\treturn append(ys, int(int64(len(xs))))\n}\n",
+ "package tally\n\nfunc min(a, b int) int { return a }\n\nfunc level() int { return 9 }\n\nfunc pick[T any](a, b T) T { return a }\n\nfunc Use() int { return pick[int](1, 2) }\n\nfunc Raw() []byte { return []byte(\"a\") }\n",
+ "package other\n\nfunc Low(a, b int) int {\n\treturn max(a, b) + min(a, b)\n}\n",
+ "package pantry\n\nvar shake =\n\tfunc() int { return 1 }\n\nvar (\n\tpour =\n\t\tfunc(n int) int {\n\t\t\treturn n\n\t\t}\n)\n",
+ "package shapes\n\ntype Box[T any] struct{ v T }\n\ntype Doer interface {\n\tDo(\n\t\tx int,\n\t) error\n\tfmt() string\n}\n\ntype Handler func(int) int\n\nvar (\n\tfirst = func(a int) int {\n\t\treturn a\n\t}\n\tsecond, third = func() {}, func() {}\n)\n\nfunc (b Box[T]) Get() T { return b.v }\n\nfunc (b *Box[T]) Map(f func(T) T) {\n\tb.v = f(b.v)\n\tgo func() {\n\t\tdefer func() { recover() }()\n\t}()\n}\n\nfunc init() {}\nfunc init() {}\n\nfunc Outer() Handler {\n\ttype local interface{ Hidden() }\n\treturn func(n int) int {\n\t\treturn n\n\t}\n}\n\nfunc Anon(x interface{ Inline() }) {}\n"
+]

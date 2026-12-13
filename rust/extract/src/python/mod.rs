@@ -1,0 +1,1692 @@
+//! Python, read through tree-sitter (src/languages/python/index.ts): classes, their fields,
+//! functions and methods, imports and calls, the names a module gives other modules, and the SQL in
+//! its strings. Only the extraction is ported: the type checker the TypeScript module also names
+//! (`tool`) and its stub rule (`declarationsOnly`) are no part of what `extractFile` gives.
+pub mod builtins;
+mod scopes;
+mod strings;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use tree_sitter::{Node, Tree};
+
+use crate::collector::Collector;
+use crate::contract::{
+    ExternalLookup, ExtractedEdge, ExtractedExport, ExtractedSymbol, Extraction, labels,
+};
+use crate::js::{DOC_MAX, clip, one_line};
+use crate::kit::{hash_file_row, member_hint};
+use crate::md5_hex::md5_hex;
+use crate::sql::sql_in_code;
+use crate::tree16::{
+    self, COMMENT_TYPES, Source16, children, descendants_of_type, doc_of, end, field_children,
+    named, normalized_hash, signature_of, start, start_line,
+};
+use builtins::BUILTINS;
+use scopes::{
+    Binding, BodyNames, body_names, field_text, global_names, import_names, is_scope, param_name,
+    scope_bindings, target_names, with_targets,
+};
+use strings::{joins_strings, string_value};
+
+/// The longest text a call whose callee is no name is named by (`CALLEE_TEXT_MAX`).
+const CALLEE_TEXT_MAX: usize = 80;
+/// How much of a module-level assignment's text its signature reads (`DATA_SIGNATURE_TEXT`).
+const DATA_SIGNATURE_TEXT: usize = 140;
+/// The longest a signature is kept (`SIGNATURE_MAX`).
+const SIGNATURE_MAX: usize = 200;
+/// The receivers that name the class a method is written in (`PY_RECEIVERS_OF_CLASS`).
+const RECEIVERS_OF_CLASS: [&str; 2] = ["self", "cls"];
+/// The methods a call of a class runs to make and set up its instance (`PY_CONSTRUCTORS`).
+const CONSTRUCTORS: [&str; 2] = ["__init__", "__new__"];
+/// The decorator that marks an overload stub, and the modules that give it (`OVERLOAD`).
+const OVERLOAD: &str = "overload";
+const OVERLOAD_MODULES: [&str; 2] = ["typing", "typing_extensions"];
+/// The parts of a target that hold several targets (`TARGET_GROUPS`).
+const TARGET_GROUPS: [&str; 9] = [
+    "pattern_list",
+    "tuple_pattern",
+    "list_pattern",
+    "tuple",
+    "list",
+    "list_splat_pattern",
+    "list_splat",
+    "parenthesized_expression",
+    "expression_list",
+];
+
+fn is_receiver_of_class(name: &str) -> bool {
+    RECEIVERS_OF_CLASS.contains(&name)
+}
+
+/// Whether a name starts with an ASCII capital, `/^[A-Z]/`.
+fn capitalized(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase())
+}
+
+/// `exportedName`: 0 for a name that starts with `_`.
+fn exported_name(name: &str) -> u32 {
+    u32::from(!name.starts_with('_'))
+}
+
+fn parent_kind_is(node: Node<'_>, kind: &str) -> bool {
+    node.parent().is_some_and(|p| p.kind() == kind)
+}
+
+/// A definition's anchor: the decorated definition around it, else itself.
+fn anchor_of(node: Node<'_>) -> Node<'_> {
+    match node.parent() {
+        Some(p) if p.kind() == "decorated_definition" => p,
+        _ => node,
+    }
+}
+
+/// `lastCodeLine`: the last line of a node's code, past the comments tree-sitter puts at a block's end.
+fn last_code_line(node: Node<'_>) -> u32 {
+    let mut at = node;
+    loop {
+        let kids = children(at);
+        match kids.iter().rev().find(|k| k.kind() != "comment") {
+            None => return tree16::end_line(at),
+            Some(k) => at = *k,
+        }
+    }
+}
+
+/// `pyDocstring`: the string a body opens with, '' when it opens with anything else.
+fn py_docstring(body: Option<Node<'_>>, src: &Source16) -> String {
+    let Some(first) = body.and_then(|b| named(b).into_iter().find(|c| c.kind() != "comment"))
+    else {
+        return String::new();
+    };
+    if first.kind() != "expression_statement" {
+        return String::new();
+    }
+    let Some(string) = named(first)
+        .into_iter()
+        .next()
+        .filter(|s| s.kind() == "string")
+    else {
+        return String::new();
+    };
+    let text: String = named(string)
+        .into_iter()
+        .filter(|c| c.kind() == "string_content")
+        .map(|c| src.text(c))
+        .collect();
+    clip(&one_line(&text), DOC_MAX)
+}
+
+/// `isDottedName`: a name or a dotted chain of names and nothing else.
+fn is_dotted_name(node: Node<'_>) -> bool {
+    node.kind() == "identifier"
+        || (node.kind() == "attribute"
+            && node
+                .child_by_field_name("object")
+                .is_some_and(is_dotted_name))
+}
+
+/// `insideDefinition`: whether a node sits inside a function or a class.
+fn inside_definition(node: Node<'_>) -> bool {
+    let mut a = node.parent();
+    while let Some(p) = a {
+        if is_scope(p.kind()) || p.kind() == "class_definition" {
+            return true;
+        }
+        a = p.parent();
+    }
+    false
+}
+
+/// `plainString`: a plain string literal's text: no f-string, no bytes, no implicit concatenation.
+fn plain_string(node: Node<'_>, src: &Source16) -> Option<String> {
+    if node.kind() != "string" {
+        return None;
+    }
+    let parts = named(node);
+    if parts
+        .iter()
+        .any(|c| !matches!(c.kind(), "string_start" | "string_content" | "string_end"))
+    {
+        return None;
+    }
+    let open = parts
+        .iter()
+        .find(|c| c.kind() == "string_start")
+        .map(|c| src.text(*c))
+        .unwrap_or_default();
+    if open.contains(['f', 'F', 'b', 'B']) {
+        return None;
+    }
+    Some(
+        parts
+            .iter()
+            .filter(|c| c.kind() == "string_content")
+            .map(|c| src.text(*c))
+            .collect(),
+    )
+}
+
+/// `importMark`: a call through an import of `module`; a relative import names the repo's own code.
+fn import_mark(module: &str) -> Option<ExternalLookup> {
+    if module.starts_with('.') {
+        return None;
+    }
+    let base = module.replace('.', "/");
+    Some(ExternalLookup::Import {
+        module: module.to_string(),
+        searched: Some(vec![format!("{base}.py"), format!("{base}/")]),
+    })
+}
+
+/// `attributeTargets`: the attributes a target assigns, one or each of a tuple or list.
+fn attribute_targets<'t>(node: Option<Node<'t>>, into: &mut Vec<Node<'t>>) {
+    let Some(node) = node else { return };
+    if node.kind() == "attribute" {
+        into.push(node);
+    } else if matches!(
+        node.kind(),
+        "pattern_list"
+            | "tuple_pattern"
+            | "list_pattern"
+            | "tuple"
+            | "list"
+            | "parenthesized_expression"
+    ) {
+        for c in named(node) {
+            attribute_targets(Some(c), into);
+        }
+    }
+}
+
+fn nearest_of<'t>(node: Node<'t>, kinds: &[&str]) -> Option<Node<'t>> {
+    let mut a = node.parent();
+    while let Some(p) = a {
+        if kinds.contains(&p.kind()) {
+            return Some(p);
+        }
+        a = p.parent();
+    }
+    None
+}
+
+fn nearest_class(node: Node<'_>) -> Option<Node<'_>> {
+    nearest_of(node, &["class_definition"])
+}
+
+fn nearest_function(node: Node<'_>) -> Option<Node<'_>> {
+    nearest_of(node, &["function_definition", "lambda"])
+}
+
+/// `lambdaLabel`: the call a lambda is passed to, by keyword or not, else its line.
+fn lambda_label(lambda: Node<'_>, src: &Source16) -> String {
+    let arg = match lambda.parent() {
+        Some(p) if p.kind() == "keyword_argument" => p,
+        _ => lambda,
+    };
+    let function = arg
+        .parent()
+        .filter(|a| a.kind() == "argument_list")
+        .and_then(|a| a.parent())
+        .filter(|c| c.kind() == "call")
+        .and_then(|c| c.child_by_field_name("function"));
+    let name = function.and_then(|f| match f.kind() {
+        "identifier" => Some(src.text(f)),
+        "attribute" => field_text(f, "attribute", src),
+        _ => None,
+    });
+    match name.filter(|n| !n.is_empty()) {
+        Some(name) => format!("callback of `{name}`"),
+        None => format!("function at line {}", start_line(lambda)),
+    }
+}
+
+/// Strings sorted as JavaScript's default sort orders them, by UTF-16 code units.
+fn sorted_utf16(names: HashSet<String>) -> Vec<String> {
+    let mut names: Vec<String> = names.into_iter().collect();
+    names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    names
+}
+
+/// `pyFields`: the names a class binds to anything but a method.
+fn py_fields(cls: Node<'_>, bindings: &HashMap<String, Binding>, src: &Source16) -> Vec<String> {
+    let own: HashMap<&String, &Binding> = bindings
+        .iter()
+        .filter(|(_, b)| **b != Binding::Global)
+        .collect();
+    let mut fields: HashSet<String> = own
+        .iter()
+        .filter(|(_, b)| !matches!(b, Binding::Function { .. }))
+        .map(|(n, _)| (*n).clone())
+        .collect();
+    if let Some(body) = cls.child_by_field_name("body") {
+        for a in descendants_of_type(body, &["assignment", "augmented_assignment"]) {
+            if nearest_class(a).map(|c| c.id()) != Some(cls.id()) {
+                continue;
+            }
+            let mut targets = Vec::new();
+            attribute_targets(a.child_by_field_name("left"), &mut targets);
+            for t in targets {
+                let object = t.child_by_field_name("object");
+                let attr = field_text(t, "attribute", src).filter(|a| !a.is_empty());
+                if let (Some(object), Some(attr)) = (object, attr)
+                    && object.kind() == "identifier"
+                    && is_receiver_of_class(&src.text(object))
+                    && !own.contains_key(&attr)
+                {
+                    fields.insert(attr);
+                }
+            }
+        }
+    }
+    sorted_utf16(fields)
+}
+
+/// `assignmentTargets`: each target of an assignment chain, and the value at its end.
+fn assignment_targets(a: Node<'_>) -> (Vec<Node<'_>>, Option<Node<'_>>) {
+    let mut targets = Vec::new();
+    let mut at = Some(a);
+    while let Some(n) = at.filter(|n| matches!(n.kind(), "assignment" | "augmented_assignment")) {
+        if let Some(left) = n.child_by_field_name("left") {
+            targets.push(left);
+        }
+        at = n.child_by_field_name("right");
+    }
+    (targets, at)
+}
+
+fn unparenthesized(node: Option<Node<'_>>) -> Option<Node<'_>> {
+    let mut n = node;
+    while let Some(p) =
+        n.filter(|p| p.kind() == "parenthesized_expression" && p.named_child_count() == 1)
+    {
+        n = p.named_child(0);
+    }
+    n
+}
+
+/// `writtenAttributes`: the attributes a target writes, starred ones included.
+fn written_attributes<'t>(node: Option<Node<'t>>, into: &mut Vec<Node<'t>>) {
+    let Some(n) = unparenthesized(node) else {
+        return;
+    };
+    if n.kind() == "attribute" {
+        into.push(n);
+    } else if matches!(
+        n.kind(),
+        "pattern_list"
+            | "tuple_pattern"
+            | "list_pattern"
+            | "tuple"
+            | "list"
+            | "list_splat_pattern"
+            | "list_splat"
+    ) {
+        for c in named(n) {
+            written_attributes(Some(c), into);
+        }
+    }
+}
+
+/// `firstParameter`: a function's first parameter when it is positional.
+fn first_parameter(function: Node<'_>, src: &Source16) -> Option<String> {
+    let params = function.child_by_field_name("parameters")?;
+    let first = named(params).into_iter().find(|p| p.kind() != "comment")?;
+    if !matches!(
+        first.kind(),
+        "identifier" | "typed_parameter" | "default_parameter" | "typed_default_parameter"
+    ) {
+        return None;
+    }
+    if first.kind() == "typed_parameter"
+        && named(first).first().map(|n| n.kind()) != Some("identifier")
+    {
+        return None;
+    }
+    param_name(first, src)
+}
+
+fn is_static_method(function: Node<'_>, src: &Source16) -> bool {
+    function
+        .parent()
+        .filter(|p| p.kind() == "decorated_definition")
+        .is_some_and(|p| {
+            named(p).into_iter().any(|d| {
+                d.kind() == "decorator"
+                    && named(d)
+                        .into_iter()
+                        .find(|c| c.kind() != "comment")
+                        .is_some_and(|c| src.text(c) == "staticmethod")
+            })
+        })
+}
+
+/// `assignmentsIn`: each outermost assignment under `node` outside the scopes in it, and each
+/// function defined there.
+fn assignments_in<'t>(
+    node: Node<'t>,
+    assignments: &mut Vec<Node<'t>>,
+    functions: &mut Vec<Node<'t>>,
+) {
+    for c in named(node) {
+        if c.kind() == "function_definition" {
+            functions.push(c);
+        } else if matches!(c.kind(), "assignment" | "augmented_assignment") {
+            assignments.push(c);
+        } else if c.kind() != "class_definition" && !is_scope(c.kind()) {
+            assignments_in(c, assignments, functions);
+        }
+    }
+}
+
+/// `pyFieldNodes`: the fields of a class, each by its name with the statement its node spans.
+fn py_field_nodes<'t>(cls: Node<'t>, src: &Source16) -> Vec<(String, Node<'t>)> {
+    let Some(body) = cls.child_by_field_name("body") else {
+        return Vec::new();
+    };
+    let statement_of = |a: Node<'t>| match a.parent() {
+        Some(p) if p.kind() == "expression_statement" => p,
+        _ => a,
+    };
+    let (mut assignments, mut methods) = (Vec::new(), Vec::new());
+    assignments_in(body, &mut assignments, &mut methods);
+    let mut in_body: Vec<(String, Node<'t>)> = Vec::new();
+    let mut callables: HashSet<String> = methods
+        .iter()
+        .filter_map(|m| field_text(*m, "name", src))
+        .collect();
+    for a in &assignments {
+        let (targets, value) = assignment_targets(*a);
+        for t in targets {
+            let target = unparenthesized(Some(t));
+            if let Some(target) = target
+                && target.kind() == "identifier"
+                && unparenthesized(value).is_some_and(|v| v.kind() == "lambda")
+            {
+                callables.insert(src.text(target));
+            }
+            let mut names = Vec::new();
+            target_names(target, src, &mut names);
+            for n in names {
+                if !in_body.iter().any(|(k, _)| *k == n) {
+                    in_body.push((n, statement_of(*a)));
+                }
+            }
+        }
+    }
+    let mut on_first: Vec<(String, Node<'t>)> = Vec::new();
+    for m in &methods {
+        let first = if is_static_method(*m, src) {
+            None
+        } else {
+            first_parameter(*m, src)
+        };
+        let (Some(first), Some(m_body)) = (first, m.child_by_field_name("body")) else {
+            continue;
+        };
+        let (mut written, mut ignored) = (Vec::new(), Vec::new());
+        assignments_in(m_body, &mut written, &mut ignored);
+        for a in written {
+            for t in assignment_targets(a).0 {
+                let mut attrs = Vec::new();
+                written_attributes(Some(t), &mut attrs);
+                for attr in attrs {
+                    let object = attr.child_by_field_name("object");
+                    let name = field_text(attr, "attribute", src).filter(|n| !n.is_empty());
+                    if let (Some(object), Some(name)) = (object, name)
+                        && object.kind() == "identifier"
+                        && src.text(object) == first
+                        && !on_first.iter().any(|(k, _)| *k == name)
+                    {
+                        on_first.push((name, statement_of(a)));
+                    }
+                }
+            }
+        }
+    }
+    let mut fields = in_body;
+    for (name, statement) in on_first {
+        if !fields.iter().any(|(k, _)| *k == name) {
+            fields.push((name, statement));
+        }
+    }
+    fields.retain(|(name, _)| !callables.contains(name));
+    fields
+}
+
+/// `fieldAccess`: what an attribute does to the field it names.
+fn field_access(attribute: Node<'_>) -> Option<&'static str> {
+    let parent = attribute.parent();
+    if let Some(p) = parent {
+        if p.kind() == "call"
+            && p.child_by_field_name("function").map(|f| f.id()) == Some(attribute.id())
+        {
+            return None;
+        }
+        if p.kind() == "decorator" {
+            return None;
+        }
+    }
+    let mut child = attribute;
+    let mut at = parent;
+    while let Some(a) = at.filter(|a| TARGET_GROUPS.contains(&a.kind())) {
+        child = a;
+        at = a.parent();
+    }
+    if let Some(a) = at {
+        if a.kind() == "delete_statement" {
+            return Some("writes_field");
+        }
+        if matches!(a.kind(), "assignment" | "augmented_assignment")
+            && a.child_by_field_name("left").map(|l| l.id()) == Some(child.id())
+        {
+            return if a.kind() == "assignment" && a.child_by_field_name("right").is_none() {
+                None
+            } else {
+                Some("writes_field")
+            };
+        }
+    }
+    Some("reads_field")
+}
+
+/// `evaluatedOutside`: whether `child` of `scope`, through `grandchild`, is evaluated in the scope
+/// around it.
+fn evaluated_outside(scope: Node<'_>, child: Node<'_>, grandchild: Option<Node<'_>>) -> bool {
+    let is_field =
+        |field: &str| scope.child_by_field_name(field).map(|f| f.id()) == Some(child.id());
+    match scope.kind() {
+        "function_definition" => is_field("parameters") || is_field("return_type"),
+        "lambda" => is_field("parameters"),
+        "class_definition" => !is_field("body"),
+        _ => named(scope)
+            .into_iter()
+            .find(|c| c.kind() == "for_in_clause")
+            .is_some_and(|first| {
+                child.id() == first.id()
+                    && grandchild.is_some_and(|g| {
+                        first.child_by_field_name("right").map(|r| r.id()) == Some(g.id())
+                    })
+            }),
+    }
+}
+
+/// What code is written directly in (`PyPlace`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Module,
+    Class,
+    Function,
+}
+
+/// Where the walk is (`Around`).
+#[derive(Clone)]
+struct Around {
+    scope: usize,
+    container: usize,
+    owner: usize,
+    place: Place,
+    holder: Option<String>,
+    cls: Option<String>,
+    in_function: bool,
+}
+
+/// An edge as `Collector.edge` writes it: `call` is a call's position and what its lookup proves,
+/// `at` where a use that is no call writes its name.
+struct Edge<'a> {
+    kind: &'a str,
+    dst: String,
+    line: u32,
+    hint: Option<String>,
+    bound: Option<&'a str>,
+    local: Option<String>,
+    call: Option<(usize, Option<ExternalLookup>)>,
+    at: Option<usize>,
+}
+
+type Bindings = Rc<HashMap<String, Binding>>;
+
+/// A scope's unfollowed `@overload` stubs, by stub: all such stubs of its name, in order.
+type StubGroups<'t> = Rc<HashMap<usize, Rc<Vec<Node<'t>>>>>;
+
+/// The walk of one file, with the lookups its rules cache.
+struct Py<'t> {
+    src: &'t Source16,
+    root: Node<'t>,
+    out: Collector,
+    aliases: HashMap<String, String>,
+    sources: HashMap<String, String>,
+    bound: HashSet<String>,
+    classes: HashSet<String>,
+    bare: RefCell<HashMap<usize, Bindings>>,
+    with_stubs: RefCell<HashMap<usize, Bindings>>,
+    stub_groups: RefCell<HashMap<usize, StubGroups<'t>>>,
+    stub_nodes: HashMap<usize, usize>,
+    module_names: BodyNames,
+    globals: HashSet<String>,
+    class_names: RefCell<HashMap<usize, Rc<BodyNames>>>,
+}
+
+impl<'t> Py<'t> {
+    fn text(&self, node: Node<'_>) -> String {
+        self.src.text(node)
+    }
+
+    fn edge(&mut self, src: usize, e: Edge<'_>) {
+        let (call, pos, external) = match (e.call, e.at) {
+            (Some((pos, external)), _) => (Some(1), Some(pos), external),
+            (None, at) => (None, at, None),
+        };
+        self.out.push_edge(ExtractedEdge {
+            src,
+            kind: e.kind.to_string(),
+            dst_name: e.dst,
+            line: e.line,
+            hint: e.hint,
+            bound: e.bound.map(str::to_string),
+            local: e.local.filter(|l| !l.is_empty()),
+            call,
+            pos,
+            external,
+            ..Default::default()
+        });
+    }
+
+    fn bare(&self, scope: Node<'_>) -> Bindings {
+        if let Some(b) = self.bare.borrow().get(&scope.id()) {
+            return b.clone();
+        }
+        let b = Rc::new(scope_bindings(scope, self.src, &|_| false));
+        self.bare.borrow_mut().insert(scope.id(), b.clone());
+        b
+    }
+
+    fn bindings_of(&self, scope: Node<'_>) -> Bindings {
+        if let Some(b) = self.with_stubs.borrow().get(&scope.id()) {
+            return b.clone();
+        }
+        let b = Rc::new(scope_bindings(scope, self.src, &|d| self.is_stub(d)));
+        self.with_stubs.borrow_mut().insert(scope.id(), b.clone());
+        b
+    }
+
+    /// `bindingWhere`: how the scopes around a node bind a name, with the scope that answers.
+    fn binding_where<'n>(
+        &self,
+        stubs: bool,
+        node: Node<'n>,
+        name: &str,
+    ) -> Option<(Binding, Node<'n>)> {
+        let mut crossed = false;
+        let mut child = node;
+        let mut grandchild: Option<Node<'n>> = None;
+        let mut a = node.parent();
+        while let Some(scope) = a {
+            let class_scope = scope.kind() == "class_definition";
+            if (class_scope || is_scope(scope.kind()))
+                && !evaluated_outside(scope, child, grandchild)
+                && !(class_scope && crossed)
+            {
+                let bindings = if stubs {
+                    self.bindings_of(scope)
+                } else {
+                    self.bare(scope)
+                };
+                match bindings.get(name) {
+                    Some(Binding::Global) => return None,
+                    Some(b) => return Some((b.clone(), scope)),
+                    None => {}
+                }
+                if !class_scope {
+                    crossed = true;
+                }
+            }
+            grandchild = Some(child);
+            child = scope;
+            a = scope.parent();
+        }
+        None
+    }
+
+    fn local_binding(&self, node: Node<'_>, name: &str) -> Option<Binding> {
+        self.binding_where(true, node, name).map(|(b, _)| b)
+    }
+
+    /// `isStub`: whether a definition is an `@overload` stub.
+    fn is_stub(&self, definition: Node<'_>) -> bool {
+        let Some(decorated) = definition
+            .parent()
+            .filter(|p| p.kind() == "decorated_definition")
+        else {
+            return false;
+        };
+        let lookup = |n: Node<'_>| {
+            let name = self.text(n);
+            self.binding_where(false, n, &name)
+                .map(|(b, _)| b)
+                .or_else(|| self.bare(self.root).get(&name).cloned())
+        };
+        for decorator in named(decorated)
+            .into_iter()
+            .filter(|c| c.kind() == "decorator")
+        {
+            let Some(e) = named(decorator).into_iter().find(|c| c.kind() != "comment") else {
+                continue;
+            };
+            if e.kind() == "identifier" {
+                if let Some(Binding::Import { name, module }) = lookup(e)
+                    && name == OVERLOAD
+                    && OVERLOAD_MODULES.contains(&module.as_str())
+                {
+                    return true;
+                }
+            } else if e.kind() == "attribute"
+                && field_text(e, "attribute", self.src).as_deref() == Some(OVERLOAD)
+            {
+                let object = e
+                    .child_by_field_name("object")
+                    .filter(|o| o.kind() == "identifier");
+                if let Some(Binding::Module { module }) = object.and_then(lookup)
+                    && OVERLOAD_MODULES.contains(&module.as_str())
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// `unfollowed`: the `@overload` stubs of a scope no definition of their name follows there.
+    fn unfollowed(&self, definition: Node<'t>, scope: Node<'t>) -> Option<Rc<Vec<Node<'t>>>> {
+        let known = self.stub_groups.borrow().get(&scope.id()).cloned();
+        let groups = match known {
+            Some(g) => g,
+            None => {
+                let mut by_name: Vec<(String, Vec<Node<'t>>)> = Vec::new();
+                fn walk<'t>(
+                    n: Node<'t>,
+                    src: &Source16,
+                    by_name: &mut Vec<(String, Vec<Node<'t>>)>,
+                ) {
+                    for c in named(n) {
+                        let name = (c.kind() == "function_definition")
+                            .then(|| field_text(c, "name", src))
+                            .flatten()
+                            .filter(|n| !n.is_empty());
+                        if let Some(name) = name {
+                            match by_name.iter_mut().find(|(k, _)| *k == name) {
+                                Some((_, list)) => list.push(c),
+                                None => by_name.push((name, vec![c])),
+                            }
+                        } else if c.kind() != "function_definition"
+                            && c.kind() != "class_definition"
+                            && !is_scope(c.kind())
+                        {
+                            walk(c, src, by_name);
+                        }
+                    }
+                }
+                let body = if scope.kind() == "module" {
+                    Some(scope)
+                } else {
+                    scope.child_by_field_name("body")
+                };
+                if let Some(body) = body {
+                    walk(body, self.src, &mut by_name);
+                }
+                let mut groups = HashMap::new();
+                for (_, list) in by_name {
+                    let mut runs = list.len();
+                    while runs > 0 && self.is_stub(list[runs - 1]) {
+                        runs -= 1;
+                    }
+                    let open = Rc::new(list[runs..].to_vec());
+                    for d in open.iter() {
+                        groups.insert(d.id(), open.clone());
+                    }
+                }
+                let groups = Rc::new(groups);
+                self.stub_groups
+                    .borrow_mut()
+                    .insert(scope.id(), groups.clone());
+                groups
+            }
+        };
+        groups.get(&definition.id()).cloned()
+    }
+
+    /// `externalMark`: where a call's lookup ends past the functions around it.
+    fn external_mark(
+        &self,
+        at: Node<'_>,
+        name: &str,
+        member: Option<&str>,
+    ) -> Option<ExternalLookup> {
+        let mut a = at.parent();
+        while let Some(p) = a.filter(|p| !is_scope(p.kind())) {
+            if p.kind() == "class_definition" {
+                let known = self.class_names.borrow().get(&p.id()).cloned();
+                let names = known.or_else(|| {
+                    let body = p.child_by_field_name("body")?;
+                    let names = Rc::new(body_names(body, self.src));
+                    self.class_names.borrow_mut().insert(p.id(), names.clone());
+                    Some(names)
+                });
+                if names.is_some_and(|n| n.bound.contains(name) || n.star) {
+                    return None;
+                }
+            }
+            a = p.parent();
+        }
+        if let Some(module) = self.module_names.imports.get(name)
+            && !self.globals.contains(name)
+        {
+            return import_mark(module);
+        }
+        if self.module_names.bound.contains(name)
+            || self.module_names.star
+            || self.globals.contains(name)
+        {
+            return None;
+        }
+        let builtin = BUILTINS.get(name)?;
+        (member.is_none_or(|m| builtin.contains(m))).then(|| ExternalLookup::builtin(name))
+    }
+
+    fn target(&self, name: &str) -> String {
+        self.aliases
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| name.to_string())
+    }
+
+    fn is_class(&self, name: &str) -> bool {
+        self.classes.contains(name)
+            || (self.bound.contains(name) && capitalized(&self.target(name)))
+    }
+
+    /// `moduleReference`: a module-level name, looked up in the module a `from m import A as B` names.
+    fn module_reference(
+        &mut self,
+        scope: usize,
+        kind: &str,
+        name: &str,
+        line: u32,
+        call: Option<(usize, Option<ExternalLookup>)>,
+        at: Option<usize>,
+    ) {
+        let module = self.sources.get(name).cloned();
+        let bound = module.is_some().then_some("import");
+        let dst = self.target(name);
+        self.edge(
+            scope,
+            Edge {
+                kind,
+                dst,
+                line,
+                hint: module,
+                bound,
+                local: None,
+                call,
+                at,
+            },
+        );
+    }
+
+    /// `definition`: a definition's node; `last` is where stubs that are one node together end.
+    #[allow(clippy::too_many_arguments)]
+    fn definition(
+        &mut self,
+        node: Node<'_>,
+        kind: &str,
+        qualified_name: String,
+        exported: u32,
+        parent: usize,
+        last: Node<'_>,
+        reach: Option<&str>,
+    ) -> usize {
+        let anchor = anchor_of(node);
+        let doc = match py_docstring(node.child_by_field_name("body"), self.src) {
+            d if d.is_empty() => doc_of(anchor, self.src),
+            d => d,
+        };
+        let body_hash = if last.id() == node.id() {
+            normalized_hash(anchor, self.src)
+        } else {
+            md5_hex(&String::from_utf16_lossy(
+                self.src.slice(start(anchor), end(anchor_of(last))),
+            ))
+        };
+        self.out.symbol(
+            ExtractedSymbol {
+                kind: kind.to_string(),
+                qualified_name,
+                signature: signature_of(node, self.src, COMMENT_TYPES),
+                doc,
+                start_line: start_line(anchor),
+                end_line: last_code_line(last),
+                body_hash,
+                exported,
+                parent: Some(parent),
+                reach: reach.map(str::to_string),
+                ..Default::default()
+            },
+            Some(format!("def\u{0}{}", start(anchor))),
+        )
+    }
+
+    /// `globalVariable`: a global variable node for a name `stmt` binds, up to the end of `last`.
+    fn global_variable(&mut self, name: &str, stmt: Node<'_>, last: Node<'_>) -> usize {
+        let units = self.src.slice(start(stmt), end(last));
+        let text = String::from_utf16_lossy(units);
+        let head = String::from_utf16_lossy(&units[..units.len().min(DATA_SIGNATURE_TEXT)]);
+        let body_hash = if last.id() == stmt.id() {
+            normalized_hash(stmt, self.src)
+        } else {
+            md5_hex(&text)
+        };
+        self.out.symbol(
+            ExtractedSymbol {
+                kind: labels::GLOBAL_VARIABLE.to_string(),
+                qualified_name: name.to_string(),
+                signature: clip(&one_line(&head), SIGNATURE_MAX),
+                doc: doc_of(stmt, self.src),
+                start_line: start_line(stmt),
+                end_line: tree16::end_line(last),
+                body_hash,
+                exported: exported_name(name),
+                ..Default::default()
+            },
+            None,
+        )
+    }
+
+    /// `classBases`: a class's bases and their references, looked up where the class is written.
+    fn class_bases(&mut self, node: Node<'_>, cls: usize) {
+        let superclasses = node.child_by_field_name("superclasses");
+        let list = superclasses.map(named).unwrap_or_default();
+        let mut bases = Vec::new();
+        for c in &list {
+            let c = *c;
+            if c.kind() == "identifier" {
+                let text = self.text(c);
+                let line = start_line(c);
+                let at = Some(start(c));
+                let b = self.local_binding(c, &text);
+                match &b {
+                    None => self.module_reference(cls, "instantiates", &text, line, None, at),
+                    Some(Binding::Import { name, module }) => self.edge(
+                        cls,
+                        Edge {
+                            kind: "instantiates",
+                            dst: name.clone(),
+                            line,
+                            hint: Some(module.clone()),
+                            bound: Some("import"),
+                            local: None,
+                            call: None,
+                            at,
+                        },
+                    ),
+                    Some(_) => self.edge(
+                        cls,
+                        Edge {
+                            kind: "instantiates",
+                            dst: text.clone(),
+                            line,
+                            hint: None,
+                            bound: Some("value"),
+                            local: None,
+                            call: None,
+                            at,
+                        },
+                    ),
+                }
+            }
+        }
+        // `pyBases`
+        for c in list {
+            if matches!(c.kind(), "keyword_argument" | "comment") {
+                continue;
+            }
+            if c.kind() == "identifier" {
+                let text = self.text(c);
+                if text != "object" {
+                    let local = self.local_binding(c, &text).is_some();
+                    bases.push(if local { String::new() } else { text });
+                }
+            } else {
+                bases.push(String::new());
+            }
+        }
+        if !bases.is_empty() {
+            self.out.symbol_mut(cls).bases = Some(bases);
+        }
+    }
+
+    /// `calledName`: a call of `fn` on `line`, when `fn` is a name or an attribute.
+    fn called_name(&mut self, function: Node<'_>, line: u32, at: &Around) -> bool {
+        let scope = at.scope;
+        if function.kind() == "identifier" {
+            let text = self.text(function);
+            let pos = start(function);
+            match self.local_binding(function, &text) {
+                None => {
+                    let kind = if self.is_class(&text) {
+                        "instantiates"
+                    } else {
+                        "calls"
+                    };
+                    let external = self.external_mark(function, &text, None);
+                    self.module_reference(scope, kind, &text, line, Some((pos, external)), None);
+                }
+                Some(Binding::Import { name, module }) => {
+                    let kind = if capitalized(&name) {
+                        "instantiates"
+                    } else {
+                        "calls"
+                    };
+                    let external = import_mark(&module);
+                    self.edge(
+                        scope,
+                        Edge {
+                            kind,
+                            dst: name,
+                            line,
+                            hint: Some(module),
+                            bound: Some("import"),
+                            local: None,
+                            call: Some((pos, external)),
+                            at: None,
+                        },
+                    );
+                }
+                Some(Binding::Function { line: l }) => self.edge(
+                    scope,
+                    Edge {
+                        kind: "calls",
+                        dst: text,
+                        line,
+                        hint: Some(l.to_string()),
+                        bound: Some("function"),
+                        local: None,
+                        call: Some((pos, None)),
+                        at: None,
+                    },
+                ),
+                Some(Binding::Class { line: l }) => self.edge(
+                    scope,
+                    Edge {
+                        kind: "instantiates",
+                        dst: text,
+                        line,
+                        hint: Some(l.to_string()),
+                        bound: Some("function"),
+                        local: None,
+                        call: Some((pos, None)),
+                        at: None,
+                    },
+                ),
+                Some(_) => self.edge(
+                    scope,
+                    Edge {
+                        kind: "calls",
+                        dst: text,
+                        line,
+                        hint: None,
+                        bound: Some("value"),
+                        local: None,
+                        call: Some((pos, None)),
+                        at: None,
+                    },
+                ),
+            }
+            return true;
+        }
+        if function.kind() != "attribute" {
+            return false;
+        }
+        let attribute = function.child_by_field_name("attribute");
+        let object = function.child_by_field_name("object");
+        let (Some(attribute), Some(object)) = (attribute, object) else {
+            return false;
+        };
+        let callee = self.text(attribute);
+        if callee.is_empty() {
+            return false;
+        }
+        let object_text = self.text(object);
+        let is_name = object.kind() == "identifier";
+        let of_class = at
+            .cls
+            .clone()
+            .filter(|c| !c.is_empty() && is_name && is_receiver_of_class(&object_text));
+        let place = if of_class.is_none() && is_name {
+            self.binding_where(true, object, &object_text)
+        } else {
+            None
+        };
+        let local = place.is_some();
+        let local_class = place.as_ref().is_some_and(|(b, s)| {
+            matches!(b, Binding::Class { .. }) && s.kind() == "function_definition"
+        });
+        let external = if of_class.is_none() && !local && is_name {
+            self.external_mark(object, &object_text, Some(&callee))
+        } else {
+            None
+        };
+        let call = Some((start(attribute), external));
+        match of_class {
+            Some(cls) => self.edge(
+                scope,
+                Edge {
+                    kind: "calls",
+                    dst: callee,
+                    line,
+                    hint: Some(cls),
+                    bound: Some("self"),
+                    local: None,
+                    call,
+                    at: None,
+                },
+            ),
+            None => self.edge(
+                scope,
+                Edge {
+                    kind: "calls",
+                    dst: callee,
+                    line,
+                    hint: Some(member_hint(&object_text)),
+                    bound: (local && !local_class).then_some("value"),
+                    local: None,
+                    call,
+                    at: None,
+                },
+            ),
+        }
+        true
+    }
+
+    /// `pyImports`: each import as a module-level `imports` edge.
+    fn imports(&mut self) {
+        let module = 0;
+        for stmt in descendants_of_type(self.root, &["import_statement", "import_from_statement"]) {
+            let line = start_line(stmt);
+            let from = (stmt.kind() == "import_from_statement")
+                .then(|| field_text(stmt, "module_name", self.src))
+                .flatten();
+            if stmt.kind() == "import_from_statement" && from.as_deref().is_none_or(str::is_empty) {
+                continue;
+            }
+            let local = inside_definition(stmt);
+            let bound = local.then_some("import");
+            for n in field_children(stmt, "name") {
+                let (original, alias) = import_names(n, self.src);
+                let Some(original) = original.filter(|o| !o.is_empty()) else {
+                    continue;
+                };
+                if !local {
+                    if let Some(alias) = alias.as_ref().filter(|a| !a.is_empty()) {
+                        self.aliases.insert(alias.clone(), original.clone());
+                        if let Some(from) = &from {
+                            self.sources.insert(alias.clone(), from.clone());
+                        }
+                    }
+                    self.bound
+                        .insert(alias.clone().unwrap_or_else(|| original.clone()));
+                }
+                let hint = from.clone().unwrap_or_else(|| original.clone());
+                self.edge(
+                    module,
+                    Edge {
+                        kind: "imports",
+                        dst: original,
+                        line,
+                        hint: Some(hint),
+                        bound,
+                        local: alias,
+                        call: None,
+                        at: None,
+                    },
+                );
+            }
+            if let Some(from) = &from
+                && named(stmt).iter().any(|c| c.kind() == "wildcard_import")
+            {
+                self.edge(
+                    module,
+                    Edge {
+                        kind: "imports",
+                        dst: "*".to_string(),
+                        line,
+                        hint: Some(from.clone()),
+                        bound,
+                        local: None,
+                        call: None,
+                        at: None,
+                    },
+                );
+            }
+        }
+    }
+
+    /// `pyExports`: the names a module gives other modules without declaring them.
+    fn exports(&mut self) {
+        for stmt in named(self.root) {
+            if stmt.kind() != "import_from_statement" {
+                continue;
+            }
+            let Some(from) = field_text(stmt, "module_name", self.src).filter(|f| !f.is_empty())
+            else {
+                continue;
+            };
+            for n in field_children(stmt, "name") {
+                let (original, alias) = import_names(n, self.src);
+                let Some(original) = original.filter(|o| !o.is_empty() && !o.contains('.')) else {
+                    continue;
+                };
+                let name = if n.kind() == "aliased_import" {
+                    alias.unwrap_or_else(|| original.clone())
+                } else {
+                    original.clone()
+                };
+                self.out.export(ExtractedExport::Name {
+                    name,
+                    original,
+                    source: Some(from.clone()),
+                });
+            }
+            if named(stmt).iter().any(|c| c.kind() == "wildcard_import") {
+                self.out.export(ExtractedExport::Star { source: from });
+            }
+        }
+        let mentions: Vec<Node<'_>> = descendants_of_type(self.root, &["identifier"])
+            .into_iter()
+            .filter(|n| self.text(*n) == "__all__")
+            .collect();
+        if mentions.is_empty() {
+            return;
+        }
+        let mut names = None;
+        let assignment = if mentions.len() == 1 {
+            mentions[0].parent()
+        } else {
+            None
+        };
+        let right = assignment
+            .filter(|a| {
+                a.kind() == "assignment"
+                    && a.parent()
+                        .and_then(|p| p.parent())
+                        .is_some_and(|g| g.kind() == "module")
+            })
+            .and_then(|a| a.child_by_field_name("right"));
+        if let (Some(right), Some(assignment)) = (right, assignment)
+            && assignment.child_by_field_name("left").map(|l| l.id()) == Some(mentions[0].id())
+            && matches!(right.kind(), "list" | "tuple")
+        {
+            let items: Option<Vec<String>> = named(right)
+                .into_iter()
+                .filter(|c| c.kind() != "comment")
+                .map(|c| plain_string(c, self.src))
+                .collect();
+            names = items;
+        }
+        self.out.export(ExtractedExport::All { names });
+    }
+
+    fn visit(&mut self, node: Node<'t>, at: &Around) -> Result<(), String> {
+        let mut next = at.clone();
+        let t = node.kind();
+        if matches!(
+            t,
+            "import_statement" | "import_from_statement" | "future_import_statement"
+        ) {
+            return Ok(());
+        }
+        match t {
+            "class_definition" => self.visit_class(node, at, &mut next),
+            "function_definition" => self.visit_function(node, at, &mut next),
+            "lambda" => {
+                let id = self.out.symbol(
+                    ExtractedSymbol {
+                        kind: labels::FUNCTION.to_string(),
+                        qualified_name: lambda_label(node, self.src),
+                        signature: signature_of(node, self.src, COMMENT_TYPES),
+                        doc: String::new(),
+                        start_line: start_line(node),
+                        end_line: tree16::end_line(node),
+                        body_hash: normalized_hash(node, self.src),
+                        exported: 0,
+                        parent: Some(at.container),
+                        unnamed: Some(1),
+                        owner: Some(at.owner),
+                        ..Default::default()
+                    },
+                    Some(format!("lambda\u{0}{}", start(node))),
+                );
+                next = Around {
+                    scope: id,
+                    container: id,
+                    place: Place::Function,
+                    holder: None,
+                    in_function: true,
+                    ..at.clone()
+                };
+            }
+            "expression_statement" if parent_kind_is(node, "module") => {
+                let assignment = named(node).into_iter().next();
+                let left = assignment
+                    .filter(|a| {
+                        a.kind() == "assignment" && a.child_by_field_name("right").is_some()
+                    })
+                    .and_then(|a| a.child_by_field_name("left"));
+                if let Some(left) = left {
+                    if left.kind() == "identifier" {
+                        let id = self.global_variable(&self.text(left), node, node);
+                        next = Around {
+                            scope: id,
+                            owner: id,
+                            ..at.clone()
+                        };
+                    } else {
+                        let mut names = Vec::new();
+                        target_names(Some(left), self.src, &mut names);
+                        for name in unique(names) {
+                            self.global_variable(&name, node, node);
+                        }
+                    }
+                }
+            }
+            "for_statement" | "with_statement" if at.place == Place::Module => {
+                let targets = if t == "for_statement" {
+                    node.child_by_field_name("left").into_iter().collect()
+                } else {
+                    with_targets(node)
+                };
+                let mut names = Vec::new();
+                for target in targets {
+                    target_names(Some(target), self.src, &mut names);
+                }
+                let header = node
+                    .child_by_field_name("body")
+                    .and_then(|b| b.prev_sibling())
+                    .unwrap_or(node);
+                for name in unique(names) {
+                    self.global_variable(&name, node, header);
+                }
+            }
+            "call" => {
+                let function = node.child_by_field_name("function");
+                let line = start_line(node);
+                let named_call = match function {
+                    Some(f) => self.called_name(f, line, at),
+                    None => false,
+                };
+                if !named_call {
+                    let text = self.text(function.unwrap_or(node));
+                    self.edge(
+                        at.scope,
+                        Edge {
+                            kind: "calls",
+                            dst: clip(&one_line(&text), CALLEE_TEXT_MAX),
+                            line,
+                            hint: None,
+                            bound: None,
+                            local: None,
+                            call: Some((start(node), None)),
+                            at: None,
+                        },
+                    );
+                }
+            }
+            "attribute" => {
+                let kind = field_access(node);
+                let attribute = node.child_by_field_name("attribute");
+                let object = node.child_by_field_name("object");
+                if let (Some(kind), Some(attribute), Some(object)) = (kind, attribute, object) {
+                    let name = self.text(attribute);
+                    if !name.is_empty() {
+                        let line = start_line(attribute);
+                        let object_text = self.text(object);
+                        let is_name = object.kind() == "identifier";
+                        let pos = Some(start(attribute));
+                        let cls = at.cls.clone().filter(|c| !c.is_empty());
+                        match cls.filter(|_| is_name && is_receiver_of_class(&object_text)) {
+                            Some(cls) => self.edge(
+                                at.scope,
+                                Edge {
+                                    kind,
+                                    dst: name,
+                                    line,
+                                    hint: Some(cls),
+                                    bound: Some("self"),
+                                    local: None,
+                                    call: None,
+                                    at: pos,
+                                },
+                            ),
+                            None => {
+                                let place = if is_name {
+                                    self.binding_where(true, object, &object_text)
+                                } else {
+                                    None
+                                };
+                                let value = place.is_some_and(|(b, s)| {
+                                    !(matches!(b, Binding::Class { .. })
+                                        && s.kind() == "function_definition")
+                                });
+                                self.edge(
+                                    at.scope,
+                                    Edge {
+                                        kind,
+                                        dst: name,
+                                        line,
+                                        hint: Some(member_hint(&object_text)),
+                                        bound: value.then_some("value"),
+                                        local: None,
+                                        call: None,
+                                        at: pos,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            "decorator" => {
+                if let Some(expression) = named(node).into_iter().find(|c| c.kind() != "comment")
+                    && is_dotted_name(expression)
+                {
+                    self.called_name(expression, start_line(node), at);
+                }
+            }
+            _ => {}
+        }
+        if (t == "string" || joins_strings(Some(node), self.src))
+            && !joins_strings(node.parent(), self.src)
+            && let Some(text) = string_value(node, self.src)?
+        {
+            let (first, last) = (start_line(node), tree16::end_line(node));
+            sql_in_code(&text, next.scope, first, last, &mut self.out);
+        }
+        for c in named(node) {
+            let outside = evaluated_outside(node, c, None) && t != "list_comprehension";
+            self.visit(c, if outside { at } else { &next })?;
+        }
+        Ok(())
+    }
+
+    fn visit_class(&mut self, node: Node<'t>, at: &Around, next: &mut Around) {
+        let n = field_text(node, "name", self.src);
+        *next = Around {
+            place: Place::Class,
+            holder: None,
+            cls: None,
+            ..at.clone()
+        };
+        let qualified = match (&n, at.place) {
+            (None, _) => None,
+            (Some(n), Place::Class) => at.holder.as_ref().map(|h| format!("{h}.{n}")),
+            (Some(n), _) => Some(n.clone()),
+        };
+        let Some(qualified) = qualified else { return };
+        let top = at.place == Place::Module;
+        let exported = if top {
+            exported_name(n.as_deref().unwrap_or(""))
+        } else {
+            0
+        };
+        let reach = at.in_function.then_some("nested");
+        let id = self.definition(
+            node,
+            labels::TYPE,
+            qualified.clone(),
+            exported,
+            at.container,
+            node,
+            reach,
+        );
+        self.out.symbol_mut(id).makes_objects = Some(1);
+        self.class_bases(node, id);
+        let bindings = self.bindings_of(node);
+        let fields = py_fields(node, &bindings, self.src);
+        if !fields.is_empty() {
+            self.out.symbol_mut(id).fields = Some(fields);
+        }
+        *next = Around {
+            scope: id,
+            container: id,
+            owner: id,
+            place: Place::Class,
+            holder: Some(qualified.clone()),
+            cls: (!at.in_function).then(|| qualified.clone()),
+            in_function: at.in_function,
+        };
+        if !top {
+            return;
+        }
+        for (name, statement) in py_field_nodes(node, self.src) {
+            let units = self.src.slice(start(statement), end(statement));
+            let head = String::from_utf16_lossy(&units[..units.len().min(DATA_SIGNATURE_TEXT)]);
+            self.out.symbol(
+                ExtractedSymbol {
+                    kind: labels::FIELD.to_string(),
+                    qualified_name: format!("{qualified}.{name}"),
+                    signature: clip(&one_line(&head), SIGNATURE_MAX),
+                    doc: doc_of(statement, self.src),
+                    start_line: start_line(statement),
+                    end_line: tree16::end_line(statement),
+                    body_hash: normalized_hash(statement, self.src),
+                    exported: 0,
+                    parent: Some(id),
+                    ..Default::default()
+                },
+                Some(format!("field\u{0}{}\u{0}{name}", start(node))),
+            );
+        }
+    }
+
+    fn visit_function(&mut self, node: Node<'t>, at: &Around, next: &mut Around) {
+        let n = field_text(node, "name", self.src);
+        *next = Around {
+            place: Place::Function,
+            holder: None,
+            in_function: true,
+            ..at.clone()
+        };
+        let Some(n) = n else { return };
+        let id = match at.place {
+            Place::Module => self.runs(
+                node,
+                at,
+                labels::FUNCTION,
+                n.clone(),
+                exported_name(&n),
+                self.root,
+                None,
+            ),
+            Place::Class => match (&at.holder, nearest_class(node)) {
+                (Some(holder), Some(around)) => {
+                    let reach = at.in_function.then_some("member");
+                    let id = self.runs(
+                        node,
+                        at,
+                        labels::METHOD,
+                        format!("{holder}.{n}"),
+                        0,
+                        around,
+                        reach,
+                    );
+                    if let Some(id) = id
+                        && CONSTRUCTORS.contains(&n.as_str())
+                    {
+                        self.out.symbol_mut(id).constructs = Some(1);
+                    }
+                    id
+                }
+                _ => None,
+            },
+            Place::Function => match nearest_function(node) {
+                Some(around) => self.runs(
+                    node,
+                    at,
+                    labels::FUNCTION,
+                    n.clone(),
+                    0,
+                    around,
+                    Some("nested"),
+                ),
+                None => None,
+            },
+        };
+        if let Some(id) = id {
+            next.scope = id;
+            next.container = id;
+            next.owner = id;
+        }
+    }
+
+    /// `runs`: the node of a definition that runs; stubs that no definition follows are one node.
+    #[allow(clippy::too_many_arguments)]
+    fn runs(
+        &mut self,
+        node: Node<'t>,
+        at: &Around,
+        kind: &str,
+        qualified_name: String,
+        exported: u32,
+        around: Node<'t>,
+        reach: Option<&str>,
+    ) -> Option<usize> {
+        if !self.is_stub(node) {
+            return Some(self.definition(
+                node,
+                kind,
+                qualified_name,
+                exported,
+                at.container,
+                node,
+                reach,
+            ));
+        }
+        let group = self.unfollowed(node, around)?;
+        let first = group[0];
+        if let Some(&id) = self.stub_nodes.get(&first.id()) {
+            return Some(id);
+        }
+        let last = group[group.len() - 1];
+        let id = self.definition(
+            first,
+            kind,
+            qualified_name,
+            exported,
+            at.container,
+            last,
+            reach,
+        );
+        self.stub_nodes.insert(first.id(), id);
+        Some(id)
+    }
+}
+
+/// Each name once, in the order first written (`new Set(names)`).
+fn unique(names: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    names
+        .into_iter()
+        .filter(|n| seen.insert(n.clone()))
+        .collect()
+}
+
+fn parse(rel_path: &str, src: &Source16) -> Result<Tree, String> {
+    let mut parser = tree16::parser(&tree_sitter_python::LANGUAGE.into(), rel_path)?;
+    tree16::parse(&mut parser, src, &[])
+        .ok_or_else(|| format!("tree-sitter returned no tree for {rel_path}"))
+}
+
+/// The extraction of the Python file at `rel_path` with text `src`, as `extractFile` gives it for
+/// the Python module.
+pub fn extract_python(rel_path: &str, src: &str) -> Result<Extraction, String> {
+    let source = Source16::new(src);
+    let tree = parse(rel_path, &source)?;
+    let root = tree.root_node();
+    let mut out = Collector::with_file(hash_file_row(rel_path, src));
+    let doc = py_docstring(Some(root), &source);
+    if !doc.is_empty() {
+        out.symbol_mut(0).doc = doc;
+    }
+    let classes = descendants_of_type(root, &["class_definition"])
+        .into_iter()
+        .filter_map(|c| field_text(c, "name", &source))
+        .collect();
+    let mut py = Py {
+        src: &source,
+        root,
+        out,
+        aliases: HashMap::new(),
+        sources: HashMap::new(),
+        bound: HashSet::new(),
+        classes,
+        bare: RefCell::default(),
+        with_stubs: RefCell::default(),
+        stub_groups: RefCell::default(),
+        stub_nodes: HashMap::new(),
+        module_names: body_names(root, &source),
+        globals: global_names(root, &source),
+        class_names: RefCell::default(),
+    };
+    py.imports();
+    py.exports();
+    let at = Around {
+        scope: 0,
+        container: 0,
+        owner: 0,
+        place: Place::Module,
+        holder: None,
+        cls: None,
+        in_function: false,
+    };
+    py.visit(root, &at)?;
+    Ok(py.out.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_python;
+
+    #[test]
+    fn a_class_its_method_and_a_call_on_self() {
+        let src = "class A(Base):\n    def run(self):\n        self.go()\n";
+        let x = extract_python("a.py", src).expect("python reads");
+        let names: Vec<_> = x
+            .symbols
+            .iter()
+            .map(|s| s.qualified_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["a.py", "A", "A.run"]);
+        assert_eq!(x.symbols[1].bases, Some(vec!["Base".to_string()]));
+        let call = x
+            .edges
+            .iter()
+            .find(|e| e.dst_name == "go")
+            .expect("the call");
+        assert_eq!(
+            (call.src, call.hint.as_deref(), call.bound.as_deref()),
+            (2, Some("A"), Some("self"))
+        );
+    }
+
+    #[test]
+    fn sql_in_an_f_string_is_read_from_its_function() {
+        let src = "def load(cur, t):\n    cur.execute(f\"select * from moves where id = {t}\")\n";
+        let x = extract_python("a.py", src).expect("python reads");
+        let read = x.edges.iter().find(|e| e.data.is_some()).expect("a read");
+        assert_eq!(
+            (read.src, read.kind.as_str(), read.dst_name.as_str()),
+            (1, "reads_data", "moves")
+        );
+    }
+}

@@ -2,19 +2,22 @@
 // default an embedding program passes in its place): buildLayer and stillBuiltWith find the
 // language tools on the PATH and in the state folder given, keep the helpers they build there, and
 // name the program given; with no places they read the machine's, as the code-graph command does.
-// No language tool is needed: the `go` is a stub on the PATH given, and pyright is missing.
+// No language tool is needed: the `go` is a stub on the PATH given, and Pyrefly, Python's tool in the Rust build, is missing.
 import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { type BuildOptions, buildLayer, type CopyPlaces, machinePlaces, openGraphDb, PROGRAM_NAME, programStateDir, STATE_DIR_ENV, stillBuiltWith, TESTS_AREA } from "../../src/index.ts";
-import { goTypeChecker, HELPER } from "../../src/languages/go/tool.ts";
-import { pyright } from "../../src/languages/python/tool.ts";
-import { TOOL_PATHS_FILE, toolsFolder } from "../../src/tooling/tool-copy.ts";
+import { toolsFolder } from "../../src/languages/tool-kit.ts";
 import { restoreEnv, setEnv } from "../lib/env.ts";
 import { git } from "../lib/git.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
+
+/** The names the Rust tool layer uses (rust/tools/src/go.rs, rust/tools/src/copy.rs, rust/build/src/tool_edges.rs). */
+const HELPER = "gotypes";
+const GO_TYPE_CHECKER = "Go's type checker (go/types)";
+const TOOL_PATHS_FILE = "tools.json";
 
 setDefaultTimeout(30_000);
 
@@ -70,6 +73,8 @@ const FILES = {
   "go.mod": "module example.test/loom\n\ngo 1.22\n",
   "loom/loom.go": "package loom\n\nfunc Weave() int { return knot() }\n\nfunc knot() int { return 1 }\n",
   "orchard.py": "def pick():\n    return 1\n\n\ndef gather():\n    return pick()\n",
+  // The TypeScript compiler is a tool code-graph installs, missing from both tools folders: the note names the install command.
+  "spool.ts": "export function spin(): number {\n  return 1;\n}\n",
 };
 
 /** Builds the base layer type-based with the options given, on a graph that has no tests area yet; the layer's note and record, and the tests area's creator. */
@@ -99,16 +104,16 @@ function filesUnder(dir: string): string[] {
 test("a build given places finds its tools and keeps its helper only there, names the program given and records it as the tests area's creator", async () => {
   const go = stubGo(embedderBin);
   const { note, built, record, testsCreatedBy } = await build({ places: acme() });
-  expect(record[goTypeChecker.name]).toMatchObject({ whose: "user", path: go });
-  const key = record[goTypeChecker.name]!.helper?.key;
+  expect(record[GO_TYPE_CHECKER]).toMatchObject({ whose: "user", path: go });
+  const key = record[GO_TYPE_CHECKER]!.helper?.key;
   expect(key).toBeString();
   // The helper is built in the embedder's tools folder, and nothing is written to the machine's state folder.
   const helpers = filesUnder(embedderState);
   expect(helpers.length).toBe(1);
   expect(helpers[0]!.startsWith(path.join(path.basename(toolsFolder(embedderState)), HELPER, key!))).toBe(true);
   expect(filesUnder(machineState)).toEqual([]);
-  // pyright is missing from the embedder's tools folder, and the note names the embedder's install command.
-  expect(record[pyright.name]).toMatchObject({ whose: "missing", path: null });
+  // Pyrefly is missing from the embedder's PATH, and the note names the embedder's install command.
+  expect(record.Pyrefly).toMatchObject({ whose: "missing", path: null });
   expect(note).toContain("`acme tools install`");
   expect(note).not.toContain(`\`${PROGRAM_NAME} tools install\``);
   expect(testsCreatedBy).toBe("acme");
@@ -138,7 +143,7 @@ test("a build given no places reads the machine's, names the code-graph command 
   expect(machinePlaces()).toEqual({ searchPath: process.env.PATH!, stateDir: machineState, program: PROGRAM_NAME });
   expect(programStateDir()).toBe(machineState);
   const { note, built, record, testsCreatedBy } = await build({});
-  const key = record[goTypeChecker.name]!.helper?.key;
+  const key = record[GO_TYPE_CHECKER]!.helper?.key;
   expect(filesUnder(machineState).some((file) => file.startsWith(path.join(path.basename(toolsFolder(machineState)), HELPER, key!)))).toBe(true);
   expect(filesUnder(embedderState)).toEqual([]);
   expect(note).toContain(`\`${PROGRAM_NAME} tools install\``);
@@ -170,7 +175,7 @@ test("with STATE_DIR_ENV set, a build given an embedding program's machine place
   const places = machinePlaces({ PATH: embedderBin, HOME: scratch, XDG_STATE_HOME: xdg, [STATE_DIR_ENV]: machineState }, "acme");
   expect(places.stateDir).toBe(path.join(xdg, "acme"));
   const { built, record } = await build({ places });
-  const key = record[goTypeChecker.name]!.helper?.key;
+  const key = record[GO_TYPE_CHECKER]!.helper?.key;
   expect(key).toBeString();
   const helpers = filesUnder(places.stateDir);
   expect(helpers.length).toBe(1);

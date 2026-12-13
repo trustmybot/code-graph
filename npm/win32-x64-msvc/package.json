@@ -1,0 +1,26 @@
+{
+  "name": "@trustmybot/code-graph-win32-x64-msvc",
+  "version": "0.1.0",
+  "description": "The code graph's native addon and `code-graph` binary for win32-x64-msvc; installed by @trustmybot/code-graph.",
+  "license": "FSL-1.1-ALv2",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/trustmybot/code-graph.git"
+  },
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "main": "code-graph.win32-x64-msvc.node",
+  "files": [
+    "code-graph.win32-x64-msvc.node",
+    "code-graph.exe",
+    "typescript-process.js",
+    "*.wasm"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

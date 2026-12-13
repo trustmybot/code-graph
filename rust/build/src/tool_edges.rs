@@ -1,0 +1,859 @@
+//! Type-based resolution, the twin of `toolEdges` in src/build.ts (trustmybot/tmb#311): each
+//! language's own tool answers for the calls of its files. A language with no tool, and one whose
+//! tool cannot run in this repo, keeps the edges of name-based resolution, and the layer's note says
+//! so. The tools are asked before the layer is written, so no write waits on a tool.
+//!
+//! The tools are the adapters of code-graph-tools: javac, Go's type checker, clangd, rust-analyzer
+//! and, for Python, Pyrefly, where the TypeScript build asks pyright (docs/RUST_MIGRATION.md,
+//! "Step 3: the build, by type"). TypeScript, TSX and JavaScript go to the TypeScript compiler's
+//! JS-process adapter, which runs the process script the build is given; with none given, it
+//! cannot run, and their edges stay name-based (where a program ships the script is step 4).
+use crate::git_source::commit_reader;
+use crate::languages::{LANGUAGES, file_languages, module_of_languages};
+use crate::layer::{Extraction, FilePlan, Planned, Symbol};
+use crate::{MAX_PARSE_BYTES, left_out_rule};
+use code_graph_extract::settings::FORMATS;
+use code_graph_linguist::{Attributes, linguist, utf16_prefix};
+use code_graph_read::js_text::locale_compare;
+use code_graph_resolve::FIELD_EDGES;
+use code_graph_tools::clangd::CLANGD_TOOL;
+use code_graph_tools::go::GO_TYPE_CHECKER;
+use code_graph_tools::java::JAVAC_TOOL;
+use code_graph_tools::pyrefly::PYREFLY_TOOL;
+use code_graph_tools::rust::RUST_ANALYZER_TOOL;
+use code_graph_tools::typescript::{TYPESCRIPT_COMPILER, TypeScriptCompiler};
+use code_graph_tools::{
+    AccessAnswer, Answered, CopyPlaces, CopySearch, FoundCopy, LanguageTool, MadeNode,
+    MayEdgeGroup, Opened, ToolAnswer, ToolCall, ToolField, ToolInput, ToolNode, ToolSink,
+    find_copy,
+};
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+/// How a part of the layer's note ends when its languages' edges come from name-based resolution
+/// because their tool gave none: `NAME_BASED_FALLBACK`.
+pub const NAME_BASED_FALLBACK: &str = ", so name-based resolution";
+
+/// The longest error message of a failed tool kept in the note, in UTF-16 code units.
+const MAX_ERROR_CHARS: usize = 200;
+
+/// The node labels no tool is asked to land a call on, as `isToolNode` names them.
+const FILE: &str = "file";
+const FIELD: &str = "field";
+
+/// The tool that answers for a language's calls in the Rust build, as `toolOf` in src/build.ts; a
+/// settings format holds no code.
+pub fn tool_of(language: &str) -> Option<&'static dyn LanguageTool> {
+    match language {
+        "python" => Some(&*PYREFLY_TOOL),
+        "go" => Some(&*GO_TYPE_CHECKER),
+        "java" => Some(&*JAVAC_TOOL),
+        "c" | "cpp" => Some(&*CLANGD_TOOL),
+        "rust" => Some(&*RUST_ANALYZER_TOOL),
+        "typescript" | "tsx" | "javascript" => Some(&*TYPESCRIPT_COMPILER),
+        _ => None,
+    }
+}
+
+/// Each tool with the languages it answers for, in the order LANGUAGES lists their first language;
+/// the TypeScript compiler is `typescript`, the one that runs the build's process script.
+fn language_tools(typescript: &TypeScriptCompiler) -> Vec<(&dyn LanguageTool, Vec<&'static str>)> {
+    let mut tools: Vec<(&dyn LanguageTool, Vec<&'static str>)> = Vec::new();
+    for module in &LANGUAGES {
+        let Some(tool) = tool_of(module.name) else {
+            continue;
+        };
+        let tool: &dyn LanguageTool = if tool.name() == typescript.name() {
+            typescript
+        } else {
+            tool
+        };
+        match tools.iter_mut().find(|(t, _)| t.name() == tool.name()) {
+            Some((_, langs)) => langs.push(module.name),
+            None => tools.push((tool, vec![module.name])),
+        }
+    }
+    tools
+}
+
+/// `isToolNode`: whether a symbol goes to the tools as a node a call may land on: not a file, a
+/// field, an unnamed node or one nothing reaches.
+fn is_tool_node(s: &Symbol) -> bool {
+    s.kind != FILE && s.kind != FIELD && s.unnamed != Some(1) && s.reach.as_deref() != Some("none")
+}
+
+/// A node's own name: the last part of its qualified name.
+fn own_name(qualified_name: &str) -> &str {
+    qualified_name.rsplit('.').next().unwrap_or(qualified_name)
+}
+
+/// A tool's answer for an access of a field, by symbol rows: the fields it reaches and the
+/// accessors it runs instead.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldAccess {
+    pub fields: Vec<usize>,
+    pub accessors: Vec<usize>,
+}
+
+/// What the tools answered for a commit: each call's answer and each access's, by the edge's row in
+/// the layer's list of edges, with every node named by its row in the layer's list of symbols; the
+/// layer's notes, all of them and those the user can act on; and what the tools were built with.
+#[derive(Debug, Default)]
+pub struct ToolEdges {
+    pub answers: HashMap<usize, ToolAnswer>,
+    pub accesses: HashMap<usize, FieldAccess>,
+    pub note: Option<String>,
+    pub actionable_note: Option<String>,
+    pub built_with: Option<String>,
+}
+
+/// The kind of a part of the note: `NoteKind`.
+#[derive(Clone, Copy, PartialEq)]
+enum NoteKind {
+    Actionable,
+    Informational,
+}
+
+/// One tool's entry of the built-with record: `BuiltWithRecord[string]`, its keys in the
+/// TypeScript's order.
+#[derive(serde::Serialize)]
+struct BuiltWithEntry {
+    whose: String,
+    path: Option<String>,
+    tool: String,
+    packages: String,
+    places: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    helper: Option<HelperEntry>,
+}
+
+#[derive(serde::Serialize)]
+struct HelperEntry {
+    key: String,
+    source: String,
+    #[serde(rename = "builtBy")]
+    built_by: String,
+}
+
+fn sha256_hex(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Strings in the order JavaScript's default sort gives them: by UTF-16 code units.
+fn js_sort(values: &mut [String]) {
+    values.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+}
+
+/// `builtWithEntry`: one tool's entry, made now, with the copy the find order found.
+fn built_with_entry(
+    tool: &dyn LanguageTool,
+    repo_dir: &str,
+    places: &[String],
+    found: &CopySearch,
+    copy_places: &CopyPlaces,
+) -> BuiltWithEntry {
+    let mut sorted: Vec<String> = Vec::new();
+    for place in places {
+        if !sorted.contains(place) {
+            sorted.push(place.clone());
+        }
+    }
+    js_sort(&mut sorted);
+    match found {
+        CopySearch::Missing { missing } => BuiltWithEntry {
+            whose: "missing".to_string(),
+            path: None,
+            tool: format!("missing: {missing}"),
+            packages: sha256_hex(""),
+            places: sorted,
+            helper: None,
+        },
+        CopySearch::Found(copy) => {
+            let packages = tool
+                .built_with(Path::new(repo_dir), &sorted, copy, copy_places)
+                .packages;
+            let helper = tool
+                .helper(copy, &copy_places.state_dir)
+                .map(|h| HelperEntry {
+                    key: h.key,
+                    source: h.source,
+                    built_by: h.built_by,
+                });
+            BuiltWithEntry {
+                whose: copy.whose.clone(),
+                path: Some(copy.path.clone()),
+                tool: copy.version.clone(),
+                packages: sha256_hex(&packages),
+                places: sorted,
+                helper,
+            }
+        }
+    }
+}
+
+/// `recordText`: the record as stored, its tools in the order of their names.
+fn record_text(record: Vec<(String, BuiltWithEntry)>) -> String {
+    let mut record = record;
+    record.sort_by(|a, b| locale_compare(&a.0, &b.0));
+    // Written by hand, so the names keep this order whatever map serde_json is built with.
+    let parts: Vec<String> = record
+        .into_iter()
+        .map(|(name, entry)| {
+            format!(
+                "{}:{}",
+                serde_json::to_string(&name).expect("a name is a string"),
+                serde_json::to_string(&entry).expect("an entry is strings")
+            )
+        })
+        .collect();
+    format!("{{{}}}", parts.join(","))
+}
+
+/// `stillBuiltWith`: whether a type-based layer whose built-with record is `recorded` would be built
+/// with the same tools now: every tool it names is one the build has, and each finds the same copy,
+/// at the same version, with the same packages and helper, as the record holds. False with no
+/// record, and with one that is not JSON.
+pub fn still_built_with(repo_dir: &str, recorded: Option<&str>, places: &CopyPlaces) -> bool {
+    let Some(recorded) = recorded else {
+        return false;
+    };
+    let Ok(serde_json::Value::Object(record)) = serde_json::from_str::<serde_json::Value>(recorded)
+    else {
+        return false;
+    };
+    let mut tools: Vec<&'static dyn LanguageTool> = Vec::new();
+    for module in &LANGUAGES {
+        if let Some(tool) = tool_of(module.name)
+            && !tools.iter().any(|t| t.name() == tool.name())
+        {
+            tools.push(tool);
+        }
+    }
+    let text = |value: Option<&serde_json::Value>| -> Option<String> {
+        value.and_then(|v| v.as_str()).map(str::to_string)
+    };
+    for (name, entry) in &record {
+        let Some(tool) = tools.iter().find(|tool| tool.name() == name) else {
+            return false;
+        };
+        let read_places: Vec<String> = entry
+            .get("places")
+            .and_then(|v| v.as_array())
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let now = built_with_entry(
+            *tool,
+            repo_dir,
+            &read_places,
+            &find_copy(tool.copy(), places),
+            places,
+        );
+        if Some(now.whose) != text(entry.get("whose"))
+            || now.path != text(entry.get("path"))
+            || Some(now.tool) != text(entry.get("tool"))
+            || Some(now.packages) != text(entry.get("packages"))
+        {
+            return false;
+        }
+        let helper_now = serde_json::to_string(&now.helper).expect("a helper is strings");
+        let helper_then =
+            serde_json::to_string(entry.get("helper").unwrap_or(&serde_json::Value::Null))
+                .expect("JSON is JSON");
+        if helper_now != helper_then {
+            return false;
+        }
+    }
+    true
+}
+
+/// What a tool tells the build beside its answers.
+struct Heard<'a> {
+    notes: &'a mut Vec<(NoteKind, String)>,
+    prefix: String,
+    places: Vec<String>,
+    made: Vec<MadeNode>,
+    accesses: Vec<AccessAnswer>,
+}
+
+impl ToolSink for Heard<'_> {
+    fn note(&mut self, text: &str) {
+        self.notes
+            .push((NoteKind::Actionable, format!("{}{text}", self.prefix)));
+    }
+    fn read_from(&mut self, places: &[String]) {
+        self.places.extend_from_slice(places);
+    }
+    fn made(&mut self, nodes: Vec<MadeNode>) {
+        self.made.extend(nodes);
+    }
+    fn accessed(&mut self, answers: Vec<AccessAnswer>) {
+        self.accesses = answers;
+    }
+}
+
+/// The message of a panic, as a thrown error's.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_else(|| "the tool panicked".to_string())
+}
+
+/// A tool's answer with each node it names moved from its index in the tool's input to its row.
+fn rowed(answer: ToolAnswer, row: &dyn Fn(usize) -> usize) -> ToolAnswer {
+    let may = |may: Vec<MayEdgeGroup>| -> Vec<MayEdgeGroup> {
+        may.into_iter()
+            .map(|g| MayEdgeGroup {
+                rule: g.rule,
+                nodes: g.nodes.into_iter().map(row).collect(),
+            })
+            .collect()
+    };
+    match answer {
+        ToolAnswer::Resolved { nodes, may: m } => ToolAnswer::Resolved {
+            nodes: nodes.into_iter().map(row).collect(),
+            may: may(m),
+        },
+        ToolAnswer::External { may: m } => ToolAnswer::External { may: may(m) },
+        ToolAnswer::Unresolved { reason, may: m } => ToolAnswer::Unresolved {
+            reason,
+            may: may(m),
+        },
+        other => other,
+    }
+}
+
+/// A node a tool added to a file, beside the parser's: `AddedNode`.
+struct AddedNode {
+    name: String,
+    kind: String,
+    start: u32,
+    end: u32,
+    signature: String,
+}
+
+/// `madeExtraction`: a file's extraction with the nodes its tool made: each renamed symbol takes
+/// its new name and kind; each added node is a new symbol after the file's own.
+fn make_nodes(
+    extraction: &mut Extraction,
+    renames: &HashMap<usize, (String, String)>,
+    added: &[AddedNode],
+) {
+    for (i, s) in extraction.symbols.iter_mut().enumerate() {
+        if let Some((name, kind)) = renames.get(&i) {
+            s.qualified_name = name.clone();
+            s.kind = kind.clone();
+        }
+    }
+    let file = extraction.symbols.iter().position(|s| s.kind == FILE);
+    for node in added {
+        extraction.symbols.push(Symbol {
+            kind: node.kind.clone(),
+            qualified_name: node.name.clone(),
+            signature: node.signature.clone(),
+            doc: String::new(),
+            start_line: i64::from(node.start),
+            end_line: i64::from(node.end),
+            exported: 0,
+            parent: file,
+            unnamed: None,
+            owner: None,
+            reach: None,
+            lang: None,
+            makes_objects: None,
+            constructs: None,
+            bases: None,
+            fields: None,
+        });
+    }
+}
+
+/// Each plan with an extraction, by its index, with its first symbol's and first edge's rows in the
+/// layer's lists: `layerRows`.
+fn layer_rows(plans: &[FilePlan]) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    let mut symbols = 0;
+    let mut edges = 0;
+    for (i, plan) in plans.iter().enumerate() {
+        let Some(extraction) = &plan.extraction else {
+            continue;
+        };
+        out.push((i, symbols, edges));
+        symbols += extraction.symbols.len();
+        edges += extraction.edges.len();
+    }
+    out
+}
+
+/// `toolEdges`: asks each language's tool about the calls of its files in the commit planned, and
+/// writes the nodes the tools made into the plans' extractions. `places` are where the tools'
+/// copies are found and their helpers kept.
+pub(crate) fn tool_edges(
+    repo_dir: &str,
+    planned: &mut Planned,
+    places: &CopyPlaces,
+    typescript_script: Option<&str>,
+) -> Result<ToolEdges, String> {
+    let with_script = typescript_script.map(TypeScriptCompiler::with_script);
+    let typescript = with_script.as_ref().unwrap_or(&*TYPESCRIPT_COMPILER);
+    let table = linguist()?;
+    let plans = &planned.plans;
+    let mut present: Vec<&'static str> = Vec::new();
+    for plan in plans {
+        if let (Some(lang), Some(_)) = (plan.lang, &plan.extraction)
+            && !present.contains(&lang)
+        {
+            present.push(lang);
+        }
+    }
+    let mut notes: Vec<(NoteKind, String)> = Vec::new();
+    // A settings format holds no code: no call of it waits on a tool.
+    let mut toolless: Vec<String> = present
+        .iter()
+        .filter(|lang| tool_of(lang).is_none() && !FORMATS.contains(lang))
+        .map(|lang| lang.to_string())
+        .collect();
+    js_sort(&mut toolless);
+    if !toolless.is_empty() {
+        notes.push((
+            NoteKind::Informational,
+            format!(
+                "{}: no language tool{NAME_BASED_FALLBACK}",
+                toolless.join(", ")
+            ),
+        ));
+    }
+    let mut answers: HashMap<usize, ToolAnswer> = HashMap::new();
+    let mut accesses: HashMap<usize, FieldAccess> = HashMap::new();
+    let mut built_with: Vec<(String, BuiltWithEntry)> = Vec::new();
+    // The nodes the tools made: renames by plan and symbol index, and added nodes by file.
+    let mut renames: HashMap<usize, HashMap<usize, (String, String)>> = HashMap::new();
+    let mut added: HashMap<String, Vec<AddedNode>> = HashMap::new();
+    let rows = layer_rows(plans);
+    let no_attributes = Attributes::default();
+    for (tool, langs) in language_tools(typescript) {
+        if !langs.iter().any(|lang| present.contains(lang)) {
+            continue;
+        }
+        let who = langs.join(", ");
+        let name = tool.name().to_string();
+        // The copy of the tool, in the one find order; the layer records whose it was.
+        let found = find_copy(tool.copy(), places);
+        let copy: FoundCopy = match &found {
+            CopySearch::Missing { missing } => {
+                notes.push((
+                    NoteKind::Actionable,
+                    format!("{who}: {name} cannot run ({missing}){NAME_BASED_FALLBACK}"),
+                ));
+                // A tool that is missing is recorded too: once a copy is found, the layer is stale.
+                built_with.push((
+                    name.clone(),
+                    built_with_entry(tool, repo_dir, &[], &found, places),
+                ));
+                continue;
+            }
+            CopySearch::Found(copy) => copy.clone(),
+        };
+        if let Some(note) = &copy.note {
+            notes.push((NoteKind::Actionable, format!("{who}: {name}: {note}")));
+        }
+        let opened = match tool.open(Path::new(repo_dir), &copy, places) {
+            Opened::Tool(opened) => opened,
+            Opened::Unavailable(why) => {
+                notes.push((
+                    NoteKind::Actionable,
+                    format!("{who}: {name} cannot run ({why}){NAME_BASED_FALLBACK}"),
+                ));
+                built_with.push((
+                    name.clone(),
+                    built_with_entry(tool, repo_dir, &[], &found, places),
+                ));
+                continue;
+            }
+        };
+        // Every file of the tool's languages at the commit, so the tool sees what an import names;
+        // installed packages are not the repo's and are left to the tool.
+        let tree = &planned.tree;
+        let reader = RefCell::new(commit_reader(repo_dir, tree));
+        let read = |path: &str| reader.borrow_mut()(path).ok().flatten();
+        let parsed: Vec<_> = tree
+            .iter()
+            .filter(|e| {
+                e.size <= MAX_PARSE_BYTES
+                    && left_out_rule(&e.path, &no_attributes) != Some("node_modules/")
+            })
+            .collect();
+        // A file Linguist could put in one of the tool's languages by its name is read, and kept
+        // when its text puts it there.
+        let names: HashSet<&str> = langs
+            .iter()
+            .flat_map(|lang| {
+                LANGUAGES
+                    .iter()
+                    .filter(move |m| m.name == *lang)
+                    .flat_map(|m| m.linguist.iter().copied())
+            })
+            .collect();
+        let entries: Vec<_> = parsed
+            .iter()
+            .filter(|e| {
+                !tool.reads(&e.path)
+                    && file_languages(table, &e.path, None, &planned.attributes.of(&e.path))
+                        .iter()
+                        .any(|name| names.contains(name.as_str()))
+            })
+            .collect();
+        // The other files the tool reads, such as its settings files, beside the project's.
+        let extra: Vec<_> = parsed
+            .iter()
+            .filter(|e| tool.reads(&e.path) && !planned.configs.iter().any(|(p, _)| *p == e.path))
+            .collect();
+        let blobs: Vec<&str> = entries
+            .iter()
+            .chain(extra.iter())
+            .map(|e| e.blob.as_str())
+            .collect();
+        let texts = crate::git_source::read_blobs(repo_dir, &blobs)?;
+        let mut files: Vec<(String, String)> = Vec::new();
+        for e in &entries {
+            let Some(text) = texts.get(&e.blob) else {
+                continue;
+            };
+            let mut ask = || text.clone();
+            let languages = file_languages(
+                table,
+                &e.path,
+                Some(&mut ask),
+                &planned.attributes.of(&e.path),
+            );
+            if module_of_languages(&e.path, &languages).is_some_and(|lang| langs.contains(&lang))
+                && !files.iter().any(|(p, _)| *p == e.path)
+            {
+                files.push((e.path.clone(), text.clone()));
+            }
+        }
+        let mut configs = planned.configs.clone();
+        for e in &extra {
+            if let Some(text) = texts.get(&e.blob) {
+                match configs.iter_mut().find(|(p, _)| *p == e.path) {
+                    Some(config) => config.1 = text.clone(),
+                    None => configs.push((e.path.clone(), text.clone())),
+                }
+            }
+        }
+        let mut nodes: Vec<ToolNode> = Vec::new();
+        let mut node_rows: Vec<usize> = Vec::new();
+        let mut node_refs: Vec<(usize, usize)> = Vec::new();
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let mut call_rows: Vec<usize> = Vec::new();
+        let mut fields: Vec<ToolField> = Vec::new();
+        let mut field_rows: Vec<usize> = Vec::new();
+        let mut field_accesses: Vec<ToolCall> = Vec::new();
+        let mut access_rows: Vec<usize> = Vec::new();
+        for &(index, symbol_offset, edge_offset) in &rows {
+            let plan = &plans[index];
+            let Some(extraction) = &plan.extraction else {
+                continue;
+            };
+            if !plan.lang.is_some_and(|lang| langs.contains(&lang)) {
+                continue;
+            }
+            let file = &plan.entry.path;
+            for (i, s) in extraction.symbols.iter().enumerate() {
+                if s.kind == FIELD {
+                    let holder = s
+                        .qualified_name
+                        .rfind('.')
+                        .map_or("", |at| &s.qualified_name[..at]);
+                    fields.push(ToolField {
+                        path: file.clone(),
+                        holder: holder.to_string(),
+                        name: own_name(&s.qualified_name).to_string(),
+                    });
+                    field_rows.push(symbol_offset + i);
+                }
+                if !is_tool_node(s) {
+                    continue;
+                }
+                nodes.push(ToolNode {
+                    path: file.clone(),
+                    name: own_name(&s.qualified_name).to_string(),
+                    start: s.start_line as u32,
+                    end: s.end_line as u32,
+                });
+                node_rows.push(symbol_offset + i);
+                node_refs.push((index, i));
+            }
+            for (i, edge) in extraction.edges.iter().enumerate() {
+                let Some(pos) = edge.pos else {
+                    continue;
+                };
+                if FIELD_EDGES.contains(&edge.kind.as_str()) {
+                    field_accesses.push(ToolCall {
+                        path: file.clone(),
+                        pos: pos as u32,
+                        name: edge.dst_name.clone(),
+                        in_macro: false,
+                    });
+                    access_rows.push(edge_offset + i);
+                }
+                if edge.call != Some(1) {
+                    continue;
+                }
+                calls.push(ToolCall {
+                    path: file.clone(),
+                    pos: pos as u32,
+                    name: edge.dst_name.clone(),
+                    in_macro: edge.in_macro == Some(1),
+                });
+                call_rows.push(edge_offset + i);
+            }
+        }
+        let input = ToolInput {
+            files,
+            configs,
+            read: &read,
+            nodes,
+            calls,
+            fields: Some(fields),
+            accesses: Some(field_accesses),
+        };
+        let mut heard = Heard {
+            notes: &mut notes,
+            prefix: format!("{who}: {name}: "),
+            places: Vec::new(),
+            made: Vec::new(),
+            accesses: Vec::new(),
+        };
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            opened.answer(&input, &mut heard)
+        }))
+        .unwrap_or_else(|payload| Err(panic_message(payload.as_ref())));
+        let Heard {
+            places: read_places,
+            made,
+            accesses: access_answers,
+            ..
+        } = heard;
+        built_with.push((
+            name.clone(),
+            built_with_entry(tool, repo_dir, &read_places, &found, places),
+        ));
+        // The nodes a tool made are kept even when its answer then fails, as the build's callback keeps them.
+        for node in made {
+            match node {
+                MadeNode::Renamed { node, name, kind } => {
+                    let (plan, symbol) = node_refs[node];
+                    renames
+                        .entry(plan)
+                        .or_default()
+                        .insert(symbol, (name, kind));
+                }
+                MadeNode::Added {
+                    path,
+                    name,
+                    kind,
+                    start,
+                    end,
+                    signature,
+                } => added.entry(path).or_default().push(AddedNode {
+                    name,
+                    kind,
+                    start,
+                    end,
+                    signature,
+                }),
+            }
+        }
+        let answered = match run {
+            Err(message) => {
+                notes.push((
+                    NoteKind::Actionable,
+                    format!(
+                        "{who}: {name} failed ({}){NAME_BASED_FALLBACK}",
+                        utf16_prefix(&message, MAX_ERROR_CHARS)
+                    ),
+                ));
+                continue;
+            }
+            Ok(Answered::Unavailable(why)) => {
+                notes.push((
+                    NoteKind::Actionable,
+                    format!("{who}: {name} cannot run ({why}){NAME_BASED_FALLBACK}"),
+                ));
+                continue;
+            }
+            Ok(Answered::Answers(answered)) => answered,
+        };
+        let node_row = |n: usize| node_rows[n];
+        for (i, answer) in answered.into_iter().enumerate() {
+            if let Some(&row) = call_rows.get(i) {
+                answers.insert(row, rowed(answer, &node_row));
+            }
+        }
+        for (i, answer) in access_answers.into_iter().enumerate() {
+            if let Some(&row) = access_rows.get(i) {
+                accesses.insert(
+                    row,
+                    FieldAccess {
+                        fields: answer.fields.iter().map(|f| field_rows[*f]).collect(),
+                        accessors: answer.accessors.iter().map(|n| node_rows[*n]).collect(),
+                    },
+                );
+            }
+        }
+    }
+    let texts = |kind: Option<NoteKind>| -> Vec<String> {
+        notes
+            .iter()
+            .filter(|(k, _)| kind.is_none_or(|kind| *k == kind))
+            .map(|(_, text)| text.clone())
+            .collect()
+    };
+    let mut edges = ToolEdges {
+        answers,
+        accesses,
+        note: crate::database::layer_note_column(&texts(None)),
+        actionable_note: crate::database::layer_note_column(&texts(Some(NoteKind::Actionable))),
+        built_with: Some(record_text(built_with)),
+    };
+    if renames.is_empty() && added.is_empty() {
+        return Ok(edges);
+    }
+    // Each added node follows its file's own symbols, so a later file's symbols move down by the
+    // nodes added before them.
+    let mut moves: Vec<(usize, usize)> = Vec::new();
+    let mut by = 0;
+    for &(index, symbol_offset, _) in &rows {
+        moves.push((symbol_offset, by));
+        let plan = &mut planned.plans[index];
+        let mine = added.remove(&plan.entry.path).unwrap_or_default();
+        let renamed = renames.remove(&index);
+        if mine.is_empty() && renamed.is_none() {
+            continue;
+        }
+        if let Some(extraction) = &mut plan.extraction {
+            make_nodes(extraction, &renamed.unwrap_or_default(), &mine);
+        }
+        by += mine.len();
+    }
+    let row = |old: usize| -> usize {
+        old + moves
+            .iter()
+            .rev()
+            .find(|(from, _)| *from <= old)
+            .map_or(0, |(_, by)| *by)
+    };
+    edges.answers = edges
+        .answers
+        .into_iter()
+        .map(|(edge, answer)| (edge, rowed(answer, &row)))
+        .collect();
+    edges.accesses = edges
+        .accesses
+        .into_iter()
+        .map(|(edge, access)| {
+            (
+                edge,
+                FieldAccess {
+                    fields: access.fields.into_iter().map(row).collect(),
+                    accessors: access.accessors.into_iter().map(row).collect(),
+                },
+            )
+        })
+        .collect();
+    Ok(edges)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_tool_answers_for_its_languages_in_the_registry_s_order() {
+        let tools: Vec<(String, Vec<&str>)> = language_tools(&TYPESCRIPT_COMPILER)
+            .into_iter()
+            .map(|(tool, langs)| (tool.name().to_string(), langs))
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                (
+                    "the TypeScript compiler".to_string(),
+                    vec!["typescript", "tsx", "javascript"]
+                ),
+                ("Pyrefly".to_string(), vec!["python"]),
+                ("Go's type checker (go/types)".to_string(), vec!["go"]),
+                ("javac".to_string(), vec!["java"]),
+                ("clangd".to_string(), vec!["c", "cpp"]),
+                ("rust-analyzer".to_string(), vec!["rust"]),
+            ]
+        );
+        assert!(tool_of("bash").is_none());
+    }
+
+    #[test]
+    fn the_record_lists_its_tools_by_name_and_a_missing_copy_as_missing() {
+        let missing = CopySearch::Missing {
+            missing: "no `go`".to_string(),
+        };
+        let places = CopyPlaces::default();
+        let entry = |places_read: &[String]| {
+            built_with_entry(&*GO_TYPE_CHECKER, ".", places_read, &missing, &places)
+        };
+        let text = record_text(vec![
+            ("javac".to_string(), entry(&[])),
+            (
+                "clangd".to_string(),
+                entry(&["b".to_string(), "a".to_string(), "b".to_string()]),
+            ),
+        ]);
+        let empty = sha256_hex("");
+        assert_eq!(
+            text,
+            format!(
+                r#"{{"clangd":{{"whose":"missing","path":null,"tool":"missing: no `go`","packages":"{empty}","places":["a","b"]}},"javac":{{"whose":"missing","path":null,"tool":"missing: no `go`","packages":"{empty}","places":[]}}}}"#
+            )
+        );
+        assert_eq!(record_text(Vec::new()), "{}");
+    }
+
+    #[test]
+    fn a_layer_is_still_built_with_its_tools_only_when_each_finds_the_same_copy() {
+        let places = CopyPlaces::default();
+        assert!(!still_built_with(".", None, &places));
+        assert!(!still_built_with(".", Some("not json"), &places));
+        assert!(still_built_with(".", Some("{}"), &places));
+        let unknown = r#"{"a tool no language has":{"whose":"missing","path":null,"tool":"x","packages":"","places":[]}}"#;
+        assert!(!still_built_with(".", Some(unknown), &places));
+        let missing = CopySearch::Missing {
+            missing: "no `go`".to_string(),
+        };
+        let then = record_text(vec![(
+            GO_TYPE_CHECKER.name().to_string(),
+            built_with_entry(&*GO_TYPE_CHECKER, ".", &[], &missing, &places),
+        )]);
+        let now = find_copy(GO_TYPE_CHECKER.copy(), &places);
+        assert_eq!(
+            still_built_with(".", Some(&then), &places),
+            matches!(now, CopySearch::Missing { missing: ref m } if m == "no `go`")
+        );
+    }
+
+    #[test]
+    fn a_node_s_own_name_is_the_last_part() {
+        assert_eq!(own_name("a.B.run"), "run");
+        assert_eq!(own_name("run"), "run");
+    }
+}

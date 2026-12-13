@@ -1,6 +1,6 @@
 // The listing of a layer's unresolved calls (CODE_GRAPH.md, "Answers and the Code page"): grouped by
 // reason or by called name, filtered by reason, name and the caller's area, paged, each group's call
-// sites capped; and served as `code-graph unresolved` and the MCP tool code_graph_unresolved. The
+// sites capped; and served as `code-graph unresolved` (the Rust binary) and the MCP tool code_graph_unresolved. The
 // query's layer is written by hand, so each call's reason is known; the command and the tool read a
 // small repo indexed by name.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
@@ -8,7 +8,7 @@ import type { Database } from "bun:sqlite";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { type Io, runCli } from "../../src/cli/run.ts";
+import { type Io, runCli } from "./rust-cli.ts";
 import {
   type Actor,
   BASE_LAYER,
@@ -20,10 +20,7 @@ import {
   type UnresolvedReasonGroup,
   upsertArea,
 } from "../../src/index.ts";
-import { GraphSession } from "../../src/mcp/index.ts";
-import { InputError } from "../../src/mcp/input.ts";
-import { TOOLS } from "../../src/mcp/tools.ts";
-import type { GraphRead } from "../../src/read/index.ts";
+import { GraphSession, TOOLS } from "../../src/mcp/index.ts";
 import { gitRepo } from "../lib/project.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
@@ -229,23 +226,7 @@ describe("paging and caps", () => {
   });
 });
 
-describe("the MCP tool's answer", () => {
-  // The tools read the layer by its row's name: the row's other fields are not used here.
-  const read = (): GraphRead => ({ db, layer: { layer: BASE_LAYER } }) as unknown as GraphRead;
-
-  test("code_graph_unresolved answers the listing as JSON, with its filters", () => {
-    const answer = TOOLS.code_graph_unresolved.answer(read(), { by: "name", reason: "indirect", skip_areas: ["web"], limit: 1 });
-    expect(answer).toEqual({ json: unresolvedCalls(db, BASE_LAYER, { by: "name", reason: "indirect", skipAreas: ["web"], limit: 1 }) });
-  });
-
-  test("an unknown area or reason is refused with what to do", () => {
-    expect(() => TOOLS.code_graph_unresolved.answer(read(), { area: "nowhere" })).toThrow(InputError);
-    expect(() => TOOLS.code_graph_unresolved.answer(read(), { area: "nowhere" })).toThrow(/no area nowhere .*web.*code_graph_area_list/);
-    expect(() => TOOLS.code_graph_unresolved.answer(read(), { reason: "guess" })).toThrow(/reason must be one of indirect, .*not-stated, got "guess"/);
-    expect(() => TOOLS.code_graph_unresolved.answer(read(), { by: "file" })).toThrow(/by must be one of reason, name, got "file"/);
-    expect(() => TOOLS.code_graph_unresolved.answer(read(), { limit: 101 })).toThrow(/limit must be an integer from 1 to 100/);
-  });
-
+describe("the MCP tool's schema", () => {
   test("its schema takes no other field and names the groupings and reasons as enums", () => {
     const schema = TOOLS.code_graph_unresolved.inputSchema;
     expect(schema.additionalProperties).toBe(false);
@@ -339,5 +320,11 @@ describe("on an indexed repo", () => {
     const reason = await session.call("code_graph_unresolved", { reason: "guess" });
     expect(reason.isError).toBe(true);
     expect((reason.content[0] as { text: string }).text).toContain('reason must be one of');
+    const by = await session.call("code_graph_unresolved", { by: "file" });
+    expect(by.isError).toBe(true);
+    expect((by.content[0] as { text: string }).text).toMatch(/by must be one of reason, name, got "file"/);
+    const limit = await session.call("code_graph_unresolved", { limit: 101 });
+    expect(limit.isError).toBe(true);
+    expect((limit.content[0] as { text: string }).text).toMatch(/limit must be an integer from 1 to 100/);
   });
 });

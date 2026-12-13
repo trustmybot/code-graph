@@ -1,0 +1,14 @@
+[
+ "package harbor.dock;\n\npublic class Crate {\n  public Crate() {}\n\n  public Crate(int size) { this(); }\n\n  public int load(int tons) { return tons; }\n\n  public String load(String cargo) { return cargo; }\n\n  public static Crate build() { return new Crate(3); }\n}\n",
+ "package harbor.dock;\n\n// Palétte 🚢: a crate on a wooden frame.\npublic class Pallet extends Crate {\n  public Pallet() { super(2); }\n\n  int stack() { return load(4) + load(\"tea\").length(); }\n\n  int tip() { return load(true); }\n\n  int wrap(Tarp t) { return load(t); }\n}\n",
+ "package harbor.dock;\n\nimport faraway.Awning;\n\npublic class Depot {\n  void sweep() {}\n\n  class Bay extends Awning {\n    void open() { sweep(); }\n  }\n\n  void close() { sweep(); }\n}\n",
+ "package harbor.dock;\n\nimport faraway.Rope;\n\nclass Quay {\n  void moor() { new Rope().coil(); }\n}\n",
+ "package harbor.dock;\n\npublic class Hatch {\n  public void shut() { latch(); }\n\n  void latch() {}\n}\n",
+ "package harbor.crane;\n\npublic interface Lifter {\n  int lift();\n}\n",
+ "package harbor.crane;\n\npublic class Crane implements Lifter {\n  public int lift() { return 2; }\n}\n",
+ "package harbor;\n\nimport harbor.crane.Crane;\nimport harbor.crane.Lifter;\nimport harbor.dock.Crate;\n\npublic class Captain {\n  enum Tide { HIGH, LOW }\n\n  record Berth(int depth) {}\n\n  int sail() {\n    Lifter l = new Crane();\n    int n = l.lift() + Crate.build().load(1);\n    Lifter quick = new Lifter() { public int lift() { return 1; } };\n    n += quick.lift() + Tide.values().length + new Berth(2).depth();\n    n += Math.max(n, 3);\n    System.out.println(String.valueOf(n));\n    return n + faraway.Charts.read();\n  }\n}\n",
+ "package harbor;\n\nimport harbor.crane.Crane;\n\nclass Rigging {\n  int rig() {\n    Crane c = new Crane() { public int lift() { return 3; } };\n    return c.lift();\n  }\n}\n",
+ "package harbor;\n\nimport static faraway.Knots.*;\nimport static harbor.dock.Crate.build;\n\nimport harbor.dock.Hatch;\n\nclass Deck {\n  void batten() { new Hatch().shut(); build(); }\n}\n",
+ "module harbor {\n  requires faraway.lib;\n}\n",
+ "package edge;\npublic class Edge {\n  record P(int x) { public int x() { return x; } }\n  int run = 0; void run() { run(); }\n  void m() { P p = new P(1); p.x(); }\n}\n"
+]

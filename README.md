@@ -1,8 +1,9 @@
 # graph
 
 `@trustmybot/code-graph` builds a code graph of a git repo's base branch: its files, symbols,
-calls, imports and data access, kept in a SQLite file the package reads its answers from. It is a
-TypeScript package for [Bun](https://bun.sh), with no dependency on any other program: a program
+calls, imports and data access, kept in a SQLite file the package reads its answers from. Its
+core is Rust ([docs/RUST_MIGRATION.md](docs/RUST_MIGRATION.md)), shipped prebuilt for each
+platform, and it depends on no other program: a program
 that embeds it passes its own data folder, state folder and name, and by default the graph files
 live in `.code-graph/` in the repo's top folder and the language tools it installs in the
 `code-graph` state folder (`$XDG_STATE_HOME/code-graph`, or `CODE_GRAPH_STATE_DIR`).
@@ -11,14 +12,23 @@ The design, what the graph holds and why, is [docs/CODE_GRAPH.md](docs/CODE_GRAP
 
 ## Install
 
-The package is on npm. Its `code-graph` program is TypeScript run by Bun (`src/cli/main.ts`, with a
-Bun shebang), so it needs [Bun](https://bun.sh) on `PATH`, whichever tool installs it:
+The package is on npm. Its `code-graph` command is a prebuilt Rust binary, so it needs no Bun:
+npm, pnpm, yarn or Bun installs it alike.
 
 ```sh
-bun add -g @trustmybot/code-graph        # stable
-bun add -g @trustmybot/code-graph@rc     # the newest release candidate
-bun add -g @trustmybot/code-graph@dev    # the newest build of the dev branch
+npm install -g @trustmybot/code-graph        # stable
+npm install -g @trustmybot/code-graph@rc     # the newest release candidate
+npm install -g @trustmybot/code-graph@dev    # the newest build of the dev branch
 ```
+
+As with `@swc/core`, the binary and the native addon come in one optional dependency per platform,
+`@trustmybot/code-graph-<target>` (darwin-arm64, darwin-x64, linux-x64-gnu, linux-arm64-gnu,
+linux-x64-musl, win32-x64-msvc), and the package manager installs only the one for the machine; an
+install that leaves optional dependencies out leaves the command without its binary.
+`bin/code-graph.js` is a small Node launcher that runs that binary. TypeScript resolution runs the
+TypeScript compiler in a JavaScript process, on Node when it is on `PATH`, else on Bun. The package's
+imports run on Node or Bun. `bun run build:package` assembles this machine's platform package
+(`npm/<target>`) and the Node bundles (`dist/`) from a local build.
 
 How the three channels are published, and how to cut a release, is
 [docs/RELEASE.md](docs/RELEASE.md); the issue labels are [docs/LABELS.md](docs/LABELS.md).
@@ -52,8 +62,8 @@ so when it is not installed.
 ## Usage
 
 The `code-graph` command builds a repo's graph and looks things up in it from the shell, with no
-other program on the machine. Run it in a git repo (`bun link` in this folder puts it on `PATH`,
-or run `bun src/cli/main.ts`). The commands come in groups by the job at hand, as
+other program on the machine. Run it in a git repo (in a checkout, `bun run build:cli` builds it and
+`node bin/code-graph.js` runs it). The commands come in groups by the job at hand, as
 `code-graph --help` lists them:
 
 ```sh
@@ -126,7 +136,7 @@ Any other MCP client takes the same command in its JSON config:
 }
 ```
 
-Without `bun link`, use `"command": "bun"` with `"args": ["/path/to/code-graph/src/cli/main.ts", "mcp", "--repo", "/path/to/repo"]`.
+From a checkout, use `"command": "node"` with `"args": ["/path/to/code-graph/bin/code-graph.js", "mcp", "--repo", "/path/to/repo"]`.
 
 ### In a host's own process
 
@@ -141,7 +151,7 @@ out until the host chooses to serve it.
 
 By default a session reads `<repo>/.code-graph/graph.db` at its base layer. A host that keeps its
 graph elsewhere names the database, by path (opened read only) or as its own open `bun:sqlite`
-`Database` (never closed by the session), and the layer to answer from:
+`Database` (on Node, `node:sqlite`'s) (never closed by the session), and the layer to answer from:
 
 ```ts
 import { GraphSession } from "@trustmybot/code-graph/mcp";

@@ -6,8 +6,8 @@ import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { type ExtractedSymbol, extractFile, inSymbolScope } from "../../src/extract.ts";
-import { loadParsers, type Parsers } from "../../src/loader.ts";
+import { extractFile, filesReadAs, loadParsers, type Parsers } from "./helpers/extract-native.ts";
+import { type ExtractedSymbol } from "../../src/languages/contract.ts";
 import { pythonGroundTruth } from "../benchmark/python.ts";
 import { pinnedTmbSource } from "../lib/pinned-repo.ts";
 
@@ -216,9 +216,7 @@ describe("the field coverage test against Python's own parser", () => {
   test.skipIf("skip" in own)(ownName, () => {
     if (!("folder" in own)) throw new Error("error" in own ? own.error : own.skip);
     const REPO_ROOT = own.folder;
-    const files = spawnSync("git", ["ls-files", "*.py"], { cwd: REPO_ROOT, encoding: "utf8" })
-      .stdout.split("\n")
-      .filter((file) => file !== "" && inSymbolScope(file));
+    const files = filesReadAs(REPO_ROOT, ["python"]);
     const texts = new Map<string, string>();
     for (const file of files) {
       try {

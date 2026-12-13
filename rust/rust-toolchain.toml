@@ -1,0 +1,5 @@
+# The toolchain of the Rust core; the SQL parser in src/languages/sql/parser keeps its own pin.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

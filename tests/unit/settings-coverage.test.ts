@@ -8,10 +8,9 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { extractFile } from "../../src/extract.ts";
+import { extractFile, loadParsers, type Parsers } from "./helpers/extract-native.ts";
 import { NODE_LABELS } from "../../src/languages/contract.ts";
 import { settingName } from "../../src/languages/settings/keys.ts";
-import { loadParsers, type Parsers } from "../../src/loader.ts";
 
 setDefaultTimeout(30_000);
 

@@ -1,6 +1,6 @@
 # C
 
-The code graph's rules for C files. They are read through tree-sitter's C grammar ([index.ts](index.ts)); the rules are in [family.ts](family.ts), which C++ shares ([../cpp/README.md](../cpp/README.md)). Each rule names the section of the C standard, ISO/IEC 9899:2011 ("C11"), it reads.
+The code graph's rules for C files. They are read through tree-sitter's C grammar ([c/mod.rs](../../../rust/extract/src/c/mod.rs)); the rules are in [family.rs](../../../rust/extract/src/c/family.rs), which C++ shares ([../cpp/README.md](../cpp/README.md)). Each rule names the section of the C standard, ISO/IEC 9899:2011 ("C11"), it reads.
 
 ## Which files
 
@@ -23,7 +23,7 @@ The code graph's rules for C files. They are read through tree-sitter's C gramma
 
 ## Type-based resolution: clangd
 
-C and C++ share one tool, the user's own `clangd` ([clangd.ts](clangd.ts)). It reads the repo as the project's compile database says, and a file's language is what the database's command for it says, not its ending.
+C and C++ share one tool, the user's own `clangd` ([clangd.rs](../../../rust/tools/src/clangd.rs)). It reads the repo as the project's compile database says, and a file's language is what the database's command for it says, not its ending.
 
 - The database is `compile_commands.json` at the repo's root, else in `build/`. With none, or a partial one, type-based resolution does not run, and the layer's note says why. A partial database is one with an entry clangd cannot read, or with an entry whose file is not on disk.
 - The database's own files are asked first, each with its command; then the headers they include, which clangd reads with the command of a file that includes them. Any other file, such as another platform's source, gets no command from the database, so its calls are unresolved, and the note counts those files.
@@ -33,7 +33,7 @@ C and C++ share one tool, the user's own `clangd` ([clangd.ts](clangd.ts)). It r
 
 ### Functions a macro defines
 
-Each file clangd opens is also asked for its document symbols (`textDocument/documentSymbol`), and the functions its macros' expansions define become nodes of the type-based layer ([macro-functions.ts](macro-functions.ts); CODE_GRAPH.md has the rule and its examples, [Type-based resolution per language](../../../docs/CODE_GRAPH.md#type-based-resolution-per-language)). The rule reads only clangd's kinds, tags, nesting and ranges, and names no macro:
+Each file clangd opens is also asked for its document symbols (`textDocument/documentSymbol`), and the functions its macros' expansions define become nodes of the type-based layer ([macro_functions.rs](../../../rust/extract/src/c/macro_functions.rs); CODE_GRAPH.md has the rule and its examples, [Type-based resolution per language](../../../docs/CODE_GRAPH.md#type-based-resolution-per-language)). The rule reads only clangd's kinds, tags, nesting and ranges, and names no macro:
 
 - A function, method or constructor directly under a macro call's symbol, tagged a definition, is a node with clangd's name, its parts joined by `.`, and clangd's lines: `DBTest_Empty_Test.TestBody` for a `TEST_F`, nine functions for a red-black tree generator.
 - A member of a class under the call, and a symbol tagged only a declaration, is none.

@@ -5,13 +5,11 @@ import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { GRAPH_SCHEMA_VERSION, openGraphDb } from "../../src/database/db.ts";
 import { indexProject, openView } from "../lib/workspace.ts";
-import { ImportConfig, parseJsonc } from "../../src/import-config.ts";
-import { lookupSymbol } from "../../src/lookups.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
 import { git } from "../lib/git.ts";
+import { GRAPH_SCHEMA_VERSION, openGraphDb, lookupSymbol } from "../../src/index.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);
@@ -89,34 +87,6 @@ test("every import of a file in the repo is resolved: a paths alias, a baseUrl, 
   }
   // `@/lib/gone` names the repo's own code and resolves no file; `react` is installed, not a miss.
   expect(stats.unresolvedImports).toBe(1);
-});
-
-test("a tsconfig is parsed with its comments and trailing commas, and a broken one is skipped", () => {
-  expect(parseJsonc('{ // a\n "a": "x//y", /* b */ "c": [1,], }')).toEqual({ a: "x//y", c: [1] });
-  expect(parseJsonc("{ nope")).toBeNull();
-});
-
-test("the nearest config above a file governs it, and an alias it does not define is not followed", () => {
-  const files = new Set(["web/src/a.ts", "api/src/a.ts"]);
-  const config = new ImportConfig(
-    new Map([
-      ["web/tsconfig.json", '{ "compilerOptions": { "paths": { "~/*": ["./src/*"] } } }'],
-      ["api/tsconfig.json", '{ "compilerOptions": { "baseUrl": "." } }'],
-    ]),
-  );
-  expect(config.resolve("web/src/b.ts", "~/a", files)).toEqual({ file: "web/src/a.ts", local: true });
-  expect(config.resolve("api/src/b.ts", "~/a", files)).toEqual({ file: null, local: false });
-  expect(config.resolve("api/src/b.ts", "src/a", files)).toEqual({ file: "api/src/a.ts", local: true });
-});
-
-test("two packages of one name are neither resolved", () => {
-  const config = new ImportConfig(
-    new Map([
-      ["a/package.json", '{ "name": "dup", "main": "index.ts" }'],
-      ["b/package.json", '{ "name": "dup", "main": "index.ts" }'],
-    ]),
-  );
-  expect(config.resolve("c/x.ts", "dup", new Set(["a/index.ts", "b/index.ts"]))).toEqual({ file: null, local: false });
 });
 
 test("a graph made by the code-graph before this count takes the new column and is rebuilt on the next read", async () => {

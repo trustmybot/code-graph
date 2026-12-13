@@ -1,0 +1,29 @@
+# The extraction side of the build (docs/RUST_MIGRATION.md, "Step 2: the build, by name"): a file's
+# path and text in, its `Extraction` (src/languages/contract.ts) out, one module per language.
+# The grammar crates are pinned to the grammar versions package.json pins, so both halves parse the
+# same trees; tree-sitter is pinned to web-tree-sitter's version.
+[package]
+name = "code-graph-extract"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+md5 = "0.8.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The SQL parser the TypeScript side runs as WebAssembly, called natively.
+sql-tables = { path = "../../src/languages/sql/parser" }
+tree-sitter = "=0.27.2"
+tree-sitter-bash = "=0.25.1"
+tree-sitter-c = "=0.24.1"
+tree-sitter-cpp = "=0.23.4"
+tree-sitter-go = "=0.25.0"
+tree-sitter-java = "=0.23.5"
+tree-sitter-javascript = "=0.25.0"
+tree-sitter-json = "=0.24.8"
+tree-sitter-python = "=0.25.0"
+tree-sitter-rust = "=0.24.0"
+tree-sitter-toml-ng = "=0.7.0"
+tree-sitter-typescript = "=0.23.2"
+tree-sitter-yaml = "=0.7.1"

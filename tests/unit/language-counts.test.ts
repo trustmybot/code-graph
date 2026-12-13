@@ -6,8 +6,7 @@ import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { BASE_LAYER, GRAPH_SCHEMA_VERSION, openGraphDb } from "../../src/database/db.ts";
-import { languageCounts } from "../../src/knowledge/index.ts";
+import { BASE_LAYER, GRAPH_SCHEMA_VERSION, languageCounts, openGraphDb } from "../../src/index.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
 import { indexProject, openView } from "../lib/workspace.ts";

@@ -1,67 +1,74 @@
 // The entry point to the code graph. Other engine folders import this folder only through this file.
-export { type Area, type AreaFlags, areaFilter, areaFlags, areasOf, listAreas, mainAreasOfPaths, removeArea, TESTS_AREA, testFilesOf, UnknownAreaError, unplacedFiles, upsertArea } from "./knowledge/index.ts";
-export { type BuildOptions, buildLayer, type BuildStats, callsOf, EXTRACTOR_VERSION, FUNCTION_KINDS, MINIFIED, stillBuiltWith, TOO_LARGE, type UnresolvedCallCount, unresolvedCallsOf } from "./build.ts";
-export { type Lane, type LanguageCount, languageCounts, laneOf } from "./knowledge/index.ts";
-export { anchorsOf, proseLines, slugify } from "./knowledge/index.ts";
-export { areasOfSymbols, lanesOfSymbols, type Placement, symbolAreaFilter } from "./knowledge/index.ts";
-export { type Concept, CONCEPT_KINDS, type ConceptKind, getConcept, listConcepts, parseAnchor, upsertConcept } from "./knowledge/index.ts";
-export { BASE_LAYER, dropLayer, featureLayer, GRAPH_SCHEMA_VERSION, type GraphFiles, graphDbPath, type LayerRow, layerInformationalNoteParts, layerNoteParts, layerNoteText, layerRow, newerGraphRefusal, openGraphDb, openGraphDbReadOnly, openGraphFileReadOnly, READ_ONLY_BUSY_TIMEOUT_MS, taskLayer } from "./database/index.ts";
-export {
-  type DatabaseDiagram,
-  databaseDiagram,
-  type DatabaseOverview,
-  databaseOverview,
-  type DatabaseSummary,
-  type DiagramColumn,
-  type DiagramLink,
-  type DiagramMark,
-  DIAGRAM_MARKS,
-  diagramMermaid,
-  type DiagramTable,
-} from "./diagrams.ts";
-export { type DatabaseRefusal, getDatabase, listDatabases, type NamedDatabase, removeDatabase, UnknownDatabaseError, upsertDatabase } from "./knowledge/index.ts";
-export { baseCommit, hasNoCommit, resolveCommit } from "./git-source.ts";
-export type { Actor } from "./actor.ts";
-export { type CopyPlaces, LANGUAGES, languageNamed, machinePlaces, NODE_LABELS } from "./languages/index.ts";
-export { PROGRAM_NAME, programStateDir, STATE_DIR_ENV } from "./program.ts";
-export { CALL_EDGES, type CalleeRow, type CallCounts, type CallsTo, type CallsToState, type CallerFile, callerFilesOf, countsOf, find, FIND_MAX, type Hit, lookupSymbol, type MapResult, type MayEdgeRow, type NearName, nearestNames, type AreaFilters, type PathFilter, projectMap, recordMiss, type RefRow, scope, type ScopeResult, type SpanSymbol, type SymbolCard, symbolCard, symbolsInFile } from "./lookups.ts";
-export { type CallPath, callPaths, type CoveringTest, impact, type ImpactAnswer, type ImpactCaller, IMPACT_LIMIT, IMPACT_LIMIT_MAX, type ImpactNode, type MayImpactCaller, type NameMiss, type PathAnswer, PATH_MAX_DEPTH, PATH_MAX_DEPTH_CAP, PATHS_MAX, type PathStep, testsFor, type TestsForAnswer } from "./impact.ts";
-export { layerNotRead, notReadLines, notReadNote, type NotReadNote, notReadSummary } from "./not-read.ts";
-export type { CallState } from "./resolve.ts";
-export { UNTRUSTED_NOTE } from "./summary.ts";
-export {
-  AREA_EDGE_KINDS,
-  AREA_EDGE_SAMPLES,
-  type AreaEdgeCount,
-  type AreaEdgeKind,
-  type AreaEdges,
-  areaEdges,
-  AREA_EDGES_LIMIT,
-  AREA_EDGES_LIMIT_MAX,
-  type AreaEdgeSample,
-  type AreaEdgesOptions,
-  type AreaFilePair,
-  type AreaPairCount,
-} from "./audits/area-edges.ts";
-export { baseLanguages, type InstallOptions, installsOff, installTool, missingTools, toolLine, type ToolRow, toolRows } from "./tooling/index.ts";
-export { DEFAULT_RESOLUTION_STRATEGY, RESOLUTION_STRATEGIES, type ResolutionStrategy, TYPE_BASED } from "./database/index.ts";
-export {
-  isUnresolvedCallReason,
-  UNRESOLVED_CALL_REASONS,
-  UNRESOLVED_GROUPINGS,
-  UNRESOLVED_LIMIT_DEFAULT,
-  UNRESOLVED_LIMIT_MAX,
-  type UnresolvedCallReason,
-  type UnresolvedCalls,
-  unresolvedCalls,
-  type UnresolvedCallSite,
-  type UnresolvedGrouping,
-  type UnresolvedNameCount,
-  type UnresolvedNameGroup,
-  type UnresolvedOptions,
-  type UnresolvedReasonCount,
-  type UnresolvedReasonGroup,
-  UnknownReasonError,
-} from "./audits/unresolved.ts";
-export { DUPLICATE_BY, DUPLICATE_KINDS, DUPLICATE_MEMBERS_MAX, type DuplicateBy, type DuplicateGroup, type DuplicateMember, duplicates, DUPLICATES_LIMIT, DUPLICATES_LIMIT_MAX, type DuplicatesOptions, type DuplicatesResult, normalizeSignature, UnknownKindError } from "./audits/duplicates.ts";
-export { DEAD_CODE_CATEGORIES, DEAD_CODE_KINDS, DEAD_CODE_LIMIT, DEAD_CODE_LIMIT_MAX, deadCode, type DeadCodeAnswer, type DeadCodeCategory, type DeadCodeKind, type DeadCodeOptions, type DeadCodeRow, OlderExtractorError } from "./audits/dead-code.ts";
+// Every function and class here is answered by the Rust core (src/native/package.ts, docs/RUST_MIGRATION.md,
+// "Step 4: the rest, and the switch"); the constants are the data Rust uses too (src/native/constants.ts).
+// The types still come from the TypeScript modules, so the package's names and types do not change.
+export type { Area, AreaFlags } from "./types.ts";
+export { areaFilter, areaFlags, areasOf, listAreas, mainAreasOfPaths, removeArea, testFilesOf, unplacedFiles, upsertArea } from "./native/package.ts";
+export { TESTS_AREA } from "./native/constants.ts";
+export { UnknownAreaError } from "./native/errors.ts";
+export type { BuildOptions, BuildStats, UnresolvedCallCount } from "./types.ts";
+export { buildLayer, callsOf, stillBuiltWith, unresolvedCallsOf } from "./native/package.ts";
+export { EXTRACTOR_VERSION, FUNCTION_KINDS, MINIFIED, TOO_LARGE } from "./native/constants.ts";
+export type { Lane, LanguageCount } from "./types.ts";
+export { languageCounts, laneOf } from "./native/package.ts";
+export { anchorsOf, proseLines, slugify } from "./native/package.ts";
+export type { Placement } from "./types.ts";
+export { areasOfSymbols, lanesOfSymbols, symbolAreaFilter } from "./native/package.ts";
+export type { Concept, ConceptKind } from "./types.ts";
+export { getConcept, listConcepts, parseAnchor, upsertConcept } from "./native/package.ts";
+export { CONCEPT_KINDS } from "./native/constants.ts";
+export type { GraphDatabase, GraphFiles, LayerRow } from "./types.ts";
+export { dropLayer, featureLayer, graphDbPath, layerInformationalNoteParts, layerNoteParts, layerNoteText, layerRow, newerGraphRefusal, openGraphDb, openGraphDbReadOnly, openGraphFileReadOnly, taskLayer } from "./native/package.ts";
+export { BASE_LAYER, GRAPH_SCHEMA_VERSION, READ_ONLY_BUSY_TIMEOUT_MS } from "./native/constants.ts";
+export type { DatabaseDiagram, DatabaseOverview, DatabaseSummary, DiagramColumn, DiagramLink, DiagramMark, DiagramTable } from "./types.ts";
+export { databaseDiagram, databaseOverview, diagramMermaid } from "./native/package.ts";
+export { DIAGRAM_MARKS } from "./native/constants.ts";
+export type { DatabaseRefusal, NamedDatabase } from "./types.ts";
+export { getDatabase, listDatabases, removeDatabase, upsertDatabase } from "./native/package.ts";
+export { UnknownDatabaseError } from "./native/errors.ts";
+export { baseCommit, hasNoCommit, resolveCommit } from "./native/package.ts";
+export type { Actor } from "./types.ts";
+export type { CopyPlaces } from "./types.ts";
+export { LANGUAGES, languageNamed, machinePlaces } from "./native/package.ts";
+export { NODE_LABELS } from "./native/constants.ts";
+export { programStateDir } from "./native/package.ts";
+export { PROGRAM_NAME, STATE_DIR_ENV } from "./native/constants.ts";
+export type { AreaFilters, CalleeRow, CallCounts, CallerFile, CallsTo, CallsToState, Hit, MapResult, MayEdgeRow, NearName, PathFilter, RefRow, ScopeResult, SpanSymbol, SymbolCard } from "./types.ts";
+export { callerFilesOf, countsOf, find, lookupSymbol, nearestNames, projectMap, recordMiss, scope, symbolCard, symbolsInFile } from "./native/package.ts";
+export { CALL_EDGES, FIND_MAX } from "./native/constants.ts";
+export type { CallPath, CoveringTest, ImpactAnswer, ImpactCaller, ImpactNode, MayImpactCaller, NameMiss, PathAnswer, PathStep, TestsForAnswer } from "./types.ts";
+export { callPaths, impact, testsFor } from "./native/package.ts";
+export { IMPACT_LIMIT, IMPACT_LIMIT_MAX, PATH_MAX_DEPTH, PATH_MAX_DEPTH_CAP, PATHS_MAX } from "./native/constants.ts";
+export type { NotReadNote } from "./types.ts";
+export { layerNotRead, notReadLines, notReadNote, notReadSummary } from "./native/package.ts";
+export type { CallState } from "./types.ts";
+export { UNTRUSTED_NOTE } from "./native/constants.ts";
+export type { AreaEdgeCount, AreaEdgeKind, AreaEdges, AreaEdgeSample, AreaEdgesOptions, AreaFilePair, AreaPairCount } from "./types.ts";
+export { areaEdges } from "./native/package.ts";
+export { AREA_EDGE_KINDS, AREA_EDGE_SAMPLES, AREA_EDGES_LIMIT, AREA_EDGES_LIMIT_MAX } from "./native/constants.ts";
+export type { InstallOptions, ToolRow } from "./types.ts";
+export { baseLanguages, installsOff, installTool, missingTools, toolLine, toolRows } from "./native/package.ts";
+export type { ResolutionStrategy } from "./types.ts";
+export { DEFAULT_RESOLUTION_STRATEGY, RESOLUTION_STRATEGIES, TYPE_BASED } from "./native/constants.ts";
+export type {
+  UnresolvedCallReason,
+  UnresolvedCalls,
+  UnresolvedCallSite,
+  UnresolvedGrouping,
+  UnresolvedNameCount,
+  UnresolvedNameGroup,
+  UnresolvedOptions,
+  UnresolvedReasonCount,
+  UnresolvedReasonGroup,
+} from "./types.ts";
+export { isUnresolvedCallReason, unresolvedCalls } from "./native/package.ts";
+export { UNRESOLVED_CALL_REASONS, UNRESOLVED_GROUPINGS, UNRESOLVED_LIMIT_DEFAULT, UNRESOLVED_LIMIT_MAX } from "./native/constants.ts";
+export { UnknownReasonError } from "./native/errors.ts";
+export type { DuplicateBy, DuplicateGroup, DuplicateMember, DuplicatesOptions, DuplicatesResult } from "./types.ts";
+export { duplicates, normalizeSignature } from "./native/package.ts";
+export { DUPLICATE_BY, DUPLICATE_KINDS, DUPLICATE_MEMBERS_MAX, DUPLICATES_LIMIT, DUPLICATES_LIMIT_MAX } from "./native/constants.ts";
+export { UnknownKindError } from "./native/errors.ts";
+export type { DeadCodeAnswer, DeadCodeCategory, DeadCodeKind, DeadCodeOptions, DeadCodeRow } from "./types.ts";
+export { deadCode } from "./native/package.ts";
+export { DEAD_CODE_CATEGORIES, DEAD_CODE_KINDS, DEAD_CODE_LIMIT, DEAD_CODE_LIMIT_MAX } from "./native/constants.ts";
+export { OlderExtractorError } from "./native/errors.ts";

@@ -3,8 +3,7 @@
 // comment inside a class before its first statement belongs to that statement, not to the
 // class's signature.
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { extractFile } from "../../src/extract.ts";
-import { loadParsers, type Parsers } from "../../src/loader.ts";
+import { extractFile, loadParsers, type Parsers } from "./helpers/extract-native.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);

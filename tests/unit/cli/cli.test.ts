@@ -1,25 +1,27 @@
 // The `code-graph` command: every command run against a small git repo in a temp folder. `index`
 // builds from HEAD or --ref into <repo>/.code-graph/ and builds nothing when the graph is current;
 // the reads answer from that graph in text and JSON, and say when there is no graph or it is
-// behind; `tools` lists and installs into the code-graph state folder. No test uses the network:
-// the one install is served by a fetch the test gives.
+// behind; `tools` lists the language tools. Each runs the Rust binary (tests/unit/rust-cli.ts), which
+// replaced the TypeScript command line of the deleted src/cli. An install with a download handed in
+// is held by tests/unit/native/java-tools.test.ts (toolsInstall); no test here uses the network.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
-import { runCli, type Io } from "../../../src/cli/run.ts";
+import { runCli, type Io } from "../rust-cli.ts";
 import { graphDbPath, layerNoteText, openGraphDb, upsertArea } from "../../../src/index.ts";
-import type { ToolRelease } from "../../../src/languages/contract.ts";
 import { restoreEnv, setEnv } from "../../lib/env.ts";
 import { commitFiles, gitRepo, writeFiles } from "../../lib/project.ts";
+import { openSqlite } from "../../lib/graph-file.ts";
 
 setDefaultTimeout(30_000);
 
-const MAIN = path.join(import.meta.dir, "..", "..", "..", "src", "cli", "main.ts");
+/** The `code-graph` command package.json's bin names: the launcher of the Rust binary. */
+const LAUNCHER = path.join(import.meta.dir, "..", "..", "..", "bin", "code-graph.js");
 
 const SHOP = {
   "src/shop.ts": ["export function total(prices: number[]): number {", "  return prices.reduce((a, b) => a + b, 0) + tax(prices.length);", "}", "", "export function tax(items: number): number {", "  return items * 2;", "}", ""].join("\n"),
@@ -45,10 +47,10 @@ afterEach(() => {
 type Run = { code: number; out: string; err: string };
 
 /** Runs the command line in `cwd` (the repo unless given), collecting what it writes. */
-async function cg(args: string[], cwd = repo, install?: Io["install"]): Promise<Run> {
+async function cg(args: string[], cwd = repo): Promise<Run> {
   const out: string[] = [];
   const err: string[] = [];
-  const code = await runCli(args, { out: (t) => out.push(t), err: (t) => err.push(t), cwd, install });
+  const code = await runCli(args, { out: (t) => out.push(t), err: (t) => err.push(t), cwd });
   return { code, out: out.join("\n"), err: err.join("\n") };
 }
 
@@ -263,7 +265,7 @@ describe("the reads", () => {
     expect(fresh.json.informational).toEqual([]);
     expect(fresh.lines).toEqual([`Note (actionable): ${note}`]);
     // A graph an older build wrote holds each column as prose, its parts joined by "; ": each column reads as one part.
-    const db = new Database(graphDbPath(repo), { strict: true });
+    const db = openSqlite(graphDbPath(repo), { strict: true });
     try {
       const row = db.query("SELECT strategy_note, actionable_note FROM layers WHERE layer = 'base'").get() as { strategy_note: string; actionable_note: string };
       db.run("UPDATE layers SET strategy_note = ?, actionable_note = ? WHERE layer = 'base'", [layerNoteText(row.strategy_note), layerNoteText(row.actionable_note)]);
@@ -280,7 +282,7 @@ describe("the reads", () => {
     const [actionable] = JSON.parse((await cg(["stats", "--json"])).out).notes.actionable as string[];
     // An older build wrote the informational parts first, then the actionable ones, all as one prose line.
     const informational = "bash: no language tool, so name-based resolution";
-    const db = new Database(graphDbPath(repo), { strict: true });
+    const db = openSqlite(graphDbPath(repo), { strict: true });
     try {
       db.run("UPDATE layers SET strategy_note = ?, actionable_note = ? WHERE layer = 'base'", [`${informational}; ${actionable}`, actionable!]);
     } finally {
@@ -501,48 +503,15 @@ describe("code-graph tools", () => {
     expect(go.code).toBe(1);
     expect(go.err).toContain("code-graph installs a tool, never a language");
   });
-
-  test("tools install installs into the code-graph state folder CODE_GRAPH_STATE_DIR names", async () => {
-    const state = path.join(scratch, "state");
-    const emptyBin = path.join(scratch, "bin");
-    mkdirSync(emptyBin);
-    setEnv("CODE_GRAPH_STATE_DIR", state);
-    setEnv("PATH", emptyBin);
-    const program = gzipSync(new TextEncoder().encode("#!/bin/sh\necho 'clangd version 23.1.0'\n"));
-    const sha256 = createHash("sha256").update(program).digest("hex");
-    const here = `${process.platform}-${process.arch}`;
-    const release: ToolRelease = { version: "23.1.0", page: "https://example.invalid/", assets: { [here]: { url: "https://example.invalid/clangd.gz", sha256, archive: { format: "gzip" } } } };
-    const asked: string[] = [];
-    const install: Io["install"] = {
-      releaseOf: () => release,
-      fetch: async (url) => {
-        asked.push(url);
-        return new Response(program);
-      },
-    };
-    const run = await cg(["tools", "install", "c", "cpp"], repo, install);
-    expect(run.err).toBe("");
-    expect(run.code).toBe(0);
-    const installed = path.join(state, "tools", "clangd", "bin", "clangd");
-    expect(run.out).toBe(`Installed clangd for c, cpp at ${installed}`);
-    expect(asked).toEqual(["https://example.invalid/clangd.gz"]);
-    expect(readFileSync(installed, "utf8")).toContain("clangd version 23.1.0");
-    // Now the list finds code-graph's own copy, and a second install has nothing to do.
-    const rows = JSON.parse((await cg(["tools", "--json"])).out) as { language: string; whose: string; path: string }[];
-    expect(rows.find((r) => r.language === "c")).toMatchObject({ whose: "code-graph", path: installed });
-    const again = JSON.parse((await cg(["tools", "install", "c", "--json"], repo, install)).out);
-    expect(again.installed).toEqual([]);
-    expect(again.notes[0]).toStartWith("Nothing to install");
-  });
 });
 
 describe("the program", () => {
-  const bin = (args: string[], cwd: string) => spawnSync("bun", [MAIN, ...args], { cwd, encoding: "utf8", timeout: 60_000 });
+  const bin = (args: string[], cwd: string) => spawnSync("node", [LAUNCHER, ...args], { cwd, encoding: "utf8", timeout: 60_000 });
 
-  test("main.ts runs with bun, wired as package.json's bin", () => {
-    expect(readFileSync(MAIN, "utf8").split("\n")[0]).toBe("#!/usr/bin/env bun");
+  test("the command is the launcher, run by node, and package.json's bin names it", () => {
+    expect(readFileSync(LAUNCHER, "utf8").split("\n")[0]).toBe("#!/usr/bin/env node");
     const pkg = JSON.parse(readFileSync(path.join(import.meta.dir, "..", "..", "..", "package.json"), "utf8"));
-    expect(pkg.bin).toEqual({ "code-graph": "src/cli/main.ts" });
+    expect(pkg.bin).toEqual({ "code-graph": "bin/code-graph.js" });
   });
 
   test("exits 0 on success, 1 on an explained failure and 2 on a usage error", () => {

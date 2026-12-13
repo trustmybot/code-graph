@@ -7,19 +7,14 @@
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer, isToolNode } from "../../src/build.ts";
-import { layerNoteText, layerRow, openGraphDb } from "../../src/database/db.ts";
-import { extractFile, NODE_LABELS } from "../../src/extract.ts";
-import { answerCalls, type AdapterCall } from "../../src/languages/java/tool.ts";
-import type { ToolCall, ToolNode } from "../../src/languages/contract.ts";
-import { loadParsers } from "../../src/loader.ts";
 import { git } from "../lib/git.ts";
 import { jdkDescribe } from "../lib/jdk.ts";
 import { setEnv, restoreEnv } from "../lib/env.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
+import { buildLayer, layerNoteText, layerRow, openGraphDb } from "../../src/index.ts";
 
 setDefaultTimeout(30_000);
 
@@ -399,48 +394,4 @@ test("without `java` on PATH, type-based resolution for Java does not run: name-
   } finally {
     rmSync(empty, { recursive: true, force: true });
   }
-});
-
-// No call targets a field, so the nodes the language tools get hold none: a field of the name of a
-// method on the method's line (a record component and its accessor, or a field and a method of one
-// name) would leave the declaration javac answers fitting two nodes. javac's answers are written
-// here as JLS 15.12 reads them, so this runs without a JDK.
-describe("type-based resolution's nodes leave out fields", () => {
-  const FILE = `${MAIN}/edge/Edge.java`;
-  const EDGE = lines(
-    "package edge;", //                                                    1
-    "public class Edge {", //                                              2
-    "  record P(int x) { public int x() { return x; } }", //               3
-    "  int run = 0; void run() { run(); }", //                             4
-    "  void m() { P p = new P(1); p.x(); }", //                            5
-    "}", //                                                                6
-  );
-
-  test("the method a call names maps to the method's node, not the field's", async () => {
-    const { symbols, edges } = extractFile(await loadParsers(["java"]), FILE, "java", EDGE);
-    // The two fields are in the file's symbols, and none of them goes to the tool.
-    expect(symbols.filter((s) => s.kind === NODE_LABELS.field).map((s) => s.qualified_name).sort()).toEqual(["Edge.P.x", "Edge.run"]);
-    const kept = symbols.filter(isToolNode);
-    expect(kept.some((s) => s.kind === NODE_LABELS.field)).toBe(false);
-    const nodes: ToolNode[] = kept.map((s) => ({ path: FILE, name: s.qualified_name.slice(s.qualified_name.lastIndexOf(".") + 1), start: s.start_line, end: s.end_line }));
-    const calls: ToolCall[] = edges.filter((e) => e.call === 1 && e.pos !== undefined && (e.dst_name === "x" || e.dst_name === "run")).map((e) => ({ path: FILE, pos: e.pos!, name: e.dst_name }));
-    expect(calls.map((c) => c.name).sort()).toEqual(["run", "x"]);
-    // javac's answers: `p.x()` names the accessor x on line 3, `run()` the method run on line 4.
-    const declOf = { x: 3, run: 4 } as Record<string, number>;
-    const javac: AdapterCall[] = calls.map((c) => ({
-      file: FILE,
-      pos: c.pos,
-      line: declOf[c.name]!,
-      name: c.name,
-      callee: c.name === "x" ? "qualified" : "name",
-      answer: { repo: { file: FILE, name: c.name, start: declOf[c.name]!, end: declOf[c.name]! } },
-    }));
-    const answers = answerCalls({ files: new Map(), configs: new Map(), read: () => undefined, nodes, calls }, { java: "21", errors: 0, firstErrors: [], calls: javac });
-    const landed = answers.map((a, i) => {
-      if (!("nodes" in a)) return `${calls[i]!.name}: ${JSON.stringify(a)}`;
-      const s = kept[a.nodes[0]]!;
-      return `${calls[i]!.name}: ${s.kind} ${s.qualified_name}`;
-    });
-    expect(landed.sort()).toEqual(["run: method Edge.run", "x: method Edge.P.x"]);
-  });
 });

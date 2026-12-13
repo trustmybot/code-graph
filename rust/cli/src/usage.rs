@@ -1,0 +1,198 @@
+//! The usage text of each command, word for word as src/cli/run.ts and src/cli/read-commands.ts
+//! write it; tests/unit/native/cli-parity.test.ts compares each with the TypeScript CLI's --help.
+
+pub const DEAD_USAGE: &str = r#"Usage: code-graph dead [--category <list>] [--kind <kind>] [--area <area>] [--skip-area <area>]... [--limit <n>] [--offset <n>]
+  List dead code: production functions, methods and classes nothing references (unused), those only
+  test code calls (test-only), exported ones used only in their own file (file-local), and tables
+  production code reads but never writes (unwritten-table). Types, interfaces and test code are never
+  listed; entry points are. Each row counts the unresolved calls sharing its name: a likely false positive.
+  --category <list>  only this list: unused, test-only, file-local, unwritten-table
+  --kind <kind>      only this kind: function, method, type, data_source
+  --area <area>      only this area and those nested in it
+  --skip-area <area> leave out this area; repeatable
+  --limit <n>        rows per page, 1 to 200; default 50
+  --offset <n>       rows to skip, to read the next page; default 0
+  --ref <ref>    the commit to compare the graph to; default HEAD
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
+pub const DUPLICATES_USAGE: &str = r#"Usage: code-graph duplicates [--by name|signature] [--kind <kind>] [--min <n>] [--area <area>] [--skip-area <area>]... [--limit <n>] [--offset <n>]
+  List named symbols that look like copies: the same short name defined in two or more files,
+  or the same signature once parameter names are set aside. Name groups come first, each by count.
+  --by <way>         name or signature; both when left out
+  --kind <kind>      only symbols of this kind: type, function, method, field, global_variable, data_source, setting
+  --min <n>          the smallest group to list (2 to 1000); default 2
+  --area <area>      only members in this area and those nested in it
+  --skip-area <area> leave out members in this area; repeatable
+  --limit <n>        how many groups to print (1 to 100); default 20
+  --offset <n>       how many groups to skip, to page through them
+  --ref <ref>    the commit to compare the graph to; default HEAD
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
+pub const EDGES_USAGE: &str = r#"Usage: code-graph edges [--from <area>] [--to <area>] [--kind call|import] [--limit <n>] [--offset <n>]
+  List the resolved calls and imports from one area into another, to check the layering.
+  With --from and --to, the file pairs between them with sample edges; with one of them, the
+  counts to or from each other area; with neither, the counts between every pair of areas.
+  --from <area>   the area the edges leave
+  --to <area>     the area the edges enter
+  --kind <kind>   only calls (call) or only imports (import); both by default
+  --limit <n>     how many pairs or rows to show (1 to 100); default 20
+  --offset <n>    how many pairs or rows to skip; default 0
+  --ref <ref>    the commit to compare the graph to; default HEAD
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
+pub const FIND_USAGE: &str = r#"Usage: code-graph find <query>
+  Find where a symbol, file or topic lives in the code.
+  Exact matches come first: a symbol by name, then a file or folder whose name or
+  path end equals the query, case ignored (CODE_GRAPH.md matches docs/CODE_GRAPH.md).
+  Word matches from symbols, files and folders follow, merged by rank.
+  --ref <ref>    the commit to compare the graph to; default HEAD
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
+pub const IMPACT_USAGE: &str = r#"Usage: code-graph impact <name or file> [--path <file>] [--depth <n>] [--may] [--limit <n>] [--offset <n>]
+  List what a change to a symbol (or to each symbol of a file) may break: its callers at every depth
+  over proven calls and constructions, each with its depth, then the tests that cover the symbol or
+  any caller. A cycle is walked once. With --may, callers reached only through a may edge, a possible
+  but unproven call, are listed apart and labelled, never counted with the proven ones.
+  --path <file>  the symbol's file, when several share the name (or write path#name)
+  --depth <n>    the most calls away to walk, 1 or more; no limit by default
+  --may          walk may edges too, and list their callers and tests apart
+  --limit <n>    callers per page, 1 to 500; default 50
+  --offset <n>   callers to skip, to read the next page; default 0
+  --ref <ref>    the commit to compare the graph to; default HEAD
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
+pub const MAP_USAGE: &str = r#"Usage: code-graph map [<dir>] [--depth <n>]
+  Show the repo's directories and files with their summaries.
+  --depth <n>    directory levels to show, the start included (1 to 20)
+  --ref <ref>    the commit to compare the graph to; default HEAD
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
+pub const MCP_USAGE: &str = r#"Usage: code-graph mcp [--repo <dir>]
+  Serve the repo's code graph as MCP tools over stdio, for an agent host such as an MCP client.
+  The tools read <repo>/.code-graph/ afresh on each call; they never build or write it: run `code-graph index` for that.
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
+pub const PATH_USAGE: &str = r#"Usage: code-graph path <from> <to> [--max-depth <n>]
+  List the call paths from one symbol to another over proven calls and constructions, shortest
+  first, at most 10 paths, each as its symbols with the line of each call. With no path within
+  the cap, says so. Write path#name for a name several files define.
+  --max-depth <n>  the most calls a path may have, 1 to 20; default 8
+  --ref <ref>    the commit to compare the graph to; default HEAD
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
+pub const SCOPE_USAGE: &str = r#"Usage: code-graph scope --objective <text> [--anchor <symbol or file>]...
+  Draft a change's files and tests from the code graph; needs an objective or an anchor.
+  --objective <text>  what the change should achieve
+  --anchor <name>     a symbol (name, Class.method or path#name) or a file the change is about; repeatable
+  --ref <ref>    the commit to compare the graph to; default HEAD
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
+pub const STATS_USAGE: &str = r#"Usage: code-graph stats
+  Show what the graph holds: the commit it was built from, its languages, its calls by state and its notes.
+  --ref <ref>    the commit to compare the graph to; default HEAD
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
+pub const SYMBOL_USAGE: &str = r#"Usage: code-graph symbol <name or file> [--path <file>]
+  Show a symbol's (or a file's) callers, importers, callees and tests.
+  For a name the project calls but never defines, such as a library function, lists its callers.
+  --path <file>  the symbol's file, when several share the name
+  --ref <ref>    the commit to compare the graph to; default HEAD
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
+pub const TESTS_FOR_USAGE: &str = r#"Usage: code-graph tests-for <name or file>...
+  List the tests to run for a change: those that cover each named symbol (or file) directly or
+  through its callers at any depth, over proven calls, each once, with the symbol it reaches and
+  how many calls away it is. Write path#name for a name several files define.
+  --ref <ref>    the commit to compare the graph to; default HEAD
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
+pub const UNRESOLVED_USAGE: &str = r#"Usage: code-graph unresolved [--by reason|name] [--reason <reason>] [--name <name>] [--area <area>] [--skip-area <area>]... [--limit <n>] [--offset <n>]
+  List the calls the graph could not resolve, grouped by reason or by called name, the most first,
+  each with its first call sites.
+  --by <how>         group by reason (default) or by name
+  --reason <reason>  only the calls of this reason: indirect, untyped-receiver, no-declaration, tool-error, ambiguous, outside-type-only, outside-produced, not-stated
+  --name <name>      only the calls of this name; obj.method for the member on that receiver
+  --area <area>      only calls whose caller's file is in this area or one nested in it
+  --skip-area <area> leave out calls whose caller's file is in this area; repeatable
+  --limit <n>        groups per page, 1 to 100; default 20
+  --offset <n>       groups to skip, to page; default 0
+  --ref <ref>    the commit to compare the graph to; default HEAD
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
+pub const USAGE: &str = r#"Usage: code-graph <command> [options]
+  Build a git repo's code graph and look things up in it. The graph lives in <repo>/.code-graph/.
+
+Planning:
+  map         show the repo's directories and files
+  find        find where a symbol, file or topic lives
+  scope       draft a change's files and tests
+  stats       show what the graph holds
+  impact      list a symbol's callers at every depth and the tests that cover them
+  tests-for   list the tests to run for a change to the named symbols
+
+Coding:
+  symbol      show a symbol's or a file's callers, callees and tests
+  edges       list the calls and imports from one area into another
+  duplicates  list symbols that look like copies, by name or signature
+
+Debugging and review:
+  path        list the call paths from one symbol to another, shortest first
+  unresolved  list the calls the graph could not resolve, by reason or name
+  dead        list unused, test-only and file-local code, and unwritten tables
+
+Setup:
+  index       build the repo's code graph from HEAD or --ref
+  tools       list or install the language tools
+  mcp         serve the graph as read-only MCP tools over stdio
+
+Every command takes --repo <dir> and --help, and every one but mcp --json. Run `code-graph <command> --help` for its options."#;
+
+/// `INDEX_USAGE` of src/cli/index-command.ts.
+pub const INDEX_USAGE: &str = r#"Usage: code-graph index [--ref <ref>] [--strategy type-based|name-based] [--force]
+  Build the repo's code graph from a git commit: --ref when given, else HEAD; never the working tree.
+  Builds nothing when the graph is already current with that commit, unless --force.
+  --ref <ref>        the commit to build from (a branch, tag or commit)
+  --strategy <name>  how calls are resolved: type-based (the default) or name-based
+  --force            build it again even when it is current
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
+/// `TOOLS_USAGE` of src/cli/tools-command.ts.
+pub const TOOLS_USAGE: &str = r#"Usage: code-graph tools
+       code-graph tools install [<language>...]
+  tools            list each language tool and whose copy the code graph would use, or that it is missing;
+                   installs nothing
+  tools install    install the tools of the languages named, or each one the indexed code's languages
+                   miss, into the code-graph state folder (CODE_GRAPH_STATE_DIR when set): the pinned
+                   release, checked against the checksum code-graph carries. It installs a tool, never a
+                   language
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;

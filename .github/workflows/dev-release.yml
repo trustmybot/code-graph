@@ -1,9 +1,10 @@
 name: dev release
 
 # Publishes every push to dev to npm as @trustmybot/code-graph at X.Y.Z-dev.<n>[.gh<PR>] under the
-# dist-tag `dev` (docs/RELEASE.md). The run only publishes: a pull request's own checks gate dev,
-# and the tests run again on an rc or stable tag. npm trusted publishing (OIDC) authenticates the
-# publish, so no npm token is stored anywhere. Ported from trustmybot/tmb's dev-release.yml.
+# dist-tag `dev`, with its six platform packages at the same version (docs/RELEASE.md). The run
+# only builds and publishes: a pull request's own checks gate dev, and the tests run again on an rc
+# or stable tag. npm trusted publishing (OIDC) authenticates every publish, so no npm token is
+# stored anywhere. Ported from trustmybot/tmb's dev-release.yml.
 
 on:
   push:
@@ -18,13 +19,23 @@ permissions:
   contents: read
 
 jobs:
+  # The six platform packages, built and smoke-tested by build-packages.yml, uploaded for publish.
+  build:
+    # A run started by hand from another branch builds and publishes nothing.
+    if: github.ref == 'refs/heads/dev'
+    uses: ./.github/workflows/build-packages.yml
+    with:
+      upload: true
+
   publish:
-    # A run started by hand from another branch publishes nothing.
+    needs: build
     if: github.ref == 'refs/heads/dev'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write # npm trusted publishing
+    env:
+      DIST_TAG: dev
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,18 +43,37 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4"
+      - run: bun install --frozen-lockfile
+      # package.json's version is the dev version's base; the published one carries the dev suffix.
       - id: version
         run: |
           version=$(bun scripts/dev-version.ts)
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Set the dev version
+        run: echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+      # Every platform package the build jobs made, each into its own npm/<target>.
+      - uses: actions/download-artifact@v4
+        with:
+          path: npm
+      - name: Make the binaries executable
+        run: chmod +x npm/darwin-arm64/code-graph npm/darwin-x64/code-graph npm/linux-x64-gnu/code-graph npm/linux-arm64-gnu/code-graph npm/linux-x64-musl/code-graph
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
       # Trusted publishing needs npm 11.5.1 or later.
       - run: npm install -g npm@^11.5.1
-      # package.json's version is the dev version's base; the published one carries the dev suffix.
-      - run: npm version "$VERSION" --no-git-tag-version
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-      - run: npm publish --provenance --access public --tag dev
+      # The main package pins each platform package at exactly its own version.
+      - run: bun scripts/set-version.ts "$VERSION"
+      # Fails when a platform package lacks its addon, binary or script, before anything is published.
+      - run: bun scripts/build-package.ts verify
+      - run: bun scripts/build-package.ts dist
+      # The platform packages first, so the main package never names a version npm lacks.
+      - name: Publish the platform packages
+        run: |
+          for target in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu linux-x64-musl win32-x64-msvc; do
+            npm publish "./npm/$target" --provenance --access public --tag "$DIST_TAG"
+          done
+      - run: npm publish --provenance --access public --tag "$DIST_TAG"

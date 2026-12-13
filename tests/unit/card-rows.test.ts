@@ -5,7 +5,11 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { indexProject, openView } from "../lib/workspace.ts";
-import { CARD_LIST_MAX, lookupSymbol, ROW_LINES_MAX } from "../../src/lookups.ts";
+import { lookupSymbol } from "../../src/index.ts";
+
+/** The most rows a card lists, and the most lines of one row (CARD_LIST_MAX and ROW_LINES_MAX of the deleted src/lookups.ts). */
+const CARD_LIST_MAX = 50;
+const ROW_LINES_MAX = 10;
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
 import { git } from "../lib/git.ts";

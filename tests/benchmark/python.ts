@@ -8,12 +8,10 @@
 import type { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
-import { NAME_BASED_FALLBACK, type BuildOptions } from "../../src/build.ts";
-import { BASE_LAYER, layerNoteParts, layerRow } from "../../src/database/db.ts";
-import { NODE_LABELS } from "../../src/languages/contract.ts";
-import type { SourceLanguage } from "../../src/extract.ts";
-import { listTree, resolveCommit } from "../../src/git-source.ts";
-import { graphCallCounts, graphFileNodes, graphFunctionLines, graphTypeLines, languageTexts, parsedFiles, withGraph } from "./graph.ts";
+import { BASE_LAYER, type BuildOptions, layerNoteParts, layerRow, NODE_LABELS, resolveCommit } from "../../src/index.ts";
+import type { SourceLanguage } from "../../src/languages/contract.ts";
+import { listTree } from "./git-tree.ts";
+import { graphCallCounts, graphFileNodes, graphFunctionLines, graphTypeLines, languageTexts, NAME_BASED_FALLBACK, parsedFiles, withGraph } from "./graph.ts";
 import { CHECKER_VERSION, checkerDeclarations, type Declaration, type LspPosition } from "./python_checker.ts";
 import { JUDGE, judgeDeclarations, NOT_WRITTEN, type NotWritten } from "./python_judge.ts";
 import type { RuntimeEdge, RuntimeEnd, RuntimeFile } from "./python_runtime.ts";

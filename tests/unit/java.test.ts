@@ -5,17 +5,14 @@
 // call, not off the graph's output. The fixtures are small programs of their own.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer } from "../../src/build.ts";
-import { openGraphDb } from "../../src/database/db.ts";
-import { BUILTINS_FILE, builtinsText, javaBuiltins } from "../../src/languages/java/builtins.gen.ts";
-import { BUILTINS_JAVA_VERSION } from "../../src/languages/java/builtins.ts";
 import { javaGroundTruth } from "../benchmark/java.ts";
 import { git } from "../lib/git.ts";
 import { javaFound, jdkTest } from "../lib/jdk.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
+import { buildLayer, openGraphDb } from "../../src/index.ts";
 
 setDefaultTimeout(30_000);
 
@@ -574,15 +571,4 @@ describe("Java's own parser", () => {
       db.close();
     }
   });
-
-  const builtins = javaFound ? javaBuiltins() : null;
-  const same = builtins !== null && builtins.version === BUILTINS_JAVA_VERSION;
-  // The lists follow one Java release; another, or none on PATH, cannot check them.
-  jdkTest(
-    `the Java built-ins are what Java ${BUILTINS_JAVA_VERSION}'s own classes declare (needs that Java on PATH, see CODE_GRAPH_REQUIRE_JDK)`,
-    () => {
-      expect(readFileSync(BUILTINS_FILE, "utf8")).toBe(builtinsText(builtins!));
-    },
-    same,
-  );
 });

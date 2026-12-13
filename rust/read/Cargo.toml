@@ -1,0 +1,17 @@
+# The read side of code-graph's Rust core (docs/RUST_MIGRATION.md, "Step 1: the read side"): the
+# lookups that read graph.db and never write it, each answering as its TypeScript twin answers. A
+# plain library with no Node-API in it, so the napi layer in ../core and a standalone binary can
+# both use it; every answer serializes to the JSON text of the TypeScript answer, key order included.
+[package]
+name = "code-graph-read"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+code-graph-linguist = { path = "../linguist" }
+icu_collator = "2.4.1"
+regex = "1.13.2"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }

@@ -1,6 +1,6 @@
 # Rust
 
-The code graph's rules for the files GitHub Linguist's list and rules call Rust (trustmybot/tmb#154): `.rs` files that Linguist's heuristics tell from RenderScript, and `.rs.in` files. They are read through tree-sitter's Rust grammar ([index.ts](index.ts)). Each rule names the page of [the Rust Reference](https://doc.rust-lang.org/reference/) it reads.
+The code graph's rules for the files GitHub Linguist's list and rules call Rust (trustmybot/tmb#154): `.rs` files that Linguist's heuristics tell from RenderScript, and `.rs.in` files. They are read through tree-sitter's Rust grammar ([rust/mod.rs](../../../rust/extract/src/rust/mod.rs)). Each rule names the page of [the Rust Reference](https://doc.rust-lang.org/reference/) it reads.
 
 ## What it reads
 
@@ -35,7 +35,7 @@ The code graph's rules for the files GitHub Linguist's list and rules call Rust 
 
 ## Type-based resolution: rust-analyzer
 
-[tool.ts](tool.ts) runs the user's own `rust-analyzer`. Its `scip` command gives, for each name in the repo's code, the symbol the name refers to and where it is defined; [scip.ts](scip.ts) reads that index. Its `diagnostics` command gives the errors.
+[rust/mod.rs](../../../rust/tools/src/rust/mod.rs) runs the user's own `rust-analyzer`. Its `scip` command gives, for each name in the repo's code, the symbol the name refers to and where it is defined; [scip.rs](../../../rust/tools/src/rust/scip.rs) reads that index. Its `diagnostics` command gives the errors.
 - The repo's `.rs` files are taken from the commit and written to a scratch folder, with each `Cargo.toml` and `Cargo.lock`. Each Cargo workspace is indexed from its root: a folder with a `Cargo.toml` and none above it.
 - It runs no code of the repo and downloads nothing.
   - Cargo runs offline (`CARGO_NET_OFFLINE`), and rustup installs no toolchain (`RUSTUP_AUTO_INSTALL=0`).
@@ -85,7 +85,7 @@ The coverage test compares the functions, calls and fields with Rust's own parse
 
 ## Why a call is unresolved
 
-Type-based resolution gives each unresolved call the reason rust-analyzer's own facts at the call give ([CODE_GRAPH.md, "The three states of a call site"](../../../docs/CODE_GRAPH.md#the-three-states-of-a-call-site)), read in [tool.ts](tool.ts) from the SCIP index and the errors `diagnostics` reports, never from the call's text:
+Type-based resolution gives each unresolved call the reason rust-analyzer's own facts at the call give ([CODE_GRAPH.md, "The three states of a call site"](../../../docs/CODE_GRAPH.md#the-three-states-of-a-call-site)), read in [rust/mod.rs](../../../rust/tools/src/rust/mod.rs) from the SCIP index and the errors `diagnostics` reports, never from the call's text:
 
 | Reason | rust-analyzer's fact |
 |---|---|

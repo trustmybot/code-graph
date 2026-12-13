@@ -11,9 +11,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer } from "../../src/build.ts";
-import { openGraphDb } from "../../src/database/db.ts";
-import { memberFunctionUsr, receiverOf } from "../../src/languages/c/clangd.ts";
+import { buildLayer, openGraphDb } from "../../src/index.ts";
 import { git } from "../lib/git.ts";
 
 setDefaultTimeout(60_000);
@@ -22,43 +20,6 @@ const HAS_CLANGD = spawnSync("clangd", ["--version"]).status === 0;
 const CLANGD_REQUIRED = (process.env.CODE_GRAPH_REQUIRE_CLANGD ?? "") !== "";
 const MISSING = "CODE_GRAPH_REQUIRE_CLANGD is set but `clangd --version` fails: no clangd on PATH. Install clangd, or unset CODE_GRAPH_REQUIRE_CLANGD to skip these tests.";
 if (!HAS_CLANGD && !CLANGD_REQUIRED) console.warn("skipped: the tests of cpp-may-edges.test.ts that need clangd: none on PATH");
-
-describe("the receiver a call names, read off the text before its name", () => {
-  const at = (text: string, name: string) => receiverOf(text, text.lastIndexOf(name));
-
-  test("a call through a pointer, a reference or a call's result has a value receiver, ending at its last character", () => {
-    expect(at("s->area()", "area")).toEqual({ kind: "value", at: 0 });
-    expect(at("shape . area()", "area")).toEqual({ kind: "value", at: 4 });
-    expect(at("get()->area()", "area")).toEqual({ kind: "value", at: 4 });
-    expect(at("p->template area<int>()", "area")).toEqual({ kind: "value", at: 0 });
-  });
-
-  test("`this->m()` is on its own object, and so is a bare `m()`", () => {
-    expect(at("this->area()", "area")).toEqual({ kind: "this", at: 3 });
-    expect(at("return area();", "area")).toEqual({ kind: "implicit" });
-    expect(at("area()", "area")).toEqual({ kind: "implicit" });
-    expect(at("mythis->area()", "area")).toEqual({ kind: "value", at: 5 });
-  });
-
-  test("a call qualified by a class binds by the name written", () => {
-    expect(at("s->Shape::area()", "area")).toEqual({ kind: "qualified" });
-    expect(at("this->Shape::area()", "area")).toEqual({ kind: "qualified" });
-    expect(at("Shape::area()", "area")).toEqual({ kind: "qualified" });
-  });
-});
-
-describe("which USR names a member function", () => {
-  test("a function of a class, a structure, a class template or a union is a member function; a free function is none", () => {
-    expect(memberFunctionUsr("c:@S@Shape@F@area#1")).toBe(true);
-    expect(memberFunctionUsr("c:@N@yard@S@Plot@F@acres#1")).toBe(true);
-    expect(memberFunctionUsr("c:@ST>1#T@Box@F@get#")).toBe(true);
-    expect(memberFunctionUsr("c:@U@Cell@F@get#")).toBe(true);
-    expect(memberFunctionUsr("c:@F@ripen")).toBe(false);
-    expect(memberFunctionUsr("c:@N@yard@F@measure#&1$@N@yard@S@Plot#")).toBe(false);
-    expect(memberFunctionUsr("c:@S@crate@FI@sort")).toBe(false);
-    expect(memberFunctionUsr(undefined)).toBe(false);
-  });
-});
 
 const lines = (...l: string[]): string => `${l.join("\n")}\n`;
 

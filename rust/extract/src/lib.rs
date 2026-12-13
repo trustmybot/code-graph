@@ -1,0 +1,102 @@
+//! The extraction side of code-graph's build (docs/RUST_MIGRATION.md, "Step 2: the build, by
+//! name"): a file's path and text in, the `Extraction` its language's rules find out, the Rust twin
+//! of `extractFile` in src/extract.ts. One module per language, over the shared contract types.
+pub mod bash;
+pub mod c;
+mod collector;
+pub mod contract;
+pub mod cpp;
+pub mod go;
+pub mod java;
+mod js;
+mod js_text;
+mod kit;
+mod md5_hex;
+mod module_doc;
+pub mod perl;
+pub mod python;
+pub mod rust;
+pub mod settings;
+pub mod sql;
+mod tree;
+mod tree16;
+pub mod typescript;
+
+pub use contract::{ExtractedEdge, ExtractedSymbol, Extraction};
+
+/// The code languages ported so far, as their TypeScript modules name them.
+pub const CODE_LANGUAGES: [&str; 12] = [
+    "bash",
+    "c",
+    "cpp",
+    "go",
+    "java",
+    "javascript",
+    "perl",
+    "python",
+    "rust",
+    "sql",
+    "tsx",
+    "typescript",
+];
+
+/// The extraction of the file at `rel_path` with text `src`, read as the language named `language`:
+/// what `extractFile` in src/extract.ts gives for that language's module. A language not ported yet
+/// is an error that names those that are.
+pub fn extract_file(language: &str, rel_path: &str, src: &str) -> Result<Extraction, String> {
+    match language {
+        "bash" => bash::extract_bash(rel_path, src),
+        "c" => c::extract_c(rel_path, src),
+        "cpp" => cpp::extract_cpp(rel_path, src),
+        "go" => go::extract_go(rel_path, src),
+        "java" => java::extract_java(rel_path, src),
+        "perl" => Ok(perl::extract_perl(rel_path, src)),
+        "python" => python::extract_python(rel_path, src),
+        "rust" => rust::extract_rust(rel_path, src),
+        "sql" => Ok(sql::extract_sql(rel_path, src)),
+        _ if typescript::LANGUAGES.contains(&language) => {
+            typescript::extract_typescript(language, rel_path, src)
+        }
+        _ if settings::FORMATS.contains(&language) => {
+            settings::extract_settings(language, rel_path, src)
+        }
+        _ => Err(format!(
+            "no language module for {language} in rust/extract; it reads {} and {}",
+            CODE_LANGUAGES.join(", "),
+            settings::FORMATS.join(", ")
+        )),
+    }
+}
+
+/// The lists of built-in names a language's rules read, as JSON text in the shape its TypeScript
+/// builtins.ts exports them, for the test that both halves hold the same lists: Go's `BUILTINS`,
+/// Java's `JAVA_LANG_TYPES` and `INHERITED`, Rust's `RUST_KEYWORDS`, TypeScript's `GLOBALS` (each
+/// global with its members). A language with no lists is an error.
+pub fn builtins_json(language: &str) -> Result<String, String> {
+    let value = match language {
+        "go" => serde_json::json!({ "BUILTINS": go::builtins::builtin_names() }),
+        "java" => {
+            let lists = &*java::builtins::BUILTINS;
+            let inherited: serde_json::Map<String, serde_json::Value> = lists
+                .inherited
+                .iter()
+                .map(|(kind, i)| {
+                    let entry = serde_json::json!({ "methods": i.methods, "types": i.types, "fields": i.fields });
+                    (kind.clone(), entry)
+                })
+                .collect();
+            serde_json::json!({ "JAVA_LANG_TYPES": lists.java_lang_types, "INHERITED": inherited })
+        }
+        "python" => serde_json::json!({ "BUILTINS": python::builtins::entries() }),
+        "rust" => serde_json::json!({ "RUST_KEYWORDS": rust::keywords::keyword_names() }),
+        _ if typescript::LANGUAGES.contains(&language) => {
+            serde_json::json!({ "GLOBALS": typescript::globals::entries() })
+        }
+        _ => {
+            return Err(format!(
+                "no built-in lists for {language} in rust/extract; go, java, python, rust, typescript, tsx and javascript have them"
+            ));
+        }
+    };
+    Ok(value.to_string())
+}

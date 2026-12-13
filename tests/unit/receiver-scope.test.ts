@@ -10,7 +10,6 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { indexProject, openView } from "../lib/workspace.ts";
-import { resolveCommit } from "../../src/git-source.ts";
 import { compilerLookup, judge } from "../benchmark/typescript_edges.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
@@ -191,7 +190,7 @@ test("a class written as the type with type arguments is that class; an interfac
 });
 
 test("every resolve the fixture's calls make agrees with the compiler", async () => {
-  const lookup = compilerLookup(project, resolveCommit(project, "HEAD")!);
+  const lookup = compilerLookup(project, git(project, "rev-parse", "HEAD"));
   const view = await openView(project, store);
   try {
     const made = view.db

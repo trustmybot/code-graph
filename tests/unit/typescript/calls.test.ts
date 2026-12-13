@@ -4,8 +4,7 @@
 // of `use` (trustmybot/tmb#429). A name in parentheses is that name, so `(f)()` calls `f`
 // (trustmybot/tmb#331). Every expectation is written from those rules, by hand.
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { extractFile } from "../../../src/extract.ts";
-import { loadParsers, type Parsers } from "../../../src/loader.ts";
+import { extractFile, loadParsers, type Parsers } from "../helpers/extract-native.ts";
 import type { ExtractedEdge } from "../../../src/languages/contract.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).

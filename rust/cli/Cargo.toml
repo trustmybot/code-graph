@@ -1,0 +1,27 @@
+# The standalone `code-graph` binary (docs/RUST_MIGRATION.md, "Step 1: the read side"): the read
+# commands of the command line and the MCP server over stdio, answering through code-graph-read
+# (../read) exactly as src/cli and src/mcp answer, with no Node or Bun, and the commands that build
+# the graph, index and tools, through code-graph-build (../build) and code-graph-tools (../tools).
+[package]
+name = "code-graph-cli"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "code-graph"
+path = "src/main.rs"
+
+[dependencies]
+code-graph-build = { path = "../build" }
+code-graph-extract = { path = "../extract" }
+code-graph-read = { path = "../read" }
+code-graph-tools = { path = "../tools" }
+rusqlite = { version = "0.44", features = ["bundled"] }
+# Downloads a tool's pinned release for `tools install`, as fetch does in src/tooling.
+ureq = "3"
+serde = "1"
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }

@@ -7,13 +7,12 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pinnedHono, pinnedTmbSource } from "../../lib/pinned-repo.ts";
-import { buildLayer } from "../../../src/build.ts";
-import { NAME_BASED, TYPE_BASED, type ResolutionStrategy } from "../../../src/database/strategies.ts";
-import { openGraphDb } from "../../../src/database/db.ts";
-import { resolveCommit } from "../../../src/git-source.ts";
 import { type CallReport, checkLayer, checkEdges, checkRepo, commitTexts, compilerCalls, compilerLookup, compilerProgram, type GraphEdge, graphEdges, judge, type EdgeReport } from "../../benchmark/typescript_edges.ts";
 import { installPinnedTools } from "../../lib/pinned-tools.ts";
 import { gitRepo } from "../../lib/project.ts";
+import { buildLayer, openGraphDb, resolveCommit, type ResolutionStrategy, TYPE_BASED } from "../../../src/index.ts";
+
+const NAME_BASED: ResolutionStrategy = "name-based";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);

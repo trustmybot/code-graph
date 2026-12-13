@@ -42,9 +42,10 @@ use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    AlterColumnOperation, AlterTableOperation, ColumnDef, ColumnOption, CopyIntoSnowflakeKind, CopySource, CopyTarget, CreateFunctionBody,
-    CreateProcedureBody, Expr, ForeignKeyConstraint, FromTable, Ident, ObjectName, ObjectNamePart, ObjectType, Query, Statement,
-    TableConstraint, TableFactor, TableObject, TableWithJoins, Visit, Visitor,
+    AlterColumnOperation, AlterTableOperation, ColumnDef, ColumnOption, CopyIntoSnowflakeKind,
+    CopySource, CopyTarget, CreateFunctionBody, CreateProcedureBody, Expr, ForeignKeyConstraint,
+    FromTable, Ident, ObjectName, ObjectNamePart, ObjectType, Query, Statement, TableConstraint,
+    TableFactor, TableObject, TableWithJoins, Visit, Visitor,
 };
 use sqlparser::dialect::{Dialect, GenericDialect};
 use sqlparser::keywords::Keyword;
@@ -142,7 +143,11 @@ impl Names<'_> {
 
     /// `text` itself, or None when it holds the hole: the code interpolates it.
     fn stated(&self, text: String) -> Option<String> {
-        if !self.hole.is_empty() && text.to_lowercase().contains(self.hole) { None } else { Some(text) }
+        if !self.hole.is_empty() && text.to_lowercase().contains(self.hole) {
+            None
+        } else {
+            Some(text)
+        }
     }
 }
 
@@ -195,7 +200,16 @@ impl Visitor for Reads<'_, '_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        let names = query.with.as_ref().map(|w| w.cte_tables.iter().map(|c| c.alias.name.value.to_lowercase()).collect()).unwrap_or_default();
+        let names = query
+            .with
+            .as_ref()
+            .map(|w| {
+                w.cte_tables
+                    .iter()
+                    .map(|c| c.alias.name.value.to_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
         self.ctes.push(names);
         ControlFlow::Continue(())
     }
@@ -209,7 +223,10 @@ impl Visitor for Reads<'_, '_> {
         if self.skip.contains(&(factor as *const TableFactor)) {
             return ControlFlow::Continue(());
         }
-        if let TableFactor::Table { name, args: None, .. } = factor {
+        if let TableFactor::Table {
+            name, args: None, ..
+        } = factor
+        {
             if name.0.len() == 1 {
                 if let Some(To::Table(n)) = self.names.last(name) {
                     if self.ctes.iter().any(|scope| scope.contains(&n)) {
@@ -218,7 +235,11 @@ impl Visitor for Reads<'_, '_> {
                 }
             }
             if let Some(to) = self.names.last(name) {
-                self.out.insert(Ref { write: false, creates: false, to });
+                self.out.insert(Ref {
+                    write: false,
+                    creates: false,
+                    to,
+                });
             }
         }
         ControlFlow::Continue(())
@@ -227,14 +248,18 @@ impl Visitor for Reads<'_, '_> {
 
 fn table_of(factor: &TableFactor) -> Option<&ObjectName> {
     match factor {
-        TableFactor::Table { name, args: None, .. } => Some(name),
+        TableFactor::Table {
+            name, args: None, ..
+        } => Some(name),
         _ => None,
     }
 }
 
 fn alias_of(factor: &TableFactor) -> Option<String> {
     match factor {
-        TableFactor::Table { alias: Some(alias), .. } => Some(alias.name.value.to_lowercase()),
+        TableFactor::Table {
+            alias: Some(alias), ..
+        } => Some(alias.name.value.to_lowercase()),
         _ => None,
     }
 }
@@ -283,8 +308,13 @@ fn tables_of(statement: &Statement, names: &Names) -> Option<Tables> {
                 for target in &delete.tables {
                     let wanted = names.last(target);
                     // A target names a table of the FROM by its alias, else by its name.
-                    let by_alias = all.iter().find(|f| target.0.len() == 1 && alias_of(f).map(To::Table) == wanted);
-                    let named = by_alias.or_else(|| all.iter().find(|f| table_of(f).and_then(|n| names.last(n)) == wanted));
+                    let by_alias = all
+                        .iter()
+                        .find(|f| target.0.len() == 1 && alias_of(f).map(To::Table) == wanted);
+                    let named = by_alias.or_else(|| {
+                        all.iter()
+                            .find(|f| table_of(f).and_then(|n| names.last(n)) == wanted)
+                    });
                     match named {
                         Some(f) => {
                             write(&mut tables, table_of(f).and_then(|n| names.last(n)));
@@ -309,8 +339,16 @@ fn tables_of(statement: &Statement, names: &Names) -> Option<Tables> {
         Statement::CreateIndex(index) => write(&mut tables, names.last(&index.table_name)),
         Statement::AlterTable(alter) => write(&mut tables, names.last(&alter.name)),
         Statement::AlterView(alter) => write(&mut tables, names.last(&alter.name)),
-        Statement::Drop { object_type, names: dropped, table, .. } => {
-            if matches!(object_type, ObjectType::Table | ObjectType::View | ObjectType::MaterializedView) {
+        Statement::Drop {
+            object_type,
+            names: dropped,
+            table,
+            ..
+        } => {
+            if matches!(
+                object_type,
+                ObjectType::Table | ObjectType::View | ObjectType::MaterializedView
+            ) {
                 for name in dropped {
                     write(&mut tables, names.last(name));
                 }
@@ -334,35 +372,71 @@ fn tables_of(statement: &Statement, names: &Names) -> Option<Tables> {
         Statement::Copy { source, to, .. } => {
             if let CopySource::Table { table_name, .. } = source {
                 if let Some(t) = names.last(table_name) {
-                    tables.refs.insert(Ref { write: !*to, creates: false, to: t });
+                    tables.refs.insert(Ref {
+                        write: !*to,
+                        creates: false,
+                        to: t,
+                    });
                 }
             }
         }
-        Statement::CopyIntoSnowflake { kind, into, from_obj, .. } => match kind {
+        Statement::CopyIntoSnowflake {
+            kind,
+            into,
+            from_obj,
+            ..
+        } => match kind {
             CopyIntoSnowflakeKind::Table => write(&mut tables, names.last(into)),
             CopyIntoSnowflakeKind::Location => {
                 if let Some(t) = from_obj.as_ref().and_then(|n| names.last(n)) {
-                    tables.refs.insert(Ref { write: false, creates: false, to: t });
+                    tables.refs.insert(Ref {
+                        write: false,
+                        creates: false,
+                        to: t,
+                    });
                 }
             }
         },
         Statement::CreateTrigger(trigger) => {
-            let mut body = trigger.statements.as_ref().map(|s| body_refs(s.statements(), names)).unwrap_or_default();
+            let mut body = trigger
+                .statements
+                .as_ref()
+                .map(|s| body_refs(s.statements(), names))
+                .unwrap_or_default();
             if let Some(condition) = &trigger.condition {
                 body.extend(reads(names, condition, Vec::new()));
             }
-            return Some(routine(Kind::Trigger, names.own(&trigger.name), names.last(&trigger.table_name), body));
+            return Some(routine(
+                Kind::Trigger,
+                names.own(&trigger.name),
+                names.last(&trigger.table_name),
+                body,
+            ));
         }
         Statement::CreateFunction(function) => {
-            let body = function.function_body.as_ref().map(|b| function_refs(b, names)).unwrap_or_default();
-            return Some(routine(Kind::Function, names.own(&function.name), None, body));
+            let body = function
+                .function_body
+                .as_ref()
+                .map(|b| function_refs(b, names))
+                .unwrap_or_default();
+            return Some(routine(
+                Kind::Function,
+                names.own(&function.name),
+                None,
+                body,
+            ));
         }
         Statement::CreateProcedure { name, body, .. } => {
             let statements = match body {
                 CreateProcedureBody::As(statements) => statements.statements(),
                 CreateProcedureBody::BeginAtomic(block) => &block.statements,
             };
-            return Some(routine(Kind::Procedure, names.own(name), None, body_refs(statements, names)));
+            return Some(routine(
+                Kind::Procedure,
+                names.own(name),
+                None,
+                body_refs(statements, names),
+            ));
         }
         _ => return None,
     }
@@ -372,7 +446,15 @@ fn tables_of(statement: &Statement, names: &Names) -> Option<Tables> {
 
 /// A statement's answer when all it does is create code that runs in the store.
 fn routine(kind: Kind, name: Option<String>, on: Option<To>, refs: BTreeSet<Ref>) -> Tables {
-    Tables { refs: BTreeSet::new(), routines: vec![Routine { kind, name: name.unwrap_or_default(), on, refs }] }
+    Tables {
+        refs: BTreeSet::new(),
+        routines: vec![Routine {
+            kind,
+            name: name.unwrap_or_default(),
+            on,
+            refs,
+        }],
+    }
 }
 
 /// Every statement of a body, at any depth: one in a nested `BEGIN ... END`, an `IF` or a loop too.
@@ -394,7 +476,10 @@ impl Visitor for BodyStatements<'_, '_> {
 
 /// The tables the statements of a body read and write, at any depth.
 fn body_refs(statements: &[Statement], names: &Names) -> BTreeSet<Ref> {
-    let mut visitor = BodyStatements { names, out: BTreeSet::new() };
+    let mut visitor = BodyStatements {
+        names,
+        out: BTreeSet::new(),
+    };
     for statement in statements {
         let _ = statement.visit(&mut visitor);
     }
@@ -409,10 +494,16 @@ fn function_refs(body: &CreateFunctionBody, names: &Names) -> BTreeSet<Ref> {
         | CreateFunctionBody::AsAfterOptions(body)
         | CreateFunctionBody::Return(body)
         | CreateFunctionBody::AsReturnExpr(body) => match body {
-            Expr::Value(value) => value.clone().into_string().map(|text| text_refs(&text, names)).unwrap_or_default(),
+            Expr::Value(value) => value
+                .clone()
+                .into_string()
+                .map(|text| text_refs(&text, names))
+                .unwrap_or_default(),
             _ => reads(names, body, Vec::new()),
         },
-        CreateFunctionBody::AsBeginEnd(block) | CreateFunctionBody::BeginAtomic(block) => body_refs(&block.statements, names),
+        CreateFunctionBody::AsBeginEnd(block) | CreateFunctionBody::BeginAtomic(block) => {
+            body_refs(&block.statements, names)
+        }
         CreateFunctionBody::AsReturnSelect(select) => reads(names, select, Vec::new()),
     }
 }
@@ -434,19 +525,32 @@ fn text_refs(text: &str, names: &Names) -> BTreeSet<Ref> {
 
 fn write(tables: &mut Tables, to: Option<To>) {
     if let Some(to) = to {
-        tables.refs.insert(Ref { write: true, creates: false, to });
+        tables.refs.insert(Ref {
+            write: true,
+            creates: false,
+            to,
+        });
     }
 }
 
 /// A write that creates the relation `to` names.
 fn create_write(tables: &mut Tables, to: Option<To>) {
     if let Some(to) = to {
-        tables.refs.insert(Ref { write: true, creates: true, to });
+        tables.refs.insert(Ref {
+            write: true,
+            creates: true,
+            to,
+        });
     }
 }
 
 fn reads<V: Visit>(names: &Names, node: &V, skip: Vec<*const TableFactor>) -> BTreeSet<Ref> {
-    let mut visitor = Reads { names, skip, ctes: Vec::new(), out: BTreeSet::new() };
+    let mut visitor = Reads {
+        names,
+        skip,
+        ctes: Vec::new(),
+        out: BTreeSet::new(),
+    };
     let _ = node.visit(&mut visitor);
     visitor.out
 }
@@ -458,10 +562,20 @@ fn reads<V: Visit>(names: &Names, node: &V, skip: Vec<*const TableFactor>) -> BT
 fn shape_of(statement: &Statement, names: &Names) -> Option<Shape> {
     match statement {
         Statement::CreateTable(create) => {
-            if create.columns.is_empty() || create.query.is_some() || create.like.is_some() || create.clone.is_some() {
+            if create.columns.is_empty()
+                || create.query.is_some()
+                || create.like.is_some()
+                || create.clone.is_some()
+            {
                 return None;
             }
-            let mut shape = Shape { op: ShapeOp::Create, table: names.table(&create.name)?, columns: Vec::new(), foreign_keys: Vec::new(), reshapes: false };
+            let mut shape = Shape {
+                op: ShapeOp::Create,
+                table: names.table(&create.name)?,
+                columns: Vec::new(),
+                foreign_keys: Vec::new(),
+                reshapes: false,
+            };
             for def in &create.columns {
                 add_column(&mut shape, def, names)?;
             }
@@ -472,10 +586,18 @@ fn shape_of(statement: &Statement, names: &Names) -> Option<Shape> {
             Some(shape)
         }
         Statement::AlterTable(alter) => {
-            let mut shape = Shape { op: ShapeOp::Alter, table: names.table(&alter.name)?, columns: Vec::new(), foreign_keys: Vec::new(), reshapes: false };
+            let mut shape = Shape {
+                op: ShapeOp::Alter,
+                table: names.table(&alter.name)?,
+                columns: Vec::new(),
+                foreign_keys: Vec::new(),
+                reshapes: false,
+            };
             for operation in &alter.operations {
                 match operation {
-                    AlterTableOperation::AddColumn { column_def, .. } => add_column(&mut shape, column_def, names)?,
+                    AlterTableOperation::AddColumn { column_def, .. } => {
+                        add_column(&mut shape, column_def, names)?
+                    }
                     AlterTableOperation::AddConstraint { constraint, .. } => {
                         // A primary key over columns this statement does not add changes columns
                         // stated elsewhere.
@@ -493,14 +615,20 @@ fn shape_of(statement: &Statement, names: &Names) -> Option<Shape> {
                     | AlterTableOperation::ChangeColumn { .. }
                     | AlterTableOperation::ModifyColumn { .. } => shape.reshapes = true,
                     AlterTableOperation::AlterColumn { op, .. } => {
-                        if matches!(op, AlterColumnOperation::SetNotNull | AlterColumnOperation::DropNotNull | AlterColumnOperation::SetDataType { .. }) {
+                        if matches!(
+                            op,
+                            AlterColumnOperation::SetNotNull
+                                | AlterColumnOperation::DropNotNull
+                                | AlterColumnOperation::SetDataType { .. }
+                        ) {
                             shape.reshapes = true;
                         }
                     }
                     _ => {}
                 }
             }
-            (!shape.columns.is_empty() || !shape.foreign_keys.is_empty() || shape.reshapes).then_some(shape)
+            (!shape.columns.is_empty() || !shape.foreign_keys.is_empty() || shape.reshapes)
+                .then_some(shape)
         }
         _ => None,
     }
@@ -510,7 +638,12 @@ fn shape_of(statement: &Statement, names: &Names) -> Option<Shape> {
 /// a name or the type holds the hole.
 fn add_column(shape: &mut Shape, def: &ColumnDef, names: &Names) -> Option<()> {
     let name = names.column(&def.name)?;
-    let mut column = Column { name: name.clone(), data_type: names.stated(def.data_type.to_string())?, notnull: false, primary: false };
+    let mut column = Column {
+        name: name.clone(),
+        data_type: names.stated(def.data_type.to_string())?,
+        notnull: false,
+        primary: false,
+    };
     for option in &def.options {
         match &option.option {
             ColumnOption::NotNull => column.notnull = true,
@@ -542,7 +675,12 @@ fn add_constraint(shape: &mut Shape, constraint: &TableConstraint, names: &Names
                 let found = match &part.column.expr {
                     Expr::Identifier(ident) => {
                         let name = names.column(ident)?;
-                        shape.columns.iter_mut().find(|c| c.name == name).map(|c| c.primary = true).is_some()
+                        shape
+                            .columns
+                            .iter_mut()
+                            .find(|c| c.name == name)
+                            .map(|c| c.primary = true)
+                            .is_some()
                     }
                     _ => false,
                 };
@@ -556,12 +694,24 @@ fn add_constraint(shape: &mut Shape, constraint: &TableConstraint, names: &Names
 
 /// A foreign key as a shape gives it; a column-level one has the column it is written on as its own.
 fn foreign_key(key: &ForeignKeyConstraint, own: Option<&str>, names: &Names) -> Option<ForeignKey> {
-    let mut columns = key.columns.iter().map(|c| names.column(c)).collect::<Option<Vec<_>>>()?;
+    let mut columns = key
+        .columns
+        .iter()
+        .map(|c| names.column(c))
+        .collect::<Option<Vec<_>>>()?;
     if columns.is_empty() {
         columns.extend(own.map(str::to_string));
     }
-    let referred = key.referred_columns.iter().map(|c| names.column(c)).collect::<Option<Vec<_>>>()?;
-    Some(ForeignKey { columns, table: names.table(&key.foreign_table)?, referred })
+    let referred = key
+        .referred_columns
+        .iter()
+        .map(|c| names.column(c))
+        .collect::<Option<Vec<_>>>()?;
+    Some(ForeignKey {
+        columns,
+        table: names.table(&key.foreign_table)?,
+        referred,
+    })
 }
 
 /// The dialects tried on a statement: the general one first, then every other the crate has.
@@ -577,7 +727,9 @@ fn dialects() -> Vec<Box<dyn Dialect>> {
 /// tokenizer, since the parsed COPY target no longer says whether its file name was quoted.
 fn complete(statement: &Statement, tokens: &[&Token]) -> bool {
     match statement {
-        Statement::Delete(delete) => matches!(delete.from, FromTable::WithFromKeyword(_)) || delete.selection.is_some(),
+        Statement::Delete(delete) => {
+            matches!(delete.from, FromTable::WithFromKeyword(_)) || delete.selection.is_some()
+        }
         Statement::CreateTable(create) => {
             !create.columns.is_empty()
                 || !create.constraints.is_empty()
@@ -586,7 +738,10 @@ fn complete(statement: &Statement, tokens: &[&Token]) -> bool {
                 || create.clone.is_some()
                 || tokens.contains(&&Token::LParen)
         }
-        Statement::Copy { target: CopyTarget::File { .. }, .. } => !matches!(copy_target(tokens), Some(Token::Word(w)) if w.quote_style.is_none()),
+        Statement::Copy {
+            target: CopyTarget::File { .. },
+            ..
+        } => !matches!(copy_target(tokens), Some(Token::Word(w)) if w.quote_style.is_none()),
         _ => true,
     }
 }
@@ -599,7 +754,9 @@ fn copy_target<'a>(tokens: &[&'a Token]) -> Option<&'a Token> {
         match token {
             Token::LParen => parens += 1,
             Token::RParen => parens = parens.saturating_sub(1),
-            _ if parens == 0 && is_word(Some(token), &[Keyword::FROM, Keyword::TO]) => return tokens.get(i + 1).copied(),
+            _ if parens == 0 && is_word(Some(token), &[Keyword::FROM, Keyword::TO]) => {
+                return tokens.get(i + 1).copied();
+            }
             _ => {}
         }
     }
@@ -610,9 +767,18 @@ fn copy_target<'a>(tokens: &[&'a Token]) -> Option<&'a Token> {
 /// the general one (the first) did, whether it is complete (false when every dialect that parses it
 /// gives one of the incomplete shapes), and the table's shape it states when every dialect that parses
 /// it gives the same one. None when none parses it or two disagree on its tables.
-fn agreed(text: &str, names: &Names, dialects: &[Box<dyn Dialect>]) -> Option<(Tables, usize, bool, bool, Option<Shape>)> {
-    let tokens = Tokenizer::new(&GenericDialect {}, text).tokenize().unwrap_or_default();
-    let tokens: Vec<&Token> = tokens.iter().filter(|t| !matches!(t, Token::Whitespace(_) | Token::EOF)).collect();
+fn agreed(
+    text: &str,
+    names: &Names,
+    dialects: &[Box<dyn Dialect>],
+) -> Option<(Tables, usize, bool, bool, Option<Shape>)> {
+    let tokens = Tokenizer::new(&GenericDialect {}, text)
+        .tokenize()
+        .unwrap_or_default();
+    let tokens: Vec<&Token> = tokens
+        .iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_) | Token::EOF))
+        .collect();
     let mut answer: Option<Tables> = None;
     let mut shape: Option<Option<Shape>> = None;
     let mut shapes_agree = true;
@@ -620,7 +786,9 @@ fn agreed(text: &str, names: &Names, dialects: &[Box<dyn Dialect>]) -> Option<(T
     let mut general = false;
     let mut whole = false;
     for (i, dialect) in dialects.iter().enumerate() {
-        let Ok(statements) = Parser::parse_sql(dialect.as_ref(), text) else { continue };
+        let Ok(statements) = Parser::parse_sql(dialect.as_ref(), text) else {
+            continue;
+        };
         if statements.len() != 1 {
             continue;
         }
@@ -673,8 +841,14 @@ fn line_starts(text: &str) -> Vec<usize> {
 }
 
 fn offset(text: &str, starts: &[usize], line: u64, column: u64) -> usize {
-    let Some(&start) = starts.get((line as usize).saturating_sub(1)) else { return text.len() };
-    text[start..].char_indices().nth((column as usize).saturating_sub(1)).map(|(i, _)| start + i).unwrap_or(text.len())
+    let Some(&start) = starts.get((line as usize).saturating_sub(1)) else {
+        return text.len();
+    };
+    text[start..]
+        .char_indices()
+        .nth((column as usize).saturating_sub(1))
+        .map(|(i, _)| start + i)
+        .unwrap_or(text.len())
 }
 
 /// The words after `BEGIN` that start a transaction, not a block.
@@ -684,7 +858,9 @@ const TRANSACTION_WORDS: [Keyword; 3] = [Keyword::TRAN, Keyword::TRANSACTION, Ke
 /// Server's `BEGIN DISTRIBUTED TRANSACTION`.
 fn begins_transaction(tokens: &[&TokenWithSpan], i: usize) -> bool {
     let at = |j: usize| tokens.get(j).map(|t| &t.token);
-    is_word(at(i), &TRANSACTION_WORDS) || (is_text(at(i), &["DISTRIBUTED"]) && is_word(at(i + 1), &[Keyword::TRAN, Keyword::TRANSACTION]))
+    is_word(at(i), &TRANSACTION_WORDS)
+        || (is_text(at(i), &["DISTRIBUTED"])
+            && is_word(at(i + 1), &[Keyword::TRAN, Keyword::TRANSACTION]))
 }
 
 /// The words after `END` that close a block opened by no `BEGIN` or `CASE` (`END IF`, `END LOOP`):
@@ -708,8 +884,32 @@ fn closes_uncounted(tokens: &[&TokenWithSpan], i: usize) -> bool {
 /// statement (SQL Server's `AS SELECT ...`), a body in another language, `EXECUTE AS`'s principal,
 /// and an `IS NULL` test.
 const NO_DECLARATION: [&str; 26] = [
-    "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "VALUES", "TABLE", "RETURN", "RETURNS", "SET", "EXEC", "EXECUTE",
-    "IF", "WHILE", "DECLARE", "TRUNCATE", "CALL", "PRINT", "RAISERROR", "THROW", "LANGUAGE", "EXTERNAL", "CALLER", "OWNER", "NOT",
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "MERGE",
+    "WITH",
+    "VALUES",
+    "TABLE",
+    "RETURN",
+    "RETURNS",
+    "SET",
+    "EXEC",
+    "EXECUTE",
+    "IF",
+    "WHILE",
+    "DECLARE",
+    "TRUNCATE",
+    "CALL",
+    "PRINT",
+    "RAISERROR",
+    "THROW",
+    "LANGUAGE",
+    "EXTERNAL",
+    "CALLER",
+    "OWNER",
+    "NOT",
 ];
 
 /// Whether the `IS` or `AS` before `i` opens a declaration section, as Oracle's PL/SQL writes a
@@ -725,7 +925,10 @@ fn opens_declarations(tokens: &[&TokenWithSpan], i: usize) -> bool {
 /// Server's `GO`.
 fn separates(tokens: &[&TokenWithSpan], i: usize) -> bool {
     let t = tokens[i];
-    let alone = (i == 0 || tokens[i - 1].span.end.line < t.span.start.line) && tokens.get(i + 1).is_none_or(|n| n.span.start.line > t.span.end.line);
+    let alone = (i == 0 || tokens[i - 1].span.end.line < t.span.start.line)
+        && tokens
+            .get(i + 1)
+            .is_none_or(|n| n.span.start.line > t.span.end.line);
     alone && (t.token == Token::Div || is_text(Some(&t.token), &["GO"]))
 }
 
@@ -737,10 +940,22 @@ fn split(text: &str, separated: Option<bool>) -> (Vec<Piece>, bool) {
         Ok(tokens) => tokens,
         Err(_) => {
             let line = text.lines().position(|l| !l.trim().is_empty()).unwrap_or(0) as u64 + 1;
-            return (vec![Piece { start: 0, end: text.len(), text_end: text.len(), line, end_line: text.lines().count().max(1) as u64 }], separated.unwrap_or(false));
+            return (
+                vec![Piece {
+                    start: 0,
+                    end: text.len(),
+                    text_end: text.len(),
+                    line,
+                    end_line: text.lines().count().max(1) as u64,
+                }],
+                separated.unwrap_or(false),
+            );
         }
     };
-    let tokens: Vec<&TokenWithSpan> = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_) | Token::EOF)).collect();
+    let tokens: Vec<&TokenWithSpan> = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_) | Token::EOF))
+        .collect();
     let plain: Vec<&Token> = tokens.iter().map(|t| &t.token).collect();
     let starts = line_starts(text);
     // A text with separator lines runs each piece of code that runs in the store to the next one, as
@@ -760,7 +975,9 @@ fn split(text: &str, separated: Option<bool>) -> (Vec<Piece>, bool) {
         let at = offset(text, &starts, t.span.start.line, t.span.start.column);
         let to = offset(text, &starts, t.span.end.line, t.span.end.column);
         let separator = separates(&tokens, i);
-        if separator || (t.token == Token::SemiColon && (!routine || (!separated && (!body || depth == 0)))) {
+        if separator
+            || (t.token == Token::SemiColon && (!routine || (!separated && (!body || depth == 0))))
+        {
             if let Some(mut piece) = current.take() {
                 if !separator {
                     piece.end = to;
@@ -780,7 +997,13 @@ fn split(text: &str, separated: Option<bool>) -> (Vec<Piece>, bool) {
         if current.is_none() && head_at(&plain[i..]).is_some() {
             routine = true;
         }
-        let piece = current.get_or_insert(Piece { start: at, end: to, text_end: to, line: t.span.start.line, end_line: t.span.end.line });
+        let piece = current.get_or_insert(Piece {
+            start: at,
+            end: to,
+            text_end: to,
+            line: t.span.start.line,
+            end_line: t.span.end.line,
+        });
         piece.end = to;
         piece.text_end = to;
         piece.end_line = t.span.end.line;
@@ -801,7 +1024,9 @@ fn split(text: &str, separated: Option<bool>) -> (Vec<Piece>, bool) {
                         depth += 1;
                     }
                 }
-                Keyword::IS | Keyword::AS if !body && parens == 0 && opens_declarations(&tokens, i + 1) => {
+                Keyword::IS | Keyword::AS
+                    if !body && parens == 0 && opens_declarations(&tokens, i + 1) =>
+                {
                     body = true;
                     depth = 1;
                     declaring = true;
@@ -822,7 +1047,15 @@ fn split(text: &str, separated: Option<bool>) -> (Vec<Piece>, bool) {
 /// The words that may stand between `CREATE` and the kind of code a statement creates, as the
 /// dialects write them: `OR REPLACE`, `OR ALTER`, `TEMP`, `TEMPORARY`, Oracle's `EDITIONABLE` and
 /// `NONEDITIONABLE`. MySQL's `DEFINER = user` is read apart.
-const HEAD_MODIFIERS: [&str; 7] = ["OR", "REPLACE", "ALTER", "TEMP", "TEMPORARY", "EDITIONABLE", "NONEDITIONABLE"];
+const HEAD_MODIFIERS: [&str; 7] = [
+    "OR",
+    "REPLACE",
+    "ALTER",
+    "TEMP",
+    "TEMPORARY",
+    "EDITIONABLE",
+    "NONEDITIONABLE",
+];
 
 /// Whether a token is an unquoted word written as one of `words`, in any letter case.
 fn is_text(token: Option<&Token>, words: &[&str]) -> bool {
@@ -842,7 +1075,12 @@ fn kind_of(token: &Token) -> Option<Kind> {
 /// Where a `DEFINER = user` clause that starts at `i` ends: the user is a word or a string, with
 /// `@` and a host after it, or `CURRENT_USER` with or without `()`.
 fn definer_end(tokens: &[&Token], i: usize) -> Option<usize> {
-    let value = |j: usize| matches!(tokens.get(j), Some(Token::Word(_) | Token::SingleQuotedString(_) | Token::DoubleQuotedString(_)));
+    let value = |j: usize| {
+        matches!(
+            tokens.get(j),
+            Some(Token::Word(_) | Token::SingleQuotedString(_) | Token::DoubleQuotedString(_))
+        )
+    };
     if tokens.get(i + 1) != Some(&&Token::Eq) || !value(i + 2) {
         return None;
     }
@@ -878,7 +1116,10 @@ fn head_at(tokens: &[&Token]) -> Option<(Kind, usize)> {
     };
     i += 1;
     let at = |j: usize| tokens.get(j).copied();
-    if is_word(at(i), &[Keyword::IF]) && is_word(at(i + 1), &[Keyword::NOT]) && is_word(at(i + 2), &[Keyword::EXISTS]) {
+    if is_word(at(i), &[Keyword::IF])
+        && is_word(at(i + 1), &[Keyword::NOT])
+        && is_word(at(i + 2), &[Keyword::EXISTS])
+    {
         i += 3;
     }
     Some((kind, i))
@@ -911,13 +1152,21 @@ fn head_name(tokens: &[&Token], mut i: usize) -> Option<String> {
 /// table. None for a statement whose head creates no such code, and for a name holding the hole.
 fn head(text: &str, names: &Names) -> Option<Routine> {
     let tokens = Tokenizer::new(&GenericDialect {}, text).tokenize().ok()?;
-    let tokens: Vec<&Token> = tokens.iter().filter(|t| !matches!(t, Token::Whitespace(_) | Token::EOF)).collect();
+    let tokens: Vec<&Token> = tokens
+        .iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_) | Token::EOF))
+        .collect();
     let (kind, at) = head_at(&tokens)?;
     let name = head_name(&tokens, at)?;
     if !names.hole.is_empty() && name.to_lowercase().contains(names.hole) {
         return None;
     }
-    Some(Routine { kind, name, on: None, refs: BTreeSet::new() })
+    Some(Routine {
+        kind,
+        name,
+        on: None,
+        refs: BTreeSet::new(),
+    })
 }
 
 fn json_string(out: &mut String, s: &str) {
@@ -950,7 +1199,11 @@ fn json_refs(out: &mut String, refs: &BTreeSet<Ref>) {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(if r.write { "{\"op\":\"write\"," } else { "{\"op\":\"read\"," });
+        out.push_str(if r.write {
+            "{\"op\":\"write\","
+        } else {
+            "{\"op\":\"read\","
+        });
         if r.creates {
             out.push_str("\"creates\":true,");
         }
@@ -1003,7 +1256,10 @@ fn json_shape(out: &mut String, shape: &Shape) {
         json_string(out, &column.name);
         out.push_str(",\"type\":");
         json_string(out, &column.data_type);
-        out.push_str(&format!(",\"notnull\":{},\"primary\":{}}}", column.notnull, column.primary));
+        out.push_str(&format!(
+            ",\"notnull\":{},\"primary\":{}}}",
+            column.notnull, column.primary
+        ));
     }
     out.push_str("],\"foreign\":[");
     for (i, key) in shape.foreign_keys.iter().enumerate() {
@@ -1055,7 +1311,11 @@ pub fn analyze(text: &str, hole: &str, separated: Option<bool>) -> String {
     let dialects = dialects();
     let mut out = String::from("[");
     let mut first = true;
-    let mut offsets = Utf16Offsets { text, byte: 0, unit: 0 };
+    let mut offsets = Utf16Offsets {
+        text,
+        byte: 0,
+        unit: 0,
+    };
     let (pieces, separated) = split(text, separated);
     for piece in pieces {
         let tables = agreed(&text[piece.start..piece.end], &names, &dialects);
@@ -1075,7 +1335,10 @@ pub fn analyze(text: &str, hole: &str, separated: Option<bool>) -> String {
             dialects.len()
         ));
         if let Some((t, parsed, general, complete, shape)) = tables {
-            out.push_str(&format!(",\"parsed\":{},\"general\":{},\"complete\":{}", parsed, general, complete));
+            out.push_str(&format!(
+                ",\"parsed\":{},\"general\":{},\"complete\":{}",
+                parsed, general, complete
+            ));
             out.push_str(",\"refs\":");
             json_refs(&mut out, &t.refs);
             out.push_str(",\"routines\":[");
@@ -1123,9 +1386,17 @@ pub unsafe extern "C" fn block_free(ptr: *mut u8, len: usize) {
 /// Each pointer and length is a block `block_alloc` returned, holding UTF-8. `separated` is 1 or 0
 /// to say whether the text is separated by GO or `/` lines, and any other value to work it out.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn analyze_json(text: *const u8, text_len: usize, hole: *const u8, hole_len: usize, separated: i32) -> *mut u8 {
-    let text = unsafe { std::str::from_utf8(std::slice::from_raw_parts(text, text_len)).unwrap_or("") };
-    let hole = unsafe { std::str::from_utf8(std::slice::from_raw_parts(hole, hole_len)).unwrap_or("") };
+pub unsafe extern "C" fn analyze_json(
+    text: *const u8,
+    text_len: usize,
+    hole: *const u8,
+    hole_len: usize,
+    separated: i32,
+) -> *mut u8 {
+    let text =
+        unsafe { std::str::from_utf8(std::slice::from_raw_parts(text, text_len)).unwrap_or("") };
+    let hole =
+        unsafe { std::str::from_utf8(std::slice::from_raw_parts(hole, hole_len)).unwrap_or("") };
     let separated = match separated {
         0 => Some(false),
         1 => Some(true),

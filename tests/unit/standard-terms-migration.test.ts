@@ -7,8 +7,7 @@ import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { GRAPH_SCHEMA_VERSION, openGraphDb } from "../../src/database/db.ts";
-import { NODE_LABELS } from "../../src/languages/contract.ts";
+import { GRAPH_SCHEMA_VERSION, NODE_LABELS, openGraphDb } from "../../src/index.ts";
 
 setDefaultTimeout(30_000);
 

@@ -3,17 +3,20 @@
 // a symbol's areas are its placements first, a member following the symbol around it, then its
 // file's areas, and a re-check marks an area broken when a placed symbol is gone.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { areaFilter, areasOf, areasOfSymbols, symbolAreaFilter, TESTS_AREA, UnknownAreaError, unplacedFiles, upsertArea } from "../../src/knowledge/index.ts";
-import { getArea } from "../../src/knowledge/areas.ts";
-import { BASE_LAYER, graphDbPath, openGraphDb } from "../../src/database/index.ts";
+import { areaFilter, areasOf, areasOfSymbols, BASE_LAYER, graphDbPath, openGraphDb, symbolAreaFilter, TESTS_AREA, UnknownAreaError, unplacedFiles, upsertArea } from "../../src/index.ts";
+import { getAreaNative } from "../../src/native/index.ts";
 import { indexProject, openView } from "../lib/workspace.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
 import { git } from "../lib/git.ts";
+import { openSqlite } from "../lib/graph-file.ts";
+
+/** An area by id or name, with its placements: the Rust core's getArea (getArea of the deleted src/knowledge/areas.ts). */
+const getArea = (db: Database, idOrName: string) => getAreaNative(db.filename, idOrName);
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);
@@ -254,7 +257,7 @@ describe("graph schema 20", () => {
   test("a graph at schema 19 opens with the area_placements table and keeps its areas", async () => {
     await onGraph((db, sha) => place(db, sha, { name: "shared", include: ["src/shared"] }));
     // The file as schema 19 left it: no table of placements.
-    const old = new Database(graphDbPath(project, null));
+    const old = openSqlite(graphDbPath(project, null));
     old.run("DROP TABLE area_placements");
     old.run("PRAGMA user_version = 19");
     old.close();

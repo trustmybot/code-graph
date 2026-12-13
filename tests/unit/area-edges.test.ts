@@ -6,7 +6,7 @@ import type { Database } from "bun:sqlite";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { runCli } from "../../src/cli/run.ts";
+import { runCli } from "./rust-cli.ts";
 import { type Actor, AREA_EDGE_SAMPLES, areaEdges, BASE_LAYER, openGraphDb, UnknownAreaError, upsertArea } from "../../src/index.ts";
 import { gitRepo } from "../lib/project.ts";
 

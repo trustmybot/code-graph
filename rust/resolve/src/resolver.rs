@@ -1,0 +1,1142 @@
+//! Resolves a reference to its definition only on proof, as src/resolve.ts does: the same file, a
+//! resolved import, an explicit path, a declared receiver type, or the one definition of a script.
+//! A bare name that matches a symbol elsewhere is never proof, so such a reference stays
+//! unresolved rather than risk a wrong edge.
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+
+use code_graph_extract::contract::{ExternalLookup, ExtractedEdge, ExtractedExport, labels};
+use code_graph_extract::settings::keys::setting_name;
+use serde::{Deserialize, Serialize};
+
+use crate::import_config::{ImportConfig, ImportTarget, file_candidates};
+use crate::posix;
+
+/// The edges that read or write a field of a class (`FIELD_EDGES`).
+pub const FIELD_EDGES: [&str; 2] = ["reads_field", "writes_field"];
+/// Edges that name something no node of the graph is: they are never resolved (`NAME_ONLY_EDGES`).
+pub const NAME_ONLY_EDGES: [&str; 1] = ["covers"];
+/// Edges kept only on proof (`PROOF_ONLY_EDGES`): one the resolver cannot tie to a node is neither
+/// stored nor counted as unresolved.
+pub const PROOF_ONLY_EDGES: [&str; 3] = ["reads_config", FIELD_EDGES[0], FIELD_EDGES[1]];
+
+/// A symbol an edge may end at (`Candidate`); `id` is the caller's own index for it. `reach` marks
+/// a function nested in another (`nested`), or one bound as an object's key or an assignment's
+/// target (`member`); `within` is a nested symbol's parent's lines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Candidate {
+    pub id: u64,
+    pub path: String,
+    pub kind: String,
+    pub qualified_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<[u32; 2]>,
+    /// The `id` of the symbol that holds it, when one does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u64>,
+    /// The line it starts on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// 1 on a type its language calls a class.
+    #[serde(
+        default,
+        rename = "makesObjects",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub makes_objects: Option<u32>,
+    /// A class's bases as its file names them; '' for one that is no plain name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bases: Option<Vec<String>>,
+    /// The names a class binds to anything but a method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<String>>,
+}
+
+impl Candidate {
+    /// A type its language calls a class: a construction names it, and its parents are looked in.
+    fn is_class(&self) -> bool {
+        self.kind == labels::TYPE && self.makes_objects == Some(1)
+    }
+
+    /// A function, a method or a class: what a call may name.
+    fn callable(&self) -> bool {
+        self.kind == labels::FUNCTION || self.kind == labels::METHOD || self.is_class()
+    }
+
+    /// Whether a reference may name it: a callable always, a global variable only from a call.
+    fn namable(&self, call: bool) -> bool {
+        self.callable() || (call && self.kind == labels::GLOBAL_VARIABLE)
+    }
+
+    fn reach_is(&self, reach: &str) -> bool {
+        self.reach.as_deref() == Some(reach)
+    }
+
+    /// Whether `line` is within its parent's lines.
+    fn holds(&self, line: u32) -> bool {
+        self.within
+            .is_some_and(|[start, end]| line >= start && line <= end)
+    }
+}
+
+/// How a reference found its target (`ResolvedTarget.how`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum How {
+    /// On a proof that names the definition.
+    Exact,
+    /// On a receiver's declared type.
+    Name,
+}
+
+/// Where a reference resolved to, and why (`ResolvedTarget`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ResolvedTarget {
+    pub dst: u64,
+    pub how: How,
+}
+
+fn exact(dst: Option<u64>) -> Option<ResolvedTarget> {
+    dst.map(|dst| ResolvedTarget {
+        dst,
+        how: How::Exact,
+    })
+}
+
+/// The state of a call written in a function (`CallState`): resolved to a definition of the repo,
+/// external (built-ins and packages), or unresolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CallState {
+    Resolved,
+    External,
+    Unresolved,
+}
+
+/// A symbol's name as references use it: a method's own name, else its qualified name.
+pub fn short_name(kind: &str, qualified_name: &str) -> String {
+    if kind == labels::METHOD {
+        qualified_name
+            .rsplit('.')
+            .next()
+            .unwrap_or(qualified_name)
+            .to_string()
+    } else {
+        qualified_name.to_string()
+    }
+}
+
+/// A relative import specifier resolved against the importing file, trying the TS forms of a `.js` specifier.
+pub fn resolve_import(
+    from_file: &str,
+    spec: Option<&str>,
+    files: &HashSet<String>,
+) -> Option<String> {
+    let spec = spec.filter(|s| s.starts_with('.'))?;
+    let base = posix::normalize(&posix::join(&[posix::dirname(from_file).as_str(), spec]));
+    file_candidates(&base)
+        .into_iter()
+        .find(|c| files.contains(c))
+}
+
+/// A Python dotted module resolved to `mod.py` or `mod/__init__.py`. Leading dots climb from the
+/// importing file's package; an absolute module is tried from the repo root, then `src/`.
+pub fn resolve_python_import(
+    from_file: &str,
+    spec: Option<&str>,
+    files: &HashSet<String>,
+) -> Option<String> {
+    let spec = spec.filter(|s| !s.is_empty())?;
+    let module = spec.trim_start_matches('.');
+    let dots = spec.len() - module.len();
+    let parts: Vec<&str> = module.split('.').filter(|p| !p.is_empty()).collect();
+    let mut roots = vec![".".to_string(), "src".to_string()];
+    if dots > 0 {
+        let mut climb = vec![posix::dirname(from_file)];
+        climb.extend(std::iter::repeat_n("..".to_string(), dots - 1));
+        let pkg = posix::normalize(&posix::join(&climb));
+        if pkg.starts_with("..") {
+            return None;
+        }
+        roots = vec![pkg];
+    }
+    for root in &roots {
+        let mut segments = vec![root.as_str()];
+        segments.extend(&parts);
+        let base = posix::join(&segments);
+        let tries = if parts.is_empty() {
+            vec![format!("{base}/__init__.py")]
+        } else {
+            vec![format!("{base}.py"), format!("{base}/__init__.py")]
+        };
+        for c in tries {
+            let path = posix::normalize(&c);
+            if files.contains(&path) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// Where a name a file exports comes from: a declaration, or a whole module (`export * as ns from`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Origin {
+    Declared { path: String, name: String },
+    Namespace(String),
+}
+
+/// An origin, and whether a cycle was cut on the way, so the answer depends on the chain that asked.
+struct Followed {
+    origin: Option<Origin>,
+    cut: bool,
+}
+
+/// What a name a file imports is bound to: the file the import names, None when it names none, and the name there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImportBinding {
+    file: Option<String>,
+    name: String,
+}
+
+/// A lookup of a member through a class and its parents: none found, found, or no answer is proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Member {
+    Absent,
+    Found(u64),
+    Unproven,
+}
+
+impl Member {
+    fn id(self) -> Option<u64> {
+        match self {
+            Self::Found(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+/// The one item of a list, else None: two that share a name prove neither.
+fn sole<T: Copy>(list: &[T]) -> Option<T> {
+    if list.len() == 1 { Some(list[0]) } else { None }
+}
+
+/// One reference as the build hands it to the resolver: the file it is written in and its edge.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Pending {
+    pub from: String,
+    pub edge: ExtractedEdge,
+}
+
+/// The resolver over one commit's candidates, references, import settings and exports.
+pub struct Resolver {
+    candidates: Vec<Candidate>,
+    by_name: HashMap<String, Vec<usize>>,
+    by_id: HashMap<u64, usize>,
+    modules: HashMap<String, u64>,
+    by_base: HashMap<String, Vec<usize>>,
+    file_set: HashSet<String>,
+    import_map: HashMap<String, HashMap<String, String>>,
+    /// Each file's names bound by its own top-level imports, by the name the file uses.
+    import_bindings: HashMap<String, HashMap<String, Option<ImportBinding>>>,
+    sourced: HashMap<String, Vec<String>>,
+    /// The names each file declares at its top level.
+    top_level: HashMap<String, HashSet<String>>,
+    followed: RefCell<HashMap<(String, String), Option<Origin>>>,
+    /// Each settings file's keys: the id of each `setting` node by its name.
+    settings: HashMap<String, HashMap<String, u64>>,
+    packages: RefCell<HashMap<String, bool>>,
+    config: ImportConfig,
+    exports: HashMap<String, Vec<ExtractedExport>>,
+    /// Imports that name the repo's own code and name no file of the commit (`unresolvedImports`).
+    pub unresolved_imports: usize,
+}
+
+impl Resolver {
+    /// `tree_files` is every file path of the commit, those left out by rule included; it moves only
+    /// `unresolved_imports`.
+    pub fn new(
+        candidates: Vec<Candidate>,
+        pending: &[Pending],
+        config: ImportConfig,
+        exports: HashMap<String, Vec<ExtractedExport>>,
+        tree_files: &HashSet<String>,
+    ) -> Self {
+        let mut resolver = Self {
+            candidates,
+            by_name: HashMap::new(),
+            by_id: HashMap::new(),
+            modules: HashMap::new(),
+            by_base: HashMap::new(),
+            file_set: HashSet::new(),
+            import_map: HashMap::new(),
+            import_bindings: HashMap::new(),
+            sourced: HashMap::new(),
+            top_level: HashMap::new(),
+            followed: RefCell::new(HashMap::new()),
+            settings: HashMap::new(),
+            packages: RefCell::new(HashMap::new()),
+            config,
+            exports,
+            unresolved_imports: 0,
+        };
+        for (index, c) in resolver.candidates.iter().enumerate() {
+            resolver.by_id.insert(c.id, index);
+            if c.kind == labels::SETTING {
+                resolver
+                    .settings
+                    .entry(c.path.clone())
+                    .or_default()
+                    .insert(c.qualified_name.clone(), c.id);
+            } else if c.kind == labels::FILE {
+                resolver.modules.insert(c.path.clone(), c.id);
+                resolver.file_set.insert(c.path.clone());
+                resolver
+                    .by_base
+                    .entry(posix::basename(&c.path))
+                    .or_default()
+                    .push(index);
+            } else {
+                resolver
+                    .by_name
+                    .entry(short_name(&c.kind, &c.qualified_name))
+                    .or_default()
+                    .push(index);
+                // A method or a field is a member of its type, never a name of its file's top level.
+                if c.kind != labels::METHOD && c.kind != labels::FIELD && c.reach.is_none() {
+                    resolver
+                        .top_level
+                        .entry(c.path.clone())
+                        .or_default()
+                        .insert(c.qualified_name.clone());
+                }
+            }
+        }
+        for Pending { from, edge } in pending {
+            if edge.kind == "imports" {
+                let ImportTarget {
+                    file: target,
+                    local,
+                } = resolver.import_target(from, edge, None);
+                if target.is_none()
+                    && local
+                    && resolver
+                        .import_target(from, edge, Some(tree_files))
+                        .file
+                        .is_none()
+                {
+                    resolver.unresolved_imports += 1;
+                }
+                // An import made inside a function holds only there: its calls carry it themselves.
+                if edge.bound.is_none() {
+                    if let Some(target) = target.as_ref().filter(|t| !t.is_empty()) {
+                        resolver
+                            .import_map
+                            .entry(from.clone())
+                            .or_default()
+                            .insert(edge.dst_name.clone(), target.clone());
+                    }
+                    let names = resolver.import_bindings.entry(from.clone()).or_default();
+                    let local = edge.local.clone().unwrap_or_else(|| edge.dst_name.clone());
+                    let binding = ImportBinding {
+                        file: target,
+                        name: edge.dst_name.clone(),
+                    };
+                    // A name two imports bind to two things is bound by neither on proof.
+                    let next = match names.get(&local) {
+                        None => Some(binding),
+                        Some(Some(known)) if *known == binding => Some(binding),
+                        Some(_) => None,
+                    };
+                    names.insert(local, next);
+                }
+            } else if edge.kind == "sources"
+                && let Some((_, path)) = resolver.script_target(&edge.dst_name)
+            {
+                resolver.sourced.entry(from.clone()).or_default().push(path);
+            }
+        }
+        resolver
+    }
+
+    fn named(&self, name: &str) -> impl Iterator<Item = &Candidate> {
+        self.by_name
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|&i| &self.candidates[i])
+    }
+
+    /// The script a `runs` or `sources` edge names: its repo path, or the one file with that basename.
+    fn script_target(&self, name: &str) -> Option<(u64, String)> {
+        if name.contains('/')
+            && let Some(&id) = self.modules.get(name)
+        {
+            return Some((id, name.to_string()));
+        }
+        let cands = self.by_base.get(name)?;
+        if cands.len() == 1 {
+            let c = &self.candidates[cands[0]];
+            Some((c.id, c.path.clone()))
+        } else {
+            None
+        }
+    }
+
+    /// The file an `imports` edge names among `files` (the file nodes when None), and whether it
+    /// names the repo's own code; in Python, `from pkg import x` names pkg/x.py when pkg defines no x.
+    fn import_target(
+        &self,
+        from: &str,
+        edge: &ExtractedEdge,
+        files: Option<&HashSet<String>>,
+    ) -> ImportTarget {
+        let files = files.unwrap_or(&self.file_set);
+        let hint = edge.hint.as_deref();
+        if !from.ends_with(".py") {
+            let Some(hint) = hint.filter(|h| !h.is_empty()) else {
+                return ImportTarget {
+                    file: None,
+                    local: false,
+                };
+            };
+            if hint.starts_with('.') {
+                return ImportTarget {
+                    file: resolve_import(from, Some(hint), files),
+                    local: true,
+                };
+            }
+            return self.config.resolve(from, hint, files);
+        }
+        let local = hint.is_some_and(|h| h.starts_with('.'));
+        let module = resolve_python_import(from, hint, files);
+        if let Some(module) = &module
+            && self.named(&edge.dst_name).any(|c| c.path == *module)
+        {
+            return ImportTarget {
+                file: Some(module.clone()),
+                local,
+            };
+        }
+        let Some(hint) = hint.filter(|h| !h.is_empty() && *h != edge.dst_name) else {
+            return ImportTarget {
+                file: module,
+                local,
+            };
+        };
+        let dot = if hint.ends_with('.') { "" } else { "." };
+        let submodule = format!("{hint}{dot}{}", edge.dst_name);
+        ImportTarget {
+            file: resolve_python_import(from, Some(&submodule), files).or(module),
+            local,
+        }
+    }
+
+    /// The repo file a module specifier written in `from` names, or None when it names none.
+    fn module_file(&self, from: &str, spec: &str) -> Option<String> {
+        if from.ends_with(".py") {
+            return resolve_python_import(from, Some(spec), &self.file_set);
+        }
+        if spec.starts_with('.') {
+            return resolve_import(from, Some(spec), &self.file_set);
+        }
+        self.config.resolve(from, spec, &self.file_set).file
+    }
+
+    fn declares(&self, path: &str, name: &str) -> bool {
+        self.top_level
+            .get(path)
+            .is_some_and(|names| names.contains(name))
+    }
+
+    /// Where `name`, as `path` exports it, is declared: the file itself, or the end of its
+    /// re-exports, followed step by step. None when a step cannot be proven, when a file comes twice
+    /// in one chain, or when two stars give the name from two declarations.
+    fn origin_of(&self, path: &str, name: &str) -> Option<Origin> {
+        self.follow(path, name, &HashSet::new()).origin
+    }
+
+    fn follow(&self, path: &str, name: &str, seen: &HashSet<String>) -> Followed {
+        if self.declares(path, name) {
+            return Followed {
+                origin: Some(Origin::Declared {
+                    path: path.to_string(),
+                    name: name.to_string(),
+                }),
+                cut: false,
+            };
+        }
+        if seen.contains(path) {
+            return Followed {
+                origin: None,
+                cut: true,
+            };
+        }
+        let key = (path.to_string(), name.to_string());
+        if let Some(known) = self.followed.borrow().get(&key) {
+            return Followed {
+                origin: known.clone(),
+                cut: false,
+            };
+        }
+        let mut deeper = seen.clone();
+        deeper.insert(path.to_string());
+        let result = self.follow_exports(path, name, &deeper);
+        // An answer cut short by a cycle holds only for the chain that asked.
+        if !result.cut {
+            self.followed
+                .borrow_mut()
+                .insert(key, result.origin.clone());
+        }
+        result
+    }
+
+    fn follow_exports(&self, path: &str, name: &str, seen: &HashSet<String>) -> Followed {
+        let none = |cut| Followed { origin: None, cut };
+        let entries: &[ExtractedExport] = self.exports.get(path).map_or(&[], Vec::as_slice);
+        // A name the file exports by name wins over every star.
+        let by_name: Vec<&ExtractedExport> = entries
+            .iter()
+            .filter(|e| match e {
+                ExtractedExport::Name { name: n, .. }
+                | ExtractedExport::Namespace { name: n, .. } => n == name,
+                _ => false,
+            })
+            .collect();
+        if by_name.len() > 1 {
+            return none(false);
+        }
+        match by_name.first() {
+            Some(ExtractedExport::Namespace { source, .. }) => {
+                return Followed {
+                    origin: self.module_file(path, source).map(Origin::Namespace),
+                    cut: false,
+                };
+            }
+            Some(ExtractedExport::Name {
+                original, source, ..
+            }) => {
+                let Some(source) = source else {
+                    let origin = self.declares(path, original).then(|| Origin::Declared {
+                        path: path.to_string(),
+                        name: original.clone(),
+                    });
+                    return Followed { origin, cut: false };
+                };
+                return match self.module_file(path, source) {
+                    None => none(false),
+                    Some(file) => self.follow(&file, original, seen),
+                };
+            }
+            _ => {}
+        }
+        let python = path.ends_with(".py");
+        // A star never gives a default export.
+        if !python && name == "default" {
+            return none(false);
+        }
+        let mut origin: Option<Origin> = None;
+        let mut cut = false;
+        let mut unproven = false;
+        for star in entries {
+            let ExtractedExport::Star { source } = star else {
+                continue;
+            };
+            let Some(file) = self.module_file(path, source) else {
+                unproven = true;
+                continue;
+            };
+            if python {
+                // Python's star gives the names of `__all__`, else every name not starting with `_`.
+                let all = self.exports.get(&file).and_then(|list| {
+                    list.iter().find_map(|e| match e {
+                        ExtractedExport::All { names } => Some(names),
+                        _ => None,
+                    })
+                });
+                match all {
+                    Some(None) => {
+                        unproven = true;
+                        continue;
+                    }
+                    Some(Some(names)) if !names.iter().any(|n| n == name) => continue,
+                    None if name.starts_with('_') => continue,
+                    _ => {}
+                }
+            }
+            let step = self.follow(&file, name, seen);
+            cut = cut || step.cut;
+            let Some(found) = step.origin else {
+                continue;
+            };
+            if origin.as_ref().is_some_and(|o| *o != found) {
+                return none(cut);
+            }
+            origin = Some(found);
+        }
+        // A star that cannot be followed may give the name too: no star's answer is then proof.
+        Followed {
+            origin: if unproven { None } else { origin },
+            cut,
+        }
+    }
+
+    /// The top-level symbol `name` declared in `origin` that a reference may name, when it is a
+    /// declaration: a callable, or a global variable for a call. Never a class's method of that name.
+    fn declaration_at(&self, origin: Option<Origin>, call: bool) -> Option<u64> {
+        let Some(Origin::Declared { path, name }) = origin else {
+            return None;
+        };
+        let ids: Vec<u64> = self
+            .named(&name)
+            .filter(|c| {
+                c.path == path && c.reach.is_none() && c.kind != labels::METHOD && c.namable(call)
+            })
+            .map(|c| c.id)
+            .collect();
+        sole(&ids)
+    }
+
+    /// The classes named `name` that `path` declares and a lookup written on `line` of it sees.
+    fn classes_at(&self, path: &str, name: &str, line: Option<u32>) -> Vec<&Candidate> {
+        let all: Vec<&Candidate> = self
+            .named(name)
+            .filter(|c| c.path == path && c.is_class())
+            .collect();
+        let local: Vec<&Candidate> = all
+            .iter()
+            .copied()
+            .filter(|c| c.reach_is("nested") && line.is_some_and(|line| c.holds(line)))
+            .collect();
+        if local.is_empty() {
+            return all.into_iter().filter(|c| c.reach.is_none()).collect();
+        }
+        let innermost = local
+            .iter()
+            .map(|c| c.within.expect("a local class has lines")[0])
+            .max();
+        local
+            .into_iter()
+            .filter(|c| c.within.map(|w| w[0]) == innermost)
+            .collect()
+    }
+
+    /// The class named `name` as a lookup on `line` of `from` sees it: its own, or the one its
+    /// import binding that name leads to. None when no one class is proven.
+    fn class_of(&self, from: &str, name: &str, line: Option<u32>) -> Option<&Candidate> {
+        let own = self.classes_at(from, name, line);
+        if !own.is_empty() {
+            return sole(&own);
+        }
+        let bound = self.import_bindings.get(from)?.get(name)?.as_ref()?;
+        let file = bound.file.as_deref()?;
+        let there = self.classes_at(file, &bound.name, None);
+        if !there.is_empty() {
+            return sole(&there);
+        }
+        match self.origin_of(file, &bound.name) {
+            Some(Origin::Declared { path, name }) => sole(&self.classes_at(&path, &name, None)),
+            _ => None,
+        }
+    }
+
+    /// The methods the class `cls` declares under `name`, less those another type of that name holds.
+    fn own_methods(&self, cls: &Candidate, name: &str) -> Vec<u64> {
+        let qualified = format!("{}.{name}", cls.qualified_name);
+        self.named(name)
+            .filter(|c| {
+                if c.kind != labels::METHOD || c.path != cls.path || c.qualified_name != qualified {
+                    return false;
+                }
+                let holder = c
+                    .parent
+                    .and_then(|p| self.by_id.get(&p))
+                    .map(|&i| &self.candidates[i]);
+                holder.is_none_or(|h| h.kind != labels::TYPE || h.id == cls.id)
+            })
+            .map(|c| c.id)
+            .collect()
+    }
+
+    /// The parents of `cls` as the lookups through them see them; None when one is not a class of the repo.
+    fn parents_of(&self, cls: &Candidate) -> Vec<Option<&Candidate>> {
+        cls.bases
+            .iter()
+            .flatten()
+            .map(|base| {
+                // A class's bases are looked up where the class is written.
+                if base.is_empty() {
+                    None
+                } else {
+                    self.class_of(&cls.path, base, cls.line)
+                }
+            })
+            .collect()
+    }
+
+    /// The method `name` of a class as the language finds it on the object itself: the class's own,
+    /// else its parents'. The first class that has the name decides.
+    fn method_of(&self, cls: &Candidate, name: &str, seen: &HashSet<u64>) -> Member {
+        if seen.contains(&cls.id)
+            || cls
+                .fields
+                .as_ref()
+                .is_some_and(|f| f.iter().any(|n| n == name))
+        {
+            return Member::Unproven;
+        }
+        let own = self.own_methods(cls, name);
+        if !own.is_empty() {
+            return sole(&own).map_or(Member::Unproven, Member::Found);
+        }
+        self.through_parents(cls, seen, |parent, seen| self.method_of(parent, name, seen))
+    }
+
+    /// The answer of `lookup` through each parent of `cls`, in order: one member found, none, or unproven.
+    fn through_parents(
+        &self,
+        cls: &Candidate,
+        seen: &HashSet<u64>,
+        lookup: impl Fn(&Candidate, &HashSet<u64>) -> Member,
+    ) -> Member {
+        let mut found: Vec<u64> = Vec::new();
+        let mut deeper = seen.clone();
+        deeper.insert(cls.id);
+        // Every lookup is a pure answer, so looking each parent up first answers as the TypeScript loop does.
+        for parent in self.parents_of(cls) {
+            let Some(parent) = parent else {
+                return Member::Unproven;
+            };
+            match lookup(parent, &deeper) {
+                Member::Unproven => return Member::Unproven,
+                Member::Found(id) if !found.contains(&id) => found.push(id),
+                _ => {}
+            }
+        }
+        if found.len() > 1 {
+            Member::Unproven
+        } else {
+            found
+                .first()
+                .map_or(Member::Absent, |&id| Member::Found(id))
+        }
+    }
+
+    /// The field node the class `cls` itself holds under `name`, when it holds one.
+    fn own_field(&self, cls: &Candidate, name: &str) -> Option<u64> {
+        let ids: Vec<u64> = self
+            .named(&format!("{}.{name}", cls.qualified_name))
+            .filter(|c| c.kind == labels::FIELD && c.path == cls.path && c.parent == Some(cls.id))
+            .map(|c| c.id)
+            .collect();
+        sole(&ids)
+    }
+
+    /// The field `name` of a class as an access on the object itself finds it, by the lookup
+    /// method_of makes; a method or any other name the class binds stops it with no field.
+    fn field_of(&self, cls: &Candidate, name: &str, seen: &HashSet<u64>) -> Member {
+        if seen.contains(&cls.id) {
+            return Member::Unproven;
+        }
+        if let Some(id) = self.own_field(cls, name) {
+            return Member::Found(id);
+        }
+        if !self.own_methods(cls, name).is_empty()
+            || cls
+                .fields
+                .as_ref()
+                .is_some_and(|f| f.iter().any(|n| n == name))
+        {
+            return Member::Unproven;
+        }
+        self.through_parents(cls, seen, |parent, seen| self.field_of(parent, name, seen))
+    }
+
+    /// The field a read or a write of an attribute reaches, on the proof a method call on the same object needs.
+    fn field_target(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
+        if edge.bound.as_deref() == Some("value") {
+            return None;
+        }
+        let hint = edge.hint.as_deref()?;
+        let cls = self.class_of(from, hint, Some(edge.line))?;
+        match edge.bound.as_deref() {
+            Some("self") => self.field_of(cls, &edge.dst_name, &HashSet::new()).id(),
+            None => self.own_field(cls, &edge.dst_name),
+            Some(_) => None,
+        }
+    }
+
+    /// Whether a file of the repo declares `name` at its top level.
+    pub fn declares_at_top(&self, name: &str) -> bool {
+        self.top_level.values().any(|names| names.contains(name))
+    }
+
+    /// Whether the module an import of `from` names is an external package: with `searched`, when
+    /// no file of the repo is at one of those paths; without, when the import settings resolve it to
+    /// no file and to none of the repo's own code.
+    pub fn is_package(&self, from: &str, spec: &str, searched: Option<&[String]>) -> bool {
+        let key = match searched {
+            None => format!("{}\u{0}{spec}", posix::dirname(from)),
+            Some(searched) => format!("\u{0}{}", searched.join("\u{0}")),
+        };
+        if let Some(&known) = self.packages.borrow().get(&key) {
+            return known;
+        }
+        let external = match searched {
+            Some(searched) => {
+                let at: Vec<String> = searched.iter().map(|s| format!("/{s}")).collect();
+                !self.file_set.iter().any(|f| {
+                    let file = format!("/{f}");
+                    at.iter().any(|s| {
+                        if s.ends_with('/') {
+                            file.contains(s.as_str())
+                        } else {
+                            file.ends_with(s.as_str())
+                        }
+                    })
+                })
+            }
+            None => {
+                let target = self.config.resolve(from, spec, &self.file_set);
+                target.file.is_none() && !target.local
+            }
+        };
+        self.packages.borrow_mut().insert(key, external);
+        external
+    }
+
+    /// The key a read of a settings file names: the path's own node there, else the node of the
+    /// longest leading part of the path that is one.
+    fn setting_target(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
+        let hint = edge.hint.as_deref().filter(|h| !h.is_empty())?;
+        let key = edge.key.as_ref()?;
+        let file = if hint.starts_with('.') {
+            resolve_import(from, Some(hint), &self.file_set)
+        } else {
+            self.config.resolve(from, hint, &self.file_set).file
+        };
+        let keys = self.settings.get(&file?)?;
+        (1..=key.len())
+            .rev()
+            .find_map(|depth| keys.get(&setting_name(&key[..depth])).copied())
+    }
+
+    /// The definition `edge`, written in `from`, names on proof, or None.
+    pub fn resolve(&self, from: &str, edge: &ExtractedEdge) -> Option<ResolvedTarget> {
+        let kind = edge.kind.as_str();
+        if NAME_ONLY_EDGES.contains(&kind) {
+            return None;
+        }
+        if kind == "reads_config" {
+            return exact(self.setting_target(from, edge));
+        }
+        if FIELD_EDGES.contains(&kind) {
+            return exact(self.field_target(from, edge));
+        }
+        if kind == "imports" {
+            let target = self
+                .import_target(from, edge, None)
+                .file
+                .filter(|t| !t.is_empty())?;
+            let hit = self
+                .named(&edge.dst_name)
+                .find(|c| c.path == target)
+                .map(|c| c.id);
+            return exact(hit.or_else(|| self.modules.get(&target).copied()));
+        }
+        if kind == "bundles" {
+            return exact(self.modules.get(&edge.dst_name).copied());
+        }
+        if kind == "runs" || kind == "sources" {
+            return exact(self.script_target(&edge.dst_name).map(|(id, _)| id));
+        }
+        let call = edge.call == Some(1);
+        let name = edge.dst_name.as_str();
+        // A bare or imported name is never a class's method of that name. A call of it may name a global variable too.
+        let declared: Vec<&Candidate> = self
+            .named(name)
+            .filter(|c| c.namable(call) && c.reach.is_none() && c.kind != labels::METHOD)
+            .collect();
+        let ids = |list: &[&Candidate]| list.iter().map(|c| c.id).collect::<Vec<u64>>();
+        // A name bound around the reference is looked up there first, and only there.
+        match edge.bound.as_deref() {
+            Some("value") => return None,
+            Some("self") => {
+                let cls = self.class_of(from, edge.hint.as_deref()?, Some(edge.line))?;
+                return exact(self.method_of(cls, name, &HashSet::new()).id());
+            }
+            Some("import") => {
+                let file = self.import_target(from, edge, None).file?;
+                let there: Vec<&Candidate> = declared
+                    .iter()
+                    .copied()
+                    .filter(|c| c.path == file)
+                    .collect();
+                return exact(if there.is_empty() {
+                    self.declaration_at(self.origin_of(&file, name), call)
+                } else {
+                    sole(&ids(&there))
+                });
+            }
+            Some("function") => {
+                let at: Vec<u64> = self
+                    .named(name)
+                    .filter(|c| {
+                        c.callable()
+                            && c.path == from
+                            && !c.reach_is("member")
+                            && Some(
+                                c.line
+                                    .map_or_else(|| "undefined".to_string(), |l| l.to_string()),
+                            ) == edge.hint
+                    })
+                    .map(|c| c.id)
+                    .collect();
+                return exact(sole(&at));
+            }
+            _ => {}
+        }
+        // A call on `this` outside a class it can name has nothing to look in.
+        if edge.hint.as_deref() == Some("this") {
+            return None;
+        }
+        if let Some(hint) = edge.hint.as_deref() {
+            // `ns.f()` on a name imported from a file that exports it as `export * as ns from`.
+            let imported = self
+                .import_bindings
+                .get(from)
+                .and_then(|names| names.get(hint))
+                .and_then(Option::as_ref);
+            let namespace = imported.and_then(|b| {
+                b.file
+                    .as_deref()
+                    .filter(|f| !f.is_empty())
+                    .and_then(|file| self.origin_of(file, &b.name))
+            });
+            if let Some(Origin::Namespace(module)) = namespace {
+                return exact(self.declaration_at(self.origin_of(&module, name), call));
+            }
+            // A receiver's type is only a name: the call resolves only when that name is proven to be
+            // a class of this repo, defined in this file or imported from a file of it.
+            let cls = self.class_of(from, hint, Some(edge.line))?;
+            return exact(sole(&self.own_methods(cls, name)));
+        }
+        // A name the file declares twice names neither on proof.
+        let same: Vec<&Candidate> = declared
+            .iter()
+            .copied()
+            .filter(|c| c.path == from)
+            .collect();
+        // Data the file binds by an import as well is bound twice: neither is proof.
+        if same.iter().any(|c| c.kind == labels::GLOBAL_VARIABLE)
+            && self
+                .import_bindings
+                .get(from)
+                .is_some_and(|names| names.contains_key(name))
+        {
+            return None;
+        }
+        if !same.is_empty() {
+            return exact(sole(&ids(&same)));
+        }
+        // A function nested in another is resolved by its bare name from inside its parent, and only
+        // when no other nested function of that name is in reach there.
+        let nested: Vec<u64> = self
+            .named(name)
+            .filter(|c| {
+                c.callable() && c.reach_is("nested") && c.path == from && c.holds(edge.line)
+            })
+            .map(|c| c.id)
+            .collect();
+        if nested.len() == 1 {
+            return exact(Some(nested[0]));
+        }
+        if let Some(via_import) = self.import_map.get(from).and_then(|names| names.get(name)) {
+            let direct: Vec<&Candidate> = declared
+                .iter()
+                .copied()
+                .filter(|c| c.path == *via_import)
+                .collect();
+            // A name the imported file re-exports resolves to where it is declared.
+            return exact(if direct.is_empty() {
+                self.declaration_at(self.origin_of(via_import, name), call)
+            } else {
+                sole(&ids(&direct))
+            });
+        }
+        let via_source = self
+            .sourced
+            .get(from)
+            .into_iter()
+            .flatten()
+            .find_map(|p| declared.iter().find(|c| c.path == *p));
+        exact(via_source.map(|c| c.id))
+    }
+}
+
+/// Where a call goes when it is not resolved: external when the language's lookup ends at one of
+/// its built-ins that no file of the repo declares at its top level, or at an import of a module
+/// that names no file of the repo and none of its own code; else unresolved.
+pub fn call_state(
+    resolver: &Resolver,
+    from: &str,
+    edge: &ExtractedEdge,
+    target: Option<ResolvedTarget>,
+) -> CallState {
+    if target.is_some() {
+        return CallState::Resolved;
+    }
+    match &edge.external {
+        None => CallState::Unresolved,
+        Some(ExternalLookup::Builtin { name }) => {
+            if resolver.declares_at_top(name) {
+                CallState::Unresolved
+            } else {
+                CallState::External
+            }
+        }
+        Some(ExternalLookup::Import { module, searched }) => {
+            if resolver.is_package(from, module, searched.as_deref()) {
+                CallState::External
+            } else {
+                CallState::Unresolved
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(id: u64, path: &str, kind: &str, name: &str) -> Candidate {
+        Candidate {
+            id,
+            path: path.to_string(),
+            kind: kind.to_string(),
+            qualified_name: name.to_string(),
+            reach: None,
+            within: None,
+            parent: None,
+            line: Some(1),
+            makes_objects: None,
+            bases: None,
+            fields: None,
+        }
+    }
+
+    fn call(name: &str, line: u32) -> ExtractedEdge {
+        ExtractedEdge {
+            kind: "calls".to_string(),
+            dst_name: name.to_string(),
+            line,
+            call: Some(1),
+            ..ExtractedEdge::default()
+        }
+    }
+
+    fn import(name: &str, spec: &str) -> ExtractedEdge {
+        ExtractedEdge {
+            kind: "imports".to_string(),
+            dst_name: name.to_string(),
+            hint: Some(spec.to_string()),
+            ..ExtractedEdge::default()
+        }
+    }
+
+    fn resolver(candidates: Vec<Candidate>, pending: &[(&str, ExtractedEdge)]) -> Resolver {
+        let pending: Vec<Pending> = pending
+            .iter()
+            .map(|(from, edge)| Pending {
+                from: from.to_string(),
+                edge: edge.clone(),
+            })
+            .collect();
+        Resolver::new(
+            candidates,
+            &pending,
+            ImportConfig::default(),
+            HashMap::new(),
+            &HashSet::new(),
+        )
+    }
+
+    fn files() -> Vec<Candidate> {
+        vec![
+            candidate(0, "a.ts", labels::FILE, "a.ts"),
+            candidate(1, "a.ts", labels::FUNCTION, "main"),
+            candidate(2, "b.ts", labels::FILE, "b.ts"),
+            candidate(3, "b.ts", labels::FUNCTION, "helper"),
+            candidate(4, "a.ts", labels::FUNCTION, "local"),
+        ]
+    }
+
+    #[test]
+    fn a_bare_name_defined_elsewhere_stays_unresolved() {
+        let r = resolver(files(), &[]);
+        assert_eq!(r.resolve("a.ts", &call("helper", 2)), None);
+        assert_eq!(
+            call_state(&r, "a.ts", &call("helper", 2), None),
+            CallState::Unresolved
+        );
+    }
+
+    #[test]
+    fn the_same_file_and_an_import_are_proof() {
+        let r = resolver(files(), &[("a.ts", import("helper", "./b"))]);
+        assert_eq!(r.resolve("a.ts", &call("local", 2)), exact(Some(4)));
+        assert_eq!(r.resolve("a.ts", &call("helper", 2)), exact(Some(3)));
+        assert_eq!(r.resolve("a.ts", &import("helper", "./b")), exact(Some(3)));
+        assert_eq!(r.unresolved_imports, 0);
+    }
+
+    #[test]
+    fn a_missing_relative_import_is_counted() {
+        let r = resolver(files(), &[("a.ts", import("gone", "./missing"))]);
+        assert_eq!(r.unresolved_imports, 1);
+        assert_eq!(r.resolve("a.ts", &call("gone", 2)), None);
+    }
+
+    #[test]
+    fn a_nested_function_is_named_only_inside_its_parent() {
+        let mut nested = candidate(5, "a.ts", labels::FUNCTION, "inner");
+        nested.reach = Some("nested".to_string());
+        nested.within = Some([10, 20]);
+        let mut all = files();
+        all.push(nested);
+        let r = resolver(all, &[]);
+        assert_eq!(r.resolve("a.ts", &call("inner", 15)), exact(Some(5)));
+        assert_eq!(r.resolve("a.ts", &call("inner", 25)), None);
+    }
+
+    #[test]
+    fn a_builtin_is_external_unless_a_file_declares_it() {
+        let mut edge = call("print", 2);
+        edge.external = Some(ExternalLookup::builtin("print"));
+        let r = resolver(files(), &[]);
+        assert_eq!(call_state(&r, "a.ts", &edge, None), CallState::External);
+        edge.external = Some(ExternalLookup::builtin("helper"));
+        assert_eq!(call_state(&r, "a.ts", &edge, None), CallState::Unresolved);
+    }
+
+    #[test]
+    fn short_names_and_python_imports() {
+        assert_eq!(short_name(labels::METHOD, "a.Box.open"), "open");
+        assert_eq!(short_name(labels::FUNCTION, "a.b"), "a.b");
+        let files: HashSet<String> = ["pkg/__init__.py", "pkg/util.py"]
+            .iter()
+            .map(|f| f.to_string())
+            .collect();
+        assert_eq!(
+            resolve_python_import("pkg/x.py", Some(".util"), &files).as_deref(),
+            Some("pkg/util.py")
+        );
+        assert_eq!(
+            resolve_python_import("x.py", Some("pkg"), &files).as_deref(),
+            Some("pkg/__init__.py")
+        );
+        assert_eq!(resolve_python_import("x.py", Some("..up"), &files), None);
+    }
+}

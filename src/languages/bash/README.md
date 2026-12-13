@@ -1,6 +1,6 @@
 # bash and sh
 
-The code graph's rules for the files GitHub Linguist's list and rules call Shell (trustmybot/tmb#154): `.sh`, `.bash`, `.zsh` and Linguist's other Shell endings and file names, and a file whose first line names a shell such as bash or sh. They are read through tree-sitter's bash grammar ([index.ts](index.ts)).
+The code graph's rules for the files GitHub Linguist's list and rules call Shell (trustmybot/tmb#154): `.sh`, `.bash`, `.zsh` and Linguist's other Shell endings and file names, and a file whose first line names a shell such as bash or sh. They are read through tree-sitter's bash grammar ([bash/mod.rs](../../../rust/extract/src/bash/mod.rs)).
 
 ## What it reads
 
@@ -18,7 +18,7 @@ The code graph's rules for the files GitHub Linguist's list and rules call Shell
 
 ## Bodies tree-sitter cannot read
 
-Where tree-sitter-bash 0.25 misreads valid bash, the definition lands in an error node. Two known gaps are repaired, so the body parses: the file is parsed again with a stretch of its text left out of what tree-sitter reads, every other token at its own line and column ([repair.ts](repair.ts)). The repaired tree is kept only when it has no more errors than the first.
+Where tree-sitter-bash 0.25 misreads valid bash, the definition lands in an error node. Two known gaps are repaired, so the body parses: the file is parsed again with a stretch of its text left out of what tree-sitter reads, every other token at its own line and column ([repair.rs](../../../rust/extract/src/bash/repair.rs)). The repaired tree is kept only when it has no more errors than the first.
 
 - The grammar takes only `{ }`, `( )`, `[[ ]]`, `(( ))` and `if` as a function's body. With a `for`, `select`, `while`, `until` or `case` body, the function's head is left out, so the body reads as the command it is.
 - In a case pattern, a glob and then a quoted part holding a blank, such as `--name=*' '*)`, is lexed so the quotes after it pair wrongly, and the rest of the file can read as strings. The blanks inside that quoted part are left out.

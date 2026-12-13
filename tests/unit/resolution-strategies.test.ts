@@ -9,20 +9,20 @@
 // cannot run is built by name-based resolution, and the layer says why. The fixtures are small
 // programs of their own; each expectation is read off the rule, not off the graph's output.
 import { afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import ts5 from "typescript5";
 import type TS from "typescript5";
-import { buildLayer } from "../../src/build.ts";
-import { BASE_LAYER, GRAPH_SCHEMA_VERSION, graphDbPath, layerNoteText, layerRow, openGraphDb } from "../../src/database/db.ts";
+import { BASE_LAYER, buildLayer, GRAPH_SCHEMA_VERSION, graphDbPath, layerNoteText, layerRow, openGraphDb } from "../../src/index.ts";
 import { indexProject, openView } from "../lib/workspace.ts";
 import { baseOptions, commitProgram } from "../../src/languages/typescript/compiler.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
 import { installPinnedTools } from "../lib/pinned-tools.ts";
 import { git } from "../lib/git.ts";
+import { openSqlite } from "../lib/graph-file.ts";
 
 setDefaultTimeout(30_000);
 
@@ -541,7 +541,7 @@ describe("the default strategy", () => {
   test("a graph that predates the strategy of each layer records it as built by name-based resolution, and is rebuilt", () => {
     const file = graphDbPath(project, null);
     mkdirSync(path.dirname(file), { recursive: true });
-    const old = new Database(file, { create: true });
+    const old = openSqlite(file, { create: true });
     old.run("CREATE TABLE layers (layer TEXT PRIMARY KEY, commit_sha TEXT NOT NULL, extractor INTEGER NOT NULL, built_at TEXT NOT NULL, files INTEGER NOT NULL DEFAULT 0, symbols INTEGER NOT NULL DEFAULT 0, edges INTEGER NOT NULL DEFAULT 0, unresolved INTEGER NOT NULL DEFAULT 0, unresolved_imports INTEGER NOT NULL DEFAULT 0, functions INTEGER NOT NULL DEFAULT 0, not_parsed INTEGER NOT NULL DEFAULT 0, not_read TEXT NOT NULL DEFAULT '{}')");
     old.run("CREATE TABLE edges (layer TEXT NOT NULL, src_id INTEGER NOT NULL, dst_id INTEGER, dst_name TEXT NOT NULL, kind TEXT NOT NULL, resolution TEXT NOT NULL, line INTEGER, hint TEXT, call_state TEXT)");
     old.run("INSERT INTO layers (layer, commit_sha, extractor, built_at) VALUES ('base', 'abc', 12, 'then')");
@@ -571,7 +571,7 @@ describe("the graph's store", () => {
   test("a schema-7 graph gains the position of each call", () => {
     const file = graphDbPath(project, null);
     mkdirSync(path.dirname(file), { recursive: true });
-    const old = new Database(file, { create: true });
+    const old = openSqlite(file, { create: true });
     old.run("CREATE TABLE layers (layer TEXT PRIMARY KEY, commit_sha TEXT NOT NULL, extractor INTEGER NOT NULL, built_at TEXT NOT NULL, files INTEGER NOT NULL DEFAULT 0, symbols INTEGER NOT NULL DEFAULT 0, edges INTEGER NOT NULL DEFAULT 0, unresolved INTEGER NOT NULL DEFAULT 0, unresolved_imports INTEGER NOT NULL DEFAULT 0, functions INTEGER NOT NULL DEFAULT 0, not_parsed INTEGER NOT NULL DEFAULT 0, not_read TEXT NOT NULL DEFAULT '{}', links TEXT NOT NULL DEFAULT 'built-in', links_note TEXT)");
     old.run("CREATE TABLE edges (layer TEXT NOT NULL, src_id INTEGER NOT NULL, dst_id INTEGER, dst_name TEXT NOT NULL, kind TEXT NOT NULL, resolution TEXT NOT NULL, line INTEGER, hint TEXT, call_state TEXT, way TEXT)");
     old.run("INSERT INTO layers (layer, commit_sha, extractor, built_at) VALUES ('base', 'abc', 15, 'then')");
@@ -587,7 +587,7 @@ describe("the graph's store", () => {
   test("a schema-6 graph gains the strategy of each edge and of each layer", () => {
     const file = graphDbPath(project, null);
     mkdirSync(path.dirname(file), { recursive: true });
-    const old = new Database(file, { create: true });
+    const old = openSqlite(file, { create: true });
     old.run("CREATE TABLE layers (layer TEXT PRIMARY KEY, commit_sha TEXT NOT NULL, extractor INTEGER NOT NULL, built_at TEXT NOT NULL, files INTEGER NOT NULL DEFAULT 0, symbols INTEGER NOT NULL DEFAULT 0, edges INTEGER NOT NULL DEFAULT 0, unresolved INTEGER NOT NULL DEFAULT 0, unresolved_imports INTEGER NOT NULL DEFAULT 0, functions INTEGER NOT NULL DEFAULT 0, not_parsed INTEGER NOT NULL DEFAULT 0, not_read TEXT NOT NULL DEFAULT '{}')");
     old.run("CREATE TABLE edges (layer TEXT NOT NULL, src_id INTEGER NOT NULL, dst_id INTEGER, dst_name TEXT NOT NULL, kind TEXT NOT NULL, resolution TEXT NOT NULL, line INTEGER, hint TEXT, call_state TEXT)");
     old.run("INSERT INTO layers (layer, commit_sha, extractor, built_at) VALUES ('base', 'abc', 12, 'then')");

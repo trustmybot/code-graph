@@ -1,8 +1,8 @@
 // The benchmark's type checker for Python's edges (trustmybot/tmb#399): pyright, asked through its
 // own language server for the declarations of the name written at a place, the question an editor
-// asks with "go to definition". It is code-graph's pinned copy of pyright, the one type-based resolution loads, installed
-// into the tools folder by the test setup (tests/lib/pinned-tools.ts) and found by the find order;
-// this file runs that copy's own language server. Nothing of the graph's type-based resolution is used, so the
+// asks with "go to definition". It is pyright at the version package.json pins, a development
+// dependency (tests/lib/pinned-tools.ts, pyrightFolder), the version type-based resolution loaded
+// until Python's type-based layer moved to Pyrefly; this file runs that copy's own language server. Nothing of the graph's type-based resolution is used, so the
 // ground truth is pyright's own answer, not code-graph's reading of it.
 //
 // The server reads the repo's files as this file opens them, from the commit, and the project's
@@ -11,26 +11,25 @@
 // installed package and a call into one has no answer. A place it gives no declaration for has no
 // answer, and is never guessed.
 import type { FileSink } from "bun";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { PYRIGHT_PIN, pyright } from "../../src/languages/python/tool.ts";
-import { findCopy, machinePlaces } from "../../src/tooling/tool-copy.ts";
-import { installPinnedTools } from "../lib/pinned-tools.ts";
+import { pyrightFolder } from "../lib/pinned-tools.ts";
 
-/** The version of pyright the ground truth asks: code-graph's pin. */
-export const CHECKER_VERSION: string = PYRIGHT_PIN.version;
+/** The version of pyright the ground truth asks: the one package.json pins, 1.1.414 when the scores were taken. */
+export const CHECKER_VERSION = "1.1.414";
 /** The language server's entry file, in pyright's package. */
 const SERVER_ENTRY = "langserver.index.js";
 
-/** The language server of code-graph's pinned copy of pyright, installed first if the tools folder has none. */
+/** The language server of the pinned pyright, its development dependency; throws when it is missing or at another version. */
 async function server(): Promise<string> {
-  await installPinnedTools();
-  const found = findCopy(pyright.copy, machinePlaces());
-  if ("missing" in found) throw new Error(`the Python ground truth has no pyright: ${found.missing}`);
-  if (found.version !== CHECKER_VERSION) throw new Error(`the Python ground truth found pyright ${found.version}, not ${CHECKER_VERSION}`);
-  const entry = path.join(found.path, SERVER_ENTRY);
-  if (!existsSync(entry)) throw new Error(`the Python ground truth's pyright at ${found.path} has no ${SERVER_ENTRY}`);
+  const folder = pyrightFolder();
+  const manifest = path.join(folder, "package.json");
+  if (!existsSync(manifest)) throw new Error(`the Python ground truth has no pyright in ${folder}; run \`bun install\``);
+  const version = (JSON.parse(readFileSync(manifest, "utf8")) as { version?: string }).version;
+  if (version !== CHECKER_VERSION) throw new Error(`the Python ground truth found pyright ${version ?? "with no version"}, not ${CHECKER_VERSION}`);
+  const entry = path.join(folder, SERVER_ENTRY);
+  if (!existsSync(entry)) throw new Error(`the Python ground truth's pyright at ${folder} has no ${SERVER_ENTRY}`);
   return entry;
 }
 

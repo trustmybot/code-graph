@@ -1,7 +1,7 @@
 {
   "name": "@trustmybot/code-graph",
   "version": "0.1.0",
-  "description": "Builds a code graph of a git repo and serves it on the command line and as MCP tools; runs on Bun.",
+  "description": "Builds a code graph of a git repo and serves it on the command line and as MCP tools.",
   "license": "FSL-1.1-ALv2",
   "repository": {
     "type": "git",
@@ -13,13 +13,23 @@
   },
   "type": "module",
   "bin": {
-    "code-graph": "src/cli/main.ts"
+    "code-graph": "bin/code-graph.js"
   },
   "exports": {
-    ".": "./src/index.ts",
-    "./mcp": "./src/mcp/index.ts"
+    ".": {
+      "types": "./src/index.ts",
+      "bun": "./src/index.ts",
+      "default": "./dist/index.js"
+    },
+    "./mcp": {
+      "types": "./src/mcp/index.ts",
+      "bun": "./src/mcp/index.ts",
+      "default": "./dist/mcp/index.js"
+    }
   },
   "files": [
+    "bin",
+    "dist",
     "src",
     "docs",
     "LICENSE.md",
@@ -32,6 +42,10 @@
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "test:benchmark": "bun tests/benchmark/run.ts",
+    "test:rust": "bun scripts/test-rust.ts",
+    "build:native": "bun scripts/build-native.ts",
+    "build:cli": "bun scripts/build-native.ts cli",
+    "build:package": "bun scripts/build-package.ts",
     "fetch": "bun tests/lib/fetch.ts",
     "lint:boundaries": "depcruise src tests scripts"
   },
@@ -40,23 +54,20 @@
     "@types/bun": "^1.4.4",
     "dependency-cruiser": "18.9.0",
     "pyright": "1.1.414",
+    "tree-sitter-rust": "0.24.0",
     "typescript": "^7.0.2"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "@tree-sitter-grammars/tree-sitter-toml": "0.7.0",
-    "@tree-sitter-grammars/tree-sitter-yaml": "0.7.1",
-    "tree-sitter-bash": "0.25.1",
-    "tree-sitter-c": "0.24.1",
-    "tree-sitter-cpp": "0.23.4",
-    "tree-sitter-go": "0.25.0",
-    "tree-sitter-java": "0.23.5",
-    "tree-sitter-javascript": "0.25.0",
-    "tree-sitter-json": "0.24.8",
-    "tree-sitter-python": "0.25.0",
-    "tree-sitter-rust": "0.24.0",
-    "tree-sitter-typescript": "^0.23.2",
     "typescript5": "npm:typescript@5.9.3",
     "web-tree-sitter": "^0.27.2"
+  },
+  "optionalDependencies": {
+    "@trustmybot/code-graph-darwin-arm64": "0.1.0",
+    "@trustmybot/code-graph-darwin-x64": "0.1.0",
+    "@trustmybot/code-graph-linux-x64-gnu": "0.1.0",
+    "@trustmybot/code-graph-linux-arm64-gnu": "0.1.0",
+    "@trustmybot/code-graph-linux-x64-musl": "0.1.0",
+    "@trustmybot/code-graph-win32-x64-msvc": "0.1.0"
   }
 }

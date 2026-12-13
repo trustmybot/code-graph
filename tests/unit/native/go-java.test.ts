@@ -1,0 +1,233 @@
+// The parity of the Rust build's Go and Java with the deleted TypeScript modules (docs/RUST_MIGRATION.md,
+// "Step 2: the build, by name"): for each language, the extraction `extractFileNative` gives a file
+// equals, in value and in JSON text, the one `extractFile` gave the same file, as parseOne in
+// src/build.ts stored it, frozen in tests/fixtures/expected/unit/native/go-java.json before the
+// TypeScript was deleted (tests/lib/frozen.ts). The cases: every source fixture of the Go and Java unit
+// tests at the delete (tests/unit/go*.test.ts and java*.test.ts, each read as both languages) and the
+// .go and .java files of this repo outside tests/benchmark, all saved in
+// tests/fixtures/extraction/go-java.json; tests/benchmark/go_ground_truth.go and java_ground_truth.java;
+// and empty and broken files. Both halves also hold the same grammar versions and the same lists of
+// built-in names, frozen from package.json and the TypeScript lists.
+import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { NODE_LABELS } from "../../../src/index.ts";
+import { extractFileNative, nativeAddonPath } from "../../../src/native/index.ts";
+import { frozenAnswers } from "../../lib/frozen.ts";
+import { corpus, ensureNativeAddon, lines, ROOT } from "./parity.ts";
+
+setDefaultTimeout(120_000);
+
+const frozen = frozenAnswers(import.meta.path);
+
+beforeAll(() => {
+  ensureNativeAddon();
+});
+
+type Extraction = ReturnType<typeof extractFileNative>;
+
+/** Asserts the Rust extraction of the file is the frozen TypeScript one of case `name`, and returns it. */
+function expectParity(name: string, language: string, file: string, text: string): Extraction {
+  return frozen.expect(`${language}: ${name}`, extractFileNative(language, file, text));
+}
+
+/** The saved inputs: the unit tests' fixtures by language and test file, and this repo's own .go and .java files. */
+const CORPUS = corpus<{ fixtures: Record<"go" | "java", Record<string, string[]>>; files: Record<string, string> }>("go-java");
+
+/** The qualified names of an extraction's symbols of `kind`. */
+const namesOf = (extraction: Extraction, kind: string): string[] => extraction.symbols.filter((s) => s.kind === kind).map((s) => s.qualified_name);
+
+describe("the grammars and the built-in names", () => {
+  test("the grammar crates are the grammar versions package.json pins", () => {
+    // The versions package.json pinned for the deleted TypeScript modules' grammars.
+    const pins = frozen.value("the grammar versions package.json pinned") as Record<string, string>;
+    const cargo = readFileSync(path.join(ROOT, "rust", "extract", "Cargo.toml"), "utf8");
+    for (const grammar of ["tree-sitter-go", "tree-sitter-java"]) {
+      const crate = cargo.match(new RegExp(`^${grammar} = "=([^"]+)"$`, "m"))?.[1];
+      expect(crate).toBeDefined();
+      expect(crate).toBe(pins[grammar]!);
+    }
+  });
+
+  test("the Rust lists of built-in names are the TypeScript lists", () => {
+    const addon = createRequire(import.meta.url)(nativeAddonPath()) as { extractBuiltins(language: string): string };
+    const go = JSON.parse(addon.extractBuiltins("go")) as { BUILTINS: string[] };
+    frozen.expect("go BUILTINS", go.BUILTINS);
+    expect(go.BUILTINS).toContain("len");
+    const java = JSON.parse(addon.extractBuiltins("java")) as { JAVA_LANG_TYPES: string[]; INHERITED: Record<string, { methods: string[]; types: string[]; fields: string[] }> };
+    frozen.expect("java JAVA_LANG_TYPES", java.JAVA_LANG_TYPES);
+    expect(java.JAVA_LANG_TYPES).toContain("String");
+    // By kind in name order: the TypeScript object listed its kinds in another order, which no answer shows.
+    frozen.expect("java INHERITED", Object.fromEntries(Object.entries(java.INHERITED).sort(([a], [b]) => a.localeCompare(b))));
+    expect(Object.keys(java.INHERITED).sort()).toEqual(["annotation", "class", "enum", "interface", "record"]);
+    expect(() => addon.extractBuiltins("bash")).toThrow("no built-in lists for bash in rust/extract");
+  });
+});
+
+for (const [language, prefix, ending] of [
+  ["go", "go", ".go"],
+  ["java", "java", ".java"],
+] as const) {
+  describe(`${language} through the Rust build`, () => {
+    test(`tests/benchmark/${language}_ground_truth${ending} extracts as the TypeScript module extracts it`, () => {
+      const file = `tests/benchmark/${language}_ground_truth${ending}`;
+      const extraction = expectParity(file, language, file, readFileSync(path.join(ROOT, file), "utf8"));
+      expect(extraction.symbols.length).toBeGreaterThan(5);
+      expect(extraction.edges.some((e) => e.kind === "calls")).toBe(true);
+    });
+
+    test(`every ${ending} file of this repo at the delete extracts as the TypeScript module extracted it`, () => {
+      const files = Object.keys(CORPUS.files).filter((f) => f.endsWith(ending));
+      expect(files.length).toBeGreaterThan(0);
+      for (const file of files) {
+        const extraction = expectParity(file, language, file, CORPUS.files[file]!);
+        expect(extraction.symbols[0]).toMatchObject({ kind: NODE_LABELS.file, qualified_name: file });
+      }
+    });
+
+    for (const [testFile, fixtures] of Object.entries(CORPUS.fixtures[prefix])) {
+      test(`the fixtures of ${testFile}, read as Go and as Java, extract as the TypeScript modules extracted them`, () => {
+        expect(fixtures.length).toBeGreaterThan(0);
+        for (const [i, text] of fixtures.entries()) {
+          expectParity(`${testFile} fixture ${i}`, "go", `fixture/${i}.go`, text);
+          expectParity(`${testFile} fixture ${i}`, "java", `fixture/${i}.java`, text);
+        }
+      });
+    }
+  });
+}
+
+test("the unit tests of both languages give fixtures", () => {
+  const go = Object.values(CORPUS.fixtures.go).flat();
+  const java = Object.values(CORPUS.fixtures.java).flat();
+  expect(go.filter((t) => /^package \w+\n/m.test(t)).length).toBeGreaterThan(20);
+  expect(java.filter((t) => /\bclass \w+/.test(t)).length).toBeGreaterThan(10);
+});
+
+// Cases of their own: each rule of the modules, written to show it, and files no parser reads whole.
+const GO_CASES: { name: string; file: string; text: string; check: (e: Extraction) => void }[] = [
+  {
+    name: "types, fields, interface methods, methods, literals and the calls of each",
+    file: "shop/cart.go",
+    text: lines(
+      "// Package shop sells.",
+      "package shop",
+      "",
+      "// Cart holds items.",
+      "type Cart[K comparable] struct {",
+      "\tItems, more []int",
+      "\t*Owner",
+      "\t_ int",
+      "}",
+      "",
+      "type (",
+      "\tLabeler interface{ Label(n int) string }",
+      "\tCount = int",
+      ")",
+      "",
+      "var opener = func() int { return weigh(1) }",
+      "var top, bottom = level(), level()",
+      "const Grams = 1",
+      "",
+      "func weigh(n int) int { return len(make([]int, n)) + Count(n) }",
+      "func level() int { return 1 }",
+      "func (c *Cart[K]) Stock(fns []func()) int {",
+      "\tfill := func(v int) int { return weigh(v) }",
+      "\tfns[0]()",
+      "\t[]byte(\"x\")",
+      "\tsort.Slice(c.Items, func(i, j int) bool { return true })",
+      "\treturn fill(1) + opener() + (weigh)(2)",
+      "}",
+      "func (Missing) Lost() {}",
+      "func init() {}",
+      "func init() {}",
+    ),
+    check: (e) => {
+      expect(e.symbols[0]!.doc).toBe("Package shop sells.");
+      expect(namesOf(e, NODE_LABELS.field)).toEqual(["Cart.Items", "Cart.more", "Cart.Owner"]);
+      expect(namesOf(e, NODE_LABELS.method)).toEqual(["Labeler.Label", "Cart.Stock", "Missing.Lost"]);
+      expect(namesOf(e, NODE_LABELS.function).filter((n) => n === "init")).toHaveLength(2);
+      expect(e.symbols.some((s) => s.unnamed === 1 && s.qualified_name === "callback of `Slice`")).toBe(true);
+      expect(e.edges.find((c) => c.dst_name === "len")).toMatchObject({ external: { kind: "builtin", name: "len" } });
+      expect(e.edges.find((c) => c.dst_name === "fill")).toMatchObject({ bound: "value" });
+      expect(e.edges.some((c) => c.dst_name === "[]byte")).toBe(true);
+    },
+  },
+  {
+    name: "non-ASCII text, whose positions are UTF-16 code units, and an exported name in another script",
+    file: "intl/größe.go",
+    text: lines("// Größe 😀 misst.", "package intl", "", "func Ärger() { 😀 := 1; größe(😀) }", "func größe(n int) {}", "func Ⅰx() {}"),
+    check: (e) => {
+      expect(e.symbols.find((s) => s.qualified_name === "Ärger")!.exported).toBe(1);
+      expect(e.symbols.find((s) => s.qualified_name === "größe")?.exported).toBe(0);
+    },
+  },
+  { name: "an empty file", file: "empty.go", text: "", check: (e) => expect(e.symbols).toHaveLength(1) },
+  { name: "a file of blanks with CRLF ends", file: "crlf.go", text: "// a\r\n// b\r\npackage a\r\n\r\nfunc A() { b() }\r\n", check: (e) => expect(e.symbols[0]!.doc).toBe("") },
+  {
+    name: "a broken file, cut off inside a function",
+    file: "broken.go",
+    text: lines("package broken", "", "func Whole() { part() }", "", "func Cut(x int {", "\tcall(", "type T struct { a"),
+    check: (e) => expect(namesOf(e, NODE_LABELS.function)).toContain("Whole"),
+  },
+];
+
+const JAVA_CASES: { name: string; file: string; text: string; check: (e: Extraction) => void }[] = [
+  {
+    name: "classes, records, enums and interfaces, their members, lambdas and the calls the rules prove",
+    file: "shop/Cart.java",
+    text: lines(
+      "/** The cart. */",
+      "package shop;",
+      "import static java.lang.Math.max;",
+      "import java.util.List;",
+      "",
+      "/** Holds items. */",
+      "public class Cart {",
+      "  private int count = size();",
+      "  public Cart() { this(1); }",
+      "  Cart(int n) { super(); }",
+      "  int size() { return helper() + Integer.parseInt(\"1\") + toString().length(); }",
+      "  int helper() { Runnable r = () -> size(); new Line(); new Object(); return 0; }",
+      "  static class Line { Line() { new Cart(); } }",
+      "  interface Shape { int area(); }",
+      "}",
+      "record Point(int x, int... ys) { Point { check(); } static void check() {} }",
+      "enum Color { RED, GREEN { void paint() { values(); } }; void paint() {} }",
+      "@interface Tag { String value(); }",
+      "class Sub extends Cart { Sub() { super(); } void go() { size(); } }",
+    ),
+    check: (e) => {
+      expect(e.symbols.find((s) => s.qualified_name === "Cart")).toMatchObject({ kind: NODE_LABELS.type, makesObjects: 1, exported: 1 });
+      expect(e.symbols.find((s) => s.qualified_name === "Cart.Cart")).toMatchObject({ constructs: 1 });
+      expect(namesOf(e, NODE_LABELS.field)).toEqual(expect.arrayContaining(["Cart.count", "Point.x", "Point.ys", "Color.RED", "Color.GREEN"]));
+      expect(e.symbols.some((s) => s.unnamed === 1)).toBe(true);
+      expect(e.edges.find((c) => c.dst_name === "helper")).toMatchObject({ bound: "value", target: expect.any(Number) });
+      expect(e.edges.find((c) => c.dst_name === "parseInt")).toMatchObject({ external: { kind: "builtin", name: "Integer" } });
+      expect(e.edges.some((c) => c.dst_name === "Object" && c.external?.kind === "builtin")).toBe(true);
+    },
+  },
+  { name: "an empty file", file: "Empty.java", text: "", check: (e) => expect(e.symbols).toHaveLength(1) },
+  {
+    name: "non-ASCII text, whose positions are UTF-16 code units",
+    file: "intl/Größe.java",
+    text: lines("// Größe 😀.", "class Größe { void maß() { String s = \"😀\"; maß(); } }"),
+    check: (e) => expect(e.edges.find((c) => c.dst_name === "maß")).toMatchObject({ target: expect.any(Number) }),
+  },
+  {
+    name: "a broken file, cut off inside a class",
+    file: "Broken.java",
+    text: lines("class Whole { void a() { b(); } }", "class Cut {", "  void m( {", "    call(", "  int x ="),
+    check: (e) => expect(namesOf(e, NODE_LABELS.type)).toContain("Whole"),
+  },
+];
+
+describe("cases of their own", () => {
+  for (const c of GO_CASES) test(`Go: ${c.name}`, () => c.check(expectParity(c.name, "go", c.file, c.text)));
+  for (const c of JAVA_CASES) test(`Java: ${c.name}`, () => c.check(expectParity(c.name, "java", c.file, c.text)));
+});
+
+test("a language rust/extract does not port throws naming those it does", () => {
+  expect(() => extractFileNative("kotlin", "x.kt", "")).toThrow("no language module for kotlin in rust/extract; it reads bash, c, cpp, go, java, javascript, perl, python, rust, sql, tsx, typescript");
+});

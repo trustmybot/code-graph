@@ -6,8 +6,8 @@
 // parser (tests/benchmark/go_ground_truth.go).
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { type ExtractedSymbol, extractFile } from "../../src/extract.ts";
-import { loadParsers, type Parsers } from "../../src/loader.ts";
+import { extractFile, loadParsers, type Parsers } from "./helpers/extract-native.ts";
+import { type ExtractedSymbol } from "../../src/languages/contract.ts";
 import { goGroundTruth } from "../benchmark/go.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).

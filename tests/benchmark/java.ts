@@ -1,6 +1,6 @@
 // The benchmark's measure of a Java repo (trustmybot/tmb#353): each strategy's graph against Java's own
 // tools. javac's parser is the ground truth for the functions and the calls; javac itself, run by the
-// adapter type-based resolution carries (languages/java/tool.ts), is the ground truth for the edges. Type-based resolution's edges are
+// adapter type-based resolution carries (javac.ts), is the ground truth for the edges. Type-based resolution's edges are
 // made by that same compiler, so its edge precision is no proof of type-based resolution. javac reads no class path, so
 // the scores do not depend on what the machine has: a call into a library is unresolved.
 import type { Database } from "bun:sqlite";
@@ -8,10 +8,9 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { BuildOptions } from "../../src/build.ts";
-import { BASE_LAYER } from "../../src/database/db.ts";
-import type { SourceLanguage } from "../../src/extract.ts";
-import { type AdapterCall, type AdapterOutput, runAdapter } from "../../src/languages/java/tool.ts";
+import { BASE_LAYER, type BuildOptions } from "../../src/index.ts";
+import type { SourceLanguage } from "../../src/languages/contract.ts";
+import { type AdapterCall, type AdapterOutput, runAdapter } from "./javac.ts";
 import { graphCallCounts, graphFunctionLines, languageTexts, parsedFiles, withGraph } from "./graph.ts";
 import { classifiedCallSites, functionRecall, type GraphCall, edgeRecall, resolvedCallSites, type GroundTruthCall, type Strategy, type StrategyScores } from "./score.ts";
 import type { Measured } from "./typescript.ts";

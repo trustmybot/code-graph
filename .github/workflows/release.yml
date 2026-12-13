@@ -60,18 +60,23 @@ jobs:
           path: ${{ runner.temp }}/pinned/hono
           key: pinned-hono-75ff8e3ea18485589816881c6278bc9783e56602
       - run: bun tests/lib/pinned-repo.ts "$RUNNER_TEMP/pinned/hono"
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
+      # Every language tool bun test runs, from the one definition ci.yml's test job shares.
+      - uses: ./.github/actions/test-tools
       - run: bun test
         env:
           CODE_GRAPH_PINNED_HONO: ${{ runner.temp }}/pinned/hono
           CODE_GRAPH_REQUIRE_JDK: "1"
       - run: bun tests/lint/links.ts
 
+  # The six platform packages, built and smoke-tested by build-packages.yml, uploaded for publish.
+  build:
+    needs: version
+    uses: ./.github/workflows/build-packages.yml
+    with:
+      upload: true
+
   publish:
-    needs: [version, test]
+    needs: [version, test, build]
     runs-on: ubuntu-latest
     # id-token for npm trusted publishing; contents for the GitHub release and the generate-notes API.
     permissions:
@@ -89,15 +94,32 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4"
+      - run: bun install --frozen-lockfile
+      # Every platform package the build jobs made, each into its own npm/<target>.
+      - uses: actions/download-artifact@v4
+        with:
+          path: npm
+      - name: Make the binaries executable
+        run: chmod +x npm/darwin-arm64/code-graph npm/darwin-x64/code-graph npm/linux-x64-gnu/code-graph npm/linux-arm64-gnu/code-graph npm/linux-x64-musl/code-graph
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
       # Trusted publishing needs npm 11.5.1 or later.
       - run: npm install -g npm@^11.5.1
-      # The package takes the tag's version; no step reads the version it had before.
-      - run: npm version "$VERSION" --no-git-tag-version --allow-same-version
-      # npm refuses a version it already holds, so a second push of the same tag fails here.
+      # Every package takes the tag's version, the main package's optional dependencies too; no step
+      # reads the version it had before. npm refuses a version it already holds, so a second push of
+      # the same tag fails at the first publish.
+      - run: bun scripts/set-version.ts "$VERSION"
+      # Fails when a platform package lacks its addon, binary or script, before anything is published.
+      - run: bun scripts/build-package.ts verify
+      - run: bun scripts/build-package.ts dist
+      # The platform packages first, so the main package never names a version npm lacks.
+      - name: Publish the platform packages
+        run: |
+          for target in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu linux-x64-musl win32-x64-msvc; do
+            npm publish "./npm/$target" --provenance --access public --tag "$DIST_TAG"
+          done
       - run: npm publish --provenance --access public --tag "$DIST_TAG"
       # GitHub's generated notes since the previous tag of the same kind; the one-line note when
       # the API fails.

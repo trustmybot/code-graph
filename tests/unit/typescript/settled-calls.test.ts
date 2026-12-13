@@ -22,14 +22,13 @@ import type { Database } from "bun:sqlite";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer } from "../../../src/build.ts";
 import { clip } from "../../../src/languages/kit.ts";
 import { CALLEE_TEXT_MAX } from "../../../src/languages/typescript/rules.ts";
-import { openGraphDb } from "../../../src/database/db.ts";
 import { checkLayer, commitTexts, compilerProgram } from "../../benchmark/typescript_edges.ts";
 import { installPinnedTools } from "../../lib/pinned-tools.ts";
 import { git } from "../../lib/git.ts";
 import { commitFiles, RECORD_IGNORE, writeFiles } from "../../lib/project.ts";
+import { buildLayer, openGraphDb } from "../../../src/index.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);

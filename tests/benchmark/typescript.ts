@@ -4,11 +4,10 @@
 // call state; this file hands it every edge, in the same file or across files, and counts.
 import type { Database } from "bun:sqlite";
 import ts from "typescript5";
-import type { BuildOptions } from "../../src/build.ts";
-import { BASE_LAYER } from "../../src/database/db.ts";
-import type { SourceLanguage } from "../../src/extract.ts";
+import { BASE_LAYER, type BuildOptions } from "../../src/index.ts";
+import type { SourceLanguage } from "../../src/languages/contract.ts";
 import { isBodilessMethod } from "../../src/languages/typescript/compiler.ts";
-import { compilerFunctions, coveredLanguage, scriptKind, valueDeclaration } from "../../src/languages/typescript/coverage.ts";
+import { compilerFunctions, coveredLanguage, scriptKind, valueDeclaration } from "./ts_coverage.ts";
 import { checkLayer, type CompilerCall, type CompilerLookup, compilerProgram, commitTexts, type GraphEdge, graphEdges, judge } from "./typescript_edges.ts";
 import { graphFileNodes, graphFunctionLines, graphTypeLines, languageTexts, parsedFiles, withGraph } from "./graph.ts";
 import { classifiedCallSites, fileRecall, functionRecall, typeRecall, sortCauses, type Causes, type GraphCall, edgeRecall, resolvedCallSites, type GroundTruthCall, type Strategy, type StrategyScores } from "./score.ts";

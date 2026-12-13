@@ -24,7 +24,7 @@
 // shown and stored beside it, and never fails the run.
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { resolveCommit } from "../../src/git-source.ts";
+import { resolveCommit } from "../../src/index.ts";
 import { installPinnedTools } from "../lib/pinned-tools.ts";
 import { compileDatabase, measureC, GROUND_TRUTH_VERSION as C_GROUND_TRUTH_VERSION } from "./c.ts";
 import { measureGo, GROUND_TRUTH_VERSION as GO_GROUND_TRUTH_VERSION } from "./go.ts";

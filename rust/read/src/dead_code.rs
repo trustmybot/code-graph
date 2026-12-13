@@ -1,0 +1,732 @@
+//! The dead-code listing: the twin of `deadCode` in src/audits/dead-code.ts, with the queries of the
+//! card it shares in src/lookups.ts (`refsInto`, `mayEdgesInto`, `namedSymbolsOfKinds`, `tablesOf`,
+//! `tableRefs`) and its rule for test code, so the listing and the card agree as they do in TypeScript.
+use crate::areas::{self, Area, AreaFilter};
+use crate::card::{
+    CALL_EDGES, NAMED_SOURCE, is_table_node, is_test_file, json_ids, placeholders, test_code_of,
+    text,
+};
+use crate::find::{SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row};
+use crate::impact::page;
+use crate::js_number::{js_clamp, js_max};
+use crate::js_order::to_js_in_order;
+use crate::js_text::locale_compare;
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+
+/// The four lists, in the order the answer gives them: `DEAD_CODE_CATEGORIES`.
+const UNUSED: &str = "unused";
+const TEST_ONLY: &str = "test-only";
+const FILE_LOCAL: &str = "file-local";
+const UNWRITTEN_TABLE: &str = "unwritten-table";
+const DEAD_CODE_CATEGORIES: [&str; 4] = [UNUSED, TEST_ONLY, FILE_LOCAL, UNWRITTEN_TABLE];
+/// `NODE_LABELS.function`, `.method`, `.type` and `.dataSource`.
+const FUNCTION_KIND: &str = "function";
+const METHOD_KIND: &str = "method";
+const TYPE_KIND: &str = "type";
+const DATA_SOURCE_KIND: &str = "data_source";
+/// `DEAD_CODE_LIMIT` and `DEAD_CODE_LIMIT_MAX`.
+const DEAD_CODE_LIMIT: f64 = 50.0;
+const DEAD_CODE_LIMIT_MAX: f64 = 200.0;
+/// The extractor this build's graphs come from: `EXTRACTOR_VERSION` in src/build.ts.
+const EXTRACTOR_VERSION: i64 = 127;
+/// The hint of a write that creates its table: `CREATING_WRITE` in src/languages/contract.ts.
+const CREATING_WRITE: &str = "creates";
+/// The prefixes of SQLite's own catalog: `CATALOG_PREFIXES`.
+const CATALOG_PREFIXES: [&str; 2] = ["sqlite_", "pragma_"];
+
+/// What the listing is asked: `DeadCodeOptions`, with the areas its filter is built from as
+/// src/mcp/tools.ts builds it.
+#[derive(Clone, Debug, Default)]
+pub struct DeadCodeOptions {
+    pub category: Option<String>,
+    pub kind: Option<String>,
+    pub area: Option<String>,
+    pub skip: Option<Vec<String>>,
+    pub limit: Option<f64>,
+    pub offset: Option<f64>,
+}
+
+/// One listed symbol or table: `DeadCodeRow`.
+#[derive(Clone)]
+pub struct DeadCodeRow {
+    category: &'static str,
+    kind: String,
+    qualified_name: String,
+    path: String,
+    line: Option<i64>,
+    unresolved_same_name: i64,
+}
+
+to_js_in_order!(DeadCodeRow {
+    category: "category",
+    kind: "kind",
+    qualified_name: "qualifiedName",
+    path: "path",
+    line: "line",
+    unresolved_same_name: "unresolvedSameName",
+});
+
+/// The rows of each list: `Record<DeadCodeCategory, number>`, in the order of the categories.
+pub struct Totals {
+    unused: i64,
+    test_only: i64,
+    file_local: i64,
+    unwritten_table: i64,
+}
+
+to_js_in_order!(Totals {
+    unused: "unused",
+    test_only: "test-only",
+    file_local: "file-local",
+    unwritten_table: "unwritten-table",
+});
+
+/// What the listing answers: `DeadCodeAnswer`.
+pub struct DeadCodeAnswer {
+    totals: Totals,
+    rows: Vec<DeadCodeRow>,
+    offset: f64,
+    limit: f64,
+    more: f64,
+}
+
+to_js_in_order!(DeadCodeAnswer {
+    totals: "totals",
+    rows: "rows",
+    offset: "offset",
+    limit: "limit",
+    more: "more",
+});
+
+/// Why the listing was refused.
+pub enum DeadCodeError {
+    /// An area the graph lacks, in the words of `UnknownAreaError`.
+    UnknownArea(String),
+    /// A layer built by an older extractor, in the words of `OlderExtractorError`.
+    OlderExtractor(String),
+    Read(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for DeadCodeError {
+    fn from(error: rusqlite::Error) -> Self {
+        DeadCodeError::Read(error)
+    }
+}
+
+/// A reference into a symbol from the nearest named symbol around it: `RefInto`, and the may edges'
+/// `MayEdgeRef` as far as the listing reads it.
+struct RefInto {
+    id: i64,
+    qualified_name: String,
+    kind: String,
+    path: String,
+    target: i64,
+}
+
+/// `refsInto`: the `kinds` references into the symbols `ids`.
+fn refs_into(db: &Connection, ids: &[i64], kinds: &[&str]) -> rusqlite::Result<Vec<RefInto>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT DISTINCT s.id, s.qualified_name, s.kind, s.path, e.line, e.dst_id AS target FROM edges e {NAMED_SOURCE}
+        WHERE e.dst_id IN (SELECT value FROM json_each(?)) AND e.kind IN ({}) ORDER BY s.path, e.line",
+        placeholders(kinds.len())
+    );
+    let values: Vec<Value> = std::iter::once(Value::Text(json_ids(ids)))
+        .chain(kinds.iter().map(|kind| text(kind)))
+        .collect();
+    db.prepare_cached(&sql)?
+        .query_map(params_from_iter(values), |row| {
+            Ok(RefInto {
+                id: row.get(0)?,
+                qualified_name: row.get(1)?,
+                kind: row.get(2)?,
+                path: row.get(3)?,
+                target: row.get(5)?,
+            })
+        })?
+        .collect()
+}
+
+/// `mayEdgesInto`: the may edges into the symbols `ids`.
+fn may_edges_into(db: &Connection, layer: &str, ids: &[i64]) -> rusqlite::Result<Vec<RefInto>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT s.id, s.qualified_name, s.kind, s.path, e.line, e.kind AS edge, e.rule, e.candidates, e.dst_id AS target FROM may_edges e {NAMED_SOURCE}
+        WHERE e.layer = ? AND e.dst_id IN (SELECT value FROM json_each(?)) ORDER BY s.path, e.line"
+    );
+    db.prepare_cached(&sql)?
+        .query_map(params![layer, json_ids(ids)], |row| {
+            Ok(RefInto {
+                id: row.get(0)?,
+                qualified_name: row.get(1)?,
+                kind: row.get(2)?,
+                path: row.get(3)?,
+                target: row.get(8)?,
+            })
+        })?
+        .collect()
+}
+
+/// `DeclaredSymbolRow`: a symbol with what its language's declaration says of it.
+struct DeclaredSymbol {
+    row: SymbolRow,
+    makes_objects: i64,
+    constructs: i64,
+    parent_id: Option<i64>,
+}
+
+/// `namedSymbolsOfKinds`: the named symbols of the layer of one of `kinds`, by path and line.
+fn named_symbols_of_kinds(
+    db: &Connection,
+    layer: &str,
+    kinds: &[&str],
+) -> rusqlite::Result<Vec<DeclaredSymbol>> {
+    let kinds = serde_json::to_string(kinds)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    db.prepare_cached(&format!(
+        "SELECT {SYMBOL_ROW_COLUMNS}, s.makes_objects, s.constructs, s.parent_id FROM symbols s WHERE s.layer = ? AND s.unnamed = 0 AND s.kind IN (SELECT value FROM json_each(?)) ORDER BY s.path, s.start_line, s.qualified_name"
+    ))?
+    .query_map(params![layer, kinds], |row| {
+        Ok(DeclaredSymbol {
+            row: symbol_row(row)?,
+            makes_objects: row.get(10)?,
+            constructs: row.get(11)?,
+            parent_id: row.get(12)?,
+        })
+    })?
+    .collect()
+}
+
+/// `tablesOf`: the table nodes of the layer, by name.
+fn tables_of(db: &Connection, layer: &str) -> rusqlite::Result<Vec<SymbolRow>> {
+    db.prepare_cached(&format!(
+        "SELECT {SYMBOL_ROW_COLUMNS} FROM symbols s WHERE s.layer = ? AND {} ORDER BY s.qualified_name",
+        is_table_node("s")
+    ))?
+    .query_map(params![layer], symbol_row)?
+    .collect()
+}
+
+/// `TableRef`, as far as the listing reads it.
+struct TableRef {
+    qualified_name: String,
+    kind: String,
+    path: String,
+    table_id: i64,
+    creating: bool,
+}
+
+/// `tableRefs`: every `edge` (a read or a write) of a table in the layer.
+fn table_refs(db: &Connection, layer: &str, edge: &str) -> rusqlite::Result<Vec<TableRef>> {
+    db.prepare_cached(&format!(
+        "SELECT s.id, s.qualified_name, s.kind, s.path, e.line, t.id AS table_id, t.qualified_name AS table_name, e.hint FROM edges e {NAMED_SOURCE} JOIN symbols t ON t.id = e.dst_id
+        WHERE e.layer = ? AND e.kind = ? AND {} ORDER BY t.qualified_name, s.path, e.line",
+        is_table_node("t")
+    ))?
+    .query_map(params![layer, edge], |row| {
+        let hint: Option<String> = row.get(7)?;
+        Ok(TableRef {
+            qualified_name: row.get(1)?,
+            kind: row.get(2)?,
+            path: row.get(3)?,
+            table_id: row.get(5)?,
+            creating: hint.as_deref() == Some(CREATING_WRITE),
+        })
+    })?
+    .collect()
+}
+
+/// A reference as the test judge reads it: its file, its name and its kind.
+#[derive(Clone, Copy)]
+struct Judged<'a> {
+    path: &'a str,
+    qualified_name: &'a str,
+    kind: &'a str,
+}
+
+/// `testCodeJudge`: whether references are test code, as the card judges them; each file's lane
+/// and each symbol's verdict are read once, by path and name.
+struct TestJudge {
+    areas: Vec<Area>,
+    test_files: HashMap<String, bool>,
+    lanes: HashMap<(String, String), bool>,
+}
+
+impl TestJudge {
+    fn new(db: &Connection) -> rusqlite::Result<TestJudge> {
+        Ok(TestJudge {
+            areas: areas::list_areas(db)?,
+            test_files: HashMap::new(),
+            lanes: HashMap::new(),
+        })
+    }
+
+    fn is_test(
+        &mut self,
+        db: &Connection,
+        layer: &str,
+        refs: &[Judged],
+    ) -> rusqlite::Result<Vec<bool>> {
+        let key = |r: &Judged| (r.path.to_string(), r.qualified_name.to_string());
+        // The unseen keys in first-seen order, each with the last reference of that key, as a `Map` built from entries keeps them.
+        let mut unseen: Vec<Judged> = Vec::new();
+        let mut at: HashMap<(String, String), usize> = HashMap::new();
+        for r in refs.iter().filter(|r| !self.lanes.contains_key(&key(r))) {
+            match at.get(&key(r)) {
+                Some(&i) => unseen[i] = *r,
+                None => {
+                    at.insert(key(r), unseen.len());
+                    unseen.push(*r);
+                }
+            }
+        }
+        let pairs: Vec<(&str, &str)> = unseen.iter().map(|r| (r.path, r.qualified_name)).collect();
+        let symbol_areas = areas::areas_of_symbols(db, &self.areas, layer, &pairs)?;
+        for (r, held) in unseen.iter().zip(&symbol_areas) {
+            let in_test_file = match self.test_files.get(r.path) {
+                Some(&known) => known,
+                None => {
+                    let known = is_test_file(db, layer, r.path)?;
+                    self.test_files.insert(r.path.to_string(), known);
+                    known
+                }
+            };
+            self.lanes
+                .insert(key(r), test_code_of(in_test_file, r.kind, held).is_some());
+        }
+        Ok(refs.iter().map(|r| self.lanes[&key(r)]).collect())
+    }
+}
+
+/// A row and what the area filter judges it by: `Listed`.
+struct Listed {
+    row: DeadCodeRow,
+    kept_by: Vec<(String, String)>,
+}
+
+/// `judgedSymbols`: the functions, methods and classes the graph can judge.
+fn judged_symbols(
+    db: &Connection,
+    layer: &str,
+    kind: Option<&str>,
+) -> rusqlite::Result<Vec<DeclaredSymbol>> {
+    let kinds: Vec<&str> = match kind {
+        None => vec![FUNCTION_KIND, METHOD_KIND, TYPE_KIND],
+        Some(DATA_SOURCE_KIND) => Vec::new(),
+        Some(kind) => vec![kind],
+    };
+    Ok(named_symbols_of_kinds(db, layer, &kinds)?
+        .into_iter()
+        .filter(|s| s.row.kind != TYPE_KIND || s.makes_objects == 1)
+        .collect())
+}
+
+/// `classOf`: the class a constructor held by its class constructs.
+fn class_of(symbol: &DeclaredSymbol) -> Option<i64> {
+    if symbol.constructs == 1 {
+        symbol.parent_id
+    } else {
+        None
+    }
+}
+
+/// `unresolvedByName`: how many unresolved calls name each short name.
+fn unresolved_by_name(db: &Connection, layer: &str) -> rusqlite::Result<HashMap<String, i64>> {
+    db.prepare_cached("SELECT dst_name AS name, count(*) AS n FROM edges WHERE layer = ? AND call_state = 'unresolved' GROUP BY dst_name")?
+        .query_map(params![layer], |row| {
+            Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?))
+        })?
+        // A symbol's name is never null, so a count of calls with no name is looked up by none.
+        .filter_map(|counted| counted.map(|(name, n)| name.map(|name| (name, n))).transpose())
+        .collect()
+}
+
+fn by_target(refs: Vec<RefInto>) -> HashMap<i64, Vec<RefInto>> {
+    let mut map: HashMap<i64, Vec<RefInto>> = HashMap::new();
+    for r in refs {
+        map.entry(r.target).or_default().push(r);
+    }
+    map
+}
+
+/// The references into the symbol `id` and, for a constructor, into its class `cls`, but none from
+/// the constructor itself.
+fn refs_of(refs: &HashMap<i64, Vec<RefInto>>, id: i64, cls: Option<i64>) -> Vec<&RefInto> {
+    let own = refs.get(&id).into_iter().flatten();
+    let of_class = cls
+        .and_then(|c| refs.get(&c))
+        .into_iter()
+        .flatten()
+        .filter(|r| r.id != id);
+    own.chain(of_class).collect()
+}
+
+fn judged(r: &RefInto) -> Judged<'_> {
+    Judged {
+        path: &r.path,
+        qualified_name: &r.qualified_name,
+        kind: &r.kind,
+    }
+}
+
+/// `categoryOf`: the list a production function or class is in, or none when production code
+/// reaches it from another file. The judge is asked only where the TypeScript asks it, so its
+/// verdicts are first read in the same order.
+fn category_of(
+    db: &Connection,
+    layer: &str,
+    symbol: &SymbolRow,
+    callers: &[&RefInto],
+    importers: &[&RefInto],
+    may_callers: &[(&str, bool)],
+    judge: &mut TestJudge,
+) -> rusqlite::Result<Option<&'static str>> {
+    if callers.is_empty() && importers.is_empty() && may_callers.is_empty() {
+        return Ok(Some(UNUSED));
+    }
+    if !callers.is_empty() {
+        let refs: Vec<Judged> = callers.iter().map(|r| judged(r)).collect();
+        if judge.is_test(db, layer, &refs)?.into_iter().all(|t| t)
+            && may_callers.iter().all(|(_, test)| *test)
+        {
+            return Ok(Some(TEST_ONLY));
+        }
+    }
+    let paths = callers
+        .iter()
+        .chain(importers)
+        .map(|r| r.path.as_str())
+        .chain(may_callers.iter().map(|(path, _)| *path));
+    if symbol.exported == 1 && paths.into_iter().all(|path| path == symbol.path) {
+        return Ok(Some(FILE_LOCAL));
+    }
+    Ok(None)
+}
+
+fn symbol_rows(
+    db: &Connection,
+    layer: &str,
+    kind: Option<&str>,
+    unresolved: &HashMap<String, i64>,
+    judge: &mut TestJudge,
+) -> rusqlite::Result<Vec<Listed>> {
+    let all = judged_symbols(db, layer, kind)?;
+    // Symbols in test code are never listed: the graph cannot judge what a test needs.
+    let refs: Vec<Judged> = all
+        .iter()
+        .map(|s| Judged {
+            path: &s.row.path,
+            qualified_name: &s.row.qualified_name,
+            kind: &s.row.kind,
+        })
+        .collect();
+    let lanes = judge.is_test(db, layer, &refs)?;
+    let symbols: Vec<&DeclaredSymbol> = all
+        .iter()
+        .zip(lanes)
+        .filter(|(_, test)| !test)
+        .map(|(s, _)| s)
+        .collect();
+    // A constructor's class is read too: a use of the class is a use of its constructor.
+    let mut seen = HashSet::new();
+    let ids: Vec<i64> = symbols
+        .iter()
+        .map(|s| s.row.id)
+        .chain(symbols.iter().filter_map(|s| class_of(s)))
+        .filter(|id| seen.insert(*id))
+        .collect();
+    // A call or a may edge from the symbol itself, as in a recursion, is no use of it.
+    let not_self = |refs: Vec<RefInto>| refs.into_iter().filter(|r| r.id != r.target).collect();
+    let callers = by_target(not_self(refs_into(db, &ids, &CALL_EDGES)?));
+    let importers = by_target(refs_into(db, &ids, &["imports"])?);
+    let mays = by_target(not_self(may_edges_into(db, layer, &ids)?));
+    let mut listed = Vec::new();
+    for symbol in symbols {
+        let cls = class_of(symbol);
+        // Its own references and, for a constructor, its class's, but none from the constructor itself.
+        let id = symbol.row.id;
+        let into = |refs| refs_of(refs, id, cls);
+        let may_refs = into(&mays);
+        let may_judged: Vec<Judged> = may_refs.iter().map(|r| judged(r)).collect();
+        let may_test = judge.is_test(db, layer, &may_judged)?;
+        let may_callers: Vec<(&str, bool)> = may_refs
+            .iter()
+            .zip(may_test)
+            .map(|(r, test)| (r.path.as_str(), test))
+            .collect();
+        let importing: Vec<&RefInto> = into(&importers)
+            .into_iter()
+            .filter(|r| r.path != symbol.row.path)
+            .collect();
+        let Some(category) = category_of(
+            db,
+            layer,
+            &symbol.row,
+            &into(&callers),
+            &importing,
+            &may_callers,
+            judge,
+        )?
+        else {
+            continue;
+        };
+        listed.push(Listed {
+            row: DeadCodeRow {
+                category,
+                kind: symbol.row.kind.clone(),
+                qualified_name: symbol.row.qualified_name.clone(),
+                path: symbol.row.path.clone(),
+                line: symbol.row.start_line,
+                unresolved_same_name: unresolved.get(&symbol.row.name).copied().unwrap_or(0),
+            },
+            kept_by: vec![(symbol.row.path.clone(), symbol.row.qualified_name.clone())],
+        });
+    }
+    Ok(listed)
+}
+
+/// `isCatalog`: SQLite's own catalog, whatever the case of its name.
+fn is_catalog(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    CATALOG_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+/// `tableRows`: the tables production code reads and only test code writes, or nothing writes.
+fn table_rows(
+    db: &Connection,
+    layer: &str,
+    unresolved: &HashMap<String, i64>,
+    judge: &mut TestJudge,
+) -> rusqlite::Result<Vec<Listed>> {
+    let mut production = |refs: Vec<TableRef>| -> rusqlite::Result<Vec<TableRef>> {
+        let judged: Vec<Judged> = refs
+            .iter()
+            .map(|r| Judged {
+                path: &r.path,
+                qualified_name: &r.qualified_name,
+                kind: &r.kind,
+            })
+            .collect();
+        let test = judge.is_test(db, layer, &judged)?;
+        Ok(refs
+            .into_iter()
+            .zip(test)
+            .filter(|(_, test)| !test)
+            .map(|(r, _)| r)
+            .collect())
+    };
+    let mut readers: HashMap<i64, Vec<TableRef>> = HashMap::new();
+    for r in production(table_refs(db, layer, "reads_data")?)? {
+        readers.entry(r.table_id).or_default().push(r);
+    }
+    let writes: Vec<TableRef> = table_refs(db, layer, "writes_data")?
+        .into_iter()
+        .filter(|r| !r.creating)
+        .collect();
+    let writers: HashSet<i64> = production(writes)?.iter().map(|r| r.table_id).collect();
+    let mut listed = Vec::new();
+    for table in tables_of(db, layer)? {
+        let Some(reading) = readers.get(&table.id) else {
+            continue;
+        };
+        if writers.contains(&table.id) || is_catalog(&table.qualified_name) {
+            continue;
+        }
+        listed.push(Listed {
+            row: DeadCodeRow {
+                category: UNWRITTEN_TABLE,
+                kind: table.kind,
+                qualified_name: table.qualified_name,
+                path: table.path,
+                line: table.start_line,
+                unresolved_same_name: unresolved.get(&table.name).copied().unwrap_or(0),
+            },
+            kept_by: reading
+                .iter()
+                .map(|r| (r.path.clone(), r.qualified_name.clone()))
+                .collect(),
+        });
+    }
+    Ok(listed)
+}
+
+/// `surestFirst`: the fewest unresolved calls of its name, then by path, line (none last) and name.
+fn surest_first(a: &DeadCodeRow, b: &DeadCodeRow) -> Ordering {
+    a.unresolved_same_name
+        .cmp(&b.unresolved_same_name)
+        .then_with(|| locale_compare(&a.path, &b.path))
+        .then_with(|| match (a.line, b.line) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            // Infinity - Infinity is NaN, which the comparator treats as a tie.
+            (None, None) => Ordering::Equal,
+        })
+        .then_with(|| locale_compare(&a.qualified_name, &b.qualified_name))
+}
+
+/// `deadCode(db, layer, options)` with the filter src/mcp/tools.ts builds from the areas, which it
+/// builds first: an unknown area is refused before a layer built by an older extractor.
+pub fn dead_code(
+    db: &Connection,
+    layer: &str,
+    options: &DeadCodeOptions,
+) -> std::result::Result<DeadCodeAnswer, DeadCodeError> {
+    let skip = options.skip.as_deref().unwrap_or_default();
+    let filter =
+        AreaFilter::new(db, layer, options.area.as_deref(), skip).map_err(|error| match error {
+            areas::AreaFilterError::UnknownArea(message) => DeadCodeError::UnknownArea(message),
+            areas::AreaFilterError::Read(error) => DeadCodeError::Read(error),
+        })?;
+    let extractor: Option<i64> = db
+        .prepare_cached("SELECT extractor FROM layers WHERE layer = ?")?
+        .query_row(params![layer], |row| row.get(0))
+        .optional()?;
+    if let Some(extractor) = extractor
+        && extractor < EXTRACTOR_VERSION
+    {
+        return Err(DeadCodeError::OlderExtractor(format!(
+            "the code graph's layer {layer} was built by an older extractor ({extractor}, now {EXTRACTOR_VERSION}), so the dead-code listing would be wrong; `code-graph index` rebuilds it"
+        )));
+    }
+    let limit = js_clamp(
+        options.limit.unwrap_or(DEAD_CODE_LIMIT),
+        1.0,
+        DEAD_CODE_LIMIT_MAX,
+    );
+    let offset = js_max(options.offset.unwrap_or(0.0), 0.0);
+    let unresolved = unresolved_by_name(db, layer)?;
+    let mut judge = TestJudge::new(db)?;
+    let kind = options.kind.as_deref();
+    let mut listed = Vec::new();
+    if kind != Some(DATA_SOURCE_KIND) {
+        listed.extend(symbol_rows(db, layer, kind, &unresolved, &mut judge)?);
+    }
+    if kind.is_none() || kind == Some(DATA_SOURCE_KIND) {
+        listed.extend(table_rows(db, layer, &unresolved, &mut judge)?);
+    }
+    let mut kept: Vec<DeadCodeRow> = Vec::new();
+    for l in listed {
+        let keep = match &filter {
+            None => true,
+            Some(filter) => {
+                let mut any = false;
+                for (path, qualified_name) in &l.kept_by {
+                    if filter.keeps_symbol(db, layer, path, qualified_name)? {
+                        any = true;
+                        break;
+                    }
+                }
+                any
+            }
+        };
+        if keep {
+            kept.push(l.row);
+        }
+    }
+    let total = |category: &str| count(kept.iter().filter(|r| r.category == category).count());
+    let totals = Totals {
+        unused: total(UNUSED),
+        test_only: total(TEST_ONLY),
+        file_local: total(FILE_LOCAL),
+        unwritten_table: total(UNWRITTEN_TABLE),
+    };
+    let asked: Vec<&str> = match options.category.as_deref() {
+        None => DEAD_CODE_CATEGORIES.to_vec(),
+        Some(category) => vec![category],
+    };
+    let mut rows: Vec<DeadCodeRow> = Vec::new();
+    for category in asked {
+        let mut of: Vec<DeadCodeRow> = kept
+            .iter()
+            .filter(|r| r.category == category)
+            .cloned()
+            .collect();
+        of.sort_by(surest_first);
+        rows.extend(of);
+    }
+    let (shown, more) = page(&rows, offset, limit);
+    Ok(DeadCodeAnswer {
+        totals,
+        rows: shown.to_vec(),
+        offset,
+        limit,
+        more,
+    })
+}
+
+fn count(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// The dead code of `layer`, as code_graph_dead answers it from `deadCode(db, layer, { category,
+/// kind, filter, limit, offset })` with the filter of `area` and `skip`; an unknown area and a layer
+/// built by an older extractor are refused in the TypeScript's words.
+pub fn dead_code_of(
+    graph: &crate::Graph,
+    layer: &str,
+    options: &DeadCodeOptions,
+) -> Result<DeadCodeAnswer, crate::LookupError> {
+    graph.read(|db| {
+        dead_code(db, layer, options).map_err(|error| match error {
+            DeadCodeError::UnknownArea(message) | DeadCodeError::OlderExtractor(message) => {
+                crate::LookupError::invalid(message)
+            }
+            DeadCodeError::Read(error) => crate::LookupError::read(graph.file(), error),
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DeadCodeRow, is_catalog, surest_first};
+    use std::cmp::Ordering;
+
+    fn row(unresolved: i64, path: &str, line: Option<i64>, name: &str) -> DeadCodeRow {
+        DeadCodeRow {
+            category: "unused",
+            kind: "function".into(),
+            qualified_name: name.into(),
+            path: path.into(),
+            line,
+            unresolved_same_name: unresolved,
+        }
+    }
+
+    #[test]
+    fn surest_first_orders_by_unresolved_then_path_line_and_name() {
+        assert_eq!(
+            surest_first(&row(0, "b", Some(9), "z"), &row(1, "a", Some(1), "a")),
+            Ordering::Less
+        );
+        assert_eq!(
+            surest_first(&row(0, "a", Some(9), "a"), &row(0, "B", Some(1), "a")),
+            Ordering::Less
+        );
+        assert_eq!(
+            surest_first(&row(0, "a", Some(9), "a"), &row(0, "a", None, "a")),
+            Ordering::Less
+        );
+        assert_eq!(
+            surest_first(&row(0, "a", None, "b"), &row(0, "a", None, "a")),
+            Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn the_catalog_is_known_by_its_prefix_in_any_case() {
+        assert!(is_catalog("sqlite_master"));
+        assert!(is_catalog("SQLITE_sequence"));
+        assert!(is_catalog("Pragma_table_info"));
+        assert!(!is_catalog("orders"));
+    }
+}

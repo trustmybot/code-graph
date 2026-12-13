@@ -1,3 +1,4 @@
 [test]
 # Every test keeps the code graph's machine-wide state in a scratch folder, not the person's.
-preload = ["./tests/lib/isolate-state.ts"]
+# Every test has the native addon, which the package's exports call.
+preload = ["./tests/lib/isolate-state.ts", "./tests/lib/native-addon.ts"]

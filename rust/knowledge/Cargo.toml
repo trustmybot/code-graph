@@ -1,0 +1,17 @@
+# The knowledge re-check of a build (docs/RUST_MIGRATION.md, "Step 2: the build, by name"): the
+# Rust twin of `recheckAreas`, `recheckConcepts` and `testFilesOf` in src/knowledge, which a build
+# runs on graph.db after writing a commit's base layer. The areas' patterns and globs are read
+# through code-graph-read's areas module, so the workspace has one copy of them; the commit's files
+# come from the caller, so this crate runs no git of its own.
+[package]
+name = "code-graph-knowledge"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+code-graph-read = { path = "../read" }
+regex = "1.13.2"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

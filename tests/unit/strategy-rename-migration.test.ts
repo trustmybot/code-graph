@@ -3,11 +3,12 @@
 // `strategy_note`, and the values 'built-in' and 'language-tool' become 'name-based' and
 // 'type-based'. A graph a schema-14 code-graph wrote is rewritten when it is opened.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { GRAPH_SCHEMA_VERSION, graphDbPath, layerRow, openGraphDb } from "../../src/database/db.ts";
+import { GRAPH_SCHEMA_VERSION, graphDbPath, layerRow, openGraphDb } from "../../src/index.ts";
+import { openSqlite } from "../lib/graph-file.ts";
 
 setDefaultTimeout(30_000);
 
@@ -144,7 +145,7 @@ describe("opening a schema-14 graph", () => {
   test("a schema-6 graph, before any strategy was stored, opens with the new columns", () => {
     const file = graphDbPath(project, null);
     mkdirSync(path.dirname(file), { recursive: true });
-    const old = new Database(file, { create: true });
+    const old = openSqlite(file, { create: true });
     old.run(
       "CREATE TABLE layers (layer TEXT PRIMARY KEY, commit_sha TEXT NOT NULL, extractor INTEGER NOT NULL, built_at TEXT NOT NULL, files INTEGER NOT NULL DEFAULT 0, symbols INTEGER NOT NULL DEFAULT 0, edges INTEGER NOT NULL DEFAULT 0, unresolved INTEGER NOT NULL DEFAULT 0, unresolved_imports INTEGER NOT NULL DEFAULT 0, functions INTEGER NOT NULL DEFAULT 0, not_parsed INTEGER NOT NULL DEFAULT 0, not_read TEXT NOT NULL DEFAULT '{}')",
     );

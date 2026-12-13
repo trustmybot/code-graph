@@ -1,0 +1,201 @@
+//! The contract every language of the code graph meets, as src/languages/contract.ts gives it: a
+//! file's definitions and its references out. Fields serialize in the TypeScript objects' key order
+//! and an optional field is left out when absent, so the JSON text is the TypeScript side's.
+use serde::{Deserialize, Serialize};
+
+/// The node labels a language module writes (`NODE_LABELS`).
+pub mod labels {
+    pub const FILE: &str = "file";
+    pub const TYPE: &str = "type";
+    pub const FUNCTION: &str = "function";
+    pub const METHOD: &str = "method";
+    pub const FIELD: &str = "field";
+    pub const GLOBAL_VARIABLE: &str = "global_variable";
+    pub const SETTING: &str = "setting";
+}
+
+/// One definition of a file (`ExtractedSymbol`), with the fields the languages ported so far write.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ExtractedSymbol {
+    pub kind: String,
+    pub qualified_name: String,
+    pub signature: String,
+    pub doc: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub body_hash: String,
+    pub exported: u32,
+    /// A TypeScript or JavaScript function's declared parameters and return type as JSON text
+    /// (`params_json`), written before `parent`, as a function the walk enters writes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub params_json: Option<String>,
+    /// What contains it, as an index into `Extraction::symbols`; absent only on the file's own row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<usize>,
+    /// `params_json` written after `parent`, as a declared method or a file's function value writes
+    /// it: the TypeScript objects' key order differs by where the symbol is made.
+    #[serde(rename = "params_json", skip_serializing_if = "Option::is_none")]
+    pub params_json_after_parent: Option<String>,
+    /// 1 on a function with no name of its own (`unnamed`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unnamed: Option<u32>,
+    /// The nearest named symbol around an unnamed function, which lookups name in its place (`owner`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<usize>,
+    /// How far a function's bare name reaches (`reach`): `none` on code a store runs on its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reach: Option<String>,
+    /// The node's own language when it differs from its file's (`lang`): SQL in a string of code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    /// 1 on a type whose objects are made from it, a class (`makesObjects`).
+    #[serde(rename = "makesObjects", skip_serializing_if = "Option::is_none")]
+    pub makes_objects: Option<u32>,
+    /// 1 on a method a construction of its class runs, a constructor (`constructs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub constructs: Option<u32>,
+    /// A class's bases by the names its file gives them, '' for one that is no plain name (`bases`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bases: Option<Vec<String>>,
+    /// The names a class's own body binds to anything but a method (`fields`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<String>>,
+}
+
+/// One reference of a file (`ExtractedEdge`), with the fields the languages ported so far write.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractedEdge {
+    pub src: usize,
+    pub kind: String,
+    pub dst_name: String,
+    pub line: u32,
+    pub hint: Option<String>,
+    /// Where the language finds the name before the file's own names and imports (`bound`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound: Option<String>,
+    /// On an `imports` edge, the name the import binds when it is not the imported one (`local`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local: Option<String>,
+    /// 1 on a call written in the symbol it starts from (`call`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call: Option<u32>,
+    /// On an edge to a data source, its kind (`data`), such as a table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    /// Where the name it resolves is written, in UTF-16 code units of the file's text; absent when
+    /// the language does not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pos: Option<usize>,
+    /// On a call: where the language's lookup ends outside the file's definitions (`external`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external: Option<ExternalLookup>,
+    /// On a call: the one symbol of the file the language's rules prove it goes to (`target`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<usize>,
+    /// 1 on a name written as a call inside a macro's input, which the parser cannot see as code (`inMacro`).
+    #[serde(rename = "inMacro", skip_serializing_if = "Option::is_none")]
+    pub in_macro: Option<u32>,
+    /// On a `reads_config` edge, the path of the key the code reads, outermost part first (`key`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<Vec<String>>,
+}
+
+/// Where a call's lookup ends outside the file's own definitions (`ExternalLookup`): a built-in by
+/// its name, or an import of `module`, with the paths the language finds that module at when it
+/// gives them (`searched`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ExternalLookup {
+    Builtin {
+        name: String,
+    },
+    Import {
+        module: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        searched: Option<Vec<String>>,
+    },
+}
+
+impl ExternalLookup {
+    /// `{ kind: 'builtin', name }`.
+    pub fn builtin(name: &str) -> Self {
+        Self::Builtin {
+            name: name.to_string(),
+        }
+    }
+}
+
+/// A name a file gives other files without declaring it under that name (`ExtractedExport`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ExtractedExport {
+    /// `name` is `original` from `source`.
+    Name {
+        name: String,
+        original: String,
+        source: Option<String>,
+    },
+    /// Every name of `source` its language's star rule gives.
+    Star { source: String },
+    /// `name` is the whole module `source`, as `export * as name from` makes it.
+    Namespace { name: String, source: String },
+    /// A Python module's `__all__`: its names, `None` when code builds it.
+    All { names: Option<Vec<String>> },
+}
+
+/// One column of a table's shape (`ShapeColumn`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShapeColumn {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub data_type: String,
+    pub notnull: bool,
+    pub primary: bool,
+}
+
+/// A foreign key a statement states (`ShapeForeignKey`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShapeForeignKey {
+    pub columns: Vec<String>,
+    pub table: String,
+    pub referred: Vec<String>,
+}
+
+/// What one statement states about a table's shape, at `line` of its file (`ExtractedShape`):
+/// `op` is `create` or `alter`, and only an `alter` has `reshapes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExtractedShape {
+    pub line: u32,
+    pub op: String,
+    pub table: String,
+    pub columns: Vec<ShapeColumn>,
+    pub foreign: Vec<ShapeForeignKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reshapes: Option<bool>,
+}
+
+/// A file's symbols, the file's own row first, and its references (`Extraction`), with the names
+/// it gives other files, the statements its parser could not read and the table shapes it states,
+/// each absent when there are none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Extraction {
+    pub symbols: Vec<ExtractedSymbol>,
+    pub edges: Vec<ExtractedEdge>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exports: Vec<ExtractedExport>,
+    #[serde(rename = "statementsNotRead", skip_serializing_if = "is_zero")]
+    pub statements_not_read: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shapes: Vec<ExtractedShape>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl Extraction {
+    /// The JSON text of the extraction, as `JSON.stringify` writes the TypeScript one.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("an Extraction holds only strings and numbers")
+    }
+}

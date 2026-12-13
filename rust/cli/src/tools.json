@@ -1,0 +1,516 @@
+[
+  {
+    "name": "code_graph_map",
+    "group": "planning",
+    "listedWhen": null,
+    "description": "Show the repo's directories and files from the code graph, with summaries and symbol counts. Use it first, to get the lie of a repo before reading files. Returns JSON: the directories under path to depth, each with its files, and whether the list was cut short. To plan a change, code_graph_scope drafts its files and tests in one call.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Where to start; the whole project when left out."
+        },
+        "depth": {
+          "type": "integer",
+          "description": "Directory levels to show, the start included.",
+          "minimum": 1,
+          "maximum": 20
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "code_graph_find",
+    "group": "planning",
+    "listedWhen": null,
+    "description": "Find where something lives: a symbol by name, a file or folder by its name or the end of its path (case ignored), or words in names, docs and summaries. Exact matches come first; word matches from symbols, files and folders are merged by rank, so files are not crowded out by symbols. Use it instead of searching files when you know a name or a topic. Returns JSON: ranked hits with kind, path and line, or, with no hit, the nearest names and what the graph did not read. To plan a change, code_graph_scope drafts its files and tests in one call.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "A symbol's name, a path, or words.",
+          "pattern": "\\S"
+        },
+        "k": {
+          "type": "integer",
+          "description": "How many hits to return.",
+          "minimum": 1,
+          "maximum": 50
+        },
+        "area": {
+          "type": "string",
+          "description": "Only this area and those nested in it.",
+          "pattern": "\\S"
+        },
+        "skip_areas": {
+          "type": "array",
+          "description": "Leave out these areas, such as [\"tests\"].",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "code_graph_symbol",
+    "group": "coding",
+    "listedWhen": null,
+    "description": "Look up a symbol, or a file by path, in the code graph: definition, callers or importers, calls and tests; references link only on proof. May edges, possible but unproven calls such as to an override, are listed apart as mayCallers and mayCallees, labelled \"may, 1 of N\". tableReaders lists the symbols that read a table it writes, with the table's name. settingsRead lists the keys it reads, with file and line. settingReaders lists the readers of a setting or a key below it. A name with no definition that the project calls, such as a library function, returns its callers as callsTo, grouped by call state. Use it before a change to see what may break. Returns JSON: one card per symbol of that name, and how many more share it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "A symbol's name or Class.method, or a file's path.",
+          "pattern": "\\S"
+        },
+        "path": {
+          "type": "string",
+          "description": "The symbol's file, when several share the name."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "code_graph_scope",
+    "group": "planning",
+    "listedWhen": null,
+    "description": "Draft a change's scope from an objective and anchors: files and why, their tests, and concepts anchored there. It widens what it finds by callers, importers and tests, and follows table reads and writes to the file that defines the table, giving defines:<table> as the why. Use it instead of reading files to plan a change. Returns JSON: files and tests with why each is in scope, anchors not found, and concepts.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "objective": {
+          "type": "string",
+          "description": "What the change should achieve; may be empty given anchors."
+        },
+        "anchors": {
+          "type": "array",
+          "description": "Symbols (name, Class.method or path#name) or file paths it is about.",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "k": {
+          "type": "integer",
+          "description": "How many search hits to seed from.",
+          "minimum": 1,
+          "maximum": 50
+        },
+        "area": {
+          "type": "string",
+          "description": "Only this area and those nested in it; your anchors stay.",
+          "pattern": "\\S"
+        },
+        "skip_areas": {
+          "type": "array",
+          "description": "Leave out these areas, such as [\"tests\"]; your anchors stay.",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "code_graph_stats",
+    "group": "planning",
+    "listedWhen": null,
+    "description": "Show what the code graph holds: the commit it was built from, its counts of files, symbols and references, its languages, its calls by state and its notes. Use it to judge how far to trust the graph's answers for this repo. Returns text, as `code-graph stats` prints it. To plan a change, code_graph_scope drafts its files and tests in one call.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "code_graph_unresolved",
+    "group": "debugging-review",
+    "listedWhen": null,
+    "description": "List the project's unresolved calls, those the graph could not prove go to the project or outside it, grouped by the reason the language's tool gave or by the called name, with counts and sample call sites. Use it to tell a defect of the graph from an expected miss, such as a dynamic import or a runtime global, without a name to start from. Returns JSON: one page of groups, the most calls first, each with its count, its top names or its reasons, and its first call sites with how many more; and the total groups and calls. To debug or review, code_graph_path shows how one symbol reaches another.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "by": {
+          "type": "string",
+          "description": "Group the calls by the reason they are unresolved (the default) or by the name they call.",
+          "enum": [
+            "reason",
+            "name"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "description": "Only the calls of this reason.",
+          "enum": [
+            "indirect",
+            "untyped-receiver",
+            "no-declaration",
+            "tool-error",
+            "ambiguous",
+            "outside-type-only",
+            "outside-produced",
+            "not-stated"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "description": "Only the calls of this name: obj.method for the member on that receiver, method for every call of that name.",
+          "pattern": "\\S"
+        },
+        "area": {
+          "type": "string",
+          "description": "Only calls whose caller's file is in this area or one nested in it.",
+          "pattern": "\\S"
+        },
+        "skip_areas": {
+          "type": "array",
+          "description": "Leave out calls whose caller's file is in these areas, such as [\"tests\"].",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "limit": {
+          "type": "integer",
+          "description": "How many groups to return.",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "offset": {
+          "type": "integer",
+          "description": "How many groups to skip, to page.",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "code_graph_duplicates",
+    "group": "coding",
+    "listedWhen": null,
+    "description": "List named symbols that look like copies: the same short name defined in two or more files (functions and methods as one family), or the same signature once parameter names are set aside, such as `(value: unknown): value is Record<string, unknown>` under several names. Use it to scope removing duplicated helpers without knowing their names. Returns JSON: groups, name groups first, each by count, most first, with its key, count, members (qualified name, kind, file, lines) and how many more; the total and how many groups are past this page. While coding, code_graph_symbol shows one symbol's callers, calls and tests before you change it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "by": {
+          "type": "string",
+          "description": "Group by the same short name across files, or by the same signature with parameter names set aside; both when left out.",
+          "enum": [
+            "name",
+            "signature"
+          ]
+        },
+        "kind": {
+          "type": "string",
+          "description": "Only symbols of this kind.",
+          "enum": [
+            "type",
+            "function",
+            "method",
+            "field",
+            "global_variable",
+            "data_source",
+            "setting"
+          ]
+        },
+        "min": {
+          "type": "integer",
+          "description": "The smallest group to list.",
+          "minimum": 2,
+          "maximum": 1000
+        },
+        "area": {
+          "type": "string",
+          "description": "Only this area and those nested in it.",
+          "pattern": "\\S"
+        },
+        "skip_areas": {
+          "type": "array",
+          "description": "Leave out these areas, such as [\"tests\"].",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "limit": {
+          "type": "integer",
+          "description": "How many groups to return.",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "offset": {
+          "type": "integer",
+          "description": "How many groups to skip, to page through them.",
+          "minimum": 0,
+          "maximum": 100000
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "code_graph_dead",
+    "group": "debugging-review",
+    "listedWhen": null,
+    "description": "List dead code without knowing a name first: production functions, methods and classes nothing references (unused), those only test code calls (test-only), exported ones used only in their own file (file-local), and tables production code reads but never writes (unwritten-table). Types, interfaces and test code are never listed; entry points are. Each row counts the unresolved calls that share its short name: the higher the count, the likelier a call the graph could not prove reaches it, a false positive. Use it to find unused or test-only code before a cleanup or a review. Returns JSON: totals per list, and a page of rows, each list surest first. To debug or review, code_graph_path shows how one symbol reaches another.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "category": {
+          "type": "string",
+          "description": "Only this list: unused, test-only, file-local or unwritten-table.",
+          "enum": [
+            "unused",
+            "test-only",
+            "file-local",
+            "unwritten-table"
+          ]
+        },
+        "kind": {
+          "type": "string",
+          "description": "Only symbols of this kind; a class is a type, a table a data_source.",
+          "enum": [
+            "function",
+            "method",
+            "type",
+            "data_source"
+          ]
+        },
+        "area": {
+          "type": "string",
+          "description": "Only this area and those nested in it.",
+          "pattern": "\\S"
+        },
+        "skip_areas": {
+          "type": "array",
+          "description": "Leave out these areas, such as [\"tests\"].",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Rows per page.",
+          "minimum": 1,
+          "maximum": 200
+        },
+        "offset": {
+          "type": "integer",
+          "description": "Rows to skip, to read the next page.",
+          "minimum": 0,
+          "maximum": 1000000
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "code_graph_impact",
+    "group": "planning",
+    "listedWhen": null,
+    "description": "List what a change to a symbol (or to each symbol of a file) may break: its callers at every depth over proven calls and constructions, each with its depth, the symbol it calls and the line, a cycle walked once; then the tests that cover the symbol or any caller. With may, callers reached only through may edges, possible but unproven calls, are listed apart as mayCallers, labelled, and never counted in callers. Use it to size a change before editing, instead of following callers one symbol card at a time. Returns JSON: the symbol, a page of callers nearest first with the total, and the tests; or, for a name several symbols share, the candidates. To plan a change, code_graph_scope drafts its files and tests in one call.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "A symbol's name, Class.method or path#name, or a file's path.",
+          "pattern": "\\S"
+        },
+        "path": {
+          "type": "string",
+          "description": "The symbol's file, when several share the name."
+        },
+        "depth": {
+          "type": "integer",
+          "description": "The most calls away to walk; no limit when left out.",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "may": {
+          "type": "boolean",
+          "description": "Walk may edges too, listing the callers and tests they reach apart; false when left out."
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Callers per page.",
+          "minimum": 1,
+          "maximum": 500
+        },
+        "offset": {
+          "type": "integer",
+          "description": "Callers to skip, to read the next page.",
+          "minimum": 0,
+          "maximum": 1000000
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "code_graph_tests_for",
+    "group": "planning",
+    "listedWhen": null,
+    "description": "List the tests to run for a change: the tests that cover the named symbols directly or through their callers at any depth, over proven calls, each once, with the symbol it reaches and how many calls away. Use it to pick the tests to run after a change instead of running them all. Returns JSON: the symbols found, the tests nearest first, and the names that matched no single symbol, with candidates or nearest names. To plan a change, code_graph_scope drafts its files and tests in one call.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "names": {
+          "type": "array",
+          "description": "Symbols (name, Class.method or path#name) or file paths the change touches.",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        }
+      },
+      "required": [
+        "names"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "code_graph_path",
+    "group": "debugging-review",
+    "listedWhen": null,
+    "description": "List the call paths from one symbol to another over proven calls and constructions, shortest first, at most 10, each as its symbols with file, line and the line of each call. With no path within max_depth calls, says so and gives the cap. Use it to learn how a request reaches a function, or to check that one part does not reach another, without reading the code between. Returns JSON: from, to, the paths and whether more were cut; or the names that matched no single symbol.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string",
+          "description": "The symbol the paths start at: a name, Class.method or path#name.",
+          "pattern": "\\S"
+        },
+        "to": {
+          "type": "string",
+          "description": "The symbol the paths end at: a name, Class.method or path#name.",
+          "pattern": "\\S"
+        },
+        "max_depth": {
+          "type": "integer",
+          "description": "The most calls a path may have; 8 when left out.",
+          "minimum": 1,
+          "maximum": 20
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "code_graph_area_list",
+    "group": "planning",
+    "listedWhen": "areas",
+    "description": "List the repo's areas, the named parts files belong to, with patterns, placements, file counts and whether each still matches, a placement whose symbol is gone marked gone, and the files in no area. Use it to learn the repo's parts and the names the area fields of find and scope take. Returns JSON: the areas, and the unplaced files' count and first files. To plan a change, code_graph_scope drafts its files and tests in one call.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "unplaced": {
+          "type": "integer",
+          "description": "How many unplaced files to list; 0 for just the count.",
+          "minimum": 0,
+          "maximum": 1000
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "code_graph_edges",
+    "group": "coding",
+    "listedWhen": "areas",
+    "description": "List the resolved calls and imports from one area into another, to check the project's layering against its design. With from and to: the file pairs between them, each with its count and sample edges. With only from or only to: the edge counts to or from each other area, files in no area as null. With neither: the counts between every pair of areas. Edges inside one area are left out of counts. Use it instead of a linter run to see which parts depend on which. Returns JSON: the pairs or rows, most first, paged by limit and offset, with their totals. While coding, code_graph_symbol shows one symbol's callers, calls and tests before you change it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string",
+          "description": "The area the edges leave.",
+          "pattern": "\\S"
+        },
+        "to": {
+          "type": "string",
+          "description": "The area the edges enter.",
+          "pattern": "\\S"
+        },
+        "kind": {
+          "type": "string",
+          "description": "Only calls or only imports; both when left out.",
+          "enum": [
+            "call",
+            "import"
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "description": "How many pairs or rows to return.",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "offset": {
+          "type": "integer",
+          "description": "How many pairs or rows to skip.",
+          "minimum": 0,
+          "maximum": 1000000
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "code_graph_concept_list",
+    "group": "planning",
+    "listedWhen": "concepts",
+    "description": "List the code graph's concepts, the flows and rules that span files, or read one by name. Use it to learn how something moves through the code or what must always hold before changing it. Returns JSON: each concept with its body, anchors, design page and whether they still exist. To plan a change, code_graph_scope drafts its files and tests in one call.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "One concept by its name or id."
+        },
+        "query": {
+          "type": "string",
+          "description": "Only concepts with each word in name or body."
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  }
+]

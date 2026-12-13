@@ -10,7 +10,12 @@
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { LINGUIST_FILES } from "../src/linguist/files.ts";
+
+/**
+ * The files of GitHub Linguist that code-graph carries in data/, unedited (trustmybot/tmb#154); the
+ * Rust build compiles the three lists in (rust/linguist, include_str!).
+ */
+const LINGUIST_FILES: readonly string[] = ["languages.yml", "heuristics.yml", "generic.yml", "LICENSE"];
 
 const [checkout, tag, commit] = process.argv.slice(2);
 if (!checkout || !tag || !commit || !/^[0-9a-f]{40}$/.test(commit)) {

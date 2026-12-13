@@ -1,0 +1,11 @@
+[package]
+name = "code-graph-linguist"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+fancy-regex = "0.21.0"
+regex = "1.13.2"
+serde = { version = "1.0.230", features = ["derive"] }
+yaml-rust2 = "0.13.2"

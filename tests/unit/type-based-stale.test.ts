@@ -7,8 +7,8 @@
 // Each language's installed packages are its own:
 // - TypeScript and JavaScript: code-graph's copy of the compiler in its tools folder, whose version is code-graph's
 //   pin; the packages are the `node_modules` folders the compiler looks in;
-// - Python: code-graph's copy of pyright in its tools folder, at code-graph's pin; the packages are those of the
-//   environment pyright reads;
+// - Python: the user's `pyrefly`; the packages are those of the environment chosen for the repo, which
+//   Pyrefly is given;
 // - Go: the user's `go`; the packages are the modules the repo's go.sum names, in the module cache;
 // - Java: the user's JDK; javac reads no class path, so there are no packages;
 // - Rust: the user's rust-analyzer; the packages are the crates the repo's Cargo.lock resolves
@@ -21,21 +21,21 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { Database } from "bun:sqlite";
-import { BASE_LAYER, GRAPH_SCHEMA_VERSION, graphDbPath, layerRow, openGraphDb } from "../../src/database/db.ts";
+import type { Database } from "bun:sqlite";
+import { BASE_LAYER, GRAPH_SCHEMA_VERSION, graphDbPath, layerRow, openGraphDb } from "../../src/index.ts";
 import { type GraphView, openView } from "../lib/workspace.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
-import { PYRIGHT_PIN } from "../../src/languages/python/tool.ts";
 import { TYPESCRIPT_PIN } from "../../src/languages/typescript/tool.ts";
 import { installPinnedTools } from "../lib/pinned-tools.ts";
 import { git } from "../lib/git.ts";
 import { envChanged, restoreEnv, savedEnv, setEnv } from "../lib/env.ts";
 import { jdkDescribe } from "../lib/jdk.ts";
+import { openSqlite } from "../lib/graph-file.ts";
 
 setDefaultTimeout(30_000);
 
-// Type-based resolution loads the TypeScript compiler and pyright from code-graph's tools folder; the setup installs them.
+// Type-based resolution loads the TypeScript compiler from code-graph's tools folder; the setup installs it.
 beforeAll(installPinnedTools);
 
 const HUMAN: Actor = { kind: "human" };
@@ -198,16 +198,40 @@ describe("TypeScript and JavaScript: code-graph's copy of the compiler, and the 
   });
 });
 
-describe("Python: code-graph's copy of pyright, and the repo's environment", () => {
+// The package's build is the Rust core's, which asks Pyrefly, not pyright, for Python (docs/RUST_MIGRATION.md).
+// Pyrefly runs in a scratch copy of the repo, so the environment is chosen against the repo itself, by
+// pyright's rules (rust/tools/src/python_env.rs), and handed to Pyrefly: the user's `pyrefly` on the PATH,
+// the environment chosen and what it installs are the layer's built-with record.
+describe("Python: the user's Pyrefly, and the repo's environment", () => {
   const ENV = ".venv";
   const SITE = `${ENV}/lib/python3.12/site-packages`;
   const CODE = { "shop/till.py": ["import inkwell", "", "", "def blotted():", "    return inkwell.blot(1)", ""].join("\n") };
   const environment = { [`${ENV}/pyvenv.cfg`]: "home = /usr/bin\ninclude-system-site-packages = false\nversion = 3.12.0\n", [`${SITE}/inkwell/__init__.py`]: "def blot(n):\n    return n\n" };
 
-  test("the layer records the pyright it was built with: the version code-graph pins", async () => {
+  test("the layer records the Pyrefly it was built with: the version the user's `pyrefly` reports", async () => {
     commit(CODE, environment);
     const { builtWith } = await read();
-    expect(builtWith.pyright?.tool).toBe(PYRIGHT_PIN.version);
+    expect(builtWith.Pyrefly?.tool).toBe(spawnSync("pyrefly", ["--version"], { encoding: "utf8" }).stdout.trim());
+  });
+
+  /** The state of the type-based answer for the call of `name`, read from the layer as built. */
+  async function callState(name: string): Promise<string | null> {
+    const view: GraphView = await openView(project, opened());
+    try {
+      const row = view.db.query("SELECT call_state FROM edges WHERE layer = ? AND dst_name = ?").get(BASE_LAYER, name) as { call_state: string | null } | null;
+      return row?.call_state ?? null;
+    } finally {
+      view.db.close();
+    }
+  }
+
+  // Pyrefly's default preset leaves an unannotated def's body uninferred, so the caller here is annotated.
+  test("a call into a package of the repo's .venv is answered from it; with no environment, it is unresolved", async () => {
+    commit({ "shop/till.py": CODE["shop/till.py"].replace("def blotted():", "def blotted() -> int:") }, environment);
+    expect(await callState("blot")).toBe("external");
+    rmSync(path.join(project, ENV), { recursive: true, force: true });
+    pathOf(path.join(bin, "empty"));
+    expect(await callState("blot")).toBe("unresolved");
   });
 
   test("nothing changed: the layer is still fresh", async () => {
@@ -244,18 +268,20 @@ describe("Python: code-graph's copy of pyright, and the repo's environment", () 
 
   // CODE_GRAPH.md, "Type-based resolution for Python uses the developer's own Python", edge case 3: a layer built
   // with no Python environment is rebuilt once one is found, and when the environment found changes.
-  // The PATH is the test's own: a folder of stand-in Pythons, then one that holds git alone.
-  /** Sets the PATH to these folders of programs, then git alone. */
+  // The PATH is the test's own: a folder of stand-in Pythons, then one that holds git and the user's pyrefly alone.
+  /** Sets the PATH to these folders of programs, then git and pyrefly alone. */
   function pathOf(...folders: string[]): void {
-    const gitOnly = path.join(bin, "git-only");
-    mkdirSync(gitOnly, { recursive: true });
-    const realGit = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8", env: { ...process.env, PATH: (savedEnv("PATH") ?? process.env.PATH)! } }).stdout.trim();
-    try {
-      symlinkSync(realGit, path.join(gitOnly, "git"));
-    } catch {
-      // Already there from an earlier call.
+    const toolsOnly = path.join(bin, "tools-only");
+    mkdirSync(toolsOnly, { recursive: true });
+    for (const program of ["git", "pyrefly"]) {
+      const real = spawnSync("sh", ["-c", `command -v ${program}`], { encoding: "utf8", env: { ...process.env, PATH: (savedEnv("PATH") ?? process.env.PATH)! } }).stdout.trim();
+      try {
+        symlinkSync(real, path.join(toolsOnly, program));
+      } catch {
+        // Already there from an earlier call.
+      }
     }
-    setEnv("PATH", [...folders, gitOnly].join(path.delimiter));
+    setEnv("PATH", [...folders, toolsOnly].join(path.delimiter));
   }
   /** A stand-in python3 in a folder of `bin` that names no package folder. */
   function python(folder: string): string {
@@ -626,7 +652,7 @@ describe("the graph's store", () => {
   test("a schema-8 graph gains what each layer was built with; a type-based resolution layer that predates it is stale and rebuilt", async () => {
     const file = graphDbPath(project, null);
     mkdirSync(path.dirname(file), { recursive: true });
-    const old = new Database(file, { create: true });
+    const old = openSqlite(file, { create: true });
     old.run(
       "CREATE TABLE layers (layer TEXT PRIMARY KEY, commit_sha TEXT NOT NULL, extractor INTEGER NOT NULL, built_at TEXT NOT NULL, files INTEGER NOT NULL DEFAULT 0, symbols INTEGER NOT NULL DEFAULT 0, edges INTEGER NOT NULL DEFAULT 0, unresolved INTEGER NOT NULL DEFAULT 0, unresolved_imports INTEGER NOT NULL DEFAULT 0, functions INTEGER NOT NULL DEFAULT 0, not_parsed INTEGER NOT NULL DEFAULT 0, not_read TEXT NOT NULL DEFAULT '{}', links TEXT NOT NULL DEFAULT 'built-in', links_note TEXT)",
     );

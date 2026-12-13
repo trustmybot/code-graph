@@ -5,19 +5,17 @@
 // function around it. The fixtures are small programs of their own; each count below is read off
 // the rule, call by call, not off the graph's output.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Database } from "bun:sqlite";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import type { Database } from "bun:sqlite";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { GRAPH_SCHEMA_VERSION, openGraphDb } from "../../src/database/db.ts";
 import { indexProject, openView } from "../lib/workspace.ts";
-import { BUILTINS_FILE, builtinsText, pythonBuiltins } from "../../src/languages/python/builtins.gen.ts";
-import { BUILTINS_PYTHON_VERSION } from "../../src/languages/python/builtins.ts";
-import { GLOBALS_FILE, globalsText } from "../../src/languages/typescript/globals.gen.ts";
-import { type CallCounts, callCounts, lookupSymbol } from "../../src/lookups.ts";
+import { callCounts } from "./helpers/lookups.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
 import { git } from "../lib/git.ts";
+import { GRAPH_SCHEMA_VERSION, openGraphDb, type CallCounts, lookupSymbol } from "../../src/index.ts";
+import { openSqlite } from "../lib/graph-file.ts";
 
 setDefaultTimeout(30_000);
 
@@ -211,20 +209,6 @@ describe("Python", () => {
   });
 });
 
-describe("the built-in lists", () => {
-  test("the TypeScript globals are what the compiler's default library declares", () => {
-    expect(readFileSync(GLOBALS_FILE, "utf8")).toBe(globalsText());
-  });
-
-  const builtins = pythonBuiltins();
-  const same = builtins !== null && builtins.version === BUILTINS_PYTHON_VERSION;
-  // The list follows one Python version; another version, or none on PATH, cannot check it.
-  if (!same) console.warn(`skipped: the Python builtins list: no Python ${BUILTINS_PYTHON_VERSION} on PATH`);
-  test.skipIf(!same)(`the Python builtins are what Python ${BUILTINS_PYTHON_VERSION}'s builtins module holds (skipped without that Python on PATH)`, () => {
-    expect(readFileSync(BUILTINS_FILE, "utf8")).toBe(builtinsText(builtins!));
-  });
-});
-
 describe("schema", () => {
   test("a graph of schema 5 gains the call state column and keeps its edges", () => {
     const dir = path.join(project, ".code-graph");
@@ -232,7 +216,7 @@ describe("schema", () => {
     // Open once to learn the file's place, then wind it back to schema 5 without the column.
     openGraphDb(project).close();
     const file = path.join(dir, "graph.db");
-    const old = new Database(file);
+    const old = openSqlite(file);
     old.run("ALTER TABLE edges DROP COLUMN call_state");
     old.run("PRAGMA user_version = 5");
     old.close();

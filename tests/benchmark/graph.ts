@@ -5,12 +5,27 @@ import type { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { type BuildOptions, buildLayer, commitAttributes, FUNCTION_KINDS, MAX_PARSE_BYTES } from "../../src/build.ts";
-import { BASE_LAYER, openGraphDb } from "../../src/database/db.ts";
-import { inSymbolScope, languageOf, type SourceLanguage } from "../../src/extract.ts";
-import { listTree, readBlobs } from "../../src/git-source.ts";
-import { NODE_LABELS } from "../../src/languages/contract.ts";
-import { languageNamed } from "../../src/languages/registry.ts";
+import { BASE_LAYER, buildLayer, type BuildOptions, FUNCTION_KINDS, NODE_LABELS, openGraphDb } from "../../src/index.ts";
+import type { SourceLanguage } from "../../src/languages/contract.ts";
+import { fileChoice } from "./addon.ts";
+import { listTree, readBlobs } from "./git-tree.ts";
+
+/** How a layer's note ends a language's part when it fell back to name-based resolution (rust/build/src/tool_edges.rs). */
+export const NAME_BASED_FALLBACK = ", so name-based resolution";
+
+/** The largest file the graph parses, in bytes (rust/build's MAX_PARSE_BYTES). */
+export const MAX_PARSE_BYTES = 1_000_000;
+
+/**
+ * GitHub Linguist's test for a minified JavaScript file, which the graph does not parse: its lines
+ * average more than 110 characters. The build runs it on JavaScript alone (rust/build/src/layer.rs,
+ * is_minified_script).
+ */
+function minified(module: string, text: string): boolean {
+  if (module !== "javascript") return false;
+  const lines = text.split("\n");
+  return (text.length - (lines.length - 1)) / lines.length > 110;
+}
 
 /** Builds the graph of the repo at `sha` in a scratch folder, the way `options` asks, runs `use` on it, and throws the folder away. */
 export async function withGraph<T>(repoDir: string, sha: string, options: BuildOptions, use: (db: Database, graphMs: number) => T | Promise<T>): Promise<T> {
@@ -36,9 +51,12 @@ export async function withGraph<T>(repoDir: string, sha: string, options: BuildO
  * parse stays in: its functions are the graph's to find.
  */
 export function languageTexts(repoDir: string, sha: string, languages: ReadonlySet<SourceLanguage>): Map<string, string> {
-  const tree = listTree(repoDir, sha);
-  const attributes = commitAttributes(repoDir, tree);
-  const entries = tree.filter((e) => inSymbolScope(e.path, attributes.of(e.path)) && e.size <= MAX_PARSE_BYTES);
+  // The build's own file choice: each file's language module, and the rule that leaves it out.
+  const chosen = new Map<string, string>();
+  for (const f of fileChoice(repoDir, sha).files) {
+    if (f.leftOut === null && f.module !== null && languages.has(f.module) && f.size <= MAX_PARSE_BYTES) chosen.set(f.path, f.module);
+  }
+  const entries = listTree(repoDir, sha).filter((e) => chosen.has(e.path));
   const blobs = readBlobs(
     repoDir,
     entries.map((e) => e.blob),
@@ -46,10 +64,7 @@ export function languageTexts(repoDir: string, sha: string, languages: ReadonlyS
   const out = new Map<string, string>();
   for (const e of entries) {
     const text = blobs.get(e.blob);
-    if (text === undefined) continue;
-    const lang = languageOf(e.path, () => text, attributes.of(e.path));
-    if (lang === null || !languages.has(lang)) continue;
-    if (languageNamed(lang)?.minified?.(text) === true) continue;
+    if (text === undefined || minified(chosen.get(e.path)!, text)) continue;
     out.set(e.path, text);
   }
   return out;

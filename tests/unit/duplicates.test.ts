@@ -8,8 +8,8 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { Actor } from "../../src/actor.ts";
-import { runCli } from "../../src/cli/run.ts";
+import type { Actor } from "../../src/index.ts";
+import { runCli } from "./rust-cli.ts";
 import {
   BASE_LAYER,
   DUPLICATE_MEMBERS_MAX,

@@ -9,7 +9,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { runCli } from "../../src/cli/run.ts";
+import { runCli } from "./rust-cli.ts";
 import { BASE_LAYER, callPaths, impact, type ImpactAnswer, openGraphDb, type PathAnswer, testsFor, type TestsForAnswer } from "../../src/index.ts";
 import { createServer } from "../../src/mcp/index.ts";
 import { gitRepo } from "../lib/project.ts";

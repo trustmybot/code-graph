@@ -6,16 +6,29 @@
 // created twice with different columns is marked. Re-indexing replaces a file's shapes, and no lookup
 // of the code graph sees a column or a foreign key.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer } from "../../src/build.ts";
-import { extractFile } from "../../src/extract.ts";
-import { loadParsers } from "../../src/loader.ts";
-import { BASE_LAYER, dropLayer, GRAPH_SCHEMA_VERSION, graphDbPath, layerRow, openGraphDb, taskLayer } from "../../src/database/db.ts";
-import { type DatabaseDiagram, databaseDiagram, DIAGRAM_MARKS, type DiagramTable, find, lookupSymbol } from "../../src/index.ts";
+import {
+  BASE_LAYER,
+  buildLayer,
+  type DatabaseDiagram,
+  databaseDiagram,
+  DIAGRAM_MARKS,
+  type DiagramTable,
+  dropLayer,
+  find,
+  GRAPH_SCHEMA_VERSION,
+  graphDbPath,
+  layerRow,
+  lookupSymbol,
+  openGraphDb,
+  taskLayer,
+} from "../../src/index.ts";
+import { extractFileNative } from "../../src/native/index.ts";
 import { git } from "../lib/git.ts";
+import { openSqlite } from "../lib/graph-file.ts";
 
 setDefaultTimeout(30_000);
 
@@ -130,12 +143,11 @@ describe("the diagram after an index", () => {
 
 describe("extraction hands each statement's shape to the build", () => {
   test("an .sql file's shapes come with the line each statement starts on", () => {
-    const { shapes } = extractFile(null, "db/schema.sql", "sql", FIRST["db/schema.sql"] as string);
+    const { shapes } = extractFileNative("sql", "db/schema.sql", FIRST["db/schema.sql"] as string);
     expect(shapes?.map((s) => `${s.line} ${s.op} ${s.table}`)).toEqual(["1 create customers", "2 create orders", "8 alter orders", "9 create shipments", "10 alter shipments", "12 create notes"]);
   });
 
-  test("a string whose constant names the table gives its shape once, from the filled-in reading", async () => {
-    const parsers = await loadParsers(["typescript"]);
+  test("a string whose constant names the table gives its shape once, from the filled-in reading", () => {
     const src = [
       "declare const db: { run(s: string): unknown };",
       'const TABLE = "crates";',
@@ -144,13 +156,12 @@ describe("extraction hands each statement's shape to the build", () => {
       "}",
       "",
     ].join("\n");
-    const { shapes } = extractFile(parsers, "src/make.ts", "typescript", src);
+    const { shapes } = extractFileNative("typescript", "src/make.ts", src);
     expect(shapes).toEqual([{ line: 4, op: "create", table: "crates", columns: [{ name: "id", type: "INTEGER", notnull: false, primary: true }], foreign: [] }]);
   });
 
-  test("an incomplete statement in a string, which may be a label, gives no shape", async () => {
-    const parsers = await loadParsers(["typescript"]);
-    const { shapes } = extractFile(parsers, "src/labels.ts", "typescript", FIRST["src/labels.ts"] as string);
+  test("an incomplete statement in a string, which may be a label, gives no shape", () => {
+    const { shapes } = extractFileNative("typescript", "src/labels.ts", FIRST["src/labels.ts"] as string);
     expect(shapes ?? []).toEqual([]);
   });
 });
@@ -262,7 +273,7 @@ describe("shapes are stored apart and replaced on re-index", () => {
 describe(`graph schema ${GRAPH_SCHEMA_VERSION}`, () => {
   test("a graph at schema 20 opens with the shape tables, and its layers are rebuilt at the next read", () => {
     db.close();
-    const old = new Database(graphDbPath(repo));
+    const old = openSqlite(graphDbPath(repo));
     for (const table of ["table_shapes", "shape_columns", "shape_foreign_keys"]) old.run(`DROP TABLE ${table}`);
     old.run("PRAGMA user_version = 20");
     old.close();

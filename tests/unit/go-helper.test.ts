@@ -16,22 +16,25 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { NAME_BASED_FALLBACK, buildLayer } from "../../src/build.ts";
-import { layerRow, openGraphDb } from "../../src/database/db.ts";
-import { goTypeChecker, HELPER, helperKey } from "../../src/languages/go/tool.ts";
-import { TOOL_PATHS_FILE, toolsFolder } from "../../src/tooling/tool-copy.ts";
-import { toolLine, toolRows } from "../../src/tooling/tool-report.ts";
 import { SRC } from "../lib/paths.ts";
 import { git } from "../lib/git.ts";
 import { setEnv, restoreEnv } from "../lib/env.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
+import { buildLayer, layerRow, openGraphDb, toolLine, toolRows } from "../../src/index.ts";
+import { toolsFolder } from "../../src/languages/tool-kit.ts";
+
+/** The names the Rust tool layer uses (rust/tools/src/go.rs, rust/tools/src/copy.rs, rust/build/src/tool_edges.rs). */
+const HELPER = "gotypes";
+const GO_TYPE_CHECKER = "Go's type checker (go/types)";
+const TOOL_PATHS_FILE = "tools.json";
+const NAME_BASED_FALLBACK = ", so name-based resolution";
 
 setDefaultTimeout(30_000);
 
 const HAS_GO = spawnSync("go", ["version"]).status === 0;
 if (!HAS_GO) console.warn("skipped: the tests of go-helper.test.ts that need go: none on PATH");
 const REAL_GO = spawnSync("sh", ["-c", "command -v go"], { encoding: "utf8" }).stdout.trim();
-const TOOL = goTypeChecker.name;
+const TOOL = GO_TYPE_CHECKER;
 const SOURCE = readFileSync(path.join(SRC, "languages", "go", "gotypes.go"));
 
 let project: string;
@@ -180,16 +183,6 @@ describe.skipIf(!HAS_GO)("Go's helper is built once", () => {
     expect(now).toHaveLength(1);
     expect(now[0]).not.toBe(old);
     expect(existsSync(path.dirname(binaryOf(old)))).toBe(false);
-  });
-
-  test("the key changes with the source, the build's go.mod and recipe, the Go version, and the machine's kind; not with where `go` is", () => {
-    const base = { source: "package main\n", goMod: "module m\n\ngo 1.22\n", recipe: "-trimpath", goVersion: "go1.27.4", host: "darwin/arm64" };
-    const key = helperKey(base);
-    expect(key).toMatch(/^[0-9a-f]{64}$/);
-    expect(helperKey({ ...base })).toBe(key);
-    for (const [part, other] of Object.entries({ source: "package main\n\n", goMod: "module m\n\ngo 1.23\n", recipe: "", goVersion: "go1.27.5", host: "linux/arm64" })) {
-      expect(helperKey({ ...base, [part]: other })).not.toBe(key);
-    }
   });
 
   test("the build takes none of the user's Go settings: another target system and other flags still build a helper for this machine", async () => {

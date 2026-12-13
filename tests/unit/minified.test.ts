@@ -6,16 +6,10 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { indexProject, openView } from "../lib/workspace.ts";
-import { isMinifiedScript } from "../../src/languages/typescript/index.ts";
-import { find, lookupSymbol } from "../../src/lookups.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
-import { EXTRACTOR_VERSION, MINIFIED } from "../../src/build.ts";
-import { languageNamed } from "../../src/languages/index.ts";
-import type { ExtractedEdge } from "../../src/languages/contract.ts";
-import { NODE_LABELS } from "../../src/languages/contract.ts";
-import { type Candidate, Resolver } from "../../src/resolve.ts";
 import { git } from "../lib/git.ts";
+import { find, lookupSymbol, EXTRACTOR_VERSION, MINIFIED } from "../../src/index.ts";
 
 const HUMAN: Actor = { kind: "human" };
 
@@ -63,12 +57,6 @@ afterEach(() => {
   rmSync(project, { recursive: true, force: true });
 });
 
-test("Linguist's rule: lines that average more than 110 characters are minified", () => {
-  expect(isMinifiedScript(BUNDLE)).toBe(true);
-  expect(isMinifiedScript(FIXTURE["static/long-but-readable.js"]!)).toBe(false);
-  expect(isMinifiedScript("")).toBe(false);
-});
-
 test("a minified bundle with no .min. in its name stays a file, marked, with no symbol to crowd search", async () => {
   const stats = await indexProject(project, store, { rebuild: false });
   expect(stats.notParsed).toBe(1);
@@ -88,13 +76,6 @@ test("a minified bundle with no .min. in its name stays a file, marked, with no 
 });
 
 const LONG_TYPESCRIPT = ["src/shelf/index.ts", "src/shelf/view.tsx"];
-
-test("hand-written TypeScript is never judged minified, whatever its line length", () => {
-  for (const file of LONG_TYPESCRIPT) expect(isMinifiedScript(FIXTURE[file]!)).toBe(true);
-  for (const lang of ["typescript", "tsx"]) expect(languageNamed(lang)?.minified).toBeUndefined();
-  for (const ending of [".js", ".mjs", ".cjs", ".jsx"]) expect(languageNamed("javascript")?.endings).toContain(ending);
-  expect(languageNamed("javascript")?.minified?.(BUNDLE)).toBe(true);
-});
 
 test("a .ts and a .tsx file with long lines are parsed, and an import re-exported through the index resolves", async () => {
   await indexProject(project, store, { rebuild: false });
@@ -153,33 +134,6 @@ test("an import of a real file the graph has no file node for is not counted as 
   } finally {
     view.db.close();
   }
-});
-
-test("the commit's whole file list moves only the unresolved-import count, never an edge's target", () => {
-  const candidates: Candidate[] = [
-    { id: 0, path: "app/main.ts", kind: NODE_LABELS.file, qualified_name: "app/main.ts" },
-    { id: 1, path: "app/main.ts", kind: NODE_LABELS.function, qualified_name: "main", parent: 0 },
-    { id: 2, path: "app/util.ts", kind: NODE_LABELS.file, qualified_name: "app/util.ts" },
-    { id: 3, path: "app/util.ts", kind: NODE_LABELS.function, qualified_name: "helper", parent: 2 },
-  ];
-  const edges: ExtractedEdge[] = [
-    { src: 0, kind: "imports", dst_name: "helper", line: 1, hint: "./util" },
-    { src: 0, kind: "imports", dst_name: "facet1", line: 2, hint: "./bundle.js" },
-    { src: 0, kind: "imports", dst_name: "panel", line: 3, hint: "./report.css" },
-    { src: 0, kind: "imports", dst_name: "gone", line: 4, hint: "./missing" },
-    { src: 1, kind: "calls", dst_name: "helper", line: 5, hint: null, call: 1, pos: 0 },
-    { src: 1, kind: "calls", dst_name: "facet1", line: 6, hint: null, call: 1, pos: 0 },
-    { src: 1, kind: "calls", dst_name: "gone", line: 7, hint: null, call: 1, pos: 0 },
-  ];
-  const pending = edges.map((edge) => ({ from: "app/main.ts", edge }));
-  const tree = new Set(["app/main.ts", "app/util.ts", "app/bundle.js", "app/report.css", "vendor/x.js"]);
-  const nodesOnly = new Resolver(candidates, pending);
-  const withTree = new Resolver(candidates, pending, undefined, undefined, tree);
-  expect(nodesOnly.unresolvedImports).toBe(3);
-  expect(withTree.unresolvedImports).toBe(1);
-  const targets = (resolver: Resolver) => edges.map((edge) => resolver.resolve("app/main.ts", edge));
-  expect(targets(withTree)).toEqual(targets(nodesOnly));
-  expect(targets(withTree)).toEqual([{ dst: 3, how: "exact" }, null, null, null, { dst: 3, how: "exact" }, null, null]);
 });
 
 // The extractor before trustmybot/tmb#717, whose cache held "minified; not parsed" for long-lined TypeScript.

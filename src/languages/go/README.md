@@ -1,6 +1,6 @@
 # Go
 
-The code graph's rules for `.go` files. They are read through tree-sitter's Go grammar ([index.ts](index.ts)). Each rule names the part of the [Go spec](https://go.dev/ref/spec) it reads.
+The code graph's rules for `.go` files. They are read through tree-sitter's Go grammar ([go/mod.rs](../../../rust/extract/src/go/mod.rs)). Each rule names the part of the [Go spec](https://go.dev/ref/spec) it reads.
 
 ## What it reads
 
@@ -18,7 +18,7 @@ The code graph's rules for `.go` files. They are read through tree-sitter's Go g
 
 ## Type-based resolution: Go's type checker
 
-[tool.ts](tool.ts) runs the helper [gotypes.go](gotypes.go) with the user's own `go`. The helper uses only Go's standard library. `go list` lays out the repo's packages and their tests under the default build configuration. `go/types` then checks them from source.
+[go.rs](../../../rust/tools/src/go.rs) runs the helper [gotypes.go](gotypes.go) with the user's own `go`. The helper uses only Go's standard library. `go list` lays out the repo's packages and their tests under the default build configuration. `go/types` then checks them from source.
 
 Which files are loaded:
 - Each module's packages and their tests, as `go list ./...` lays them out in the module's folder, or in the repo's `go.work` when it has one.
@@ -59,7 +59,7 @@ The helper is built once, the first time a Go repo is indexed, and every later g
 
 ## May edges: dispatch through an interface
 
-A call of an interface method may run, by dispatch, the method of any type that implements the interface. Go has no subclassing, so an interface is its only dispatch: a type is "below" an interface when it implements it ([CODE_GRAPH.md](../../../docs/CODE_GRAPH.md), "The first may edges are dispatch to an override"). The helper, [gotypes.go](gotypes.go), lists the candidates; [tool.ts](tool.ts) maps each to a node, as it maps a must edge.
+A call of an interface method may run, by dispatch, the method of any type that implements the interface. Go has no subclassing, so an interface is its only dispatch: a type is "below" an interface when it implements it ([CODE_GRAPH.md](../../../docs/CODE_GRAPH.md), "The first may edges are dispatch to an override"). The helper, [gotypes.go](gotypes.go), lists the candidates; [go.rs](../../../rust/tools/src/go.rs) maps each to a node, as it maps a must edge.
 
 - A call `x.m(..)` whose selection `go/types` gives is a method of an interface type, the repo's or another package's such as `fmt.Stringer`, gets a may edge, rule `override`, to the method `m` of each repo-declared named type `T` where `T` or `*T` implements that interface (`types.Implements`). The method is the one `T`'s method set picks, a method promoted from an embedded type included.
   - Example: `type Shape interface{ Area() float64 }`, `func (c Circle) Area() float64` and `func (q *Square) Area() float64`; then `s.Area()` on `s Shape` keeps its must edge to `Shape.Area` and gets may edges to `Circle.Area` and `Square.Area`.
@@ -74,7 +74,7 @@ The coverage test compares the functions, calls and fields with Go's own parser,
 
 ## Why a call is unresolved
 
-Type-based resolution gives each unresolved call the reason `go/types`' own facts at the call give ([CODE_GRAPH.md, "The three states of a call site"](../../../docs/CODE_GRAPH.md#the-three-states-of-a-call-site)). The helper, [gotypes.go](gotypes.go), decides it and passes it in its answer; [tool.ts](tool.ts) stores it:
+Type-based resolution gives each unresolved call the reason `go/types`' own facts at the call give ([CODE_GRAPH.md, "The three states of a call site"](../../../docs/CODE_GRAPH.md#the-three-states-of-a-call-site)). The helper, [gotypes.go](gotypes.go), decides it and passes it in its answer; [go.rs](../../../rust/tools/src/go.rs) stores it:
 
 | Reason | `go/types`' fact |
 |---|---|

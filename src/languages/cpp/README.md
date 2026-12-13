@@ -1,6 +1,6 @@
 # C++
 
-The code graph's rules for C++ files. They are read through tree-sitter's C++ grammar ([index.ts](index.ts)); the rules are in [../c/family.ts](../c/family.ts), which C shares ([../c/README.md](../c/README.md)). Each rule names the section of the C++ standard, ISO/IEC 14882:2020, it reads, by its stable name.
+The code graph's rules for C++ files. They are read through tree-sitter's C++ grammar ([cpp/mod.rs](../../../rust/extract/src/cpp/mod.rs)); the rules are in [family.rs](../../../rust/extract/src/c/family.rs), which C shares ([../c/README.md](../c/README.md)). Each rule names the section of the C++ standard, ISO/IEC 14882:2020, it reads, by its stable name.
 
 ## Which files
 
@@ -29,7 +29,7 @@ The code graph's rules for C++ files. They are read through tree-sitter's C++ gr
 
 ## May edges
 
-Type-based resolution gives a call of a virtual member function may edges, rule `override`, by the rule of CODE_GRAPH.md, "The first may edges are dispatch to an override" ([Class Hierarchy Analysis](../../../docs/CODE_GRAPH.md#edges-on-proof)), through clangd ([../c/clangd.ts](../c/clangd.ts), `overridesOf`):
+Type-based resolution gives a call of a virtual member function may edges, rule `override`, by the rule of CODE_GRAPH.md, "The first may edges are dispatch to an override" ([Class Hierarchy Analysis](../../../docs/CODE_GRAPH.md#edges-on-proof)), through clangd ([clangd.rs](../../../rust/tools/src/clangd.rs), `overridesOf`):
 
 - **The rule.** A call through an object, a pointer or a reference, `p->m()` or `r.m()`, or by its bare name `m()` in a member function, keeps its must edge to the declaration clangd names, and gets a may edge to each method of the repo that overrides it, at any depth, in a class below the receiver's static class. A call on its own object, `m()`, `this->m()` or `(*this).m()`, whose receiver's class clangd does not give at the receiver, takes as its receiver's class the class of the member function it is written in: `m()` inside `F::run()`, where `F` derives from `D` without overriding `m`, keeps no override in `F`'s sibling `G`. In a member of a class template, `TF<T>::run()`, a class derived from any instance of it, `class TK : public TF<int>`, is below it, as is `CI` in the CRTP pattern `class CI : public CB<CI>`. With no receiver's class known, as for a call in a free function, it keeps every override below the declaring class. Each override is a node by place as a must edge's target is; one with no node is dropped, and the must edge's own node is never a may edge too.
 - **Example.** `class Shape { virtual double area() const = 0; };`, with `Circle` and `Square` overriding `area`: `s->area()` on `Shape* s` has a must edge to `Shape.area` and may edges to `Circle.area` and `Square.area`. On `Plain* p`, where `Plain` derives from `Shape` without overriding, `p->area()` keeps only the overrides below `Plain`.

@@ -1,0 +1,422 @@
+//! The project's unresolved calls, listed: the twin of `unresolvedCalls` in src/audits/unresolved.ts,
+//! with the same SQL, grouping, order and paging, grouped by the reason the language's tool gave or
+//! by the called name.
+use crate::areas::AreaFilter;
+use crate::card::CARD_LIST_MAX;
+use crate::impact::page;
+use crate::js_number::{js_clamp, js_max};
+use crate::js_order::{Either, to_js_in_order};
+use crate::js_text::{js_trim, locale_compare};
+use rusqlite::{Connection, params_from_iter};
+use std::collections::HashMap;
+
+/// The reasons a language's tool gives for an unresolved call: `UNRESOLVED_REASONS` in src/languages/contract.ts.
+const UNRESOLVED_REASONS: [&str; 7] = [
+    "indirect",
+    "untyped-receiver",
+    "no-declaration",
+    "tool-error",
+    "ambiguous",
+    "outside-type-only",
+    "outside-produced",
+];
+/// How a call whose language states no reason is listed: `REASON_NOT_STATED`.
+const REASON_NOT_STATED: &str = "not-stated";
+/// The grouping when none is asked.
+const BY_REASON: &str = "reason";
+/// Groups per page when no limit is given, and the most a page holds: `UNRESOLVED_LIMIT_DEFAULT` and `UNRESOLVED_LIMIT_MAX`.
+const UNRESOLVED_LIMIT_DEFAULT: f64 = 20.0;
+const UNRESOLVED_LIMIT_MAX: f64 = 100.0;
+/// The called names a reason's group lists: `TOP_NAMES_MAX`.
+const TOP_NAMES_MAX: usize = 10;
+
+/// What the listing is asked, as `UnresolvedOptions`.
+#[derive(Clone, Debug, Default)]
+pub struct UnresolvedOptions {
+    pub by: Option<String>,
+    pub reason: Option<String>,
+    pub name: Option<String>,
+    pub area: Option<String>,
+    pub skip_areas: Option<Vec<String>>,
+    pub limit: Option<f64>,
+    pub offset: Option<f64>,
+}
+
+/// A call site: `UnresolvedCallSite`.
+pub struct CallSite {
+    caller: String,
+    path: String,
+    line: Option<i64>,
+}
+
+to_js_in_order!(CallSite {
+    caller: "caller",
+    path: "path",
+    line: "line",
+});
+
+/// A called name and its count: `UnresolvedNameCount`.
+pub struct NameCount {
+    name: String,
+    calls: i64,
+}
+
+to_js_in_order!(NameCount {
+    name: "name",
+    calls: "calls",
+});
+
+/// A reason and its count: `UnresolvedReasonCount`.
+pub struct ReasonCount {
+    reason: String,
+    calls: i64,
+}
+
+to_js_in_order!(ReasonCount {
+    reason: "reason",
+    calls: "calls",
+});
+
+/// One reason's calls: `UnresolvedReasonGroup`.
+pub struct ReasonGroup {
+    reason: String,
+    calls: i64,
+    names: Vec<NameCount>,
+    more_names: i64,
+    sites: Vec<CallSite>,
+    more: i64,
+}
+
+to_js_in_order!(ReasonGroup {
+    reason: "reason",
+    calls: "calls",
+    names: "names",
+    more_names: "moreNames",
+    sites: "sites",
+    more: "more",
+});
+
+/// One called name's calls: `UnresolvedNameGroup`.
+pub struct NameGroup {
+    name: String,
+    calls: i64,
+    reasons: Vec<ReasonCount>,
+    sites: Vec<CallSite>,
+    more: i64,
+}
+
+to_js_in_order!(NameGroup {
+    name: "name",
+    calls: "calls",
+    reasons: "reasons",
+    sites: "sites",
+    more: "more",
+});
+
+/// What the listing answers: `UnresolvedCalls`, its keys in the order `{ by, groups, ...paging }` gives them.
+pub struct UnresolvedCalls {
+    by: String,
+    groups: Either<Vec<ReasonGroup>, Vec<NameGroup>>,
+    total_groups: i64,
+    total_calls: i64,
+    offset: f64,
+    limit: f64,
+    next_offset: Option<f64>,
+}
+
+to_js_in_order!(UnresolvedCalls {
+    by: "by",
+    groups: "groups",
+    total_groups: "totalGroups",
+    total_calls: "totalCalls",
+    offset: "offset",
+    limit: "limit",
+    next_offset: "nextOffset" present,
+});
+
+/// Why the listing was refused.
+pub enum UnresolvedError {
+    /// A reason no unresolved call can have, in the words of `UnknownReasonError`.
+    UnknownReason(String),
+    /// An area the graph lacks, in the words of `UnknownAreaError`.
+    UnknownArea(String),
+    Read(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for UnresolvedError {
+    fn from(error: rusqlite::Error) -> Self {
+        UnresolvedError::Read(error)
+    }
+}
+
+/// `CallRow`: a call, the reason it is listed under and its caller.
+struct CallRow {
+    reason: String,
+    name: String,
+    caller: String,
+    path: String,
+    line: Option<i64>,
+}
+
+fn count(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// The keys in first-seen order, each with its items: a `Map` filled by `get ?? []` and `push`.
+fn grouped_by<T>(items: Vec<T>, key: impl Fn(&T) -> String) -> Vec<(String, Vec<T>)> {
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut groups: Vec<(String, Vec<T>)> = Vec::new();
+    for item in items {
+        let k = key(&item);
+        match index.get(&k) {
+            Some(&i) => groups[i].1.push(item),
+            None => {
+                index.insert(k.clone(), groups.len());
+                groups.push((k, vec![item]));
+            }
+        }
+    }
+    groups
+}
+
+/// Most first, then by key as `localeCompare` orders it; the sort is stable, as JavaScript's is.
+fn most_first<T>(groups: &mut [(String, T)], size: impl Fn(&T) -> usize) {
+    groups.sort_by(|a, b| {
+        size(&b.1)
+            .cmp(&size(&a.1))
+            .then_with(|| locale_compare(&a.0, &b.0))
+    });
+}
+
+/// `ranked`: counts by key, most first, then by key.
+fn ranked<'a>(keys: impl Iterator<Item = &'a str>) -> Vec<(String, i64)> {
+    let mut counts: Vec<(String, usize)> = grouped_by(keys.collect(), |k| (*k).to_string())
+        .into_iter()
+        .map(|(k, items)| (k, items.len()))
+        .collect();
+    most_first(&mut counts, |n| *n);
+    counts.into_iter().map(|(k, n)| (k, count(n))).collect()
+}
+
+/// `sitesOf`: the first call sites and how many more.
+fn sites_of(rows: &[CallRow]) -> (Vec<CallSite>, i64) {
+    let sites = rows
+        .iter()
+        .take(CARD_LIST_MAX)
+        .map(|r| CallSite {
+            caller: r.caller.clone(),
+            path: r.path.clone(),
+            line: r.line,
+        })
+        .collect();
+    (sites, count(rows.len().saturating_sub(CARD_LIST_MAX)))
+}
+
+/// `unresolvedCalls(db, layer, options)`: the layer's unresolved calls grouped by reason or called
+/// name, the most calls first, then by key, and paged. An unknown reason is refused before an
+/// unknown area, as the TypeScript throws.
+pub fn unresolved_calls(
+    db: &Connection,
+    layer: &str,
+    options: &UnresolvedOptions,
+) -> std::result::Result<UnresolvedCalls, UnresolvedError> {
+    let by = options.by.clone().unwrap_or_else(|| BY_REASON.to_string());
+    if let Some(reason) = &options.reason
+        && reason != REASON_NOT_STATED
+        && !UNRESOLVED_REASONS.contains(&reason.as_str())
+    {
+        let mut reasons = UNRESOLVED_REASONS.to_vec();
+        reasons.push(REASON_NOT_STATED);
+        return Err(UnresolvedError::UnknownReason(format!(
+            "no reason {reason} for an unresolved call; the reasons are {}",
+            reasons.join(", ")
+        )));
+    }
+    let skip = options.skip_areas.as_deref().unwrap_or_default();
+    let in_area =
+        AreaFilter::new(db, layer, options.area.as_deref(), skip).map_err(|error| match error {
+            crate::areas::AreaFilterError::UnknownArea(message) => {
+                UnresolvedError::UnknownArea(message)
+            }
+            crate::areas::AreaFilterError::Read(error) => UnresolvedError::Read(error),
+        })?;
+    let limit = js_clamp(
+        options.limit.unwrap_or(UNRESOLVED_LIMIT_DEFAULT).trunc(),
+        1.0,
+        UNRESOLVED_LIMIT_MAX,
+    );
+    let offset = js_max(options.offset.unwrap_or(0.0).trunc(), 0.0);
+
+    let mut clauses = vec!["e.layer = ?", "e.call_state = 'unresolved'"];
+    let mut values: Vec<String> = vec![layer.to_string()];
+    match options.reason.as_deref() {
+        Some(REASON_NOT_STATED) => clauses.push("e.reason IS NULL"),
+        Some(reason) => {
+            clauses.push("e.reason = ?");
+            values.push(reason.to_string());
+        }
+        None => {}
+    }
+    if let Some(name) = options.name.as_deref().map(js_trim)
+        && !name.is_empty()
+    {
+        match name.rfind('.') {
+            // A dot neither first nor last: `receiver.member`, or the whole name.
+            Some(dot) if dot > 0 && dot + 1 < name.len() => {
+                clauses.push("(e.dst_name = ? OR (e.dst_name = ? AND e.hint = ?))");
+                values.extend([
+                    name.to_string(),
+                    name[dot + 1..].to_string(),
+                    name[..dot].to_string(),
+                ]);
+            }
+            _ => {
+                clauses.push("e.dst_name = ?");
+                values.push(name.to_string());
+            }
+        }
+    }
+    // A call in an unnamed function is listed under the named symbol that owns it.
+    let sql = format!(
+        "SELECT e.reason, e.dst_name, e.hint, s.qualified_name, s.path, e.line FROM edges e
+          JOIN symbols src ON src.id = e.src_id JOIN symbols s ON s.id = COALESCE(src.named_id, src.id)
+          WHERE {} ORDER BY s.path, e.line, e.pos",
+        clauses.join(" AND ")
+    );
+    let mut rows: Vec<CallRow> = Vec::new();
+    let mut statement = db.prepare(&sql)?;
+    let mut read = statement.query(params_from_iter(values))?;
+    while let Some(row) = read.next()? {
+        let path: String = row.get(4)?;
+        if in_area
+            .as_ref()
+            .is_some_and(|filter| !filter.keeps_path(&path))
+        {
+            continue;
+        }
+        let reason: Option<String> = row.get(0)?;
+        let dst_name: String = row.get(1)?;
+        let hint: Option<String> = row.get(2)?;
+        rows.push(CallRow {
+            reason: reason.unwrap_or_else(|| REASON_NOT_STATED.to_string()),
+            // `calledName`: `receiver.member` when its receiver is stored beside it.
+            name: match hint.filter(|h| !h.is_empty()) {
+                Some(hint) => format!("{hint}.{dst_name}"),
+                None => dst_name,
+            },
+            caller: row.get(3)?,
+            path,
+            line: row.get(5)?,
+        });
+    }
+
+    let total_calls = count(rows.len());
+    let by_reason = by == BY_REASON;
+    let mut order = grouped_by(rows, |row| {
+        if by_reason {
+            row.reason.clone()
+        } else {
+            row.name.clone()
+        }
+    });
+    most_first(&mut order, Vec::len);
+    let total_groups = count(order.len());
+    let (shown, _) = page(&order, offset, limit);
+    let next_offset = (offset + limit < order.len() as f64).then_some(offset + limit);
+    let groups = if by_reason {
+        Either::A(
+            shown
+                .iter()
+                .map(|(reason, calls)| {
+                    let names = ranked(calls.iter().map(|c| c.name.as_str()));
+                    let (sites, more) = sites_of(calls);
+                    ReasonGroup {
+                        reason: reason.clone(),
+                        calls: count(calls.len()),
+                        more_names: count(names.len().saturating_sub(TOP_NAMES_MAX)),
+                        names: names
+                            .into_iter()
+                            .take(TOP_NAMES_MAX)
+                            .map(|(name, calls)| NameCount { name, calls })
+                            .collect(),
+                        sites,
+                        more,
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        Either::B(
+            shown
+                .iter()
+                .map(|(name, calls)| {
+                    let (sites, more) = sites_of(calls);
+                    NameGroup {
+                        name: name.clone(),
+                        calls: count(calls.len()),
+                        reasons: ranked(calls.iter().map(|c| c.reason.as_str()))
+                            .into_iter()
+                            .map(|(reason, calls)| ReasonCount { reason, calls })
+                            .collect(),
+                        sites,
+                        more,
+                    }
+                })
+                .collect(),
+        )
+    };
+    Ok(UnresolvedCalls {
+        by,
+        groups,
+        total_groups,
+        total_calls,
+        offset,
+        limit,
+        next_offset,
+    })
+}
+
+/// The unresolved calls of `layer`, as `unresolvedCalls(db, layer, options)` answers them; an
+/// unknown reason and an unknown area are refused in the TypeScript's words.
+pub fn unresolved_calls_of(
+    graph: &crate::Graph,
+    layer: &str,
+    options: &UnresolvedOptions,
+) -> Result<UnresolvedCalls, crate::LookupError> {
+    graph.read(|db| {
+        unresolved_calls(db, layer, options).map_err(|error| match error {
+            UnresolvedError::UnknownReason(message) | UnresolvedError::UnknownArea(message) => {
+                crate::LookupError::invalid(message)
+            }
+            UnresolvedError::Read(error) => crate::LookupError::read(graph.file(), error),
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{grouped_by, ranked};
+
+    #[test]
+    fn groups_keep_first_seen_order() {
+        let groups = grouped_by(vec!["b", "a", "b"], |s| (*s).to_string());
+        assert_eq!(
+            groups,
+            vec![("b".into(), vec!["b", "b"]), ("a".into(), vec!["a"])]
+        );
+    }
+
+    #[test]
+    fn ranked_counts_most_first_then_by_locale() {
+        let keys = ["b", "B", "a", "b", "_x"];
+        assert_eq!(
+            ranked(keys.into_iter()),
+            vec![
+                ("b".to_string(), 2),
+                ("_x".to_string(), 1),
+                ("a".to_string(), 1),
+                ("B".to_string(), 1)
+            ]
+        );
+    }
+}

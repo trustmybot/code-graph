@@ -1,6 +1,6 @@
 # TypeScript, TSX and JavaScript
 
-The code graph's rules for the files GitHub Linguist's list and rules call TypeScript (`.ts`, `.mts`, `.cts`), TSX (`.tsx`) and JavaScript (`.js`, `.mjs`, `.cjs`, `.jsx` and Linguist's other JavaScript endings), trustmybot/tmb#154. One set of rules ([rules.ts](rules.ts)) serves all three grammars ([index.ts](index.ts)).
+The code graph's rules for the files GitHub Linguist's list and rules call TypeScript (`.ts`, `.mts`, `.cts`), TSX (`.tsx`) and JavaScript (`.js`, `.mjs`, `.cjs`, `.jsx` and Linguist's other JavaScript endings), trustmybot/tmb#154. One set of rules ([rules.ts](rules.ts)) serves all three grammars ([typescript/mod.rs](../../../rust/extract/src/typescript/mod.rs)).
 
 ## What counts as a function
 
@@ -22,7 +22,7 @@ A field whose value is a function, `onChange = () => {}`, is a method, not a fie
 
 ## A repair of one parser misreading
 
-tree-sitter-typescript 0.23 reads a `<` that starts a line as type arguments of the type on the line before. A generic call signature on its own line in an interface then breaks the parse to the end of the file, and every function after it is lost (trustmybot/tmb#247). [repair.ts](repair.ts) writes a `;` over the space before each such `<`, so every line and column stays where it was, and keeps the repaired tree only when it has fewer errors. It runs for TypeScript and TSX only. It goes when the parser is fixed upstream.
+tree-sitter-typescript 0.23 reads a `<` that starts a line as type arguments of the type on the line before. A generic call signature on its own line in an interface then breaks the parse to the end of the file, and every function after it is lost (trustmybot/tmb#247). [repair.rs](../../../rust/extract/src/typescript/repair.rs) writes a `;` over the space before each such `<`, so every line and column stays where it was, and keeps the repaired tree only when it has fewer errors. It runs for TypeScript and TSX only. It goes when the parser is fixed upstream.
 
 ## How a call's name is looked up
 
@@ -164,7 +164,7 @@ A string, a template string or a `+` join of them is handed to SQL's reader whol
 
 ## Its tests
 
-[functions.test.ts](../../../tests/unit/typescript/functions.test.ts) checks the rules on fixtures and on code-graph's own repo. [coverage.ts](coverage.ts) compares them against the TypeScript compiler, a second and independent parser: every function the compiler finds must be one node of the graph, and the graph must hold no other. [fields.test.ts](../../../tests/unit/typescript/fields.test.ts) checks the fields the same way, against the compiler's class property declarations and parameter properties.
+[functions.test.ts](../../../tests/unit/typescript/functions.test.ts) checks the rules on fixtures and on code-graph's own repo. [coverage.ts](../../../tests/unit/helpers/coverage.ts) compares them against the TypeScript compiler, a second and independent parser: every function the compiler finds must be one node of the graph, and the graph must hold no other. [fields.test.ts](../../../tests/unit/typescript/fields.test.ts) checks the fields the same way, against the compiler's class property declarations and parameter properties.
 
 [edges.test.ts](../../../tests/unit/typescript/edges.test.ts) checks the edges (trustmybot/tmb#242): every cross-file `calls` and `instantiates` edge the graph makes with resolution `exact` must name a declaration the TypeScript compiler gives for that name, by file and overlapping lines: the compiler's answer for the reference at the edge's position, where the name it resolves is written, for a call and for a use that is no call alike, such as a function passed as a value or a parent class (trustmybot/tmb#357). [typescript_edges.ts](../../../tests/benchmark/typescript_edges.ts) builds the graph as code-graph does and the compiler's program over the same commit. An edge the graph did not make is no failure; an edge the compiler cannot answer for is counted, not judged. An edge where the compiler names only a declaration outside the repo is wrong, since every edge of the graph is into the repo (trustmybot/tmb#287). The same test checks the call states: each function's resolved, external and unresolved calls add up to the calls and constructions the compiler finds written in it, and no call put external is one the compiler finds declared in it. A call in a class body outside its methods, such as a field's initial value, counts for the class. Both tests run on code-graph's own repo and on hono pinned ([tests/lib/pinned-repo.ts](../../../tests/lib/pinned-repo.ts)).
 

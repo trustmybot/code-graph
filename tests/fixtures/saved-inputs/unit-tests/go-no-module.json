@@ -1,0 +1,12 @@
+[
+ "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(boil(\"tea\"))\n\tcups := make([]string, 0)\n\tcups = append(cups, fmt.Sprintf(\"%d\", len(cups)))\n}\n",
+ "package main\n\nimport \"strings\"\n\nfunc boil(s string) string { return strings.ToUpper(s) + steam() }\n\nfunc steam() string { return string(rune(0x7e)) }\n",
+ "package main\n\nimport \"testing\"\n\nfunc TestBoil(t *testing.T) {\n\tif boil(\"a\") == \"\" {\n\t\tt.Fatal(\"empty\")\n\t}\n}\n",
+ "//go:build ignore\n\npackage main\n\nfunc spare() string { return steam() }\n",
+ "package main\n\nimport (\n\t\"strings\"\n\n\t\"example.test/faraway/far\"\n)\n\nfunc main() {\n\tfar.Away()\n\tprintln(strings.TrimSpace(\" x \"), near())\n}\n\nfunc near() int { return 1 }\n",
+ "package left\n\nfunc Hand() int { return len(finger()) }\n\nfunc finger() string { return \"\" }\n",
+ "package right\n\nfunc Foot() int { return 2 }\n",
+ "module example.test/pantry\n\ngo 1.22\n",
+ "package shelf\n\nimport \"strconv\"\n\nfunc Count() string { return strconv.Itoa(jars()) }\n\nfunc jars() int { return cap(make([]int, 3)) }\n",
+ "package shelf\n\nfunc probe() int { return jars() }\n"
+]

@@ -13,10 +13,55 @@
 // `filenames/` is named by its file name.
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
-import { moduleOfLanguages } from "../src/extract.ts";
-import { moduleReading } from "../src/languages/registry.ts";
-import { linguist, LINGUIST_RELEASE } from "../src/linguist/index.ts";
+import { nativeAddonPath } from "../src/native/index.ts";
+
+/** The Rust build's Linguist and its language modules (rust/core/src/file_choice.rs). */
+const addon = createRequire(import.meta.url)(nativeAddonPath()) as {
+  fileLanguages(files: [string, string | null][], gitattributes: [string, string][]): string;
+  languageModules(): string;
+};
+
+/** The release of Linguist code-graph carries, as scripts/linguist.ts recorded it. */
+const LINGUIST_RELEASE = JSON.parse(readFileSync(path.join(import.meta.dir, "../src/linguist/data/RELEASE.json"), "utf8")) as { repo: string; tag: string; commit: string };
+
+/** A language module by the fields that choose its files (rust/build/src/languages.rs, Module). */
+type Module = { name: string; linguist: string[]; endings: string[]; dialects?: string[] };
+const MODULES = JSON.parse(addon.languageModules()) as Module[];
+/** The ending a module reads no symbols from: python's `.pyi` stubs (rust/build/src/languages.rs, declarations_only, which the addon does not list). */
+const DECLARATIONS_ONLY: Record<string, string> = { python: ".pyi" };
+
+/** A file name's endings, longest first, lowercased (rust/linguist/src/table.rs, extensions_of). */
+function endingsOf(relPath: string): string[] {
+  const segments = (relPath.split(/[\\/]/).pop() ?? "").toLowerCase().split(".").slice(1);
+  return segments.map((_, at) => `.${segments.slice(at).join(".")}`);
+}
+
+/** The module that names a path's ending as its own, by its longest ending one names (ending_owner). */
+const endingOwner = (relPath: string): Module | undefined => endingsOf(relPath).map((e) => MODULES.find((m) => m.endings.includes(e))).find((m) => m !== undefined);
+
+/** The module that reads a file Linguist names `name`: its language's, or the one whose dialect it is when the file's ending is that module's (module_reading). */
+function moduleReading(relPath: string, name: string): Module | undefined {
+  const owner = endingOwner(relPath);
+  return MODULES.find((m) => m.linguist.includes(name)) ?? (owner?.dialects?.includes(name) ? owner : undefined);
+}
+
+/** The module that reads a file Linguist names `languages`, null too for one its module keeps with no symbols (module_of_languages). */
+function moduleOfLanguages(relPath: string, languages: readonly string[]): string | null {
+  let module: Module | undefined;
+  if (languages.length === 1) module = moduleReading(relPath, languages[0]!);
+  else {
+    const owner = endingOwner(relPath);
+    module = owner !== undefined && languages.some((name) => moduleReading(relPath, name)?.name === owner.name) ? owner : undefined;
+  }
+  if (module === undefined) return null;
+  const stub = DECLARATIONS_ONLY[module.name];
+  return stub !== undefined && relPath.endsWith(stub) ? null : module.name;
+}
+
+/** The languages Linguist's rules name a file, from its name and its text, with no `.gitattributes`. */
+const detect = (relPath: string, text: string): string[] => (JSON.parse(addon.fileLanguages([[relPath, text]], [])) as string[][])[0] ?? [];
 
 const [folder] = process.argv.slice(2);
 if (!folder) {
@@ -46,7 +91,6 @@ if (at !== LINGUIST_RELEASE.commit) {
 }
 
 // A language's folder is its fs_name when it has one, else its name.
-const list = linguist();
 const yaml = Bun.YAML.parse(readFileSync(path.join(import.meta.dir, "../src/linguist/data/languages.yml"), "utf8")) as Record<string, { fs_name?: string }>;
 const byFolder = new Map(Object.entries(yaml).map(([name, entry]) => [entry.fs_name ?? name, name]));
 
@@ -71,7 +115,7 @@ for (const languageFolder of readdirSync(samples).sort()) {
     // A sample under filenames/ stands for a file of that name; any other keeps its own name.
     const name = rel.startsWith(`filenames${path.sep}`) ? path.basename(file) : rel;
     const text = readFileSync(file, "utf8");
-    const found = list.detect(name, () => text).languages;
+    const found = detect(name, text);
     if (found.length !== 1) {
       none++;
       const module = found.length > 1 ? moduleOfLanguages(name, found) : null;
