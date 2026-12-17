@@ -267,7 +267,7 @@ The adapter maps ty's answers to the graph by two rules. Each has a unit test he
 - **A bare decorator `@obj` leads to the class's `__call__`.** Python applies `type(obj).__call__`. The adapter takes the first `__call__` in the method resolution order of obj's class.
 - **A decorated name keeps its own def.** When ty knows no type for the name, calling it runs the decorator's wrapper, which runs the def the name declares. ty answers with both the wrapper and the def. The adapter keeps the def whose name is the called name.
 
-Scored on 2026-12-17 on the 11 runtime keys, measured as in Step 5. ty is 1.5.0. The request count is the summed number of requests to ty over the 11 repos: 88,480 definition requests, 88,480 type-definition requests and 1,356 hovers.
+Scored on 2026-12-17 on the 11 runtime keys, measured as in Step 5. ty is 1.5.0. Requests is the number of requests sent to ty over the 11 repos, summed. Of them, 88,480 ask for a definition, as many ask for a type's definition, and the rest are hovers.
 
 | Setup | Pooled recall | Pooled must precision | Index time, summed | Peak memory | Requests |
 |---|---|---|---|---|---|
