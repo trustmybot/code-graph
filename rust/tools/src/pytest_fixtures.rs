@@ -53,6 +53,7 @@ use tree_sitter::{Node, Parser, Tree};
 
 use crate::contract::{ToolAnswer, ToolInput};
 use crate::pyrefly::{Report, answer_calls, method_node};
+use crate::python_values::{Binding, bindings_of, is_async};
 
 /// The last name of a decorator that makes a def a fixture.
 const FIXTURE: &str = "fixture";
@@ -838,6 +839,8 @@ fn values_of(body: Node<'_>) -> Option<Vec<(usize, usize)>> {
     for n in own_nodes(body) {
         let value = named(n).into_iter().next();
         match n.kind() {
+            // `yield from` gives the items of its value.
+            "yield" if n.child(1).is_some_and(|c| c.kind() == "from") => return None,
             "yield" => yielded.push(value?),
             "return_statement" => returned.extend(value),
             _ => {}
@@ -854,6 +857,23 @@ fn values_of(body: Node<'_>) -> Option<Vec<(usize, usize)>> {
             .map(|v| (v.start_byte(), v.end_byte()))
             .collect()
     })
+}
+
+/// Whether a def's own body yields, so that a call of it gives a generator.
+fn yields(body: Node<'_>) -> bool {
+    own_nodes(body).iter().any(|n| n.kind() == "yield")
+}
+
+/// Whether a def binds a name itself, as a parameter or in its body, by anything but an import.
+fn binds(p: &Parsed, def: Node<'_>, name: &str) -> bool {
+    let parameters = def.child_by_field_name("parameters").map(named);
+    let mut parameters = parameters.into_iter().flatten();
+    parameters.any(|x| parameter_name(p, x) == Some(name))
+        || def.child_by_field_name("body").is_some_and(|body| {
+            bindings_of(p, body)
+                .get(name)
+                .is_some_and(|b| b.iter().any(|b| !matches!(b, Binding::Import(_))))
+        })
 }
 
 /// The last name of an annotation's dotted base and its arguments' text, from its source text:
@@ -1748,7 +1768,15 @@ impl<'a> Fixtures<'a> {
         let p = self.parsed[id.file].as_ref().expect("parsed");
         let body = def.child_by_field_name("body")?;
         if let Some(annotation) = def.child_by_field_name("return_type") {
-            let text = p.src(annotation).to_string();
+            let mut text = p.src(annotation).to_string();
+            // pytest takes the item a generator fixture yields; any other def gives the iterator.
+            if self.is_fixture(id)
+                && yields(body)
+                && let Some((base, args)) = annotation_parts(&text)
+                && ITERATORS.contains(&base.rsplit('.').next().unwrap_or(&base))
+            {
+                text = args.first()?.clone();
+            }
             return self.annotated(id.file, Some(id.start), &text, depth);
         }
         let values = values_of(body)?;
@@ -1807,7 +1835,9 @@ impl<'a> Fixtures<'a> {
     ) -> Option<ClassRef> {
         let p = self.parsed[id.file].as_ref()?;
         let mut n = p.tree.root_node().descendant_for_byte_range(start, end)?;
+        let mut awaited = false;
         while n.kind() == "await" || n.kind() == "parenthesized_expression" {
+            awaited |= n.kind() == "await";
             n = named(n).into_iter().next()?;
         }
         match n.kind() {
@@ -1818,7 +1848,12 @@ impl<'a> Fixtures<'a> {
                     .child_by_field_name("object")
                     .zip(function.child_by_field_name("attribute"));
                 let on = on.map(|(o, m)| (o.start_byte(), o.end_byte(), p.src(m).to_string()));
-                let named_callee = self.resolve(id.file, Some(id.start), &callee, depth + 1);
+                let head = callee.split('.').next().unwrap_or(&callee);
+                let named_callee = if binds(p, self.def_of(id)?, head) {
+                    None
+                } else {
+                    self.resolve(id.file, Some(id.start), &callee, depth + 1)
+                };
                 if named_callee.is_none()
                     && let Some((s, e, method)) = on
                 {
@@ -1826,13 +1861,13 @@ impl<'a> Fixtures<'a> {
                     let class = self.value_type(scope, id, s, e, depth + 1)?;
                     let file = self.file_of(class.file.as_deref()?)?;
                     let def = self.method_def(file, &class.qual, &method)?;
-                    return self.type_at(scope, def, depth + 1);
+                    return self.call_type(scope, def, awaited, depth + 1);
                 }
                 match named_callee? {
                     Named::Class(c) => Some(c),
                     // A def of the repo: by its annotation, else by what it returns.
                     Named::Def(file, start) => {
-                        self.type_at(scope, FixtureId { file, start }, depth + 1)
+                        self.call_type(scope, FixtureId { file, start }, awaited, depth + 1)
                     }
                 }
             }
@@ -1849,35 +1884,41 @@ impl<'a> Fixtures<'a> {
                 let def = self.def_of(id)?;
                 let body = def.child_by_field_name("body")?;
                 let p = self.parsed[id.file].as_ref()?;
-                let assigned: Vec<Node> = own_nodes(body)
-                    .into_iter()
-                    .filter(|a| {
-                        a.kind() == "assignment"
-                            && a.child_by_field_name("left")
-                                .is_some_and(|l| l.kind() == "identifier" && p.src(l) == name)
-                    })
-                    .collect();
                 let is_param = def.child_by_field_name("parameters").is_some_and(|ps| {
                     named(ps)
                         .iter()
                         .any(|x| x.kind() == "identifier" && p.src(*x) == name)
                 });
-                match (assigned.len(), is_param) {
-                    (0, true) if self.is_fixture(id) => {
+                match (bindings_of(p, body).get(&name).map(Vec::as_slice), is_param) {
+                    (None, true) if self.is_fixture(id) => {
                         self.scoped = true;
                         let fixture = self.fixture_in(scope, &name, Some(id))?;
                         self.type_at(scope, fixture, depth + 1)
                     }
-                    (1, false) => {
-                        let right = assigned[0].child_by_field_name("right")?;
-                        let (s, e) = (right.start_byte(), right.end_byte());
-                        self.value_type(scope, id, s, e, depth + 1)
+                    (Some([Binding::Value(s, e)]), false) => {
+                        self.value_type(scope, id, *s, *e, depth + 1)
                     }
                     _ => None,
                 }
             }
             _ => None,
         }
+    }
+
+    /// The class of what a call of a def gives, awaited or not.
+    fn call_type(
+        &mut self,
+        scope: usize,
+        def: FixtureId,
+        awaited: bool,
+        depth: u32,
+    ) -> Option<ClassRef> {
+        let node = self.def_of(def)?;
+        let p = self.parsed[def.file].as_ref()?;
+        if yields(node.child_by_field_name("body")?) || is_async(p, node) != awaited {
+            return None;
+        }
+        self.type_at(scope, def, depth)
     }
 
     /// Whether a def is a fixture, decorated by a `fixture`.
@@ -1961,7 +2002,7 @@ impl<'a> Fixtures<'a> {
                         file,
                         start: def.start_byte(),
                     };
-                    return self.type_at(scope, id, depth + 1);
+                    return self.call_type(scope, id, false, depth + 1);
                 }
                 let Some(body) = def.child_by_field_name("body") else {
                     continue;
@@ -2015,11 +2056,6 @@ impl<'a> Fixtures<'a> {
         depth: u32,
     ) -> Option<ClassRef> {
         let (base, args) = annotation_parts(text)?;
-        let last = base.rsplit('.').next().unwrap_or(&base);
-        if ITERATORS.contains(&last) {
-            let first = args.first()?;
-            return self.annotated(file, scope, first, depth + 1);
-        }
         if !args.is_empty() {
             return None;
         }
@@ -2056,8 +2092,8 @@ impl<'a> Fixtures<'a> {
             let p = self.parsed[file].as_ref()?;
             imports_of(p, body, &mut imports);
         }
-        // A def or class written at the top of the file.
-        {
+        // A def or class written at the top of the file, unless the body imports the name.
+        if !imports.contains_key(head) {
             let p = self.parsed[file].as_ref()?;
             for stmt in named(p.tree.root_node()) {
                 let Some((def, _)) = definition(stmt) else {
@@ -2190,7 +2226,7 @@ impl<'a> Fixtures<'a> {
                 "identifier" if nested.contains(p.src(v)) => {
                     Some((p.rel.clone(), own_name.clone(), own_line))
                 }
-                "identifier" => {
+                "identifier" if !binds(p, def, p.src(v)) => {
                     names.push(p.src(v).to_string());
                     continue;
                 }
@@ -3011,6 +3047,87 @@ mod tests {
             ]),
             [Some("App".into())]
         );
+    }
+
+    /// The type of a fixture `it` of tests/test_a.py with this body, in a module with these defs.
+    fn type_with(defs: &str, body: &str) -> Option<String> {
+        let body = body.replace('\n', "\n    ");
+        let text = format!(
+            "import pytest\nfrom typing import Iterator\nfrom shop.app import App, Other\n{defs}\n@pytest.fixture\ndef it():\n    {body}\ndef test_x(it):\n    pass\n"
+        );
+        types(&[("tests/test_a.py", &text)], "tests/test_a.py", "it")[0].clone()
+    }
+
+    #[test]
+    fn a_name_bound_again_in_any_way_has_no_type() {
+        assert_eq!(type_with("", "x = App()\nreturn x"), Some("App".into()));
+        for again in [
+            "for x in [Other()]:\n    pass",
+            "with open('f') as x:\n    pass",
+            "try:\n    pass\nexcept ValueError as x:\n    pass",
+            "if (x := Other()):\n    pass",
+            "global x",
+            "def swap():\n    nonlocal x\n    x = Other()\nswap()",
+            "x, y = Other(), 1",
+            "x += 1",
+            "del x",
+            "import x",
+            "def x():\n    pass",
+        ] {
+            let body = format!("x = App()\n{again}\nreturn x");
+            assert_eq!(type_with("", &body), None, "{again}");
+        }
+    }
+
+    #[test]
+    fn a_called_name_the_fixture_binds_itself_is_not_the_modules() {
+        let make = "def make():\n    return App()\n";
+        assert_eq!(type_with(make, "return make()"), Some("App".into()));
+        assert_eq!(type_with(make, "make = other()\nreturn make()"), None);
+        assert_eq!(
+            type_with(make, "def make():\n    return Other()\nreturn make()"),
+            None
+        );
+        let local = "from shop.app import Other as App\nreturn App()";
+        assert_eq!(type_with("", local), Some("Other".into()));
+        // `app` is the fixture's value, not the fixture function beside it.
+        let rows = found(&[
+            ("shop/app.py", APP),
+            (
+                "tests/test_a.py",
+                "import pytest\nfrom shop.app import App\n@pytest.fixture\ndef app():\n    return App()\n@pytest.fixture\ndef called(app):\n    return app()\ndef test_x(called):\n    pass\n",
+            ),
+        ]);
+        assert_eq!(one(&rows, "tests/test_a.py", "called").1, None);
+    }
+
+    #[test]
+    fn a_call_of_a_generator_or_an_unawaited_coroutine_is_not_what_it_gives() {
+        let gen_def = "def gen():\n    yield App()\n";
+        assert_eq!(type_with(gen_def, "return gen()"), None);
+        assert_eq!(type_with(gen_def, "yield from gen()"), None);
+        let written = "def gen() -> Iterator[App]:\n    yield App()\n";
+        assert_eq!(type_with(written, "return gen()"), None);
+        let gives = "def gen() -> Iterator[App]:\n    return iter([App()])\n";
+        assert_eq!(type_with(gives, "return gen()"), None);
+        let method = "class Maker:\n    def gen(self):\n        yield App()\n";
+        assert_eq!(type_with(method, "return Maker().gen()"), None);
+        let coroutine = "async def make():\n    return App()\n";
+        assert_eq!(type_with(coroutine, "return make()"), None);
+        assert_eq!(
+            type_with(coroutine, "return await make()"),
+            Some("App".into())
+        );
+    }
+
+    #[test]
+    fn a_called_parameter_of_a_name_the_module_also_defines_is_not_that_def() {
+        let text = "import pytest\n@pytest.fixture\ndef make():\n    return 1\n@pytest.fixture\ndef it(make):\n    return make\ndef test_x(it):\n    it()\n";
+        let files = repo(&[("tests/test_a.py", text)]);
+        let mut f = Fixtures::new(&files, &no_read, None);
+        let requests = f.requests();
+        let it = requests.iter().find(|r| r.param == "it").expect("it");
+        assert_eq!(f.called_def(it), None);
     }
 
     /// The plugins a repo with these setup files at its root declares.

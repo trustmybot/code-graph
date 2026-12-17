@@ -74,7 +74,7 @@ type Env = Option<Rc<Frame>>;
 
 /// What one statement binds a name to, in a scope.
 #[derive(Clone)]
-enum Binding {
+pub(crate) enum Binding {
     /// A def, by the byte it starts at.
     Def(usize),
     /// `name = value`, by the value's bytes.
@@ -253,7 +253,7 @@ fn outermost_line(code: Node<'_>) -> Option<u32> {
     Some(def?.start_position().row as u32 + 1)
 }
 
-fn is_async(p: &Parsed, def: Node<'_>) -> bool {
+pub(crate) fn is_async(p: &Parsed, def: Node<'_>) -> bool {
     def.kind() == "function_definition" && p.src(def).starts_with("async")
 }
 
@@ -318,7 +318,7 @@ fn names_under(p: &Parsed, node: Node<'_>) -> Vec<String> {
 }
 
 /// What each name of a scope is bound to, by every statement that binds it.
-fn bindings_of(p: &Parsed, body: Node<'_>) -> HashMap<String, Vec<Binding>> {
+pub(crate) fn bindings_of(p: &Parsed, body: Node<'_>) -> HashMap<String, Vec<Binding>> {
     let mut out: HashMap<String, Vec<Binding>> = HashMap::new();
     let mut bind = |name: String, to: Binding| out.entry(name).or_default().push(to);
     for n in own_nodes(body) {
