@@ -966,9 +966,9 @@ const RUNTIME_REPOS: readonly PinnedRepo[] = [
   pinned("starlette", "https://github.com/Kludex/starlette.git", "8aa828ceaff764a2e57932fb42fdf105a47c4c83"),
 ];
 
-/** The floor of the gate, docs/RUST_MIGRATION.md "Step 5": Pyrefly checking unannotated defs, with the pytest fixture module and its second run's answers in the bodies it checks again, measured on 2026-12-13 and rounded down to 0.1% (76.64% recall, 96.84% must precision, a call followed through a decorator's wrapper counted right). */
-const RECALL_FLOOR = 0.766;
-const MUST_PRECISION_FLOOR = 0.968;
+/** The floor of the gate, docs/RUST_MIGRATION.md "Step 5", third part: measured on 2026-12-17 and rounded down to 0.1% (82.85% recall, 97.02% must precision, a call followed through a decorator's wrapper counted right). */
+const RECALL_FLOOR = 0.828;
+const MUST_PRECISION_FLOOR = 0.97;
 
 const PYTHON_FILES: ReadonlySet<SourceLanguage> = new Set(["python"]);
 

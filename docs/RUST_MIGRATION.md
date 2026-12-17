@@ -161,7 +161,62 @@ Scored on 2026-12-13 on the 11 runtime keys, measured as in the first part:
 | sanic | 4.2 s | 5.6 s | 5.5 s | 321 MB | 377 MB | 373 MB |
 | starlette | 1.6 s | 1.6 s | 1.6 s | 211 MB | 236 MB | 237 MB |
 
-The gates in `tests/unit/native/python-tools.test.ts` and `tests/unit/native/build-types.test.ts` now require 76.6% recall and 96.8% must precision. Recall is still short of the 82.5% this step ends at.
+These gates were raised to 76.6% recall and 96.8% must precision, then again by the third part below.
+
+#### Third part: the misses by cause, and the largest ones built
+
+Every runtime call still missed after the second part was classified in the four repos with the lowest recall or the most misses. A script read each call's line with Python's own parser: what is called, and where its receiver comes from. A cell gives the misses before this part and after it. A call with several possible causes counts once.
+
+| Cause | flask | starlette | datasette | sanic | All four |
+|---|---|---|---|---|---|
+| A callable held in a parameter, a variable, an attribute or a dict: `await self.app(scope, receive, send)` | 520 → 520 | 848 → 848 | 668 → 655 | 451 → 400 | 2,487 → 2,423 |
+| A decorator's wrapper, or another def a call returns: `@app.route("/")` | 757 → 21 | 1 → 1 | 1 → 1 | 576 → 142 | 1,335 → 165 |
+| A method on a variable or a call's result whose type is unknown: `db = ds.add_memory_database("a")`, then `db.execute(...)` | 23 → 23 | 1 → 1 | 1,155 → 487 | 129 → 88 | 1,308 → 599 |
+| A method on an untyped parameter of a test or a fixture | 8 → 7 | 3 → 3 | 344 → 308 | 131 → 82 | 486 → 400 |
+| A method on any other untyped parameter: `request.args.get("all")` | 3 → 3 | 1 → 1 | 423 → 420 | 34 → 34 | 461 → 458 |
+| A method on an attribute of `self`: `self.ds.setting(...)` | 0 → 0 | 2 → 2 | 321 → 296 | 19 → 15 | 342 → 313 |
+| A construction, or the `__init__` it runs | 1 → 1 | 327 → 7 | 0 → 0 | 1 → 1 | 329 → 9 |
+| An override in a subclass: the must edge goes to the base's method | 49 → 49 | 81 → 81 | 8 → 8 | 42 → 51 | 180 → 189 |
+| A value `parametrize` gives | 0 → 0 | 4 → 4 | 10 → 10 | 1 → 1 | 15 → 15 |
+| `getattr` with a computed name | 0 → 0 | 0 → 0 | 2 → 2 | 2 → 2 | 4 → 4 |
+| A plain name | 0 → 0 | 0 → 0 | 0 → 0 | 1 → 1 | 1 → 1 |
+| **All misses** | 1,361 → 624 | 1,268 → 948 | 2,932 → 2,187 | 1,387 → 817 | 6,948 → 4,576 |
+
+No miss comes from `super()`. The largest cause, a held callable, is mostly not provable: the value comes from callers, such as an ASGI `app`, or from a dict of views. So the decorator's wrapper and the unknown types were built first, then construction. `parametrize` was not built: its 15 misses are 0.04 points of pooled recall.
+
+What was built:
+
+- **A decorator's wrapper and a returned def** (`rust/tools/src/python_values.rs`). It follows a called name to the one def it is proven to hold. It reads through decorators, returned defs, `functools.wraps`, `functools.update_wrapper`, `typing.cast`, names bound once and class attributes. The call keeps its edge to the decorated def and gains a must edge to the named symbol around the def that runs. Two returns that differ, a name bound twice, a generator or a value from outside the repo prove nothing.
+- **Inferred return types.** With no settings file, Pyrefly infers no return type for an unannotated def. Both runs now also pass `--infer-return-types=checked`, beside `--check-unannotated-defs=true`.
+- **A parameter its def gives back.** The second run's overlay types, by one type variable, the parameter and the return of a def that returns that parameter every time and annotates neither. In datasette, `add_database(db)` is one. So the second run now also runs with no fixture to type, and every call the first run left unresolved takes its answer.
+- **Construction.** Where Pyrefly names only `object.__init__`, the call takes the first `__init__` written in the repo in the class's method resolution order. This is the case for an `__init__` that takes a `ParamSpec` or annotates its `self`.
+- **Fixture parameters in nested defs.** A fixture's parameter is now also typed in the defs, decorators and lambdas nested in the test, and by Pyrefly's own type of what the fixture yields.
+- **A repo with no Pyrefly settings file.** The second run answered nothing there, because Pyrefly could not tell the overlay's module names from the root. The scratch copy now gets an empty `pyproject.toml` at its root, which marks the root. The repo itself is not written to.
+
+Scored on 2026-12-17 on the 11 runtime keys, measured as in the first part. Each row adds to the row above it.
+
+| Setup | Pooled recall | Pooled must precision | Index time | Peak memory |
+|---|---|---|---|---|
+| Second part, scored on 2026-12-13 | 76.6% (31,329 of 40,877) | 96.8% | 33.1 s | 509 MB |
+| + inferred return types | 77.7% | 96.8% | 35.0 s | 486 MB |
+| + construction, the root marker and nested fixture uses | 79.0% (32,290) | 96.9% | 38.6 s | 494 MB |
+| + held defs and passed-through parameters | 82.9% (33,868) | 97.0% (41,033 of 42,292) | 40.1 s | 510 MB |
+
+| Repo | Recall, before | Recall, after | Must precision, before | Must precision, after | Index time, after | Peak memory, after |
+|---|---|---|---|---|---|---|
+| flask | 45.7% | 75.1% | 98.3% | 98.8% | 3.1 s | 227 MB |
+| datasette | 68.8% | 76.7% | 93.8% | 94.3% | 6.1 s | 510 MB |
+| requests | 81.2% | 81.2% | 99.8% | 99.8% | 2.8 s | 192 MB |
+| rich | 93.2% | 93.9% | 96.7% | 96.7% | 6.3 s | 371 MB |
+| httpx | 91.7% | 91.7% | 99.2% | 99.2% | 2.8 s | 202 MB |
+| attrs | 84.4% | 88.3% | 99.8% | 99.2% | 2.9 s | 202 MB |
+| click | 83.4% | 84.2% | 99.5% | 99.5% | 3.4 s | 258 MB |
+| marshmallow | 84.5% | 84.5% | 99.5% | 99.5% | 2.7 s | 220 MB |
+| pluggy | 85.7% | 86.0% | 100.0% | 100.0% | 2.2 s | 164 MB |
+| sanic | 76.4% | 86.1% | 99.1% | 99.2% | 5.9 s | 388 MB |
+| starlette | 64.2% | 73.2% | 88.5% | 90.2% | 2.0 s | 235 MB |
+
+The gates in `tests/unit/native/python-tools.test.ts` and `tests/unit/native/build-types.test.ts` now require 82.8% recall and 97.0% must precision, the measured values rounded down. Recall is above the 82.5% this step ends at.
 
 ## The workspace today
 
