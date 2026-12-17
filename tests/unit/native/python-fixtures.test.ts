@@ -273,3 +273,33 @@ describe("a fixture parameter in the defs nested in a test, and a fixture only P
     expect(got).toEqual(["route route@2", "run run@5", "run unresolved", "run run@5"]);
   });
 });
+
+/** Every call of these names in the repo's files, as `file:name` and what `pyrefly`'s answers give it: each node as `file:name@line`, or the answer's state. */
+function callsOf(repo: Record<string, string>, ...names: string[]): string[] {
+  ensureNativeAddon();
+  const input = toolInput(repo);
+  const addon = createRequire(import.meta.url)(nativeAddonPath()) as PyreflyAddon;
+  const out = JSON.parse(addon.pyreflyAnswer(JSON.stringify(input), pyrefly())) as { answers: ToolAnswer[] } | { unavailable: string };
+  if ("unavailable" in out) throw new Error(out.unavailable);
+  return input.calls.flatMap((c, i) => {
+    if (!names.includes(c.name)) return [];
+    const a = out.answers[i]!;
+    return [`${c.path}:${c.name} ${"nodes" in a ? a.nodes.map((n) => `${input.nodes[n]!.path}:${input.nodes[n]!.name}@${input.nodes[n]!.start}`).join(" ") : "state" in a ? a.state : "no call"}`];
+  });
+}
+
+describe("a setup.py with multi-byte text after its pytest11 entry points", () => {
+  test("the repo keeps its Pyrefly answers, the plugin's fixture among them", () => {
+    // 400 two-byte letters, at each offset one can start at.
+    for (const pad of ["", " "]) {
+      const repo = {
+        "setup.py": `from setuptools import setup\nsetup(entry_points={'pytest11': ['x = shop.plugin']},${pad} author='${"é".repeat(400)}')\n`,
+        "shop/__init__.py": "",
+        "shop/app.py": lines("class App:", "    def route(self):", "        return 1", "", "", "def run():", "    App().route()"),
+        "shop/plugin.py": lines("import pytest", "from shop.app import App", "", "", "@pytest.fixture", "def app():", "    return App()"),
+        "tests/test_a.py": lines("def test_x(app):", "    app.route()"),
+      };
+      expect(callsOf(repo, "route")).toEqual(["shop/app.py:route shop/app.py:route@2", "tests/test_a.py:route shop/app.py:route@2"]);
+    }
+  });
+});

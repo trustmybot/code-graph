@@ -6,8 +6,8 @@
 //!
 //! - **Files.** pytest's default discovery: test files `test_*.py` and `*_test.py` and every
 //!   `conftest.py`, with the files they take fixtures from: plugins the repo declares, by
-//!   `pytest_plugins` or a `pytest11` entry point in `pyproject.toml` or `setup.py`, and modules a
-//!   fixture is imported from. Each is parsed with the tree-sitter Python grammar, as the extractor
+//!   `pytest_plugins` or a `pytest11` entry point in `pyproject.toml`, `setup.py` or `setup.cfg`, and
+//!   modules a fixture is imported from. Each is parsed with the tree-sitter Python grammar, as the extractor
 //!   parses it.
 //! - **Fixtures.** A def decorated by a `fixture` (`@pytest.fixture`, `@pytest_asyncio.fixture`,
 //!   `@fixture(...)`), named by its `name=` argument, else its own name; a fixture function imported
@@ -58,6 +58,9 @@ const ITERATORS: [&str; 6] = [
 
 /// Modules whose names are no class a call can be resolved on.
 const NO_CLASS_MODULES: [&str; 4] = ["typing", "typing_extensions", "collections.abc", "builtins"];
+
+/// The entry point group pytest loads its plugins from.
+const PLUGIN_GROUP: &str = "pytest11";
 
 /// How deep a type is followed through imports, calls and fixtures.
 const MAX_DEPTH: u32 = 6;
@@ -717,7 +720,7 @@ impl<'a> Fixtures<'a> {
         out
     }
 
-    /// The modules the repo's `pyproject.toml` or `setup.py` declares as `pytest11` entry points.
+    /// The modules the repo's `pyproject.toml`, `setup.py` or `setup.cfg` declares as `pytest11` entry points.
     fn entry_point_plugins(&self) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(text) = (self.read)("pyproject.toml") {
@@ -734,14 +737,21 @@ impl<'a> Fixtures<'a> {
                 }
             }
         }
-        let setup = (self.read)("setup.py").or_else(|| (self.read)("setup.cfg"));
-        if let Some(text) = setup
-            && let Some(at) = text.find("pytest11")
-        {
-            let tail = &text[at..text.len().min(at + 400)];
+        // setuptools reads both files, so a setup.py is no reason to leave out setup.cfg.
+        for text in ["setup.py", "setup.cfg"].into_iter().filter_map(self.read) {
+            let Some(at) = text.find(PLUGIN_GROUP) else {
+                continue;
+            };
+            let end = (at + 400).min(text.len());
+            // A slice ends between two characters, never inside one.
+            let end = (at..=end).rev().find(|i| text.is_char_boundary(*i));
+            let tail = &text[at..end.unwrap_or(at)];
             let pattern = regex::Regex::new(r#"["']?\s*[\w.-]+\s*=\s*([\w.]+)(?::\w+)?\s*["']?"#)
                 .expect("a valid pattern");
-            for c in pattern.captures_iter(tail) {
+            // In setup.cfg the group is itself a key, `pytest11 =`, over its entries.
+            let entries = tail[PLUGIN_GROUP.len()..].trim_start();
+            let entries = entries.strip_prefix('=').unwrap_or(entries);
+            for c in pattern.captures_iter(entries) {
                 out.push(c[1].to_string());
             }
         }
@@ -2220,5 +2230,38 @@ mod tests {
             one(&rows, "tests/test_a.py", "client").1,
             Some("Client".into())
         );
+    }
+
+    /// The plugins a repo with these setup files at its root declares.
+    fn plugins(setup: &[(&str, &str)]) -> Vec<String> {
+        let read = |rel: &str| {
+            let found = setup.iter().find(|(f, _)| *f == rel);
+            found.map(|(_, t)| t.to_string())
+        };
+        Fixtures::new(&[], &read, None).entry_plugins
+    }
+
+    #[test]
+    fn a_setup_file_with_multi_byte_text_after_its_entry_points_is_read() {
+        // At each of the two offsets a two-byte letter can start at.
+        for pad in ["", " "] {
+            let setup = format!(
+                "setup(entry_points={{'pytest11': ['x = shop.app']}},{pad} author='{}')\n",
+                "é".repeat(400)
+            );
+            assert_eq!(plugins(&[("setup.py", &setup)]), ["shop.app"]);
+        }
+    }
+
+    #[test]
+    fn both_setup_files_entry_points_are_read() {
+        let found = plugins(&[
+            ("setup.py", "from setuptools import setup\nsetup()\n"),
+            (
+                "setup.cfg",
+                "[options.entry_points]\npytest11 =\n    shop = shop.plugin\n",
+            ),
+        ]);
+        assert_eq!(found, ["shop.plugin"]);
     }
 }
