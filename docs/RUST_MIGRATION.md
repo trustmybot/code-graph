@@ -236,6 +236,70 @@ Construction removed 465 contradicted must edges, all in datasette, whose must p
 
 The gates in `tests/unit/native/python-tools.test.ts` and `tests/unit/native/build-types.test.ts` now require 82.6% recall and 98.0% must precision, the measured values rounded down. Recall is above the 82.5% this step ends at.
 
+### Step 6: Python's modules on any type checker
+
+- **Moves to Rust:** the questions Python's modules ask of a type checker, as one trait, and ty as a second Python tool beside Pyrefly.
+- **Ends when:** ty + the modules and Pyrefly + the modules are scored on the 11 runtime keys, and one is chosen (issue "ty + our Python modules against Pyrefly + our Python modules").
+
+#### First part: one trait, and ty on its own
+
+**Python's modules on any type checker.** The modules ask every question through the trait `PythonTypes` (`rust/tools/src/python_types.rs`). These modules are the fixture module, the held-value module and construction. Pyrefly's report implements the trait. The questions are:
+
+- the module of a file, and whether a module is the repo's own;
+- the type of an expression's range;
+- the class a type names, where it is written, and the class written at a line;
+- a class's method resolution order and the classes below it;
+- the library classes and a library module's source;
+- the node of a class's method;
+- a second run's answers for some calls (`RunAgain`), on a copy of the repo with an overlay of files.
+
+A type is written as Pyrefly writes it: `module.Class[args]`, `type[...]`, `Module[name]`, and `Unknown` or `Any`. A tool that cannot answer a question answers None or an empty list, and the module then adds no edge. The refactor changes no answer. Pyrefly + the modules scores the same on each repo before and after it: 82.69% recall (33,801 of 40,877) and 98.05% must precision (39,920 of 40,714). The per-repo counts are identical.
+
+**Python on ty** (`rust/tools/src/ty.rs`). ty is chosen by `CODE_GRAPH_PYTHON_TOOL=ty`, as no setting chooses between two tools for one language. Pyrefly stays the default.
+
+- **Finding and installing ty.** ty is found by the find order. The user's own `ty` is used at 1.5.0 or later. Otherwise code-graph installs its pinned ty 1.5.0: the PyPI wheel for the machine, checked by its sha256, with the program from `ty-1.5.0.data/scripts/` written to `bin/`.
+- **Running ty.** One `ty server` runs over LSP on a scratch copy of the repo's `.py` files and settings files. Its settings are `return-type-inference = "always"` and the environment chosen for the repo, as Pyrefly's. At most 64 requests wait for an answer at a time.
+- **What ty is asked.** At each call, its definition and its type's definition. At each class's bases, the same, to rebuild the class's method resolution order by C3, which ty's LSP does not give. The hover, only where the type is a class of the repo that the definition is not, to tell a class object from an instance.
+- **The modules are off on ty.** The graph is ty's answers alone.
+
+The adapter maps ty's answers to the graph by two rules. Each has a unit test held to what Python runs (`tests/unit/native/ty-tool.test.ts`, and the tests in `ty.rs`):
+
+- **A bare decorator `@obj` leads to the class's `__call__`.** Python applies `type(obj).__call__`. The adapter takes the first `__call__` in the method resolution order of obj's class.
+- **A decorated name keeps its own def.** When ty knows no type for the name, calling it runs the decorator's wrapper, which runs the def the name declares. ty answers with both the wrapper and the def. The adapter keeps the def whose name is the called name.
+
+Scored on 2026-12-17 on the 11 runtime keys, measured as in Step 5. ty is 1.5.0. The request count is the summed number of requests to ty over the 11 repos: 88,480 definition requests, 88,480 type-definition requests and 1,356 hovers.
+
+| Setup | Pooled recall | Pooled must precision | Index time, summed | Peak memory | Requests |
+|---|---|---|---|---|---|
+| Pyrefly + the modules, before the trait | 82.69% (33,801 of 40,877) | 98.05% (39,920 of 40,714) | 40.2 s | 486 MB | none, a batch export |
+| Pyrefly + the modules, after the trait and ty | 82.69% (33,801) | 98.05% (39,920 of 40,714) | 52.9 s | 481 MB | none, a batch export |
+| ty alone | 72.15% (29,494) | 96.74% (36,864 of 38,107) | 33.3 s | 442 MB | 178,316 |
+
+The index times of the two Pyrefly rows differ only through load on the machine: their answers are identical.
+
+| Repo | Recall, Pyrefly + modules | Recall, ty alone | Must precision, Pyrefly + modules | Must precision, ty alone | Index time, ty alone | Peak memory, ty alone |
+|---|---|---|---|---|---|---|
+| flask | 75.1% | 38.0% | 98.8% | 98.2% | 1.1 s | 197 MB |
+| datasette | 76.7% | 61.0% | 99.9% | 93.1% | 8.2 s | 442 MB |
+| requests | 81.2% | 79.6% | 99.8% | 99.8% | 1.1 s | 179 MB |
+| rich | 93.9% | 93.4% | 96.4% | 96.6% | 6.4 s | 347 MB |
+| httpx | 91.7% | 90.5% | 99.2% | 99.4% | 1.4 s | 203 MB |
+| attrs | 88.3% | 87.3% | 99.2% | 99.3% | 1.7 s | 206 MB |
+| click | 84.2% | 75.0% | 99.5% | 99.3% | 2.3 s | 242 MB |
+| marshmallow | 82.8% | 84.8% | 99.4% | 99.6% | 1.5 s | 221 MB |
+| pluggy | 86.0% | 85.6% | 100.0% | 100.0% | 0.7 s | 167 MB |
+| sanic | 86.1% | 61.4% | 99.2% | 99.0% | 6.6 s | 339 MB |
+| starlette | 73.2% | 72.8% | 90.2% | 90.1% | 2.2 s | 236 MB |
+
+ty alone is 10.5 points of recall below Pyrefly + the modules. Most of the gap is in flask, sanic and datasette, where the modules resolve decorators' wrappers and fixtures. Its must precision is 1.3 points lower, mostly from datasette, where the construction module removes contradicted edges.
+
+**What the trait needs from ty in the second part.** ty's LSP answers some of the trait's questions poorly or not at all:
+
+- **The type of an expression's range.** ty answers a hover at one position, with a display name such as `Hook` or `def f() -> Unknown`. It gives neither a range's type nor Pyrefly's qualified `module.Class`.
+- **A class's method resolution order and the classes below it.** ty gives neither. The order must be rebuilt from each base's definition by C3, as the adapter does, and the classes below from that.
+- **Library classes and a library module's source.** ty gives no list of them. Its definitions point into typeshed and site-packages files, which the trait would have to read itself.
+- **A second run on an overlay.** ty has no batch run. A second run needs a fresh `ty server` on the overlaid copy, or `didChange` notifications to the running one.
+
 ## The workspace today
 
 The Cargo workspace in `rust/` holds these crates. `bun run build:native` builds the addon and the binary, and `bun run test:rust` runs the crates' own tests.
