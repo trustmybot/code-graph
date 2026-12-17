@@ -19,7 +19,7 @@
 //!   is not known is its own class's `m`, unless a class of the repo below it binds `m` again.
 //! - **The node.** A def nested in a function is no node of the graph: the edge goes to the named
 //!   symbol around it (docs/CODE_GRAPH.md, "Granularity").
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -32,8 +32,11 @@ use crate::pytest_fixtures::{
     parameter_name, shifted,
 };
 
-/// How many steps a value is followed through names, calls and returns.
+/// How deep a value is followed through names, calls and returns.
 const MAX_STEPS: u32 = 24;
+/// How many expressions are read for one call site, over every branch: a def that calls itself
+/// twice doubles the branches at each level, so the depth alone bounds nothing.
+const MAX_WORK: u32 = 2_000;
 
 /// The builtins that leave the function a call of the method runs as it was.
 const PASS_THROUGH: [&str; 2] = ["staticmethod", "classmethod"];
@@ -101,6 +104,8 @@ struct Values<'a> {
     scopes: RefCell<HashMap<ScopeId, Bindings>>,
     /// Each class's attributes that its methods assign on their first parameter.
     assigned: RefCell<HashMap<ScopeId, Rc<Vec<String>>>>,
+    /// The expressions read so far for the call site at hand.
+    work: Cell<u32>,
 }
 
 /// Adds to each call's answer the def the called name holds, where it is proven to hold one the
@@ -111,38 +116,7 @@ pub fn answer_values(
     second: Option<&Overlaid>,
     answers: &mut [ToolAnswer],
 ) {
-    let mut parser = Parser::new();
-    let _ = parser.set_language(&tree_sitter_python::LANGUAGE.into());
-    let by_rel: HashMap<&str, usize> = input
-        .files
-        .iter()
-        .enumerate()
-        .map(|(i, (rel, _))| (rel.as_str(), i))
-        .collect();
-    let parsed = input
-        .files
-        .iter()
-        .map(|(rel, text)| Parsed::new(&mut parser, rel, text))
-        .collect();
-    let mut answered = HashMap::new();
-    for (call, answer) in input.calls.iter().zip(answers.iter()) {
-        if let (Some(file), ToolAnswer::Resolved { nodes, .. }) =
-            (by_rel.get(call.path.as_str()), answer)
-            && let [node] = nodes[..]
-        {
-            answered.insert((*file, call.pos), node);
-        }
-    }
-    let values = Values {
-        input,
-        report,
-        second,
-        by_rel,
-        parsed,
-        answered,
-        scopes: RefCell::default(),
-        assigned: RefCell::default(),
-    };
+    let values = Values::new(input, report, second, answers);
     let mut nodes_of: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, n) in input.nodes.iter().enumerate() {
         nodes_of.entry(n.path.as_str()).or_default().push(i);
@@ -175,17 +149,7 @@ pub fn answer_values(
                 found.push(node);
             }
         };
-        if let Some(held) = values.value(file, callee, &None, 0) {
-            add(held);
-        }
-        // `@g(args)`: what the call gives is called with the def below it.
-        if let Some(application) = callee.parent()
-            && application.kind() == "call"
-            && application
-                .parent()
-                .is_some_and(|p| p.kind() == "decorator")
-            && let Some(held) = values.value(file, application, &None, 0)
-        {
+        for held in values.held_at(file, callee) {
             add(held);
         }
         if found.is_empty() {
@@ -468,7 +432,68 @@ fn arguments_of(call: Node<'_>) -> Arguments<'_> {
     (positional, by_name)
 }
 
-impl Values<'_> {
+impl<'a> Values<'a> {
+    fn new(
+        input: &'a ToolInput<'a>,
+        report: &'a Report,
+        second: Option<&'a Overlaid>,
+        answers: &[ToolAnswer],
+    ) -> Values<'a> {
+        let mut parser = Parser::new();
+        let _ = parser.set_language(&tree_sitter_python::LANGUAGE.into());
+        let by_rel: HashMap<&str, usize> = input
+            .files
+            .iter()
+            .enumerate()
+            .map(|(i, (rel, _))| (rel.as_str(), i))
+            .collect();
+        let parsed = input
+            .files
+            .iter()
+            .map(|(rel, text)| Parsed::new(&mut parser, rel, text))
+            .collect();
+        let mut answered = HashMap::new();
+        for (call, answer) in input.calls.iter().zip(answers.iter()) {
+            if let (Some(file), ToolAnswer::Resolved { nodes, .. }) =
+                (by_rel.get(call.path.as_str()), answer)
+                && let [node] = nodes[..]
+            {
+                answered.insert((*file, call.pos), node);
+            }
+        }
+        Values {
+            input,
+            report,
+            second,
+            by_rel,
+            parsed,
+            answered,
+            scopes: RefCell::default(),
+            assigned: RefCell::default(),
+            work: Cell::new(0),
+        }
+    }
+
+    /// The defs the call of a callee runs by what it holds: the callee's own value, and for
+    /// `@g(args)` what `g(args)` gives, which is called with the def below. None once the work for
+    /// the call site ran out, since what was not read could have changed the answer.
+    fn held_at(&self, file: usize, callee: Node<'_>) -> Vec<Callable> {
+        self.work.set(0);
+        let mut held: Vec<Callable> = self.value(file, callee, &None, 0).into_iter().collect();
+        if let Some(application) = callee.parent()
+            && application.kind() == "call"
+            && application
+                .parent()
+                .is_some_and(|p| p.kind() == "decorator")
+        {
+            held.extend(self.value(file, application, &None, 0));
+        }
+        if self.work.get() > MAX_WORK {
+            held.clear();
+        }
+        held
+    }
+
     fn p(&self, file: usize) -> Option<&Parsed> {
         self.parsed[file].as_ref()
     }
@@ -517,9 +542,10 @@ impl Values<'_> {
     /// The one def an expression's value is proven to be, with `env` the calls whose parameters it
     /// reads.
     fn value(&self, file: usize, expr: Node<'_>, env: &Env, steps: u32) -> Option<Callable> {
-        if steps > MAX_STEPS {
+        if steps > MAX_STEPS || self.work.get() > MAX_WORK {
             return None;
         }
+        self.work.set(self.work.get() + 1);
         let steps = steps + 1;
         match expr.kind() {
             "parenthesized_expression" => {
@@ -1094,5 +1120,70 @@ impl Values<'_> {
             }
         };
         module_file(&self.by_rel, &absolute_module(&p.rel, &module), &p.rel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{ToolCall, ToolNode};
+
+    /// For the call whose name starts at `needle` in one file: the lines of the defs it holds, and
+    /// how many expressions were read to find them.
+    fn held(text: &str, needle: &str) -> (Vec<usize>, u32) {
+        let at = text.find(needle).expect("the call is written");
+        let name: String = text[at..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        let no_read = |_: &str| None;
+        let input = ToolInput {
+            files: vec![("app.py".into(), text.into())],
+            configs: Vec::new(),
+            read: &no_read,
+            nodes: Vec::<ToolNode>::new(),
+            calls: Vec::<ToolCall>::new(),
+            fields: None,
+            accesses: None,
+        };
+        let report = Report::default();
+        let values = Values::new(&input, &report, None, &[]);
+        let callee = values.callee_at(0, at as u32, &name).expect("a callee");
+        let lines = values
+            .held_at(0, callee)
+            .iter()
+            .map(|h| text[..h.start].matches('\n').count() + 1)
+            .collect();
+        (lines, values.work.get())
+    }
+
+    #[test]
+    fn a_def_that_calls_itself_twice_is_read_a_bounded_number_of_times() {
+        for body in [
+            "comp(comp(f, None), comp(g, None))",
+            "comp(comp(f, None), comp(g, comp(f, g)))",
+        ] {
+            let text = format!(
+                "def a(x):\n    return x\ndef comp(f, g):\n    if g is None:\n        return f\n    return {body}\nfn = comp(a, a)\nfn(1)\n"
+            );
+            let (lines, work) = held(&text, "fn(1)");
+            assert!(work < 10_000, "{body}: {work}");
+            assert!(lines.is_empty(), "{body}: {lines:?}");
+        }
+    }
+
+    #[test]
+    fn each_call_site_has_the_whole_bound_to_itself() {
+        let text = "def a(x):\n    return x\ndef same(f):\n    return f\nfn = same(same(same(a)))\nfn(1)\n";
+        let (lines, work) = held(text, "fn(1)");
+        assert_eq!(lines, [1]);
+        assert!(work < 100, "{work}");
+    }
+
+    #[test]
+    fn a_decorator_that_may_fall_off_its_end_still_gives_the_def_it_returns() {
+        // The None it gives otherwise is no def: a call of it raises, and runs nothing else.
+        let text = "def deco(f):\n    def inner():\n        return f()\n    if f:\n        return inner\n@deco\ndef run():\n    pass\nrun()\n";
+        assert_eq!(held(text, "run()\n").0, [2]);
     }
 }
