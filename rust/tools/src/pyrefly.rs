@@ -46,11 +46,21 @@ pub const LOWEST_PYREFLY: &str = "1.5";
 pub const PYSA_FORMAT_VERSION: u64 = 1;
 
 /// The settings each `pyrefly check` run is given: Pyrefly skips the body of a def with no
-/// annotation unless told to check it, and most tests have none.
-pub const CHECK_SETTINGS: [&str; 1] = ["--check-unannotated-defs=true"];
+/// annotation unless told to check it, and most tests have none; and with no settings file it
+/// infers no return type, so a value an unannotated def returns would be `Unknown`.
+pub const CHECK_SETTINGS: [&str; 2] = [
+    "--check-unannotated-defs=true",
+    "--infer-return-types=checked",
+];
 
 /// The settings files Pyrefly reads beside the code, in the order it prefers them in one folder.
 pub const CONFIG_FILES: [&str; 2] = ["pyrefly.toml", "pyproject.toml"];
+
+/// The settings file that marks the root of a repo with none there, empty.
+const PROJECT_MARKER: &str = "pyproject.toml";
+
+/// The method a construction runs on the new object.
+const INIT: &str = "__init__";
 
 /// The rule a may edge to an override of a called method is made by.
 pub const OVERRIDE_RULE: &str = "override";
@@ -408,6 +418,69 @@ impl Report {
         Ok(report)
     }
 
+    /// The one class of the repo a type names, as `app.made.App`; its arguments, as `App[int]`,
+    /// are left out.
+    fn class_of_type(&self, ty: &str) -> Option<(u64, u64)> {
+        let (module, name) = ty.split('[').next()?.rsplit_once('.')?;
+        let mut found = self.classes.iter().filter(|(id, c)| {
+            c.name == name
+                && self
+                    .modules
+                    .get(&id.0)
+                    .and_then(|f| self.names.get(f))
+                    .is_some_and(|m| m == module)
+        });
+        match (found.next(), found.next()) {
+            (Some((id, _)), None) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// The class of the repo Pyrefly gives the expression at a place, in characters, of a file: its
+    /// file and its name.
+    pub(crate) fn class_at(
+        &self,
+        file: &str,
+        start: usize,
+        end: usize,
+    ) -> Option<(String, String)> {
+        let id = self.class_of_type(self.types.get(file)?.get(&(start, end))?)?;
+        Some((
+            self.modules.get(&id.0)?.clone(),
+            self.classes.get(&id)?.name.clone(),
+        ))
+    }
+
+    /// The `__init__` written in the repo that constructing the class runs, by its module and line:
+    /// the first in the class's method resolution order; None once the order leaves the repo or
+    /// meets one Pyrefly makes.
+    fn written_init(&self, class: (u64, u64)) -> Option<(u64, u32)> {
+        let order = std::iter::once(class).chain(
+            self.classes
+                .get(&class)?
+                .mro
+                .iter()
+                .copied()
+                .filter(|c| *c != class),
+        );
+        for c in order {
+            if !self.modules.contains_key(&c.0) {
+                return None;
+            }
+            let found: Vec<&Def> = self
+                .defs
+                .values()
+                .filter(|d| d.name == INIT && d.class == Some(c))
+                .collect();
+            if !found.is_empty() {
+                // The last def of the name is the one `@overload` stubs lead to.
+                let line = found.iter().map(|d| d.line).max()??;
+                return Some((c.0, line));
+            }
+        }
+        None
+    }
+
     fn read_definitions(&mut self, module: u64, defs: &Value) {
         let line_of =
             |v: &Value| -> Option<u32> { Some(range_of(v.get("name_location")?.as_str()?)?.0.0) };
@@ -741,7 +814,7 @@ pub fn answer_calls(
         out.sort();
         out
     };
-    let answer_site = |site: &Site| -> Option<ToolAnswer> {
+    let answer_site = |site: &Site, file: &str, name_end: usize| -> Option<ToolAnswer> {
         if site.targets.is_empty() {
             return None;
         }
@@ -771,6 +844,24 @@ pub fn answer_calls(
                 in_repo = true;
                 add(class_nodes(class), &mut must, &mut ambiguous);
             }
+        }
+        // Pyrefly names `object.__init__` for a class whose own `__init__` takes a `ParamSpec` or
+        // types its `self`; Python runs the first one in the class's method resolution order.
+        let constructed: Vec<&Target> = site.targets.iter().filter(|t| t.constructs).collect();
+        if constructed
+            .iter()
+            .all(|t| !report.modules.contains_key(&t.module))
+            && !constructed.is_empty()
+            && let Some(class) = constructed.iter().find_map(|t| t.receiver).or_else(|| {
+                let callee = report.types.get(file)?.get(&(site.start, name_end))?;
+                report.class_of_type(callee.strip_prefix("type[")?.strip_suffix(']')?)
+            })
+            && let Some((module, line)) = report.written_init(class)
+        {
+            in_repo = true;
+            add(class_nodes(class), &mut must, &mut ambiguous);
+            let file = &report.modules[&module];
+            add(innermost(file, INIT, line), &mut must, &mut ambiguous);
         }
         for t in &site.targets {
             if report.modules.contains_key(&t.module) && (!t.constructs || written(t)) {
@@ -840,7 +931,7 @@ pub fn answer_calls(
                     pick(name_end, SiteKind::Decorator).or_else(|| pick(name_end, SiteKind::Value))
                 }
             };
-            if let Some(answer) = site.and_then(answer_site) {
+            if let Some(answer) = site.and_then(|s| answer_site(s, file, name_end)) {
                 return answer;
             }
             let start = site.map_or(name_start, |s| s.start);
@@ -1026,8 +1117,15 @@ fn run_in(
     for (rel, text) in &python {
         write(rel, text)?;
     }
-    for (rel, text) in configs_of(files, read) {
-        write(&rel, &text)?;
+    let configs = configs_of(files, read);
+    for (rel, text) in &configs {
+        write(rel, text)?;
+    }
+    // Pyrefly takes a folder for the project's root by its settings file; with none it names
+    // `shop/app.py` the module `app`, which no import finds. An empty `pyproject.toml` marks the
+    // root and sets nothing.
+    if !configs.iter().any(|(rel, _)| !rel.contains('/')) {
+        write(PROJECT_MARKER, "")?;
     }
     // The environment chosen for the repo, as folders: Pyrefly in the scratch copy would otherwise
     // ask the first Python on the PATH, never the repo's own.

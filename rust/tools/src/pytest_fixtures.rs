@@ -181,6 +181,8 @@ pub struct Fixtures<'a> {
     files: &'a [(String, String)],
     by_rel: HashMap<&'a str, usize>,
     read: &'a dyn Fn(&str) -> Option<String>,
+    /// Pyrefly's first report on the files.
+    report: Option<&'a Report>,
     parsed: Vec<Option<Parsed>>,
     facts: Vec<Option<FileFacts>>,
     /// The plugin modules the repo declares by entry point.
@@ -490,10 +492,40 @@ fn own_nodes<'t>(body: Node<'t>) -> Vec<Node<'t>> {
     out
 }
 
-/// The uses of a parameter in a def's own body: the calls on it and of it.
+/// The nodes of a def's body where a name is the def's own parameter: all of it, but the body of a
+/// def or lambda nested in it that takes a parameter of that name.
+fn nodes_seeing<'t>(p: &Parsed, body: Node<'t>, param: &str) -> Vec<Node<'t>> {
+    let mut out = Vec::new();
+    let mut stack = vec![body];
+    while let Some(n) = stack.pop() {
+        out.push(n);
+        let hidden = matches!(n.kind(), "function_definition" | "lambda")
+            && n.child_by_field_name("parameters").is_some_and(|ps| {
+                named(ps)
+                    .into_iter()
+                    .any(|x| parameter_name(p, x) == Some(param))
+            });
+        let inner = n.child_by_field_name("body").filter(|_| hidden);
+        stack.extend(named(n).into_iter().filter(|c| Some(*c) != inner));
+    }
+    out
+}
+
+/// The name a parameter binds: `a`, `a=1`, `a: T`, `*a`, `**a`.
+fn parameter_name<'p>(p: &'p Parsed, param: Node<'_>) -> Option<&'p str> {
+    match param.kind() {
+        "identifier" => Some(p.src(param)),
+        "default_parameter" | "typed_default_parameter" => {
+            parameter_name(p, param.child_by_field_name("name")?)
+        }
+        _ => parameter_name(p, named(param).into_iter().next()?),
+    }
+}
+
+/// The uses of a parameter in a def's body, and in the defs nested there: the calls on it and of it.
 fn uses_of(p: &Parsed, body: Node<'_>, param: &str) -> Vec<Use> {
     let mut out = Vec::new();
-    for n in own_nodes(body) {
+    for n in nodes_seeing(p, body, param) {
         if n.kind() != "call" {
             continue;
         }
@@ -542,6 +574,32 @@ fn uses_of(p: &Parsed, body: Node<'_>, param: &str) -> Vec<Use> {
     }
     out.sort_by_key(|u| u.pos);
     out
+}
+
+/// The places, in bytes, of the values a def's body yields, else returns; None when it gives none,
+/// or yields nothing at one of them.
+fn values_of(body: Node<'_>) -> Option<Vec<(usize, usize)>> {
+    let mut yielded = Vec::new();
+    let mut returned = Vec::new();
+    for n in own_nodes(body) {
+        let value = named(n).into_iter().next();
+        match n.kind() {
+            "yield" => yielded.push(value?),
+            "return_statement" => returned.extend(value),
+            _ => {}
+        }
+    }
+    let values = if yielded.is_empty() {
+        returned
+    } else {
+        yielded
+    };
+    (!values.is_empty()).then(|| {
+        values
+            .iter()
+            .map(|v| (v.start_byte(), v.end_byte()))
+            .collect()
+    })
 }
 
 /// The last name of an annotation's dotted base and its arguments' text, from its source text:
@@ -595,7 +653,11 @@ enum Named {
 }
 
 impl<'a> Fixtures<'a> {
-    pub fn new(files: &'a [(String, String)], read: &'a dyn Fn(&str) -> Option<String>) -> Self {
+    pub fn new(
+        files: &'a [(String, String)],
+        read: &'a dyn Fn(&str) -> Option<String>,
+        report: Option<&'a Report>,
+    ) -> Self {
         let mut parser = Parser::new();
         let _ = parser.set_language(&tree_sitter_python::LANGUAGE.into());
         let by_rel = files
@@ -608,6 +670,7 @@ impl<'a> Fixtures<'a> {
             files,
             by_rel,
             read,
+            report,
             parsed: (0..files.len()).map(|_| None).collect(),
             facts: (0..files.len()).map(|_| None).collect(),
             entry_plugins: Vec::new(),
@@ -1062,39 +1125,48 @@ impl<'a> Fixtures<'a> {
             let text = p.src(annotation).to_string();
             return self.annotated(id.file, Some(id.start), &text, depth);
         }
-        let mut values: Vec<(usize, usize)> = Vec::new();
-        let mut yields = false;
-        let mut returns: Vec<(usize, usize)> = Vec::new();
-        for n in own_nodes(body) {
-            match n.kind() {
-                "yield" => {
-                    yields = true;
-                    let v = named(n).into_iter().next()?;
-                    values.push((v.start_byte(), v.end_byte()));
-                }
-                "return_statement" => {
-                    if let Some(v) = named(n).into_iter().next() {
-                        returns.push((v.start_byte(), v.end_byte()));
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !yields {
-            values = returns;
-        }
-        if values.is_empty() {
-            return None;
-        }
+        let values = values_of(body)?;
+        self.syntax_type(id, &values, depth)
+            .or_else(|| self.inferred_type(id.file, &values))
+    }
+
+    /// The one class of the values at these places of a def's body, as the syntax shows it.
+    fn syntax_type(
+        &mut self,
+        id: FixtureId,
+        values: &[(usize, usize)],
+        depth: u32,
+    ) -> Option<ClassRef> {
         let mut held: Option<ClassRef> = None;
         for (start, end) in values {
-            let t = self.value_type(id, start, end, depth)?;
+            let t = self.value_type(id, *start, *end, depth)?;
             if held.as_ref().is_some_and(|h| *h != t) {
                 return None;
             }
             held = Some(t);
         }
         held
+    }
+
+    /// The one class of the repo Pyrefly's first run gives the values at these places of a file.
+    fn inferred_type(&self, file: usize, values: &[(usize, usize)]) -> Option<ClassRef> {
+        let report = self.report?;
+        let (rel, text) = &self.files[file];
+        let at = |byte: usize| text[..byte].chars().count();
+        let mut held: Option<(String, String)> = None;
+        for (start, end) in values {
+            let t = report.class_at(rel, at(*start), at(*end))?;
+            if held.as_ref().is_some_and(|h| *h != t) {
+                return None;
+            }
+            held = Some(t);
+        }
+        let (file, qual) = held?;
+        Some(ClassRef {
+            file: Some(file),
+            module: String::new(),
+            qual,
+        })
     }
 
     /// The class of the value an expression of a fixture's body is.
@@ -1606,7 +1678,7 @@ pub fn answer_fixtures(
             .copied()
             .find(|i| input.calls[*i].name == u.name)
     };
-    let mut fixtures = Fixtures::new(&input.files, input.read);
+    let mut fixtures = Fixtures::new(&input.files, input.read, Some(report));
     let requests = fixtures.requests();
     // Per file, the typed requests the overlay annotates; per call, the use and the class.
     let mut typed: HashMap<String, Vec<(usize, ClassRef)>> = HashMap::new();
@@ -1780,7 +1852,7 @@ mod tests {
     /// Each request's parameter, with its fixture's def name and type's name.
     fn found(files: &[(&str, &str)]) -> Vec<(String, String, Option<String>, Option<String>)> {
         let files = repo(files);
-        let mut f = Fixtures::new(&files, &no_read);
+        let mut f = Fixtures::new(&files, &no_read, None);
         let requests = f.requests();
         requests
             .iter()
@@ -1975,7 +2047,7 @@ mod tests {
             "tests/test_a.py",
             "import pytest\ndef build():\n    pass\n@pytest.fixture\ndef maker():\n    return build\n@pytest.fixture\ndef lam():\n    return lambda: 1\ndef test_x(maker, lam):\n    maker()\n    lam()\n",
         )]);
-        let mut f = Fixtures::new(&files, &no_read);
+        let mut f = Fixtures::new(&files, &no_read, None);
         let requests = f.requests();
         let maker = requests.iter().find(|r| r.param == "maker").expect("maker");
         assert!(maker.uses[0].called);

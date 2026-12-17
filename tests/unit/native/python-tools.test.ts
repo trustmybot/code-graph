@@ -250,8 +250,78 @@ describe("Pyrefly answers each call shape", () => {
     writeFileSync(path.join(repoDir, "pyrefly.toml"), `site-package-path = [${JSON.stringify(site)}]\n`);
     const { packages } = JSON.parse(addon().pyreflyBuiltWith(repoDir, [site], pyrefly())) as { packages: string };
     const version = spawnSync(pyrefly(), ["--version"], { encoding: "utf8" }).stdout.trim();
-    expect(packages).toBe([`pyrefly: ${version}`, "check: --check-unannotated-defs=true", "config: pyrefly.toml", "environment: the one Pyrefly's settings name", `site-packages ${site}: extpkg-1.0.dist-info`].join("\n"));
+    expect(packages).toBe([`pyrefly: ${version}`, "check: --check-unannotated-defs=true --infer-return-types=checked", "config: pyrefly.toml", "environment: the one Pyrefly's settings name", `site-packages ${site}: extpkg-1.0.dist-info`].join("\n"));
     expect(addon().pyreflySupported(version)).toBe(true);
+  });
+});
+
+describe("a repo whose own settings ask for nothing", () => {
+  const REPO = {
+    "app/__init__.py": "",
+    "app/made.py": lines(
+      "from typing import Any, Callable, Generic, ParamSpec, TypeVar",
+      "",
+      'P = ParamSpec("P")',
+      'T = TypeVar("T", bound="App")',
+      "",
+      "",
+      "class App:",
+      "    def __init__(self: T, debug: bool = False) -> None:",
+      "        self.debug = debug",
+      "",
+      "    def run(self):",
+      "        return 1",
+      "",
+      "",
+      "class Task:",
+      "    def __init__(self, func: Callable[P, Any], *args: P.args, **kwargs: P.kwargs) -> None:",
+      "        self.func = func",
+      "",
+      "",
+      "class Named(Task):",
+      "    pass",
+      "",
+      "",
+      "class Bare(Exception):",
+      "    pass",
+    ),
+    "app/use.py": lines(
+      "from app.made import App, Bare, Named, Task",
+      "",
+      "",
+      "def build():",
+      "    app = App()",
+      "    return app",
+      "",
+      "",
+      "async def later():",
+      "    return App(True)",
+      "",
+      "",
+      "async def main():",
+      "    build().run()",
+      "    (await later()).run()",
+      "    Task(print, 1)",
+      "    Named(print, 1)",
+      "    Bare()",
+    ),
+  };
+  let result: Result;
+  beforeAll(() => {
+    result = answered(REPO);
+  });
+
+  test("a value an unannotated def returns has the type Pyrefly infers, awaited or not", () => {
+    expect(answersFor(result, "run").map((a) => read(result, a))).toEqual([{ nodes: ["app/made.py:run@11"] }, { nodes: ["app/made.py:run@11"] }]);
+  });
+
+  test("a construction whose __init__ types its self or takes a ParamSpec is the class and that __init__, its own or inherited", () => {
+    const init = "app/made.py:__init__";
+    expect(answersFor(result, "App").map((a) => read(result, a))).toEqual([{ nodes: ["app/made.py:App@7", `${init}@8`] }, { nodes: ["app/made.py:App@7", `${init}@8`] }]);
+    expect(read(result, answerFor(result, "Task"))).toEqual({ nodes: ["app/made.py:Task@15", `${init}@16`] });
+    expect(read(result, answerFor(result, "Named"))).toEqual({ nodes: ["app/made.py:Named@20", `${init}@16`] });
+    // Its __init__ is outside the repo.
+    expect(answerFor(result, "Bare")).toEqual({ state: "external" });
   });
 });
 

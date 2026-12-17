@@ -223,4 +223,53 @@ describe("the second run's answers in the bodies it checks again", () => {
     });
     expect(got).toEqual(["shop/app.py:get@2", "shop/app.py:get@2", "unresolved"]);
   });
+
+  test("a repo with no Pyrefly settings file gets its fixture answers from the second run", () => {
+    ensureNativeAddon();
+    const { "pyrefly.toml": _settings, ...repo } = HELD;
+    // `held.get` is answered only by Pyrefly's second run: the class-method fallback reads the parameter's own calls.
+    const input = toolInput(repo);
+    const addon = createRequire(import.meta.url)(nativeAddonPath()) as PyreflyAddon;
+    const out = JSON.parse(addon.pyreflyAnswer(JSON.stringify(input), pyrefly())) as { answers: ToolAnswer[] } | { unavailable: string };
+    if ("unavailable" in out) throw new Error(out.unavailable);
+    const got = input.calls.flatMap((c, i) => {
+      if (c.path !== "tests/test_held.py" || c.name !== "get") return [];
+      const a = out.answers[i]!;
+      return "nodes" in a ? [a.nodes.map((n) => `${input.nodes[n]!.path}:${input.nodes[n]!.name}@${input.nodes[n]!.start}`).join(" ")] : ["state" in a ? a.state : "no call"];
+    });
+    expect(got).toEqual(["shop/app.py:get@2", "shop/app.py:get@2", "unresolved"]);
+  });
+});
+
+describe("a fixture parameter in the defs nested in a test, and a fixture only Pyrefly types", () => {
+  const NESTED: Record<string, string> = {
+    "shop/__init__.py": "",
+    "shop/app.py": lines("class App:", "    def route(self, path):", "        return path", "", "    def run(self):", "        return 1", "", "", "class Maker:", "    def make(self):", "        apps = [App()]", "        return apps[0]"),
+    "tests/conftest.py": lines("import pytest", "from shop.app import Maker", "", "", "@pytest.fixture", "def plain():", "    for made in [Maker().make()]:", "        made.run()", "        return made"),
+    "tests/test_nested.py": lines(
+      "def test_nested(plain):",
+      '    @plain.route("/")',
+      "    def index():",
+      "        return plain.run()",
+      "",
+      "    def own(plain):",
+      "        return plain.run()",
+      "",
+      "    return lambda: plain.run()",
+    ),
+  };
+
+  test("a decorator, a nested def and a lambda see the test's parameter; a nested def's own parameter of that name does not", () => {
+    ensureNativeAddon();
+    const input = toolInput(NESTED);
+    const addon = createRequire(import.meta.url)(nativeAddonPath()) as PyreflyAddon;
+    const out = JSON.parse(addon.pyreflyAnswer(JSON.stringify(input), pyrefly())) as { answers: ToolAnswer[] } | { unavailable: string };
+    if ("unavailable" in out) throw new Error(out.unavailable);
+    const got = input.calls.flatMap((c, i) => {
+      if (c.path !== "tests/test_nested.py") return [];
+      const a = out.answers[i]!;
+      return [`${c.name} ${"nodes" in a ? a.nodes.map((n) => `${input.nodes[n]!.name}@${input.nodes[n]!.start}`).join(" ") : "state" in a ? a.state : "no call"}`];
+    });
+    expect(got).toEqual(["route route@2", "run run@5", "run unresolved", "run run@5"]);
+  });
 });
