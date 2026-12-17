@@ -303,3 +303,37 @@ describe("a setup.py with multi-byte text after its pytest11 entry points", () =
     }
   });
 });
+
+describe("a fixture pytest gives another value in some test gets no must edge to its class there", () => {
+  const APP: Record<string, string> = {
+    "shop/__init__.py": "",
+    "shop/app.py": lines("class App:", "    def route(self):", "        return 1", "", "", "class Other:", "    def route(self):", "        return 2"),
+    "tests/conftest.py": lines("import pytest", "from shop.app import App", "", "", "@pytest.fixture", "def app():", "    return App()", "", "", "@pytest.fixture", "def client(app):", "    app.route()", "    return app"),
+  };
+  const APP_ROUTE = "shop/app.py:route@2";
+  const OTHER_ROUTE = "shop/app.py:route@7";
+
+  test("a fixture's own parameter is the requesting test's: a module that overrides it, and one that does not", () => {
+    const repo = {
+      ...APP,
+      "tests/test_a.py": lines("import pytest", "from shop.app import Other", "", "", "@pytest.fixture", "def app():", "    return Other()", "", "", "def test_x(client):", "    client.route()"),
+      "tests/test_b.py": lines("def test_y(client):", "    client.route()"),
+    };
+    // The call in `client` runs App.route for one test and Other.route for the next, so it is no must edge to either.
+    expect(callsOf(repo, "route")).toEqual(["tests/conftest.py:route unresolved", `tests/test_a.py:route ${OTHER_ROUTE}`, `tests/test_b.py:route ${APP_ROUTE}`]);
+  });
+
+  const MARK = "pytest.mark.parametrize('app', [Other()])";
+  const HEAD = ["import pytest", "from shop.app import Other", "", ""];
+  for (const [name, text] of [
+    ["a class's parametrize", lines(...HEAD, `@${MARK}`, "class TestX:", "    def test_x(self, app):", "        app.route()")],
+    ["a module's pytestmark", lines(...HEAD, `pytestmark = ${MARK}`, "", "", "def test_x(app):", "    app.route()")],
+    ["a module's pytestmark list", lines(...HEAD, `pytestmark = [pytest.mark.slow, ${MARK}]`, "", "", "def test_x(app):", "    app.route()")],
+    ["a base class's parametrize", lines(...HEAD, `@${MARK}`, "class Base:", "    pass", "", "", "class TestX(Base):", "    def test_x(self, app):", "        app.route()")],
+    ["pytest_generate_tests", lines(...HEAD, "def pytest_generate_tests(metafunc):", "    metafunc.parametrize('app', [Other()])", "", "", "def test_x(app):", "    app.route()")],
+  ] as const) {
+    test(`${name} gives the parameter its value`, () => {
+      expect(callsOf({ ...APP, "tests/test_a.py": text }, "route")).toContain("tests/test_a.py:route unresolved");
+    });
+  }
+});
