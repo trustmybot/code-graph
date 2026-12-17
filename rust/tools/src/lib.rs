@@ -19,6 +19,7 @@ pub mod lsp;
 pub mod pyrefly;
 pub mod pytest_fixtures;
 pub mod python_env;
+pub mod python_init;
 pub mod python_values;
 pub mod report;
 pub mod rust;

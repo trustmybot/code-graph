@@ -89,7 +89,7 @@ So only one SQLite library ever touches graph.db in a process: the one the addon
 
 #### First part: the pytest fixture module
 
-`rust/tools/src/pytest_fixtures.rs` rebuilds the deleted TypeScript fixture module on Pyrefly's answers. It parses the test files, `conftest.py` files and declared plugins with the tree-sitter Python grammar. For each parameter of a test function or a fixture, it finds the fixture in pytest's lookup order: the class, the module, the `conftest.py` files up the folders, then the plugins (`pytest_plugins` and `pytest11` entry points). It types the fixture by its return annotation, or else by the one class it returns or yields. It then answers the calls on that parameter that Pyrefly left unresolved. The first source is a second Pyrefly run on an overlay that annotates each typed parameter in place. Calls `p.m(...)` still unresolved after that go to the class's method `m` in the graph. A called fixture `p(...)` resolves to the def the fixture returns, or to the fixture function itself for a lambda, as the deleted module's called-fixture rule did. Every fixture edge is a must edge: values of two classes leave the fixture untyped, so a typed fixture's class is certain.
+`rust/tools/src/pytest_fixtures.rs` rebuilds the deleted TypeScript fixture module on Pyrefly's answers. It parses the test files, `conftest.py` files and declared plugins with the tree-sitter Python grammar. For each parameter of a test function or a fixture, it finds the fixture in pytest's lookup order: the class, the module, the `conftest.py` files up the folders, then the plugins (`pytest_plugins` and `pytest11` entry points). It types the fixture by its return annotation, or else by the one class it returns or yields. It then answers the calls on that parameter that Pyrefly left unresolved. The first source is a second Pyrefly run on an overlay that annotates each typed parameter in place. Calls `p.m(...)` still unresolved after that go to the class's method `m` in the graph. A called fixture `p(...)` resolves to the def the fixture returns, or to the fixture function itself for a lambda, as the deleted module's called-fixture rule did. Every fixture edge is a must edge. A fixture is typed only when its body gives one class and every test that reaches the fixture gets that class. pytest looks up a fixture's own parameters from the requesting test. So an override nearer to some test, or a value a `parametrize` mark or a `pytest_generate_tests` hook gives there, leaves the fixture untyped when the class differs. Marks are read from the def, its classes, their base classes and the module. The class rests on what the code writes: a return annotation that is wrong, or a fixture a plugin outside the repo overrides, is not seen.
 
 Scored on 2026-12-13 on the 11 runtime keys, each repo built on its own (`withGraph` in tests/benchmark/graph.ts, type-based), with Pyrefly 1.5.3. Index time is the build's wall time. Peak memory is the benchmark process's peak resident memory, which includes Pyrefly's runs.
 
@@ -189,7 +189,7 @@ What was built:
 - **A decorator's wrapper and a returned def** (`rust/tools/src/python_values.rs`). It follows a called name to the one def it is proven to hold. It reads through decorators, returned defs, `functools.wraps`, `functools.update_wrapper`, `typing.cast`, names bound once and class attributes. The call keeps its edge to the decorated def and gains a must edge to the named symbol around the def that runs. Two returns that differ, a name bound twice, a generator or a value from outside the repo prove nothing.
 - **Inferred return types.** With no settings file, Pyrefly infers no return type for an unannotated def. Both runs now also pass `--infer-return-types=checked`, beside `--check-unannotated-defs=true`.
 - **A parameter its def gives back.** The second run's overlay types, by one type variable, the parameter and the return of a def that returns that parameter every time and annotates neither. In datasette, `add_database(db)` is one. So the second run now also runs with no fixture to type, and every call the first run left unresolved takes its answer.
-- **Construction.** Where Pyrefly names only `object.__init__`, the call takes the first `__init__` written in the repo in the class's method resolution order. This is the case for an `__init__` that takes a `ParamSpec` or annotates its `self`.
+- **Construction.** Where Pyrefly names only `object.__init__`, the call takes the first `__init__` written in the repo in the class's method resolution order. This is the case for an `__init__` that takes a `ParamSpec` or annotates its `self`. The fixes below say when a construction takes no `__init__`.
 - **Fixture parameters in nested defs.** A fixture's parameter is now also typed in the defs, decorators and lambdas nested in the test, and by Pyrefly's own type of what the fixture yields.
 - **A repo with no Pyrefly settings file.** The second run answered nothing there, because Pyrefly could not tell the overlay's module names from the root. The scratch copy now gets an empty `pyproject.toml` at its root, which marks the root. The repo itself is not written to.
 
@@ -216,7 +216,25 @@ Scored on 2026-12-17 on the 11 runtime keys, measured as in the first part. Each
 | sanic | 76.4% | 86.1% | 99.1% | 99.2% | 5.9 s | 388 MB |
 | starlette | 64.2% | 73.2% | 88.5% | 90.2% | 2.0 s | 235 MB |
 
-The gates in `tests/unit/native/python-tools.test.ts` and `tests/unit/native/build-types.test.ts` now require 82.8% recall and 97.0% must precision, the measured values rounded down. Recall is above the 82.5% this step ends at.
+These gates were raised to 82.8% recall and 97.0% must precision, then changed by the fixes below.
+
+**Wrong edges removed.** A review of this part found must edges that the runtime contradicts or may contradict. These are fixed:
+
+- **Fixtures.** A fixture's own parameters are looked up from the requesting test. Marks on a class, a base class or a module, and `pytest_generate_tests` hooks, count as values of their own. A name bound twice in any way, a call of a generator, or a name the fixture binds itself gives no class. A `setup.py` with multi-byte text no longer makes Pyrefly's answers fail, and `setup.cfg`'s entry points are read beside it.
+- **Construction** (`rust/tools/src/python_init.rs`). A construction keeps its edge to the class alone when the class is decorated, has a metaclass or a `__new__`, or has its `__init__` bound again anywhere in the repo. These are edge cases 1, 2 and 5 of the construction rule in [CODE_GRAPH.md](CODE_GRAPH.md).
+- **Time.** Following one call's value reads at most 2,000 expressions, where the most any call of the 11 repos needs is 52. A call that needs more stays as Pyrefly answered it.
+
+Scored again on 2026-12-17. The old rule is the scorer's rule before the second part. It counts a call followed through a decorator's wrapper as contradicted.
+
+| Setup | Pooled recall | Pooled must precision | Must precision, old rule | Index time | Peak memory |
+|---|---|---|---|---|---|
+| Before the fixes | 82.85% (33,868 of 40,877) | 97.02% (41,033 of 42,292) | 96.41% (40,774) | 37.8 s | 512 MB |
+| + fixture and time fixes | 82.85% (33,868) | 97.02% (41,033 of 42,292) | 96.41% (40,774) | 38.1 s | 512 MB |
+| + construction | 82.69% (33,801) | 98.05% (39,920 of 40,714) | 97.41% (39,661) | 37.0 s | 485 MB |
+
+Construction removed 465 contradicted must edges, all in datasette, whose must precision rose from 94.3% to 99.9%. It cost 67 runtime edges: 66 in marshmallow, whose recall fell from 84.5% to 82.8%, and 1 in sanic. All 67 come from one clause of edge case 2, a class that names a metaclass other than `type`. With the clause limited to metaclasses that have a `__call__` of their own, recall is 82.85% and must precision 98.08%.
+
+The gates in `tests/unit/native/python-tools.test.ts` and `tests/unit/native/build-types.test.ts` now require 82.6% recall and 98.0% must precision, the measured values rounded down. Recall is above the 82.5% this step ends at.
 
 ## The workspace today
 

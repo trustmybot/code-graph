@@ -53,6 +53,7 @@ use tree_sitter::{Node, Parser, Tree};
 
 use crate::contract::{ToolAnswer, ToolInput};
 use crate::pyrefly::{Report, answer_calls, method_node};
+use crate::python_init::Constructions;
 use crate::python_values::{Binding, bindings_of, is_async};
 
 /// The last name of a decorator that makes a def a fixture.
@@ -324,7 +325,7 @@ pub(crate) fn dotted(p: &Parsed, node: Node<'_>) -> Option<String> {
 }
 
 /// The text of a string literal with no interpolation, unquoted.
-fn string_value(p: &Parsed, node: Node<'_>) -> Option<String> {
+pub(crate) fn string_value(p: &Parsed, node: Node<'_>) -> Option<String> {
     if node.kind() != "string" {
         return None;
     }
@@ -2406,6 +2407,7 @@ pub fn shifted(pos: u32, shifts: &[(u32, u32)]) -> u32 {
 pub fn answer_fixtures(
     input: &ToolInput,
     report: &Report,
+    constructions: &Constructions,
     again: RunAgain,
     answers: &mut [ToolAnswer],
 ) -> Option<Overlaid> {
@@ -2549,7 +2551,7 @@ pub fn answer_fixtures(
                 c
             })
             .collect();
-        let again_answers = answer_calls(&input.nodes, &calls, &files, second);
+        let again_answers = answer_calls(&input.nodes, &calls, &files, second, constructions);
         for (i, a) in wanted.iter().zip(again_answers) {
             if matches!(a, ToolAnswer::Resolved { .. } | ToolAnswer::External { .. }) {
                 answers[*i] = a;

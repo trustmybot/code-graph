@@ -325,6 +325,216 @@ describe("a repo whose own settings ask for nothing", () => {
   });
 });
 
+/** The three ways Pyrefly answers a construction: an ordinary `__init__`, one that takes a ParamSpec and one that types its self; each with a call of it. */
+const INITS = {
+  Ordinary: { init: "    def __init__(self, n: int) -> None:", args: "1" },
+  Spec: { init: "    def __init__(self, func: Callable[P, Any], *args: P.args, **kwargs: P.kwargs) -> None:", args: "print" },
+  Typed: { init: "    def __init__(self: T, n: int = 0) -> None:", args: "1" },
+} as const;
+type InitKind = keyof typeof INITS;
+const INIT_KINDS = Object.keys(INITS) as InitKind[];
+
+/** A class of each kind for each way its `__init__` may not be the one a construction runs, named as `<kind><way>`. */
+function initClasses(kind: InitKind): string[] {
+  const init = [INITS[kind].init, "        self.held = 1", "", ""];
+  const cls = (name: string, head = "", above: string[] = []): string[] => [...above, `class ${kind}${name}${head}:`, ...init];
+  const below = (name: string, base: string): string[] => [`class ${kind}${name}(${kind}${base}):`, "    pass", "", ""];
+  return [
+    ...cls("Plain"),
+    ...below("PlainSub", "Plain"),
+    ...cls("Meta", "(metaclass=Caching)"),
+    ...below("MetaSub", "Meta"),
+    ...cls("MetaOwn", `(${kind}Meta)`),
+    ...cls("Abstract", "(Shape)"),
+    ...cls("New"),
+    "    def __new__(cls, *args: Any, **kwargs: Any) -> Any:",
+    "        return object.__new__(cls)",
+    "",
+    "",
+    ...cls("Decorated", "", ["@swapped"]),
+    ...below("DecoratedSub", "Decorated"),
+    ...cls("DecoratedOwn", `(${kind}Decorated)`),
+    ...["Assigned", "Set", "Patched", "Dotted", "Deleted", "Looped"].flatMap((n) => cls(n)),
+    ...below("AssignedSub", "Assigned"),
+    ...cls("AssignedOwn", `(${kind}Assigned)`),
+    ...cls("Below"),
+    "    @classmethod",
+    "    def patch(cls) -> None:",
+    "        cls.__init__ = fake",
+    "",
+    "",
+    ...cls("BelowOwn", `(${kind}Below)`),
+  ];
+}
+
+const REBOUND_INIT_CLASSES = lines(
+  "import abc",
+  "import enum",
+  "from typing import Any, Callable, ParamSpec, TypeVar",
+  "",
+  'P = ParamSpec("P")',
+  'T = TypeVar("T")',
+  "",
+  "",
+  "def fake(self: Any, *args: Any, **kwargs: Any) -> None:",
+  "    pass",
+  "",
+  "",
+  "def swapped(cls: T) -> T:",
+  "    return cls",
+  "",
+  "",
+  "class Caching(type):",
+  "    def __call__(cls, *args: Any, **kwargs: Any) -> Any:",
+  "        return None",
+  "",
+  "",
+  "class Shape(metaclass=abc.ABCMeta):",
+  "    pass",
+  "",
+  "",
+  "class Color(enum.Enum):",
+  "    RED = 1",
+  "",
+  "    def __init__(self, n: int) -> None:",
+  "        self.n = n",
+  "",
+  "",
+  ...INIT_KINDS.flatMap(initClasses),
+);
+
+/** The calls of every class of a module whose constructions are read, and what rebinds some of them, from a test file. */
+const REBINDINGS = lines(
+  "from typing import Any",
+  "from shop import app",
+  "from shop import app as shop_app",
+  "",
+  "",
+  "def fake(self: Any, *args: Any, **kwargs: Any) -> None:",
+  "    pass",
+  "",
+  "",
+  ...INIT_KINDS.flatMap((kind) => [
+    `app.${kind}Assigned.__init__ = fake`,
+    `setattr(app.${kind}Set, "__init__", fake)`,
+    `del shop_app.${kind}Deleted.__init__`,
+    `for app.${kind}Looped.__init__ in [fake]:`,
+    "    pass",
+    "",
+    "",
+    `def test_${kind.toLowerCase()}(monkeypatch: Any) -> None:`,
+    `    monkeypatch.setattr(app.${kind}Patched, "__init__", fake)`,
+    `    monkeypatch.setattr("shop.app.${kind}Dotted.__init__", fake)`,
+    "",
+    "",
+  ]),
+);
+
+describe("a construction whose __init__ may not be the written one keeps its edge to the class alone", () => {
+  const WAYS = [...REBOUND_INIT_CLASSES.matchAll(/^class (Ordinary|Spec|Typed)(\w+)/gm)].map((m) => [m[1] as InitKind, m[2]!] as const);
+  const calls = [...WAYS.map(([kind, way]) => `${kind}${way}(${INITS[kind].args})`), "Color(1)"];
+  /** The answer of the one construction of a class in shop/use.py. */
+  const built = (result: Result, name: string): unknown => reached(result, name, `# ${name}`, "shop/use.py");
+  const repo = (more: Record<string, string> = {}): Record<string, string> => ({
+    "shop/__init__.py": "",
+    "shop/app.py": REBOUND_INIT_CLASSES,
+    "shop/use.py": lines("from shop.app import *", "", "", "def use() -> None:", ...calls.map((c) => `    ${c}  # ${c.slice(0, c.indexOf("("))}`)),
+    ...more,
+  });
+  const init = "shop/app.py:__init__";
+  let result: Result;
+  beforeAll(() => {
+    result = answered(repo({ "tests/test_app.py": REBINDINGS }));
+  });
+
+  /** The ways that leave the written `__init__` the one that runs. */
+  const KEPT = ["Plain", "PlainSub", "Abstract", "DecoratedOwn", "AssignedOwn"];
+  test.each(WAYS.filter(([, way]) => KEPT.includes(way)))("%s%s keeps its __init__", (kind, way) => {
+    // DecoratedOwn's base is decorated, but its own __init__ comes first; so does AssignedOwn's.
+    expect(built(result, kind + way)).toEqual([`shop/app.py:${kind}${way}`, init].sort());
+  });
+
+  test.each(WAYS.filter(([, way]) => !KEPT.includes(way) && way !== "New"))("%s%s is the class alone", (kind, way) => {
+    expect(built(result, kind + way)).toEqual([`shop/app.py:${kind}${way}`]);
+  });
+
+  test.each(INIT_KINDS)("%sNew, which defines __new__, has no edge to its __init__", (kind) => {
+    const nodes = built(result, `${kind}New`) as string[];
+    expect(nodes).toContain(`shop/app.py:${kind}New`);
+    expect(nodes).not.toContain(init);
+  });
+
+  test("a class whose library base has a metaclass that answers the call, an enum, has no edge to its __init__", () => {
+    expect(built(result, "Color")).not.toContain(init);
+  });
+
+  test("a metaclass an installed package gives a base is read from its source: the class alone when it is not Python's own; a decorated or metaclass-made class has no edge to its __new__", () => {
+    const site = path.join(scratch, "meta-site");
+    mkdirSync(path.join(site, "metapkg"), { recursive: true });
+    writeFileSync(
+      path.join(site, "metapkg", "__init__.py"),
+      lines("import abc", "", "", "class Single(type):", "    def __call__(cls, *args, **kwargs):", "        return None", "", "", "class Cached(metaclass=Single):", "    pass", "", "", "class Formal(metaclass=abc.ABCMeta):", "    pass"),
+    );
+    const r = answered({
+      "pyrefly.toml": `site-package-path = [${JSON.stringify(site)}]\n`,
+      "shop/__init__.py": "",
+      "shop/app.py": lines(
+        "from metapkg import Cached, Formal, Single",
+        "",
+        "",
+        "def swapped(cls):",
+        "    return cls",
+        "",
+        "",
+        "class OfCached(Cached):",
+        "    def __init__(self) -> None:",
+        "        self.n = 1",
+        "",
+        "",
+        "class OfFormal(Formal):",
+        "    def __init__(self) -> None:",
+        "        self.n = 1",
+        "",
+        "",
+        "class OfSingle(metaclass=Single):",
+        "    def __init__(self) -> None:",
+        "        self.n = 1",
+        "",
+        "",
+        "@swapped",
+        "class NewDecorated:",
+        "    def __new__(cls) -> 'NewDecorated':",
+        "        return object.__new__(cls)",
+      ),
+      "shop/use.py": lines("from shop.app import NewDecorated, OfCached, OfFormal, OfSingle", "", "", "def use() -> None:", "    OfCached()  # OfCached", "    OfFormal()  # OfFormal", "    OfSingle()  # OfSingle", "    NewDecorated()  # NewDecorated"),
+    });
+    expect(["OfCached", "OfFormal", "OfSingle", "NewDecorated"].map((name) => built(r, name))).toEqual([["shop/app.py:OfCached"], ["shop/app.py:OfFormal", init], ["shop/app.py:OfSingle"], ["shop/app.py:NewDecorated"]]);
+  });
+
+  const everyInit = (more: Record<string, string>): boolean[] => {
+    const r = answered(repo(more));
+    return INIT_KINDS.map((kind) => (built(r, `${kind}Plain`) as string[]).includes(init));
+  };
+
+  test.each([
+    ["a parameter", lines("from shop.app import fake", "", "", "def patch(cls):", "    cls.__init__ = fake")],
+    ["a loop's variable", lines("from shop.app import OrdinaryNew, TypedNew, fake", "", "for c in (OrdinaryNew, TypedNew):", '    setattr(c, "__init__", fake)')],
+    ["a name a failed import binds again", lines("try:", "    from somelib import Thing", "except ImportError:", "    Thing = None", "Thing.__init__ = None")],
+    ["what a metaclass's method is given", lines("from shop.app import Caching, fake", "", "", "class Registry(type):", "    def patch(cls):", "        other = cls", "        other.__init__ = fake")],
+  ])("a rebinding on %s names no one class: no construction keeps its __init__", (_, text) => {
+    expect(everyInit({ "tests/conftest.py": text })).toEqual([false, false, false]);
+  });
+
+  test.each([
+    ["a class a library's import brings in", lines("from somelib import Thing", "import otherlib", "", "", "def test_x(monkeypatch):", '    monkeypatch.setattr(Thing, "__init__", None)', '    monkeypatch.setattr("otherlib.Thing.__init__", None)', "    otherlib.sub.Thing.__init__ = None")],
+    ["another class of the repo", lines("from shop.app import OrdinaryNew", "", "OrdinaryNew.__init__ = None")],
+    ["the class a metaclass's method is given, when no metaclass is named", lines("from shop.app import fake", "", "", "class Registry(type):", "    def patch(cls):", "        cls.__init__ = fake")],
+    ["a name that is not a literal, or another attribute", lines("from shop.app import OrdinaryPlain", "", 'setattr(OrdinaryPlain, "other", 1)', "held = OrdinaryPlain.__init__", "OrdinaryPlain.__init__(None, 1)")],
+  ])("a rebinding on %s changes nothing", (_, text) => {
+    expect(everyInit({ "tests/conftest.py": text })).toEqual([true, true, true]);
+  });
+});
+
 // Ported from tests/unit/python-decorated-wrapper.test.ts (deleted in 4f15c63): the same program, read off Python's semantics.
 const DECORATORS = lines(
   "import functools",
@@ -966,9 +1176,9 @@ const RUNTIME_REPOS: readonly PinnedRepo[] = [
   pinned("starlette", "https://github.com/Kludex/starlette.git", "8aa828ceaff764a2e57932fb42fdf105a47c4c83"),
 ];
 
-/** The floor of the gate, docs/RUST_MIGRATION.md "Step 5", third part: measured on 2026-12-17 and rounded down to 0.1% (82.85% recall, 97.02% must precision, a call followed through a decorator's wrapper counted right). */
-const RECALL_FLOOR = 0.828;
-const MUST_PRECISION_FLOOR = 0.97;
+/** The floor of the gate, docs/RUST_MIGRATION.md "Step 5", third part: measured on 2026-12-17 and rounded down to 0.1% (82.69% recall, 98.05% must precision, a call followed through a decorator's wrapper counted right). */
+const RECALL_FLOOR = 0.826;
+const MUST_PRECISION_FLOOR = 0.98;
 
 const PYTHON_FILES: ReadonlySet<SourceLanguage> = new Set(["python"]);
 

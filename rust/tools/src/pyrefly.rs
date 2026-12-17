@@ -34,6 +34,7 @@ use crate::kit::{CopyPlaces, at_least, join, version_numbers};
 use crate::python_env::{
     Environment, NO_ENVIRONMENT, ask_package_paths, config_names_environment, environment_of,
 };
+use crate::python_init::Constructions;
 use crate::spawn::spawn_failure;
 
 /// The program type-based resolution for Python runs: the user's own `pyrefly`.
@@ -269,6 +270,10 @@ pub struct Report {
     pub(crate) names: HashMap<String, String>,
     defs: HashMap<(u64, String), Def>,
     classes: HashMap<(u64, u64), Class>,
+    /// Each class from outside the repo in the order of one of the repo: its module and its name.
+    library: HashMap<(u64, u64), (String, String)>,
+    /// Each module of an installed package: its source file.
+    sources: HashMap<String, String>,
     sites: HashMap<String, Vec<Site>>,
     /// Per file, the type of each expression Pyrefly gives, by its start and end.
     types: HashMap<String, HashMap<(usize, usize), String>>,
@@ -337,6 +342,9 @@ impl Report {
         for m in modules {
             if let Some(name) = m.get("module_name").and_then(Value::as_str) {
                 report.loaded.insert(name.to_string());
+                if let Some(source) = m.pointer("/source_path/FileSystem").and_then(Value::as_str) {
+                    report.sources.insert(name.to_string(), source.to_string());
+                }
             }
             if m.get("is_internal").and_then(Value::as_bool) != Some(true) {
                 continue;
@@ -460,6 +468,20 @@ impl Report {
             .collect()
     }
 
+    /// A class from outside the repo that a class of the repo derives from: its module and its name.
+    pub(crate) fn library_class(&self, class: (u64, u64)) -> Option<&(String, String)> {
+        self.library.get(&class)
+    }
+
+    pub(crate) fn library_classes(&self) -> impl Iterator<Item = &(String, String)> {
+        self.library.values()
+    }
+
+    /// The source file of a module of an installed package; none for the standard library's.
+    pub(crate) fn library_source(&self, module: &str) -> Option<&str> {
+        self.sources.get(module).map(String::as_str)
+    }
+
     /// The class of the repo written at a line of a file.
     pub(crate) fn class_written_at(&self, file: &str, line: u32) -> Option<(u64, u64)> {
         let mut found = self
@@ -493,10 +515,10 @@ impl Report {
         ))
     }
 
-    /// The `__init__` written in the repo that constructing the class runs, by its module and line:
+    /// The `__init__` written in the repo that constructing the class runs, by its class and line:
     /// the first in the class's method resolution order; None once the order leaves the repo or
     /// meets one Pyrefly makes.
-    fn written_init(&self, class: (u64, u64)) -> Option<(u64, u32)> {
+    fn written_init(&self, class: (u64, u64)) -> Option<((u64, u64), u32)> {
         for c in self.order_of(class) {
             if !self.modules.contains_key(&c.0) {
                 return None;
@@ -509,7 +531,7 @@ impl Report {
             if !found.is_empty() {
                 // The last def of the name is the one `@overload` stubs lead to.
                 let line = found.iter().map(|d| d.line).max()??;
-                return Some((c.0, line));
+                return Some((c, line));
             }
         }
         None
@@ -543,11 +565,21 @@ impl Report {
                 ) else {
                     continue;
                 };
-                let mro = c
-                    .pointer("/mro/Resolved")
-                    .and_then(Value::as_array)
-                    .map(|m| m.iter().filter_map(class_of).collect())
-                    .unwrap_or_default();
+                let above = c.pointer("/mro/Resolved").and_then(Value::as_array);
+                let mut mro = Vec::new();
+                for base in above.into_iter().flatten() {
+                    let Some(id) = class_of(base) else {
+                        continue;
+                    };
+                    mro.push(id);
+                    let text = |key: &str| base.get(key)?.as_str().map(str::to_string);
+                    if !self.modules.contains_key(&id.0)
+                        && let (Some(module), Some(name)) =
+                            (text("module_name"), text("class_name"))
+                    {
+                        self.library.insert(id, (module, name));
+                    }
+                }
                 self.classes.insert(
                     (module, id),
                     Class {
@@ -740,6 +772,7 @@ pub fn answer_calls(
     calls: &[ToolCall],
     files: &[(String, String)],
     report: &Report,
+    constructions: &Constructions,
 ) -> Vec<ToolAnswer> {
     let mut by_file: HashMap<&str, Vec<Place>> = HashMap::new();
     for (index, node) in nodes.iter().enumerate() {
@@ -867,13 +900,22 @@ pub fn answer_calls(
         };
         // A construction that runs an `__init__` or `__new__` written in the repo reaches its class
         // first; one that runs only methods Pyrefly makes or from outside the repo is external.
+        let defined = |t: &Target| report.defs.get(&(t.module, t.function.clone()));
+        let constructed_class = |t: &Target| t.receiver.or_else(|| defined(t)?.class);
+        // Whether the construction is proven to run the method: python_init.rs.
+        let runs = |t: &Target| {
+            let (Some(class), Some(def)) = (constructed_class(t), defined(t)) else {
+                return true;
+            };
+            let by = def.class.unwrap_or(class);
+            if def.name == INIT {
+                constructions.runs_init(report, class, by)
+            } else {
+                !constructions.replaced(report, class, by)
+            }
+        };
         for t in site.targets.iter().filter(|t| t.constructs && written(t)) {
-            let class = t.receiver.or_else(|| {
-                report
-                    .defs
-                    .get(&(t.module, t.function.clone()))
-                    .and_then(|d| d.class)
-            });
+            let class = constructed_class(t);
             if let Some(class) = class.filter(|c| report.modules.contains_key(&c.0)) {
                 in_repo = true;
                 add(class_nodes(class), &mut must, &mut ambiguous);
@@ -890,15 +932,17 @@ pub fn answer_calls(
                 let callee = report.types.get(file)?.get(&(site.start, name_end))?;
                 report.class_of_type(callee.strip_prefix("type[")?.strip_suffix(']')?)
             })
-            && let Some((module, line)) = report.written_init(class)
+            && let Some((by, line)) = report.written_init(class)
         {
             in_repo = true;
             add(class_nodes(class), &mut must, &mut ambiguous);
-            let file = &report.modules[&module];
-            add(innermost(file, INIT, line), &mut must, &mut ambiguous);
+            if constructions.runs_init(report, class, by) {
+                let file = &report.modules[&by.0];
+                add(innermost(file, INIT, line), &mut must, &mut ambiguous);
+            }
         }
         for t in &site.targets {
-            if report.modules.contains_key(&t.module) && (!t.constructs || written(t)) {
+            if report.modules.contains_key(&t.module) && (!t.constructs || written(t) && runs(t)) {
                 in_repo = true;
                 add(def_nodes(t.module, &t.function), &mut must, &mut ambiguous);
             }
@@ -1293,12 +1337,24 @@ impl OpenedTool for OpenedPyrefly {
             ));
         }
         sink.read_from(&checked.site_packages);
-        let mut answers = answer_calls(&input.nodes, &input.calls, &input.files, &checked.report);
+        let constructions = Constructions::read(&input.files, &checked.report);
+        let mut answers = answer_calls(
+            &input.nodes,
+            &input.calls,
+            &input.files,
+            &checked.report,
+            &constructions,
+        );
         let again = |files: &[(String, String)]| {
             run_pyrefly(files, input.read, &self.program, &self.environment).map(|c| c.report)
         };
-        let second =
-            crate::pytest_fixtures::answer_fixtures(input, &checked.report, &again, &mut answers);
+        let second = crate::pytest_fixtures::answer_fixtures(
+            input,
+            &checked.report,
+            &constructions,
+            &again,
+            &mut answers,
+        );
         crate::python_values::answer_values(input, &checked.report, second.as_ref(), &mut answers);
         Ok(Answered::Answers(answers))
     }
