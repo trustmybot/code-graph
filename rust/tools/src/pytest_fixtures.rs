@@ -30,6 +30,10 @@
 //!   module appended at the end); a call on the parameter Pyrefly left unresolved the first time
 //!   takes the second run's answer when it resolves it. A call `p.m(...)` still unresolved resolves
 //!   to the method `m` the class or its method resolution order defines in the repo.
+//! - **A value passed through.** The overlay also types, by one type variable, the parameter and the
+//!   return of every def of the repo that returns that parameter every time and annotates neither:
+//!   in `db = app.add(Database())`, `db` is then a `Database`. So a repo with such a def has a second
+//!   run with no fixture too, and every call the first run left unresolved takes its answer.
 //! - **A called fixture.** A call `p(...)` of the parameter, whose fixture returns one def every
 //!   time, resolves to that def, or to the fixture function when the def is a lambda or a def nested
 //!   in it: the edge from the test to the fixture function the deleted TypeScript module made.
@@ -61,16 +65,19 @@ const MAX_DEPTH: u32 = 6;
 /// The prefix of the names the overlay gives the modules it imports.
 const OVERLAY_ALIAS: &str = "_cg_fixture_m";
 
+/// The type variable the overlay gives a parameter its def returns, and the def's return.
+const OVERLAY_VALUE: &str = "_cg_value";
+
 /// A parsed file: its text, its tree and each byte's UTF-16 offset.
-struct Parsed {
-    rel: String,
-    text: String,
-    tree: Tree,
-    to16: Vec<u32>,
+pub(crate) struct Parsed {
+    pub(crate) rel: String,
+    pub(crate) text: String,
+    pub(crate) tree: Tree,
+    pub(crate) to16: Vec<u32>,
 }
 
 impl Parsed {
-    fn new(parser: &mut Parser, rel: &str, text: &str) -> Option<Parsed> {
+    pub(crate) fn new(parser: &mut Parser, rel: &str, text: &str) -> Option<Parsed> {
         let tree = parser.parse(text, None)?;
         let mut to16 = Vec::with_capacity(text.len() + 1);
         let mut at = 0u32;
@@ -89,7 +96,7 @@ impl Parsed {
         })
     }
 
-    fn src(&self, node: Node<'_>) -> &str {
+    pub(crate) fn src(&self, node: Node<'_>) -> &str {
         &self.text[node.byte_range()]
     }
 }
@@ -114,7 +121,7 @@ pub struct FixtureId {
 
 /// What a module imports at its top, by the name it binds.
 #[derive(Clone, Debug)]
-enum Import {
+pub(crate) enum Import {
     /// `from module import name`.
     Name { module: String, name: String },
     /// `import module` or `import module as alias`, by the alias or the first name.
@@ -149,15 +156,21 @@ pub struct Use {
 }
 
 /// A def that requests fixtures: its start, the classes around it, its own fixture, its requested
-/// parameters and each one's uses, and its body's UTF-16 span.
+/// parameters and each one's uses.
 type Requesting = (
     usize,
     Vec<usize>,
     Option<FixtureId>,
     Vec<(String, usize)>,
     Vec<(String, Vec<Use>)>,
-    (u32, u32),
 );
+
+/// The second run: its report on the overlay, and the insertions that shift each overlaid file's
+/// positions.
+pub struct Overlaid {
+    pub(crate) report: Report,
+    pub(crate) shifts: HashMap<String, Vec<(u32, u32)>>,
+}
 
 /// Runs Pyrefly on the files given and reads its report.
 pub type RunAgain<'a> = &'a dyn Fn(&[(String, String)]) -> Result<Report, String>;
@@ -170,8 +183,6 @@ pub struct Request {
     /// The byte the parameter's name ends at, where the overlay writes its annotation.
     pub name_end: usize,
     pub uses: Vec<Use>,
-    /// The UTF-16 span of the requesting def's body, which the second run checks again.
-    pub body: (u32, u32),
     fixture: Option<FixtureId>,
 }
 
@@ -198,13 +209,13 @@ pub fn is_test_file(rel: &str) -> bool {
         || (base.ends_with(".py") && (base.starts_with("test_") || base.ends_with("_test.py")))
 }
 
-fn named<'t>(node: Node<'t>) -> Vec<Node<'t>> {
+pub(crate) fn named<'t>(node: Node<'t>) -> Vec<Node<'t>> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor).collect()
 }
 
 /// The def or class a definition is, past its decorators, with the decorators.
-fn definition(node: Node<'_>) -> Option<(Node<'_>, Vec<Node<'_>>)> {
+pub(crate) fn definition(node: Node<'_>) -> Option<(Node<'_>, Vec<Node<'_>>)> {
     match node.kind() {
         "function_definition" | "class_definition" => Some((node, Vec::new())),
         "decorated_definition" => {
@@ -225,7 +236,7 @@ fn definition_parts(node: Node<'_>) -> Option<Vec<Node<'_>>> {
 }
 
 /// The dotted name an expression is, `a.b.c`; None for any other expression.
-fn dotted(p: &Parsed, node: Node<'_>) -> Option<String> {
+pub(crate) fn dotted(p: &Parsed, node: Node<'_>) -> Option<String> {
     match node.kind() {
         "identifier" => Some(p.src(node).to_string()),
         "attribute" => {
@@ -314,7 +325,7 @@ fn parametrized(p: &Parsed, decorators: &[Node<'_>]) -> HashSet<String> {
 }
 
 /// The absolute module a `from` import names, from the importing file's package for a relative one.
-fn absolute_module(rel: &str, written: &str) -> String {
+pub(crate) fn absolute_module(rel: &str, written: &str) -> String {
     let dots = written.chars().take_while(|c| *c == '.').count();
     if dots == 0 {
         return written.to_string();
@@ -333,7 +344,7 @@ fn absolute_module(rel: &str, written: &str) -> String {
 }
 
 /// The imports of a block's statements, by the name each binds.
-fn imports_of(p: &Parsed, block: Node<'_>, into: &mut HashMap<String, Import>) {
+pub(crate) fn imports_of(p: &Parsed, block: Node<'_>, into: &mut HashMap<String, Import>) {
     for stmt in named(block) {
         match stmt.kind() {
             "import_from_statement" => {
@@ -512,7 +523,7 @@ fn nodes_seeing<'t>(p: &Parsed, body: Node<'t>, param: &str) -> Vec<Node<'t>> {
 }
 
 /// The name a parameter binds: `a`, `a=1`, `a: T`, `*a`, `**a`.
-fn parameter_name<'p>(p: &'p Parsed, param: Node<'_>) -> Option<&'p str> {
+pub(crate) fn parameter_name<'p>(p: &'p Parsed, param: Node<'_>) -> Option<&'p str> {
     match param.kind() {
         "identifier" => Some(p.src(param)),
         "default_parameter" | "typed_default_parameter" => {
@@ -645,6 +656,31 @@ fn annotation_parts(text: &str) -> Option<(String, Vec<String>)> {
     Some((base.to_string(), parts))
 }
 
+/// The repo file of a module, among the files by path, as an import from `from` finds it: by the
+/// module's path from the repo's root, from `src/`, or from a folder above the importing file, as
+/// pytest's root folder and its `conftest.py` folders are on the import path.
+pub(crate) fn module_file(
+    by_rel: &HashMap<&str, usize>,
+    module: &str,
+    from: &str,
+) -> Option<usize> {
+    let path = module.replace('.', "/");
+    let mut roots = vec![String::new(), "src/".to_string()];
+    let mut dir = from;
+    while let Some(i) = dir.rfind('/') {
+        dir = &dir[..i];
+        roots.push(format!("{dir}/"));
+    }
+    roots
+        .iter()
+        .find_map(|root| {
+            by_rel
+                .get(format!("{root}{path}.py").as_str())
+                .or_else(|| by_rel.get(format!("{root}{path}/__init__.py").as_str()))
+        })
+        .copied()
+}
+
 /// What a dotted name of a file names.
 enum Named {
     Class(ClassRef),
@@ -725,21 +761,9 @@ impl<'a> Fixtures<'a> {
         self.parsed[file].is_some()
     }
 
-    /// The repo file of a module, as an import from `from` finds it: by the module's path from the
-    /// repo's root, from `src/`, or from a folder above the importing file, as pytest's root folder
-    /// and its `conftest.py` folders are on the import path.
+    /// The repo file of a module, as an import from `from` finds it (module_file).
     fn module_file(&self, module: &str, from: &str) -> Option<usize> {
-        let path = module.replace('.', "/");
-        let mut roots = vec![String::new(), "src/".to_string()];
-        let mut dir = from;
-        while let Some(i) = dir.rfind('/') {
-            dir = &dir[..i];
-            roots.push(format!("{dir}/"));
-        }
-        roots.iter().find_map(|root| {
-            self.file_of(&format!("{root}{path}.py"))
-                .or_else(|| self.file_of(&format!("{root}{path}/__init__.py")))
-        })
+        module_file(&self.by_rel, module, from)
     }
 
     fn facts(&mut self, file: usize) -> Option<&FileFacts> {
@@ -1059,12 +1083,11 @@ impl<'a> Fixtures<'a> {
                             .filter(|(n, _)| !rebinds(p, body, n))
                             .map(|(n, _)| (n.clone(), uses_of(p, body, n)))
                             .collect();
-                        let span = (p.to16[body.start_byte()], p.to16[body.end_byte()]);
-                        found.push((def.start_byte(), classes.clone(), own, params, uses, span));
+                        found.push((def.start_byte(), classes.clone(), own, params, uses));
                     }
                 }
             }
-            for (_, classes, own, params, mut uses, body) in found {
+            for (_, classes, own, params, mut uses) in found {
                 for (param, name_end) in params {
                     let Some(at) = uses.iter().position(|(n, _)| *n == param) else {
                         continue;
@@ -1076,7 +1099,6 @@ impl<'a> Fixtures<'a> {
                         param,
                         name_end,
                         uses,
-                        body,
                         fixture,
                     });
                 }
@@ -1594,12 +1616,83 @@ impl<'a> Fixtures<'a> {
     }
 }
 
-/// A file's text with each typed request annotated by its class in place, and one import per module
-/// of those classes appended at its end: the overlay Pyrefly checks the second time. With the
+/// A def with no annotation there that returns one of its parameters every time, so that a call of it
+/// is of its argument's type: the bytes where the parameter's name and the parameter list end.
+#[derive(Debug, PartialEq)]
+pub struct PassThrough {
+    name_end: usize,
+    parameters_end: usize,
+}
+
+/// The defs of a file, at any depth, that return one parameter, written as a plain name and bound
+/// nowhere else, at every `return`.
+fn pass_throughs(p: &Parsed) -> Vec<PassThrough> {
+    let mut out = Vec::new();
+    let mut stack = vec![p.tree.root_node()];
+    while let Some(n) = stack.pop() {
+        stack.extend(named(n));
+        if n.kind() != "function_definition" || n.child_by_field_name("return_type").is_some() {
+            continue;
+        }
+        let (Some(parameters), Some(body)) = (
+            n.child_by_field_name("parameters"),
+            n.child_by_field_name("body"),
+        ) else {
+            continue;
+        };
+        let mut returned: Vec<Option<&str>> = Vec::new();
+        for s in own_nodes(body) {
+            match s.kind() {
+                "yield" => returned.push(None),
+                "return_statement" => returned.push(
+                    named(s)
+                        .into_iter()
+                        .next()
+                        .filter(|v| v.kind() == "identifier")
+                        .map(|v| p.src(v)),
+                ),
+                _ => {}
+            }
+        }
+        let Some(Some(name)) = returned.first().copied() else {
+            continue;
+        };
+        if returned.iter().any(|r| *r != Some(name)) || rebinds(p, body, name) {
+            continue;
+        }
+        let method = n
+            .parent()
+            .map(|b| {
+                if b.kind() == "decorated_definition" {
+                    b.parent()
+                } else {
+                    Some(b)
+                }
+            })
+            .and_then(|b| b?.parent())
+            .is_some_and(|c| c.kind() == "class_definition");
+        // A method's first parameter is its instance, whose type Pyrefly knows.
+        let parameter = named(parameters)
+            .into_iter()
+            .skip(usize::from(method))
+            .find(|x| x.kind() == "identifier" && p.src(*x) == name);
+        if let Some(x) = parameter {
+            out.push(PassThrough {
+                name_end: x.end_byte(),
+                parameters_end: parameters.end_byte(),
+            });
+        }
+    }
+    out
+}
+
+/// A file's text with each typed request annotated by its class in place, each pass-through's parameter
+/// and return by one type variable, and one import per module of those classes appended at its end: the overlay Pyrefly checks the second time. With the
 /// UTF-16 insertions, `(position, length)`, that shift the positions after them on their line.
 pub fn overlay(
     text: &str,
     typed: &[(usize, &ClassRef, Option<&str>)],
+    passing: &[PassThrough],
 ) -> (String, Vec<(u32, u32)>) {
     let mut modules: Vec<String> = Vec::new();
     let mut inserts: Vec<(usize, String)> = Vec::new();
@@ -1619,6 +1712,10 @@ pub fn overlay(
         };
         inserts.push((*name_end, format!(": \"{annotation}\"")));
     }
+    for p in passing {
+        inserts.push((p.name_end, format!(": \"{OVERLAY_VALUE}\"")));
+        inserts.push((p.parameters_end, format!(" -> \"{OVERLAY_VALUE}\"")));
+    }
     inserts.sort_by_key(|(at, _)| *at);
     inserts.dedup_by_key(|(at, _)| *at);
     let mut out = String::with_capacity(text.len() + 64 * inserts.len());
@@ -1633,9 +1730,14 @@ pub fn overlay(
         from = *at;
     }
     out.push_str(&text[from..]);
-    if !modules.is_empty() {
+    if !modules.is_empty() || !passing.is_empty() {
         if !out.ends_with('\n') {
             out.push('\n');
+        }
+        if !passing.is_empty() {
+            out.push_str(&format!(
+                "import typing as {OVERLAY_ALIAS}  # code-graph overlay\n{OVERLAY_VALUE} = {OVERLAY_ALIAS}.TypeVar(\"{OVERLAY_VALUE}\")\n"
+            ));
         }
         for (k, m) in modules.iter().enumerate() {
             out.push_str(&format!(
@@ -1658,14 +1760,14 @@ pub fn shifted(pos: u32, shifts: &[(u32, u32)]) -> u32 {
 /// Answers again the calls on and of fixture parameters that Pyrefly's first answers leave
 /// unresolved: a called fixture by the def it returns; a call on a typed parameter by Pyrefly's
 /// answer on the overlay (`again` runs Pyrefly on the files given), else by the class's method.
-/// Any other call the first answers leave unresolved in a body the overlay types a parameter of
-/// takes the second run's answer too, as a value the typed parameter gives is typed there.
+/// Any other call the first answers leave unresolved takes the second run's answer too, as a value a
+/// typed parameter or a pass-through gives is typed there. Gives the second run, when one is made.
 pub fn answer_fixtures(
     input: &ToolInput,
     report: &Report,
     again: RunAgain,
     answers: &mut [ToolAnswer],
-) {
+) -> Option<Overlaid> {
     let unresolved = |a: &ToolAnswer| matches!(a, ToolAnswer::Unresolved { .. });
     let mut call_at: HashMap<(&str, u32), Vec<usize>> = HashMap::new();
     for (i, c) in input.calls.iter().enumerate() {
@@ -1682,8 +1784,6 @@ pub fn answer_fixtures(
     let requests = fixtures.requests();
     // Per file, the typed requests the overlay annotates; per call, the use and the class.
     let mut typed: HashMap<String, Vec<(usize, ClassRef)>> = HashMap::new();
-    // Per file, the bodies the overlay types a parameter of, which the second run checks again.
-    let mut rechecked: HashMap<&str, Vec<(u32, u32)>> = HashMap::new();
     let mut asked: Vec<(usize, bool, String, ClassRef)> = Vec::new();
     for r in &requests {
         let Some(fixture) = r.fixture else {
@@ -1734,23 +1834,34 @@ pub fn answer_fixtures(
             .entry(r.file.clone())
             .or_default()
             .push((r.name_end, class.clone()));
-        rechecked.entry(r.file.as_str()).or_default().push(r.body);
         for (i, u) in open {
             if !u.called {
                 asked.push((i, u.direct, u.name.clone(), class.clone()));
             }
         }
     }
-    if asked.is_empty() {
-        return;
+    let mut passing: HashMap<String, Vec<PassThrough>> = HashMap::new();
+    for file in 0..input.files.len() {
+        if !fixtures.parse(file) {
+            continue;
+        }
+        let found = pass_throughs(fixtures.parsed[file].as_ref().expect("parsed"));
+        if !found.is_empty() {
+            passing.insert(input.files[file].0.clone(), found);
+        }
+    }
+    if asked.is_empty() && passing.is_empty() {
+        return None;
     }
     // The second run, on the overlay.
     let mut files = input.files.clone();
     let mut shifts: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
     for (rel, text) in files.iter_mut() {
-        let Some(requests) = typed.get(rel.as_str()) else {
+        let requests = typed.get(rel.as_str()).map_or(&[][..], Vec::as_slice);
+        let passing = passing.get(rel.as_str()).map_or(&[][..], Vec::as_slice);
+        if requests.is_empty() && passing.is_empty() {
             continue;
-        };
+        }
         let with_modules: Vec<(usize, &ClassRef, Option<String>)> = requests
             .iter()
             .map(|(at, c)| {
@@ -1772,21 +1883,19 @@ pub fn answer_fixtures(
             .iter()
             .map(|(a, c, m)| (*a, *c, m.as_deref()))
             .collect();
-        let (new_text, s) = overlay(text, &refs);
+        let (new_text, s) = overlay(text, &refs, passing);
         *text = new_text;
         shifts.insert(rel.clone(), s);
     }
     let second = again(&files).ok();
     if let Some(second) = &second {
-        // Every other call the first run left unresolved in a body checked again.
+        // Every other call the first run left unresolved.
         let on_parameter: HashSet<usize> = asked.iter().map(|(i, ..)| *i).collect();
-        let others = input.calls.iter().enumerate().filter(|(i, c)| {
-            !on_parameter.contains(i)
-                && unresolved(&answers[*i])
-                && rechecked
-                    .get(c.path.as_str())
-                    .is_some_and(|spans| spans.iter().any(|(a, b)| *a <= c.pos && c.pos < *b))
-        });
+        let others = input
+            .calls
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !on_parameter.contains(i) && unresolved(&answers[*i]));
         let wanted: Vec<usize> = asked
             .iter()
             .map(|(i, ..)| *i)
@@ -1825,6 +1934,7 @@ pub fn answer_fixtures(
             };
         }
     }
+    second.map(|report| Overlaid { report, shifts })
 }
 
 /// A repo file's module name by its path, for a file Pyrefly's report does not name.
@@ -2031,7 +2141,7 @@ mod tests {
             qual: "App".into(),
         };
         let text = "def test_x(app, b):\n    app.route()\n";
-        let (out, shifts) = overlay(text, &[(14, &class, Some("shop.app"))]);
+        let (out, shifts) = overlay(text, &[(14, &class, Some("shop.app"))], &[]);
         assert_eq!(
             out,
             "def test_x(app: \"_cg_fixture_m0.App\", b):\n    app.route()\nimport shop.app as _cg_fixture_m0  # code-graph fixture overlay\n"
@@ -2039,6 +2149,33 @@ mod tests {
         assert_eq!(shifts, vec![(14, 22)]);
         assert_eq!(shifted(4, &shifts), 4);
         assert_eq!(shifted(24, &shifts), 46);
+    }
+
+    #[test]
+    fn the_overlay_types_a_parameter_its_def_returns_every_time() {
+        let passed = |text: &str| {
+            let mut parser = Parser::new();
+            parser
+                .set_language(&tree_sitter_python::LANGUAGE.into())
+                .expect("python");
+            let p = Parsed::new(&mut parser, "a.py", text).expect("parsed");
+            overlay(text, &[], &pass_throughs(&p)).0
+        };
+        assert_eq!(
+            passed("class A:\n    def add(self, db, name=None):\n        return db\n"),
+            "class A:\n    def add(self, db: \"_cg_value\", name=None) -> \"_cg_value\":\n        return db\nimport typing as _cg_fixture_m  # code-graph overlay\n_cg_value = _cg_fixture_m.TypeVar(\"_cg_value\")\n"
+        );
+        for unchanged in [
+            "class A:\n    def own(self):\n        return self\n",
+            "def typed(x: int):\n    return x\n",
+            "def returns(x) -> int:\n    return x\n",
+            "def bound(x):\n    x = 1\n    return x\n",
+            "def two(x, y):\n    if x:\n        return x\n    return y\n",
+            "def gives(x):\n    yield 1\n    return x\n",
+            "def default(x=None):\n    return x\n",
+        ] {
+            assert_eq!(passed(unchanged), unchanged);
+        }
     }
 
     #[test]

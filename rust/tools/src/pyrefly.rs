@@ -420,7 +420,7 @@ impl Report {
 
     /// The one class of the repo a type names, as `app.made.App`; its arguments, as `App[int]`,
     /// are left out.
-    fn class_of_type(&self, ty: &str) -> Option<(u64, u64)> {
+    pub(crate) fn class_of_type(&self, ty: &str) -> Option<(u64, u64)> {
         let (module, name) = ty.split('[').next()?.rsplit_once('.')?;
         let mut found = self.classes.iter().filter(|(id, c)| {
             c.name == name
@@ -434,6 +434,48 @@ impl Report {
             (Some((id, _)), None) => Some(*id),
             _ => None,
         }
+    }
+
+    /// The type Pyrefly gives the expression at a place, in characters, of a file.
+    pub(crate) fn type_at(&self, file: &str, start: usize, end: usize) -> Option<&str> {
+        self.types.get(file)?.get(&(start, end)).map(String::as_str)
+    }
+
+    /// A class of the repo: its file, its name and the line of its name.
+    pub(crate) fn class_place(&self, class: (u64, u64)) -> Option<(&str, &str, u32)> {
+        let c = self.classes.get(&class)?;
+        Some((self.modules.get(&class.0)?, &c.name, c.line))
+    }
+
+    /// A class and then its method resolution order, some of them outside the repo.
+    pub(crate) fn order_of(&self, class: (u64, u64)) -> Vec<(u64, u64)> {
+        let mro = self.classes.get(&class).map(|c| c.mro.as_slice());
+        std::iter::once(class)
+            .chain(
+                mro.unwrap_or_default()
+                    .iter()
+                    .copied()
+                    .filter(|c| *c != class),
+            )
+            .collect()
+    }
+
+    /// The class of the repo written at a line of a file.
+    pub(crate) fn class_written_at(&self, file: &str, line: u32) -> Option<(u64, u64)> {
+        let mut found = self
+            .classes
+            .iter()
+            .filter(|(id, c)| c.line == line && self.modules.get(&id.0).is_some_and(|f| f == file));
+        found.next().map(|(id, _)| *id)
+    }
+
+    /// The classes of the repo below a class.
+    pub(crate) fn classes_below(&self, class: (u64, u64)) -> Vec<(u64, u64)> {
+        self.classes
+            .iter()
+            .filter(|(id, c)| **id != class && c.mro.contains(&class))
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     /// The class of the repo Pyrefly gives the expression at a place, in characters, of a file: its
@@ -455,15 +497,7 @@ impl Report {
     /// the first in the class's method resolution order; None once the order leaves the repo or
     /// meets one Pyrefly makes.
     fn written_init(&self, class: (u64, u64)) -> Option<(u64, u32)> {
-        let order = std::iter::once(class).chain(
-            self.classes
-                .get(&class)?
-                .mro
-                .iter()
-                .copied()
-                .filter(|c| *c != class),
-        );
-        for c in order {
+        for c in self.order_of(class) {
             if !self.modules.contains_key(&c.0) {
                 return None;
             }
@@ -1263,7 +1297,9 @@ impl OpenedTool for OpenedPyrefly {
         let again = |files: &[(String, String)]| {
             run_pyrefly(files, input.read, &self.program, &self.environment).map(|c| c.report)
         };
-        crate::pytest_fixtures::answer_fixtures(input, &checked.report, &again, &mut answers);
+        let second =
+            crate::pytest_fixtures::answer_fixtures(input, &checked.report, &again, &mut answers);
+        crate::python_values::answer_values(input, &checked.report, second.as_ref(), &mut answers);
         Ok(Answered::Answers(answers))
     }
 }
