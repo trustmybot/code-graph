@@ -454,14 +454,17 @@ struct AtCall<'a> {
     hover: Option<&'a str>,
 }
 
-/// The nodes of the graph by file and name, each with its index and its lines.
+/// A node of the graph: its index, its first line and its last.
+type Lines = (usize, u32, u32);
+
+/// The nodes of the graph by file and name.
 struct Nodes<'a> {
-    by_name: HashMap<(&'a str, &'a str), Vec<(usize, u32, u32)>>,
+    by_name: HashMap<(&'a str, &'a str), Vec<Lines>>,
 }
 
 impl<'a> Nodes<'a> {
     fn new(nodes: &'a [ToolNode]) -> Self {
-        let mut by_name: HashMap<(&str, &str), Vec<(usize, u32, u32)>> = HashMap::new();
+        let mut by_name: HashMap<(&str, &str), Vec<Lines>> = HashMap::new();
         for (i, n) in nodes.iter().enumerate() {
             by_name
                 .entry((&n.path, &n.name))
@@ -474,7 +477,7 @@ impl<'a> Nodes<'a> {
     /// The innermost nodes of a name, in a file, whose lines hold a line; several alike: no proof
     /// picks one.
     fn innermost(&self, file: &str, name: &str, line: u32) -> Vec<usize> {
-        let fit: Vec<&(usize, u32, u32)> = self
+        let fit: Vec<&Lines> = self
             .by_name
             .get(&(file, name))
             .into_iter()
@@ -1047,3 +1050,261 @@ pub static TY_TOOL: LazyLock<TyTool> = LazyLock::new(|| TyTool {
         release: Some(ty_pin()),
     }),
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(name: &str, start: u32, end: u32) -> ToolNode {
+        ToolNode {
+            path: "app.py".to_string(),
+            name: name.to_string(),
+            start,
+            end,
+        }
+    }
+
+    /// A class object or an instance called at a bare decorator, as Python runs it: `@hook`
+    /// applies `type(hook).__call__`, the first `__call__` in Hook's order, written on Base.
+    const BARE_DECORATOR: &str = "\
+import functools
+
+
+class Base:
+    def __call__(self, fn):
+        return fn
+
+
+class Hook(Base):
+    pass
+
+
+hook = Hook()
+
+
+@hook
+def handler():
+    return 1
+";
+
+    /// A name rebound by a decorator whose value ty does not know: calling `other` runs plain's
+    /// `inner`, which runs `other` itself, the def the name declares.
+    const DECORATED_NAME: &str = "\
+import functools
+
+
+def untyped(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+def plain(fn):
+    def inner(*args):
+        return fn(*args)
+    return inner
+
+
+@untyped
+def task():
+    return 1
+
+
+@plain
+def other():
+    return 2
+
+
+def main():
+    task()
+    other()
+";
+
+    #[test]
+    fn a_bare_decorator_runs_the_first_call_in_its_class_order() {
+        let mut repo = Repo::new(&[BARE_DECORATOR]);
+        // ty 1.5.0 at Hook's base `Base` (line 9): Base's class name (line 4).
+        repo.bases.insert((0, 9), vec![Some((0, 4))]);
+        let nodes = [
+            node("Base", 4, 6),
+            node("__call__", 5, 6),
+            node("Hook", 9, 10),
+            node("handler", 16, 18),
+        ];
+        // ty 1.5.0 at `@hook` (line 16): the definition is `hook = Hook()` (line 13), no class's or
+        // def's name; the type's is Hook's name (line 9); the hover is "Hook", an instance.
+        let at = AtCall {
+            definition: Some(vec![Goal::Repo(0, 13, false)]),
+            type_definition: Some(vec![Goal::Repo(0, 9, true)]),
+            hover: Some("Hook"),
+        };
+        assert_eq!(
+            answer_call(&repo, &["app.py"], &Nodes::new(&nodes), "hook", &at),
+            ToolAnswer::Resolved {
+                nodes: vec![1],
+                may: Vec::new()
+            }
+        );
+        // A hover naming the class object, `type[Hook]`, constructs Hook instead: Hook has no
+        // `__init__` of the repo in its order, so no constructor of the repo runs.
+        let object = AtCall {
+            hover: Some("<class 'Hook'>"),
+            ..at
+        };
+        assert!(!matches!(
+            answer_call(&repo, &["app.py"], &Nodes::new(&nodes), "hook", &object),
+            ToolAnswer::Resolved { .. }
+        ));
+    }
+
+    #[test]
+    fn a_decorated_name_whose_type_ty_does_not_know_keeps_its_own_def() {
+        let repo = Repo::new(&[DECORATED_NAME]);
+        let nodes = [
+            node("untyped", 4, 9),
+            node("wrapper", 6, 7),
+            node("plain", 11, 14),
+            node("inner", 12, 13),
+            node("task", 17, 19),
+            node("other", 22, 24),
+            node("main", 27, 29),
+        ];
+        let files = ["app.py"];
+        // ty 1.5.0 at `other()` (line 29): definitions plain's `inner` (line 12) and `other`
+        // (line 23), no type's definition. Python runs inner, then other through it.
+        let other = AtCall {
+            definition: Some(vec![Goal::Repo(0, 12, true), Goal::Repo(0, 23, true)]),
+            type_definition: Some(Vec::new()),
+            hover: None,
+        };
+        assert_eq!(
+            answer_call(&repo, &files, &Nodes::new(&nodes), "other", &other),
+            ToolAnswer::Resolved {
+                nodes: vec![5],
+                may: Vec::new()
+            }
+        );
+        // ty 1.5.0 at `task()` (line 28): the definition is task (line 18), and no type's.
+        let task = AtCall {
+            definition: Some(vec![Goal::Repo(0, 18, true)]),
+            type_definition: Some(Vec::new()),
+            hover: None,
+        };
+        assert_eq!(
+            answer_call(&repo, &files, &Nodes::new(&nodes), "task", &task),
+            ToolAnswer::Resolved {
+                nodes: vec![4],
+                may: Vec::new()
+            }
+        );
+    }
+
+    #[test]
+    fn an_overload_stub_stands_for_the_def_below_it() {
+        let text = "\
+from typing import overload
+
+
+@overload
+def pick(x: int) -> int: ...
+
+
+def pick(x):
+    return x
+";
+        let repo = Repo::new(&[text]);
+        assert_eq!(repo.written((0, 5)), (0, 8));
+        assert_eq!(repo.written((0, 8)), (0, 8));
+    }
+
+    #[test]
+    fn the_class_order_is_c3_and_stops_at_a_class_outside_the_repo() {
+        let text = "\
+class A:
+    pass
+class B(A):
+    pass
+class C(A):
+    pass
+class D(B, C):
+    pass
+class E(Exception):
+    pass
+";
+        let mut repo = Repo::new(&[text]);
+        repo.bases.insert((0, 3), vec![Some((0, 1))]);
+        repo.bases.insert((0, 5), vec![Some((0, 1))]);
+        repo.bases.insert((0, 7), vec![Some((0, 3)), Some((0, 5))]);
+        repo.bases.insert((0, 9), vec![None]);
+        let order = |c| repo.order(c);
+        assert_eq!(
+            order((0, 7)),
+            vec![Some((0, 7)), Some((0, 3)), Some((0, 5)), Some((0, 1))]
+        );
+        assert_eq!(order((0, 9)), vec![Some((0, 9)), None]);
+    }
+
+    #[test]
+    fn a_dataclass_writes_its_own_init_unless_init_is_false() {
+        let text = "\
+from dataclasses import dataclass
+
+
+@dataclass
+class Made:
+    x: int
+
+
+@dataclass(init=False)
+class Own:
+    def __init__(self):
+        pass
+";
+        let repo = Repo::new(&[text]);
+        assert!(repo.class_facts((0, 5)).makes_init);
+        assert!(!repo.class_facts((0, 10)).makes_init);
+        assert_eq!(repo.class_facts((0, 10)).init, Some(11));
+    }
+
+    #[test]
+    fn ty_1_5_0_and_later_are_supported() {
+        assert!(supported_ty("ty 1.5.0 (0942e1bcb 2026-12-17)"));
+        assert!(supported_ty("ty 1.10.2"));
+        assert!(!supported_ty("ty 1.4.0 (aaaaaaaaa 2026-11-01)"));
+        assert!(!supported_ty("pyrefly 1.5.0"));
+        assert!(!supported_ty(""));
+    }
+
+    #[test]
+    fn the_pin_holds_one_wheel_for_each_machine_with_its_program_under_bin() {
+        let pin = ty_pin();
+        assert_eq!(pin.version, LOWEST_TY);
+        assert_eq!(pin.assets.len(), 6);
+        for asset in pin.assets.values() {
+            assert!(asset.url.ends_with(".whl"));
+            assert!(asset.sha256.as_deref().is_some_and(|s| s.len() == 64));
+            assert_eq!(
+                asset.archive,
+                ReleaseArchive::Zip {
+                    from: "ty-1.5.0.data/scripts/".to_string(),
+                    to: "bin/".to_string()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn ty_runs_with_return_types_inferred_and_the_chosen_interpreter() {
+        let settings = settings_of(&Environment::Interpreter("/env/bin/python".to_string()));
+        assert_eq!(
+            settings["configuration"]["analysis"]["return-type-inference"],
+            "always"
+        );
+        assert_eq!(
+            settings["configuration"]["environment"]["python"],
+            "/env/bin/python"
+        );
+        assert_eq!(settings["diagnosticMode"], "off");
+    }
+}
