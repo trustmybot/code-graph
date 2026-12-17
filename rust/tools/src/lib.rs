@@ -26,6 +26,7 @@ pub mod report;
 pub mod rust;
 pub mod spawn;
 pub mod tar;
+pub mod ty;
 pub mod typescript;
 pub mod zip;
 

@@ -4,7 +4,7 @@
 //! so. The tools are asked before the layer is written, so no write waits on a tool.
 //!
 //! The tools are the adapters of code-graph-tools: javac, Go's type checker, clangd, rust-analyzer
-//! and, for Python, Pyrefly, where the TypeScript build asks pyright (docs/RUST_MIGRATION.md,
+//! and, for Python, Pyrefly, or ty when `CODE_GRAPH_PYTHON_TOOL=ty` chooses it, where the TypeScript build asks pyright (docs/RUST_MIGRATION.md,
 //! "Step 3: the build, by type"). TypeScript, TSX and JavaScript go to the TypeScript compiler's
 //! JS-process adapter, which runs the process script the build is given; with none given, it
 //! cannot run, and their edges stay name-based (where a program ships the script is step 4).
@@ -19,7 +19,7 @@ use code_graph_resolve::FIELD_EDGES;
 use code_graph_tools::clangd::CLANGD_TOOL;
 use code_graph_tools::go::GO_TYPE_CHECKER;
 use code_graph_tools::java::JAVAC_TOOL;
-use code_graph_tools::pyrefly::PYREFLY_TOOL;
+use code_graph_tools::python_types::python_tool;
 use code_graph_tools::rust::RUST_ANALYZER_TOOL;
 use code_graph_tools::typescript::{TYPESCRIPT_COMPILER, TypeScriptCompiler};
 use code_graph_tools::{
@@ -47,7 +47,7 @@ const FIELD: &str = "field";
 /// settings format holds no code.
 pub fn tool_of(language: &str) -> Option<&'static dyn LanguageTool> {
     match language {
-        "python" => Some(&*PYREFLY_TOOL),
+        "python" => Some(python_tool()),
         "go" => Some(&*GO_TYPE_CHECKER),
         "java" => Some(&*JAVAC_TOOL),
         "c" | "cpp" => Some(&*CLANGD_TOOL),

@@ -20,6 +20,7 @@ use code_graph_tools::{
     kit,
     pyrefly::{self, PYREFLY_TOOL},
     rust::{self as rust_tool, RUST_ANALYZER_TOOL},
+    ty::TY_TOOL,
     typescript::{self as typescript_tool, TYPESCRIPT_COMPILER},
 };
 use napi::bindgen_prelude::{Buffer, Error, Result, Status};
@@ -93,6 +94,7 @@ enum CopyOf {
     Clangd,
     RustAnalyzer,
     Pyrefly,
+    Ty,
     TypeScript,
     Owned(Box<ToolCopy>),
 }
@@ -105,6 +107,7 @@ impl CopyOf {
             CopyOf::Clangd => CLANGD_TOOL.copy(),
             CopyOf::RustAnalyzer => RUST_ANALYZER_TOOL.copy(),
             CopyOf::Pyrefly => PYREFLY_TOOL.copy(),
+            CopyOf::Ty => TY_TOOL.copy(),
             CopyOf::TypeScript => TYPESCRIPT_COMPILER.copy(),
             CopyOf::Owned(copy) => copy,
         }
@@ -118,6 +121,7 @@ fn copy_of(text: &str) -> Result<CopyOf> {
         DescribedCopy::Named { tool } if tool == CLANGD_TOOL.name() => CopyOf::Clangd,
         DescribedCopy::Named { tool } if tool == RUST_ANALYZER_TOOL.name() => CopyOf::RustAnalyzer,
         DescribedCopy::Named { tool } if tool == PYREFLY_TOOL.name() => CopyOf::Pyrefly,
+        DescribedCopy::Named { tool } if tool == TY_TOOL.name() => CopyOf::Ty,
         DescribedCopy::Named { tool } if tool == TYPESCRIPT_COMPILER.name() => CopyOf::TypeScript,
         DescribedCopy::Named { tool } => {
             return Err(Error::new(
@@ -171,7 +175,8 @@ fn copy_of(text: &str) -> Result<CopyOf> {
 }
 
 /// The tools the Rust half has, by language: javac for Java, Go's type checker for Go, clangd for C
-/// and C++, rust-analyzer for Rust, Pyrefly for Python and the TypeScript compiler for TypeScript,
+/// and C++, rust-analyzer for Rust, Pyrefly for Python (ty when `CODE_GRAPH_PYTHON_TOOL=ty` chooses
+/// it) and the TypeScript compiler for TypeScript,
 /// TSX and JavaScript; a settings format waits on no tool; every other language has none here yet
 /// (its adapter is a later task).
 fn ported_tool_of(language: &str) -> ToolOf {
@@ -184,7 +189,7 @@ fn ported_tool_of(language: &str) -> ToolOf {
     } else if language == "rust" {
         ToolOf::Tool(&*RUST_ANALYZER_TOOL)
     } else if language == "python" {
-        ToolOf::Tool(&*PYREFLY_TOOL)
+        ToolOf::Tool(code_graph_tools::python_types::python_tool())
     } else if matches!(language, "typescript" | "tsx" | "javascript") {
         ToolOf::Tool(&*TYPESCRIPT_COMPILER)
     } else if FORMATS.contains(&language) {

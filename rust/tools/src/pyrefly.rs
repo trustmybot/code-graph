@@ -1135,7 +1135,7 @@ pub struct Checked {
 
 /// The site-packages folders the environment gives Pyrefly, or why it gives none; None for the
 /// environment Pyrefly's own settings name, which it finds itself.
-fn packages_of(environment: &Environment) -> Option<Result<Vec<String>, String>> {
+pub(crate) fn packages_of(environment: &Environment) -> Option<Result<Vec<String>, String>> {
     match environment {
         Environment::Configured => None,
         Environment::Folder(dir) => Some(Ok(crate::python_env::site_packages_of(dir))),
@@ -1188,22 +1188,21 @@ pub fn site_packages_of(dump: &str) -> Vec<String> {
     out
 }
 
-fn run_in(
-    scratch: &Path,
-    files: &[(String, String)],
+/// Writes the repo's Python files and the settings files above them under `repo`, and gives the
+/// Python files. A type checker takes a folder for the project's root by its settings file; with
+/// none, Pyrefly names `shop/app.py` the module `app`, which no import finds, so an empty
+/// `pyproject.toml` marks the root and sets nothing.
+pub(crate) fn write_repo<'a>(
+    repo: &Path,
+    files: &'a [(String, String)],
     read: &dyn Fn(&str) -> Option<String>,
-    program: &str,
-    environment: &Environment,
-) -> Result<Checked, String> {
-    let io = |error: std::io::Error| error.to_string();
-    let repo = scratch.join("repo");
-    let out = scratch.join("pysa");
+) -> Result<Vec<&'a (String, String)>, String> {
     let write = |rel: &str, text: &str| -> Result<(), String> {
         let file = PathBuf::from(join(&[&repo.to_string_lossy(), rel]));
         if let Some(parent) = file.parent() {
-            std::fs::create_dir_all(parent).map_err(io)?;
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&file, text).map_err(io)
+        std::fs::write(&file, text).map_err(|e| e.to_string())
     };
     let python: Vec<&(String, String)> = files
         .iter()
@@ -1216,12 +1215,22 @@ fn run_in(
     for (rel, text) in &configs {
         write(rel, text)?;
     }
-    // Pyrefly takes a folder for the project's root by its settings file; with none it names
-    // `shop/app.py` the module `app`, which no import finds. An empty `pyproject.toml` marks the
-    // root and sets nothing.
     if !configs.iter().any(|(rel, _)| !rel.contains('/')) {
         write(PROJECT_MARKER, "")?;
     }
+    Ok(python)
+}
+
+fn run_in(
+    scratch: &Path,
+    files: &[(String, String)],
+    read: &dyn Fn(&str) -> Option<String>,
+    program: &str,
+    environment: &Environment,
+) -> Result<Checked, String> {
+    let repo = scratch.join("repo");
+    let out = scratch.join("pysa");
+    let python = write_repo(&repo, files, read)?;
     // The environment chosen for the repo, as folders: Pyrefly in the scratch copy would otherwise
     // ask the first Python on the PATH, never the repo's own.
     // The commit's own settings file at the root decides first, as Pyrefly reads that one.
@@ -1321,7 +1330,7 @@ pub fn config_of(repo_dir: &Path) -> Option<&'static str> {
 }
 
 /// The installed distributions a site-packages folder lists, by their metadata folders' names.
-fn distributions(place: &str) -> Vec<String> {
+pub(crate) fn distributions(place: &str) -> Vec<String> {
     let mut out: Vec<String> = std::fs::read_dir(place)
         .map(|entries| {
             entries

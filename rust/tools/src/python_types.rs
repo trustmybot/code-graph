@@ -5,7 +5,7 @@
 //!
 //! A tool that cannot answer a question answers None, or an empty list: the module then gives no
 //! edge, never a guess.
-use crate::contract::{ToolAnswer, ToolCall, ToolNode};
+use crate::contract::{LanguageTool, ToolAnswer, ToolCall, ToolNode};
 use crate::python_init::Constructions;
 
 /// A class the tool knows, by an id of its own: the same class has the same id within one run.
@@ -80,3 +80,19 @@ pub trait PythonTypes {
 /// The second run: runs the tool again on the files given, an overlay of the repo's, and gives its
 /// answers.
 pub type RunAgain<'a> = &'a dyn Fn(&[(String, String)]) -> Result<Box<dyn PythonTypes>, String>;
+
+/// The environment variable that chooses Python's tool: `ty` for ty; Pyrefly when unset.
+pub const PYTHON_TOOL_ENV: &str = "CODE_GRAPH_PYTHON_TOOL";
+
+/// The tool a value of [`PYTHON_TOOL_ENV`] chooses: ty for `ty`, else Pyrefly, the default.
+pub fn python_tool_named(chosen: Option<&str>) -> &'static dyn LanguageTool {
+    match chosen.map(str::trim) {
+        Some(name) if name.eq_ignore_ascii_case(crate::ty::TY) => &*crate::ty::TY_TOOL,
+        _ => &*crate::pyrefly::PYREFLY_TOOL,
+    }
+}
+
+/// Python's tool, as [`PYTHON_TOOL_ENV`] chooses it now.
+pub fn python_tool() -> &'static dyn LanguageTool {
+    python_tool_named(std::env::var(PYTHON_TOOL_ENV).ok().as_deref())
+}
