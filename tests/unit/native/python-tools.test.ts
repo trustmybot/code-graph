@@ -4,8 +4,9 @@
 // written by hand from Pyrefly's own output. The cases: functions across modules; methods on self
 // and on typed receivers; inheritance with overrides, as may edges; constructions (`__init__`,
 // `__new__`, a dataclass); a decorator that keeps the signature; a call into the standard library,
-// into an installed package and into a missing one; a type error; an untyped receiver; a pytest
-// fixture, the documented gap; a run with no Pyrefly on the PATH; and the recall gate on the 11
+// into an installed package and into a missing one; a type error; an untyped receiver; a called
+// pytest fixture, answered by the fixture module (rust/tools/src/pytest_fixtures.rs, whose own
+// cases are in python-fixtures.test.ts); a run with no Pyrefly on the PATH; and the recall gate on the 11
 // Python runtime keys, which runs when the pinned repos and their runtime keys are present, on the
 // Rust build (tests/benchmark/graph.ts), whose Python tool is Pyrefly. The calls Pyrefly is asked
 // about are read by the addon's own Python extraction, as the Rust build reads them. Every
@@ -177,6 +178,7 @@ function shapesRepo(site: string): Record<string, string> {
       "    count: int = 1",
       "    count()",
     ),
+    "app/loose.py": lines("from app.util import helper", "", "", "def loose(n):", "    return helper(n)"),
     "tests/test_fixture.py": lines("import pytest", "", "", "@pytest.fixture", "def maker():", "    return lambda: 1", "", "", "def test_it(maker):", "    maker()"),
   };
 }
@@ -194,7 +196,7 @@ describe("Pyrefly answers each call shape", () => {
   });
 
   test("a function across modules is its def in the other module", () => {
-    expect(read(result, answerFor(result, "helper"))).toEqual({ nodes: ["app/util.py:helper@1"] });
+    expect(read(result, answerFor(result, "helper", "app/shapes.py"))).toEqual({ nodes: ["app/util.py:helper@1"] });
   });
 
   test("a method on self and on a typed receiver is the method, with a may edge to each override below the receiver's class", () => {
@@ -232,19 +234,908 @@ describe("Pyrefly answers each call shape", () => {
     expect(answerFor(result, "count")).toEqual({ state: "unresolved", reason: "tool-error" });
   });
 
-  test("a pytest fixture is unresolved, indirect: the documented gap", () => {
-    expect(answerFor(result, "maker", "tests/test_fixture.py")).toEqual({ state: "unresolved", reason: "indirect" });
+  test("a call in the body of a def with no annotation is answered: Pyrefly checks unannotated defs", () => {
+    expect(read(result, answerFor(result, "helper", "app/loose.py"))).toEqual({ nodes: ["app/util.py:helper@1"] });
   });
 
-  test("the answers rest on Pyrefly's version, the settings file read, the environment chosen and the site-packages folders read", () => {
+  test("a called pytest fixture that returns a lambda resolves to the fixture function", () => {
+    const answer = answerFor(result, "maker", "tests/test_fixture.py");
+    expect(read(result, answer)).toEqual({ nodes: ["tests/test_fixture.py:maker@4"] });
+  });
+
+  test("the answers rest on Pyrefly's version, the settings each check runs with, the settings file read, the environment chosen and the site-packages folders read", () => {
     expect(result.readFrom).toContain(site);
     const repoDir = path.join(scratch, "repo");
     mkdirSync(repoDir, { recursive: true });
     writeFileSync(path.join(repoDir, "pyrefly.toml"), `site-package-path = [${JSON.stringify(site)}]\n`);
     const { packages } = JSON.parse(addon().pyreflyBuiltWith(repoDir, [site], pyrefly())) as { packages: string };
     const version = spawnSync(pyrefly(), ["--version"], { encoding: "utf8" }).stdout.trim();
-    expect(packages).toBe([`pyrefly: ${version}`, "config: pyrefly.toml", "environment: the one Pyrefly's settings name", `site-packages ${site}: extpkg-1.0.dist-info`].join("\n"));
+    expect(packages).toBe([`pyrefly: ${version}`, "check: --check-unannotated-defs=true --infer-return-types=checked", "config: pyrefly.toml", "environment: the one Pyrefly's settings name", `site-packages ${site}: extpkg-1.0.dist-info`].join("\n"));
     expect(addon().pyreflySupported(version)).toBe(true);
+  });
+});
+
+describe("a repo whose own settings ask for nothing", () => {
+  const REPO = {
+    "app/__init__.py": "",
+    "app/made.py": lines(
+      "from typing import Any, Callable, Generic, ParamSpec, TypeVar",
+      "",
+      'P = ParamSpec("P")',
+      'T = TypeVar("T", bound="App")',
+      "",
+      "",
+      "class App:",
+      "    def __init__(self: T, debug: bool = False) -> None:",
+      "        self.debug = debug",
+      "",
+      "    def run(self):",
+      "        return 1",
+      "",
+      "",
+      "class Task:",
+      "    def __init__(self, func: Callable[P, Any], *args: P.args, **kwargs: P.kwargs) -> None:",
+      "        self.func = func",
+      "",
+      "",
+      "class Named(Task):",
+      "    pass",
+      "",
+      "",
+      "class Bare(Exception):",
+      "    pass",
+    ),
+    "app/use.py": lines(
+      "from app.made import App, Bare, Named, Task",
+      "",
+      "",
+      "def build():",
+      "    app = App()",
+      "    return app",
+      "",
+      "",
+      "async def later():",
+      "    return App(True)",
+      "",
+      "",
+      "async def main():",
+      "    build().run()",
+      "    (await later()).run()",
+      "    Task(print, 1)",
+      "    Named(print, 1)",
+      "    Bare()",
+    ),
+  };
+  let result: Result;
+  beforeAll(() => {
+    result = answered(REPO);
+  });
+
+  test("a value an unannotated def returns has the type Pyrefly infers, awaited or not", () => {
+    expect(answersFor(result, "run").map((a) => read(result, a))).toEqual([{ nodes: ["app/made.py:run@11"] }, { nodes: ["app/made.py:run@11"] }]);
+  });
+
+  test("a construction whose __init__ types its self or takes a ParamSpec is the class and that __init__, its own or inherited", () => {
+    const init = "app/made.py:__init__";
+    expect(answersFor(result, "App").map((a) => read(result, a))).toEqual([{ nodes: ["app/made.py:App@7", `${init}@8`] }, { nodes: ["app/made.py:App@7", `${init}@8`] }]);
+    expect(read(result, answerFor(result, "Task"))).toEqual({ nodes: ["app/made.py:Task@15", `${init}@16`] });
+    expect(read(result, answerFor(result, "Named"))).toEqual({ nodes: ["app/made.py:Named@20", `${init}@16`] });
+    // Its __init__ is outside the repo.
+    expect(answerFor(result, "Bare")).toEqual({ state: "external" });
+  });
+});
+
+/** The three ways Pyrefly answers a construction: an ordinary `__init__`, one that takes a ParamSpec and one that types its self; each with a call of it. */
+const INITS = {
+  Ordinary: { init: "    def __init__(self, n: int) -> None:", args: "1" },
+  Spec: { init: "    def __init__(self, func: Callable[P, Any], *args: P.args, **kwargs: P.kwargs) -> None:", args: "print" },
+  Typed: { init: "    def __init__(self: T, n: int = 0) -> None:", args: "1" },
+} as const;
+type InitKind = keyof typeof INITS;
+const INIT_KINDS = Object.keys(INITS) as InitKind[];
+
+/** A class of each kind for each way its `__init__` may not be the one a construction runs, named as `<kind><way>`. */
+function initClasses(kind: InitKind): string[] {
+  const init = [INITS[kind].init, "        self.held = 1", "", ""];
+  const cls = (name: string, head = "", above: string[] = []): string[] => [...above, `class ${kind}${name}${head}:`, ...init];
+  const below = (name: string, base: string): string[] => [`class ${kind}${name}(${kind}${base}):`, "    pass", "", ""];
+  return [
+    ...cls("Plain"),
+    ...below("PlainSub", "Plain"),
+    ...cls("Meta", "(metaclass=Caching)"),
+    ...below("MetaSub", "Meta"),
+    ...cls("MetaOwn", `(${kind}Meta)`),
+    ...cls("Abstract", "(Shape)"),
+    ...cls("New"),
+    "    def __new__(cls, *args: Any, **kwargs: Any) -> Any:",
+    "        return object.__new__(cls)",
+    "",
+    "",
+    ...cls("Decorated", "", ["@swapped"]),
+    ...below("DecoratedSub", "Decorated"),
+    ...cls("DecoratedOwn", `(${kind}Decorated)`),
+    ...["Assigned", "Set", "Patched", "Dotted", "Deleted", "Looped"].flatMap((n) => cls(n)),
+    ...below("AssignedSub", "Assigned"),
+    ...cls("AssignedOwn", `(${kind}Assigned)`),
+    ...cls("Below"),
+    "    @classmethod",
+    "    def patch(cls) -> None:",
+    "        cls.__init__ = fake",
+    "",
+    "",
+    ...cls("BelowOwn", `(${kind}Below)`),
+  ];
+}
+
+const REBOUND_INIT_CLASSES = lines(
+  "import abc",
+  "import enum",
+  "from typing import Any, Callable, ParamSpec, TypeVar",
+  "",
+  'P = ParamSpec("P")',
+  'T = TypeVar("T")',
+  "",
+  "",
+  "def fake(self: Any, *args: Any, **kwargs: Any) -> None:",
+  "    pass",
+  "",
+  "",
+  "def swapped(cls: T) -> T:",
+  "    return cls",
+  "",
+  "",
+  "class Caching(type):",
+  "    def __call__(cls, *args: Any, **kwargs: Any) -> Any:",
+  "        return None",
+  "",
+  "",
+  "class Shape(metaclass=abc.ABCMeta):",
+  "    pass",
+  "",
+  "",
+  "class Color(enum.Enum):",
+  "    RED = 1",
+  "",
+  "    def __init__(self, n: int) -> None:",
+  "        self.n = n",
+  "",
+  "",
+  ...INIT_KINDS.flatMap(initClasses),
+);
+
+/** The calls of every class of a module whose constructions are read, and what rebinds some of them, from a test file. */
+const REBINDINGS = lines(
+  "from typing import Any",
+  "from shop import app",
+  "from shop import app as shop_app",
+  "",
+  "",
+  "def fake(self: Any, *args: Any, **kwargs: Any) -> None:",
+  "    pass",
+  "",
+  "",
+  ...INIT_KINDS.flatMap((kind) => [
+    `app.${kind}Assigned.__init__ = fake`,
+    `setattr(app.${kind}Set, "__init__", fake)`,
+    `del shop_app.${kind}Deleted.__init__`,
+    `for app.${kind}Looped.__init__ in [fake]:`,
+    "    pass",
+    "",
+    "",
+    `def test_${kind.toLowerCase()}(monkeypatch: Any) -> None:`,
+    `    monkeypatch.setattr(app.${kind}Patched, "__init__", fake)`,
+    `    monkeypatch.setattr("shop.app.${kind}Dotted.__init__", fake)`,
+    "",
+    "",
+  ]),
+);
+
+describe("a construction whose __init__ may not be the written one keeps its edge to the class alone", () => {
+  const WAYS = [...REBOUND_INIT_CLASSES.matchAll(/^class (Ordinary|Spec|Typed)(\w+)/gm)].map((m) => [m[1] as InitKind, m[2]!] as const);
+  const calls = [...WAYS.map(([kind, way]) => `${kind}${way}(${INITS[kind].args})`), "Color(1)"];
+  /** The answer of the one construction of a class in shop/use.py. */
+  const built = (result: Result, name: string): unknown => reached(result, name, `# ${name}`, "shop/use.py");
+  const repo = (more: Record<string, string> = {}): Record<string, string> => ({
+    "shop/__init__.py": "",
+    "shop/app.py": REBOUND_INIT_CLASSES,
+    "shop/use.py": lines("from shop.app import *", "", "", "def use() -> None:", ...calls.map((c) => `    ${c}  # ${c.slice(0, c.indexOf("("))}`)),
+    ...more,
+  });
+  const init = "shop/app.py:__init__";
+  let result: Result;
+  beforeAll(() => {
+    result = answered(repo({ "tests/test_app.py": REBINDINGS }));
+  });
+
+  /** The ways that leave the written `__init__` the one that runs. */
+  const KEPT = ["Plain", "PlainSub", "Abstract", "DecoratedOwn", "AssignedOwn"];
+  test.each(WAYS.filter(([, way]) => KEPT.includes(way)))("%s%s keeps its __init__", (kind, way) => {
+    // DecoratedOwn's base is decorated, but its own __init__ comes first; so does AssignedOwn's.
+    expect(built(result, kind + way)).toEqual([`shop/app.py:${kind}${way}`, init].sort());
+  });
+
+  test.each(WAYS.filter(([, way]) => !KEPT.includes(way) && way !== "New"))("%s%s is the class alone", (kind, way) => {
+    expect(built(result, kind + way)).toEqual([`shop/app.py:${kind}${way}`]);
+  });
+
+  test.each(INIT_KINDS)("%sNew, which defines __new__, has no edge to its __init__", (kind) => {
+    const nodes = built(result, `${kind}New`) as string[];
+    expect(nodes).toContain(`shop/app.py:${kind}New`);
+    expect(nodes).not.toContain(init);
+  });
+
+  test("a class whose library base has a metaclass that answers the call, an enum, has no edge to its __init__", () => {
+    expect(built(result, "Color")).not.toContain(init);
+  });
+
+  test("a metaclass an installed package gives a base is read from its source: the class alone when it is not Python's own; a decorated or metaclass-made class has no edge to its __new__", () => {
+    const site = path.join(scratch, "meta-site");
+    mkdirSync(path.join(site, "metapkg"), { recursive: true });
+    writeFileSync(
+      path.join(site, "metapkg", "__init__.py"),
+      lines("import abc", "", "", "class Single(type):", "    def __call__(cls, *args, **kwargs):", "        return None", "", "", "class Cached(metaclass=Single):", "    pass", "", "", "class Formal(metaclass=abc.ABCMeta):", "    pass"),
+    );
+    const r = answered({
+      "pyrefly.toml": `site-package-path = [${JSON.stringify(site)}]\n`,
+      "shop/__init__.py": "",
+      "shop/app.py": lines(
+        "from metapkg import Cached, Formal, Single",
+        "",
+        "",
+        "def swapped(cls):",
+        "    return cls",
+        "",
+        "",
+        "class OfCached(Cached):",
+        "    def __init__(self) -> None:",
+        "        self.n = 1",
+        "",
+        "",
+        "class OfFormal(Formal):",
+        "    def __init__(self) -> None:",
+        "        self.n = 1",
+        "",
+        "",
+        "class OfSingle(metaclass=Single):",
+        "    def __init__(self) -> None:",
+        "        self.n = 1",
+        "",
+        "",
+        "@swapped",
+        "class NewDecorated:",
+        "    def __new__(cls) -> 'NewDecorated':",
+        "        return object.__new__(cls)",
+      ),
+      "shop/use.py": lines("from shop.app import NewDecorated, OfCached, OfFormal, OfSingle", "", "", "def use() -> None:", "    OfCached()  # OfCached", "    OfFormal()  # OfFormal", "    OfSingle()  # OfSingle", "    NewDecorated()  # NewDecorated"),
+    });
+    expect(["OfCached", "OfFormal", "OfSingle", "NewDecorated"].map((name) => built(r, name))).toEqual([["shop/app.py:OfCached"], ["shop/app.py:OfFormal", init], ["shop/app.py:OfSingle"], ["shop/app.py:NewDecorated"]]);
+  });
+
+  const everyInit = (more: Record<string, string>): boolean[] => {
+    const r = answered(repo(more));
+    return INIT_KINDS.map((kind) => (built(r, `${kind}Plain`) as string[]).includes(init));
+  };
+
+  test.each([
+    ["a parameter", lines("from shop.app import fake", "", "", "def patch(cls):", "    cls.__init__ = fake")],
+    ["a loop's variable", lines("from shop.app import OrdinaryNew, TypedNew, fake", "", "for c in (OrdinaryNew, TypedNew):", '    setattr(c, "__init__", fake)')],
+    ["a name a failed import binds again", lines("try:", "    from somelib import Thing", "except ImportError:", "    Thing = None", "Thing.__init__ = None")],
+    ["what a metaclass's method is given", lines("from shop.app import Caching, fake", "", "", "class Registry(type):", "    def patch(cls):", "        other = cls", "        other.__init__ = fake")],
+  ])("a rebinding on %s names no one class: no construction keeps its __init__", (_, text) => {
+    expect(everyInit({ "tests/conftest.py": text })).toEqual([false, false, false]);
+  });
+
+  test.each([
+    ["a class a library's import brings in", lines("from somelib import Thing", "import otherlib", "", "", "def test_x(monkeypatch):", '    monkeypatch.setattr(Thing, "__init__", None)', '    monkeypatch.setattr("otherlib.Thing.__init__", None)', "    otherlib.sub.Thing.__init__ = None")],
+    ["another class of the repo", lines("from shop.app import OrdinaryNew", "", "OrdinaryNew.__init__ = None")],
+    ["the class a metaclass's method is given, when no metaclass is named", lines("from shop.app import fake", "", "", "class Registry(type):", "    def patch(cls):", "        cls.__init__ = fake")],
+    ["a name that is not a literal, or another attribute", lines("from shop.app import OrdinaryPlain", "", 'setattr(OrdinaryPlain, "other", 1)', "held = OrdinaryPlain.__init__", "OrdinaryPlain.__init__(None, 1)")],
+  ])("a rebinding on %s changes nothing", (_, text) => {
+    expect(everyInit({ "tests/conftest.py": text })).toEqual([true, true, true]);
+  });
+});
+
+// Ported from tests/unit/python-decorated-wrapper.test.ts (deleted in 4f15c63): the same program, read off Python's semantics.
+const DECORATORS = lines(
+  "import functools",
+  "import typing",
+  "",
+  "",
+  "def wrapping(fn):",
+  "    @functools.wraps(fn)",
+  "    def wrapper(*a, **k):",
+  "        return fn(*a, **k)",
+  "",
+  "    inside_wrapping()",
+  "    return wrapper",
+  "",
+  "",
+  "@wrapping",
+  "def inside_wrapping():",
+  "    return 0",
+  "",
+  "",
+  "def updating(fn):",
+  "    def wrapper(*a):",
+  "        return fn(*a)",
+  "",
+  "    return functools.update_wrapper(wrapper, fn)",
+  "",
+  "",
+  "def passing(fn):",
+  "    return typing.cast(typing.Any, fn)",
+  "",
+  "",
+  "def factory(level):",
+  "    def decorate(fn):",
+  "        def inner(*a):",
+  "            return fn(*a)",
+  "",
+  "        return inner",
+  "",
+  "    return decorate",
+  "",
+  "",
+  "def passing_factory(level):",
+  "    def decorate(fn):",
+  "        return fn",
+  "",
+  "    return decorate",
+  "",
+  "",
+  "def differing(fn=None):",
+  "    def decorate(f):",
+  "        def inner(*a):",
+  "            return f(*a)",
+  "",
+  "        return inner",
+  "",
+  "    if fn is None:",
+  "        return decorate",
+  "    return decorate(fn)",
+  "",
+  "",
+  "def two_wrappers(fn):",
+  "    def one(*a):",
+  "        return fn(*a)",
+  "",
+  "    def two(*a):",
+  "        return fn(*a)",
+  "",
+  "    if fn:",
+  "        return one",
+  "    return two",
+  "",
+  "",
+  "async def awaited(fn):",
+  "    def wrapper(*a):",
+  "        return fn(*a)",
+  "",
+  "    return wrapper",
+  "",
+  "",
+  "def generating(fn):",
+  "    def wrapper(*a):",
+  "        return fn(*a)",
+  "",
+  "    yield wrapper",
+  "",
+  "",
+  "@passing",
+  "def decorated_decorator(fn):",
+  "    def wrapper(*a):",
+  "        return fn(*a)",
+  "",
+  "    return wrapper",
+  "",
+  "",
+  "class Holder:",
+  "    def __init__(self, fn):",
+  "        self.fn = fn",
+  "",
+  "    def __call__(self, *a):",
+  "        return self.fn(*a)",
+  "",
+  "",
+  "@wrapping",
+  "def wrapped_decorator(fn):",
+  "    return fn",
+  "",
+  "",
+  "@wrapping",
+  "def wrapped_factory(level):",
+  "    def decorate(fn):",
+  "        return fn",
+  "",
+  "    return decorate",
+  "",
+  "",
+  "@differing",
+  "def unproven_decorator(fn):",
+  "    return fn",
+  "",
+  "",
+  "def self_wrapping(fn):",
+  "    @functools.wraps(fn)",
+  "    def wrapper(*a):",
+  "        return fn(*a)",
+  "",
+  "    @wrapped_by_self",
+  "    def helper():",
+  "        return 0",
+  "",
+  "    @factory_by_self(1)",
+  "    def helper_two():",
+  "        return 0",
+  "",
+  "    return wrapper",
+  "",
+  "",
+  "@self_wrapping",
+  "def wrapped_by_self(fn):",
+  "    return fn",
+  "",
+  "",
+  "@self_wrapping",
+  "def factory_by_self(level):",
+  "    def decorate(fn):",
+  "        return fn",
+  "",
+  "    return decorate",
+);
+
+const DECORATED = lines(
+  "import functools",
+  "from pkg.deco import (",
+  "    Holder,",
+  "    awaited,",
+  "    decorated_decorator,",
+  "    differing,",
+  "    factory,",
+  "    generating,",
+  "    passing,",
+  "    passing_factory,",
+  "    two_wrappers,",
+  "    unproven_decorator,",
+  "    updating,",
+  "    wrapped_by_self,",
+  "    wrapped_decorator,",
+  "    wrapped_factory,",
+  "    wrapping,",
+  ")",
+  "",
+  "",
+  "@wrapping",
+  "def bare_wrapped():",
+  "    return 1",
+  "",
+  "",
+  "@updating",
+  "def updated():",
+  "    return 1",
+  "",
+  "",
+  "@factory(3)",
+  "def factory_wrapped():",
+  "    return 1",
+  "",
+  "",
+  "@passing",
+  "@wrapping",
+  "def passing_over_wrapping():",
+  "    return 1",
+  "",
+  "",
+  "@functools.wraps(bare_wrapped)",
+  "@passing_factory(1)",
+  "@factory(2)",
+  "def passes_then_factory():",
+  "    return 1",
+  "",
+  "",
+  "@wrapping",
+  "@factory(1)",
+  "def stacked():",
+  "    return 1",
+  "",
+  "",
+  "@passing",
+  "def only_passing():",
+  "    return 1",
+  "",
+  "",
+  "@passing_factory(2)",
+  "def factory_passing():",
+  "    return 1",
+  "",
+  "",
+  "@differing",
+  "def bare_differing():",
+  "    return 1",
+  "",
+  "",
+  "@differing()",
+  "def called_differing():",
+  "    return 1",
+  "",
+  "",
+  "@two_wrappers",
+  "def by_two():",
+  "    return 1",
+  "",
+  "",
+  "@awaited",
+  "def by_async():",
+  "    return 1",
+  "",
+  "",
+  "@generating",
+  "def by_generator():",
+  "    return 1",
+  "",
+  "",
+  "@decorated_decorator",
+  "def by_decorated():",
+  "    return 1",
+  "",
+  "",
+  "@Holder",
+  "def by_class():",
+  "    return 1",
+  "",
+  "",
+  "@functools.lru_cache",
+  "def by_library():",
+  "    return 1",
+  "",
+  "",
+  "@wrapping",
+  "@Holder",
+  "def wrapping_over_class():",
+  "    return 1",
+  "",
+  "",
+  "@Holder",
+  "@wrapping",
+  "def class_over_wrapping():",
+  "    return 1",
+  "",
+  "",
+  "@wrapped_decorator",
+  "def by_wrapped_decorator():",
+  "    return 1",
+  "",
+  "",
+  "@wrapped_factory(1)",
+  "def by_wrapped_factory():",
+  "    return 1",
+  "",
+  "",
+  "@unproven_decorator",
+  "def by_unproven_decorator():",
+  "    return 1",
+  "",
+  "",
+  "@wrapped_by_self",
+  "def by_wrapped_by_self():",
+  "    return 1",
+  "",
+  "",
+  "class Prop:",
+  "    @property",
+  "    @wrapping",
+  "    def value(self):",
+  "        return 1",
+  "",
+  "    @value.setter",
+  "    def value(self, v):",
+  "        pass",
+  "",
+  "    @wrapped_factory(2)",
+  "    def in_class(self):",
+  "        return 1",
+  "",
+  "",
+  "def undecorated():",
+  "    return 1",
+  "",
+  "",
+  "class Box:",
+  "    @staticmethod",
+  "    @wrapping",
+  "    def static():",
+  "        return 1",
+  "",
+  "    @classmethod",
+  "    @factory(0)",
+  "    def klass(cls):",
+  "        return 1",
+  "",
+  "    @wrapping",
+  "    def method(self):",
+  "        return 1",
+  "",
+  "",
+  "def run(box: Box):",
+  "    bare_wrapped()  # bare",
+  "    updated()  # updated",
+  "    factory_wrapped()  # factory",
+  "    passing_over_wrapping()  # passing over",
+  "    passes_then_factory()  # passes then",
+  "    stacked()  # stacked",
+  "    only_passing()  # only passing",
+  "    factory_passing()  # factory passing",
+  "    bare_differing()  # bare differing",
+  "    called_differing()  # called differing",
+  "    by_two()  # two",
+  "    by_async()  # async",
+  "    by_generator()  # generator",
+  "    by_decorated()  # decorated",
+  "    by_class()  # class",
+  "    by_library()  # library",
+  "    wrapping_over_class()  # wrapping over class",
+  "    class_over_wrapping()  # class over wrapping",
+  "    by_wrapped_decorator()  # wrapped decorator",
+  "    by_wrapped_factory()  # wrapped factory",
+  "    undecorated()  # undecorated",
+  "    Box.static()  # static",
+  "    Box.klass()  # klass",
+  "    box.method()  # method",
+);
+
+/** A call site of `name` on the one line of `file` that ends with `needle`: each node it is answered with, sorted, or its state. */
+function reached(result: Result, name: string, needle: string, file = "pkg/app.py"): string[] | string {
+  const texts = new Map(result.input.files);
+  const text = texts.get(file)!;
+  const at = result.input.calls.flatMap((c, i) => {
+    const start = text.lastIndexOf("\n", c.pos - 1) + 1;
+    const end = text.indexOf("\n", c.pos);
+    return c.path === file && c.name === name && text.slice(start, end === -1 ? undefined : end).endsWith(needle) ? [i] : [];
+  });
+  if (at.length !== 1) throw new Error(`${at.length} calls of ${name} at ${needle}`);
+  const answer = result.answers[at[0]!]!;
+  return "nodes" in answer ? answer.nodes.map((n) => `${result.input.nodes[n]!.path}:${result.input.nodes[n]!.name}`).sort() : "state" in answer ? answer.state : "no call";
+}
+
+describe("a call of a decorated def gains the named symbol around the wrapper its name holds", () => {
+  let result: Result;
+  beforeAll(() => {
+    result = answered({ "pkg/__init__.py": "", "pkg/deco.py": DECORATORS, "pkg/app.py": DECORATED });
+  });
+  const added = (name: string, needle: string): string[] => {
+    const got = reached(result, name, needle);
+    return Array.isArray(got) ? got.filter((d) => d.startsWith("pkg/deco.py:")) : [];
+  };
+
+  test.each([
+    ["bare_wrapped", "# bare", "wrapping"],
+    ["updated", "# updated", "updating"],
+    ["factory_wrapped", "# factory", "factory"],
+    ["passing_over_wrapping", "# passing over", "wrapping"],
+    ["passes_then_factory", "# passes then", "factory"],
+    ["stacked", "# stacked", "wrapping"],
+    ["wrapping_over_class", "# wrapping over class", "wrapping"],
+    ["by_decorated", "# decorated", "decorated_decorator"],
+    ["static", "# static", "wrapping"],
+    ["klass", "# klass", "factory"],
+    ["method", "# method", "wrapping"],
+  ])("%s keeps its def and gains the decorator's named symbol", (name, needle, decorator) => {
+    expect(reached(result, name, needle)).toEqual([`pkg/app.py:${name}`, `pkg/deco.py:${decorator}`]);
+  });
+
+  test("a pass-through decorator alone and an undecorated def add nothing", () => {
+    for (const [name, needle] of [["only_passing", "# only passing"], ["factory_passing", "# factory passing"], ["undecorated", "# undecorated"]] as const) expect(reached(result, name, needle)).toEqual([`pkg/app.py:${name}`]);
+  });
+
+  test.each([
+    ["bare_differing", "# bare differing"],
+    ["called_differing", "# called differing"],
+    ["by_two", "# two"],
+    ["by_async", "# async"],
+    ["by_generator", "# generator"],
+    ["by_class", "# class"],
+    ["by_library", "# library"],
+    ["class_over_wrapping", "# class over wrapping"],
+    ["by_wrapped_decorator", "# wrapped decorator"],
+    ["by_wrapped_factory", "# wrapped factory"],
+  ])("%s, whose decorator is not proven to return one def, gains nothing", (name, needle) => {
+    expect(added(name, needle)).toEqual([]);
+  });
+
+  test("a decorator's own line is a call of what its name holds", () => {
+    expect(reached(result, "wrapped_decorator", "@wrapped_decorator")).toEqual(["pkg/deco.py:wrapped_decorator", "pkg/deco.py:wrapping"]);
+    expect(reached(result, "wrapped_factory", "@wrapped_factory(1)")).toEqual(["pkg/deco.py:wrapped_factory", "pkg/deco.py:wrapping"]);
+    expect(reached(result, "factory", "@factory(3)")).toEqual(["pkg/deco.py:factory"]);
+    expect(reached(result, "differing", "@differing")).toEqual(["pkg/deco.py:differing"]);
+  });
+
+  test("a call written in the decorator's own named symbol gains no edge to it", () => {
+    expect(reached(result, "inside_wrapping", "    inside_wrapping()", "pkg/deco.py")).toEqual(["pkg/deco.py:inside_wrapping"]);
+    expect(reached(result, "wrapped_by_self", "    @wrapped_by_self", "pkg/deco.py")).toEqual(["pkg/deco.py:wrapped_by_self"]);
+  });
+});
+
+// Ported from tests/unit/python-returned-calls.test.ts and python-called-values.test.ts (deleted in 4f15c63).
+describe("a call of what another call returns, or of a name or an attribute that holds it", () => {
+  const REPO = {
+    "pkg/__init__.py": "",
+    "pkg/routes.py": lines(
+      "from typing import Any, Callable, cast, overload",
+      "",
+      "",
+      "class Routes:",
+      "    def route(self, path: str) -> Callable[..., Any]:",
+      "        def decorator(fn):",
+      "            return fn",
+      "",
+      "        return decorator",
+      "",
+      "    def get(self, path: str) -> Any:",
+      "        return cast(Any, self.route(path))",
+      "",
+      "",
+      "class Over(Routes):",
+      "    def route(self, path: str) -> Callable[..., Any]:",
+      "        def other(fn):",
+      "            return fn",
+      "",
+      "        return other",
+      "",
+      "",
+      "class Patched(Routes):",
+      "    def __init__(self, route):",
+      "        self.route = route",
+      "",
+      "",
+      "def lazy(func):",
+      "    def outer(*args):",
+      "        def inner(fn):",
+      "            return fn",
+      "",
+      "        return inner",
+      "",
+      "    return outer",
+      "",
+      "",
+      "class Print:",
+      "    route = lazy(Routes.route)",
+      "",
+      "",
+      "@overload",
+      "def command(name: None) -> int: ...",
+      "@overload",
+      "def command(name: str) -> str: ...",
+      "def command(name=None):",
+      "    def decorate(fn):",
+      "        return fn",
+      "",
+      "    return decorate",
+      "",
+      "",
+      "def group(name=None):",
+      "    return command(name)",
+      "",
+      "",
+      "def make(n):",
+      "    return lambda x: x",
+      "",
+      "",
+      "def same(fn):",
+      "    return fn",
+    ),
+    "pkg/app.py": lines(
+      "from pkg.routes import Over, Patched, Print, Routes, group, make, same",
+      "",
+      "app = Routes()",
+      "over = Over()",
+      "patched = Patched(print)",
+      "blue = Print()",
+      "",
+      "",
+      '@app.get("/")  # get',
+      "def one(): ...",
+      "",
+      "",
+      '@over.get("/")  # over',
+      "def two(): ...",
+      "",
+      "",
+      '@patched.get("/")  # patched',
+      "def three(): ...",
+      "",
+      "",
+      '@blue.route("/")  # lazy',
+      "def four(): ...",
+      "",
+      "",
+      '@group("g")  # group',
+      "def five(): ...",
+      "",
+      "",
+      "held = make(1)",
+      "twice = make(1)",
+      "twice = same(one)",
+      "",
+      "",
+      "def main(given):",
+      "    held(2)  # held",
+      "    twice(2)  # twice",
+      "    kept = same(given)",
+      "    kept(2)  # given",
+    ),
+  };
+  let result: Result;
+  beforeAll(() => {
+    result = answered(REPO);
+  });
+
+  test("a decorator a method returns through typing.cast and a method of self is found on the receiver's own class", () => {
+    expect(reached(result, "get", "# get")).toEqual(["pkg/routes.py:get", "pkg/routes.py:route"]);
+    // `Over` defines `route` again, so its own one runs.
+    const over = result.input.calls.findIndex((c) => c.path === "pkg/app.py" && c.pos === REPO["pkg/app.py"].indexOf("over.get") + "over.".length);
+    expect(read(result, result.answers[over]!)).toEqual({ nodes: ["pkg/routes.py:get@11", "pkg/routes.py:route@16"] });
+    // `Patched` assigns `route` on the instance.
+    expect(reached(result, "get", "# patched")).toEqual(["pkg/routes.py:get"]);
+  });
+
+  test("a def nested two deep, held by a class attribute, counts for the named symbol around both", () => {
+    expect(reached(result, "route", "# lazy")).toEqual(["pkg/routes.py:lazy"]);
+  });
+
+  test("the def after the @overload stubs is the one the name holds", () => {
+    expect(reached(result, "group", "# group")).toEqual(["pkg/routes.py:command", "pkg/routes.py:group"]);
+  });
+
+  test("a name bound once to a returned lambda holds it; a name bound twice and an unknown parameter prove nothing", () => {
+    // The module's name is a data node, which Pyrefly does not answer with.
+    expect(reached(result, "held", "# held")).toEqual(["pkg/routes.py:make"]);
+    expect(reached(result, "twice", "# twice")).not.toContain("pkg/routes.py:make");
+    expect(reached(result, "kept", "# given")).toBe("unresolved");
+  });
+});
+
+describe("a def that gives back the argument it is given, with no annotation", () => {
+  const REPO = {
+    "pkg/__init__.py": "",
+    "pkg/app.py": lines(
+      "class Db:",
+      "    def run(self):",
+      "        return 1",
+      "",
+      "",
+      "class App:",
+      "    def add(self, db, name=None):",
+      "        self.dbs = {name: db}",
+      "        return db",
+      "",
+      "    def add_memory(self, name):",
+      "        return self.add(Db(), name)",
+      "",
+      "    def swap(self, db):",
+      "        db = self.dbs[db]",
+      "        return db",
+      "",
+      "    def either(self, db, other):",
+      "        if db:",
+      "            return db",
+      "        return other",
+      "",
+      "",
+      "def main():",
+      "    app = App()",
+      '    db = app.add_memory("a")',
+      "    db.run()  # passed",
+      "    swapped = app.swap(Db())",
+      "    swapped.run()  # swapped",
+      "    picked = app.either(Db(), None)",
+      "    picked.run()  # either",
+    ),
+  };
+  test("a call of it is of its argument's type; one that binds the parameter again or returns another is not", () => {
+    const result = answered(REPO);
+    expect(reached(result, "run", "# passed")).toEqual(["pkg/app.py:run"]);
+    expect(reached(result, "run", "# swapped")).toBe("unresolved");
+    expect(reached(result, "run", "# either")).toBe("unresolved");
   });
 });
 
@@ -285,9 +1176,9 @@ const RUNTIME_REPOS: readonly PinnedRepo[] = [
   pinned("starlette", "https://github.com/Kludex/starlette.git", "8aa828ceaff764a2e57932fb42fdf105a47c4c83"),
 ];
 
-/** The floor of the gate, docs/RUST_MIGRATION.md "Step 3": Pyrefly's own call graph, scored on 2026-12-12. Measured by hand on 2026-12-12 with this adapter: 46.1% recall, 96.4% must precision. */
-const RECALL_FLOOR = 0.427;
-const MUST_PRECISION_FLOOR = 0.951;
+/** The floor of the gate, docs/RUST_MIGRATION.md "Step 5", third part: measured on 2026-12-17 and rounded down to 0.1% (82.69% recall, 98.05% must precision, a call followed through a decorator's wrapper counted right). */
+const RECALL_FLOOR = 0.826;
+const MUST_PRECISION_FLOOR = 0.98;
 
 const PYTHON_FILES: ReadonlySet<SourceLanguage> = new Set(["python"]);
 

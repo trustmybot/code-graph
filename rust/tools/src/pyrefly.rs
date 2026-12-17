@@ -34,6 +34,7 @@ use crate::kit::{CopyPlaces, at_least, join, version_numbers};
 use crate::python_env::{
     Environment, NO_ENVIRONMENT, ask_package_paths, config_names_environment, environment_of,
 };
+use crate::python_init::Constructions;
 use crate::spawn::spawn_failure;
 
 /// The program type-based resolution for Python runs: the user's own `pyrefly`.
@@ -45,8 +46,22 @@ pub const LOWEST_PYREFLY: &str = "1.5";
 /// The Pysa report's format version this adapter reads.
 pub const PYSA_FORMAT_VERSION: u64 = 1;
 
+/// The settings each `pyrefly check` run is given: Pyrefly skips the body of a def with no
+/// annotation unless told to check it, and most tests have none; and with no settings file it
+/// infers no return type, so a value an unannotated def returns would be `Unknown`.
+pub const CHECK_SETTINGS: [&str; 2] = [
+    "--check-unannotated-defs=true",
+    "--infer-return-types=checked",
+];
+
 /// The settings files Pyrefly reads beside the code, in the order it prefers them in one folder.
 pub const CONFIG_FILES: [&str; 2] = ["pyrefly.toml", "pyproject.toml"];
+
+/// The settings file that marks the root of a repo with none there, empty.
+const PROJECT_MARKER: &str = "pyproject.toml";
+
+/// The method a construction runs on the new object.
+const INIT: &str = "__init__";
 
 /// The rule a may edge to an override of a called method is made by.
 pub const OVERRIDE_RULE: &str = "override";
@@ -251,8 +266,14 @@ pub struct Report {
     checked: HashSet<String>,
     /// The name of every module Pyrefly loaded.
     loaded: HashSet<String>,
+    /// Each checked file of the repo: the module name Pyrefly gives it.
+    pub(crate) names: HashMap<String, String>,
     defs: HashMap<(u64, String), Def>,
     classes: HashMap<(u64, u64), Class>,
+    /// Each class from outside the repo in the order of one of the repo: its module and its name.
+    library: HashMap<(u64, u64), (String, String)>,
+    /// Each module of an installed package: its source file.
+    sources: HashMap<String, String>,
     sites: HashMap<String, Vec<Site>>,
     /// Per file, the type of each expression Pyrefly gives, by its start and end.
     types: HashMap<String, HashMap<(usize, usize), String>>,
@@ -321,6 +342,9 @@ impl Report {
         for m in modules {
             if let Some(name) = m.get("module_name").and_then(Value::as_str) {
                 report.loaded.insert(name.to_string());
+                if let Some(source) = m.pointer("/source_path/FileSystem").and_then(Value::as_str) {
+                    report.sources.insert(name.to_string(), source.to_string());
+                }
             }
             if m.get("is_internal").and_then(Value::as_bool) != Some(true) {
                 continue;
@@ -339,6 +363,9 @@ impl Report {
                 continue;
             }
             report.modules.insert(id, rel.to_string());
+            if let Some(name) = m.get("module_name").and_then(Value::as_str) {
+                report.names.insert(rel.to_string(), name.to_string());
+            }
             report.checked.insert(rel.to_string());
             infos.push((id, rel.to_string(), info.to_string()));
         }
@@ -399,6 +426,117 @@ impl Report {
         Ok(report)
     }
 
+    /// The one class of the repo a type names, as `app.made.App`; its arguments, as `App[int]`,
+    /// are left out.
+    pub(crate) fn class_of_type(&self, ty: &str) -> Option<(u64, u64)> {
+        let (module, name) = ty.split('[').next()?.rsplit_once('.')?;
+        let mut found = self.classes.iter().filter(|(id, c)| {
+            c.name == name
+                && self
+                    .modules
+                    .get(&id.0)
+                    .and_then(|f| self.names.get(f))
+                    .is_some_and(|m| m == module)
+        });
+        match (found.next(), found.next()) {
+            (Some((id, _)), None) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// The type Pyrefly gives the expression at a place, in characters, of a file.
+    pub(crate) fn type_at(&self, file: &str, start: usize, end: usize) -> Option<&str> {
+        self.types.get(file)?.get(&(start, end)).map(String::as_str)
+    }
+
+    /// A class of the repo: its file, its name and the line of its name.
+    pub(crate) fn class_place(&self, class: (u64, u64)) -> Option<(&str, &str, u32)> {
+        let c = self.classes.get(&class)?;
+        Some((self.modules.get(&class.0)?, &c.name, c.line))
+    }
+
+    /// A class and then its method resolution order, some of them outside the repo.
+    pub(crate) fn order_of(&self, class: (u64, u64)) -> Vec<(u64, u64)> {
+        let mro = self.classes.get(&class).map(|c| c.mro.as_slice());
+        std::iter::once(class)
+            .chain(
+                mro.unwrap_or_default()
+                    .iter()
+                    .copied()
+                    .filter(|c| *c != class),
+            )
+            .collect()
+    }
+
+    /// A class from outside the repo that a class of the repo derives from: its module and its name.
+    pub(crate) fn library_class(&self, class: (u64, u64)) -> Option<&(String, String)> {
+        self.library.get(&class)
+    }
+
+    pub(crate) fn library_classes(&self) -> impl Iterator<Item = &(String, String)> {
+        self.library.values()
+    }
+
+    /// The source file of a module of an installed package; none for the standard library's.
+    pub(crate) fn library_source(&self, module: &str) -> Option<&str> {
+        self.sources.get(module).map(String::as_str)
+    }
+
+    /// The class of the repo written at a line of a file.
+    pub(crate) fn class_written_at(&self, file: &str, line: u32) -> Option<(u64, u64)> {
+        let mut found = self
+            .classes
+            .iter()
+            .filter(|(id, c)| c.line == line && self.modules.get(&id.0).is_some_and(|f| f == file));
+        found.next().map(|(id, _)| *id)
+    }
+
+    /// The classes of the repo below a class.
+    pub(crate) fn classes_below(&self, class: (u64, u64)) -> Vec<(u64, u64)> {
+        self.classes
+            .iter()
+            .filter(|(id, c)| **id != class && c.mro.contains(&class))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// The class of the repo Pyrefly gives the expression at a place, in characters, of a file: its
+    /// file and its name.
+    pub(crate) fn class_at(
+        &self,
+        file: &str,
+        start: usize,
+        end: usize,
+    ) -> Option<(String, String)> {
+        let id = self.class_of_type(self.types.get(file)?.get(&(start, end))?)?;
+        Some((
+            self.modules.get(&id.0)?.clone(),
+            self.classes.get(&id)?.name.clone(),
+        ))
+    }
+
+    /// The `__init__` written in the repo that constructing the class runs, by its class and line:
+    /// the first in the class's method resolution order; None once the order leaves the repo or
+    /// meets one Pyrefly makes.
+    fn written_init(&self, class: (u64, u64)) -> Option<((u64, u64), u32)> {
+        for c in self.order_of(class) {
+            if !self.modules.contains_key(&c.0) {
+                return None;
+            }
+            let found: Vec<&Def> = self
+                .defs
+                .values()
+                .filter(|d| d.name == INIT && d.class == Some(c))
+                .collect();
+            if !found.is_empty() {
+                // The last def of the name is the one `@overload` stubs lead to.
+                let line = found.iter().map(|d| d.line).max()??;
+                return Some((c, line));
+            }
+        }
+        None
+    }
+
     fn read_definitions(&mut self, module: u64, defs: &Value) {
         let line_of =
             |v: &Value| -> Option<u32> { Some(range_of(v.get("name_location")?.as_str()?)?.0.0) };
@@ -427,11 +565,21 @@ impl Report {
                 ) else {
                     continue;
                 };
-                let mro = c
-                    .pointer("/mro/Resolved")
-                    .and_then(Value::as_array)
-                    .map(|m| m.iter().filter_map(class_of).collect())
-                    .unwrap_or_default();
+                let above = c.pointer("/mro/Resolved").and_then(Value::as_array);
+                let mut mro = Vec::new();
+                for base in above.into_iter().flatten() {
+                    let Some(id) = class_of(base) else {
+                        continue;
+                    };
+                    mro.push(id);
+                    let text = |key: &str| base.get(key)?.as_str().map(str::to_string);
+                    if !self.modules.contains_key(&id.0)
+                        && let (Some(module), Some(name)) =
+                            (text("module_name"), text("class_name"))
+                    {
+                        self.library.insert(id, (module, name));
+                    }
+                }
                 self.classes.insert(
                     (module, id),
                     Class {
@@ -566,12 +714,65 @@ struct Place<'a> {
     end: u32,
 }
 
+/// The node of a method of the repo that a call of `method` on an instance of the class `class`,
+/// written at the top of `file`, runs: the method the class or the first class of its method
+/// resolution order defines, written in the repo; none when the class is not one class of Pyrefly's
+/// report or no class there defines it, or several nodes are alike.
+pub(crate) fn method_node(
+    nodes: &[ToolNode],
+    report: &Report,
+    file: &str,
+    class: &str,
+    method: &str,
+) -> Option<usize> {
+    let classes: Vec<(u64, u64)> = report
+        .classes
+        .iter()
+        .filter(|(c, k)| k.name == class && report.modules.get(&c.0).is_some_and(|f| f == file))
+        .map(|(c, _)| *c)
+        .collect();
+    let [class] = classes[..] else {
+        return None;
+    };
+    let mut order = vec![class];
+    order.extend(report.classes[&class].mro.iter().copied());
+    for c in order {
+        let Some(file) = report.modules.get(&c.0) else {
+            continue;
+        };
+        let Some(line) = report
+            .defs
+            .values()
+            .find(|d| d.name == method && d.class == Some(c))
+            .and_then(|d| d.line)
+        else {
+            continue;
+        };
+        let fit: Vec<(usize, &ToolNode)> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                n.path == *file && n.name == method && n.start <= line && n.end >= line
+            })
+            .collect();
+        let size = fit.iter().map(|(_, n)| n.end - n.start).min()?;
+        let smallest: Vec<usize> = fit
+            .iter()
+            .filter(|(_, n)| n.end - n.start == size)
+            .map(|(i, _)| *i)
+            .collect();
+        return (smallest.len() == 1).then(|| smallest[0]);
+    }
+    None
+}
+
 /// The answers for the graph's calls, one per call, in order, from Pyrefly's report on the files.
 pub fn answer_calls(
     nodes: &[ToolNode],
     calls: &[ToolCall],
     files: &[(String, String)],
     report: &Report,
+    constructions: &Constructions,
 ) -> Vec<ToolAnswer> {
     let mut by_file: HashMap<&str, Vec<Place>> = HashMap::new();
     for (index, node) in nodes.iter().enumerate() {
@@ -680,7 +881,7 @@ pub fn answer_calls(
         out.sort();
         out
     };
-    let answer_site = |site: &Site| -> Option<ToolAnswer> {
+    let answer_site = |site: &Site, file: &str, name_end: usize| -> Option<ToolAnswer> {
         if site.targets.is_empty() {
             return None;
         }
@@ -699,20 +900,49 @@ pub fn answer_calls(
         };
         // A construction that runs an `__init__` or `__new__` written in the repo reaches its class
         // first; one that runs only methods Pyrefly makes or from outside the repo is external.
+        let defined = |t: &Target| report.defs.get(&(t.module, t.function.clone()));
+        let constructed_class = |t: &Target| t.receiver.or_else(|| defined(t)?.class);
+        // Whether the construction is proven to run the method: python_init.rs.
+        let runs = |t: &Target| {
+            let (Some(class), Some(def)) = (constructed_class(t), defined(t)) else {
+                return true;
+            };
+            let by = def.class.unwrap_or(class);
+            if def.name == INIT {
+                constructions.runs_init(report, class, by)
+            } else {
+                !constructions.replaced(report, class, by)
+            }
+        };
         for t in site.targets.iter().filter(|t| t.constructs && written(t)) {
-            let class = t.receiver.or_else(|| {
-                report
-                    .defs
-                    .get(&(t.module, t.function.clone()))
-                    .and_then(|d| d.class)
-            });
+            let class = constructed_class(t);
             if let Some(class) = class.filter(|c| report.modules.contains_key(&c.0)) {
                 in_repo = true;
                 add(class_nodes(class), &mut must, &mut ambiguous);
             }
         }
+        // Pyrefly names `object.__init__` for a class whose own `__init__` takes a `ParamSpec` or
+        // types its `self`; Python runs the first one in the class's method resolution order.
+        let constructed: Vec<&Target> = site.targets.iter().filter(|t| t.constructs).collect();
+        if constructed
+            .iter()
+            .all(|t| !report.modules.contains_key(&t.module))
+            && !constructed.is_empty()
+            && let Some(class) = constructed.iter().find_map(|t| t.receiver).or_else(|| {
+                let callee = report.types.get(file)?.get(&(site.start, name_end))?;
+                report.class_of_type(callee.strip_prefix("type[")?.strip_suffix(']')?)
+            })
+            && let Some((by, line)) = report.written_init(class)
+        {
+            in_repo = true;
+            add(class_nodes(class), &mut must, &mut ambiguous);
+            if constructions.runs_init(report, class, by) {
+                let file = &report.modules[&by.0];
+                add(innermost(file, INIT, line), &mut must, &mut ambiguous);
+            }
+        }
         for t in &site.targets {
-            if report.modules.contains_key(&t.module) && (!t.constructs || written(t)) {
+            if report.modules.contains_key(&t.module) && (!t.constructs || written(t) && runs(t)) {
                 in_repo = true;
                 add(def_nodes(t.module, &t.function), &mut must, &mut ambiguous);
             }
@@ -779,7 +1009,7 @@ pub fn answer_calls(
                     pick(name_end, SiteKind::Decorator).or_else(|| pick(name_end, SiteKind::Value))
                 }
             };
-            if let Some(answer) = site.and_then(answer_site) {
+            if let Some(answer) = site.and_then(|s| answer_site(s, file, name_end)) {
                 return answer;
             }
             let start = site.map_or(name_start, |s| s.start);
@@ -965,8 +1195,15 @@ fn run_in(
     for (rel, text) in &python {
         write(rel, text)?;
     }
-    for (rel, text) in configs_of(files, read) {
-        write(&rel, &text)?;
+    let configs = configs_of(files, read);
+    for (rel, text) in &configs {
+        write(rel, text)?;
+    }
+    // Pyrefly takes a folder for the project's root by its settings file; with none it names
+    // `shop/app.py` the module `app`, which no import finds. An empty `pyproject.toml` marks the
+    // root and sets nothing.
+    if !configs.iter().any(|(rel, _)| !rel.contains('/')) {
+        write(PROJECT_MARKER, "")?;
     }
     // The environment chosen for the repo, as folders: Pyrefly in the scratch copy would otherwise
     // ask the first Python on the PATH, never the repo's own.
@@ -1003,6 +1240,7 @@ fn run_in(
             "--progress-bar",
             "no",
         ])
+        .args(CHECK_SETTINGS)
         .args(&environment_args)
         .current_dir(&repo);
     let output = check
@@ -1099,12 +1337,26 @@ impl OpenedTool for OpenedPyrefly {
             ));
         }
         sink.read_from(&checked.site_packages);
-        Ok(Answered::Answers(answer_calls(
+        let constructions = Constructions::read(&input.files, &checked.report);
+        let mut answers = answer_calls(
             &input.nodes,
             &input.calls,
             &input.files,
             &checked.report,
-        )))
+            &constructions,
+        );
+        let again = |files: &[(String, String)]| {
+            run_pyrefly(files, input.read, &self.program, &self.environment).map(|c| c.report)
+        };
+        let second = crate::pytest_fixtures::answer_fixtures(
+            input,
+            &checked.report,
+            &constructions,
+            &again,
+            &mut answers,
+        );
+        crate::python_values::answer_values(input, &checked.report, second.as_ref(), &mut answers);
+        Ok(Answered::Answers(answers))
     }
 }
 
@@ -1128,8 +1380,8 @@ impl LanguageTool for PyreflyTool {
         }))
     }
 
-    /// Pyrefly's version, the settings file it reads at the repo's root, the environment chosen
-    /// for the repo, and each site-packages folder it read with the distributions installed there.
+    /// Pyrefly's version, the settings each check runs with, the settings file it reads at the
+    /// repo's root, the environment chosen for the repo, and each site-packages folder it read with the distributions installed there.
     fn built_with(
         &self,
         repo_dir: &Path,
@@ -1146,6 +1398,7 @@ impl LanguageTool for PyreflyTool {
             .filter(|v| !v.is_empty());
         let mut lines = vec![
             format!("pyrefly: {}", version.as_deref().unwrap_or("none")),
+            format!("check: {}", CHECK_SETTINGS.join(" ")),
             format!(
                 "config: {}",
                 config_of(repo_dir).unwrap_or("none (Pyrefly's defaults)")

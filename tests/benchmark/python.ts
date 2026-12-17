@@ -1079,8 +1079,9 @@ export type WrapperCall = Exclude<RuntimeCall, { unmapped: string }> & { unsure?
  * Judges each must edge (`graphLinks`) against the calls seen at runtime from its owner node on its
  * line, a call that spans lines standing on each line of its span. As judged: right when an explicit
  * call there reached its target, or a node that rolls up to the same named symbol (`around`, as
- * runtime edge recall rolls a nested callee up); contradicted when a call, explicit or implicit,
- * stands there and no explicit one did; unseen when none stands there. Then each contradicted edge is
+ * runtime edge recall rolls a nested callee up), or when a call there from the same owner was
+ * followed through a decorator's wrapper to the target (`evidence.throughWrapper`); contradicted when
+ * a call, explicit or implicit, stands there and none of those did; unseen when none stands there. Then each contradicted edge is
  * judged again, the first rule that holds deciding it: right by a may edge when a may edge of the same
  * call, the same owner, line and position, names a target a call there reached, explicit or implicit,
  * after the same roll-up, never when either edge has no position; right by the class's own constructor
@@ -1134,10 +1135,12 @@ export function mustEdgeVerdicts(
       out.asJudged.unseen++;
       out.withMay.unseen++;
     } else {
-      out.asJudged.contradicted++;
+      const through = (wrapperBy.get(g.src) ?? []).filter((c) => covers(c, g.line));
+      // The runtime records a call of a decorated def as reaching the decorator's wrapper, which then calls the def: the call reached it.
+      if (reaches(through, g.dst)) out.asJudged.right++;
+      else out.asJudged.contradicted++;
       const why = cannotRun.get(g.dst);
       const here = [...ex, ...im];
-      const through = (wrapperBy.get(g.src) ?? []).filter((c) => covers(c, g.line));
       const key = site(g);
       if (key !== undefined && (mayAt.get(key) ?? []).some((dst) => reaches(here, dst))) out.withMay.rightByMay++;
       else if (constructorsOf(g.dst).some((ctor) => here.some((c) => c.callees.includes(ctor)))) out.withMay.rightByConstructor++;

@@ -87,6 +87,155 @@ So only one SQLite library ever touches graph.db in a process: the one the addon
 - **Moves to Rust:** the patterns our Python modules resolve, rebuilt on Pyrefly's answers: pytest fixtures, decorators, parametrize and construction.
 - **Ends when:** Python's pooled runtime recall is back to at least 82.5%, today's level with pyright.
 
+#### First part: the pytest fixture module
+
+`rust/tools/src/pytest_fixtures.rs` rebuilds the deleted TypeScript fixture module on Pyrefly's answers. It parses the test files, `conftest.py` files and declared plugins with the tree-sitter Python grammar. For each parameter of a test function or a fixture, it finds the fixture in pytest's lookup order: the class, the module, the `conftest.py` files up the folders, then the plugins (`pytest_plugins` and `pytest11` entry points). It types the fixture by its return annotation, or else by the one class it returns or yields. It then answers the calls on that parameter that Pyrefly left unresolved. The first source is a second Pyrefly run on an overlay that annotates each typed parameter in place. Calls `p.m(...)` still unresolved after that go to the class's method `m` in the graph. A called fixture `p(...)` resolves to the def the fixture returns, or to the fixture function itself for a lambda, as the deleted module's called-fixture rule did. Every fixture edge is a must edge. A fixture is typed only when its body gives one class and every test that reaches the fixture gets that class. pytest looks up a fixture's own parameters from the requesting test. So an override nearer to some test, or a value a `parametrize` mark or a `pytest_generate_tests` hook gives there, leaves the fixture untyped when the class differs. Marks are read from the def, its classes, their base classes and the module. The class rests on what the code writes: a return annotation that is wrong, or a fixture a plugin outside the repo overrides, is not seen.
+
+Scored on 2026-12-13 on the 11 runtime keys, each repo built on its own (`withGraph` in tests/benchmark/graph.ts, type-based), with Pyrefly 1.5.3. Index time is the build's wall time. Peak memory is the benchmark process's peak resident memory, which includes Pyrefly's runs.
+
+- **Pooled runtime recall:** 46.1% with Pyrefly alone, 49.8% with the fixture module (18,861 and 20,370 of 40,877 runtime edges).
+- **Pooled must precision:** 96.4% with Pyrefly alone, 96.3% with the fixture module (23,061 of 23,921 and 24,559 of 25,515 judged edges right).
+- **Index time:** 22.4 s with Pyrefly alone, 31.1 s with the fixture module, summed over the 11 repos. The second Pyrefly run costs this time; it runs only when a test file has a typed fixture parameter with an unresolved call.
+- **Peak memory:** 363 MB with Pyrefly alone, 454 MB with the fixture module, both on datasette.
+
+| Repo | Recall, Pyrefly | Recall, + fixtures | Must precision, Pyrefly | Must precision, + fixtures | Index time, Pyrefly | Index time, + fixtures | Peak memory, Pyrefly | Peak memory, + fixtures |
+|---|---|---|---|---|---|---|---|---|
+| flask | 38.1% | 41.7% | 89.3% | 84.2% | 1.4 s | 2.5 s | 227 MB | 231 MB |
+| datasette | 5.1% | 12.5% | 100.0% | 100.0% | 3.7 s | 5.0 s | 363 MB | 454 MB |
+| requests | 81.2% | 81.2% | 99.8% | 99.8% | 1.2 s | 1.3 s | 184 MB | 186 MB |
+| rich | 93.0% | 93.2% | 96.6% | 96.6% | 4.0 s | 5.2 s | 313 MB | 305 MB |
+| httpx | 91.0% | 91.7% | 99.2% | 99.2% | 1.4 s | 2.3 s | 183 MB | 200 MB |
+| attrs | 84.4% | 84.4% | 99.8% | 99.8% | 1.3 s | 2.3 s | 190 MB | 209 MB |
+| click | 74.9% | 83.4% | 99.4% | 99.5% | 1.6 s | 2.7 s | 215 MB | 252 MB |
+| marshmallow | 11.9% | 11.9% | 98.6% | 98.6% | 1.2 s | 2.2 s | 192 MB | 204 MB |
+| pluggy | 85.7% | 85.7% | 100.0% | 100.0% | 1.0 s | 1.1 s | 159 MB | 165 MB |
+| sanic | 23.4% | 28.7% | 97.9% | 98.3% | 3.9 s | 5.1 s | 300 MB | 353 MB |
+| starlette | 64.2% | 64.2% | 88.5% | 88.5% | 1.5 s | 1.6 s | 205 MB | 230 MB |
+
+These gates were raised to 49.8% recall and 96.2% must precision, then again by the second part below.
+
+Flask's must precision drops from 89.3% to 84.2%. The second part below checks this against the runtime key: the scorer was wrong, not the graph.
+
+#### Second part: unannotated defs, and the second run's answers widened
+
+Pyrefly skips the body of a def with no annotation, and most tests have none. Both Pyrefly runs, the main run and the fixture module's second run, now pass `--check-unannotated-defs=true` (`CHECK_SETTINGS` in `rust/tools/src/pyrefly.rs`). The setting is a line of Pyrefly's tool record, `check: --check-unannotated-defs=true`, so a change to it makes the layer stale.
+
+The second run checks again each body where the overlay types a fixture parameter. It used to take answers only for calls on that parameter. It now also answers every other call the first run left unresolved in those bodies, such as `held = client` then `held.get("/")`. This raised recall by 1.7 points and must precision by 0.04 points, so it is kept.
+
+**Flask's precision drop.** Of the 96 must edges the fixture module added to flask's contradicted ones, 92 are calls such as `app.register_blueprint(bp)` and `app.add_url_rule(...)`. Both are methods under `@setupmethod`, which returns its own nested `wrapper_func` through `functools.update_wrapper`. The runtime key records each such call as reaching `setupmethod.<locals>.wrapper_func`, and `wrapper_func` calling the method. The method does run, so the edge is right. The deleted TypeScript decorators module (`src/languages/python/decorators.ts` before fae2bcc) also kept the edge to the decorated def, and added a second edge to `setupmethod`. The scorer's "as judged" row had counted the edge to the method as contradicted, while its second row already credited it as "right through its decorator's wrapper". The fix is in the scorer (`mustEdgeVerdicts` in `tests/benchmark/python.ts`). The "as judged" row now also counts an edge right when the runtime followed a call from the same node and line through a decorator's wrapper to the edge's target. The other 4 new contradicted edges are calls on a fixture annotated `JSONProvider` that ran `DefaultJSONProvider`'s override; each has a may edge to the override.
+
+Must precision below is by the new rule. By the old rule, pooled must precision is 96.3% for all three setups (35,681 of 37,039; 37,468 of 38,922; 37,978 of 39,451), and flask's is 89.3%, 84.2% and 84.2%.
+
+Scored on 2026-12-13 on the 11 runtime keys, measured as in the first part:
+
+- **Pooled runtime recall:** 70.5% with the flag, 74.9% with the fixture module, 76.6% with the second run widened (28,822, 30,620 and 31,329 of 40,877 runtime edges).
+- **Pooled must precision:** 96.6%, 96.8% and 96.8% (35,798 of 37,039; 37,677 of 38,922; 38,206 of 39,451 judged edges right).
+- **Index time:** 24.2 s, 33.5 s and 33.1 s, summed over the 11 repos.
+- **Peak memory:** 379 MB, 487 MB and 509 MB, each on datasette.
+
+| Repo | Recall, flag | Recall, + fixtures | Recall, + widened | Must precision, flag | Must precision, + fixtures | Must precision, + widened |
+|---|---|---|---|---|---|---|
+| flask | 38.1% | 41.7% | 45.7% | 98.2% | 98.1% | 98.3% |
+| datasette | 58.3% | 68.8% | 68.8% | 92.8% | 93.8% | 93.8% |
+| requests | 81.2% | 81.2% | 81.2% | 99.8% | 99.8% | 99.8% |
+| rich | 93.0% | 93.2% | 93.2% | 96.7% | 96.7% | 96.7% |
+| httpx | 91.0% | 91.7% | 91.7% | 99.2% | 99.2% | 99.2% |
+| attrs | 84.4% | 84.4% | 84.4% | 99.8% | 99.8% | 99.8% |
+| click | 74.9% | 83.4% | 83.4% | 99.4% | 99.5% | 99.5% |
+| marshmallow | 84.5% | 84.5% | 84.5% | 99.5% | 99.5% | 99.5% |
+| pluggy | 85.7% | 85.7% | 85.7% | 100.0% | 100.0% | 100.0% |
+| sanic | 60.7% | 66.0% | 76.4% | 99.0% | 99.0% | 99.1% |
+| starlette | 64.2% | 64.2% | 64.2% | 88.5% | 88.5% | 88.5% |
+
+| Repo | Index time, flag | Index time, + fixtures | Index time, + widened | Peak memory, flag | Peak memory, + fixtures | Peak memory, + widened |
+|---|---|---|---|---|---|---|
+| flask | 1.4 s | 2.5 s | 2.6 s | 227 MB | 229 MB | 224 MB |
+| datasette | 4.4 s | 5.9 s | 5.5 s | 379 MB | 487 MB | 509 MB |
+| requests | 1.3 s | 1.4 s | 1.4 s | 186 MB | 192 MB | 194 MB |
+| rich | 4.4 s | 5.5 s | 5.3 s | 315 MB | 317 MB | 306 MB |
+| httpx | 1.4 s | 2.4 s | 2.4 s | 192 MB | 207 MB | 210 MB |
+| attrs | 1.3 s | 2.4 s | 2.5 s | 194 MB | 213 MB | 209 MB |
+| click | 1.7 s | 2.7 s | 2.7 s | 231 MB | 254 MB | 260 MB |
+| marshmallow | 1.4 s | 2.4 s | 2.4 s | 210 MB | 226 MB | 222 MB |
+| pluggy | 1.1 s | 1.1 s | 1.1 s | 160 MB | 168 MB | 163 MB |
+| sanic | 4.2 s | 5.6 s | 5.5 s | 321 MB | 377 MB | 373 MB |
+| starlette | 1.6 s | 1.6 s | 1.6 s | 211 MB | 236 MB | 237 MB |
+
+These gates were raised to 76.6% recall and 96.8% must precision, then again by the third part below.
+
+#### Third part: the misses by cause, and the largest ones built
+
+Every runtime call still missed after the second part was classified in the four repos with the lowest recall or the most misses. A script read each call's line with Python's own parser: what is called, and where its receiver comes from. A cell gives the misses before this part and after it. A call with several possible causes counts once.
+
+| Cause | flask | starlette | datasette | sanic | All four |
+|---|---|---|---|---|---|
+| A callable held in a parameter, a variable, an attribute or a dict: `await self.app(scope, receive, send)` | 520 → 520 | 848 → 848 | 668 → 655 | 451 → 400 | 2,487 → 2,423 |
+| A decorator's wrapper, or another def a call returns: `@app.route("/")` | 757 → 21 | 1 → 1 | 1 → 1 | 576 → 142 | 1,335 → 165 |
+| A method on a variable or a call's result whose type is unknown: `db = ds.add_memory_database("a")`, then `db.execute(...)` | 23 → 23 | 1 → 1 | 1,155 → 487 | 129 → 88 | 1,308 → 599 |
+| A method on an untyped parameter of a test or a fixture | 8 → 7 | 3 → 3 | 344 → 308 | 131 → 82 | 486 → 400 |
+| A method on any other untyped parameter: `request.args.get("all")` | 3 → 3 | 1 → 1 | 423 → 420 | 34 → 34 | 461 → 458 |
+| A method on an attribute of `self`: `self.ds.setting(...)` | 0 → 0 | 2 → 2 | 321 → 296 | 19 → 15 | 342 → 313 |
+| A construction, or the `__init__` it runs | 1 → 1 | 327 → 7 | 0 → 0 | 1 → 1 | 329 → 9 |
+| An override in a subclass: the must edge goes to the base's method | 49 → 49 | 81 → 81 | 8 → 8 | 42 → 51 | 180 → 189 |
+| A value `parametrize` gives | 0 → 0 | 4 → 4 | 10 → 10 | 1 → 1 | 15 → 15 |
+| `getattr` with a computed name | 0 → 0 | 0 → 0 | 2 → 2 | 2 → 2 | 4 → 4 |
+| A plain name | 0 → 0 | 0 → 0 | 0 → 0 | 1 → 1 | 1 → 1 |
+| **All misses** | 1,361 → 624 | 1,268 → 948 | 2,932 → 2,187 | 1,387 → 817 | 6,948 → 4,576 |
+
+No miss comes from `super()`. The largest cause, a held callable, is mostly not provable: the value comes from callers, such as an ASGI `app`, or from a dict of views. So the decorator's wrapper and the unknown types were built first, then construction. `parametrize` was not built: its 15 misses are 0.04 points of pooled recall.
+
+What was built:
+
+- **A decorator's wrapper and a returned def** (`rust/tools/src/python_values.rs`). It follows a called name to the one def it is proven to hold. It reads through decorators, returned defs, `functools.wraps`, `functools.update_wrapper`, `typing.cast`, names bound once and class attributes. The call keeps its edge to the decorated def and gains a must edge to the named symbol around the def that runs. Two returns that differ, a name bound twice, a generator or a value from outside the repo prove nothing.
+- **Inferred return types.** With no settings file, Pyrefly infers no return type for an unannotated def. Both runs now also pass `--infer-return-types=checked`, beside `--check-unannotated-defs=true`.
+- **A parameter its def gives back.** The second run's overlay types, by one type variable, the parameter and the return of a def that returns that parameter every time and annotates neither. In datasette, `add_database(db)` is one. So the second run now also runs with no fixture to type, and every call the first run left unresolved takes its answer.
+- **Construction.** Where Pyrefly names only `object.__init__`, the call takes the first `__init__` written in the repo in the class's method resolution order. This is the case for an `__init__` that takes a `ParamSpec` or annotates its `self`. The fixes below say when a construction takes no `__init__`.
+- **Fixture parameters in nested defs.** A fixture's parameter is now also typed in the defs, decorators and lambdas nested in the test, and by Pyrefly's own type of what the fixture yields.
+- **A repo with no Pyrefly settings file.** The second run answered nothing there, because Pyrefly could not tell the overlay's module names from the root. The scratch copy now gets an empty `pyproject.toml` at its root, which marks the root. The repo itself is not written to.
+
+Scored on 2026-12-17 on the 11 runtime keys, measured as in the first part. Each row adds to the row above it.
+
+| Setup | Pooled recall | Pooled must precision | Index time | Peak memory |
+|---|---|---|---|---|
+| Second part, scored on 2026-12-13 | 76.6% (31,329 of 40,877) | 96.8% | 33.1 s | 509 MB |
+| + inferred return types | 77.7% | 96.8% | 35.0 s | 486 MB |
+| + construction, the root marker and nested fixture uses | 79.0% (32,290) | 96.9% | 38.6 s | 494 MB |
+| + held defs and passed-through parameters | 82.9% (33,868) | 97.0% (41,033 of 42,292) | 40.1 s | 510 MB |
+
+| Repo | Recall, before | Recall, after | Must precision, before | Must precision, after | Index time, after | Peak memory, after |
+|---|---|---|---|---|---|---|
+| flask | 45.7% | 75.1% | 98.3% | 98.8% | 3.1 s | 227 MB |
+| datasette | 68.8% | 76.7% | 93.8% | 94.3% | 6.1 s | 510 MB |
+| requests | 81.2% | 81.2% | 99.8% | 99.8% | 2.8 s | 192 MB |
+| rich | 93.2% | 93.9% | 96.7% | 96.7% | 6.3 s | 371 MB |
+| httpx | 91.7% | 91.7% | 99.2% | 99.2% | 2.8 s | 202 MB |
+| attrs | 84.4% | 88.3% | 99.8% | 99.2% | 2.9 s | 202 MB |
+| click | 83.4% | 84.2% | 99.5% | 99.5% | 3.4 s | 258 MB |
+| marshmallow | 84.5% | 84.5% | 99.5% | 99.5% | 2.7 s | 220 MB |
+| pluggy | 85.7% | 86.0% | 100.0% | 100.0% | 2.2 s | 164 MB |
+| sanic | 76.4% | 86.1% | 99.1% | 99.2% | 5.9 s | 388 MB |
+| starlette | 64.2% | 73.2% | 88.5% | 90.2% | 2.0 s | 235 MB |
+
+These gates were raised to 82.8% recall and 97.0% must precision, then changed by the fixes below.
+
+**Wrong edges removed.** A review of this part found must edges that the runtime contradicts or may contradict. These are fixed:
+
+- **Fixtures.** A fixture's own parameters are looked up from the requesting test. Marks on a class, a base class or a module, and `pytest_generate_tests` hooks, count as values of their own. A name bound twice in any way, a call of a generator, or a name the fixture binds itself gives no class. A `setup.py` with multi-byte text no longer makes Pyrefly's answers fail, and `setup.cfg`'s entry points are read beside it.
+- **Construction** (`rust/tools/src/python_init.rs`). A construction keeps its edge to the class alone when the class is decorated, has a metaclass or a `__new__`, or has its `__init__` bound again anywhere in the repo. These are edge cases 1, 2 and 5 of the construction rule in [CODE_GRAPH.md](CODE_GRAPH.md).
+- **Time.** Following one call's value reads at most 2,000 expressions, where the most any call of the 11 repos needs is 52. A call that needs more stays as Pyrefly answered it.
+
+Scored again on 2026-12-17. The old rule is the scorer's rule before the second part. It counts a call followed through a decorator's wrapper as contradicted.
+
+| Setup | Pooled recall | Pooled must precision | Must precision, old rule | Index time | Peak memory |
+|---|---|---|---|---|---|
+| Before the fixes | 82.85% (33,868 of 40,877) | 97.02% (41,033 of 42,292) | 96.41% (40,774) | 37.8 s | 512 MB |
+| + fixture and time fixes | 82.85% (33,868) | 97.02% (41,033 of 42,292) | 96.41% (40,774) | 38.1 s | 512 MB |
+| + construction | 82.69% (33,801) | 98.05% (39,920 of 40,714) | 97.41% (39,661) | 37.0 s | 485 MB |
+
+Construction removed 465 contradicted must edges, all in datasette, whose must precision rose from 94.3% to 99.9%. It cost 67 runtime edges: 66 in marshmallow, whose recall fell from 84.5% to 82.8%, and 1 in sanic. All 67 come from one clause of edge case 2, a class that names a metaclass other than `type`. With the clause limited to metaclasses that have a `__call__` of their own, recall is 82.85% and must precision 98.08%.
+
+The gates in `tests/unit/native/python-tools.test.ts` and `tests/unit/native/build-types.test.ts` now require 82.6% recall and 98.0% must precision, the measured values rounded down. Recall is above the 82.5% this step ends at.
+
 ## The workspace today
 
 The Cargo workspace in `rust/` holds these crates. `bun run build:native` builds the addon and the binary, and `bun run test:rust` runs the crates' own tests.
