@@ -26,11 +26,11 @@ use std::rc::Rc;
 use tree_sitter::{Node, Parser};
 
 use crate::contract::{ToolAnswer, ToolInput};
-use crate::pyrefly::Report;
 use crate::pytest_fixtures::{
     Import, Overlaid, Parsed, absolute_module, definition, dotted, imports_of, module_file, named,
     parameter_name, shifted,
 };
+use crate::python_types::PythonTypes;
 
 /// How deep a value is followed through names, calls and returns.
 const MAX_STEPS: u32 = 24;
@@ -94,7 +94,7 @@ type ScopeId = (usize, usize);
 
 struct Values<'a> {
     input: &'a ToolInput<'a>,
-    report: &'a Report,
+    report: &'a dyn PythonTypes,
     second: Option<&'a Overlaid>,
     by_rel: HashMap<&'a str, usize>,
     parsed: Vec<Option<Parsed>>,
@@ -112,7 +112,7 @@ struct Values<'a> {
 /// answer lacks, and to a decorator's call the def its application runs.
 pub fn answer_values(
     input: &ToolInput,
-    report: &Report,
+    report: &dyn PythonTypes,
     second: Option<&Overlaid>,
     answers: &mut [ToolAnswer],
 ) {
@@ -435,7 +435,7 @@ fn arguments_of(call: Node<'_>) -> Arguments<'_> {
 impl<'a> Values<'a> {
     fn new(
         input: &'a ToolInput<'a>,
-        report: &'a Report,
+        report: &'a dyn PythonTypes,
         second: Option<&'a Overlaid>,
         answers: &[ToolAnswer],
     ) -> Values<'a> {
@@ -1146,7 +1146,7 @@ mod tests {
             fields: None,
             accesses: None,
         };
-        let report = Report::default();
+        let report = crate::pyrefly::Report::default();
         let values = Values::new(&input, &report, None, &[]);
         let callee = values.callee_at(0, at as u32, &name).expect("a callee");
         let lines = values

@@ -19,11 +19,11 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::{Node, Parser};
 
-use crate::pyrefly::Report;
 use crate::pytest_fixtures::{
     Import, Parsed, absolute_module, definition, dotted, module_file, named, parameter_name,
     string_value,
 };
+use crate::python_types::{ClassId, PythonTypes};
 use crate::python_values::{Binding, bindings_of};
 
 const INIT: &str = "__init__";
@@ -35,7 +35,6 @@ const TYPE: (&str, &str) = ("builtins", "type");
 
 /// A class by its file and the line of its name: the same in both of Pyrefly's runs.
 type Place = (String, u32);
-type ClassId = (u64, u64);
 
 /// What a class's `metaclass=` proves of the `__call__` that a construction runs first.
 #[derive(Clone, Copy, PartialEq)]
@@ -75,7 +74,7 @@ pub struct Constructions {
 type ClassName = (String, String);
 
 impl Constructions {
-    pub fn read(files: &[(String, String)], report: &Report) -> Constructions {
+    pub fn read(files: &[(String, String)], report: &dyn PythonTypes) -> Constructions {
         let mut parser = Parser::new();
         let _ = parser.set_language(&tree_sitter_python::LANGUAGE.into());
         let by_rel = files
@@ -105,7 +104,7 @@ impl Constructions {
 
     /// Whether what a construction of `class` runs may be another than the method `runs` defines:
     /// a decorator or a metaclass may put another class or value in its place.
-    pub fn replaced(&self, report: &Report, class: ClassId, runs: ClassId) -> bool {
+    pub fn replaced(&self, report: &dyn PythonTypes, class: ClassId, runs: ClassId) -> bool {
         let order = report.order_of(class);
         let upto = order
             .iter()
@@ -124,7 +123,7 @@ impl Constructions {
 
     /// Whether a construction of `class` is proven to run the `__init__` written in the class
     /// `runs`, the first of its order that has one.
-    pub fn runs_init(&self, report: &Report, class: ClassId, runs: ClassId) -> bool {
+    pub fn runs_init(&self, report: &dyn PythonTypes, class: ClassId, runs: ClassId) -> bool {
         if self.anywhere || self.replaced(report, class, runs) {
             return false;
         }
@@ -151,19 +150,19 @@ impl Constructions {
         true
     }
 
-    fn written_at(&self, report: &Report, class: ClassId) -> Option<&Written> {
+    fn written_at(&self, report: &dyn PythonTypes, class: ClassId) -> Option<&Written> {
         self.written.get(&place_of(report, class)?)
     }
 }
 
-fn place_of(report: &Report, class: ClassId) -> Option<Place> {
+fn place_of(report: &dyn PythonTypes, class: ClassId) -> Option<Place> {
     let (file, _, line) = report.class_place(class)?;
     Some((file.to_string(), line))
 }
 
 /// Reads the files into a Constructions.
 struct Reader<'a> {
-    report: &'a Report,
+    report: &'a dyn PythonTypes,
     by_rel: HashMap<&'a str, usize>,
     /// The classes of the repo that bind `__call__`.
     calls: HashSet<Place>,
@@ -435,7 +434,7 @@ impl Reader<'_> {
             // A library's class, which a module of the repo imports.
             None if ty
                 .rsplit_once('.')
-                .is_some_and(|(module, _)| !self.report.names.values().any(|m| m == module)) =>
+                .is_some_and(|(module, _)| !self.report.is_repo_module(module)) =>
             {
                 Receiver::Library
             }

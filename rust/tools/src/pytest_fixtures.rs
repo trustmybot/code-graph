@@ -52,8 +52,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::contract::{ToolAnswer, ToolInput};
-use crate::pyrefly::{Report, answer_calls, method_node};
 use crate::python_init::Constructions;
+use crate::python_types::{PythonTypes, RunAgain};
 use crate::python_values::{Binding, bindings_of, is_async};
 
 /// The last name of a decorator that makes a def a fixture.
@@ -231,12 +231,9 @@ type Requesting = (
 /// The second run: its report on the overlay, and the insertions that shift each overlaid file's
 /// positions.
 pub struct Overlaid {
-    pub(crate) report: Report,
+    pub(crate) report: Box<dyn PythonTypes>,
     pub(crate) shifts: HashMap<String, Vec<(u32, u32)>>,
 }
-
-/// Runs Pyrefly on the files given and reads its report.
-pub type RunAgain<'a> = &'a dyn Fn(&[(String, String)]) -> Result<Report, String>;
 
 /// A parameter pytest fills with a fixture, with its uses.
 #[derive(Debug)]
@@ -258,7 +255,7 @@ pub struct Fixtures<'a> {
     by_rel: HashMap<&'a str, usize>,
     read: &'a dyn Fn(&str) -> Option<String>,
     /// Pyrefly's first report on the files.
-    report: Option<&'a Report>,
+    report: Option<&'a dyn PythonTypes>,
     parsed: Vec<Option<Parsed>>,
     facts: Vec<Option<FileFacts>>,
     /// The plugin modules the repo declares by entry point.
@@ -956,7 +953,7 @@ impl<'a> Fixtures<'a> {
     pub fn new(
         files: &'a [(String, String)],
         read: &'a dyn Fn(&str) -> Option<String>,
-        report: Option<&'a Report>,
+        report: Option<&'a dyn PythonTypes>,
     ) -> Self {
         let mut parser = Parser::new();
         let _ = parser.set_language(&tree_sitter_python::LANGUAGE.into());
@@ -2406,7 +2403,7 @@ pub fn shifted(pos: u32, shifts: &[(u32, u32)]) -> u32 {
 /// typed parameter or a pass-through gives is typed there. Gives the second run, when one is made.
 pub fn answer_fixtures(
     input: &ToolInput,
-    report: &Report,
+    report: &dyn PythonTypes,
     constructions: &Constructions,
     again: RunAgain,
     answers: &mut [ToolAnswer],
@@ -2509,10 +2506,8 @@ pub fn answer_fixtures(
                     Some(f) if f == rel => None,
                     Some(f) => Some(
                         report
-                            .names
-                            .get(f)
-                            .cloned()
-                            .unwrap_or_else(|| module_name_of(f)),
+                            .module_name(f)
+                            .map_or_else(|| module_name_of(f), str::to_string),
                     ),
                     None => Some(c.module.clone()),
                 };
@@ -2551,7 +2546,7 @@ pub fn answer_fixtures(
                 c
             })
             .collect();
-        let again_answers = answer_calls(&input.nodes, &calls, &files, second, constructions);
+        let again_answers = second.answer_calls(&input.nodes, &calls, &files, constructions);
         for (i, a) in wanted.iter().zip(again_answers) {
             if matches!(a, ToolAnswer::Resolved { .. } | ToolAnswer::External { .. }) {
                 answers[*i] = a;
@@ -2567,7 +2562,7 @@ pub fn answer_fixtures(
             continue;
         };
         let last = class.qual.rsplit('.').next().unwrap_or(&class.qual);
-        if let Some(node) = method_node(&input.nodes, report, file, last, name) {
+        if let Some(node) = report.method_node(&input.nodes, file, last, name) {
             answers[*i] = ToolAnswer::Resolved {
                 nodes: vec![node],
                 may: Vec::new(),
