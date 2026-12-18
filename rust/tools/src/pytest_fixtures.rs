@@ -860,6 +860,18 @@ fn values_of(body: Node<'_>) -> Option<Vec<(usize, usize)>> {
     })
 }
 
+/// Whether a def nested in a body declares a name `nonlocal`, so it may bind the body's name again.
+fn declared_nonlocal(p: &Parsed, body: Node<'_>, name: &str) -> bool {
+    let mut stack = vec![body];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "nonlocal_statement" && named(n).iter().any(|x| p.src(*x) == name) {
+            return true;
+        }
+        stack.extend(named(n));
+    }
+    false
+}
+
 /// Whether a def's own body yields, so that a call of it gives a generator.
 fn yields(body: Node<'_>) -> bool {
     own_nodes(body).iter().any(|n| n.kind() == "yield")
@@ -2273,11 +2285,148 @@ impl<'a> Fixtures<'a> {
         }
     }
 
+    /// The def a field of a fixture's value holds, `p.send(...)` in a test whose `p` the fixture
+    /// fills (field_def), when one in every scope its def is run from.
+    pub fn field_def(&mut self, request: &Request, field: &str) -> Option<(String, String, u32)> {
+        let fixtures: HashSet<Option<FixtureId>> =
+            request.fixtures.iter().map(|(_, f)| *f).collect();
+        let mut held: Option<(String, String, u32)> = None;
+        for fixture in fixtures {
+            let def = self.def_in_field(fixture?, field)?;
+            if held.as_ref().is_some_and(|h| *h != def) {
+                return None;
+            }
+            held = Some(def);
+        }
+        held
+    }
+
+    /// The def a field of every value of a fixture holds, where each value constructs a class the
+    /// fixture binds once to `collections.namedtuple("Name", fields)` with its fields written as
+    /// strings: an instance's field is the argument given at the field's place or by its name. The
+    /// argument must be a def nested in the fixture and bound once there, or a lambda: the edge goes
+    /// to the fixture, the named symbol around it. As (file, name, line).
+    fn def_in_field(&mut self, id: FixtureId, field: &str) -> Option<(String, String, u32)> {
+        let def = self.def_of(id)?;
+        let p = self.parsed[id.file].as_ref()?;
+        let body = def.child_by_field_name("body")?;
+        let own = def.child_by_field_name("name")?;
+        let found = (
+            p.rel.clone(),
+            p.src(own).to_string(),
+            own.start_position().row as u32 + 1,
+        );
+        let bindings = bindings_of(p, body);
+        let mut imports: HashMap<String, Import> = HashMap::new();
+        imports_of(p, p.tree.root_node(), &mut imports);
+        let from_collections = |name: &str| match imports.get(name) {
+            Some(Import::Name { module, name }) => module == "collections" && name == "namedtuple",
+            Some(Import::Module { module, alias }) => module == "collections" && !alias,
+            None => false,
+        };
+        for (start, end) in values_of(body)? {
+            let mut value = p.tree.root_node().descendant_for_byte_range(start, end)?;
+            while value.kind() == "parenthesized_expression" {
+                value = named(value).into_iter().next()?;
+            }
+            let class = value.child_by_field_name("function")?;
+            if value.kind() != "call" || class.kind() != "identifier" {
+                return None;
+            }
+            let [Binding::Value(s, e)] = bindings.get(p.src(class))?.as_slice() else {
+                return None;
+            };
+            let made = p.tree.root_node().descendant_for_byte_range(*s, *e)?;
+            let maker = dotted(p, made.child_by_field_name("function")?)?;
+            let maker_head = maker.split('.').next().unwrap_or(&maker);
+            if made.kind() != "call"
+                || !matches!(maker.as_str(), "namedtuple" | "collections.namedtuple")
+                || !from_collections(maker_head)
+                || bindings.contains_key(maker_head)
+            {
+                return None;
+            }
+            let written = named(made.child_by_field_name("arguments")?);
+            let fields: Vec<String> = match written.get(1).map(|f| (f.kind(), *f)) {
+                Some(("string", f)) => string_value(p, f)?
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|x| !x.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                Some(("tuple" | "list", f)) => named(f)
+                    .into_iter()
+                    .map(|x| (x.kind() == "string").then(|| string_value(p, x)).flatten())
+                    .collect::<Option<_>>()?,
+                _ => return None,
+            };
+            let at = fields.iter().position(|f| f == field)?;
+            let mut positional = Vec::new();
+            let mut given = None;
+            for a in named(value.child_by_field_name("arguments")?) {
+                match a.kind() {
+                    "list_splat" | "dictionary_splat" => return None,
+                    "keyword_argument" => {
+                        if a.child_by_field_name("name")
+                            .is_some_and(|n| p.src(n) == field)
+                        {
+                            given = a.child_by_field_name("value");
+                        }
+                    }
+                    "comment" => {}
+                    _ => positional.push(a),
+                }
+            }
+            let given = match given {
+                Some(g) => g,
+                None => *positional.get(at)?,
+            };
+            // Bound once, by an undecorated def, and by no `nonlocal` def nested in it.
+            let nested = given.kind() == "identifier"
+                && matches!(
+                    bindings.get(p.src(given)).map(Vec::as_slice),
+                    Some([Binding::Def(at)]) if self
+                        .def_at(id.file, *at)
+                        .and_then(|d| d.parent())
+                        .is_some_and(|d| d.kind() != "decorated_definition")
+                )
+                && !declared_nonlocal(p, body, p.src(given));
+            if given.kind() != "lambda" && !nested {
+                return None;
+            }
+        }
+        Some(found)
+    }
+
     /// The def every value of a fixture is, when one: a def of the repo the fixture returns by name,
     /// or the fixture itself when it returns a lambda or a def nested in it. As (file, name, line).
     fn def_returned(&mut self, id: FixtureId) -> Option<(String, String, u32)> {
+        self.def_given(id, true, 0)
+    }
+
+    /// The def every value a def gives is, as [`def_returned`](Self::def_returned) reads it: a
+    /// fixture's values are what it returns or yields; any other def's are what it returns, and it
+    /// gives none when it is async, a generator or decorated, as a call of it then runs other code
+    /// or gives no def, as it does when it may run off its end. A value that calls a def of the repo by name, `prepare_url(httpbin)`, is
+    /// the one def that def gives: a lambda or a def nested in it counts as it.
+    fn def_given(
+        &mut self,
+        id: FixtureId,
+        fixture: bool,
+        depth: u32,
+    ) -> Option<(String, String, u32)> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
         let def = self.def_of(id)?;
         let p = self.parsed[id.file].as_ref()?;
+        if !fixture
+            && (is_async(p, def)
+                || def
+                    .parent()
+                    .is_some_and(|d| d.kind() == "decorated_definition"))
+        {
+            return None;
+        }
         let body = def.child_by_field_name("body")?;
         let own_name = p.src(def.child_by_field_name("name")?).to_string();
         let own_line = def.child_by_field_name("name")?.start_position().row as u32 + 1;
@@ -2300,6 +2449,15 @@ impl<'a> Fixtures<'a> {
                 _ => {}
             }
         }
+        // A def that may run off its end gives None there.
+        if !fixture
+            && (yields
+                || named(body)
+                    .last()
+                    .is_none_or(|last| last.kind() != "return_statement"))
+        {
+            return None;
+        }
         if !yields {
             values = returns;
         }
@@ -2308,6 +2466,7 @@ impl<'a> Fixtures<'a> {
         }
         let mut held: Option<(String, String, u32)> = None;
         let mut names = Vec::new();
+        let mut called = Vec::new();
         for v in values {
             let found = match v.kind() {
                 "lambda" => Some((p.rel.clone(), own_name.clone(), own_line)),
@@ -2316,6 +2475,15 @@ impl<'a> Fixtures<'a> {
                 }
                 "identifier" if !binds(p, def, p.src(v)) => {
                     names.push(p.src(v).to_string());
+                    continue;
+                }
+                "call" => {
+                    let callee = dotted(p, v.child_by_field_name("function")?)?;
+                    let head = callee.split('.').next().unwrap_or(&callee);
+                    if binds(p, def, head) {
+                        return None;
+                    }
+                    called.push(callee);
                     continue;
                 }
                 _ => None,
@@ -2336,6 +2504,17 @@ impl<'a> Fixtures<'a> {
                 self.parsed[file].as_ref()?.src(n).to_string(),
                 n.start_position().row as u32 + 1,
             );
+            if held.as_ref().is_some_and(|h| *h != found) {
+                return None;
+            }
+            held = Some(found);
+        }
+        for callee in called {
+            let Named::Def(file, start) = self.resolve(id.file, Some(id.start), &callee, depth)?
+            else {
+                return None;
+            };
+            let found = self.def_given(FixtureId { file, start }, false, depth + 1)?;
             if held.as_ref().is_some_and(|h| *h != found) {
                 return None;
             }
@@ -2511,6 +2690,28 @@ pub fn answer_fixtures(
             .copied()
             .find(|i| input.calls[*i].name == u.name)
     };
+    // The node of the named symbol a def counts for, by its file, name and line.
+    let node_of = |(file, name, line): &(String, String, u32)| -> Option<usize> {
+        let fit: Vec<(usize, u32)> = input
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                n.path == *file && n.name == *name && n.start <= *line && n.end >= *line
+            })
+            .map(|(i, n)| (i, n.end - n.start))
+            .collect();
+        let size = fit.iter().map(|(_, s)| *s).min();
+        let smallest: Vec<usize> = fit
+            .iter()
+            .filter(|(_, s)| Some(*s) == size)
+            .map(|(i, _)| *i)
+            .collect();
+        match smallest[..] {
+            [node] => Some(node),
+            _ => None,
+        }
+    };
     let mut fixtures =
         Fixtures::new(&input.files, input.read, Some(report)).with_contextmanager(contextmanager);
     let requests = fixtures.requests();
@@ -2528,34 +2729,32 @@ pub fn answer_fixtures(
             continue;
         }
         if open.iter().any(|(_, u)| u.called)
-            && let Some((file, name, line)) = fixtures.called_def(r)
+            && let Some(node) = fixtures.called_def(r).and_then(|d| node_of(&d))
         {
-            let fit: Vec<(usize, u32)> = input
-                .nodes
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| {
-                    n.path == file && n.name == name && n.start <= line && n.end >= line
-                })
-                .map(|(i, n)| (i, n.end - n.start))
-                .collect();
-            let size = fit.iter().map(|(_, s)| *s).min();
-            let smallest: Vec<usize> = fit
-                .iter()
-                .filter(|(_, s)| Some(*s) == size)
-                .map(|(i, _)| *i)
-                .collect();
-            if let [node] = smallest[..] {
-                for (i, u) in &open {
-                    if u.called {
-                        answers[*i] = ToolAnswer::Resolved {
-                            nodes: vec![node],
-                            may: Vec::new(),
-                        };
-                    }
+            for (i, u) in &open {
+                if u.called {
+                    answers[*i] = ToolAnswer::Resolved {
+                        nodes: vec![node],
+                        may: Vec::new(),
+                    };
                 }
             }
         }
+        // `p.send(...)` of a field that holds a def: the def.
+        for (i, u) in &open {
+            if u.direct
+                && let Some(node) = fixtures.field_def(r, &u.name).and_then(|d| node_of(&d))
+            {
+                answers[*i] = ToolAnswer::Resolved {
+                    nodes: vec![node],
+                    may: Vec::new(),
+                };
+            }
+        }
+        let open: Vec<(usize, &Use)> = open
+            .into_iter()
+            .filter(|(i, _)| unresolved(&answers[*i]))
+            .collect();
         let Some(class) = fixtures.type_of(r) else {
             continue;
         };
@@ -2951,6 +3150,113 @@ mod tests {
             f.called_def(lam),
             Some(("tests/test_a.py".into(), "lam".into(), 8))
         );
+    }
+
+    #[test]
+    fn a_called_fixture_that_returns_a_call_resolves_to_the_def_the_call_returns() {
+        // requests' conftest.py: `return prepare_url(httpbin)`, where `prepare_url` returns its
+        // nested `inner` on its one path, so `httpbin("get")` in a test runs `inner`, counted as
+        // `prepare_url`, the named symbol around it.
+        let files = repo(&[
+            (
+                "tests/conftest.py",
+                "import pytest\ndef prepare_url(value):\n    url = value\n    def inner(*suffix):\n        return url\n    return inner\n@pytest.fixture\ndef httpbin(httpbin):\n    return prepare_url(httpbin)\n",
+            ),
+            (
+                "tests/test_a.py",
+                "def test_x(httpbin):\n    httpbin(\"get\")\n",
+            ),
+        ]);
+        let mut f = Fixtures::new(&files, &no_read, None);
+        let requests = f.requests();
+        let r = requests
+            .iter()
+            .find(|r| r.param == "httpbin" && r.file == "tests/test_a.py")
+            .expect("httpbin");
+        assert_eq!(
+            f.called_def(r),
+            Some(("tests/conftest.py".into(), "prepare_url".into(), 2))
+        );
+    }
+
+    #[test]
+    fn a_field_of_a_namedtuple_fixture_resolves_to_the_def_given_at_its_place() {
+        // sanic's tests/test_http.py: `client.send(...)` reads the namedtuple's field `send`, the
+        // second argument the fixture gave, so it runs the nested `send`, counted as the fixture.
+        let fixture = |made: &str, value: &str| {
+            format!(
+                "import pytest\nfrom collections import namedtuple\n@pytest.fixture\ndef client():\n    client = {made}\n    def send(msg):\n        pass\n    def recv():\n        pass\n    yield {value}\ndef test_x(client):\n    client.send(1)\n"
+            )
+        };
+        let field = |text: &str| {
+            let files = repo(&[("tests/test_a.py", text)]);
+            let mut f = Fixtures::new(&files, &no_read, None);
+            let requests = f.requests();
+            let r = requests
+                .iter()
+                .find(|r| r.param == "client")
+                .expect("client");
+            f.field_def(r, "send")
+        };
+        let at_fixture = Some(("tests/test_a.py".into(), "client".into(), 4));
+        for (made, value) in [
+            (
+                "namedtuple(\"C\", (\"raw\", \"send\", \"recv\"))",
+                "client(1, send, recv)",
+            ),
+            (
+                "namedtuple(\"C\", \"raw send recv\")",
+                "client(1, recv=recv, send=send)",
+            ),
+            (
+                "namedtuple(\"C\", [\"raw\", \"send\"])",
+                "client(1, lambda m: m)",
+            ),
+        ] {
+            assert_eq!(field(&fixture(made, value)), at_fixture, "{made} {value}");
+        }
+        // The field holds another argument, a def not nested here, or what a splat gives.
+        for (made, value) in [
+            (
+                "namedtuple(\"C\", (\"raw\", \"send\", \"recv\"))",
+                "client(send, 1, recv)",
+            ),
+            ("namedtuple(\"C\", (\"raw\", \"send\"))", "client(1, print)"),
+            (
+                "namedtuple(\"C\", (\"raw\", \"send\"))",
+                "client(*(1, send))",
+            ),
+            ("make(\"C\", (\"raw\", \"send\"))", "client(1, send)"),
+        ] {
+            assert_eq!(field(&fixture(made, value)), None, "{made} {value}");
+        }
+        // A namedtuple bound by another import is not collections' own.
+        let other = fixture("namedtuple(\"C\", (\"raw\", \"send\"))", "client(1, send)").replace(
+            "from collections import namedtuple",
+            "from typing import NamedTuple as namedtuple",
+        );
+        assert_eq!(field(&other), None);
+    }
+
+    #[test]
+    fn a_called_def_that_may_give_no_def_proves_nothing() {
+        // A generator, a coroutine, a decorated def and one that may run off its end give, when
+        // called, a generator, a coroutine, what the decorator's def does, and None.
+        for maker in [
+            "def make():\n    def inner():\n        pass\n    yield inner\n",
+            "async def make():\n    def inner():\n        pass\n    return inner\n",
+            "@wrap\ndef make():\n    def inner():\n        pass\n    return inner\n",
+            "def make(x):\n    def inner():\n        pass\n    if x:\n        return inner\n",
+        ] {
+            let text = format!(
+                "import pytest\n{maker}@pytest.fixture\ndef it():\n    return make(1)\ndef test_x(it):\n    it()\n"
+            );
+            let files = repo(&[("tests/test_a.py", text.as_str())]);
+            let mut f = Fixtures::new(&files, &no_read, None);
+            let requests = f.requests();
+            let r = requests.iter().find(|r| r.param == "it").expect("it");
+            assert_eq!(f.called_def(r), None, "{maker}");
+        }
     }
 
     #[test]
