@@ -354,6 +354,26 @@ fn programs_found(places: &CopyPlaces) -> String {
     found.join("\n")
 }
 
+/// The files at the repo's top a choice reads ([`repo_sign`]), each by its path and modification
+/// time: one added, removed or changed later in a long-running process changes the choice.
+fn repo_files_found(top: Option<&Path>) -> String {
+    let Some(top) = top else {
+        return String::new();
+    };
+    let files = [&PYREFLY_CONFIG, &TY_CONFIG, &UV_SIGNS, &RUFF_SIGNS]
+        .iter()
+        .flat_map(|signs| signs.files.iter())
+        .chain(std::iter::once(&"pyproject.toml"));
+    files
+        .map(|name| {
+            let file = top.join(name);
+            let modified = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+            format!("{}@{modified:?}", file.display())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The choices made in this process, so the version commands and the uv and ruff search run once
 /// per repo, places and programs found, however often Python's tool is asked for.
 static CHOICES: LazyLock<Mutex<HashMap<ChoiceKey, PythonChoice>>> =
@@ -372,7 +392,11 @@ pub fn python_tool_in(places: &CopyPlaces, repo: Option<&Path>) -> PythonChoice 
         setting.clone(),
         serde_json::to_string(places).unwrap_or_default(),
         top.clone(),
-        programs_found(places),
+        format!(
+            "{}\n{}",
+            programs_found(places),
+            repo_files_found(top.as_deref())
+        ),
     );
     if let Some(choice) = CHOICES.lock().ok().and_then(|c| c.get(&key).cloned()) {
         return choice;
@@ -1032,10 +1056,11 @@ mod choice_tests {
         let m = Machine::new();
         let first = python_tool_in(&m.places(), Some(&m.at("repo")));
         assert_eq!(first.tool.name(), "Pyrefly", "{}", first.why);
-        // A repo file alone is no program: the choice made stays.
+        // A repo file read by the choice makes it again too.
         m.repo_file("uv.lock", "");
-        let cached = python_tool_in(&m.places(), Some(&m.at("repo")));
-        assert_eq!(chosen(&cached), chosen(&first));
+        let after = python_tool_in(&m.places(), Some(&m.at("repo")));
+        assert_eq!(chosen(&after), chosen(&m.choose()));
+        assert_ne!(chosen(&after), chosen(&first));
         // Pyrefly's copy, where `tools install` puts it: the next choice is made again.
         let state = m.places().state_dir;
         let folder = tool_folder(&state, "pyrefly");
@@ -1060,5 +1085,20 @@ mod choice_tests {
         std::fs::remove_file(m.at("home/.local/bin/ty")).unwrap();
         let gone = python_tool_in(&m.places(), Some(&m.at("repo")));
         assert_eq!(chosen(&gone), chosen(&first));
+    }
+
+    #[test]
+    fn a_config_file_added_at_the_repo_top_makes_the_choice_again() {
+        for file in ["ty.toml", "uv.lock", "ruff.toml", ".ruff.toml", "pyproject.toml"] {
+            let m = Machine::new();
+            m.program("home/.local/bin", "pyrefly", "pyrefly 1.5.3");
+            m.program("home/.local/bin", "ty", "ty 1.5.0");
+            let first = python_tool_in(&m.places(), Some(&m.at("repo")));
+            let text = if file == "pyproject.toml" { "[tool.ty]\n" } else { "" };
+            m.repo_file(file, text);
+            let after = python_tool_in(&m.places(), Some(&m.at("repo")));
+            assert_eq!(after.why, m.choose().why, "{file}");
+            assert_ne!(after.why, first.why, "{file}");
+        }
     }
 }
