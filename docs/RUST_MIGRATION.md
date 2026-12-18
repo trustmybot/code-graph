@@ -588,6 +588,82 @@ With all its modules on, Pyrefly scores 82.91% recall (33,891) and 98.05% must p
 
 **How it was measured.** As Step 7, with `CODE_GRAPH_PYTHON_MODULES` naming the three modules and one more; the misses each module removes come from `bun tests/benchmark/python_gaps.ts classify <repos> removed`. The raw score files and misses are in the research folder's `cgbench/ty-modules/own/`, outside the repo, with the script that made them. <!-- doc-review-ignore: missing_path --> Scored on 2026-12-17, on Pyrefly 1.5.3 and ty 1.5.0, one setup after the other.
 
+### Step 9: shared gaps
+
+- **Measures:** the three gaps of Step 7 that both tools show (test and fixture parameters, `parametrize` values, decorator wrappers), split into sub-forms, and each sub-form a module can prove closed in `pytest_fixtures.rs` or `python_values.rs` (issue "ty + our Python modules against Pyrefly + our Python modules", decision of 2026-12-17, steps 3 and 4).
+- **Ends when:** every sub-form is counted and marked provable or not, each provable one a module can reach is closed with a unit test of the Python behaviour it follows, and each change is scored on both tools with every module on.
+
+**The sub-forms.** Counts are calls missed with every module on, before the changes of this step: Pyrefly / ty. A count is the calls whose cause was read in the code, grouped by the classifier's `sample`; where a group was not read call by call, the row says so. "Provable" means Python's semantics give one callee or none, from the code alone.
+
+Test and fixture parameters (465 / 448):
+
+| Sub-form | Calls | Provable | Done |
+|---|---|---|---|
+| A namedtuple fixture whose field holds a nested def: sanic's `client.send` and `client.recv` in `tests/test_http.py` | 36 / 36 | yes | closed, change 2 |
+| A method on an attribute or a call result of a typed fixture, as `ds_client.ds.unsign`, where `.ds` is an untyped `__init__` parameter | 183 / 183 | no: the attribute of self, out of scope | no code |
+| datasette's `db = ds_on_disk.get_database("fixtures")`: `get_database` returns `self.databases[name]` | 63 / 56 | no: return-type inference, out of scope | no code |
+| A parameter of a pluggy hook implementation (datasette's `datasette`, `request`) | 35 / 35 | no fixture: pluggy fills it | no code |
+| A parameter a framework decorator fills: click's `ctx` under `@click.pass_context`, a sanic handler's `request` | 32 / 32 | no fixture | no code |
+| A name a `parametrize` writes, as click's `obj` and `type` from a tuple of argnames | 17 / 17 | no: several classes | no code |
+| datasette's `datasette` fixture in tests outside a hook | 13 / 13 | no: return-type inference | no code |
+| marshmallow's `schema` and `string_schema` fixtures: `self.MySchema()`, or a class written in the fixture's body | 17 / 12 | one class, but the overlay annotates the test's parameter, where a class local to the fixture has no name | no code |
+| A lambda's parameter | 9 / 9 | no: other untyped parameters, out of scope | no code |
+| Other parameters of non-test defs and small fixtures (flask's `app`, datasette's client fixtures), not read call by call | 60 / 55 | not read | no code |
+
+`parametrize` values (156 / 156):
+
+| Sub-form | Calls | Provable | Done |
+|---|---|---|---|
+| A class object given among several: marshmallow's `FieldClass` over `ALL_FIELDS` (95: 5 lines, 19 classes), attrs' `cls` (4), datasette's `facet_class` (3) and `klass` (1), httpx's `client_class` (2), sanic's `exception` (1), click's `type` (1) | 107 / 107 | no: several answers | no code |
+| A def or lambda given among several: click's `echo_via_pager` inputs (10), `make_param` (6), `page` (2), `duplicate` (2), `alter` (1), datasette's lambdas (6), attrs' `v` (9), starlette's `wrap` (3) and `lifecycle` (1) | 40 / 40 | no: several answers | no code |
+| Every value a construction of one class: marshmallow's `field` = `fields.Integer(...)` three times, and the float and function forms | 6 / 6 | yes | not built: the fixture module skips a `parametrize` name and has no way to type one; left for the planner |
+| requests' `httpbin(...)`, a called fixture | 3 / 3 | yes | closed, change 1 |
+
+Neither of issue "the fixture module hangs on a mark list that keeps reassigning itself, and misses some parametrize forms"'s `parametrize` bugs is among these sub-forms.
+
+Decorator wrappers (356 / 355):
+
+| Sub-form | Calls | Provable | Done |
+|---|---|---|---|
+| requests' `httpbin(...)`: a called fixture returns `prepare_url`'s call, which returns the nested `inner` (the classifier counts 108 under decorator, 50 under held callable, 3 under `parametrize`) | 108 / 108 | yes | closed, change 1 |
+| click's `@click.group()` and `@group()`: `group` returns `command(...)`, whose `decorator` the `@` applies; the return under `if callable(name):` is never taken when `name` is a literal | 45 / 45 | yes | closed, change 3 |
+| sanic's route shorthands (`@app.websocket`, `@bp.get`, `bp.post` and the like): each returns `self.route(...)`, which `Blueprint` binds again to `lazy(BaseSanic.route)` | 124 / 124 | no: overrides, out of scope | no code |
+| A parameter or local holds the wrapper (marshmallow's `validator`, sanic's `handler`, attrs' `decorator`) | 43 / 48 | no: held callables, out of scope | no code |
+| A decorator on an untyped receiver (flask's `app.cli.command`, sanic's `app.signal`) | 26 / 24 | no: untyped parameters, out of scope | no code |
+| Calls the classifier puts here that are no wrapper (a `return f(...)` of a def the graph already has, an external class), not read further | 10 / 6 | not read | no code |
+
+**The changes.** Each has a unit test in its module.
+
+- **Change 1, a called fixture that returns a call** (`pytest_fixtures.rs`, `def_returned` and `def_given`). requests' `httpbin` fixture returns `prepare_url`, a def returning the nested `inner`; a test's `httpbin("get")` runs `inner`. The module already followed a fixture that returns a nested def; it now also follows a fixture, or a def it calls, that returns `f(...)` where `f` is a def of the repo, if every such def gives the same answer. A def called this way gives no answer when it is async, decorated, a generator, or may run off its end, since Python then returns a coroutine, a wrapper's value, a generator or `None`. Tests: `a_called_fixture_that_returns_a_call_resolves_to_the_def_the_call_returns`, `a_called_def_that_may_give_no_def_proves_nothing`.
+- **Change 2, a namedtuple fixture's field** (`pytest_fixtures.rs`, `field_def`). sanic's `client` fixture returns `Client(send, recv)`, where `Client = namedtuple("Client", ("send", "recv"))`; `client.send(...)` runs the nested `send`. Every value of the fixture must construct a name bound once to `collections.namedtuple(...)` with its fields written as literal strings, and the argument at the field's place, or given by keyword, must be a lambda or a nested undecorated def bound once; a splat gives nothing. Test: `a_field_of_a_namedtuple_fixture_resolves_to_the_def_given_at_its_place`.
+- **Change 3, a return under `callable()` of a literal** (`python_values.rs`, `not_taken`). `callable(None)` and `callable("name")` are `False`, so a return inside `if callable(name):` is never reached when the call gives `name` a literal, by place, by name or by its literal default with no splat; and a local bound only to `None` outside such a branch keeps `if func is not None:` from being taken. The values module then reads only the returns Python can reach. A name given a def, a name that may hold anything, a splat, or a module that binds `callable` itself leaves every return read. Tests: `a_return_under_callable_of_a_literal_is_never_reached`, `a_return_under_callable_of_what_may_be_a_def_is_still_read`.
+
+**Scores.** Must precision changes are in percentage points, rounded to 0.0001. Changes 1 and 2 were scored together; their calls are told apart by repo, since change 1 closes calls on requests alone and change 2 on sanic alone, and the contradicted count did not change, so neither adds an edge the runtime contradicts.
+
+| Change | Tool | Calls closed | Recall gained | Must precision change |
+|---|---|---|---|---|
+| 1, called fixture returns a call | Pyrefly | 161 (requests) | +0.39 | with change 2: +0.0094 (795 contradicted, as before) |
+| 2, namedtuple fixture field | Pyrefly | 36 (sanic) | +0.09 | with change 1, as above |
+| 3, `callable()` of a literal | Pyrefly | 45 (click) | +0.11 | +0.0021 (795, as before) |
+| 1, called fixture returns a call | ty | 161 (requests) | +0.39 | with change 2: +0.0096 (806 contradicted, as before) |
+| 2, namedtuple fixture field | ty | 36 (sanic) | +0.09 | with change 1, as above |
+| 3, `callable()` of a literal | ty | 45 (click) | +0.11 | +0.0022 (806, as before) |
+
+No change was dropped: none adds a contradicted edge. Change 1 closes 161 calls, more than the 111 counted above under decorator and `parametrize`: the classifier puts the other 50 under held callables.
+
+**Both tools with every module on.**
+
+| Tool | Recall | Must precision | Index time | Peak memory |
+|---|---|---|---|---|
+| Pyrefly, before this step | 82.91% (33,891 of 40,877) | 98.05% (40,017 of 40,812) | 38.3 s | 518 MB |
+| Pyrefly, after | 83.50% (34,133) | 98.06% (40,259 of 41,054) | 38.6 s | 511 MB |
+| ty, before this step | 82.62% (33,774) | 98.02% (39,833 of 40,639) | 38.1 s | 897 MB |
+| ty, after | 83.22% (34,016) | 98.03% (40,075 of 40,881) | 38.1 s | 875 MB |
+
+**What was not verified.** The per-change split of must precision for changes 1 and 2 is by repo, not by a separate run of each. The rows marked "not read" were grouped by the classifier's sample, not read call by call. `parametrize`'s several-class and several-def rows were read for marshmallow, httpx, datasette, sanic and click; attrs' and starlette's were counted from the sample's text. Index time and peak memory are one run each, on a machine running other work.
+
+**How it was measured.** As Step 8, with every module on; the misses each change removes come from `bun tests/benchmark/python_gaps.ts classify <repos> removed`. The raw score files and misses are in the research folder's `cgbench/ty-modules/shared/` (`*-all-base`, `*-all-calledfields`, `*-all-guards`), outside the repo, with the script that made them. <!-- doc-review-ignore: missing_path --> Scored on 2026-12-17, on Pyrefly 1.5.3 and ty 1.5.0, one setup after the other.
+
 ## The workspace today
 
 The Cargo workspace in `rust/` holds these crates. `bun run build:native` builds the addon and the binary, and `bun run test:rust` runs the crates' own tests.
