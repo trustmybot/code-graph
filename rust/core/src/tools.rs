@@ -62,6 +62,8 @@ enum DescribedCopy {
         release: Option<ToolRelease>,
         #[serde(default)]
         user_places: Option<Vec<String>>,
+        #[serde(default)]
+        fix: Option<String>,
     },
     Library {
         library: String,
@@ -135,6 +137,7 @@ fn copy_of(text: &str) -> Result<CopyOf> {
             program_installs,
             release,
             user_places,
+            fix,
         } => CopyOf::Owned(Box::new(ToolCopy::Program(ProgramCopy {
             program,
             what,
@@ -155,6 +158,7 @@ fn copy_of(text: &str) -> Result<CopyOf> {
             }),
             program_installs,
             release,
+            fix,
         }))),
         DescribedCopy::Library {
             library,

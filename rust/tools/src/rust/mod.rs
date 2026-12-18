@@ -846,6 +846,7 @@ pub static RUST_ANALYZER_TOOL: LazyLock<RustAnalyzerTool> = LazyLock::new(|| Rus
         })),
         program_installs: true,
         release: Some(rust_analyzer_pin()),
+        fix: None,
     }),
 });
 

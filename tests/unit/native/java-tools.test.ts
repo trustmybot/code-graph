@@ -228,6 +228,25 @@ describe("the find order", () => {
     expect((expectSameCopy("a setting that names a copy that is not there, or that does not run: missing / 2", WIDGET) as { missing: string }).missing).toContain("which does not run (`widget --version` failed: )");
   });
 
+  test("a setting that names a copy that is not there, or that does not run: its one fix is the setting, where it lives", () => {
+    const settings = path.join(state, TOOL_PATHS_FILE);
+    const fix = `; point \`paths.widget\` in ${settings} at a \`widget\` that runs, or remove it`;
+    const nowhere = path.join(scratch, "nowhere", "widget");
+    settingNames("widget", nowhere);
+    const language: Described = { ...WIDGET, programInstalls: false };
+    for (const d of [WIDGET, language]) {
+      const { missing } = JSON.parse(addon().toolsFindCopy(JSON.stringify(d), JSON.stringify(places()))) as { missing: string };
+      expect(missing).toBe(`the setting names ${nowhere} for \`widget\`, which is not a program that runs${fix}`);
+    }
+    const failing = path.join(scratch, "failing-setting", "widget");
+    mkdirSync(path.dirname(failing));
+    writeFileSync(failing, "#!/bin/sh\nexit 2\n", { mode: 0o755 });
+    settingNames("widget", failing);
+    const { missing } = JSON.parse(addon().toolsFindCopy(JSON.stringify(language), JSON.stringify(places()))) as { missing: string };
+    expect(missing).toBe(`the setting names ${failing} for \`widget\`, which does not run (\`widget --version\` failed: )${fix}`);
+    expect(missing).not.toContain("toolchain");
+  });
+
   test("a language's own command has no copy of code-graph's: code-graph installs no language", () => {
     fakeProgram(ownCopyOf("widget"), "--version", "widget 2.5");
     const language: Described = { ...WIDGET, programInstalls: false };
@@ -664,6 +683,18 @@ describe("with no Java on the PATH", () => {
     // The one fix for a tool code-graph installs is its install command, said once.
     const clangd = (JSON.parse(addon().toolsMissing(["c"], JSON.stringify(cases.missing))) as { offers: { why: string }[] }).offers[0]!.why;
     expect(clangd.split("tools install").length - 1).toBe(1);
+  });
+
+  test("a setting that names a `java` that does not run: the note names the setting as its one fix, and what falls back", () => {
+    const stub = path.join(scratch, "setting-bin", "java");
+    mkdirSync(path.dirname(stub));
+    writeFileSync(stub, "#!/bin/sh\necho 'Unable to locate a Java Runtime.' >&2\nexit 1\n", { mode: 0o755 });
+    settingNames("java", stub);
+    const { notes } = JSON.parse(addon().toolsMissing(["java"], JSON.stringify(places()))) as { notes: string[] };
+    expect(notes).toEqual([
+      `java: the setting names ${stub} for \`java\`, which does not run (\`java -version\` failed: Unable to locate a Java Runtime.); point \`paths.java\` in ${path.join(state, TOOL_PATHS_FILE)} at a \`java\` that runs, or remove it; name-based resolution makes its edges`,
+    ]);
+    expect(notes[0]).not.toContain("installs no language");
   });
 
   test("a `java` that does not run, as macOS's stub with no JDK installed, is named by its command, never as a JDK", () => {

@@ -1435,6 +1435,7 @@ pub static PYREFLY_TOOL: LazyLock<PyreflyTool> = LazyLock::new(|| PyreflyTool {
         user_places: None,
         program_installs: false,
         release: None,
+        fix: Some("install Pyrefly".to_string()),
     }),
 });
 
@@ -1489,5 +1490,7 @@ mod tests {
         assert_eq!(copy.program, "pyrefly");
         assert!(!copy.program_installs);
         assert!(copy.release.is_none());
+        // Not a language's own command: its fix is Pyrefly, not the language's toolchain.
+        assert_eq!(copy.fix.as_deref(), Some("install Pyrefly"));
     }
 }

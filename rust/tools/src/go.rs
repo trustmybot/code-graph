@@ -785,6 +785,7 @@ pub static GO_TYPE_CHECKER: LazyLock<GoTypeChecker> = LazyLock::new(|| GoTypeChe
         user_places: None,
         program_installs: false,
         release: None,
+        fix: None,
     }),
 });
 
@@ -996,6 +997,8 @@ mod tests {
         };
         assert_eq!(copy.program, "go");
         assert!(!copy.program_installs);
+        // A language's own command: its fix is the language's toolchain.
+        assert!(copy.fix.is_none());
         assert_eq!(GO_TYPE_CHECKER.name(), "Go's type checker (go/types)");
     }
 

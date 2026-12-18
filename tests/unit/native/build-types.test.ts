@@ -743,7 +743,7 @@ describe("no tool to ask", () => {
     mkdirSync(noCargo, { recursive: true });
     const stats = expectSameBuild("tools off by setting", graphs, repo.dir, repo.commit, { places: { searchPath: "", stateDir: off }, env: { CARGO_HOME: noCargo } });
     // The case is present: Go's setting names a file that is no program, and installs are off for the rest.
-    expect(stats.actionableNote).toContain(`go: Go's type checker (go/types) cannot run (the setting names ${notGo} for \`go\`, which is not a program that runs)${NAME_BASED_FALLBACK}`);
+    expect(stats.actionableNote).toContain(`go: Go's type checker (go/types) cannot run (the setting names ${notGo} for \`go\`, which is not a program that runs; point \`paths.go\` in ${path.join(off, "tools.json")} at a \`go\` that runs, or remove it)${NAME_BASED_FALLBACK}`);
     expect(stats.actionableNote).toContain("installs are off in");
     expect(query<{ n: number }>(graphs.native, "SELECT count(*) AS n FROM edges WHERE strategy = 'type-based'")[0]!.n).toBe(0);
   });

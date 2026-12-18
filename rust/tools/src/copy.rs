@@ -193,15 +193,21 @@ pub fn find_copy(tool: &ToolCopy, places: &CopyPlaces) -> CopySearch {
     // 1. The setting: that copy, and nothing searched.
     if let Some(named) = tool_paths(&places.state_dir).get(&spawned.program) {
         let file = kit::resolve(&kit::cwd(), named);
+        // The one fix: the setting itself, as nothing else is searched while it names a copy.
+        let fix = format!(
+            "point `paths.{0}` in {1} at a `{0}` that runs, or remove it",
+            spawned.program,
+            join(&[&places.state_dir, TOOL_PATHS_FILE])
+        );
         if !runnable(&file) {
             return missing(format!(
-                "the setting names {file} for `{}`, which is not a program that runs",
+                "the setting names {file} for `{}`, which is not a program that runs; {fix}",
                 spawned.program
             ));
         }
         return match report_of(spawned, &file) {
             Err(fails) => missing(format!(
-                "the setting names {file} for `{}`, which does not run ({fails})",
+                "the setting names {file} for `{}`, which does not run ({fails}); {fix}",
                 spawned.program
             )),
             Ok(report) => CopySearch::Found(FoundCopy {
@@ -276,10 +282,12 @@ pub fn find_copy(tool: &ToolCopy, places: &CopyPlaces) -> CopySearch {
     let mut looked = vec!["PATH".to_string()];
     looked.extend(user_places());
     let looked = looked.join(" or in ");
-    // The one fix: code-graph's install command for a tool it installs, the language's toolchain
-    // for a language's own command.
+    // The one fix: code-graph's install command for a tool it installs, the tool's own fix for one
+    // it does not, and the language's toolchain for a language's own command.
     let how = if spawned.program_installs {
         how_to_install(tool, places)
+    } else if let Some(fix) = &spawned.fix {
+        fix.clone()
     } else {
         format!("install the language's toolchain, as {program} installs no language")
     };

@@ -1140,17 +1140,29 @@ describe("a def that gives back the argument it is given, with no annotation", (
 });
 
 describe("with no Pyrefly on the PATH", () => {
-  test("the find order, the tools report and the missing tools answer name it as the other languages do", () => {
+  test("the find order, the tools report and the missing tools answer name its one fix: install Pyrefly, not the language's toolchain", () => {
     const empty: CopyPlaces = { searchPath: path.join(scratch, "empty"), stateDir: path.join(scratch, "state") };
-    expect(JSON.parse(addon().toolsFindCopy(PYREFLY_TOOL, JSON.stringify(empty)))).toEqual({ missing: "the `pyrefly` command is missing: no `pyrefly` on PATH; install the language's toolchain, as code-graph installs no language" });
+    expect(JSON.parse(addon().toolsFindCopy(PYREFLY_TOOL, JSON.stringify(empty)))).toEqual({ missing: "the `pyrefly` command is missing: no `pyrefly` on PATH; install Pyrefly" });
     const languages = ["python", "json"];
     const rows = JSON.parse(addon().toolsRows(languages, JSON.stringify(empty))) as { language: string }[];
     expect(rows.map((r) => r.language)).toEqual(["python"]);
-    expect(addon().toolsLine(JSON.stringify(rows[0]))).toBe("python: Pyrefly is missing (the `pyrefly` command is missing: no `pyrefly` on PATH; install the language's toolchain, as code-graph installs no language); name-based resolution makes its edges");
+    expect(addon().toolsLine(JSON.stringify(rows[0]))).toBe("python: Pyrefly is missing (the `pyrefly` command is missing: no `pyrefly` on PATH; install Pyrefly); name-based resolution makes its edges");
+    const { notes } = JSON.parse(addon().toolsMissing(languages, JSON.stringify(empty))) as { notes: string[] };
     expect(JSON.parse(addon().toolsMissing(languages, JSON.stringify(empty)))).toEqual({
       offers: [],
-      notes: ["python: the `pyrefly` command is missing: no `pyrefly` on PATH; install the language's toolchain, as code-graph installs no language; name-based resolution makes its edges"],
+      notes: ["python: the `pyrefly` command is missing: no `pyrefly` on PATH; install Pyrefly; name-based resolution makes its edges"],
     });
+    expect(notes[0]).not.toContain("toolchain");
+    expect(notes[0]).not.toContain("installs no language");
+  });
+
+  test("an older `pyrefly` is told to install Pyrefly too", () => {
+    const olderBin = path.join(scratch, "older-pyrefly");
+    mkdirSync(olderBin, { recursive: true });
+    writeFileSync(path.join(olderBin, "pyrefly"), "#!/bin/sh\necho 'pyrefly 0.44.1'\n", { mode: 0o755 });
+    const where: CopyPlaces = { searchPath: olderBin, stateDir: path.join(scratch, "state") };
+    const { missing } = JSON.parse(addon().toolsFindCopy(PYREFLY_TOOL, JSON.stringify(where))) as { missing: string };
+    expect(missing).toBe(`the \`pyrefly\` at ${path.join(olderBin, "pyrefly")} is pyrefly 0.44.1, older than Pyrefly 1.5, the lowest code-graph supports; install Pyrefly`);
   });
 
   test("a `pyrefly` that is not there fails the answer with Bun's spawn wording", () => {
