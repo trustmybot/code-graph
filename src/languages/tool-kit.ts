@@ -6,7 +6,8 @@ import { PROGRAM_NAME, programStateDir } from "../program.ts";
 
 /**
  * The machine's places the order looks in: the PATH it searches, and the program's machine-wide state
- * folder; and the program's name, for the command its messages name (PROGRAM_NAME when not given).
+ * folder; the program's name, for the command its messages name (PROGRAM_NAME when not given); and the
+ * user's home, where installers such as uv's put their programs (only PATH is searched without it).
  */
 export type CopyPlaces = { searchPath: string; stateDir: string; program?: string; home?: string };
 
