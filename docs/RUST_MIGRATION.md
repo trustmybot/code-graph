@@ -337,13 +337,13 @@ Scored on 2026-12-17 on the 11 runtime keys, measured as in Step 5, with ty 1.5.
 
 ty's peak memory is higher on every repo, and 79% higher on datasette, because two `ty server`s run during the second run.
 
-**Re-check after an edit.** code-graph has no path that keeps a tool running between two builds, so `tests/benchmark/recheck.ts` times the two tools as code-graph asks them. Pyrefly runs its batch export again on the whole repo. ty, one server kept running, gets the edit by `didChange` and is asked again at each call, for the definition and the type's definition. It is timed first for the edited file's calls, then for every call of the repo, since an edit can change answers in other files. The edit appends a def that calls the file's first def or class. No environment is chosen. Two runs, at a load average of 4.7 and 4.8:
+**Re-check after an edit.** code-graph has no path that keeps a tool running between two builds, so `tests/benchmark/recheck.ts` times the two tools as code-graph asks them. Pyrefly runs its batch export again on the whole repo. ty, one server kept running, gets the edit by `didChange` and is asked again at each call, for the definition and the type's definition. It is timed first for the edited file's calls, then for every call of the repo, since an edit can change answers in other files. The edit appends a def that calls the file's first def or class. No environment is chosen. Each cell gives run 1 / run 2; the load average was 4.7 and 4.8:
 
 | Repo, edited file | Pyrefly, first check | Pyrefly, check again | ty, first answers | ty, the edited file again | ty, every call again |
 |---|---|---|---|---|---|
-| flask, `tests/test_basic.py` | 0.58 / 0.60 s | 0.91 / 1.01 s | 0.49 / 0.50 s | 58 / 58 ms (1,252 requests) | 0.39 / 0.39 s (9,620) |
-| flask, `src/flask/app.py` | 0.58 / 0.60 s | 0.89 / 0.95 s | 0.49 / 0.50 s | 31 / 30 ms (414) | 0.36 / 0.36 s (8,782) |
-| datasette, `tests/test_html.py` | 0.76 / 0.88 s | 1.07 / 1.13 s | 2.80 / 2.73 s | 47 / 45 ms (920) | 2.22 / 2.20 s (50,252) |
+| flask, `tests/test_basic.py` | 0.58 / 0.60 s | 0.91 / 1.01 s | 0.49 / 0.50 s | 58 / 58 ms (1,252 requests) | 0.39 / 0.39 s (9,620) | <!-- doc-review-ignore: missing_path -->
+| flask, `src/flask/app.py` | 0.58 / 0.60 s | 0.89 / 0.95 s | 0.49 / 0.50 s | 31 / 30 ms (414) | 0.36 / 0.36 s (8,782) | <!-- doc-review-ignore: missing_path -->
+| datasette, `tests/test_html.py` | 0.76 / 0.88 s | 1.07 / 1.13 s | 2.80 / 2.73 s | 47 / 45 ms (920) | 2.22 / 2.20 s (50,252) | <!-- doc-review-ignore: missing_path -->
 | datasette, `datasette/app.py` | 0.76 / 0.88 s | 1.06 / 1.14 s | 2.80 / 2.73 s | 145 / 141 ms (2,060) | 2.50 / 2.30 s (51,392) |
 
 ty gives the edited file's new answers 7 to 30 times sooner than Pyrefly's whole check. Re-asking every call takes ty less than half as long as Pyrefly's check on flask, and twice as long on datasette.
