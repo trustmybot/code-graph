@@ -33,6 +33,10 @@ use crate::pytest_fixtures::{
 };
 use crate::python_types::PythonTypes;
 
+#[path = "python_infer.rs"]
+mod infer;
+pub use infer::Infer;
+
 /// How deep a value is followed through names, calls and returns.
 const MAX_STEPS: u32 = 24;
 /// How many expressions are read for one call site, over every branch: a def that calls itself
@@ -110,6 +114,8 @@ struct Values<'a> {
     assigned: RefCell<HashMap<ScopeId, Rc<Vec<String>>>>,
     /// The expressions read so far for the call site at hand.
     work: Cell<u32>,
+    /// Which classes are inferred where the tool gives an instance no type (python_infer.rs).
+    infer: Infer,
 }
 
 /// Adds to each call's answer the def the called name holds, where it is proven to hold one the
@@ -119,8 +125,9 @@ pub fn answer_values(
     report: &dyn PythonTypes,
     second: Option<&Overlaid>,
     answers: &mut [ToolAnswer],
+    infer: Infer,
 ) {
-    let values = Values::new(input, report, second, answers);
+    let values = Values::new(input, report, second, answers, infer);
     let mut nodes_of: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, n) in input.nodes.iter().enumerate() {
         nodes_of.entry(n.path.as_str()).or_default().push(i);
@@ -511,6 +518,7 @@ impl<'a> Values<'a> {
         report: &'a dyn PythonTypes,
         second: Option<&'a Overlaid>,
         answers: &[ToolAnswer],
+        infer: Infer,
     ) -> Values<'a> {
         let mut parser = Parser::new();
         let _ = parser.set_language(&tree_sitter_python::LANGUAGE.into());
@@ -544,6 +552,7 @@ impl<'a> Values<'a> {
             scopes: RefCell::default(),
             assigned: RefCell::default(),
             work: Cell::new(0),
+            infer,
         }
     }
 
@@ -686,6 +695,9 @@ impl<'a> Values<'a> {
         let p = self.p(called.file)?;
         let def = def_at(p, called.start)?;
         let (mut parameters, takes_rest) = positional_parameters(p, def);
+        // Every parameter a positional argument may fill, the first one included: the others are
+        // keyword-only.
+        let listed = parameters.clone();
         // Looked up on an instance or a class, the first parameter is filled by the lookup.
         if callee.kind() == "attribute"
             && called.receiver.is_some()
@@ -727,8 +739,12 @@ impl<'a> Values<'a> {
         if !has_splat(call) {
             let named_here: Vec<&str> = by_name.iter().map(|(n, _)| here.src(*n)).collect();
             for (name, default) in defaults_of(p, def) {
-                let at = parameters.iter().position(|x| *x == name);
-                if at.is_none_or(|at| at >= positional.len())
+                // The first parameter a lookup fills is listed, but at no place of the call.
+                let past = match parameters.iter().position(|x| *x == name) {
+                    Some(at) => at >= positional.len(),
+                    None => !listed.contains(&name),
+                };
+                if past
                     && !named_here.contains(&name)
                     && is_literal(default)
                 {
@@ -1343,9 +1359,164 @@ impl<'a> Values<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::contract::{ToolCall, ToolNode};
+    use crate::python_init::Constructions;
+
+    /// A type checker's answers for one file, `app.py`, module `app`, read from its classes: a
+    /// class's name is typed `type[app.Name]`, the order of a class is its bases', depth first, and
+    /// `typed` gives the type of the other expressions it names, by their text.
+    pub(crate) struct Classes {
+        text: String,
+        /// Each class: its name, the line of its name and the names of its bases.
+        classes: Vec<(String, u32, Vec<String>)>,
+        typed: Vec<(String, String)>,
+    }
+
+    impl Classes {
+        pub(crate) fn new(text: &str, typed: &[(&str, &str)]) -> Classes {
+            let mut parser = Parser::new();
+            let _ = parser.set_language(&tree_sitter_python::LANGUAGE.into());
+            let p = Parsed::new(&mut parser, "app.py", text).expect("parsed");
+            let mut classes = Vec::new();
+            let mut stack = vec![p.tree.root_node()];
+            while let Some(n) = stack.pop() {
+                if n.kind() == "class_definition"
+                    && let Some(name) = n.child_by_field_name("name")
+                {
+                    let bases = n
+                        .child_by_field_name("superclasses")
+                        .into_iter()
+                        .flat_map(named)
+                        .filter(|b| b.kind() == "identifier")
+                        .map(|b| p.src(b).to_string())
+                        .collect();
+                    let line = name.start_position().row as u32 + 1;
+                    classes.push((p.src(name).to_string(), line, bases));
+                }
+                stack.extend(named(n));
+            }
+            classes.sort_by_key(|c| c.1);
+            let typed = typed
+                .iter()
+                .map(|(e, t)| (e.to_string(), t.to_string()))
+                .collect();
+            Classes {
+                text: text.to_string(),
+                classes,
+                typed,
+            }
+        }
+
+        fn id(&self, name: &str) -> Option<ClassId> {
+            let i = self.classes.iter().position(|c| c.0 == name)?;
+            Some((0, i as u64))
+        }
+    }
+
+    impl PythonTypes for Classes {
+        fn module_name(&self, _: &str) -> Option<&str> {
+            Some("app")
+        }
+        fn is_repo_module(&self, module: &str) -> bool {
+            module == "app"
+        }
+        fn type_at(&self, _: &str, start: usize, end: usize) -> Option<Cow<'_, str>> {
+            let written = self.text.get(start..end)?;
+            if self.id(written).is_some() {
+                return Some(Cow::Owned(format!("type[app.{written}]")));
+            }
+            let (_, ty) = self.typed.iter().find(|(e, _)| e == written)?;
+            Some(Cow::Borrowed(ty))
+        }
+        fn class_of_type(&self, ty: &str) -> Option<ClassId> {
+            self.id(ty.strip_prefix("app.")?)
+        }
+        fn class_place(&self, class: ClassId) -> Option<(&str, &str, u32)> {
+            let (name, line, _) = self.classes.get(class.1 as usize)?;
+            Some(("app.py", name, *line))
+        }
+        fn class_written_at(&self, _: &str, line: u32) -> Option<ClassId> {
+            let i = self.classes.iter().position(|c| c.1 == line)?;
+            Some((0, i as u64))
+        }
+        fn classes_below(&self, class: ClassId) -> Vec<ClassId> {
+            (0..self.classes.len() as u64)
+                .map(|i| (0, i))
+                .filter(|c| *c != class && self.order_of(*c).contains(&class))
+                .collect()
+        }
+        fn order_of(&self, class: ClassId) -> Vec<ClassId> {
+            let mut out = vec![class];
+            let mut i = 0;
+            while i < out.len() {
+                let (_, _, bases) = &self.classes[out[i].1 as usize];
+                for b in bases {
+                    if let Some(id) = self.id(b)
+                        && !out.contains(&id)
+                    {
+                        out.push(id);
+                    }
+                }
+                i += 1;
+            }
+            out
+        }
+        fn library_class(&self, _: ClassId) -> Option<&(String, String)> {
+            None
+        }
+        fn library_classes(&self) -> Vec<&(String, String)> {
+            Vec::new()
+        }
+        fn library_source(&self, _: &str) -> Option<&str> {
+            None
+        }
+        fn method_node(&self, _: &[ToolNode], _: &str, _: &str, _: &str) -> Option<usize> {
+            None
+        }
+        fn answer_calls(
+            &self,
+            _: &[ToolNode],
+            _: &[ToolCall],
+            _: &[(String, String)],
+            _: &Constructions,
+        ) -> Vec<ToolAnswer> {
+            Vec::new()
+        }
+    }
+
+    /// For the call whose name starts at `needle` in one file, on a tool's answers and with the
+    /// inferring modules chosen: the lines of the defs it holds.
+    pub(crate) fn held_with(
+        text: &str,
+        needle: &str,
+        report: &dyn PythonTypes,
+        infer: Infer,
+    ) -> Vec<usize> {
+        let at = text.find(needle).expect("the call is written");
+        let name: String = text[at..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        let no_read = |_: &str| None;
+        let input = ToolInput {
+            files: vec![("app.py".into(), text.into())],
+            configs: Vec::new(),
+            read: &no_read,
+            nodes: Vec::<ToolNode>::new(),
+            calls: Vec::<ToolCall>::new(),
+            fields: None,
+            accesses: None,
+        };
+        let values = Values::new(&input, report, None, &[], infer);
+        let callee = values.callee_at(0, at as u32, &name).expect("a callee");
+        values
+            .held_at(0, callee)
+            .iter()
+            .map(|h| text[..h.start].matches('\n').count() + 1)
+            .collect()
+    }
 
     /// For the call whose name starts at `needle` in one file: the lines of the defs it holds, and
     /// how many expressions were read to find them.
@@ -1366,7 +1537,7 @@ mod tests {
             accesses: None,
         };
         let report = crate::pyrefly::Report::default();
-        let values = Values::new(&input, &report, None, &[]);
+        let values = Values::new(&input, &report, None, &[], Infer::OFF);
         let callee = values.callee_at(0, at as u32, &name).expect("a callee");
         let lines = values
             .held_at(0, callee)
@@ -1509,5 +1680,20 @@ mod tests {
         // The None it gives otherwise is no def: a call of it raises, and runs nothing else.
         let text = "def deco(f):\n    def inner():\n        return f()\n    if f:\n        return inner\n@deco\ndef run():\n    pass\nrun()\n";
         assert_eq!(held(text, "run()\n").0, [2]);
+    }
+
+    #[test]
+    fn the_first_parameter_a_lookup_fills_is_never_left_to_its_default() {
+        // `self` is the instance, which `__call__` makes callable: `pick` may return `a`, so its
+        // `self=None` default proves nothing, and `b` is not proven.
+        let text = "def a(f):\n    return f\ndef b(f):\n    return f\nclass C:\n    def __call__(self):\n        pass\n    def pick(self=None, name=None):\n        if callable(self):\n            return a\n        return b\n    def run(self):\n        @self.pick()\n        def g():\n            pass\n";
+        let classes = Classes::new(text, &[]);
+        assert_eq!(held_with(text, "pick()", &classes, Infer::OFF), [8]);
+        // A keyword-only parameter left to its literal default is still plain.
+        let text = text
+            .replace("pick(self=None, name=None)", "pick(self, *, name=None)")
+            .replace("callable(self)", "callable(name)");
+        let classes = Classes::new(&text, &[]);
+        assert_eq!(held_with(&text, "pick()", &classes, Infer::OFF), [8, 3]);
     }
 }

@@ -58,7 +58,7 @@ use crate::pytest_fixtures::answer_fixtures;
 use crate::python_env::{Environment, NO_ENVIRONMENT, environment_of};
 use crate::python_init::Constructions;
 use crate::python_types::{ClassId, PythonModules, PythonTool, PythonTypes, RunAgain};
-use crate::python_values::answer_values;
+use crate::python_values::{Infer, answer_values};
 
 /// The program: the user's own `ty`, else code-graph's copy.
 pub const TY: &str = "ty";
@@ -1970,7 +1970,7 @@ fn run_in(
         None
     };
     if modules.values {
-        answer_values(input, &types, second.as_ref(), &mut answers);
+        answer_values(input, &types, second.as_ref(), &mut answers, Infer::OFF);
     }
     if modules.asserts
         && let Some(overlay) = crate::python_own::assert_overlay(&input.files)
