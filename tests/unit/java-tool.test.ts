@@ -385,7 +385,7 @@ test("without `java` on PATH, type-based resolution for Java does not run: name-
     const db = openGraphDb(project, null);
     try {
       const stats = await buildLayer(db, project, sha, "b", { force: true, strategy: "type-based" });
-      expect(stats.strategyNote).toContain("java: javac cannot run (a JDK is missing: no `java` on PATH), so name-based resolution");
+      expect(stats.strategyNote).toContain("java: javac cannot run (a JDK is missing: no `java` on PATH; install the language's toolchain, as code-graph installs no language), so name-based resolution");
       expect(layerNoteText(layerRow(db, "b")?.strategy_note ?? null)).toBe(stats.strategyNote);
       expect(call(calls(db, "b"), `${dock("Hatch.java")}:Hatch.shut`, "latch")).toMatchObject(linked(`${dock("Hatch.java")}:Hatch.latch@6`));
     } finally {

@@ -241,13 +241,12 @@ pub fn find_copy(tool: &ToolCopy, places: &CopyPlaces) -> CopySearch {
         }
         older = Some(match run {
             Ok(report) => format!(
-                "the user's {} at {mine} is {report}, older than {}, the lowest {program} supports",
-                spawned.what, spawned.lowest
+                "the `{}` at {mine} is {report}, older than {}, the lowest {program} supports",
+                spawned.program, spawned.lowest
             ),
-            Err(fails) => format!(
-                "the user's {} at {mine} does not run ({fails})",
-                spawned.what
-            ),
+            // Named by its command, never by `what`: a copy that does not run may be no JDK at all,
+            // as macOS's /usr/bin/java stub is when no JDK is installed.
+            Err(fails) => format!("the `{}` at {mine} does not run ({fails})", spawned.program),
         });
     }
     // 3. The program's own copy in its tools folder; a language has none.
@@ -277,14 +276,16 @@ pub fn find_copy(tool: &ToolCopy, places: &CopyPlaces) -> CopySearch {
     let mut looked = vec!["PATH".to_string()];
     looked.extend(user_places());
     let looked = looked.join(" or in ");
+    // The one fix: code-graph's install command for a tool it installs, the language's toolchain
+    // for a language's own command.
     let how = if spawned.program_installs {
-        format!("; {}", how_to_install(tool, places))
+        how_to_install(tool, places)
     } else {
-        String::new()
+        format!("install the language's toolchain, as {program} installs no language")
     };
     match older {
         None => missing(format!(
-            "{} is missing: no `{}` on {looked}{}{how}",
+            "{} is missing: no `{}` on {looked}{}; {how}",
             spawned.what,
             spawned.program,
             if spawned.program_installs {
@@ -293,13 +294,9 @@ pub fn find_copy(tool: &ToolCopy, places: &CopyPlaces) -> CopySearch {
                 String::new()
             }
         )),
-        Some(older) => missing(format!(
-            "{older}, and {}{how}",
-            if spawned.program_installs {
-                format!("{program}'s tools folder holds no copy")
-            } else {
-                format!("{program} installs no language")
-            }
+        Some(older) if spawned.program_installs => missing(format!(
+            "{older}, and {program}'s tools folder holds no copy; {how}"
         )),
+        Some(older) => missing(format!("{older}; {how}")),
     }
 }

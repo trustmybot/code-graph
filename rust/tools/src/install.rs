@@ -327,9 +327,15 @@ pub struct Offer {
     pub why: String,
 }
 
+/// A language's note of `<program> tools install`: why its tool is missing, with the one fix, and
+/// that name-based resolution makes its edges, as a line of `<program> tools` says.
+fn language_note(language: &str, missing: &str) -> String {
+    format!("{language}: {missing}; name-based resolution makes its edges")
+}
+
 /// The tools the languages given miss: each tool code-graph installs that the find order finds no
 /// copy of, once for all the languages that share it; and, for a language whose own command is
-/// missing, a note, as code-graph installs no language. `tool_of` gives a language's tool. It
+/// missing or a tool with no release for this machine, a note. `tool_of` gives a language's tool. It
 /// downloads and installs nothing.
 pub fn missing_tools(
     languages: &[String],
@@ -355,13 +361,12 @@ pub fn missing_tools(
         let CopySearch::Missing { missing } = find_copy(tool.copy(), places) else {
             continue;
         };
+        // The copy search's text already names the one fix; the note adds what falls back.
         match tool.copy() {
-            ToolCopy::Program(p) if !p.program_installs => notes.push(format!(
-                "{language}: {missing}; {} installs no language",
-                program_name(places)
-            )),
-            copy if asset_for(copy.release(), &machine_kind()).is_none() => {
-                notes.push(format!("{language}: {missing}"))
+            copy if matches!(copy, ToolCopy::Program(p) if !p.program_installs)
+                || asset_for(copy.release(), &machine_kind()).is_none() =>
+            {
+                notes.push(language_note(language, &missing))
             }
             _ => offers.push((
                 name,

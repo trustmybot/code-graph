@@ -1589,8 +1589,9 @@ export type Offer = {
 };
 /**
  * The tools the languages given miss: each tool code-graph installs that the find order finds no copy of,
- * once for all the languages that share it; and, for a language whose own command is missing, a
- * note, as code-graph installs no language. It downloads and installs nothing.
+ * once for all the languages that share it; and, for a language whose own command is missing or a
+ * tool with no release for this machine, a note: why, the one fix, and that name-based resolution
+ * makes the language's edges. It downloads and installs nothing.
  */
 export declare function missingTools(languages: readonly string[], places: CopyPlaces): {
   offers: Offer[];
