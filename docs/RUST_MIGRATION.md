@@ -382,7 +382,7 @@ Outside the sample, Pyrefly alone also finds calls after an `assert obj.flag`, w
 
 With every module on, both tools score as in Step 6: Pyrefly + the modules 82.69% recall (33,801 of 40,877) and 98.05% must precision (39,920 of 40,714), ty + the modules 82.48% (33,714) and 98.01% (39,770 of 40,576).
 
-**How it was measured.** `tests/benchmark/python_gaps.ts` scores one runtime key as Step 5 does and writes every missed call, counted as runtime edge recall counts it. `tests/benchmark/python_gaps.py` reads each missed call's line with Python's own parser and counts it once, under the first cause that holds, in this order: the five causes each tool alone showed in Step 6, then Step 5's causes in their order. The raw score files and misses are in the research folder's `cgbench/ty-modules/gaps/`, outside the repo, with the scripts that made them. <!-- doc-review-ignore: missing_path --> Scored on 2026-12-17 from 21:47 to 22:04, on Pyrefly 1.5.3 and ty 1.5.0, one setup after the other; where it was read, the load average (1 minute) was 4.0 to 7.8. ty ran with `XDG_CACHE_HOME` set to a writable folder.
+**How it was measured.** `tests/benchmark/python_gaps.ts` scores one runtime key as Step 5 does and writes every missed call, counted as runtime edge recall counts it. Its classifier, kept in the same script as Python source, reads each missed call's line with Python's own parser and counts it once, under the first cause that holds, in this order: the five causes each tool alone showed in Step 6, then Step 5's causes in their order. The raw score files and misses are in the research folder's `cgbench/ty-modules/gaps/`, outside the repo, with the scripts that made them. <!-- doc-review-ignore: missing_path --> Scored on 2026-12-17 from 21:47 to 22:04, on Pyrefly 1.5.3 and ty 1.5.0, one setup after the other; where it was read, the load average (1 minute) was 4.0 to 7.8. ty ran with `XDG_CACHE_HOME` set to a writable folder.
 
 **ty alone and the typeshed cache.** ty alone scores 72.13% recall (29,486) and 96.68% must precision with the cache folder writable, and 72.15% (29,493) and 96.68% without it. The cache changes 7 calls of 40,877.
 
@@ -469,7 +469,7 @@ Missed by ty alone, found by Pyrefly alone, 214 calls: <!-- doc-review-ignore: c
 
 With every module on, Pyrefly + the modules misses 140 calls that ty + the modules finds: 53 classes bound again, 30 aliases and 12 overrides of marshmallow's validators lead them. ty + the modules misses 227 that Pyrefly + the modules finds: 100 methods on a value of unknown type, 69 held callables (60 of them attrs validators, typed from attrs' `.pyi` stub), 13 after `assert obj.flag`, 10 `@contextmanager` values and 5 submodules.
 
-**The three largest causes, read.** They are the same for both tools. Ten calls of each were sampled from each tool's misses (`python_gaps.py sample`, seed 7) and read: <!-- doc-review-ignore: count_mismatch -->
+**The three largest causes, read.** They are the same for both tools. Ten calls of each were sampled from each tool's misses (`python_gaps.ts classify ... sample`, seed 7) and read: <!-- doc-review-ignore: count_mismatch -->
 
 | Cause | Pyrefly alone: provable of 10 | ty alone: provable of 10 | What the sample shows |
 |---|---|---|---|
