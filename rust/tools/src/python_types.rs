@@ -5,6 +5,8 @@
 //!
 //! A tool that cannot answer a question answers None, or an empty list: the module then gives no
 //! edge, never a guess.
+use std::borrow::Cow;
+
 use crate::contract::{LanguageTool, ToolAnswer, ToolCall, ToolNode};
 use crate::python_init::Constructions;
 
@@ -24,7 +26,7 @@ pub trait PythonTypes {
     fn is_repo_module(&self, module: &str) -> bool;
 
     /// The type of the expression at a place of a file.
-    fn type_at(&self, file: &str, start: usize, end: usize) -> Option<&str>;
+    fn type_at(&self, file: &str, start: usize, end: usize) -> Option<Cow<'_, str>>;
 
     /// The one class of the repo a type names; its arguments are left out.
     fn class_of_type(&self, ty: &str) -> Option<ClassId>;
@@ -40,6 +42,13 @@ pub trait PythonTypes {
 
     /// A class and then its method resolution order, some of them outside the repo.
     fn order_of(&self, class: ClassId) -> Vec<ClassId>;
+
+    /// Whether the tool knows every class of a class's method resolution order; when it does not,
+    /// [`order_of`](Self::order_of) stops before the first it does not know, and no construction
+    /// of the class is proven to run what the order shows.
+    fn order_known(&self, _class: ClassId) -> bool {
+        true
+    }
 
     /// A class from outside the repo in the order of a class of the repo: its module and its name.
     fn library_class(&self, class: ClassId) -> Option<&(String, String)>;
@@ -71,7 +80,7 @@ pub trait PythonTypes {
 
     /// The class of the repo the tool gives the expression at a place of a file: its file and name.
     fn class_at(&self, file: &str, start: usize, end: usize) -> Option<(String, String)> {
-        let id = self.class_of_type(self.type_at(file, start, end)?)?;
+        let id = self.class_of_type(&self.type_at(file, start, end)?)?;
         let (file, name, _) = self.class_place(id)?;
         Some((file.to_string(), name.to_string()))
     }

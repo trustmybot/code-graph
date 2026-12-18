@@ -15,11 +15,12 @@ import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { BASE_LAYER, type BuildStats, type CopyPlaces } from "../../../src/index.ts";
-import { nativeAddonPath } from "../../../src/native/index.ts";
+import type { ToolAnswer, ToolCall, ToolNode } from "../../../src/languages/contract.ts";
+import { extractFileNative, nativeAddonPath } from "../../../src/native/index.ts";
 import { gitRepo } from "../../lib/project.ts";
 import { openSqlite } from "../../lib/graph-file.ts";
 import type { BuildRun } from "./build-types-run.ts";
-import { ensureNativeAddon } from "./parity.ts";
+import { ensureNativeAddon, lines } from "./parity.ts";
 import { pyrefly } from "./pyrefly-tool.ts";
 
 setDefaultTimeout(300_000);
@@ -30,6 +31,8 @@ const TYPESCRIPT_SCRIPT = path.join(import.meta.dir, "..", "..", "..", "src", "l
 type Addon = {
   toolsFindCopy(copy: string, places: string): string;
   toolsInstallNamed(tool: string, places: string, platform: string | null): string;
+  tyAnswer(input: string, program: string): string;
+  pyreflyAnswer(input: string, program: string): string;
 };
 const addon = (): Addon => createRequire(import.meta.url)(nativeAddonPath()) as Addon;
 
@@ -210,6 +213,108 @@ describe("the build on ty", () => {
     const defaultRecord = builtWith(onDefault.graph);
     expect(Object.keys(defaultRecord)).toContain("Pyrefly");
     expect(defaultRecord.ty).toBeUndefined();
+  });
+});
+
+/** A repo whose calls need the modules: a fixture typed by what the def it returns returns, a value a call returns, and constructions, one through a class ty knows the whole order of. */
+const MODULES: Record<string, string> = {
+  "pkg/__init__.py": "",
+  "pkg/app.py": lines(
+    "import enum",
+    "",
+    "",
+    "class Client:",
+    "    def get(self, path):",
+    "        return path",
+    "",
+    "",
+    "class App:",
+    "    def __init__(self):",
+    "        self.client = Client()",
+    "",
+    "    def run(self):",
+    "        return self.client.get('/')",
+    "",
+    "",
+    "def make():",
+    "    return App()",
+    "",
+    "",
+    "class Color(enum.Enum):",
+    "    RED = 1",
+    "",
+    "    def __init__(self, v):",
+    "        self.v = v",
+    "",
+    "",
+    "class Lost(missing.Base):",
+    "    def __init__(self):",
+    "        pass",
+    "",
+    "",
+    "def make_handler():",
+    "    def handler():",
+    "        return 1",
+    "    return handler",
+    "",
+    "",
+    "h = make_handler()",
+    "",
+    "",
+    "def main():",
+    "    a = make()",
+    "    a.run()",
+    "    App()",
+    "    Color(1)",
+    "    Lost()",
+    "    h()",
+    "    unknown_thing.run()",
+  ),
+  "tests/conftest.py": lines("import pytest", "from pkg.app import make", "", "", "@pytest.fixture", "def app():", "    return make()"),
+  "tests/test_app.py": lines("def test_run(app):", "    app.run()", "    app.client.get('/')"),
+};
+
+/** Each call of the repo as `file:name` and what the tool's answers give it: each node as `name@line`, or the answer's state. */
+function answersOf(repo: Record<string, string>, tool: "ty" | "pyrefly"): string[] {
+  const nodes: ToolNode[] = [];
+  const calls: ToolCall[] = [];
+  const files: [string, string][] = [];
+  for (const [file, text] of Object.entries(repo)) {
+    files.push([file, text]);
+    const { symbols, edges } = extractFileNative("python", file, text);
+    for (const s of symbols) {
+      if (s.kind !== "file" && s.kind !== "field" && s.unnamed !== 1) nodes.push({ path: file, name: s.qualified_name.slice(s.qualified_name.lastIndexOf(".") + 1), start: s.start_line, end: s.end_line });
+    }
+    for (const e of edges) if (e.call === 1 && e.pos !== undefined) calls.push({ path: file, pos: e.pos, name: e.dst_name });
+  }
+  const input = JSON.stringify({ files, reads: repo, nodes, calls });
+  const out = JSON.parse(tool === "ty" ? addon().tyAnswer(input, ty) : addon().pyreflyAnswer(input, pyrefly())) as { answers: ToolAnswer[] } | { unavailable: string };
+  if ("unavailable" in out) throw new Error(out.unavailable);
+  return calls.map((c, i) => {
+    const a = out.answers[i]!;
+    return `${c.path}:${c.name} ${"nodes" in a ? a.nodes.map((n) => `${nodes[n]!.name}@${nodes[n]!.start}`).join(" ") : "state" in a ? a.state : "no call"}`;
+  });
+}
+
+describe("the modules on ty's answers", () => {
+  test("the fixture module, value following and the constructions answer on ty as on Pyrefly; a question ty does not answer gives no edge", () => {
+    const onTy = answersOf(MODULES, "ty");
+    // The fixture `app` returns make(), which returns App(): its calls in the test resolve, through
+    // the second run's overlay given to the same server.
+    expect(onTy).toContain("tests/test_app.py:run run@13");
+    expect(onTy).toContain("tests/test_app.py:get get@5");
+    // A value a call returns: h holds make_handler's handler.
+    expect(onTy).toContain("pkg/app.py:h handler@34 make_handler@33");
+    // A construction runs App's __init__; an enum's runs its metaclass, and Lost's order holds a
+    // base ty does not answer: the class alone.
+    expect(onTy).toContain("pkg/app.py:App App@9 __init__@10");
+    expect(onTy).toContain("pkg/app.py:Color Color@21");
+    expect(onTy).toContain("pkg/app.py:Lost Lost@28");
+    expect(onTy).toContain("pkg/app.py:run unresolved");
+    // Every other call as on Pyrefly; Pyrefly, which types Lost's unknown base as Any, gives
+    // Lost's __init__ too.
+    const other = (answers: string[]) => answers.filter((a) => !a.startsWith("pkg/app.py:Lost "));
+    expect(other(onTy)).toEqual(other(answersOf(MODULES, "pyrefly")));
   });
 });
 

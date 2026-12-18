@@ -19,6 +19,7 @@
 //!   is not known is its own class's `m`, unless a class of the repo below it binds `m` again.
 //! - **The node.** A def nested in a function is no node of the graph: the edge goes to the named
 //!   symbol around it (docs/CODE_GRAPH.md, "Granularity").
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -879,7 +880,7 @@ impl<'a> Values<'a> {
     }
 
     /// The type Pyrefly gives an expression: in its first run, else in the second.
-    fn type_of(&self, file: usize, expr: Node<'_>) -> Option<&str> {
+    fn type_of(&self, file: usize, expr: Node<'_>) -> Option<Cow<'_, str>> {
         let p = self.p(file)?;
         let at = |byte: usize| {
             if p.text.is_ascii() {
@@ -890,7 +891,7 @@ impl<'a> Values<'a> {
         };
         let (start, end) = (at(expr.start_byte()), at(expr.end_byte()));
         let first = self.report.type_at(&p.rel, start, end);
-        if first.is_some_and(|t| t != "Unknown") {
+        if first.as_deref().is_some_and(|t| t != "Unknown") {
             return first;
         }
         let second = self.second?;
@@ -908,7 +909,8 @@ impl<'a> Values<'a> {
 
     /// The class of the repo an expression is an instance of, or is itself.
     fn class_of(&self, file: usize, expr: Node<'_>) -> Option<ClassId> {
-        let ty = self.type_of(file, expr)?;
+        let written = self.type_of(file, expr)?;
+        let ty: &str = &written;
         let ty = ty
             .strip_prefix("type[")
             .and_then(|t| t.strip_suffix(']'))

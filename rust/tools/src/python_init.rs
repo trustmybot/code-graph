@@ -15,6 +15,7 @@
 //!   the method's class or any class below it; one on the first parameter of a metaclass's method,
 //!   on any class not proven to have a plain metaclass; one on a receiver that names no one class,
 //!   on every class. A receiver an import of a library brings in is no class of the repo.
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use tree_sitter::{Node, Parser};
@@ -105,6 +106,10 @@ impl Constructions {
     /// Whether what a construction of `class` runs may be another than the method `runs` defines:
     /// a decorator or a metaclass may put another class or value in its place.
     pub fn replaced(&self, report: &dyn PythonTypes, class: ClassId, runs: ClassId) -> bool {
+        // A class of the order the tool does not know may bring in a metaclass or a decorator.
+        if !report.order_known(class) {
+            return true;
+        }
         let order = report.order_of(class);
         let upto = order
             .iter()
@@ -234,7 +239,7 @@ impl Reader<'_> {
         if let Some(meta) = metaclass_of(p, class) {
             let name = dotted(p, meta).unwrap_or_default();
             if name != TYPE.1 {
-                let ty = self.type_of(p, meta).map(str::to_string);
+                let ty = self.type_of(p, meta).map(Cow::into_owned);
                 self.metaclasses.push((place.clone(), name, ty));
             }
         }
@@ -319,7 +324,7 @@ impl Reader<'_> {
     }
 
     /// The type Pyrefly gives an expression.
-    fn type_of(&self, p: &Parsed, expr: Node<'_>) -> Option<&str> {
+    fn type_of(&self, p: &Parsed, expr: Node<'_>) -> Option<Cow<'_, str>> {
         let at = |byte: usize| p.text[..byte].chars().count();
         self.report
             .type_at(&p.rel, at(expr.start_byte()), at(expr.end_byte()))
@@ -421,7 +426,10 @@ impl Reader<'_> {
         if bindings.iter().any(|b| matches!(b, Binding::Value(..))) {
             return Receiver::Unknown;
         }
-        let Some(ty) = self.type_of(p, object).and_then(class_named) else {
+        let Some(written) = self.type_of(p, object) else {
+            return Receiver::Unknown;
+        };
+        let Some(ty) = class_named(&written) else {
             return Receiver::Unknown;
         };
         let last = name.rsplit('.').next().unwrap_or(&name);

@@ -20,6 +20,7 @@
 //! A call of a method Pyrefly marks `Overrides`, a method a subclass may override, also gets a may
 //! edge, rule `override`, to each override in the repo of a class at or below the receiver's class.
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -534,8 +535,11 @@ impl PythonTypes for Report {
     }
 
     /// The type Pyrefly gives the expression at a place, in characters, of a file.
-    fn type_at(&self, file: &str, start: usize, end: usize) -> Option<&str> {
-        self.types.get(file)?.get(&(start, end)).map(String::as_str)
+    fn type_at(&self, file: &str, start: usize, end: usize) -> Option<Cow<'_, str>> {
+        self.types
+            .get(file)?
+            .get(&(start, end))
+            .map(|t| Cow::Borrowed(t.as_str()))
     }
 
     /// A class of the repo: its file, its name and the line of its name.

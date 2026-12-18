@@ -704,6 +704,29 @@ pub fn pyrefly_answer(
     repo_dir: Option<String>,
     search_path: Option<String>,
 ) -> Result<String> {
+    python_answer(&*PYREFLY_TOOL, input, program, repo_dir, search_path)
+}
+
+/// ty's answers for a Python graph, with the modules on ty's answers, as [`pyrefly_answer`] gives
+/// Pyrefly's: `program` is the `ty` to run.
+#[napi(js_name = "tyAnswer")]
+pub fn ty_answer(
+    input: String,
+    program: String,
+    repo_dir: Option<String>,
+    search_path: Option<String>,
+) -> Result<String> {
+    python_answer(&*TY_TOOL, input, program, repo_dir, search_path)
+}
+
+/// A Python tool's answers for a Python graph, as the build runs it.
+fn python_answer(
+    tool: &dyn LanguageTool,
+    input: String,
+    program: String,
+    repo_dir: Option<String>,
+    search_path: Option<String>,
+) -> Result<String> {
     let input: GoInput = parse("input", &input)?;
     let found = tools::FoundCopy {
         whose: "user".to_string(),
@@ -716,7 +739,7 @@ pub fn pyrefly_answer(
         ..CopyPlaces::default()
     };
     let repo_dir = repo_dir.unwrap_or_else(|| ".".to_string());
-    let opened = match PYREFLY_TOOL.open(std::path::Path::new(&repo_dir), &found, &places) {
+    let opened = match tool.open(std::path::Path::new(&repo_dir), &found, &places) {
         Opened::Tool(opened) => opened,
         Opened::Unavailable(why) => {
             return Ok(to_json(&serde_json::json!({ "unavailable": why })));
