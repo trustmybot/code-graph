@@ -107,130 +107,209 @@ pub fn python_tool() -> &'static dyn LanguageTool {
     python_tool_named(std::env::var(PYTHON_TOOL_ENV).ok().as_deref())
 }
 
-/// The environment variable that chooses Python's modules: a comma list of `fixtures`, `values`
-/// and `construction`, or `none`. Every module runs when it is unset; it serves measuring each
-/// module on each tool (docs/RUST_MIGRATION.md, "Step 7: each tool's gaps").
+/// The environment variable that chooses Python's modules: a comma list of module names, or
+/// `none`. Each tool's default set runs when it is unset; it serves measuring each module on each
+/// tool (docs/RUST_MIGRATION.md, "Step 7: each tool's gaps" and "Step 8: each tool's own modules").
 pub const PYTHON_MODULES_ENV: &str = "CODE_GRAPH_PYTHON_MODULES";
 
-/// Which of Python's modules run on the tool's answers: the pytest fixtures (pytest_fixtures.rs),
-/// the values a name holds (python_values.rs) and the constructions (python_init.rs). A module
-/// that is off leaves the tool's own answers as they are.
+/// The tool Python's modules run on: each tool has modules of its own, for its own gaps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PythonTool {
+    Pyrefly,
+    Ty,
+}
+
+/// Which of Python's modules run on the tool's answers. A module that is off leaves the tool's own
+/// answers as they are.
+///
+/// Every tool's: the pytest fixtures (pytest_fixtures.rs), the values a name holds
+/// (python_values.rs) and the constructions (python_init.rs). Pyrefly's own: a class its module
+/// binds again (`rebound`) and a name imported under an alias (`aliases`). ty's own: code after
+/// `assert obj.flag` (`asserts`), the value an unannotated `@contextmanager` yields
+/// (`contextmanager`) and a submodule reached as an attribute (`submodules`); see python_own.rs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PythonModules {
     pub fixtures: bool,
     pub values: bool,
     pub construction: bool,
+    pub rebound: bool,
+    pub aliases: bool,
+    pub asserts: bool,
+    pub contextmanager: bool,
+    pub submodules: bool,
 }
 
+/// Each module's name, and the tool it is built for; None for every tool's.
+const MODULE_NAMES: [(&str, Option<PythonTool>); 8] = [
+    ("fixtures", None),
+    ("values", None),
+    ("construction", None),
+    ("rebound", Some(PythonTool::Pyrefly)),
+    ("aliases", Some(PythonTool::Pyrefly)),
+    ("asserts", Some(PythonTool::Ty)),
+    ("contextmanager", Some(PythonTool::Ty)),
+    ("submodules", Some(PythonTool::Ty)),
+];
+
 impl PythonModules {
-    pub const ALL: PythonModules = PythonModules {
-        fixtures: true,
-        values: true,
-        construction: true,
-    };
     pub const NONE: PythonModules = PythonModules {
         fixtures: false,
         values: false,
         construction: false,
+        rebound: false,
+        aliases: false,
+        asserts: false,
+        contextmanager: false,
+        submodules: false,
     };
 
-    /// The modules a value of [`PYTHON_MODULES_ENV`] turns on: every one when it is unset or blank.
-    pub fn named(chosen: Option<&str>) -> Result<PythonModules, String> {
+    fn flag(&mut self, name: &str) -> &mut bool {
+        match name {
+            "fixtures" => &mut self.fixtures,
+            "values" => &mut self.values,
+            "construction" => &mut self.construction,
+            "rebound" => &mut self.rebound,
+            "aliases" => &mut self.aliases,
+            "asserts" => &mut self.asserts,
+            "contextmanager" => &mut self.contextmanager,
+            _ => &mut self.submodules,
+        }
+    }
+
+    /// Every module built for a tool: the tool's default set.
+    pub fn all_of(tool: PythonTool) -> PythonModules {
+        let mut on = PythonModules::NONE;
+        for (name, of) in MODULE_NAMES {
+            if of.is_none_or(|t| t == tool) {
+                *on.flag(name) = true;
+            }
+        }
+        on
+    }
+
+    /// The modules a value of [`PYTHON_MODULES_ENV`] turns on for a tool: its default set when it
+    /// is unset or blank. A module built for the other tool is refused.
+    pub fn named(chosen: Option<&str>, tool: PythonTool) -> Result<PythonModules, String> {
         let Some(chosen) = chosen.map(str::trim).filter(|c| !c.is_empty()) else {
-            return Ok(PythonModules::ALL);
+            return Ok(PythonModules::all_of(tool));
         };
         if chosen.eq_ignore_ascii_case("none") {
             return Ok(PythonModules::NONE);
         }
+        let names: Vec<&str> = MODULE_NAMES
+            .iter()
+            .filter(|(_, of)| of.is_none_or(|t| t == tool))
+            .map(|(n, _)| *n)
+            .collect();
         let mut on = PythonModules::NONE;
         for name in chosen.split(',').map(str::trim) {
-            match name.to_ascii_lowercase().as_str() {
-                "fixtures" => on.fixtures = true,
-                "values" => on.values = true,
-                "construction" => on.construction = true,
-                _ => {
-                    return Err(format!(
-                        "{PYTHON_MODULES_ENV} must be a comma list of fixtures, values and construction, or none; got '{name}' in '{chosen}'"
-                    ));
-                }
+            let lower = name.to_ascii_lowercase();
+            if !names.contains(&lower.as_str()) {
+                let other = MODULE_NAMES
+                    .iter()
+                    .any(|(n, of)| *n == lower && of.is_some_and(|t| t != tool));
+                let why = if other {
+                    format!("'{name}' is a module of the other Python tool, not of {tool:?}")
+                } else {
+                    format!("got '{name}'")
+                };
+                return Err(format!(
+                    "{PYTHON_MODULES_ENV} must be a comma list of {}, or none, for {tool:?}; {why} in '{chosen}'",
+                    names.join(", ")
+                ));
             }
+            *on.flag(&lower) = true;
         }
         Ok(on)
     }
 
-    /// The modules [`PYTHON_MODULES_ENV`] turns on now.
-    pub fn chosen() -> Result<PythonModules, String> {
-        PythonModules::named(std::env::var(PYTHON_MODULES_ENV).ok().as_deref())
+    /// The modules [`PYTHON_MODULES_ENV`] turns on now for a tool.
+    pub fn chosen(tool: PythonTool) -> Result<PythonModules, String> {
+        PythonModules::named(std::env::var(PYTHON_MODULES_ENV).ok().as_deref(), tool)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use PythonTool::{Pyrefly, Ty};
 
-    fn on(fixtures: bool, values: bool, construction: bool) -> PythonModules {
-        PythonModules {
-            fixtures,
-            values,
-            construction,
+    fn on(names: &[&str]) -> PythonModules {
+        let mut m = PythonModules::NONE;
+        for n in names {
+            *m.flag(n) = true;
         }
+        m
     }
 
     #[test]
-    fn unset_or_blank_turns_every_module_on() {
-        assert_eq!(PythonModules::named(None), Ok(PythonModules::ALL));
-        assert_eq!(PythonModules::named(Some("  ")), Ok(PythonModules::ALL));
+    fn unset_or_blank_turns_on_each_tools_own_default_set() {
+        let pyrefly = on(&["fixtures", "values", "construction", "rebound", "aliases"]);
+        let ty = on(&[
+            "fixtures",
+            "values",
+            "construction",
+            "asserts",
+            "contextmanager",
+            "submodules",
+        ]);
+        assert_eq!(PythonModules::named(None, Pyrefly), Ok(pyrefly));
+        assert_eq!(PythonModules::named(Some("  "), Pyrefly), Ok(pyrefly));
+        assert_eq!(PythonModules::named(None, Ty), Ok(ty));
+        assert_eq!(PythonModules::all_of(Ty), ty);
     }
 
     #[test]
     fn none_turns_every_module_off() {
-        assert_eq!(PythonModules::named(Some("none")), Ok(PythonModules::NONE));
         assert_eq!(
-            PythonModules::named(Some(" NONE ")),
+            PythonModules::named(Some("none"), Pyrefly),
+            Ok(PythonModules::NONE)
+        );
+        assert_eq!(
+            PythonModules::named(Some(" NONE "), Ty),
             Ok(PythonModules::NONE)
         );
     }
 
     #[test]
     fn each_name_turns_exactly_its_module_on() {
+        for tool in [Pyrefly, Ty] {
+            for name in ["fixtures", "values", "construction"] {
+                assert_eq!(PythonModules::named(Some(name), tool), Ok(on(&[name])));
+            }
+        }
+        for name in ["rebound", "aliases"] {
+            assert_eq!(PythonModules::named(Some(name), Pyrefly), Ok(on(&[name])));
+        }
+        for name in ["asserts", "contextmanager", "submodules"] {
+            assert_eq!(PythonModules::named(Some(name), Ty), Ok(on(&[name])));
+        }
         assert_eq!(
-            PythonModules::named(Some("fixtures")),
-            Ok(on(true, false, false))
+            PythonModules::named(Some("values, construction"), Pyrefly),
+            Ok(on(&["values", "construction"]))
         );
         assert_eq!(
-            PythonModules::named(Some("values")),
-            Ok(on(false, true, false))
-        );
-        assert_eq!(
-            PythonModules::named(Some("construction")),
-            Ok(on(false, false, true))
-        );
-        assert_eq!(
-            PythonModules::named(Some("values, construction")),
-            Ok(on(false, true, true))
-        );
-        assert_eq!(
-            PythonModules::named(Some("fixtures,construction")),
-            Ok(on(true, false, true))
-        );
-        assert_eq!(
-            PythonModules::named(Some("fixtures,values")),
-            Ok(on(true, true, false))
-        );
-        assert_eq!(
-            PythonModules::named(Some("construction,values,fixtures")),
-            Ok(PythonModules::ALL)
+            PythonModules::named(Some("construction,values,fixtures,rebound,aliases"), Pyrefly),
+            Ok(PythonModules::all_of(Pyrefly))
         );
     }
 
     #[test]
     fn an_unknown_name_is_refused_with_the_names_it_takes() {
-        let err = PythonModules::named(Some("fixtures,decorators")).unwrap_err();
-        assert!(err.contains("'decorators'"), "{err}");
+        let err = PythonModules::named(Some("fixtures,decorators"), Pyrefly).unwrap_err();
+        assert!(err.contains("got 'decorators'"), "{err}");
         assert!(
-            err.contains("fixtures, values and construction, or none"),
+            err.contains("fixtures, values, construction, rebound, aliases, or none"),
             "{err}"
         );
-        assert!(PythonModules::named(Some("fixtures,")).is_err());
+        assert!(PythonModules::named(Some("fixtures,"), Ty).is_err());
+    }
+
+    #[test]
+    fn a_module_of_the_other_tool_is_refused() {
+        let err = PythonModules::named(Some("asserts"), Pyrefly).unwrap_err();
+        assert!(err.contains("'asserts' is a module of the other Python tool"), "{err}");
+        let err = PythonModules::named(Some("fixtures,rebound"), Ty).unwrap_err();
+        assert!(err.contains("not of Ty"), "{err}");
     }
 }

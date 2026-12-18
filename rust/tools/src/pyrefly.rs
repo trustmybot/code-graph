@@ -36,7 +36,7 @@ use crate::python_env::{
     Environment, NO_ENVIRONMENT, ask_package_paths, config_names_environment, environment_of,
 };
 use crate::python_init::Constructions;
-use crate::python_types::{PythonModules, PythonTypes, RunAgain};
+use crate::python_types::{PythonModules, PythonTool, PythonTypes, RunAgain};
 use crate::spawn::spawn_failure;
 
 /// The program type-based resolution for Python runs: the user's own `pyrefly`.
@@ -143,6 +143,21 @@ impl Text {
     /// The character at a UTF-16 position.
     fn of_unit(&self, pos: u32) -> Option<usize> {
         self.units.binary_search(&pos).ok()
+    }
+
+    /// The character after the identifier written at `from`. The graph names a call of a name
+    /// imported under an alias by the name imported, `from m import f as g` then `g()` is a call of
+    /// `f`, while Pyrefly's report places the call by the name written, `g`.
+    fn name_end(&self, from: usize) -> usize {
+        let mut i = from;
+        while self
+            .chars
+            .get(i)
+            .is_some_and(|c| *c == '_' || c.is_alphanumeric())
+        {
+            i += 1;
+        }
+        i
     }
 
     /// The character after the argument list that follows `from`, past spaces and comments: the
@@ -280,6 +295,9 @@ pub struct Report {
     /// Per file, the type of each expression Pyrefly gives, by its start and end.
     types: HashMap<String, HashMap<(usize, usize), String>>,
     errors: HashMap<String, Vec<Error>>,
+    /// The `aliases` module (python_types.rs): a call's name ends where the name written at the
+    /// call ends, not where the name the graph gives it would.
+    pub aliases: bool,
 }
 
 /// `L:C-L:C`, 1-based lines and UTF-8 byte columns.
@@ -1014,7 +1032,11 @@ pub fn answer_calls(
             let Some(name_start) = text.of_unit(call.pos) else {
                 return unresolved(UnresolvedReason::NoDeclaration);
             };
-            let name_end = name_start + call.name.chars().count();
+            let name_end = if report.aliases {
+                text.name_end(name_start)
+            } else {
+                name_start + call.name.chars().count()
+            };
             let arguments_end = text.arguments_end(name_end);
             let pick = |end: usize, kind: SiteKind| -> Option<&Site> {
                 sites
@@ -1361,8 +1383,9 @@ struct OpenedPyrefly {
 
 impl OpenedTool for OpenedPyrefly {
     fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
-        let modules = PythonModules::chosen()?;
-        let checked = run_pyrefly(&input.files, input.read, &self.program, &self.environment)?;
+        let modules = PythonModules::chosen(PythonTool::Pyrefly)?;
+        let mut checked = run_pyrefly(&input.files, input.read, &self.program, &self.environment)?;
+        checked.report.aliases = modules.aliases;
         if let Some(why) = &checked.no_environment {
             sink.note(&format!(
                 "{NO_ENVIRONMENT}: {why}; calls into installed packages are left unresolved"
@@ -1382,8 +1405,11 @@ impl OpenedTool for OpenedPyrefly {
             &constructions,
         );
         let again = |files: &[(String, String)]| {
-            run_pyrefly(files, input.read, &self.program, &self.environment)
-                .map(|c| Box::new(c.report) as Box<dyn PythonTypes>)
+            run_pyrefly(files, input.read, &self.program, &self.environment).map(|c| {
+                let mut report = c.report;
+                report.aliases = modules.aliases;
+                Box::new(report) as Box<dyn PythonTypes>
+            })
         };
         let again: RunAgain = &again;
         let second = if modules.fixtures {
@@ -1393,6 +1419,7 @@ impl OpenedTool for OpenedPyrefly {
                 &constructions,
                 again,
                 &mut answers,
+                modules.contextmanager,
             )
         } else {
             None
@@ -1404,6 +1431,11 @@ impl OpenedTool for OpenedPyrefly {
                 second.as_ref(),
                 &mut answers,
             );
+        }
+        if modules.rebound
+            && let Some(overlay) = crate::python_own::rebound_overlay(&input.files)
+        {
+            crate::python_own::answer_again(input, &overlay, again, &constructions, &mut answers);
         }
         Ok(Answered::Answers(answers))
     }
@@ -1508,6 +1540,23 @@ mod tests {
         assert_eq!(text.chars[at], '𝔸');
         assert_eq!(text.of_unit(text.units[at]), Some(at));
         assert_eq!(text.arguments_end(at + 1), Some(at + 4));
+    }
+
+    #[test]
+    fn a_call_of_an_aliased_name_ends_at_the_name_written() {
+        // `from ._types import is_prepared as _is_prepared`: Python runs `is_prepared` at
+        // `_is_prepared(r)`; the graph names the call `is_prepared`, Pyrefly places it by `_is_prepared`.
+        let source = "assert _is_prepared(r)\n";
+        let text = Text::new(source);
+        let start = source.find('_').unwrap();
+        let end = start + "_is_prepared".len();
+        assert_eq!(text.name_end(start), end);
+        assert_eq!(text.arguments_end(text.name_end(start)), Some(end + 3));
+        // Ended by the graph's name, the call has no argument list to end with, and no site.
+        assert_eq!(text.arguments_end(start + "is_prepared".len()), None);
+        // A name written as the graph names it ends where it did.
+        let plain = Text::new("json(x)");
+        assert_eq!(plain.name_end(0), "json".len());
     }
 
     #[test]

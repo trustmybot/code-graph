@@ -273,6 +273,9 @@ pub struct Fixtures<'a> {
     types: HashMap<(Option<usize>, FixtureId), Option<ClassRef>>,
     /// Whether the type being computed read a fixture's parameter.
     scoped: bool,
+    /// The `contextmanager` module (python_types.rs): a name bound by `with f() as x` takes the
+    /// class an unannotated `@contextmanager` def `f` yields.
+    contextmanager: bool,
 }
 
 /// Whether a file is one pytest collects tests or fixtures from by default.
@@ -694,7 +697,7 @@ fn requested(
 }
 
 /// Whether a def's body binds `name` again, so the parameter is not its one binding.
-fn rebinds(p: &Parsed, body: Node<'_>, name: &str) -> bool {
+pub(crate) fn rebinds(p: &Parsed, body: Node<'_>, name: &str) -> bool {
     let mut stack = vec![body];
     while let Some(n) = stack.pop() {
         let target = match n.kind() {
@@ -728,7 +731,7 @@ fn rebinds(p: &Parsed, body: Node<'_>, name: &str) -> bool {
 }
 
 /// The nodes of a def's own body, not in a def, class or lambda nested in it.
-fn own_nodes<'t>(body: Node<'t>) -> Vec<Node<'t>> {
+pub(crate) fn own_nodes<'t>(body: Node<'t>) -> Vec<Node<'t>> {
     let mut out = Vec::new();
     let mut stack = vec![body];
     while let Some(n) = stack.pop() {
@@ -862,6 +865,32 @@ fn yields(body: Node<'_>) -> bool {
     own_nodes(body).iter().any(|n| n.kind() == "yield")
 }
 
+/// Whether a def is decorated by `contextlib.contextmanager`, written so or imported by that name
+/// from `contextlib` at the top of its file.
+fn is_context_manager(p: &Parsed, def: Node<'_>) -> bool {
+    let Some(decorators) = def.parent().and_then(definition_parts) else {
+        return false;
+    };
+    let mut imports = HashMap::new();
+    imports_of(p, p.tree.root_node(), &mut imports);
+    decorators.iter().any(|d| {
+        let Some(name) = named(*d).into_iter().next().and_then(|e| dotted(p, e)) else {
+            return false;
+        };
+        match name.split_once('.') {
+            Some((head, "contextmanager")) => matches!(
+                imports.get(head),
+                Some(Import::Module { module, alias: false }) if module == "contextlib"
+            ),
+            None => matches!(
+                imports.get(&name),
+                Some(Import::Name { module, name }) if module == "contextlib" && name == "contextmanager"
+            ),
+            _ => false,
+        }
+    })
+}
+
 /// Whether a def binds a name itself, as a parameter or in its body, by anything but an import.
 fn binds(p: &Parsed, def: Node<'_>, name: &str) -> bool {
     let parameters = def.child_by_field_name("parameters").map(named);
@@ -978,9 +1007,16 @@ impl<'a> Fixtures<'a> {
             typing: HashSet::new(),
             types: HashMap::new(),
             scoped: false,
+            contextmanager: false,
         };
         out.entry_plugins = out.entry_point_plugins();
         out
+    }
+
+    /// Turns the `contextmanager` module on or off.
+    pub fn with_contextmanager(mut self, on: bool) -> Self {
+        self.contextmanager = on;
+        self
     }
 
     /// The modules the repo's `pyproject.toml`, `setup.py` or `setup.cfg` declares as `pytest11` entry points.
@@ -1896,11 +1932,62 @@ impl<'a> Fixtures<'a> {
                     (Some([Binding::Value(s, e)]), false) => {
                         self.value_type(scope, id, *s, *e, depth + 1)
                     }
+                    (Some([Binding::Other]), false) if self.contextmanager => {
+                        self.managed_type(scope, id, &name, depth + 1)
+                    }
                     _ => None,
                 }
             }
             _ => None,
         }
+    }
+
+    /// The class of a name a def binds once, by `with f(...) as name`, where `f` is a def of the repo
+    /// decorated by `contextlib.contextmanager` with no return annotation: the one class every value
+    /// its generator yields is, as a generator fixture's (`contextmanager` module).
+    fn managed_type(
+        &mut self,
+        scope: usize,
+        id: FixtureId,
+        name: &str,
+        depth: u32,
+    ) -> Option<ClassRef> {
+        let p = self.parsed[id.file].as_ref()?;
+        let body = self.def_of(id)?.child_by_field_name("body")?;
+        let call = own_nodes(body).into_iter().find_map(|n| {
+            if n.kind() != "with_item" {
+                return None;
+            }
+            let value = n.child_by_field_name("value")?;
+            let alias = value.child_by_field_name("alias")?;
+            let target = named(alias).into_iter().next()?;
+            (value.kind() == "as_pattern"
+                && target.kind() == "identifier"
+                && p.src(target) == name
+                && !n.parent()?.parent().is_some_and(|w| p.src(w).starts_with("async")))
+            .then(|| named(value).into_iter().next())
+            .flatten()
+            .filter(|c| c.kind() == "call")
+        })?;
+        let callee = dotted(p, call.child_by_field_name("function")?)?;
+        let Named::Def(file, start) = self.resolve(id.file, Some(id.start), &callee, depth)? else {
+            return None;
+        };
+        let manager = FixtureId { file, start };
+        let def = self.def_of(manager)?;
+        let p = self.parsed[file].as_ref()?;
+        if def.child_by_field_name("return_type").is_some()
+            || is_async(p, def)
+            || !is_context_manager(p, def)
+        {
+            return None;
+        }
+        let body = def.child_by_field_name("body")?;
+        if !yields(body) {
+            return None;
+        }
+        let values = values_of(body)?;
+        self.syntax_type(scope, manager, &values, depth)
     }
 
     /// The class of what a call of a def gives, awaited or not.
@@ -2407,6 +2494,7 @@ pub fn answer_fixtures(
     constructions: &Constructions,
     again: RunAgain,
     answers: &mut [ToolAnswer],
+    contextmanager: bool,
 ) -> Option<Overlaid> {
     let unresolved = |a: &ToolAnswer| matches!(a, ToolAnswer::Unresolved { .. });
     let mut call_at: HashMap<(&str, u32), Vec<usize>> = HashMap::new();
@@ -2420,7 +2508,8 @@ pub fn answer_fixtures(
             .copied()
             .find(|i| input.calls[*i].name == u.name)
     };
-    let mut fixtures = Fixtures::new(&input.files, input.read, Some(report));
+    let mut fixtures =
+        Fixtures::new(&input.files, input.read, Some(report)).with_contextmanager(contextmanager);
     let requests = fixtures.requests();
     // Per file, the typed requests the overlay annotates; per call, the use and the class.
     let mut typed: HashMap<String, Vec<(usize, ClassRef)>> = HashMap::new();
@@ -2596,8 +2685,15 @@ mod tests {
 
     /// Each request's parameter, with its fixture's def name and type's name.
     fn found(files: &[(&str, &str)]) -> Vec<(String, String, Option<String>, Option<String>)> {
+        found_with(files, false)
+    }
+
+    fn found_with(
+        files: &[(&str, &str)],
+        contextmanager: bool,
+    ) -> Vec<(String, String, Option<String>, Option<String>)> {
         let files = repo(files);
-        let mut f = Fixtures::new(&files, &no_read, None);
+        let mut f = Fixtures::new(&files, &no_read, None).with_contextmanager(contextmanager);
         let requests = f.requests();
         requests
             .iter()
@@ -2630,6 +2726,23 @@ mod tests {
     }
 
     const APP: &str = "class App:\n    def route(self):\n        pass\n\nclass Other:\n    pass\n";
+
+    /// datasette's form: `with make_ds() as ds: yield ds` gives the `Datasette` the generator of
+    /// `make_ds` yields, as `contextlib.contextmanager` makes `__enter__` return it.
+    const MANAGED: &str = "import contextlib\nfrom contextlib import contextmanager\nimport pytest\n\nclass Datasette:\n    pass\n\n@contextlib.contextmanager\ndef make_ds():\n    ds = Datasette()\n    try:\n        yield ds\n    finally:\n        pass\n\n@contextmanager\ndef make_two(flag):\n    if flag:\n        yield Datasette()\n    else:\n        yield App()\n\ndef not_managed():\n    yield Datasette()\n\n@pytest.fixture\ndef ds():\n    with make_ds() as ds:\n        yield ds\n\n@pytest.fixture\ndef two():\n    with make_two(1) as d:\n        yield d\n\n@pytest.fixture\ndef plain():\n    with not_managed() as d:\n        yield d\n\ndef test_a(ds, two, plain):\n    ds.get()\n    two.get()\n    plain.get()\n";
+
+    #[test]
+    fn a_name_a_context_manager_binds_takes_the_class_its_generator_yields() {
+        let files = [("tests/conftest.py", APP), ("tests/test_a.py", MANAGED)];
+        let on = found_with(&files, true);
+        let (_, ty) = one(&on, "tests/test_a.py", "ds");
+        assert_eq!(ty.as_deref(), Some("Datasette"));
+        // Two classes yielded, or a generator no `contextmanager` decorates: no class.
+        assert_eq!(one(&on, "tests/test_a.py", "two").1, None);
+        assert_eq!(one(&on, "tests/test_a.py", "plain").1, None);
+        // The module off: the name has no class from the syntax.
+        assert_eq!(one(&found_with(&files, false), "tests/test_a.py", "ds").1, None);
+    }
 
     #[test]
     fn a_conftest_fixture_is_found_and_typed_by_its_annotation() {

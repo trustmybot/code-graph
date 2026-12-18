@@ -57,7 +57,7 @@ use crate::pyrefly::{distributions, packages_of, reads_file, write_repo};
 use crate::pytest_fixtures::answer_fixtures;
 use crate::python_env::{Environment, NO_ENVIRONMENT, environment_of};
 use crate::python_init::Constructions;
-use crate::python_types::{ClassId, PythonModules, PythonTypes, RunAgain};
+use crate::python_types::{ClassId, PythonModules, PythonTool, PythonTypes, RunAgain};
 use crate::python_values::answer_values;
 
 /// The program: the user's own `ty`, else code-graph's copy.
@@ -1907,7 +1907,7 @@ pub fn answer_with_ty(
     program: &str,
     environment: &Environment,
 ) -> Result<Vec<ToolAnswer>, String> {
-    let modules = PythonModules::chosen()?;
+    let modules = PythonModules::chosen(PythonTool::Ty)?;
     let scratch = new_folder(&std::env::temp_dir(), "code-graph-ty-")?;
     let answers = scratch
         .canonicalize()
@@ -1958,12 +1958,29 @@ fn run_in(
         |files: &[(String, String)]| Ok(Box::new(types.overlaid(files)) as Box<dyn PythonTypes>);
     let again: RunAgain = &again;
     let second = if modules.fixtures {
-        answer_fixtures(input, &types, &constructions, again, &mut answers)
+        answer_fixtures(
+            input,
+            &types,
+            &constructions,
+            again,
+            &mut answers,
+            modules.contextmanager,
+        )
     } else {
         None
     };
     if modules.values {
         answer_values(input, &types, second.as_ref(), &mut answers);
+    }
+    if modules.asserts
+        && let Some(overlay) = crate::python_own::assert_overlay(&input.files)
+    {
+        crate::python_own::answer_again(input, &overlay, again, &constructions, &mut answers);
+    }
+    if modules.submodules
+        && let Some(overlay) = crate::python_own::submodule_overlay(&input.files)
+    {
+        crate::python_own::answer_again(input, &overlay, again, &constructions, &mut answers);
     }
     Ok(answers)
 }
