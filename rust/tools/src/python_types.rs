@@ -12,8 +12,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use crate::contract::{LanguageTool, ToolAnswer, ToolCall, ToolNode};
-use crate::copy::{TOOL_PATHS_FILE, installer_places, program_name, tool_paths, user_copy};
-use crate::kit::{CopyPlaces, PATH_DELIMITER, PROGRAM_NAME, cwd, join, machine_places, on_path};
+use crate::copy::{
+    TOOL_PATHS_FILE, copy_name, installer_places, program_name, tool_folder, tool_paths, user_copy,
+};
+use crate::kit::{
+    CopyPlaces, PATH_DELIMITER, PROGRAM_NAME, cwd, file_name, join, machine_places, on_path,
+};
 use crate::python_init::Constructions;
 
 /// A class the tool knows, by an id of its own: the same class has the same id within one run.
@@ -316,16 +320,47 @@ pub fn repo_top(from: &Path) -> Option<PathBuf> {
     configured.map(Path::to_path_buf)
 }
 
-/// What one choice depends on: the setting, the places, and the repo's top.
-type ChoiceKey = (Option<String>, String, Option<PathBuf>);
+/// What one choice depends on: the setting, the places, the repo's top, and the programs found
+/// ([`programs_found`]).
+type ChoiceKey = (Option<String>, String, Option<PathBuf>, String);
+
+/// The programs a choice reads, as they are now: the first `pyrefly`, `ty`, `uv` and `ruff` on PATH
+/// or where their installers put them, code-graph's own copies of Pyrefly and ty, and tools.json,
+/// each by its path and modification time. A copy the user installs, removes or replaces later, and
+/// one code-graph installs in this process (`tools install`, or `missingTools` then a build),
+/// changes it, so the choice is made again; finding them costs file checks, no version command.
+fn programs_found(places: &CopyPlaces) -> String {
+    let stamp = |file: &str| {
+        let modified = std::fs::metadata(file).and_then(|m| m.modified()).ok();
+        format!("{file}@{modified:?}")
+    };
+    let mut folders: Vec<String> = places
+        .search_path
+        .split(PATH_DELIMITER)
+        .map(str::to_string)
+        .collect();
+    folders.extend(installer_places(places));
+    let mut found: Vec<String> = ["pyrefly", "ty", "uv", "ruff"]
+        .iter()
+        .filter_map(|program| on_path(program, &folders))
+        .map(|file| stamp(&file))
+        .collect();
+    for tool in [pyrefly(), ty()] {
+        let name = copy_name(tool.copy());
+        let folder = tool_folder(&places.state_dir, name);
+        found.push(stamp(&join(&[&folder, "bin", &file_name(name)])));
+    }
+    found.push(stamp(&join(&[&places.state_dir, TOOL_PATHS_FILE])));
+    found.join("\n")
+}
 
 /// The choices made in this process, so the version commands and the uv and ruff search run once
-/// per repo and places, however often Python's tool is asked for.
+/// per repo, places and programs found, however often Python's tool is asked for.
 static CHOICES: LazyLock<Mutex<HashMap<ChoiceKey, PythonChoice>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Python's tool for a repo, as [`PYTHON_TOOL_ENV`] and the machine's places choose it, once per
-/// process for each setting, places and repo. `repo` is any folder in the repo, None the working
+/// process for each setting, places, repo and programs found ([`programs_found`]). `repo` is any folder in the repo, None the working
 /// folder; its top ([`repo_top`]) is the repo read, or the folder given when none is found above.
 pub fn python_tool_in(places: &CopyPlaces, repo: Option<&Path>) -> PythonChoice {
     let setting = std::env::var(PYTHON_TOOL_ENV).ok();
@@ -337,6 +372,7 @@ pub fn python_tool_in(places: &CopyPlaces, repo: Option<&Path>) -> PythonChoice 
         setting.clone(),
         serde_json::to_string(places).unwrap_or_default(),
         top.clone(),
+        programs_found(places),
     );
     if let Some(choice) = CHOICES.lock().ok().and_then(|c| c.get(&key).cloned()) {
         return choice;
@@ -989,5 +1025,40 @@ mod choice_tests {
         }
         assert_eq!(std::fs::read_to_string(&runs).unwrap(), ran);
         assert!(ran.contains("pyrefly") && ran.contains("ty"), "{ran}");
+    }
+
+    #[test]
+    fn a_copy_code_graph_installs_in_the_process_makes_the_choice_again() {
+        let m = Machine::new();
+        let first = python_tool_in(&m.places(), Some(&m.at("repo")));
+        assert_eq!(first.tool.name(), "Pyrefly", "{}", first.why);
+        // A repo file alone is no program: the choice made stays.
+        m.repo_file("uv.lock", "");
+        let cached = python_tool_in(&m.places(), Some(&m.at("repo")));
+        assert_eq!(chosen(&cached), chosen(&first));
+        // Pyrefly's copy, where `tools install` puts it: the next choice is made again.
+        let state = m.places().state_dir;
+        let folder = tool_folder(&state, "pyrefly");
+        m.program(&format!("{folder}/bin"), "pyrefly", "pyrefly 1.5.3");
+        let again = python_tool_in(&m.places(), Some(&m.at("repo")));
+        assert_eq!(again.tool.name(), "ty", "{}", again.why);
+    }
+
+    #[test]
+    fn a_copy_the_user_installs_later_is_seen_by_the_next_choice() {
+        let m = Machine::new();
+        let first = python_tool_in(&m.places(), Some(&m.at("repo")));
+        assert_eq!(first.tool.name(), "Pyrefly", "{}", first.why);
+        // ty installed where its installer puts it.
+        m.program("home/.local/bin", "ty", "ty 1.5.0");
+        let after = python_tool_in(&m.places(), Some(&m.at("repo")));
+        assert_eq!(
+            chosen(&after),
+            ("ty", "ty: the user's own; no Pyrefly found")
+        );
+        // Removed again: the next choice no longer finds it.
+        std::fs::remove_file(m.at("home/.local/bin/ty")).unwrap();
+        let gone = python_tool_in(&m.places(), Some(&m.at("repo")));
+        assert_eq!(chosen(&gone), chosen(&first));
     }
 }
