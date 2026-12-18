@@ -374,7 +374,7 @@ Outside the sample, Pyrefly alone also finds calls after an `assert obj.flag`, w
 - **Measures:** Pyrefly alone and ty alone, by the cause of each runtime call they miss, and each of Python's modules on each tool (issue "ty + our Python modules against Pyrefly + our Python modules", decision of 2026-12-17: every module must serve a gap of a specific tool).
 - **Ends when:** the gaps that no module covers are ranked for each tool, and the modules for them are planned from that list.
 
-**A switch for the modules.** `CODE_GRAPH_PYTHON_MODULES` takes a comma list of `fixtures`, `values` and `construction`, or `none` (`PythonModules` in `rust/tools/src/python_types.rs`). Left unset, every module runs. A module that is off leaves the tool's answers as they are:
+**A switch for the modules.** `CODE_GRAPH_PYTHON_MODULES` takes a comma list of module names, or `none` (`PythonModules` in `rust/tools/src/python_types.rs`). Both tools take `fixtures`, `values` and `construction`; each tool also takes its own modules, named in Step 8, and refuses the other tool's. Left unset, every module of the chosen tool runs. A module that is off leaves the tool's answers as they are:
 
 - `fixtures` off: no second run, so no fixture is typed and no unresolved call takes the second run's answer.
 - `values` off: no called name is followed to the def it holds.
@@ -553,6 +553,40 @@ ty + the modules:
 | 13 | A submodule reached as an attribute, with no import of its own | 5 | Yes | Resolve `pkg.sub.X` by the repo's module path where ty answers nothing. ty's own gap. |
 
 **What was not verified.** The causes come from the call's line alone, not from the tool's answers, so a call can count under a cause that is not why the tool missed it. Code after `assert obj.flag` counts every call after such an assert, also on Pyrefly, which never types `Never` there. Provability was read on 10 sampled calls of the three largest causes per tool; for the smaller gaps it is judged from Step 6's sample and the cause's own form.
+
+### Step 8: each tool's own modules
+
+- **Measures:** a module for each gap of Step 7 that only one tool shows, on only for that tool: Pyrefly's class bound again and import alias, ty's code after `assert obj.flag`, value of an unannotated `@contextmanager` and submodule reached as an attribute (issue "ty + our Python modules against Pyrefly + our Python modules", decision of 2026-12-17, step 3).
+- **Ends when:** each module is scored alone on top of its tool's three modules, and a module that closes less than half its gap or lowers must precision is dropped and recorded here.
+
+**The modules.** Each is named in `CODE_GRAPH_PYTHON_MODULES` and is on by default for its tool alone; `rust/tools/src/python_own.rs` holds the three that ask the tool again. Such a module writes an overlay of the repo's files that keeps every position the tool is asked at, and asks the tool again, on the overlay, only the calls still unresolved where the overlay changed what the tool reads; a call takes the second answer only when it resolves. A unit test of each module shows the Python behaviour it follows.
+
+- `rebound`, Pyrefly's. `Attribute = _add_hash(_add_repr(Attribute))` at the top of attrs' `_make.py`, below `class Attribute`: each def called returns, on every path, the parameter it is given the class in, so Python binds the name to the class again. Pyrefly types the name by `_add_hash`'s return, `type`, as its parameter is annotated so, and leaves every construction of `Attribute` unresolved. The overlay writes `Attribute = Attribute` in place of the call, padded with spaces. It applies only where the class is written above, the name is bound by nothing else, and each def is undecorated, not async, not a generator, ends in the `return` and never binds its parameter again. Pyrefly runs a second time, on attrs alone among the 11 repos.
+- `aliases`, Pyrefly's. Why Pyrefly leaves them unresolved: it does not. The graph's parser names a call of `from ._types import is_prepared as _is_prepared` by the imported name, `is_prepared`, and the code that places a call in Pyrefly's report measured the call's name by that length, so it ended inside `_is_prepared` and found no argument list there: no call site matched, and the call was left with no answer. ty is asked by the call's position, so it was never affected. With the module on, the name ends where its identifier ends in the file (`Text::name_end` in `rust/tools/src/pyrefly.rs`).
+- `asserts`, ty's. ty narrows `obj.flag` by `assert obj.flag`; for starlette's `Session.modified: bool = False`, `assert not session.modified` narrows it to `Literal[False]`, so a later `assert session.modified` makes the rest of the test unreachable to ty, though Python runs it. The overlay writes such an assert, of an attribute or its negation, as the expression statement `0 or   session.modified`, which narrows nothing and binds nothing, so no other type changes; ty, a language server, answers the overlay without a second run. The calls after each such assert, to the end of its def, are asked again.
+- `contextmanager`, ty's. `with make_ds_on_disk() as ds: yield ds` in datasette's fixtures: `make_ds_on_disk` is an unannotated `@contextlib.contextmanager` generator that yields `Datasette(...)`, and `contextmanager`'s `__enter__` returns what the generator yields. ty answers `Unknown` there. The fixture module types such a name by the one class the generator yields, as it types a fixture's own yield; an `async with`, an annotated generator, or two classes yielded give no type.
+- `submodules`, ty's. `requests.cookies.RequestsCookieJar()` in a file that imports `requests` and never `requests.cookies`: Python finds the submodule as an attribute of the package once any module imported it, and the call ran, so it had. ty types the attribute only when the file imports the submodule itself. The overlay appends `import requests.cookies` at the end of the file, where no position moves, for a submodule that is a file of the repo and that its package's `__init__.py` binds by no other statement; the file's unresolved calls are asked again.
+
+**Results.** Each module alone on top of its tool's three modules, against the three: Pyrefly 82.69% recall (33,801 of 40,877) and 98.05% must precision (39,920 of 40,714 right, 794 contradicted); ty 82.48% (33,714) and 98.01% (39,770 of 40,576, 806 contradicted). The gap is Step 7's count; the calls closed are the misses of that cause the module removes. Must precision changes are in points, to four places.
+
+| Module | Tool | Gap | Calls of the gap closed | Recall gained | Must precision change | Kept |
+|---|---|---|---|---|---|---|
+| rebound | Pyrefly | 53 | 53 (100%) | +0.14 (+57) | +0.0029 (794 contradicted, as before) | yes |
+| aliases | Pyrefly | 32 | 30 (94%) | +0.08 (+33) | -0.0007 (795 contradicted, one more) | yes, see below |
+| asserts | ty | 21 | 10 (48%); 10 of the 10 that ty types `Never` | +0.02 (+10) | +0.0005 (806, as before) | yes, see below |
+| contextmanager | ty | 10 | 10 (100%) | +0.04 (+16) | +0.0008 (806, as before) | yes |
+| submodules | ty | 5 | 5 (100%) | +0.08 (+34) | +0.0018 (806, as before) | yes |
+
+With all its modules on, Pyrefly scores 82.91% recall (33,891) and 98.05% must precision (40,017 of 40,812), ty 82.62% (33,774) and 98.02% (39,833 of 40,639). With its own modules off, each tool scores as in Step 7, to the call: a module of one tool leaves the other's score where it was. Beyond its gap, `rebound` removes 4 more misses, `aliases` 3 through a decorator's wrapper, `contextmanager` 6 on untyped fixture parameters, and `submodules` 29, mostly methods on the values the submodule's classes construct.
+
+**Two modules kept against the rule, for the planner to confirm.**
+
+- `aliases` lowers must precision by 0.0007 points, from one edge: `load_cell_table(unicode_version)` in rich's `get_character_cell_size`, a call of `from rich._unicode_data import load as load_cell_table`. `load` is decorated `@functools.cache`; once the cache holds the version, the call returns from the cache's C wrapper and `load` never starts, so the runtime key holds no call to it on that line and the edge counts as contradicted. Python does call `load` there on a miss, and a call of `load` by its own name gets the same edge with the module off.
+- `asserts` closes 10 of the 21 calls Step 7 counts. As Step 7 notes, its classifier counts every call after an assert of an attribute, not the calls ty types `Never`. The other 11 have other causes: datasette's `db` and `client` (5 calls) are `Unknown` to ty, as `reveal_type` shows, the value `ds_write.get_database("data")` returns (2) has no type ty infers, sanic's `app` and `request` (2) are untyped parameters, and starlette's two are a construction called at once and a stdlib file's method. Of the calls ty types `Never` after such an assert, the module closes all 10.
+
+**What was not verified.** The `asserts` overlay was checked to change no other type on the unit test's code and the 10 calls it closes; a full comparison of ty's types with and without it was not run. The `contextmanager` module types only a name a fixture yields or a name bound by `with` inside a fixture; a `with f() as x` in a test or other code is left as the tool answers it.
+
+**How it was measured.** As Step 7, with `CODE_GRAPH_PYTHON_MODULES` naming the three modules and one more; the misses each module removes come from `bun tests/benchmark/python_gaps.ts classify <repos> removed`. The raw score files and misses are in the research folder's `cgbench/ty-modules/own/`, outside the repo, with the script that made them. <!-- doc-review-ignore: missing_path --> Scored on 2026-12-17, on Pyrefly 1.5.3 and ty 1.5.0, one setup after the other.
 
 ## The workspace today
 
