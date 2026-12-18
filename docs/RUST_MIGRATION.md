@@ -533,6 +533,7 @@ Pyrefly + the modules:
 | 10 | A class whose name its module binds again: `Attribute = _add_hash(...)` | 53 | Yes | Follow a module-level rebinding of a class through a def that returns its parameter, as the fixture module's second run does for calls. Pyrefly's own gap. |
 | 11 | A name imported under an alias | 32 | Yes | Follow `from m import a as b` and `import m as n` to the def they name. Pyrefly's own gap. |
 | 12 | A plain name | 13 | Not read | None. |
+| 13 | The smaller causes: code after `assert obj.flag` (8) and `getattr` with a computed name (8) | 16 | Not read | None. |
 
 ty + the modules:
 
@@ -551,6 +552,7 @@ ty + the modules:
 | 11 | A value an unannotated `@contextmanager` yields | 10 | Yes | Type `with f() as x` by the class of what the generator `f` yields. ty's own gap. |
 | 12 | A plain name | 10 | Not read | None. |
 | 13 | A submodule reached as an attribute, with no import of its own | 5 | Yes | Resolve `pkg.sub.X` by the repo's module path where ty answers nothing. ty's own gap. |
+| 14 | The smaller causes: `getattr` with a computed name (8) and a name imported under an alias (3) | 11 | Not read | None. |
 
 **What was not verified.** The causes come from the call's line alone, not from the tool's answers, so a call can count under a cause that is not why the tool missed it. Code after `assert obj.flag` counts every call after such an assert, also on Pyrefly, which never types `Never` there. Provability was read on 10 sampled calls of the three largest causes per tool; for the smaller gaps it is judged from Step 6's sample and the cause's own form.
 
@@ -559,7 +561,7 @@ ty + the modules:
 - **Measures:** a module for each gap of Step 7 that only one tool shows, on only for that tool: Pyrefly's class bound again and import alias, ty's code after `assert obj.flag`, value of an unannotated `@contextmanager` and submodule reached as an attribute (issue "ty + our Python modules against Pyrefly + our Python modules", decision of 2026-12-17, step 3).
 - **Ends when:** each module is scored alone on top of its tool's three modules, and a module that closes less than half its gap or lowers must precision is dropped and recorded here.
 
-**The modules.** Each is named in `CODE_GRAPH_PYTHON_MODULES` and is on by default for its tool alone; `rust/tools/src/python_own.rs` holds the three that ask the tool again. Such a module writes an overlay of the repo's files that keeps every position the tool is asked at, and asks the tool again, on the overlay, only the calls still unresolved where the overlay changed what the tool reads; a call takes the second answer only when it resolves. A unit test of each module shows the Python behaviour it follows.
+**The modules.** Each is named in `CODE_GRAPH_PYTHON_MODULES` and is on by default for its tool alone; `rust/tools/src/python_own.rs` holds the three that ask the tool again. Such a module writes an overlay of the repo's files that keeps every position the tool is asked at, and asks the tool again, on the overlay, calls still unresolved: `asserts` asks those after each assert it rewrites, to the end of its def, `submodules` those of each file it appends to, and `rebound` every one outside the text it replaced, in every file, since a class bound again is constructed anywhere. A call takes the second answer only when it resolves. A unit test of each module shows the Python behaviour it follows.
 
 - `rebound`, Pyrefly's. `Attribute = _add_hash(_add_repr(Attribute))` at the top of attrs' `_make.py`, below `class Attribute`: each def called returns, on every path, the parameter it is given the class in, so Python binds the name to the class again. Pyrefly types the name by `_add_hash`'s return, `type`, as its parameter is annotated so, and leaves every construction of `Attribute` unresolved. The overlay writes `Attribute = Attribute` in place of the call, padded with spaces. It applies only where the class is written above, the name is bound by nothing else, and each def is undecorated, not async, not a generator, ends in the `return` and never binds its parameter again. Pyrefly runs a second time, on attrs alone among the 11 repos.
 - `aliases`, Pyrefly's. Why Pyrefly leaves them unresolved: it does not. The graph's parser names a call of `from ._types import is_prepared as _is_prepared` by the imported name, `is_prepared`, and the code that places a call in Pyrefly's report measured the call's name by that length, so it ended inside `_is_prepared` and found no argument list there: no call site matched, and the call was left with no answer. ty is asked by the call's position, so it was never affected. With the module on, the name ends where its identifier ends in the file (`Text::name_end` in `rust/tools/src/pyrefly.rs`).
@@ -662,7 +664,7 @@ No change was dropped: none adds a contradicted edge. Change 1 closes 161 calls,
 
 **What was not verified.** The per-change split of must precision for changes 1 and 2 is by repo, not by a separate run of each. The rows marked "not read" were grouped by the classifier's sample, not read call by call. `parametrize`'s several-class and several-def rows were read for marshmallow, httpx, datasette, sanic and click; attrs' and starlette's were counted from the sample's text. Index time and peak memory are one run each, on a machine running other work.
 
-**How it was measured.** As Step 8, with every module on; the misses each change removes come from `bun tests/benchmark/python_gaps.ts classify <repos> removed`. The raw score files and misses are in the research folder's `cgbench/ty-modules/shared/` (`*-all-base`, `*-all-calledfields`, `*-all-guards`), outside the repo, with the script that made them. <!-- doc-review-ignore: missing_path --> Scored on 2026-12-17, on Pyrefly 1.5.3 and ty 1.5.0, one setup after the other.
+**How it was measured.** As Step 8, with every module on; the misses each change removes come from `bun tests/benchmark/python_gaps.ts classify <repos> removed`. The raw score files and misses are in the research folder's `cgbench/ty-modules/shared/` (`*-all-base`, `*-all-calledfields`, `*-all-guards`), outside the repo, with the script that made them. <!-- doc-review-ignore: missing_path --> Scored on 2026-12-17, on Pyrefly 1.5.3 and ty 1.5.0, one setup after the other. After the review's fix that gives positional arguments only to the parameters before `*args`, a bare `*` or `**kwargs` (`positional_parameters` in `python_values.rs`), both tools were scored again with every module on, in `shared/fix-args/`, on 2026-12-18: every repo's counts are those of `*-all-guards`, so the table stands.
 
 ## The workspace today
 
