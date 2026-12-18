@@ -1643,6 +1643,79 @@ mod tests {
     }
 
     #[test]
+    fn a_call_through_an_import_alias_resolves_with_the_aliases_module() {
+        // `from x import json as json_response`, then `json_response(1)`: the graph names the call
+        // `json`, the def Python runs; Pyrefly's report places it by `json_response`.
+        let lib = "def json(b):\n    return b\n";
+        let use_ = "from x import json as json_response\ndef h():\n    return json_response(1)\n";
+        let files = [
+            ("x.py".to_string(), lib.to_string()),
+            ("use.py".to_string(), use_.to_string()),
+        ];
+        let nodes = [
+            ToolNode {
+                path: "x.py".to_string(),
+                name: "json".to_string(),
+                start: 1,
+                end: 2,
+            },
+            ToolNode {
+                path: "use.py".to_string(),
+                name: "h".to_string(),
+                start: 2,
+                end: 3,
+            },
+        ];
+        let start = use_.rfind("json_response").unwrap();
+        let calls = [ToolCall {
+            path: "use.py".to_string(),
+            pos: start as u32,
+            name: "json".to_string(),
+            in_macro: false,
+        }];
+        let mut report = Report::default();
+        report.modules = HashMap::from([(0, "x.py".to_string()), (1, "use.py".to_string())]);
+        report.checked = HashSet::from(["x.py".to_string(), "use.py".to_string()]);
+        report.defs.insert(
+            (0, "json".to_string()),
+            Def {
+                name: "json".to_string(),
+                line: Some(1),
+                class: None,
+                overrides: None,
+            },
+        );
+        report.sites.insert(
+            "use.py".to_string(),
+            vec![Site {
+                start,
+                end: use_.rfind(')').unwrap() + 1,
+                kind: SiteKind::Call,
+                targets: vec![Target {
+                    module: 0,
+                    function: "json".to_string(),
+                    overrides: false,
+                    receiver: None,
+                    constructs: false,
+                }],
+            }],
+        );
+        let mut answer = |aliases: bool| {
+            report.aliases = aliases;
+            answer_calls(&nodes, &calls, &files, &report, &Constructions::off()).remove(0)
+        };
+        assert_eq!(
+            answer(true),
+            ToolAnswer::Resolved {
+                nodes: vec![0],
+                may: Vec::new()
+            }
+        );
+        // With the module off, the call's name ends inside `json_response`: no site, no answer.
+        assert!(!matches!(answer(false), ToolAnswer::Resolved { .. }));
+    }
+
+    #[test]
     fn an_argument_list_ends_past_its_strings_and_comments() {
         let text = Text::new("f (a, ')', \"\"\"(\"\"\", # (\n b)  \n");
         assert_eq!(text.arguments_end(1), Some(text.chars.len() - 3));
