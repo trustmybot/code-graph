@@ -762,7 +762,7 @@ These two rows were scored again after review 01MA59NSAG1MB9A9D8SY50FHQ9 found t
 
 Each tool closes one call, the same one: click's `type.convert(...)` in `test_file_surrogates`, a parameter its `parametrize` fills with `click.File(...)` constructions. No other miss changes on either tool, and contradicted edges are as before, repo by repo.
 
-**What was not verified.** The task counts about 6 calls in the benchmarks in the one-class form; why the other 5 stay missed was not read. Index time and peak memory were not compared: the load average was 18 to 50 during the runs.
+**What was not verified.** These scores do not include Step 12's changes, made at the same time on another task, and the two together were not scored. The task counts about 6 calls in the benchmarks in the one-class form; why the other 5 stay missed was not read. Index time and peak memory were not compared: the load average was 18 to 50 during the runs.
 
 **How it was measured.** As Step 10, with `infer/fix/run.sh` writing to the research folder's `cgbench/ty-modules/leftovers/` (its `run.sh` is that script with the output and worktree changed), on 2026-12-18 from 12:26 to 12:30, Pyrefly first and ty after it. <!-- doc-review-ignore: missing_path -->
 ### Step 12: the metaclass rule, the alias miss and the tool choice after an install
