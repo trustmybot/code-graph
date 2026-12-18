@@ -666,6 +666,76 @@ No change was dropped: none adds a contradicted edge. Change 1 closes 161 calls,
 
 **How it was measured.** As Step 8, with every module on; the misses each change removes come from `bun tests/benchmark/python_gaps.ts classify <repos> removed`. The raw score files and misses are in the research folder's `cgbench/ty-modules/shared/` (`*-all-base`, `*-all-calledfields`, `*-all-guards`), outside the repo, with the script that made them. <!-- doc-review-ignore: missing_path --> Scored on 2026-12-17, on Pyrefly 1.5.3 and ty 1.5.0, one setup after the other. After the review's fix that gives positional arguments only to the parameters before `*args`, a bare `*` or `**kwargs` (`positional_parameters` in `python_values.rs`), both tools were scored again with every module on, in `shared/fix-args/`, on 2026-12-18: every repo's counts are those of `*-all-guards`, so the table stands.
 
+### Step 10: inferred return types and attributes
+
+- **Measures:** the two gaps of Step 7 left to both tools, a method on a value of unknown type and a method on an attribute of `self`, split into sub-forms, and two modules for the provable ones, on both tools (issue "ty + our Python modules against Pyrefly + our Python modules", the Human, 2026-12-18: "Build both").
+- **Ends when:** each sub-form is counted and marked provable or not, and each module is scored on both tools alone on top of every module of Step 9, and kept only if it adds no edge wrong in Python's semantics (decision of 2026-12-17).
+
+**The sub-forms.** Calls missed with every module of Step 9 on: Pyrefly / ty. The receiver of each missed call was read with Python's own parser and sorted by how its name is bound, and a def it calls by what each `return` gives; the script is the research folder's `cgbench/ty-modules/infer/subforms/subforms.py`. <!-- doc-review-ignore: missing_path --> A def is found by its name alone, so a row is a reading of the code, not a proof. "Provable" means Python's semantics give one class from the code alone.
+
+A method on a value of unknown type (677 / 760):
+
+| Sub-form | Calls | Provable |
+|---|---|---|
+| A name bound by a loop, an unpacking or a `with` | 160 / 160 | no: an element or a context's value |
+| A call of a def returning a subscript: datasette's `db = ds.get_database(...)` returns `self.databases[name]` | 149 / 149 | no: a dict's value |
+| The value of an awaited async def | 124 / 130 | no: the spec refuses async defs |
+| A name bound more than once | 65 / 74 | no |
+| An attribute, a subscript, an alias, a `yield` or another value | 91 / 95 | no |
+| A name bound once to a construction the tool leaves untyped | 8 / 47 | yes |
+| A call of a def returning an attribute of `self`: datasette's `get_internal_database` returns `self._internal_database`, which each write binds to `Database(...)` | 21 / 39 | yes, when the attribute is |
+| A call of a def returning another call or a local | 15 / 15 | when each path is; not read call by call |
+| A name from an outer scope | 24 / 30 | no: a closure's free variable |
+| A call of a def outside the repo | 20 / 21 | no |
+
+A method on an attribute of `self` (339 / 347):
+
+| Sub-form | Calls | Provable |
+|---|---|---|
+| `self.x` assigned in a base class from an untyped parameter: datasette's `BaseView.__init__(self, datasette)` writes `self.ds = datasette`, and `ds = None` is a class attribute | 146 / 148 | no: the parameter's value is not proven |
+| `self.x` bound to an untyped `__init__` parameter | 85 / 85 | no: same |
+| A chain through such an attribute, as `self.ds.urls.path(...)`, or another value | 61 / 64 | no |
+| A method on an untyped parameter, a loop's or an unpacking's name, or a twice-bound name | 32 / 31 | no: other gaps |
+| `self.x` bound to a parameter annotated with a protocol or a library type, as click's `_stream: t.IO` | 9 / 11 | no: no class of the repo |
+| A parameter annotated with a library type, a def outside the repo, an async def | 6 / 6 | no |
+| `self.x` bound to a construction | 0 / 2 | yes |
+
+A parameter's "proven value" would need every construction of the class, `cls(...)` in a classmethod included (datasette builds its views by `cls(datasette)` in `as_view`); no module proves that, so the two large rows stay open.
+
+**The modules.** Both are named in `CODE_GRAPH_PYTHON_MODULES`, `returns` and `attributes`, and are on by default for both tools. They live in `rust/tools/src/python_infer.rs`, which the values module asks where the tool gives the receiver of `x.m(...)` no type or `Unknown`: the module infers the class of `x`, and the values module follows `m` on it as it follows a method on a typed receiver. A class is proven or nothing is.
+
+- **The core, shared.** `C(...)` is an instance of C itself when no class of C's order defines `__new__` or names a metaclass; a name a def binds once, by `name = value`, holds that value's class; `self` is its method's class or one below it. Where the tool gives a class's name no type, as Pyrefly's report gives most expressions none, the class is read from the code: a class written at the top of its module, or imported from one, and bound by no def around the name. A method is followed on a class that may be one below only when no class of the repo below binds the method again.
+- `returns`. A call's value is an instance of C when every `return` of the def the values module proves it runs gives C: a construction, `self`, or another value the module proves, as a call of a def whose return is proven, followed to the values module's depth. A def that may fall off its end, a bare `return` or `return None`, a generator, an async def, and a def under a decorator the values module does not follow give no class. Tests: `a_call_is_typed_by_the_one_class_every_return_of_its_def_constructs`, `a_method_returning_self_gives_the_class_of_its_receiver`, `a_def_that_may_return_anything_else_gives_no_class`, `a_construction_whose_class_defines_new_or_a_metaclass_gives_no_class`.
+- `attributes`. `obj.x` is an instance of C when every write of `x` in the repo is `self.x = value` in a method of the class, of a class of its order, or of a class below it, and each value is a construction of C or a parameter annotated C. Any other write gives no class: an augmented or tuple target, a `for` target, a write to `other.x`, `setattr` with the name or a computed one on the instance, a write to `__dict__`, and a class attribute, property, descriptor or method named `x`, a `__slots__`, `__setattr__`, `__getattr__` or `__getattribute__` in the family. Tests: `an_attribute_every_write_binds_to_one_class_is_typed_by_it`, `any_other_write_of_the_attribute_gives_no_class`, `a_class_name_the_tool_does_not_type_is_read_from_the_code`.
+
+**The `self` default.** Review 01MA4414XGSCBHSN9PBCRNFJA6 found that the values module counted the first parameter, which a call through an instance fills, as a keyword-only parameter left to its literal default, so `def pick(self=None)` made `callable(self)` read as `False`. Only a parameter `positional_parameters` does not list, before the first is dropped, now counts as keyword-only. Test: `the_first_parameter_a_lookup_fills_is_never_left_to_its_default`. Both tools score as in Step 9 with it, to the call.
+
+**Results.** Each module alone on top of every module of Step 9, against those: Pyrefly 83.50% recall (34,133 of 40,877) and 98.06% must precision (40,259 of 41,054, 795 contradicted); ty 83.22% (34,016) and 98.03% (40,075 of 40,881, 806 contradicted). Must precision changes are in percentage points, rounded to 0.0001.
+
+| Module | Tool | Calls closed | Recall gained | Must precision change | Kept |
+|---|---|---|---|---|---|
+| returns | Pyrefly | 0 | 0 | 0 (795 contradicted, as before) | yes |
+| attributes | Pyrefly | 0 | 0 | 0 (795, as before) | yes |
+| returns | ty | 31 | +0.08 (+31) | +0.0015 (806, as before) | yes |
+| attributes | ty | 27 | +0.07 (+27) | +0.0013 (806, as before) | yes |
+
+The calls closed, by sub-form, all on ty: 26 names bound once to a construction ty leaves `Unknown` (rich's `console.print` in `test_table.py`, starlette's `UploadFile` in `test_datastructures.py`, click's `with_resource`), 2 calls of `get_internal_database` returning `self._internal_database`, and 3 the sorting script puts under a twice-bound name or a def outside the repo. <!-- doc-review-ignore: missing_path --> The construction rows are closed by either module, since both run the shared core; `attributes` alone closes 27 of the 31, so together they close 31. No module adds a contradicted edge, so none is dropped.
+
+Why Pyrefly gains nothing: Pyrefly infers the return types of unannotated defs, so of the 31 calls the modules close on ty, Pyrefly already finds 30; the one left is requests' `r.json()` in `test_response_json_when_content_is_None`, which was not read. <!-- doc-review-ignore: missing_path --> The calls Pyrefly still misses in these gaps are the rows marked "no".
+
+**Both tools with every module on.**
+
+| Tool | Recall | Must precision | Index time | Peak memory |
+|---|---|---|---|---|
+| Pyrefly, Step 9's modules | 83.50% (34,133 of 40,877) | 98.06% (40,259 of 41,054) | 49.2 s | 533 MB |
+| Pyrefly, with `returns` and `attributes` | 83.50% (34,133) | 98.06% (40,259 of 41,054) | 53.2 s | 547 MB |
+| ty, Step 9's modules | 83.22% (34,016) | 98.03% (40,075 of 40,881) | 55.0 s | 765 MB |
+| ty, with `returns` and `attributes` | 83.29% (34,047) | 98.03% (40,106 of 40,912) | 56.2 s | 730 MB |
+
+**What was not verified.** The sub-forms find a def by its name, so a call of a name several defs share is counted under the forms of all of them; no row was read call by call. Why ty leaves 21 of the 47 constructions bound to a name `Unknown` that the modules do not close was not read. A `setattr` with a computed name on a value that is neither the first parameter of a method of the family nor typed as one of its classes is not counted as a write. Index time and peak memory are one run each, on a machine running other work: a first ty run of `returns` did not end in 9 hours, with the load average at 125 when it was stopped; once the attribute writes were indexed once per run and the load fell, datasette scored in 32 s.
+
+**How it was measured.** As Step 9, with `CODE_GRAPH_PYTHON_MODULES` naming Step 9's modules of each tool and one more; the misses each module removes come from `bun tests/benchmark/python_gaps.ts classify <repos> removed`. The raw score files and misses are in the research folder's `cgbench/ty-modules/infer/`, outside the repo, with the script that made them (`run.sh`) and the sub-forms (`subforms/`). <!-- doc-review-ignore: missing_path --> Scored on 2026-12-18 from 10:26 to 10:35, on Pyrefly 1.5.3 and ty 1.5.0, one setup after the other; the load average (1 minute) was 5.4 to 10.6.
+
 ## The workspace today
 
 The Cargo workspace in `rust/` holds these crates. `bun run build:native` builds the addon and the binary, and `bun run test:rust` runs the crates' own tests.
