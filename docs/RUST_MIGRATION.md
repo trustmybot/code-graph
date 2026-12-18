@@ -758,7 +758,7 @@ These two rows were scored again after review 01MA59NSAG1MB9A9D8SY50FHQ9 found t
 | Pyrefly, Step 10 | 83.50% (34,133 of 40,877) | 98.06% (40,259 of 41,054) | 795 |
 | Pyrefly, Step 11 | 83.50% (34,134) | 98.06% (40,260 of 41,055) | 795 |
 | ty, Step 10 | 83.29% (34,047) | 98.03% (40,106 of 40,912) | 806 |
-| ty, Step 11 | 83.30% (34,048) | 98.03% (40,107 of 40,913) | 806 |
+| ty, Step 11 | 83.29% (34,048) | 98.03% (40,107 of 40,913) | 806 |
 
 Each tool closes one call, the same one: click's `type.convert(...)` in `test_file_surrogates`, a parameter its `parametrize` fills with `click.File(...)` constructions. No other miss changes on either tool, and contradicted edges are as before, repo by repo.
 
