@@ -188,7 +188,12 @@ pub fn installer_places(places: &CopyPlaces) -> Vec<String> {
     places
         .home
         .iter()
-        .flat_map(|home| [join(&[home, ".local", "bin"]), join(&[home, ".cargo", "bin"])])
+        .flat_map(|home| {
+            [
+                join(&[home, ".local", "bin"]),
+                join(&[home, ".cargo", "bin"]),
+            ]
+        })
         .collect()
 }
 

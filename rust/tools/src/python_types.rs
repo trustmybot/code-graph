@@ -956,7 +956,11 @@ mod choice_tests {
             std::fs::create_dir_all(&sub).unwrap();
             let choice = python_tool_in(&m.places(), Some(&sub));
             assert_eq!(choice.tool.name(), tool, "{file}: {}", choice.why);
-            assert!(choice.why.contains("and the repo configures"), "{}", choice.why);
+            assert!(
+                choice.why.contains("and the repo configures"),
+                "{}",
+                choice.why
+            );
         }
     }
 
@@ -981,10 +985,7 @@ mod choice_tests {
         let ran = std::fs::read_to_string(&runs).unwrap();
         for _ in 0..3 {
             let again = python_tool_in(&m.places(), Some(&m.at("repo")));
-            assert_eq!(
-                (again.tool.name(), again.why.as_str()),
-                chosen(&first)
-            );
+            assert_eq!((again.tool.name(), again.why.as_str()), chosen(&first));
         }
         assert_eq!(std::fs::read_to_string(&runs).unwrap(), ran);
         assert!(ran.contains("pyrefly") && ran.contains("ty"), "{ran}");

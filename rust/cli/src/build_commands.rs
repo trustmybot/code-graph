@@ -16,8 +16,8 @@ use code_graph_cli::usage;
 use code_graph_extract::settings::FORMATS;
 use code_graph_read::{EXTRACTOR_VERSION, Graph, js_json, text as lines};
 use code_graph_tools::{
-    CopyPlaces, Fetched, InstallResult, LanguageTool, ToolCopy, ToolOf, install_tool, machine_places,
-    missing_tools, tool_line, tool_rows,
+    CopyPlaces, Fetched, InstallResult, LanguageTool, ToolCopy, ToolOf, install_tool,
+    machine_places, missing_tools, tool_line, tool_rows,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;

@@ -155,8 +155,7 @@ fn copy_of(text: &str) -> Result<CopyOf> {
                 })
             }),
             user_places: user_places.map(|places| {
-                Box::new(move |_: &CopyPlaces| places.clone())
-                    as Box<dyn Fn(&CopyPlaces) -> Vec<String> + Send + Sync>
+                Box::new(move |_: &CopyPlaces| places.clone()) as tools::contract::UserPlaces
             }),
             program_installs,
             release,
@@ -253,7 +252,11 @@ struct Missing {
 /// (the working folder's when absent), each offer without its copy: JSON text of
 /// `{ offers: [{ tool, languages, why }], notes }`; `toolNamed` describes an offer's tool.
 #[napi(js_name = "toolsMissing")]
-pub fn tools_missing(languages: Vec<String>, places: String, repo: Option<String>) -> Result<String> {
+pub fn tools_missing(
+    languages: Vec<String>,
+    places: String,
+    repo: Option<String>,
+) -> Result<String> {
     let places: CopyPlaces = parse("places", &places)?;
     let tool_of = |language: &str| match ported_tool_of(language, &places, repo.as_deref()) {
         ToolOf::Tool(tool) => Some(tool),
