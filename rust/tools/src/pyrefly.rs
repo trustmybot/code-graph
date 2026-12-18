@@ -1673,9 +1673,11 @@ mod tests {
             name: "json".to_string(),
             in_macro: false,
         }];
-        let mut report = Report::default();
-        report.modules = HashMap::from([(0, "x.py".to_string()), (1, "use.py".to_string())]);
-        report.checked = HashSet::from(["x.py".to_string(), "use.py".to_string()]);
+        let mut report = Report {
+            modules: HashMap::from([(0, "x.py".to_string()), (1, "use.py".to_string())]),
+            checked: HashSet::from(["x.py".to_string(), "use.py".to_string()]),
+            ..Report::default()
+        };
         report.defs.insert(
             (0, "json".to_string()),
             Def {
