@@ -599,7 +599,7 @@ Test and fixture parameters (465 / 448):
 
 | Sub-form | Calls | Provable | Done |
 |---|---|---|---|
-| A namedtuple fixture whose field holds a nested def: sanic's `client.send` and `client.recv` in `tests/test_http.py` | 36 / 36 | yes | closed, change 2 |
+| A namedtuple fixture whose field holds a nested def: sanic's `client.send` and `client.recv` in its `tests/test_http.py` | 36 / 36 | yes | closed, change 2 | <!-- doc-review-ignore: missing_path -->
 | A method on an attribute or a call result of a typed fixture, as `ds_client.ds.unsign`, where `.ds` is an untyped `__init__` parameter | 183 / 183 | no: the attribute of self, out of scope | no code |
 | datasette's `db = ds_on_disk.get_database("fixtures")`: `get_database` returns `self.databases[name]` | 63 / 56 | no: return-type inference, out of scope | no code |
 | A parameter of a pluggy hook implementation (datasette's `datasette`, `request`) | 35 / 35 | no fixture: pluggy fills it | no code |
@@ -638,7 +638,7 @@ Decorator wrappers (356 / 355):
 - **Change 2, a namedtuple fixture's field** (`pytest_fixtures.rs`, `field_def`). sanic's `client` fixture returns `Client(send, recv)`, where `Client = namedtuple("Client", ("send", "recv"))`; `client.send(...)` runs the nested `send`. Every value of the fixture must construct a name bound once to `collections.namedtuple(...)` with its fields written as literal strings, and the argument at the field's place, or given by keyword, must be a lambda or a nested undecorated def bound once; a splat gives nothing. Test: `a_field_of_a_namedtuple_fixture_resolves_to_the_def_given_at_its_place`.
 - **Change 3, a return under `callable()` of a literal** (`python_values.rs`, `not_taken`). `callable(None)` and `callable("name")` are `False`, so a return inside `if callable(name):` is never reached when the call gives `name` a literal, by place, by name or by its literal default with no splat; and a local bound only to `None` outside such a branch keeps `if func is not None:` from being taken. The values module then reads only the returns Python can reach. A name given a def, a name that may hold anything, a splat, or a module that binds `callable` itself leaves every return read. Tests: `a_return_under_callable_of_a_literal_is_never_reached`, `a_return_under_callable_of_what_may_be_a_def_is_still_read`.
 
-**Scores.** Must precision changes are in percentage points, rounded to 0.0001. Changes 1 and 2 were scored together; their calls are told apart by repo, since change 1 closes calls on requests alone and change 2 on sanic alone, and the contradicted count did not change, so neither adds an edge the runtime contradicts.
+**Scores.** Must precision changes are in percentage points, rounded to 0.0001. Changes 1 and 2 were scored together; their calls are told apart by repo, since the first closes calls on requests alone and the second on sanic alone, and the contradicted count did not change, so neither adds an edge the runtime contradicts.
 
 | Change | Tool | Calls closed | Recall gained | Must precision change |
 |---|---|---|---|---|
