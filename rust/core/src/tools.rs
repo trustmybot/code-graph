@@ -175,11 +175,11 @@ fn copy_of(text: &str) -> Result<CopyOf> {
 }
 
 /// The tools the Rust half has, by language: javac for Java, Go's type checker for Go, clangd for C
-/// and C++, rust-analyzer for Rust, Pyrefly for Python (ty when `CODE_GRAPH_PYTHON_TOOL=ty` chooses
-/// it) and the TypeScript compiler for TypeScript,
+/// and C++, rust-analyzer for Rust, Pyrefly or ty for Python (as `choose_python_tool` chooses for
+/// the places, with no repo read) and the TypeScript compiler for TypeScript,
 /// TSX and JavaScript; a settings format waits on no tool; every other language has none here yet
 /// (its adapter is a later task).
-fn ported_tool_of(language: &str) -> ToolOf {
+fn ported_tool_of(language: &str, places: &CopyPlaces) -> ToolOf {
     if language == "java" {
         ToolOf::Tool(&*JAVAC_TOOL)
     } else if language == "go" {
@@ -189,7 +189,7 @@ fn ported_tool_of(language: &str) -> ToolOf {
     } else if language == "rust" {
         ToolOf::Tool(&*RUST_ANALYZER_TOOL)
     } else if language == "python" {
-        ToolOf::Tool(code_graph_tools::python_types::python_tool())
+        ToolOf::Tool(code_graph_tools::python_types::python_tool_in(places, None).tool)
     } else if matches!(language, "typescript" | "tsx" | "javascript") {
         ToolOf::Tool(&*TYPESCRIPT_COMPILER)
     } else if FORMATS.contains(&language) {
@@ -250,7 +250,7 @@ struct Missing {
 #[napi(js_name = "toolsMissing")]
 pub fn tools_missing(languages: Vec<String>, places: String) -> Result<String> {
     let places: CopyPlaces = parse("places", &places)?;
-    let tool_of = |language: &str| match ported_tool_of(language) {
+    let tool_of = |language: &str| match ported_tool_of(language, &places) {
         ToolOf::Tool(tool) => Some(tool),
         _ => None,
     };
@@ -264,7 +264,7 @@ pub fn tools_rows(languages: Vec<String>, places: String) -> Result<String> {
     let places: CopyPlaces = parse("places", &places)?;
     Ok(to_json(&tools::tool_rows(
         &languages,
-        &ported_tool_of,
+        &|language: &str| ported_tool_of(language, &places),
         &places,
     )))
 }

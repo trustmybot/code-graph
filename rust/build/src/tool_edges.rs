@@ -4,7 +4,7 @@
 //! so. The tools are asked before the layer is written, so no write waits on a tool.
 //!
 //! The tools are the adapters of code-graph-tools: javac, Go's type checker, clangd, rust-analyzer
-//! and, for Python, Pyrefly, or ty when `CODE_GRAPH_PYTHON_TOOL=ty` chooses it, where the TypeScript build asks pyright (docs/RUST_MIGRATION.md,
+//! and, for Python, Pyrefly or ty as `python_types::choose_python_tool` chooses for the repo, where the TypeScript build asks pyright (docs/RUST_MIGRATION.md,
 //! "Step 3: the build, by type"). TypeScript, TSX and JavaScript go to the TypeScript compiler's
 //! JS-process adapter, which runs the process script the build is given; with none given, it
 //! cannot run, and their edges stay name-based (where a program ships the script is step 4).
@@ -19,7 +19,7 @@ use code_graph_resolve::FIELD_EDGES;
 use code_graph_tools::clangd::CLANGD_TOOL;
 use code_graph_tools::go::GO_TYPE_CHECKER;
 use code_graph_tools::java::JAVAC_TOOL;
-use code_graph_tools::python_types::python_tool;
+use code_graph_tools::python_types::{python_tool, python_tool_in};
 use code_graph_tools::rust::RUST_ANALYZER_TOOL;
 use code_graph_tools::typescript::{TYPESCRIPT_COMPILER, TypeScriptCompiler};
 use code_graph_tools::{
@@ -58,11 +58,19 @@ pub fn tool_of(language: &str) -> Option<&'static dyn LanguageTool> {
 }
 
 /// Each tool with the languages it answers for, in the order LANGUAGES lists their first language;
-/// the TypeScript compiler is `typescript`, the one that runs the build's process script.
-fn language_tools(typescript: &TypeScriptCompiler) -> Vec<(&dyn LanguageTool, Vec<&'static str>)> {
+/// the TypeScript compiler is `typescript`, the one that runs the build's process script, and
+/// Python's tool is `python`, the one chosen for the repo.
+fn language_tools<'a>(
+    typescript: &'a TypeScriptCompiler,
+    python: &'a dyn LanguageTool,
+) -> Vec<(&'a dyn LanguageTool, Vec<&'static str>)> {
     let mut tools: Vec<(&dyn LanguageTool, Vec<&'static str>)> = Vec::new();
     for module in &LANGUAGES {
-        let Some(tool) = tool_of(module.name) else {
+        let tool = if module.name == "python" {
+            python
+        } else if let Some(tool) = tool_of(module.name) {
+            tool
+        } else {
             continue;
         };
         let tool: &dyn LanguageTool = if tool.name() == typescript.name() {
@@ -226,9 +234,15 @@ pub fn still_built_with(repo_dir: &str, recorded: Option<&str>, places: &CopyPla
     else {
         return false;
     };
+    let python = python_tool_in(places, Some(Path::new(repo_dir))).tool;
     let mut tools: Vec<&'static dyn LanguageTool> = Vec::new();
     for module in &LANGUAGES {
-        if let Some(tool) = tool_of(module.name)
+        let tool = if module.name == "python" {
+            Some(python)
+        } else {
+            tool_of(module.name)
+        };
+        if let Some(tool) = tool
             && !tools.iter().any(|t| t.name() == tool.name())
         {
             tools.push(tool);
@@ -442,12 +456,17 @@ pub(crate) fn tool_edges(
     let mut added: HashMap<String, Vec<AddedNode>> = HashMap::new();
     let rows = layer_rows(plans);
     let no_attributes = Attributes::default();
-    for (tool, langs) in language_tools(typescript) {
+    let python = python_tool_in(places, Some(Path::new(repo_dir)));
+    for (tool, langs) in language_tools(typescript, python.tool) {
         if !langs.iter().any(|lang| present.contains(lang)) {
             continue;
         }
         let who = langs.join(", ");
         let name = tool.name().to_string();
+        // Python has two tools: the note says which one ran and why.
+        if langs.contains(&"python") {
+            notes.push((NoteKind::Informational, format!("{who}: {}", python.why)));
+        }
         // The copy of the tool, in the one find order; the layer records whose it was.
         let found = find_copy(tool.copy(), places);
         let copy: FoundCopy = match &found {
@@ -782,7 +801,7 @@ mod tests {
 
     #[test]
     fn each_tool_answers_for_its_languages_in_the_registry_s_order() {
-        let tools: Vec<(String, Vec<&str>)> = language_tools(&TYPESCRIPT_COMPILER)
+        let tools: Vec<(String, Vec<&str>)> = language_tools(&TYPESCRIPT_COMPILER, python_tool())
             .into_iter()
             .map(|(tool, langs)| (tool.name().to_string(), langs))
             .collect();

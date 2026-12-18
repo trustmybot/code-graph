@@ -147,7 +147,10 @@ fn has_table(text: &str, name: &str) -> bool {
         let Some(end) = header.find(']') else {
             return false;
         };
-        let header: String = header[..end].chars().filter(|c| !c.is_whitespace()).collect();
+        let header: String = header[..end]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
         header == name || header.starts_with(&format!("{name}."))
     })
 }
@@ -609,7 +612,11 @@ mod choice_tests {
         .unwrap();
         let choice = m.choose();
         assert_eq!(choice.tool.name(), "ty");
-        assert!(choice.why.ends_with("tools.json names its path"), "{}", choice.why);
+        assert!(
+            choice.why.ends_with("tools.json names its path"),
+            "{}",
+            choice.why
+        );
     }
 
     #[test]
@@ -652,7 +659,10 @@ mod choice_tests {
             )
         );
         let m = both();
-        m.repo_file("pyproject.toml", "[project]\nname = \"a\"\n\n[tool.pyrefly]\n");
+        m.repo_file(
+            "pyproject.toml",
+            "[project]\nname = \"a\"\n\n[tool.pyrefly]\n",
+        );
         assert_eq!(
             m.choose().why,
             "Pyrefly: the user's own, and the repo configures Pyrefly ([tool.pyrefly] in pyproject.toml)"
@@ -665,7 +675,10 @@ mod choice_tests {
         m.repo_file("ty.toml", "");
         assert_eq!(
             chosen(&m.choose()),
-            ("ty", "ty: the user's own, and the repo configures ty (ty.toml)")
+            (
+                "ty",
+                "ty: the user's own, and the repo configures ty (ty.toml)"
+            )
         );
         let m = both();
         m.repo_file("pyproject.toml", "[tool.ty.rules]\nx = \"ignore\"\n");
@@ -701,7 +714,9 @@ mod choice_tests {
         let choice = m.choose();
         assert_eq!(choice.tool.name(), "Pyrefly");
         assert!(
-            choice.why.contains("the repo configures both, and no uv or ruff found"),
+            choice
+                .why
+                .contains("the repo configures both, and no uv or ruff found"),
             "{}",
             choice.why
         );
@@ -715,7 +730,10 @@ mod choice_tests {
         let uv = m.program("bin", "uv", "uv 0.9.0");
         assert_eq!(
             chosen(&m.choose()),
-            ("ty", format!("ty: code-graph's copy; uv is found at {uv}").as_str())
+            (
+                "ty",
+                format!("ty: code-graph's copy; uv is found at {uv}").as_str()
+            )
         );
     }
 
@@ -725,7 +743,10 @@ mod choice_tests {
         let ruff = m.program("home/.local/bin", "ruff", "ruff 0.14.0");
         assert_eq!(
             chosen(&m.choose()),
-            ("ty", format!("ty: code-graph's copy; ruff is found at {ruff}").as_str())
+            (
+                "ty",
+                format!("ty: code-graph's copy; ruff is found at {ruff}").as_str()
+            )
         );
         let m = Machine::new();
         m.program("home/.cargo/bin", "uv", "uv 0.9.0");
@@ -761,7 +782,10 @@ mod choice_tests {
     #[test]
     fn with_neither_and_nothing_found_installs_pyrefly() {
         let m = Machine::new();
-        m.repo_file("pyproject.toml", "[project]\nname = \"uv-ruff\"\n# [tool.uv]\n");
+        m.repo_file(
+            "pyproject.toml",
+            "[project]\nname = \"uv-ruff\"\n# [tool.uv]\n",
+        );
         assert_eq!(
             chosen(&m.choose()),
             (

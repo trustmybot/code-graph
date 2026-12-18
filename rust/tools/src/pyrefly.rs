@@ -28,8 +28,8 @@ use std::sync::LazyLock;
 
 use crate::contract::{
     Answered, BuiltWith, FoundCopy, LanguageTool, MayEdgeGroup, Opened, OpenedTool, ProgramCopy,
-    ReleaseArchive, ReleaseAsset, ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode,
-    ToolRelease, ToolSink, UnresolvedReason,
+    ReleaseArchive, ReleaseAsset, ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode, ToolRelease,
+    ToolSink, UnresolvedReason,
 };
 use crate::go::{folders_of, new_folder};
 use crate::kit::{CopyPlaces, at_least, join, version_numbers};
@@ -1674,7 +1674,11 @@ mod tests {
         assert_eq!(machines, ty_machines);
         for asset in pin.assets.values() {
             assert!(asset.url.ends_with(".whl"), "{}", asset.url);
-            assert!(asset.url.contains("/pyrefly-1.5.3-py3-none-"), "{}", asset.url);
+            assert!(
+                asset.url.contains("/pyrefly-1.5.3-py3-none-"),
+                "{}",
+                asset.url
+            );
             assert!(asset.sha256.as_deref().is_some_and(|s| s.len() == 64));
             assert_eq!(
                 asset.archive,
