@@ -1140,16 +1140,18 @@ describe("a def that gives back the argument it is given, with no annotation", (
 });
 
 describe("with no Pyrefly on the PATH", () => {
-  test("the find order, the tools report and the missing tools answer name it as the other languages do", () => {
+  test("the find order, the tools report and the missing tools answer name it, and offer code-graph's pinned copy", () => {
+    // No Pyrefly, ty, uv or ruff on the PATH, and no home: Python's tool is code-graph's Pyrefly.
     const empty: CopyPlaces = { searchPath: path.join(scratch, "empty"), stateDir: path.join(scratch, "state") };
-    expect(JSON.parse(addon().toolsFindCopy(PYREFLY_TOOL, JSON.stringify(empty)))).toEqual({ missing: "the `pyrefly` command is missing: no `pyrefly` on PATH" });
+    const why = "the `pyrefly` command is missing: no `pyrefly` on PATH or in code-graph's tools folder; `code-graph tools install` installs it";
+    expect(JSON.parse(addon().toolsFindCopy(PYREFLY_TOOL, JSON.stringify(empty)))).toEqual({ missing: why });
     const languages = ["python", "json"];
     const rows = JSON.parse(addon().toolsRows(languages, JSON.stringify(empty))) as { language: string }[];
     expect(rows.map((r) => r.language)).toEqual(["python"]);
-    expect(addon().toolsLine(JSON.stringify(rows[0]))).toBe("python: Pyrefly is missing (the `pyrefly` command is missing: no `pyrefly` on PATH); name-based resolution makes its edges");
+    expect(addon().toolsLine(JSON.stringify(rows[0]))).toBe(`python: Pyrefly is missing (${why}); name-based resolution makes its edges`);
     expect(JSON.parse(addon().toolsMissing(languages, JSON.stringify(empty)))).toEqual({
-      offers: [],
-      notes: ["python: the `pyrefly` command is missing: no `pyrefly` on PATH; code-graph installs no language"],
+      offers: [{ tool: "Pyrefly", languages: ["python"], why }],
+      notes: [],
     });
   });
 

@@ -140,7 +140,7 @@ test("a build given no places reads the machine's, names the code-graph command 
   // The machine's PATH holds the stub `go` only, so no installed Go decides the record.
   stubGo(embedderBin);
   setEnv("PATH", `${embedderBin}${path.delimiter}/usr/bin${path.delimiter}/bin`);
-  expect(machinePlaces()).toEqual({ searchPath: process.env.PATH!, stateDir: machineState, program: PROGRAM_NAME });
+  expect(machinePlaces()).toEqual({ searchPath: process.env.PATH!, stateDir: machineState, program: PROGRAM_NAME, home: process.env.HOME! });
   expect(programStateDir()).toBe(machineState);
   const { note, built, record, testsCreatedBy } = await build({});
   const key = record[GO_TYPE_CHECKER]!.helper?.key;
@@ -156,14 +156,14 @@ test("STATE_DIR_ENV moves only the code-graph command's state folder: another pr
   const xdg = path.join(scratch, "xdg");
   const env = { PATH: embedderBin, HOME: scratch, XDG_STATE_HOME: xdg, [STATE_DIR_ENV]: machineState };
   expect(programStateDir("tmb", env, "linux")).toBe(path.join(xdg, "tmb"));
-  expect(machinePlaces(env, "tmb")).toEqual({ searchPath: embedderBin, stateDir: path.join(xdg, "tmb"), program: "tmb" });
+  expect(machinePlaces(env, "tmb")).toEqual({ searchPath: embedderBin, stateDir: path.join(xdg, "tmb"), program: "tmb", home: scratch });
   // With no XDG_STATE_HOME, under ~/.local/state; on Windows, under LOCALAPPDATA.
   expect(programStateDir("tmb", { HOME: scratch, [STATE_DIR_ENV]: machineState }, "linux")).toBe(path.join(scratch, ".local", "state", "tmb"));
   expect(programStateDir("tmb", { HOME: scratch, LOCALAPPDATA: path.join(scratch, "local"), [STATE_DIR_ENV]: machineState }, "win32")).toBe(path.join(scratch, "local", "tmb"));
   // The code-graph command, by default or by name, still reads the variable.
   expect(programStateDir(undefined, env, "linux")).toBe(machineState);
   expect(programStateDir(PROGRAM_NAME, env, "linux")).toBe(machineState);
-  expect(machinePlaces(env)).toEqual({ searchPath: embedderBin, stateDir: machineState, program: PROGRAM_NAME });
+  expect(machinePlaces(env)).toEqual({ searchPath: embedderBin, stateDir: machineState, program: PROGRAM_NAME, home: scratch });
   // Unset, the code-graph command's folder is its own under XDG_STATE_HOME too.
   expect(programStateDir(undefined, { HOME: scratch, XDG_STATE_HOME: xdg }, "linux")).toBe(path.join(xdg, PROGRAM_NAME));
 });
