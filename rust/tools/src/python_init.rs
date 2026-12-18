@@ -210,7 +210,8 @@ fn place_of(report: &dyn PythonTypes, class: ClassId) -> Option<Place> {
 struct Reader<'a> {
     report: &'a dyn PythonTypes,
     by_rel: HashMap<&'a str, usize>,
-    /// The classes of the repo that bind `__call__`.
+    /// The classes of the repo that bind `__call__`, or whose `__new__` or `__init__` may change
+    /// the classes they make, as a metaclass ([`changes_its_classes`]).
     calls: HashSet<Place>,
     /// Each class that names a metaclass other than `type`: the metaclass's name and its type.
     metaclasses: Vec<(Place, String, Option<String>)>,
@@ -274,7 +275,7 @@ impl Reader<'_> {
         };
         let place = (p.rel.clone(), name.start_position().row as u32 + 1);
         let bound = bindings_of(p, body);
-        if bound.contains_key(CALL) {
+        if bound.contains_key(CALL) || changes_its_classes(p, body, &bound) {
             self.calls.insert(place.clone());
         }
         if let Some(meta) = metaclass_of(p, class) {
@@ -608,6 +609,212 @@ fn metaclass_of<'t>(p: &Parsed, class: Node<'t>) -> Option<Node<'t>> {
         .child_by_field_name("value")
 }
 
+/// The methods of a namespace, the class body's dict a metaclass's `__new__` is given, that read
+/// it or delete from it: neither can add an override to the class it makes.
+const NAMESPACE_READS: [&str; 12] = [
+    "get", "keys", "values", "items", "copy", "pop", "popitem", "clear", "__contains__",
+    "__getitem__", "__len__", "__iter__",
+];
+
+/// Whether a class, used as a metaclass, may make a class other than its body says, or change it
+/// after: its `__new__` writes to the namespace (a subscript store, a method other than a read or a
+/// delete, the namespace passed to any call but `super().__new__` or `type.__new__`, or bound to
+/// another name), returns anything but that call's result (directly, or through one local bound
+/// once to it), or changes that result (`x.a = v`, `del x.a`, `setattr` or `delattr` on it); or its
+/// `__init__` changes the class it is given the same way. A `__new__` or `__init__` bound by
+/// anything but one def is not read, and may.
+fn changes_its_classes(
+    p: &Parsed,
+    body: Node<'_>,
+    bound: &HashMap<String, Vec<Binding>>,
+) -> bool {
+    [NEW, INIT].into_iter().any(|method| {
+        let Some(bindings) = bound.get(method) else {
+            return false;
+        };
+        let [Binding::Def(start)] = bindings[..] else {
+            return true;
+        };
+        let def = named(body)
+            .into_iter()
+            .filter_map(|n| definition(n).map(|(d, _)| d))
+            .find(|d| d.start_byte() == start);
+        let Some(def) = def else {
+            return true;
+        };
+        let (Some(parameters), Some(code)) = (
+            def.child_by_field_name("parameters"),
+            def.child_by_field_name("body"),
+        ) else {
+            return true;
+        };
+        let positional: Vec<&str> = named(parameters)
+            .into_iter()
+            .take_while(|x| {
+                !matches!(
+                    x.kind(),
+                    "list_splat_pattern" | "dictionary_splat_pattern" | "keyword_separator"
+                ) && !p.src(*x).starts_with('*')
+            })
+            .filter(|x| x.kind() != "positional_separator")
+            .filter_map(|x| parameter_name(p, x))
+            .collect();
+        if method == INIT {
+            return positional.first().is_none_or(|cls| changed(p, code, cls));
+        }
+        let (Some(mcs), Some(namespace)) = (positional.first(), positional.get(3)) else {
+            return true;
+        };
+        writes_namespace(p, code, mcs, namespace) || !returns_made_class(p, code, mcs)
+    })
+}
+
+/// The nodes of a def's body, past none of the defs, lambdas and classes in it when `nested` is
+/// false.
+fn nodes_of(body: Node<'_>, nested: bool) -> Vec<Node<'_>> {
+    let mut out = Vec::new();
+    let mut stack = vec![body];
+    while let Some(n) = stack.pop() {
+        out.push(n);
+        if nested
+            || n == body
+            || !matches!(n.kind(), "function_definition" | "lambda" | "class_definition")
+        {
+            stack.extend(named(n));
+        }
+    }
+    out
+}
+
+/// Whether a call is `super().__new__(mcs, ...)`, `super(C, mcs).__new__(mcs, ...)` or
+/// `type.__new__(mcs, ...)`.
+fn makes_class(p: &Parsed, call: Node<'_>, mcs: &str) -> bool {
+    let Some(function) = call
+        .child_by_field_name("function")
+        .filter(|f| f.kind() == "attribute")
+    else {
+        return false;
+    };
+    if function.child_by_field_name("attribute").map(|a| p.src(a)) != Some(NEW) {
+        return false;
+    }
+    let by = function.child_by_field_name("object");
+    let by_type_or_super = by.is_some_and(|o| match o.kind() {
+        "identifier" => p.src(o) == TYPE.1,
+        "call" => o.child_by_field_name("function").map(|f| p.src(f)) == Some("super"),
+        _ => false,
+    });
+    let first = call
+        .child_by_field_name("arguments")
+        .and_then(|a| named(a).into_iter().find(|x| x.kind() != "comment"));
+    by_type_or_super && first.is_some_and(|f| f.kind() == "identifier" && p.src(f) == mcs)
+}
+
+/// Whether the namespace, a `__new__`'s fourth parameter, may be written to in its body.
+fn writes_namespace(p: &Parsed, code: Node<'_>, mcs: &str, namespace: &str) -> bool {
+    nodes_of(code, true).into_iter().any(|n| {
+        if n.kind() != "identifier" || p.src(n) != namespace {
+            return false;
+        }
+        let Some(parent) = n.parent() else {
+            return true;
+        };
+        match parent.kind() {
+            "subscript" if parent.child_by_field_name("value") == Some(n) => {
+                written_to(parent) && !deleted(parent)
+            }
+            "attribute" if parent.child_by_field_name("object") == Some(n) => parent
+                .child_by_field_name("attribute")
+                .is_none_or(|a| !NAMESPACE_READS.contains(&p.src(a))),
+            "comparison_operator" => false,
+            "for_statement" | "for_in_clause" => parent.child_by_field_name("left") == Some(n),
+            "argument_list" => !parent
+                .parent()
+                .is_some_and(|call| call.kind() == "call" && makes_class(p, call, mcs)),
+            _ => true,
+        }
+    })
+}
+
+/// Whether a target is deleted, alone or in a list of targets.
+fn deleted(target: Node<'_>) -> bool {
+    let mut n = target;
+    while let Some(parent) = n.parent() {
+        match parent.kind() {
+            "expression_list" | "parenthesized_expression" | "tuple" | "list" => n = parent,
+            "delete_statement" => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether every `return` of a `__new__`'s own body returns the class `super().__new__` or
+/// `type.__new__` makes, directly or through one local bound once to it, and that class is not
+/// changed after.
+fn returns_made_class(p: &Parsed, code: Node<'_>, mcs: &str) -> bool {
+    let returns: Vec<Node> = nodes_of(code, false)
+        .into_iter()
+        .filter(|n| n.kind() == "return_statement")
+        .collect();
+    if returns.is_empty() {
+        return false;
+    }
+    let locals = bindings_of(p, code);
+    returns.into_iter().all(|r| {
+        let Some(value) = named(r).into_iter().find(|x| x.kind() != "comment") else {
+            return false;
+        };
+        if value.kind() == "call" {
+            return makes_class(p, value, mcs);
+        }
+        if value.kind() != "identifier" {
+            return false;
+        }
+        let name = p.src(value);
+        let Some([Binding::Value(start, end)]) =
+            locals.get(name).map(Vec::as_slice)
+        else {
+            return false;
+        };
+        let made = code
+            .descendant_for_byte_range(*start, *end)
+            .is_some_and(|v| v.kind() == "call" && makes_class(p, v, mcs));
+        made && !changed(p, code, name)
+    })
+}
+
+/// Whether a def's body changes the object a name holds: `name.a = v`, `del name.a`, or
+/// `setattr(name, ...)` and `delattr(name, ...)`, under any name before them.
+fn changed(p: &Parsed, code: Node<'_>, name: &str) -> bool {
+    nodes_of(code, true).into_iter().any(|n| {
+        if n.kind() != "identifier" || p.src(n) != name {
+            return false;
+        }
+        let Some(parent) = n.parent() else {
+            return false;
+        };
+        match parent.kind() {
+            "attribute" => parent.child_by_field_name("object") == Some(n) && written_to(parent),
+            "argument_list" => {
+                let first = named(parent).into_iter().find(|x| x.kind() != "comment");
+                let call = parent.parent().filter(|c| c.kind() == "call");
+                let called = call
+                    .and_then(|c| c.child_by_field_name("function"))
+                    .map(|f| match f.kind() {
+                        "attribute" => f.child_by_field_name("attribute").unwrap_or(f),
+                        _ => f,
+                    });
+                first == Some(n)
+                    && called.is_some_and(|f| {
+                        matches!(p.src(f), "setattr" | "delattr" | "__setattr__" | "__delattr__")
+                    })
+            }
+            _ => false,
+        }
+    })
+}
+
 fn is_init(p: &Parsed, attribute: Node<'_>) -> bool {
     attribute
         .child_by_field_name("attribute")
@@ -679,7 +886,7 @@ fn bound_around(p: &Parsed, at: Node<'_>, name: &str) -> Around {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::python_values::tests::Classes;
 
@@ -745,6 +952,59 @@ mod tests {
                 !db_runs_init(&format!("{above}{head}{DB}"), typed),
                 "{head}"
             );
+        }
+    }
+
+    /// A metaclass `Meta(type)` with the method given, written above `class Db(metaclass=Meta)`.
+    fn meta(method: &str) -> String {
+        format!("class Other:\n    pass\nclass Meta(type):\n{method}")
+    }
+
+    /// The metaclass methods that may change the class a construction makes, or after.
+    pub(crate) const CHANGING_METACLASS_METHODS: [&str; 12] = [
+        // The review's probes: an `__init__` put in the namespace, and another class returned.
+        "    def __new__(mcs, name, bases, ns):\n        ns['__init__'] = lambda self: None\n        return super().__new__(mcs, name, bases, ns)\n",
+        "    def __new__(mcs, name, bases, ns):\n        return Other\n",
+        "    def __new__(mcs, name, bases, ns):\n        ns.update(execute=None)\n        return super().__new__(mcs, name, bases, ns)\n",
+        "    def __new__(mcs, name, bases, ns):\n        ns.setdefault('__init__', None)\n        return type.__new__(mcs, name, bases, ns)\n",
+        "    def __new__(mcs, name, bases, ns):\n        fill(ns)\n        return super().__new__(mcs, name, bases, ns)\n",
+        "    def __new__(mcs, name, bases, ns):\n        cls = super().__new__(mcs, name, bases, ns)\n        cls.__init__ = None\n        return cls\n",
+        "    def __new__(mcs, name, bases, ns):\n        cls = super().__new__(mcs, name, bases, ns)\n        setattr(cls, 'execute', None)\n        return cls\n",
+        "    def __new__(mcs, name, bases, ns):\n        cls = super().__new__(mcs, name, bases, ns)\n        cls = Other\n        return cls\n",
+        "    def __new__(mcs, name, bases, ns):\n        super().__new__(mcs, name, bases, ns)\n",
+        "    def __init__(cls, name, bases, ns):\n        cls.__init__ = lambda self: None\n",
+        "    def __init__(cls, name, bases, ns):\n        setattr(cls, 'execute', None)\n",
+        "    __new__ = staticmethod(make)\n",
+    ];
+
+    /// The metaclass methods that keep what the class body says.
+    pub(crate) const PLAIN_METACLASS_METHODS: [&str; 4] = [
+        // marshmallow's `SchemaMeta`: deletes keys of the namespace.
+        "    def __new__(mcs, name, bases, attrs):\n        for k in [k for k in attrs if k.startswith('f')]:\n            del attrs[k]\n        attrs.pop('x', None)\n        meta = attrs.get('Meta')\n        return super().__new__(mcs, name, bases, attrs)\n",
+        "    def __new__(mcs, name, bases, ns, **kw):\n        klass = super().__new__(mcs, name, bases, ns, **kw)\n        register(klass)\n        return klass\n",
+        "    def __new__(mcs, name, bases, ns):\n        return type.__new__(mcs, name, bases, ns)\n",
+        "    def __init__(cls, name, bases, ns):\n        super().__init__(name, bases, ns)\n        register(cls.__name__)\n",
+    ];
+
+    #[test]
+    fn a_metaclass_that_changes_the_class_it_makes_drops_the_init() {
+        for method in CHANGING_METACLASS_METHODS {
+            let text = format!("{}class Db(metaclass=Meta):\n{DB}", meta(method));
+            assert!(!db_runs_init(&text, &[]), "{method}");
+            // The same in a base of the metaclass.
+            let text = format!(
+                "{}class Sub(Meta):\n    pass\nclass Db(metaclass=Sub):\n{DB}",
+                meta(method)
+            );
+            assert!(!db_runs_init(&text, &[]), "{method}");
+        }
+    }
+
+    #[test]
+    fn a_metaclass_that_only_reads_or_deletes_its_namespace_keeps_the_init() {
+        for method in PLAIN_METACLASS_METHODS {
+            let text = format!("{}class Db(metaclass=Meta):\n{DB}", meta(method));
+            assert!(db_runs_init(&text, &[]), "{method}");
         }
     }
 }

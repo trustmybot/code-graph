@@ -65,6 +65,8 @@ pub(crate) struct InferCache {
     sites: OnceCell<Sites>,
     /// Whether the repo has a write that may bind any attribute of any object.
     writes_anything: OnceCell<bool>,
+    /// Whether the repo assigns or deletes any `obj.__class__`.
+    writes_class: OnceCell<bool>,
     attributes: RefCell<HashMap<(ClassId, String), Option<Instance>>>,
     /// What the files prove of constructions (python_init.rs), read for the metaclass rule.
     constructions: OnceCell<Constructions>,
@@ -302,6 +304,10 @@ impl Values<'_> {
             .constructions
             .get_or_init(|| Constructions::read(&self.input.files, self.report));
         if constructions.metaclass_may_answer(self.report, class) {
+            return None;
+        }
+        // `db = Db(); db.__class__ = Other` gives the construction another class after it.
+        if *self.cache.writes_class.get_or_init(|| self.writes_class()) {
             return None;
         }
         for c in self.report.order_of(class) {
@@ -648,7 +654,7 @@ impl Values<'_> {
                 return true;
             }
         }
-        if nodes("__class__").any(|(_, _, n)| written(n).is_some()) {
+        if self.writes_class() {
             return true;
         }
         let mut dicts = nodes("__dict__")
@@ -660,6 +666,23 @@ impl Values<'_> {
                     .dict_object(dict)
                     .is_none_or(|o| self.self_body(file, o).is_none())
         })
+    }
+
+    /// Whether the repo assigns or deletes any `obj.__class__`.
+    fn writes_class(&self) -> bool {
+        let sites = self.cache.sites.get_or_init(|| self.sites());
+        let at = |key: &str| sites.get(key).map(Vec::as_slice).unwrap_or_default();
+        let nodes = |key: &'static str| {
+            at(key).iter().filter_map(move |&(file, start, end)| {
+                let p = self.p(file)?;
+                Some((p, site_node(p, start, end)?))
+            })
+        };
+        nodes("__class__").any(|(_, n)| written(n).is_some())
+            || nodes(SETATTR).any(|(p, call)| {
+                setattr_parts(p, call)
+                    .is_some_and(|(_, name)| literal(p, name) == Some("__class__"))
+            })
     }
 
     /// The class body whose method a node is the first parameter of, or `super()` in: its file
@@ -1197,5 +1220,40 @@ mod tests {
             .replace("Db()\n    def run", "db\n    def run");
         let classes = Classes::new(&text, &[]).names_untyped();
         assert_eq!(held_with(&text, "execute()\n", &classes, ON), [2]);
+    }
+
+    #[test]
+    fn a_construction_whose_metaclass_changes_the_class_it_makes_gives_no_class() {
+        use crate::python_init::tests::{CHANGING_METACLASS_METHODS, PLAIN_METACLASS_METHODS};
+        let text = |method: &str| {
+            format!(
+                "class Other:\n    def execute(self):\n        pass\nclass Meta(type):\n{method}class Db(metaclass=Meta):\n    def execute(self):\n        pass\ndef get():\n    return Db()\ndef run():\n    get().execute()\n"
+            )
+        };
+        for method in CHANGING_METACLASS_METHODS {
+            assert!(both(&text(method), "execute()\n", &[]).0.is_empty(), "{method}");
+        }
+        for method in PLAIN_METACLASS_METHODS {
+            let text = text(method);
+            let line = text[..text.rfind("def execute").unwrap()]
+                .matches('\n')
+                .count()
+                + 1;
+            assert_eq!(both(&text, "execute()\n", &[]).0, [line], "{method}");
+        }
+    }
+
+    #[test]
+    fn a_local_whose_class_is_written_gives_no_class() {
+        let other = "class Other:\n    def execute(self):\n        pass\n";
+        for write in [
+            "    db.__class__ = Other\n",
+            "    setattr(db, '__class__', Other)\n",
+        ] {
+            let text = format!("{DB}{other}def run():\n    db = Db()\n{write}    db.execute()\n");
+            assert!(both(&text, "execute()\n", &[]).0.is_empty(), "{write}");
+        }
+        let text = format!("{DB}{other}def run():\n    db = Db()\n    db.execute()\n");
+        assert_eq!(both(&text, "execute()\n", &[]).0, [2]);
     }
 }
