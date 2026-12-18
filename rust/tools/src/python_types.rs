@@ -289,7 +289,10 @@ mod tests {
             Ok(on(&["values", "construction"]))
         );
         assert_eq!(
-            PythonModules::named(Some("construction,values,fixtures,rebound,aliases"), Pyrefly),
+            PythonModules::named(
+                Some("construction,values,fixtures,rebound,aliases"),
+                Pyrefly
+            ),
             Ok(PythonModules::all_of(Pyrefly))
         );
     }
@@ -308,7 +311,10 @@ mod tests {
     #[test]
     fn a_module_of_the_other_tool_is_refused() {
         let err = PythonModules::named(Some("asserts"), Pyrefly).unwrap_err();
-        assert!(err.contains("'asserts' is a module of the other Python tool"), "{err}");
+        assert!(
+            err.contains("'asserts' is a module of the other Python tool"),
+            "{err}"
+        );
         let err = PythonModules::named(Some("fixtures,rebound"), Ty).unwrap_err();
         assert!(err.contains("not of Ty"), "{err}");
     }

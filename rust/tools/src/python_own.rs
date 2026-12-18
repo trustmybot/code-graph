@@ -143,9 +143,7 @@ fn returned_parameter<'p>(p: &'p Parsed, statement: Node<'_>) -> Option<(usize, 
         return None;
     }
     let body = def.child_by_field_name("body")?;
-    let last = named(body)
-        .into_iter()
-        .rfind(|n| n.kind() != "comment")?;
+    let last = named(body).into_iter().rfind(|n| n.kind() != "comment")?;
     let name_of = |r: Node<'_>| {
         named(r)
             .into_iter()
@@ -257,8 +255,11 @@ pub fn rebound_overlay(files: &[(String, String)]) -> Option<Overlay> {
                 let returned = returned_parameter(&p, *s)?;
                 let (def, _) = definition(*s)?;
                 let name = p.src(def.child_by_field_name("name")?);
-                matches!(bindings.get(name).map(Vec::as_slice), Some([Binding::Def(_)]))
-                    .then_some((name, returned))
+                matches!(
+                    bindings.get(name).map(Vec::as_slice),
+                    Some([Binding::Def(_)])
+                )
+                .then_some((name, returned))
             })
             .collect();
         if pass.is_empty() {
@@ -275,14 +276,17 @@ pub fn rebound_overlay(files: &[(String, String)]) -> Option<Overlay> {
             .collect();
         let mut rebinding: HashMap<&str, Vec<Node<'_>>> = HashMap::new();
         for s in &statements {
-            let Some(a) = named(*s).into_iter().next().filter(|a| {
-                s.kind() == "expression_statement" && a.kind() == "assignment"
-            }) else {
+            let Some(a) = named(*s)
+                .into_iter()
+                .next()
+                .filter(|a| s.kind() == "expression_statement" && a.kind() == "assignment")
+            else {
                 continue;
             };
-            let (Some(left), Some(right)) =
-                (a.child_by_field_name("left"), a.child_by_field_name("right"))
-            else {
+            let (Some(left), Some(right)) = (
+                a.child_by_field_name("left"),
+                a.child_by_field_name("right"),
+            ) else {
                 continue;
             };
             let name = p.src(left);
@@ -416,9 +420,10 @@ fn binds_only_the_submodule(p: &Parsed, package: &str, name: &str) -> bool {
             Binding::Import(Import::Name { module, name: n }) => {
                 n == name && (module == package || module.ends_with(&format!(".{package}")))
             }
-            Binding::Import(Import::Module { module, alias: false }) => {
-                *module == format!("{package}.{name}")
-            }
+            Binding::Import(Import::Module {
+                module,
+                alias: false,
+            }) => *module == format!("{package}.{name}"),
             _ => false,
         })
     })
@@ -534,7 +539,9 @@ mod tests {
     }
 
     fn pos_of(text: &str, needle: &str) -> u32 {
-        text[..text.find(needle).expect("needle")].encode_utf16().count() as u32
+        text[..text.find(needle).expect("needle")]
+            .encode_utf16()
+            .count() as u32
     }
 
     /// attrs' form: Python binds `Attribute` to the class again, as `_add_hash` returns its `cls`
@@ -551,10 +558,19 @@ mod tests {
         // Every position the tool is asked at is the original's.
         assert_eq!(text.encode_utf16().count(), ATTRS.encode_utf16().count());
         assert_eq!(text.lines().count(), ATTRS.lines().count());
-        assert_eq!(pos_of(text, "x = Attribute("), pos_of(ATTRS, "x = Attribute("));
+        assert_eq!(
+            pos_of(text, "x = Attribute("),
+            pos_of(ATTRS, "x = Attribute(")
+        );
         // The construction after it is asked again; the calls the overlay removed are not.
-        assert!(o.asked.asks(&call("m.py", pos_of(ATTRS, "Attribute(\"a\")"))));
-        assert!(!o.asked.asks(&call("m.py", pos_of(ATTRS, "_add_repr(Attribute"))));
+        assert!(
+            o.asked
+                .asks(&call("m.py", pos_of(ATTRS, "Attribute(\"a\")")))
+        );
+        assert!(
+            !o.asked
+                .asks(&call("m.py", pos_of(ATTRS, "_add_repr(Attribute")))
+        );
     }
 
     #[test]
@@ -572,10 +588,14 @@ mod tests {
             "def wrap(cls):\n    yield 1\n    return cls\n",
         ] {
             let text = format!("{def}\nclass C:\n    pass\n\nC = wrap(C)\n");
-            assert!(rebound_overlay(&repo(&[("m.py", &text)])).is_none(), "{def}");
+            assert!(
+                rebound_overlay(&repo(&[("m.py", &text)])).is_none(),
+                "{def}"
+            );
         }
         // The class given for another parameter, or a name bound by anything else again.
-        let other = "def wrap(cls, other):\n    return cls\n\nclass C:\n    pass\n\nC = wrap(1, C)\n";
+        let other =
+            "def wrap(cls, other):\n    return cls\n\nclass C:\n    pass\n\nC = wrap(1, C)\n";
         assert!(rebound_overlay(&repo(&[("m.py", other)])).is_none());
         let twice = "def wrap(cls):\n    return cls\n\nclass C:\n    pass\n\nC = wrap(C)\nC = 3\n";
         assert!(rebound_overlay(&repo(&[("m.py", twice)])).is_none());
@@ -594,14 +614,20 @@ mod tests {
         let o = assert_overlay(&files).expect("an overlay");
         let text = &o.files[0].1;
         assert!(text.contains("    0 or   not session.modified\n"), "{text}");
-        assert!(text.contains("    0 or   session.modified, \"set\"\n"), "{text}");
+        assert!(
+            text.contains("    0 or   session.modified, \"set\"\n"),
+            "{text}"
+        );
         // An assert of anything else narrows as it did.
         assert!(text.contains("    assert len(session) == 0\n"), "{text}");
         assert_eq!(text.len(), SESSION.len());
         let p = Parsed::new(&mut parser(), "t.py", text).expect("parsed");
         assert!(!p.tree.root_node().has_error(), "{text}");
         // The calls after a rewritten assert, in its def, are asked again; no other call is.
-        assert!(o.asked.asks(&call("t.py", pos_of(SESSION, "session.clear()"))));
+        assert!(
+            o.asked
+                .asks(&call("t.py", pos_of(SESSION, "session.clear()")))
+        );
         assert!(!o.asked.asks(&call("t.py", pos_of(SESSION, "Session()"))));
         let in_other = SESSION.rfind("session.clear()").unwrap();
         assert!(!o.asked.asks(&call("t.py", in_other as u32)));
@@ -625,7 +651,10 @@ mod tests {
             text,
             &format!("{test}import requests.auth\nimport requests.cookies\n")
         );
-        assert!(o.asked.asks(&call("tests/test_a.py", pos_of(test, "HTTPDigestAuth"))));
+        assert!(
+            o.asked
+                .asks(&call("tests/test_a.py", pos_of(test, "HTTPDigestAuth")))
+        );
         assert!(!o.asked.asks(&call("src/requests/auth.py", 0)));
     }
 
@@ -643,13 +672,19 @@ mod tests {
         let files = repo(&[
             ("requests/__init__.py", rebinding),
             ("requests/auth.py", "class HTTPDigestAuth:\n    pass\n"),
-            ("t.py", "import requests\n\nrequests.auth.HTTPDigestAuth()\n"),
+            (
+                "t.py",
+                "import requests\n\nrequests.auth.HTTPDigestAuth()\n",
+            ),
         ]);
         assert!(submodule_overlay(&files).is_none());
         // No file of the repo is that module.
         let files = repo(&[
             ("requests/__init__.py", INIT),
-            ("t.py", "import requests\n\nrequests.adapters.HTTPAdapter()\n"),
+            (
+                "t.py",
+                "import requests\n\nrequests.adapters.HTTPAdapter()\n",
+            ),
         ]);
         assert!(submodule_overlay(&files).is_none());
     }

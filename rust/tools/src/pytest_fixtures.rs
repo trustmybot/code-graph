@@ -1964,7 +1964,10 @@ impl<'a> Fixtures<'a> {
             (value.kind() == "as_pattern"
                 && target.kind() == "identifier"
                 && p.src(target) == name
-                && !n.parent()?.parent().is_some_and(|w| p.src(w).starts_with("async")))
+                && !n
+                    .parent()?
+                    .parent()
+                    .is_some_and(|w| p.src(w).starts_with("async")))
             .then(|| named(value).into_iter().next())
             .flatten()
             .filter(|c| c.kind() == "call")
@@ -2741,7 +2744,10 @@ mod tests {
         assert_eq!(one(&on, "tests/test_a.py", "two").1, None);
         assert_eq!(one(&on, "tests/test_a.py", "plain").1, None);
         // The module off: the name has no class from the syntax.
-        assert_eq!(one(&found_with(&files, false), "tests/test_a.py", "ds").1, None);
+        assert_eq!(
+            one(&found_with(&files, false), "tests/test_a.py", "ds").1,
+            None
+        );
     }
 
     #[test]
