@@ -7,10 +7,12 @@
 //! A tool that cannot answer a question answers None, or an empty list: the module then gives no
 //! edge, never a guess.
 use std::borrow::Cow;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use crate::contract::{LanguageTool, ToolAnswer, ToolCall, ToolNode};
-use crate::copy::{TOOL_PATHS_FILE, program_name, tool_paths, user_copy};
+use crate::copy::{TOOL_PATHS_FILE, installer_places, program_name, tool_paths, user_copy};
 use crate::kit::{CopyPlaces, PATH_DELIMITER, PROGRAM_NAME, cwd, join, machine_places, on_path};
 use crate::python_init::Constructions;
 
@@ -108,6 +110,7 @@ pub fn python_tool_named(chosen: Option<&str>) -> &'static dyn LanguageTool {
 
 /// Python's tool and why it was chosen, for the layer's note: such as "ty: the user's own, and the
 /// repo configures ty (ty.toml)".
+#[derive(Clone)]
 pub struct PythonChoice {
     pub tool: &'static dyn LanguageTool,
     pub why: String,
@@ -174,10 +177,7 @@ fn astral_sign(places: &CopyPlaces, repo: Option<&Path>) -> Option<String> {
         .split(PATH_DELIMITER)
         .map(str::to_string)
         .collect();
-    if let Some(home) = &places.home {
-        folders.push(join(&[home, ".local", "bin"]));
-        folders.push(join(&[home, ".cargo", "bin"]));
-    }
+    folders.extend(installer_places(places));
     for program in ["uv", "ruff"] {
         if let Some(found) = on_path(program, &folders) {
             return Some(format!("{program} is found at {found}"));
@@ -292,16 +292,67 @@ pub fn choose_python_tool(
     }
 }
 
-/// Python's tool for a repo, as [`PYTHON_TOOL_ENV`] and the machine's places choose it now.
-pub fn python_tool_in(places: &CopyPlaces, repo: Option<&Path>) -> PythonChoice {
-    choose_python_tool(std::env::var(PYTHON_TOOL_ENV).ok().as_deref(), places, repo)
+/// The files that mark a Python project's top when no `.git` is found above a folder.
+const PYTHON_TOP_FILES: [&str; 3] = ["pyproject.toml", "pyrefly.toml", "ty.toml"];
+
+/// The repo's top for a folder in it: the nearest folder at or above `from` holding `.git`, else
+/// the nearest holding `pyproject.toml`, `pyrefly.toml` or `ty.toml`; None when no folder above
+/// holds any. A relative `from` is read from the working folder.
+pub fn repo_top(from: &Path) -> Option<PathBuf> {
+    let from = if from.is_absolute() {
+        from.to_path_buf()
+    } else {
+        Path::new(&cwd()).join(from)
+    };
+    let mut configured: Option<&Path> = None;
+    for folder in from.ancestors() {
+        if folder.join(".git").exists() {
+            return Some(folder.to_path_buf());
+        }
+        if configured.is_none() && PYTHON_TOP_FILES.iter().any(|f| folder.join(f).is_file()) {
+            configured = Some(folder);
+        }
+    }
+    configured.map(Path::to_path_buf)
 }
 
-/// Python's tool, as it is chosen now for the machine's places and the working folder's repo.
+/// What one choice depends on: the setting, the places, and the repo's top.
+type ChoiceKey = (Option<String>, String, Option<PathBuf>);
+
+/// The choices made in this process, so the version commands and the uv and ruff search run once
+/// per repo and places, however often Python's tool is asked for.
+static CHOICES: LazyLock<Mutex<HashMap<ChoiceKey, PythonChoice>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Python's tool for a repo, as [`PYTHON_TOOL_ENV`] and the machine's places choose it, once per
+/// process for each setting, places and repo. `repo` is any folder in the repo, None the working
+/// folder; its top ([`repo_top`]) is the repo read, or the folder given when none is found above.
+pub fn python_tool_in(places: &CopyPlaces, repo: Option<&Path>) -> PythonChoice {
+    let setting = std::env::var(PYTHON_TOOL_ENV).ok();
+    let top = match repo {
+        Some(repo) => repo_top(repo).or_else(|| Some(repo.to_path_buf())),
+        None => repo_top(Path::new(".")),
+    };
+    let key: ChoiceKey = (
+        setting.clone(),
+        serde_json::to_string(places).unwrap_or_default(),
+        top.clone(),
+    );
+    if let Some(choice) = CHOICES.lock().ok().and_then(|c| c.get(&key).cloned()) {
+        return choice;
+    }
+    let choice = choose_python_tool(setting.as_deref(), places, top.as_deref());
+    if let Ok(mut choices) = CHOICES.lock() {
+        choices.insert(key, choice.clone());
+    }
+    choice
+}
+
+/// Python's tool, as it is chosen for the machine's places and the working folder's repo.
 pub fn python_tool() -> &'static dyn LanguageTool {
     let env: std::collections::HashMap<String, String> = std::env::vars().collect();
     let places = machine_places(&env, PROGRAM_NAME);
-    python_tool_in(&places, Some(Path::new(&cwd()))).tool
+    python_tool_in(&places, None).tool
 }
 
 /// The environment variable that chooses Python's modules: a comma list of module names, or
@@ -846,5 +897,96 @@ mod choice_tests {
                 "Pyrefly: code-graph's copy; no Pyrefly, ty, uv or ruff found"
             )
         );
+    }
+
+    #[test]
+    fn the_users_own_copies_are_found_where_their_installers_put_them() {
+        let m = Machine::new();
+        m.program("home/.local/bin", "pyrefly", "pyrefly 1.5.3");
+        assert_eq!(
+            chosen(&m.choose()),
+            ("Pyrefly", "Pyrefly: the user's own; no ty found")
+        );
+        let m = Machine::new();
+        m.program("home/.cargo/bin", "ty", "ty 1.5.0");
+        assert_eq!(
+            chosen(&m.choose()),
+            ("ty", "ty: the user's own; no Pyrefly found")
+        );
+        // Without a home, only PATH is searched.
+        let m = Machine::new();
+        m.program("home/.local/bin", "ty", "ty 1.5.0");
+        let places = CopyPlaces {
+            home: None,
+            ..m.places()
+        };
+        let choice = choose_python_tool(None, &places, Some(&m.at("repo")));
+        assert_eq!(choice.tool.name(), "Pyrefly");
+    }
+
+    #[test]
+    fn the_repo_top_is_found_from_a_subfolder() {
+        let m = Machine::new();
+        let sub = m.at("repo").join("pkg").join("inner");
+        std::fs::create_dir_all(&sub).unwrap();
+        // With no `.git`, the nearest folder with a Python config file is the top.
+        m.repo_file("pyproject.toml", "[tool.ty]\n");
+        assert_eq!(repo_top(&sub), Some(m.at("repo")));
+        // A `.git` above wins over a config file below it.
+        std::fs::create_dir_all(m.at("repo").join(".git")).unwrap();
+        std::fs::write(m.at("repo").join("pkg").join("ty.toml"), "").unwrap();
+        assert_eq!(repo_top(&sub), Some(m.at("repo")));
+        assert_eq!(repo_top(&m.at("repo")), Some(m.at("repo")));
+    }
+
+    #[test]
+    fn run_from_a_subfolder_the_choice_reads_the_tops_config() {
+        for (file, text, tool) in [
+            ("pyrefly.toml", "", "Pyrefly"),
+            ("ty.toml", "", "ty"),
+            ("pyproject.toml", "[tool.ty]\n", "ty"),
+            ("pyproject.toml", "[tool.pyrefly]\n", "Pyrefly"),
+        ] {
+            let m = Machine::new();
+            m.program("bin", "pyrefly", "pyrefly 1.5.3");
+            m.program("bin", "ty", "ty 1.5.0");
+            std::fs::create_dir_all(m.at("repo").join(".git")).unwrap();
+            m.repo_file(file, text);
+            let sub = m.at("repo").join("src").join("pkg");
+            std::fs::create_dir_all(&sub).unwrap();
+            let choice = python_tool_in(&m.places(), Some(&sub));
+            assert_eq!(choice.tool.name(), tool, "{file}: {}", choice.why);
+            assert!(choice.why.contains("and the repo configures"), "{}", choice.why);
+        }
+    }
+
+    #[test]
+    fn the_choice_runs_once_per_process_for_a_repo_and_places() {
+        use std::os::unix::fs::PermissionsExt;
+        let m = Machine::new();
+        let runs = m.at("runs");
+        for program in ["pyrefly", "ty", "uv"] {
+            let file = m.at("bin").join(program);
+            std::fs::write(
+                &file,
+                format!(
+                    "#!/bin/sh\necho {program} >> '{}'\necho '{program} 0.0.1'\n",
+                    runs.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let first = python_tool_in(&m.places(), Some(&m.at("repo")));
+        let ran = std::fs::read_to_string(&runs).unwrap();
+        for _ in 0..3 {
+            let again = python_tool_in(&m.places(), Some(&m.at("repo")));
+            assert_eq!(
+                (again.tool.name(), again.why.as_str()),
+                chosen(&first)
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&runs).unwrap(), ran);
+        assert!(ran.contains("pyrefly") && ran.contains("ty"), "{ran}");
     }
 }

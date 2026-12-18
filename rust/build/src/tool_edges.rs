@@ -43,11 +43,25 @@ const MAX_ERROR_CHARS: usize = 200;
 const FILE: &str = "file";
 const FIELD: &str = "field";
 
-/// The tool that answers for a language's calls in the Rust build, as `toolOf` in src/build.ts; a
-/// settings format holds no code.
+/// The tool that answers for a language's calls in the Rust build, as `toolOf` in src/build.ts, for
+/// the machine's places and the working folder's repo; a settings format holds no code.
 pub fn tool_of(language: &str) -> Option<&'static dyn LanguageTool> {
     match language {
         "python" => Some(python_tool()),
+        _ => tool_in(language, &CopyPlaces::default(), None),
+    }
+}
+
+/// The tool that answers for a language's calls, as the build chooses it for these places and the
+/// repo at or above `repo` (the working folder's when None): Python's is the one
+/// [`python_tool_in`] chooses for them, so a report or an install names the tool the build runs.
+pub fn tool_in(
+    language: &str,
+    places: &CopyPlaces,
+    repo: Option<&Path>,
+) -> Option<&'static dyn LanguageTool> {
+    match language {
+        "python" => Some(python_tool_in(places, repo).tool),
         "go" => Some(&*GO_TYPE_CHECKER),
         "java" => Some(&*JAVAC_TOOL),
         "c" | "cpp" => Some(&*CLANGD_TOOL),

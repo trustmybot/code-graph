@@ -2121,7 +2121,7 @@ pub static TY_TOOL: LazyLock<TyTool> = LazyLock::new(|| TyTool {
         report: Box::new(|output| output.stdout.trim().to_string()),
         lowest: format!("ty {LOWEST_TY}"),
         supported: Box::new(supported_ty),
-        user_places: None,
+        user_places: Some(Box::new(crate::copy::installer_places)),
         program_installs: true,
         release: Some(ty_pin()),
     }),

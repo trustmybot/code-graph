@@ -182,6 +182,16 @@ fn report_of(tool: &ProgramCopy, file: &str) -> Result<String, String> {
     }))
 }
 
+/// Where uv's, pipx's and Cargo's installers put the user's programs: `~/.local/bin` and
+/// `~/.cargo/bin` of the places' home; none without a home.
+pub fn installer_places(places: &CopyPlaces) -> Vec<String> {
+    places
+        .home
+        .iter()
+        .flat_map(|home| [join(&[home, ".local", "bin"]), join(&[home, ".cargo", "bin"])])
+        .collect()
+}
+
 /// The folders the user's own copy of a program is looked for in: PATH, then where the language's
 /// installer puts it.
 fn user_folders(spawned: &ProgramCopy, places: &CopyPlaces) -> Vec<String> {
@@ -194,7 +204,7 @@ fn user_folders(spawned: &ProgramCopy, places: &CopyPlaces) -> Vec<String> {
         spawned
             .user_places
             .as_ref()
-            .map(|places| places())
+            .map(|user_places| user_places(places))
             .unwrap_or_default(),
     );
     folders
@@ -249,7 +259,7 @@ pub fn find_copy(tool: &ToolCopy, places: &CopyPlaces) -> CopySearch {
         spawned
             .user_places
             .as_ref()
-            .map(|places| places())
+            .map(|user_places| user_places(places))
             .unwrap_or_default()
     };
     let mut older: Option<String> = None;

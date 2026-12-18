@@ -155,7 +155,8 @@ fn copy_of(text: &str) -> Result<CopyOf> {
                 })
             }),
             user_places: user_places.map(|places| {
-                Box::new(move || places.clone()) as Box<dyn Fn() -> Vec<String> + Send + Sync>
+                Box::new(move |_: &CopyPlaces| places.clone())
+                    as Box<dyn Fn(&CopyPlaces) -> Vec<String> + Send + Sync>
             }),
             program_installs,
             release,
@@ -175,11 +176,11 @@ fn copy_of(text: &str) -> Result<CopyOf> {
 }
 
 /// The tools the Rust half has, by language: javac for Java, Go's type checker for Go, clangd for C
-/// and C++, rust-analyzer for Rust, Pyrefly or ty for Python (as `choose_python_tool` chooses for
-/// the places, with no repo read) and the TypeScript compiler for TypeScript,
+/// and C++, rust-analyzer for Rust, Pyrefly or ty for Python (as the build chooses it for the places
+/// and the repo at or above `repo`, the working folder's when None) and the TypeScript compiler for TypeScript,
 /// TSX and JavaScript; a settings format waits on no tool; every other language has none here yet
 /// (its adapter is a later task).
-fn ported_tool_of(language: &str, places: &CopyPlaces) -> ToolOf {
+fn ported_tool_of(language: &str, places: &CopyPlaces, repo: Option<&str>) -> ToolOf {
     if language == "java" {
         ToolOf::Tool(&*JAVAC_TOOL)
     } else if language == "go" {
@@ -189,7 +190,10 @@ fn ported_tool_of(language: &str, places: &CopyPlaces) -> ToolOf {
     } else if language == "rust" {
         ToolOf::Tool(&*RUST_ANALYZER_TOOL)
     } else if language == "python" {
-        ToolOf::Tool(code_graph_tools::python_types::python_tool_in(places, None).tool)
+        ToolOf::Tool(
+            code_graph_tools::python_types::python_tool_in(places, repo.map(std::path::Path::new))
+                .tool,
+        )
     } else if matches!(language, "typescript" | "tsx" | "javascript") {
         ToolOf::Tool(&*TYPESCRIPT_COMPILER)
     } else if FORMATS.contains(&language) {
@@ -245,12 +249,13 @@ struct Missing {
     notes: Vec<String>,
 }
 
-/// The tools the languages given miss, as `missingTools` answers, each offer without its copy:
-/// JSON text of `{ offers: [{ tool, languages, why }], notes }`.
+/// The tools the languages given miss, as `missingTools` answers for the repo at or above `repo`
+/// (the working folder's when absent), each offer without its copy: JSON text of
+/// `{ offers: [{ tool, languages, why }], notes }`; `toolNamed` describes an offer's tool.
 #[napi(js_name = "toolsMissing")]
-pub fn tools_missing(languages: Vec<String>, places: String) -> Result<String> {
+pub fn tools_missing(languages: Vec<String>, places: String, repo: Option<String>) -> Result<String> {
     let places: CopyPlaces = parse("places", &places)?;
-    let tool_of = |language: &str| match ported_tool_of(language, &places) {
+    let tool_of = |language: &str| match ported_tool_of(language, &places, repo.as_deref()) {
         ToolOf::Tool(tool) => Some(tool),
         _ => None,
     };
@@ -258,13 +263,14 @@ pub fn tools_missing(languages: Vec<String>, places: String) -> Result<String> {
     Ok(to_json(&Missing { offers, notes }))
 }
 
-/// Each language's tool and the copy found for it now, as `toolRows` answers: JSON text.
+/// Each language's tool and the copy found for it now, as `toolRows` answers for the repo at or
+/// above `repo` (the working folder's when absent): JSON text.
 #[napi(js_name = "toolsRows")]
-pub fn tools_rows(languages: Vec<String>, places: String) -> Result<String> {
+pub fn tools_rows(languages: Vec<String>, places: String, repo: Option<String>) -> Result<String> {
     let places: CopyPlaces = parse("places", &places)?;
     Ok(to_json(&tools::tool_rows(
         &languages,
-        &|language: &str| ported_tool_of(language, &places),
+        &|language: &str| ported_tool_of(language, &places, repo.as_deref()),
         &places,
     )))
 }
@@ -873,13 +879,48 @@ mod tests {
     }
 }
 
-/// The tool of a language as the build uses it, `languageNamed(name).tool` without its functions:
-/// JSON text of `{ name, copy }`, the copy's facts a caller reads (`program`, `what`,
-/// `versionArgs`, `lowest` and `programInstalls` of a program; `library`, `what` and `holds` of a
-/// library) and `tool`, the name `toolsInstallNamed` takes; null for a language with no tool.
+/// The tool of a language as the build uses it for the places given (JSON text of `CopyPlaces`, the
+/// machine's when absent) and the repo at or above `repo` (the working folder's when absent),
+/// `languageNamed(name).tool` without its functions: JSON text of `{ name, copy }`, the copy's
+/// facts a caller reads (`program`, `what`, `versionArgs`, `lowest` and `programInstalls` of a
+/// program; `library`, `what` and `holds` of a library) and `tool`, the name `toolsInstallNamed`
+/// takes; null for a language with no tool.
 #[napi(js_name = "languageTool")]
-pub fn language_tool(language: String) -> Option<String> {
-    let tool = code_graph_build::tool_edges::tool_of(&language)?;
+pub fn language_tool(
+    language: String,
+    places: Option<String>,
+    repo: Option<String>,
+) -> Result<Option<String>> {
+    let places = match places {
+        Some(places) => parse("places", &places)?,
+        None => tools::machine_places(&std::env::vars().collect(), tools::PROGRAM_NAME),
+    };
+    let repo = repo.as_deref().map(std::path::Path::new);
+    Ok(code_graph_build::tool_edges::tool_in(&language, &places, repo).map(described_tool))
+}
+
+/// The tool named `tool` (a name `languageTool` or `toolsMissing` gives), described as
+/// `languageTool` describes it; null for a name no tool has. An offer's install is the tool the
+/// offer names.
+#[napi(js_name = "toolNamed")]
+pub fn tool_named(tool: String) -> Option<String> {
+    let tools: [&'static dyn LanguageTool; 7] = [
+        &*JAVAC_TOOL,
+        &*GO_TYPE_CHECKER,
+        &*CLANGD_TOOL,
+        &*RUST_ANALYZER_TOOL,
+        &*PYREFLY_TOOL,
+        &*TY_TOOL,
+        &*TYPESCRIPT_COMPILER,
+    ];
+    tools
+        .into_iter()
+        .find(|known| known.name() == tool)
+        .map(described_tool)
+}
+
+/// A tool as `languageTool` describes it: JSON text of `{ name, copy }`.
+fn described_tool(tool: &dyn LanguageTool) -> String {
     let copy = match tool.copy() {
         ToolCopy::Program(program) => serde_json::json!({
             "tool": tool.name(),
@@ -896,9 +937,7 @@ pub fn language_tool(language: String) -> Option<String> {
             "holds": library.holds,
         }),
     };
-    Some(to_json(
-        &serde_json::json!({ "name": tool.name(), "copy": copy }),
-    ))
+    to_json(&serde_json::json!({ "name": tool.name(), "copy": copy }))
 }
 
 /// Downloads an address for an install, as the `code-graph tools install` command does.

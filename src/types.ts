@@ -1590,9 +1590,11 @@ export type Offer = {
 /**
  * The tools the languages given miss: each tool code-graph installs that the find order finds no copy of,
  * once for all the languages that share it; and, for a language whose own command is missing, a
- * note, as code-graph installs no language. It downloads and installs nothing.
+ * note, as code-graph installs no language. It downloads and installs nothing. Python's tool is the one
+ * the build chooses for the repo at or above `repo` (the working folder's when not given), and each
+ * offer's copy is the tool the offer names.
  */
-export declare function missingTools(languages: readonly string[], places: CopyPlaces): {
+export declare function missingTools(languages: readonly string[], places: CopyPlaces, repo?: string): {
   offers: Offer[];
   notes: string[];
 };
@@ -1622,7 +1624,7 @@ export type ToolRow = {
 };
 /** The languages of the repo's indexed base branch, by name; none when it is not indexed yet. */
 export declare function baseLanguages(db: Database): string[];
-/** Each language's tool and the copy found for it now, in the order of the languages given. A settings format, whose files hold keys and no code, waits on no tool and has no row. */
-export declare function toolRows(languages: readonly string[], places?: CopyPlaces): ToolRow[];
+/** Each language's tool and the copy found for it now, in the order of the languages given, Python's as the build chooses it for the repo at or above `repo` (the working folder's when not given). A settings format, whose files hold keys and no code, waits on no tool and has no row. */
+export declare function toolRows(languages: readonly string[], places?: CopyPlaces, repo?: string): ToolRow[];
 /** One row as a line of `<program> tools`. */
 export declare function toolLine(row: ToolRow): string;

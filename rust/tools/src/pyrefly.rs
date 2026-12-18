@@ -1596,7 +1596,7 @@ pub static PYREFLY_TOOL: LazyLock<PyreflyTool> = LazyLock::new(|| PyreflyTool {
         report: Box::new(|output| output.stdout.trim().to_string()),
         lowest: format!("Pyrefly {LOWEST_PYREFLY}"),
         supported: Box::new(supported_pyrefly),
-        user_places: None,
+        user_places: Some(Box::new(crate::copy::installer_places)),
         program_installs: true,
         release: Some(pyrefly_pin()),
     }),

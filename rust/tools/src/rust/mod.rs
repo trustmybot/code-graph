@@ -841,7 +841,7 @@ pub static RUST_ANALYZER_TOOL: LazyLock<RustAnalyzerTool> = LazyLock::new(|| Rus
             "rust-analyzer of Rust {LOWEST_TOOLCHAIN}, or a release of rust-analyzer's own from {LOWEST_COMMIT_DAY}"
         ),
         supported: Box::new(supported_rust_analyzer),
-        user_places: Some(Box::new(|| {
+        user_places: Some(Box::new(|_places| {
             vec![join(&[&cargo_home(&process_env()), "bin"])]
         })),
         program_installs: true,
