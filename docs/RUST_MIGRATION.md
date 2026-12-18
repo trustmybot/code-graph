@@ -255,7 +255,7 @@ The gates in `tests/unit/native/python-tools.test.ts` and `tests/unit/native/bui
 
 A type is written as Pyrefly writes it: `module.Class[args]`, `type[...]`, `Module[name]`, and `Unknown` or `Any`. A tool that cannot answer a question answers None or an empty list, and the module then adds no edge. The refactor changes no answer. Pyrefly + the modules scores the same on each repo before and after it: 82.69% recall (33,801 of 40,877) and 98.05% must precision (39,920 of 40,714). The per-repo counts are identical.
 
-**Python on ty** (`rust/tools/src/ty.rs`). ty is chosen by `CODE_GRAPH_PYTHON_TOOL=ty`, as no setting chooses between two tools for one language. Pyrefly stays the default.
+**Python on ty** (`rust/tools/src/ty.rs`). Which of Pyrefly and ty runs on a repo is decided by the rule in [Where a language's tool comes from](CODE_GRAPH.md#where-a-languages-tool-comes-from).
 
 - **Finding and installing ty.** ty is found by the find order. The user's own `ty` is used at 1.5.0 or later. Otherwise code-graph installs its pinned ty 1.5.0: the PyPI wheel for the machine, checked by its sha256, with the program from `ty-1.5.0.data/scripts/` written to `bin/`.
 - **Running ty.** One `ty server` runs over LSP on a scratch copy of the repo's `.py` files and settings files. Its settings are `return-type-inference = "always"` and the environment chosen for the repo, as Pyrefly's. At most 64 requests wait for an answer at a time.
@@ -363,7 +363,7 @@ ty gives the edited file's new answers 7 to 30 times sooner than Pyrefly's whole
 
 Outside the sample, Pyrefly alone also finds calls after an `assert obj.flag`, where `flag` is a class attribute that defaults to `False`. ty narrows the attribute to `False`, marks the rest of the test unreachable and types every name there `Never`. Examples are starlette's `Session` and `UploadFile` tests. ty alone also finds a call of an instance whose `__call__` its definition names, as marshmallow's `validate.Range(...)` then `v(1)`.
 
-**Recommendation: keep Pyrefly + the modules as the default, and keep ty as the choice by `CODE_GRAPH_PYTHON_TOOL=ty`.**
+**Recommendation at the time: keep Pyrefly + the modules as the default, and ty as a choice.** The rule now in force is in [Where a language's tool comes from](CODE_GRAPH.md#where-a-languages-tool-comes-from).
 
 - **Pyrefly is ahead or even on every score of a build.** Its recall is 0.21 points higher (87 calls), and its must precision 0.04 points higher, most of that on attrs, 99.2% against 98.3%.
 - **ty uses more memory and has a weaker interface.** Its index time is 5% lower, but its peak memory is 79% higher. Its answers rest on an LSP built for editors. That means 324,602 requests, a hover read for class objects, inlay hints read for returns, and library files read by the adapter. Pyrefly's batch export gives the same facts in one file.
