@@ -46,8 +46,12 @@ impl Infer {
 /// A class an expression is an instance of: exactly, or it or a class below it.
 type Instance = (ClassId, bool);
 
-/// The key [`Values::sites`] files the calls of `setattr` under: no attribute's name.
+/// The key [`Values::sites`] files the calls of `setattr` and of `__setattr__` under: no
+/// attribute's name.
 const SETATTR: &str = "setattr()";
+
+/// The key [`Values::sites`] files the calls of `vars` under.
+const VARS: &str = "vars()";
 
 type Sites = HashMap<String, Vec<(usize, usize, usize)>>;
 
@@ -56,6 +60,8 @@ type Sites = HashMap<String, Vec<(usize, usize, usize)>>;
 #[derive(Default)]
 pub(crate) struct InferCache {
     sites: OnceCell<Sites>,
+    /// Whether the repo has a write that may bind any attribute of any object.
+    writes_anything: OnceCell<bool>,
     attributes: RefCell<HashMap<(ClassId, String), Option<Instance>>>,
 }
 
@@ -69,6 +75,81 @@ fn site_node(p: &crate::pytest_fixtures::Parsed, start: usize, end: usize) -> Op
         n = n.parent()?;
     }
     Some(n)
+}
+
+/// The text of a string literal with no interpolation.
+fn literal<'p>(p: &'p crate::pytest_fixtures::Parsed, n: Node<'_>) -> Option<&'p str> {
+    if n.kind() != "string" || named(n).iter().any(|c| c.kind() == "interpolation") {
+        return None;
+    }
+    Some(p.src(n).trim_matches(|c| c == '"' || c == '\''))
+}
+
+/// The object and the name argument of `setattr(obj, name, v)`, `X.__setattr__(obj, name, v)`
+/// or `obj.__setattr__(name, v)`. None when the call is none of these, or misses an argument.
+fn setattr_parts<'t>(
+    p: &crate::pytest_fixtures::Parsed,
+    call: Node<'t>,
+) -> Option<(Node<'t>, Node<'t>)> {
+    let callee = call.child_by_field_name("function")?;
+    let arguments: Vec<Node> = call
+        .child_by_field_name("arguments")
+        .into_iter()
+        .flat_map(named)
+        .filter(|a| a.kind() != "comment")
+        .collect();
+    match callee.kind() {
+        "identifier" if p.src(callee) == "setattr" => {}
+        "attribute"
+            if callee
+                .child_by_field_name("attribute")
+                .is_some_and(|a| p.src(a) == "__setattr__") =>
+        {
+            if arguments.len() == 2 {
+                return Some((callee.child_by_field_name("object")?, arguments[0]));
+            }
+        }
+        _ => return None,
+    }
+    Some((*arguments.first()?, *arguments.get(1)?))
+}
+
+/// An instance's `__dict__` as `obj.__dict__` or `vars(obj)`, and what it is used for.
+enum DictUse<'t> {
+    /// `d.update(...)`, or `d[key] = ...` with a key that is no string literal.
+    Any,
+    /// `d["name"] = ...`.
+    Name(&'t str),
+    /// Any other use.
+    Other,
+}
+
+/// What a `__dict__` or `vars(...)` node is used for.
+fn dict_use<'p>(p: &'p crate::pytest_fixtures::Parsed, dict: Node<'_>) -> DictUse<'p> {
+    let Some(up) = dict.parent() else {
+        return DictUse::Other;
+    };
+    if up.kind() == "attribute"
+        && up.child_by_field_name("object") == Some(dict)
+        && up
+            .child_by_field_name("attribute")
+            .is_some_and(|a| p.src(a) == "update")
+    {
+        return DictUse::Any;
+    }
+    if up.kind() == "subscript"
+        && up.child_by_field_name("value") == Some(dict)
+        && written(up).is_some()
+    {
+        return match up
+            .child_by_field_name("subscript")
+            .and_then(|k| literal(p, k))
+        {
+            Some(name) => DictUse::Name(name),
+            None => DictUse::Any,
+        };
+    }
+    DictUse::Other
 }
 
 /// The dunder names whose presence lets an assignment bind something other than what it is given.
@@ -279,6 +360,31 @@ impl Values<'_> {
         let [binding] = &scope.get(name)?[..] else {
             return None;
         };
+        // A `from m import *` after the statement that binds the name may bind it again.
+        let bound_at = own_nodes(root)
+            .into_iter()
+            .filter(|n| match n.kind() {
+                "class_definition" => n.child_by_field_name("name").map(|x| p.src(x)) == Some(name),
+                "import_statement" | "import_from_statement" => {
+                    let mut stack = vec![*n];
+                    let mut found = false;
+                    while let Some(i) = stack.pop() {
+                        found |= i.kind() == "identifier" && p.src(i) == name;
+                        stack.extend(named(i));
+                    }
+                    found
+                }
+                _ => false,
+            })
+            .map(|n| n.start_byte())
+            .max()?;
+        if own_nodes(root).into_iter().any(|n| {
+            n.kind() == "import_from_statement"
+                && n.start_byte() > bound_at
+                && named(n).iter().any(|c| c.kind() == "wildcard_import")
+        }) {
+            return None;
+        }
         match binding {
             Binding::Import(crate::pytest_fixtures::Import::Name { module, name }) => {
                 let from = crate::pytest_fixtures::module_file(&self.by_rel, module, &p.rel)?;
@@ -391,15 +497,29 @@ impl Values<'_> {
         for c in &family {
             let (file, body) = self.class_body(*c)?;
             let scope = self.scope(file, body)?;
-            if scope.contains_key(name) || ATTRIBUTE_HOOKS.iter().any(|h| scope.contains_key(*h)) {
+            if scope.contains_key(name)
+                || ATTRIBUTE_HOOKS.iter().any(|h| scope.contains_key(*h))
+                || self.annotates(file, body, name)
+            {
                 return None;
             }
             bodies.push((file, body.start_byte()));
         }
+        if *self
+            .cache
+            .writes_anything
+            .get_or_init(|| self.writes_anything())
+        {
+            return None;
+        }
         let mut found: Option<Instance> = None;
         let sites = self.cache.sites.get_or_init(|| self.sites());
         let at = |key: &str| sites.get(key).map(Vec::as_slice).unwrap_or_default();
-        let wanted = at(name).iter().chain(at("__dict__")).chain(at(SETATTR));
+        let wanted = at(name)
+            .iter()
+            .chain(at("__dict__"))
+            .chain(at(VARS))
+            .chain(at(SETATTR));
         for &(file, start, end) in wanted {
             let Some(p) = self.p(file) else {
                 continue;
@@ -408,6 +528,12 @@ impl Values<'_> {
                 continue;
             };
             let value = match n.kind() {
+                "call" if self.vars_call(p, n) => {
+                    if self.dict_writes(file, n, name, &bodies) {
+                        return None;
+                    }
+                    continue;
+                }
                 "call" => {
                     if self.sets_attribute(file, n, name, &bodies) {
                         return None;
@@ -420,14 +546,8 @@ impl Values<'_> {
                 {
                     // Any use of an instance's `__dict__` in the family's methods, and
                     // `obj.__dict__["name"] = ...` anywhere.
-                    let keyed = n.parent().is_some_and(|s| {
-                        s.kind() == "subscript"
-                            && written(s).is_some()
-                            && s.child_by_field_name("subscript").is_some_and(|k| {
-                                p.src(k).trim_matches(|c| c == '"' || c == '\'') == name
-                            })
-                    });
-                    if keyed || self.in_family(file, n, &bodies) {
+                    if self.in_family(file, n, &bodies) || self.dict_writes(file, n, name, &bodies)
+                    {
                         return None;
                     }
                     continue;
@@ -449,8 +569,135 @@ impl Values<'_> {
         found
     }
 
-    /// Every attribute node of the repo by its attribute's name, and every call of `setattr`
-    /// under [`SETATTR`]: their file, start and end.
+    /// Whether a class body annotates a name, as `name: T` or `name: T = value`: a decorator or a
+    /// base, as `@dataclass` or `NamedTuple`, may then write any value to it.
+    fn annotates(&self, file: usize, body: Node<'_>, name: &str) -> bool {
+        let Some(p) = self.p(file) else {
+            return true;
+        };
+        own_nodes(body).into_iter().any(|n| {
+            n.kind() == "assignment"
+                && n.child_by_field_name("type").is_some()
+                && n.child_by_field_name("left")
+                    .is_some_and(|l| l.kind() == "identifier" && p.src(l) == name)
+        })
+    }
+
+    /// Whether a call is `vars(obj)`.
+    fn vars_call(&self, p: &crate::pytest_fixtures::Parsed, call: Node<'_>) -> bool {
+        call.child_by_field_name("function")
+            .is_some_and(|f| f.kind() == "identifier" && p.src(f) == "vars")
+    }
+
+    /// The object whose `__dict__` a `obj.__dict__` or `vars(obj)` node is. None for `vars()`.
+    fn dict_object<'t>(&self, dict: Node<'t>) -> Option<Node<'t>> {
+        match dict.kind() {
+            "call" => dict
+                .child_by_field_name("arguments")
+                .into_iter()
+                .flat_map(named)
+                .find(|a| a.kind() != "comment"),
+            _ => dict.child_by_field_name("object"),
+        }
+    }
+
+    /// Whether a `obj.__dict__` or `vars(obj)` node may write the attribute `name` of an instance
+    /// of the family: `d["name"] = ...` on any object, or any use on the first parameter of a
+    /// method of the family.
+    fn dict_writes(
+        &self,
+        file: usize,
+        dict: Node<'_>,
+        name: &str,
+        bodies: &[(usize, usize)],
+    ) -> bool {
+        let Some(p) = self.p(file) else {
+            return true;
+        };
+        let Some(object) = self.dict_object(dict) else {
+            return false;
+        };
+        if self
+            .self_body(file, object)
+            .is_some_and(|b| bodies.contains(&b))
+        {
+            return true;
+        }
+        matches!(dict_use(p, dict), DictUse::Name(n) if n == name)
+    }
+
+    /// Whether the repo has a write that may bind any attribute of an object of any class: a
+    /// `setattr` or `__setattr__` call whose name is no string literal on an object that is no
+    /// method's first parameter, as a helper `def apply(o, k, v): setattr(o, k, v)`; such an
+    /// object's `__dict__.update(...)`, `vars(obj).update(...)` or computed `__dict__` key; or an
+    /// assignment to any `obj.__class__`.
+    fn writes_anything(&self) -> bool {
+        let sites = self.cache.sites.get_or_init(|| self.sites());
+        let at = |key: &str| sites.get(key).map(Vec::as_slice).unwrap_or_default();
+        let nodes = |key: &'static str| {
+            at(key).iter().filter_map(move |&(file, start, end)| {
+                let p = self.p(file)?;
+                Some((file, p, site_node(p, start, end)?))
+            })
+        };
+        for (file, p, call) in nodes(SETATTR) {
+            let Some((object, attribute)) = setattr_parts(p, call) else {
+                return true;
+            };
+            if literal(p, attribute).is_none() && self.self_body(file, object).is_none() {
+                return true;
+            }
+        }
+        if nodes("__class__").any(|(_, _, n)| written(n).is_some()) {
+            return true;
+        }
+        let mut dicts = nodes("__dict__")
+            .chain(nodes(VARS))
+            .filter(|(_, p, n)| n.kind() == "attribute" || self.vars_call(p, *n));
+        dicts.any(|(file, p, dict)| {
+            matches!(dict_use(p, dict), DictUse::Any)
+                && self
+                    .dict_object(dict)
+                    .is_none_or(|o| self.self_body(file, o).is_none())
+        })
+    }
+
+    /// The class body whose method a node is the first parameter of, or `super()` in: its file
+    /// and the byte it starts at. None for a static method's or a lambda's.
+    fn self_body(&self, file: usize, object: Node<'_>) -> Option<(usize, usize)> {
+        let p = self.p(file)?;
+        let is_super = object.kind() == "call"
+            && object
+                .child_by_field_name("function")
+                .is_some_and(|f| f.kind() == "identifier" && p.src(f) == "super");
+        if !is_super && object.kind() != "identifier" {
+            return None;
+        }
+        let mut method = object.parent()?;
+        while !is_function(method) {
+            method = method.parent()?;
+        }
+        if method.kind() == "lambda" {
+            return None;
+        }
+        let class = class_around(method)?;
+        if !is_super {
+            let text = p.src(object);
+            if parameters_of(p, method).first() != Some(&text)
+                || self.is_static(file, method)
+                || self
+                    .scope(file, method.child_by_field_name("body")?)?
+                    .contains_key(text)
+            {
+                return None;
+            }
+        }
+        Some((file, class.child_by_field_name("body")?.start_byte()))
+    }
+
+    /// Every attribute node of the repo by its attribute's name, every call of `setattr` or of an
+    /// attribute `__setattr__` under [`SETATTR`], and every call of `vars` under [`VARS`]: their
+    /// file, start and end.
     fn sites(&self) -> Sites {
         let mut out: Sites = HashMap::new();
         for file in 0..self.parsed.len() {
@@ -462,10 +709,20 @@ impl Values<'_> {
                 stack.extend(named(n));
                 let key = match n.kind() {
                     "attribute" => n.child_by_field_name("attribute").map(|a| p.src(a)),
-                    "call" => n
-                        .child_by_field_name("function")
-                        .filter(|f| f.kind() == "identifier" && p.src(*f) == "setattr")
-                        .map(|_| SETATTR),
+                    "call" => {
+                        n.child_by_field_name("function")
+                            .and_then(|f| match (f.kind(), p.src(f)) {
+                                ("identifier", "setattr") => Some(SETATTR),
+                                ("identifier", "vars") => Some(VARS),
+                                ("attribute", _)
+                                    if f.child_by_field_name("attribute")
+                                        .is_some_and(|a| p.src(a) == "__setattr__") =>
+                                {
+                                    Some(SETATTR)
+                                }
+                                _ => None,
+                            })
+                    }
                     _ => None,
                 };
                 if let Some(key) = key {
@@ -525,9 +782,9 @@ impl Values<'_> {
         write.child_by_field_name("right")
     }
 
-    /// Whether a call is `setattr(obj, "name", ...)`, or a `setattr` with a computed name on the
-    /// first parameter of a method of the family, or on a value the tool types as one of its
-    /// classes.
+    /// Whether a `setattr` or `__setattr__` call may write `name` on an instance of the family:
+    /// a literal `"name"` on any object, or a computed name on the first parameter of a method of
+    /// the family or on a value the tool types as one of its classes.
     fn sets_attribute(
         &self,
         file: usize,
@@ -538,28 +795,16 @@ impl Values<'_> {
         let Some(p) = self.p(file) else {
             return false;
         };
-        let Some(callee) = call.child_by_field_name("function") else {
-            return false;
-        };
-        if callee.kind() != "identifier" || p.src(callee) != "setattr" {
-            return false;
-        }
-        let arguments: Vec<Node> = call
-            .child_by_field_name("arguments")
-            .into_iter()
-            .flat_map(named)
-            .collect();
-        let (Some(object), Some(attribute)) = (arguments.first(), arguments.get(1)) else {
+        let Some((object, attribute)) = setattr_parts(p, call) else {
             return true;
         };
-        if attribute.kind() == "string" {
-            let written = p.src(*attribute);
-            return written.trim_matches(|c| c == '"' || c == '\'') == name;
+        if let Some(written) = literal(p, attribute) {
+            return written == name;
         }
         let own = self
-            .own_instance(file, *object)
-            .is_some_and(|_| self.in_family(file, *object, bodies));
-        let typed = self.typed_instance(file, *object).is_some_and(|c| {
+            .self_body(file, object)
+            .is_some_and(|b| bodies.contains(&b));
+        let typed = self.typed_instance(file, object).is_some_and(|c| {
             self.class_body(c)
                 .is_some_and(|(f, b)| bodies.contains(&(f, b.start_byte())))
         });
@@ -786,6 +1031,109 @@ mod tests {
         // A write in a subclass's method counts too.
         let text = format!("{APP}class Sub(App):\n    def reset(self):\n        self.db = 1\n");
         assert!(both(&text, "execute()\n", &[]).0.is_empty());
+    }
+
+    const SUB: &str = "class SubDb(Db):\n    def execute(self):\n        pass\n";
+    const OTHER: &str = "class Other:\n    def execute(self):\n        pass\n";
+
+    #[test]
+    fn a_field_annotated_in_a_class_body_gives_no_class() {
+        for (decorator, field) in [
+            // A dataclass's `__init__` writes whatever the caller passes.
+            ("@dataclass\n", "    db: Db\n"),
+            ("@dataclass\n", "    db: Db = None\n"),
+            ("", "    db: Db\n"),
+            ("@define\n", "    db: \"Db\"\n"),
+        ] {
+            let text = format!(
+                "{DB}{SUB}{decorator}class App:\n{field}    def reset(self):\n        self.db = Db()\n    def run(self):\n        self.db.execute()\n"
+            );
+            assert!(
+                both(&text, "execute()\n", &[]).0.is_empty(),
+                "{decorator}{field}"
+            );
+        }
+        // In a base of the class.
+        let text = format!(
+            "{DB}class Base:\n    db: Db\nclass App(Base):\n    def reset(self):\n        self.db = Db()\n    def run(self):\n        self.db.execute()\n"
+        );
+        assert!(both(&text, "execute()\n", &[]).0.is_empty());
+        // Another name annotated leaves `db` known.
+        let text = format!("{APP}    path: str\n");
+        assert_eq!(both(&text, "execute()\n", &[]).0, [2]);
+    }
+
+    #[test]
+    fn setattr_dunder_and_dict_writes_of_the_name_give_no_class() {
+        for tail in [
+            "    def swap(self):\n        object.__setattr__(self, \"db\", Other())\n",
+            "    def swap(self):\n        App.__setattr__(self, 'db', Other())\n",
+            "    def swap(self):\n        self.__setattr__(\"db\", Other())\n",
+            "    def swap(self):\n        vars(self)[\"db\"] = Other()\n",
+            "    def swap(self, k):\n        vars(self).update(k)\n",
+            "    def swap(self, k):\n        self.__dict__.update(k)\n",
+        ] {
+            let text = format!("{OTHER}{APP}{tail}");
+            assert!(
+                both(&text, "execute()\n    def", &[]).0.is_empty(),
+                "{tail}"
+            );
+        }
+        for head in [
+            "def swap(app):\n    object.__setattr__(app, \"db\", 1)\n",
+            "def swap(app):\n    vars(app)['db'] = 1\n",
+            "def swap(app):\n    app.__dict__[\"db\"] = 1\n",
+        ] {
+            let text = format!("{head}{APP}");
+            assert!(both(&text, "execute()\n", &[]).0.is_empty(), "{head}");
+        }
+        // A literal write of another name, or one on another class's instance, proves nothing
+        // against `db`.
+        for head in [
+            "def swap(app):\n    setattr(app, \"path\", 1)\n",
+            "def swap(app):\n    vars(app)['path'] = 1\n",
+            "class Cfg:\n    def set(self, k, v):\n        setattr(self, k, v)\n",
+        ] {
+            let text = format!("{head}{APP}");
+            let line = head.lines().count() + 2;
+            assert_eq!(both(&text, "execute()\n", &[]).0, [line], "{head}");
+        }
+    }
+
+    #[test]
+    fn a_write_that_may_bind_any_attribute_anywhere_gives_no_class() {
+        for head in [
+            // A helper may reach any object.
+            "def apply(o, k, v):\n    setattr(o, k, v)\n",
+            "def apply(o, k, v):\n    object.__setattr__(o, k, v)\n",
+            "def apply(o, k, v):\n    o.__setattr__(k, v)\n",
+            "def apply(o, kw):\n    o.__dict__.update(kw)\n",
+            "def apply(o, kw):\n    vars(o).update(kw)\n",
+            "def apply(o, k, v):\n    vars(o)[k] = v\n",
+            "def apply(o, k, v):\n    o.__dict__[k] = v\n",
+            // An object's class assigned anywhere.
+            "def apply(o):\n    o.__class__ = int\n",
+        ] {
+            let text = format!("{head}{APP}");
+            assert!(both(&text, "execute()\n", &[]).0.is_empty(), "{head}");
+        }
+        // The review's probe: `apply(app, "db", Other())`.
+        let text = format!(
+            "{OTHER}def apply(o, k, v):\n    setattr(o, k, v)\n{APP}def go(app):\n    apply(app, \"db\", Other())\n"
+        );
+        assert!(both(&text, "execute()\ndef go", &[]).0.is_empty());
+    }
+
+    #[test]
+    fn a_star_import_after_a_class_refuses_its_name() {
+        let call = "def run():\n    Db().execute()\n";
+        let text = format!("{DB}from other import *\n{call}");
+        let classes = Classes::new(&text, &[]).names_untyped();
+        assert!(held_with(&text, "execute()\n", &classes, ON).is_empty());
+        // Before the class, the class binds the name again.
+        let text = format!("from other import *\n{DB}{call}");
+        let classes = Classes::new(&text, &[]).names_untyped();
+        assert_eq!(held_with(&text, "execute()\n", &classes, ON), [3]);
     }
 
     #[test]
