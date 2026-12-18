@@ -738,6 +738,33 @@ These two rows were scored again after review 01MA59NSAG1MB9A9D8SY50FHQ9 found t
 
 **How it was measured.** As Step 9, with `CODE_GRAPH_PYTHON_MODULES` naming Step 9's modules of each tool and one more; the misses each module removes come from `bun tests/benchmark/python_gaps.ts classify <repos> removed`. The raw score files and misses are in the research folder's `cgbench/ty-modules/infer/`, outside the repo, with the script that made them (`run.sh`) and the sub-forms (`subforms/`). <!-- doc-review-ignore: missing_path --> Scored on 2026-12-18 from 10:26 to 10:35, and again after the review's fix from 11:31 to 11:34 (raw files in `infer/fix/`, load average 5.6 to 6.9), on Pyrefly 1.5.3 and ty 1.5.0, one setup after the other; the load average (1 minute) was 5.4 to 10.6.
 
+### Step 11: the fixture module's leftovers
+
+- **Measures:** the four findings of issue "the fixture module hangs on a mark list that keeps reassigning itself, and misses some parametrize forms", and the one-class `parametrize` form, on both tools with every module on (the Human, 2026-12-18: "You handle all of them").
+- **Ends when:** each finding has a unit test that failed before its fix, and both tools are scored with contradicted edges no higher than Step 10's.
+
+**The fixes,** all in `rust/tools/src/pytest_fixtures.rs`:
+
+- **Each mark name is followed once.** A test's marks follow the names they are read through with a set of the names already followed, and a module's own marks are read once per file. `pytestmark = []` and then 200 lines of `pytestmark = pytestmark + [pytest.mark.slow]` now read in well under a second; 16 lines did not end before. Test: `a_pytestmark_that_reassigns_itself_is_read_in_linear_time`.
+- **A mark the module cannot read exactly gives any name.** A mark read through a name the repo binds, but not to a variable of marks, may give any name, so the fixture's value is unknown: a module's attribute (`@marks.with_app`), a def that may return a mark (`@with_app(Other())`), `parametrize` held under another name (`param = pytest.mark.parametrize`), a subscript, or a call or attribute of no dotted name. A list of marks also takes what `append`, `extend`, `insert`, `x[i] = ...` and `x += ...` give it anywhere in the file. A name of an installed module, `pytest`'s too, and a builtin such as `staticmethod` still give none. Test: `a_mark_the_module_cannot_read_exactly_leaves_the_parameter_untyped`.
+- **`unittest.TestCase` classes are collected whatever their name,** as pytest collects them: a class of the test file whose order over the repo's classes has a base from an installed module named `...TestCase`. Test: `a_unittest_case_not_named_test_is_collected`.
+- **A deep `+` no longer overflows.** The walk that overflowed was the one reading a mark's expression, called on the right side of every module-level assignment; it now uses a stack. Tests: `a_plus_expression_of_twenty_thousand_terms_does_not_overflow` here and in `python_values.rs`, which passed before the fix.
+- **One class in a `parametrize` list.** With one name and a list or tuple whose every value is a construction written with the same callee, a class of the repo, the parameter's value is that class, exact, as a fixture returning `App()` is; a fixture over the parameter, `client(app)`, takes it too, since pytest gives it the same value. Values of two callees, any other value, a splat, an `ids=` callable, `indirect=`, several names, a `pytest_generate_tests` hook, or two marks of the name giving different classes keep the value unknown. Test: `a_parametrize_of_one_repo_class_gives_that_class`.
+
+**Results.** Both tools with every module on, against Step 10's last rows:
+
+| Tool | Recall | Must precision | Contradicted |
+|---|---|---|---|
+| Pyrefly, Step 10 | 83.50% (34,133 of 40,877) | 98.06% (40,259 of 41,054) | 795 |
+| Pyrefly, Step 11 | 83.50% (34,134) | 98.06% (40,260 of 41,055) | 795 |
+| ty, Step 10 | 83.29% (34,047) | 98.03% (40,106 of 40,912) | 806 |
+| ty, Step 11 | 83.30% (34,048) | 98.03% (40,107 of 40,913) | 806 |
+
+Each tool closes one call, the same one: click's `type.convert(...)` in `test_file_surrogates`, a parameter its `parametrize` fills with `click.File(...)` constructions. No other miss changes on either tool, and contradicted edges are as before, repo by repo.
+
+**What was not verified.** The task counts about 6 calls in the benchmarks in the one-class form; why the other 5 stay missed was not read. Index time and peak memory were not compared: the load average was 18 to 50 during the runs.
+
+**How it was measured.** As Step 10, with `infer/fix/run.sh` writing to the research folder's `cgbench/ty-modules/leftovers/` (its `run.sh` is that script with the output and worktree changed), on 2026-12-18 from 12:26 to 12:30, Pyrefly first and ty after it. <!-- doc-review-ignore: missing_path -->
 ### Step 12: the metaclass rule, the alias miss and the tool choice after an install
 
 - **Measures:** three leftovers of the Python work, delegated by the Human on 2026-12-18 ("You handle all of them"): the metaclass rule (decision 01MA5CE0 on issue "ty + our Python modules against Pyrefly + our Python modules"), the import-alias miss the second review of the first pull request found in the Pyrefly adapter, and a stale tool choice after an install.
