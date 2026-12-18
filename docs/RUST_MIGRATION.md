@@ -348,7 +348,7 @@ ty's peak memory is higher on every repo, and 79% higher on datasette, because t
 
 ty gives the edited file's new answers 7 to 30 times sooner than Pyrefly's whole check. Re-asking every call takes ty less than half as long as Pyrefly's check on flask, and twice as long on datasette.
 
-**What each tool alone finds.** Over the 11 repos, 225 runtime calls are found by Pyrefly + the modules alone, and 140 by ty + the modules alone. These are counted from a separate build of each graph, which finds up to 14 fewer calls per repo than the scored runs. In a random sample of 25 of each, the causes were read from the code and from ty's hover and definitions at the call:
+**What each tool alone finds.** Over the 11 repos, 225 runtime calls are found by Pyrefly + the modules alone, and 140 by ty + the modules alone. These are counted by a separate script, found.ts in the research folder, which counts calls with the same caller, line and callees once, so it finds up to 18 fewer calls per repo than the scored runs, on click. Step 7 counts them as runtime edge recall counts them: 227 and 140. In a random sample of 25 of each, the causes were read from the code and from ty's hover and definitions at the call:
 
 | Found by | Cause | In the sample |
 |---|---|---|
@@ -368,6 +368,191 @@ Outside the sample, Pyrefly alone also finds calls after an `assert obj.flag`, w
 - **Pyrefly is ahead or even on every score of a build.** Its recall is 0.21 points higher (87 calls), and its must precision 0.04 points higher, most of that on attrs, 99.2% against 98.3%.
 - **ty uses more memory and has a weaker interface.** Its index time is 5% lower, but its peak memory is 79% higher. Its answers rest on an LSP built for editors. That means 324,602 requests, a hover read for class objects, inlay hints read for returns, and library files read by the adapter. Pyrefly's batch export gives the same facts in one file.
 - **ty's one clear lead is the re-check of an edited file:** 30 to 145 ms against about 1 s. That counts only if code-graph keeps a tool running between builds, which it does not yet. If an incremental update is planned, revisit ty then: its per-file re-check is the evidence for it.
+
+### Step 7: each tool's gaps
+
+- **Measures:** Pyrefly alone and ty alone, by the cause of each runtime call they miss, and each of Python's modules on each tool (issue "ty + our Python modules against Pyrefly + our Python modules", decision of 2026-12-17: every module must serve a gap of a specific tool).
+- **Ends when:** the gaps that no module covers are ranked for each tool, and the modules for them are planned from that list.
+
+**A switch for the modules.** `CODE_GRAPH_PYTHON_MODULES` takes a comma list of `fixtures`, `values` and `construction`, or `none` (`PythonModules` in `rust/tools/src/python_types.rs`). Left unset, every module runs. A module that is off leaves the tool's answers as they are:
+
+- `fixtures` off: no second run, so no fixture is typed and no unresolved call takes the second run's answer.
+- `values` off: no called name is followed to the def it holds.
+- `construction` off: every constructor the tool names runs (`Constructions::off` in `rust/tools/src/python_init.rs`). On Pyrefly, no `__init__` is added where Pyrefly names `object.__init__`.
+
+With every module on, both tools score as in Step 6: Pyrefly + the modules 82.69% recall (33,801 of 40,877) and 98.05% must precision (39,920 of 40,714), ty + the modules 82.48% (33,714) and 98.01% (39,770 of 40,576).
+
+**How it was measured.** `tests/benchmark/python_gaps.ts` scores one runtime key as Step 5 does and writes every missed call, counted as runtime edge recall counts it. `tests/benchmark/python_gaps.py` reads each missed call's line with Python's own parser and counts it once, under the first cause that holds, in this order: the five causes each tool alone showed in Step 6, then Step 5's causes in their order. The raw score files and misses are in the research folder's `cgbench/ty-modules/gaps/`, outside the repo, with the scripts that made them. <!-- doc-review-ignore: missing_path --> Scored on 2026-12-17 from 21:47 to 22:04, on Pyrefly 1.5.3 and ty 1.5.0, one setup after the other; where it was read, the load average (1 minute) was 4.0 to 7.8. ty ran with `XDG_CACHE_HOME` set to a writable folder.
+
+**ty alone and the typeshed cache.** ty alone scores 72.13% recall (29,486) and 96.68% must precision with the cache folder writable, and 72.15% (29,493) and 96.68% without it. The cache changes 7 calls of 40,877.
+
+**Pyrefly alone** scores 71.47% recall (29,216) and 96.65% must precision. It is 0.66 points below ty alone (270 calls). Starlette alone accounts for more than that, 305 calls, as Pyrefly names `object.__init__` for 320 of its constructions.
+
+#### The misses by cause, each tool alone
+
+Pyrefly alone, 11,661 misses:
+
+| Cause | flask | datasette | requests | rich | httpx | attrs | click | marshmallow | pluggy | sanic | starlette | All | Share |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| a callable held in a parameter, a variable, an attribute or a dict | 607 | 660 | 77 | 105 | 79 | 185 | 440 | 353 | 162 | 457 | 847 | 3,972 | 34.1% |
+| a method on an untyped parameter of a test or a fixture | 93 | 1,315 | 1 | 7 | 20 | 0 | 382 | 18 | 0 | 804 | 3 | 2,643 | 22.7% |
+| a decorator's wrapper, or another def a call returns | 762 | 1 | 110 | 0 | 0 | 12 | 77 | 13 | 6 | 799 | 1 | 1,781 | 15.3% |
+| a method on a variable or a call's result whose type is unknown | 34 | 927 | 5 | 3 | 5 | 21 | 35 | 3 | 11 | 96 | 0 | 1,140 | 9.8% |
+| an override in a subclass: the must edge goes to the base's method | 45 | 8 | 9 | 117 | 83 | 0 | 95 | 98 | 1 | 51 | 81 | 588 | 5.0% |
+| a method on any other untyped parameter | 3 | 420 | 7 | 10 | 0 | 0 | 7 | 1 | 0 | 34 | 1 | 483 | 4.1% |
+| a construction, or the `__init__` it runs | 1 | 0 | 1 | 0 | 7 | 0 | 7 | 3 | 0 | 1 | 326 | 346 | 3.0% |
+| a method on an attribute of `self` | 0 | 296 | 0 | 11 | 4 | 1 | 5 | 1 | 4 | 16 | 2 | 340 | 2.9% |
+| a value `parametrize` gives | 0 | 10 | 3 | 0 | 2 | 13 | 22 | 101 | 0 | 1 | 4 | 156 | 1.3% |
+| code after `assert obj.flag`, which ty types `Never` when the flag defaults to `False` | 7 | 6 | 0 | 0 | 0 | 0 | 47 | 0 | 0 | 6 | 3 | 69 | 0.6% |
+| a class whose name its module binds again: `Attribute = _add_hash(...)` | 0 | 0 | 0 | 0 | 0 | 60 | 0 | 0 | 0 | 0 | 0 | 60 | 0.5% |
+| a plain name | 0 | 0 | 1 | 25 | 0 | 3 | 3 | 0 | 0 | 1 | 0 | 33 | 0.3% |
+| a name imported under an alias: `from .markup import render as render_markup` | 0 | 5 | 13 | 2 | 0 | 2 | 0 | 2 | 0 | 8 | 0 | 32 | 0.3% |
+| a value an unannotated `@contextmanager` yields, bound by `with` or given by a fixture | 0 | 10 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 10 | 0.1% |
+| `getattr` with a computed name | 0 | 2 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 2 | 0 | 8 | 0.1% |
+| **All** | 1,552 | 3,660 | 227 | 280 | 200 | 301 | 1,120 | 593 | 184 | 2,276 | 1,268 | 11,661 | 100% |
+
+ty alone, 11,391 misses:
+
+| Cause | flask | datasette | requests | rich | httpx | attrs | click | marshmallow | pluggy | sanic | starlette | All | Share |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| a callable held in a parameter, a variable, an attribute or a dict | 607 | 656 | 77 | 100 | 79 | 244 | 440 | 354 | 163 | 455 | 866 | 4,041 | 35.5% |
+| a method on an untyped parameter of a test or a fixture | 94 | 1,315 | 1 | 7 | 20 | 0 | 382 | 18 | 0 | 804 | 3 | 2,644 | 23.2% |
+| a decorator's wrapper, or another def a call returns | 762 | 1 | 110 | 0 | 0 | 7 | 74 | 13 | 6 | 796 | 0 | 1,769 | 15.5% |
+| a method on a variable or a call's result whose type is unknown | 33 | 938 | 33 | 13 | 21 | 49 | 41 | 3 | 11 | 99 | 9 | 1,250 | 11.0% |
+| an override in a subclass: the must edge goes to the base's method | 44 | 8 | 9 | 118 | 67 | 0 | 95 | 85 | 1 | 50 | 70 | 547 | 4.8% |
+| a method on any other untyped parameter | 3 | 420 | 8 | 10 | 0 | 0 | 7 | 1 | 0 | 35 | 1 | 485 | 4.3% |
+| a method on an attribute of `self` | 3 | 294 | 0 | 12 | 10 | 1 | 5 | 2 | 4 | 18 | 4 | 353 | 3.1% |
+| a value `parametrize` gives | 0 | 10 | 3 | 0 | 2 | 13 | 22 | 101 | 0 | 1 | 4 | 156 | 1.4% |
+| code after `assert obj.flag`, which ty types `Never` when the flag defaults to `False` | 8 | 9 | 0 | 0 | 4 | 0 | 47 | 0 | 0 | 6 | 7 | 81 | 0.7% |
+| a construction, or the `__init__` it runs | 0 | 0 | 2 | 0 | 7 | 1 | 12 | 3 | 0 | 4 | 0 | 29 | 0.3% |
+| a value an unannotated `@contextmanager` yields, bound by `with` or given by a fixture | 0 | 10 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 10 | 0.1% |
+| a plain name | 0 | 0 | 1 | 5 | 0 | 1 | 3 | 0 | 0 | 0 | 0 | 10 | 0.1% |
+| `getattr` with a computed name | 0 | 2 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 2 | 0 | 8 | 0.1% |
+| a submodule reached as an attribute, with no import of its own: `requests.cookies.RequestsCookieJar()` | 0 | 0 | 3 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 6 | 0.1% |
+| a name imported under an alias: `from .markup import render as render_markup` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 2 | 0.0% |
+| **All** | 1,554 | 3,663 | 247 | 265 | 210 | 320 | 1,131 | 582 | 185 | 2,270 | 964 | 11,391 | 100% |
+
+The five causes added for Step 6's findings are small. Three hold at least 0.2% of a tool's misses: code after `assert obj.flag` (0.6% and 0.7%), a class bound again (0.5% of Pyrefly's) and an import alias (0.3% of Pyrefly's). The value of an unannotated `@contextmanager` and a submodule reached as an attribute hold 0.1% each; they are kept because they are ty's own gaps below.
+
+**What one tool alone misses that the other finds.**
+
+Missed by Pyrefly alone, found by ty alone, 484 calls:
+
+| Cause | flask | datasette | requests | rich | attrs | click | marshmallow | sanic | starlette | All | Share |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| a construction, or the `__init__` it runs | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 320 | 321 | 66.3% |
+| a class whose name its module binds again: `Attribute = _add_hash(...)` | 0 | 0 | 0 | 0 | 60 | 0 | 0 | 0 | 0 | 60 | 12.4% |
+| a name imported under an alias: `from .markup import render as render_markup` | 0 | 5 | 13 | 2 | 2 | 0 | 0 | 8 | 0 | 30 | 6.2% |
+| a plain name | 0 | 0 | 0 | 20 | 2 | 0 | 0 | 1 | 0 | 23 | 4.8% |
+| a callable held in a parameter, a variable, an attribute or a dict | 0 | 4 | 0 | 6 | 1 | 0 | 0 | 3 | 3 | 17 | 3.5% |
+| an override in a subclass: the must edge goes to the base's method | 0 | 0 | 0 | 0 | 0 | 0 | 12 | 0 | 0 | 12 | 2.5% |
+| a decorator's wrapper, or another def a call returns | 0 | 0 | 0 | 0 | 5 | 3 | 0 | 3 | 0 | 11 | 2.3% |
+| a method on a variable or a call's result whose type is unknown | 2 | 0 | 0 | 0 | 2 | 0 | 0 | 3 | 0 | 7 | 1.4% |
+| a method on an attribute of `self` | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 0.4% |
+| code after `assert obj.flag`, which ty types `Never` when the flag defaults to `False` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 1 | 0.2% |
+| **All** | 3 | 11 | 13 | 28 | 72 | 3 | 12 | 18 | 324 | 484 | 100% |
+
+Missed by ty alone, found by Pyrefly alone, 214 calls:
+
+| Cause | flask | datasette | requests | rich | httpx | attrs | click | marshmallow | pluggy | sanic | starlette | All | Share |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| a method on a variable or a call's result whose type is unknown | 1 | 11 | 28 | 10 | 0 | 30 | 6 | 0 | 0 | 6 | 9 | 101 | 47.2% |
+| a callable held in a parameter, a variable, an attribute or a dict | 0 | 0 | 0 | 1 | 0 | 60 | 0 | 1 | 1 | 1 | 4 | 68 | 31.8% |
+| code after `assert obj.flag`, which ty types `Never` when the flag defaults to `False` | 1 | 3 | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 | 5 | 13 | 6.1% |
+| a method on an attribute of `self` | 2 | 0 | 0 | 1 | 6 | 0 | 0 | 0 | 0 | 2 | 2 | 13 | 6.1% |
+| a construction, or the `__init__` it runs | 0 | 0 | 1 | 0 | 0 | 1 | 5 | 0 | 0 | 3 | 0 | 10 | 4.7% |
+| a submodule reached as an attribute, with no import of its own: `requests.cookies.RequestsCookieJar()` | 0 | 0 | 3 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 6 | 2.8% |
+| an override in a subclass: the must edge goes to the base's method | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0.5% |
+| a method on an untyped parameter of a test or a fixture | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0.5% |
+| a method on any other untyped parameter | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0.5% |
+| **All** | 5 | 14 | 33 | 13 | 10 | 91 | 14 | 1 | 1 | 12 | 20 | 214 | 100% |
+
+With every module on, Pyrefly + the modules misses 140 calls that ty + the modules finds: 53 classes bound again, 30 aliases and 12 overrides of marshmallow's validators lead them. ty + the modules misses 227 that Pyrefly + the modules finds: 100 methods on a value of unknown type, 69 held callables (60 of them attrs validators, typed from attrs' `.pyi` stub), 13 after `assert obj.flag`, 10 `@contextmanager` values and 5 submodules.
+
+**The three largest causes, read.** They are the same for both tools. Ten calls of each were sampled from each tool's misses (`python_gaps.py sample`, seed 7) and read:
+
+| Cause | Pyrefly alone: provable of 10 | ty alone: provable of 10 | What the sample shows |
+|---|---|---|---|
+| A callable held in a parameter, a variable, an attribute or a dict | 1 | 2 | The value comes from callers: an ASGI `app`, click's callbacks, `ensure_sync(self.view_functions[...])`. The provable ones call an instance whose class is known at the call: `validate.ContainsNoneOf(...)(...)`, attrs' `v = deep_iterable(...)` then `v(...)`. |
+| A method on an untyped parameter of a test or a fixture | 10 | 10 | Each parameter is a fixture's value: `ds`, `runner`, `app`. The fixture module proves them. |
+| A decorator's wrapper, or another def a call returns | 9 | 9 | `@app.route(...)` and `@app.errorhandler(...)` on a fixture's app, and flask's `setupmethod` wrapper. The one not provable is sanic's `@func(...)`, with `func` looped over a list of methods. |
+
+#### Each module on each tool
+
+Each tool was scored with no module, each module alone, every module but one, and every module:
+
+| Tool | Setup | Recall | Must precision | Index time | Peak memory |
+|---|---|---|---|---|---|
+| pyrefly | none | 71.47% (29,216) | 96.65% (36,200 of 37,455) | 22.7 s | 394 MB |
+| pyrefly | fixtures | 79.31% (32,420) | 96.90% (39,320 of 40,579) | 35.0 s | 532 MB |
+| pyrefly | values | 72.95% (29,819) | 96.70% (36,733 of 37,988) | 25.7 s | 509 MB |
+| pyrefly | construction | 72.09% (29,469) | 97.84% (35,738 of 36,528) | 22.7 s | 460 MB |
+| pyrefly | values+construction | 73.57% (30,072) | 97.87% (36,271 of 37,061) | 25.2 s | 492 MB |
+| pyrefly | fixtures+construction | 79.93% (32,673) | 98.00% (38,851 of 39,645) | 35.3 s | 541 MB |
+| pyrefly | fixtures+values | 82.07% (33,548) | 96.98% (40,389 of 41,648) | 36.3 s | 539 MB |
+| pyrefly | all | 82.69% (33,801) | 98.05% (39,920 of 40,714) | 38.4 s | 522 MB |
+| ty | none | 72.13% (29,486) | 96.68% (36,848 of 38,115) | 17.8 s | 638 MB |
+| ty | fixtures | 79.96% (32,687) | 96.92% (39,959 of 41,230) | 23.4 s | 722 MB |
+| ty | values | 73.53% (30,056) | 96.72% (37,352 of 38,619) | 25.0 s | 794 MB |
+| ty | construction | 71.97% (29,418) | 97.80% (35,619 of 36,421) | 18.9 s | 681 MB |
+| ty | values+construction | 73.36% (29,988) | 97.83% (36,123 of 36,925) | 26.0 s | 784 MB |
+| ty | fixtures+construction | 79.80% (32,619) | 97.96% (38,730 of 39,536) | 23.9 s | 716 MB |
+| ty | fixtures+values | 82.64% (33,782) | 96.99% (40,999 of 42,270) | 34.0 s | 877 MB |
+| ty | all | 82.48% (33,714) | 98.01% (39,770 of 40,576) | 34.8 s | 877 MB |
+
+A module's gain alone is against no module; its gain on top of the others is every module against every module but it. A module is flagged when either gain is under 0.1 points of recall, or either change of must precision is below zero. Index time is summed over the 11 repos; peak memory is the largest of any repo, and both moved with the machine's load.
+
+| Tool | Module | Recall gain alone | Must precision change alone | Recall gain on top of the others | Must precision change on top of the others | Index time, alone / on top | Peak memory, alone / on top | Misses it removes, by cause | Flag |
+|---|---|---|---|---|---|---|---|---|---|
+| Pyrefly | fixtures | +7.84 (+3,204) | +0.25 | +9.12 (+3,729) | +0.18 | +12.3 s / +13.2 s | +138 / +30 MB | untyped test or fixture parameter 2,174; decorator's wrapper 466 (909 on top); unknown type 461; after `assert obj.flag` 58; held callable 28; `@contextmanager` value 10; class bound again 7 | none |
+| Pyrefly | values | +1.48 (+603) | +0.05 | +2.76 (+1,128) | +0.05 | +3.1 s / +3.1 s | +115 / -19 MB | decorator's wrapper 513 (1,036 on top); held callable 69; plain name 20 | none |
+| Pyrefly | construction | +0.62 (+253) | +1.19 | +0.62 (+253) | +1.07 | +0.0 s / +2.1 s | +66 / -17 MB | construction 319, and 66 calls lost in marshmallow (Step 5) | none |
+| ty | fixtures | +7.83 (+3,201) | +0.24 | +9.12 (+3,726) | +0.19 | +5.6 s / +8.7 s | +84 / +93 MB | untyped test or fixture parameter 2,186; decorator's wrapper 466 (909 on top); unknown type 462; after `assert obj.flag` 58; held callable 28 | none |
+| ty | values | +1.39 (+570) | +0.04 | +2.68 (+1,095) | +0.05 | +7.2 s / +10.9 s | +156 / +161 MB | decorator's wrapper 505 (1,028 on top); held callable 59; method on `self`'s attribute 6 | none |
+| ty | construction | -0.17 (-68) | +1.12 | -0.17 (-68) | +1.02 | +1.0 s / +0.8 s | +43 / +0 MB | none: ty names the `__init__` itself | **gain under 0.1** |
+
+Flagged: **construction on ty.** It removes no miss, since ty already names the `__init__` a construction runs. It serves must precision only: alone it removes 465 contradicted must edges, as on Pyrefly, and it costs 68 runtime calls. On Pyrefly it serves both: Pyrefly names `object.__init__` for starlette's 319 constructions. Fixtures and values serve both tools nearly equally; neither is a gap of one tool.
+
+#### The gaps no module covers
+
+These are the misses with every module on, 7,076 for Pyrefly and 7,163 for ty, ranked by size. Provable means a must edge there can be proved from the repo's code and the tool's answers, as the sampled calls showed; partly means some of the cause's calls can be.
+
+Pyrefly + the modules:
+
+| Rank | Gap | Misses | Provable | Module idea |
+|---|---|---|---|---|
+| 1 | A callable held in a parameter, a variable, an attribute or a dict | 3,795 | Partly: about 1 in 10 | Call an instance whose class is known at the call, bound once from a construction or a def that returns one class: its class's `__call__`. |
+| 2 | A method on a variable or a call's result whose type is unknown | 679 | Partly | The return class of an unannotated def, async ones included, when every return constructs one class of the repo or returns one typed name: `await db.execute(...)`. |
+| 3 | An override in a subclass: the must edge goes to the base's method | 592 | No: the subclass is chosen at runtime | May edges to the overrides, a guess, not a must edge. |
+| 4 | A method on any other untyped parameter | 483 | No: the value comes from callers | None from the call's own code; typing a parameter from every call site is a guess. |
+| 5 | A method on an untyped parameter of a test or a fixture | 465 | Partly | Type a plugin hook's parameter from the hook's callers in the tests' plugins, and a `lambda` parameter given in a `parametrize` list. |
+| 6 | A decorator's wrapper, or another def a call returns | 359 | Partly | Follow a decorator on a receiver the fixture module types; a decorator looped over a list proves nothing. |
+| 7 | A method on an attribute of `self` | 339 | Partly | An attribute assigned once in `__init__` from a construction or a typed parameter. |
+| 8 | A value `parametrize` gives | 156 | Yes, where every value is of one class | Type a `parametrize` argument by the one class all its values construct. |
+| 9 | A construction, or the `__init__` it runs | 94 | Partly | Not read further. |
+| 10 | A class whose name its module binds again: `Attribute = _add_hash(...)` | 53 | Yes | Follow a module-level rebinding of a class through a def that returns its parameter, as the fixture module's second run does for calls. Pyrefly's own gap. |
+| 11 | A name imported under an alias | 32 | Yes | Follow `from m import a as b` and `import m as n` to the def they name. Pyrefly's own gap. |
+| 12 | A plain name | 13 | Not read | None. |
+
+ty + the modules:
+
+| Rank | Gap | Misses | Provable | Module idea |
+|---|---|---|---|---|
+| 1 | A callable held in a parameter, a variable, an attribute or a dict | 3,874 | Partly: about 2 in 10 | As for Pyrefly; and for ty, read the class of an instance from the `.py` file when ty's answer comes from a `.pyi` stub (attrs' validators, 60 calls). |
+| 2 | A method on a variable or a call's result whose type is unknown | 788 | Partly | As for Pyrefly. ty infers fewer returns than Pyrefly: 100 more misses, 28 in requests, 30 in attrs. |
+| 3 | An override in a subclass | 551 | No | May edges, a guess. |
+| 4 | A method on any other untyped parameter | 485 | No | None. |
+| 5 | A method on an untyped parameter of a test or a fixture | 454 | Partly | As for Pyrefly. |
+| 6 | A decorator's wrapper, or another def a call returns | 355 | Partly | As for Pyrefly. |
+| 7 | A method on an attribute of `self` | 347 | Partly | As for Pyrefly. |
+| 8 | A value `parametrize` gives | 156 | Yes, where every value is of one class | As for Pyrefly. |
+| 9 | A construction, or the `__init__` it runs | 96 | Partly | Not read further. |
+| 10 | Code after `assert obj.flag`, which ty types `Never` | 21 | Yes | Where ty types a name `Never` after `assert obj.flag`, ask the type at the name's binding instead. ty's own gap; Pyrefly finds 13 of them. |
+| 11 | A value an unannotated `@contextmanager` yields | 10 | Yes | Type `with f() as x` by the class of what the generator `f` yields. ty's own gap. |
+| 12 | A plain name | 10 | Not read | None. |
+| 13 | A submodule reached as an attribute, with no import of its own | 5 | Yes | Resolve `pkg.sub.X` by the repo's module path where ty answers nothing. ty's own gap. |
+
+**What was not verified.** The causes come from the call's line alone, not from the tool's answers, so a call can count under a cause that is not why the tool missed it. Code after `assert obj.flag` counts every call after such an assert, also on Pyrefly, which never types `Never` there. Provability was read on 10 sampled calls of the three largest causes per tool; for the smaller gaps it is judged from Step 6's sample and the cause's own form.
 
 ## The workspace today
 
