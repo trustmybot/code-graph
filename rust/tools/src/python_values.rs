@@ -243,6 +243,29 @@ fn parameters_of<'p>(p: &'p Parsed, def: Node<'_>) -> Vec<&'p str> {
         .collect()
 }
 
+/// The parameters a def's positional arguments fill, in order: those before its `*args`, its bare
+/// `*` or its `**kwargs`. And whether an `*args` takes the positional arguments past them.
+fn positional_parameters<'p>(p: &'p Parsed, def: Node<'_>) -> (Vec<&'p str>, bool) {
+    let mut out = Vec::new();
+    for n in def
+        .child_by_field_name("parameters")
+        .into_iter()
+        .flat_map(named)
+    {
+        // `*args: int` is a typed parameter around the splat.
+        let inner = match n.kind() {
+            "typed_parameter" => named(n).into_iter().next().unwrap_or(n),
+            _ => n,
+        };
+        match inner.kind() {
+            "list_splat_pattern" => return (out, true),
+            "keyword_separator" | "dictionary_splat_pattern" => return (out, false),
+            _ => out.extend(parameter_name(p, n)),
+        }
+    }
+    (out, false)
+}
+
 /// The class whose body a def is written in.
 fn class_around(def: Node<'_>) -> Option<Node<'_>> {
     let mut n = def.parent()?;
@@ -662,7 +685,7 @@ impl<'a> Values<'a> {
         let called = self.value(file, callee, env, steps)?;
         let p = self.p(called.file)?;
         let def = def_at(p, called.start)?;
-        let mut parameters = parameters_of(p, def);
+        let (mut parameters, takes_rest) = positional_parameters(p, def);
         // Looked up on an instance or a class, the first parameter is filled by the lookup.
         if callee.kind() == "attribute"
             && called.receiver.is_some()
@@ -671,6 +694,10 @@ impl<'a> Values<'a> {
             && !self.on_class(file, callee)
         {
             parameters.remove(0);
+        }
+        // More positional arguments than the def takes: the call raises TypeError, and gives nothing.
+        if !takes_rest && positional.len() > parameters.len() {
+            return None;
         }
         let mut given = Vec::new();
         for (name, argument) in parameters.iter().zip(&positional) {
@@ -695,12 +722,13 @@ impl<'a> Values<'a> {
                 plain.push(here.src(*name).to_string());
             }
         }
-        // A parameter left to its literal default, where no `*args` or `**kwargs` may fill it.
+        // A parameter left to its literal default, where no `*args` or `**kwargs` may fill it: one
+        // past the positional arguments, or a keyword-only one, not named in the call.
         if !has_splat(call) {
             let named_here: Vec<&str> = by_name.iter().map(|(n, _)| here.src(*n)).collect();
             for (name, default) in defaults_of(p, def) {
                 let at = parameters.iter().position(|x| *x == name);
-                if at.is_some_and(|at| at >= positional.len())
+                if at.is_none_or(|at| at >= positional.len())
                     && !named_here.contains(&name)
                     && is_literal(default)
                 {
@@ -823,7 +851,7 @@ impl<'a> Values<'a> {
     ) -> Option<Callable> {
         let applier = self.value(file, decorator, env, steps)?;
         let p = self.p(applier.file)?;
-        let parameters = parameters_of(p, def_at(p, applier.start)?);
+        let (parameters, _) = positional_parameters(p, def_at(p, applier.start)?);
         let bound = decorator.kind() == "attribute" && applier.receiver.is_some();
         let first = parameters.get(usize::from(bound))?;
         let given = to.map(|v| (first.to_string(), v)).into_iter().collect();
@@ -1405,6 +1433,75 @@ mod tests {
             let decorator = 6 + head.matches('\n').count();
             assert!(!lines.contains(&decorator), "{used}: {lines:?}");
         }
+    }
+
+    /// `pick` returns `a` when its keyword-only `name` holds a def, and `b` otherwise.
+    const PICK: &str = "def a(f):\n    return f\ndef b(f):\n    return f\ndef pick(*xs, name=None):\n    if callable(name):\n        return a\n    return b\n";
+
+    /// The lines of the defs a decorator call of `pick` holds, with `head` replacing its `def` line.
+    fn picked(head: &str, used: &str) -> Vec<usize> {
+        let pick = PICK.replace("def pick(*xs, name=None):", head);
+        let text = format!("{pick}{used}\ndef run():\n    pass\n");
+        held(&text, &used[1..]).0
+    }
+
+    #[test]
+    fn a_positional_argument_is_never_given_to_a_parameter_past_args() {
+        let head = "def pick(*xs, name=None):";
+        // `2` goes into `xs` and `name` holds `a`, so `return a` may be reached: `b` is not proven.
+        for used in ["@pick(1, 2, name=a)", "@pick(name=a)", "@pick(1, name=a)"] {
+            assert_eq!(picked(head, used), [5], "{used}");
+        }
+        // `name` a literal, given or left to its default: `callable` is False, so `pick` gives `b`.
+        for used in [
+            "@pick(1, 2, name=\"x\")",
+            "@pick(name=\"x\")",
+            "@pick(1, 2)",
+            "@pick()",
+        ] {
+            assert_eq!(picked(head, used), [5, 3], "{used}");
+        }
+        // Typed `*args` ends the positional parameters too.
+        assert_eq!(
+            picked("def pick(*xs: int, name=None):", "@pick(1, 2, name=a)"),
+            [5]
+        );
+    }
+
+    #[test]
+    fn a_parameter_past_args_is_never_given_a_positional_def() {
+        // `a` goes into `xs`; `f` stays None, so the `@` applies no def.
+        let text = "def a(g):\n    return g\ndef give(*xs, f=None):\n    return f\n@give(1, a)\ndef run():\n    pass\n";
+        assert_eq!(held(text, "give(1, a)").0, [3]);
+        let text = text.replace("@give(1, a)", "@give(1, f=a)");
+        assert_eq!(held(&text, "give(1, f=a)").0, [3, 1]);
+    }
+
+    #[test]
+    fn a_positional_argument_stops_at_a_bare_star_and_at_kwargs() {
+        for head in [
+            "def pick(x, *, name=None):",
+            "def pick(x, *, name=None, **kw):",
+            "def pick(x, name=None, **kw):",
+        ] {
+            assert_eq!(picked(head, "@pick(1, name=a)"), [5], "{head}");
+            assert_eq!(picked(head, "@pick(1, name=\"x\")"), [5, 3], "{head}");
+            assert_eq!(picked(head, "@pick(1)"), [5, 3], "{head}");
+        }
+        // Python refuses a positional argument past the bare `*`: the call gives nothing.
+        assert_eq!(picked("def pick(x, *, name=None):", "@pick(1, \"x\")"), [5]);
+        assert_eq!(
+            picked("def pick(x, *, name=None, **kw):", "@pick(1, a)"),
+            [5]
+        );
+    }
+
+    #[test]
+    fn positional_only_parameters_are_filled_in_order_then_the_plain_ones() {
+        let head = "def pick(x, /, name=None):";
+        assert_eq!(picked(head, "@pick(1, a)"), [5]);
+        assert_eq!(picked(head, "@pick(1, \"x\")"), [5, 3]);
+        assert_eq!(picked(head, "@pick(1)"), [5, 3]);
     }
 
     #[test]
