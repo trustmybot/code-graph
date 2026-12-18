@@ -1231,7 +1231,10 @@ mod tests {
             )
         };
         for method in CHANGING_METACLASS_METHODS {
-            assert!(both(&text(method), "execute()\n", &[]).0.is_empty(), "{method}");
+            assert!(
+                both(&text(method), "execute()\n", &[]).0.is_empty(),
+                "{method}"
+            );
         }
         for method in PLAIN_METACLASS_METHODS {
             let text = text(method);

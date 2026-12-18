@@ -556,7 +556,10 @@ impl Marks {
             self.any = true;
         }
         for callee in self.written.values_mut() {
-            if callee.as_deref().is_some_and(|c| bound.contains_key(&head(c))) {
+            if callee
+                .as_deref()
+                .is_some_and(|c| bound.contains_key(&head(c)))
+            {
                 *callee = None;
             }
         }
@@ -4073,9 +4076,7 @@ mod tests {
                 "import pytest\nfrom unittest import mock\n@pytest.mark.slow\n@mock.patch('os.getcwd', new=str)\n@mock.patch.object(os, 'getcwd', str)\n@staticmethod\n{test}"
             ),
             "from unittest import mock\n@mock.patch('os.getcwd')\ndef test_x(app, getcwd):\n    app.route()\n".to_string(),
-            format!(
-                "class TestX:\n    pytestmark = [pytest.mark.slow]\n    with_app = 1\n    @pytest.mark.slow\n    def test_x(self, app):\n        app.route()\n"
-            ),
+            "class TestX:\n    pytestmark = [pytest.mark.slow]\n    with_app = 1\n    @pytest.mark.slow\n    def test_x(self, app):\n        app.route()\n".to_string(),
         ] {
             let known = format!("import pytest\nimport os\n{known}");
             let got = types(&[("tests/test_a.py", &known)], "tests/test_a.py", "app");

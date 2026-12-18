@@ -1089,12 +1089,22 @@ mod choice_tests {
 
     #[test]
     fn a_config_file_added_at_the_repo_top_makes_the_choice_again() {
-        for file in ["ty.toml", "uv.lock", "ruff.toml", ".ruff.toml", "pyproject.toml"] {
+        for file in [
+            "ty.toml",
+            "uv.lock",
+            "ruff.toml",
+            ".ruff.toml",
+            "pyproject.toml",
+        ] {
             let m = Machine::new();
             m.program("home/.local/bin", "pyrefly", "pyrefly 1.5.3");
             m.program("home/.local/bin", "ty", "ty 1.5.0");
             let first = python_tool_in(&m.places(), Some(&m.at("repo")));
-            let text = if file == "pyproject.toml" { "[tool.ty]\n" } else { "" };
+            let text = if file == "pyproject.toml" {
+                "[tool.ty]\n"
+            } else {
+                ""
+            };
             m.repo_file(file, text);
             let after = python_tool_in(&m.places(), Some(&m.at("repo")));
             assert_eq!(after.why, m.choose().why, "{file}");

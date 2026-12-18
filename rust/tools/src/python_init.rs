@@ -612,8 +612,18 @@ fn metaclass_of<'t>(p: &Parsed, class: Node<'t>) -> Option<Node<'t>> {
 /// The methods of a namespace, the class body's dict a metaclass's `__new__` is given, that read
 /// it or delete from it: neither can add an override to the class it makes.
 const NAMESPACE_READS: [&str; 12] = [
-    "get", "keys", "values", "items", "copy", "pop", "popitem", "clear", "__contains__",
-    "__getitem__", "__len__", "__iter__",
+    "get",
+    "keys",
+    "values",
+    "items",
+    "copy",
+    "pop",
+    "popitem",
+    "clear",
+    "__contains__",
+    "__getitem__",
+    "__len__",
+    "__iter__",
 ];
 
 /// Whether a class, used as a metaclass, may make a class other than its body says, or change it
@@ -623,11 +633,7 @@ const NAMESPACE_READS: [&str; 12] = [
 /// once to it), or changes that result (`x.a = v`, `del x.a`, `setattr` or `delattr` on it); or its
 /// `__init__` changes the class it is given the same way. A `__new__` or `__init__` bound by
 /// anything but one def is not read, and may.
-fn changes_its_classes(
-    p: &Parsed,
-    body: Node<'_>,
-    bound: &HashMap<String, Vec<Binding>>,
-) -> bool {
+fn changes_its_classes(p: &Parsed, body: Node<'_>, bound: &HashMap<String, Vec<Binding>>) -> bool {
     [NEW, INIT].into_iter().any(|method| {
         let Some(bindings) = bound.get(method) else {
             return false;
@@ -678,7 +684,10 @@ fn nodes_of(body: Node<'_>, nested: bool) -> Vec<Node<'_>> {
         out.push(n);
         if nested
             || n == body
-            || !matches!(n.kind(), "function_definition" | "lambda" | "class_definition")
+            || !matches!(
+                n.kind(),
+                "function_definition" | "lambda" | "class_definition"
+            )
         {
             stack.extend(named(n));
         }
@@ -772,9 +781,7 @@ fn returns_made_class(p: &Parsed, code: Node<'_>, mcs: &str) -> bool {
             return false;
         }
         let name = p.src(value);
-        let Some([Binding::Value(start, end)]) =
-            locals.get(name).map(Vec::as_slice)
-        else {
+        let Some([Binding::Value(start, end)]) = locals.get(name).map(Vec::as_slice) else {
             return false;
         };
         let made = code
@@ -807,7 +814,10 @@ fn changed(p: &Parsed, code: Node<'_>, name: &str) -> bool {
                     });
                 first == Some(n)
                     && called.is_some_and(|f| {
-                        matches!(p.src(f), "setattr" | "delattr" | "__setattr__" | "__delattr__")
+                        matches!(
+                            p.src(f),
+                            "setattr" | "delattr" | "__setattr__" | "__delattr__"
+                        )
                     })
             }
             _ => false,
