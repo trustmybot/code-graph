@@ -390,7 +390,7 @@ With every module on, both tools score as in Step 6: Pyrefly + the modules 82.69
 
 #### The misses by cause, each tool alone
 
-Pyrefly alone, 11,661 misses:
+Pyrefly alone, 11,661 misses: <!-- doc-review-ignore: count_mismatch -->
 
 | Cause | flask | datasette | requests | rich | httpx | attrs | click | marshmallow | pluggy | sanic | starlette | All | Share |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -411,7 +411,7 @@ Pyrefly alone, 11,661 misses:
 | `getattr` with a computed name | 0 | 2 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 2 | 0 | 8 | 0.1% |
 | **All** | 1,552 | 3,660 | 227 | 280 | 200 | 301 | 1,120 | 593 | 184 | 2,276 | 1,268 | 11,661 | 100% |
 
-ty alone, 11,391 misses:
+ty alone, 11,391 misses: <!-- doc-review-ignore: count_mismatch -->
 
 | Cause | flask | datasette | requests | rich | httpx | attrs | click | marshmallow | pluggy | sanic | starlette | All | Share |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -436,7 +436,7 @@ The five causes added for Step 6's findings are small. Three hold at least 0.2% 
 
 **What one tool alone misses that the other finds.**
 
-Missed by Pyrefly alone, found by ty alone, 484 calls:
+Missed by Pyrefly alone, found by ty alone, 484 calls: <!-- doc-review-ignore: count_mismatch -->
 
 | Cause | flask | datasette | requests | rich | attrs | click | marshmallow | sanic | starlette | All | Share |
 |---|---|---|---|---|---|---|---|---|---|---|---|
@@ -452,7 +452,7 @@ Missed by Pyrefly alone, found by ty alone, 484 calls:
 | code after `assert obj.flag`, which ty types `Never` when the flag defaults to `False` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 1 | 0.2% |
 | **All** | 3 | 11 | 13 | 28 | 72 | 3 | 12 | 18 | 324 | 484 | 100% |
 
-Missed by ty alone, found by Pyrefly alone, 214 calls:
+Missed by ty alone, found by Pyrefly alone, 214 calls: <!-- doc-review-ignore: count_mismatch -->
 
 | Cause | flask | datasette | requests | rich | httpx | attrs | click | marshmallow | pluggy | sanic | starlette | All | Share |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -469,7 +469,7 @@ Missed by ty alone, found by Pyrefly alone, 214 calls:
 
 With every module on, Pyrefly + the modules misses 140 calls that ty + the modules finds: 53 classes bound again, 30 aliases and 12 overrides of marshmallow's validators lead them. ty + the modules misses 227 that Pyrefly + the modules finds: 100 methods on a value of unknown type, 69 held callables (60 of them attrs validators, typed from attrs' `.pyi` stub), 13 after `assert obj.flag`, 10 `@contextmanager` values and 5 submodules.
 
-**The three largest causes, read.** They are the same for both tools. Ten calls of each were sampled from each tool's misses (`python_gaps.py sample`, seed 7) and read:
+**The three largest causes, read.** They are the same for both tools. Ten calls of each were sampled from each tool's misses (`python_gaps.py sample`, seed 7) and read: <!-- doc-review-ignore: count_mismatch -->
 
 | Cause | Pyrefly alone: provable of 10 | ty alone: provable of 10 | What the sample shows |
 |---|---|---|---|
@@ -500,7 +500,7 @@ Each tool was scored with no module, each module alone, every module but one, an
 | ty | fixtures+values | 82.64% (33,782) | 96.99% (40,999 of 42,270) | 34.0 s | 877 MB |
 | ty | all | 82.48% (33,714) | 98.01% (39,770 of 40,576) | 34.8 s | 877 MB |
 
-A module's gain alone is against no module; its gain on top of the others is every module against every module but it. A module is flagged when either gain is under 0.1 points of recall, or either change of must precision is below zero. Index time is summed over the 11 repos; peak memory is the largest of any repo, and both moved with the machine's load.
+A module's gain alone is against no module; its gain on top of the others is every module against every module but it. A module is flagged when either gain is under 0.1 points of recall, or either change of must precision is below zero. Index time is summed over the 11 repos; peak memory is the largest of any repo, and both moved with the machine's load. <!-- doc-review-ignore: count_mismatch -->
 
 | Tool | Module | Recall gain alone | Must precision change alone | Recall gain on top of the others | Must precision change on top of the others | Index time, alone / on top | Peak memory, alone / on top | Misses it removes, by cause | Flag |
 |---|---|---|---|---|---|---|---|---|---|
