@@ -6,45 +6,47 @@
 //!
 //! - **Decorated** (edge case 1). A class up to the one whose `__init__` runs has a decorator, which
 //!   may give the class another `__init__`, or another class in its place.
-//! - **Metaclass or `__new__`** (edge case 2). A class up to that one names a metaclass other than
-//!   `type`, any class of the order has one whose `__call__` is not `type`'s, or a class of the repo
-//!   there defines `__new__`.
+//! - **Metaclass or `__new__`** (edge case 2). Any class of the order has a metaclass other than
+//!   a safe one, or a class of the repo there defines `__new__`. Safe means `type`, `abc.ABCMeta`,
+//!   and typing's and typing_extensions' metaclasses, with every base of the metaclass safe too.
+//!   A metaclass of the repo is never safe, whatever its body does; nor is a library one off that
+//!   list, the enum metaclass among them (its `__call__` looks a member up). The inferring modules
+//!   (python_infer.rs) read the same rule through [`Constructions::metaclass_may_answer`].
 //! - **Rebound** (edge case 5). The `__init__` of a class up to that one is bound again after its
 //!   body: by an assignment, a `for` or a `with` target, `setattr` or `delattr` under any receiver
 //!   with the name a literal, pytest's `monkeypatch` too, or `del`. A rebinding on `cls` may land on
 //!   the method's class or any class below it; one on the first parameter of a metaclass's method,
 //!   on any class not proven to have a plain metaclass; one on a receiver that names no one class,
 //!   on every class. A receiver an import of a library brings in is no class of the repo.
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use tree_sitter::{Node, Parser};
 
-use crate::pyrefly::Report;
 use crate::pytest_fixtures::{
     Import, Parsed, absolute_module, definition, dotted, module_file, named, parameter_name,
     string_value,
 };
+use crate::python_types::{ClassId, PythonTypes};
 use crate::python_values::{Binding, bindings_of};
 
 const INIT: &str = "__init__";
 const NEW: &str = "__new__";
-const CALL: &str = "__call__";
 /// The methods Python gives the class, not an instance, without a `@classmethod` above them.
 const ON_THE_CLASS: [&str; 3] = [NEW, "__init_subclass__", "__class_getitem__"];
 const TYPE: (&str, &str) = ("builtins", "type");
 
 /// A class by its file and the line of its name: the same in both of Pyrefly's runs.
 type Place = (String, u32);
-type ClassId = (u64, u64);
 
 /// What a class's `metaclass=` proves of the `__call__` that a construction runs first.
 #[derive(Clone, Copy, PartialEq)]
 enum Metaclass {
     /// None is named, or `type`.
     Type,
-    /// Another one, whose `__call__` is `type`'s.
+    /// A safe one: `abc.ABCMeta`, or typing's.
     Plain,
-    /// One with a `__call__` of its own, or not proven to have none.
+    /// Any other: one of the repo, or a library's off the safe list.
     Own,
 }
 
@@ -69,13 +71,30 @@ pub struct Constructions {
     anywhere: bool,
     /// The library classes in the orders of the repo's whose metaclass may answer the call.
     own_call: HashSet<ClassName>,
+    /// The module is off: every constructor the tool names runs, as the tool answers it.
+    off: bool,
 }
 
 /// A library's class: its module and its name.
 type ClassName = (String, String);
 
 impl Constructions {
-    pub fn read(files: &[(String, String)], report: &Report) -> Constructions {
+    /// The constructions with the module off (python_types.rs, `PythonModules`): nothing is
+    /// replaced, and every `__init__` the tool names runs.
+    pub fn off() -> Constructions {
+        Constructions {
+            off: true,
+            ..Constructions::default()
+        }
+    }
+
+    /// Whether the module is on, so its own answers, such as the first `__init__` written in the
+    /// order where the tool names none, are added.
+    pub fn on(&self) -> bool {
+        !self.off
+    }
+
+    pub fn read(files: &[(String, String)], report: &dyn PythonTypes) -> Constructions {
         let mut parser = Parser::new();
         let _ = parser.set_language(&tree_sitter_python::LANGUAGE.into());
         let by_rel = files
@@ -91,7 +110,6 @@ impl Constructions {
         let mut reader = Reader {
             report,
             by_rel,
-            calls: HashSet::new(),
             metaclasses: Vec::new(),
             out: Constructions::default(),
         };
@@ -105,26 +123,50 @@ impl Constructions {
 
     /// Whether what a construction of `class` runs may be another than the method `runs` defines:
     /// a decorator or a metaclass may put another class or value in its place.
-    pub fn replaced(&self, report: &Report, class: ClassId, runs: ClassId) -> bool {
+    pub fn replaced(&self, report: &dyn PythonTypes, class: ClassId, runs: ClassId) -> bool {
+        if self.off {
+            return false;
+        }
+        // A class of the order the tool does not know may bring in a metaclass or a decorator.
+        if !report.order_known(class) {
+            return true;
+        }
         let order = report.order_of(class);
         let upto = order
             .iter()
             .position(|c| *c == runs)
             .unwrap_or(order.len() - 1);
-        order.iter().enumerate().any(|(i, c)| {
-            if let Some(name) = report.library_class(*c) {
+        if self.metaclass_may_answer(report, class) {
+            return true;
+        }
+        order
+            .iter()
+            .enumerate()
+            .any(|(i, c)| i <= upto && self.written_at(report, *c).is_some_and(|w| w.decorated))
+    }
+
+    /// Whether calling `class` may run another `__call__` than `type`'s: a class of its order, of
+    /// the repo or a library, has a metaclass with one of its own, or not proven to have none. A
+    /// class whose order the tool does not know may.
+    pub fn metaclass_may_answer(&self, report: &dyn PythonTypes, class: ClassId) -> bool {
+        if !report.order_known(class) {
+            return true;
+        }
+        report.order_of(class).into_iter().any(|c| {
+            if let Some(name) = report.library_class(c) {
                 return self.own_call.contains(name);
             }
-            self.written_at(report, *c).is_some_and(|w| {
-                w.metaclass == Metaclass::Own
-                    || i <= upto && (w.decorated || w.metaclass != Metaclass::Type)
-            })
+            self.written_at(report, c)
+                .is_some_and(|w| w.metaclass == Metaclass::Own)
         })
     }
 
     /// Whether a construction of `class` is proven to run the `__init__` written in the class
     /// `runs`, the first of its order that has one.
-    pub fn runs_init(&self, report: &Report, class: ClassId, runs: ClassId) -> bool {
+    pub fn runs_init(&self, report: &dyn PythonTypes, class: ClassId, runs: ClassId) -> bool {
+        if self.off {
+            return true;
+        }
         if self.anywhere || self.replaced(report, class, runs) {
             return false;
         }
@@ -151,22 +193,20 @@ impl Constructions {
         true
     }
 
-    fn written_at(&self, report: &Report, class: ClassId) -> Option<&Written> {
+    fn written_at(&self, report: &dyn PythonTypes, class: ClassId) -> Option<&Written> {
         self.written.get(&place_of(report, class)?)
     }
 }
 
-fn place_of(report: &Report, class: ClassId) -> Option<Place> {
+fn place_of(report: &dyn PythonTypes, class: ClassId) -> Option<Place> {
     let (file, _, line) = report.class_place(class)?;
     Some((file.to_string(), line))
 }
 
 /// Reads the files into a Constructions.
 struct Reader<'a> {
-    report: &'a Report,
+    report: &'a dyn PythonTypes,
     by_rel: HashMap<&'a str, usize>,
-    /// The classes of the repo that bind `__call__`.
-    calls: HashSet<Place>,
     /// Each class that names a metaclass other than `type`: the metaclass's name and its type.
     metaclasses: Vec<(Place, String, Option<String>)>,
     out: Constructions,
@@ -229,13 +269,10 @@ impl Reader<'_> {
         };
         let place = (p.rel.clone(), name.start_position().row as u32 + 1);
         let bound = bindings_of(p, body);
-        if bound.contains_key(CALL) {
-            self.calls.insert(place.clone());
-        }
         if let Some(meta) = metaclass_of(p, class) {
             let name = dotted(p, meta).unwrap_or_default();
             if name != TYPE.1 {
-                let ty = self.type_of(p, meta).map(str::to_string);
+                let ty = self.type_of(p, meta).map(Cow::into_owned);
                 self.metaclasses.push((place.clone(), name, ty));
             }
         }
@@ -258,18 +295,19 @@ impl Reader<'_> {
                 .as_deref()
                 .and_then(|t| self.report.class_of_type(class_named(t)?));
             let plain = match class {
+                // A metaclass of the repo, or with a base of the repo, is never proven plain,
+                // whatever its body does: its `__new__`, `__init__`, `__prepare__` or `__call__`
+                // may give the class another `__init__`, or make another class.
                 Some(class) => self.report.order_of(class).into_iter().all(|c| {
-                    match self.report.library_class(c) {
-                        Some((module, name)) => is_plain_metaclass(module, name),
-                        None => place_of(self.report, c)
-                            .is_some_and(|place| !self.calls.contains(&place)),
-                    }
+                    self.report
+                        .library_class(c)
+                        .is_some_and(|(module, name)| is_plain_metaclass(module, name))
                 }),
                 None => match ty.as_deref().and_then(class_named) {
                     Some(t) => t
                         .rsplit_once('.')
                         .is_some_and(|(module, name)| is_plain_metaclass(module, name)),
-                    None => name == "ABCMeta" || name == "abc.ABCMeta",
+                    None => is_plain_metaclass_named(&name),
                 },
             };
             if let Some(written) = self.out.written.get_mut(&place) {
@@ -310,8 +348,7 @@ impl Reader<'_> {
                 }
                 let name = n.child_by_field_name("name").map(|x| p.src(x));
                 let meta = metaclass_of(&p, n).map(|m| dotted(&p, m).unwrap_or_default());
-                let plain = |m: &String| matches!(m.as_str(), "type" | "ABCMeta" | "abc.ABCMeta");
-                if meta.is_some_and(|m| !plain(&m)) {
+                if meta.is_some_and(|m| m != TYPE.1 && !is_plain_metaclass_named(&m)) {
                     let own = classes.iter().filter(|c| Some(c.1.as_str()) == name);
                     self.out.own_call.extend(own.map(|c| (*c).clone()));
                 }
@@ -320,7 +357,7 @@ impl Reader<'_> {
     }
 
     /// The type Pyrefly gives an expression.
-    fn type_of(&self, p: &Parsed, expr: Node<'_>) -> Option<&str> {
+    fn type_of(&self, p: &Parsed, expr: Node<'_>) -> Option<Cow<'_, str>> {
         let at = |byte: usize| p.text[..byte].chars().count();
         self.report
             .type_at(&p.rel, at(expr.start_byte()), at(expr.end_byte()))
@@ -422,7 +459,10 @@ impl Reader<'_> {
         if bindings.iter().any(|b| matches!(b, Binding::Value(..))) {
             return Receiver::Unknown;
         }
-        let Some(ty) = self.type_of(p, object).and_then(class_named) else {
+        let Some(written) = self.type_of(p, object) else {
+            return Receiver::Unknown;
+        };
+        let Some(ty) = class_named(&written) else {
             return Receiver::Unknown;
         };
         let last = name.rsplit('.').next().unwrap_or(&name);
@@ -435,7 +475,7 @@ impl Reader<'_> {
             // A library's class, which a module of the repo imports.
             None if ty
                 .rsplit_once('.')
-                .is_some_and(|(module, _)| !self.report.names.values().any(|m| m == module)) =>
+                .is_some_and(|(module, _)| !self.report.is_repo_module(module)) =>
             {
                 Receiver::Library
             }
@@ -524,12 +564,23 @@ impl Reader<'_> {
     }
 }
 
-/// Whether a metaclass of the standard library leaves the call to `type.__call__`.
+/// Whether a metaclass of the standard library is known to leave what calling a class does to
+/// `type.__call__`: `abc.ABCMeta` and typing's. The enum metaclass is not: its `__call__` looks a
+/// member up, and `Color(1)` runs no `__init__`.
 fn is_plain_metaclass(module: &str, name: &str) -> bool {
     matches!(
         (module, name),
-        ("builtins", "type" | "object") | ("abc", "ABCMeta")
+        ("builtins", "type" | "object") | ("abc", "ABCMeta") | ("typing" | "typing_extensions", _)
     )
+}
+
+/// Whether a metaclass, by the name the code writes and no type, is a known plain one: the
+/// standard library's names, bare or under their module.
+fn is_plain_metaclass_named(written: &str) -> bool {
+    match written.rsplit_once('.') {
+        Some((module, name)) => is_plain_metaclass(module, name),
+        None => written == "ABCMeta",
+    }
 }
 
 /// The class `type[module.C]` is, without its arguments; None for any other type, or several.
@@ -618,4 +669,139 @@ fn bound_around(p: &Parsed, at: Node<'_>, name: &str) -> Around {
         up = n.parent();
     }
     Around::Nothing
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::python_values::tests::Classes;
+
+    /// Whether a construction of `Db`, the last class of `text`, runs its own `__init__`, with
+    /// `typed` giving the type of a metaclass the fake tool does not read from the file.
+    fn db_runs_init(text: &str, typed: &[(&str, &str)]) -> bool {
+        let classes = Classes::new(text, typed);
+        let line = text[..text.find("class Db").expect("Db is written")]
+            .matches('\n')
+            .count() as u32
+            + 1;
+        let db = classes.class_written_at("app.py", line).expect("Db's id");
+        let files = [("app.py".to_string(), text.to_string())];
+        let constructions = Constructions::read(&files, &classes);
+        constructions.runs_init(&classes, db, db)
+    }
+
+    const DB: &str = "    def __init__(self):\n        self.n = 1\n";
+
+    /// The safe metaclasses, each as the code writes it and the type the tool gives it.
+    pub(crate) const SAFE_METACLASSES: [(&str, &[(&str, &str)]); 5] = [
+        ("class Db:\n", &[]),
+        (
+            "class Db(metaclass=abc.ABCMeta):\n",
+            &[("abc.ABCMeta", "type[abc.ABCMeta]")],
+        ),
+        ("class Db(metaclass=ABCMeta):\n", &[]),
+        (
+            "class Db(metaclass=typing._ProtocolMeta):\n",
+            &[("typing._ProtocolMeta", "type[typing._ProtocolMeta]")],
+        ),
+        (
+            "class Db(metaclass=typing_extensions._ProtocolMeta):\n",
+            &[(
+                "typing_extensions._ProtocolMeta",
+                "type[typing_extensions._ProtocolMeta]",
+            )],
+        ),
+    ];
+
+    #[test]
+    fn a_safe_metaclass_keeps_the_init() {
+        for (head, typed) in SAFE_METACLASSES {
+            assert!(db_runs_init(&format!("{head}{DB}"), typed), "{head}");
+        }
+    }
+
+    #[test]
+    fn a_library_metaclass_off_the_safe_list_drops_the_init() {
+        for (head, typed) in [
+            (
+                "class Db(metaclass=lib.Meta):\n",
+                &[("lib.Meta", "type[lib.Meta]")][..],
+            ),
+            (
+                "class Db(metaclass=enum.EnumMeta):\n",
+                &[("enum.EnumMeta", "type[enum.EnumMeta]")][..],
+            ),
+            // A metaclass the tool gives no type and the name does not prove safe.
+            ("class Db(metaclass=Meta):\n", &[][..]),
+        ] {
+            assert!(!db_runs_init(&format!("{head}{DB}"), typed), "{head}");
+        }
+    }
+
+    /// A metaclass `Meta(type)` with the method given, written above `class Db(metaclass=Meta)`.
+    fn meta(method: &str) -> String {
+        format!("class Other:\n    pass\nclass Meta(type):\n{method}")
+    }
+
+    /// Bodies of a metaclass of the repo: each one drops the edge and the exact class, whatever it
+    /// does, those that change nothing too.
+    pub(crate) const REPO_METACLASS_METHODS: [&str; 31] = [
+        // Changes nothing.
+        "    pass\n",
+        "    def register(cls):\n        pass\n",
+        "    def __new__(mcs, name, bases, ns):\n        return type.__new__(mcs, name, bases, ns)\n",
+        "    def __new__(mcs, name, bases, ns):\n        return super().__new__(mcs, name, bases, ns)\n",
+        "    def __new__(mcs, name, bases, ns, **kw):\n        klass = super().__new__(mcs, name, bases, ns, **kw)\n        register(klass)\n        return klass\n",
+        "    def __init__(cls, name, bases, ns):\n        super().__init__(name, bases, ns)\n        register(cls.__name__)\n",
+        // Only deletes keys of the namespace, as marshmallow's `SchemaMeta`.
+        "    def __new__(mcs, name, bases, attrs):\n        for k in [k for k in attrs if k.startswith('f')]:\n            del attrs[k]\n        attrs.pop('x', None)\n        meta = attrs.get('Meta')\n        return super().__new__(mcs, name, bases, attrs)\n",
+        // Its own `__call__`.
+        "    def __call__(cls, *a):\n        return 1\n",
+        // The second review's probes.
+        "    def __new__(mcs, name, bases, ns):\n        ns['__init__'] = lambda self: None\n        return super().__new__(mcs, name, bases, ns)\n",
+        "    def __new__(mcs, name, bases, ns):\n        return Other\n",
+        "    def __new__(mcs, name, bases, ns):\n        ns.update(execute=None)\n        return super().__new__(mcs, name, bases, ns)\n",
+        "    def __new__(mcs, name, bases, ns):\n        ns.setdefault('__init__', None)\n        return type.__new__(mcs, name, bases, ns)\n",
+        "    def __new__(mcs, name, bases, ns):\n        fill(ns)\n        return super().__new__(mcs, name, bases, ns)\n",
+        "    def __new__(mcs, name, bases, ns):\n        cls = super().__new__(mcs, name, bases, ns)\n        cls.__init__ = None\n        return cls\n",
+        "    def __new__(mcs, name, bases, ns):\n        cls = super().__new__(mcs, name, bases, ns)\n        setattr(cls, 'execute', None)\n        return cls\n",
+        "    def __new__(mcs, name, bases, ns):\n        cls = super().__new__(mcs, name, bases, ns)\n        cls = Other\n        return cls\n",
+        "    def __new__(mcs, name, bases, ns):\n        super().__new__(mcs, name, bases, ns)\n",
+        "    def __init__(cls, name, bases, ns):\n        cls.__init__ = lambda self: None\n",
+        "    def __init__(cls, name, bases, ns):\n        setattr(cls, 'execute', None)\n",
+        "    __new__ = staticmethod(make)\n",
+        // The third review's probes: a copy of the namespace, a literal dict, another dict, other
+        // bases, the class through another local, `__prepare__`.
+        "    def __new__(mcs, name, bases, attrs):\n        new_attrs = {k: v for k, v in attrs.items()}\n        new_attrs['__init__'] = lambda self: None\n        return super().__new__(mcs, name, bases, new_attrs)\n",
+        "    def __new__(mcs, name, bases, ns):\n        return super().__new__(mcs, name, bases, {'__init__': lambda self: None})\n",
+        "    def __new__(mcs, name, bases, ns):\n        other = {'__init__': lambda self: None}\n        return super().__new__(mcs, name, bases, other)\n",
+        "    def __new__(mcs, name, bases, ns):\n        bases = (Other,)\n        return super().__new__(mcs, name, bases, ns)\n",
+        "    def __new__(mcs, name, bases, ns):\n        cls = super().__new__(mcs, name, bases, ns)\n        c = cls\n        c.execute = None\n        return cls\n",
+        "    def __init__(cls, name, bases, ns):\n        c = cls\n        c.__init__ = lambda self: None\n",
+        "    @classmethod\n    def __prepare__(mcs, name, bases):\n        return {'__init__': lambda self: None}\n",
+        "    def __new__(mcs, name, bases, ns):\n        cls = super().__new__(mcs, name, bases, ns)\n        fix(cls)\n        return cls\n",
+        "    def __new__(mcs, name, bases, ns):\n        d = ns\n        d['__init__'] = lambda self: None\n        return super().__new__(mcs, name, bases, ns)\n",
+        "    def __new__(mcs, name, bases, ns):\n        ns |= {'__init__': None}\n        return super().__new__(mcs, name, bases, ns)\n",
+        "    def __new__(mcs, name, bases, namespace=None, **kw):\n        return super().__new__(mcs, name, bases, {'__init__': None})\n",
+    ];
+
+    #[test]
+    fn any_metaclass_of_the_repo_drops_the_init() {
+        for method in REPO_METACLASS_METHODS {
+            let text = format!("{}class Db(metaclass=Meta):\n{DB}", meta(method));
+            assert!(!db_runs_init(&text, &[]), "{method}");
+            // The same in a base of the metaclass.
+            let text = format!(
+                "{}class Sub(Meta):\n    pass\nclass Db(metaclass=Sub):\n{DB}",
+                meta(method)
+            );
+            assert!(!db_runs_init(&text, &[]), "{method}");
+            // And on a base of the class.
+            let text = format!(
+                "{}class Base(metaclass=Meta):\n    pass\nclass Db(Base):\n{DB}",
+                meta(method)
+            );
+            assert!(!db_runs_init(&text, &[]), "{method}");
+        }
+    }
 }

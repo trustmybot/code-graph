@@ -6,9 +6,10 @@ import { PROGRAM_NAME, programStateDir } from "../program.ts";
 
 /**
  * The machine's places the order looks in: the PATH it searches, and the program's machine-wide state
- * folder; and the program's name, for the command its messages name (PROGRAM_NAME when not given).
+ * folder; the program's name, for the command its messages name (PROGRAM_NAME when not given); and the
+ * user's home, where installers such as uv's put their programs (only PATH is searched without it).
  */
-export type CopyPlaces = { searchPath: string; stateDir: string; program?: string };
+export type CopyPlaces = { searchPath: string; stateDir: string; program?: string; home?: string };
 
 /** The program's tools folder, inside its machine-wide state folder: one folder per tool, holding `bin/<program>`, or a library's package. */
 export const TOOLS_FOLDER = "tools";
@@ -21,7 +22,8 @@ export const toolsFolder = (stateDir: string): string => path.join(stateDir, TOO
  * (programStateDir: STATE_DIR_ENV moves it only for the code-graph command, never another program's).
  */
 export function machinePlaces(env: NodeJS.ProcessEnv = process.env, program: string = PROGRAM_NAME): CopyPlaces {
-  return { searchPath: env.PATH ?? "", stateDir: programStateDir(program, env), program };
+  const home = env.HOME ? { home: env.HOME } : {};
+  return { searchPath: env.PATH ?? "", stateDir: programStateDir(program, env), program, ...home };
 }
 
 /** Whether a version, as numbers, is at or above the lowest, as numbers: a part not given is 0. */

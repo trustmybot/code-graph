@@ -8,7 +8,7 @@ use code_graph_build::database::{layer_row, open_graph_db};
 use code_graph_build::git_source::{has_no_commit, resolve_commit};
 use code_graph_build::languages::LANGUAGES;
 use code_graph_build::layer::{BuildOptions, build_layer};
-use code_graph_build::tool_edges::{still_built_with, tool_of};
+use code_graph_build::tool_edges::{still_built_with, tool_in};
 use code_graph_cli::args::{self, Opt, Parsed, flag, text};
 use code_graph_cli::commands::Fail;
 use code_graph_cli::repo::{self, BASE_LAYER, PROGRAM};
@@ -16,8 +16,8 @@ use code_graph_cli::usage;
 use code_graph_extract::settings::FORMATS;
 use code_graph_read::{EXTRACTOR_VERSION, Graph, js_json, text as lines};
 use code_graph_tools::{
-    CopyPlaces, Fetched, InstallResult, ToolCopy, ToolOf, install_tool, machine_places,
-    missing_tools, tool_line, tool_rows,
+    CopyPlaces, Fetched, InstallResult, LanguageTool, ToolCopy, ToolOf, install_tool,
+    machine_places, missing_tools, tool_line, tool_rows,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -216,9 +216,10 @@ fn stringify(value: &Value) -> String {
     js_json::stringify_indented(value, "  ")
 }
 
-/// What a language has for a tool, as the tools report reads it.
-fn report_tool_of(language: &str) -> ToolOf {
-    match tool_of(language) {
+/// What a language has for a tool, as the tools report reads it for the places and the repo at or
+/// above `repo`.
+fn report_tool_of(language: &str, places: &CopyPlaces, repo: &Path) -> ToolOf {
+    match tool_in(language, places, Some(repo)) {
         Some(tool) => ToolOf::Tool(tool),
         None if FORMATS.contains(&language) => ToolOf::KeysOnly,
         None => ToolOf::NoTool,
@@ -232,9 +233,12 @@ pub fn tools(args: &[String], cwd: &Path) -> Result<Done, Fail> {
         return Ok(Done::out(vec![usage::TOOLS_USAGE.to_string()]));
     }
     let places = machine_places(&environment(), PROGRAM);
+    // The repo the build would read, so the report and the install name the tool it runs.
+    let repo = PathBuf::from(repo::resolve(cwd, values.text("repo").unwrap_or(".")));
+    let tool_of = |language: &str| tool_in(language, &places, Some(&repo));
     match values.positionals.split_first() {
         Some((action, languages)) if action == "install" => {
-            return install_tools(languages, &values, cwd, &places);
+            return install_tools(languages, &values, cwd, &places, &tool_of);
         }
         Some(_) => {
             return Err(Fail::Usage(format!(
@@ -250,7 +254,11 @@ pub fn tools(args: &[String], cwd: &Path) -> Result<Done, Fail> {
         .filter(|module| tool_of(module.name).is_some())
         .map(|module| module.name.to_string())
         .collect();
-    let rows = tool_rows(&languages, &report_tool_of, &places);
+    let rows = tool_rows(
+        &languages,
+        &|language: &str| report_tool_of(language, &places, &repo),
+        &places,
+    );
     if values.flag("json") {
         let rows = serde_json::to_value(&rows).map_err(|e| Fail::Failure(e.to_string()))?;
         return Ok(Done::out(vec![stringify(&rows)]));
@@ -319,6 +327,7 @@ fn install_tools(
     values: &Parsed,
     cwd: &Path,
     places: &CopyPlaces,
+    tool_of: &dyn Fn(&str) -> Option<&'static dyn LanguageTool>,
 ) -> Result<Done, Fail> {
     for name in named {
         if !is_language(name) {
@@ -359,7 +368,7 @@ fn install_tools(
     let mut failures: Vec<(String, String)> = Vec::new();
     let mut failed = false;
     if !languages.is_empty() {
-        let (offers, missing_notes) = missing_tools(&languages, &tool_of, places);
+        let (offers, missing_notes) = missing_tools(&languages, tool_of, places);
         failed = !missing_notes.is_empty();
         if offers.is_empty() && missing_notes.is_empty() {
             notes.push(format!(
@@ -369,7 +378,13 @@ fn install_tools(
         }
         notes.extend(missing_notes);
         for offer in offers {
-            let Some(tool) = offer.languages.first().and_then(|l| tool_of(l)) else {
+            // The tool the offer names, which is what is installed.
+            let Some(tool) = offer
+                .languages
+                .first()
+                .and_then(|l| tool_of(l))
+                .filter(|tool| tool.name() == offer.tool)
+            else {
                 continue;
             };
             match install_tool(tool.copy(), places, None, None, &fetch) {

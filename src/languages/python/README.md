@@ -36,6 +36,17 @@ Every function as a node, with its fixtures and a coverage test of its own, come
 
 > **The TypeScript pyright tool below is deleted.** Since step 3 of [the move to Rust](../../../docs/RUST_MIGRATION.md), Python's type-based source is Pyrefly ([pyrefly.rs](../../../rust/tools/src/pyrefly.rs)), and pyright and these modules were retired. Step 5 rebuilds the modules on Pyrefly. The sections from "The fixture module" on describe the pyright tool's rules as they were, and name its deleted files (`tool.ts`, `facts.ts`, `rules/`, `modules/` and the rest) as plain text.
 
+## Where Python's tool comes from
+
+Python has two candidate type checkers, Pyrefly and ty; code-graph uses one, chosen by the rule in CODE_GRAPH.md, [Where a language's tool comes from](../../../docs/CODE_GRAPH.md#where-a-languages-tool-comes-from) (`choose_python_tool` in [python_types.rs](../../../rust/tools/src/python_types.rs)):
+
+1. A setting names it: `CODE_GRAPH_PYTHON_TOOL`, or the path tools.json gives `pyrefly` or `ty`. For example, `CODE_GRAPH_PYTHON_TOOL=ty` runs ty.
+2. Exactly one of the user's own `pyrefly` and `ty` is on PATH at a supported version (Pyrefly 1.5, ty 1.5.0): it runs, and nothing is installed. For example, Homebrew's `pyrefly` alone runs Pyrefly.
+3. Both are: the one the repo's top configures, `pyrefly.toml` or `[tool.pyrefly]` against `ty.toml` or `[tool.ty]`; configuring neither or both, rule 4's choice. For example, a repo with `[tool.ty]` in its `pyproject.toml` runs ty.
+4. Neither is: code-graph's pinned ty when `uv` or `ruff` is on PATH or in `~/.local/bin` or `~/.cargo/bin`, or the repo has `uv.lock`, `ruff.toml`, `.ruff.toml`, `[tool.uv]` or `[tool.ruff]`; else code-graph's pinned Pyrefly 1.5.3. For example, a repo with `uv.lock` on a machine with neither installs ty; one with no such sign installs Pyrefly. A user's copy below the lowest version counts as not found.
+
+The layer's note says which ran and why, such as `python: Pyrefly: code-graph's copy; no Pyrefly, ty, uv or ruff found`. code-graph's copies go in its tools folder, never into the user's Python.
+
 ## The fixture module
 
 pytest fills a test's parameter `app` with the fixture named `app`. No type checker knows that, so pyright gives no answer for `app.route()` or `client.get()` in a test, and the call stays unresolved. The fixture module tells pyright each such parameter's type, and pyright answers the calls (`modules/pytest/fixtures.ts`, the pytest module's reading, run by `tool.ts` through the module registry before it asks any call; [The module contract](#the-module-contract)). It is part of type-based resolution with pyright alone. pyright's answer stands: the module only changes what pyright reads, in memory, and nothing on disk changes.

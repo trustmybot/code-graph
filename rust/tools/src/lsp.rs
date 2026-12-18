@@ -14,6 +14,13 @@ use std::time::{Duration, Instant};
 
 use crate::spawn::spawn_failure;
 
+/// LSP's error code for a request the server dropped as the document changed under it.
+const CONTENT_MODIFIED: i64 = -32801;
+/// LSP's error code for a request the server cancelled, as when it is busy.
+const SERVER_CANCELLED: i64 = -32802;
+/// How many times [`LanguageServer::request_all`] sends one request again that the server dropped.
+pub const MAX_RESENDS: usize = 3;
+
 /// A running language server and what it has told so far.
 pub struct LanguageServer {
     /// How messages name the server, as "clangd".
@@ -25,6 +32,9 @@ pub struct LanguageServer {
     diagnostics: HashMap<String, Vec<Value>>,
     /// Why the server can answer no more: it stopped, or it never started.
     failed: Option<String>,
+    /// What a `workspace/configuration` request is answered with, for each item it asks; None
+    /// answers it with nothing, as any other request.
+    settings: Option<Value>,
 }
 
 /// The name Node gives a signal that stopped a process.
@@ -121,6 +131,7 @@ impl LanguageServer {
             next: 0,
             diagnostics: HashMap::new(),
             failed: None,
+            settings: None,
         })
     }
 
@@ -170,6 +181,14 @@ impl LanguageServer {
                 if let (Some(uri), Some(list)) = (uri, list) {
                     self.diagnostics.insert(uri.to_string(), list.clone());
                 }
+            }
+            (Some("workspace/configuration"), Some(id)) if self.settings.is_some() => {
+                let items = message
+                    .pointer("/params/items")
+                    .and_then(Value::as_array)
+                    .map_or(1, Vec::len);
+                let result = vec![self.settings.clone().unwrap_or(Value::Null); items];
+                let _ = self.send(json!({ "id": id, "result": result }));
             }
             (Some(_), Some(id)) => {
                 let _ = self.send(json!({ "id": id, "result": null }));
@@ -227,6 +246,72 @@ impl LanguageServer {
                 self.take_in(message);
             }
         }
+    }
+
+    /// Answers each `workspace/configuration` request from now on with `settings`, once per item.
+    pub fn answer_configuration(&mut self, settings: Value) {
+        self.settings = Some(settings);
+    }
+
+    /// Sends requests with at most `in_flight` unanswered at a time, and gives each one's result or
+    /// the error the server answers with, by its message, in the order sent. One the server
+    /// cancels as it is busy (LSP's `ContentModified` or `ServerCancelled`) is sent again, up to
+    /// [`MAX_RESENDS`] times.
+    pub fn request_all(
+        &mut self,
+        requests: &[(&str, Value)],
+        in_flight: usize,
+    ) -> Result<Vec<Result<Value, String>>, String> {
+        if let Some(why) = &self.failed {
+            return Err(why.clone());
+        }
+        let mut out: Vec<Option<Result<Value, String>>> = vec![None; requests.len()];
+        let mut sent: HashMap<u64, usize> = HashMap::new();
+        let mut resends = vec![0usize; requests.len()];
+        let mut waiting: std::collections::VecDeque<usize> = (0..requests.len()).collect();
+        while !waiting.is_empty() || !sent.is_empty() {
+            while sent.len() < in_flight.max(1)
+                && let Some(i) = waiting.pop_front()
+            {
+                self.next += 1;
+                let (method, params) = &requests[i];
+                self.send(json!({ "id": self.next, "method": method, "params": params }))?;
+                sent.insert(self.next, i);
+            }
+            let Some(message) = self.receive(None)? else {
+                continue;
+            };
+            if message.get("method").is_some() {
+                self.take_in(message);
+                continue;
+            }
+            let Some(i) = message
+                .get("id")
+                .and_then(Value::as_u64)
+                .and_then(|id| sent.remove(&id))
+            else {
+                continue;
+            };
+            out[i] = match message.get("error") {
+                Some(error) => {
+                    let code = error.get("code").and_then(Value::as_i64);
+                    if matches!(code, Some(CONTENT_MODIFIED | SERVER_CANCELLED))
+                        && resends[i] < MAX_RESENDS
+                    {
+                        resends[i] += 1;
+                        waiting.push_back(i);
+                        continue;
+                    }
+                    let text = error.get("message").and_then(Value::as_str).unwrap_or("");
+                    Some(Err(text.to_string()))
+                }
+                None => Some(Ok(message.get("result").cloned().unwrap_or(Value::Null))),
+            };
+        }
+        Ok(out
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err("no answer".to_string())))
+            .collect())
     }
 
     /// Sends a notification.

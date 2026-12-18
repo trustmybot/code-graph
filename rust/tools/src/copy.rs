@@ -182,6 +182,53 @@ fn report_of(tool: &ProgramCopy, file: &str) -> Result<String, String> {
     }))
 }
 
+/// Where uv's, pipx's and Cargo's installers put the user's programs: `~/.local/bin` and
+/// `~/.cargo/bin` of the places' home; none without a home.
+pub fn installer_places(places: &CopyPlaces) -> Vec<String> {
+    places
+        .home
+        .iter()
+        .flat_map(|home| {
+            [
+                join(&[home, ".local", "bin"]),
+                join(&[home, ".cargo", "bin"]),
+            ]
+        })
+        .collect()
+}
+
+/// The folders the user's own copy of a program is looked for in: PATH, then where the language's
+/// installer puts it.
+fn user_folders(spawned: &ProgramCopy, places: &CopyPlaces) -> Vec<String> {
+    let mut folders: Vec<String> = places
+        .search_path
+        .split(PATH_DELIMITER)
+        .map(str::to_string)
+        .collect();
+    folders.extend(
+        spawned
+            .user_places
+            .as_ref()
+            .map(|user_places| user_places(places))
+            .unwrap_or_default(),
+    );
+    folders
+}
+
+/// The user's own copy of a program, step 2 of the find order alone: its path when one is found at
+/// a version code-graph supports; None when there is none, or only one that is older or does not
+/// run. A library has no user's copy.
+pub fn user_copy(tool: &ToolCopy, places: &CopyPlaces) -> Option<String> {
+    let ToolCopy::Program(spawned) = tool else {
+        return None;
+    };
+    let mine = on_path(&spawned.program, &user_folders(spawned, places))?;
+    report_of(spawned, &mine)
+        .ok()
+        .filter(|report| (spawned.supported)(report))
+        .map(|_| mine)
+}
+
 /// Finds the copy of a tool to use, in the one order above.
 pub fn find_copy(tool: &ToolCopy, places: &CopyPlaces) -> CopySearch {
     let spawned = match tool {
@@ -217,17 +264,11 @@ pub fn find_copy(tool: &ToolCopy, places: &CopyPlaces) -> CopySearch {
         spawned
             .user_places
             .as_ref()
-            .map(|places| places())
+            .map(|user_places| user_places(places))
             .unwrap_or_default()
     };
-    let mut user_folders: Vec<String> = places
-        .search_path
-        .split(PATH_DELIMITER)
-        .map(str::to_string)
-        .collect();
-    user_folders.extend(user_places());
     let mut older: Option<String> = None;
-    if let Some(mine) = on_path(&spawned.program, &user_folders) {
+    if let Some(mine) = on_path(&spawned.program, &user_folders(spawned, places)) {
         let run = report_of(spawned, &mine);
         if let Ok(report) = &run
             && (spawned.supported)(report)

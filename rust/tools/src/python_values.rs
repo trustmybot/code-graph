@@ -19,6 +19,7 @@
 //!   is not known is its own class's `m`, unless a class of the repo below it binds `m` again.
 //! - **The node.** A def nested in a function is no node of the graph: the edge goes to the named
 //!   symbol around it (docs/CODE_GRAPH.md, "Granularity").
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -26,11 +27,15 @@ use std::rc::Rc;
 use tree_sitter::{Node, Parser};
 
 use crate::contract::{ToolAnswer, ToolInput};
-use crate::pyrefly::Report;
 use crate::pytest_fixtures::{
     Import, Overlaid, Parsed, absolute_module, definition, dotted, imports_of, module_file, named,
     parameter_name, shifted,
 };
+use crate::python_types::PythonTypes;
+
+#[path = "python_infer.rs"]
+mod infer;
+pub use infer::Infer;
 
 /// How deep a value is followed through names, calls and returns.
 const MAX_STEPS: u32 = 24;
@@ -70,6 +75,9 @@ struct Frame {
     start: usize,
     receiver: Option<ClassId>,
     given: Vec<(String, Callable)>,
+    /// The parameters that hold a value no call can run: a literal `None`, string, number or bool,
+    /// given or left to its default.
+    plain: Vec<String>,
     around: Option<Rc<Frame>>,
 }
 
@@ -94,7 +102,7 @@ type ScopeId = (usize, usize);
 
 struct Values<'a> {
     input: &'a ToolInput<'a>,
-    report: &'a Report,
+    report: &'a dyn PythonTypes,
     second: Option<&'a Overlaid>,
     by_rel: HashMap<&'a str, usize>,
     parsed: Vec<Option<Parsed>>,
@@ -106,17 +114,21 @@ struct Values<'a> {
     assigned: RefCell<HashMap<ScopeId, Rc<Vec<String>>>>,
     /// The expressions read so far for the call site at hand.
     work: Cell<u32>,
+    /// Which classes are inferred where the tool gives an instance no type (python_infer.rs).
+    infer: Infer,
+    cache: infer::InferCache,
 }
 
 /// Adds to each call's answer the def the called name holds, where it is proven to hold one the
 /// answer lacks, and to a decorator's call the def its application runs.
 pub fn answer_values(
     input: &ToolInput,
-    report: &Report,
+    report: &dyn PythonTypes,
     second: Option<&Overlaid>,
     answers: &mut [ToolAnswer],
+    infer: Infer,
 ) {
-    let values = Values::new(input, report, second, answers);
+    let values = Values::new(input, report, second, answers, infer);
     let mut nodes_of: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, n) in input.nodes.iter().enumerate() {
         nodes_of.entry(n.path.as_str()).or_default().push(i);
@@ -237,6 +249,29 @@ fn parameters_of<'p>(p: &'p Parsed, def: Node<'_>) -> Vec<&'p str> {
         .flat_map(named)
         .filter_map(|n| parameter_name(p, n))
         .collect()
+}
+
+/// The parameters a def's positional arguments fill, in order: those before its `*args`, its bare
+/// `*` or its `**kwargs`. And whether an `*args` takes the positional arguments past them.
+fn positional_parameters<'p>(p: &'p Parsed, def: Node<'_>) -> (Vec<&'p str>, bool) {
+    let mut out = Vec::new();
+    for n in def
+        .child_by_field_name("parameters")
+        .into_iter()
+        .flat_map(named)
+    {
+        // `*args: int` is a typed parameter around the splat.
+        let inner = match n.kind() {
+            "typed_parameter" => named(n).into_iter().next().unwrap_or(n),
+            _ => n,
+        };
+        match inner.kind() {
+            "list_splat_pattern" => return (out, true),
+            "keyword_separator" | "dictionary_splat_pattern" => return (out, false),
+            _ => out.extend(parameter_name(p, n)),
+        }
+    }
+    (out, false)
 }
 
 /// The class whose body a def is written in.
@@ -432,12 +467,59 @@ fn arguments_of(call: Node<'_>) -> Arguments<'_> {
     (positional, by_name)
 }
 
+/// Whether a call is written with `*args` or `**kwargs`.
+fn has_splat(call: Node<'_>) -> bool {
+    call.child_by_field_name("arguments")
+        .into_iter()
+        .flat_map(named)
+        .any(|a| matches!(a.kind(), "list_splat" | "dictionary_splat"))
+}
+
+/// A literal no call can run: `None`, a string, a number, `True` or `False`.
+fn is_literal(n: Node<'_>) -> bool {
+    matches!(
+        n.kind(),
+        "none" | "string" | "concatenated_string" | "integer" | "float" | "true" | "false"
+    )
+}
+
+/// The parameters of a def written with a default, and the default.
+fn defaults_of<'p, 't>(p: &'p Parsed, def: Node<'t>) -> Vec<(&'p str, Node<'t>)> {
+    def.child_by_field_name("parameters")
+        .into_iter()
+        .flat_map(named)
+        .filter(|n| matches!(n.kind(), "default_parameter" | "typed_default_parameter"))
+        .filter_map(|n| Some((parameter_name(p, n)?, n.child_by_field_name("value")?)))
+        .collect()
+}
+
+/// Whether the byte `at` of a def's body is in the body of an `if` whose condition `guard` holds.
+fn in_guarded(def: Node<'_>, at: usize, guard: &dyn Fn(Node<'_>) -> bool) -> bool {
+    let Some(mut n) = def.descendant_for_byte_range(at, at) else {
+        return false;
+    };
+    while let Some(up) = n.parent() {
+        if up == def {
+            return false;
+        }
+        if up.kind() == "if_statement"
+            && up.child_by_field_name("consequence") == Some(n)
+            && up.child_by_field_name("condition").is_some_and(guard)
+        {
+            return true;
+        }
+        n = up;
+    }
+    false
+}
+
 impl<'a> Values<'a> {
     fn new(
         input: &'a ToolInput<'a>,
-        report: &'a Report,
+        report: &'a dyn PythonTypes,
         second: Option<&'a Overlaid>,
         answers: &[ToolAnswer],
+        infer: Infer,
     ) -> Values<'a> {
         let mut parser = Parser::new();
         let _ = parser.set_language(&tree_sitter_python::LANGUAGE.into());
@@ -471,6 +553,8 @@ impl<'a> Values<'a> {
             scopes: RefCell::default(),
             assigned: RefCell::default(),
             work: Cell::new(0),
+            infer,
+            cache: infer::InferCache::default(),
         }
     }
 
@@ -612,7 +696,10 @@ impl<'a> Values<'a> {
         let called = self.value(file, callee, env, steps)?;
         let p = self.p(called.file)?;
         let def = def_at(p, called.start)?;
-        let mut parameters = parameters_of(p, def);
+        let (mut parameters, takes_rest) = positional_parameters(p, def);
+        // Every parameter a positional argument may fill, the first one included: the others are
+        // keyword-only.
+        let listed = parameters.clone();
         // Looked up on an instance or a class, the first parameter is filled by the lookup.
         if callee.kind() == "attribute"
             && called.receiver.is_some()
@@ -621,6 +708,10 @@ impl<'a> Values<'a> {
             && !self.on_class(file, callee)
         {
             parameters.remove(0);
+        }
+        // More positional arguments than the def takes: the call raises TypeError, and gives nothing.
+        if !takes_rest && positional.len() > parameters.len() {
+            return None;
         }
         let mut given = Vec::new();
         for (name, argument) in parameters.iter().zip(&positional) {
@@ -634,7 +725,33 @@ impl<'a> Values<'a> {
                 given.push((here.src(*name).to_string(), v));
             }
         }
-        self.returned(&called, given, awaited, steps)
+        let mut plain: Vec<String> = Vec::new();
+        for (name, argument) in parameters.iter().zip(&positional) {
+            if self.is_plain(file, *argument, env) {
+                plain.push(name.to_string());
+            }
+        }
+        for (name, argument) in &by_name {
+            if self.is_plain(file, *argument, env) {
+                plain.push(here.src(*name).to_string());
+            }
+        }
+        // A parameter left to its literal default, where no `*args` or `**kwargs` may fill it: one
+        // past the positional arguments, or a keyword-only one, not named in the call.
+        if !has_splat(call) {
+            let named_here: Vec<&str> = by_name.iter().map(|(n, _)| here.src(*n)).collect();
+            for (name, default) in defaults_of(p, def) {
+                // The first parameter a lookup fills is listed, but at no place of the call.
+                let past = match parameters.iter().position(|x| *x == name) {
+                    Some(at) => at >= positional.len(),
+                    None => !listed.contains(&name),
+                };
+                if past && !named_here.contains(&name) && is_literal(default) {
+                    plain.push(name.to_string());
+                }
+            }
+        }
+        self.returned(&called, given, plain, awaited, steps)
     }
 
     /// Whether `C.m` is written on the class itself.
@@ -661,6 +778,7 @@ impl<'a> Values<'a> {
         &self,
         called: &Callable,
         given: Vec<(String, Callable)>,
+        plain: Vec<String>,
         awaited: bool,
         steps: u32,
     ) -> Option<Callable> {
@@ -677,10 +795,15 @@ impl<'a> Values<'a> {
             start: called.start,
             receiver: called.receiver,
             given,
+            plain,
             around: called.around.clone(),
         }));
         let mut held: Option<Callable> = None;
+        let plain = env.as_ref().map(|f| f.plain.as_slice()).unwrap_or_default();
         for v in returned_values(def)? {
+            if self.not_taken(called.file, def, v, plain) {
+                continue;
+            }
             let found = self.value(called.file, v, &env, steps)?;
             if held.as_ref().is_some_and(|h| !h.same(&found)) {
                 return None;
@@ -743,11 +866,121 @@ impl<'a> Values<'a> {
     ) -> Option<Callable> {
         let applier = self.value(file, decorator, env, steps)?;
         let p = self.p(applier.file)?;
-        let parameters = parameters_of(p, def_at(p, applier.start)?);
+        let (parameters, _) = positional_parameters(p, def_at(p, applier.start)?);
         let bound = decorator.kind() == "attribute" && applier.receiver.is_some();
         let first = parameters.get(usize::from(bound))?;
         let given = to.map(|v| (first.to_string(), v)).into_iter().collect();
-        self.returned(&applier, given, false, steps)
+        self.returned(&applier, given, Vec::new(), false, steps)
+    }
+
+    /// Whether an argument is a value no call can run: a literal, or a parameter of the def around
+    /// the call that holds one and that its body binds nowhere.
+    fn is_plain(&self, file: usize, argument: Node<'_>, env: &Env) -> bool {
+        if is_literal(argument) {
+            return true;
+        }
+        let (Some(p), Some(frame)) = (self.p(file), env.as_ref()) else {
+            return false;
+        };
+        let text = p.src(argument);
+        let mut up = argument.parent();
+        while let Some(n) = up {
+            if is_function(n) {
+                return argument.kind() == "identifier"
+                    && frame.file == file
+                    && frame.start == n.start_byte()
+                    && frame.plain.iter().any(|x| x == text)
+                    && self
+                        .scope(file, n.child_by_field_name("body").unwrap_or(n))
+                        .is_some_and(|b| !b.contains_key(text));
+            }
+            up = n.parent();
+        }
+        false
+    }
+
+    /// Whether Python never reaches a value a def returns, for the parameters that hold a value no
+    /// call can run: the value is in the body of an `if callable(x):` with `x` such a parameter,
+    /// as `callable` of such a value is `False`; or of an `if y is not None:`, with each binding of
+    /// the def's local `y` a `None` or in the body of such an `if callable(x):`. click's
+    /// `@click.group()` gives `group` no `name`, so `group` returns `command(name, ...)`, whose
+    /// `func` stays `None`, so `command` returns its nested `decorator`.
+    fn not_taken(&self, file: usize, def: Node<'_>, value: Node<'_>, plain: &[String]) -> bool {
+        let Some(p) = self.p(file) else {
+            return false;
+        };
+        let Some(body) = def.child_by_field_name("body") else {
+            return false;
+        };
+        let Some(bindings) = self.scope(file, body) else {
+            return false;
+        };
+        let false_callable = |test: Node<'_>| -> bool {
+            if test.kind() != "call" {
+                return false;
+            }
+            let (Some(f), Some(args)) = (
+                test.child_by_field_name("function"),
+                test.child_by_field_name("arguments"),
+            ) else {
+                return false;
+            };
+            let [x] = named(args)[..] else {
+                return false;
+            };
+            f.kind() == "identifier"
+                && p.src(f) == "callable"
+                && self.is_builtin(file, f)
+                && x.kind() == "identifier"
+                && plain.iter().any(|n| n == p.src(x))
+                && bindings.get(p.src(x)).is_none_or(|bs| {
+                    bs.iter().all(|b| match b {
+                        Binding::Value(s, _) => in_guarded(def, *s, &|t| {
+                            t.kind() == "call" && p.src(t) == format!("callable({})", p.src(x))
+                        }),
+                        _ => false,
+                    })
+                })
+        };
+        let false_not_none = |test: Node<'_>| -> bool {
+            let parts = named(test);
+            let [left, right] = parts[..] else {
+                return false;
+            };
+            if test.kind() != "comparison_operator"
+                || left.kind() != "identifier"
+                || right.kind() != "none"
+                || !p.src(test)[p.src(left).len()..]
+                    .trim_start()
+                    .starts_with("is not")
+                || parameters_of(p, def).contains(&p.src(left))
+            {
+                return false;
+            }
+            bindings.get(p.src(left)).is_some_and(|bs| {
+                bs.iter().all(|b| match b {
+                    Binding::Value(s, e) => {
+                        p.text.get(*s..*e) == Some("None") || in_guarded(def, *s, &false_callable)
+                    }
+                    _ => false,
+                })
+            })
+        };
+        let mut n = value;
+        while let Some(up) = n.parent() {
+            if up == body {
+                break;
+            }
+            if up.kind() == "if_statement"
+                && up.child_by_field_name("consequence") == Some(n)
+                && let Some(test) = up.child_by_field_name("condition")
+                && (false_callable(test) || false_not_none(test))
+            {
+                return true;
+            }
+            n = up;
+        }
+        false
     }
 
     /// Whether a name is bound in no scope around it.
@@ -879,7 +1112,7 @@ impl<'a> Values<'a> {
     }
 
     /// The type Pyrefly gives an expression: in its first run, else in the second.
-    fn type_of(&self, file: usize, expr: Node<'_>) -> Option<&str> {
+    fn type_of(&self, file: usize, expr: Node<'_>) -> Option<Cow<'_, str>> {
         let p = self.p(file)?;
         let at = |byte: usize| {
             if p.text.is_ascii() {
@@ -890,7 +1123,7 @@ impl<'a> Values<'a> {
         };
         let (start, end) = (at(expr.start_byte()), at(expr.end_byte()));
         let first = self.report.type_at(&p.rel, start, end);
-        if first.is_some_and(|t| t != "Unknown") {
+        if first.as_deref().is_some_and(|t| t != "Unknown") {
             return first;
         }
         let second = self.second?;
@@ -908,7 +1141,8 @@ impl<'a> Values<'a> {
 
     /// The class of the repo an expression is an instance of, or is itself.
     fn class_of(&self, file: usize, expr: Node<'_>) -> Option<ClassId> {
-        let ty = self.type_of(file, expr)?;
+        let written = self.type_of(file, expr)?;
+        let ty: &str = &written;
         let ty = ty
             .strip_prefix("type[")
             .and_then(|t| t.strip_suffix(']'))
@@ -948,6 +1182,9 @@ impl<'a> Values<'a> {
             return self.member(class, name, steps);
         }
         if let Some(class) = self.class_of(file, object) {
+            return self.member(class, name, steps);
+        }
+        if let Some(class) = self.inferred_receiver(file, object, name, steps) {
             return self.member(class, name, steps);
         }
         if let Some(module) = self.module_of(file, object) {
@@ -1124,9 +1361,175 @@ impl<'a> Values<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::contract::{ToolCall, ToolNode};
+    use crate::python_init::Constructions;
+
+    /// A type checker's answers for one file, `app.py`, module `app`, read from its classes: a
+    /// class's name is typed `type[app.Name]`, the order of a class is its bases', depth first, and
+    /// `typed` gives the type of the other expressions it names, by their text.
+    pub(crate) struct Classes {
+        text: String,
+        /// Each class: its name, the line of its name and the names of its bases.
+        classes: Vec<(String, u32, Vec<String>)>,
+        typed: Vec<(String, String)>,
+        /// Whether a class's name is typed, as ty types it; Pyrefly's report types few names.
+        names_typed: bool,
+    }
+
+    impl Classes {
+        pub(crate) fn new(text: &str, typed: &[(&str, &str)]) -> Classes {
+            let mut parser = Parser::new();
+            let _ = parser.set_language(&tree_sitter_python::LANGUAGE.into());
+            let p = Parsed::new(&mut parser, "app.py", text).expect("parsed");
+            let mut classes = Vec::new();
+            let mut stack = vec![p.tree.root_node()];
+            while let Some(n) = stack.pop() {
+                if n.kind() == "class_definition"
+                    && let Some(name) = n.child_by_field_name("name")
+                {
+                    let bases = n
+                        .child_by_field_name("superclasses")
+                        .into_iter()
+                        .flat_map(named)
+                        .filter(|b| b.kind() == "identifier")
+                        .map(|b| p.src(b).to_string())
+                        .collect();
+                    let line = name.start_position().row as u32 + 1;
+                    classes.push((p.src(name).to_string(), line, bases));
+                }
+                stack.extend(named(n));
+            }
+            classes.sort_by_key(|c| c.1);
+            let typed = typed
+                .iter()
+                .map(|(e, t)| (e.to_string(), t.to_string()))
+                .collect();
+            Classes {
+                text: text.to_string(),
+                classes,
+                typed,
+                names_typed: true,
+            }
+        }
+
+        /// The same answers, with no class's name typed.
+        pub(crate) fn names_untyped(self) -> Classes {
+            Classes {
+                names_typed: false,
+                ..self
+            }
+        }
+
+        fn id(&self, name: &str) -> Option<ClassId> {
+            let i = self.classes.iter().position(|c| c.0 == name)?;
+            Some((0, i as u64))
+        }
+    }
+
+    impl PythonTypes for Classes {
+        fn module_name(&self, _: &str) -> Option<&str> {
+            Some("app")
+        }
+        fn is_repo_module(&self, module: &str) -> bool {
+            module == "app"
+        }
+        fn type_at(&self, _: &str, start: usize, end: usize) -> Option<Cow<'_, str>> {
+            let written = self.text.get(start..end)?;
+            if self.id(written).is_some() && self.names_typed {
+                return Some(Cow::Owned(format!("type[app.{written}]")));
+            }
+            let (_, ty) = self.typed.iter().find(|(e, _)| e == written)?;
+            Some(Cow::Borrowed(ty))
+        }
+        fn class_of_type(&self, ty: &str) -> Option<ClassId> {
+            self.id(ty.strip_prefix("app.")?)
+        }
+        fn class_place(&self, class: ClassId) -> Option<(&str, &str, u32)> {
+            let (name, line, _) = self.classes.get(class.1 as usize)?;
+            Some(("app.py", name, *line))
+        }
+        fn class_written_at(&self, _: &str, line: u32) -> Option<ClassId> {
+            let i = self.classes.iter().position(|c| c.1 == line)?;
+            Some((0, i as u64))
+        }
+        fn classes_below(&self, class: ClassId) -> Vec<ClassId> {
+            (0..self.classes.len() as u64)
+                .map(|i| (0, i))
+                .filter(|c| *c != class && self.order_of(*c).contains(&class))
+                .collect()
+        }
+        fn order_of(&self, class: ClassId) -> Vec<ClassId> {
+            let mut out = vec![class];
+            let mut i = 0;
+            while i < out.len() {
+                let (_, _, bases) = &self.classes[out[i].1 as usize];
+                for b in bases {
+                    if let Some(id) = self.id(b)
+                        && !out.contains(&id)
+                    {
+                        out.push(id);
+                    }
+                }
+                i += 1;
+            }
+            out
+        }
+        fn library_class(&self, _: ClassId) -> Option<&(String, String)> {
+            None
+        }
+        fn library_classes(&self) -> Vec<&(String, String)> {
+            Vec::new()
+        }
+        fn library_source(&self, _: &str) -> Option<&str> {
+            None
+        }
+        fn method_node(&self, _: &[ToolNode], _: &str, _: &str, _: &str) -> Option<usize> {
+            None
+        }
+        fn answer_calls(
+            &self,
+            _: &[ToolNode],
+            _: &[ToolCall],
+            _: &[(String, String)],
+            _: &Constructions,
+        ) -> Vec<ToolAnswer> {
+            Vec::new()
+        }
+    }
+
+    /// For the call whose name starts at `needle` in one file, on a tool's answers and with the
+    /// inferring modules chosen: the lines of the defs it holds.
+    pub(crate) fn held_with(
+        text: &str,
+        needle: &str,
+        report: &dyn PythonTypes,
+        infer: Infer,
+    ) -> Vec<usize> {
+        let at = text.find(needle).expect("the call is written");
+        let name: String = text[at..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        let no_read = |_: &str| None;
+        let input = ToolInput {
+            files: vec![("app.py".into(), text.into())],
+            configs: Vec::new(),
+            read: &no_read,
+            nodes: Vec::<ToolNode>::new(),
+            calls: Vec::<ToolCall>::new(),
+            fields: None,
+            accesses: None,
+        };
+        let values = Values::new(&input, report, None, &[], infer);
+        let callee = values.callee_at(0, at as u32, &name).expect("a callee");
+        values
+            .held_at(0, callee)
+            .iter()
+            .map(|h| text[..h.start].matches('\n').count() + 1)
+            .collect()
+    }
 
     /// For the call whose name starts at `needle` in one file: the lines of the defs it holds, and
     /// how many expressions were read to find them.
@@ -1146,8 +1549,8 @@ mod tests {
             fields: None,
             accesses: None,
         };
-        let report = Report::default();
-        let values = Values::new(&input, &report, None, &[]);
+        let report = crate::pyrefly::Report::default();
+        let values = Values::new(&input, &report, None, &[], Infer::OFF);
         let callee = values.callee_at(0, at as u32, &name).expect("a callee");
         let lines = values
             .held_at(0, callee)
@@ -1180,10 +1583,140 @@ mod tests {
         assert!(work < 100, "{work}");
     }
 
+    /// click's `group` and `command`, cut to what decides what they return.
+    const CLICK: &str = "def command(name=None, cls=None, **attrs):\n    func = None\n    if callable(name):\n        func = name\n        name = None\n    def decorator(f):\n        return cls(name, f)\n    if func is not None:\n        return decorator(func)\n    return decorator\ndef group(name=None, cls=None, **attrs):\n    if callable(name):\n        return command(cls=cls, **attrs)(name)\n    return command(name, cls, **attrs)\n";
+
+    #[test]
+    fn a_return_under_callable_of_a_literal_is_never_reached() {
+        // `callable(None)` and `callable("name")` are False, so `group` returns `command(...)`,
+        // `func` stays None, and `command` returns `decorator`, which the `@` applies.
+        for used in [
+            "@group()",
+            "@group(\"name\")",
+            "@group(name=\"n\", cls=1)",
+            "@command()",
+        ] {
+            let text = format!("{CLICK}{used}\ndef cli():\n    pass\n");
+            // The callee's own def, and the nested `decorator` its application runs.
+            assert!(held(&text, &used[1..]).0.contains(&6), "{used}");
+        }
+    }
+
+    #[test]
+    fn a_return_under_callable_of_what_may_be_a_def_is_still_read() {
+        // A def given, a name that may hold anything, a splat that may give `name`, and a
+        // `callable` the module binds itself: either return may be reached, so nothing is proven.
+        for (head, used) in [
+            ("", "@group(print)"),
+            ("x = 1\n", "@group(x)"),
+            ("", "@group(**{})"),
+            ("def callable(x):\n    return False\n", "@group()"),
+        ] {
+            let text = format!("{head}{CLICK}{used}\ndef cli():\n    pass\n");
+            let lines = held(&text, &used[1..]).0;
+            let decorator = 6 + head.matches('\n').count();
+            assert!(!lines.contains(&decorator), "{used}: {lines:?}");
+        }
+    }
+
+    /// `pick` returns `a` when its keyword-only `name` holds a def, and `b` otherwise.
+    const PICK: &str = "def a(f):\n    return f\ndef b(f):\n    return f\ndef pick(*xs, name=None):\n    if callable(name):\n        return a\n    return b\n";
+
+    /// The lines of the defs a decorator call of `pick` holds, with `head` replacing its `def` line.
+    fn picked(head: &str, used: &str) -> Vec<usize> {
+        let pick = PICK.replace("def pick(*xs, name=None):", head);
+        let text = format!("{pick}{used}\ndef run():\n    pass\n");
+        held(&text, &used[1..]).0
+    }
+
+    #[test]
+    fn a_positional_argument_is_never_given_to_a_parameter_past_args() {
+        let head = "def pick(*xs, name=None):";
+        // `2` goes into `xs` and `name` holds `a`, so `return a` may be reached: `b` is not proven.
+        for used in ["@pick(1, 2, name=a)", "@pick(name=a)", "@pick(1, name=a)"] {
+            assert_eq!(picked(head, used), [5], "{used}");
+        }
+        // `name` a literal, given or left to its default: `callable` is False, so `pick` gives `b`.
+        for used in [
+            "@pick(1, 2, name=\"x\")",
+            "@pick(name=\"x\")",
+            "@pick(1, 2)",
+            "@pick()",
+        ] {
+            assert_eq!(picked(head, used), [5, 3], "{used}");
+        }
+        // Typed `*args` ends the positional parameters too.
+        assert_eq!(
+            picked("def pick(*xs: int, name=None):", "@pick(1, 2, name=a)"),
+            [5]
+        );
+    }
+
+    #[test]
+    fn a_parameter_past_args_is_never_given_a_positional_def() {
+        // `a` goes into `xs`; `f` stays None, so the `@` applies no def.
+        let text = "def a(g):\n    return g\ndef give(*xs, f=None):\n    return f\n@give(1, a)\ndef run():\n    pass\n";
+        assert_eq!(held(text, "give(1, a)").0, [3]);
+        let text = text.replace("@give(1, a)", "@give(1, f=a)");
+        assert_eq!(held(&text, "give(1, f=a)").0, [3, 1]);
+    }
+
+    #[test]
+    fn a_positional_argument_stops_at_a_bare_star_and_at_kwargs() {
+        for head in [
+            "def pick(x, *, name=None):",
+            "def pick(x, *, name=None, **kw):",
+            "def pick(x, name=None, **kw):",
+        ] {
+            assert_eq!(picked(head, "@pick(1, name=a)"), [5], "{head}");
+            assert_eq!(picked(head, "@pick(1, name=\"x\")"), [5, 3], "{head}");
+            assert_eq!(picked(head, "@pick(1)"), [5, 3], "{head}");
+        }
+        // Python refuses a positional argument past the bare `*`: the call gives nothing.
+        assert_eq!(picked("def pick(x, *, name=None):", "@pick(1, \"x\")"), [5]);
+        assert_eq!(
+            picked("def pick(x, *, name=None, **kw):", "@pick(1, a)"),
+            [5]
+        );
+    }
+
+    #[test]
+    fn positional_only_parameters_are_filled_in_order_then_the_plain_ones() {
+        let head = "def pick(x, /, name=None):";
+        assert_eq!(picked(head, "@pick(1, a)"), [5]);
+        assert_eq!(picked(head, "@pick(1, \"x\")"), [5, 3]);
+        assert_eq!(picked(head, "@pick(1)"), [5, 3]);
+    }
+
     #[test]
     fn a_decorator_that_may_fall_off_its_end_still_gives_the_def_it_returns() {
         // The None it gives otherwise is no def: a call of it raises, and runs nothing else.
         let text = "def deco(f):\n    def inner():\n        return f()\n    if f:\n        return inner\n@deco\ndef run():\n    pass\nrun()\n";
         assert_eq!(held(text, "run()\n").0, [2]);
+    }
+
+    #[test]
+    fn the_first_parameter_a_lookup_fills_is_never_left_to_its_default() {
+        // `self` is the instance, which `__call__` makes callable: `pick` may return `a`, so its
+        // `self=None` default proves nothing, and `b` is not proven.
+        let text = "def a(f):\n    return f\ndef b(f):\n    return f\nclass C:\n    def __call__(self):\n        pass\n    def pick(self=None, name=None):\n        if callable(self):\n            return a\n        return b\n    def run(self):\n        @self.pick()\n        def g():\n            pass\n";
+        let classes = Classes::new(text, &[]);
+        assert_eq!(held_with(text, "pick()", &classes, Infer::OFF), [8]);
+        // A keyword-only parameter left to its literal default is still plain.
+        let text = text
+            .replace("pick(self=None, name=None)", "pick(self, *, name=None)")
+            .replace("callable(self)", "callable(name)");
+        let classes = Classes::new(&text, &[]);
+        assert_eq!(held_with(&text, "pick()", &classes, Infer::OFF), [8, 3]);
+    }
+
+    #[test]
+    fn a_plus_expression_of_twenty_thousand_terms_does_not_overflow() {
+        let terms = vec!["a"; 20_000].join(" + ");
+        let text = format!(
+            "def a(x):\n    return x\nfn = a\nx = {terms}\ndef f():\n    return {terms}\nfn(f())\n"
+        );
+        let (lines, _) = held(&text, "fn(f");
+        assert_eq!(lines, [1]);
     }
 }

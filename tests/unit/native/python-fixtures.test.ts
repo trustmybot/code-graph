@@ -325,15 +325,17 @@ describe("a fixture pytest gives another value in some test gets no must edge to
 
   const MARK = "pytest.mark.parametrize('app', [Other()])";
   const HEAD = ["import pytest", "from shop.app import Other", "", ""];
-  for (const [name, text] of [
-    ["a class's parametrize", lines(...HEAD, `@${MARK}`, "class TestX:", "    def test_x(self, app):", "        app.route()")],
-    ["a module's pytestmark", lines(...HEAD, `pytestmark = ${MARK}`, "", "", "def test_x(app):", "    app.route()")],
-    ["a module's pytestmark list", lines(...HEAD, `pytestmark = [pytest.mark.slow, ${MARK}]`, "", "", "def test_x(app):", "    app.route()")],
-    ["a base class's parametrize", lines(...HEAD, `@${MARK}`, "class Base:", "    pass", "", "", "class TestX(Base):", "    def test_x(self, app):", "        app.route()")],
-    ["pytest_generate_tests", lines(...HEAD, "def pytest_generate_tests(metafunc):", "    metafunc.parametrize('app', [Other()])", "", "", "def test_x(app):", "    app.route()")],
+  // A parametrize whose every value constructs one class of the repo gives that class; a hook's values give none.
+  for (const [name, text, edge] of [
+    ["a class's parametrize", lines(...HEAD, `@${MARK}`, "class TestX:", "    def test_x(self, app):", "        app.route()"), OTHER_ROUTE],
+    ["a module's pytestmark", lines(...HEAD, `pytestmark = ${MARK}`, "", "", "def test_x(app):", "    app.route()"), OTHER_ROUTE],
+    ["a module's pytestmark list", lines(...HEAD, `pytestmark = [pytest.mark.slow, ${MARK}]`, "", "", "def test_x(app):", "    app.route()"), OTHER_ROUTE],
+    ["a base class's parametrize", lines(...HEAD, `@${MARK}`, "class Base:", "    pass", "", "", "class TestX(Base):", "    def test_x(self, app):", "        app.route()"), OTHER_ROUTE],
+    ["a parametrize of two classes", lines(...HEAD, "from shop.app import App", `@pytest.mark.parametrize('app', [Other(), App()])`, "def test_x(app):", "    app.route()"), "unresolved"],
+    ["pytest_generate_tests", lines(...HEAD, "def pytest_generate_tests(metafunc):", "    metafunc.parametrize('app', [Other()])", "", "", "def test_x(app):", "    app.route()"), "unresolved"],
   ] as const) {
     test(`${name} gives the parameter its value`, () => {
-      expect(callsOf({ ...APP, "tests/test_a.py": text }, "route")).toContain("tests/test_a.py:route unresolved");
+      expect(callsOf({ ...APP, "tests/test_a.py": text }, "route")).toContain(`tests/test_a.py:route ${edge}`);
     });
   }
 });

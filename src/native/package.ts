@@ -55,10 +55,11 @@ const addon = native.nativeAddon as unknown as () => {
   anchorsOf(markdown: string): string[];
   slugify(heading: string): string;
   languageModules(): string;
-  languageTool(language: string): string | null;
+  languageTool(language: string, places?: string, repo?: string): string | null;
+  toolNamed(tool: string): string | null;
   toolsInstallNamed(tool: string, places: string, platform?: string): string;
-  toolsMissing(languages: string[], places: string): string;
-  toolsRows(languages: string[], places: string): string;
+  toolsMissing(languages: string[], places: string, repo?: string): string;
+  toolsRows(languages: string[], places: string, repo?: string): string;
   toolsLine(row: string): string;
   toolsBaseLanguages(db: GraphArg): string[];
   toolsMachinePlaces(env: string, program: string): string;
@@ -176,10 +177,17 @@ type LanguageModule = NonNullable<ReturnType<Languages["languageNamed"]>>;
 /** A tool's copy as Rust describes it: `tool` names it for toolsInstallNamed. */
 type DescribedCopy = { tool: string };
 
-/** A language's tool as Rust describes it, or undefined for a language with none. */
+/** A language's tool as Rust describes it, chosen as the build chooses it for the machine's places and the working folder's repo, or undefined for a language with none. */
 function toolOf(language: string): LanguageModule["tool"] {
   const described = addon().languageTool(language);
   return described === null ? undefined : (JSON.parse(described) as LanguageModule["tool"]);
+}
+
+/** The copy of the tool a name from Rust names, as Rust describes it. */
+function copyOfTool(tool: string): import("../types.ts").Offer["copy"] {
+  const described = addon().toolNamed(tool);
+  if (described === null) throw new Error(`code-graph-tools has no tool named ${tool}`);
+  return (JSON.parse(described) as { copy: import("../types.ts").Offer["copy"] }).copy;
 }
 
 /** A language module from Rust's fields, with its tool's facts. */
@@ -199,10 +207,11 @@ export const programStateDir: Program["programStateDir"] = (name, env = process.
 export const baseLanguages: Tooling["baseLanguages"] = (db) => addon().toolsBaseLanguages(on(db));
 export const installsOff: Tooling["installsOff"] = (stateDir) => native.installsOffNative(stateDir);
 export const toolLine: Tooling["toolLine"] = (row) => addon().toolsLine(JSON.stringify(row));
-export const toolRows: Tooling["toolRows"] = (languages, places = machinePlaces()) => JSON.parse(addon().toolsRows([...languages], JSON.stringify(places)));
-export const missingTools: Tooling["missingTools"] = (languages, places) => {
-  const { offers, notes } = JSON.parse(addon().toolsMissing([...languages], JSON.stringify(places))) as { offers: { tool: string; languages: string[]; why: string }[]; notes: string[] };
-  return { offers: offers.map((offer) => ({ ...offer, copy: toolOf(offer.languages[0]!)!.copy as never })), notes };
+export const toolRows: Tooling["toolRows"] = (languages, places = machinePlaces(), repo) => JSON.parse(addon().toolsRows([...languages], JSON.stringify(places), repo));
+export const missingTools: Tooling["missingTools"] = (languages, places, repo) => {
+  const { offers, notes } = JSON.parse(addon().toolsMissing([...languages], JSON.stringify(places), repo)) as { offers: { tool: string; languages: string[]; why: string }[]; notes: string[] };
+  // Each offer's copy is the tool it names, so what is installed is what was offered.
+  return { offers: offers.map((offer) => ({ ...offer, copy: copyOfTool(offer.tool) })), notes };
 };
 /** Installs a copy languageNamed or missingTools gave; Rust downloads it, so `fetch` and `releaseOf` are not used. */
 export const installTool: Tooling["installTool"] = async (copy, options) => {
