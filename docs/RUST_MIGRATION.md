@@ -260,7 +260,7 @@ A type is written as Pyrefly writes it: `module.Class[args]`, `type[...]`, `Modu
 - **Finding and installing ty.** ty is found by the find order. The user's own `ty` is used at 1.5.0 or later. Otherwise code-graph installs its pinned ty 1.5.0: the PyPI wheel for the machine, checked by its sha256, with the program from `ty-1.5.0.data/scripts/` written to `bin/`.
 - **Running ty.** One `ty server` runs over LSP on a scratch copy of the repo's `.py` files and settings files. Its settings are `return-type-inference = "always"` and the environment chosen for the repo, as Pyrefly's. At most 64 requests wait for an answer at a time.
 - **What ty is asked.** At each call, its definition and its type's definition. At each class's bases, the same, to rebuild the class's method resolution order by C3, which ty's LSP does not give. The hover, only where the type is a class of the repo that the definition is not, to tell a class object from an instance.
-- **The modules are off on ty.** The graph is ty's answers alone.
+- **The modules were off on ty in this part.** The graph was ty's answers alone.
 
 The adapter maps ty's answers to the graph by two rules. Each has a unit test held to what Python runs (`tests/unit/native/ty-tool.test.ts`, and the tests in `ty.rs`):
 
@@ -299,6 +299,75 @@ ty alone is 10.5 points of recall below Pyrefly + the modules. Most of the gap i
 - **A class's method resolution order and the classes below it.** ty gives neither. The order must be rebuilt from each base's definition by C3, as the adapter does, and the classes below from that.
 - **Library classes and a library module's source.** ty gives no list of them. Its definitions point into typeshed and site-packages files, which the trait would have to read itself.
 - **A second run on an overlay.** ty has no batch run. A second run needs a fresh `ty server` on the overlaid copy, or `didChange` notifications to the running one.
+
+#### Second part: the modules on ty
+
+**ty answers the trait** (`TyTypes` in `rust/tools/src/ty.rs`), over the one `ty server`. With `CODE_GRAPH_PYTHON_TOOL=ty`, the fixture module, the held-value module and construction run on ty's answers as on Pyrefly's. No module asks which tool answers. Each answer has a unit test in `ty.rs` and in `tests/unit/native/ty-tool.test.ts`:
+
+- **A class is identified by where it is written,** never by its display name. A type at an expression is the class that ty's type definition leads to: a class of the repo by the place of its name, written `module.Class` for the modules. An instance's class object is written `type[module.Class]`.
+- **The hover is read in one place only.** At a call whose definition is no class of the repo but whose type is, the hover tells a class object from an instance. ty's type definition answers the same place for both.
+- **A def's return is read from its annotation,** a name or `type[name]`. With no annotation, it is read from ty's inlay hint after the parameters, when the hint names one class by its location. An async def, and a def under a decorator other than `staticmethod` or `classmethod`, returns nothing known.
+- **A class's order** is the adapter's C3 over each base's definition. The classes below a class come from the repo's classes and those orders.
+- **A base outside the repo** is followed by ty's definition into its typeshed or site-packages file. That file is read there, and its own bases are followed by the definition at each. A class whose bases cannot be followed is unknown.
+- **The second run** asks one more `ty server` on the same scratch copy, given the overlaid texts by `didOpen`. Giving them to the one server by `didChange`, and the commit's texts back after, was tried first. The answers were the same, but value following asks the commit and the overlay in turn. On flask that sent 90,735 `didChange` notifications and took 12.9 s, against 1.8 s with the second server.
+- **A question ty does not answer** gives no type, so the module adds no edge. A class whose order holds a base ty does not answer proves no construction, so neither its `__init__` nor its `__new__` is added.
+
+**The modules on Pyrefly are unchanged.** Pyrefly + the modules still scores 82.69% recall (33,801 of 40,877) and 98.05% must precision (39,920 of 40,714) on each run below.
+
+Scored on 2026-12-17 on the 11 runtime keys, measured as in Step 5, with ty 1.5.0 and Pyrefly 1.5.3. There were two runs of each setup, alternating: Pyrefly, ty, Pyrefly, ty, from 16:14 to 16:17. The machine's load average (1 minute) was 4.4 to 9.0 over the runs: 5.7 to 4.4 and 5.4 to 9.0 for the Pyrefly runs, 4.7 to 5.7 and 9.0 to 6.6 for the ty runs. Both runs of a setup gave the same answers. ty needs a writable cache folder for its vendored typeshed; the runs set `XDG_CACHE_HOME`. Requests counts the requests sent to ty in one run: the same 324,602 in both, of which 190,091 ask for a type's definition, 111,744 for a definition, 22,748 for a hover and 19 for a file's inlay hints. 21 servers started: 11 for the commits and 10 for the second runs.
+
+| Setup | Pooled recall | Pooled must precision | Index time, summed, run 1 / run 2 | Peak memory | Requests |
+|---|---|---|---|---|---|
+| Pyrefly + the modules | 82.69% (33,801 of 40,877) | 98.05% (39,920 of 40,714) | 38.1 s / 37.9 s | 490 MB | none, a batch export |
+| ty + the modules | 82.48% (33,714 of 40,877) | 98.01% (39,770 of 40,576) | 36.0 s / 35.7 s | 877 MB | 324,602 |
+
+| Repo | Recall, Pyrefly + modules | Recall, ty + modules | Must precision, Pyrefly + modules | Must precision, ty + modules | Index time, Pyrefly, run 1 / run 2 | Index time, ty, run 1 / run 2 | Peak memory, Pyrefly | Peak memory, ty |
+|---|---|---|---|---|---|---|---|---|
+| flask | 75.1% | 74.9% | 98.8% | 98.9% | 2.9 / 2.8 s | 1.8 / 1.8 s | 247 MB | 266 MB |
+| datasette | 76.7% | 76.6% | 99.9% | 99.9% | 6.0 / 6.0 s | 9.7 / 9.7 s | 490 MB | 877 MB |
+| requests | 81.2% | 79.5% | 99.8% | 99.8% | 2.4 / 2.5 s | 1.3 / 1.2 s | 195 MB | 228 MB |
+| rich | 93.9% | 93.7% | 96.4% | 96.4% | 5.8 / 5.9 s | 5.6 / 5.5 s | 389 MB | 520 MB |
+| httpx | 91.7% | 91.4% | 99.2% | 99.4% | 2.5 / 2.6 s | 1.6 / 1.7 s | 207 MB | 268 MB |
+| attrs | 88.3% | 87.3% | 99.2% | 98.3% | 2.6 / 2.6 s | 2.0 / 2.0 s | 205 MB | 275 MB |
+| click | 84.2% | 84.0% | 99.5% | 99.4% | 3.0 / 3.2 s | 2.7 / 2.8 s | 258 MB | 363 MB |
+| marshmallow | 82.8% | 83.2% | 99.4% | 99.6% | 2.7 / 2.6 s | 2.2 / 2.0 s | 223 MB | 287 MB |
+| pluggy | 86.0% | 85.9% | 100.0% | 100.0% | 2.2 / 2.0 s | 0.8 / 0.8 s | 167 MB | 189 MB |
+| sanic | 86.1% | 86.0% | 99.2% | 99.2% | 5.9 / 5.8 s | 6.5 / 6.3 s | 392 MB | 581 MB |
+| starlette | 73.2% | 72.8% | 90.2% | 90.1% | 2.1 / 1.9 s | 1.9 / 1.9 s | 240 MB | 332 MB |
+
+ty's peak memory is higher on every repo, and 79% higher on datasette, because two `ty server`s run during the second run.
+
+**Re-check after an edit.** code-graph has no path that keeps a tool running between two builds, so `tests/benchmark/recheck.ts` times the two tools as code-graph asks them. Pyrefly runs its batch export again on the whole repo. ty, one server kept running, gets the edit by `didChange` and is asked again at each call, for the definition and the type's definition. It is timed first for the edited file's calls, then for every call of the repo, since an edit can change answers in other files. The edit appends a def that calls the file's first def or class. No environment is chosen. Two runs, at a load average of 4.7 and 4.8:
+
+| Repo, edited file | Pyrefly, first check | Pyrefly, check again | ty, first answers | ty, the edited file again | ty, every call again |
+|---|---|---|---|---|---|
+| flask, `tests/test_basic.py` | 0.58 / 0.60 s | 0.91 / 1.01 s | 0.49 / 0.50 s | 58 / 58 ms (1,252 requests) | 0.39 / 0.39 s (9,620) |
+| flask, `src/flask/app.py` | 0.58 / 0.60 s | 0.89 / 0.95 s | 0.49 / 0.50 s | 31 / 30 ms (414) | 0.36 / 0.36 s (8,782) |
+| datasette, `tests/test_html.py` | 0.76 / 0.88 s | 1.07 / 1.13 s | 2.80 / 2.73 s | 47 / 45 ms (920) | 2.22 / 2.20 s (50,252) |
+| datasette, `datasette/app.py` | 0.76 / 0.88 s | 1.06 / 1.14 s | 2.80 / 2.73 s | 145 / 141 ms (2,060) | 2.50 / 2.30 s (51,392) |
+
+ty gives the edited file's new answers 7 to 30 times sooner than Pyrefly's whole check. Re-asking every call takes ty less than half as long as Pyrefly's check on flask, and twice as long on datasette.
+
+**What each tool alone finds.** Over the 11 repos, 225 runtime calls are found by Pyrefly + the modules alone, and 140 by ty + the modules alone. These are counted from a separate build of each graph, which finds up to 14 fewer calls per repo than the scored runs. In a random sample of 25 of each, the causes were read from the code and from ty's hover and definitions at the call:
+
+| Found by | Cause | In the sample |
+|---|---|---|
+| Pyrefly alone | A method called on a fixture's value in datasette's tests, or on a value it returns. In the one traced, `ds_on_disk` yields from `with make_ds_on_disk() as ds`, a `@contextmanager` generator with no annotation, and ty types `ds` as `Unknown`. | 9 |
+| Pyrefly alone | A validator called as `v(...)`. ty takes the type from the repo's `.pyi` stub, a callable, so no class's `__call__` follows (attrs). | 6 |
+| Pyrefly alone | A class of a submodule reached as an attribute, `requests.cookies.RequestsCookieJar()` after `import requests`. ty does not resolve a submodule that the code never imports itself (requests). | 3 |
+| Pyrefly alone | A method found through a base, on a class made by `@attr.s(slots=True)` (attrs). Cause not traced further. | 3 |
+| Pyrefly alone | Other: an attribute annotated with a callable type, a nested def returned, a method of a builder (attrs, starlette). | 4 |
+| ty alone | A construction of `Attribute`, `Factory` or `Converter`, each a name the module binds again, as `Attribute = _add_hash(...)`. ty's definition still names the class, so the class and its `__init__` are added (attrs). | 11 |
+| ty alone | A call through an import alias: `from .markup import render as render_markup`, `from sanic.response import json as json_response` (requests, rich, sanic). | 6 |
+| ty alone | Other: a database method on a value a call returns, a fixture's method, a nested def called by name, an attrs default decorator (datasette, marshmallow, click, attrs). | 8 |
+
+Outside the sample, Pyrefly alone also finds calls after an `assert obj.flag`, where `flag` is a class attribute that defaults to `False`. ty narrows the attribute to `False`, marks the rest of the test unreachable and types every name there `Never`. Examples are starlette's `Session` and `UploadFile` tests. ty alone also finds a call of an instance whose `__call__` its definition names, as marshmallow's `validate.Range(...)` then `v(1)`.
+
+**Recommendation: keep Pyrefly + the modules as the default, and keep ty as the choice by `CODE_GRAPH_PYTHON_TOOL=ty`.**
+
+- **Pyrefly is ahead or even on every score of a build.** Its recall is 0.21 points higher (87 calls), and its must precision 0.04 points higher, most of that on attrs, 99.2% against 98.3%.
+- **ty uses more memory and has a weaker interface.** Its index time is 5% lower, but its peak memory is 79% higher. Its answers rest on an LSP built for editors. That means 324,602 requests, a hover read for class objects, inlay hints read for returns, and library files read by the adapter. Pyrefly's batch export gives the same facts in one file.
+- **ty's one clear lead is the re-check of an edited file:** 30 to 145 ms against about 1 s. That counts only if code-graph keeps a tool running between builds, which it does not yet. If an incremental update is planned, revisit ty then: its per-file re-check is the evidence for it.
 
 ## The workspace today
 

@@ -1,7 +1,8 @@
 //! The questions Python's modules ask of a type checker (docs/RUST_MIGRATION.md, "Python's modules
 //! on any type checker"): the pytest fixtures (pytest_fixtures.rs), the values a name holds
 //! (python_values.rs) and the constructions that run the written `__init__` (python_init.rs) ask
-//! them through [`PythonTypes`], so they run on any tool that answers them. Pyrefly's report is one.
+//! them through [`PythonTypes`], so they run on any tool that answers them: Pyrefly's report, and ty's
+//! answers (ty.rs).
 //!
 //! A tool that cannot answer a question answers None, or an empty list: the module then gives no
 //! edge, never a guess.
