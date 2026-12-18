@@ -18,6 +18,9 @@
 //! - **Exact or not.** A construction gives the class itself; `self` and a parameter annotated C
 //!   may be an instance of a class below C. A method is followed on a class that may be below only
 //!   when no class of the repo below it binds the method again.
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
+
 use tree_sitter::Node;
 
 use super::{
@@ -42,6 +45,31 @@ impl Infer {
 
 /// A class an expression is an instance of: exactly, or it or a class below it.
 type Instance = (ClassId, bool);
+
+/// The key [`Values::sites`] files the calls of `setattr` under: no attribute's name.
+const SETATTR: &str = "setattr()";
+
+type Sites = HashMap<String, Vec<(usize, usize, usize)>>;
+
+/// What the inferring modules read once per run: the sites of each attribute, and each
+/// attribute's class.
+#[derive(Default)]
+pub(crate) struct InferCache {
+    sites: OnceCell<Sites>,
+    attributes: RefCell<HashMap<(ClassId, String), Option<Instance>>>,
+}
+
+/// The attribute or call node of a site.
+fn site_node(p: &crate::pytest_fixtures::Parsed, start: usize, end: usize) -> Option<Node<'_>> {
+    let mut n = p.tree.root_node().descendant_for_byte_range(start, end)?;
+    while !(matches!(n.kind(), "attribute" | "call")
+        && n.start_byte() == start
+        && n.end_byte() == end)
+    {
+        n = n.parent()?;
+    }
+    Some(n)
+}
 
 /// The dunder names whose presence lets an assignment bind something other than what it is given.
 const ATTRIBUTE_HOOKS: [&str; 4] = [
@@ -242,6 +270,9 @@ impl Values<'_> {
 
     /// The class a module binds a name to: by a class statement at its top, or an import of one.
     fn module_class(&self, file: usize, name: &str, depth: u32) -> Option<ClassId> {
+        if depth > 4 {
+            return None;
+        }
         let p = self.p(file)?;
         let root = p.tree.root_node();
         let scope = self.scope(file, root)?;
@@ -345,6 +376,16 @@ impl Values<'_> {
 
     /// The class `obj.name` holds for an instance `obj` of `class` (the `attributes` module).
     fn attribute_class(&self, class: ClassId, name: &str) -> Option<Instance> {
+        let key = (class, name.to_string());
+        if let Some(known) = self.cache.attributes.borrow().get(&key) {
+            return *known;
+        }
+        let found = self.attribute_class_read(class, name);
+        self.cache.attributes.borrow_mut().insert(key, found);
+        found
+    }
+
+    fn attribute_class_read(&self, class: ClassId, name: &str) -> Option<Instance> {
         let family = self.family(class)?;
         let mut bodies = Vec::new();
         for c in &family {
@@ -356,6 +397,62 @@ impl Values<'_> {
             bodies.push((file, body.start_byte()));
         }
         let mut found: Option<Instance> = None;
+        let sites = self.cache.sites.get_or_init(|| self.sites());
+        let at = |key: &str| sites.get(key).map(Vec::as_slice).unwrap_or_default();
+        let wanted = at(name).iter().chain(at("__dict__")).chain(at(SETATTR));
+        for &(file, start, end) in wanted {
+            let Some(p) = self.p(file) else {
+                continue;
+            };
+            let Some(n) = site_node(p, start, end) else {
+                continue;
+            };
+            let value = match n.kind() {
+                "call" => {
+                    if self.sets_attribute(file, n, name, &bodies) {
+                        return None;
+                    }
+                    continue;
+                }
+                _ if n
+                    .child_by_field_name("attribute")
+                    .is_some_and(|a| p.src(a) == "__dict__") =>
+                {
+                    // Any use of an instance's `__dict__` in the family's methods, and
+                    // `obj.__dict__["name"] = ...` anywhere.
+                    let keyed = n.parent().is_some_and(|s| {
+                        s.kind() == "subscript"
+                            && written(s).is_some()
+                            && s.child_by_field_name("subscript").is_some_and(|k| {
+                                p.src(k).trim_matches(|c| c == '"' || c == '\'') == name
+                            })
+                    });
+                    if keyed || self.in_family(file, n, &bodies) {
+                        return None;
+                    }
+                    continue;
+                }
+                _ => {
+                    let Some(write) = written(n) else {
+                        continue;
+                    };
+                    self.own_write(file, n, write, &bodies)?
+                }
+            };
+            let (c, exact) = self.assigned_class(file, n, value)?;
+            match found {
+                Some((held, _)) if held != c => return None,
+                Some((_, was)) => found = Some((c, was && exact)),
+                None => found = Some((c, exact)),
+            }
+        }
+        found
+    }
+
+    /// Every attribute node of the repo by its attribute's name, and every call of `setattr`
+    /// under [`SETATTR`]: their file, start and end.
+    fn sites(&self) -> Sites {
+        let mut out: Sites = HashMap::new();
         for file in 0..self.parsed.len() {
             let Some(p) = self.p(file) else {
                 continue;
@@ -363,49 +460,24 @@ impl Values<'_> {
             let mut stack = vec![p.tree.root_node()];
             while let Some(n) = stack.pop() {
                 stack.extend(named(n));
-                let value = match n.kind() {
-                    "attribute"
-                        if n.child_by_field_name("attribute")
-                            .is_some_and(|a| p.src(a) == name) =>
-                    {
-                        let Some(write) = written(n) else {
-                            continue;
-                        };
-                        self.own_write(file, n, write, &bodies)?
-                    }
-                    "attribute"
-                        if n.child_by_field_name("attribute")
-                            .is_some_and(|a| p.src(a) == "__dict__")
-                            && self.in_family(file, n, &bodies) =>
-                    {
-                        return None;
-                    }
-                    "call" if self.sets_attribute(file, n, name, &bodies) => return None,
-                    // `obj.__dict__["name"] = ...` anywhere.
-                    "subscript"
-                        if written(n).is_some()
-                            && n.child_by_field_name("value").is_some_and(|v| {
-                                v.kind() == "attribute"
-                                    && v.child_by_field_name("attribute")
-                                        .is_some_and(|a| p.src(a) == "__dict__")
-                            })
-                            && n.child_by_field_name("subscript").is_some_and(|k| {
-                                p.src(k).trim_matches(|c| c == '"' || c == '\'') == name
-                            }) =>
-                    {
-                        return None;
-                    }
-                    _ => continue,
+                let key = match n.kind() {
+                    "attribute" => n.child_by_field_name("attribute").map(|a| p.src(a)),
+                    "call" => n
+                        .child_by_field_name("function")
+                        .filter(|f| f.kind() == "identifier" && p.src(*f) == "setattr")
+                        .map(|_| SETATTR),
+                    _ => None,
                 };
-                let (c, exact) = self.assigned_class(file, n, value)?;
-                match found {
-                    Some((held, _)) if held != c => return None,
-                    Some((_, was)) => found = Some((c, was && exact)),
-                    None => found = Some((c, exact)),
+                if let Some(key) = key {
+                    out.entry(key.to_string()).or_default().push((
+                        file,
+                        n.start_byte(),
+                        n.end_byte(),
+                    ));
                 }
             }
         }
-        found
+        out
     }
 
     /// Whether a node is inside a method of a class of the family.

@@ -116,6 +116,7 @@ struct Values<'a> {
     work: Cell<u32>,
     /// Which classes are inferred where the tool gives an instance no type (python_infer.rs).
     infer: Infer,
+    cache: infer::InferCache,
 }
 
 /// Adds to each call's answer the def the called name holds, where it is proven to hold one the
@@ -553,6 +554,7 @@ impl<'a> Values<'a> {
             assigned: RefCell::default(),
             work: Cell::new(0),
             infer,
+            cache: infer::InferCache::default(),
         }
     }
 
