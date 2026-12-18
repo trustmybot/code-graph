@@ -71,6 +71,9 @@ struct Frame {
     start: usize,
     receiver: Option<ClassId>,
     given: Vec<(String, Callable)>,
+    /// The parameters that hold a value no call can run: a literal `None`, string, number or bool,
+    /// given or left to its default.
+    plain: Vec<String>,
     around: Option<Rc<Frame>>,
 }
 
@@ -433,6 +436,52 @@ fn arguments_of(call: Node<'_>) -> Arguments<'_> {
     (positional, by_name)
 }
 
+/// Whether a call is written with `*args` or `**kwargs`.
+fn has_splat(call: Node<'_>) -> bool {
+    call.child_by_field_name("arguments")
+        .into_iter()
+        .flat_map(named)
+        .any(|a| matches!(a.kind(), "list_splat" | "dictionary_splat"))
+}
+
+/// A literal no call can run: `None`, a string, a number, `True` or `False`.
+fn is_literal(n: Node<'_>) -> bool {
+    matches!(
+        n.kind(),
+        "none" | "string" | "concatenated_string" | "integer" | "float" | "true" | "false"
+    )
+}
+
+/// The parameters of a def written with a default, and the default.
+fn defaults_of<'p, 't>(p: &'p Parsed, def: Node<'t>) -> Vec<(&'p str, Node<'t>)> {
+    def.child_by_field_name("parameters")
+        .into_iter()
+        .flat_map(named)
+        .filter(|n| matches!(n.kind(), "default_parameter" | "typed_default_parameter"))
+        .filter_map(|n| Some((parameter_name(p, n)?, n.child_by_field_name("value")?)))
+        .collect()
+}
+
+/// Whether the byte `at` of a def's body is in the body of an `if` whose condition `guard` holds.
+fn in_guarded(def: Node<'_>, at: usize, guard: &dyn Fn(Node<'_>) -> bool) -> bool {
+    let Some(mut n) = def.descendant_for_byte_range(at, at) else {
+        return false;
+    };
+    while let Some(up) = n.parent() {
+        if up == def {
+            return false;
+        }
+        if up.kind() == "if_statement"
+            && up.child_by_field_name("consequence") == Some(n)
+            && up.child_by_field_name("condition").is_some_and(guard)
+        {
+            return true;
+        }
+        n = up;
+    }
+    false
+}
+
 impl<'a> Values<'a> {
     fn new(
         input: &'a ToolInput<'a>,
@@ -635,7 +684,31 @@ impl<'a> Values<'a> {
                 given.push((here.src(*name).to_string(), v));
             }
         }
-        self.returned(&called, given, awaited, steps)
+        let mut plain: Vec<String> = Vec::new();
+        for (name, argument) in parameters.iter().zip(&positional) {
+            if self.is_plain(file, *argument, env) {
+                plain.push(name.to_string());
+            }
+        }
+        for (name, argument) in &by_name {
+            if self.is_plain(file, *argument, env) {
+                plain.push(here.src(*name).to_string());
+            }
+        }
+        // A parameter left to its literal default, where no `*args` or `**kwargs` may fill it.
+        if !has_splat(call) {
+            let named_here: Vec<&str> = by_name.iter().map(|(n, _)| here.src(*n)).collect();
+            for (name, default) in defaults_of(p, def) {
+                let at = parameters.iter().position(|x| *x == name);
+                if at.is_some_and(|at| at >= positional.len())
+                    && !named_here.contains(&name)
+                    && is_literal(default)
+                {
+                    plain.push(name.to_string());
+                }
+            }
+        }
+        self.returned(&called, given, plain, awaited, steps)
     }
 
     /// Whether `C.m` is written on the class itself.
@@ -662,6 +735,7 @@ impl<'a> Values<'a> {
         &self,
         called: &Callable,
         given: Vec<(String, Callable)>,
+        plain: Vec<String>,
         awaited: bool,
         steps: u32,
     ) -> Option<Callable> {
@@ -678,10 +752,15 @@ impl<'a> Values<'a> {
             start: called.start,
             receiver: called.receiver,
             given,
+            plain,
             around: called.around.clone(),
         }));
         let mut held: Option<Callable> = None;
+        let plain = env.as_ref().map(|f| f.plain.as_slice()).unwrap_or_default();
         for v in returned_values(def)? {
+            if self.not_taken(called.file, def, v, plain) {
+                continue;
+            }
             let found = self.value(called.file, v, &env, steps)?;
             if held.as_ref().is_some_and(|h| !h.same(&found)) {
                 return None;
@@ -748,7 +827,117 @@ impl<'a> Values<'a> {
         let bound = decorator.kind() == "attribute" && applier.receiver.is_some();
         let first = parameters.get(usize::from(bound))?;
         let given = to.map(|v| (first.to_string(), v)).into_iter().collect();
-        self.returned(&applier, given, false, steps)
+        self.returned(&applier, given, Vec::new(), false, steps)
+    }
+
+    /// Whether an argument is a value no call can run: a literal, or a parameter of the def around
+    /// the call that holds one and that its body binds nowhere.
+    fn is_plain(&self, file: usize, argument: Node<'_>, env: &Env) -> bool {
+        if is_literal(argument) {
+            return true;
+        }
+        let (Some(p), Some(frame)) = (self.p(file), env.as_ref()) else {
+            return false;
+        };
+        let text = p.src(argument);
+        let mut up = argument.parent();
+        while let Some(n) = up {
+            if is_function(n) {
+                return argument.kind() == "identifier"
+                    && frame.file == file
+                    && frame.start == n.start_byte()
+                    && frame.plain.iter().any(|x| x == text)
+                    && self
+                        .scope(file, n.child_by_field_name("body").unwrap_or(n))
+                        .is_some_and(|b| !b.contains_key(text));
+            }
+            up = n.parent();
+        }
+        false
+    }
+
+    /// Whether Python never reaches a value a def returns, for the parameters that hold a value no
+    /// call can run: the value is in the body of an `if callable(x):` with `x` such a parameter,
+    /// as `callable` of such a value is `False`; or of an `if y is not None:`, with each binding of
+    /// the def's local `y` a `None` or in the body of such an `if callable(x):`. click's
+    /// `@click.group()` gives `group` no `name`, so `group` returns `command(name, ...)`, whose
+    /// `func` stays `None`, so `command` returns its nested `decorator`.
+    fn not_taken(&self, file: usize, def: Node<'_>, value: Node<'_>, plain: &[String]) -> bool {
+        let Some(p) = self.p(file) else {
+            return false;
+        };
+        let Some(body) = def.child_by_field_name("body") else {
+            return false;
+        };
+        let Some(bindings) = self.scope(file, body) else {
+            return false;
+        };
+        let false_callable = |test: Node<'_>| -> bool {
+            if test.kind() != "call" {
+                return false;
+            }
+            let (Some(f), Some(args)) = (
+                test.child_by_field_name("function"),
+                test.child_by_field_name("arguments"),
+            ) else {
+                return false;
+            };
+            let [x] = named(args)[..] else {
+                return false;
+            };
+            f.kind() == "identifier"
+                && p.src(f) == "callable"
+                && self.is_builtin(file, f)
+                && x.kind() == "identifier"
+                && plain.iter().any(|n| n == p.src(x))
+                && bindings.get(p.src(x)).is_none_or(|bs| {
+                    bs.iter().all(|b| match b {
+                        Binding::Value(s, _) => in_guarded(def, *s, &|t| {
+                            t.kind() == "call" && p.src(t) == format!("callable({})", p.src(x))
+                        }),
+                        _ => false,
+                    })
+                })
+        };
+        let false_not_none = |test: Node<'_>| -> bool {
+            let parts = named(test);
+            let [left, right] = parts[..] else {
+                return false;
+            };
+            if test.kind() != "comparison_operator"
+                || left.kind() != "identifier"
+                || right.kind() != "none"
+                || !p.src(test)[p.src(left).len()..]
+                    .trim_start()
+                    .starts_with("is not")
+                || parameters_of(p, def).contains(&p.src(left))
+            {
+                return false;
+            }
+            bindings.get(p.src(left)).is_some_and(|bs| {
+                bs.iter().all(|b| match b {
+                    Binding::Value(s, e) => {
+                        p.text.get(*s..*e) == Some("None") || in_guarded(def, *s, &false_callable)
+                    }
+                    _ => false,
+                })
+            })
+        };
+        let mut n = value;
+        while let Some(up) = n.parent() {
+            if up == body {
+                break;
+            }
+            if up.kind() == "if_statement"
+                && up.child_by_field_name("consequence") == Some(n)
+                && let Some(test) = up.child_by_field_name("condition")
+                && (false_callable(test) || false_not_none(test))
+            {
+                return true;
+            }
+            n = up;
+        }
+        false
     }
 
     /// Whether a name is bound in no scope around it.
@@ -1180,6 +1369,42 @@ mod tests {
         let (lines, work) = held(text, "fn(1)");
         assert_eq!(lines, [1]);
         assert!(work < 100, "{work}");
+    }
+
+    /// click's `group` and `command`, cut to what decides what they return.
+    const CLICK: &str = "def command(name=None, cls=None, **attrs):\n    func = None\n    if callable(name):\n        func = name\n        name = None\n    def decorator(f):\n        return cls(name, f)\n    if func is not None:\n        return decorator(func)\n    return decorator\ndef group(name=None, cls=None, **attrs):\n    if callable(name):\n        return command(cls=cls, **attrs)(name)\n    return command(name, cls, **attrs)\n";
+
+    #[test]
+    fn a_return_under_callable_of_a_literal_is_never_reached() {
+        // `callable(None)` and `callable("name")` are False, so `group` returns `command(...)`,
+        // `func` stays None, and `command` returns `decorator`, which the `@` applies.
+        for used in [
+            "@group()",
+            "@group(\"name\")",
+            "@group(name=\"n\", cls=1)",
+            "@command()",
+        ] {
+            let text = format!("{CLICK}{used}\ndef cli():\n    pass\n");
+            // The callee's own def, and the nested `decorator` its application runs.
+            assert!(held(&text, &used[1..]).0.contains(&6), "{used}");
+        }
+    }
+
+    #[test]
+    fn a_return_under_callable_of_what_may_be_a_def_is_still_read() {
+        // A def given, a name that may hold anything, a splat that may give `name`, and a
+        // `callable` the module binds itself: either return may be reached, so nothing is proven.
+        for (head, used) in [
+            ("", "@group(print)"),
+            ("x = 1\n", "@group(x)"),
+            ("", "@group(**{})"),
+            ("def callable(x):\n    return False\n", "@group()"),
+        ] {
+            let text = format!("{head}{CLICK}{used}\ndef cli():\n    pass\n");
+            let lines = held(&text, &used[1..]).0;
+            let decorator = 6 + head.matches('\n').count();
+            assert!(!lines.contains(&decorator), "{used}: {lines:?}");
+        }
     }
 
     #[test]
