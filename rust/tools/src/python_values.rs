@@ -1709,4 +1709,14 @@ pub(crate) mod tests {
         let classes = Classes::new(&text, &[]);
         assert_eq!(held_with(&text, "pick()", &classes, Infer::OFF), [8, 3]);
     }
+
+    #[test]
+    fn a_plus_expression_of_twenty_thousand_terms_does_not_overflow() {
+        let terms = vec!["a"; 20_000].join(" + ");
+        let text = format!(
+            "def a(x):\n    return x\nfn = a\nx = {terms}\ndef f():\n    return {terms}\nfn(f())\n"
+        );
+        let (lines, _) = held(&text, "fn(f");
+        assert_eq!(lines, [1]);
+    }
 }
