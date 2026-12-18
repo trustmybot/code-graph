@@ -793,8 +793,9 @@ fn unread_targets(p: &Parsed, root: Node<'_>) -> HashSet<String> {
 }
 
 /// The parameters `unittest.mock`'s `@patch(...)` and `@patch.object(...)` decorators fill with a
-/// mock, not pytest: one at the end of the positional parameters for each such decorator that is
-/// given no `new`.
+/// mock, not pytest: for N such decorators given no `new`, the first N positional parameters, after
+/// `self` on a method. Mock passes its mocks positionally and pytest passes fixtures by name, so
+/// pytest's `getfuncargnames` drops `arg_names[:num_mock_patch_args(function)]`.
 fn patched(p: &Parsed, def: Node<'_>, decorators: &[Node<'_>], method: bool) -> Vec<String> {
     let mocks = decorators
         .iter()
@@ -844,8 +845,9 @@ fn patched(p: &Parsed, def: Node<'_>, decorators: &[Node<'_>], method: bool) -> 
         .skip(usize::from(method))
         .take_while(|n| matches!(n.kind(), "identifier" | "typed_parameter"))
         .filter_map(|n| parameter_name(p, n).map(str::to_string))
+        .take(mocks)
         .collect();
-    parameters[parameters.len().saturating_sub(mocks)..].to_vec()
+    parameters
 }
 
 /// The modules the `from module import *` lines at a file's top name.
@@ -4052,7 +4054,19 @@ mod tests {
                 None,
                 "class TestX:\n    with_app = pytest.mark.parametrize('app', [Other()])\n    pytestmark = with_app\n    def test_x(self, app):\n        app.route()\n".to_string(),
             ),
-            // A mock `patch` with no `new` fills the last parameter.
+            // A mock `patch` with no `new` fills the first parameter, after `self` on a method.
+            (
+                None,
+                "from unittest import mock\n@mock.patch('os.getcwd')\ndef test_x(app, getcwd):\n    app.route()\n".to_string(),
+            ),
+            (
+                None,
+                "from unittest import mock\nclass TestX:\n    @mock.patch('os.getcwd')\n    def test_x(self, app, getcwd):\n        app.route()\n".to_string(),
+            ),
+            (
+                None,
+                "from unittest import mock\n@mock.patch('os.getcwd')\n@mock.patch('os.getpid')\ndef test_x(pid, app, getcwd):\n    app.route()\n".to_string(),
+            ),
             (
                 None,
                 format!("from unittest import mock\n@mock.patch('os.getcwd')\n{test}"),
@@ -4070,12 +4084,14 @@ mod tests {
             assert!(!got.contains(&Some("App".into())), "{got:?} for {tests}");
         }
         // Marks of installed modules, plain decorators and a `patch` given its `new`, or one that
-        // fills a parameter after it, still leave the fixture's class.
+        // fills a parameter before it, still leave the fixture's class.
         for known in [
             format!(
                 "import pytest\nfrom unittest import mock\n@pytest.mark.slow\n@mock.patch('os.getcwd', new=str)\n@mock.patch.object(os, 'getcwd', str)\n@staticmethod\n{test}"
             ),
-            "from unittest import mock\n@mock.patch('os.getcwd')\ndef test_x(app, getcwd):\n    app.route()\n".to_string(),
+            "from unittest import mock\n@mock.patch('os.getcwd')\ndef test_x(getcwd, app):\n    app.route()\n".to_string(),
+            "from unittest import mock\nclass TestX:\n    @mock.patch('os.getcwd')\n    def test_x(self, getcwd, app):\n        app.route()\n".to_string(),
+            "from unittest import mock\n@mock.patch('os.getcwd')\n@mock.patch('os.getpid')\ndef test_x(pid, getcwd, app):\n    app.route()\n".to_string(),
             "class TestX:\n    pytestmark = [pytest.mark.slow]\n    with_app = 1\n    @pytest.mark.slow\n    def test_x(self, app):\n        app.route()\n".to_string(),
         ] {
             let known = format!("import pytest\nimport os\n{known}");

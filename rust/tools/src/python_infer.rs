@@ -669,7 +669,8 @@ impl Values<'_> {
         })
     }
 
-    /// Whether the repo assigns or deletes any `obj.__class__`.
+    /// Whether the repo assigns or deletes any `obj.__class__`, by `setattr` with a name that is
+    /// `__class__` or no literal too.
     fn writes_class(&self) -> bool {
         let sites = self.cache.sites.get_or_init(|| self.sites());
         let at = |key: &str| sites.get(key).map(Vec::as_slice).unwrap_or_default();
@@ -681,8 +682,9 @@ impl Values<'_> {
         };
         nodes("__class__").any(|(_, n)| written(n).is_some())
             || nodes(SETATTR).any(|(p, call)| {
+                // A name that is no literal may be `__class__`.
                 setattr_parts(p, call)
-                    .is_some_and(|(_, name)| literal(p, name) == Some("__class__"))
+                    .is_some_and(|(_, name)| literal(p, name).is_none_or(|n| n == "__class__"))
             })
     }
 
@@ -1009,18 +1011,11 @@ mod tests {
     }
 
     #[test]
-    fn a_construction_whose_metaclass_has_no_call_of_its_own_gives_its_class() {
-        let plain = "class Meta(type):\n    def register(cls):\n        pass\n";
-        for (above, head, typed) in [
-            (plain, "class Db(metaclass=Meta):\n", &[][..]),
-            (
-                "",
-                "class Db(metaclass=abc.ABCMeta):\n",
-                &[("abc.ABCMeta", "type[abc.ABCMeta]")][..],
-            ),
-        ] {
+    fn a_construction_whose_metaclass_is_safe_gives_its_class() {
+        use crate::python_init::tests::SAFE_METACLASSES;
+        for (head, typed) in SAFE_METACLASSES {
             let text = format!(
-                "{above}{head}    def execute(self):\n        pass\ndef get():\n    return Db()\ndef run():\n    get().execute()\n"
+                "{head}    def execute(self):\n        pass\ndef get():\n    return Db()\ndef run():\n    get().execute()\n"
             );
             let line = text[..text.find("def execute").unwrap()]
                 .matches('\n')
@@ -1157,12 +1152,16 @@ mod tests {
         for head in [
             "def swap(app):\n    setattr(app, \"path\", 1)\n",
             "def swap(app):\n    vars(app)['path'] = 1\n",
-            "class Cfg:\n    def set(self, k, v):\n        setattr(self, k, v)\n",
         ] {
             let text = format!("{head}{APP}");
             let line = head.lines().count() + 2;
             assert_eq!(both(&text, "execute()\n", &[]).0, [line], "{head}");
         }
+        // A name that is no literal, even on the method's own instance, may be `__class__`, which
+        // gives a construction anywhere another class after it.
+        let text =
+            format!("class Cfg:\n    def set(self, k, v):\n        setattr(self, k, v)\n{APP}");
+        assert!(both(&text, "execute()\n", &[]).0.is_empty());
     }
 
     #[test]
@@ -1224,26 +1223,13 @@ mod tests {
     }
 
     #[test]
-    fn a_construction_whose_metaclass_changes_the_class_it_makes_gives_no_class() {
-        use crate::python_init::tests::{CHANGING_METACLASS_METHODS, PLAIN_METACLASS_METHODS};
-        let text = |method: &str| {
-            format!(
+    fn a_construction_whose_metaclass_is_of_the_repo_gives_no_class() {
+        use crate::python_init::tests::REPO_METACLASS_METHODS;
+        for method in REPO_METACLASS_METHODS {
+            let text = format!(
                 "class Other:\n    def execute(self):\n        pass\nclass Meta(type):\n{method}class Db(metaclass=Meta):\n    def execute(self):\n        pass\ndef get():\n    return Db()\ndef run():\n    get().execute()\n"
-            )
-        };
-        for method in CHANGING_METACLASS_METHODS {
-            assert!(
-                both(&text(method), "execute()\n", &[]).0.is_empty(),
-                "{method}"
             );
-        }
-        for method in PLAIN_METACLASS_METHODS {
-            let text = text(method);
-            let line = text[..text.rfind("def execute").unwrap()]
-                .matches('\n')
-                .count()
-                + 1;
-            assert_eq!(both(&text, "execute()\n", &[]).0, [line], "{method}");
+            assert!(both(&text, "execute()\n", &[]).0.is_empty(), "{method}");
         }
     }
 
@@ -1258,6 +1244,23 @@ mod tests {
             assert!(both(&text, "execute()\n", &[]).0.is_empty(), "{write}");
         }
         let text = format!("{DB}{other}def run():\n    db = Db()\n    db.execute()\n");
+        assert_eq!(both(&text, "execute()\n", &[]).0, [2]);
+    }
+
+    #[test]
+    fn a_setattr_whose_name_is_no_literal_anywhere_may_write_a_class() {
+        let other = "class Other:\n    def execute(self):\n        pass\n";
+        let run = "def run():\n    db = Db()\n    db.execute()\n";
+        for helper in [
+            "def apply(o, k, v):\n    setattr(o, k, v)\n",
+            "def apply(o, v):\n    setattr(o, '__cl' + 'ass__', v)\n",
+            "def apply(o, k, v):\n    o.__setattr__(k, v)\n",
+        ] {
+            let text = format!("{DB}{other}{helper}{run}");
+            assert!(both(&text, "execute()\n", &[]).0.is_empty(), "{helper}");
+        }
+        // A literal name other than `__class__` writes no class.
+        let text = format!("{DB}{other}def apply(o, v):\n    setattr(o, 'n', v)\n{run}");
         assert_eq!(both(&text, "execute()\n", &[]).0, [2]);
     }
 }
