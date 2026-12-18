@@ -802,7 +802,8 @@ mod tests {
                 "{shadow}"
             );
         }
-        let text = format!("{APP}")
+        let text = APP
+            .to_string()
             .replace("(self, path)", "(self, db: Db)")
             .replace("Db()\n    def run", "db\n    def run");
         let classes = Classes::new(&text, &[]).names_untyped();
