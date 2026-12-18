@@ -176,10 +176,12 @@ impl Values<'_> {
     /// defines `__new__` or names a metaclass.
     fn constructed(&self, file: usize, call: Node<'_>) -> Option<ClassId> {
         let callee = call.child_by_field_name("function")?;
-        let ty = self.type_of(file, callee)?;
-        let class = self
-            .report
-            .class_of_type(ty.strip_prefix("type[")?.strip_suffix(']')?)?;
+        let class = match self.type_of(file, callee) {
+            Some(ty) => self
+                .report
+                .class_of_type(ty.strip_prefix("type[")?.strip_suffix(']')?)?,
+            None => self.class_named(file, callee, 0)?,
+        };
         if !self.report.order_known(class) {
             return None;
         }
@@ -203,6 +205,64 @@ impl Values<'_> {
             }
         }
         Some(class)
+    }
+
+    /// The class of the repo a name or `module.Name` is bound to, read from the code where the
+    /// tool types no class name (Pyrefly's report types few expressions): a class written at the
+    /// top of a module, undecorated, and bound by nothing else there, or imported from one; and
+    /// bound in no def around the name.
+    fn class_named(&self, file: usize, expr: Node<'_>, depth: u32) -> Option<ClassId> {
+        if depth > 4 {
+            return None;
+        }
+        let p = self.p(file)?;
+        let (module, name) = match expr.kind() {
+            "identifier" => {
+                let mut up = expr.parent();
+                while let Some(n) = up {
+                    if is_function(n)
+                        && let Some(body) = n.child_by_field_name("body")
+                        && (self.scope(file, body)?.contains_key(p.src(expr))
+                            || parameters_of(p, n).contains(&p.src(expr)))
+                    {
+                        return None;
+                    }
+                    up = n.parent();
+                }
+                (file, p.src(expr))
+            }
+            "attribute" => (
+                self.module_of(file, expr.child_by_field_name("object")?)?,
+                p.src(expr.child_by_field_name("attribute")?),
+            ),
+            _ => return None,
+        };
+        self.module_class(module, name, depth)
+    }
+
+    /// The class a module binds a name to: by a class statement at its top, or an import of one.
+    fn module_class(&self, file: usize, name: &str, depth: u32) -> Option<ClassId> {
+        let p = self.p(file)?;
+        let root = p.tree.root_node();
+        let scope = self.scope(file, root)?;
+        let [binding] = &scope.get(name)?[..] else {
+            return None;
+        };
+        match binding {
+            Binding::Import(crate::pytest_fixtures::Import::Name { module, name }) => {
+                let from = crate::pytest_fixtures::module_file(&self.by_rel, module, &p.rel)?;
+                (from != file).then(|| self.module_class(from, name, depth + 1))?
+            }
+            Binding::Other => {
+                let class = named(root).into_iter().find(|n| {
+                    n.kind() == "class_definition"
+                        && n.child_by_field_name("name").map(|x| p.src(x)) == Some(name)
+                })?;
+                let line = class.child_by_field_name("name")?.start_position().row as u32 + 1;
+                self.report.class_written_at(&p.rel, line)
+            }
+            _ => None,
+        }
     }
 
     /// The class every value a call's def returns is an instance of (the `returns` module).
@@ -462,7 +522,17 @@ impl Values<'_> {
         if !annotated || rebound {
             return None;
         }
-        Some((self.typed_instance(file, value)?, false))
+        if let Some(class) = self.typed_instance(file, value) {
+            return Some((class, false));
+        }
+        let annotation = method
+            .child_by_field_name("parameters")
+            .into_iter()
+            .flat_map(named)
+            .find(|n| parameter_name(p, *n) == Some(p.src(value)))?
+            .child_by_field_name("type")?;
+        let written = named(annotation).into_iter().next()?;
+        Some((self.class_named(file, written, 0)?, false))
     }
 }
 
@@ -644,5 +714,26 @@ mod tests {
         // A write in a subclass's method counts too.
         let text = format!("{APP}class Sub(App):\n    def reset(self):\n        self.db = 1\n");
         assert!(both(&text, "execute()\n", &[]).0.is_empty());
+    }
+
+    #[test]
+    fn a_class_name_the_tool_does_not_type_is_read_from_the_code() {
+        let text = format!("{DB}def get():\n    return Db()\ndef run():\n    get().execute()\n");
+        let classes = Classes::new(&text, &[]).names_untyped();
+        assert_eq!(held_with(&text, "execute()\n", &classes, ON), [2]);
+        // A parameter or a local of the def around the call that shadows the class's name.
+        for shadow in ["def run(Db):\n", "def run():\n    Db = list\n"] {
+            let text = format!("{DB}{shadow}    Db().execute()\n");
+            let classes = Classes::new(&text, &[]).names_untyped();
+            assert!(
+                held_with(&text, "execute()\n", &classes, ON).is_empty(),
+                "{shadow}"
+            );
+        }
+        let text = format!("{APP}")
+            .replace("(self, path)", "(self, db: Db)")
+            .replace("Db()\n    def run", "db\n    def run");
+        let classes = Classes::new(&text, &[]).names_untyped();
+        assert_eq!(held_with(&text, "execute()\n", &classes, ON), [2]);
     }
 }

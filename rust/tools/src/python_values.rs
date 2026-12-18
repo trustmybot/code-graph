@@ -1372,6 +1372,8 @@ pub(crate) mod tests {
         /// Each class: its name, the line of its name and the names of its bases.
         classes: Vec<(String, u32, Vec<String>)>,
         typed: Vec<(String, String)>,
+        /// Whether a class's name is typed, as ty types it; Pyrefly's report types few names.
+        names_typed: bool,
     }
 
     impl Classes {
@@ -1406,6 +1408,15 @@ pub(crate) mod tests {
                 text: text.to_string(),
                 classes,
                 typed,
+                names_typed: true,
+            }
+        }
+
+        /// The same answers, with no class's name typed.
+        pub(crate) fn names_untyped(self) -> Classes {
+            Classes {
+                names_typed: false,
+                ..self
             }
         }
 
@@ -1424,7 +1435,7 @@ pub(crate) mod tests {
         }
         fn type_at(&self, _: &str, start: usize, end: usize) -> Option<Cow<'_, str>> {
             let written = self.text.get(start..end)?;
-            if self.id(written).is_some() {
+            if self.id(written).is_some() && self.names_typed {
                 return Some(Cow::Owned(format!("type[app.{written}]")));
             }
             let (_, ty) = self.typed.iter().find(|(e, _)| e == written)?;
