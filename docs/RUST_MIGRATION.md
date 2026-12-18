@@ -791,6 +791,36 @@ The metaclass rule accounts for all of the change, since the other two parts cha
 
 **How it was measured.** As Step 10, with `CODE_GRAPH_PYTHON_MODULES` unset (every module of each tool), Pyrefly 1.5.3 and then ty 1.5.0, one tool after the other, on 2026-12-18 from 12:35 to 12:38. The raw score files and misses are in the research folder's `cgbench/ty-modules/leftovers2/`, outside the repo, with the script that made them (`run.sh`). <!-- doc-review-ignore: missing_path -->
 
+**The review's fixes.** Review 01MA5GVFYH1W62R1RK629A5K91 of `feat/python-ty-modules` at 9bcf00a found that a metaclass with no `__call__` may still change what calling the class does, and raised four smaller wrong-edge notes. All five are fixed:
+
+- **The metaclass rule, as built.** A metaclass now counts as one that may answer the call (`Metaclass::Own`, which drops the `__init__` edge and the exact class) when it, or one of its bases in the repo, does any of these (`changes_its_classes` in `rust/tools/src/python_init.rs`):
+  - defines `__call__`;
+  - has a `__new__` that writes to its namespace argument: a subscript store, a method of the namespace other than a read or a delete, passing it to any call but `super().__new__` or `type.__new__`, or binding it to another name. Deleting keys (`del ns[k]`, `.pop`, `.popitem`, `.clear`) and reading them keep the metaclass plain;
+  - has a `__new__` that returns anything but the result of `super().__new__(mcs, ...)` or `type.__new__(mcs, ...)`, directly or through one local bound once to that call, or that changes that result after (`x.a = v`, `del x.a`, `setattr` or `delattr` on it);
+  - has an `__init__` that changes the class it is given in the same ways;
+  - binds `__new__` or `__init__` by anything but one def.
+
+  Tests: `a_metaclass_that_changes_the_class_it_makes_drops_the_init` and `a_metaclass_that_only_reads_or_deletes_its_namespace_keeps_the_init` in python_init.rs, and `a_construction_whose_metaclass_changes_the_class_it_makes_gives_no_class` in python_infer.rs. They hold the review's two probes, an `__init__` put in the namespace and another class returned.
+- **A written `__class__`.** An assignment or `del` of any `obj.__class__`, or `setattr(obj, "__class__", ...)`, anywhere in the repo now makes every construction give no class (python_infer.rs, `constructed`). The attribute case already refused on the same write. Test: `a_local_whose_class_is_written_gives_no_class`.
+- **Marks the fixture module cannot read** (`rust/tools/src/pytest_fixtures.rs`). A mark whose head name is bound by a star import of a repo module, a `for` or `with ... as` target, a walrus or a tuple target at the module's top, or by the class body that holds the decorated test, now leaves the parameter's value unknown. A one-class `parametrize` callee that the class body binds gives no class. `@patch(...)` and `@patch.object(...)` given no `new` fill the test's last parameters with mocks, so those parameters are unknown too. Tests: `a_mark_the_module_cannot_read_exactly_leaves_the_parameter_untyped`, whose old case asserting `@mock.patch('os.getcwd')` kept the fixture's class now asserts the opposite, and `a_parametrize_callee_a_class_body_binds_gives_no_class`.
+- **The tool choice after a repo config changes.** The choice cache's key also holds the path and modification time of the repo top's `pyrefly.toml`, `ty.toml`, `uv.lock`, `ruff.toml`, `.ruff.toml` and `pyproject.toml`, so adding one makes the choice again in a long-running process. Test: `a_config_file_added_at_the_repo_top_makes_the_choice_again`. `a_copy_code_graph_installs_in_the_process_makes_the_choice_again` asserted that adding `uv.lock` kept the cached choice; it now asserts the choice is made again.
+
+**Results after the fixes.** Every module on, with Step 11's fixture changes, against the combined scoring before them (`ty-modules/combined/`):
+
+| Tool | Recall | Must precision | Contradicted |
+|---|---|---|---|
+| Pyrefly, combined before | 83.67% (34,201 of 40,877) | 98.09% (40,926 of 41,721) | 795 |
+| Pyrefly, after the fixes | 83.50% (34,133) | 98.07% (40,340 of 41,135) | 795 |
+| ty, combined before | 83.46% (34,114) | 98.06% (40,772 of 41,578) | 806 |
+| ty, after the fixes | 83.29% (34,046) | 98.03% (40,186 of 40,992) | 806 |
+
+No repo has a contradicted edge more or fewer. Both tools lose the same 68 runtime calls in two repos:
+
+- **marshmallow, 66 calls** (413 right must edges on each tool). Its `SchemaMeta.__new__` passes the namespace to `_get_fields(attrs)` and sets `klass.opts` and `klass._declared_fields` on the class it made, and its `__init__` sets `cls._hooks`. Each is a form the rule refuses, so marshmallow's schemas give no `__init__` edge and no exact class. This is the gain of Step 12's first scoring, given back.
+- **sanic, 2 calls** (173 right must edges on each tool). `TouchUpMeta.__new__` writes `attrs["__touched__"] = False`, a subscript store to the namespace.
+
+**What was not verified.** The rule does not read `__prepare__`, which can fill the namespace before the body runs (sanic's `SanicMeta.__prepare__` sets `__slots__`), nor a `@patch` on a class, which fills a parameter of each test method. Neither is covered by a test. Recall lost to the fixture and tool-choice fixes was not split from the metaclass rule's, beyond the per-repo counts above. Index time and peak memory were not compared. The raw score files are in the research folder's `cgbench/ty-modules/review3/`, outside the repo, with the script that made them (`run.sh`). <!-- doc-review-ignore: missing_path -->
+
 ## The workspace today
 
 The Cargo workspace in `rust/` holds these crates. `bun run build:native` builds the addon and the binary, and `bun run test:rust` runs the crates' own tests.

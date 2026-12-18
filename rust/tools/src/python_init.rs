@@ -8,10 +8,11 @@
 //!   may give the class another `__init__`, or another class in its place.
 //! - **Metaclass or `__new__`** (edge case 2). Any class of the order has a metaclass that may
 //!   change what calling the class does: one that, or a base of which in the repo, defines
-//!   `__call__`, or one outside the repo not known to leave the call to `type` (`type`,
+//!   `__call__`, or a `__new__` or `__init__` that may change the class it makes
+//!   (`changes_its_classes`), or one outside the repo not known to leave the call to `type` (`type`,
 //!   `abc.ABCMeta` and typing's are known; the enum metaclass's `__call__` looks a member up, so a
 //!   library enum is not); or a class of the repo there
-//!   defines `__new__`. A metaclass with no `__call__` keeps the edge. The inferring modules
+//!   defines `__new__`. Any other metaclass keeps the edge. The inferring modules
 //!   (python_infer.rs) read the same rule through [`Constructions::metaclass_may_answer`].
 //! - **Rebound** (edge case 5). The `__init__` of a class up to that one is bound again after its
 //!   body: by an assignment, a `for` or a `with` target, `setattr` or `delattr` under any receiver

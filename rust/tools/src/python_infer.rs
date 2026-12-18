@@ -15,8 +15,9 @@
 //!   `__dict__`, `__slots__`, `__setattr__`, and a class attribute, property or descriptor named `x`.
 //! - **Construction.** `C(...)` is an instance of C itself, unless a class of its order defines
 //!   `__new__`, or has a metaclass that may change what calling it does (python_init.rs's rule: one
-//!   with a `__call__` of its own or in a base of the repo, or a library one not known plain),
-//!   which may give another object.
+//!   with a `__call__` of its own or in a base of the repo, or a `__new__` or `__init__` that may
+//!   change the class it makes, or a library one not known plain), which may give another object,
+//!   or the repo writes any `obj.__class__`, which may change it after.
 //! - **Exact or not.** A construction gives the class itself; `self` and a parameter annotated C
 //!   may be an instance of a class below C. A method is followed on a class that may be below only
 //!   when no class of the repo below it binds the method again.
