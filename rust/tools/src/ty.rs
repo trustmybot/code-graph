@@ -1970,7 +1970,16 @@ fn run_in(
         None
     };
     if modules.values {
-        answer_values(input, &types, second.as_ref(), &mut answers, Infer::OFF);
+        answer_values(
+            input,
+            &types,
+            second.as_ref(),
+            &mut answers,
+            Infer {
+                returns: modules.returns,
+                attributes: modules.attributes,
+            },
+        );
     }
     if modules.asserts
         && let Some(overlay) = crate::python_own::assert_overlay(&input.files)

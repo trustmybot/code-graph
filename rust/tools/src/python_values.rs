@@ -744,10 +744,7 @@ impl<'a> Values<'a> {
                     Some(at) => at >= positional.len(),
                     None => !listed.contains(&name),
                 };
-                if past
-                    && !named_here.contains(&name)
-                    && is_literal(default)
-                {
+                if past && !named_here.contains(&name) && is_literal(default) {
                     plain.push(name.to_string());
                 }
             }
@@ -1183,6 +1180,9 @@ impl<'a> Values<'a> {
             return self.member(class, name, steps);
         }
         if let Some(class) = self.class_of(file, object) {
+            return self.member(class, name, steps);
+        }
+        if let Some(class) = self.inferred_receiver(file, object, name, steps) {
             return self.member(class, name, steps);
         }
         if let Some(module) = self.module_of(file, object) {

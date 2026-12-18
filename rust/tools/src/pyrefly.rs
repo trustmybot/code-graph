@@ -1435,7 +1435,10 @@ impl OpenedTool for OpenedPyrefly {
                 &checked.report,
                 second.as_ref(),
                 &mut answers,
-                crate::python_values::Infer::OFF,
+                crate::python_values::Infer {
+                    returns: modules.returns,
+                    attributes: modules.attributes,
+                },
             );
         }
         if modules.rebound

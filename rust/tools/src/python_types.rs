@@ -320,7 +320,9 @@ pub enum PythonTool {
 /// answers as they are.
 ///
 /// Every tool's: the pytest fixtures (pytest_fixtures.rs), the values a name holds
-/// (python_values.rs) and the constructions (python_init.rs). Pyrefly's own: a class its module
+/// (python_values.rs), the constructions (python_init.rs), and the classes inferred where the tool
+/// gives none: a call's return (`returns`) and an attribute of an instance (`attributes`), both
+/// asked by the values module (python_infer.rs). Pyrefly's own: a class its module
 /// binds again (`rebound`) and a name imported under an alias (`aliases`). ty's own: code after
 /// `assert obj.flag` (`asserts`), the value an unannotated `@contextmanager` yields
 /// (`contextmanager`) and a submodule reached as an attribute (`submodules`); see python_own.rs.
@@ -329,6 +331,8 @@ pub struct PythonModules {
     pub fixtures: bool,
     pub values: bool,
     pub construction: bool,
+    pub returns: bool,
+    pub attributes: bool,
     pub rebound: bool,
     pub aliases: bool,
     pub asserts: bool,
@@ -337,10 +341,12 @@ pub struct PythonModules {
 }
 
 /// Each module's name, and the tool it is built for; None for every tool's.
-const MODULE_NAMES: [(&str, Option<PythonTool>); 8] = [
+const MODULE_NAMES: [(&str, Option<PythonTool>); 10] = [
     ("fixtures", None),
     ("values", None),
     ("construction", None),
+    ("returns", None),
+    ("attributes", None),
     ("rebound", Some(PythonTool::Pyrefly)),
     ("aliases", Some(PythonTool::Pyrefly)),
     ("asserts", Some(PythonTool::Ty)),
@@ -353,6 +359,8 @@ impl PythonModules {
         fixtures: false,
         values: false,
         construction: false,
+        returns: false,
+        attributes: false,
         rebound: false,
         aliases: false,
         asserts: false,
@@ -365,6 +373,8 @@ impl PythonModules {
             "fixtures" => &mut self.fixtures,
             "values" => &mut self.values,
             "construction" => &mut self.construction,
+            "returns" => &mut self.returns,
+            "attributes" => &mut self.attributes,
             "rebound" => &mut self.rebound,
             "aliases" => &mut self.aliases,
             "asserts" => &mut self.asserts,
@@ -441,11 +451,21 @@ mod tests {
 
     #[test]
     fn unset_or_blank_turns_on_each_tools_own_default_set() {
-        let pyrefly = on(&["fixtures", "values", "construction", "rebound", "aliases"]);
+        let pyrefly = on(&[
+            "fixtures",
+            "values",
+            "construction",
+            "returns",
+            "attributes",
+            "rebound",
+            "aliases",
+        ]);
         let ty = on(&[
             "fixtures",
             "values",
             "construction",
+            "returns",
+            "attributes",
             "asserts",
             "contextmanager",
             "submodules",
@@ -471,7 +491,13 @@ mod tests {
     #[test]
     fn each_name_turns_exactly_its_module_on() {
         for tool in [Pyrefly, Ty] {
-            for name in ["fixtures", "values", "construction"] {
+            for name in [
+                "fixtures",
+                "values",
+                "construction",
+                "returns",
+                "attributes",
+            ] {
                 assert_eq!(PythonModules::named(Some(name), tool), Ok(on(&[name])));
             }
         }
@@ -487,7 +513,7 @@ mod tests {
         );
         assert_eq!(
             PythonModules::named(
-                Some("construction,values,fixtures,rebound,aliases"),
+                Some("construction,values,fixtures,returns,attributes,rebound,aliases"),
                 Pyrefly
             ),
             Ok(PythonModules::all_of(Pyrefly))
@@ -499,7 +525,9 @@ mod tests {
         let err = PythonModules::named(Some("fixtures,decorators"), Pyrefly).unwrap_err();
         assert!(err.contains("got 'decorators'"), "{err}");
         assert!(
-            err.contains("fixtures, values, construction, rebound, aliases, or none"),
+            err.contains(
+                "fixtures, values, construction, returns, attributes, rebound, aliases, or none"
+            ),
             "{err}"
         );
         assert!(PythonModules::named(Some("fixtures,"), Ty).is_err());
