@@ -406,9 +406,11 @@ flowchart LR
 
 - **Python has two candidate tools, Pyrefly and ty; every other language has one.** The same find order then runs on the tool chosen, by this rule ([python_types.rs](../rust/tools/src/python_types.rs), `choose_python_tool`):
   1. **A setting names it.** `CODE_GRAPH_PYTHON_TOOL` (`ty`, else Pyrefly), else the one of `pyrefly` and `ty` whose path tools.json names.
-  2. **Exactly one of the user's own `pyrefly` and `ty` is found**, on PATH at or above the lowest version code-graph supports. It is used and nothing is installed. A copy below the lowest version counts as not found.
+  2. **Exactly one of the user's own `pyrefly` and `ty` is found**, on PATH or where their installers put them (`~/.local/bin` for uv tool and pipx, `~/.cargo/bin`), at or above the lowest version code-graph supports. It is used and nothing is installed. A copy below the lowest version counts as not found.
   3. **Both are found.** The one the repo's top configures is used: `pyrefly.toml` or `[tool.pyrefly]` in `pyproject.toml` means Pyrefly; `ty.toml` or `[tool.ty]` means ty. A repo that configures neither or both gets rule 4's choice.
   4. **Neither is found.** code-graph's pinned ty when the user works in uv's or ruff's toolchain, else its pinned Pyrefly. That toolchain shows as `uv` or `ruff` on PATH or where its installer puts it (`~/.local/bin`, `~/.cargo/bin`), or as the repo's `uv.lock`, `ruff.toml` or `.ruff.toml`, or `[tool.uv]` or `[tool.ruff]` in its `pyproject.toml`.
+  - **Every path reads the same repo.** The build, `code-graph tools`, `code-graph tools install`, the missing tools' offers and `languageTool` choose for the repo the build reads; with none given, as in a bare `code-graph tools` run, for the repo found from the working folder. Its top is the nearest folder at or above holding `.git`, else the nearest holding `pyproject.toml`, `pyrefly.toml` or `ty.toml`, so a run from a subfolder reads the top's config files. An install installs the tool its offer names.
+  - **One choice per process.** The choice is made once for each repo and set of places, so the version commands and the uv and ruff search run once, however often Python's tool is asked for.
   - **The layer's note names the tool that ran and why**, an informational part such as `python: ty: the user's own, and the repo configures ty (ty.toml)`.
   - **Example 1, a setting.** `CODE_GRAPH_PYTHON_TOOL=ty`: ty, whatever is installed (`ty: CODE_GRAPH_PYTHON_TOOL=ty names it`).
   - **Example 2, only one.** A machine has Homebrew's `pyrefly` and no `ty`: `Pyrefly: the user's own; no ty found`. Even with `uv` on PATH, nothing is installed.
@@ -1011,7 +1013,7 @@ The cases of [Where a language's tool comes from](#where-a-languages-tool-comes-
 | Language | Tool | The user's copy | code-graph installs |
 |---|---|---|---|
 | TypeScript, JavaScript | The TypeScript compiler | Not looked for | The pinned compiler |
-| Python | Pyrefly or ty, as [the rule](#where-a-languages-tool-comes-from) chooses | `pyrefly` or `ty` on PATH; a Python environment is needed | Only when neither is found: the pinned ty 1.5.0 with uv or ruff, else the pinned Pyrefly 1.5.3, each a PyPI wheel checked by its sha256 |
+| Python | Pyrefly or ty, as [the rule](#where-a-languages-tool-comes-from) chooses | `pyrefly` or `ty` on PATH, in `~/.local/bin` or in `~/.cargo/bin`; a Python environment is needed | Only when neither is found: the pinned ty 1.5.0 with uv or ruff, else the pinned Pyrefly 1.5.3, each a PyPI wheel checked by its sha256 |
 | Go | go/types | The `go` command, needed | Nothing: code-graph builds its small helper from source it carries, with the user's `go` |
 | Java | javac | A JDK, needed | Nothing: code-graph carries a small adapter |
 | Rust | rust-analyzer | From rustup or on PATH; the Rust toolchain is needed | The pinned rust-analyzer |
