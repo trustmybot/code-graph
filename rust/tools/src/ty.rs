@@ -29,9 +29,12 @@
 //! The modules of python_types.rs then run on ty's answers, as on Pyrefly's, through [`TyTypes`]:
 //! the fixture module, value following and the constructions. A type is asked lazily, at the
 //! expression a module asks of, and identified by where ty's definitions lead ([`TyTypes`]). The
-//! fixture module's second run asks the same server again, after `didOpen`/`didChange` give it the
-//! overlaid texts; asking the commit's state again gives it the commit's texts back. A question ty
-//! does not answer so is unknown, and gives no edge.
+//! fixture module's second run asks one more `ty server` on the same scratch copy, given the
+//! overlaid texts by `didOpen`. Giving them to the one server by `didChange` and the commit's texts
+//! back after each question was tried: value following asks the commit and the overlay in turn, so
+//! on flask that sent 90,735 `didChange`s and took 12.9 s, against 1.8 s with the second server and
+//! the same answers (docs/RUST_MIGRATION.md, "Step 6"). A question ty does not answer so is unknown,
+//! and gives no edge.
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -947,7 +950,10 @@ impl LibraryFile {
 /// The running `ty server` that every state of the repo's files asks, and which state's text it
 /// holds for each file. Dropping it shuts the server down.
 struct Server {
-    lsp: Option<LanguageServer>,
+    /// The server of each state that was asked, by state: state 0 is the commit.
+    lsps: Vec<Option<LanguageServer>>,
+    /// Starts one more server on the scratch copy, for a state other than the commit.
+    start: Option<Starter>,
     /// The scratch copy's folder, ending in `/`.
     root: String,
     uris: Vec<String>,
@@ -955,27 +961,34 @@ struct Server {
     originals: Rc<Vec<String>>,
     /// Each state's texts that differ from the commit's, by file: state 0 is the commit.
     states: Vec<HashMap<usize, String>>,
-    /// The files the server was given a text for: their version and the state of that text.
-    shown: HashMap<usize, (u64, usize)>,
     /// Each library file read, None for one that cannot be read.
     library_files: HashMap<String, Option<LibraryFile>>,
     parser: Parser,
 }
 
+type Starter = Box<dyn Fn() -> Result<LanguageServer, String>>;
+
 impl Drop for Server {
     fn drop(&mut self) {
-        if let Some(lsp) = self.lsp.take() {
+        for lsp in self.lsps.drain(..).flatten() {
             lsp.close();
         }
     }
 }
 
 impl Server {
-    fn new(lsp: LanguageServer, root: String, rels: &[String], originals: Vec<String>) -> Server {
+    fn new(
+        lsp: LanguageServer,
+        start: Starter,
+        root: String,
+        rels: &[String],
+        originals: Vec<String>,
+    ) -> Server {
         let mut parser = Parser::new();
         let _ = parser.set_language(&tree_sitter_python::LANGUAGE.into());
         Server {
-            lsp: Some(lsp),
+            lsps: vec![Some(lsp)],
+            start: Some(start),
             uris: rels
                 .iter()
                 .map(|r| file_uri(&format!("{root}{r}")))
@@ -983,59 +996,38 @@ impl Server {
             root,
             originals: Rc::new(originals),
             states: vec![HashMap::new()],
-            shown: HashMap::new(),
             library_files: HashMap::new(),
             parser,
         }
     }
 
-    fn lsp(&mut self) -> Result<&mut LanguageServer, String> {
-        self.lsp
+    /// The server of a state: for a state other than the commit, one more `ty server` on the same
+    /// scratch copy, started at its first question and given the state's texts by `didOpen`, so
+    /// the commit's server never changes.
+    fn lsp(&mut self, state: usize) -> Result<&mut LanguageServer, String> {
+        if self.lsps.len() <= state {
+            self.lsps.resize_with(state + 1, || None);
+        }
+        if self.lsps[state].is_none() {
+            let start = self
+                .start
+                .as_ref()
+                .ok_or_else(|| "ty server: closed".to_string())?;
+            let mut lsp = start()?;
+            let mut files: Vec<(&usize, &String)> = self.states[state].iter().collect();
+            files.sort_unstable();
+            for (f, text) in files {
+                let message = json!({"textDocument": {"uri": self.uris[*f], "languageId": "python", "version": 1, "text": text}});
+                if let Err(e) = lsp.notify("textDocument/didOpen", message) {
+                    lsp.close();
+                    return Err(e);
+                }
+            }
+            self.lsps[state] = Some(lsp);
+        }
+        self.lsps[state]
             .as_mut()
             .ok_or_else(|| "ty server: closed".to_string())
-    }
-
-    /// Gives the server the text of each file in a state, `didOpen` for a file it reads from disk
-    /// and `didChange` for one it was given, and the commit's text back for each file the state does
-    /// not change.
-    fn show(&mut self, state: usize) -> Result<(), String> {
-        let mut files: Vec<usize> = self.states[state]
-            .keys()
-            .chain(self.shown.keys())
-            .copied()
-            .collect();
-        files.sort_unstable();
-        files.dedup();
-        for f in files {
-            let wanted = if self.states[state].contains_key(&f) {
-                state
-            } else {
-                0
-            };
-            let now = self.shown.get(&f).map_or(0, |s| s.1);
-            if now == wanted {
-                continue;
-            }
-            let text = match wanted {
-                0 => self.originals[f].clone(),
-                s => self.states[s][&f].clone(),
-            };
-            let uri = self.uris[f].clone();
-            let version = match self.shown.get(&f).map(|s| s.0) {
-                None => {
-                    let message = json!({"textDocument": {"uri": uri, "languageId": "python", "version": 1, "text": text}});
-                    self.lsp()?.notify("textDocument/didOpen", message)?;
-                    1
-                }
-                Some(v) => {
-                    let message = json!({"textDocument": {"uri": uri, "version": v + 1}, "contentChanges": [{"text": text}]});
-                    self.lsp()?.notify("textDocument/didChange", message)?;
-                    v + 1
-                }
-            };
-            self.shown.insert(f, (version, wanted));
-        }
-        Ok(())
     }
 
     /// Sends the requests with the files in a state; a request ty answers with an error is no
@@ -1044,9 +1036,8 @@ impl Server {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
-        self.show(state)?;
         Ok(self
-            .lsp()?
+            .lsp(state)?
             .request_all(requests, MAX_IN_FLIGHT)?
             .into_iter()
             .map(|r| r.unwrap_or(Value::Null))
@@ -1935,11 +1926,22 @@ fn run_in(
     let root = folder.to_string_lossy().into_owned();
     let uri = file_uri(&root);
     let settings = settings_of(environment);
-    let mut lsp = LanguageServer::start(TY, program, &["server".to_string()], &folder)?;
-    lsp.answer_configuration(settings.clone());
-    let started = start_session(&mut lsp, &uri, &root, settings, rels.first());
-    let server = Server::new(lsp, format!("{root}/"), &rels, texts);
-    started?;
+    let start = {
+        let (program, folder, root, uri) = (program.to_string(), folder.clone(), root.clone(), uri);
+        let first = rels.first().cloned();
+        move || {
+            let mut lsp = LanguageServer::start(TY, &program, &["server".to_string()], &folder)?;
+            lsp.answer_configuration(settings.clone());
+            match start_session(&mut lsp, &uri, &root, settings.clone(), first.as_ref()) {
+                Ok(()) => Ok(lsp),
+                Err(e) => {
+                    lsp.close();
+                    Err(e)
+                }
+            }
+        }
+    };
+    let server = Server::new(start()?, Box::new(start), format!("{root}/"), &rels, texts);
     let types = TyTypes::open(server, rels)?;
     let constructions = Constructions::read(&input.files, &types);
     let mut answers = types.answer_in(&input.nodes, &input.calls, &constructions)?;
@@ -1948,9 +1950,6 @@ fn run_in(
     let again: RunAgain = &again;
     let second = answer_fixtures(input, &types, &constructions, again, &mut answers);
     answer_values(input, &types, second.as_ref(), &mut answers);
-    // The commit's texts back in the server, as they were before the second run.
-    drop(second);
-    types.server.borrow_mut().show(0)?;
     Ok(answers)
 }
 
@@ -2386,7 +2385,8 @@ class Own:
         let mut parser = Parser::new();
         let _ = parser.set_language(&tree_sitter_python::LANGUAGE.into());
         let server = Server {
-            lsp: None,
+            lsps: vec![None],
+            start: None,
             root: "/nowhere/".to_string(),
             uris: rels
                 .iter()
@@ -2394,7 +2394,6 @@ class Own:
                 .collect(),
             originals: Rc::new(texts.clone()),
             states: vec![HashMap::new()],
-            shown: HashMap::new(),
             library_files: HashMap::new(),
             parser,
         };
