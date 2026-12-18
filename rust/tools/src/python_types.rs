@@ -7,8 +7,11 @@
 //! A tool that cannot answer a question answers None, or an empty list: the module then gives no
 //! edge, never a guess.
 use std::borrow::Cow;
+use std::path::Path;
 
 use crate::contract::{LanguageTool, ToolAnswer, ToolCall, ToolNode};
+use crate::copy::{TOOL_PATHS_FILE, program_name, tool_paths, user_copy};
+use crate::kit::{CopyPlaces, PATH_DELIMITER, PROGRAM_NAME, cwd, join, machine_places, on_path};
 use crate::python_init::Constructions;
 
 /// A class the tool knows, by an id of its own: the same class has the same id within one run.
@@ -91,10 +94,11 @@ pub trait PythonTypes {
 /// answers.
 pub type RunAgain<'a> = &'a dyn Fn(&[(String, String)]) -> Result<Box<dyn PythonTypes>, String>;
 
-/// The environment variable that chooses Python's tool: `ty` for ty; Pyrefly when unset.
+/// The environment variable that names Python's tool: `ty` for ty, any other value for Pyrefly;
+/// unset, the find order below chooses.
 pub const PYTHON_TOOL_ENV: &str = "CODE_GRAPH_PYTHON_TOOL";
 
-/// The tool a value of [`PYTHON_TOOL_ENV`] chooses: ty for `ty`, else Pyrefly, the default.
+/// The tool a value of [`PYTHON_TOOL_ENV`] names: ty for `ty`, else Pyrefly.
 pub fn python_tool_named(chosen: Option<&str>) -> &'static dyn LanguageTool {
     match chosen.map(str::trim) {
         Some(name) if name.eq_ignore_ascii_case(crate::ty::TY) => &*crate::ty::TY_TOOL,
@@ -102,9 +106,199 @@ pub fn python_tool_named(chosen: Option<&str>) -> &'static dyn LanguageTool {
     }
 }
 
-/// Python's tool, as [`PYTHON_TOOL_ENV`] chooses it now.
+/// Python's tool and why it was chosen, for the layer's note: such as "ty: the user's own, and the
+/// repo configures ty (ty.toml)".
+pub struct PythonChoice {
+    pub tool: &'static dyn LanguageTool,
+    pub why: String,
+}
+
+/// The settings files and `pyproject.toml` tables that say a repo uses a program.
+struct RepoSigns {
+    files: &'static [&'static str],
+    table: &'static str,
+}
+
+const PYREFLY_CONFIG: RepoSigns = RepoSigns {
+    files: &["pyrefly.toml"],
+    table: "tool.pyrefly",
+};
+const TY_CONFIG: RepoSigns = RepoSigns {
+    files: &["ty.toml"],
+    table: "tool.ty",
+};
+const UV_SIGNS: RepoSigns = RepoSigns {
+    files: &["uv.lock"],
+    table: "tool.uv",
+};
+const RUFF_SIGNS: RepoSigns = RepoSigns {
+    files: &["ruff.toml", ".ruff.toml"],
+    table: "tool.ruff",
+};
+
+/// Whether a TOML text has the table `name` or one below it, such as `[tool.ruff.lint]`.
+fn has_table(text: &str, name: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim();
+        let Some(header) = line.strip_prefix('[') else {
+            return false;
+        };
+        let header = header.trim_start_matches('[');
+        let Some(end) = header.find(']') else {
+            return false;
+        };
+        let header: String = header[..end].chars().filter(|c| !c.is_whitespace()).collect();
+        header == name || header.starts_with(&format!("{name}."))
+    })
+}
+
+/// The first of the signs found at the repo's top, as it is written: a file's name, or a table of
+/// `pyproject.toml`.
+fn repo_sign(repo: &Path, signs: &RepoSigns) -> Option<String> {
+    if let Some(file) = signs.files.iter().find(|file| repo.join(file).is_file()) {
+        return Some(file.to_string());
+    }
+    let pyproject = std::fs::read_to_string(repo.join("pyproject.toml")).ok()?;
+    has_table(&pyproject, signs.table).then(|| format!("[{}] in pyproject.toml", signs.table))
+}
+
+/// The sign that the user works in uv's or ruff's toolchain, as the note words it: `uv` or `ruff`
+/// on PATH or where its installer puts it (`~/.local/bin`, `~/.cargo/bin`), or the repo's
+/// `uv.lock`, `ruff.toml`, `.ruff.toml`, or `[tool.uv]` or `[tool.ruff]` in its `pyproject.toml`.
+fn astral_sign(places: &CopyPlaces, repo: Option<&Path>) -> Option<String> {
+    let mut folders: Vec<String> = places
+        .search_path
+        .split(PATH_DELIMITER)
+        .map(str::to_string)
+        .collect();
+    if let Some(home) = &places.home {
+        folders.push(join(&[home, ".local", "bin"]));
+        folders.push(join(&[home, ".cargo", "bin"]));
+    }
+    for program in ["uv", "ruff"] {
+        if let Some(found) = on_path(program, &folders) {
+            return Some(format!("{program} is found at {found}"));
+        }
+    }
+    let repo = repo?;
+    for (program, signs) in [("uv", &UV_SIGNS), ("ruff", &RUFF_SIGNS)] {
+        if let Some(sign) = repo_sign(repo, signs) {
+            return Some(format!("the repo uses {program} ({sign})"));
+        }
+    }
+    None
+}
+
+fn pyrefly() -> &'static dyn LanguageTool {
+    &*crate::pyrefly::PYREFLY_TOOL
+}
+
+fn ty() -> &'static dyn LanguageTool {
+    &*crate::ty::TY_TOOL
+}
+
+/// Python's tool, in the find order of docs/CODE_GRAPH.md, "Where a language's tool comes from":
+/// 1. a setting names it: [`PYTHON_TOOL_ENV`], else the one tool whose path tools.json names;
+/// 2. exactly one of the user's own `pyrefly` and `ty` is found, at a version code-graph supports:
+///    that one, and nothing is installed;
+/// 3. both are: the one the repo's top configures (`pyrefly.toml` or `[tool.pyrefly]`, `ty.toml` or
+///    `[tool.ty]`); configuring neither or both, rule 4's choice;
+/// 4. neither is: ty when the user works with uv or ruff ([`astral_sign`]), else Pyrefly; the
+///    find order then finds code-graph's copy, or names the install.
+///
+/// `repo` is the repo's top; None reads no repo file. Choosing runs only the version commands.
+pub fn choose_python_tool(
+    setting: Option<&str>,
+    places: &CopyPlaces,
+    repo: Option<&Path>,
+) -> PythonChoice {
+    if let Some(named) = setting.map(str::trim).filter(|n| !n.is_empty()) {
+        let tool = python_tool_named(Some(named));
+        return PythonChoice {
+            tool,
+            why: format!("{}: {PYTHON_TOOL_ENV}={named} names it", tool.name()),
+        };
+    }
+    let paths = tool_paths(&places.state_dir);
+    let set_pyrefly = paths.contains_key(crate::pyrefly::PYREFLY);
+    let set_ty = paths.contains_key(crate::ty::TY);
+    let settings_file = join(&[&places.state_dir, TOOL_PATHS_FILE]);
+    if set_pyrefly != set_ty {
+        let tool = if set_pyrefly { pyrefly() } else { ty() };
+        return PythonChoice {
+            tool,
+            why: format!("{}: {settings_file} names its path", tool.name()),
+        };
+    }
+    let whose = if set_pyrefly {
+        format!("the one {settings_file} names")
+    } else {
+        "the user's own".to_string()
+    };
+    let has_pyrefly = set_pyrefly || user_copy(pyrefly().copy(), places).is_some();
+    let has_ty = set_ty || user_copy(ty().copy(), places).is_some();
+    let program = program_name(places);
+    let install_choice = |found: &str| match astral_sign(places, repo) {
+        Some(sign) => (ty(), sign),
+        None => (pyrefly(), format!("no {found} found")),
+    };
+    match (has_pyrefly, has_ty) {
+        (true, false) => PythonChoice {
+            tool: pyrefly(),
+            why: format!("Pyrefly: {whose}; no ty found"),
+        },
+        (false, true) => PythonChoice {
+            tool: ty(),
+            why: format!("ty: {whose}; no Pyrefly found"),
+        },
+        (true, true) => {
+            let configured = |signs: &RepoSigns| repo.and_then(|repo| repo_sign(repo, signs));
+            match (configured(&PYREFLY_CONFIG), configured(&TY_CONFIG)) {
+                (Some(sign), None) => PythonChoice {
+                    tool: pyrefly(),
+                    why: format!("Pyrefly: {whose}, and the repo configures Pyrefly ({sign})"),
+                },
+                (None, Some(sign)) => PythonChoice {
+                    tool: ty(),
+                    why: format!("ty: {whose}, and the repo configures ty ({sign})"),
+                },
+                (pyrefly_sign, _) => {
+                    let configures = if pyrefly_sign.is_some() {
+                        "both"
+                    } else {
+                        "neither"
+                    };
+                    let (tool, why) = install_choice("uv or ruff");
+                    PythonChoice {
+                        tool,
+                        why: format!(
+                            "{}: {whose}, as is the other; the repo configures {configures}, and {why}",
+                            tool.name()
+                        ),
+                    }
+                }
+            }
+        }
+        (false, false) => {
+            let (tool, why) = install_choice("Pyrefly, ty, uv or ruff");
+            PythonChoice {
+                tool,
+                why: format!("{}: {program}'s copy; {why}", tool.name()),
+            }
+        }
+    }
+}
+
+/// Python's tool for a repo, as [`PYTHON_TOOL_ENV`] and the machine's places choose it now.
+pub fn python_tool_in(places: &CopyPlaces, repo: Option<&Path>) -> PythonChoice {
+    choose_python_tool(std::env::var(PYTHON_TOOL_ENV).ok().as_deref(), places, repo)
+}
+
+/// Python's tool, as it is chosen now for the machine's places and the working folder's repo.
 pub fn python_tool() -> &'static dyn LanguageTool {
-    python_tool_named(std::env::var(PYTHON_TOOL_ENV).ok().as_deref())
+    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let places = machine_places(&env, PROGRAM_NAME);
+    python_tool_in(&places, Some(Path::new(&cwd()))).tool
 }
 
 /// The environment variable that chooses Python's modules: a comma list of module names, or
@@ -317,5 +511,288 @@ mod tests {
         );
         let err = PythonModules::named(Some("fixtures,rebound"), Ty).unwrap_err();
         assert!(err.contains("not of Ty"), "{err}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod choice_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    /// A machine of its own: an empty PATH folder, a state folder, a home and a repo.
+    struct Machine {
+        root: PathBuf,
+    }
+
+    impl Machine {
+        fn new() -> Machine {
+            let root = std::env::temp_dir().join(format!(
+                "code-graph-python-choice-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::SeqCst)
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            for folder in ["bin", "state", "home", "repo"] {
+                std::fs::create_dir_all(root.join(folder)).unwrap();
+            }
+            Machine { root }
+        }
+
+        fn at(&self, folder: &str) -> PathBuf {
+            self.root.join(folder)
+        }
+
+        fn places(&self) -> CopyPlaces {
+            CopyPlaces {
+                search_path: self.at("bin").to_string_lossy().into_owned(),
+                state_dir: self.at("state").to_string_lossy().into_owned(),
+                program: None,
+                home: Some(self.at("home").to_string_lossy().into_owned()),
+            }
+        }
+
+        /// A fake program in a folder of the machine that prints `report` for its version.
+        fn program(&self, folder: &str, program: &str, report: &str) -> String {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = self.at(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join(program);
+            std::fs::write(&file, format!("#!/bin/sh\necho '{report}'\n")).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            file.to_string_lossy().into_owned()
+        }
+
+        fn repo_file(&self, name: &str, text: &str) {
+            std::fs::write(self.at("repo").join(name), text).unwrap();
+        }
+
+        fn choose(&self) -> PythonChoice {
+            choose_python_tool(None, &self.places(), Some(&self.at("repo")))
+        }
+    }
+
+    impl Drop for Machine {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn chosen(choice: &PythonChoice) -> (&str, &str) {
+        (choice.tool.name(), choice.why.as_str())
+    }
+
+    #[test]
+    fn the_variable_names_the_tool_whatever_is_found() {
+        let m = Machine::new();
+        m.program("bin", "pyrefly", "pyrefly 1.5.3");
+        let choice = choose_python_tool(Some(" ty "), &m.places(), Some(&m.at("repo")));
+        assert_eq!(
+            chosen(&choice),
+            ("ty", "ty: CODE_GRAPH_PYTHON_TOOL=ty names it")
+        );
+        let choice = choose_python_tool(Some("pyrefly"), &m.places(), None);
+        assert_eq!(choice.tool.name(), "Pyrefly");
+    }
+
+    #[test]
+    fn a_path_in_tools_json_names_the_tool() {
+        let m = Machine::new();
+        m.program("bin", "pyrefly", "pyrefly 1.5.3");
+        let ty = m.program("elsewhere", "ty", "ty 1.5.0");
+        std::fs::write(
+            m.at("state").join(TOOL_PATHS_FILE),
+            format!(r#"{{"paths":{{"ty":"{ty}"}}}}"#),
+        )
+        .unwrap();
+        let choice = m.choose();
+        assert_eq!(choice.tool.name(), "ty");
+        assert!(choice.why.ends_with("tools.json names its path"), "{}", choice.why);
+    }
+
+    #[test]
+    fn only_the_users_pyrefly_is_used_and_nothing_installed() {
+        let m = Machine::new();
+        m.program("bin", "pyrefly", "pyrefly 1.5.3");
+        m.program("bin", "uv", "uv 0.9.0");
+        assert_eq!(
+            chosen(&m.choose()),
+            ("Pyrefly", "Pyrefly: the user's own; no ty found")
+        );
+    }
+
+    #[test]
+    fn only_the_users_ty_is_used_and_nothing_installed() {
+        let m = Machine::new();
+        m.program("bin", "ty", "ty 1.5.0 (0942e1bcb 2026-12-17)");
+        assert_eq!(
+            chosen(&m.choose()),
+            ("ty", "ty: the user's own; no Pyrefly found")
+        );
+    }
+
+    fn both() -> Machine {
+        let m = Machine::new();
+        m.program("bin", "pyrefly", "pyrefly 1.5.3");
+        m.program("bin", "ty", "ty 1.5.0");
+        m
+    }
+
+    #[test]
+    fn with_both_the_repo_configuring_pyrefly_chooses_pyrefly() {
+        let m = both();
+        m.repo_file("pyrefly.toml", "");
+        assert_eq!(
+            chosen(&m.choose()),
+            (
+                "Pyrefly",
+                "Pyrefly: the user's own, and the repo configures Pyrefly (pyrefly.toml)"
+            )
+        );
+        let m = both();
+        m.repo_file("pyproject.toml", "[project]\nname = \"a\"\n\n[tool.pyrefly]\n");
+        assert_eq!(
+            m.choose().why,
+            "Pyrefly: the user's own, and the repo configures Pyrefly ([tool.pyrefly] in pyproject.toml)"
+        );
+    }
+
+    #[test]
+    fn with_both_the_repo_configuring_ty_chooses_ty() {
+        let m = both();
+        m.repo_file("ty.toml", "");
+        assert_eq!(
+            chosen(&m.choose()),
+            ("ty", "ty: the user's own, and the repo configures ty (ty.toml)")
+        );
+        let m = both();
+        m.repo_file("pyproject.toml", "[tool.ty.rules]\nx = \"ignore\"\n");
+        assert_eq!(m.choose().tool.name(), "ty");
+    }
+
+    #[test]
+    fn with_both_and_no_config_the_install_rule_chooses() {
+        let m = both();
+        assert_eq!(
+            chosen(&m.choose()),
+            (
+                "Pyrefly",
+                "Pyrefly: the user's own, as is the other; the repo configures neither, and no uv or ruff found"
+            )
+        );
+        let m = both();
+        m.repo_file("uv.lock", "");
+        assert_eq!(
+            chosen(&m.choose()),
+            (
+                "ty",
+                "ty: the user's own, as is the other; the repo configures neither, and the repo uses uv (uv.lock)"
+            )
+        );
+    }
+
+    #[test]
+    fn with_both_and_both_configured_the_install_rule_chooses() {
+        let m = both();
+        m.repo_file("pyrefly.toml", "");
+        m.repo_file("ty.toml", "");
+        let choice = m.choose();
+        assert_eq!(choice.tool.name(), "Pyrefly");
+        assert!(
+            choice.why.contains("the repo configures both, and no uv or ruff found"),
+            "{}",
+            choice.why
+        );
+        m.program("bin", "ruff", "ruff 0.14.0");
+        assert_eq!(m.choose().tool.name(), "ty");
+    }
+
+    #[test]
+    fn with_neither_uv_on_path_installs_ty() {
+        let m = Machine::new();
+        let uv = m.program("bin", "uv", "uv 0.9.0");
+        assert_eq!(
+            chosen(&m.choose()),
+            ("ty", format!("ty: code-graph's copy; uv is found at {uv}").as_str())
+        );
+    }
+
+    #[test]
+    fn with_neither_ruff_where_its_installer_puts_it_installs_ty() {
+        let m = Machine::new();
+        let ruff = m.program("home/.local/bin", "ruff", "ruff 0.14.0");
+        assert_eq!(
+            chosen(&m.choose()),
+            ("ty", format!("ty: code-graph's copy; ruff is found at {ruff}").as_str())
+        );
+        let m = Machine::new();
+        m.program("home/.cargo/bin", "uv", "uv 0.9.0");
+        assert_eq!(m.choose().tool.name(), "ty");
+    }
+
+    #[test]
+    fn with_neither_each_repo_sign_of_uv_or_ruff_installs_ty() {
+        for (file, text, sign) in [
+            ("uv.lock", "", "the repo uses uv (uv.lock)"),
+            ("ruff.toml", "", "the repo uses ruff (ruff.toml)"),
+            (".ruff.toml", "", "the repo uses ruff (.ruff.toml)"),
+            (
+                "pyproject.toml",
+                "[tool.uv]\ndev-dependencies = []\n",
+                "the repo uses uv ([tool.uv] in pyproject.toml)",
+            ),
+            (
+                "pyproject.toml",
+                "[tool.ruff.lint]\nselect = [\"E\"]\n",
+                "the repo uses ruff ([tool.ruff] in pyproject.toml)",
+            ),
+        ] {
+            let m = Machine::new();
+            m.repo_file(file, text);
+            assert_eq!(
+                chosen(&m.choose()),
+                ("ty", format!("ty: code-graph's copy; {sign}").as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn with_neither_and_nothing_found_installs_pyrefly() {
+        let m = Machine::new();
+        m.repo_file("pyproject.toml", "[project]\nname = \"uv-ruff\"\n# [tool.uv]\n");
+        assert_eq!(
+            chosen(&m.choose()),
+            (
+                "Pyrefly",
+                "Pyrefly: code-graph's copy; no Pyrefly, ty, uv or ruff found"
+            )
+        );
+        // No repo read: the repo's signs count for nothing.
+        let m = Machine::new();
+        m.repo_file("uv.lock", "");
+        let choice = choose_python_tool(None, &m.places(), None);
+        assert_eq!(choice.tool.name(), "Pyrefly");
+    }
+
+    #[test]
+    fn a_user_copy_below_the_lowest_version_counts_as_not_found() {
+        let m = Machine::new();
+        m.program("bin", "pyrefly", "pyrefly 0.44.1");
+        m.program("bin", "ty", "ty 1.5.0");
+        assert_eq!(
+            chosen(&m.choose()),
+            ("ty", "ty: the user's own; no Pyrefly found")
+        );
+        let m = Machine::new();
+        m.program("bin", "ty", "ty 1.4.0");
+        assert_eq!(
+            chosen(&m.choose()),
+            (
+                "Pyrefly",
+                "Pyrefly: code-graph's copy; no Pyrefly, ty, uv or ruff found"
+            )
+        );
     }
 }

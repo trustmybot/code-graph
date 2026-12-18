@@ -28,7 +28,8 @@ use std::sync::LazyLock;
 
 use crate::contract::{
     Answered, BuiltWith, FoundCopy, LanguageTool, MayEdgeGroup, Opened, OpenedTool, ProgramCopy,
-    ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode, ToolSink, UnresolvedReason,
+    ReleaseArchive, ReleaseAsset, ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode,
+    ToolRelease, ToolSink, UnresolvedReason,
 };
 use crate::go::{folders_of, new_folder};
 use crate::kit::{CopyPlaces, at_least, join, version_numbers};
@@ -39,11 +40,14 @@ use crate::python_init::Constructions;
 use crate::python_types::{PythonModules, PythonTool, PythonTypes, RunAgain};
 use crate::spawn::spawn_failure;
 
-/// The program type-based resolution for Python runs: the user's own `pyrefly`.
+/// The program: the user's own `pyrefly`, else code-graph's copy.
 pub const PYREFLY: &str = "pyrefly";
 
 /// The lowest Pyrefly code-graph supports: the first whose Pysa report it was written against.
 pub const LOWEST_PYREFLY: &str = "1.5";
+
+/// The Pyrefly code-graph installs.
+pub const PYREFLY_RELEASE: &str = "1.5.3";
 
 /// The Pysa report's format version this adapter reads.
 pub const PYSA_FORMAT_VERSION: u64 = 1;
@@ -1503,7 +1507,81 @@ impl LanguageTool for PyreflyTool {
     }
 }
 
-/// Pyrefly: the user's own `pyrefly`, never a copy of code-graph's.
+/// Pyrefly's release for each machine ty's release covers: its wheel on PyPI, whose
+/// `pyrefly-1.5.3.data/scripts/` holds the program; each sha256 is PyPI's.
+pub fn pyrefly_pin() -> ToolRelease {
+    let asset = |path: &str, platform: &str, sha256: &str| ReleaseAsset {
+        url: format!(
+            "https://files.pythonhosted.org/packages/{path}/pyrefly-{PYREFLY_RELEASE}-py3-none-{platform}.whl"
+        ),
+        archive: ReleaseArchive::Zip {
+            from: format!("pyrefly-{PYREFLY_RELEASE}.data/scripts/"),
+            to: "bin/".to_string(),
+        },
+        sha256: Some(sha256.to_string()),
+        sha512: None,
+    };
+    ToolRelease {
+        version: PYREFLY_RELEASE.to_string(),
+        page: format!("https://pypi.org/project/pyrefly/{PYREFLY_RELEASE}/"),
+        assets: [
+            (
+                "darwin-arm64",
+                asset(
+                    "0a/f3/a73b59215bfce2013b620aaa421f8c87dd5fcb91a3e5a9edfe47ff73751b",
+                    "macosx_11_0_arm64",
+                    "7851870a932bac8d3db37ffc3da56ed3a817c9a577bbb3cd6a36d1ec3687b116",
+                ),
+            ),
+            (
+                "darwin-x64",
+                asset(
+                    "e5/77/9fc64a0fc287ce5fbd4f41fb4a281f996cb6dabf5780e614e6d342ce4d9e",
+                    "macosx_10_12_x86_64",
+                    "906d8eef3c02c3b0663755208acf60ef289a5191d7cadfc77e06b88f580fa65d",
+                ),
+            ),
+            (
+                "linux-x64",
+                asset(
+                    "c9/2e/d210f13b876f9331754decc79737795a9079dfc5e57ed186ea7a63885302",
+                    "manylinux2014_x86_64.manylinux_2_17_x86_64",
+                    "207bd2875664e8c124c6dad1d1b5dbba2455b5a3e66a88aa615ff80ef7d22ed6",
+                ),
+            ),
+            (
+                "linux-arm64",
+                asset(
+                    "8b/05/34e2c9c49a33810cf34a36d6a2160a54243ca3fd242824ced649eb4ef7ef",
+                    "manylinux2014_aarch64.manylinux_2_17_aarch64",
+                    "1ab1da13f0d66deea53fec30bdf5c03de6f5e3be3f9c077ac872f6abb3c6e1e0",
+                ),
+            ),
+            (
+                "win32-x64",
+                asset(
+                    "29/d5/b2255f54603e6ef65fc10820c345192fc05f2b3365770c0ee9dcafc7d780",
+                    "win_amd64",
+                    "329ccda2802749d3cf4f5c8692bba9fed4f2a0d357fb3cec30f4643678d136ef",
+                ),
+            ),
+            (
+                "win32-arm64",
+                asset(
+                    "86/fa/ba1eea382d59ac37884875f2a85780d955516bd1f847dbd7ae6fe694f95f",
+                    "win_arm64",
+                    "1d0b64b3234e708377c7adf5a6d6de723a62fb95c8c2dc01f5626f03b1202ebd",
+                ),
+            ),
+        ]
+        .into_iter()
+        .map(|(machine, asset)| (machine.to_string(), asset))
+        .collect(),
+        every_machine: None,
+    }
+}
+
+/// Pyrefly: the user's own `pyrefly` at a version code-graph supports, else code-graph's pinned copy.
 pub static PYREFLY_TOOL: LazyLock<PyreflyTool> = LazyLock::new(|| PyreflyTool {
     copy: ToolCopy::Program(ProgramCopy {
         program: PYREFLY.to_string(),
@@ -1514,8 +1592,8 @@ pub static PYREFLY_TOOL: LazyLock<PyreflyTool> = LazyLock::new(|| PyreflyTool {
         lowest: format!("Pyrefly {LOWEST_PYREFLY}"),
         supported: Box::new(supported_pyrefly),
         user_places: None,
-        program_installs: false,
-        release: None,
+        program_installs: true,
+        release: Some(pyrefly_pin()),
     }),
 });
 
@@ -1580,12 +1658,32 @@ mod tests {
     }
 
     #[test]
-    fn pyrefly_is_the_users_never_installed() {
+    fn pyrefly_installs_from_its_pin_one_wheel_for_each_machine_ty_covers() {
         let ToolCopy::Program(copy) = PYREFLY_TOOL.copy() else {
             panic!("a program");
         };
         assert_eq!(copy.program, "pyrefly");
-        assert!(!copy.program_installs);
-        assert!(copy.release.is_none());
+        assert!(copy.program_installs);
+        let pin = copy.release.as_ref().expect("a release");
+        assert_eq!(pin.version, "1.5.3");
+        let ty = crate::ty::ty_pin();
+        let mut machines: Vec<&String> = pin.assets.keys().collect();
+        let mut ty_machines: Vec<&String> = ty.assets.keys().collect();
+        machines.sort();
+        ty_machines.sort();
+        assert_eq!(machines, ty_machines);
+        for asset in pin.assets.values() {
+            assert!(asset.url.ends_with(".whl"), "{}", asset.url);
+            assert!(asset.url.contains("/pyrefly-1.5.3-py3-none-"), "{}", asset.url);
+            assert!(asset.sha256.as_deref().is_some_and(|s| s.len() == 64));
+            assert_eq!(
+                asset.archive,
+                ReleaseArchive::Zip {
+                    from: "pyrefly-1.5.3.data/scripts/".to_string(),
+                    to: "bin/".to_string()
+                }
+            );
+        }
+        assert!(supported_pyrefly(&format!("pyrefly {PYREFLY_RELEASE}")));
     }
 }
