@@ -57,7 +57,7 @@ use crate::pyrefly::{distributions, packages_of, reads_file, write_repo};
 use crate::pytest_fixtures::answer_fixtures;
 use crate::python_env::{Environment, NO_ENVIRONMENT, environment_of};
 use crate::python_init::Constructions;
-use crate::python_types::{ClassId, PythonTypes, RunAgain};
+use crate::python_types::{ClassId, PythonModules, PythonTypes, RunAgain};
 use crate::python_values::answer_values;
 
 /// The program: the user's own `ty`, else code-graph's copy.
@@ -1607,6 +1607,9 @@ impl TyTypes {
         by: Written,
         new: bool,
     ) -> bool {
+        if !constructions.on() {
+            return true;
+        }
         let (Some(class), Some(by)) = (class_id(Class::Repo(class)), class_id(Class::Repo(by)))
         else {
             return false;
@@ -1904,11 +1907,12 @@ pub fn answer_with_ty(
     program: &str,
     environment: &Environment,
 ) -> Result<Vec<ToolAnswer>, String> {
+    let modules = PythonModules::chosen()?;
     let scratch = new_folder(&std::env::temp_dir(), "code-graph-ty-")?;
     let answers = scratch
         .canonicalize()
         .map_err(|e| e.to_string())
-        .and_then(|folder| run_in(&folder, input, program, environment));
+        .and_then(|folder| run_in(&folder, input, program, environment, modules));
     let _ = std::fs::remove_dir_all(&scratch);
     answers
 }
@@ -1918,6 +1922,7 @@ fn run_in(
     input: &ToolInput,
     program: &str,
     environment: &Environment,
+    modules: PythonModules,
 ) -> Result<Vec<ToolAnswer>, String> {
     let folder = scratch.join("repo");
     let files = write_repo(&folder, &input.files, input.read)?;
@@ -1943,13 +1948,23 @@ fn run_in(
     };
     let server = Server::new(start()?, Box::new(start), format!("{root}/"), &rels, texts);
     let types = TyTypes::open(server, rels)?;
-    let constructions = Constructions::read(&input.files, &types);
+    let constructions = if modules.construction {
+        Constructions::read(&input.files, &types)
+    } else {
+        Constructions::off()
+    };
     let mut answers = types.answer_in(&input.nodes, &input.calls, &constructions)?;
     let again =
         |files: &[(String, String)]| Ok(Box::new(types.overlaid(files)) as Box<dyn PythonTypes>);
     let again: RunAgain = &again;
-    let second = answer_fixtures(input, &types, &constructions, again, &mut answers);
-    answer_values(input, &types, second.as_ref(), &mut answers);
+    let second = if modules.fixtures {
+        answer_fixtures(input, &types, &constructions, again, &mut answers)
+    } else {
+        None
+    };
+    if modules.values {
+        answer_values(input, &types, second.as_ref(), &mut answers);
+    }
     Ok(answers)
 }
 

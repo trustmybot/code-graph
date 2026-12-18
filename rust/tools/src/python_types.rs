@@ -106,3 +106,131 @@ pub fn python_tool_named(chosen: Option<&str>) -> &'static dyn LanguageTool {
 pub fn python_tool() -> &'static dyn LanguageTool {
     python_tool_named(std::env::var(PYTHON_TOOL_ENV).ok().as_deref())
 }
+
+/// The environment variable that chooses Python's modules: a comma list of `fixtures`, `values`
+/// and `construction`, or `none`. Every module runs when it is unset; it serves measuring each
+/// module on each tool (docs/RUST_MIGRATION.md, "Step 7: each tool's gaps").
+pub const PYTHON_MODULES_ENV: &str = "CODE_GRAPH_PYTHON_MODULES";
+
+/// Which of Python's modules run on the tool's answers: the pytest fixtures (pytest_fixtures.rs),
+/// the values a name holds (python_values.rs) and the constructions (python_init.rs). A module
+/// that is off leaves the tool's own answers as they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PythonModules {
+    pub fixtures: bool,
+    pub values: bool,
+    pub construction: bool,
+}
+
+impl PythonModules {
+    pub const ALL: PythonModules = PythonModules {
+        fixtures: true,
+        values: true,
+        construction: true,
+    };
+    pub const NONE: PythonModules = PythonModules {
+        fixtures: false,
+        values: false,
+        construction: false,
+    };
+
+    /// The modules a value of [`PYTHON_MODULES_ENV`] turns on: every one when it is unset or blank.
+    pub fn named(chosen: Option<&str>) -> Result<PythonModules, String> {
+        let Some(chosen) = chosen.map(str::trim).filter(|c| !c.is_empty()) else {
+            return Ok(PythonModules::ALL);
+        };
+        if chosen.eq_ignore_ascii_case("none") {
+            return Ok(PythonModules::NONE);
+        }
+        let mut on = PythonModules::NONE;
+        for name in chosen.split(',').map(str::trim) {
+            match name.to_ascii_lowercase().as_str() {
+                "fixtures" => on.fixtures = true,
+                "values" => on.values = true,
+                "construction" => on.construction = true,
+                _ => {
+                    return Err(format!(
+                        "{PYTHON_MODULES_ENV} must be a comma list of fixtures, values and construction, or none; got '{name}' in '{chosen}'"
+                    ));
+                }
+            }
+        }
+        Ok(on)
+    }
+
+    /// The modules [`PYTHON_MODULES_ENV`] turns on now.
+    pub fn chosen() -> Result<PythonModules, String> {
+        PythonModules::named(std::env::var(PYTHON_MODULES_ENV).ok().as_deref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn on(fixtures: bool, values: bool, construction: bool) -> PythonModules {
+        PythonModules {
+            fixtures,
+            values,
+            construction,
+        }
+    }
+
+    #[test]
+    fn unset_or_blank_turns_every_module_on() {
+        assert_eq!(PythonModules::named(None), Ok(PythonModules::ALL));
+        assert_eq!(PythonModules::named(Some("  ")), Ok(PythonModules::ALL));
+    }
+
+    #[test]
+    fn none_turns_every_module_off() {
+        assert_eq!(PythonModules::named(Some("none")), Ok(PythonModules::NONE));
+        assert_eq!(
+            PythonModules::named(Some(" NONE ")),
+            Ok(PythonModules::NONE)
+        );
+    }
+
+    #[test]
+    fn each_name_turns_exactly_its_module_on() {
+        assert_eq!(
+            PythonModules::named(Some("fixtures")),
+            Ok(on(true, false, false))
+        );
+        assert_eq!(
+            PythonModules::named(Some("values")),
+            Ok(on(false, true, false))
+        );
+        assert_eq!(
+            PythonModules::named(Some("construction")),
+            Ok(on(false, false, true))
+        );
+        assert_eq!(
+            PythonModules::named(Some("values, construction")),
+            Ok(on(false, true, true))
+        );
+        assert_eq!(
+            PythonModules::named(Some("fixtures,construction")),
+            Ok(on(true, false, true))
+        );
+        assert_eq!(
+            PythonModules::named(Some("fixtures,values")),
+            Ok(on(true, true, false))
+        );
+        assert_eq!(
+            PythonModules::named(Some("construction,values,fixtures")),
+            Ok(PythonModules::ALL)
+        );
+    }
+
+    #[test]
+    fn an_unknown_name_is_refused_with_the_names_it_takes() {
+        let err = PythonModules::named(Some("fixtures,decorators")).unwrap_err();
+        assert!(err.contains("'decorators'"), "{err}");
+        assert!(
+            err.contains("fixtures, values and construction, or none"),
+            "{err}"
+        );
+        assert!(PythonModules::named(Some("fixtures,")).is_err());
+    }
+}

@@ -36,7 +36,7 @@ use crate::python_env::{
     Environment, NO_ENVIRONMENT, ask_package_paths, config_names_environment, environment_of,
 };
 use crate::python_init::Constructions;
-use crate::python_types::{PythonTypes, RunAgain};
+use crate::python_types::{PythonModules, PythonTypes, RunAgain};
 use crate::spawn::spawn_failure;
 
 /// The program type-based resolution for Python runs: the user's own `pyrefly`.
@@ -949,6 +949,7 @@ pub fn answer_calls(
             .iter()
             .all(|t| !report.modules.contains_key(&t.module))
             && !constructed.is_empty()
+            && constructions.on()
             && let Some(class) = constructed.iter().find_map(|t| t.receiver).or_else(|| {
                 let callee = report.types.get(file)?.get(&(site.start, name_end))?;
                 report.class_of_type(callee.strip_prefix("type[")?.strip_suffix(']')?)
@@ -1360,6 +1361,7 @@ struct OpenedPyrefly {
 
 impl OpenedTool for OpenedPyrefly {
     fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
+        let modules = PythonModules::chosen()?;
         let checked = run_pyrefly(&input.files, input.read, &self.program, &self.environment)?;
         if let Some(why) = &checked.no_environment {
             sink.note(&format!(
@@ -1367,7 +1369,11 @@ impl OpenedTool for OpenedPyrefly {
             ));
         }
         sink.read_from(&checked.site_packages);
-        let constructions = Constructions::read(&input.files, &checked.report);
+        let constructions = if modules.construction {
+            Constructions::read(&input.files, &checked.report)
+        } else {
+            Constructions::off()
+        };
         let mut answers = answer_calls(
             &input.nodes,
             &input.calls,
@@ -1380,14 +1386,25 @@ impl OpenedTool for OpenedPyrefly {
                 .map(|c| Box::new(c.report) as Box<dyn PythonTypes>)
         };
         let again: RunAgain = &again;
-        let second = crate::pytest_fixtures::answer_fixtures(
-            input,
-            &checked.report,
-            &constructions,
-            again,
-            &mut answers,
-        );
-        crate::python_values::answer_values(input, &checked.report, second.as_ref(), &mut answers);
+        let second = if modules.fixtures {
+            crate::pytest_fixtures::answer_fixtures(
+                input,
+                &checked.report,
+                &constructions,
+                again,
+                &mut answers,
+            )
+        } else {
+            None
+        };
+        if modules.values {
+            crate::python_values::answer_values(
+                input,
+                &checked.report,
+                second.as_ref(),
+                &mut answers,
+            );
+        }
         Ok(Answered::Answers(answers))
     }
 }

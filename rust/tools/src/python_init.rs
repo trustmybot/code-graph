@@ -69,12 +69,29 @@ pub struct Constructions {
     anywhere: bool,
     /// The library classes in the orders of the repo's whose metaclass may answer the call.
     own_call: HashSet<ClassName>,
+    /// The module is off: every constructor the tool names runs, as the tool answers it.
+    off: bool,
 }
 
 /// A library's class: its module and its name.
 type ClassName = (String, String);
 
 impl Constructions {
+    /// The constructions with the module off (python_types.rs, `PythonModules`): nothing is
+    /// replaced, and every `__init__` the tool names runs.
+    pub fn off() -> Constructions {
+        Constructions {
+            off: true,
+            ..Constructions::default()
+        }
+    }
+
+    /// Whether the module is on, so its own answers, such as the first `__init__` written in the
+    /// order where the tool names none, are added.
+    pub fn on(&self) -> bool {
+        !self.off
+    }
+
     pub fn read(files: &[(String, String)], report: &dyn PythonTypes) -> Constructions {
         let mut parser = Parser::new();
         let _ = parser.set_language(&tree_sitter_python::LANGUAGE.into());
@@ -106,6 +123,9 @@ impl Constructions {
     /// Whether what a construction of `class` runs may be another than the method `runs` defines:
     /// a decorator or a metaclass may put another class or value in its place.
     pub fn replaced(&self, report: &dyn PythonTypes, class: ClassId, runs: ClassId) -> bool {
+        if self.off {
+            return false;
+        }
         // A class of the order the tool does not know may bring in a metaclass or a decorator.
         if !report.order_known(class) {
             return true;
@@ -129,6 +149,9 @@ impl Constructions {
     /// Whether a construction of `class` is proven to run the `__init__` written in the class
     /// `runs`, the first of its order that has one.
     pub fn runs_init(&self, report: &dyn PythonTypes, class: ClassId, runs: ClassId) -> bool {
+        if self.off {
+            return true;
+        }
         if self.anywhere || self.replaced(report, class, runs) {
             return false;
         }
