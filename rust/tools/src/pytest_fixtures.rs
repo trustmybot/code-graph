@@ -197,6 +197,9 @@ struct FileFacts {
     hooks: HashMap<Option<usize>, Marks>,
     /// The marks each variable of the module holds.
     held_marks: HashMap<String, Marks>,
+    /// The names the module binds by a `for`, a `with ... as`, a walrus or a tuple target, whose
+    /// value is not read.
+    targets: HashSet<String>,
 }
 
 /// One use of a requested parameter in its def's body: a call on it, or of it.
@@ -544,6 +547,21 @@ impl Marks {
         }
     }
 
+    /// Leaves unknown what a class body's own bindings may change, for marks evaluated there: a
+    /// name a mark is read through gives any name, and a `parametrize` callee bound there gives no
+    /// class.
+    fn in_class_body(&mut self, bound: &HashMap<String, Vec<Binding>>) {
+        let head = |name: &str| name.split('.').next().unwrap_or(name).to_string();
+        if self.held.iter().any(|h| bound.contains_key(h)) {
+            self.any = true;
+        }
+        for callee in self.written.values_mut() {
+            if callee.as_deref().is_some_and(|c| bound.contains_key(&head(c))) {
+                *callee = None;
+            }
+        }
+    }
+
     /// The marks a def's or a class's decorators are.
     fn of_decorators(p: &Parsed, decorators: &[Node<'_>]) -> Marks {
         let mut out = Marks::default();
@@ -740,6 +758,91 @@ pub(crate) fn imports_of(p: &Parsed, block: Node<'_>, into: &mut HashMap<String,
             _ => {}
         }
     }
+}
+
+/// The names a module's own body binds by a `for` or a `with ... as` target, a walrus, or a tuple
+/// or list target of an assignment.
+fn unread_targets(p: &Parsed, root: Node<'_>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for n in own_nodes(root) {
+        let target = match n.kind() {
+            "for_statement" => n.child_by_field_name("left"),
+            "named_expression" => n.child_by_field_name("name"),
+            "as_pattern" => n.child_by_field_name("alias"),
+            "assignment" => n
+                .child_by_field_name("left")
+                .filter(|l| l.kind() != "identifier"),
+            _ => None,
+        };
+        let mut stack: Vec<Node> = target.into_iter().collect();
+        while let Some(t) = stack.pop() {
+            match t.kind() {
+                "identifier" => {
+                    out.insert(p.src(t).to_string());
+                }
+                // `x.a = 1` and `x[0] = 1` bind no name.
+                "attribute" | "subscript" => {}
+                _ => stack.extend(named(t)),
+            }
+        }
+    }
+    out
+}
+
+/// The parameters `unittest.mock`'s `@patch(...)` and `@patch.object(...)` decorators fill with a
+/// mock, not pytest: one at the end of the positional parameters for each such decorator that is
+/// given no `new`.
+fn patched(p: &Parsed, def: Node<'_>, decorators: &[Node<'_>], method: bool) -> Vec<String> {
+    let mocks = decorators
+        .iter()
+        .filter_map(|d| named(*d).into_iter().next())
+        .filter(|call| call.kind() == "call")
+        .filter(|call| {
+            let callee = call
+                .child_by_field_name("function")
+                .and_then(|f| dotted(p, f))
+                .unwrap_or_default();
+            let new_at = if callee == "patch" || callee.ends_with(".patch") {
+                1
+            } else if callee == "patch.object" || callee.ends_with(".patch.object") {
+                2
+            } else {
+                return false;
+            };
+            let arguments: Vec<Node> = call
+                .child_by_field_name("arguments")
+                .map(named)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|a| a.kind() != "comment")
+                .collect();
+            let given_new = arguments.iter().any(|a| {
+                a.kind() == "keyword_argument"
+                    && a.child_by_field_name("name").map(|n| p.src(n)) == Some("new")
+            });
+            let splat = arguments
+                .iter()
+                .any(|a| matches!(a.kind(), "list_splat" | "dictionary_splat"));
+            let positional = arguments
+                .iter()
+                .filter(|a| a.kind() != "keyword_argument")
+                .count();
+            splat || !given_new && positional <= new_at
+        })
+        .count();
+    if mocks == 0 {
+        return Vec::new();
+    }
+    let parameters: Vec<String> = def
+        .child_by_field_name("parameters")
+        .map(named)
+        .unwrap_or_default()
+        .into_iter()
+        .skip(usize::from(method))
+        .take_while(|n| matches!(n.kind(), "identifier" | "typed_parameter"))
+        .filter_map(|n| parameter_name(p, n).map(str::to_string))
+        .collect();
+    parameters[parameters.len().saturating_sub(mocks)..].to_vec()
 }
 
 /// The modules the `from module import *` lines at a file's top name.
@@ -1184,6 +1287,7 @@ impl<'a> Fixtures<'a> {
             let root = p.tree.root_node();
             imports_of(p, root, &mut facts.imports);
             facts.stars = star_imports(p, root);
+            facts.targets = unread_targets(p, root);
             facts.marks.insert(None, Marks::of_body(p, root));
             for n in own_nodes(root) {
                 let (Some(left), Some(right)) = (
@@ -1239,6 +1343,15 @@ impl<'a> Fixtures<'a> {
             }
             let mut stack: Vec<(Node, Option<usize>)> = vec![(root, None)];
             while let Some((block, class)) = stack.pop() {
+                // A decorator in a class body is evaluated there, before the module.
+                let class_bound = class.map(|_| bindings_of(p, block));
+                let decorated = |p: &Parsed, decorators: &[Node<'_>]| {
+                    let mut marks = Marks::of_decorators(p, decorators);
+                    if let Some(bound) = &class_bound {
+                        marks.in_class_body(bound);
+                    }
+                    marks
+                };
                 for stmt in named(block) {
                     if stmt.kind() == "expression_statement"
                         && class.is_none()
@@ -1277,9 +1390,11 @@ impl<'a> Fixtures<'a> {
                         facts
                             .classes
                             .insert(def.start_byte(), (name.unwrap_or_default(), bases));
-                        let mut marks = Marks::of_decorators(p, &decorators);
+                        let mut marks = decorated(p, &decorators);
                         if let Some(body) = def.child_by_field_name("body") {
-                            marks.add(&Marks::of_body(p, body));
+                            let mut own = Marks::of_body(p, body);
+                            own.in_class_body(&bindings_of(p, body));
+                            marks.add(&own);
                             stack.push((body, Some(def.start_byte())));
                         }
                         facts.marks.insert(Some(def.start_byte()), marks);
@@ -1287,9 +1402,12 @@ impl<'a> Fixtures<'a> {
                     }
                     let start = def.start_byte();
                     facts.asks.insert(start, asked_by(p, def, class.is_some()));
-                    facts
-                        .def_marks
-                        .insert(start, Marks::of_decorators(p, &decorators));
+                    let mut marks = decorated(p, &decorators);
+                    for name in patched(p, def, &decorators, class.is_some()) {
+                        merge(&mut marks.written, &name, None);
+                        marks.given.insert(name);
+                    }
+                    facts.def_marks.insert(start, marks);
                     if def.child_by_field_name("name").map(|n| p.src(n)) == Some(GENERATE_TESTS) {
                         facts.hooks.insert(class, Marks::of_hook(p, def));
                     }
@@ -1605,6 +1723,23 @@ impl<'a> Fixtures<'a> {
         let Some(facts) = self.facts(file) else {
             return;
         };
+        let import = facts.imports.get(name).cloned();
+        let target = facts.targets.contains(name);
+        let stars = facts.stars.clone();
+        let rel = self.files[file].0.clone();
+        // A name a loop, a `with`, a walrus or a tuple binds, or that a star import of the repo may.
+        if target
+            || import.is_none()
+                && stars
+                    .iter()
+                    .any(|module| self.module_file(module, &rel).is_some())
+        {
+            into.any = true;
+            return;
+        }
+        let Some(facts) = self.facts(file) else {
+            return;
+        };
         if let Some(held) = facts.held_marks.get(name).cloned() {
             self.add_marks(file, &held, into, seen, depth + 1);
             return;
@@ -1613,8 +1748,6 @@ impl<'a> Fixtures<'a> {
             .members
             .get(&None)
             .is_some_and(|m| m.iter().any(|m| m.name == name));
-        let import = facts.imports.get(name).cloned();
-        let rel = self.files[file].0.clone();
         match import {
             Some(Import::Name { module, name }) => {
                 if self
@@ -3880,6 +4013,51 @@ mod tests {
                     "marks = []\nmarks.append(pytest.mark.parametrize('app', [Other()]))\npytestmark = marks\n{test}"
                 ),
             ),
+            // A star import of the repo, a loop, a `with`, a walrus and a tuple bind the mark.
+            (
+                Some(("tests/marks.py", marks)),
+                format!("from tests.marks import *\n@with_app\n{test}"),
+            ),
+            (
+                None,
+                format!(
+                    "for with_app in [pytest.mark.parametrize('app', [Other()])]:\n    pass\n@with_app\n{test}"
+                ),
+            ),
+            (
+                None,
+                format!("with marks() as with_app:\n    pass\n@with_app\n{test}"),
+            ),
+            (
+                None,
+                format!(
+                    "if (with_app := pytest.mark.parametrize('app', [Other()])):\n    pass\n@with_app\n{test}"
+                ),
+            ),
+            (
+                None,
+                format!(
+                    "with_app, _ = pytest.mark.parametrize('app', [Other()]), 1\n@with_app\n{test}"
+                ),
+            ),
+            // A class body's own binding of the mark's name.
+            (
+                None,
+                "class TestX:\n    with_app = pytest.mark.parametrize('app', [Other()])\n    @with_app\n    def test_x(self, app):\n        app.route()\n".to_string(),
+            ),
+            (
+                None,
+                "class TestX:\n    with_app = pytest.mark.parametrize('app', [Other()])\n    pytestmark = with_app\n    def test_x(self, app):\n        app.route()\n".to_string(),
+            ),
+            // A mock `patch` with no `new` fills the last parameter.
+            (
+                None,
+                format!("from unittest import mock\n@mock.patch('os.getcwd')\n{test}"),
+            ),
+            (
+                None,
+                format!("from unittest.mock import patch\nimport os\n@patch.object(os, 'getcwd')\n{test}"),
+            ),
         ] {
             let text = format!("import pytest\nfrom shop.app import Other\n{tests}");
             let mut files = vec![("tests/test_a.py", text.as_str())];
@@ -3888,12 +4066,33 @@ mod tests {
             // No `App`: unknown, or the `Other` a list read exactly gives.
             assert!(!got.contains(&Some("App".into())), "{got:?} for {tests}");
         }
-        // Marks of installed modules and plain decorators still leave the fixture's class.
-        let known = format!(
-            "import pytest\nfrom unittest import mock\n@pytest.mark.slow\n@mock.patch('os.getcwd')\n@staticmethod\n{test}"
-        );
-        let got = types(&[("tests/test_a.py", &known)], "tests/test_a.py", "app");
-        assert_eq!(got, [Some("App".into())]);
+        // Marks of installed modules, plain decorators and a `patch` given its `new`, or one that
+        // fills a parameter after it, still leave the fixture's class.
+        for known in [
+            format!(
+                "import pytest\nfrom unittest import mock\n@pytest.mark.slow\n@mock.patch('os.getcwd', new=str)\n@mock.patch.object(os, 'getcwd', str)\n@staticmethod\n{test}"
+            ),
+            "from unittest import mock\n@mock.patch('os.getcwd')\ndef test_x(app, getcwd):\n    app.route()\n".to_string(),
+            format!(
+                "class TestX:\n    pytestmark = [pytest.mark.slow]\n    with_app = 1\n    @pytest.mark.slow\n    def test_x(self, app):\n        app.route()\n"
+            ),
+        ] {
+            let known = format!("import pytest\nimport os\n{known}");
+            let got = types(&[("tests/test_a.py", &known)], "tests/test_a.py", "app");
+            assert_eq!(got, [Some("App".into())], "{known}");
+        }
+    }
+
+    #[test]
+    fn a_parametrize_callee_a_class_body_binds_gives_no_class() {
+        let head = "import pytest\nfrom shop.app import Other\n";
+        let mark = "    @pytest.mark.parametrize('app', [Other()])\n    def test_x(self, app):\n        app.route()\n";
+        let read = format!("{head}class TestX:\n{mark}");
+        let got = types(&[("tests/test_a.py", &read)], "tests/test_a.py", "app");
+        assert_eq!(got, [Some("Other".into())]);
+        let bound = format!("{head}class TestX:\n    Other = staticmethod(lambda: 1)\n{mark}");
+        let got = types(&[("tests/test_a.py", &bound)], "tests/test_a.py", "app");
+        assert!(!got.contains(&Some("Other".into())), "{got:?}");
     }
 
     #[test]
