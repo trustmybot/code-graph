@@ -1,5 +1,5 @@
 //! Type-based resolution for Python on ty (docs/RUST_MIGRATION.md, "Python on ty"), chosen in place
-//! of Pyrefly by `CODE_GRAPH_PYTHON_TOOL=ty` (python_types.rs). The user's own `ty` is found by the
+//! of Pyrefly by Python's tool rule (`choose_python_tool` in python_types.rs). The user's own `ty` is found by the
 //! find order, at 1.5.0 or later, else code-graph installs its pinned 1.5.0 from PyPI. One
 //! `ty server` runs over LSP on a scratch copy of the commit's tracked `.py` files and the settings
 //! files above them, with `return-type-inference = "always"`, and is asked, with at most

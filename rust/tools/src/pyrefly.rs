@@ -1,6 +1,7 @@
 //! Type-based resolution for Python on Pyrefly (docs/RUST_MIGRATION.md, "Step 3: the build, by
 //! type"): Pyrefly's batch export, `pyrefly check --report-pysa`, is Python's type-based source.
-//! The user's own `pyrefly` is found by the find order, as a language's own command, and run on a
+//! The user's own `pyrefly` is found by the find order, at 1.5 or later, else code-graph installs its
+//! pinned 1.5.3 from PyPI, when Python's tool rule chooses Pyrefly (python_types.rs); it is run on a
 //! scratch copy of the commit's tracked `.py` files and the Pyrefly settings files above them
 //! (`pyrefly.toml`, `pyproject.toml`); it runs no code of the repo and downloads nothing. Its Pysa
 //! report (format version 1) holds, per module, the call graph of each function: each call site,
