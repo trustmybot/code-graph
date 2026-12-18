@@ -6,9 +6,13 @@
 //!
 //! - **Decorated** (edge case 1). A class up to the one whose `__init__` runs has a decorator, which
 //!   may give the class another `__init__`, or another class in its place.
-//! - **Metaclass or `__new__`** (edge case 2). A class up to that one names a metaclass other than
-//!   `type`, any class of the order has one whose `__call__` is not `type`'s, or a class of the repo
-//!   there defines `__new__`.
+//! - **Metaclass or `__new__`** (edge case 2). Any class of the order has a metaclass that may
+//!   change what calling the class does: one that, or a base of which in the repo, defines
+//!   `__call__`, or one outside the repo not known to leave the call to `type` (`type`,
+//!   `abc.ABCMeta` and typing's are known; the enum metaclass's `__call__` looks a member up, so a
+//!   library enum is not); or a class of the repo there
+//!   defines `__new__`. A metaclass with no `__call__` keeps the edge. The inferring modules
+//!   (python_infer.rs) read the same rule through [`Constructions::metaclass_may_answer`].
 //! - **Rebound** (edge case 5). The `__init__` of a class up to that one is bound again after its
 //!   body: by an assignment, a `for` or a `with` target, `setattr` or `delattr` under any receiver
 //!   with the name a literal, pytest's `monkeypatch` too, or `del`. A rebinding on `cls` may land on
@@ -135,14 +139,28 @@ impl Constructions {
             .iter()
             .position(|c| *c == runs)
             .unwrap_or(order.len() - 1);
-        order.iter().enumerate().any(|(i, c)| {
-            if let Some(name) = report.library_class(*c) {
+        if self.metaclass_may_answer(report, class) {
+            return true;
+        }
+        order
+            .iter()
+            .enumerate()
+            .any(|(i, c)| i <= upto && self.written_at(report, *c).is_some_and(|w| w.decorated))
+    }
+
+    /// Whether calling `class` may run another `__call__` than `type`'s: a class of its order, of
+    /// the repo or a library, has a metaclass with one of its own, or not proven to have none. A
+    /// class whose order the tool does not know may.
+    pub fn metaclass_may_answer(&self, report: &dyn PythonTypes, class: ClassId) -> bool {
+        if !report.order_known(class) {
+            return true;
+        }
+        report.order_of(class).into_iter().any(|c| {
+            if let Some(name) = report.library_class(c) {
                 return self.own_call.contains(name);
             }
-            self.written_at(report, *c).is_some_and(|w| {
-                w.metaclass == Metaclass::Own
-                    || i <= upto && (w.decorated || w.metaclass != Metaclass::Type)
-            })
+            self.written_at(report, c)
+                .is_some_and(|w| w.metaclass == Metaclass::Own)
         })
     }
 
@@ -296,7 +314,7 @@ impl Reader<'_> {
                     Some(t) => t
                         .rsplit_once('.')
                         .is_some_and(|(module, name)| is_plain_metaclass(module, name)),
-                    None => name == "ABCMeta" || name == "abc.ABCMeta",
+                    None => is_plain_metaclass_named(&name),
                 },
             };
             if let Some(written) = self.out.written.get_mut(&place) {
@@ -337,8 +355,7 @@ impl Reader<'_> {
                 }
                 let name = n.child_by_field_name("name").map(|x| p.src(x));
                 let meta = metaclass_of(&p, n).map(|m| dotted(&p, m).unwrap_or_default());
-                let plain = |m: &String| matches!(m.as_str(), "type" | "ABCMeta" | "abc.ABCMeta");
-                if meta.is_some_and(|m| !plain(&m)) {
+                if meta.is_some_and(|m| m != TYPE.1 && !is_plain_metaclass_named(&m)) {
                     let own = classes.iter().filter(|c| Some(c.1.as_str()) == name);
                     self.out.own_call.extend(own.map(|c| (*c).clone()));
                 }
@@ -554,12 +571,23 @@ impl Reader<'_> {
     }
 }
 
-/// Whether a metaclass of the standard library leaves the call to `type.__call__`.
+/// Whether a metaclass of the standard library is known to leave what calling a class does to
+/// `type.__call__`: `abc.ABCMeta` and typing's. The enum metaclass is not: its `__call__` looks a
+/// member up, and `Color(1)` runs no `__init__`.
 fn is_plain_metaclass(module: &str, name: &str) -> bool {
     matches!(
         (module, name),
-        ("builtins", "type" | "object") | ("abc", "ABCMeta")
+        ("builtins", "type" | "object") | ("abc", "ABCMeta") | ("typing" | "typing_extensions", _)
     )
+}
+
+/// Whether a metaclass, by the name the code writes and no type, is a known plain one: the
+/// standard library's names, bare or under their module.
+fn is_plain_metaclass_named(written: &str) -> bool {
+    match written.rsplit_once('.') {
+        Some((module, name)) => is_plain_metaclass(module, name),
+        None => written == "ABCMeta",
+    }
 }
 
 /// The class `type[module.C]` is, without its arguments; None for any other type, or several.
@@ -648,4 +676,75 @@ fn bound_around(p: &Parsed, at: Node<'_>, name: &str) -> Around {
         up = n.parent();
     }
     Around::Nothing
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::python_values::tests::Classes;
+
+    /// Whether a construction of `Db`, the last class of `text`, runs its own `__init__`, with
+    /// `typed` giving the type of a metaclass the fake tool does not read from the file.
+    fn db_runs_init(text: &str, typed: &[(&str, &str)]) -> bool {
+        let classes = Classes::new(text, typed);
+        let line = text[..text.find("class Db").expect("Db is written")]
+            .matches('\n')
+            .count() as u32
+            + 1;
+        let db = classes.class_written_at("app.py", line).expect("Db's id");
+        let files = [("app.py".to_string(), text.to_string())];
+        let constructions = Constructions::read(&files, &classes);
+        constructions.runs_init(&classes, db, db)
+    }
+
+    const DB: &str = "    def __init__(self):\n        self.n = 1\n";
+
+    #[test]
+    fn a_metaclass_with_no_call_of_its_own_keeps_the_init() {
+        let plain = "class Meta(type):\n    def register(cls):\n        pass\n";
+        let below = "class Sub(Meta):\n    pass\n";
+        for (above, head, typed) in [
+            ("", "class Db:\n", &[][..]),
+            (plain, "class Db(metaclass=Meta):\n", &[][..]),
+            (
+                &format!("{plain}{below}")[..],
+                "class Db(metaclass=Sub):\n",
+                &[][..],
+            ),
+            (
+                "",
+                "class Db(metaclass=abc.ABCMeta):\n",
+                &[("abc.ABCMeta", "type[abc.ABCMeta]")][..],
+            ),
+            ("", "class Db(metaclass=ABCMeta):\n", &[][..]),
+        ] {
+            assert!(db_runs_init(&format!("{above}{head}{DB}"), typed), "{head}");
+        }
+    }
+
+    #[test]
+    fn a_metaclass_with_its_own_call_or_an_unknown_library_one_drops_the_init() {
+        let call = "class Meta(type):\n    def __call__(cls, *a):\n        return 1\n";
+        let below = "class Sub(Meta):\n    pass\n";
+        for (above, head, typed) in [
+            (call, "class Db(metaclass=Meta):\n", &[][..]),
+            (
+                &format!("{call}{below}")[..],
+                "class Db(metaclass=Sub):\n",
+                &[][..],
+            ),
+            (
+                "",
+                "class Db(metaclass=lib.Meta):\n",
+                &[("lib.Meta", "type[lib.Meta]")][..],
+            ),
+            // A metaclass the tool gives no type and the name does not prove plain.
+            ("", "class Db(metaclass=Meta):\n", &[][..]),
+        ] {
+            assert!(
+                !db_runs_init(&format!("{above}{head}{DB}"), typed),
+                "{head}"
+            );
+        }
+    }
 }

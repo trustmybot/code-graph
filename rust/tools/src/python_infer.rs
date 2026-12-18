@@ -14,7 +14,9 @@
 //!   class: `self.x += ...`, a tuple target, a write to `other.x`, `setattr` of the name, a write to
 //!   `__dict__`, `__slots__`, `__setattr__`, and a class attribute, property or descriptor named `x`.
 //! - **Construction.** `C(...)` is an instance of C itself, unless a class of its order defines
-//!   `__new__` or a metaclass, which may give another object.
+//!   `__new__`, or has a metaclass that may change what calling it does (python_init.rs's rule: one
+//!   with a `__call__` of its own or in a base of the repo, or a library one not known plain),
+//!   which may give another object.
 //! - **Exact or not.** A construction gives the class itself; `self` and a parameter annotated C
 //!   may be an instance of a class below C. A method is followed on a class that may be below only
 //!   when no class of the repo below it binds the method again.
@@ -28,6 +30,7 @@ use super::{
     node_at, own_nodes, parameters_of,
 };
 use crate::pytest_fixtures::{named, parameter_name};
+use crate::python_init::Constructions;
 
 /// Which inferring modules run: `returns` and `attributes` of `CODE_GRAPH_PYTHON_MODULES`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +66,8 @@ pub(crate) struct InferCache {
     /// Whether the repo has a write that may bind any attribute of any object.
     writes_anything: OnceCell<bool>,
     attributes: RefCell<HashMap<(ClassId, String), Option<Instance>>>,
+    /// What the files prove of constructions (python_init.rs), read for the metaclass rule.
+    constructions: OnceCell<Constructions>,
 }
 
 /// The attribute or call node of a site.
@@ -281,8 +286,9 @@ impl Values<'_> {
         }
     }
 
-    /// The class a call constructs: its callee is a class of the repo, and no class of its order
-    /// defines `__new__` or names a metaclass.
+    /// The class a call constructs: its callee is a class of the repo, no class of its order
+    /// defines `__new__`, and none has a metaclass that may change what calling it does
+    /// ([`Constructions::metaclass_may_answer`]).
     fn constructed(&self, file: usize, call: Node<'_>) -> Option<ClassId> {
         let callee = call.child_by_field_name("function")?;
         let class = match self.type_of(file, callee) {
@@ -291,7 +297,11 @@ impl Values<'_> {
                 .class_of_type(ty.strip_prefix("type[")?.strip_suffix(']')?)?,
             None => self.class_named(file, callee, 0)?,
         };
-        if !self.report.order_known(class) {
+        let constructions = self
+            .cache
+            .constructions
+            .get_or_init(|| Constructions::read(&self.input.files, self.report));
+        if constructions.metaclass_may_answer(self.report, class) {
             return None;
         }
         for c in self.report.order_of(class) {
@@ -299,17 +309,7 @@ impl Values<'_> {
                 continue;
             }
             let (f, body) = self.class_body(c)?;
-            let p = self.p(f)?;
-            let metaclass = body
-                .parent()
-                .and_then(|d| d.child_by_field_name("superclasses"))
-                .into_iter()
-                .flat_map(named)
-                .any(|a| {
-                    a.kind() == "keyword_argument"
-                        && a.child_by_field_name("name").map(|n| p.src(n)) == Some("metaclass")
-                });
-            if metaclass || self.scope(f, body)?.contains_key("__new__") {
+            if self.scope(f, body)?.contains_key("__new__") {
                 return None;
             }
         }
@@ -953,15 +953,56 @@ mod tests {
     }
 
     #[test]
-    fn a_construction_whose_class_defines_new_or_a_metaclass_gives_no_class() {
-        for head in [
-            "class Db:\n    def __new__(cls):\n        return 1\n",
-            "class Db(metaclass=Meta):\n",
+    fn a_construction_whose_class_defines_new_or_a_metaclass_with_its_own_call_gives_no_class() {
+        let call = "class Meta(type):\n    def __call__(cls, *a):\n        return 1\n";
+        let below = "class Sub(Meta):\n    pass\n";
+        for (above, head, typed) in [
+            (
+                "",
+                "class Db:\n    def __new__(cls):\n        return 1\n",
+                &[][..],
+            ),
+            // A metaclass with its own `__call__`, and one whose base of the repo has one.
+            (call, "class Db(metaclass=Meta):\n", &[][..]),
+            (
+                &format!("{call}{below}")[..],
+                "class Db(metaclass=Sub):\n",
+                &[][..],
+            ),
+            // A library metaclass not known plain, and one the tool gives no type.
+            (
+                "",
+                "class Db(metaclass=lib.Meta):\n",
+                &[("lib.Meta", "type[lib.Meta]")][..],
+            ),
+            ("", "class Db(metaclass=Meta):\n", &[][..]),
         ] {
             let text = format!(
-                "{head}    def execute(self):\n        pass\ndef get():\n    return Db()\ndef run():\n    get().execute()\n"
+                "{above}{head}    def execute(self):\n        pass\ndef get():\n    return Db()\ndef run():\n    get().execute()\n"
             );
-            assert!(both(&text, "execute()\n", &[]).0.is_empty(), "{head}");
+            assert!(both(&text, "execute()\n", typed).0.is_empty(), "{head}");
+        }
+    }
+
+    #[test]
+    fn a_construction_whose_metaclass_has_no_call_of_its_own_gives_its_class() {
+        let plain = "class Meta(type):\n    def register(cls):\n        pass\n";
+        for (above, head, typed) in [
+            (plain, "class Db(metaclass=Meta):\n", &[][..]),
+            (
+                "",
+                "class Db(metaclass=abc.ABCMeta):\n",
+                &[("abc.ABCMeta", "type[abc.ABCMeta]")][..],
+            ),
+        ] {
+            let text = format!(
+                "{above}{head}    def execute(self):\n        pass\ndef get():\n    return Db()\ndef run():\n    get().execute()\n"
+            );
+            let line = text[..text.find("def execute").unwrap()]
+                .matches('\n')
+                .count()
+                + 1;
+            assert_eq!(both(&text, "execute()\n", typed).0, [line], "{head}");
         }
     }
 
