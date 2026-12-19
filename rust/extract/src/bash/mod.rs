@@ -15,7 +15,7 @@ use crate::contract::{ExtractedSymbol, Extraction, labels};
 use crate::js::{is_word, one_line};
 use crate::kit::hash_file_row;
 use crate::md5_hex::md5_hex;
-use crate::sql::{SQL_HOLE, sql_in_code};
+use crate::sql::{SQL_HOLE, names_sql, sql_in_code, sql_marked_lines};
 use crate::tree::named;
 use crate::tree16::{self, Source16, doc_of, end, normalized_hash, start};
 use repair::{Head, UnparsedHead, parse_repaired, unparsed_heads};
@@ -54,6 +54,92 @@ fn is_plain_name(name: &str) -> bool {
         && chars.all(|c| is_word(c) || c == '-')
 }
 
+/// The commands of a database's command-line client (`BASH_SQL_COMMANDS`): a string that is one
+/// of their arguments, or a here-document handed to one, is SQL in any letter case.
+const BASH_SQL_COMMANDS: [&str; 9] = [
+    "psql",
+    "sqlite3",
+    "mysql",
+    "mariadb",
+    "duckdb",
+    "clickhouse-client",
+    "sqlcmd",
+    "bq",
+    "snowsql",
+];
+
+/// Whether `node` is a command of a database's client, by its name's last path part.
+fn is_sql_command(node: Option<Node<'_>>, src: &Source16) -> bool {
+    node.filter(|n| n.kind() == "command")
+        .and_then(|n| n.child_by_field_name("name"))
+        .is_some_and(|name| BASH_SQL_COMMANDS.contains(&basename(&src.text(name))))
+}
+
+/// The variable an argument expands bare, `$name`, `${name}` or either alone in double quotes.
+fn bare_variable(argument: Node<'_>, src: &Source16) -> Option<String> {
+    let expansion = if argument.kind() == "string" {
+        match named(argument).as_slice() {
+            [only] => *only,
+            _ => return None,
+        }
+    } else {
+        argument
+    };
+    if !matches!(expansion.kind(), "simple_expansion" | "expansion") {
+        return None;
+    }
+    match named(expansion).as_slice() {
+        [name] if name.kind() == "variable_name" => Some(src.text(*name)),
+        _ => None,
+    }
+}
+
+/// The variables of the file expanded bare as an argument of a database's client
+/// (`sqlBoundNames`).
+fn sql_bound_names(root: Node<'_>, src: &Source16) -> HashSet<String> {
+    tree16::descendants_of_type(root, &["command"])
+        .into_iter()
+        .filter(|c| is_sql_command(Some(*c), src))
+        .flat_map(|c| {
+            let mut cursor = c.walk();
+            c.children_by_field_name("argument", &mut cursor)
+                .collect::<Vec<_>>()
+        })
+        .filter_map(|a| bare_variable(a, src))
+        .collect()
+}
+
+/// Whether a string or here-document goes to a database's client (`sqlCallSite`): an argument of
+/// its command, a here-document handed to it, or the value assigned to a variable of `bound` or to
+/// one whose name says SQL (`names_sql`).
+fn goes_to_sql_command(node: Node<'_>, src: &Source16, bound: &HashSet<String>) -> bool {
+    let mut value = node;
+    while let Some(parent) = value.parent().filter(|p| p.kind() == "concatenation") {
+        value = parent;
+    }
+    let Some(parent) = value.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        "command" => is_sql_command(Some(parent), src),
+        "heredoc_redirect" => is_sql_command(
+            parent
+                .parent()
+                .filter(|p| p.kind() == "redirected_statement")
+                .and_then(|p| p.child_by_field_name("body")),
+            src,
+        ),
+        "variable_assignment" => {
+            parent.child_by_field_name("value") == Some(value)
+                && parent.child_by_field_name("name").is_some_and(|n| {
+                    let name = src.text(n);
+                    bound.contains(&name) || names_sql(&name)
+                })
+        }
+        _ => false,
+    }
+}
+
 struct Walk<'a, 't> {
     src: &'a Source16,
     src_lines: Vec<&'a str>,
@@ -63,6 +149,10 @@ struct Walk<'a, 't> {
     unparsed_ids: Vec<usize>,
     head_names: HashSet<usize>,
     builtins: HashSet<&'static str>,
+    /// The variables expanded bare as an argument of a database's client.
+    sql_bound: HashSet<String>,
+    /// The lines a `language=SQL` comment marks.
+    sql_marked: HashSet<u32>,
 }
 
 impl<'t> Walk<'_, 't> {
@@ -160,7 +250,9 @@ impl<'t> Walk<'_, 't> {
                     row_line(node.start_position().row),
                     row_line(node.end_position().row),
                 );
-                sql_in_code(&value, scope, first, last, &mut self.out);
+                let called = self.sql_marked.contains(&first)
+                    || goes_to_sql_command(node, self.src, &self.sql_bound);
+                sql_in_code(&value, scope, first, last, called, &mut self.out);
             }
             _ => {}
         }
@@ -250,6 +342,8 @@ pub fn extract_bash(rel_path: &str, src: &str) -> Result<Extraction, String> {
         unparsed_ids: Vec::new(),
         head_names,
         builtins: SH_BUILTINS.split(' ').collect(),
+        sql_bound: sql_bound_names(root, &source),
+        sql_marked: sql_marked_lines(src),
     };
     walk.visit(root, 0, None)?;
     walk.make_unparsed_up_to(usize::MAX);

@@ -5,7 +5,9 @@
 //! a procedure) is a function node, and the table shape it states is kept for a database's diagram.
 //! A statement of an .sql file the parser cannot read gives no edge and is counted; when its head
 //! creates such code, the node is made from the head alone. A string of code (`sql_in_code`) is read
-//! only when it starts like a statement, and gives only its read, complete statements.
+//! only when it starts like a statement and either goes to a database call, as its language judges,
+//! or holds a token only SQL writes; it gives only its read, complete statements.
+use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use serde::{Deserialize, Serialize};
@@ -261,43 +263,127 @@ fn add_statement(
     }
 }
 
-/// Whether a statement's text is written as a sentence, as a UI label is (`writtenAsSentence`):
-/// it holds only letters and whitespace, with no punctuation, operator, quote, digit, `*` or hole,
-/// and its first word is in sentence case, an uppercase letter then only lowercase ones, and every
-/// other word is lowercase. `Select one from the list` is one; `delete from cart`,
-/// `DELETE FROM cart` and `Select * from users` are not.
-fn written_as_sentence(text: &str) -> bool {
-    if !text.chars().all(|c| c.is_alphabetic() || c.is_whitespace()) {
-        return false;
+/// The keyword arguments, or in TypeScript and JavaScript the keys of an object argument, that
+/// hand a database call its SQL (`SQL_ARGUMENT_NAMES`), besides its first positional argument.
+pub const SQL_ARGUMENT_NAMES: [&str; 3] = ["sql", "query", "statement"];
+
+/// Whether a name says it holds SQL (`namesSql`): it is one of SQL_ARGUMENT_NAMES, in any letter
+/// case, or `sql` is one of its words, split at `_`, `-`, `.` and a lowercase letter before an
+/// uppercase one, as in `CREATE_TABLE_SQL`, `analyze_sql_tables` or `runSql`. A string given to
+/// such a name, a key, a variable, or an argument of a call so named, goes where SQL goes.
+pub fn names_sql(name: &str) -> bool {
+    if SQL_ARGUMENT_NAMES
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(name))
+    {
+        return true;
     }
-    let mut words = text.split_whitespace();
-    let Some(first) = words.next() else {
-        return false;
-    };
-    let mut letters = first.chars();
-    letters.next().is_some_and(char::is_uppercase)
-        && letters.all(char::is_lowercase)
-        && words.all(|word| word.chars().all(char::is_lowercase))
+    let mut word = String::new();
+    let mut words = Vec::new();
+    let mut previous_lower = false;
+    for c in name.chars() {
+        if matches!(c, '_' | '-' | '.') || (c.is_uppercase() && previous_lower) {
+            words.push(std::mem::take(&mut word));
+        }
+        if !matches!(c, '_' | '-' | '.') {
+            word.extend(c.to_lowercase());
+        }
+        previous_lower = c.is_lowercase() || c.is_ascii_digit();
+    }
+    words.push(word);
+    words.iter().any(|w| w == "sql")
 }
 
-/// Whether a statement of a string of code is written as a sentence, judged on its text `from` to
-/// `to` of `text` as written (`statementIsSentence`).
-fn statement_is_sentence(text: &str, statement: &Statement) -> bool {
-    written_as_sentence(&slice16(text, statement.from, statement.to))
+/// The marker a comment puts before or beside a string to say it is SQL, in any letter case
+/// (`SQL_MARKER`), as in `# language=SQL` or `// language=SQL`.
+const SQL_MARKER: &str = "language=sql";
+
+/// The tokens that open a comment the marker may sit in, in the languages that call `sql_in_code`.
+const COMMENT_OPENERS: [&str; 3] = ["#", "//", "/*"];
+
+/// The lines of `src`, counted from 1, that an SQL marker marks (`sqlMarkedLines`): a line holding
+/// a comment `language=SQL`, and the line after one whose comment ends with it. A string whose
+/// first line is marked is SQL whatever call it goes to.
+pub fn sql_marked_lines(src: &str) -> HashSet<u32> {
+    let mut marked = HashSet::new();
+    for (row, line) in src.lines().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        let Some(at) = lower.find(SQL_MARKER) else {
+            continue;
+        };
+        let before = lower[..at].trim_end();
+        let after = &lower[at + SQL_MARKER.len()..];
+        if !COMMENT_OPENERS.iter().any(|o| before.ends_with(o)) || after.starts_with(is_word) {
+            continue;
+        }
+        let line = u32::try_from(row).unwrap_or(u32::MAX).saturating_add(1);
+        marked.insert(line);
+        let rest = after.trim();
+        if rest.is_empty() || rest == "*/" {
+            marked.insert(line.saturating_add(1));
+        }
+    }
+    marked
+}
+
+/// Whether the text of a string of code holds a token only SQL writes, outside its quoted
+/// literals (`hasSqlOnlyToken`): `*`, `=`, `<>`, `!=`, `?`, `$` then a digit, `:` then a name,
+/// `;`, `(`, or a line break inside the text. A string that goes to no database call and bears no
+/// marker is SQL only with one, so a UI label such as `Delete from cart` or `Select one from the
+/// list` gives nothing. A label is one line, and one with a parenthesis, as `Delete from cart (2)`,
+/// does not parse as a complete statement, so `(` and a line break keep the SQL a program builds
+/// or tests apart from its calls, as `create table t (id integer)`.
+pub fn has_sql_only_token(text: &str) -> bool {
+    let chars: Vec<char> = text.trim().chars().collect();
+    let mut quote: Option<char> = None;
+    for (i, &c) in chars.iter().enumerate() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        let next = chars.get(i + 1).copied();
+        let token = match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                false
+            }
+            '*' | '=' | '?' | ';' | '(' | '\n' => true,
+            '<' => next == Some('>'),
+            '!' => next == Some('='),
+            '$' => next.is_some_and(|n| n.is_ascii_digit()),
+            ':' => next.is_some_and(|n| n.is_alphabetic() || n == '_'),
+            _ => false,
+        };
+        if token {
+            return true;
+        }
+    }
+    false
 }
 
 /// The tables of the SQL in a string of code, with edges from `owner` (`sqlInCode`). `text` is
 /// the string's value, each interpolated value SQL_HOLE; `first` and `last` are the lines the
-/// string spans in the file. Every dialect is tried, and a statement counts when it is read,
-/// complete and not written as a sentence: one that is not may be a label, so it gives nothing
-/// and is not counted.
-pub fn sql_in_code(text: &str, owner: usize, first: u32, last: u32, out: &mut Collector) {
-    if !starts_like_statement(text) {
+/// string spans in the file. `called` says the language found the string SQL by where it goes: an
+/// argument of a database call, bound to a name passed to one, or marked `language=SQL`; a string
+/// that is not counts only when it holds an SQL-only token (`has_sql_only_token`), and otherwise
+/// gives nothing and is not counted. Every dialect is tried, and a statement counts when it is
+/// read and complete.
+pub fn sql_in_code(
+    text: &str,
+    owner: usize,
+    first: u32,
+    last: u32,
+    called: bool,
+    out: &mut Collector,
+) {
+    if !starts_like_statement(text) || !(called || has_sql_only_token(text)) {
         return;
     }
     let line_of = |line: u32| last.min((first + line).saturating_sub(1));
     for statement in read_sql(text, SQL_HOLE) {
-        if read_in_code(&statement) && !statement_is_sentence(text, &statement) {
+        if read_in_code(&statement) {
             add_statement(out, owner, statement, line_of, Some(SQL_LANGUAGE));
         }
     }
@@ -424,18 +510,18 @@ fn lacking(refs: &[Ref], holed: &[Ref]) -> Vec<Ref> {
 /// constants and read on its own; to the statements its filled-in text gives it adds every edge and
 /// node its reading with holes names that they lack, on the lines of that reading. An edge to the
 /// store alone is kept only when the filled-in text gives nothing. Each side is read only when its
-/// whole text starts like a statement. A statement written as a sentence, judged as written, gives
-/// nothing.
-pub fn sql_in_filled_code(pieces: &[StringPiece], owner: usize, out: &mut Collector) {
+/// whole text starts like a statement. `called` is as `sql_in_code` takes it; a string not
+/// called is read only when its text as written holds an SQL-only token.
+pub fn sql_in_filled_code(pieces: &[StringPiece], owner: usize, called: bool, out: &mut Collector) {
     let (written, written_starts) = code_string(pieces, Side::Written);
+    if !(called || has_sql_only_token(&written)) {
+        return;
+    }
     let written_readable = starts_like_statement(&written);
     let filled_all: String = pieces.iter().map(|p| p.filled.as_str()).collect();
     let filled_readable = starts_like_statement(&filled_all);
     let lang = Some(SQL_LANGUAGE);
     for statement in read_sql(&written, SQL_HOLE) {
-        if statement_is_sentence(&written, &statement) {
-            continue;
-        }
         let own = statement_pieces(pieces, statement.from, statement.to);
         let (filled, filled_starts) = code_string(&own, Side::Filled);
         let unchanged = filled == code_string(&own, Side::Written).0;
@@ -556,33 +642,63 @@ pub fn extract_sql(rel_path: &str, src: &str) -> Extraction {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_sql, written_as_sentence};
+    use super::{extract_sql, has_sql_only_token, names_sql, sql_marked_lines};
 
     #[test]
-    fn a_statement_in_sentence_case_of_letters_alone_is_written_as_a_sentence() {
+    fn a_name_says_sql_by_its_word_sql_or_as_an_argument_name() {
+        for name in [
+            "sql",
+            "Query",
+            "statement",
+            "CREATE_TABLE_TEMPLATE_SQL",
+            "analyze_sql_tables",
+            "runSql",
+            "db.sql",
+            "SQL",
+        ] {
+            assert!(names_sql(name), "{name}");
+        }
+        for name in ["sqlite3", "mysql", "label", "queries", "Sqlx", ""] {
+            assert!(!names_sql(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_label_holds_no_sql_only_token_and_sql_holds_one_outside_its_literals() {
         for label in [
             "Select one from the list",
             "Delete from cart",
-            "Truncate text",
-            "  Delete\nfrom cart ",
+            "DELETE FROM CART",
+            "Update: new version",
+            "Select 'a = b' from the list",
+            "Pay $ now",
+            "\nDelete from cart\n",
+            "",
         ] {
-            assert!(written_as_sentence(label), "{label}");
+            assert!(!has_sql_only_token(label), "{label}");
         }
         for sql in [
-            "delete from cart",
-            "DELETE FROM cart",
             "Select * from users",
-            "Select id from users where x = 1",
-            "SELECT name FROM users",
-            "Delete from Cart",
-            "DElete from cart",
-            "Delete from cart2",
-            "Delete from code_graph_hole_",
-            "",
-            "   ",
+            "select id from t where a = 1",
+            "select id from t where a <> 1",
+            "select id from t where a != 1",
+            "select id from t where a = ?",
+            "select id from t where a > $1",
+            "select id from t where a > :id",
+            "delete from t;",
+            "create table t (id integer)",
+            "select id\nfrom t",
         ] {
-            assert!(!written_as_sentence(sql), "{sql}");
+            assert!(has_sql_only_token(sql), "{sql}");
         }
+    }
+
+    #[test]
+    fn a_language_sql_comment_marks_its_own_line_and_the_line_after_when_it_ends_one() {
+        let src = "# language=SQL\nq = 'select 1'\nx = 'select 2'  // Language=sql\n/* language=SQL */\ny = 1\n# language=SQLite\nz\nlanguage=SQL\n";
+        let mut lines: Vec<u32> = sql_marked_lines(src).into_iter().collect();
+        lines.sort_unstable();
+        assert_eq!(lines, vec![1, 2, 3, 4, 5]);
     }
 
     fn edges(src: &str) -> Vec<String> {
