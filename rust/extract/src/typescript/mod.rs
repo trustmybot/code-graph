@@ -218,12 +218,14 @@ fn joined_keyword<'t>(src: &Source16, node: Node<'t>) -> Option<Node<'t>> {
 /// The line a symbol starts on: its first decorator's, else the `export` it is declared in or the
 /// keyword alone on the line above it that joins it, else its own (`symbolStart`). An `export` or
 /// `export default` on the line above its declaration starts it, as the compiler counts it
-/// (trustmybot/code-graph#9).
+/// (trustmybot/code-graph#9). An `export` that tree-sitter read only by recovering from an error,
+/// such as `export namespace` in JavaScript, holds more than the declaration and starts none.
 fn symbol_start(src: &Source16, node: Node<'_>) -> u32 {
     let node = node
         .parent()
         .filter(|p| {
             p.kind() == "export_statement"
+                && !p.has_error()
                 && field(*p, "declaration").is_some_and(|d| d.id() == node.id())
         })
         .unwrap_or(node);
