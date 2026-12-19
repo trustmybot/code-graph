@@ -12,25 +12,28 @@ The design, what the graph holds and why, is [docs/CODE_GRAPH.md](docs/CODE_GRAP
 
 ## Install
 
-The package is on npm. Its `code-graph` command is a prebuilt Rust binary, so it needs no Bun:
+The package ships as assets of this repo's GitHub releases, not on npm: install the main tarball's
+URL for the version you want. Its `code-graph` command is a prebuilt Rust binary, so it needs no Bun:
 npm, pnpm, yarn or Bun installs it alike.
 
 ```sh
-npm install -g @trustmybot/code-graph        # stable
-npm install -g @trustmybot/code-graph@rc     # the newest release candidate
-npm install -g @trustmybot/code-graph@dev    # the newest build of the dev branch
+# https://github.com/trustmybot/code-graph/releases/download/v<version>/trustmybot-code-graph-<version>.tgz
+npm install -g https://github.com/trustmybot/code-graph/releases/download/v0.2.0/trustmybot-code-graph-0.2.0.tgz
 ```
 
-As with `@swc/core`, the binary and the native addon come in one optional dependency per platform,
-`@trustmybot/code-graph-<target>` (darwin-arm64, darwin-x64, linux-x64-gnu, linux-arm64-gnu,
-linux-x64-musl, win32-x64-msvc), and the package manager installs only the one for the machine; an
-install that leaves optional dependencies out leaves the command without its binary.
+A stable release is tagged `vX.Y.Z`, a release candidate `vX.Y.Z-rc.N` and a build of the dev
+branch `vX.Y.Z-dev.<n>.gh<PR>`; the [releases page](https://github.com/trustmybot/code-graph/releases)
+lists them, each with a `SHA256SUMS` file. As with `@swc/core`, the binary and the native addon come
+in one optional dependency per platform, `@trustmybot/code-graph-<target>` (darwin-arm64,
+darwin-x64, linux-x64-gnu, linux-arm64-gnu, linux-x64-musl, win32-x64-msvc), a tarball in the same
+release that the main tarball names by its URL, and the package manager installs only the one for
+the machine; an install that leaves optional dependencies out leaves the command without its binary.
 `bin/code-graph.js` is a small Node launcher that runs that binary. TypeScript resolution runs the
 TypeScript compiler in a JavaScript process, on Node when it is on `PATH`, else on Bun. The package's
 imports run on Node or Bun. `bun run build:package` assembles this machine's platform package
 (`npm/<target>`) and the Node bundles (`dist/`) from a local build.
 
-How the three channels are published, and how to cut a release, is
+How the three channels are released, and how to cut a release, is
 [docs/RELEASE.md](docs/RELEASE.md); the issue labels are [docs/LABELS.md](docs/LABELS.md).
 
 ## Development

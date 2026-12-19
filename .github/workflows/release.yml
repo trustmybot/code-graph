@@ -1,12 +1,12 @@
 name: release
 
-# Publishes an rc or stable release to npm, and its GitHub release on this repo, when a tag is
-# pushed (docs/RELEASE.md): vX.Y.Z-rc.N publishes X.Y.Z-rc.N under the dist-tag `rc` with a GitHub
-# prerelease; vX.Y.Z publishes X.Y.Z under `latest` with a GitHub release, only when an rc of the
-# same version passed on the same commit. Any other tag fails. Nothing publishes on a merge; only a
-# pushed tag does. The version comes from the tag alone. npm trusted publishing (OIDC)
-# authenticates the publish, so no npm token is stored anywhere. Ported from trustmybot/tmb's
-# release.yml.
+# Ships an rc or stable release as a GitHub release of this repo when a tag is pushed
+# (docs/RELEASE.md): vX.Y.Z-rc.N makes the prerelease X.Y.Z-rc.N; vX.Y.Z makes the release X.Y.Z,
+# only when an rc of the same version passed on the same commit. Either holds the `npm pack`
+# tarballs of the six platform packages and of the main package, and SHA256SUMS over the seven.
+# Any other tag fails. Nothing is released on a merge; only a pushed tag releases. The version
+# comes from the tag alone. Nothing goes to npm, so no npm account or token is needed. Ported from
+# trustmybot/tmb's release.yml.
 
 on:
   push:
@@ -25,7 +25,6 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       channel: ${{ steps.version.outputs.channel }}
-      dist_tag: ${{ steps.version.outputs.dist_tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,13 +36,13 @@ jobs:
       - id: version
         run: bun scripts/release-rules.ts channel "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
       # A stable tag must sit on the commit an rc of the same version passed, before anything is
-      # tested or published. An rc tag always passes.
+      # tested or released. An rc tag always passes.
       - name: Check the stable tag has a passed rc
         env:
           GH_TOKEN: ${{ github.token }}
         run: bun scripts/release-rules.ts check-stable "$GITHUB_REF_NAME" "$GITHUB_SHA"
 
-  # The same suite as ci.yml's test job, on the tagged commit, before anything is published.
+  # The same suite as ci.yml's test job, on the tagged commit, before anything is released.
   test:
     needs: version
     runs-on: ubuntu-latest
@@ -78,15 +77,13 @@ jobs:
   publish:
     needs: [version, test, build]
     runs-on: ubuntu-latest
-    # id-token for npm trusted publishing; contents for the GitHub release and the generate-notes API.
+    # contents for the GitHub release and the generate-notes API.
     permissions:
       contents: write
-      id-token: write
     env:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ needs.version.outputs.version }}
       CHANNEL: ${{ needs.version.outputs.channel }}
-      DIST_TAG: ${{ needs.version.outputs.dist_tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -101,26 +98,29 @@ jobs:
           path: npm
       - name: Make the binaries executable
         run: chmod +x npm/darwin-arm64/code-graph npm/darwin-x64/code-graph npm/linux-x64-gnu/code-graph npm/linux-arm64-gnu/code-graph npm/linux-x64-musl/code-graph
+      # npm packs the tarballs; nothing is published to a registry.
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-          registry-url: "https://registry.npmjs.org"
-      # Trusted publishing needs npm 11.5.1 or later.
-      - run: npm install -g npm@^11.5.1
       # Every package takes the tag's version, the main package's optional dependencies too; no step
-      # reads the version it had before. npm refuses a version it already holds, so a second push of
-      # the same tag fails at the first publish.
+      # reads the version it had before.
       - run: bun scripts/set-version.ts "$VERSION"
-      # Fails when a platform package lacks its addon, binary or script, before anything is published.
+      # Fails when a platform package lacks its addon, binary or script, before anything is released.
       - run: bun scripts/build-package.ts verify
       - run: bun scripts/build-package.ts dist
-      # The platform packages first, so the main package never names a version npm lacks.
-      - name: Publish the platform packages
+      # The main package names each platform tarball by its URL in this release, not a registry version.
+      - run: bun scripts/release-assets.ts point "$VERSION"
+      - name: Pack the seven tarballs
         run: |
+          mkdir -p "$RUNNER_TEMP/assets"
           for target in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu linux-x64-musl win32-x64-msvc; do
-            npm publish "./npm/$target" --provenance --access public --tag "$DIST_TAG"
+            npm pack "./npm/$target" --pack-destination "$RUNNER_TEMP/assets"
           done
-      - run: npm publish --provenance --access public --tag "$DIST_TAG"
+          npm pack --pack-destination "$RUNNER_TEMP/assets"
+      - name: Write the checksums
+        run: cd "$RUNNER_TEMP/assets" && sha256sum trustmybot-code-graph-*.tgz > SHA256SUMS
+      # Fails unless the folder holds exactly the seven tarballs and SHA256SUMS.
+      - run: bun scripts/release-assets.ts check "$VERSION" "$RUNNER_TEMP/assets"
       # GitHub's generated notes since the previous tag of the same kind; the one-line note when
       # the API fails.
       - name: Write the release notes
@@ -136,8 +136,10 @@ jobs:
             highest="$(printf '%s\n%s\n' "${current#v}" "$VERSION" | grep -v '^$' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)"
             if [ "$highest" = "$VERSION" ]; then flags="--latest"; else flags="--latest=false"; fi
           fi
+          # A second push of the same tag fails here: a released version is never replaced.
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag $flags \
-            --title "code-graph ${VERSION}" --notes-file "$RUNNER_TEMP/notes.md"
+            --title "code-graph ${VERSION}" --notes-file "$RUNNER_TEMP/notes.md" \
+            "$RUNNER_TEMP"/assets/*
 
   # Fast-forwards main to the stable tag's commit once the release is published. Fails, and
   # pushes nothing, when main has commits the tag does not or main is protected.

@@ -1,10 +1,13 @@
 name: dev release
 
-# Publishes every push to dev to npm as @trustmybot/code-graph at X.Y.Z-dev.<n>[.gh<PR>] under the
-# dist-tag `dev`, with its six platform packages at the same version (docs/RELEASE.md). The run
-# only builds and publishes: a pull request's own checks gate dev, and the tests run again on an rc
-# or stable tag. npm trusted publishing (OIDC) authenticates every publish, so no npm token is
-# stored anywhere. Ported from trustmybot/tmb's dev-release.yml.
+# Ships every push to dev as a GitHub prerelease of this repo, tagged v<X.Y.Z-dev.<n>[.gh<PR>]>
+# on the pushed commit and never marked latest, holding the `npm pack` tarballs of the six platform
+# packages and of the main package, and SHA256SUMS over the seven (docs/RELEASE.md). Nothing goes
+# to npm, so no npm account or token is needed. The run only builds and releases: a pull request's
+# own checks gate dev, and the tests run again on an rc or stable tag. The workflow's own token
+# creates the tag through `gh release create --target`, and GitHub starts no workflow from an event
+# that token made, so the dev tag starts no release.yml run. Ported from trustmybot/tmb's
+# dev-release.yml.
 
 on:
   push:
@@ -21,7 +24,7 @@ permissions:
 jobs:
   # The six platform packages, built and smoke-tested by build-packages.yml, uploaded for publish.
   build:
-    # A run started by hand from another branch builds and publishes nothing.
+    # A run started by hand from another branch builds and releases nothing.
     if: github.ref == 'refs/heads/dev'
     uses: ./.github/workflows/build-packages.yml
     with:
@@ -31,11 +34,11 @@ jobs:
     needs: build
     if: github.ref == 'refs/heads/dev'
     runs-on: ubuntu-latest
+    # contents for the prerelease and its tag.
     permissions:
-      contents: read
-      id-token: write # npm trusted publishing
+      contents: write
     env:
-      DIST_TAG: dev
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,7 +47,7 @@ jobs:
         with:
           bun-version: "1.4"
       - run: bun install --frozen-lockfile
-      # package.json's version is the dev version's base; the published one carries the dev suffix.
+      # package.json's version is the dev version's base; the released one carries the dev suffix.
       - id: version
         run: |
           version=$(bun scripts/dev-version.ts)
@@ -59,21 +62,30 @@ jobs:
           path: npm
       - name: Make the binaries executable
         run: chmod +x npm/darwin-arm64/code-graph npm/darwin-x64/code-graph npm/linux-x64-gnu/code-graph npm/linux-arm64-gnu/code-graph npm/linux-x64-musl/code-graph
+      # npm packs the tarballs; nothing is published to a registry.
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-          registry-url: "https://registry.npmjs.org"
-      # Trusted publishing needs npm 11.5.1 or later.
-      - run: npm install -g npm@^11.5.1
-      # The main package pins each platform package at exactly its own version.
       - run: bun scripts/set-version.ts "$VERSION"
-      # Fails when a platform package lacks its addon, binary or script, before anything is published.
+      # Fails when a platform package lacks its addon, binary or script, before anything is released.
       - run: bun scripts/build-package.ts verify
       - run: bun scripts/build-package.ts dist
-      # The platform packages first, so the main package never names a version npm lacks.
-      - name: Publish the platform packages
+      # The main package names each platform tarball by its URL in this release, not a registry version.
+      - run: bun scripts/release-assets.ts point "$VERSION"
+      - name: Pack the seven tarballs
         run: |
+          mkdir -p "$RUNNER_TEMP/assets"
           for target in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu linux-x64-musl win32-x64-msvc; do
-            npm publish "./npm/$target" --provenance --access public --tag "$DIST_TAG"
+            npm pack "./npm/$target" --pack-destination "$RUNNER_TEMP/assets"
           done
-      - run: npm publish --provenance --access public --tag "$DIST_TAG"
+          npm pack --pack-destination "$RUNNER_TEMP/assets"
+      - name: Write the checksums
+        run: cd "$RUNNER_TEMP/assets" && sha256sum trustmybot-code-graph-*.tgz > SHA256SUMS
+      # Fails unless the folder holds exactly the seven tarballs and SHA256SUMS.
+      - run: bun scripts/release-assets.ts check "$VERSION" "$RUNNER_TEMP/assets"
+      # A version whose release already exists fails here: a released version is never replaced.
+      - name: Create the GitHub prerelease
+        run: |
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "code-graph ${VERSION}" --notes "Dev build of ${GITHUB_REPOSITORY}@${GITHUB_SHA}." \
+            "$RUNNER_TEMP"/assets/*

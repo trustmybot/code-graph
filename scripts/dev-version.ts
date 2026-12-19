@@ -2,7 +2,9 @@
 //   X.Y.Z  package.json version
 //   n      first-parent commits since the highest stable vX.Y.Z tag (all of them with no such tag)
 //   PR     number from the HEAD merge or squash commit subject, omitted when there is none
-// The result is valid SemVer, so dev-release.yml publishes it to npm as is under the dist-tag `dev`.
+// The result is valid SemVer, so dev-release.yml uses it as is: the version of all seven packages,
+// and the tag v<version> of the GitHub prerelease that holds their tarballs. A dev tag is not
+// vX.Y.Z, so it never counts here as the last stable tag.
 // Ported from trustmybot/tmb's scripts/dev-version.ts.
 import { spawnSync } from "node:child_process";
 import pkg from "../package.json" with { type: "json" };

@@ -14,6 +14,11 @@ describe("highestStableTag", () => {
     expect(highestStableTag(["v0.1.0", "v0.2.0-rc.1", "dev", "0.3.0"])).toBe("v0.1.0");
   });
 
+  test("ignores the tags of dev prereleases, so a dev release never resets the count", () => {
+    expect(highestStableTag(["v0.1.0", "v0.2.0-dev.8.gh44", "v0.2.0-dev.9"])).toBe("v0.1.0");
+    expect(highestStableTag(["v0.1.0-dev.1"])).toBeUndefined();
+  });
+
   test("returns undefined with no stable tag", () => {
     expect(highestStableTag(["v0.1.0-rc.1", "dev", ""])).toBeUndefined();
     expect(highestStableTag([])).toBeUndefined();
@@ -49,7 +54,7 @@ describe("formatDevVersion", () => {
 const SEMVER =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
 
-describe("the dev version on npm", () => {
+describe("the dev version", () => {
   test("is valid SemVer, with or without the PR", () => {
     for (const version of [formatDevVersion("0.1.0", 0), formatDevVersion("0.1.0", 17, 28), formatDevVersion("1.10.3", 120, 4501)]) {
       expect(version).toMatch(SEMVER);
