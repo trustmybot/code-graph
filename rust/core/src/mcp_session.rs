@@ -62,9 +62,11 @@ pub fn graph_session_call(
             )
         })?),
     };
-    Ok(js_json::stringify(&session
-        .0
-        .call(&name, args.as_ref(), freshness.unwrap_or(true))))
+    Ok(js_json::stringify(&session.0.call(
+        &name,
+        args.as_ref(),
+        freshness.unwrap_or(true),
+    )))
 }
 
 /// The response line of `session` to one JSON-RPC message line, as the server writes it; null for
