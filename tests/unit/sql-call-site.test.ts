@@ -1,10 +1,9 @@
-// A string of code is SQL by the call it goes to, not by its letter case (trustmybot/code-graph#45,
-// src/languages/sql/README.md): an argument of a database call, a string bound to a name passed to
-// one in the same file (an element of a list a loop hands to one too), a string marked
-// `language=SQL`, or one given to a name that says SQL, in
-// Python, TypeScript, JavaScript and bash. With no call and no marker, a string counts only when it
-// holds a token an English label does not, so "Delete from cart", "DELETE FROM CART" and "Select one
-// from the list" give no table.
+// A string of code is SQL by the five rules of "SQL in strings" in src/languages/sql/README.md
+// (trustmybot/code-graph#45), not by its letter case: an argument of a database call, a string bound
+// to a name passed to one in the same file (an element of a list a loop hands to one too), a
+// `language=SQL` marker, a name that says SQL, or a sign in its text, in Python, TypeScript,
+// JavaScript and bash. A `language=` marker naming another language opts a string out. With no other
+// rule, "Delete from cart", "DELETE FROM CART" and "Select one from the list" give no table.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -152,10 +151,11 @@ const FILES: Record<string, string> = {
     "  for (const statement of MIGRATIONS) db.run(statement);",
     "}",
     'export const joined = db.run(["Delete from ts_joined", "where note is null"].join(" "));',
+    'for (const key in ["Delete from ts_keyed"]) db.run(key);',
     "",
   ].join("\n"),
-  // Python: a parameter pytest gives a name that says SQL, a function so named that returns the
-  // string (joined or not), and a comparison with a name so named.
+  // Python: no rule makes these SQL: a parameter pytest gives a name that says SQL, a function so
+  // named that returns the string (joined or not), and a comparison with a name so named.
   "tests/test_named.py": [
     "import pytest",
     "",
@@ -197,12 +197,132 @@ const FILES: Record<string, string> = {
     '    return {"sql": "Select name from py_named_key"}',
     "",
     "def analyze(conn):",
-    '    return analyze_sql_tables(conn, "Select name from py_named_call")',
+    '    return analyze_sql_tables("Select name from py_named_call", conn)',
+    "",
+    "def second(conn):",
+    '    return analyze_sql_tables(conn, "Select name from py_named_second")',
     "",
   ].join("\n"),
   "src/named.ts": [
     'export const peopleSql = "Select name from ts_named_constant";',
     'export const body = { query: "Select name from ts_named_key" };',
+    "",
+  ].join("\n"),
+  // The edge cases of the planner's decision on #45, one function each.
+  "src/edge.py": [
+    "def not_lower():",
+    '    x = "Delete from cart"',
+    "",
+    "def not_upper():",
+    '    x = "DELETE FROM CART"',
+    "",
+    "def not_sentence():",
+    '    x = "Select one from the list"',
+    "",
+    "def not_wrapped():",
+    '    x = """Delete from',
+    'cart"""',
+    "",
+    "def not_second():",
+    '    log_sql_event("x", "Delete from cart")',
+    "",
+    "def not_compared(resp):",
+    '    assert resp.title == "Select one from the list"',
+    "",
+    "def not_marked_text():",
+    "    # language=TEXT",
+    '    query = "select name from users"',
+    "",
+    "def call(db):",
+    '    db.execute("Select name from users")',
+    "",
+    "def named():",
+    '    query = "Delete from cart"',
+    "",
+    "def lines():",
+    '    x = """',
+    "select name",
+    "from orders",
+    '"""',
+    "",
+    "def bound(db):",
+    '    s = "select name from users"; db.execute(s)',
+    "",
+    "def looped(db):",
+    '    for s in ["delete from a", "delete from b"]: db.execute(s)',
+    "",
+    "def sql_call():",
+    '    run_sql("select name from users")',
+    "",
+    "def marked():",
+    "    # language=SQL",
+    '    x = "select name from users"',
+    "",
+  ].join("\n"),
+  "src/edge.ts": [
+    "declare const db: { query(s: string): unknown; run(s: string): unknown };",
+    "declare function logSqlEvent(a: string, b: string): void;",
+    "declare function runSql(s: string): void;",
+    "declare function query(s: TemplateStringsArray): unknown;",
+    "export function notLower() {",
+    '  const x = "Delete from cart";',
+    "  return x;",
+    "}",
+    "export function notUpper() {",
+    '  const x = "DELETE FROM CART";',
+    "  return x;",
+    "}",
+    "export function notSentence() {",
+    '  const x = "Select one from the list";',
+    "  return x;",
+    "}",
+    "export function notWrapped() {",
+    "  const x = `Delete from",
+    "cart`;",
+    "  return x;",
+    "}",
+    "export function notSecond() {",
+    '  logSqlEvent("x", "Delete from cart");',
+    "}",
+    "export function notCompared(resp: { title: string }) {",
+    '  return resp.title === "Select one from the list";',
+    "}",
+    "export function notTag() {",
+    "  return query`Delete from cart`;",
+    "}",
+    "export function notMarkedText() {",
+    "  // language=TEXT",
+    '  const query = "select name from users";',
+    "  return query;",
+    "}",
+    "export function call() {",
+    '  return db.query("Select name from users");',
+    "}",
+    "export function named() {",
+    '  const query = "Delete from cart";',
+    "  return query;",
+    "}",
+    "export function lines() {",
+    "  const x = `",
+    "select name",
+    "from orders",
+    "`;",
+    "  return x;",
+    "}",
+    "export function bound() {",
+    '  const s = "select name from users"; return db.query(s);',
+    "}",
+    "export function looped() {",
+    '  for (const s of ["delete from a", "delete from b"]) db.run(s);',
+    "}",
+    "export function sqlCall() {",
+    '  runSql("select name from users");',
+    "}",
+    "export function marked() {",
+    "  // language=SQL",
+    '  const x = "select name from users";',
+    "  return x;",
+    "}",
     "",
   ].join("\n"),
   // No call: a token only SQL writes keeps the string, in any case.
@@ -271,11 +391,9 @@ afterAll(() => {
 const linksOf = (file: string) => links.filter((l) => l.startsWith(`${file}:`));
 
 describe("a query in a database call is SQL in any letter case", () => {
-  test("Python: a method on any receiver, a bare call, the sql keyword, SQLAlchemy's text and either branch of a conditional", () => {
+  test("Python: a method on any receiver, a bare call, the sql keyword and SQLAlchemy's text, but no branch of a conditional", () => {
     expect(linksOf("src/calls.py")).toEqual([
       "src/calls.py:bare reads_data py_bare",
-      "src/calls.py:branch reads_data py_else",
-      "src/calls.py:branch reads_data py_then",
       "src/calls.py:keyword reads_data py_keyword",
       "src/calls.py:method reads_data py_method",
       "src/calls.py:receiver reads_data py_receiver",
@@ -287,12 +405,11 @@ describe("a query in a database call is SQL in any letter case", () => {
     expect(tables).not.toContain("py_second");
   });
 
-  test("TypeScript: a method call, a sql tag, a tag ending in .sql and Prisma's $queryRaw", () => {
+  test("TypeScript: a method call, a sql tag and a tag ending in .sql, but not a tag named for a database call, as Prisma's $queryRaw", () => {
     expect(linksOf("src/calls.ts")).toEqual([
       "src/calls.ts:memberTag reads_data ts_member_tag",
       "src/calls.ts:method reads_data ts_method",
       "src/calls.ts:prepared writes_data ts_prepared",
-      "src/calls.ts:raw reads_data ts_raw",
       "src/calls.ts:tagged reads_data ts_tagged",
     ]);
   });
@@ -318,7 +435,8 @@ describe("a label with no database call, no marker and no SQL-only token gives n
   });
 
   test("no table node is made from a label", () => {
-    for (const name of ["cart", "CART", "the", "list", "basket"]) expect(tables).not.toContain(name);
+    // `cart` is a table of src/edge.py and src/edge.ts, so the labels' own links show it is none of theirs.
+    for (const name of ["CART", "the", "list", "basket"]) expect(tables).not.toContain(name);
   });
 });
 
@@ -329,7 +447,7 @@ describe("a string bound to a name passed to a database call, or marked language
     expect(linksOf("scripts/bound.sh")).toEqual(["scripts/bound.sh:run reads_data sh_bound"]);
   });
 
-  test("the elements of a list a loop hands to a database call, and of an array joined into one, in Python and TypeScript", () => {
+  test("the elements of a list a loop hands to a database call in Python and TypeScript, but no array joined into one or looped over by key", () => {
     expect(linksOf("src/looped.py")).toEqual([
       "src/looped.py:MIGRATIONS writes_data py_looped",
       "src/looped.py:MIGRATIONS writes_data py_looped_old",
@@ -337,7 +455,6 @@ describe("a string bound to a name passed to a database call, or marked language
     expect(linksOf("src/looped.ts")).toEqual([
       "src/looped.ts:MIGRATIONS writes_data ts_looped",
       "src/looped.ts:MIGRATIONS writes_data ts_looped_old",
-      "src/looped.ts:joined writes_data ts_joined",
     ]);
   });
 
@@ -351,7 +468,7 @@ describe("a string bound to a name passed to a database call, or marked language
     expect(linksOf("scripts/marked.sh")).toEqual(["scripts/marked.sh:before reads_data sh_marked"]);
   });
 
-  test("a string given to a name that says SQL: a constant, a key, or an argument of a call so named", () => {
+  test("a string given to a name that says SQL: a constant, a key, or the first argument of a call so named", () => {
     expect(linksOf("src/named.py")).toEqual([
       "src/named.py:PEOPLE_SQL reads_data py_named_constant",
       "src/named.py:analyze reads_data py_named_call",
@@ -363,14 +480,8 @@ describe("a string bound to a name passed to a database call, or marked language
     ]);
   });
 
-  test("Python: a pytest parameter, the return value of a function and the other side of a comparison, named for SQL", () => {
-    expect(linksOf("tests/test_named.py")).toEqual([
-      "tests/test_named.py:delete_sql writes_data py_returned",
-      "tests/test_named.py:test_compare reads_data py_compared",
-      "tests/test_named.py:tests/test_named.py reads_data py_param_one",
-      "tests/test_named.py:tests/test_named.py writes_data py_param_other",
-      "tests/test_named.py:tests/test_named.py writes_data py_param_row",
-    ]);
+  test("Python: no rule makes SQL of a pytest parameter, the return value of a function or the other side of a comparison, named for SQL", () => {
+    expect(linksOf("tests/test_named.py")).toEqual([]);
   });
 });
 
@@ -381,6 +492,34 @@ describe("with no call, a token only SQL writes keeps a string in any case", () 
       "src/tokens.py:lines reads_data py_lines",
       "src/tokens.py:star reads_data py_star",
       "src/tokens.py:where reads_data py_where",
+    ]);
+  });
+});
+
+describe("the edge cases of the five rules give exactly their tables", () => {
+  test("Python: labels, a wrapped label, a second argument, a comparison and language=TEXT give none; each rule gives its table", () => {
+    expect(linksOf("src/edge.py")).toEqual([
+      "src/edge.py:bound reads_data users",
+      "src/edge.py:call reads_data users",
+      "src/edge.py:lines reads_data orders",
+      "src/edge.py:looped writes_data a",
+      "src/edge.py:looped writes_data b",
+      "src/edge.py:marked reads_data users",
+      "src/edge.py:named writes_data cart",
+      "src/edge.py:sql_call reads_data users",
+    ]);
+  });
+
+  test("TypeScript: the same, and a template tagged query is no SQL", () => {
+    expect(linksOf("src/edge.ts")).toEqual([
+      "src/edge.ts:bound reads_data users",
+      "src/edge.ts:call reads_data users",
+      "src/edge.ts:lines reads_data orders",
+      "src/edge.ts:looped writes_data a",
+      "src/edge.ts:looped writes_data b",
+      "src/edge.ts:marked reads_data users",
+      "src/edge.ts:named writes_data cart",
+      "src/edge.ts:sqlCall reads_data users",
     ]);
   });
 });
