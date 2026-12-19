@@ -17,7 +17,7 @@ flowchart TD
 
 ## 1. Three channels as GitHub releases
 
-**A push to `dev` releases a dev build. An rc or a stable release is released only by its tag.** Each channel is a GitHub release of trustmybot/code-graph, tagged `v<version>`, holding the same assets (section 3b): the tarballs of the one package, `@trustmybot/code-graph`, and of its six platform packages (section 3a), at the same version, and their checksums.
+**A push to `dev` releases a dev build. An rc or a stable release is released only by its tag.** Each channel is a GitHub release of trustmybot/code-graph, tagged `v<version>`, holding the same assets (section 3b): a tarball of `@trustmybot/code-graph`, a tarball of each of its platform packages (section 3a), all at one version, and a checksum file over them.
 
 | Channel | Version | Made by | On GitHub | Install |
 |---|---|---|---|---|
