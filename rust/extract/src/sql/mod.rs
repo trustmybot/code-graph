@@ -514,11 +514,12 @@ fn lacking(refs: &[Ref], holed: &[Ref]) -> Vec<Ref> {
 /// called is read only when its text as written holds an SQL-only token.
 pub fn sql_in_filled_code(pieces: &[StringPiece], owner: usize, called: bool, out: &mut Collector) {
     let (written, written_starts) = code_string(pieces, Side::Written);
-    if !(called || has_sql_only_token(&written)) {
+    let filled_all: String = pieces.iter().map(|p| p.filled.as_str()).collect();
+    // A filled-in constant is the string's own text, so its tokens count too.
+    if !(called || has_sql_only_token(&written) || has_sql_only_token(&filled_all)) {
         return;
     }
     let written_readable = starts_like_statement(&written);
-    let filled_all: String = pieces.iter().map(|p| p.filled.as_str()).collect();
     let filled_readable = starts_like_statement(&filled_all);
     let lang = Some(SQL_LANGUAGE);
     for statement in read_sql(&written, SQL_HOLE) {
