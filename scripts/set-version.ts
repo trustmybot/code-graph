@@ -1,4 +1,4 @@
-// Sets one version across the package and its platform packages, before a release publishes them
+// Sets one version across the package and its platform packages, before a release packs them
 // (docs/RELEASE.md): package.json's version, its optionalDependencies on every platform package,
 // and the version of each npm/<target>/package.json. The main package pins each platform package
 // at exactly its own version, so all seven must move together.
@@ -11,7 +11,7 @@ import { PLATFORM_PACKAGE_PREFIX, PLATFORM_TARGETS } from "../src/native/platfor
 const ROOT = path.resolve(import.meta.dir, "..");
 
 /** A SemVer 2.0.0 version, with an optional prerelease and build: 1.2.3, 1.2.3-dev.4.gh5, 1.2.3-rc.1. */
-const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+export const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 type Manifest = { name: string; version: string; optionalDependencies?: Record<string, string> };
 

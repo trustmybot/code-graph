@@ -1,6 +1,7 @@
 // The release rules release.yml enforces (docs/RELEASE.md, "What a stable release must hold").
-// Ported from trustmybot/tmb's scripts/release-rules.ts; code-graph publishes to npm and keeps its
-// GitHub releases on its own repo, not on a separate releases repo.
+// Ported from trustmybot/tmb's scripts/release-rules.ts; code-graph ships its builds as assets of
+// GitHub releases on its own repo, not on a separate releases repo, and publishes nothing to npm.
+// A dev prerelease's tag vX.Y.Z-dev.<n>[.gh<PR>] is neither shape below, so every rule ignores it.
 //   bun scripts/release-rules.ts channel <tag>
 //       prints `version=X.Y.Z[-rc.N]` and `channel=rc|stable` for $GITHUB_OUTPUT, and fails on a
 //       tag that is neither vX.Y.Z nor vX.Y.Z-rc.N
@@ -35,7 +36,7 @@ export type Verdict = { ok: boolean; message: string };
 
 export type ReleaseTag = { tag: string; core: [number, number, number]; rc: number | null };
 
-// No leading zeros: npm refuses a version such as 01.2.0, so the tag is refused before the publish.
+// No leading zeros: SemVer and npm refuse a version such as 01.2.0, so the tag is refused before the build.
 const NUMBER = "(0|[1-9]\\d*)";
 const TAG_SHAPE = new RegExp(`^v${NUMBER}\\.${NUMBER}\\.${NUMBER}(?:-rc\\.${NUMBER})?$`);
 
@@ -52,15 +53,12 @@ export function parseTag(tag: string): ReleaseTag | null {
 
 export type Channel = "rc" | "stable";
 
-/** The npm dist-tag each channel publishes under. */
-export const DIST_TAG: Record<Channel | "dev", string> = { dev: "dev", rc: "rc", stable: "latest" };
-
 /** A tag's version (the tag without its `v`) and channel, or the refusal for any other tag. */
-export function tagChannel(tag: string): { ok: true; version: string; channel: Channel; distTag: string } | { ok: false; message: string } {
+export function tagChannel(tag: string): { ok: true; version: string; channel: Channel } | { ok: false; message: string } {
   const parsed = parseTag(tag);
   if (!parsed) return { ok: false, message: `tag ${tag} is neither vX.Y.Z nor vX.Y.Z-rc.N` };
   const channel: Channel = parsed.rc === null ? "stable" : "rc";
-  return { ok: true, version: parsed.tag.slice(1), channel, distTag: DIST_TAG[channel] };
+  return { ok: true, version: parsed.tag.slice(1), channel };
 }
 
 /** Release order: negative when a is older. A stable release sorts after its rcs. */
@@ -107,7 +105,7 @@ function tagCommit(run: Runner, tag: string): string | undefined {
   return result.status === 0 ? result.stdout.trim() || undefined : undefined;
 }
 
-/** Whether `tag` has a published prerelease on the repo: the rc run makes it only after its npm publish. */
+/** Whether `tag` has a published prerelease on the repo: the rc run makes it only after its tests and build pass. */
 function hasPrerelease(run: Runner, tag: string): boolean {
   const result = run("gh", ["release", "view", tag, "--repo", SOURCE_REPO, "--json", "isPrerelease", "-q", ".isPrerelease"]);
   return result.status === 0 && result.stdout.trim() === "true";
@@ -204,7 +202,7 @@ export function main(argv: readonly string[], run: Runner = spawnRunner, env: No
       console.error(result.message);
       return 1;
     }
-    console.log(`version=${result.version}\nchannel=${result.channel}\ndist_tag=${result.distTag}`);
+    console.log(`version=${result.version}\nchannel=${result.channel}`);
     return 0;
   }
   if (command === "check-stable" && rest.length === 2) return report(checkStable(rest[0]!, rest[1]!, run));
