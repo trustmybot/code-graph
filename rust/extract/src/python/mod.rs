@@ -594,14 +594,32 @@ fn sql_arguments<'t>(call: Node<'t>, src: &Source16) -> Vec<Node<'t>> {
 }
 
 /// The names of the file handed bare to a database call as its SQL (`sqlBoundNames`).
+/// A `for` loop whose variable is such a name, or says SQL, binds the name it loops over too, as
+/// in `for statement in MIGRATIONS: db.execute(statement)`.
 fn sql_bound_names(root: Node<'_>, src: &Source16) -> HashSet<String> {
-    descendants_of_type(root, &["call"])
+    let mut bound: HashSet<String> = descendants_of_type(root, &["call"])
         .into_iter()
         .filter(|call| is_sql_call(*call, src))
         .flat_map(|call| sql_arguments(call, src))
         .filter(|a| a.kind() == "identifier")
         .map(|a| src.text(a))
-        .collect()
+        .collect();
+    let looped: Vec<String> = descendants_of_type(root, &["for_statement"])
+        .into_iter()
+        .filter(|f| {
+            f.child_by_field_name("left").is_some_and(|v| {
+                v.kind() == "identifier" && {
+                    let name = src.text(v);
+                    bound.contains(&name) || names_sql(&name)
+                }
+            })
+        })
+        .filter_map(|f| f.child_by_field_name("right"))
+        .filter(|over| over.kind() == "identifier")
+        .map(|over| src.text(over))
+        .collect();
+    bound.extend(looped);
+    bound
 }
 
 /// The expression a string of code is the value of: the string itself, or the parentheses, `%`
@@ -638,11 +656,18 @@ fn string_expression<'t>(node: Node<'t>, src: &Source16) -> Node<'t> {
 }
 
 /// Whether a string of code goes to a database call (`sqlCallSite`): an argument that hands one
-/// its SQL, or the value assigned to a plain name of `bound`. A string given to a name that says
-/// SQL (`names_sql`) goes there too: a keyword argument, a dict key written as a plain string, an
-/// assignment's target, or any argument of a call so named.
+/// its SQL, or the value assigned to a plain name of `bound`, itself or as an element of a list or
+/// tuple. A string given to a name that says SQL (`names_sql`) goes there too: a keyword argument, a
+/// dict key written as a plain string, an assignment's target, or any argument of a call so named.
 fn goes_to_sql_call(node: Node<'_>, src: &Source16, bound: &HashSet<String>) -> bool {
-    let value = string_expression(node, src);
+    let mut value = string_expression(node, src);
+    // An element of a list or tuple goes where the list goes.
+    if let Some(list) = value
+        .parent()
+        .filter(|p| matches!(p.kind(), "list" | "tuple"))
+    {
+        value = list;
+    }
     let Some(parent) = value.parent() else {
         return false;
     };

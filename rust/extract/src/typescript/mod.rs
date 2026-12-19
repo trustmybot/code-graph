@@ -198,13 +198,31 @@ fn sql_arguments<'t>(call: Node<'t>, src: &Source16) -> Vec<Node<'t>> {
 }
 
 /// The names of the file handed bare to a database call as its SQL (`sqlBoundNames`).
+/// A `for … of` loop whose variable is such a name, or says SQL, binds the name it loops over too,
+/// as in `for (const statement of MIGRATIONS) db.run(statement)`.
 fn sql_bound_names(root: Node<'_>, src: &Source16) -> HashSet<String> {
-    descendants_of_type(root, &["call_expression"])
+    let mut bound: HashSet<String> = descendants_of_type(root, &["call_expression"])
         .into_iter()
         .flat_map(|call| sql_arguments(call, src))
         .filter(|a| a.kind() == "identifier")
         .map(|a| text(src, a))
-        .collect()
+        .collect();
+    let looped: Vec<String> = descendants_of_type(root, &["for_in_statement"])
+        .into_iter()
+        .filter(|f| {
+            field(*f, "left").is_some_and(|v| {
+                v.kind() == "identifier" && {
+                    let name = text(src, v);
+                    bound.contains(&name) || names_sql(&name)
+                }
+            })
+        })
+        .filter_map(|f| field(f, "right"))
+        .filter(|over| over.kind() == "identifier")
+        .map(|over| text(src, over))
+        .collect();
+    bound.extend(looped);
+    bound
 }
 
 /// The expression a string of code is the value of: the string itself, or the parentheses, type
@@ -224,11 +242,16 @@ fn string_expression(node: Node<'_>) -> Node<'_> {
 }
 
 /// Whether a string of code goes to a database call (`sqlCallSite`): an argument that hands one
-/// its SQL, a tagged template of one, or the value given to a plain name of `bound`. A string given
+/// its SQL, a tagged template of one, or the value given to a plain name of `bound`, itself or as an
+/// element of an array. A string given
 /// to a name that says SQL (`names_sql`) goes there too: an object's key, a variable or property it
 /// is assigned to, or any argument of a call so named.
 fn goes_to_sql_call(node: Node<'_>, src: &Source16, bound: &HashSet<String>) -> bool {
-    let value = string_expression(node);
+    let mut value = string_expression(node);
+    // An element of an array goes where the array goes.
+    if let Some(array) = value.parent().filter(|p| p.kind() == "array") {
+        value = array;
+    }
     let Some(parent) = value.parent() else {
         return false;
     };

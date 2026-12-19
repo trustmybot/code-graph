@@ -1,6 +1,7 @@
 // A string of code is SQL by the call it goes to, not by its letter case (trustmybot/code-graph#45,
 // src/languages/sql/README.md): an argument of a database call, a string bound to a name passed to
-// one in the same file, a string marked `language=SQL`, or one given to a name that says SQL, in
+// one in the same file (an element of a list a loop hands to one too), a string marked
+// `language=SQL`, or one given to a name that says SQL, in
 // Python, TypeScript, JavaScript and bash. With no call and no marker, a string counts only when it
 // holds a token an English label does not, so "Delete from cart", "DELETE FROM CART" and "Select one
 // from the list" give no table.
@@ -135,6 +136,23 @@ const FILES: Record<string, string> = {
     "",
   ].join("\n"),
   "scripts/bound.sh": ["#!/bin/bash", "run() {", '  Q="Select name from sh_bound"', '  psql -c "$Q"', "}", ""].join("\n"),
+  // A list a loop hands, element by element, to a database call.
+  "src/looped.py": [
+    'MIGRATIONS = ["Alter table py_looped add column note text", "Drop table py_looped_old"]',
+    "",
+    "def migrate(db):",
+    "    for step in MIGRATIONS:",
+    "        db.execute(step)",
+    "",
+  ].join("\n"),
+  "src/looped.ts": [
+    "declare const db: { run(s: string): unknown };",
+    'const MIGRATIONS = ["Alter table ts_looped add column note text", "Drop table ts_looped_old"];',
+    "export function migrate() {",
+    "  for (const statement of MIGRATIONS) db.run(statement);",
+    "}",
+    "",
+  ].join("\n"),
   // The same name, never passed to a database call, is no SQL.
   "src/unbound.py": ["def run(db):", '    label = "Select name from py_unbound"', "    show(label)", ""].join("\n"),
   // A `language=SQL` comment, on the line before or on the string's own line.
@@ -288,6 +306,17 @@ describe("a string bound to a name passed to a database call, or marked language
     expect(linksOf("src/bound.py")).toEqual(["src/bound.py:run reads_data py_bound"]);
     expect(linksOf("src/bound.ts")).toEqual(["src/bound.ts:run reads_data ts_bound"]);
     expect(linksOf("scripts/bound.sh")).toEqual(["scripts/bound.sh:run reads_data sh_bound"]);
+  });
+
+  test("the elements of a list a loop hands to a database call, in Python and TypeScript", () => {
+    expect(linksOf("src/looped.py")).toEqual([
+      "src/looped.py:MIGRATIONS writes_data py_looped",
+      "src/looped.py:MIGRATIONS writes_data py_looped_old",
+    ]);
+    expect(linksOf("src/looped.ts")).toEqual([
+      "src/looped.ts:MIGRATIONS writes_data ts_looped",
+      "src/looped.ts:MIGRATIONS writes_data ts_looped_old",
+    ]);
   });
 
   test("a name passed to no database call binds no SQL", () => {
