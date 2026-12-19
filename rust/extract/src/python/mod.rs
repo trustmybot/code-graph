@@ -71,10 +71,6 @@ fn exported_name(name: &str) -> u32 {
     u32::from(!name.starts_with('_'))
 }
 
-fn parent_kind_is(node: Node<'_>, kind: &str) -> bool {
-    node.parent().is_some_and(|p| p.kind() == kind)
-}
-
 /// A definition's anchor: the decorated definition around it, else itself.
 fn anchor_of(node: Node<'_>) -> Node<'_> {
     match node.parent() {
@@ -1276,7 +1272,7 @@ impl<'t> Py<'t> {
                     ..at.clone()
                 };
             }
-            "expression_statement" if parent_kind_is(node, "module") => {
+            "expression_statement" if at.place == Place::Module => {
                 let assignment = named(node).into_iter().next();
                 let left = assignment
                     .filter(|a| {

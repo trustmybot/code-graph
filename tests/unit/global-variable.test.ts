@@ -280,3 +280,98 @@ describe("a name a module-level Python `for` or `with` binds is seen by the whol
     db.close();
   });
 });
+
+// trustmybot/code-graph#12: an assignment in a module-level block (`if`, `elif`, `else`, `try`,
+// `except`, `finally`, `while`, `with`, `for`) binds a module name, at any depth of such blocks, so
+// it is a global variable, as a top-level assignment is. A name assigned twice is one node, at its
+// first assignment. The same assignment in a function, a class or a lambda binds a local, and the
+// name `except … as e` binds is deleted at the handler's end: neither is a node.
+const PY_BLOCK_FILES = {
+  "kiln/__init__.py": "",
+  "kiln/vent.py": lines(
+    "TOP = 0", //                                         1
+    "if TOP:", //                                         2
+    "    LEVEL = 1", //                                   3
+    "elif TOP > 1:", //                                   4
+    "    ELIF_V = 2", //                                  5
+    "else:", //                                           6
+    "    ELSE_V, (P, Q) = 3, (4, 5)", //                  7
+    "try:", //                                            8
+    "    T = 1", //                                       9
+    "except ValueError as err:", //                       10
+    "    T = 2", //                                       11
+    "finally:", //                                        12
+    "    FIN = 3", //                                     13
+    "while TOP:", //                                      14
+    "    W = 1", //                                       15
+    'with open("p") as fh:', //                           16
+    "    H = 1", //                                       17
+    "for i in range(3):", //                              18
+    "    F = 1", //                                       19
+    "    if i:", //                                       20
+    "        DEEP = len", //                              21
+    "", //                                                22
+    "", //                                                23
+    "def stoke():", //                                    24
+    "    if TOP:", //                                     25
+    "        own = 1", //                                 26
+    "    return DEEP() + own", //                         27
+    "", //                                                28
+    "", //                                                29
+    "class Grate:", //                                    30
+    "    if TOP:", //                                     31
+    "        slot = 1", //                                32
+    "", //                                                33
+    "", //                                                34
+    "fan = lambda: [inner := 1]", //                      35
+  ),
+};
+
+describe("an assignment in a module-level Python block is seen by the whole module", () => {
+  async function builtPy() {
+    const sha = commitFiles(project, { ".gitignore": RECORD_IGNORE, ...PY_BLOCK_FILES });
+    const db = openGraphDb(project, null);
+    await buildLayer(db, project, sha, "a", { force: true, strategy: "name-based" });
+    return db;
+  }
+  const pyNodes = (db: Database): Node[] =>
+    db
+      .query("SELECT kind, qualified_name, start_line, end_line FROM symbols WHERE layer = 'a' AND path = 'kiln/vent.py' AND kind != 'file' ORDER BY start_line, qualified_name")
+      .all() as Node[];
+  const data = (qualified_name: string, start_line: number, end_line: number): Node => ({ kind: "global_variable", qualified_name, start_line, end_line });
+
+  test("each name an assignment in an if, elif, else, try, except, finally, while, with or for body binds is a global variable", async () => {
+    const db = await builtPy();
+    expect(pyNodes(db).filter((n) => n.kind === "global_variable")).toEqual([
+      data("TOP", 1, 1),
+      data("LEVEL", 3, 3),
+      data("ELIF_V", 5, 5),
+      data("ELSE_V", 7, 7),
+      data("P", 7, 7),
+      data("Q", 7, 7),
+      data("T", 9, 9),
+      data("FIN", 13, 13),
+      data("W", 15, 15),
+      data("fh", 16, 16),
+      data("H", 17, 17),
+      data("i", 18, 18),
+      data("F", 19, 19),
+      data("DEEP", 21, 21),
+      data("fan", 35, 35),
+    ]);
+    db.close();
+  });
+
+  test("an assignment in a function, a class or a lambda, and an except's name, make no node", async () => {
+    const db = await builtPy();
+    const names = pyNodes(db).filter((n) => n.kind === "global_variable").map((n) => n.qualified_name);
+    for (const none of ["own", "slot", "inner", "err"]) expect(names).not.toContain(none);
+    db.close();
+  });
+
+  test("a call of such a name resolves to its node from a function", async () => {
+    const db = await builtPy();
+    expect(callOf(rows(db, "a"), "kiln/vent.py:stoke", "DEEP")).toEqual({ dst: "kiln/vent.py:DEEP", state: "resolved" });
+    db.close();
+  });
+});
