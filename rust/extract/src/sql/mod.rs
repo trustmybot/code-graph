@@ -7,7 +7,7 @@
 //! creates such code, the node is made from the head alone. A string of code (`sql_in_code`) is read
 //! only when it starts like a statement and either goes to a database call, as its language judges,
 //! or holds a token only SQL writes; it gives only its read, complete statements.
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use serde::{Deserialize, Serialize};
@@ -294,45 +294,112 @@ pub fn names_sql(name: &str) -> bool {
     words.iter().any(|w| w == "sql")
 }
 
-/// The marker a comment puts before or beside a string to say it is SQL, in any letter case
-/// (`SQL_MARKER`), as in `# language=SQL` or `// language=SQL`.
-const SQL_MARKER: &str = "language=sql";
+/// The key a comment names a string's language by, in any letter case (`LANGUAGE_MARKER`), as
+/// JetBrains' language injection writes it: `# language=SQL` or `// language=SQL`.
+const LANGUAGE_MARKER: &str = "language=";
+
+/// The language a marker names for SQL, in any letter case.
+const SQL_LANGUAGE_ID: &str = "sql";
 
 /// The tokens that open a comment the marker may sit in, in the languages that call `sql_in_code`.
 const COMMENT_OPENERS: [&str; 3] = ["#", "//", "/*"];
 
-/// The lines of `src`, counted from 1, that an SQL marker marks (`sqlMarkedLines`): a line holding
-/// a comment `language=SQL`, and the line after one whose comment ends with it. A string whose
-/// first line is marked is SQL whatever call it goes to.
-pub fn sql_marked_lines(src: &str) -> HashSet<u32> {
-    let mut marked = HashSet::new();
+/// The lines of `src`, counted from 1, that a language marker marks, each with whether it marks
+/// SQL (`languageMarkedLines`): a line holding a comment `language=<id>`, and the line after one
+/// whose comment ends with it. A string whose first line is marked `language=SQL` is SQL whatever
+/// call it goes to; one marked with any other id, as `# language=TEXT`, is not SQL whatever rule
+/// would make it so. A line marked both ways is not SQL.
+pub fn language_marked_lines(src: &str) -> HashMap<u32, bool> {
+    let mut marked: HashMap<u32, bool> = HashMap::new();
+    let mut mark = |line: u32, sql: bool| {
+        let entry = marked.entry(line).or_insert(sql);
+        *entry = *entry && sql;
+    };
     for (row, line) in src.lines().enumerate() {
         let lower = line.to_ascii_lowercase();
-        let Some(at) = lower.find(SQL_MARKER) else {
+        let Some(at) = lower.find(LANGUAGE_MARKER) else {
             continue;
         };
         let before = lower[..at].trim_end();
-        let after = &lower[at + SQL_MARKER.len()..];
-        if !COMMENT_OPENERS.iter().any(|o| before.ends_with(o)) || after.starts_with(is_word) {
+        let after = &lower[at + LANGUAGE_MARKER.len()..];
+        let id: String = after.chars().take_while(|c| is_word(*c)).collect();
+        if !COMMENT_OPENERS.iter().any(|o| before.ends_with(o)) || id.is_empty() {
             continue;
         }
+        let sql = id == SQL_LANGUAGE_ID;
         let line = u32::try_from(row).unwrap_or(u32::MAX).saturating_add(1);
-        marked.insert(line);
-        let rest = after.trim();
+        mark(line, sql);
+        let rest = after[id.len()..].trim();
         if rest.is_empty() || rest == "*/" {
-            marked.insert(line.saturating_add(1));
+            mark(line.saturating_add(1), sql);
         }
     }
     marked
 }
 
+/// The clause keywords a line of SQL starts with (`SQL_CLAUSE_KEYWORDS`), each a run of words
+/// matched in any case. A line break counts as an SQL-only token only before one of them, so a
+/// statement written over several lines, as `SELECT name\nFROM orders`, holds one, and a label
+/// wrapped over two lines, as `Delete from\ncart`, does not.
+const SQL_CLAUSE_KEYWORDS: [&str; 30] = [
+    "select",
+    "from",
+    "where",
+    "join",
+    "left join",
+    "left outer join",
+    "right join",
+    "right outer join",
+    "inner join",
+    "outer join",
+    "cross join",
+    "full join",
+    "full outer join",
+    "on",
+    "set",
+    "values",
+    "order by",
+    "group by",
+    "having",
+    "limit",
+    "offset",
+    "union",
+    "returning",
+    "and",
+    "or",
+    "insert",
+    "update",
+    "delete",
+    "with",
+    "into",
+];
+
+/// Whether `rest`, the text after a line break, starts with a clause keyword of
+/// SQL_CLAUSE_KEYWORDS, after its leading whitespace.
+fn starts_with_clause_keyword(rest: &[char]) -> bool {
+    let line: String = rest.iter().collect();
+    let line = line.trim_start();
+    if !line.starts_with(char::is_alphabetic) {
+        return false;
+    }
+    let words: Vec<String> = line
+        .split(|c: char| !is_word(c))
+        .filter(|w| !w.is_empty())
+        .take(3)
+        .map(str::to_lowercase)
+        .collect();
+    SQL_CLAUSE_KEYWORDS.iter().any(|keyword| {
+        let keyword: Vec<&str> = keyword.split(' ').collect();
+        keyword.len() <= words.len() && keyword.iter().zip(&words).all(|(k, w)| k == w)
+    })
+}
+
 /// Whether the text of a string of code holds a token only SQL writes, outside its quoted
 /// literals (`hasSqlOnlyToken`): `*`, `=`, `<>`, `!=`, `?`, `$` then a digit, `:` then a name,
-/// `;`, `(`, or a line break inside the text. A string that goes to no database call and bears no
-/// marker is SQL only with one, so a UI label such as `Delete from cart` or `Select one from the
-/// list` gives nothing. A label is one line, and one with a parenthesis, as `Delete from cart (2)`,
-/// does not parse as a complete statement, so `(` and a line break keep the SQL a program builds
-/// or tests apart from its calls, as `create table t (id integer)`.
+/// `;`, `(`, or a line break before a clause keyword of SQL_CLAUSE_KEYWORDS: rule 5 of "SQL in
+/// strings" in src/languages/sql/README.md. A string no other rule makes SQL is SQL only with one,
+/// so a UI label such as `Delete from cart` or `Select one from the list` gives nothing, even
+/// wrapped over two lines.
 pub fn has_sql_only_token(text: &str) -> bool {
     let chars: Vec<char> = text.trim().chars().collect();
     let mut quote: Option<char> = None;
@@ -349,7 +416,8 @@ pub fn has_sql_only_token(text: &str) -> bool {
                 quote = Some(c);
                 false
             }
-            '*' | '=' | '?' | ';' | '(' | '\n' => true,
+            '*' | '=' | '?' | ';' | '(' => true,
+            '\n' => starts_with_clause_keyword(&chars[i + 1..]),
             '<' => next == Some('>'),
             '!' => next == Some('='),
             '$' => next.is_some_and(|n| n.is_ascii_digit()),
@@ -365,10 +433,11 @@ pub fn has_sql_only_token(text: &str) -> bool {
 
 /// The tables of the SQL in a string of code, with edges from `owner` (`sqlInCode`). `text` is
 /// the string's value, each interpolated value SQL_HOLE; `first` and `last` are the lines the
-/// string spans in the file. `called` says the language found the string SQL by where it goes: an
-/// argument of a database call, bound to a name passed to one, or marked `language=SQL`; a string
-/// that is not counts only when it holds an SQL-only token (`has_sql_only_token`), and otherwise
-/// gives nothing and is not counted. Every dialect is tried, and a statement counts when it is
+/// string spans in the file. `called` says the language found the string SQL by rules 1 to 4 of
+/// "SQL in strings" in src/languages/sql/README.md (a database call, a name bound to one, a
+/// `language=SQL` marker, a name that says SQL); a string that is not counts only when it holds an
+/// SQL-only token (`has_sql_only_token`), and otherwise gives nothing and is not counted. A string
+/// marked with another language never reaches here. Every dialect is tried, and a statement counts when it is
 /// read and complete.
 pub fn sql_in_code(
     text: &str,
@@ -511,7 +580,8 @@ fn lacking(refs: &[Ref], holed: &[Ref]) -> Vec<Ref> {
 /// node its reading with holes names that they lack, on the lines of that reading. An edge to the
 /// store alone is kept only when the filled-in text gives nothing. Each side is read only when its
 /// whole text starts like a statement. `called` is as `sql_in_code` takes it; a string not
-/// called is read only when its text as written holds an SQL-only token.
+/// called is read only when its text as written, or with its constants filled in, holds an
+/// SQL-only token.
 pub fn sql_in_filled_code(pieces: &[StringPiece], owner: usize, called: bool, out: &mut Collector) {
     let (written, written_starts) = code_string(pieces, Side::Written);
     let filled_all: String = pieces.iter().map(|p| p.filled.as_str()).collect();
@@ -643,7 +713,7 @@ pub fn extract_sql(rel_path: &str, src: &str) -> Extraction {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_sql, has_sql_only_token, names_sql, sql_marked_lines};
+    use super::{extract_sql, has_sql_only_token, language_marked_lines, names_sql};
 
     #[test]
     fn a_name_says_sql_by_its_word_sql_or_as_an_argument_name() {
@@ -674,6 +744,11 @@ mod tests {
             "Select 'a = b' from the list",
             "Pay $ now",
             "\nDelete from cart\n",
+            "Delete from\ncart",
+            "Select one from the list\nbelow",
+            "Delete from\n  cart items",
+            "Choose a seat\nleft of the aisle",
+            "Delete from cart\n\n  selected items",
             "",
         ] {
             assert!(!has_sql_only_token(label), "{label}");
@@ -689,17 +764,42 @@ mod tests {
             "delete from t;",
             "create table t (id integer)",
             "select id\nfrom t",
+            "SELECT name\n  FROM orders",
+            "select name\nfrom orders",
+            "select a\nfrom t\nleft join u\non t.id\n  ORDER BY a",
+            "insert\ninto t values\n  (1)",
+            "select a from t\n  LEFT OUTER JOIN u",
+            "delete from t\n\n  where id is null",
         ] {
             assert!(has_sql_only_token(sql), "{sql}");
         }
     }
 
     #[test]
-    fn a_language_sql_comment_marks_its_own_line_and_the_line_after_when_it_ends_one() {
-        let src = "# language=SQL\nq = 'select 1'\nx = 'select 2'  // Language=sql\n/* language=SQL */\ny = 1\n# language=SQLite\nz\nlanguage=SQL\n";
-        let mut lines: Vec<u32> = sql_marked_lines(src).into_iter().collect();
+    fn a_language_comment_marks_its_own_line_and_the_line_after_when_it_ends_one() {
+        let src = "# language=SQL\nq = 'select 1'\nx = 'select 2'  // Language=sql\n/* language=SQL */\ny = 1\n# language=TEXT\nz\nlanguage=SQL\nw = 1 # language=SQLite\n";
+        let mut lines: Vec<(u32, bool)> = language_marked_lines(src).into_iter().collect();
         lines.sort_unstable();
-        assert_eq!(lines, vec![1, 2, 3, 4, 5]);
+        assert_eq!(
+            lines,
+            vec![
+                (1, true),
+                (2, true),
+                (3, true),
+                (4, true),
+                (5, true),
+                (6, false),
+                (7, false),
+                (9, false),
+                (10, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_line_marked_both_sql_and_another_language_is_not_sql() {
+        let marked = language_marked_lines("# language=SQL\nq = 'select 1'  # language=TEXT\n");
+        assert_eq!(marked.get(&2), Some(&false));
     }
 
     fn edges(src: &str) -> Vec<String> {

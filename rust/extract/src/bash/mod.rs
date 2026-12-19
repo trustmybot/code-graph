@@ -15,7 +15,7 @@ use crate::contract::{ExtractedSymbol, Extraction, labels};
 use crate::js::{is_word, one_line};
 use crate::kit::hash_file_row;
 use crate::md5_hex::md5_hex;
-use crate::sql::{SQL_HOLE, names_sql, sql_in_code, sql_marked_lines};
+use crate::sql::{SQL_HOLE, language_marked_lines, names_sql, sql_in_code};
 use crate::tree::named;
 use crate::tree16::{self, Source16, doc_of, end, normalized_hash, start};
 use repair::{Head, UnparsedHead, parse_repaired, unparsed_heads};
@@ -151,8 +151,8 @@ struct Walk<'a, 't> {
     builtins: HashSet<&'static str>,
     /// The variables expanded bare as an argument of a database's client.
     sql_bound: HashSet<String>,
-    /// The lines a `language=SQL` comment marks.
-    sql_marked: HashSet<u32>,
+    /// The lines a `language=` comment marks, each with whether it marks SQL.
+    language_marked: HashMap<u32, bool>,
 }
 
 impl<'t> Walk<'_, 't> {
@@ -250,9 +250,12 @@ impl<'t> Walk<'_, 't> {
                     row_line(node.start_position().row),
                     row_line(node.end_position().row),
                 );
-                let called = self.sql_marked.contains(&first)
-                    || goes_to_sql_command(node, self.src, &self.sql_bound);
-                sql_in_code(&value, scope, first, last, called, &mut self.out);
+                let marked = self.language_marked.get(&first).copied();
+                if marked != Some(false) {
+                    let called = marked == Some(true)
+                        || goes_to_sql_command(node, self.src, &self.sql_bound);
+                    sql_in_code(&value, scope, first, last, called, &mut self.out);
+                }
             }
             _ => {}
         }
@@ -343,7 +346,7 @@ pub fn extract_bash(rel_path: &str, src: &str) -> Result<Extraction, String> {
         head_names,
         builtins: SH_BUILTINS.split(' ').collect(),
         sql_bound: sql_bound_names(root, &source),
-        sql_marked: sql_marked_lines(src),
+        language_marked: language_marked_lines(src),
     };
     walk.visit(root, 0, None)?;
     walk.make_unparsed_up_to(usize::MAX);
