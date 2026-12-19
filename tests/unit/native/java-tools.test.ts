@@ -228,6 +228,25 @@ describe("the find order", () => {
     expect((expectSameCopy("a setting that names a copy that is not there, or that does not run: missing / 2", WIDGET) as { missing: string }).missing).toContain("which does not run (`widget --version` failed: )");
   });
 
+  test("a setting that names a copy that is not there, or that does not run: its one fix is the setting, where it lives", () => {
+    const settings = path.join(state, TOOL_PATHS_FILE);
+    const fix = `; point \`paths.widget\` in ${settings} at a \`widget\` that runs, or remove it`;
+    const nowhere = path.join(scratch, "nowhere", "widget");
+    settingNames("widget", nowhere);
+    const language: Described = { ...WIDGET, programInstalls: false };
+    for (const d of [WIDGET, language]) {
+      const { missing } = JSON.parse(addon().toolsFindCopy(JSON.stringify(d), JSON.stringify(places()))) as { missing: string };
+      expect(missing).toBe(`the setting names ${nowhere} for \`widget\`, which is not a program that runs${fix}`);
+    }
+    const failing = path.join(scratch, "failing-setting", "widget");
+    mkdirSync(path.dirname(failing));
+    writeFileSync(failing, "#!/bin/sh\nexit 2\n", { mode: 0o755 });
+    settingNames("widget", failing);
+    const { missing } = JSON.parse(addon().toolsFindCopy(JSON.stringify(language), JSON.stringify(places()))) as { missing: string };
+    expect(missing).toBe(`the setting names ${failing} for \`widget\`, which does not run (\`widget --version\` failed: )${fix}`);
+    expect(missing).not.toContain("toolchain");
+  });
+
   test("a language's own command has no copy of code-graph's: code-graph installs no language", () => {
     fakeProgram(ownCopyOf("widget"), "--version", "widget 2.5");
     const language: Described = { ...WIDGET, programInstalls: false };
@@ -620,24 +639,75 @@ describe("with no Java on the PATH", () => {
   test("the find order, the tools report and the missing tools answer alike: type-based resolution for Java cannot run", () => {
     const empty = places({ searchPath: path.join(scratch, "empty") });
     const found = same("no java: found", JSON.parse(addon().toolsFindCopy(JSON.stringify({ tool: "javac" }), JSON.stringify(empty))));
-    expect(found).toEqual({ missing: "a JDK is missing: no `java` on PATH" });
+    expect(found).toEqual({ missing: "a JDK is missing: no `java` on PATH; install the language's toolchain, as code-graph installs no language" });
     const languages = ["bash", "java", "json", "toml"];
     const rows = same("no java: rows", JSON.parse(addon().toolsRows(languages, JSON.stringify(empty))) as ToolRow[]);
     expect(rows.map((r) => r.language)).toEqual(["bash", "java"]);
     const lines = same("no java: lines", rows.map((row) => addon().toolsLine(JSON.stringify(row))));
-    expect(lines[1]).toBe("java: javac is missing (a JDK is missing: no `java` on PATH); name-based resolution makes its edges");
+    expect(lines[1]).toBe("java: javac is missing (a JDK is missing: no `java` on PATH; install the language's toolchain, as code-graph installs no language); name-based resolution makes its edges");
     const missing = same("no java: missing tools", JSON.parse(addon().toolsMissing(languages, JSON.stringify(empty))) as { offers: unknown[]; notes: string[] });
-    expect(missing.notes).toEqual(["java: a JDK is missing: no `java` on PATH; code-graph installs no language"]);
+    expect(missing.notes).toEqual(["java: a JDK is missing: no `java` on PATH; install the language's toolchain, as code-graph installs no language; name-based resolution makes its edges"]);
   });
 
   test("an older JDK and a supported one, as the tools report lists them", () => {
     fakeProgram(path.join(userBin, "java"), "-version", 'java version "1.8.0_202"', "err");
     const older = same("an older jdk: rows", JSON.parse(addon().toolsRows(["java"], JSON.stringify(places()))) as ToolRow[]);
-    expect(older[0]!.note).toContain("older than JDK 11, the lowest code-graph supports, and code-graph installs no language");
+    expect(older[0]!.note).toContain("older than JDK 11, the lowest code-graph supports; install the language's toolchain, as code-graph installs no language");
     fakeProgram(path.join(userBin, "java"), "-version", 'openjdk version "21.0.1" 2023-10-17', "err");
     const rows = same("a supported jdk: rows", JSON.parse(addon().toolsRows(["java"], JSON.stringify(places()))) as ToolRow[]);
     expect(rows[0]).toMatchObject({ whose: "user", version: 'openjdk version "21.0.1" 2023-10-17' });
     same("a supported jdk: line", addon().toolsLine(JSON.stringify(rows[0])));
+  });
+
+  test("each case's note says once that code-graph installs no language, with the one fix and what falls back", () => {
+    const notesOf = (where: CopyPlaces): string[] => (JSON.parse(addon().toolsMissing(["java"], JSON.stringify(where))) as { notes: string[] }).notes;
+    const lineOf = (where: CopyPlaces): string => addon().toolsLine(JSON.stringify((JSON.parse(addon().toolsRows(["java"], JSON.stringify(where))) as ToolRow[])[0]));
+    const cases: Record<string, CopyPlaces> = {};
+    cases.missing = places({ searchPath: path.join(scratch, "empty") });
+    const olderBin = path.join(scratch, "older-bin");
+    fakeProgram(path.join(olderBin, "java"), "-version", 'java version "1.8.0_202"', "err");
+    cases.older = places({ searchPath: olderBin });
+    const brokenBin = path.join(scratch, "broken-bin");
+    mkdirSync(brokenBin);
+    writeFileSync(path.join(brokenBin, "java"), "#!/bin/sh\necho 'Unable to locate a Java Runtime.' >&2\nexit 1\n", { mode: 0o755 });
+    cases["does not run"] = places({ searchPath: brokenBin });
+    for (const [name, where] of Object.entries(cases)) {
+      const notes = notesOf(where);
+      expect(notes, name).toHaveLength(1);
+      for (const text of [notes[0]!, lineOf(where)]) {
+        expect(text.split("installs no language").length - 1, `${name}: ${text}`).toBe(1);
+        expect(text, name).toContain("install the language's toolchain, as code-graph installs no language");
+        expect(text, name).toContain("name-based resolution makes its edges");
+      }
+    }
+    // The one fix for a tool code-graph installs is its install command, said once.
+    const clangd = (JSON.parse(addon().toolsMissing(["c"], JSON.stringify(cases.missing))) as { offers: { why: string }[] }).offers[0]!.why;
+    expect(clangd.split("tools install").length - 1).toBe(1);
+  });
+
+  test("a setting that names a `java` that does not run: the note names the setting as its one fix, and what falls back", () => {
+    const stub = path.join(scratch, "setting-bin", "java");
+    mkdirSync(path.dirname(stub));
+    writeFileSync(stub, "#!/bin/sh\necho 'Unable to locate a Java Runtime.' >&2\nexit 1\n", { mode: 0o755 });
+    settingNames("java", stub);
+    const { notes } = JSON.parse(addon().toolsMissing(["java"], JSON.stringify(places()))) as { notes: string[] };
+    expect(notes).toEqual([
+      `java: the setting names ${stub} for \`java\`, which does not run (\`java -version\` failed: Unable to locate a Java Runtime.); point \`paths.java\` in ${path.join(state, TOOL_PATHS_FILE)} at a \`java\` that runs, or remove it; name-based resolution makes its edges`,
+    ]);
+    expect(notes[0]).not.toContain("installs no language");
+  });
+
+  test("a `java` that does not run, as macOS's stub with no JDK installed, is named by its command, never as a JDK", () => {
+    const stub = path.join(userBin, "java");
+    writeFileSync(stub, "#!/bin/sh\necho 'The operation couldn’t be completed. Unable to locate a Java Runtime.' >&2\nexit 1\n", { mode: 0o755 });
+    const [row] = JSON.parse(addon().toolsRows(["java"], JSON.stringify(places()))) as ToolRow[];
+    expect(row!.note).toBe(
+      `the \`java\` at ${stub} does not run (\`java -version\` failed: The operation couldn’t be completed. Unable to locate a Java Runtime.); install the language's toolchain, as code-graph installs no language`,
+    );
+    expect(row!.note).not.toContain("JDK");
+    expect(row!.note).not.toContain("user's a");
+    const { notes } = JSON.parse(addon().toolsMissing(["java"], JSON.stringify(places()))) as { notes: string[] };
+    expect(notes).toEqual([`java: ${row!.note}; name-based resolution makes its edges`]);
   });
 
   test("a row with a helper, built and not built yet, reads alike", () => {

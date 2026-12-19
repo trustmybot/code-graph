@@ -424,14 +424,14 @@ describe("with no Go on the PATH", () => {
   test("the find order, the tools report and the missing tools answer alike: type-based resolution for Go cannot run", () => {
     const empty: CopyPlaces = { searchPath: path.join(scratch, "empty"), stateDir: path.join(scratch, "state") };
     const found = frozen.expect("no go: found", scrub(JSON.parse(addon().toolsFindCopy(GO_TOOL, JSON.stringify(empty)))));
-    expect(found).toEqual({ missing: "the `go` command is missing: no `go` on PATH" });
+    expect(found).toEqual({ missing: "the `go` command is missing: no `go` on PATH; install the language's toolchain, as code-graph installs no language" });
     const languages = ["go", "java", "json"];
     const rows = frozen.expect("no go: rows", scrub(JSON.parse(addon().toolsRows(languages, JSON.stringify(empty))) as ToolRow[]));
     expect(rows.map((r) => r.language)).toEqual(["go", "java"]);
     const written = frozen.expect("no go: lines", rows.map((row) => addon().toolsLine(JSON.stringify(row))));
-    expect(written[0]).toBe("go: Go's type checker (go/types) is missing (the `go` command is missing: no `go` on PATH); name-based resolution makes its edges");
+    expect(written[0]).toBe("go: Go's type checker (go/types) is missing (the `go` command is missing: no `go` on PATH; install the language's toolchain, as code-graph installs no language); name-based resolution makes its edges");
     const missing = frozen.expect("no go: missing tools", scrub(JSON.parse(addon().toolsMissing(languages, JSON.stringify(empty))) as { offers: unknown[]; notes: string[] }));
-    expect(missing.notes[0]).toBe("go: the `go` command is missing: no `go` on PATH; code-graph installs no language");
+    expect(missing.notes[0]).toBe("go: the `go` command is missing: no `go` on PATH; install the language's toolchain, as code-graph installs no language; name-based resolution makes its edges");
   });
 
   test("a `go` that is not there: no helper, and the tool opens unavailable with the same reason", async () => {

@@ -252,7 +252,7 @@ test("without `go` on PATH, type-based resolution for Go does not run: name-base
     const db = openGraphDb(project, null);
     try {
       const stats = await buildLayer(db, project, sha, "b", { force: true, strategy: "type-based" });
-      expect(stats.strategyNote).toContain("go: Go's type checker (go/types) cannot run (the `go` command is missing: no `go` on PATH), so name-based resolution");
+      expect(stats.strategyNote).toContain("go: Go's type checker (go/types) cannot run (the `go` command is missing: no `go` on PATH; install the language's toolchain, as code-graph installs no language), so name-based resolution");
       expect(layerNoteText(layerRow(db, "b")?.strategy_note ?? null)).toBe(stats.strategyNote);
       const rows = calls(db, "b");
       expect(call(rows, "orchard/crates.go:crate", "slat")).toMatchObject({ dst: "orchard/crates.go:slat", call_state: "resolved" });

@@ -1153,6 +1153,18 @@ describe("with no Pyrefly on the PATH", () => {
       offers: [{ tool: "Pyrefly", languages: ["python"], why }],
       notes: [],
     });
+    // code-graph installs Pyrefly: the one fix is its install offer, never a language's toolchain.
+    expect(why).not.toContain("toolchain");
+    expect(why).not.toContain("installs no language");
+  });
+
+  test("an older `pyrefly` is offered code-graph's install too", () => {
+    const olderBin = path.join(scratch, "older-pyrefly");
+    mkdirSync(olderBin, { recursive: true });
+    writeFileSync(path.join(olderBin, "pyrefly"), "#!/bin/sh\necho 'pyrefly 0.44.1'\n", { mode: 0o755 });
+    const where: CopyPlaces = { searchPath: olderBin, stateDir: path.join(scratch, "state") };
+    const { missing } = JSON.parse(addon().toolsFindCopy(PYREFLY_TOOL, JSON.stringify(where))) as { missing: string };
+    expect(missing).toBe(`the \`pyrefly\` at ${path.join(olderBin, "pyrefly")} is pyrefly 0.44.1, older than Pyrefly 1.5, the lowest code-graph supports, and code-graph's tools folder holds no copy; \`code-graph tools install\` installs it`);
   });
 
   test("a `pyrefly` that is not there fails the answer with Bun's spawn wording", () => {
