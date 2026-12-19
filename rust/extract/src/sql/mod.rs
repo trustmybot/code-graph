@@ -6,13 +6,13 @@
 //! A statement of an .sql file the parser cannot read gives no edge and is counted; when its head
 //! creates such code, the node is made from the head alone. A string of code (`sql_in_code`) is read
 //! only when it starts like a statement, and gives only its read, complete statements.
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use serde::{Deserialize, Serialize};
 
 use crate::collector::Collector;
 use crate::contract::{
-    ExtractedShape, ExtractedSymbol, Extraction, ShapeColumn, ShapeForeignKey, labels,
+    labels, ExtractedShape, ExtractedSymbol, Extraction, ShapeColumn, ShapeForeignKey,
 };
 use crate::js::is_word;
 use crate::md5_hex::md5_hex;
@@ -261,17 +261,43 @@ fn add_statement(
     }
 }
 
+/// Whether a statement's text is written as a sentence, as a UI label is (`writtenAsSentence`):
+/// it holds only letters and whitespace, with no punctuation, operator, quote, digit, `*` or hole,
+/// and its first word is in sentence case, an uppercase letter then only lowercase ones, and every
+/// other word is lowercase. `Select one from the list` is one; `delete from cart`,
+/// `DELETE FROM cart` and `Select * from users` are not.
+fn written_as_sentence(text: &str) -> bool {
+    if !text.chars().all(|c| c.is_alphabetic() || c.is_whitespace()) {
+        return false;
+    }
+    let mut words = text.split_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let mut letters = first.chars();
+    letters.next().is_some_and(char::is_uppercase)
+        && letters.all(char::is_lowercase)
+        && words.all(|word| word.chars().all(char::is_lowercase))
+}
+
+/// Whether a statement of a string of code is written as a sentence, judged on its text `from` to
+/// `to` of `text` as written (`statementIsSentence`).
+fn statement_is_sentence(text: &str, statement: &Statement) -> bool {
+    written_as_sentence(&slice16(text, statement.from, statement.to))
+}
+
 /// The tables of the SQL in a string of code, with edges from `owner` (`sqlInCode`). `text` is
 /// the string's value, each interpolated value SQL_HOLE; `first` and `last` are the lines the
-/// string spans in the file. Every dialect is tried, and a statement counts when it is read and
-/// complete: one that is not may be a label, so it gives nothing and is not counted.
+/// string spans in the file. Every dialect is tried, and a statement counts when it is read,
+/// complete and not written as a sentence: one that is not may be a label, so it gives nothing
+/// and is not counted.
 pub fn sql_in_code(text: &str, owner: usize, first: u32, last: u32, out: &mut Collector) {
     if !starts_like_statement(text) {
         return;
     }
     let line_of = |line: u32| last.min((first + line).saturating_sub(1));
     for statement in read_sql(text, SQL_HOLE) {
-        if statement.read && statement.complete != Some(false) {
+        if read_in_code(&statement) && !statement_is_sentence(text, &statement) {
             add_statement(out, owner, statement, line_of, Some(SQL_LANGUAGE));
         }
     }
@@ -398,7 +424,8 @@ fn lacking(refs: &[Ref], holed: &[Ref]) -> Vec<Ref> {
 /// constants and read on its own; to the statements its filled-in text gives it adds every edge and
 /// node its reading with holes names that they lack, on the lines of that reading. An edge to the
 /// store alone is kept only when the filled-in text gives nothing. Each side is read only when its
-/// whole text starts like a statement.
+/// whole text starts like a statement. A statement written as a sentence, judged as written, gives
+/// nothing.
 pub fn sql_in_filled_code(pieces: &[StringPiece], owner: usize, out: &mut Collector) {
     let (written, written_starts) = code_string(pieces, Side::Written);
     let written_readable = starts_like_statement(&written);
@@ -406,6 +433,9 @@ pub fn sql_in_filled_code(pieces: &[StringPiece], owner: usize, out: &mut Collec
     let filled_readable = starts_like_statement(&filled_all);
     let lang = Some(SQL_LANGUAGE);
     for statement in read_sql(&written, SQL_HOLE) {
+        if statement_is_sentence(&written, &statement) {
+            continue;
+        }
         let own = statement_pieces(pieces, statement.from, statement.to);
         let (filled, filled_starts) = code_string(&own, Side::Filled);
         let unchanged = filled == code_string(&own, Side::Written).0;
@@ -526,7 +556,34 @@ pub fn extract_sql(rel_path: &str, src: &str) -> Extraction {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_sql;
+    use super::{extract_sql, written_as_sentence};
+
+    #[test]
+    fn a_statement_in_sentence_case_of_letters_alone_is_written_as_a_sentence() {
+        for label in [
+            "Select one from the list",
+            "Delete from cart",
+            "Truncate text",
+            "  Delete\nfrom cart ",
+        ] {
+            assert!(written_as_sentence(label), "{label}");
+        }
+        for sql in [
+            "delete from cart",
+            "DELETE FROM cart",
+            "Select * from users",
+            "Select id from users where x = 1",
+            "SELECT name FROM users",
+            "Delete from Cart",
+            "DElete from cart",
+            "Delete from cart2",
+            "Delete from code_graph_hole_",
+            "",
+            "   ",
+        ] {
+            assert!(!written_as_sentence(sql), "{sql}");
+        }
+    }
 
     fn edges(src: &str) -> Vec<String> {
         extract_sql("db/x.sql", src)

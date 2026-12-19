@@ -34,6 +34,15 @@ const FILES: Record<string, string> = {
     "export function filledLabel() {",
     "  return `Delete ${ROW}`;",
     "}",
+    "export function selectSentence() {",
+    '  return "Select one from the list";',
+    "}",
+    "export function deleteSentence() {",
+    '  return "Delete from cart";',
+    "}",
+    "export function truncateSentence() {",
+    '  return "Truncate text";',
+    "}",
     "",
   ].join("\n"),
   "src/labels.py": [
@@ -46,6 +55,15 @@ const FILES: Record<string, string> = {
     "def copy_label():",
     '    return "Copy name to clipboard"',
     "",
+    "def select_sentence():",
+    '    return "Select one from the list"',
+    "",
+    "def delete_sentence():",
+    '    return "Delete from cart"',
+    "",
+    "def truncate_sentence():",
+    '    return "Truncate text"',
+    "",
   ].join("\n"),
   "scripts/labels.sh": [
     "#!/bin/bash",
@@ -57,6 +75,15 @@ const FILES: Record<string, string> = {
     "}",
     "copy_label() {",
     '  echo "Copy name to clipboard"',
+    "}",
+    "select_sentence() {",
+    '  echo "Select one from the list"',
+    "}",
+    "delete_sentence() {",
+    '  echo "Delete from cart"',
+    "}",
+    "truncate_sentence() {",
+    '  echo "Truncate text"',
     "}",
     "",
   ].join("\n"),
@@ -97,6 +124,38 @@ const FILES: Record<string, string> = {
     "",
   ].join("\n"),
   "scripts/complete.sh": "#!/bin/bash\nload() {\n  psql -c \"COPY trays FROM STDIN\"\n}\n",
+  // Statements not written as a sentence keep their edges: lowercase, uppercase, or with a
+  // character other than a letter or whitespace.
+  "src/kept.ts": [
+    "declare const db: { run(s: string): unknown };",
+    "export function lowerDelete() {",
+    '  return db.run("delete from carts");',
+    "}",
+    "export function upperDelete() {",
+    '  return db.run("DELETE FROM baskets");',
+    "}",
+    "export function starSelect() {",
+    '  return db.run("Select * from users");',
+    "}",
+    "export function whereSelect() {",
+    '  return db.run("Select id from accounts where x = 1");',
+    "}",
+    "export function upperSelect() {",
+    '  return db.run("SELECT name FROM people");',
+    "}",
+    "",
+  ].join("\n"),
+  "src/kept.py": [
+    "def lower_delete(cur):",
+    '    cur.execute("delete from carts")',
+    "",
+    "def star_select(cur):",
+    '    cur.execute("Select * from users")',
+    "",
+  ].join("\n"),
+  "scripts/kept.sh": "#!/bin/bash\nclean() {\n  psql -c \"delete from carts\"\n}\n",
+  // The same sentence-case statement in an .sql file is read as before.
+  "db/sentence.sql": "Delete from carts_bin\n",
 };
 
 let project: string;
@@ -158,11 +217,37 @@ describe("an incomplete statement in a string of code gives nothing", () => {
   });
 
   test("no table node is made from a label", () => {
-    for (const name of ["row", "manually", "name"]) expect(tables).not.toContain(name);
+    for (const name of ["row", "manually", "name", "the", "cart", "text"]) expect(tables).not.toContain(name);
   });
 
   test("a string of several statements drops only its incomplete ones", () => {
     expect(linksOf("src/complete.ts").filter((l) => l.includes(":mixed "))).toEqual(["src/complete.ts:mixed writes_data lids"]);
+  });
+});
+
+describe("a statement written as a sentence in a string of code gives nothing", () => {
+  const sentences = (file: string) => linksOf(file).filter((l) => /[:.](select|delete|truncate)_?[Ss]entence /.test(l));
+
+  test("TypeScript, Python and bash: Select one from the list, Delete from cart, Truncate text", () => {
+    expect(sentences("src/labels.ts")).toEqual([]);
+    expect(sentences("src/labels.py")).toEqual([]);
+    expect(sentences("scripts/labels.sh")).toEqual([]);
+  });
+
+  test("lowercase, uppercase or punctuated statements keep their tables", () => {
+    expect(linksOf("src/kept.ts")).toEqual([
+      "src/kept.ts:lowerDelete writes_data carts",
+      "src/kept.ts:starSelect reads_data users",
+      "src/kept.ts:upperDelete writes_data baskets",
+      "src/kept.ts:upperSelect reads_data people",
+      "src/kept.ts:whereSelect reads_data accounts",
+    ]);
+    expect(linksOf("src/kept.py")).toEqual(["src/kept.py:lower_delete writes_data carts", "src/kept.py:star_select reads_data users"]);
+    expect(linksOf("scripts/kept.sh")).toEqual(["scripts/kept.sh:clean writes_data carts"]);
+  });
+
+  test("an .sql file reads a sentence-case statement as before", () => {
+    expect(linksOf("db/sentence.sql")).toEqual(["db/sentence.sql:db/sentence.sql writes_data carts_bin"]);
   });
 });
 
