@@ -149,8 +149,11 @@ describe("every workflow", () => {
       for (const local of actions.filter((action) => action.startsWith("./.github/actions/"))) expect(existsSync(path.join(REPO_ROOT, local, "action.yml"))).toBe(true);
     });
 
-    test(`${name} uses no npm token: trusted publishing authenticates`, () => {
-      expect(text(name)).not.toMatch(/NPM_TOKEN|NODE_AUTH_TOKEN|_authToken/);
+    test(`${name} publishes nothing to npm: no npm publish, no npm token or registry, no npm upgrade and no id-token`, () => {
+      const raw = text(name);
+      expect(raw).not.toContain("npm publish");
+      expect(raw).not.toContain("id-token");
+      expect(raw).not.toMatch(/NPM_TOKEN|NODE_AUTH_TOKEN|_authToken|registry-url|registry\.npmjs\.org|npm install -g npm/);
     });
   }
 });
@@ -215,17 +218,6 @@ describe("every test job", () => {
     });
   }
 });
-
-/** The job's command that publishes the main package, after the npm upgrade trusted publishing needs. */
-function publishCommand(job: Job): string {
-  const commands = runs(job);
-  const upgrade = commands.indexOf("npm install -g npm@^11.5.1");
-  const publish = commands.findIndex((command) => command.startsWith("npm publish --"));
-  expect(upgrade).toBeGreaterThanOrEqual(0);
-  expect(publish).toBeGreaterThan(upgrade);
-  expect(job.permissions?.["id-token"]).toBe("write");
-  return commands[publish]!;
-}
 
 type MatrixEntry = { target: string; os: string; container: string; binary: string };
 type BuildJob = Job & { "runs-on": string; container?: string; strategy: { matrix: { include: MatrixEntry[] } } };
@@ -296,8 +288,14 @@ describe("build-packages.yml", () => {
   });
 });
 
+/** The command that makes the release in each workflow's `publish` job. */
+const createsRelease = (job: Job): number => stepContaining(job, "gh release create");
+
+/** The six platform targets a step's `for target in ...;` loop names. */
+const loopTargets = (script: string): string[] | undefined => /for target in ([^;]+);/.exec(script)?.[1]?.trim().split(/\s+/);
+
 /** The build and publish jobs of a release workflow, as both release workflows hold them. */
-function describeBuildAndPublish(name: string, distTag: string): void {
+function describeBuildAndPublish(name: string): void {
   const workflow = parse(name);
   const build = workflow.jobs.build!;
   const publish = workflow.jobs.publish!;
@@ -313,7 +311,7 @@ function describeBuildAndPublish(name: string, distTag: string): void {
     expect(needs).toContain("build");
   });
 
-  test("publish sets one version across every package, checks each platform package is complete and builds dist/ before publishing", () => {
+  test("publish sets one version, checks each platform package is complete, builds dist/ and points the main package at the release, before packing", () => {
     const download = publish.steps.findIndex((step) => step.uses?.startsWith("actions/download-artifact@"));
     const order = [
       stepRunning(publish, "bun install --frozen-lockfile"),
@@ -322,7 +320,8 @@ function describeBuildAndPublish(name: string, distTag: string): void {
       stepRunning(publish, 'bun scripts/set-version.ts "$VERSION"'),
       stepRunning(publish, "bun scripts/build-package.ts verify"),
       stepRunning(publish, "bun scripts/build-package.ts dist"),
-      stepContaining(publish, "npm publish"),
+      stepRunning(publish, 'bun scripts/release-assets.ts point "$VERSION"'),
+      stepContaining(publish, "npm pack"),
     ];
     expect(order.every((index) => index >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
@@ -330,17 +329,24 @@ function describeBuildAndPublish(name: string, distTag: string): void {
     for (const target of PLATFORM_TARGETS.filter((t) => t.os !== "win32")) expect(publish.steps[order[2]!]!.run).toContain(`npm/${target.target}/${platformFiles(target).binary}`);
   });
 
-  test("publish publishes the six platform packages, then the main package, under the same dist-tag through trusted publishing", () => {
-    const loop = stepContaining(publish, 'npm publish "./npm/$target"');
-    const main = publish.steps.findIndex((step) => step.run === publishCommand(publish));
-    expect(loop).toBeGreaterThanOrEqual(0);
-    expect(main).toBeGreaterThan(loop);
-    const script = publish.steps[loop]!.run!;
-    expect(script).toContain('npm publish "./npm/$target" --provenance --access public --tag "$DIST_TAG"');
-    const listed = /for target in ([^;]+);/.exec(script)?.[1]?.trim().split(/\s+/);
-    expect(listed?.sort()).toEqual(PLATFORM_TARGETS.map((t) => t.target).sort());
-    expect(publishCommand(publish)).toBe('npm publish --provenance --access public --tag "$DIST_TAG"');
-    expect(publish.env?.DIST_TAG).toBe(distTag);
+  test("publish packs the six platform packages and the main package, writes SHA256SUMS over the seven, checks the assets, then attaches them all to the GitHub release", () => {
+    const pack = stepContaining(publish, "npm pack");
+    const sums = stepContaining(publish, "sha256sum");
+    const check = stepRunning(publish, 'bun scripts/release-assets.ts check "$VERSION" "$RUNNER_TEMP/assets"');
+    const create = createsRelease(publish);
+    expect([pack, sums, check, create].every((index) => index >= 0)).toBe(true);
+    expect(pack < sums && sums < check && check < create).toBe(true);
+    const packScript = publish.steps[pack]!.run!;
+    expect(packScript).toContain('npm pack "./npm/$target" --pack-destination "$RUNNER_TEMP/assets"');
+    expect(loopTargets(packScript)?.sort()).toEqual(PLATFORM_TARGETS.map((t) => t.target).sort());
+    expect(packScript.trim().split("\n").at(-1)!.trim()).toBe('npm pack --pack-destination "$RUNNER_TEMP/assets"');
+    expect(publish.steps[sums]!.run).toBe('cd "$RUNNER_TEMP/assets" && sha256sum trustmybot-code-graph-*.tgz > SHA256SUMS');
+    expect(publish.steps[create]!.run).toContain('"$RUNNER_TEMP"/assets/*');
+  });
+
+  test("publish may write the repo's contents, for the release and its tag, and nothing else", () => {
+    expect(publish.permissions).toEqual({ contents: "write" });
+    expect(publish.env?.GH_TOKEN).toBe("${{ github.token }}");
   });
 
   test("no step sets a version with npm version, which leaves the platform packages and the optional dependencies behind", () => {
@@ -351,21 +357,28 @@ function describeBuildAndPublish(name: string, distTag: string): void {
 describe("dev-release.yml", () => {
   const dev = parse("dev-release.yml");
 
-  test("runs on pushes to dev, and builds and publishes only from dev when started by hand", () => {
+  test("runs on pushes to dev, and builds and releases only from dev when started by hand", () => {
     expect(dev.on.push).toEqual({ branches: ["dev"] });
     expect(dev.jobs.build!.if).toBe("github.ref == 'refs/heads/dev'");
     expect(dev.jobs.publish!.if).toBe("github.ref == 'refs/heads/dev'");
     expect(Object.keys(dev.jobs)).toEqual(["build", "publish"]);
   });
 
-  test("publishes the dev version from scripts/dev-version.ts", () => {
+  test("releases the dev version from scripts/dev-version.ts", () => {
     const job = dev.jobs.publish!;
     expect(runs(job).some((command) => command.includes("bun scripts/dev-version.ts"))).toBe(true);
     expect(stepContaining(job, "bun scripts/dev-version.ts")).toBeLessThan(stepRunning(job, 'bun scripts/set-version.ts "$VERSION"'));
     expect(text("dev-release.yml")).toContain("VERSION: ${{ steps.version.outputs.version }}");
   });
 
-  describeBuildAndPublish("dev-release.yml", "dev");
+  test("creates a prerelease tagged v<dev version> on the pushed commit, never marked latest", () => {
+    const job = dev.jobs.publish!;
+    const create = job.steps[createsRelease(job)]!.run!;
+    expect(create).toContain('gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false');
+    expect(create).not.toContain("--latest ");
+  });
+
+  describeBuildAndPublish("dev-release.yml");
 });
 
 describe("both release workflows", () => {
@@ -396,29 +409,33 @@ describe("release.yml", () => {
     for (const command of ["bun install --frozen-lockfile", "bun run typecheck", "bun run lint:boundaries", "bun test"]) expect(commands).toContain(command);
   });
 
-  test("publishes the tag's version under the channel's dist-tag", () => {
-    expect(release.jobs.publish!.env).toMatchObject({
+  test("releases the tag's version on the tag's channel; the version job outputs no npm dist-tag", () => {
+    expect(release.jobs.publish!.env).toEqual({
+      GH_TOKEN: "${{ github.token }}",
       VERSION: "${{ needs.version.outputs.version }}",
-      DIST_TAG: "${{ needs.version.outputs.dist_tag }}",
       CHANNEL: "${{ needs.version.outputs.channel }}",
+    });
+    expect((release.jobs.version as Job & { outputs?: Record<string, string> }).outputs).toEqual({
+      version: "${{ steps.version.outputs.version }}",
+      channel: "${{ steps.version.outputs.channel }}",
     });
   });
 
-  describeBuildAndPublish("release.yml", "${{ needs.version.outputs.dist_tag }}");
+  describeBuildAndPublish("release.yml");
 
   test("the version comes from the tag only: no step reads package.json's version", () => {
     expect(raw).not.toMatch(/package\.json|npm_package_version|npm pkg get/);
   });
 
-  test("creates the GitHub release after the npm publish, a prerelease for an rc, with the notes command's notes", () => {
+  test("creates the tag's GitHub release with the assets, a prerelease for an rc, with the notes command's notes", () => {
     const commands = runs(release.jobs.publish!);
-    const publish = commands.findIndex((command) => command.startsWith("npm publish --"));
     const create = commands.findIndex((command) => command.includes("gh release create"));
-    expect(create).toBeGreaterThan(publish);
+    const notes = commands.indexOf('bun scripts/release-rules.ts notes "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"');
+    expect(notes).toBeGreaterThanOrEqual(0);
+    expect(create).toBeGreaterThan(notes);
     expect(commands[create]).toContain('flags="--prerelease --latest=false"');
+    expect(commands[create]).toContain('gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag $flags');
     expect(commands[create]).toContain("--notes-file");
-    expect(commands).toContain('bun scripts/release-rules.ts notes "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"');
-    expect(release.jobs.publish!.permissions).toEqual({ contents: "write", "id-token": "write" });
   });
 
   test("main moves only after a stable publish", () => {

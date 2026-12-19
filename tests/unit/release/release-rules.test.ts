@@ -257,13 +257,22 @@ describe("move-main", () => {
 });
 
 describe("tagChannel", () => {
-  test("a tag vX.Y.Z-rc.N is the rc channel, published under the dist-tag rc", () => {
-    expect(tagChannel("v1.2.0-rc.3")).toEqual({ ok: true, version: "1.2.0-rc.3", channel: "rc", distTag: "rc" });
+  test("a tag vX.Y.Z-rc.N is the rc channel", () => {
+    expect(tagChannel("v1.2.0-rc.3")).toEqual({ ok: true, version: "1.2.0-rc.3", channel: "rc" });
   });
 
-  test("a tag vX.Y.Z is the stable channel, published under the dist-tag latest", () => {
-    expect(tagChannel("v1.2.0")).toEqual({ ok: true, version: "1.2.0", channel: "stable", distTag: "latest" });
-    expect(tagChannel("v0.10.12")).toEqual({ ok: true, version: "0.10.12", channel: "stable", distTag: "latest" });
+  test("a tag vX.Y.Z is the stable channel", () => {
+    expect(tagChannel("v1.2.0")).toEqual({ ok: true, version: "1.2.0", channel: "stable" });
+    expect(tagChannel("v0.10.12")).toEqual({ ok: true, version: "0.10.12", channel: "stable" });
+  });
+
+  test("a dev prerelease's tag is refused, so it releases nothing and is no previous tag of an rc or stable release", () => {
+    for (const tag of ["v0.1.0-dev.8.gh44", "v0.1.0-dev.8"]) {
+      expect(parseTag(tag)).toBeNull();
+      expect(tagChannel(tag)).toEqual({ ok: false, message: expect.stringContaining("is neither vX.Y.Z nor vX.Y.Z-rc.N") });
+    }
+    expect(previousTag("v0.2.0", ["v0.1.0", "v0.1.1-dev.3.gh9", "v0.2.0-dev.12"])).toBe("v0.1.0");
+    expect(previousTag("v0.2.0-rc.2", ["v0.2.0-rc.1", "v0.2.0-dev.12.gh40"])).toBe("v0.2.0-rc.1");
   });
 
   test("any other tag is refused, naming the two shapes", () => {
@@ -277,7 +286,7 @@ describe("tagChannel", () => {
     expect(parseTag("v2.0.0")).toEqual({ tag: "v2.0.0", core: [2, 0, 0], rc: null });
   });
 
-  test("the channel command prints the outputs a workflow step reads, and exits 1 on any other tag", () => {
+  test("the channel command prints the outputs a workflow step reads, the version and the channel only, and exits 1 on any other tag", () => {
     const logged: string[] = [];
     const original = console.log;
     console.log = (line: string) => logged.push(line);
@@ -286,7 +295,7 @@ describe("tagChannel", () => {
     } finally {
       console.log = original;
     }
-    expect(logged.join("\n")).toBe("version=1.2.0-rc.1\nchannel=rc\ndist_tag=rc");
+    expect(logged.join("\n")).toBe("version=1.2.0-rc.1\nchannel=rc");
     const originalError = console.error;
     console.error = () => {};
     try {
