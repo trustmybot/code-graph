@@ -512,6 +512,48 @@ describe("every function is a node", () => {
   });
 });
 
+// `export` or `export default` alone on its line (trustmybot/code-graph#9): the TypeScript compiler
+// joins it to the declaration below, which is exported and starts at the `export` line.
+const LONE_EXPORT = `export
+const f = () => 1;
+export
+function h() {}
+export
+class E {}
+export default
+function g() {}
+export
+// a comment between
+let v = 1;
+const kept = () => 2;
+`;
+
+describe("export alone on its line", () => {
+  for (const file of ["src/lone.ts", "src/lone.tsx", "web/lone.js"]) {
+    test(`${file}: the declaration below is exported and starts at the export line`, () => {
+      const all = symbols(file, LONE_EXPORT);
+      const at = (kind: string, name: string) => {
+        const s = all.find((x) => x.kind === kind && x.qualified_name === name);
+        return [s?.start_line, s?.end_line, s?.exported];
+      };
+      expect(at("function", "f")).toEqual([1, 2, 1]);
+      expect(at("function", "h")).toEqual([3, 4, 1]);
+      expect(at("type", "E")).toEqual([5, 6, 1]);
+      expect(at("function", "g")).toEqual([7, 8, 1]);
+      expect(at("global_variable", "v")).toEqual([9, 11, 1]);
+      // The declaration after one that was joined is not exported.
+      expect(at("function", "kept")).toEqual([12, 12, 0]);
+      expect(all.some((s) => s.qualified_name === "export")).toBe(false);
+    });
+
+    test(`${file}: the functions match the TypeScript compiler one to one`, () => {
+      const want = compilerFunctions(file, LONE_EXPORT);
+      const have = graphFunctions(parsers, file, LONE_EXPORT);
+      expect({ missing: surplus(want, have), extra: surplus(have, want) }).toEqual({ missing: [], extra: [] });
+    });
+  }
+});
+
 describe("every symbol has a container", () => {
   test("a nested function's container is its parent function, a method's its class, the rest the file", () => {
     const all = symbols("src/kinds.ts", KINDS);
