@@ -138,13 +138,11 @@ pub fn doc_of_with(node: Node<'_>, src: &Source16, comment_types: &[&str]) -> St
         edge = p.start_position().row;
         prev = before(p);
     }
-    while let Some(p) =
-        prev.filter(|p| {
-            comment_types.contains(&p.kind())
-                && p.end_position().row + 1 == edge
-                && starts_its_line(*p, src)
-        })
-    {
+    while let Some(p) = prev.filter(|p| {
+        comment_types.contains(&p.kind())
+            && p.end_position().row + 1 == edge
+            && starts_its_line(*p, src)
+    }) {
         blocks.insert(0, src.text(p));
         edge = p.start_position().row;
         prev = before(p);

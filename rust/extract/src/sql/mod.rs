@@ -6,13 +6,13 @@
 //! A statement of an .sql file the parser cannot read gives no edge and is counted; when its head
 //! creates such code, the node is made from the head alone. A string of code (`sql_in_code`) is read
 //! only when it starts like a statement, and gives only its read, complete statements.
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use serde::{Deserialize, Serialize};
 
 use crate::collector::Collector;
 use crate::contract::{
-    labels, ExtractedShape, ExtractedSymbol, Extraction, ShapeColumn, ShapeForeignKey,
+    ExtractedShape, ExtractedSymbol, Extraction, ShapeColumn, ShapeForeignKey, labels,
 };
 use crate::js::is_word;
 use crate::md5_hex::md5_hex;
