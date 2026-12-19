@@ -171,6 +171,60 @@ describe("every class field is a node", () => {
   });
 });
 
+// A modifier alone on its line (trustmybot/code-graph#9). The TypeScript compiler joins a lone
+// `static` to the member below it, which then starts at the `static` line; every other modifier
+// ends at the newline and is a field of its own name. So `static\n readonly\n j` is a static field
+// named `readonly` starting at the `static` line, then a field `j` on its own line.
+const LONE_MODIFIERS = `class Lone {
+  static
+  a = 1;
+  static
+  m() {}
+  private
+  p;
+  static
+  readonly
+  j;
+  static;
+  static
+  static
+  q;
+}
+`;
+
+describe("a modifier alone on its line", () => {
+  for (const file of ["src/lone.ts", "src/lone.tsx", "web/lone.js"]) {
+    test(`${file}: the fields match the TypeScript compiler one to one`, () => {
+      const want = compilerFields(file, LONE_MODIFIERS);
+      const have = graphFields(parsers, file, LONE_MODIFIERS);
+      expect({ missing: surplus(want, have), extra: surplus(have, want) }).toEqual({ missing: [], extra: [] });
+    });
+
+    test(`${file}: the functions match the TypeScript compiler one to one`, () => {
+      const want = compilerFunctions(file, LONE_MODIFIERS);
+      const have = graphFunctions(parsers, file, LONE_MODIFIERS);
+      expect({ missing: surplus(want, have), extra: surplus(have, want) }).toEqual({ missing: [], extra: [] });
+    });
+
+    test(`${file}: a lone static is no field, and the member below starts at its line`, () => {
+      const all = syms(file, LONE_MODIFIERS);
+      const at = (name: string) => [named(all, name).kind, named(all, name).start_line];
+      expect(at("Lone.a")).toEqual(["field", 2]);
+      expect(at("Lone.m")).toEqual(["method", 4]);
+      // Another modifier ends at the newline: `private` is a field, and `p` one more.
+      expect(at("Lone.private")).toEqual(["field", 6]);
+      expect(at("Lone.p")).toEqual(["field", 7]);
+      // `static` joins `readonly`, the name of a static field; `j` starts on its own line.
+      expect(at("Lone.readonly")).toEqual(["field", 8]);
+      expect(at("Lone.j")).toEqual(["field", 10]);
+      // `static;` is a field named static, and so is the second of two lone statics.
+      expect(all.filter((s) => s.qualified_name === "Lone.static").map((s) => s.start_line)).toEqual([11, 12]);
+      expect(at("Lone.q")).toEqual(["field", 14]);
+      expect(fields(all)).toEqual(["Lone.a", "Lone.j", "Lone.p", "Lone.private", "Lone.q", "Lone.readonly", "Lone.static", "Lone.static"]);
+    });
+  }
+});
+
 describe("a field is never a name of its file's top level", () => {
   // The state of the one `parseInt` call `run` makes, built with name-based resolution.
   async function parseIntState(holder: string): Promise<string | null> {

@@ -94,7 +94,7 @@ export function docOf(node: Node, commentTypes: readonly string[] = COMMENT_TYPE
     edge = prev.startPosition.row;
     prev = before(prev);
   }
-  while (prev && commentTypes.includes(prev.type) && prev.endPosition.row === edge - 1) {
+  while (prev && commentTypes.includes(prev.type) && prev.endPosition.row === edge - 1 && startsItsLine(prev)) {
     blocks.unshift(prev.text);
     edge = prev.startPosition.row;
     prev = before(prev);
@@ -108,6 +108,15 @@ export function docOf(node: Node, commentTypes: readonly string[] = COMMENT_TYPE
     )
     .join(' ');
   return clip(oneLine(raw), DOC_MAX);
+}
+
+// Whether only blanks come before `node` on its first row: a comment after code on its line is a
+// note on that line, never the doc of what follows (trustmybot/code-graph#10).
+function startsItsLine(node: Node): boolean {
+  let root: Node = node;
+  while (root.parent) root = root.parent;
+  const lineStart = node.startIndex - node.startPosition.column;
+  return /^\s*$/.test(root.text.slice(Math.max(0, lineStart - root.startIndex), node.startIndex - root.startIndex));
 }
 
 // The named node before `node`. A block that starts at its first statement, as Python's does,

@@ -138,9 +138,11 @@ pub fn doc_of_with(node: Node<'_>, src: &Source16, comment_types: &[&str]) -> St
         edge = p.start_position().row;
         prev = before(p);
     }
-    while let Some(p) =
-        prev.filter(|p| comment_types.contains(&p.kind()) && p.end_position().row + 1 == edge)
-    {
+    while let Some(p) = prev.filter(|p| {
+        comment_types.contains(&p.kind())
+            && p.end_position().row + 1 == edge
+            && starts_its_line(*p, src)
+    }) {
         blocks.insert(0, src.text(p));
         edge = p.start_position().row;
         prev = before(p);
@@ -151,6 +153,15 @@ pub fn doc_of_with(node: Node<'_>, src: &Source16, comment_types: &[&str]) -> St
         .map(|l| without_comment_markers(&l.replace("*/", " ")))
         .collect();
     clip(&one_line(&raw.join(" ")), DOC_MAX)
+}
+
+/// Whether only blanks come before `node` on its first row: a comment after code on its line is a
+/// note on that line, never the doc of what follows (trustmybot/code-graph#10).
+fn starts_its_line(node: Node<'_>, src: &Source16) -> bool {
+    let from = start(node);
+    src.slice(from - start_point(node).column, from)
+        .iter()
+        .all(|&u| crate::js::is_space_unit(u))
 }
 
 /// `s.replace(/^\s*(\/\*\*?|\*|\/\/+|#+)/gm, ' ')`: each line's comment marker, with the blanks

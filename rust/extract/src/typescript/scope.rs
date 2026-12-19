@@ -7,8 +7,8 @@ use tree_sitter::Node;
 
 use super::{
     CLASS_DECLARATIONS, FUNCTION_NODES, FUNCTION_VALUES, METHOD_SIGNATURES, declaration_of,
-    declares_type, field, is_constructor, key_text, member_key, named, symbol_start, text,
-    unwrapped,
+    declares_type, field, is_constructor, key_text, member_key, named, static_modifier,
+    symbol_start, text, unwrapped,
 };
 use crate::tree16::{Source16, descendants_of_type};
 
@@ -151,7 +151,7 @@ fn declared_as(stmt: Node<'_>, name: &str, src: &Source16) -> Option<Local> {
             let plain = field(d, "name").is_some_and(|n| n.kind() == "identifier");
             return Some(match value {
                 Some(v) if plain && FUNCTION_NODES.contains(&v.kind()) => {
-                    Local::Function(symbol_start(v))
+                    Local::Function(symbol_start(src, v))
                 }
                 _ => Local::Value,
             });
@@ -160,7 +160,7 @@ fn declared_as(stmt: Node<'_>, name: &str, src: &Source16) -> Option<Local> {
     }
     let declared = MODULE_CALLABLES.contains(&stmt.kind())
         && field(stmt, "name").is_some_and(|n| text(src, n) == name);
-    declared.then(|| Local::Function(symbol_start(stmt)))
+    declared.then(|| Local::Function(symbol_start(src, stmt)))
 }
 
 /// How a parameter or a declaration of an enclosing function or block, below the module, binds
@@ -177,7 +177,7 @@ pub fn local_binding(node: Node<'_>, name: &str, src: &Source16) -> Option<Local
             if !NAME_BINDS_OUTSIDE.contains(&kind)
                 && field(at, "name").is_some_and(|n| text(src, n) == name)
             {
-                return Some(Local::Function(symbol_start(at)));
+                return Some(Local::Function(symbol_start(src, at)));
             }
         } else if BLOCK_SCOPES.contains(&kind) {
             for s in named(at) {
@@ -237,7 +237,7 @@ pub fn this_class(node: Node<'_>) -> Option<Node<'_>> {
 pub fn member_of(src: &Source16, cls: Node<'_>, name: &str) -> Option<Member> {
     let mut bound = None;
     for m in named(field(cls, "body").unwrap_or(cls)) {
-        if member_key(m).is_none_or(|k| key_text(src, k) != name) {
+        if static_modifier(src, m) || member_key(m).is_none_or(|k| key_text(src, k) != name) {
             continue;
         }
         if m.kind() == "method_definition" || METHOD_SIGNATURES.contains(&m.kind()) {

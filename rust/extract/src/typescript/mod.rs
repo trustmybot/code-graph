@@ -172,10 +172,65 @@ fn unwrapped(node: Option<Node<'_>>) -> Option<Node<'_>> {
     value
 }
 
-/// The line a symbol starts on: its first decorator's, or its own (`symbolStart`).
-fn symbol_start(node: Node<'_>) -> u32 {
-    let mut first = node;
+/// The named sibling before `node`, past comments.
+fn prev_past_comments(node: Node<'_>) -> Option<Node<'_>> {
     let mut s = node.prev_named_sibling();
+    while let Some(c) = s.filter(|c| c.kind() == "comment") {
+        s = c.prev_named_sibling();
+    }
+    s
+}
+
+/// The `export` alone on its line that the declaration `decl` joins, which tree-sitter reads as an
+/// expression statement of its own (trustmybot/code-graph#9). The TypeScript compiler joins it to
+/// the declaration below, which is then exported and starts at the `export` line. A `;` after the
+/// `export` would be part of the statement's text, so an `export` that ends there is never joined.
+fn lone_export<'t>(src: &Source16, decl: Node<'t>) -> Option<Node<'t>> {
+    prev_past_comments(decl)
+        .filter(|p| p.kind() == "expression_statement" && text(src, *p) == "export")
+}
+
+/// Whether the class member `m` is `static` alone on its line, a modifier of the member below it
+/// that tree-sitter reads as a field named `static` (trustmybot/code-graph#9). The TypeScript
+/// compiler joins a lone `static` to the next member, unless a `;` or the class's `}` comes first,
+/// or this `static` is itself the name a lone `static` above it joins: `static\nstatic\nq` is a
+/// static field named `static`, then a field `q`. Every other modifier ends at the newline.
+fn static_modifier(src: &Source16, m: Node<'_>) -> bool {
+    if !(m.kind() == "public_field_definition" || m.kind() == "field_definition")
+        || text(src, m) != "static"
+    {
+        return false;
+    }
+    let mut next = m.next_sibling();
+    while let Some(c) = next.filter(|c| c.kind() == "comment") {
+        next = c.next_sibling();
+    }
+    next.is_some_and(|n| n.is_named())
+        && !prev_past_comments(m).is_some_and(|p| static_modifier(src, p))
+}
+
+/// The keyword alone on the line above `node` that the compiler joins to it: an `export` before a
+/// declaration, or a `static` before a class member.
+fn joined_keyword<'t>(src: &Source16, node: Node<'t>) -> Option<Node<'t>> {
+    lone_export(src, node).or_else(|| prev_past_comments(node).filter(|p| static_modifier(src, *p)))
+}
+
+/// The line a symbol starts on: its first decorator's, else the `export` it is declared in or the
+/// keyword alone on the line above it that joins it, else its own (`symbolStart`). An `export` or
+/// `export default` on the line above its declaration starts it, as the compiler counts it
+/// (trustmybot/code-graph#9). An `export` that tree-sitter read only by recovering from an error,
+/// such as `export namespace` in JavaScript, holds more than the declaration and starts none.
+fn symbol_start(src: &Source16, node: Node<'_>) -> u32 {
+    let node = node
+        .parent()
+        .filter(|p| {
+            p.kind() == "export_statement"
+                && !p.has_error()
+                && field(*p, "declaration").is_some_and(|d| d.id() == node.id())
+        })
+        .unwrap_or(node);
+    let mut first = joined_keyword(src, node).unwrap_or(node);
+    let mut s = first.prev_named_sibling();
     while let Some(sib) = s.filter(|s| s.kind() == "decorator" || s.kind() == "comment") {
         if sib.kind() == "decorator" {
             first = sib;
@@ -344,6 +399,9 @@ fn is_constructor(src: &Source16, m: Node<'_>) -> bool {
 fn class_fields<'t>(src: &Source16, body: Node<'t>) -> Vec<(Node<'t>, String)> {
     let mut out = Vec::new();
     for m in named(body) {
+        if static_modifier(src, m) {
+            continue;
+        }
         if m.kind() == "public_field_definition" || m.kind() == "field_definition" {
             let value = unwrapped(field(m, "value"));
             if let Some(key) = member_key(m)
@@ -372,7 +430,10 @@ fn fields_of(src: &Source16, cls: Node<'_>) -> Vec<String> {
     };
     let mut declared: Vec<String> = Vec::new();
     let mut fields: HashSet<String> = HashSet::new();
-    for m in named(body) {
+    for m in named(body)
+        .into_iter()
+        .filter(|m| !static_modifier(src, *m))
+    {
         let key = member_key(m);
         if let Some(k) = key {
             let name = key_text(src, k);
@@ -473,8 +534,10 @@ fn unwrap_callee(callee: Option<Node<'_>>) -> Option<Node<'_>> {
 }
 
 /// `use<import("m").T>(a)` misread as comparisons: its callee and the import type (`misreadGenericCall`).
-fn misread_generic_call(node: Option<Node<'_>>) -> Option<(Node<'_>, Node<'_>)> {
-    let node = node.filter(|n| n.kind() == "binary_expression")?;
+/// Only TypeScript and TSX, `typed`, have type arguments: in JavaScript the same text is two
+/// comparisons and a dynamic import (trustmybot/code-graph#11).
+fn misread_generic_call(node: Option<Node<'_>>, typed: bool) -> Option<(Node<'_>, Node<'_>)> {
+    let node = node.filter(|n| typed && n.kind() == "binary_expression")?;
     field(node, "operator").filter(|o| o.kind() == ">")?;
     let left = field(node, "left").filter(|l| l.kind() == "binary_expression")?;
     field(left, "operator").filter(|o| o.kind() == "<")?;
@@ -494,9 +557,9 @@ fn misread_generic_call(node: Option<Node<'_>>) -> Option<(Node<'_>, Node<'_>)> 
 }
 
 /// A call's callee expression (`calleeOf`).
-fn callee_of(call: Node<'_>) -> Option<Node<'_>> {
+fn callee_of(call: Node<'_>, typed: bool) -> Option<Node<'_>> {
     if call.kind() == "binary_expression" {
-        return misread_generic_call(Some(call)).map(|(callee, _)| callee);
+        return misread_generic_call(Some(call), typed).map(|(callee, _)| callee);
     }
     let name = if call.kind() == "new_expression" {
         "constructor"
@@ -507,8 +570,8 @@ fn callee_of(call: Node<'_>) -> Option<Node<'_>> {
 }
 
 /// The name a call's callee goes by: an identifier, or a member's property (`calleeName`).
-fn callee_name(src: &Source16, call: Node<'_>) -> Option<String> {
-    let callee = callee_of(call)?;
+fn callee_name(src: &Source16, call: Node<'_>, typed: bool) -> Option<String> {
+    let callee = callee_of(call, typed)?;
     match callee.kind() {
         "identifier" => Some(text(src, callee)),
         "member_expression" => field(callee, "property").map(|p| text(src, p)),
@@ -517,7 +580,7 @@ fn callee_name(src: &Source16, call: Node<'_>) -> Option<String> {
 }
 
 /// Whether `import("m")` is written in a type (`importType`).
-fn import_type(call: Node<'_>) -> bool {
+fn import_type(call: Node<'_>, typed: bool) -> bool {
     if field(call, "function").is_none_or(|f| f.kind() != "import") {
         return false;
     }
@@ -530,7 +593,7 @@ fn import_type(call: Node<'_>) -> bool {
     let Some(up) = up else {
         return false;
     };
-    if misread_generic_call(up.parent()).is_some_and(|(_, t)| t.id() == top.id()) {
+    if misread_generic_call(up.parent(), typed).is_some_and(|(_, t)| t.id() == top.id()) {
         return true;
     }
     if TYPE_AFTER.contains(&up.kind()) {
@@ -550,7 +613,12 @@ struct FunctionName<'t> {
 
 /// A function's name (`functionName`): the name it binds or is bound to, else its own, else
 /// where it is used.
-fn function_name<'t>(src: &Source16, function: Node<'t>, cls: Option<&str>) -> FunctionName<'t> {
+fn function_name<'t>(
+    src: &Source16,
+    function: Node<'t>,
+    cls: Option<&str>,
+    typed: bool,
+) -> FunctionName<'t> {
     let named_fn = |kind, name, reach, anchor| FunctionName {
         kind,
         name,
@@ -633,7 +701,7 @@ fn function_name<'t>(src: &Source16, function: Node<'t>, cls: Option<&str>) -> F
     };
     if let Some(p) = p.filter(|p| p.kind() == "arguments")
         && let Some(call) = p.parent()
-        && let Some(callee) = callee_name(src, call)
+        && let Some(callee) = callee_name(src, call, typed)
     {
         let first = p.named_child(0);
         let label = first
@@ -865,6 +933,8 @@ struct Around {
 /// The walk of one file (`extractTs`).
 struct Walk<'t, 's> {
     src: &'s Source16,
+    /// Whether the file is TypeScript or TSX, whose calls may have type arguments.
+    typed: bool,
     out: Collector,
     module: usize,
     types: ReceiverTypes<'t, 's>,
@@ -1012,12 +1082,13 @@ impl<'t> Walk<'t, '_> {
             qualified_name: name,
             signature: signature_of(node, self.src, COMMENT_TYPES),
             doc: doc_of(node, self.src),
-            start_line: symbol_start(node),
+            start_line: symbol_start(self.src, node),
             end_line: end_line(node),
             body_hash: normalized_hash(node, self.src),
             exported: u32::from(
                 node.parent()
-                    .is_some_and(|p| p.kind() == "export_statement"),
+                    .is_some_and(|p| p.kind() == "export_statement")
+                    || lone_export(self.src, node).is_some(),
             ),
             parent: Some(parent),
             params_json_after_parent: function.then(|| params_json(node, self.src)),
@@ -1121,8 +1192,9 @@ impl<'t> Walk<'t, '_> {
         } else if t == "for_in_statement" && at.scope == self.module && loop_var_of_file(node, src)
         {
             self.file_loop_var(node);
-        } else if ((t == "call_expression" || t == "new_expression") && !import_type(node))
-            || misread_generic_call(Some(node)).is_some()
+        } else if ((t == "call_expression" || t == "new_expression")
+            && !import_type(node, self.typed))
+            || misread_generic_call(Some(node), self.typed).is_some()
         {
             self.call(node, at.scope);
         } else if t == "export_statement" && node.parent().is_some_and(|p| p.kind() == "program") {
@@ -1215,7 +1287,7 @@ impl<'t> Walk<'t, '_> {
             return;
         }
         let src = self.src;
-        let f = function_name(src, node, at.cls.as_deref());
+        let f = function_name(src, node, at.cls.as_deref(), self.typed);
         let body = field(node, "body");
         let anchor = if f.unnamed { node } else { f.anchor };
         let to = body.map_or_else(|| end(node).min(start(anchor) + 160), start);
@@ -1228,7 +1300,8 @@ impl<'t> Walk<'t, '_> {
             .is_some_and(|p| p.kind() == "export_statement")
             || node
                 .parent()
-                .is_some_and(|p| p.kind() == "export_statement");
+                .is_some_and(|p| p.kind() == "export_statement")
+            || lone_export(src, node).is_some();
         let container_makes_objects = self.out.symbol_mut(at.container).makes_objects == Some(1);
         let reach = match f.reach {
             Some(r) => Some(r.to_string()),
@@ -1246,7 +1319,7 @@ impl<'t> Walk<'t, '_> {
             } else {
                 doc_of(anchor, src)
             },
-            start_line: symbol_start(field_of(node).unwrap_or(node)),
+            start_line: symbol_start(src, field_of(node).unwrap_or(node)),
             end_line: end_line(node),
             body_hash: normalized_hash(node, src),
             exported: u32::from(exported),
@@ -1291,7 +1364,13 @@ impl<'t> Walk<'t, '_> {
             Some(p) => Some(p.kind()),
             None => None,
         };
-        let exported = holder == Some("export_statement");
+        let joined = lone_export(src, decl).filter(|_| holder == Some("program"));
+        let exported = holder == Some("export_statement") || joined.is_some();
+        let first = match (holder, joined) {
+            (Some("export_statement"), _) => decl.parent().unwrap_or(decl),
+            (_, Some(keyword)) => keyword,
+            _ => decl,
+        };
         let of_file = holder == Some("program") || exported || file_var(decl, src);
         let Some(n) = field(node, "name").filter(|_| of_file) else {
             return;
@@ -1303,11 +1382,6 @@ impl<'t> Walk<'t, '_> {
                 .filter(|v| v.kind() == "arrow_function")
                 .and_then(|v| field(v, "body"))
                 .map(start);
-            let first = if exported {
-                decl.parent().unwrap_or(decl)
-            } else {
-                decl
-            };
             let symbol = ExtractedSymbol {
                 kind: if function.is_some() {
                     labels::FUNCTION
@@ -1335,7 +1409,7 @@ impl<'t> Walk<'t, '_> {
             }
         } else {
             for each in pattern_names(src, Some(n)) {
-                let lines = (line(decl), end_line(decl));
+                let lines = (line(first), end_line(decl));
                 let signature = self.data_signature(decl, None);
                 self.global_variable(
                     each,
@@ -1374,7 +1448,7 @@ impl<'t> Walk<'t, '_> {
     /// A call or a `new` (`calls` and `instantiates` edges).
     fn call(&mut self, node: Node<'t>, scope: usize) {
         let src = self.src;
-        let callee_node = callee_of(node);
+        let callee_node = callee_of(node, self.typed);
         let mut callee: Option<String> = None;
         let mut receiver: Option<String> = None;
         let mut bound: Option<&'static str> = None;
@@ -1619,6 +1693,7 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
     }
     let mut walk = Walk {
         src: &text,
+        typed: language != "javascript",
         out,
         module: 0,
         types: ReceiverTypes::new(&text, root),

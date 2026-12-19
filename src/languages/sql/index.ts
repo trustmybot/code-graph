@@ -46,6 +46,23 @@ const STATEMENT_STARTS: ReadonlySet<string> = new Set([
  */
 const readInCode = (statement: SqlStatement): boolean => statement.read && statement.complete !== false;
 
+/**
+ * Whether a statement's text is written as a sentence, as a UI label is: it holds only letters and
+ * whitespace, with no punctuation, operator, quote, digit, `*` or hole, and its first word is in
+ * sentence case, an uppercase letter then only lowercase ones, and every other word is lowercase.
+ * `Select one from the list` is one; `delete from cart`, `DELETE FROM cart` and `Select * from
+ * users` are not. A string of code drops such a statement.
+ */
+function writtenAsSentence(text: string): boolean {
+  if (!/^[\p{Alphabetic}\s]*$/u.test(text)) return false;
+  const [first, ...rest] = text.split(/\s+/u).filter((word) => word !== '');
+  if (first === undefined) return false;
+  return /^\p{Uppercase}\p{Lowercase}*$/u.test(first) && rest.every((word) => /^\p{Lowercase}+$/u.test(word));
+}
+
+/** Whether a statement of a string of code is written as a sentence, judged on its text in `text` as written. */
+const statementIsSentence = (text: string, statement: SqlStatement): boolean => writtenAsSentence(text.slice(statement.from, statement.to));
+
 /** SQL's name as a language, which a node names as its own when SQL is written inside another language's string. */
 const SQL_LANGUAGE = 'sql';
 
@@ -113,12 +130,12 @@ function addStatement(out: Collector, owner: number, statement: SqlStatement, li
  * in the file. The string does not say its dialect: every dialect is tried, and a statement counts
  * when every dialect that parses it names the same tables. One that does not gives nothing and is
  * not counted, since a string that starts like a statement may be a label. So is an incomplete
- * statement (readInCode).
+ * statement (readInCode), and one written as a sentence (writtenAsSentence).
  */
 export function sqlInCode(text: string, owner: number, first: number, last: number, out: Collector): void {
   if (!startsLikeStatement(text)) return;
   const lineOf = (line: number) => Math.min(last, first + line - 1);
-  for (const statement of readSql(text, SQL_HOLE)) if (readInCode(statement)) addStatement(out, owner, statement, lineOf, SQL_LANGUAGE);
+  for (const statement of readSql(text, SQL_HOLE)) if (readInCode(statement) && !statementIsSentence(text, statement)) addStatement(out, owner, statement, lineOf, SQL_LANGUAGE);
 }
 
 /**
@@ -190,13 +207,15 @@ function lacking(refs: readonly SqlRef[], holed: readonly SqlRef[]): SqlRef[] {
  * with holes names that they lack, by source, kind and table, on the lines of that reading, so a
  * constant costs no statement an edge it gave before its constants were read. An edge to the store
  * alone stands for a hole where a table's name would be, and is kept only when the filled-in text
- * gives nothing. Each side is read only when its whole text starts like a statement.
+ * gives nothing. Each side is read only when its whole text starts like a statement. A statement
+ * written as a sentence, judged as written, gives nothing.
  */
 export function sqlInFilledCode(pieces: readonly StringPiece[], owner: number, out: Collector): void {
   const written = codeString(pieces, 'written');
   const writtenReadable = startsLikeStatement(written.text);
   const filledReadable = startsLikeStatement(pieces.map((p) => p.filled).join(''));
   for (const statement of readSql(written.text, SQL_HOLE)) {
+    if (statementIsSentence(written.text, statement)) continue;
     const own = statementPieces(pieces, statement.from, statement.to);
     const filled = codeString(own, 'filled');
     const unchanged = filled.text === codeString(own, 'written').text;

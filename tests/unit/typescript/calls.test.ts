@@ -58,6 +58,28 @@ function callsOf(lang: "typescript" | "tsx", from: string): ExtractedEdge[] {
 
 const names = (lang: "typescript" | "tsx", from: string) => callsOf(lang, from).map((e) => e.dst_name);
 
+// The same text in each language: TypeScript reads type arguments, JavaScript has none, so there
+// it is two comparisons and a dynamic import (trustmybot/code-graph#11).
+const COMPARED = `export function compared(a, b) {
+  return a < import('m').x > (b);
+}
+`;
+
+const COMPARED_FILES = { typescript: "src/compared.ts", tsx: "src/compared.tsx", javascript: "web/compared.js" } as const;
+
+function compared(lang: keyof typeof COMPARED_FILES): string[] {
+  const { symbols, edges } = extractFile(parsers, COMPARED_FILES[lang], lang, COMPARED);
+  const src = symbols.findIndex((s) => s.qualified_name === "compared" && s.kind === "function");
+  if (src < 0) throw new Error("no function compared");
+  return edges.filter((e) => e.src === src && e.call === 1).map((e) => e.dst_name);
+}
+
+describe("JavaScript has no type arguments", () => {
+  test("javascript: `a < import('m').x > (b)` is a dynamic import, and no call of a", () => {
+    expect(compared("javascript")).toEqual(["import"]);
+  });
+});
+
 describe("what name-based resolution count as a call", () => {
   for (const lang of ["typescript", "tsx"] as const) {
     test(`${lang}: an import type in a variable's, a parameter's, a return or an as type is no call`, () => {
@@ -74,6 +96,10 @@ describe("what name-based resolution count as a call", () => {
       // Named, hinted and placed where the name is written, as the plain call `use(a)` is.
       expect(calls[0]).toMatchObject({ kind: "calls", line: 18, pos: SOURCE.indexOf("use<import(\"node:http\")") });
       expect(calls[1]).toMatchObject({ kind: "calls", line: 19, hint: "tools", pos: SOURCE.indexOf("tools.use<") + "tools.".length });
+    });
+
+    test(`${lang}: \`a < import('m').x > (b)\` is a generic call of a, and no import`, () => {
+      expect(compared(lang)).toEqual(["a"]);
     });
 
     test(`${lang}: a callee in parentheses is the name it holds, recorded as the plain call is`, () => {
