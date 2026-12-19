@@ -48,12 +48,12 @@
 //! - **A called fixture.** A call `p(...)` of the parameter, whose fixture returns one def every
 //!   time, resolves to that def, or to the fixture function when the def is a lambda or a def nested
 //!   in it: the edge from the test to the fixture function the deleted TypeScript module made.
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::contract::{ToolAnswer, ToolInput};
-use crate::pyrefly::{Report, answer_calls, method_node};
 use crate::python_init::Constructions;
+use crate::python_types::{PythonTypes, RunAgain};
 use crate::python_values::{Binding, bindings_of, is_async};
 
 /// The last name of a decorator that makes a def a fixture.
@@ -166,6 +166,8 @@ struct Scope {
     classes: Vec<ClassAt>,
     /// None when they may give any name.
     given: Option<BTreeSet<String>>,
+    /// The given names whose every value constructs one class of the repo, with that class.
+    valued: Vec<(String, ClassRef)>,
 }
 
 /// What the module reads of one file.
@@ -195,6 +197,9 @@ struct FileFacts {
     hooks: HashMap<Option<usize>, Marks>,
     /// The marks each variable of the module holds.
     held_marks: HashMap<String, Marks>,
+    /// The names the module binds by a `for`, a `with ... as`, a walrus or a tuple target, whose
+    /// value is not read.
+    targets: HashSet<String>,
 }
 
 /// One use of a requested parameter in its def's body: a call on it, or of it.
@@ -231,12 +236,9 @@ type Requesting = (
 /// The second run: its report on the overlay, and the insertions that shift each overlaid file's
 /// positions.
 pub struct Overlaid {
-    pub(crate) report: Report,
+    pub(crate) report: Box<dyn PythonTypes>,
     pub(crate) shifts: HashMap<String, Vec<(u32, u32)>>,
 }
-
-/// Runs Pyrefly on the files given and reads its report.
-pub type RunAgain<'a> = &'a dyn Fn(&[(String, String)]) -> Result<Report, String>;
 
 /// A parameter pytest fills with a fixture, with its uses.
 #[derive(Debug)]
@@ -258,7 +260,7 @@ pub struct Fixtures<'a> {
     by_rel: HashMap<&'a str, usize>,
     read: &'a dyn Fn(&str) -> Option<String>,
     /// Pyrefly's first report on the files.
-    report: Option<&'a Report>,
+    report: Option<&'a dyn PythonTypes>,
     parsed: Vec<Option<Parsed>>,
     facts: Vec<Option<FileFacts>>,
     /// The plugin modules the repo declares by entry point.
@@ -271,11 +273,16 @@ pub struct Fixtures<'a> {
     /// The fixtures of a name in pytest's order, by where it is looked up from.
     seen_from: HashMap<(usize, Vec<ClassAt>, String), Vec<FixtureId>>,
     typing: HashSet<FixtureId>,
+    /// The marks of each module's body, read once (module_marks).
+    module_marks: HashMap<usize, Marks>,
     /// The class of a def's value, under None when no parameter of a fixture decides it, else in the
     /// scope it is asked from.
     types: HashMap<(Option<usize>, FixtureId), Option<ClassRef>>,
     /// Whether the type being computed read a fixture's parameter.
     scoped: bool,
+    /// The `contextmanager` module (python_types.rs): a name bound by `with f() as x` takes the
+    /// class an unannotated `@contextmanager` def `f` yields.
+    contextmanager: bool,
 }
 
 /// Whether a file is one pytest collects tests or fixtures from by default.
@@ -374,12 +381,31 @@ fn fixture_decorator(p: &Parsed, decorator: Node<'_>) -> Option<Option<String>> 
 struct Marks {
     /// The names `parametrize` gives values of its own, in place of the fixtures of those names.
     given: BTreeSet<String>,
-    /// A `parametrize` whose names are not written there: any name may be given.
+    /// A mark whose names are not read exactly: any name may be given.
     any: bool,
     /// The fixtures `usefixtures` asks for.
     uses: Vec<String>,
-    /// The plain names used as a mark, for a mark a module holds in a variable.
+    /// The names a mark is read through, to follow where they are bound: a plain name used as a
+    /// mark, and the first name of a called or dotted one.
     held: Vec<String>,
+    /// For each given name, the callee every value of its `parametrize` constructs, as written; None
+    /// when its values are not all one written construction.
+    written: BTreeMap<String, Option<String>>,
+    /// For each given name, the repo class every value constructs, resolved where it is written.
+    classes: BTreeMap<String, Option<ClassRef>>,
+}
+
+/// Keeps one value for a name: the one given each time, else None.
+fn merge<V: PartialEq>(into: &mut BTreeMap<String, Option<V>>, name: &str, value: Option<V>) {
+    match into.get(name) {
+        None => {
+            into.insert(name.to_string(), value);
+        }
+        Some(old) if *old != value => {
+            into.insert(name.to_string(), None);
+        }
+        Some(_) => {}
+    }
 }
 
 impl Marks {
@@ -388,13 +414,16 @@ impl Marks {
         self.any |= other.any;
         self.uses.extend(other.uses.iter().cloned());
         self.held.extend(other.held.iter().cloned());
+        for (name, text) in &other.written {
+            merge(&mut self.written, name, text.clone());
+        }
+        for (name, class) in &other.classes {
+            merge(&mut self.classes, name, class.clone());
+        }
     }
 
-    fn is_empty(&self) -> bool {
-        self.given.is_empty() && !self.any && self.uses.is_empty() && self.held.is_empty()
-    }
-
-    /// Reads a call of `parametrize`: the names its first argument or `argnames=` writes.
+    /// Reads a call of `parametrize`: the names its first argument or `argnames=` writes, and the
+    /// callee its values construct when there is one name and every value constructs the same one.
     fn parametrize(&mut self, p: &Parsed, call: Node<'_>) {
         let arguments: Vec<Node> = call
             .child_by_field_name("arguments")
@@ -403,62 +432,136 @@ impl Marks {
             .into_iter()
             .filter(|a| a.kind() != "comment")
             .collect();
-        let keyword = arguments.iter().find_map(|a| {
-            let name = a.child_by_field_name("name")?;
-            (a.kind() == "keyword_argument" && p.src(name) == "argnames")
-                .then(|| a.child_by_field_name("value"))?
-        });
-        let first = arguments
-            .first()
+        let keyword = |key: &str| {
+            arguments.iter().find_map(|a| {
+                let name = a.child_by_field_name("name")?;
+                (a.kind() == "keyword_argument" && p.src(name) == key)
+                    .then(|| a.child_by_field_name("value"))?
+            })
+        };
+        let positional: Vec<Node> = arguments
+            .iter()
             .copied()
-            .filter(|a| a.kind() != "keyword_argument");
-        let names = keyword.or(first).and_then(|n| match n.kind() {
-            "list" | "tuple" => named(n)
-                .into_iter()
-                .filter(|i| i.kind() != "comment")
-                .map(|i| string_value(p, i))
-                .collect::<Option<Vec<_>>>(),
-            _ => string_value(p, n).map(|s| s.split(',').map(str::to_string).collect()),
+            .filter(|a| a.kind() != "keyword_argument")
+            .collect();
+        let names = keyword("argnames")
+            .or(positional.first().copied())
+            .and_then(|n| match n.kind() {
+                "list" | "tuple" => named(n)
+                    .into_iter()
+                    .filter(|i| i.kind() != "comment")
+                    .map(|i| string_value(p, i))
+                    .collect::<Option<Vec<_>>>(),
+                _ => string_value(p, n).map(|s| s.split(',').map(str::to_string).collect()),
+            });
+        let Some(names) = names else {
+            self.any = true;
+            return;
+        };
+        let names: Vec<String> = names.iter().map(|n| n.trim().to_string()).collect();
+        // `indirect=`, an `ids=` callable or a splat may change what the values give.
+        let plain = arguments.iter().all(|a| match a.kind() {
+            "keyword_argument" => {
+                let key = a.child_by_field_name("name").map(|n| p.src(n));
+                let value = a.child_by_field_name("value").map(|v| v.kind());
+                match key {
+                    Some("argnames" | "argvalues" | "scope") => true,
+                    Some("ids") => matches!(value, Some("list" | "tuple" | "none")),
+                    _ => false,
+                }
+            }
+            "list_splat" | "dictionary_splat" => false,
+            _ => true,
         });
-        match names {
-            Some(names) => self
-                .given
-                .extend(names.iter().map(|n| n.trim().to_string())),
-            None => self.any = true,
+        let values = keyword("argvalues").or(positional.get(1).copied());
+        let constructed = values
+            .filter(|v| plain && names.len() == 1 && matches!(v.kind(), "list" | "tuple"))
+            .and_then(|v| {
+                let items: Vec<Node> = named(v)
+                    .into_iter()
+                    .filter(|i| i.kind() != "comment")
+                    .collect();
+                let callees = items.iter().map(|i| {
+                    let f = i
+                        .child_by_field_name("function")
+                        .filter(|_| i.kind() == "call");
+                    f.and_then(|f| dotted(p, f))
+                });
+                let callees: Option<Vec<String>> = callees.collect();
+                let callees = callees?;
+                let first = callees.first()?.clone();
+                callees.iter().all(|c| *c == first).then_some(first)
+            });
+        for name in names {
+            merge(&mut self.written, &name, constructed.clone());
+            self.given.insert(name);
         }
     }
 
     /// Reads a mark, or each mark of a list of them.
     fn read(&mut self, p: &Parsed, node: Node<'_>) {
-        match node.kind() {
-            "call" => {
-                let callee = node
-                    .child_by_field_name("function")
-                    .and_then(|f| dotted(p, f))
-                    .unwrap_or_default();
-                match callee.rsplit('.').next() {
-                    Some("parametrize") => self.parametrize(p, node),
-                    Some("usefixtures") => {
-                        let names = node.child_by_field_name("arguments").map(named);
-                        let names = names.into_iter().flatten();
-                        self.uses.extend(names.filter_map(|n| string_value(p, n)));
+        // A stack, not recursion: a `+` of thousands of terms is as deep.
+        let mut stack = vec![node];
+        while let Some(node) = stack.pop() {
+            match node.kind() {
+                "call" => {
+                    let callee = node
+                        .child_by_field_name("function")
+                        .and_then(|f| dotted(p, f));
+                    let Some(callee) = callee else {
+                        self.any = true;
+                        continue;
+                    };
+                    match callee.rsplit('.').next() {
+                        Some("parametrize") => self.parametrize(p, node),
+                        Some("usefixtures") => {
+                            let names = node.child_by_field_name("arguments").map(named);
+                            let names = names.into_iter().flatten();
+                            self.uses.extend(names.filter_map(|n| string_value(p, n)));
+                        }
+                        // A mark of `pytest`'s, or a call that may return one: by where its name
+                        // is bound.
+                        _ => self
+                            .held
+                            .extend(callee.split('.').next().map(str::to_string)),
                     }
-                    _ => {}
                 }
+                "attribute" => match dotted(p, node) {
+                    // `parametrize` held under another name.
+                    Some(d) if d.rsplit('.').next() == Some("parametrize") => self.any = true,
+                    Some(d) => self.held.extend(d.split('.').next().map(str::to_string)),
+                    None => self.any = true,
+                },
+                "identifier" => self.held.push(p.src(node).to_string()),
+                "subscript" => self.any = true,
+                "decorator"
+                | "argument_list"
+                | "list"
+                | "tuple"
+                | "parenthesized_expression"
+                | "binary_operator"
+                | "conditional_expression"
+                | "list_splat" => stack.extend(named(node)),
+                _ => {}
             }
-            "identifier" => self.held.push(p.src(node).to_string()),
-            "decorator"
-            | "list"
-            | "tuple"
-            | "parenthesized_expression"
-            | "binary_operator"
-            | "conditional_expression"
-            | "list_splat" => {
-                for n in named(node) {
-                    self.read(p, n);
-                }
+        }
+    }
+
+    /// Leaves unknown what a class body's own bindings may change, for marks evaluated there: a
+    /// name a mark is read through gives any name, and a `parametrize` callee bound there gives no
+    /// class.
+    fn in_class_body(&mut self, bound: &HashMap<String, Vec<Binding>>) {
+        let head = |name: &str| name.split('.').next().unwrap_or(name).to_string();
+        if self.held.iter().any(|h| bound.contains_key(h)) {
+            self.any = true;
+        }
+        for callee in self.written.values_mut() {
+            if callee
+                .as_deref()
+                .is_some_and(|c| bound.contains_key(&head(c)))
+            {
+                *callee = None;
             }
-            _ => {}
         }
     }
 
@@ -515,6 +618,10 @@ impl Marks {
                 }
                 _ => {}
             }
+        }
+        // A hook may give its values only to some tests: they are no one class.
+        for (name, _) in std::mem::take(&mut out.written) {
+            out.classes.insert(name, None);
         }
         out
     }
@@ -656,6 +763,93 @@ pub(crate) fn imports_of(p: &Parsed, block: Node<'_>, into: &mut HashMap<String,
     }
 }
 
+/// The names a module's own body binds by a `for` or a `with ... as` target, a walrus, or a tuple
+/// or list target of an assignment.
+fn unread_targets(p: &Parsed, root: Node<'_>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for n in own_nodes(root) {
+        let target = match n.kind() {
+            "for_statement" => n.child_by_field_name("left"),
+            "named_expression" => n.child_by_field_name("name"),
+            "as_pattern" => n.child_by_field_name("alias"),
+            "assignment" => n
+                .child_by_field_name("left")
+                .filter(|l| l.kind() != "identifier"),
+            _ => None,
+        };
+        let mut stack: Vec<Node> = target.into_iter().collect();
+        while let Some(t) = stack.pop() {
+            match t.kind() {
+                "identifier" => {
+                    out.insert(p.src(t).to_string());
+                }
+                // `x.a = 1` and `x[0] = 1` bind no name.
+                "attribute" | "subscript" => {}
+                _ => stack.extend(named(t)),
+            }
+        }
+    }
+    out
+}
+
+/// The parameters `unittest.mock`'s `@patch(...)` and `@patch.object(...)` decorators fill with a
+/// mock, not pytest: for N such decorators given no `new`, the first N positional parameters, after
+/// `self` on a method. Mock passes its mocks positionally and pytest passes fixtures by name, so
+/// pytest's `getfuncargnames` drops `arg_names[:num_mock_patch_args(function)]`.
+fn patched(p: &Parsed, def: Node<'_>, decorators: &[Node<'_>], method: bool) -> Vec<String> {
+    let mocks = decorators
+        .iter()
+        .filter_map(|d| named(*d).into_iter().next())
+        .filter(|call| call.kind() == "call")
+        .filter(|call| {
+            let callee = call
+                .child_by_field_name("function")
+                .and_then(|f| dotted(p, f))
+                .unwrap_or_default();
+            let new_at = if callee == "patch" || callee.ends_with(".patch") {
+                1
+            } else if callee == "patch.object" || callee.ends_with(".patch.object") {
+                2
+            } else {
+                return false;
+            };
+            let arguments: Vec<Node> = call
+                .child_by_field_name("arguments")
+                .map(named)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|a| a.kind() != "comment")
+                .collect();
+            let given_new = arguments.iter().any(|a| {
+                a.kind() == "keyword_argument"
+                    && a.child_by_field_name("name").map(|n| p.src(n)) == Some("new")
+            });
+            let splat = arguments
+                .iter()
+                .any(|a| matches!(a.kind(), "list_splat" | "dictionary_splat"));
+            let positional = arguments
+                .iter()
+                .filter(|a| a.kind() != "keyword_argument")
+                .count();
+            splat || !given_new && positional <= new_at
+        })
+        .count();
+    if mocks == 0 {
+        return Vec::new();
+    }
+    let parameters: Vec<String> = def
+        .child_by_field_name("parameters")
+        .map(named)
+        .unwrap_or_default()
+        .into_iter()
+        .skip(usize::from(method))
+        .take_while(|n| matches!(n.kind(), "identifier" | "typed_parameter"))
+        .filter_map(|n| parameter_name(p, n).map(str::to_string))
+        .take(mocks)
+        .collect();
+    parameters
+}
+
 /// The modules the `from module import *` lines at a file's top name.
 fn star_imports(p: &Parsed, root: Node<'_>) -> Vec<String> {
     own_nodes(root)
@@ -697,7 +891,7 @@ fn requested(
 }
 
 /// Whether a def's body binds `name` again, so the parameter is not its one binding.
-fn rebinds(p: &Parsed, body: Node<'_>, name: &str) -> bool {
+pub(crate) fn rebinds(p: &Parsed, body: Node<'_>, name: &str) -> bool {
     let mut stack = vec![body];
     while let Some(n) = stack.pop() {
         let target = match n.kind() {
@@ -731,7 +925,7 @@ fn rebinds(p: &Parsed, body: Node<'_>, name: &str) -> bool {
 }
 
 /// The nodes of a def's own body, not in a def, class or lambda nested in it.
-fn own_nodes<'t>(body: Node<'t>) -> Vec<Node<'t>> {
+pub(crate) fn own_nodes<'t>(body: Node<'t>) -> Vec<Node<'t>> {
     let mut out = Vec::new();
     let mut stack = vec![body];
     while let Some(n) = stack.pop() {
@@ -860,9 +1054,47 @@ fn values_of(body: Node<'_>) -> Option<Vec<(usize, usize)>> {
     })
 }
 
+/// Whether a def nested in a body declares a name `nonlocal`, so it may bind the body's name again.
+fn declared_nonlocal(p: &Parsed, body: Node<'_>, name: &str) -> bool {
+    let mut stack = vec![body];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "nonlocal_statement" && named(n).iter().any(|x| p.src(*x) == name) {
+            return true;
+        }
+        stack.extend(named(n));
+    }
+    false
+}
+
 /// Whether a def's own body yields, so that a call of it gives a generator.
 fn yields(body: Node<'_>) -> bool {
     own_nodes(body).iter().any(|n| n.kind() == "yield")
+}
+
+/// Whether a def is decorated by `contextlib.contextmanager`, written so or imported by that name
+/// from `contextlib` at the top of its file.
+fn is_context_manager(p: &Parsed, def: Node<'_>) -> bool {
+    let Some(decorators) = def.parent().and_then(definition_parts) else {
+        return false;
+    };
+    let mut imports = HashMap::new();
+    imports_of(p, p.tree.root_node(), &mut imports);
+    decorators.iter().any(|d| {
+        let Some(name) = named(*d).into_iter().next().and_then(|e| dotted(p, e)) else {
+            return false;
+        };
+        match name.split_once('.') {
+            Some((head, "contextmanager")) => matches!(
+                imports.get(head),
+                Some(Import::Module { module, alias: false }) if module == "contextlib"
+            ),
+            None => matches!(
+                imports.get(&name),
+                Some(Import::Name { module, name }) if module == "contextlib" && name == "contextmanager"
+            ),
+            _ => false,
+        }
+    })
 }
 
 /// Whether a def binds a name itself, as a parameter or in its body, by anything but an import.
@@ -956,7 +1188,7 @@ impl<'a> Fixtures<'a> {
     pub fn new(
         files: &'a [(String, String)],
         read: &'a dyn Fn(&str) -> Option<String>,
-        report: Option<&'a Report>,
+        report: Option<&'a dyn PythonTypes>,
     ) -> Self {
         let mut parser = Parser::new();
         let _ = parser.set_language(&tree_sitter_python::LANGUAGE.into());
@@ -979,11 +1211,19 @@ impl<'a> Fixtures<'a> {
             orders: HashMap::new(),
             seen_from: HashMap::new(),
             typing: HashSet::new(),
+            module_marks: HashMap::new(),
             types: HashMap::new(),
             scoped: false,
+            contextmanager: false,
         };
         out.entry_plugins = out.entry_point_plugins();
         out
+    }
+
+    /// Turns the `contextmanager` module on or off.
+    pub fn with_contextmanager(mut self, on: bool) -> Self {
+        self.contextmanager = on;
+        self
     }
 
     /// The modules the repo's `pyproject.toml`, `setup.py` or `setup.cfg` declares as `pytest11` entry points.
@@ -1052,6 +1292,7 @@ impl<'a> Fixtures<'a> {
             let root = p.tree.root_node();
             imports_of(p, root, &mut facts.imports);
             facts.stars = star_imports(p, root);
+            facts.targets = unread_targets(p, root);
             facts.marks.insert(None, Marks::of_body(p, root));
             for n in own_nodes(root) {
                 let (Some(left), Some(right)) = (
@@ -1060,17 +1301,62 @@ impl<'a> Fixtures<'a> {
                 ) else {
                     continue;
                 };
-                if n.kind() == "assignment" && left.kind() == "identifier" {
+                if matches!(n.kind(), "assignment" | "augmented_assignment")
+                    && left.kind() == "identifier"
+                {
                     let mut marks = Marks::default();
                     marks.read(p, right);
-                    if !marks.is_empty() {
-                        let held = facts.held_marks.entry(p.src(left).to_string());
-                        held.or_default().add(&marks);
+                    let held = facts.held_marks.entry(p.src(left).to_string());
+                    held.or_default().add(&marks);
+                }
+            }
+            // What a list of marks is given in place, anywhere in the file: `x.append(mark)`,
+            // `x.extend(marks)`, `x.insert(0, mark)`, `x[i] = mark` and `x += marks`.
+            let mut stack = vec![root];
+            while let Some(n) = stack.pop() {
+                stack.extend(named(n));
+                let (held, given) = match n.kind() {
+                    "call" => {
+                        let f = n.child_by_field_name("function").filter(|f| {
+                            f.kind() == "attribute"
+                                && f.child_by_field_name("attribute").is_some_and(|a| {
+                                    matches!(p.src(a), "append" | "extend" | "insert")
+                                })
+                        });
+                        (
+                            f.and_then(|f| f.child_by_field_name("object")),
+                            n.child_by_field_name("arguments"),
+                        )
                     }
+                    "assignment" | "augmented_assignment" => {
+                        let left = n.child_by_field_name("left");
+                        let left = left.map(|l| match l.kind() {
+                            "subscript" => l.child_by_field_name("value"),
+                            _ if n.kind() == "augmented_assignment" => Some(l),
+                            _ => None,
+                        });
+                        (left.flatten(), n.child_by_field_name("right"))
+                    }
+                    _ => (None, None),
+                };
+                if let (Some(held), Some(given)) = (held, given)
+                    && held.kind() == "identifier"
+                    && let Some(marks) = facts.held_marks.get_mut(p.src(held))
+                {
+                    marks.read(p, given);
                 }
             }
             let mut stack: Vec<(Node, Option<usize>)> = vec![(root, None)];
             while let Some((block, class)) = stack.pop() {
+                // A decorator in a class body is evaluated there, before the module.
+                let class_bound = class.map(|_| bindings_of(p, block));
+                let decorated = |p: &Parsed, decorators: &[Node<'_>]| {
+                    let mut marks = Marks::of_decorators(p, decorators);
+                    if let Some(bound) = &class_bound {
+                        marks.in_class_body(bound);
+                    }
+                    marks
+                };
                 for stmt in named(block) {
                     if stmt.kind() == "expression_statement"
                         && class.is_none()
@@ -1109,9 +1395,11 @@ impl<'a> Fixtures<'a> {
                         facts
                             .classes
                             .insert(def.start_byte(), (name.unwrap_or_default(), bases));
-                        let mut marks = Marks::of_decorators(p, &decorators);
+                        let mut marks = decorated(p, &decorators);
                         if let Some(body) = def.child_by_field_name("body") {
-                            marks.add(&Marks::of_body(p, body));
+                            let mut own = Marks::of_body(p, body);
+                            own.in_class_body(&bindings_of(p, body));
+                            marks.add(&own);
                             stack.push((body, Some(def.start_byte())));
                         }
                         facts.marks.insert(Some(def.start_byte()), marks);
@@ -1119,9 +1407,12 @@ impl<'a> Fixtures<'a> {
                     }
                     let start = def.start_byte();
                     facts.asks.insert(start, asked_by(p, def, class.is_some()));
-                    facts
-                        .def_marks
-                        .insert(start, Marks::of_decorators(p, &decorators));
+                    let mut marks = decorated(p, &decorators);
+                    for name in patched(p, def, &decorators, class.is_some()) {
+                        merge(&mut marks.written, &name, None);
+                        marks.given.insert(name);
+                    }
+                    facts.def_marks.insert(start, marks);
                     if def.child_by_field_name("name").map(|n| p.src(n)) == Some(GENERATE_TESTS) {
                         facts.hooks.insert(class, Marks::of_hook(p, def));
                     }
@@ -1362,6 +1653,7 @@ impl<'a> Fixtures<'a> {
             file,
             classes,
             given,
+            ..
         } = self.scopes[scope].clone();
         if given?.contains(name) {
             return None;
@@ -1383,28 +1675,118 @@ impl<'a> Fixtures<'a> {
         at
     }
 
-    /// Adds marks written in `file`, with those of the variables they name there.
-    fn add_marks(&mut self, file: usize, marks: &Marks, into: &mut Marks, depth: u32) {
-        into.add(marks);
-        if depth > MAX_DEPTH {
+    /// Adds marks written in `file`, with those of the names they are read through there, each name
+    /// once.
+    fn add_marks(
+        &mut self,
+        file: usize,
+        marks: &Marks,
+        into: &mut Marks,
+        seen: &mut HashSet<(usize, String)>,
+        depth: u32,
+    ) {
+        let mut resolved = Marks {
+            given: marks.given.clone(),
+            any: marks.any,
+            uses: marks.uses.clone(),
+            classes: marks.classes.clone(),
+            ..Marks::default()
+        };
+        for (name, callee) in &marks.written {
+            let class = callee
+                .as_ref()
+                .and_then(|c| match self.resolve(file, None, c, 0) {
+                    Some(Named::Class(c)) if c.file.is_some() => Some(c),
+                    _ => None,
+                });
+            merge(&mut resolved.classes, name, class);
+        }
+        into.add(&resolved);
+        for name in &marks.held {
+            self.follow(file, name, into, seen, depth);
+        }
+    }
+
+    /// Adds the marks a name read in `file` holds where it is bound. A variable of the module is read;
+    /// a name the repo binds otherwise, a def that may return a mark or a module, may give any name.
+    /// A name of an installed module, `pytest` too, or a builtin gives none.
+    fn follow(
+        &mut self,
+        file: usize,
+        name: &str,
+        into: &mut Marks,
+        seen: &mut HashSet<(usize, String)>,
+        depth: u32,
+    ) {
+        if !seen.insert((file, name.to_string())) {
             return;
         }
-        for name in &marks.held {
-            let Some(facts) = self.facts(file) else {
-                return;
-            };
-            if let Some(held) = facts.held_marks.get(name).cloned() {
-                self.add_marks(file, &held, into, depth + 1);
-            } else if let Some(Import::Name { module, name }) = facts.imports.get(name).cloned()
-                && let Some(from) = self.module_file(&module, &self.files[file].0)
-            {
-                let held = Marks {
-                    held: vec![name],
-                    ..Marks::default()
-                };
-                self.add_marks(from, &held, into, depth + 1);
-            }
+        if depth > MAX_DEPTH {
+            into.any = true;
+            return;
         }
+        let Some(facts) = self.facts(file) else {
+            return;
+        };
+        let import = facts.imports.get(name).cloned();
+        let target = facts.targets.contains(name);
+        let stars = facts.stars.clone();
+        let rel = self.files[file].0.clone();
+        // A name a loop, a `with`, a walrus or a tuple binds, or that a star import of the repo may.
+        if target
+            || import.is_none()
+                && stars
+                    .iter()
+                    .any(|module| self.module_file(module, &rel).is_some())
+        {
+            into.any = true;
+            return;
+        }
+        let Some(facts) = self.facts(file) else {
+            return;
+        };
+        if let Some(held) = facts.held_marks.get(name).cloned() {
+            self.add_marks(file, &held, into, seen, depth + 1);
+            return;
+        }
+        let defined = facts
+            .members
+            .get(&None)
+            .is_some_and(|m| m.iter().any(|m| m.name == name));
+        match import {
+            Some(Import::Name { module, name }) => {
+                if self
+                    .module_file(&format!("{module}.{name}"), &rel)
+                    .is_some()
+                {
+                    into.any = true;
+                } else if let Some(from) = self.module_file(&module, &rel) {
+                    self.follow(from, &name, into, seen, depth + 1);
+                }
+            }
+            Some(Import::Module { module, .. }) => {
+                into.any |= self.module_file(&module, &rel).is_some();
+            }
+            None => into.any |= defined,
+        }
+    }
+
+    /// The marks of a module's own body, with the names they are read through, read once per file.
+    fn module_marks(&mut self, file: usize) -> Marks {
+        if let Some(marks) = self.module_marks.get(&file) {
+            return marks.clone();
+        }
+        let own = self.facts(file).and_then(|f| f.marks.get(&None).cloned());
+        let mut marks = Marks::default();
+        self.add_marks(
+            file,
+            &own.unwrap_or_default(),
+            &mut marks,
+            &mut HashSet::new(),
+            0,
+        );
+        self.module_marks.insert(file, marks.clone());
+        marks
     }
 
     /// What the `pytest_generate_tests` a module holds gives, its own or one it imports.
@@ -1432,18 +1814,18 @@ impl<'a> Fixtures<'a> {
         let own = self
             .facts(def.file)
             .and_then(|f| f.def_marks.get(&def.start).cloned());
-        self.add_marks(def.file, &own.unwrap_or_default(), &mut marks, 0);
+        let own = own.unwrap_or_default();
+        self.add_marks(def.file, &own, &mut marks, &mut HashSet::new(), 0);
         for class in classes {
             for (f, start) in self.class_order(*class) {
                 let Some(facts) = self.facts(f) else { continue };
                 let hook = facts.hooks.get(&Some(start)).cloned();
-                let own = facts.marks.get(&Some(start)).cloned();
+                let own = facts.marks.get(&Some(start)).cloned().unwrap_or_default();
                 marks.add(&hook.unwrap_or_default());
-                self.add_marks(f, &own.unwrap_or_default(), &mut marks, 0);
+                self.add_marks(f, &own, &mut marks, &mut HashSet::new(), 0);
             }
         }
-        let module = self.facts(file).and_then(|f| f.marks.get(&None).cloned());
-        self.add_marks(file, &module.unwrap_or_default(), &mut marks, 0);
+        marks.add(&self.module_marks(file));
         let rel = self.files[file].0.clone();
         let mut places = vec![file];
         places.extend(self.conftests(&rel));
@@ -1456,9 +1838,13 @@ impl<'a> Fixtures<'a> {
             .facts(def.file)
             .and_then(|f| f.asks.get(&def.start).cloned());
         asks.extend(asked.unwrap_or_default());
+        let valued = marks.classes.into_iter();
+        let valued = valued.filter_map(|(name, class)| Some((name, class?)));
+        let valued = valued.filter(|(name, _)| marks.given.contains(name) && !marks.any);
         let scope = self.scope(Scope {
             file,
             classes: classes.to_vec(),
+            valued: valued.collect(),
             given: (!marks.any).then_some(marks.given),
         });
         Run { def, scope, asks }
@@ -1490,6 +1876,27 @@ impl<'a> Fixtures<'a> {
         }
     }
 
+    /// Whether a class derives from `unittest.TestCase`, which pytest collects whatever its name: a
+    /// base of it, or of a base in the repo, that is an installed module's `...TestCase` class.
+    fn is_test_case(&mut self, class: ClassAt) -> bool {
+        for (f, start) in self.class_order(class) {
+            let bases = self.facts(f).and_then(|x| x.classes.get(&start));
+            for base in bases.map(|b| b.1.clone()).unwrap_or_default() {
+                if let Some(Named::Class(c)) = self.resolve(f, None, &base, 0)
+                    && c.file.is_none()
+                    && c.qual
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or("")
+                        .ends_with("TestCase")
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// The runs a def or class gives when `file` collects it in these classes.
     fn member_runs(
         &mut self,
@@ -1498,7 +1905,10 @@ impl<'a> Fixtures<'a> {
         (f, m): (usize, &Member),
         out: &mut Vec<Run>,
     ) {
-        if m.class && m.name.starts_with("Test") && classes.len() <= MAX_DEPTH as usize {
+        if m.class
+            && classes.len() <= MAX_DEPTH as usize
+            && (m.name.starts_with("Test") || self.is_test_case((f, m.start)))
+        {
             let mut inner = vec![(f, m.start)];
             inner.extend(classes);
             self.class_runs(file, &inner, out);
@@ -1613,6 +2023,13 @@ impl<'a> Fixtures<'a> {
             if self.facts(file).is_none() {
                 continue;
             }
+            let starts: Vec<usize> = self
+                .facts(file)
+                .map_or_else(Vec::new, |f| f.classes.keys().copied().collect());
+            let cases: HashSet<usize> = starts
+                .into_iter()
+                .filter(|start| self.is_test_case((file, *start)))
+                .collect();
             // The defs that request fixtures: (def start, classes around it, its fixture).
             let mut found: Vec<Requesting> = Vec::new();
             {
@@ -1636,7 +2053,9 @@ impl<'a> Fixtures<'a> {
                                         .is_some_and(|n| matches!(p.src(n), "__init__" | "__new__"))
                                 })
                             });
-                            let collected = collected && name.starts_with("Test") && !has_init;
+                            let named_test =
+                                name.starts_with("Test") || cases.contains(&def.start_byte());
+                            let collected = collected && named_test && !has_init;
                             if let Some(body) = body {
                                 let mut inner = vec![def.start_byte()];
                                 inner.extend(classes.iter().copied());
@@ -1661,7 +2080,10 @@ impl<'a> Fixtures<'a> {
                         if own.is_none() && !is_test {
                             continue;
                         }
-                        let skip = Marks::of_decorators(p, &decorators).given;
+                        // A name its own `parametrize` gives, but one it may give a class.
+                        let marks = Marks::of_decorators(p, &decorators);
+                        let mut skip = marks.given;
+                        skip.retain(|n| !matches!(marks.written.get(n), Some(Some(_))));
                         let params = requested(p, def, !classes.is_empty(), &skip);
                         let Some(body) = def.child_by_field_name("body") else {
                             continue;
@@ -1686,6 +2108,7 @@ impl<'a> Fixtures<'a> {
                         file,
                         classes: classes.iter().map(|c| (file, *c)).collect(),
                         given: Some(BTreeSet::new()),
+                        valued: Vec::new(),
                     }));
                 }
                 if at.is_empty() {
@@ -1718,7 +2141,15 @@ impl<'a> Fixtures<'a> {
     pub fn type_of(&mut self, request: &Request) -> Option<ClassRef> {
         let mut held: Option<ClassRef> = None;
         for (scope, fixture) in &request.fixtures {
-            let t = self.type_at(*scope, (*fixture)?, 0)?;
+            let t = match fixture {
+                Some(fixture) => self.type_at(*scope, *fixture, 0)?,
+                // A value a `parametrize` gives: the one class it constructs, if any.
+                None => self.scopes[*scope]
+                    .valued
+                    .iter()
+                    .find(|(name, _)| *name == request.param)
+                    .map(|(_, class)| class.clone())?,
+            };
             if held.as_ref().is_some_and(|h| *h != t) {
                 return None;
             }
@@ -1899,11 +2330,65 @@ impl<'a> Fixtures<'a> {
                     (Some([Binding::Value(s, e)]), false) => {
                         self.value_type(scope, id, *s, *e, depth + 1)
                     }
+                    (Some([Binding::Other]), false) if self.contextmanager => {
+                        self.managed_type(scope, id, &name, depth + 1)
+                    }
                     _ => None,
                 }
             }
             _ => None,
         }
+    }
+
+    /// The class of a name a def binds once, by `with f(...) as name`, where `f` is a def of the repo
+    /// decorated by `contextlib.contextmanager` with no return annotation: the one class every value
+    /// its generator yields is, as a generator fixture's (`contextmanager` module).
+    fn managed_type(
+        &mut self,
+        scope: usize,
+        id: FixtureId,
+        name: &str,
+        depth: u32,
+    ) -> Option<ClassRef> {
+        let p = self.parsed[id.file].as_ref()?;
+        let body = self.def_of(id)?.child_by_field_name("body")?;
+        let call = own_nodes(body).into_iter().find_map(|n| {
+            if n.kind() != "with_item" {
+                return None;
+            }
+            let value = n.child_by_field_name("value")?;
+            let alias = value.child_by_field_name("alias")?;
+            let target = named(alias).into_iter().next()?;
+            (value.kind() == "as_pattern"
+                && target.kind() == "identifier"
+                && p.src(target) == name
+                && !n
+                    .parent()?
+                    .parent()
+                    .is_some_and(|w| p.src(w).starts_with("async")))
+            .then(|| named(value).into_iter().next())
+            .flatten()
+            .filter(|c| c.kind() == "call")
+        })?;
+        let callee = dotted(p, call.child_by_field_name("function")?)?;
+        let Named::Def(file, start) = self.resolve(id.file, Some(id.start), &callee, depth)? else {
+            return None;
+        };
+        let manager = FixtureId { file, start };
+        let def = self.def_of(manager)?;
+        let p = self.parsed[file].as_ref()?;
+        if def.child_by_field_name("return_type").is_some()
+            || is_async(p, def)
+            || !is_context_manager(p, def)
+        {
+            return None;
+        }
+        let body = def.child_by_field_name("body")?;
+        if !yields(body) {
+            return None;
+        }
+        let values = values_of(body)?;
+        self.syntax_type(scope, manager, &values, depth)
     }
 
     /// The class of what a call of a def gives, awaited or not.
@@ -2186,11 +2671,148 @@ impl<'a> Fixtures<'a> {
         }
     }
 
+    /// The def a field of a fixture's value holds, `p.send(...)` in a test whose `p` the fixture
+    /// fills (field_def), when one in every scope its def is run from.
+    pub fn field_def(&mut self, request: &Request, field: &str) -> Option<(String, String, u32)> {
+        let fixtures: HashSet<Option<FixtureId>> =
+            request.fixtures.iter().map(|(_, f)| *f).collect();
+        let mut held: Option<(String, String, u32)> = None;
+        for fixture in fixtures {
+            let def = self.def_in_field(fixture?, field)?;
+            if held.as_ref().is_some_and(|h| *h != def) {
+                return None;
+            }
+            held = Some(def);
+        }
+        held
+    }
+
+    /// The def a field of every value of a fixture holds, where each value constructs a class the
+    /// fixture binds once to `collections.namedtuple("Name", fields)` with its fields written as
+    /// strings: an instance's field is the argument given at the field's place or by its name. The
+    /// argument must be a def nested in the fixture and bound once there, or a lambda: the edge goes
+    /// to the fixture, the named symbol around it. As (file, name, line).
+    fn def_in_field(&mut self, id: FixtureId, field: &str) -> Option<(String, String, u32)> {
+        let def = self.def_of(id)?;
+        let p = self.parsed[id.file].as_ref()?;
+        let body = def.child_by_field_name("body")?;
+        let own = def.child_by_field_name("name")?;
+        let found = (
+            p.rel.clone(),
+            p.src(own).to_string(),
+            own.start_position().row as u32 + 1,
+        );
+        let bindings = bindings_of(p, body);
+        let mut imports: HashMap<String, Import> = HashMap::new();
+        imports_of(p, p.tree.root_node(), &mut imports);
+        let from_collections = |name: &str| match imports.get(name) {
+            Some(Import::Name { module, name }) => module == "collections" && name == "namedtuple",
+            Some(Import::Module { module, alias }) => module == "collections" && !alias,
+            None => false,
+        };
+        for (start, end) in values_of(body)? {
+            let mut value = p.tree.root_node().descendant_for_byte_range(start, end)?;
+            while value.kind() == "parenthesized_expression" {
+                value = named(value).into_iter().next()?;
+            }
+            let class = value.child_by_field_name("function")?;
+            if value.kind() != "call" || class.kind() != "identifier" {
+                return None;
+            }
+            let [Binding::Value(s, e)] = bindings.get(p.src(class))?.as_slice() else {
+                return None;
+            };
+            let made = p.tree.root_node().descendant_for_byte_range(*s, *e)?;
+            let maker = dotted(p, made.child_by_field_name("function")?)?;
+            let maker_head = maker.split('.').next().unwrap_or(&maker);
+            if made.kind() != "call"
+                || !matches!(maker.as_str(), "namedtuple" | "collections.namedtuple")
+                || !from_collections(maker_head)
+                || bindings.contains_key(maker_head)
+            {
+                return None;
+            }
+            let written = named(made.child_by_field_name("arguments")?);
+            let fields: Vec<String> = match written.get(1).map(|f| (f.kind(), *f)) {
+                Some(("string", f)) => string_value(p, f)?
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|x| !x.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                Some(("tuple" | "list", f)) => named(f)
+                    .into_iter()
+                    .map(|x| (x.kind() == "string").then(|| string_value(p, x)).flatten())
+                    .collect::<Option<_>>()?,
+                _ => return None,
+            };
+            let at = fields.iter().position(|f| f == field)?;
+            let mut positional = Vec::new();
+            let mut given = None;
+            for a in named(value.child_by_field_name("arguments")?) {
+                match a.kind() {
+                    "list_splat" | "dictionary_splat" => return None,
+                    "keyword_argument" => {
+                        if a.child_by_field_name("name")
+                            .is_some_and(|n| p.src(n) == field)
+                        {
+                            given = a.child_by_field_name("value");
+                        }
+                    }
+                    "comment" => {}
+                    _ => positional.push(a),
+                }
+            }
+            let given = match given {
+                Some(g) => g,
+                None => *positional.get(at)?,
+            };
+            // Bound once, by an undecorated def, and by no `nonlocal` def nested in it.
+            let nested = given.kind() == "identifier"
+                && matches!(
+                    bindings.get(p.src(given)).map(Vec::as_slice),
+                    Some([Binding::Def(at)]) if self
+                        .def_at(id.file, *at)
+                        .and_then(|d| d.parent())
+                        .is_some_and(|d| d.kind() != "decorated_definition")
+                )
+                && !declared_nonlocal(p, body, p.src(given));
+            if given.kind() != "lambda" && !nested {
+                return None;
+            }
+        }
+        Some(found)
+    }
+
     /// The def every value of a fixture is, when one: a def of the repo the fixture returns by name,
     /// or the fixture itself when it returns a lambda or a def nested in it. As (file, name, line).
     fn def_returned(&mut self, id: FixtureId) -> Option<(String, String, u32)> {
+        self.def_given(id, true, 0)
+    }
+
+    /// The def every value a def gives is, as [`def_returned`](Self::def_returned) reads it: a
+    /// fixture's values are what it returns or yields; any other def's are what it returns, and it
+    /// gives none when it is async, a generator or decorated, as a call of it then runs other code
+    /// or gives no def, as it does when it may run off its end. A value that calls a def of the repo by name, `prepare_url(httpbin)`, is
+    /// the one def that def gives: a lambda or a def nested in it counts as it.
+    fn def_given(
+        &mut self,
+        id: FixtureId,
+        fixture: bool,
+        depth: u32,
+    ) -> Option<(String, String, u32)> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
         let def = self.def_of(id)?;
         let p = self.parsed[id.file].as_ref()?;
+        if !fixture
+            && (is_async(p, def)
+                || def
+                    .parent()
+                    .is_some_and(|d| d.kind() == "decorated_definition"))
+        {
+            return None;
+        }
         let body = def.child_by_field_name("body")?;
         let own_name = p.src(def.child_by_field_name("name")?).to_string();
         let own_line = def.child_by_field_name("name")?.start_position().row as u32 + 1;
@@ -2213,6 +2835,15 @@ impl<'a> Fixtures<'a> {
                 _ => {}
             }
         }
+        // A def that may run off its end gives None there.
+        if !fixture
+            && (yields
+                || named(body)
+                    .last()
+                    .is_none_or(|last| last.kind() != "return_statement"))
+        {
+            return None;
+        }
         if !yields {
             values = returns;
         }
@@ -2221,6 +2852,7 @@ impl<'a> Fixtures<'a> {
         }
         let mut held: Option<(String, String, u32)> = None;
         let mut names = Vec::new();
+        let mut called = Vec::new();
         for v in values {
             let found = match v.kind() {
                 "lambda" => Some((p.rel.clone(), own_name.clone(), own_line)),
@@ -2229,6 +2861,15 @@ impl<'a> Fixtures<'a> {
                 }
                 "identifier" if !binds(p, def, p.src(v)) => {
                     names.push(p.src(v).to_string());
+                    continue;
+                }
+                "call" => {
+                    let callee = dotted(p, v.child_by_field_name("function")?)?;
+                    let head = callee.split('.').next().unwrap_or(&callee);
+                    if binds(p, def, head) {
+                        return None;
+                    }
+                    called.push(callee);
                     continue;
                 }
                 _ => None,
@@ -2249,6 +2890,17 @@ impl<'a> Fixtures<'a> {
                 self.parsed[file].as_ref()?.src(n).to_string(),
                 n.start_position().row as u32 + 1,
             );
+            if held.as_ref().is_some_and(|h| *h != found) {
+                return None;
+            }
+            held = Some(found);
+        }
+        for callee in called {
+            let Named::Def(file, start) = self.resolve(id.file, Some(id.start), &callee, depth)?
+            else {
+                return None;
+            };
+            let found = self.def_given(FixtureId { file, start }, false, depth + 1)?;
             if held.as_ref().is_some_and(|h| *h != found) {
                 return None;
             }
@@ -2406,10 +3058,11 @@ pub fn shifted(pos: u32, shifts: &[(u32, u32)]) -> u32 {
 /// typed parameter or a pass-through gives is typed there. Gives the second run, when one is made.
 pub fn answer_fixtures(
     input: &ToolInput,
-    report: &Report,
+    report: &dyn PythonTypes,
     constructions: &Constructions,
     again: RunAgain,
     answers: &mut [ToolAnswer],
+    contextmanager: bool,
 ) -> Option<Overlaid> {
     let unresolved = |a: &ToolAnswer| matches!(a, ToolAnswer::Unresolved { .. });
     let mut call_at: HashMap<(&str, u32), Vec<usize>> = HashMap::new();
@@ -2423,7 +3076,30 @@ pub fn answer_fixtures(
             .copied()
             .find(|i| input.calls[*i].name == u.name)
     };
-    let mut fixtures = Fixtures::new(&input.files, input.read, Some(report));
+    // The node of the named symbol a def counts for, by its file, name and line.
+    let node_of = |(file, name, line): &(String, String, u32)| -> Option<usize> {
+        let fit: Vec<(usize, u32)> = input
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                n.path == *file && n.name == *name && n.start <= *line && n.end >= *line
+            })
+            .map(|(i, n)| (i, n.end - n.start))
+            .collect();
+        let size = fit.iter().map(|(_, s)| *s).min();
+        let smallest: Vec<usize> = fit
+            .iter()
+            .filter(|(_, s)| Some(*s) == size)
+            .map(|(i, _)| *i)
+            .collect();
+        match smallest[..] {
+            [node] => Some(node),
+            _ => None,
+        }
+    };
+    let mut fixtures =
+        Fixtures::new(&input.files, input.read, Some(report)).with_contextmanager(contextmanager);
     let requests = fixtures.requests();
     // Per file, the typed requests the overlay annotates; per call, the use and the class.
     let mut typed: HashMap<String, Vec<(usize, ClassRef)>> = HashMap::new();
@@ -2439,34 +3115,32 @@ pub fn answer_fixtures(
             continue;
         }
         if open.iter().any(|(_, u)| u.called)
-            && let Some((file, name, line)) = fixtures.called_def(r)
+            && let Some(node) = fixtures.called_def(r).and_then(|d| node_of(&d))
         {
-            let fit: Vec<(usize, u32)> = input
-                .nodes
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| {
-                    n.path == file && n.name == name && n.start <= line && n.end >= line
-                })
-                .map(|(i, n)| (i, n.end - n.start))
-                .collect();
-            let size = fit.iter().map(|(_, s)| *s).min();
-            let smallest: Vec<usize> = fit
-                .iter()
-                .filter(|(_, s)| Some(*s) == size)
-                .map(|(i, _)| *i)
-                .collect();
-            if let [node] = smallest[..] {
-                for (i, u) in &open {
-                    if u.called {
-                        answers[*i] = ToolAnswer::Resolved {
-                            nodes: vec![node],
-                            may: Vec::new(),
-                        };
-                    }
+            for (i, u) in &open {
+                if u.called {
+                    answers[*i] = ToolAnswer::Resolved {
+                        nodes: vec![node],
+                        may: Vec::new(),
+                    };
                 }
             }
         }
+        // `p.send(...)` of a field that holds a def: the def.
+        for (i, u) in &open {
+            if u.direct
+                && let Some(node) = fixtures.field_def(r, &u.name).and_then(|d| node_of(&d))
+            {
+                answers[*i] = ToolAnswer::Resolved {
+                    nodes: vec![node],
+                    may: Vec::new(),
+                };
+            }
+        }
+        let open: Vec<(usize, &Use)> = open
+            .into_iter()
+            .filter(|(i, _)| unresolved(&answers[*i]))
+            .collect();
         let Some(class) = fixtures.type_of(r) else {
             continue;
         };
@@ -2509,10 +3183,8 @@ pub fn answer_fixtures(
                     Some(f) if f == rel => None,
                     Some(f) => Some(
                         report
-                            .names
-                            .get(f)
-                            .cloned()
-                            .unwrap_or_else(|| module_name_of(f)),
+                            .module_name(f)
+                            .map_or_else(|| module_name_of(f), str::to_string),
                     ),
                     None => Some(c.module.clone()),
                 };
@@ -2551,7 +3223,7 @@ pub fn answer_fixtures(
                 c
             })
             .collect();
-        let again_answers = answer_calls(&input.nodes, &calls, &files, second, constructions);
+        let again_answers = second.answer_calls(&input.nodes, &calls, &files, constructions);
         for (i, a) in wanted.iter().zip(again_answers) {
             if matches!(a, ToolAnswer::Resolved { .. } | ToolAnswer::External { .. }) {
                 answers[*i] = a;
@@ -2567,7 +3239,7 @@ pub fn answer_fixtures(
             continue;
         };
         let last = class.qual.rsplit('.').next().unwrap_or(&class.qual);
-        if let Some(node) = method_node(&input.nodes, report, file, last, name) {
+        if let Some(node) = report.method_node(&input.nodes, file, last, name) {
             answers[*i] = ToolAnswer::Resolved {
                 nodes: vec![node],
                 may: Vec::new(),
@@ -2601,8 +3273,15 @@ mod tests {
 
     /// Each request's parameter, with its fixture's def name and type's name.
     fn found(files: &[(&str, &str)]) -> Vec<(String, String, Option<String>, Option<String>)> {
+        found_with(files, false)
+    }
+
+    fn found_with(
+        files: &[(&str, &str)],
+        contextmanager: bool,
+    ) -> Vec<(String, String, Option<String>, Option<String>)> {
         let files = repo(files);
-        let mut f = Fixtures::new(&files, &no_read, None);
+        let mut f = Fixtures::new(&files, &no_read, None).with_contextmanager(contextmanager);
         let requests = f.requests();
         requests
             .iter()
@@ -2635,6 +3314,26 @@ mod tests {
     }
 
     const APP: &str = "class App:\n    def route(self):\n        pass\n\nclass Other:\n    pass\n";
+
+    /// datasette's form: `with make_ds() as ds: yield ds` gives the `Datasette` the generator of
+    /// `make_ds` yields, as `contextlib.contextmanager` makes `__enter__` return it.
+    const MANAGED: &str = "import contextlib\nfrom contextlib import contextmanager\nimport pytest\n\nclass Datasette:\n    pass\n\n@contextlib.contextmanager\ndef make_ds():\n    ds = Datasette()\n    try:\n        yield ds\n    finally:\n        pass\n\n@contextmanager\ndef make_two(flag):\n    if flag:\n        yield Datasette()\n    else:\n        yield App()\n\ndef not_managed():\n    yield Datasette()\n\n@pytest.fixture\ndef ds():\n    with make_ds() as ds:\n        yield ds\n\n@pytest.fixture\ndef two():\n    with make_two(1) as d:\n        yield d\n\n@pytest.fixture\ndef plain():\n    with not_managed() as d:\n        yield d\n\ndef test_a(ds, two, plain):\n    ds.get()\n    two.get()\n    plain.get()\n";
+
+    #[test]
+    fn a_name_a_context_manager_binds_takes_the_class_its_generator_yields() {
+        let files = [("tests/conftest.py", APP), ("tests/test_a.py", MANAGED)];
+        let on = found_with(&files, true);
+        let (_, ty) = one(&on, "tests/test_a.py", "ds");
+        assert_eq!(ty.as_deref(), Some("Datasette"));
+        // Two classes yielded, or a generator no `contextmanager` decorates: no class.
+        assert_eq!(one(&on, "tests/test_a.py", "two").1, None);
+        assert_eq!(one(&on, "tests/test_a.py", "plain").1, None);
+        // The module off: the name has no class from the syntax.
+        assert_eq!(
+            one(&found_with(&files, false), "tests/test_a.py", "ds").1,
+            None
+        );
+    }
 
     #[test]
     fn a_conftest_fixture_is_found_and_typed_by_its_annotation() {
@@ -2840,6 +3539,113 @@ mod tests {
     }
 
     #[test]
+    fn a_called_fixture_that_returns_a_call_resolves_to_the_def_the_call_returns() {
+        // requests' conftest.py: `return prepare_url(httpbin)`, where `prepare_url` returns its
+        // nested `inner` on its one path, so `httpbin("get")` in a test runs `inner`, counted as
+        // `prepare_url`, the named symbol around it.
+        let files = repo(&[
+            (
+                "tests/conftest.py",
+                "import pytest\ndef prepare_url(value):\n    url = value\n    def inner(*suffix):\n        return url\n    return inner\n@pytest.fixture\ndef httpbin(httpbin):\n    return prepare_url(httpbin)\n",
+            ),
+            (
+                "tests/test_a.py",
+                "def test_x(httpbin):\n    httpbin(\"get\")\n",
+            ),
+        ]);
+        let mut f = Fixtures::new(&files, &no_read, None);
+        let requests = f.requests();
+        let r = requests
+            .iter()
+            .find(|r| r.param == "httpbin" && r.file == "tests/test_a.py")
+            .expect("httpbin");
+        assert_eq!(
+            f.called_def(r),
+            Some(("tests/conftest.py".into(), "prepare_url".into(), 2))
+        );
+    }
+
+    #[test]
+    fn a_field_of_a_namedtuple_fixture_resolves_to_the_def_given_at_its_place() {
+        // sanic's tests/test_http.py: `client.send(...)` reads the namedtuple's field `send`, the
+        // second argument the fixture gave, so it runs the nested `send`, counted as the fixture.
+        let fixture = |made: &str, value: &str| {
+            format!(
+                "import pytest\nfrom collections import namedtuple\n@pytest.fixture\ndef client():\n    client = {made}\n    def send(msg):\n        pass\n    def recv():\n        pass\n    yield {value}\ndef test_x(client):\n    client.send(1)\n"
+            )
+        };
+        let field = |text: &str| {
+            let files = repo(&[("tests/test_a.py", text)]);
+            let mut f = Fixtures::new(&files, &no_read, None);
+            let requests = f.requests();
+            let r = requests
+                .iter()
+                .find(|r| r.param == "client")
+                .expect("client");
+            f.field_def(r, "send")
+        };
+        let at_fixture = Some(("tests/test_a.py".into(), "client".into(), 4));
+        for (made, value) in [
+            (
+                "namedtuple(\"C\", (\"raw\", \"send\", \"recv\"))",
+                "client(1, send, recv)",
+            ),
+            (
+                "namedtuple(\"C\", \"raw send recv\")",
+                "client(1, recv=recv, send=send)",
+            ),
+            (
+                "namedtuple(\"C\", [\"raw\", \"send\"])",
+                "client(1, lambda m: m)",
+            ),
+        ] {
+            assert_eq!(field(&fixture(made, value)), at_fixture, "{made} {value}");
+        }
+        // The field holds another argument, a def not nested here, or what a splat gives.
+        for (made, value) in [
+            (
+                "namedtuple(\"C\", (\"raw\", \"send\", \"recv\"))",
+                "client(send, 1, recv)",
+            ),
+            ("namedtuple(\"C\", (\"raw\", \"send\"))", "client(1, print)"),
+            (
+                "namedtuple(\"C\", (\"raw\", \"send\"))",
+                "client(*(1, send))",
+            ),
+            ("make(\"C\", (\"raw\", \"send\"))", "client(1, send)"),
+        ] {
+            assert_eq!(field(&fixture(made, value)), None, "{made} {value}");
+        }
+        // A namedtuple bound by another import is not collections' own.
+        let other = fixture("namedtuple(\"C\", (\"raw\", \"send\"))", "client(1, send)").replace(
+            "from collections import namedtuple",
+            "from typing import NamedTuple as namedtuple",
+        );
+        assert_eq!(field(&other), None);
+    }
+
+    #[test]
+    fn a_called_def_that_may_give_no_def_proves_nothing() {
+        // A generator, a coroutine, a decorated def and one that may run off its end give, when
+        // called, a generator, a coroutine, what the decorator's def does, and None.
+        for maker in [
+            "def make():\n    def inner():\n        pass\n    yield inner\n",
+            "async def make():\n    def inner():\n        pass\n    return inner\n",
+            "@wrap\ndef make():\n    def inner():\n        pass\n    return inner\n",
+            "def make(x):\n    def inner():\n        pass\n    if x:\n        return inner\n",
+        ] {
+            let text = format!(
+                "import pytest\n{maker}@pytest.fixture\ndef it():\n    return make(1)\ndef test_x(it):\n    it()\n"
+            );
+            let files = repo(&[("tests/test_a.py", text.as_str())]);
+            let mut f = Fixtures::new(&files, &no_read, None);
+            let requests = f.requests();
+            let r = requests.iter().find(|r| r.param == "it").expect("it");
+            assert_eq!(f.called_def(r), None, "{maker}");
+        }
+    }
+
+    #[test]
     fn a_value_is_typed_through_a_def_it_calls_and_an_attribute_its_class_assigns() {
         let rows = found(&[
             (
@@ -2979,7 +3785,7 @@ mod tests {
 
     #[test]
     fn a_class_or_module_level_parametrize_fills_the_parameter() {
-        let mark = "pytest.mark.parametrize('app', [Other()])";
+        let mark = "pytest.mark.parametrize('app', [Other(), None])";
         let body = "def test_x(self, app):\n        app.route()\n";
         let test = "def test_x(app):\n    app.route()\n";
         for tests in [
@@ -3163,5 +3969,219 @@ mod tests {
             ),
         ]);
         assert_eq!(found, ["shop.plugin"]);
+    }
+
+    #[test]
+    fn a_pytestmark_that_reassigns_itself_is_read_in_linear_time() {
+        let mut text = String::from("import pytest\npytestmark = []\n");
+        for _ in 0..200 {
+            text.push_str("pytestmark = pytestmark + [pytest.mark.slow]\n");
+        }
+        text.push_str("def test_x(app):\n    app.route()\n");
+        let started = std::time::Instant::now();
+        let got = types(&[("tests/test_a.py", &text)], "tests/test_a.py", "app");
+        assert!(
+            started.elapsed().as_secs_f64() < 1.0,
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(got, [Some("App".into())]);
+    }
+
+    #[test]
+    fn a_mark_the_module_cannot_read_exactly_leaves_the_parameter_untyped() {
+        let test = "def test_x(app):\n    app.route()\n";
+        let marks = "import pytest\nfrom shop.app import Other\nwith_app = pytest.mark.parametrize('app', [Other()])\n";
+        let helper = "import pytest\nfrom shop.app import Other\ndef with_app(value):\n    return pytest.mark.parametrize('app', [value])\n";
+        for (extra, tests) in [
+            (
+                Some(("tests/marks.py", marks)),
+                format!("from tests import marks\n@marks.with_app\n{test}"),
+            ),
+            (
+                Some(("tests/helpers.py", helper)),
+                format!("from tests.helpers import with_app\n@with_app(Other())\n{test}"),
+            ),
+            (
+                None,
+                format!(
+                    "def with_app(value):\n    return pytest.mark.parametrize('app', [value])\n@with_app(Other())\n{test}"
+                ),
+            ),
+            (
+                None,
+                format!("param = pytest.mark.parametrize\n@param('app', [Other()])\n{test}"),
+            ),
+            (
+                None,
+                format!(
+                    "marks = []\nmarks.append(pytest.mark.parametrize('app', [Other()]))\npytestmark = marks\n{test}"
+                ),
+            ),
+            // A star import of the repo, a loop, a `with`, a walrus and a tuple bind the mark.
+            (
+                Some(("tests/marks.py", marks)),
+                format!("from tests.marks import *\n@with_app\n{test}"),
+            ),
+            (
+                None,
+                format!(
+                    "for with_app in [pytest.mark.parametrize('app', [Other()])]:\n    pass\n@with_app\n{test}"
+                ),
+            ),
+            (
+                None,
+                format!("with marks() as with_app:\n    pass\n@with_app\n{test}"),
+            ),
+            (
+                None,
+                format!(
+                    "if (with_app := pytest.mark.parametrize('app', [Other()])):\n    pass\n@with_app\n{test}"
+                ),
+            ),
+            (
+                None,
+                format!(
+                    "with_app, _ = pytest.mark.parametrize('app', [Other()]), 1\n@with_app\n{test}"
+                ),
+            ),
+            // A class body's own binding of the mark's name.
+            (
+                None,
+                "class TestX:\n    with_app = pytest.mark.parametrize('app', [Other()])\n    @with_app\n    def test_x(self, app):\n        app.route()\n".to_string(),
+            ),
+            (
+                None,
+                "class TestX:\n    with_app = pytest.mark.parametrize('app', [Other()])\n    pytestmark = with_app\n    def test_x(self, app):\n        app.route()\n".to_string(),
+            ),
+            // A mock `patch` with no `new` fills the first parameter, after `self` on a method.
+            (
+                None,
+                "from unittest import mock\n@mock.patch('os.getcwd')\ndef test_x(app, getcwd):\n    app.route()\n".to_string(),
+            ),
+            (
+                None,
+                "from unittest import mock\nclass TestX:\n    @mock.patch('os.getcwd')\n    def test_x(self, app, getcwd):\n        app.route()\n".to_string(),
+            ),
+            (
+                None,
+                "from unittest import mock\n@mock.patch('os.getcwd')\n@mock.patch('os.getpid')\ndef test_x(pid, app, getcwd):\n    app.route()\n".to_string(),
+            ),
+            (
+                None,
+                format!("from unittest import mock\n@mock.patch('os.getcwd')\n{test}"),
+            ),
+            (
+                None,
+                format!("from unittest.mock import patch\nimport os\n@patch.object(os, 'getcwd')\n{test}"),
+            ),
+        ] {
+            let text = format!("import pytest\nfrom shop.app import Other\n{tests}");
+            let mut files = vec![("tests/test_a.py", text.as_str())];
+            files.extend(extra);
+            let got = types(&files, "tests/test_a.py", "app");
+            // No `App`: unknown, or the `Other` a list read exactly gives.
+            assert!(!got.contains(&Some("App".into())), "{got:?} for {tests}");
+        }
+        // Marks of installed modules, plain decorators and a `patch` given its `new`, or one that
+        // fills a parameter before it, still leave the fixture's class.
+        for known in [
+            format!(
+                "import pytest\nfrom unittest import mock\n@pytest.mark.slow\n@mock.patch('os.getcwd', new=str)\n@mock.patch.object(os, 'getcwd', str)\n@staticmethod\n{test}"
+            ),
+            "from unittest import mock\n@mock.patch('os.getcwd')\ndef test_x(getcwd, app):\n    app.route()\n".to_string(),
+            "from unittest import mock\nclass TestX:\n    @mock.patch('os.getcwd')\n    def test_x(self, getcwd, app):\n        app.route()\n".to_string(),
+            "from unittest import mock\n@mock.patch('os.getcwd')\n@mock.patch('os.getpid')\ndef test_x(pid, getcwd, app):\n    app.route()\n".to_string(),
+            "class TestX:\n    pytestmark = [pytest.mark.slow]\n    with_app = 1\n    @pytest.mark.slow\n    def test_x(self, app):\n        app.route()\n".to_string(),
+        ] {
+            let known = format!("import pytest\nimport os\n{known}");
+            let got = types(&[("tests/test_a.py", &known)], "tests/test_a.py", "app");
+            assert_eq!(got, [Some("App".into())], "{known}");
+        }
+    }
+
+    #[test]
+    fn a_parametrize_callee_a_class_body_binds_gives_no_class() {
+        let head = "import pytest\nfrom shop.app import Other\n";
+        let mark = "    @pytest.mark.parametrize('app', [Other()])\n    def test_x(self, app):\n        app.route()\n";
+        let read = format!("{head}class TestX:\n{mark}");
+        let got = types(&[("tests/test_a.py", &read)], "tests/test_a.py", "app");
+        assert_eq!(got, [Some("Other".into())]);
+        let bound = format!("{head}class TestX:\n    Other = staticmethod(lambda: 1)\n{mark}");
+        let got = types(&[("tests/test_a.py", &bound)], "tests/test_a.py", "app");
+        assert!(!got.contains(&Some("Other".into())), "{got:?}");
+    }
+
+    #[test]
+    fn a_unittest_case_not_named_test_is_collected() {
+        let over = "import pytest\nimport unittest\nfrom shop.app import Other\n";
+        let fixture = "    @pytest.fixture\n    def app(self):\n        return Other()\n";
+        let own = format!(
+            "{over}class Checks(unittest.TestCase):\n{fixture}    def test_x(self):\n        self.client = None\n    @pytest.fixture(autouse=True)\n    def setup(self, client):\n        pass\n"
+        );
+        // `client`'s `app` is the case's `Other`, from the case's scope only.
+        let got = types(&[("tests/test_a.py", &own)], "tests/conftest.py", "app");
+        assert_eq!(got, [Some("Other".into())]);
+        let base = "import unittest\nclass Base(unittest.TestCase):\n    pass\n";
+        let sub = format!(
+            "{over}from tests.base import Base\nclass Checks(Base):\n{fixture}    @pytest.fixture(autouse=True)\n    def setup(self, client):\n        pass\n    def test_x(self):\n        pass\n"
+        );
+        let files = [("tests/base.py", base), ("tests/test_a.py", sub.as_str())];
+        let got = types(&files, "tests/conftest.py", "app");
+        assert_eq!(got, [Some("Other".into())]);
+    }
+
+    #[test]
+    fn a_plus_expression_of_twenty_thousand_terms_does_not_overflow() {
+        let terms = vec!["1"; 20_000].join(" + ");
+        let text = format!(
+            "import pytest\nx = {terms}\npytestmark = {terms}\n@pytest.fixture\ndef it():\n    return {terms}\ndef test_x(it, app):\n    app.route()\n"
+        );
+        let got = types(&[("tests/test_a.py", &text)], "tests/test_a.py", "app");
+        assert_eq!(got, [Some("App".into())]);
+    }
+
+    #[test]
+    fn a_parametrize_of_one_repo_class_gives_that_class() {
+        let test = "def test_x(app):\n    app.route()\n";
+        let of = |mark: &str| {
+            let text = format!("import pytest\nfrom shop.app import App, Other\n{mark}\n{test}");
+            types(&[("tests/test_a.py", &text)], "tests/test_a.py", "app")
+        };
+        assert_eq!(
+            of("@pytest.mark.parametrize('app', [App(), App(1)])"),
+            [Some("App".into())]
+        );
+        assert_eq!(
+            of("@pytest.mark.parametrize('app', [Other()])"),
+            [Some("Other".into())]
+        );
+        assert_eq!(
+            of("pytestmark = pytest.mark.parametrize('app', (Other(),))"),
+            [Some("Other".into())]
+        );
+        assert_eq!(
+            of("@pytest.mark.parametrize('app', [Other()], ids=['one'])"),
+            [Some("Other".into())]
+        );
+        for refused in [
+            "@pytest.mark.parametrize('app', [Other(), App()])",
+            "@pytest.mark.parametrize('app', [Other(), None])",
+            "@pytest.mark.parametrize('app', [*OTHERS])",
+            "@pytest.mark.parametrize('app', [Other()], ids=str)",
+            "@pytest.mark.parametrize('app', [Other()], indirect=True)",
+            "@pytest.mark.parametrize('app, n', [(Other(), 1)])",
+            "@pytest.mark.parametrize('app', [dict()])",
+            "@pytest.mark.parametrize('app', [Other()])\n@pytest.mark.parametrize('app', [App()])",
+        ] {
+            let got = of(refused);
+            assert!(matches!(got[..], [] | [None]), "{got:?} for {refused}");
+        }
+        // The fixture a test's parametrize overrides is that value for the fixtures over it too.
+        let text = "import pytest\nfrom shop.app import Other\n@pytest.mark.parametrize('app', [Other()])\ndef test_x(client):\n    pass\n";
+        assert_eq!(
+            types(&[("tests/test_a.py", text)], "tests/conftest.py", "app"),
+            [Some("Other".into())]
+        );
     }
 }

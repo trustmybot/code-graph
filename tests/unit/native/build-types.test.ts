@@ -103,8 +103,14 @@ beforeAll(() => {
   stateDir = path.join(scratch, "state");
   mkdirSync(path.join(stateDir, "tools"), { recursive: true });
   symlinkSync(COMPILER, path.join(stateDir, "tools", "typescript"), "dir");
+  // A `ty` older than code-graph supports comes first, so no machine's own ty is found, whatever
+  // folder the real tools share with it: Python's tool is the user's Pyrefly on every machine.
+  const noTy = path.join(scratch, "no-ty");
+  mkdirSync(noTy, { recursive: true });
+  writeFileSync(path.join(noTy, "ty"), "#!/bin/sh\necho 'ty 0.0.0'\n");
+  chmodSync(path.join(noTy, "ty"), 0o755);
   // Bun's folder too: the TypeScript compiler's process runs on the first of Node or Bun found.
-  searchPath = [...toolFolders(), path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter);
+  searchPath = [noTy, ...toolFolders(), path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter);
 });
 afterAll(() => {
   rmSync(scratch, { recursive: true, force: true });

@@ -290,12 +290,15 @@ pub struct VersionOutput<'a> {
     pub stderr: &'a str,
 }
 
+/// The folders besides PATH where a language's own installer puts the user's copy of a program,
+/// for the places searched.
+pub type UserPlaces = Box<dyn Fn(&CopyPlaces) -> Vec<String> + Send + Sync>;
+
 /// A program the find order looks for: its file's name; how a reader names it; the arguments that
 /// make it report its version and the environment it runs in; its report from its output; the
 /// lowest version code-graph supports and whether a report is at or above it; the folders besides
-/// PATH where the language's own installer puts the user's copy; whether code-graph keeps a copy in
-/// its tools folder; the release it installs that copy from; and, for a tool code-graph does not
-/// install, the one fix when no copy is found.
+/// PATH where the language's own installer puts the user's copy, for the places searched; whether code-graph keeps a copy in
+/// its tools folder; and the release it installs that copy from.
 pub struct ProgramCopy {
     pub program: String,
     pub what: String,
@@ -304,13 +307,9 @@ pub struct ProgramCopy {
     pub report: Box<dyn Fn(VersionOutput) -> String + Send + Sync>,
     pub lowest: String,
     pub supported: Box<dyn Fn(&str) -> bool + Send + Sync>,
-    pub user_places: Option<Box<dyn Fn() -> Vec<String> + Send + Sync>>,
+    pub user_places: Option<UserPlaces>,
     pub program_installs: bool,
     pub release: Option<ToolRelease>,
-    /// The one fix for a missing copy of a tool code-graph does not install and that is not a
-    /// language's own command, such as "install Pyrefly"; None for a language's own command, whose
-    /// fix is the language's toolchain, and for a tool code-graph installs.
-    pub fix: Option<String>,
 }
 
 /// A library, a package code-graph loads into its own program, used only from its tools folder at

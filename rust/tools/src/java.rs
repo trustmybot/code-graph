@@ -373,7 +373,6 @@ pub static JAVAC_TOOL: LazyLock<JavacTool> = LazyLock::new(|| JavacTool {
         user_places: None,
         program_installs: false,
         release: None,
-        fix: None,
     }),
 });
 
@@ -528,8 +527,6 @@ mod tests {
         };
         assert_eq!(copy.program, "java");
         assert!(!copy.program_installs);
-        // A language's own command: its fix is the language's toolchain.
-        assert!(copy.fix.is_none());
         assert_eq!(JAVAC_TOOL.name(), "javac");
     }
 }

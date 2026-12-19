@@ -16,7 +16,8 @@ pub const STATE_DIR_ENV: &str = "CODE_GRAPH_STATE_DIR";
 pub const TOOLS_FOLDER: &str = "tools";
 
 /// The machine's places the find order looks in: the PATH it searches, the program's machine-wide
-/// state folder, and the program's name for the command its messages name (PROGRAM_NAME when absent).
+/// state folder, the program's name for the command its messages name (PROGRAM_NAME when absent),
+/// and the user's home folder.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CopyPlaces {
@@ -24,6 +25,10 @@ pub struct CopyPlaces {
     pub state_dir: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,
+    /// The user's home folder, where installers such as uv's put their programs; None looks only
+    /// on PATH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
 }
 
 /// The separator of a search path's folders, as Node's `path.delimiter`.
@@ -137,6 +142,7 @@ pub fn machine_places(env: &HashMap<String, String>, program: &str) -> CopyPlace
         search_path: env.get("PATH").cloned().unwrap_or_default(),
         state_dir: program_state_dir(program, env, platform()),
         program: Some(program.to_string()),
+        home: env.get("HOME").filter(|home| !home.is_empty()).cloned(),
     }
 }
 

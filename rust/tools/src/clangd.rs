@@ -1369,7 +1369,6 @@ pub static CLANGD_TOOL: LazyLock<ClangdTool> = LazyLock::new(|| ClangdTool {
         user_places: None,
         program_installs: true,
         release: Some(clangd_pin()),
-        fix: None,
     }),
 });
 

@@ -1,6 +1,7 @@
 //! Type-based resolution for Python on Pyrefly (docs/RUST_MIGRATION.md, "Step 3: the build, by
 //! type"): Pyrefly's batch export, `pyrefly check --report-pysa`, is Python's type-based source.
-//! The user's own `pyrefly` is found by the find order, as a language's own command, and run on a
+//! The user's own `pyrefly` is found by the find order, at 1.5 or later, else code-graph installs its
+//! pinned 1.5.3 from PyPI, when Python's tool rule chooses Pyrefly (python_types.rs); it is run on a
 //! scratch copy of the commit's tracked `.py` files and the Pyrefly settings files above them
 //! (`pyrefly.toml`, `pyproject.toml`); it runs no code of the repo and downloads nothing. Its Pysa
 //! report (format version 1) holds, per module, the call graph of each function: each call site,
@@ -20,6 +21,7 @@
 //! A call of a method Pyrefly marks `Overrides`, a method a subclass may override, also gets a may
 //! edge, rule `override`, to each override in the repo of a class at or below the receiver's class.
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,7 +29,8 @@ use std::sync::LazyLock;
 
 use crate::contract::{
     Answered, BuiltWith, FoundCopy, LanguageTool, MayEdgeGroup, Opened, OpenedTool, ProgramCopy,
-    ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode, ToolSink, UnresolvedReason,
+    ReleaseArchive, ReleaseAsset, ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode, ToolRelease,
+    ToolSink, UnresolvedReason,
 };
 use crate::go::{folders_of, new_folder};
 use crate::kit::{CopyPlaces, at_least, join, version_numbers};
@@ -35,13 +38,17 @@ use crate::python_env::{
     Environment, NO_ENVIRONMENT, ask_package_paths, config_names_environment, environment_of,
 };
 use crate::python_init::Constructions;
+use crate::python_types::{PythonModules, PythonTool, PythonTypes, RunAgain};
 use crate::spawn::spawn_failure;
 
-/// The program type-based resolution for Python runs: the user's own `pyrefly`.
+/// The program: the user's own `pyrefly`, else code-graph's copy.
 pub const PYREFLY: &str = "pyrefly";
 
 /// The lowest Pyrefly code-graph supports: the first whose Pysa report it was written against.
 pub const LOWEST_PYREFLY: &str = "1.5";
+
+/// The Pyrefly code-graph installs.
+pub const PYREFLY_RELEASE: &str = "1.5.3";
 
 /// The Pysa report's format version this adapter reads.
 pub const PYSA_FORMAT_VERSION: u64 = 1;
@@ -141,6 +148,21 @@ impl Text {
     /// The character at a UTF-16 position.
     fn of_unit(&self, pos: u32) -> Option<usize> {
         self.units.binary_search(&pos).ok()
+    }
+
+    /// The character after the identifier written at `from`. The graph names a call of a name
+    /// imported under an alias by the name imported, `from m import f as g` then `g()` is a call of
+    /// `f`, while Pyrefly's report places the call by the name written, `g`.
+    fn name_end(&self, from: usize) -> usize {
+        let mut i = from;
+        while self
+            .chars
+            .get(i)
+            .is_some_and(|c| *c == '_' || c.is_alphanumeric())
+        {
+            i += 1;
+        }
+        i
     }
 
     /// The character after the argument list that follows `from`, past spaces and comments: the
@@ -267,7 +289,7 @@ pub struct Report {
     /// The name of every module Pyrefly loaded.
     loaded: HashSet<String>,
     /// Each checked file of the repo: the module name Pyrefly gives it.
-    pub(crate) names: HashMap<String, String>,
+    names: HashMap<String, String>,
     defs: HashMap<(u64, String), Def>,
     classes: HashMap<(u64, u64), Class>,
     /// Each class from outside the repo in the order of one of the repo: its module and its name.
@@ -278,6 +300,9 @@ pub struct Report {
     /// Per file, the type of each expression Pyrefly gives, by its start and end.
     types: HashMap<String, HashMap<(usize, usize), String>>,
     errors: HashMap<String, Vec<Error>>,
+    /// The `aliases` module (python_types.rs): a call's name ends where the name written at the
+    /// call ends, not where the name the graph gives it would.
+    pub aliases: bool,
 }
 
 /// `L:C-L:C`, 1-based lines and UTF-8 byte columns.
@@ -426,95 +451,6 @@ impl Report {
         Ok(report)
     }
 
-    /// The one class of the repo a type names, as `app.made.App`; its arguments, as `App[int]`,
-    /// are left out.
-    pub(crate) fn class_of_type(&self, ty: &str) -> Option<(u64, u64)> {
-        let (module, name) = ty.split('[').next()?.rsplit_once('.')?;
-        let mut found = self.classes.iter().filter(|(id, c)| {
-            c.name == name
-                && self
-                    .modules
-                    .get(&id.0)
-                    .and_then(|f| self.names.get(f))
-                    .is_some_and(|m| m == module)
-        });
-        match (found.next(), found.next()) {
-            (Some((id, _)), None) => Some(*id),
-            _ => None,
-        }
-    }
-
-    /// The type Pyrefly gives the expression at a place, in characters, of a file.
-    pub(crate) fn type_at(&self, file: &str, start: usize, end: usize) -> Option<&str> {
-        self.types.get(file)?.get(&(start, end)).map(String::as_str)
-    }
-
-    /// A class of the repo: its file, its name and the line of its name.
-    pub(crate) fn class_place(&self, class: (u64, u64)) -> Option<(&str, &str, u32)> {
-        let c = self.classes.get(&class)?;
-        Some((self.modules.get(&class.0)?, &c.name, c.line))
-    }
-
-    /// A class and then its method resolution order, some of them outside the repo.
-    pub(crate) fn order_of(&self, class: (u64, u64)) -> Vec<(u64, u64)> {
-        let mro = self.classes.get(&class).map(|c| c.mro.as_slice());
-        std::iter::once(class)
-            .chain(
-                mro.unwrap_or_default()
-                    .iter()
-                    .copied()
-                    .filter(|c| *c != class),
-            )
-            .collect()
-    }
-
-    /// A class from outside the repo that a class of the repo derives from: its module and its name.
-    pub(crate) fn library_class(&self, class: (u64, u64)) -> Option<&(String, String)> {
-        self.library.get(&class)
-    }
-
-    pub(crate) fn library_classes(&self) -> impl Iterator<Item = &(String, String)> {
-        self.library.values()
-    }
-
-    /// The source file of a module of an installed package; none for the standard library's.
-    pub(crate) fn library_source(&self, module: &str) -> Option<&str> {
-        self.sources.get(module).map(String::as_str)
-    }
-
-    /// The class of the repo written at a line of a file.
-    pub(crate) fn class_written_at(&self, file: &str, line: u32) -> Option<(u64, u64)> {
-        let mut found = self
-            .classes
-            .iter()
-            .filter(|(id, c)| c.line == line && self.modules.get(&id.0).is_some_and(|f| f == file));
-        found.next().map(|(id, _)| *id)
-    }
-
-    /// The classes of the repo below a class.
-    pub(crate) fn classes_below(&self, class: (u64, u64)) -> Vec<(u64, u64)> {
-        self.classes
-            .iter()
-            .filter(|(id, c)| **id != class && c.mro.contains(&class))
-            .map(|(id, _)| *id)
-            .collect()
-    }
-
-    /// The class of the repo Pyrefly gives the expression at a place, in characters, of a file: its
-    /// file and its name.
-    pub(crate) fn class_at(
-        &self,
-        file: &str,
-        start: usize,
-        end: usize,
-    ) -> Option<(String, String)> {
-        let id = self.class_of_type(self.types.get(file)?.get(&(start, end))?)?;
-        Some((
-            self.modules.get(&id.0)?.clone(),
-            self.classes.get(&id)?.name.clone(),
-        ))
-    }
-
     /// The `__init__` written in the repo that constructing the class runs, by its class and line:
     /// the first in the class's method resolution order; None once the order leaves the repo or
     /// meets one Pyrefly makes.
@@ -590,6 +526,114 @@ impl Report {
                 );
             }
         }
+    }
+}
+
+/// Pyrefly's report answers the modules' questions.
+impl PythonTypes for Report {
+    fn module_name(&self, file: &str) -> Option<&str> {
+        self.names.get(file).map(String::as_str)
+    }
+
+    fn is_repo_module(&self, module: &str) -> bool {
+        self.names.values().any(|m| m == module)
+    }
+
+    /// The one class of the repo a type names, as `app.made.App`; its arguments, as `App[int]`,
+    /// are left out.
+    fn class_of_type(&self, ty: &str) -> Option<(u64, u64)> {
+        let (module, name) = ty.split('[').next()?.rsplit_once('.')?;
+        let mut found = self.classes.iter().filter(|(id, c)| {
+            c.name == name
+                && self
+                    .modules
+                    .get(&id.0)
+                    .and_then(|f| self.names.get(f))
+                    .is_some_and(|m| m == module)
+        });
+        match (found.next(), found.next()) {
+            (Some((id, _)), None) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// The type Pyrefly gives the expression at a place, in characters, of a file.
+    fn type_at(&self, file: &str, start: usize, end: usize) -> Option<Cow<'_, str>> {
+        self.types
+            .get(file)?
+            .get(&(start, end))
+            .map(|t| Cow::Borrowed(t.as_str()))
+    }
+
+    /// A class of the repo: its file, its name and the line of its name.
+    fn class_place(&self, class: (u64, u64)) -> Option<(&str, &str, u32)> {
+        let c = self.classes.get(&class)?;
+        Some((self.modules.get(&class.0)?, &c.name, c.line))
+    }
+
+    /// A class and then its method resolution order, some of them outside the repo.
+    fn order_of(&self, class: (u64, u64)) -> Vec<(u64, u64)> {
+        let mro = self.classes.get(&class).map(|c| c.mro.as_slice());
+        std::iter::once(class)
+            .chain(
+                mro.unwrap_or_default()
+                    .iter()
+                    .copied()
+                    .filter(|c| *c != class),
+            )
+            .collect()
+    }
+
+    /// A class from outside the repo that a class of the repo derives from: its module and its name.
+    fn library_class(&self, class: (u64, u64)) -> Option<&(String, String)> {
+        self.library.get(&class)
+    }
+
+    fn library_classes(&self) -> Vec<&(String, String)> {
+        self.library.values().collect()
+    }
+
+    /// The source file of a module of an installed package; none for the standard library's.
+    fn library_source(&self, module: &str) -> Option<&str> {
+        self.sources.get(module).map(String::as_str)
+    }
+
+    /// The class of the repo written at a line of a file.
+    fn class_written_at(&self, file: &str, line: u32) -> Option<(u64, u64)> {
+        let mut found = self
+            .classes
+            .iter()
+            .filter(|(id, c)| c.line == line && self.modules.get(&id.0).is_some_and(|f| f == file));
+        found.next().map(|(id, _)| *id)
+    }
+
+    /// The classes of the repo below a class.
+    fn classes_below(&self, class: (u64, u64)) -> Vec<(u64, u64)> {
+        self.classes
+            .iter()
+            .filter(|(id, c)| **id != class && c.mro.contains(&class))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    fn method_node(
+        &self,
+        nodes: &[ToolNode],
+        file: &str,
+        class: &str,
+        method: &str,
+    ) -> Option<usize> {
+        method_node(nodes, self, file, class, method)
+    }
+
+    fn answer_calls(
+        &self,
+        nodes: &[ToolNode],
+        calls: &[ToolCall],
+        files: &[(String, String)],
+        constructions: &Constructions,
+    ) -> Vec<ToolAnswer> {
+        answer_calls(nodes, calls, files, self, constructions)
     }
 }
 
@@ -928,6 +972,7 @@ pub fn answer_calls(
             .iter()
             .all(|t| !report.modules.contains_key(&t.module))
             && !constructed.is_empty()
+            && constructions.on()
             && let Some(class) = constructed.iter().find_map(|t| t.receiver).or_else(|| {
                 let callee = report.types.get(file)?.get(&(site.start, name_end))?;
                 report.class_of_type(callee.strip_prefix("type[")?.strip_suffix(']')?)
@@ -992,7 +1037,11 @@ pub fn answer_calls(
             let Some(name_start) = text.of_unit(call.pos) else {
                 return unresolved(UnresolvedReason::NoDeclaration);
             };
-            let name_end = name_start + call.name.chars().count();
+            let name_end = if report.aliases {
+                text.name_end(name_start)
+            } else {
+                name_start + call.name.chars().count()
+            };
             let arguments_end = text.arguments_end(name_end);
             let pick = |end: usize, kind: SiteKind| -> Option<&Site> {
                 sites
@@ -1118,7 +1167,7 @@ pub struct Checked {
 
 /// The site-packages folders the environment gives Pyrefly, or why it gives none; None for the
 /// environment Pyrefly's own settings name, which it finds itself.
-fn packages_of(environment: &Environment) -> Option<Result<Vec<String>, String>> {
+pub(crate) fn packages_of(environment: &Environment) -> Option<Result<Vec<String>, String>> {
     match environment {
         Environment::Configured => None,
         Environment::Folder(dir) => Some(Ok(crate::python_env::site_packages_of(dir))),
@@ -1171,22 +1220,21 @@ pub fn site_packages_of(dump: &str) -> Vec<String> {
     out
 }
 
-fn run_in(
-    scratch: &Path,
-    files: &[(String, String)],
+/// Writes the repo's Python files and the settings files above them under `repo`, and gives the
+/// Python files. A type checker takes a folder for the project's root by its settings file; with
+/// none, Pyrefly names `shop/app.py` the module `app`, which no import finds, so an empty
+/// `pyproject.toml` marks the root and sets nothing.
+pub(crate) fn write_repo<'a>(
+    repo: &Path,
+    files: &'a [(String, String)],
     read: &dyn Fn(&str) -> Option<String>,
-    program: &str,
-    environment: &Environment,
-) -> Result<Checked, String> {
-    let io = |error: std::io::Error| error.to_string();
-    let repo = scratch.join("repo");
-    let out = scratch.join("pysa");
+) -> Result<Vec<&'a (String, String)>, String> {
     let write = |rel: &str, text: &str| -> Result<(), String> {
         let file = PathBuf::from(join(&[&repo.to_string_lossy(), rel]));
         if let Some(parent) = file.parent() {
-            std::fs::create_dir_all(parent).map_err(io)?;
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&file, text).map_err(io)
+        std::fs::write(&file, text).map_err(|e| e.to_string())
     };
     let python: Vec<&(String, String)> = files
         .iter()
@@ -1199,12 +1247,22 @@ fn run_in(
     for (rel, text) in &configs {
         write(rel, text)?;
     }
-    // Pyrefly takes a folder for the project's root by its settings file; with none it names
-    // `shop/app.py` the module `app`, which no import finds. An empty `pyproject.toml` marks the
-    // root and sets nothing.
     if !configs.iter().any(|(rel, _)| !rel.contains('/')) {
         write(PROJECT_MARKER, "")?;
     }
+    Ok(python)
+}
+
+fn run_in(
+    scratch: &Path,
+    files: &[(String, String)],
+    read: &dyn Fn(&str) -> Option<String>,
+    program: &str,
+    environment: &Environment,
+) -> Result<Checked, String> {
+    let repo = scratch.join("repo");
+    let out = scratch.join("pysa");
+    let python = write_repo(&repo, files, read)?;
     // The environment chosen for the repo, as folders: Pyrefly in the scratch copy would otherwise
     // ask the first Python on the PATH, never the repo's own.
     // The commit's own settings file at the root decides first, as Pyrefly reads that one.
@@ -1304,7 +1362,7 @@ pub fn config_of(repo_dir: &Path) -> Option<&'static str> {
 }
 
 /// The installed distributions a site-packages folder lists, by their metadata folders' names.
-fn distributions(place: &str) -> Vec<String> {
+pub(crate) fn distributions(place: &str) -> Vec<String> {
     let mut out: Vec<String> = std::fs::read_dir(place)
         .map(|entries| {
             entries
@@ -1330,14 +1388,20 @@ struct OpenedPyrefly {
 
 impl OpenedTool for OpenedPyrefly {
     fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
-        let checked = run_pyrefly(&input.files, input.read, &self.program, &self.environment)?;
+        let modules = PythonModules::chosen(PythonTool::Pyrefly)?;
+        let mut checked = run_pyrefly(&input.files, input.read, &self.program, &self.environment)?;
+        checked.report.aliases = modules.aliases;
         if let Some(why) = &checked.no_environment {
             sink.note(&format!(
                 "{NO_ENVIRONMENT}: {why}; calls into installed packages are left unresolved"
             ));
         }
         sink.read_from(&checked.site_packages);
-        let constructions = Constructions::read(&input.files, &checked.report);
+        let constructions = if modules.construction {
+            Constructions::read(&input.files, &checked.report)
+        } else {
+            Constructions::off()
+        };
         let mut answers = answer_calls(
             &input.nodes,
             &input.calls,
@@ -1346,16 +1410,42 @@ impl OpenedTool for OpenedPyrefly {
             &constructions,
         );
         let again = |files: &[(String, String)]| {
-            run_pyrefly(files, input.read, &self.program, &self.environment).map(|c| c.report)
+            run_pyrefly(files, input.read, &self.program, &self.environment).map(|c| {
+                let mut report = c.report;
+                report.aliases = modules.aliases;
+                Box::new(report) as Box<dyn PythonTypes>
+            })
         };
-        let second = crate::pytest_fixtures::answer_fixtures(
-            input,
-            &checked.report,
-            &constructions,
-            &again,
-            &mut answers,
-        );
-        crate::python_values::answer_values(input, &checked.report, second.as_ref(), &mut answers);
+        let again: RunAgain = &again;
+        let second = if modules.fixtures {
+            crate::pytest_fixtures::answer_fixtures(
+                input,
+                &checked.report,
+                &constructions,
+                again,
+                &mut answers,
+                modules.contextmanager,
+            )
+        } else {
+            None
+        };
+        if modules.values {
+            crate::python_values::answer_values(
+                input,
+                &checked.report,
+                second.as_ref(),
+                &mut answers,
+                crate::python_values::Infer {
+                    returns: modules.returns,
+                    attributes: modules.attributes,
+                },
+            );
+        }
+        if modules.rebound
+            && let Some(overlay) = crate::python_own::rebound_overlay(&input.files)
+        {
+            crate::python_own::answer_again(input, &overlay, again, &constructions, &mut answers);
+        }
         Ok(Answered::Answers(answers))
     }
 }
@@ -1422,7 +1512,81 @@ impl LanguageTool for PyreflyTool {
     }
 }
 
-/// Pyrefly: the user's own `pyrefly`, never a copy of code-graph's.
+/// Pyrefly's release for each machine ty's release covers: its wheel on PyPI, whose
+/// `pyrefly-1.5.3.data/scripts/` holds the program; each sha256 is PyPI's.
+pub fn pyrefly_pin() -> ToolRelease {
+    let asset = |path: &str, platform: &str, sha256: &str| ReleaseAsset {
+        url: format!(
+            "https://files.pythonhosted.org/packages/{path}/pyrefly-{PYREFLY_RELEASE}-py3-none-{platform}.whl"
+        ),
+        archive: ReleaseArchive::Zip {
+            from: format!("pyrefly-{PYREFLY_RELEASE}.data/scripts/"),
+            to: "bin/".to_string(),
+        },
+        sha256: Some(sha256.to_string()),
+        sha512: None,
+    };
+    ToolRelease {
+        version: PYREFLY_RELEASE.to_string(),
+        page: format!("https://pypi.org/project/pyrefly/{PYREFLY_RELEASE}/"),
+        assets: [
+            (
+                "darwin-arm64",
+                asset(
+                    "0a/f3/a73b59215bfce2013b620aaa421f8c87dd5fcb91a3e5a9edfe47ff73751b",
+                    "macosx_11_0_arm64",
+                    "7851870a932bac8d3db37ffc3da56ed3a817c9a577bbb3cd6a36d1ec3687b116",
+                ),
+            ),
+            (
+                "darwin-x64",
+                asset(
+                    "e5/77/9fc64a0fc287ce5fbd4f41fb4a281f996cb6dabf5780e614e6d342ce4d9e",
+                    "macosx_10_12_x86_64",
+                    "906d8eef3c02c3b0663755208acf60ef289a5191d7cadfc77e06b88f580fa65d",
+                ),
+            ),
+            (
+                "linux-x64",
+                asset(
+                    "c9/2e/d210f13b876f9331754decc79737795a9079dfc5e57ed186ea7a63885302",
+                    "manylinux2014_x86_64.manylinux_2_17_x86_64",
+                    "207bd2875664e8c124c6dad1d1b5dbba2455b5a3e66a88aa615ff80ef7d22ed6",
+                ),
+            ),
+            (
+                "linux-arm64",
+                asset(
+                    "8b/05/34e2c9c49a33810cf34a36d6a2160a54243ca3fd242824ced649eb4ef7ef",
+                    "manylinux2014_aarch64.manylinux_2_17_aarch64",
+                    "1ab1da13f0d66deea53fec30bdf5c03de6f5e3be3f9c077ac872f6abb3c6e1e0",
+                ),
+            ),
+            (
+                "win32-x64",
+                asset(
+                    "29/d5/b2255f54603e6ef65fc10820c345192fc05f2b3365770c0ee9dcafc7d780",
+                    "win_amd64",
+                    "329ccda2802749d3cf4f5c8692bba9fed4f2a0d357fb3cec30f4643678d136ef",
+                ),
+            ),
+            (
+                "win32-arm64",
+                asset(
+                    "86/fa/ba1eea382d59ac37884875f2a85780d955516bd1f847dbd7ae6fe694f95f",
+                    "win_arm64",
+                    "1d0b64b3234e708377c7adf5a6d6de723a62fb95c8c2dc01f5626f03b1202ebd",
+                ),
+            ),
+        ]
+        .into_iter()
+        .map(|(machine, asset)| (machine.to_string(), asset))
+        .collect(),
+        every_machine: None,
+    }
+}
+
+/// Pyrefly: the user's own `pyrefly` at a version code-graph supports, else code-graph's pinned copy.
 pub static PYREFLY_TOOL: LazyLock<PyreflyTool> = LazyLock::new(|| PyreflyTool {
     copy: ToolCopy::Program(ProgramCopy {
         program: PYREFLY.to_string(),
@@ -1432,10 +1596,9 @@ pub static PYREFLY_TOOL: LazyLock<PyreflyTool> = LazyLock::new(|| PyreflyTool {
         report: Box::new(|output| output.stdout.trim().to_string()),
         lowest: format!("Pyrefly {LOWEST_PYREFLY}"),
         supported: Box::new(supported_pyrefly),
-        user_places: None,
-        program_installs: false,
-        release: None,
-        fix: Some("install Pyrefly".to_string()),
+        user_places: Some(Box::new(crate::copy::installer_places)),
+        program_installs: true,
+        release: Some(pyrefly_pin()),
     }),
 });
 
@@ -1463,6 +1626,98 @@ mod tests {
     }
 
     #[test]
+    fn a_call_of_an_aliased_name_ends_at_the_name_written() {
+        // `from ._types import is_prepared as _is_prepared`: Python runs `is_prepared` at
+        // `_is_prepared(r)`; the graph names the call `is_prepared`, Pyrefly places it by `_is_prepared`.
+        let source = "assert _is_prepared(r)\n";
+        let text = Text::new(source);
+        let start = source.find('_').unwrap();
+        let end = start + "_is_prepared".len();
+        assert_eq!(text.name_end(start), end);
+        assert_eq!(text.arguments_end(text.name_end(start)), Some(end + 3));
+        // Ended by the graph's name, the call has no argument list to end with, and no site.
+        assert_eq!(text.arguments_end(start + "is_prepared".len()), None);
+        // A name written as the graph names it ends where it did.
+        let plain = Text::new("json(x)");
+        assert_eq!(plain.name_end(0), "json".len());
+    }
+
+    #[test]
+    fn a_call_through_an_import_alias_resolves_with_the_aliases_module() {
+        // `from x import json as json_response`, then `json_response(1)`: the graph names the call
+        // `json`, the def Python runs; Pyrefly's report places it by `json_response`.
+        let lib = "def json(b):\n    return b\n";
+        let use_ = "from x import json as json_response\ndef h():\n    return json_response(1)\n";
+        let files = [
+            ("x.py".to_string(), lib.to_string()),
+            ("use.py".to_string(), use_.to_string()),
+        ];
+        let nodes = [
+            ToolNode {
+                path: "x.py".to_string(),
+                name: "json".to_string(),
+                start: 1,
+                end: 2,
+            },
+            ToolNode {
+                path: "use.py".to_string(),
+                name: "h".to_string(),
+                start: 2,
+                end: 3,
+            },
+        ];
+        let start = use_.rfind("json_response").unwrap();
+        let calls = [ToolCall {
+            path: "use.py".to_string(),
+            pos: start as u32,
+            name: "json".to_string(),
+            in_macro: false,
+        }];
+        let mut report = Report {
+            modules: HashMap::from([(0, "x.py".to_string()), (1, "use.py".to_string())]),
+            checked: HashSet::from(["x.py".to_string(), "use.py".to_string()]),
+            ..Report::default()
+        };
+        report.defs.insert(
+            (0, "json".to_string()),
+            Def {
+                name: "json".to_string(),
+                line: Some(1),
+                class: None,
+                overrides: None,
+            },
+        );
+        report.sites.insert(
+            "use.py".to_string(),
+            vec![Site {
+                start,
+                end: use_.rfind(')').unwrap() + 1,
+                kind: SiteKind::Call,
+                targets: vec![Target {
+                    module: 0,
+                    function: "json".to_string(),
+                    overrides: false,
+                    receiver: None,
+                    constructs: false,
+                }],
+            }],
+        );
+        let mut answer = |aliases: bool| {
+            report.aliases = aliases;
+            answer_calls(&nodes, &calls, &files, &report, &Constructions::off()).remove(0)
+        };
+        assert_eq!(
+            answer(true),
+            ToolAnswer::Resolved {
+                nodes: vec![0],
+                may: Vec::new()
+            }
+        );
+        // With the module off, the call's name ends inside `json_response`: no site, no answer.
+        assert!(!matches!(answer(false), ToolAnswer::Resolved { .. }));
+    }
+
+    #[test]
     fn an_argument_list_ends_past_its_strings_and_comments() {
         let text = Text::new("f (a, ')', \"\"\"(\"\"\", # (\n b)  \n");
         assert_eq!(text.arguments_end(1), Some(text.chars.len() - 3));
@@ -1483,14 +1738,36 @@ mod tests {
     }
 
     #[test]
-    fn pyrefly_is_the_users_never_installed() {
+    fn pyrefly_installs_from_its_pin_one_wheel_for_each_machine_ty_covers() {
         let ToolCopy::Program(copy) = PYREFLY_TOOL.copy() else {
             panic!("a program");
         };
         assert_eq!(copy.program, "pyrefly");
-        assert!(!copy.program_installs);
-        assert!(copy.release.is_none());
-        // Not a language's own command: its fix is Pyrefly, not the language's toolchain.
-        assert_eq!(copy.fix.as_deref(), Some("install Pyrefly"));
+        assert!(copy.program_installs);
+        let pin = copy.release.as_ref().expect("a release");
+        assert_eq!(pin.version, "1.5.3");
+        let ty = crate::ty::ty_pin();
+        let mut machines: Vec<&String> = pin.assets.keys().collect();
+        let mut ty_machines: Vec<&String> = ty.assets.keys().collect();
+        machines.sort();
+        ty_machines.sort();
+        assert_eq!(machines, ty_machines);
+        for asset in pin.assets.values() {
+            assert!(asset.url.ends_with(".whl"), "{}", asset.url);
+            assert!(
+                asset.url.contains("/pyrefly-1.5.3-py3-none-"),
+                "{}",
+                asset.url
+            );
+            assert!(asset.sha256.as_deref().is_some_and(|s| s.len() == 64));
+            assert_eq!(
+                asset.archive,
+                ReleaseArchive::Zip {
+                    from: "pyrefly-1.5.3.data/scripts/".to_string(),
+                    to: "bin/".to_string()
+                }
+            );
+        }
+        assert!(supported_pyrefly(&format!("pyrefly {PYREFLY_RELEASE}")));
     }
 }

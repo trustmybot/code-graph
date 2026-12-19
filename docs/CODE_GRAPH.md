@@ -404,6 +404,19 @@ flowchart LR
 - **`code-graph tools` lists them.** For each language in the repo: the tool, whose copy, its version, or that it is missing.
 - **Edge case.** A copy of the TypeScript compiler or pyright in the repo's `node_modules` or on the PATH is never used. Their answers change from version to version, and each is a small library code-graph loads, so code-graph installs its pinned one and one code-graph gives one answer.
 
+- **Python has two candidate tools, Pyrefly and ty; every other language has one.** The same find order then runs on the tool chosen, by this rule ([python_types.rs](../rust/tools/src/python_types.rs), `choose_python_tool`):
+  1. **A setting names it.** `CODE_GRAPH_PYTHON_TOOL` (`ty`, else Pyrefly), else the one of `pyrefly` and `ty` whose path tools.json names.
+  2. **Exactly one of the user's own `pyrefly` and `ty` is found**, on PATH or where their installers put them (`~/.local/bin` for uv tool and pipx, `~/.cargo/bin`), at or above the lowest version code-graph supports. It is used and nothing is installed. A copy below the lowest version counts as not found.
+  3. **Both are found.** The one the repo's top configures is used: `pyrefly.toml` or `[tool.pyrefly]` in `pyproject.toml` means Pyrefly; `ty.toml` or `[tool.ty]` means ty. A repo that configures neither or both gets rule 4's choice.
+  4. **Neither is found.** code-graph's pinned ty when the user works in uv's or ruff's toolchain, else its pinned Pyrefly. That toolchain shows as `uv` or `ruff` on PATH or where its installer puts it (`~/.local/bin`, `~/.cargo/bin`), or as the repo's `uv.lock`, `ruff.toml` or `.ruff.toml`, or `[tool.uv]` or `[tool.ruff]` in its `pyproject.toml`.
+  - **Every path reads the same repo.** The build, `code-graph tools`, `code-graph tools install`, the missing tools' offers and `languageTool` choose for the repo the build reads; with none given, as in a bare `code-graph tools` run, for the repo found from the working folder. Its top is the nearest folder at or above holding `.git`, else the nearest holding `pyproject.toml`, `pyrefly.toml` or `ty.toml`, so a run from a subfolder reads the top's config files. An install installs the tool its offer names.
+  - **One choice per process.** The choice is made once for each repo and set of places, so the version commands and the uv and ruff search run once, however often Python's tool is asked for.
+  - **The layer's note names the tool that ran and why**, an informational part such as `python: ty: the user's own, and the repo configures ty (ty.toml)`.
+  - **Example 1, a setting.** `CODE_GRAPH_PYTHON_TOOL=ty`: ty, whatever is installed (`ty: CODE_GRAPH_PYTHON_TOOL=ty names it`).
+  - **Example 2, only one.** A machine has Homebrew's `pyrefly` and no `ty`: `Pyrefly: the user's own; no ty found`. Even with `uv` on PATH, nothing is installed.
+  - **Example 3, both.** A machine has both and the repo has `ty.toml`: `ty: the user's own, and the repo configures ty (ty.toml)`. With no settings file of either, and `uv` on PATH: `ty: the user's own, as is the other; the repo configures neither, and uv is found at /home/a/.local/bin/uv`.
+  - **Example 4, neither.** A repo with `uv.lock` on a machine with neither: `ty: code-graph's copy; the repo uses uv (uv.lock)`. With no sign of uv or ruff: `Pyrefly: code-graph's copy; no Pyrefly, ty, uv or ruff found`, and `code-graph tools install` installs Pyrefly 1.5.3.
+
 Each language's tool and what code-graph installs for it, the lowest version of each tool, the path setting, how an install is checked and how Go's helper is built are in [Finding and installing a tool: cases](#finding-and-installing-a-tool-cases).
 
 ## Data sources
@@ -979,15 +992,17 @@ The cases of [Where a language's tool comes from](#where-a-languages-tool-comes-
   | clangd | 16 |
   | `go` | 1.22 |
   | JDK | 11 |
+  | Pyrefly | 1.5 |
+  | ty | 1.5.0 |
 - **Only what a repo needs.** A tool is looked for when a repo in its language is indexed.
   - **Example.** A Python repo on a machine with no Rust. rust-analyzer is never looked for or installed.
 - **code-graph installs a tool, never a language.** The `go` command, a JDK, the Rust toolchain and a Python environment are the user's. A repo cannot be built on a machine without them, and they are too large to add unasked.
   - **Example.** A Java repo on a machine with no JDK. Name-based resolution builds the graph and the answer says a JDK is missing.
-  - **The note.** One per language, in `code-graph tools` and `code-graph tools install`: why the tool is missing, with its path, the failed command and its error or the version found against the lowest supported; the one fix; and that name-based resolution makes the language's edges. The fix is the language's toolchain for a language's own command, `code-graph tools install` for a tool code-graph installs, and the tool's own install for a tool that is neither, such as Pyrefly. When a setting names a copy that is missing or does not run, the fix is that setting: point it at a copy that runs, or remove it from the tools.json in code-graph's state folder. A copy that does not run is named by its command, not as a JDK: on macOS, `/usr/bin/java` exists with no JDK installed.
+  - **The note.** One per language, in `code-graph tools` and `code-graph tools install`: why the tool is missing, with its path, the failed command and its error or the version found against the lowest supported; the one fix; and that name-based resolution makes the language's edges. The fix is the language's toolchain for a language's own command, and `code-graph tools install` for a tool code-graph installs, Python's Pyrefly and ty among them: the command offers that tool, and a note names it only when installs are off or code-graph has no release of it for the machine. When a setting names a copy that is missing or does not run, the fix is that setting: point it at a copy that runs, or remove it from the tools.json in code-graph's state folder. A copy that does not run is named by its command, not as a JDK: on macOS, `/usr/bin/java` exists with no JDK installed.
     - `` java: a JDK is missing: no `java` on PATH; install the language's toolchain, as code-graph installs no language; name-based resolution makes its edges ``
     - `` java: the `java` at /usr/bin/java does not run (`java -version` failed: The operation couldn’t be completed. Unable to locate a Java Runtime.); install the language's toolchain, as code-graph installs no language; name-based resolution makes its edges ``
     - `` go: the `go` at /usr/local/bin/go is go version go1.21.0 darwin/arm64, older than Go 1.22, the lowest code-graph supports; install the language's toolchain, as code-graph installs no language; name-based resolution makes its edges ``
-    - `` python: the `pyrefly` command is missing: no `pyrefly` on PATH; install Pyrefly; name-based resolution makes its edges ``
+    - `` python: the `pyrefly` command is missing: no `pyrefly` on PATH or in /home/me/.local/bin or in /home/me/.cargo/bin or in code-graph's tools folder; installs are off in ~/.local/state/code-graph/tools.json; name-based resolution makes its edges ``
     - `` java: the setting names /opt/jdk/bin/java for `java`, which is not a program that runs; point `paths.java` in ~/.local/state/code-graph/tools.json at a `java` that runs, or remove it; name-based resolution makes its edges ``
 - **An install is asked for, checked, and never part of a read.** `code-graph tools install` installs the tools the repo's languages miss, or one language's. Running the command is the yes: it asks nothing. `code-graph init` asks nothing either ([2_ONBOARD.md](https://github.com/trustmybot/tmb/blob/2ac0641a19632365305ac150ed3033a807f06ebe/docs/flows/2_ONBOARD.md#init-asks-nothing)): it names the missing tools and the command. A read of the graph downloads nothing: it uses name-based resolution and names the command.
   - **How.** The pinned release comes from the tool's own release page and is checked against a checksum code-graph carries. A failed check installs nothing and leaves nothing behind.
@@ -1004,7 +1019,7 @@ The cases of [Where a language's tool comes from](#where-a-languages-tool-comes-
 | Language | Tool | The user's copy | code-graph installs |
 |---|---|---|---|
 | TypeScript, JavaScript | The TypeScript compiler | Not looked for | The pinned compiler |
-| Python | pyright | Not looked for; a Python environment is needed | The pinned pyright |
+| Python | Pyrefly or ty, as [the rule](#where-a-languages-tool-comes-from) chooses | `pyrefly` or `ty` on PATH, in `~/.local/bin` or in `~/.cargo/bin`; a Python environment is needed | Only when neither is found: the pinned ty 1.5.0 with uv or ruff, else the pinned Pyrefly 1.5.3, each a PyPI wheel checked by its sha256 |
 | Go | go/types | The `go` command, needed | Nothing: code-graph builds its small helper from source it carries, with the user's `go` |
 | Java | javac | A JDK, needed | Nothing: code-graph carries a small adapter |
 | Rust | rust-analyzer | From rustup or on PATH; the Rust toolchain is needed | The pinned rust-analyzer |

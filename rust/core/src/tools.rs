@@ -20,6 +20,7 @@ use code_graph_tools::{
     kit,
     pyrefly::{self, PYREFLY_TOOL},
     rust::{self as rust_tool, RUST_ANALYZER_TOOL},
+    ty::TY_TOOL,
     typescript::{self as typescript_tool, TYPESCRIPT_COMPILER},
 };
 use napi::bindgen_prelude::{Buffer, Error, Result, Status};
@@ -62,8 +63,6 @@ enum DescribedCopy {
         release: Option<ToolRelease>,
         #[serde(default)]
         user_places: Option<Vec<String>>,
-        #[serde(default)]
-        fix: Option<String>,
     },
     Library {
         library: String,
@@ -95,6 +94,7 @@ enum CopyOf {
     Clangd,
     RustAnalyzer,
     Pyrefly,
+    Ty,
     TypeScript,
     Owned(Box<ToolCopy>),
 }
@@ -107,6 +107,7 @@ impl CopyOf {
             CopyOf::Clangd => CLANGD_TOOL.copy(),
             CopyOf::RustAnalyzer => RUST_ANALYZER_TOOL.copy(),
             CopyOf::Pyrefly => PYREFLY_TOOL.copy(),
+            CopyOf::Ty => TY_TOOL.copy(),
             CopyOf::TypeScript => TYPESCRIPT_COMPILER.copy(),
             CopyOf::Owned(copy) => copy,
         }
@@ -120,6 +121,7 @@ fn copy_of(text: &str) -> Result<CopyOf> {
         DescribedCopy::Named { tool } if tool == CLANGD_TOOL.name() => CopyOf::Clangd,
         DescribedCopy::Named { tool } if tool == RUST_ANALYZER_TOOL.name() => CopyOf::RustAnalyzer,
         DescribedCopy::Named { tool } if tool == PYREFLY_TOOL.name() => CopyOf::Pyrefly,
+        DescribedCopy::Named { tool } if tool == TY_TOOL.name() => CopyOf::Ty,
         DescribedCopy::Named { tool } if tool == TYPESCRIPT_COMPILER.name() => CopyOf::TypeScript,
         DescribedCopy::Named { tool } => {
             return Err(Error::new(
@@ -137,7 +139,6 @@ fn copy_of(text: &str) -> Result<CopyOf> {
             program_installs,
             release,
             user_places,
-            fix,
         } => CopyOf::Owned(Box::new(ToolCopy::Program(ProgramCopy {
             program,
             what,
@@ -154,11 +155,10 @@ fn copy_of(text: &str) -> Result<CopyOf> {
                 })
             }),
             user_places: user_places.map(|places| {
-                Box::new(move || places.clone()) as Box<dyn Fn() -> Vec<String> + Send + Sync>
+                Box::new(move |_: &CopyPlaces| places.clone()) as tools::contract::UserPlaces
             }),
             program_installs,
             release,
-            fix,
         }))),
         DescribedCopy::Library {
             library,
@@ -175,10 +175,11 @@ fn copy_of(text: &str) -> Result<CopyOf> {
 }
 
 /// The tools the Rust half has, by language: javac for Java, Go's type checker for Go, clangd for C
-/// and C++, rust-analyzer for Rust, Pyrefly for Python and the TypeScript compiler for TypeScript,
+/// and C++, rust-analyzer for Rust, Pyrefly or ty for Python (as the build chooses it for the places
+/// and the repo at or above `repo`, the working folder's when None) and the TypeScript compiler for TypeScript,
 /// TSX and JavaScript; a settings format waits on no tool; every other language has none here yet
 /// (its adapter is a later task).
-fn ported_tool_of(language: &str) -> ToolOf {
+fn ported_tool_of(language: &str, places: &CopyPlaces, repo: Option<&str>) -> ToolOf {
     if language == "java" {
         ToolOf::Tool(&*JAVAC_TOOL)
     } else if language == "go" {
@@ -188,7 +189,10 @@ fn ported_tool_of(language: &str) -> ToolOf {
     } else if language == "rust" {
         ToolOf::Tool(&*RUST_ANALYZER_TOOL)
     } else if language == "python" {
-        ToolOf::Tool(&*PYREFLY_TOOL)
+        ToolOf::Tool(
+            code_graph_tools::python_types::python_tool_in(places, repo.map(std::path::Path::new))
+                .tool,
+        )
     } else if matches!(language, "typescript" | "tsx" | "javascript") {
         ToolOf::Tool(&*TYPESCRIPT_COMPILER)
     } else if FORMATS.contains(&language) {
@@ -244,12 +248,17 @@ struct Missing {
     notes: Vec<String>,
 }
 
-/// The tools the languages given miss, as `missingTools` answers, each offer without its copy:
-/// JSON text of `{ offers: [{ tool, languages, why }], notes }`.
+/// The tools the languages given miss, as `missingTools` answers for the repo at or above `repo`
+/// (the working folder's when absent), each offer without its copy: JSON text of
+/// `{ offers: [{ tool, languages, why }], notes }`; `toolNamed` describes an offer's tool.
 #[napi(js_name = "toolsMissing")]
-pub fn tools_missing(languages: Vec<String>, places: String) -> Result<String> {
+pub fn tools_missing(
+    languages: Vec<String>,
+    places: String,
+    repo: Option<String>,
+) -> Result<String> {
     let places: CopyPlaces = parse("places", &places)?;
-    let tool_of = |language: &str| match ported_tool_of(language) {
+    let tool_of = |language: &str| match ported_tool_of(language, &places, repo.as_deref()) {
         ToolOf::Tool(tool) => Some(tool),
         _ => None,
     };
@@ -257,13 +266,14 @@ pub fn tools_missing(languages: Vec<String>, places: String) -> Result<String> {
     Ok(to_json(&Missing { offers, notes }))
 }
 
-/// Each language's tool and the copy found for it now, as `toolRows` answers: JSON text.
+/// Each language's tool and the copy found for it now, as `toolRows` answers for the repo at or
+/// above `repo` (the working folder's when absent): JSON text.
 #[napi(js_name = "toolsRows")]
-pub fn tools_rows(languages: Vec<String>, places: String) -> Result<String> {
+pub fn tools_rows(languages: Vec<String>, places: String, repo: Option<String>) -> Result<String> {
     let places: CopyPlaces = parse("places", &places)?;
     Ok(to_json(&tools::tool_rows(
         &languages,
-        &ported_tool_of,
+        &|language: &str| ported_tool_of(language, &places, repo.as_deref()),
         &places,
     )))
 }
@@ -703,6 +713,29 @@ pub fn pyrefly_answer(
     repo_dir: Option<String>,
     search_path: Option<String>,
 ) -> Result<String> {
+    python_answer(&*PYREFLY_TOOL, input, program, repo_dir, search_path)
+}
+
+/// ty's answers for a Python graph, with the modules on ty's answers, as [`pyrefly_answer`] gives
+/// Pyrefly's: `program` is the `ty` to run.
+#[napi(js_name = "tyAnswer")]
+pub fn ty_answer(
+    input: String,
+    program: String,
+    repo_dir: Option<String>,
+    search_path: Option<String>,
+) -> Result<String> {
+    python_answer(&*TY_TOOL, input, program, repo_dir, search_path)
+}
+
+/// A Python tool's answers for a Python graph, as the build runs it.
+fn python_answer(
+    tool: &dyn LanguageTool,
+    input: String,
+    program: String,
+    repo_dir: Option<String>,
+    search_path: Option<String>,
+) -> Result<String> {
     let input: GoInput = parse("input", &input)?;
     let found = tools::FoundCopy {
         whose: "user".to_string(),
@@ -715,7 +748,7 @@ pub fn pyrefly_answer(
         ..CopyPlaces::default()
     };
     let repo_dir = repo_dir.unwrap_or_else(|| ".".to_string());
-    let opened = match PYREFLY_TOOL.open(std::path::Path::new(&repo_dir), &found, &places) {
+    let opened = match tool.open(std::path::Path::new(&repo_dir), &found, &places) {
         Opened::Tool(opened) => opened,
         Opened::Unavailable(why) => {
             return Ok(to_json(&serde_json::json!({ "unavailable": why })));
@@ -849,13 +882,48 @@ mod tests {
     }
 }
 
-/// The tool of a language as the build uses it, `languageNamed(name).tool` without its functions:
-/// JSON text of `{ name, copy }`, the copy's facts a caller reads (`program`, `what`,
-/// `versionArgs`, `lowest` and `programInstalls` of a program; `library`, `what` and `holds` of a
-/// library) and `tool`, the name `toolsInstallNamed` takes; null for a language with no tool.
+/// The tool of a language as the build uses it for the places given (JSON text of `CopyPlaces`, the
+/// machine's when absent) and the repo at or above `repo` (the working folder's when absent),
+/// `languageNamed(name).tool` without its functions: JSON text of `{ name, copy }`, the copy's
+/// facts a caller reads (`program`, `what`, `versionArgs`, `lowest` and `programInstalls` of a
+/// program; `library`, `what` and `holds` of a library) and `tool`, the name `toolsInstallNamed`
+/// takes; null for a language with no tool.
 #[napi(js_name = "languageTool")]
-pub fn language_tool(language: String) -> Option<String> {
-    let tool = code_graph_build::tool_edges::tool_of(&language)?;
+pub fn language_tool(
+    language: String,
+    places: Option<String>,
+    repo: Option<String>,
+) -> Result<Option<String>> {
+    let places = match places {
+        Some(places) => parse("places", &places)?,
+        None => tools::machine_places(&std::env::vars().collect(), tools::PROGRAM_NAME),
+    };
+    let repo = repo.as_deref().map(std::path::Path::new);
+    Ok(code_graph_build::tool_edges::tool_in(&language, &places, repo).map(described_tool))
+}
+
+/// The tool named `tool` (a name `languageTool` or `toolsMissing` gives), described as
+/// `languageTool` describes it; null for a name no tool has. An offer's install is the tool the
+/// offer names.
+#[napi(js_name = "toolNamed")]
+pub fn tool_named(tool: String) -> Option<String> {
+    let tools: [&'static dyn LanguageTool; 7] = [
+        &*JAVAC_TOOL,
+        &*GO_TYPE_CHECKER,
+        &*CLANGD_TOOL,
+        &*RUST_ANALYZER_TOOL,
+        &*PYREFLY_TOOL,
+        &*TY_TOOL,
+        &*TYPESCRIPT_COMPILER,
+    ];
+    tools
+        .into_iter()
+        .find(|known| known.name() == tool)
+        .map(described_tool)
+}
+
+/// A tool as `languageTool` describes it: JSON text of `{ name, copy }`.
+fn described_tool(tool: &dyn LanguageTool) -> String {
     let copy = match tool.copy() {
         ToolCopy::Program(program) => serde_json::json!({
             "tool": tool.name(),
@@ -872,9 +940,7 @@ pub fn language_tool(language: String) -> Option<String> {
             "holds": library.holds,
         }),
     };
-    Some(to_json(
-        &serde_json::json!({ "name": tool.name(), "copy": copy }),
-    ))
+    to_json(&serde_json::json!({ "name": tool.name(), "copy": copy }))
 }
 
 /// Downloads an address for an install, as the `code-graph tools install` command does.
