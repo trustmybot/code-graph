@@ -243,7 +243,7 @@ fn string_expression(node: Node<'_>) -> Node<'_> {
 
 /// Whether a string of code goes to a database call (`sqlCallSite`): an argument that hands one
 /// its SQL, a tagged template of one, or the value given to a plain name of `bound`, itself or as an
-/// element of an array. A string given
+/// element of an array, joined by its `.join` or not. A string given
 /// to a name that says SQL (`names_sql`) goes there too: an object's key, a variable or property it
 /// is assigned to, or any argument of a call so named.
 fn goes_to_sql_call(node: Node<'_>, src: &Source16, bound: &HashSet<String>) -> bool {
@@ -251,6 +251,19 @@ fn goes_to_sql_call(node: Node<'_>, src: &Source16, bound: &HashSet<String>) -> 
     // An element of an array goes where the array goes.
     if let Some(array) = value.parent().filter(|p| p.kind() == "array") {
         value = array;
+    }
+    // An array `.join(…)` joins goes where the joined text goes.
+    if let Some(join) = value
+        .parent()
+        .filter(|m| {
+            m.kind() == "member_expression"
+                && field(*m, "object") == Some(value)
+                && field(*m, "property").is_some_and(|p| text(src, p) == "join")
+        })
+        .and_then(|m| m.parent())
+        .filter(|c| c.kind() == "call_expression")
+    {
+        value = string_expression(join);
     }
     let Some(parent) = value.parent() else {
         return false;

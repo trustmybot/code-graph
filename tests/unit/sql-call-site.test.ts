@@ -151,6 +151,7 @@ const FILES: Record<string, string> = {
     "export function migrate() {",
     "  for (const statement of MIGRATIONS) db.run(statement);",
     "}",
+    'export const joined = db.run(["Delete from ts_joined", "where note is null"].join(" "));',
     "",
   ].join("\n"),
   // Python: a parameter pytest gives a name that says SQL, a function so named that returns the
@@ -328,7 +329,7 @@ describe("a string bound to a name passed to a database call, or marked language
     expect(linksOf("scripts/bound.sh")).toEqual(["scripts/bound.sh:run reads_data sh_bound"]);
   });
 
-  test("the elements of a list a loop hands to a database call, in Python and TypeScript", () => {
+  test("the elements of a list a loop hands to a database call, and of an array joined into one, in Python and TypeScript", () => {
     expect(linksOf("src/looped.py")).toEqual([
       "src/looped.py:MIGRATIONS writes_data py_looped",
       "src/looped.py:MIGRATIONS writes_data py_looped_old",
@@ -336,6 +337,7 @@ describe("a string bound to a name passed to a database call, or marked language
     expect(linksOf("src/looped.ts")).toEqual([
       "src/looped.ts:MIGRATIONS writes_data ts_looped",
       "src/looped.ts:MIGRATIONS writes_data ts_looped_old",
+      "src/looped.ts:joined writes_data ts_joined",
     ]);
   });
 
