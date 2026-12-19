@@ -298,17 +298,43 @@ pub fn names_sql(name: &str) -> bool {
 /// JetBrains' language injection writes it: `# language=SQL` or `// language=SQL`.
 const LANGUAGE_MARKER: &str = "language=";
 
-/// The language a marker names for SQL, in any letter case.
-const SQL_LANGUAGE_ID: &str = "sql";
+/// The language ids a marker names SQL by, in lower case and matched in any letter case
+/// (`SQL_LANGUAGE_IDS`): `sql` itself and the SQL dialects JetBrains' language injection names,
+/// as `# language=SQLite` or `// language=PostgreSQL`. Any other id, as `TEXT`, marks a string
+/// not SQL.
+const SQL_LANGUAGE_IDS: [&str; 21] = [
+    "sql",
+    "sqlite",
+    "postgresql",
+    "mysql",
+    "mariadb",
+    "tsql",
+    "oracle",
+    "db2",
+    "h2",
+    "hsqldb",
+    "redshift",
+    "snowflake",
+    "bigquery",
+    "clickhouse",
+    "sybase",
+    "derby",
+    "exasol",
+    "greenplum",
+    "vertica",
+    "cockroachdb",
+    "genericsql",
+];
 
 /// The tokens that open a comment the marker may sit in, in the languages that call `sql_in_code`.
 const COMMENT_OPENERS: [&str; 3] = ["#", "//", "/*"];
 
 /// The lines of `src`, counted from 1, that a language marker marks, each with whether it marks
 /// SQL (`languageMarkedLines`): a line holding a comment `language=<id>`, and the line after one
-/// whose comment ends with it. A string whose first line is marked `language=SQL` is SQL whatever
-/// call it goes to; one marked with any other id, as `# language=TEXT`, is not SQL whatever rule
-/// would make it so. A line marked both ways is not SQL.
+/// whose comment ends with it. A string whose first line is marked `language=SQL`, or with a
+/// dialect of SQL_LANGUAGE_IDS, is SQL whatever call it goes to; one marked with any other id, as
+/// `# language=TEXT`, is not SQL whatever rule would make it so. A line marked both ways is not
+/// SQL.
 pub fn language_marked_lines(src: &str) -> HashMap<u32, bool> {
     let mut marked: HashMap<u32, bool> = HashMap::new();
     let mut mark = |line: u32, sql: bool| {
@@ -326,7 +352,7 @@ pub fn language_marked_lines(src: &str) -> HashMap<u32, bool> {
         if !COMMENT_OPENERS.iter().any(|o| before.ends_with(o)) || id.is_empty() {
             continue;
         }
-        let sql = id == SQL_LANGUAGE_ID;
+        let sql = SQL_LANGUAGE_IDS.contains(&id.as_str());
         let line = u32::try_from(row).unwrap_or(u32::MAX).saturating_add(1);
         mark(line, sql);
         let rest = after[id.len()..].trim();
@@ -790,10 +816,45 @@ mod tests {
                 (5, true),
                 (6, false),
                 (7, false),
-                (9, false),
-                (10, false),
+                (9, true),
+                (10, true),
             ]
         );
+    }
+
+    #[test]
+    fn a_marker_naming_an_sql_dialect_in_any_case_marks_sql() {
+        for id in [
+            "SQLite",
+            "PostgreSQL",
+            "sql",
+            "MySQL",
+            "MariaDB",
+            "TSQL",
+            "Oracle",
+            "DB2",
+            "H2",
+            "HSQLDB",
+            "Redshift",
+            "Snowflake",
+            "BigQuery",
+            "ClickHouse",
+            "Sybase",
+            "Derby",
+            "Exasol",
+            "Greenplum",
+            "Vertica",
+            "CockroachDB",
+            "GenericSQL",
+            "postgresql",
+        ] {
+            let marked = language_marked_lines(&format!("# language={id}\nx = 'select 1'\n"));
+            assert_eq!(marked.get(&2), Some(&true), "{id}");
+        }
+        for id in ["TEXT", "JSON", "Python", "sqlx", "HTML"] {
+            let marked = language_marked_lines(&format!("# language={id}\nx = 'select 1'\n"));
+            assert_eq!(marked.get(&2), Some(&false), "{id}");
+        }
     }
 
     #[test]

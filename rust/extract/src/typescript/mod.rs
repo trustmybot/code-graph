@@ -20,8 +20,8 @@ use crate::js::{DOC_MAX, clip, is_space, one_line};
 use crate::kit::{member_hint, slash_file_row};
 use crate::settings::keys::setting_name;
 use crate::sql::{
-    SQL_ARGUMENT_NAMES, SQL_HOLE, StringPiece, language_marked_lines, names_sql, sql_in_filled_code,
-    starts_like_statement,
+    SQL_ARGUMENT_NAMES, SQL_HOLE, StringPiece, language_marked_lines, names_sql,
+    sql_in_filled_code, starts_like_statement,
 };
 use crate::tree16::{
     self, COMMENT_TYPES, Source16, children, descendants_of_type, doc_of, end, end_point,
@@ -144,9 +144,17 @@ const TS_SQL_CALLS: [&str; 14] = [
     "unsafe",
 ];
 
-/// The tags whose template is SQL (`SQL_TAGS`): `sql` and `SQL`, and any tag whose name ends in
-/// `.sql`, as `Prisma.sql`.
-const SQL_TAGS: [&str; 2] = ["sql", "SQL"];
+/// The tags whose template is SQL (`SQL_TAGS`), alone or as the last part of a member
+/// expression: `sql` and `SQL`, as `Prisma.sql`, and Prisma's raw queries, as
+/// ``prisma.$queryRaw`SELECT 1` ``. Other names of TS_SQL_CALLS, as `query`, are not tags.
+const SQL_TAGS: [&str; 6] = [
+    "sql",
+    "SQL",
+    "$queryRaw",
+    "$executeRaw",
+    "$queryRawUnsafe",
+    "$executeRawUnsafe",
+];
 
 /// The name a call calls: a plain name, or a member's property.
 fn called_name(call: Node<'_>, src: &Source16) -> Option<String> {
@@ -275,8 +283,9 @@ fn goes_to_sql_call(node: Node<'_>, src: &Source16, bound: &HashSet<String>) -> 
         _ => (None, None),
     };
     if let Some(name) = name.filter(|_| given == Some(value)) {
-        let bound_name =
-            parent.kind() != "pair" && name.kind() == "identifier" && bound.contains(&text(src, name));
+        let bound_name = parent.kind() != "pair"
+            && name.kind() == "identifier"
+            && bound.contains(&text(src, name));
         return bound_name
             || given_name(name, src).is_some_and(|n| names_sql(&n))
             || (parent.kind() == "pair" && in_sql_argument(parent, src));

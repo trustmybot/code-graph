@@ -325,6 +325,49 @@ const FILES: Record<string, string> = {
     "}",
     "",
   ].join("\n"),
+  // A `language=` marker naming an SQL dialect, in any case, marks SQL; another language does not.
+  "src/dialect.py": [
+    "def sqlite():",
+    "    # language=SQLite",
+    '    x = "select name from users"',
+    "",
+    "def lower_sql():",
+    "    # language=sql",
+    '    x = "select name from users"',
+    "",
+    "def text():",
+    "    # language=TEXT",
+    '    query = "select name from users"',
+    "",
+  ].join("\n"),
+  "src/dialect.ts": [
+    "export function postgres() {",
+    "  // language=PostgreSQL",
+    '  const x = "select name from users";',
+    "  return x;",
+    "}",
+    "",
+  ].join("\n"),
+  // Prisma's raw tags, alone or after a member, are SQL; other database call names are no tags.
+  "src/prisma.ts": [
+    "declare const prisma: { $queryRaw(s: TemplateStringsArray): unknown };",
+    "declare function $executeRaw(s: TemplateStringsArray): unknown;",
+    "declare function query(s: TemplateStringsArray): unknown;",
+    "declare function get(s: TemplateStringsArray): unknown;",
+    "export function member() {",
+    "  return prisma.$queryRaw`SELECT name FROM users`;",
+    "}",
+    "export function alone() {",
+    "  return $executeRaw`DELETE FROM carts`;",
+    "}",
+    "export function notQuery() {",
+    "  return query`Delete from cart`;",
+    "}",
+    "export function notGet() {",
+    "  return get`Select one from the list`;",
+    "}",
+    "",
+  ].join("\n"),
   // No call: a token only SQL writes keeps the string, in any case.
   "src/tokens.py": [
     "def star():",
@@ -405,11 +448,12 @@ describe("a query in a database call is SQL in any letter case", () => {
     expect(tables).not.toContain("py_second");
   });
 
-  test("TypeScript: a method call, a sql tag and a tag ending in .sql, but not a tag named for a database call, as Prisma's $queryRaw", () => {
+  test("TypeScript: a method call, a sql tag, a tag ending in .sql and Prisma's $queryRaw", () => {
     expect(linksOf("src/calls.ts")).toEqual([
       "src/calls.ts:memberTag reads_data ts_member_tag",
       "src/calls.ts:method reads_data ts_method",
       "src/calls.ts:prepared writes_data ts_prepared",
+      "src/calls.ts:raw reads_data ts_raw",
       "src/calls.ts:tagged reads_data ts_tagged",
     ]);
   });
@@ -521,5 +565,16 @@ describe("the edge cases of the five rules give exactly their tables", () => {
       "src/edge.ts:named writes_data cart",
       "src/edge.ts:sqlCall reads_data users",
     ]);
+  });
+});
+
+describe("a language marker naming an SQL dialect, and Prisma's raw tags, are SQL", () => {
+  test("# language=SQLite, // language=PostgreSQL and # language=sql each give users; # language=TEXT gives none", () => {
+    expect(linksOf("src/dialect.py")).toEqual(["src/dialect.py:lower_sql reads_data users", "src/dialect.py:sqlite reads_data users"]);
+    expect(linksOf("src/dialect.ts")).toEqual(["src/dialect.ts:postgres reads_data users"]);
+  });
+
+  test("prisma.$queryRaw and $executeRaw give their tables; a template tagged query or get gives none", () => {
+    expect(linksOf("src/prisma.ts")).toEqual(["src/prisma.ts:alone writes_data carts", "src/prisma.ts:member reads_data users"]);
   });
 });
