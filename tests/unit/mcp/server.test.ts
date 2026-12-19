@@ -727,6 +727,66 @@ describe("a GraphSession a host mounts in its own process", () => {
     }
   });
 
+  describe("given freshness: false, it leaves out the freshness lines and nothing else", () => {
+    const FRESHNESS_STARTS = ["Code graph of ", "The code graph is behind: ", "The code graph was built by another version of code-graph's reader"];
+    /** The shop repo's graph, behind HEAD or built by another reader version, and the line that says so. */
+    const STALE: Record<string, (repo: string) => Promise<string>> = {
+      "behind HEAD": async (repo) => {
+        const first = gitRepo(repo, SHOP);
+        await index(repo);
+        const second = commitFiles(repo, { "src/refund.ts": "export function refund(): number {\n  return 0;\n}\n" }, "second");
+        return `The code graph is behind: it was built from ${short(first)}, and HEAD is at ${short(second)}; \`code-graph index --repo ${repo}\` brings it to HEAD.`;
+      },
+      "built by another reader version": async (repo) => {
+        gitRepo(repo, SHOP);
+        await index(repo);
+        const db = openSqlite(graphDbPath(repo), { readwrite: true, create: false, strict: true });
+        try {
+          db.run("UPDATE layers SET extractor = extractor - 1");
+        } finally {
+          db.close();
+        }
+        return `The code graph was built by another version of code-graph's reader of the code; \`code-graph index --repo ${repo}\` builds it again.`;
+      },
+    };
+    const freshnessLines = (result: CallToolResult): string[] => texts(result).flatMap((text) => text.split("\n")).filter((line) => FRESHNESS_STARTS.some((start) => line.startsWith(start)));
+
+    for (const [graph, make] of Object.entries(STALE)) {
+      test(`on a graph ${graph}, a text answer and a JSON answer`, async () => {
+        const repo = path.join(scratch, "shop");
+        const staleLine = await make(repo);
+        const session = new GraphSession(repo);
+        const client = await connect(repo);
+        try {
+          // A text answer: with the lines, the "Code graph of" line and the stale one come first.
+          const statsWith = await session.call("code_graph_stats", {});
+          expect(statsWith).toEqual(await session.call("code_graph_stats", {}, { freshness: true }));
+          expect(statsWith).toEqual(await call(client, "code_graph_stats"));
+          const [head, stale, ...rest] = texts(statsWith)[0]!.split("\n");
+          expect(head).toStartWith(FRESHNESS_STARTS[0]!);
+          expect(stale).toBe(staleLine);
+          const statsWithout = await session.call("code_graph_stats", {}, { freshness: false });
+          expect(freshnessLines(statsWithout)).toEqual([]);
+          expect(statsWithout).toEqual({ ...statsWith, content: [{ type: "text", text: rest.join("\n") }] });
+
+          // A JSON answer: with the lines, the stale one follows the JSON; the JSON's own freshness fields stay without it.
+          const foundWith = await session.call("code_graph_find", { query: "tax" });
+          expect(foundWith).toEqual(await session.call("code_graph_find", { query: "tax" }, { freshness: true }));
+          expect(foundWith).toEqual(await call(client, "code_graph_find", { query: "tax" }));
+          expect(texts(foundWith)).toHaveLength(2);
+          expect(texts(foundWith)[1]).toBe(staleLine);
+          const foundWithout = await session.call("code_graph_find", { query: "tax" }, { freshness: false });
+          expect(freshnessLines(foundWithout)).toEqual([]);
+          expect(foundWithout).toEqual({ ...foundWith, content: [foundWith.content[0]!] });
+          expect(json(foundWithout)).toHaveProperty("freshness");
+          expect(json(foundWithout)).toHaveProperty("untrusted");
+        } finally {
+          await client.close();
+        }
+      });
+    }
+  });
+
   test("with no database or layer given, it lists and answers as code-graph mcp does", async () => {
     const repo = path.join(scratch, "shop");
     const first = gitRepo(repo, SHOP);

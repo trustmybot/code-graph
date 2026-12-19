@@ -4,7 +4,7 @@
 export { createServer, GraphSession, serveTools, TOOLS } from "../native/mcp.ts";
 export { SERVER_NAME, SERVER_VERSION, TOOL_GROUP_KEY, TOOL_GROUPS } from "../native/constants.ts";
 export type { ToolGroup, ToolName } from "../types.ts";
-export type { GraphSource } from "../types.ts";
+export type { CallOptions, GraphSource } from "../types.ts";
 // The MCP types GraphSession's listTools() and call() return, so a host types its handlers without its own SDK import.
 // Tool is plain JSON, so a host on either MCP SDK takes it as its own Tool without a cast.
 export type { JsonValue, Tool, ToolAnnotations, ToolEntry, ToolInputSchema } from "../types.ts";

@@ -568,8 +568,10 @@ impl Session {
         Ok(json!({ "tools": tools }))
     }
 
-    /// `call(name, args)`: the tool's answer, or an isError answer saying what was wrong.
-    pub fn call(&self, name: &str, args: Option<&Value>) -> Value {
+    /// `call(name, args, { freshness })`: the tool's answer, or an isError answer saying what was
+    /// wrong. With `freshness` false the answer leaves out every line `Freshness::lines` makes; a
+    /// JSON answer keeps its `freshness` and `untrusted` fields.
+    pub fn call(&self, name: &str, args: Option<&Value>, freshness: bool) -> Value {
         let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) else {
             let names: Vec<&str> = TOOLS.iter().map(|tool| tool.name.as_str()).collect();
             return text_result(
@@ -582,25 +584,30 @@ impl Session {
         };
         let empty = Value::Object(Map::new());
         let input = args.unwrap_or(&empty);
-        match self.answer(tool, input) {
+        match self.answer(tool, input, freshness) {
             Ok(texts) => text_result(texts, false),
             Err(message) => text_result(vec![message], true),
         }
     }
 
-    fn answer(&self, tool: &Tool, input: &Value) -> Result<Vec<String>, String> {
+    fn answer(&self, tool: &Tool, input: &Value, freshness: bool) -> Result<Vec<String>, String> {
         // Bad input is named before the graph is opened, so it is said whatever state the graph is in.
         let checked = validate(tool, input)?;
-        self.with_read(|read| Self::answer_from(tool, read, &checked))?
+        self.with_read(|read| Self::answer_from(tool, read, &checked, freshness))?
     }
 
     fn answer_from(
         tool: &Tool,
         read: &GraphRead,
         checked: &Map<String, Value>,
+        freshness: bool,
     ) -> Result<Vec<String>, String> {
         let answer = answer(&tool.name, read, checked)?;
-        let lines = read.freshness.lines(true);
+        let lines = if freshness {
+            read.freshness.lines(true)
+        } else {
+            Vec::new()
+        };
         let fields = tool.fields();
         let offset = checked.get("offset").and_then(Value::as_f64);
         match answer {
@@ -619,7 +626,7 @@ impl Session {
                     answer_cap::cap_answer(&text, &fields, answer_cap::TOOL_ANSWER_CAP, offset);
                 // A graph behind HEAD, or built by another reader, still answers, with the lines
                 // the command line prints and the index that fixes it.
-                let stale = &lines[1..];
+                let stale = lines.get(1..).unwrap_or_default();
                 Ok(if stale.is_empty() {
                     vec![capped]
                 } else {
@@ -693,7 +700,7 @@ fn respond(session: &Session, method: &str, params: Option<&Value>, id: &Value) 
         "ping" => Ok(json!({})),
         "tools/list" => session.list_tools().map_err(|message| (-32603, message)),
         "tools/call" => match call_params(params) {
-            Ok((name, args)) => Ok(session.call(&name, args.as_ref())),
+            Ok((name, args)) => Ok(session.call(&name, args.as_ref(), true)),
             Err(issues) => Err((
                 -32603,
                 js_json::stringify_indented(&Value::Array(issues), "  "),
