@@ -128,3 +128,123 @@ describe("a doc comment above the first decorator", () => {
     expect(got["A.run"]).toEqual({ doc: "Runs it.", signature: "@Override public void run()" });
   });
 });
+
+// A comment at the end of a line that holds code is a note on that line, never the doc of the
+// symbol on the next line (trustmybot/code-graph#10); a comment alone on its line still is.
+describe("a trailing comment on a line of code is no doc", () => {
+  test("Python: after a class header and after a statement", () => {
+    const got = docs(
+      "src/a.py",
+      "python",
+      lines(
+        "class A(Base):  # pragma: no cover",
+        "    def f(self):",
+        "        return 1",
+        "",
+        "x = 1  # note",
+        "def g():",
+        "    return 2",
+        "",
+        "# The h function.",
+        "def h():",
+        "    return 3",
+      ),
+    );
+    expect(got["A.f"]!.doc).toBe("");
+    expect(got.g!.doc).toBe("");
+    expect(got.h!.doc).toBe("The h function.");
+  });
+
+  test("TypeScript: after a statement and after a class field", () => {
+    const got = docs(
+      "src/a.ts",
+      "typescript",
+      lines(
+        "const x = 1; // note",
+        "function g() {}",
+        "",
+        "class K {",
+        "  a = 1; // trail",
+        "  m() {}",
+        "  // The n method.",
+        "  n() {}",
+        "}",
+        "",
+        "// The h function,",
+        "// on two lines.",
+        "function h() {}",
+      ),
+    );
+    expect(got.g!.doc).toBe("");
+    expect(got["K.m"]!.doc).toBe("");
+    expect(got["K.n"]!.doc).toBe("The n method.");
+    expect(got.h!.doc).toBe("The h function, on two lines.");
+  });
+
+  test("Go: after a statement", () => {
+    const got = docs(
+      "src/a.go",
+      "go",
+      lines(
+        "package a",
+        "",
+        "var x = 1 // note",
+        "func G() {}",
+        "",
+        "// H does it.",
+        "func H() {}",
+      ),
+    );
+    expect(got["a.G"]?.doc ?? got.G!.doc).toBe("");
+    expect(got["a.H"]?.doc ?? got.H!.doc).toBe("H does it.");
+  });
+
+  test("Java: after a field", () => {
+    const got = docs(
+      "src/K.java",
+      "java",
+      lines(
+        "class K {",
+        "  int a = 1; // trail",
+        "  void m() {}",
+        "  /** Runs n. */",
+        "  void n() {}",
+        "}",
+      ),
+    );
+    expect(got["K.m"]!.doc).toBe("");
+    expect(got["K.n"]!.doc).toBe("Runs n.");
+  });
+
+  test("bash: after a command", () => {
+    const got = docs(
+      "src/a.sh",
+      "bash",
+      lines(
+        "x=1 # note",
+        "g() { echo; }",
+        "",
+        "# The h function.",
+        "h() { echo; }",
+      ),
+    );
+    expect(got.g!.doc).toBe("");
+    expect(got.h!.doc).toBe("The h function.");
+  });
+
+  test("C: after a declaration", () => {
+    const got = docs(
+      "src/a.c",
+      "c",
+      lines(
+        "int x = 1; // note",
+        "void g(void) {}",
+        "",
+        "/* The h function. */",
+        "void h(void) {}",
+      ),
+    );
+    expect(got.g!.doc).toBe("");
+    expect(got.h!.doc).toBe("The h function.");
+  });
+});
