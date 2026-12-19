@@ -837,7 +837,11 @@ mod tests {
         for tool in TOOLS.iter() {
             assert!(!tool.title.trim().is_empty(), "{} has no title", tool.name);
             let sentences = tool.description.matches("Use it").count();
-            assert_eq!(sentences, 1, "{}: one \"Use it\" sentence, got {sentences}", tool.name);
+            assert_eq!(
+                sentences, 1,
+                "{}: one \"Use it\" sentence, got {sentences}",
+                tool.name
+            );
             assert!(
                 tool.description.contains("Use it when "),
                 "{}: no \"Use it when\" sentence",
