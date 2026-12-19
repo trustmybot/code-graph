@@ -40,6 +40,7 @@ const TOOLS_JSON: &str = include_str!("tools.json");
 /// A tool: its declaration from tools.json.
 pub struct Tool {
     pub name: String,
+    title: String,
     group: String,
     listed_when: Option<String>,
     description: String,
@@ -68,6 +69,7 @@ pub static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         .into_iter()
         .map(|item| Tool {
             name: item["name"].as_str().unwrap_or_default().to_string(),
+            title: item["title"].as_str().unwrap_or_default().to_string(),
             group: item["group"].as_str().unwrap_or_default().to_string(),
             listed_when: item["listedWhen"].as_str().map(str::to_string),
             description: item["description"].as_str().unwrap_or_default().to_string(),
@@ -555,6 +557,7 @@ impl Session {
             .map(|tool| {
                 json!({
                     "name": tool.name,
+                    "title": tool.title,
                     "description": tool.description,
                     "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                     "_meta": { "trustmybot/group": tool.group },
@@ -565,8 +568,10 @@ impl Session {
         Ok(json!({ "tools": tools }))
     }
 
-    /// `call(name, args)`: the tool's answer, or an isError answer saying what was wrong.
-    pub fn call(&self, name: &str, args: Option<&Value>) -> Value {
+    /// `call(name, args, { freshness })`: the tool's answer, or an isError answer saying what was
+    /// wrong. With `freshness` false the answer leaves out every line `Freshness::lines` makes; a
+    /// JSON answer keeps its `freshness` and `untrusted` fields.
+    pub fn call(&self, name: &str, args: Option<&Value>, freshness: bool) -> Value {
         let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) else {
             let names: Vec<&str> = TOOLS.iter().map(|tool| tool.name.as_str()).collect();
             return text_result(
@@ -579,25 +584,30 @@ impl Session {
         };
         let empty = Value::Object(Map::new());
         let input = args.unwrap_or(&empty);
-        match self.answer(tool, input) {
+        match self.answer(tool, input, freshness) {
             Ok(texts) => text_result(texts, false),
             Err(message) => text_result(vec![message], true),
         }
     }
 
-    fn answer(&self, tool: &Tool, input: &Value) -> Result<Vec<String>, String> {
+    fn answer(&self, tool: &Tool, input: &Value, freshness: bool) -> Result<Vec<String>, String> {
         // Bad input is named before the graph is opened, so it is said whatever state the graph is in.
         let checked = validate(tool, input)?;
-        self.with_read(|read| Self::answer_from(tool, read, &checked))?
+        self.with_read(|read| Self::answer_from(tool, read, &checked, freshness))?
     }
 
     fn answer_from(
         tool: &Tool,
         read: &GraphRead,
         checked: &Map<String, Value>,
+        freshness: bool,
     ) -> Result<Vec<String>, String> {
         let answer = answer(&tool.name, read, checked)?;
-        let lines = read.freshness.lines(true);
+        let lines = if freshness {
+            read.freshness.lines(true)
+        } else {
+            Vec::new()
+        };
         let fields = tool.fields();
         let offset = checked.get("offset").and_then(Value::as_f64);
         match answer {
@@ -616,7 +626,7 @@ impl Session {
                     answer_cap::cap_answer(&text, &fields, answer_cap::TOOL_ANSWER_CAP, offset);
                 // A graph behind HEAD, or built by another reader, still answers, with the lines
                 // the command line prints and the index that fixes it.
-                let stale = &lines[1..];
+                let stale = lines.get(1..).unwrap_or_default();
                 Ok(if stale.is_empty() {
                     vec![capped]
                 } else {
@@ -690,7 +700,7 @@ fn respond(session: &Session, method: &str, params: Option<&Value>, id: &Value) 
         "ping" => Ok(json!({})),
         "tools/list" => session.list_tools().map_err(|message| (-32603, message)),
         "tools/call" => match call_params(params) {
-            Ok((name, args)) => Ok(session.call(&name, args.as_ref())),
+            Ok((name, args)) => Ok(session.call(&name, args.as_ref(), true)),
             Err(issues) => Err((
                 -32603,
                 js_json::stringify_indented(&Value::Array(issues), "  "),
@@ -794,7 +804,7 @@ fn own_description(tool: &Tool) -> &str {
         .unwrap_or(&tool.description)
 }
 
-/// `TOOLS` of src/mcp/tools.ts as JSON text: each tool by name, in order, with its group, its own
+/// `TOOLS` of src/mcp/tools.ts as JSON text: each tool by name, in order, with its title, group, its own
 /// description and its input schema. Its listing rule and answer are code, which no JSON holds.
 pub fn tools_json() -> String {
     let tools: Map<String, Value> = TOOLS
@@ -803,6 +813,7 @@ pub fn tools_json() -> String {
             (
                 tool.name.clone(),
                 json!({
+                    "title": tool.title,
                     "group": tool.group,
                     "description": own_description(tool),
                     "inputSchema": tool.input_schema,
@@ -826,6 +837,24 @@ mod tests {
     fn every_tool_is_read_from_tools_json() {
         assert_eq!(TOOLS.len(), 14);
         assert_eq!(TOOLS[0].name, "code_graph_map");
+    }
+
+    #[test]
+    fn every_tool_has_a_title_and_says_when_to_use_it() {
+        for tool in TOOLS.iter() {
+            assert!(!tool.title.trim().is_empty(), "{} has no title", tool.name);
+            let sentences = tool.description.matches("Use it").count();
+            assert_eq!(
+                sentences, 1,
+                "{}: one \"Use it\" sentence, got {sentences}",
+                tool.name
+            );
+            assert!(
+                tool.description.contains("Use it when "),
+                "{}: no \"Use it when\" sentence",
+                tool.name
+            );
+        }
     }
 
     #[test]

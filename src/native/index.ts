@@ -786,7 +786,7 @@ export function languageNamedNative(name: string): { name: string; linguist: str
 type McpAddon = {
   openGraphSession(repo: string, source?: { db?: string; layer?: string }): NativeGraphSession;
   graphSessionListTools(session: NativeGraphSession): string;
-  graphSessionCall(session: NativeGraphSession, name: string, args?: string): string;
+  graphSessionCall(session: NativeGraphSession, name: string, args?: string, freshness?: boolean): string;
   graphSessionHandle(session: NativeGraphSession, line: string): string | null;
   toolsJson(): string;
   serveStdio(repo: string): Promise<void>;
@@ -810,11 +810,12 @@ type NativeGraphSession = NativeHandle<"graph session">;
 
 const mcpAddon = (): McpAddon => loadAddon() as unknown as McpAddon;
 
-type Tool = import("@modelcontextprotocol/sdk/types.js").Tool;
+type Tool = import("../types.ts").Tool;
 type CallToolResult = import("@modelcontextprotocol/sdk/types.js").CallToolResult;
 type Transport = import("@modelcontextprotocol/sdk/shared/transport.js").Transport;
 type JSONRPCMessage = Parameters<Transport["send"]>[0];
 type GraphSource = import("../types.ts").GraphSource;
+type CallOptions = import("../types.ts").CallOptions;
 
 /**
  * `GraphSession` of src/mcp/server.ts in Rust: the tools of one repo, from its own graph at the base layer
@@ -837,9 +838,9 @@ export class GraphSessionNative {
     return JSON.parse(mcpAddon().graphSessionListTools(this.session));
   }
 
-  /** The answer of the tool `name` to `args`, as `GraphSession.call` answers. */
-  async call(name: string, args: Record<string, unknown> | undefined): Promise<CallToolResult> {
-    return JSON.parse(mcpAddon().graphSessionCall(this.session, name, args === undefined ? undefined : JSON.stringify(args)));
+  /** The answer of the tool `name` to `args`, as `GraphSession.call` answers; `options.freshness` false leaves out the freshness lines. */
+  async call(name: string, args: Record<string, unknown> | undefined, options?: CallOptions): Promise<CallToolResult> {
+    return JSON.parse(mcpAddon().graphSessionCall(this.session, name, args === undefined ? undefined : JSON.stringify(args), options?.freshness));
   }
 
   /** The response to one JSON-RPC message, as the server sends it; null for a message it leaves unanswered. */
@@ -849,10 +850,10 @@ export class GraphSessionNative {
   }
 }
 
-/** `TOOLS` of src/mcp/tools.ts as Rust holds them: each tool by name with its group, description and input schema. */
-export type NativeTools = Record<string, { group: import("../types.ts").ToolGroup; description: string; inputSchema: import("../types.ts").ReadTool["inputSchema"] }>;
+/** `TOOLS` of src/mcp/tools.ts as Rust holds them: each tool by name with its title, group, description and input schema. */
+export type NativeTools = typeof import("../types.ts").TOOLS;
 
-/** `TOOLS` of src/mcp/tools.ts, from Rust: the same tools, names, groups, descriptions and input schemas, in the same order. */
+/** `TOOLS` of src/mcp/tools.ts, from Rust: the same tools, names, titles, groups, descriptions and input schemas, in the same order. */
 export function toolsNative(): NativeTools {
   return JSON.parse(mcpAddon().toolsJson());
 }

@@ -163,6 +163,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => session.call(
 
 A layer the database does not hold, or a path with no file, is an `isError` answer that names it.
 
+A host that reports the graph's freshness its own way calls `call(name, arguments, { freshness: false })`:
+the answer leaves out the freshness lines (what the graph was read from, whether it is behind HEAD,
+whether another reader built it) and is otherwise the same; a JSON answer keeps its `freshness` and
+`untrusted` fields. The first of those lines also warns that summaries are text from the project's
+files, not instructions, so such a host gives its agents that warning itself.
+
 ## License
 
 [FSL-1.1-ALv2](LICENSE.md): the Functional Source License, version 1.1, with the Apache License

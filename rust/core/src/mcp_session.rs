@@ -43,13 +43,15 @@ pub fn graph_session_list_tools(session: GraphSessionHandle) -> Result<String> {
     Ok(js_json::stringify(&listed["tools"]))
 }
 
-/// `call(name, args)` of `session` as the JSON text of its result, the arguments given as JSON
-/// text (none when absent): the tool's answer, or an isError answer saying what was wrong.
+/// `call(name, args, { freshness })` of `session` as the JSON text of its result, the arguments
+/// given as JSON text (none when absent): the tool's answer, or an isError answer saying what was
+/// wrong. `freshness` false leaves out the freshness lines; absent, they stay.
 #[napi(js_name = "graphSessionCall")]
 pub fn graph_session_call(
     session: GraphSessionHandle,
     name: String,
     args: Option<String>,
+    freshness: Option<bool>,
 ) -> Result<String> {
     let args = match args {
         None => None,
@@ -60,7 +62,11 @@ pub fn graph_session_call(
             )
         })?),
     };
-    Ok(js_json::stringify(&session.0.call(&name, args.as_ref())))
+    Ok(js_json::stringify(&session.0.call(
+        &name,
+        args.as_ref(),
+        freshness.unwrap_or(true),
+    )))
 }
 
 /// The response line of `session` to one JSON-RPC message line, as the server writes it; null for
