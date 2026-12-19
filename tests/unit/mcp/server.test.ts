@@ -55,6 +55,23 @@ const GROUPS: Record<string, string[]> = {
   coding: ["code_graph_symbol", "code_graph_edges", "code_graph_duplicates"],
   "debugging-review": ["code_graph_path", "code_graph_unresolved", "code_graph_dead"],
 };
+// Each tool's title: for the twelve tools tmb serves, the titles tmb gave them before code-graph listed its own.
+const TITLES: Record<string, string> = {
+  code_graph_map: "Map the repo",
+  code_graph_find: "Find code",
+  code_graph_symbol: "Look up a symbol",
+  code_graph_scope: "Draft a change's scope",
+  code_graph_stats: "Show the code graph's stats",
+  code_graph_unresolved: "List unresolved calls",
+  code_graph_duplicates: "List duplicate symbols",
+  code_graph_dead: "List dead code",
+  code_graph_impact: "List a change's impact",
+  code_graph_tests_for: "List the tests for a change",
+  code_graph_path: "List call paths",
+  code_graph_edges: "List calls between areas",
+  code_graph_area_list: "List the repo's areas",
+  code_graph_concept_list: "List the code graph's concepts",
+};
 const LEADS: Record<string, string> = { planning: "code_graph_scope", coding: "code_graph_symbol", "debugging-review": "code_graph_path" };
 const TMB_ONLY_FIELDS = ["task_id", "feature", "role", "repo"];
 const ACTOR: Actor = { kind: "human" };
@@ -207,6 +224,37 @@ describe("the tool list", () => {
     }
     const ranks = groups.map((g) => TOOL_GROUPS.indexOf(g as (typeof TOOL_GROUPS)[number]));
     expect(ranks).toEqual([...ranks].sort((a, b) => a - b));
+    await client.close();
+  });
+
+  test("gives every tool its title and one sentence saying when to use it", async () => {
+    // TOOLS holds every tool there is, listed or not, with the same title and its own description.
+    expect(Object.keys(TOOLS).sort()).toEqual(Object.keys(TITLES).sort());
+    for (const [name, tool] of Object.entries(TOOLS)) {
+      expect(tool.title).toBe(TITLES[name]!);
+      expect(tool.description.match(/Use it/g)).toHaveLength(1);
+      expect(tool.description).toMatch(/(^|\. )Use it when [^.]+\./);
+    }
+
+    const repo = path.join(scratch, "shop");
+    const commit = gitRepo(repo, SHOP);
+    await index(repo);
+    const db = openGraphDb(repo);
+    try {
+      upsertArea(db, ACTOR, { name: "billing", purpose: "Prices and tax.", include: ["src/shop.ts"], exclude: [] }, commit);
+      upsertConcept(db, ACTOR, { name: "checkout total", kind: "flow", body: "checkout sums the prices.", anchors: ["src/shop.ts#total"].map(parseAnchor) }, { repoDir: repo, commit });
+    } finally {
+      db.close();
+    }
+    const client = await connect(repo);
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name)).toEqual(ALL_TOOLS);
+    for (const tool of tools) {
+      expect(tool.title).toBe(TITLES[tool.name]!);
+      expect(tool.title!.trim()).not.toBe("");
+      expect(tool.description!.match(/Use it/g)).toHaveLength(1);
+      expect(tool.description).toMatch(/(^|\. )Use it when [^.]+\./);
+    }
     await client.close();
   });
 
@@ -671,7 +719,8 @@ describe("a GraphSession a host mounts in its own process", () => {
     const session = new hosted.GraphSession(repo);
     const client = await connect(repo);
     try {
-      expect(session.listTools()).toEqual((await client.listTools()).tools);
+      // The SDK v1 client types schema properties as object, no JsonValue, so the two lists compare as values.
+      expect<unknown>(session.listTools()).toEqual((await client.listTools()).tools);
       expect(session.listTools().map((t) => t.name)).toEqual(BASE_TOOLS);
     } finally {
       await client.close();
@@ -685,7 +734,8 @@ describe("a GraphSession a host mounts in its own process", () => {
     const session = new GraphSession(repo);
     const client = await connect(repo);
     try {
-      expect(session.listTools()).toEqual((await client.listTools()).tools);
+      // The SDK v1 client types schema properties as object, no JsonValue, so the two lists compare as values.
+      expect<unknown>(session.listTools()).toEqual((await client.listTools()).tools);
       expect(session.listTools().map((t) => t.name)).toEqual(BASE_TOOLS);
       // A host serving read tools only filters on readOnlyHint: every tool listed carries it.
       for (const tool of session.listTools()) expect(tool.annotations?.readOnlyHint).toBe(true);

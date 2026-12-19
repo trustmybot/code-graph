@@ -6,7 +6,7 @@
 import type { Database } from "bun:sqlite";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { LanguageModule, REASON_NOT_STATED, ToolCopy, ToolRelease, UnresolvedReason, Whose } from "./languages/contract.ts";
 import type { CopyPlaces, machinePlaces as toolKitMachinePlaces } from "./languages/tool-kit.ts";
 import type { CONCEPT_KINDS, DEAD_CODE_CATEGORIES, DEAD_CODE_KINDS, DIAGRAM_MARKS, DUPLICATE_BY, RESOLUTION_STRATEGIES, TOOL_GROUPS, UNRESOLVED_CALL_REASONS, UNRESOLVED_GROUPINGS } from "./native/constants.ts";
@@ -1297,160 +1297,52 @@ export type ReadTool = {
   /** Answers from the graph `read`, inside one read transaction, for the checked input. */
   answer(read: GraphRead, input: Record<string, unknown>): ToolAnswer;
 };
+// ---- the MCP tool listing, as plain JSON types with no MCP SDK import, so a host on any SDK version
+// (v1's sdk or v2's server) takes TOOLS and listTools() as its own Tool without a cast
+
+/** A JSON value. */
+export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+/** A tool's input schema: a JSON Schema object whose properties are the tool's fields. */
+export type ToolInputSchema = {
+  type: "object";
+  properties: Record<string, JsonValue>;
+  required?: string[];
+  [key: string]: JsonValue | undefined;
+};
+/** The MCP hints on how a tool behaves. */
+export type ToolAnnotations = {
+  title?: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+};
+/** One tool as `tools/list` lists it. */
+export type Tool = {
+  name: string;
+  title?: string;
+  description?: string;
+  inputSchema: ToolInputSchema;
+  annotations?: ToolAnnotations;
+  _meta?: Record<string, JsonValue>;
+};
+/** One tool of TOOLS: its listing without the name, which is its key in TOOLS, and with its group. */
+export type ToolEntry<G extends ToolGroup = ToolGroup> = Omit<Tool, "name" | "description"> & { group: G; description: string };
 export declare const TOOLS: {
-  code_graph_map: {
-    group: "planning";
-    description: string;
-    inputSchema: InputSchema;
-    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
-      json: MapResult;
-    };
-  };
-  code_graph_find: {
-    group: "planning";
-    description: string;
-    inputSchema: InputSchema;
-    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
-      json: {
-        hits: Hit[];
-        nearest?: NearName[] | undefined;
-        unreadLanguages?: NotRead["languages"];
-        unreadFile?: UnreadFile;
-      };
-    };
-  };
-  code_graph_symbol: {
-    group: "coding";
-    description: string;
-    inputSchema: InputSchema;
-    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
-      json: {
-        cards: SymbolCard[];
-        more: number;
-        callsTo?: CallsTo;
-        nearest?: NearName[];
-      };
-    };
-  };
-  code_graph_scope: {
-    group: "planning";
-    description: string;
-    inputSchema: InputSchema;
-    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
-      json: ScopeResult;
-    };
-  };
-  code_graph_stats: {
-    group: "planning";
-    description: string;
-    inputSchema: InputSchema;
-    answer: (read: GraphRead, input: Record<string, unknown>) => {
-      text: string[];
-    };
-  };
-  code_graph_unresolved: {
-    group: "debugging-review";
-    description: string;
-    inputSchema: InputSchema;
-    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
-      json: UnresolvedCalls;
-    };
-  };
-  code_graph_duplicates: {
-    group: "coding";
-    description: string;
-    inputSchema: InputSchema;
-    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
-      json: DuplicatesResult;
-    };
-  };
-  code_graph_dead: {
-    group: "debugging-review";
-    description: string;
-    inputSchema: InputSchema;
-    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
-      json: DeadCodeAnswer;
-    };
-  };
-  code_graph_impact: {
-    group: "planning";
-    description: string;
-    inputSchema: InputSchema;
-    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
-      json: ImpactAnswer;
-    };
-  };
-  code_graph_tests_for: {
-    group: "planning";
-    description: string;
-    inputSchema: InputSchema;
-    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
-      json: TestsForAnswer;
-    };
-  };
-  code_graph_path: {
-    group: "debugging-review";
-    description: string;
-    inputSchema: InputSchema;
-    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
-      json: PathAnswer;
-    };
-  };
-  code_graph_area_list: {
-    group: "planning";
-    description: string;
-    inputSchema: InputSchema;
-    listedWhen: (db: Database) => boolean;
-    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
-      json: {
-        areas: {
-          id: string;
-          name: string;
-          purpose: string;
-          parent: string | null;
-          include: string[];
-          exclude: string[];
-          builtin: boolean;
-          status: AreaStatus;
-          statusReason: string | null;
-          files: number;
-          filesWhenWritten: number;
-          checkedSha: string | null;
-          updatedAt: string;
-          placements: {
-            path: string;
-            name: string;
-            gone?: true | undefined;
-          }[];
-          placed: number;
-        }[];
-        unplaced: {
-          count: number;
-          files: string[];
-        };
-      };
-    };
-  };
-  code_graph_edges: {
-    group: "coding";
-    description: string;
-    inputSchema: InputSchema;
-    listedWhen: (db: Database) => boolean;
-    answer: ({ db, layer: { layer } }: GraphRead, input: Record<string, unknown>) => {
-      json: AreaEdges;
-    };
-  };
-  code_graph_concept_list: {
-    group: "planning";
-    description: string;
-    inputSchema: InputSchema;
-    listedWhen: (db: Database) => boolean;
-    answer: ({ db }: GraphRead, input: Record<string, unknown>) => {
-      json: {
-        concepts: Concept[];
-      };
-    };
-  };
+  code_graph_map: ToolEntry<"planning">;
+  code_graph_find: ToolEntry<"planning">;
+  code_graph_symbol: ToolEntry<"coding">;
+  code_graph_scope: ToolEntry<"planning">;
+  code_graph_stats: ToolEntry<"planning">;
+  code_graph_unresolved: ToolEntry<"debugging-review">;
+  code_graph_duplicates: ToolEntry<"coding">;
+  code_graph_dead: ToolEntry<"debugging-review">;
+  code_graph_impact: ToolEntry<"planning">;
+  code_graph_tests_for: ToolEntry<"planning">;
+  code_graph_path: ToolEntry<"debugging-review">;
+  code_graph_area_list: ToolEntry<"planning">;
+  code_graph_edges: ToolEntry<"coding">;
+  code_graph_concept_list: ToolEntry<"planning">;
 };
 export type ToolName = keyof typeof TOOLS;
 

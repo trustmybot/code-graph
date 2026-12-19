@@ -2,7 +2,7 @@
 // the switch"): the MCP server of rust/cli, the one the standalone binary serves, under the TypeScript
 // names and types src/mcp/index.ts gives. The session, server and tools are Rust's: the server is a
 // connection of one transport to the Rust session rather than the SDK's Server, and each tool of TOOLS
-// holds its group, description and input schema, answered by the session rather than an `answer` of its own.
+// holds its title, group, description and input schema, answered by the session rather than an `answer` of its own.
 import { createServerNative, GraphSessionNative, serveToolsNative, toolsNative } from "./index.ts";
 
 type Server = typeof import("../types.ts");
@@ -11,4 +11,4 @@ export const GraphSession = GraphSessionNative as unknown as Server["GraphSessio
 export type GraphSession = import("../types.ts").GraphSession;
 export const createServer = createServerNative as unknown as Server["createServer"];
 export const serveTools: Server["serveTools"] = (repo, transport) => serveToolsNative(repo, transport);
-export const TOOLS = toolsNative() as unknown as typeof import("../types.ts").TOOLS;
+export const TOOLS: typeof import("../types.ts").TOOLS = toolsNative();

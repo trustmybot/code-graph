@@ -232,8 +232,8 @@ describe("the MCP tool's schema", () => {
     expect(schema.additionalProperties).toBe(false);
     expect(Object.keys(schema.properties)).toEqual(["by", "reason", "name", "area", "skip_areas", "limit", "offset"]);
     // Read into copies: bun's toMatchObject with an asymmetric matcher writes the matcher into the object it checks.
-    expect([...((schema.properties.by as { enum: readonly string[] }).enum)]).toEqual(["reason", "name"]);
-    const reasons = [...(schema.properties.reason as { enum: readonly string[] }).enum];
+    expect([...((schema.properties.by as { enum: string[] }).enum)]).toEqual(["reason", "name"]);
+    const reasons = [...(schema.properties.reason as { enum: string[] }).enum];
     expect(reasons).toContain("indirect");
     expect(reasons).toContain("not-stated");
   });

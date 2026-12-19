@@ -810,7 +810,7 @@ type NativeGraphSession = NativeHandle<"graph session">;
 
 const mcpAddon = (): McpAddon => loadAddon() as unknown as McpAddon;
 
-type Tool = import("@modelcontextprotocol/sdk/types.js").Tool;
+type Tool = import("../types.ts").Tool;
 type CallToolResult = import("@modelcontextprotocol/sdk/types.js").CallToolResult;
 type Transport = import("@modelcontextprotocol/sdk/shared/transport.js").Transport;
 type JSONRPCMessage = Parameters<Transport["send"]>[0];
@@ -849,10 +849,10 @@ export class GraphSessionNative {
   }
 }
 
-/** `TOOLS` of src/mcp/tools.ts as Rust holds them: each tool by name with its group, description and input schema. */
-export type NativeTools = Record<string, { group: import("../types.ts").ToolGroup; description: string; inputSchema: import("../types.ts").ReadTool["inputSchema"] }>;
+/** `TOOLS` of src/mcp/tools.ts as Rust holds them: each tool by name with its title, group, description and input schema. */
+export type NativeTools = typeof import("../types.ts").TOOLS;
 
-/** `TOOLS` of src/mcp/tools.ts, from Rust: the same tools, names, groups, descriptions and input schemas, in the same order. */
+/** `TOOLS` of src/mcp/tools.ts, from Rust: the same tools, names, titles, groups, descriptions and input schemas, in the same order. */
 export function toolsNative(): NativeTools {
   return JSON.parse(mcpAddon().toolsJson());
 }
