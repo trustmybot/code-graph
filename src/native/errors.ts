@@ -43,6 +43,19 @@ export class OlderExtractorError extends Error {
   }
 }
 
+/**
+ * The native addon could not be loaded: the file ADDON_ENV names is not there or did not load, the
+ * platform package is not installed, or the platform has no build. A host tells it apart by the class
+ * or by `code`, never by the message, which says what to do.
+ */
+export class AddonMissingError extends Error {
+  readonly code = "CODE_GRAPH_ADDON_MISSING";
+  constructor(message: string) {
+    super(message);
+    this.name = "AddonMissingError";
+  }
+}
+
 const list = (text: string): string[] => (text === "" ? [] : text.split(", "));
 
 /** Each refusal's words, and the class made from them. */

@@ -2,8 +2,9 @@
 // build:native`. Each export is the Rust twin of a TypeScript lookup; the package's exports
 // (src/native/package.ts) call them under the TypeScript names. The lookups live in the plain crate
 // rust/read; the addon keeps each graph.db open across calls and opens it again once the indexer has
-// replaced or rewritten the file. The addon is loaded from a local build first (development), then
-// from this platform's package (npm/<target>), the way @swc/core ships its binaries. Each platform
+// replaced or rewritten the file. The addon is loaded from the file CODE_GRAPH_ADDON names first (a host
+// compiled into one binary, which resolves no package names on disk), then from a local build
+// (development), then from this platform's package (npm/<target>), the way @swc/core ships its binaries. Each platform
 // package is required by its name written out, as napi-rs's generated loader does, so a bundler
 // follows it: `bun build --compile` embeds the addon of the target it compiles for.
 import { existsSync } from "node:fs";
@@ -18,7 +19,8 @@ import type { Hit, lookupSymbol, MapResult, NearName, ScopeResult } from "../typ
 import type { statsLines, statsOf } from "../types.ts";
 import type { Area, Concept } from "../types.ts";
 import type * as format from "../types.ts";
-import { TOOL_ANSWER_CAP } from "./constants.ts";
+import { ADDON_ENV, TOOL_ANSWER_CAP } from "./constants.ts";
+import { AddonMissingError } from "./errors.ts";
 import type { notReadLines, notReadSummary } from "../types.ts";
 import { platformPackage, platformTarget, type PlatformTarget } from "./platform.ts";
 
@@ -167,22 +169,58 @@ function loadAddon(): NativeAddon {
 
 function loadAddonOnce(): NativeAddon {
   if (addon) return addon;
-  const { local } = addonCandidates();
-  const built = local.find((file) => existsSync(file));
-  if (built !== undefined) {
-    addon = createRequire(import.meta.url)(built) as NativeAddon;
-    return addon;
+  addon = findAddon() as NativeAddon;
+  return addon;
+}
+
+/** What the addon's loader reads, each the running process's own when absent; tests give their own. */
+export type AddonPlaces = {
+  env?: Record<string, string | undefined>;
+  /** The folder a local build is looked for beside (see addonCandidates). */
+  here?: string;
+  platform?: string;
+  arch?: string;
+  /** This machine's target, or null when the package ships no build for it. */
+  target?: PlatformTarget | null;
+  requireFile?: (file: string) => unknown;
+  requirePackage?: (target: PlatformTarget["target"]) => unknown;
+};
+
+const ADDON_ADVICE = `set ${ADDON_ENV} to the addon file (code-graph.<target>.node) in the code graph's install folder, reinstall @trustmybot/code-graph with its optional dependencies, or run \`bun run build:native\` in a checkout`;
+
+/**
+ * The addon, from the first of: the file ADDON_ENV names, a local build (addonCandidates), this
+ * platform's package. A file ADDON_ENV names that is not there or does not load throws at once,
+ * never falling back to another addon; every way of finding none throws AddonMissingError.
+ */
+export function findAddon(places: AddonPlaces = {}): unknown {
+  const requireFile = places.requireFile ?? createRequire(import.meta.url);
+  const named = (places.env ?? process.env)[ADDON_ENV];
+  if (named !== undefined && named !== "") {
+    const file = path.resolve(named);
+    if (!existsSync(file)) {
+      throw new AddonMissingError(`the code graph's native addon is not there: ${ADDON_ENV} names ${file}, which is no file; set ${ADDON_ENV} to the addon file (code-graph.<target>.node) in the code graph's install folder, or unset it`);
+    }
+    try {
+      return requireFile(file);
+    } catch (error) {
+      throw new AddonMissingError(`the code graph's native addon did not load: ${ADDON_ENV} names ${file}, which failed (${(error as Error).message}); set ${ADDON_ENV} to the addon built for ${process.platform}-${process.arch}, or unset it`);
+    }
   }
-  const target = platformTarget();
+  const platform = places.platform ?? process.platform;
+  const arch = places.arch ?? process.arch;
+  const { local } = addonCandidates(places.here ?? HERE, platform, arch);
+  const built = local.find((file) => existsSync(file));
+  if (built !== undefined) return requireFile(built);
+  const target = places.target === undefined ? platformTarget(platform, arch) : places.target;
   if (target === null) {
-    throw new Error(`the code graph has no native build for ${process.platform}-${process.arch}; build it from source with \`bun run build:native\``);
+    throw new AddonMissingError(`the code graph has no native build for ${platform}-${arch}; build it from source with \`bun run build:native\`, and set ${ADDON_ENV} to the addon it builds when the host is compiled into one binary`);
   }
   try {
-    addon = requirePlatformPackage(target.target) as NativeAddon;
+    return (places.requirePackage ?? requirePlatformPackage)(target.target);
   } catch (error) {
-    throw new Error(`the code graph's native addon for ${process.platform}-${process.arch} is not installed: @trustmybot/code-graph-${target.target} did not load (${(error as Error).message}); reinstall @trustmybot/code-graph with its optional dependencies, or run \`bun run build:native\` in a checkout`);
+    throw new AddonMissingError(`the code graph's native addon for ${platform}-${arch} is not installed: @trustmybot/code-graph-${target.target} did not load (${(error as Error).message}); ${ADDON_ADVICE}`);
   }
-  return addon;
 }
 
 /**
