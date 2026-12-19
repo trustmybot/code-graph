@@ -622,6 +622,70 @@ fn sql_bound_names(root: Node<'_>, src: &Source16) -> HashSet<String> {
     bound
 }
 
+/// The start of each value `pytest.mark.parametrize` gives a parameter whose name says SQL
+/// (`names_sql`), and of every node inside it: `parametrize("sql", ["select …"])`, or by position
+/// in each tuple of values when it names several parameters, as in `parametrize("sql,expected", …)`.
+fn sql_parametrized(root: Node<'_>, src: &Source16) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    for call in descendants_of_type(root, &["call"]) {
+        if called_name(call, src).as_deref() != Some("parametrize") {
+            continue;
+        }
+        let Some(arguments) = call.child_by_field_name("arguments") else {
+            continue;
+        };
+        let positional: Vec<Node<'_>> = named(arguments)
+            .into_iter()
+            .filter(|a| a.kind() != "comment" && a.kind() != "keyword_argument")
+            .collect();
+        let (Some(names), Some(values)) = (positional.first(), positional.get(1)) else {
+            continue;
+        };
+        let names: Vec<String> = match names.kind() {
+            "string" => plain_string(*names, src)
+                .map(|n| n.split(',').map(|n| n.trim().to_string()).collect())
+                .unwrap_or_default(),
+            "list" | "tuple" => named(*names)
+                .into_iter()
+                .filter_map(|n| plain_string(n, src))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let says_sql: Vec<usize> = (0..names.len()).filter(|&i| names_sql(&names[i])).collect();
+        if says_sql.is_empty() || !matches!(values.kind(), "list" | "tuple") {
+            continue;
+        }
+        for row in named(*values).into_iter().filter(|r| r.kind() != "comment") {
+            let given: Vec<Node<'_>> = if names.len() == 1 {
+                vec![row]
+            } else if matches!(row.kind(), "tuple" | "list") {
+                let items: Vec<Node<'_>> = named(row)
+                    .into_iter()
+                    .filter(|i| i.kind() != "comment")
+                    .collect();
+                says_sql
+                    .iter()
+                    .filter_map(|&i| items.get(i).copied())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for value in given {
+                out.insert(value.start_byte());
+                out.extend(
+                    descendants_of_type(
+                        value,
+                        &["string", "concatenated_string", "binary_operator"],
+                    )
+                    .into_iter()
+                    .map(|d| d.start_byte()),
+                );
+            }
+        }
+    }
+    out
+}
+
 /// The expression a string of code is the value of: the string itself, or the parentheses, `%`
 /// template, `.format` call or branch of a conditional expression around it.
 fn string_expression<'t>(node: Node<'t>, src: &Source16) -> Node<'t> {
@@ -657,8 +721,10 @@ fn string_expression<'t>(node: Node<'t>, src: &Source16) -> Node<'t> {
 
 /// Whether a string of code goes to a database call (`sqlCallSite`): an argument that hands one
 /// its SQL, or the value assigned to a plain name of `bound`, itself or as an element of a list or
-/// tuple. A string given to a name that says SQL (`names_sql`) goes there too: a keyword argument, a
-/// dict key written as a plain string, an assignment's target, or any argument of a call so named.
+/// tuple, or as a piece `str.join` joins. A string given to a name that says SQL (`names_sql`) goes
+/// there too: a keyword argument, a dict key written as a plain string, an assignment's target, any
+/// argument of a call so named, the return value of a function so named, or the other side of a
+/// comparison with one.
 fn goes_to_sql_call(node: Node<'_>, src: &Source16, bound: &HashSet<String>) -> bool {
     let mut value = string_expression(node, src);
     // An element of a list or tuple goes where the list goes.
@@ -667,6 +733,15 @@ fn goes_to_sql_call(node: Node<'_>, src: &Source16, bound: &HashSet<String>) -> 
         .filter(|p| matches!(p.kind(), "list" | "tuple"))
     {
         value = list;
+    }
+    // A piece `"\n".join(…)` joins goes where the joined text goes.
+    if let Some(join) = value
+        .parent()
+        .filter(|p| p.kind() == "argument_list")
+        .and_then(|a| a.parent())
+        .filter(|c| c.kind() == "call" && called_name(*c, src).as_deref() == Some("join"))
+    {
+        value = string_expression(join, src);
     }
     let Some(parent) = value.parent() else {
         return false;
@@ -685,6 +760,27 @@ fn goes_to_sql_call(node: Node<'_>, src: &Source16, bound: &HashSet<String>) -> 
                     .child_by_field_name("key")
                     .and_then(|k| plain_string(k, src))
                     .is_some_and(|k| names_sql(&k));
+        }
+        // Returned by a function whose name says SQL, as in `def delete_sql(): return "delete …"`.
+        "return_statement" => {
+            let mut at = parent.parent();
+            while let Some(n) = at {
+                if n.kind() == "function_definition" {
+                    return field_text(n, "name", src).is_some_and(|n| names_sql(&n));
+                }
+                if n.kind() == "class_definition" || n.kind() == "lambda" {
+                    return false;
+                }
+                at = n.parent();
+            }
+            return false;
+        }
+        // Compared with a name that says SQL, as in `assert query.sql == "select …"`.
+        "comparison_operator" => {
+            return named(parent)
+                .into_iter()
+                .filter(|o| *o != value)
+                .any(|o| target_name(o, src).is_some_and(|n| names_sql(&n)));
         }
         "assignment" | "augmented_assignment" => {
             let Some(target) = parent.child_by_field_name("left") else {
@@ -754,6 +850,8 @@ struct Py<'t> {
     sql_bound: HashSet<String>,
     /// The lines a `language=SQL` comment marks.
     sql_marked: HashSet<u32>,
+    /// The start of each value `pytest.mark.parametrize` gives a parameter that says SQL.
+    sql_parametrized: HashSet<usize>,
 }
 
 impl<'t> Py<'t> {
@@ -1598,6 +1696,7 @@ impl<'t> Py<'t> {
         {
             let (first, last) = (start_line(node), tree16::end_line(node));
             let called = self.sql_marked.contains(&first)
+                || self.sql_parametrized.contains(&node.start_byte())
                 || goes_to_sql_call(node, self.src, &self.sql_bound);
             sql_in_code(&text, next.scope, first, last, called, &mut self.out);
         }
@@ -1828,6 +1927,7 @@ pub fn extract_python(rel_path: &str, src: &str) -> Result<Extraction, String> {
         class_names: RefCell::default(),
         sql_bound: sql_bound_names(root, &source),
         sql_marked: sql_marked_lines(src),
+        sql_parametrized: sql_parametrized(root, &source),
     };
     py.imports();
     py.exports();

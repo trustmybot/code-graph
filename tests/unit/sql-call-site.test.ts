@@ -153,6 +153,26 @@ const FILES: Record<string, string> = {
     "}",
     "",
   ].join("\n"),
+  // Python: a parameter pytest gives a name that says SQL, a function so named that returns the
+  // string (joined or not), and a comparison with a name so named.
+  "tests/test_named.py": [
+    "import pytest",
+    "",
+    '@pytest.mark.parametrize("good_sql", ["Select a from py_param_one"])',
+    "def test_one(good_sql):",
+    "    check(good_sql)",
+    "",
+    '@pytest.mark.parametrize("label,sql", [("x", ["Drop table py_param_row"]), ("y", "Drop table py_param_other")])',
+    "def test_rows(label, sql):",
+    "    check(sql)",
+    "",
+    "def delete_sql(table):",
+    '    return "\\n".join((f"Delete from py_returned", "where id = :id"))',
+    "",
+    "def test_compare(query):",
+    '    assert query.sql == "Select id from py_compared"',
+    "",
+  ].join("\n"),
   // The same name, never passed to a database call, is no SQL.
   "src/unbound.py": ["def run(db):", '    label = "Select name from py_unbound"', "    show(label)", ""].join("\n"),
   // A `language=SQL` comment, on the line before or on the string's own line.
@@ -338,6 +358,16 @@ describe("a string bound to a name passed to a database call, or marked language
     expect(linksOf("src/named.ts")).toEqual([
       "src/named.ts:body reads_data ts_named_key",
       "src/named.ts:peopleSql reads_data ts_named_constant",
+    ]);
+  });
+
+  test("Python: a pytest parameter, the return value of a function and the other side of a comparison, named for SQL", () => {
+    expect(linksOf("tests/test_named.py")).toEqual([
+      "tests/test_named.py:delete_sql writes_data py_returned",
+      "tests/test_named.py:test_compare reads_data py_compared",
+      "tests/test_named.py:tests/test_named.py reads_data py_param_one",
+      "tests/test_named.py:tests/test_named.py writes_data py_param_other",
+      "tests/test_named.py:tests/test_named.py writes_data py_param_row",
     ]);
   });
 });
