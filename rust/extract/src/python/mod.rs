@@ -343,6 +343,8 @@ fn first_parameter(function: Node<'_>, src: &Source16) -> Option<String> {
     param_name(first, src)
 }
 
+/// Whether `function` is decorated `@staticmethod` or `@builtins.staticmethod`; a name rebound to
+/// `staticmethod` or imported under another name is not followed.
 fn is_static_method(function: Node<'_>, src: &Source16) -> bool {
     function
         .parent()
@@ -353,7 +355,12 @@ fn is_static_method(function: Node<'_>, src: &Source16) -> bool {
                     && named(d)
                         .into_iter()
                         .find(|c| c.kind() != "comment")
-                        .is_some_and(|c| src.text(c) == "staticmethod")
+                        .is_some_and(|c| {
+                            matches!(
+                                src.text(c).as_str(),
+                                "staticmethod" | "builtins.staticmethod"
+                            )
+                        })
             })
         })
 }

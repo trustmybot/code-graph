@@ -95,6 +95,28 @@ const PY = [
   "",
 ].join("\n");
 
+// Both spellings of a static method, and a class-body lambda whose name a method also assigns
+// (trustmybot/code-graph#18).
+const STATIC = [
+  "import builtins", // 1
+  "", // 2
+  "class Shop:", // 3
+  "    handler = lambda self: None", // 4: a callable, no field
+  "", // 5
+  "    def reset(self):", // 6
+  "        self.handler = 1", // 7: the lambda's name, no field
+  "        self.kept = 1", // 8: the one field
+  "", // 9
+  "    @staticmethod", // 10
+  "    def plain(x):", // 11
+  "        x.plain_attr = 1", // 12: a static method's first parameter is no object
+  "", // 13
+  "    @builtins.staticmethod", // 14
+  "    def qualified(x):", // 15
+  "        x.qualified_attr = 1", // 16: the same, by its qualified name
+  "",
+].join("\n");
+
 /** Each Cart field the fixture holds, with the lines its node spans. */
 const CART_FIELDS: Record<string, [number, number]> = {
   tax_rate: [7, 7],
@@ -163,6 +185,25 @@ describe("every Python class field is a node", () => {
     expect(fieldsOf(symbols).every((s) => s.qualified_name.startsWith("Cart."))).toBe(true);
   });
 
+  test("a method decorated @builtins.staticmethod gives no field and no class-bound write, as one decorated @staticmethod", () => {
+    const { symbols, edges } = extract("shop/shop.py", STATIC);
+    expect(fieldsOf(symbols).map((s) => s.qualified_name)).toEqual(["Shop.kept"]);
+    const writesOf = (method: string) => {
+      const src = symbols.findIndex((s) => s.qualified_name === method);
+      expect(src).toBeGreaterThanOrEqual(0);
+      return edges.filter((e) => e.src === src && e.kind === "writes_field").map((e) => ({ hint: e.hint, bound: e.bound }));
+    };
+    // Each write is on a plain value, never bound to the class as `self` is, so no field edge resolves to Shop.
+    expect(writesOf("Shop.qualified")).toEqual([{ hint: "x", bound: "value" }]);
+    expect(writesOf("Shop.qualified")).toEqual(writesOf("Shop.plain"));
+  });
+
+  test("a class-body name bound to a lambda gets no field node, nor does a method's write of that name", () => {
+    const { symbols } = extract("shop/shop.py", STATIC);
+    expect(symbols.some((s) => s.kind === "field" && s.qualified_name === "Shop.handler")).toBe(false);
+    expect(symbols.filter((s) => s.qualified_name === "function at line 4").map((s) => s.kind)).toEqual(["function"]);
+  });
+
   test("fields change no function and no call: each call keeps its owner and no field owns an edge", () => {
     const withFields = extract("shop/cart.py", PY);
     const fieldRows = new Set(withFields.symbols.flatMap((s, i) => (s.kind === "field" ? [i] : [])));
@@ -206,6 +247,12 @@ describe("the field coverage test against Python's own parser", () => {
     const { misses: m, total } = misses(new Map([["shop/cart.py", PY]]));
     expect(m).toEqual([]);
     expect(total).toBe(Object.keys(CART_FIELDS).length);
+  });
+
+  test("the static-method and lambda fixture's fields match the reference one to one", () => {
+    const { misses: m, total } = misses(new Map([["shop/shop.py", STATIC]]));
+    expect(m).toEqual([]);
+    expect(total).toBe(1);
   });
 
   // tmb's own repo at the commit the code graph was copied from, fetched as the pinned repos are; the
