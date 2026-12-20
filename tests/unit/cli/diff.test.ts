@@ -87,10 +87,10 @@ afterEach(() => {
 
 type Run = { code: number; out: string; err: string };
 
-async function cg(args: string[], env?: Record<string, string>): Promise<Run> {
+async function cg(args: string[]): Promise<Run> {
   const out: string[] = [];
   const err: string[] = [];
-  const code = await runCli(args, { out: (t) => out.push(t), err: (t) => err.push(t), cwd: repo, env });
+  const code = await runCli(args, { out: (t) => out.push(t), err: (t) => err.push(t), cwd: repo });
   return { code, out: out.join("\n"), err: err.join("\n") };
 }
 
@@ -196,18 +196,6 @@ describe("code-graph diff", () => {
     expect(latest.base.layer).toBe("base");
     expect(layers().map((l) => l.layer)).toEqual(["base", `diff:${third}`]);
     expect(layers().find((l) => l.layer === "base")).toEqual(baseLayer);
-  });
-
-  test("a layer another run dropped before the read fails the diff, naming the layer, never answering", async () => {
-    expect((await cg(["index", "--ref", "HEAD~1", "--strategy", "name-based"])).code).toBe(0);
-    // The test hook drops every diff layer between the build and the read, as a second run's start does.
-    const raced = await cg(["diff", "HEAD~1", "HEAD", "--strategy", "name-based", "--json"], { CODE_GRAPH_TEST_DROP_DIFF_LAYERS_BEFORE_READ: "1" });
-    expect(raced.code).toBe(1);
-    expect(raced.out).toBe("");
-    expect(raced.err).toBe(`code-graph diff: the graph has no layer diff:${candidate}: another code-graph diff run may have replaced it; run the diff again`);
-    // Run again without the race, the same diff answers.
-    const again = await diffJson("HEAD~1", "HEAD");
-    expect(named(again.added.items)).toEqual(["shop.py#fresh"]);
   });
 
   test("a ref that names no commit fails with a message naming it; a missing commit is a usage error", async () => {

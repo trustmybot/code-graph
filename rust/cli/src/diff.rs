@@ -11,7 +11,7 @@ use code_graph_build::database::{diff_layer, drop_diff_layers, layer_row, open_g
 use code_graph_build::git_source::{read_blobs, resolve_commit};
 use code_graph_build::layer::{BuildOptions, build_layer};
 use code_graph_read::diff::{Caller, Changed, Cut, DiffSymbol, EdgeTarget, MayCaller, Removed};
-use code_graph_read::{EXTRACTOR_VERSION, Graph, graph_diff, js_json};
+use code_graph_read::{EXTRACTOR_VERSION, Graph, GraphDiff, graph_diff, js_json};
 use code_graph_tools::machine_places;
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
@@ -52,6 +52,43 @@ fn layer_for(db: &Connection, commit: &str, strategy: &str) -> Result<String, Fa
     })
 }
 
+/// Drops the diff layers of earlier runs, keeping `base`'s and `candidate`'s, and builds each side
+/// whose layer is not the base layer.
+fn build_sides(
+    db: &mut Connection,
+    repo: &str,
+    base: &Side,
+    candidate: &Side,
+    strategy: &str,
+) -> Result<(), Fail> {
+    drop_diff_layers(db, &[&base.layer, &candidate.layer])
+        .map_err(|e| Fail::Failure(e.to_string()))?;
+    let env: HashMap<String, String> = std::env::vars().collect();
+    let options = BuildOptions {
+        force: false,
+        program: Some(PROGRAM.to_string()),
+        strategy: Some(strategy.to_string()),
+        places: Some(machine_places(&env, PROGRAM)),
+        typescript_script: typescript_script(&env),
+    };
+    for side in [base, candidate] {
+        if side.layer != BASE_LAYER {
+            build_layer(db, repo, &side.commit, &side.layer, &options).map_err(Fail::Failure)?;
+        }
+    }
+    Ok(())
+}
+
+/// The answer of the graph in `file` for the layers `base` and `candidate`, reading changed blobs
+/// from `repo`; a layer another run dropped since the build fails, naming it.
+fn read_diff(file: &str, repo: &str, base: &str, candidate: &str) -> Result<GraphDiff, Fail> {
+    let graph = Graph::open(file).map_err(Fail::from)?;
+    Ok(graph_diff(&graph, base, candidate, &mut |blobs| {
+        let blobs: Vec<&str> = blobs.iter().map(String::as_str).collect();
+        read_blobs(repo, &blobs)
+    })?)
+}
+
 /// `diffCommand(args)`.
 pub fn diff(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     let values = args::parse(args, &[text("strategy")]).map_err(Fail::Usage)?;
@@ -89,32 +126,9 @@ pub fn diff(args: &[String], cwd: &Path) -> Result<Out, Fail> {
         layer: layer_for(&db, &candidate_commit, &strategy)?,
         commit: candidate_commit,
     };
-    drop_diff_layers(&db, &[&base.layer, &candidate.layer])
-        .map_err(|e| Fail::Failure(e.to_string()))?;
-    let env: HashMap<String, String> = std::env::vars().collect();
-    let options = BuildOptions {
-        force: false,
-        program: Some(PROGRAM.to_string()),
-        strategy: Some(strategy.clone()),
-        places: Some(machine_places(&env, PROGRAM)),
-        typescript_script: typescript_script(&env),
-    };
-    for side in [&base, &candidate] {
-        if side.layer != BASE_LAYER {
-            build_layer(&mut db, &repo, &side.commit, &side.layer, &options)
-                .map_err(Fail::Failure)?;
-        }
-    }
-    // A test hook: drops the diff layers between the build and the read, as another run's start does.
-    if std::env::var_os("CODE_GRAPH_TEST_DROP_DIFF_LAYERS_BEFORE_READ").is_some() {
-        drop_diff_layers(&db, &[]).map_err(|e| Fail::Failure(e.to_string()))?;
-    }
+    build_sides(&mut db, &repo, &base, &candidate, &strategy)?;
     drop(db);
-    let graph = Graph::open(&file).map_err(Fail::from)?;
-    let answer = graph_diff(&graph, &base.layer, &candidate.layer, &mut |blobs| {
-        let blobs: Vec<&str> = blobs.iter().map(String::as_str).collect();
-        read_blobs(&repo, &blobs)
-    })?;
+    let answer = read_diff(&file, &repo, &base.layer, &candidate.layer)?;
     if values.flag("json") {
         let mut object = Map::new();
         object.insert("repo".into(), Value::String(repo.clone()));
@@ -246,4 +260,79 @@ fn changed_lines(out: &mut Vec<String>, changed: &Changed) {
     rows(out, "tests", &changed.tests, String::clone);
     rows(out, "gained", &changed.gained, edge_text);
     rows(out, "lost", &changed.lost, edge_text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Side, build_sides, layer_for, read_diff};
+    use crate::build_setup::NAME_BASED;
+    use crate::commands::Fail;
+    use crate::repo::{self, PROGRAM};
+    use code_graph_build::database::{drop_diff_layers, open_graph_db};
+    use code_graph_build::git_source::resolve_commit;
+    use std::path::Path;
+    use std::process::Command;
+
+    fn git(repo: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .current_dir(repo)
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    fn commit_file(repo: &Path, text: &str, message: &str) {
+        std::fs::write(repo.join("shop.py"), text).unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", message]);
+    }
+
+    #[test]
+    fn a_layer_another_run_dropped_before_the_read_fails_naming_it() {
+        let dir = std::env::temp_dir().join(format!("cg-diff-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        commit_file(&dir, "def kept():\n    return 1\n", "first");
+        commit_file(
+            &dir,
+            "def kept():\n    return 1\n\ndef fresh():\n    return kept()\n",
+            "second",
+        );
+        let repo = std::fs::canonicalize(&dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let file = repo::graph_file(&repo);
+        let mut db = open_graph_db(Path::new(&file), PROGRAM).unwrap();
+        let side = |reference: &str, db: &rusqlite::Connection| {
+            let commit = resolve_commit(&repo, reference).unwrap();
+            Side {
+                reference: reference.to_string(),
+                layer: layer_for(db, &commit, NAME_BASED).ok().unwrap(),
+                commit,
+            }
+        };
+        let base = side("HEAD~1", &db);
+        let candidate = side("HEAD", &db);
+        assert!(build_sides(&mut db, &repo, &base, &candidate, NAME_BASED).is_ok());
+        // Another run's start drops every diff layer between this run's build and its read.
+        drop_diff_layers(&db, &[]).unwrap();
+        drop(db);
+        let raced = read_diff(&file, &repo, &base.layer, &candidate.layer);
+        let Err(Fail::Failure(message)) = raced else {
+            panic!("expected the read to fail with exit status 1's failure");
+        };
+        assert_eq!(
+            message,
+            format!(
+                "the graph has no layer {}: another code-graph diff run may have replaced it; run the diff again",
+                base.layer
+            )
+        );
+        assert_eq!(base.layer, format!("diff:{}", base.commit));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
