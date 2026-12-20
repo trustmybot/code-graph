@@ -19,7 +19,10 @@ use crate::contract::{
 use crate::js::{DOC_MAX, clip, is_space, one_line};
 use crate::kit::{member_hint, slash_file_row};
 use crate::settings::keys::setting_name;
-use crate::sql::{SQL_HOLE, StringPiece, sql_in_filled_code, starts_like_statement};
+use crate::sql::{
+    SQL_ARGUMENT_NAMES, SQL_HOLE, StringPiece, language_marked_lines, names_sql,
+    sql_in_filled_code, starts_like_statement,
+};
 use crate::tree16::{
     self, COMMENT_TYPES, Source16, children, descendants_of_type, doc_of, end, end_point,
     normalized_hash, signature_of, start, start_point,
@@ -118,6 +121,216 @@ fn is_plus(node: Option<Node<'_>>) -> bool {
     node.is_some_and(|n| {
         n.kind() == "binary_expression" && field(n, "operator").is_some_and(|o| o.kind() == "+")
     })
+}
+
+/// The names a TypeScript or JavaScript database entry point is called by, whatever its receiver
+/// (`TS_SQL_CALLS`): node-postgres, mysql, SQLite drivers, Knex, Prisma's raw queries and
+/// postgres.js. A string handed to one as its first argument, or as the value of a key of
+/// SQL_ARGUMENT_NAMES in an object that is its first argument, is SQL in any letter case.
+const TS_SQL_CALLS: [&str; 14] = [
+    "query",
+    "execute",
+    "exec",
+    "raw",
+    "prepare",
+    "run",
+    "all",
+    "get",
+    "each",
+    "$queryRaw",
+    "$executeRaw",
+    "$queryRawUnsafe",
+    "$executeRawUnsafe",
+    "unsafe",
+];
+
+/// The tags whose template is SQL (`SQL_TAGS`), alone or as the last part of a member
+/// expression: `sql` and `SQL`, as `Prisma.sql`, and Prisma's raw queries, as
+/// ``prisma.$queryRaw`SELECT 1` ``. Other names of TS_SQL_CALLS, as `query`, are not tags.
+const SQL_TAGS: [&str; 6] = [
+    "sql",
+    "SQL",
+    "$queryRaw",
+    "$executeRaw",
+    "$queryRawUnsafe",
+    "$executeRawUnsafe",
+];
+
+/// The name a call calls: a plain name, or a member's property.
+fn called_name(call: Node<'_>, src: &Source16) -> Option<String> {
+    let function = field(call, "function")?;
+    match function.kind() {
+        "identifier" => Some(text(src, function)),
+        "member_expression" => field(function, "property").map(|p| text(src, p)),
+        _ => None,
+    }
+}
+
+/// The arguments of a database call that hand it its SQL: its first argument, and in an object
+/// that is its first argument, each value of a key of SQL_ARGUMENT_NAMES. A tagged template is
+/// its own SQL only when its tag is one of SQL_TAGS, so query`Delete from cart` is not.
+fn sql_arguments<'t>(call: Node<'t>, src: &Source16) -> Vec<Node<'t>> {
+    if call.kind() != "call_expression" {
+        return Vec::new();
+    }
+    let Some(name) = called_name(call, src) else {
+        return Vec::new();
+    };
+    let Some(arguments) = field(call, "arguments") else {
+        return Vec::new();
+    };
+    if arguments.kind() == "template_string" {
+        return if SQL_TAGS.contains(&name.as_str()) {
+            vec![arguments]
+        } else {
+            Vec::new()
+        };
+    }
+    if !TS_SQL_CALLS.contains(&name.as_str()) {
+        return Vec::new();
+    }
+    let Some(first) = named(arguments).into_iter().find(|a| a.kind() != "comment") else {
+        return Vec::new();
+    };
+    if first.kind() != "object" {
+        return vec![first];
+    }
+    named(first)
+        .into_iter()
+        .filter(|pair| pair.kind() == "pair")
+        .filter(|pair| {
+            field(*pair, "key").is_some_and(|k| {
+                let key = text(src, k);
+                SQL_ARGUMENT_NAMES.contains(&key.trim_matches(['"', '\'', '`']))
+            })
+        })
+        .filter_map(|pair| field(pair, "value"))
+        .collect()
+}
+
+/// The names of the file handed bare to a database call as its SQL (`sqlBoundNames`), directly or
+/// as the variable of a `for … of` loop over the name, as `MIGRATIONS` in
+/// `for (const statement of MIGRATIONS) db.run(statement)`.
+fn sql_bound_names(root: Node<'_>, src: &Source16) -> HashSet<String> {
+    let mut bound: HashSet<String> = descendants_of_type(root, &["call_expression"])
+        .into_iter()
+        .flat_map(|call| sql_arguments(call, src))
+        .filter(|a| a.kind() == "identifier")
+        .map(|a| text(src, a))
+        .collect();
+    let looped: Vec<String> = descendants_of_type(root, &["for_in_statement"])
+        .into_iter()
+        .filter(|f| loops_bound_name(*f, src, &bound))
+        .filter_map(|f| field(f, "right"))
+        .filter(|over| over.kind() == "identifier")
+        .map(|over| text(src, over))
+        .collect();
+    bound.extend(looped);
+    bound
+}
+
+/// Whether a `for … of` loop's variable is a plain name of `bound`.
+fn loops_bound_name(for_loop: Node<'_>, src: &Source16, bound: &HashSet<String>) -> bool {
+    field(for_loop, "operator").is_some_and(|o| o.kind() == "of")
+        && field(for_loop, "left")
+            .is_some_and(|v| v.kind() == "identifier" && bound.contains(&text(src, v)))
+}
+
+/// The expression a string of code is the value of: the string itself, or the parentheses or type
+/// assertion around it, or the `+` it is part of.
+fn string_expression(node: Node<'_>) -> Node<'_> {
+    let mut at = node;
+    while let Some(parent) = at.parent().filter(|p| {
+        matches!(
+            p.kind(),
+            "parenthesized_expression" | "as_expression" | "satisfies_expression"
+        ) || is_plus(Some(*p))
+    }) {
+        at = parent;
+    }
+    at
+}
+
+/// The name a target or key gives a value: a plain name, a property's own name, a subscript's key
+/// written as a string, or an object's key, without its quotes.
+fn given_name(target: Node<'_>, src: &Source16) -> Option<String> {
+    let own = match target.kind() {
+        "member_expression" => field(target, "property")?,
+        "subscript_expression" => field(target, "index").filter(|i| i.kind() == "string")?,
+        _ => target,
+    };
+    Some(text(src, own).trim_matches(['"', '\'', '`']).to_string())
+}
+
+/// Whether a string of code is SQL by where it goes (`sqlCallSite`), rules 1, 2 and 4 of "SQL in
+/// strings" in src/languages/sql/README.md: an argument that hands a database call its SQL, or a
+/// template tagged as SQL; the value given to a plain name of `bound`, itself or as an element of
+/// an array, or an element of an array a `for … of` loop over a name of `bound` runs over; or the
+/// value given to a name that says SQL (`names_sql`): a variable, property or subscript key it is
+/// assigned to, an object's key, or the first argument of a call so named.
+fn goes_to_sql_call(node: Node<'_>, src: &Source16, bound: &HashSet<String>) -> bool {
+    let value = string_expression(node);
+    let Some(parent) = value.parent() else {
+        return false;
+    };
+    if parent.kind() == "array" {
+        return element_bound_to_sql(parent, src, bound);
+    }
+    let (name, given) = match parent.kind() {
+        "variable_declarator" => (field(parent, "name"), field(parent, "value")),
+        "assignment_expression" => (field(parent, "left"), field(parent, "right")),
+        "pair" => (field(parent, "key"), field(parent, "value")),
+        _ => (None, None),
+    };
+    if let Some(name) = name.filter(|_| given == Some(value)) {
+        let bound_name = parent.kind() != "pair"
+            && name.kind() == "identifier"
+            && bound.contains(&text(src, name));
+        return bound_name
+            || given_name(name, src).is_some_and(|n| names_sql(&n))
+            || (parent.kind() == "pair" && in_sql_argument(parent, src));
+    }
+    let call = match parent.kind() {
+        "call_expression" => Some(parent),
+        "arguments" => parent.parent(),
+        _ => None,
+    };
+    call.is_some_and(|c| {
+        sql_arguments(c, src).contains(&value)
+            || (parent.kind() == "arguments"
+                && called_name(c, src).is_some_and(|n| names_sql(&n))
+                && named(parent).into_iter().find(|a| a.kind() != "comment") == Some(value))
+    })
+}
+
+/// Whether a key and value of an object hand a database call its SQL, the object being the call's
+/// first argument (`sql_arguments`).
+fn in_sql_argument(pair: Node<'_>, src: &Source16) -> bool {
+    pair.parent()
+        .and_then(|object| object.parent())
+        .and_then(|arguments| arguments.parent())
+        .is_some_and(|call| {
+            field(pair, "value").is_some_and(|v| sql_arguments(call, src).contains(&v))
+        })
+}
+
+/// Whether an array holds SQL in each element (rule 2): it is given to a plain name of `bound`, or
+/// a `for … of` loop whose variable is a plain name of `bound` runs over it.
+fn element_bound_to_sql(array: Node<'_>, src: &Source16, bound: &HashSet<String>) -> bool {
+    let array = string_expression(array);
+    let Some(parent) = array.parent() else {
+        return false;
+    };
+    let (name, given) = match parent.kind() {
+        "variable_declarator" => (field(parent, "name"), field(parent, "value")),
+        "assignment_expression" => (field(parent, "left"), field(parent, "right")),
+        "for_in_statement" if loops_bound_name(parent, src, bound) => {
+            return field(parent, "right") == Some(array);
+        }
+        _ => return false,
+    };
+    given == Some(array)
+        && name.is_some_and(|n| n.kind() == "identifier" && bound.contains(&text(src, n)))
 }
 
 /// A node's row, counted from 1.
@@ -946,6 +1159,10 @@ struct Walk<'t, 's> {
     settings_data: HashMap<String, String>,
     made: HashMap<usize, usize>,
     around: HashMap<usize, Around>,
+    /// The names handed bare to a database call as its SQL.
+    sql_bound: HashSet<String>,
+    /// The lines a `language=` comment marks, each with whether it marks SQL.
+    language_marked: HashMap<u32, bool>,
 }
 
 impl<'t> Walk<'t, '_> {
@@ -1647,9 +1864,14 @@ impl<'t> Walk<'t, '_> {
         {
             return;
         }
+        let marked = self.language_marked.get(&line(node)).copied();
+        if marked == Some(false) {
+            return;
+        }
+        let called = marked == Some(true) || goes_to_sql_call(node, src, &self.sql_bound);
         let constants = &self.constants;
         let filled = string_pieces(node, src, &mut |identifier| constants.fill(identifier));
-        sql_in_filled_code(&filled.unwrap_or(holed), scope, &mut self.out);
+        sql_in_filled_code(&filled.unwrap_or(holed), scope, called, &mut self.out);
     }
 }
 
@@ -1705,6 +1927,8 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
         settings_data: json_imports(&text, root),
         made: HashMap::new(),
         around: HashMap::new(),
+        sql_bound: sql_bound_names(root, &text),
+        language_marked: language_marked_lines(src),
     };
     let top = Around {
         scope: 0,

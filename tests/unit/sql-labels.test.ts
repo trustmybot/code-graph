@@ -124,8 +124,7 @@ const FILES: Record<string, string> = {
     "",
   ].join("\n"),
   "scripts/complete.sh": "#!/bin/bash\nload() {\n  psql -c \"COPY trays FROM STDIN\"\n}\n",
-  // Statements not written as a sentence keep their edges: lowercase, uppercase, or with a
-  // character other than a letter or whitespace.
+  // Statements in a database call keep their edges in any letter case (trustmybot/code-graph#45).
   "src/kept.ts": [
     "declare const db: { run(s: string): unknown };",
     "export function lowerDelete() {",
@@ -154,7 +153,7 @@ const FILES: Record<string, string> = {
     "",
   ].join("\n"),
   "scripts/kept.sh": "#!/bin/bash\nclean() {\n  psql -c \"delete from carts\"\n}\n",
-  // The same sentence-case statement in an .sql file is read as before.
+  // A sentence-case statement in an .sql file is read as before.
   "db/sentence.sql": "Delete from carts_bin\n",
 };
 
@@ -225,7 +224,7 @@ describe("an incomplete statement in a string of code gives nothing", () => {
   });
 });
 
-describe("a statement written as a sentence in a string of code gives nothing", () => {
+describe("a label with no database call in a string of code gives nothing, in sentence case too", () => {
   const sentences = (file: string) => linksOf(file).filter((l) => /[:.](select|delete|truncate)_?[Ss]entence /.test(l));
 
   test("TypeScript, Python and bash: Select one from the list, Delete from cart, Truncate text", () => {
@@ -234,7 +233,7 @@ describe("a statement written as a sentence in a string of code gives nothing", 
     expect(sentences("scripts/labels.sh")).toEqual([]);
   });
 
-  test("lowercase, uppercase or punctuated statements keep their tables", () => {
+  test("statements in a database call keep their tables in any letter case", () => {
     expect(linksOf("src/kept.ts")).toEqual([
       "src/kept.ts:lowerDelete writes_data carts",
       "src/kept.ts:starSelect reads_data users",

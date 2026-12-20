@@ -19,7 +19,7 @@ use crate::contract::{
 use crate::js::{DOC_MAX, clip, one_line};
 use crate::kit::{hash_file_row, member_hint};
 use crate::md5_hex::md5_hex;
-use crate::sql::sql_in_code;
+use crate::sql::{SQL_ARGUMENT_NAMES, language_marked_lines, names_sql, sql_in_code};
 use crate::tree16::{
     self, COMMENT_TYPES, Source16, children, descendants_of_type, doc_of, end, field_children,
     named, normalized_hash, signature_of, start, start_line,
@@ -517,6 +517,212 @@ enum Place {
     Function,
 }
 
+/// The names a Python database entry point is called by, whatever its receiver
+/// (`PYTHON_SQL_CALLS`): DB-API cursors and connections, datasette's database, pandas,
+/// SQLAlchemy's `text` and Django's `raw`. A string handed to one as its first positional argument,
+/// or as a keyword argument of SQL_ARGUMENT_NAMES, is SQL in any letter case.
+const PYTHON_SQL_CALLS: [&str; 12] = [
+    "execute",
+    "executemany",
+    "executescript",
+    "execute_fn",
+    "execute_write",
+    "execute_write_script",
+    "execute_write_many",
+    "read_sql",
+    "read_sql_query",
+    "raw",
+    "text",
+    "mogrify",
+];
+
+/// Whether `call` is a call of a database entry point, by the name it calls.
+fn is_sql_call(call: Node<'_>, src: &Source16) -> bool {
+    called_name(call, src).is_some_and(|n| PYTHON_SQL_CALLS.contains(&n.as_str()))
+}
+
+/// The name a call calls: a plain name, or an attribute's own name.
+fn called_name(call: Node<'_>, src: &Source16) -> Option<String> {
+    let function = call.child_by_field_name("function")?;
+    match function.kind() {
+        "identifier" => Some(src.text(function)),
+        "attribute" => field_text(function, "attribute", src),
+        _ => None,
+    }
+}
+
+/// The name a target of an assignment gives a value: a plain name, an attribute's own name, or a
+/// subscript's key written as a plain string.
+fn target_name(target: Node<'_>, src: &Source16) -> Option<String> {
+    match target.kind() {
+        "identifier" => Some(src.text(target)),
+        "attribute" => field_text(target, "attribute", src),
+        "subscript" => target
+            .child_by_field_name("subscript")
+            .and_then(|k| plain_string(k, src)),
+        _ => None,
+    }
+}
+
+/// The arguments of `call` that hand it its SQL: the first positional one, and the value of each
+/// keyword argument of SQL_ARGUMENT_NAMES.
+fn sql_arguments<'t>(call: Node<'t>, src: &Source16) -> Vec<Node<'t>> {
+    let keywords = call
+        .child_by_field_name("arguments")
+        .filter(|a| a.kind() == "argument_list")
+        .map(named)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| {
+            a.kind() == "keyword_argument"
+                && field_text(*a, "name", src)
+                    .is_some_and(|n| SQL_ARGUMENT_NAMES.contains(&n.as_str()))
+        })
+        .filter_map(|a| a.child_by_field_name("value"));
+    first_positional(call).into_iter().chain(keywords).collect()
+}
+
+/// The first positional argument of `call`, if it has one.
+fn first_positional<'t>(call: Node<'t>) -> Option<Node<'t>> {
+    let arguments = call
+        .child_by_field_name("arguments")
+        .filter(|a| a.kind() == "argument_list")?;
+    named(arguments)
+        .into_iter()
+        .find(|a| a.kind() != "comment")
+        .filter(|a| {
+            !matches!(
+                a.kind(),
+                "keyword_argument" | "list_splat" | "dictionary_splat"
+            )
+        })
+}
+
+/// The names of the file handed bare to a database call as its SQL (`sqlBoundNames`), directly or
+/// as the variable of a `for` loop over the name, as `MIGRATIONS` in
+/// `for statement in MIGRATIONS: db.execute(statement)`.
+fn sql_bound_names(root: Node<'_>, src: &Source16) -> HashSet<String> {
+    let mut bound: HashSet<String> = descendants_of_type(root, &["call"])
+        .into_iter()
+        .filter(|call| is_sql_call(*call, src))
+        .flat_map(|call| sql_arguments(call, src))
+        .filter(|a| a.kind() == "identifier")
+        .map(|a| src.text(a))
+        .collect();
+    let looped: Vec<String> = descendants_of_type(root, &["for_statement"])
+        .into_iter()
+        .filter(|f| loops_bound_name(*f, src, &bound))
+        .filter_map(|f| f.child_by_field_name("right"))
+        .filter(|over| over.kind() == "identifier")
+        .map(|over| src.text(over))
+        .collect();
+    bound.extend(looped);
+    bound
+}
+
+/// Whether the variable of a `for` loop is a plain name of `bound`.
+fn loops_bound_name(for_loop: Node<'_>, src: &Source16, bound: &HashSet<String>) -> bool {
+    for_loop
+        .child_by_field_name("left")
+        .is_some_and(|v| v.kind() == "identifier" && bound.contains(&src.text(v)))
+}
+
+/// The expression a string of code is the value of: the string itself, or the parentheses, `%`
+/// template or `.format` call around it, or the `+` or implicit concatenation it is part of.
+fn string_expression<'t>(node: Node<'t>, src: &Source16) -> Node<'t> {
+    let mut at = node;
+    while let Some(parent) = at.parent() {
+        let left = parent.child_by_field_name("left") == Some(at);
+        at = match parent.kind() {
+            "parenthesized_expression" => parent,
+            "binary_operator"
+                if left && field_text(parent, "operator", src).as_deref() == Some("%") =>
+            {
+                parent
+            }
+            "attribute" if field_text(parent, "attribute", src).as_deref() == Some("format") => {
+                match parent.parent() {
+                    Some(call)
+                        if call.kind() == "call"
+                            && call.child_by_field_name("function") == Some(parent) =>
+                    {
+                        call
+                    }
+                    _ => return at,
+                }
+            }
+            _ if joins_strings(Some(parent), src) => parent,
+            _ => return at,
+        };
+    }
+    at
+}
+
+/// Whether a string of code is SQL by where it goes (`sqlCallSite`), rules 1, 2 and 4 of "SQL in
+/// strings" in src/languages/sql/README.md: an argument that hands a database call its SQL; the
+/// value assigned to a plain name of `bound`, itself or as an element of a list or tuple, or an
+/// element of a list or tuple a `for` loop over a name of `bound` runs over; or the value given to
+/// a name that says SQL (`names_sql`): a variable, attribute or subscript key it is assigned to, a
+/// dict key, a keyword argument, or the first positional argument of a call so named.
+fn goes_to_sql_call(node: Node<'_>, src: &Source16, bound: &HashSet<String>) -> bool {
+    let value = string_expression(node, src);
+    let Some(parent) = value.parent() else {
+        return false;
+    };
+    if matches!(parent.kind(), "list" | "tuple") {
+        return element_bound_to_sql(parent, src, bound);
+    }
+    match parent.kind() {
+        "argument_list" => parent.parent().is_some_and(|call| {
+            (is_sql_call(call, src) && sql_arguments(call, src).contains(&value))
+                || (called_name(call, src).is_some_and(|n| names_sql(&n))
+                    && first_positional(call) == Some(value))
+        }),
+        "keyword_argument" => {
+            parent.child_by_field_name("value") == Some(value)
+                && field_text(parent, "name", src).is_some_and(|n| names_sql(&n))
+        }
+        "pair" => {
+            parent.child_by_field_name("value") == Some(value)
+                && parent
+                    .child_by_field_name("key")
+                    .and_then(|k| plain_string(k, src))
+                    .is_some_and(|k| names_sql(&k))
+        }
+        "assignment" | "augmented_assignment" => {
+            let Some(target) = parent.child_by_field_name("left") else {
+                return false;
+            };
+            parent.child_by_field_name("right") == Some(value)
+                && ((target.kind() == "identifier" && bound.contains(&src.text(target)))
+                    || target_name(target, src).is_some_and(|n| names_sql(&n)))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a list or tuple holds SQL in each element (rule 2): it is assigned to a plain name of
+/// `bound`, or a `for` loop whose variable is a plain name of `bound` runs over it.
+fn element_bound_to_sql(list: Node<'_>, src: &Source16, bound: &HashSet<String>) -> bool {
+    let list = string_expression(list, src);
+    let Some(parent) = list.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        "assignment" => {
+            parent.child_by_field_name("right") == Some(list)
+                && parent
+                    .child_by_field_name("left")
+                    .is_some_and(|t| t.kind() == "identifier" && bound.contains(&src.text(t)))
+        }
+        "for_statement" => {
+            parent.child_by_field_name("right") == Some(list)
+                && loops_bound_name(parent, src, bound)
+        }
+        _ => false,
+    }
+}
+
 /// Where the walk is (`Around`).
 #[derive(Clone)]
 struct Around {
@@ -563,6 +769,10 @@ struct Py<'t> {
     module_names: BodyNames,
     globals: HashSet<String>,
     class_names: RefCell<HashMap<usize, Rc<BodyNames>>>,
+    /// The names handed bare to a database call as its SQL.
+    sql_bound: HashSet<String>,
+    /// The lines a `language=` comment marks, each with whether it marks SQL.
+    language_marked: HashMap<u32, bool>,
 }
 
 impl<'t> Py<'t> {
@@ -1406,7 +1616,12 @@ impl<'t> Py<'t> {
             && let Some(text) = string_value(node, self.src)?
         {
             let (first, last) = (start_line(node), tree16::end_line(node));
-            sql_in_code(&text, next.scope, first, last, &mut self.out);
+            let marked = self.language_marked.get(&first).copied();
+            if marked != Some(false) {
+                let called =
+                    marked == Some(true) || goes_to_sql_call(node, self.src, &self.sql_bound);
+                sql_in_code(&text, next.scope, first, last, called, &mut self.out);
+            }
         }
         for c in named(node) {
             let outside = evaluated_outside(node, c, None) && t != "list_comprehension";
@@ -1633,6 +1848,8 @@ pub fn extract_python(rel_path: &str, src: &str) -> Result<Extraction, String> {
         module_names: body_names(root, &source),
         globals: global_names(root, &source),
         class_names: RefCell::default(),
+        sql_bound: sql_bound_names(root, &source),
+        language_marked: language_marked_lines(src),
     };
     py.imports();
     py.exports();
