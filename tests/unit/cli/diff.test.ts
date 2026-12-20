@@ -199,15 +199,30 @@ describe("code-graph diff", () => {
     expect(layers().find((l) => l.layer === "base")).toEqual(baseLayer);
   });
 
-  test("a rerun of the same diff reuses its diff layers without rebuilding them and gives the same answer", async () => {
+  test("a rerun of the same diff reuses its diff layers without rebuilding them, refreshes their built time and gives the same answer", async () => {
     const first = await diffJson("HEAD~1", "HEAD");
     expect(first.base.layer).toBe(`diff:${base}`);
     expect(first.candidate.layer).toBe(`diff:${candidate}`);
     const built = layers();
     expect(built.map((l) => l.layer)).toEqual([`diff:${base}`, `diff:${candidate}`].sort());
+    // A count the reuse check does not read: a rebuild writes it again, a reuse keeps it.
+    const db = openSqlite(path.join(repo, ".code-graph", "graph.db"));
+    try {
+      db.run("UPDATE layers SET files = 999");
+    } finally {
+      db.close();
+    }
     const again = await diffJson("HEAD~1", "HEAD");
     expect(again).toEqual(first);
-    expect(layers()).toEqual(built);
+    const reused = layers();
+    expect(reused.map((l) => [l.layer, l.commit_sha])).toEqual(built.map((l) => [l.layer, l.commit_sha]));
+    reused.forEach((l, i) => expect(l.built_at >= built[i]!.built_at).toBe(true));
+    const db2 = openSqlite(path.join(repo, ".code-graph", "graph.db"));
+    try {
+      expect(db2.query("SELECT DISTINCT files FROM layers").all()).toEqual([{ files: 999 }]);
+    } finally {
+      db2.close();
+    }
   });
 
   test("a ref that names no commit fails with a message naming it; a missing commit is a usage error", async () => {

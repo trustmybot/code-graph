@@ -428,16 +428,6 @@ mod tests {
                 )
                 .unwrap();
         }
-
-        fn layer_symbols(&self, layer: &str) -> i64 {
-            self.db
-                .query_row(
-                    "SELECT COUNT(*) FROM symbols WHERE layer = ?1",
-                    [layer],
-                    |row| row.get(0),
-                )
-                .unwrap()
-        }
     }
 
     #[test]
@@ -483,7 +473,8 @@ mod tests {
                 )
                 .unwrap();
         }
-        let symbols = fixture.layer_symbols(&candidate.layer);
+        // A count the reuse check does not read: a rebuild writes it again, a reuse keeps it.
+        fixture.set(&candidate.layer, "files", "999");
         let started = iso_time(now_millis());
         fixture.run();
         // Another run's cleanup, not keeping this run's layers, keeps them as recently built.
@@ -494,8 +485,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("{layer} was dropped"));
             assert!(row.built_at >= started, "{layer} built at {}", row.built_at);
         }
-        // Reused, not rebuilt.
-        assert_eq!(fixture.layer_symbols(&candidate.layer), symbols);
+        let row = layer_row(&fixture.db, &candidate.layer).unwrap().unwrap();
+        assert_eq!(row.files, 999, "reused, not rebuilt");
     }
 
     #[test]
