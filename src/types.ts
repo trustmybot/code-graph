@@ -1322,7 +1322,7 @@ export type ToolInputSchema = {
   required?: string[];
   [key: string]: JsonValue | undefined;
 };
-/** The MCP hints on how a tool behaves. */
+/** The MCP hints on how a tool behaves. A tool lists the read-only set unless its tools.json entry gives its own `annotations`. */
 export type ToolAnnotations = {
   title?: string;
   readOnlyHint?: boolean;
@@ -1339,7 +1339,7 @@ export type Tool = {
   annotations?: ToolAnnotations;
   _meta?: Record<string, JsonValue>;
 };
-/** One tool of TOOLS: its listing without the name, which is its key in TOOLS, and with its group. */
+/** One tool of TOOLS: its listing without the name, which is its key in TOOLS, and with its group; `annotations` only when tools.json overrides the read-only set. */
 export type ToolEntry<G extends ToolGroup = ToolGroup> = Omit<Tool, "name" | "description"> & { group: G; description: string };
 export declare const TOOLS: {
   code_graph_map: ToolEntry<"planning">;
@@ -1356,6 +1356,7 @@ export declare const TOOLS: {
   code_graph_area_list: ToolEntry<"planning">;
   code_graph_edges: ToolEntry<"coding">;
   code_graph_concept_list: ToolEntry<"planning">;
+  code_graph_diff: ToolEntry<"debugging-review">;
 };
 export type ToolName = keyof typeof TOOLS;
 

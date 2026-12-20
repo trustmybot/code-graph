@@ -451,15 +451,17 @@ pub fn call_paths(
 }
 
 /// What the layer `candidate` added, removed and changed against the layer `base`, as
-/// `diff::diff` answers it; `blobs` hands the text of the blobs it asks for.
+/// `diff::diff` answers it, listing only the symbols of `paths` when given; `blobs` hands the text
+/// of the blobs it asks for.
 pub fn graph_diff(
     graph: &Graph,
     base: &str,
     candidate: &str,
+    paths: Option<&std::collections::BTreeSet<String>>,
     blobs: &mut diff::BlobReader,
 ) -> Result<GraphDiff, LookupError> {
     graph.read(|db| {
-        diff::diff(db, base, candidate, blobs).map_err(|error| match error {
+        diff::diff(db, base, candidate, paths, blobs).map_err(|error| match error {
             diff::DiffError::Read(error) => LookupError::read(graph.file(), error),
             diff::DiffError::Blobs(message) | diff::DiffError::MissingLayer(message) => {
                 LookupError::failure(message)
