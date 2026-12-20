@@ -168,7 +168,8 @@ A layer the database does not hold, or a path with no file, is an `isError` answ
 
 A host compiled into one binary with `bun build --compile`, which installs code-graph apart from
 itself and imports its `dist/index.js` from disk, sets `CODE_GRAPH_ADDON` to the absolute path of
-the addon (`code-graph.<target>.node`) in its install folder before its first graph call; the
+the addon (`code-graph.<target>.node`) in its install folder before it imports the package, which loads the addon as it is evaluated; a
+failed import is not retried in the same process, so a host sets it first or starts again. The
 TypeScript compiler's process script is then found beside that addon too, unless
 `CODE_GRAPH_TYPESCRIPT_SCRIPT` names another. A file `CODE_GRAPH_ADDON` names that is not there or
 does not load throws at once, with no fallback. Finding no addon throws `AddonMissingError`, whose
