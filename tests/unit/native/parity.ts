@@ -3,10 +3,10 @@
 // docs/RUST_MIGRATION.md, "Step 4: the rest, and the switch").
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { nativeAddonIsStale } from "../../../scripts/build-native.ts";
-import { asJson, FREEZING } from "../../lib/frozen.ts";
+import { asJson } from "../../lib/frozen.ts";
 
 /** This repo's root folder. */
 export const ROOT = path.resolve(import.meta.dir, "..", "..", "..");
@@ -86,18 +86,9 @@ export function fixturesOf(testFile: string): string[] {
 /** Where the saved case inputs live. */
 export const CORPUS_DIR = path.join(ROOT, "tests", "fixtures", "extraction");
 
-/**
- * The case inputs saved as tests/fixtures/extraction/<name>.json. With CODE_GRAPH_FREEZE=1 and a
- * `collect`, it gives them and they are written first; otherwise the saved ones are read.
- */
-export function corpus<T>(name: string, collect?: () => T): T {
+/** The case inputs saved as tests/fixtures/extraction/<name>.json; no code gives them anymore, so every run only reads them. */
+export function corpus<T>(name: string): T {
   const file = path.join(CORPUS_DIR, `${name}.json`);
-  if (FREEZING && collect) {
-    const value = collect();
-    mkdirSync(CORPUS_DIR, { recursive: true });
-    writeFileSync(file, `${JSON.stringify(value, null, 1)}\n`);
-    return value;
-  }
   if (!existsSync(file)) throw new Error(`no saved corpus ${file}`);
   return JSON.parse(readFileSync(file, "utf8")) as T;
 }

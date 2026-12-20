@@ -83,9 +83,9 @@ afterEach(() => {
 /** `value` with this run's scratch folder, the compiler's copy and the repo's folder written as placeholders, as the frozen answers name them. */
 const scrub = <T>(value: T, more: Record<string, string> = {}): T => scrubbed(value, { scratch, compiler: COMPILER, root: ROOT, ...more });
 
-/** Asserts `native`, scrubbed, is the deleted TypeScript's frozen answer of case `name`, and returns `native`. */
-function same<T>(name: string, native: T, typeScript?: () => unknown): T {
-  frozen.expect(name, scrub(native), typeScript && (() => scrub(typeScript())));
+/** Asserts `native`, scrubbed, is the frozen answer of case `name`, and returns `native`. */
+function same<T>(name: string, native: T): T {
+  frozen.expect(name, scrub(native));
   return native;
 }
 

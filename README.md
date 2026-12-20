@@ -62,6 +62,10 @@ The repos go to `~/.cache/code-graph/pinned` (or the folder each repo's variable
 also needs a language's own tool, such as `go`, a JDK, `rust-analyzer` or `clangd`, skips and says
 so when it is not installed.
 
+The parity tests compare the Rust core's answers with those saved in `tests/fixtures/expected/`.
+When a change moves an answer on purpose, `CODE_GRAPH_FREEZE=1 bun test tests/unit/native` saves
+the new answers, and `git diff tests/fixtures/expected` names the cases that moved.
+
 ## Usage
 
 The `code-graph` command builds a repo's graph and looks things up in it from the shell, with no

@@ -46,12 +46,11 @@ export function stableAnswer(answer: unknown): unknown {
 /**
  * The frozen answers of a test file whose answers hold volatile values: `same` asserts that `native`,
  * its volatile values named, is the frozen answer of case `name`, and returns `native` itself.
- * `typeScript` gives the deleted twin's answer, called only while freezing.
  */
-export function stableFrozen(testFile: string): <T>(name: string, native: T, typeScript?: () => unknown) => T {
+export function stableFrozen(testFile: string): <T>(name: string, native: T) => T {
   const frozen = frozenAnswers(testFile);
-  return (name, native, typeScript) => {
-    frozen.expect(name, stableAnswer(native), typeScript && (() => stableAnswer(typeScript())));
+  return (name, native) => {
+    frozen.expect(name, stableAnswer(native));
     return native;
   };
 }
