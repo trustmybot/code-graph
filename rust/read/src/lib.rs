@@ -63,9 +63,8 @@ pub struct LanguageCount {
     pub files: u32,
 }
 
-/// The layer's files per language, as `languageCounts` in src/knowledge/language-counts.ts gives
-/// them: most files first, ties by name, the files with no language together and last. It reads a
-/// graph of any schema, as the TypeScript one does.
+/// The layer's files per language: most files first, ties by name, the files with no language
+/// together and last. It reads a graph of any schema.
 pub fn language_counts(graph: &Graph, layer: &str) -> Result<Vec<LanguageCount>, LookupError> {
     let counts = language_counts::of_layer(graph.unchecked(), layer)
         .map_err(|error| LookupError::read(graph.file(), error))?;
@@ -110,7 +109,7 @@ pub struct LeftOut {
     pub files: f64,
 }
 
-/// What the layer does not read, as `NotRead` in src/build.ts; `statements` is absent when there are none.
+/// What the layer does not read; `statements` is absent when there are none.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NotRead {
@@ -127,7 +126,7 @@ pub struct Notes {
     pub informational: Vec<String>,
 }
 
-/// What a layer holds, as `statsOf` in src/read/stats.ts answers it.
+/// What a layer holds.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Stats {
@@ -196,7 +195,7 @@ pub fn stats(graph: &Graph, layer: &str) -> Result<Stats, LookupError> {
     })
 }
 
-/// A hit on a function, a class or another symbol, as `Hit` in src/lookups.ts, with its own areas.
+/// A hit on a function, a class or another symbol, with its own areas.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SymbolHit {
@@ -383,7 +382,7 @@ pub struct ScopeOptions {
 }
 
 /// The files in scope for a task in `layer`, as `scope(db, layer, { objective, anchors, k, filter })`
-/// answers it with the filter src/mcp/tools.ts builds from `area` and `skip`; an area the graph lacks
+/// answers it with the filter built from `area` and `skip`; an area the graph lacks
 /// is refused as `find` refuses it.
 pub fn scope(
     graph: &Graph,

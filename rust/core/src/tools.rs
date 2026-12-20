@@ -1,13 +1,10 @@
-//! The shared tool layer and the Java, Go, C/C++, Rust, Python and TypeScript adapters through
-//! the addon (docs/RUST_MIGRATION.md, "Step 3: the build, by type"): code-graph-tools' find order,
+//! The shared tool layer and the Java, Go, C/C++, Rust, Python and TypeScript adapters through the
+//! addon (docs/RUST_MIGRATION.md, "Step 3: the build, by type"): code-graph-tools' find order,
 //! installs, tools report, javac, Go's type checker, clangd, rust-analyzer, Pyrefly and the
-//! TypeScript compiler's process, for the parity tests to set beside src/tooling,
-//! src/languages/java/tool.ts, src/languages/go/tool.ts, src/languages/c/clangd.ts,
-//! src/languages/rust/tool.ts and src/languages/typescript/tool.ts, and for Pyrefly's own tests,
-//! which have no TypeScript twin. Inputs and answers cross as JSON text. A tool's facts hold
-//! functions, so a test names a tool the crate has (`{"tool":"javac"}`) or describes one: a program
-//! whose report is its standard output, trimmed, supported from the first version number it prints
-//! at or above `lowestVersion`; or a library.
+//! TypeScript compiler's process, as JavaScript calls them. Inputs and answers cross as JSON text.
+//! A tool's facts hold functions, so a test names a tool the crate has (`{"tool":"javac"}`) or
+//! describes one: a program whose report is its standard output, trimmed, supported from the first
+//! version number it prints at or above `lowestVersion`; or a library.
 use std::collections::HashMap;
 
 use code_graph_extract::settings::FORMATS;
@@ -175,10 +172,10 @@ fn copy_of(text: &str) -> Result<CopyOf> {
 }
 
 /// The tools the Rust half has, by language: javac for Java, Go's type checker for Go, clangd for C
-/// and C++, rust-analyzer for Rust, Pyrefly or ty for Python (as the build chooses it for the places
-/// and the repo at or above `repo`, the working folder's when None) and the TypeScript compiler for TypeScript,
-/// TSX and JavaScript; a settings format waits on no tool; every other language has none here yet
-/// (its adapter is a later task).
+/// and C++, rust-analyzer for Rust, Pyrefly or ty for Python (as the build chooses it for the
+/// places and the repo at or above `repo`, the working folder's when None) and the TypeScript
+/// compiler for TypeScript, TSX and JavaScript; a settings format waits on no tool; every other
+/// language has none here yet (its adapter is a later task).
 fn ported_tool_of(language: &str, places: &CopyPlaces, repo: Option<&str>) -> ToolOf {
     if language == "java" {
         ToolOf::Tool(&*JAVAC_TOOL)

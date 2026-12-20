@@ -1,7 +1,6 @@
-//! JSON files and JSON with Comments, as src/languages/settings/json.ts reads them through
-//! tree-sitter's JSON grammar: each key of an object is a key, its path the keys above it then its
-//! own. An array is the one key that holds it, and nothing in it is a key. A file whose top is not
-//! an object gives none.
+//! JSON files and JSON with Comments, read through tree-sitter's JSON grammar: each key of an
+//! object is a key, its path the keys above it then its own. An array is the one key that holds it,
+//! and nothing in it is a key. A file whose top is not an object gives none.
 use tree_sitter::Node;
 
 use super::keys::SettingKey;

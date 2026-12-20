@@ -1,5 +1,5 @@
-//! src/linguist/gitattributes.ts: a project's own `.gitattributes` wins over Linguist's rules, as it
-//! does on GitHub. Patterns and precedence are git's, as the TypeScript reads them: a pattern with no
+//! A project's own `.gitattributes` wins over Linguist's rules, as it
+//! does on GitHub. Patterns and precedence are git's: a pattern with no
 //! slash matches a name at any depth below its file's folder, one with a slash the path from that
 //! folder; a deeper file wins over a shallower one, and a later line over an earlier one.
 use crate::text::{JS_SPACE_CLASS, is_js_space};

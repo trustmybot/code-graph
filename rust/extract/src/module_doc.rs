@@ -1,4 +1,4 @@
-//! A file's doc, as `moduleDoc` in src/extract.ts writes it on the file's own row: the comment lines
+//! A file's doc, as the extraction writes it on the file's own row: the comment lines
 //! at its top, joined on one line and clipped to `DOC_MAX`.
 use crate::js_text::{clip, is_js_space, js_trim};
 

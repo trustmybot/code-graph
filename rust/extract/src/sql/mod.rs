@@ -709,8 +709,8 @@ pub fn sql_in_filled_code(pieces: &[StringPiece], owner: usize, called: bool, ou
     }
 }
 
-/// The extraction of the .sql file at `rel_path` with text `src`: what `extractFile` in
-/// src/extract.ts gives for the SQL module.
+/// The extraction of the .sql file at `rel_path` with text `src`: its file node, the triggers,
+/// functions and procedures it creates, and the tables each statement reads and writes.
 pub fn extract_sql(rel_path: &str, src: &str) -> Extraction {
     let mut out = Collector::with_file(ExtractedSymbol {
         kind: labels::FILE.to_string(),

@@ -1,5 +1,4 @@
-//! A layer's note columns read into parts: the twins of `layerNoteParts` and
-//! `layerInformationalNoteParts` in src/database/db.ts.
+//! A layer's note columns read into parts: its notes and its informational notes.
 
 const NOTE_SEPARATOR: &str = "; ";
 

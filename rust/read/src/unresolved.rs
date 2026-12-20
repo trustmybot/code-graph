@@ -1,6 +1,5 @@
-//! The project's unresolved calls, listed: the twin of `unresolvedCalls` in src/audits/unresolved.ts,
-//! with the same SQL, grouping, order and paging, grouped by the reason the language's tool gave or
-//! by the called name.
+//! The project's unresolved calls, listed and paged, grouped by the reason the language's tool gave
+//! or by the called name.
 use crate::areas::AreaFilter;
 use crate::card::CARD_LIST_MAX;
 use crate::impact::page;
@@ -10,7 +9,8 @@ use crate::js_text::{js_trim, locale_compare};
 use rusqlite::{Connection, params_from_iter};
 use std::collections::HashMap;
 
-/// The reasons a language's tool gives for an unresolved call: `UNRESOLVED_REASONS` in src/languages/contract.ts.
+/// The reasons a language's tool gives for an unresolved call: `UNRESOLVED_REASONS` in
+/// src/languages/contract.ts.
 const UNRESOLVED_REASONS: [&str; 7] = [
     "indirect",
     "untyped-receiver",

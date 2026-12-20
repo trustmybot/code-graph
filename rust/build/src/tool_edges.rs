@@ -1,4 +1,4 @@
-//! Type-based resolution, the twin of `toolEdges` in src/build.ts (trustmybot/tmb#311): each
+//! Type-based resolution (trustmybot/tmb#311): each
 //! language's own tool answers for the calls of its files. A language with no tool, and one whose
 //! tool cannot run in this repo, keeps the edges of name-based resolution, and the layer's note says
 //! so. The tools are asked before the layer is written, so no write waits on a tool.
@@ -43,7 +43,7 @@ const MAX_ERROR_CHARS: usize = 200;
 const FILE: &str = "file";
 const FIELD: &str = "field";
 
-/// The tool that answers for a language's calls in the Rust build, as `toolOf` in src/build.ts, for
+/// The tool that answers for a language's calls in the Rust build, for
 /// the machine's places and the working folder's repo; a settings format holds no code.
 pub fn tool_of(language: &str) -> Option<&'static dyn LanguageTool> {
     match language {

@@ -1,7 +1,7 @@
-//! A database's entity-relationship diagram, the twin of src/diagrams.ts: `databaseDiagram`,
-//! `databaseOverview` and `diagramMermaid`. The tables of a layer with their columns, and the links
+//! A database's entity-relationship diagram, the overview of the databases, and the diagram as
+//! Mermaid text. The tables of a layer with their columns, and the links
 //! their foreign keys state, read from the shapes the build stored apart from nodes and edges; each
-//! answer serializes to the TypeScript answer's JSON text, and the Mermaid text is the same text.
+//! answer serializes to JSON.
 use crate::databases::{NamedDatabase, database_of_path, list_databases};
 use code_graph_read::js_text::utf16_compare;
 use rusqlite::{Connection, params};

@@ -1,8 +1,8 @@
-//! TypeScript, TSX and JavaScript, read through tree-sitter-typescript and tree-sitter-javascript:
-//! the Rust twin of src/languages/typescript/index.ts and rules.ts (trustmybot/tmb#157). Which
-//! definitions each file holds, the container of each, and the calls, imports and value
-//! references each makes, in one walk of the tree; the SQL in its strings; the keys it reads of a
-//! JSON file it imports. A TypeScript or TSX file is parsed through the repair of repair.ts.
+//! TypeScript, TSX and JavaScript, read through tree-sitter-typescript and tree-sitter-javascript
+//! (trustmybot/tmb#157). Which definitions each file holds, the container of each, and the calls,
+//! imports and value references each makes, in one walk of the tree; the SQL in its strings; the
+//! keys it reads of a JSON file it imports. A TypeScript or TSX file is parsed through the repair
+//! of repair.ts.
 pub mod globals;
 mod repair;
 mod scope;
@@ -746,9 +746,9 @@ fn unwrap_callee(callee: Option<Node<'_>>) -> Option<Node<'_>> {
     at
 }
 
-/// `use<import("m").T>(a)` misread as comparisons: its callee and the import type (`misreadGenericCall`).
-/// Only TypeScript and TSX, `typed`, have type arguments: in JavaScript the same text is two
-/// comparisons and a dynamic import (trustmybot/code-graph#11).
+/// `use<import("m").T>(a)` misread as comparisons: its callee and the import type
+/// (`misreadGenericCall`). Only TypeScript and TSX, `typed`, have type arguments: in JavaScript the
+/// same text is two comparisons and a dynamic import (trustmybot/code-graph#11).
 fn misread_generic_call(node: Option<Node<'_>>, typed: bool) -> Option<(Node<'_>, Node<'_>)> {
     let node = node.filter(|n| typed && n.kind() == "binary_expression")?;
     field(node, "operator").filter(|o| o.kind() == ">")?;
@@ -1886,7 +1886,7 @@ fn grammar(language: &str) -> Option<Language> {
 }
 
 /// The extraction of the file at `rel_path` with text `src`, read as `language` (typescript, tsx
-/// or javascript): what `extractFile` in src/extract.ts gives for that language's module.
+/// or javascript): its definitions, their containers, and the references each makes.
 pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<Extraction, String> {
     let grammar = grammar(language).ok_or_else(|| format!("no language module for {language}"))?;
     let mut parser = tree16::parser(&grammar, rel_path)?;

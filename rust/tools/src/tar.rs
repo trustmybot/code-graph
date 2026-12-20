@@ -1,5 +1,5 @@
-//! Reads a tar archive (POSIX.1-2008 "pax", the ustar format and its pax extended headers): the
-//! twin of src/tooling/tar.ts. It reads regular files and folders, takes a long name from a pax or
+//! Reads a tar archive (POSIX.1-2008 "pax", the ustar format and its pax extended headers). It
+//! reads regular files and folders, takes a long name from a pax or
 //! GNU long-name header, and refuses any other kind of entry, such as a link, saying so.
 
 /// The size of a block, a header's and the unit a file's data is padded to.

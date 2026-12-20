@@ -1,5 +1,5 @@
-//! How a JavaScript or TypeScript import that does not start with a dot names a file of the repo,
-//! as src/import-config.ts gives it (trustmybot/tmb#147): through a tsconfig's or jsconfig's
+//! How a JavaScript or TypeScript import that does not start with a dot names a file of the repo
+//! (trustmybot/tmb#147): through a tsconfig's or jsconfig's
 //! `paths` and `baseUrl`, by the nearest config above the importing file, or through the name of a
 //! package whose package.json is in the repo. Nothing is guessed: an import that names no file of
 //! the repo stays unresolved.

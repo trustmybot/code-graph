@@ -1,5 +1,4 @@
-//! What a layer does not read, as its build stored it in `layers.not_read`: the twin of
-//! `parseNotRead` in src/build.ts.
+//! What a layer does not read, as its build stored it in `layers.not_read`.
 use serde_json::Value;
 
 /// Files of a commit the graph does not read, with counts, in the order the build stored them.

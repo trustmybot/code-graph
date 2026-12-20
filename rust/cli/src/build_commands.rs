@@ -1,6 +1,5 @@
-//! The commands that build and set up the graph, `index` and `tools`: the twins of
-//! src/cli/index-command.ts and src/cli/tools-command.ts, run in Rust through code-graph-build and
-//! code-graph-tools with the same output, refusals and exit codes. The one part that is not Rust is
+//! The commands that build and set up the graph, `index` and `tools`, run in Rust through
+//! code-graph-build and code-graph-tools. The one part that is not Rust is
 //! the TypeScript compiler's JS process, which the type-based build of TypeScript and JavaScript
 //! runs: its script is `typescript_script`'s, and without one those languages stay name-based and
 //! the layer's note says so.

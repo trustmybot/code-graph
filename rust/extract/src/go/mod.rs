@@ -1,7 +1,6 @@
-//! Go, read through tree-sitter-go: the Rust twin of src/languages/go/index.ts. Its functions,
-//! methods, types and file-level names, the function literals in them, and the calls each makes;
-//! each rule names the part of the Go spec (https://go.dev/ref/spec) it reads, as the TypeScript
-//! module does.
+//! Go, read through tree-sitter-go: its functions, methods, types and file-level names, the
+//! function literals in them, and the calls each makes; each rule names the part of the Go spec
+//! (https://go.dev/ref/spec) it reads.
 pub mod builtins;
 
 use std::collections::{HashMap, HashSet};

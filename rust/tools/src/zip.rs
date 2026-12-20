@@ -1,6 +1,6 @@
-//! Reads a zip archive (PKWARE's APPNOTE.TXT, sections 4.3 and 4.4): the twin of
-//! src/tooling/zip.ts. It reads the files its central directory lists, stored or deflated; no Zip64
-//! archive, no encrypted entry and no other compression, and says so.
+//! Reads a zip archive (PKWARE's APPNOTE.TXT, sections 4.3 and 4.4). It reads the files its central
+//! directory lists, stored or deflated; no Zip64 archive, no encrypted entry and no other
+//! compression, and says so.
 use std::io::Read;
 
 const LOCAL_HEADER: u32 = 0x0403_4b50;

@@ -1,6 +1,6 @@
 //! The extraction side of code-graph's build (docs/RUST_MIGRATION.md, "Step 2: the build, by
-//! name"): a file's path and text in, the `Extraction` its language's rules find out, the Rust twin
-//! of `extractFile` in src/extract.ts. One module per language, over the shared contract types.
+//! name"): a file's path and text in, the `Extraction` its language's rules find out. One module
+//! per language, over the shared contract types.
 pub mod bash;
 pub mod c;
 mod collector;
@@ -41,8 +41,8 @@ pub const CODE_LANGUAGES: [&str; 12] = [
 ];
 
 /// The extraction of the file at `rel_path` with text `src`, read as the language named `language`:
-/// what `extractFile` in src/extract.ts gives for that language's module. A language not ported yet
-/// is an error that names those that are.
+/// the symbols and references that language's module finds. A language with no module is an error
+/// that names those that have one.
 pub fn extract_file(language: &str, rel_path: &str, src: &str) -> Result<Extraction, String> {
     match language {
         "bash" => bash::extract_bash(rel_path, src),

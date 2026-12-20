@@ -1,7 +1,6 @@
 //! Name-based resolution of code-graph's build (docs/RUST_MIGRATION.md, "Step 2: the build, by
-//! name"): the Rust twin of src/resolve.ts and src/import-config.ts. Given the same candidates,
-//! references, import settings and exports, it gives each reference the same target and each call
-//! the same state as the TypeScript `Resolver`, and resolves only on proof.
+//! name"): given the candidates, references, import settings and exports, it gives each reference
+//! its target and each call its state, and resolves only on proof.
 pub mod import_config;
 pub mod json;
 pub mod posix;

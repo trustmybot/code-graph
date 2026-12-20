@@ -1,6 +1,6 @@
 //! Name-based resolution through the Rust build (docs/RUST_MIGRATION.md, "Step 2: the build, by
-//! name"): code-graph-resolve's `Resolver` and import settings, for the parity tests to set beside
-//! src/resolve.ts and src/import-config.ts. Inputs and answers cross as JSON text.
+//! name"): code-graph-resolve's `Resolver` and import settings, as JavaScript
+//! calls them. Inputs and answers cross as JSON text.
 use std::collections::{HashMap, HashSet};
 
 use code_graph_extract::contract::ExtractedExport;
@@ -115,31 +115,32 @@ pub fn import_config_resolve(configs: String, queries: String) -> Result<String>
     Ok(to_json(&answers))
 }
 
-/// `fileCandidates(base)` of src/import-config.ts.
+/// The files a specifier `base` may name, in the order they are tried.
 #[napi(js_name = "fileCandidates")]
 pub fn file_candidates(base: String) -> Vec<String> {
     resolve::file_candidates(&base)
 }
 
-/// `isImportConfigPath(relPath)` of src/import-config.ts.
+/// Whether a repo path is a config file an index reads: package.json, tsconfig*.json or
+/// jsconfig*.json.
 #[napi(js_name = "isImportConfigPath")]
 pub fn is_import_config_path(rel_path: String) -> bool {
     resolve::is_import_config_path(&rel_path)
 }
 
-/// `JSON.stringify(parseJsonc(text))` of src/import-config.ts: null when the text is no object.
+/// JSON with comments, read and written back as JSON text: null when the text is no object.
 #[napi(js_name = "parseJsonc")]
 pub fn parse_jsonc(text: String) -> Option<String> {
     resolve::parse_jsonc(&text).map(|value| resolve::json::stringify(&value))
 }
 
-/// `shortName(kind, qualifiedName)` of src/resolve.ts.
+/// A symbol's name as references use it: a method's own name, else its qualified name.
 #[napi(js_name = "shortName")]
 pub fn short_name(kind: String, qualified_name: String) -> String {
     resolve::short_name(&kind, &qualified_name)
 }
 
-/// `resolveImport(fromFile, spec, files)` of src/resolve.ts.
+/// The repo file an import of `spec` from `fromFile` names, among `files`.
 #[napi(js_name = "resolveImport")]
 pub fn resolve_import(
     from_file: String,
@@ -149,7 +150,7 @@ pub fn resolve_import(
     resolve::resolve_import(&from_file, spec.as_deref(), &files.into_iter().collect())
 }
 
-/// `resolvePythonImport(fromFile, spec, files)` of src/resolve.ts.
+/// The repo file a Python import of `spec` from `fromFile` names, among `files`.
 #[napi(js_name = "resolvePythonImport")]
 pub fn resolve_python_import(
     from_file: String,

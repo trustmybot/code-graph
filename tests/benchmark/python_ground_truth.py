@@ -52,10 +52,10 @@ CODE_GRAPH.md:
 A field belongs to a class outside every function and class. It is a name assigned in the class
 body, outside the functions and classes in it: by `=`, an annotation with or without a value, as a
 tuple element, or by an augmented assignment. Or it is an attribute assigned, in those same ways, on
-the first positional parameter of a method, a `def` in the class body that is no `@staticmethod`:
-`self.x` and `cls.x`, anywhere in the method's body but in a function or class nested in it. A name
-the class defines with a `def`, a method or an accessor, is no field, nor is a name its body assigns
-a `lambda` directly, a callable. A field's lines are its first assignment statement in the class
+the first positional parameter of a method, a `def` in the class body that is no `@staticmethod` or
+`@builtins.staticmethod`: `self.x` and `cls.x`, anywhere in the method's body but in a function or
+class nested in it. A name the class defines with a `def`, a method or an accessor, is no field, nor
+is a name its body assigns a `lambda` directly, a callable. A field's lines are its first assignment statement in the class
 body, else its first on the first parameter.
 
 For file and type recall, each file also gives its classes, every `class` statement:
@@ -283,7 +283,7 @@ def class_fields(cls):
                     in_body.setdefault(n.id, a)
     on_first = {}
     for m in methods:
-        if any(isinstance(d, ast.Name) and d.id == "staticmethod" for d in m.decorator_list):
+        if any(ast.unparse(d) in ("staticmethod", "builtins.staticmethod") for d in m.decorator_list):
             continue
         params = m.args.posonlyargs + m.args.args
         if not params:

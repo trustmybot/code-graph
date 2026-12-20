@@ -17,7 +17,7 @@ use keys::SettingKey;
 pub const FORMATS: [&str; 5] = ["dotenv", "ini", "json", "toml", "yaml"];
 
 /// The extraction of the file at `rel_path` with text `src`, read as the settings format named
-/// `language`: what `extractFile` in src/extract.ts gives for that format's module. An unknown
+/// `language`: the file's node and a `setting` node for each key the format lists. An unknown
 /// format is an error that names the formats.
 pub fn extract_settings(language: &str, rel_path: &str, src: &str) -> Result<Extraction, String> {
     let keys: Vec<SettingKey> = match language {

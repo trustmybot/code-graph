@@ -1,4 +1,4 @@
-//! The code graph's MCP server over stdio: the twin of src/mcp/server.ts, tools.ts and input.ts.
+//! The code graph's MCP server over stdio.
 //! One repo's graph, read fresh on each call, served as read-only tools; a fixable failure is an
 //! isError answer that names the fix. The JSON-RPC is written by hand, not with rmcp: rmcp writes a
 //! response's keys as `jsonrpc, id, result` and a tool's in its own struct order, and the answers
@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
 use std::sync::{LazyLock, Mutex};
 
-/// The server's name and version: the package's, as src/mcp/server.ts gives them.
+/// The server's name and version: the package's.
 pub const SERVER_NAME: &str = "code-graph";
 pub const SERVER_VERSION: &str = "0.1.0";
 
@@ -29,10 +29,10 @@ const PROTOCOL_VERSIONS: [&str; 5] = [
     "2024-10-07",
 ];
 
-/// The tools' groups in the order they are listed: `TOOL_GROUPS` of src/mcp/tools.ts.
+/// The tools' groups in the order they are listed.
 const TOOL_GROUPS: [&str; 3] = ["planning", "coding", "debugging-review"];
 
-/// Each tool as src/mcp/tools.ts declares it, in `TOOLS` order: name, group, when it is listed, its
+/// Each tool, in the order they are listed: name, group, when it is listed, its
 /// description with its group lead's pointer, and its input schema. tests/unit/native compares this
 /// file with `TOOLS`, so the two cannot drift.
 const TOOLS_JSON: &str = include_str!("tools.json");
@@ -78,7 +78,7 @@ pub static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         .collect()
 });
 
-/// `NOT_BLANK` of src/mcp/input.ts: text with a character that is not white space.
+/// The pattern of text with a character that is not white space.
 const NOT_BLANK: &str = "\\S";
 
 fn describe_text(field: &Value) -> String {
@@ -238,7 +238,7 @@ fn fail_text(fail: Fail) -> String {
     }
 }
 
-/// `areaAnswer(area)` of src/mcp/tools.ts: each placement by path and name, marked gone when its
+/// An area's answer: each placement by path and name, marked gone when its
 /// symbol was not found, and how many it places.
 fn area_answer(area: Value) -> Value {
     let Value::Object(mut area) = area else {
@@ -457,7 +457,7 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
     Ok(Answer::Json(json))
 }
 
-/// One repo's tools: `GraphSession` of src/mcp/server.ts. Each call reads the graph afresh, so an
+/// One repo's tools. Each call reads the graph afresh, so an
 /// index run between calls is seen, but the graph file stays open across calls while it is the
 /// same file. `source` names another graph database and layer to answer from.
 pub struct Session {
@@ -772,7 +772,7 @@ pub fn serve(repo: String) -> std::io::Result<()> {
 }
 
 /// Each group's lead tool and the pointer to it the group's other tools end their description
-/// with: `GROUP_LEADS` of src/mcp/tools.ts.
+/// with.
 const GROUP_LEADS: [(&str, &str, &str); 3] = [
     (
         "planning",
@@ -804,7 +804,7 @@ fn own_description(tool: &Tool) -> &str {
         .unwrap_or(&tool.description)
 }
 
-/// `TOOLS` of src/mcp/tools.ts as JSON text: each tool by name, in order, with its title, group, its own
+/// The tools as JSON text: each tool by name, in order, with its title, group, its own
 /// description and its input schema. Its listing rule and answer are code, which no JSON holds.
 pub fn tools_json() -> String {
     let tools: Map<String, Value> = TOOLS

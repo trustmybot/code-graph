@@ -1,6 +1,5 @@
-//! `Linguist` of src/linguist/table.ts: Linguist's language list and its strategies, read from its
-//! data files. Each rule is Linguist's, as table.ts applies it; like table.ts, it leaves out
-//! Linguist's last step, a statistical guess from the file's text.
+//! Linguist's language list and its strategies, read from its data files. Each rule is
+//! Linguist's; it leaves out Linguist's last step, a statistical guess from the file's text.
 use crate::interpreter::interpreter_of;
 use crate::js_regex::{self, compile};
 use crate::text::{base_name, is_js_space, js_lowercase, utf16_prefix};

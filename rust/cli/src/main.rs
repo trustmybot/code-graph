@@ -1,7 +1,7 @@
-//! The standalone `code-graph` program (docs/RUST_MIGRATION.md, "Step 1: the read side"): the
-//! twin of src/cli/run.ts for the read commands and `mcp`, with the same output, refusals and exit
-//! codes: 0 on success, 1 on a failure it explains, 2 on a usage error, and of src/cli/run.ts's
-//! commands that build, index and tools (docs/RUST_MIGRATION.md, "Step 4: the rest, and the switch").
+//! The standalone `code-graph` program (docs/RUST_MIGRATION.md, "Step 1: the read side"): the read
+//! commands, `mcp`, and the commands that build, index and tools, with exit codes 0 on success, 1
+//! on a failure it explains and 2 on a usage error (docs/RUST_MIGRATION.md, "Step 4: the rest, and
+//! the switch").
 mod build_commands;
 
 use code_graph_cli::commands::{COMMANDS, Fail};

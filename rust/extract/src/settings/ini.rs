@@ -1,7 +1,6 @@
-//! INI files (Linguist's "INI"), as src/languages/settings/ini.ts reads them through the shared INI
-//! reader: each section is a key, each key in it `section.key`, and a key before any section is a
-//! key at the file's top. A head that does not close, or names nothing, is no section, and the keys
-//! under it are none either.
+//! INI files (Linguist's "INI"), read through the shared INI reader: each section is a key, each
+//! key in it `section.key`, and a key before any section is a key at the file's top. A head that
+//! does not close, or names nothing, is no section, and the keys under it are none either.
 use super::ini_reader::read_ini;
 use super::keys::SettingKey;
 

@@ -1,7 +1,6 @@
-//! Python, read through tree-sitter (src/languages/python/index.ts): classes, their fields,
-//! functions and methods, imports and calls, the names a module gives other modules, and the SQL in
-//! its strings. Only the extraction is ported: the type checker the TypeScript module also names
-//! (`tool`) and its stub rule (`declarationsOnly`) are no part of what `extractFile` gives.
+//! Python, read through tree-sitter: classes, their fields, functions and methods, imports and
+//! calls, the names a module gives other modules, and the SQL in its strings. Type-based resolution
+//! is no part of the extraction: code-graph-tools does it.
 pub mod builtins;
 mod scopes;
 mod strings;
@@ -344,6 +343,8 @@ fn first_parameter(function: Node<'_>, src: &Source16) -> Option<String> {
     param_name(first, src)
 }
 
+/// Whether `function` is decorated `@staticmethod` or `@builtins.staticmethod`; a name rebound to
+/// `staticmethod` or imported under another name is not followed.
 fn is_static_method(function: Node<'_>, src: &Source16) -> bool {
     function
         .parent()
@@ -354,7 +355,12 @@ fn is_static_method(function: Node<'_>, src: &Source16) -> bool {
                     && named(d)
                         .into_iter()
                         .find(|c| c.kind() != "comment")
-                        .is_some_and(|c| src.text(c) == "staticmethod")
+                        .is_some_and(|c| {
+                            matches!(
+                                src.text(c).as_str(),
+                                "staticmethod" | "builtins.staticmethod"
+                            )
+                        })
             })
         })
 }

@@ -1,6 +1,6 @@
 //! The build through the Rust core (docs/RUST_MIGRATION.md, "Step 2: the build, by name" and "Step
-//! 3: the build, by type"): code-graph-build's `build_layer`, the twin of `buildLayer` in
-//! src/build.ts, for the parity tests to set beside the TypeScript build.
+//! 3: the build, by type"): code-graph-build's `build_layer`, as JavaScript
+//! calls it.
 use crate::handle::GraphRef;
 use code_graph_build::database::open_graph_db;
 use code_graph_build::layer::{BuildOptions, build_layer};
@@ -43,7 +43,7 @@ pub fn build_layer_by_name(
     serde_json::to_string(&stats).map_err(failure)
 }
 
-/// The options of `buildLayer` in src/build.ts, as JSON: `{ force?, strategy?, places? }`, with
+/// The options of a layer's build, as JSON: `{ force?, strategy?, places? }`, with
 /// `program` naming the program that builds and `typescriptScript` the TypeScript compiler's
 /// process script.
 #[derive(Deserialize, Default)]

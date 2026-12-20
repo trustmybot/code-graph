@@ -1,7 +1,6 @@
-//! A quoted key's text as its format reads it, for JSON, YAML and TOML, as
-//! src/languages/settings/quoted.ts reads it: a double-quoted key's escapes are YAML's, of which
-//! JSON's and TOML's are a subset; a single-quoted key has no escapes but YAML's `''` for one
-//! quote. An escape none of them knows is kept as written.
+//! A quoted key's text as its format reads it, for JSON, YAML and TOML: a double-quoted key's
+//! escapes are YAML's, of which JSON's and TOML's are a subset; a single-quoted key has no escapes
+//! but YAML's `''` for one quote. An escape none of them knows is kept as written.
 
 /// What a one-character escape `\c` stands for, or None for one no format knows.
 fn single_escape(c: char) -> Option<char> {

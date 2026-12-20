@@ -1,5 +1,5 @@
 //! `Collector` in src/languages/contract.ts: gathers one file's symbols and references as a
-//! language's rules find them, and `withParents` in src/extract.ts, which gives every symbol a container.
+//! language's rules find them, and gives every symbol a container.
 use std::collections::HashMap;
 
 use crate::contract::{

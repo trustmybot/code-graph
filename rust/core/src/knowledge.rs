@@ -1,8 +1,8 @@
 //! The knowledge re-check of a build through the Rust core (docs/RUST_MIGRATION.md, "Step 2: the
-//! build, by name"): code-graph-knowledge's `recheckAreas`, `recheckConcepts` and `testFilesOf`, and
-//! code-graph-read's `callsOf` and `countsOf`, for the parity tests to set beside the TypeScript's.
-//! A re-check opens graph.db for writing and runs in one transaction, as the build runs it; the
-//! commit's files are read from git as src/git-source.ts reads them.
+//! build, by name"): code-graph-knowledge's `recheckAreas`, `recheckConcepts` and `testFilesOf`,
+//! and code-graph-read's `callsOf` and `countsOf`, for the parity tests to set beside the
+//! TypeScript's. A re-check opens graph.db for writing and runs in one transaction, as the build
+//! runs it; the commit's files are read from git's objects.
 use crate::handle::GraphRef;
 use code_graph_build::git_source::{TreeEntry, commit_reader, list_tree};
 use code_graph_knowledge as knowledge;
@@ -85,7 +85,7 @@ pub fn test_files_of(db: GraphRef, paths: Vec<String>) -> Result<Vec<String>> {
     })
 }
 
-/// `callsOf(db, layer)` of src/build.ts on the graph `db`, as JSON text.
+/// The calls of `layer` in the graph `db`, counted by state, as JSON text.
 #[napi(js_name = "callsOf")]
 pub fn calls_of(db: GraphRef, layer: String) -> Result<String> {
     let counts = db.on(open, |db| {
@@ -101,7 +101,8 @@ struct StateCount {
     n: i64,
 }
 
-/// `countsOf(rows)` of src/lookups.ts, rows and answer as JSON text.
+/// Call counts from rows of a call state and how many calls are in it, rows and answer as JSON
+/// text.
 #[napi(js_name = "countsOf")]
 pub fn counts_of(rows: String) -> Result<String> {
     let rows: Vec<StateCount> = serde_json::from_str(&rows).map_err(|error| {
@@ -114,13 +115,13 @@ pub fn counts_of(rows: String) -> Result<String> {
     serde_json::to_string(&code_graph_read::counts_of(&rows)).map_err(failure)
 }
 
-/// `[...anchorsOf(markdown)]` of src/knowledge/markdown-headings.ts.
+/// The anchors GitHub makes for the markdown's headings.
 #[napi(js_name = "anchorsOf")]
 pub fn anchors_of(markdown: String) -> Vec<String> {
     knowledge::anchors_of(&markdown)
 }
 
-/// `slugify(heading)` of src/knowledge/markdown-headings.ts.
+/// The anchor GitHub makes for a heading.
 #[napi]
 pub fn slugify(heading: String) -> String {
     knowledge::slugify(&heading)
@@ -227,7 +228,7 @@ pub fn remove_database(db: GraphRef, name: String) -> Result<String> {
     json_in_transaction(&db, |db| knowledge::databases::remove_database(db, &name))
 }
 
-/// `parseAnchor(text)` of src/knowledge/concepts.ts, as JSON text of `{ path, qualifiedName }`.
+/// A concept anchor's path and qualified name, as JSON text of `{ path, qualifiedName }`.
 #[napi(js_name = "parseAnchor")]
 pub fn parse_anchor(text: String) -> Result<String> {
     let (path, qualified_name) = knowledge::parse_anchor(&text);
@@ -235,7 +236,7 @@ pub fn parse_anchor(text: String) -> Result<String> {
         .map_err(failure)
 }
 
-/// `proseLines(markdown)` of src/knowledge/markdown-headings.ts, as JSON text of `[{ text, line }]`.
+/// The markdown's prose lines, as JSON text of `[{ text, line }]`.
 #[napi(js_name = "proseLines")]
 pub fn prose_lines(markdown: String) -> Result<String> {
     let lines: Vec<serde_json::Value> = knowledge::prose_lines(&markdown)
@@ -263,7 +264,7 @@ pub fn upsert_concept(
     serde_json::to_string(&answer).map_err(failure)
 }
 
-/// `laneOf(path)` of src/knowledge/test-paths.ts: "test" or "product" by the test rule alone.
+/// A path's lane: "test" or "product" by the test rule alone.
 #[napi(js_name = "laneOf")]
 pub fn lane_of(path: String) -> String {
     let lane = if code_graph_read::areas::is_test_path(&path) {

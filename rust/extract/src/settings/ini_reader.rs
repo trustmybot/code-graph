@@ -1,8 +1,8 @@
-//! The one reader of INI files (Linguist's "INI"), as src/languages/settings/ini-reader.ts reads them
-//! by the rules of pytest's iniconfig: `[name]` opens a section, `key = value` or `key: value` sets a
-//! key at whichever of `=` and `:` comes first, an indented line continues the last key's value on a
-//! new line, and a line whose first character past its indent is `#` or `;` is a comment. A key
-//! before any section is at the file's top.
+//! The one reader of INI files (Linguist's "INI"), by the rules of pytest's iniconfig: `[name]`
+//! opens a section, `key = value` or `key: value` sets a key at whichever of `=` and `:` comes
+//! first, an indented line continues the last key's value on a new line, and a line whose first
+//! character past its indent is `#` or `;` is a comment. A key before any section is at the file's
+//! top.
 use crate::js_text::is_js_space;
 
 /// A section's head: its name, or None when the line opens with `[` and does not close it.

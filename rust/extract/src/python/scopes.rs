@@ -1,6 +1,5 @@
-//! How Python's scopes bind names, read from the tree alone, as src/languages/python/index.ts reads
-//! them: `targetNames`, `withTargets`, `paramName`, `bodyNames` and `globalNames`, and the
-//! `PyBinding` a scope gives a name.
+//! How Python's scopes bind names, read from the tree alone: the names an assignment, a parameter,
+//! a body or a `global` statement binds, and the `PyBinding` a scope gives a name.
 use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;

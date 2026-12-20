@@ -1,17 +1,17 @@
 //! graph.db's schema and the steps that bring an older graph to it: `SCHEMA` and the `SCHEMA_*`
-//! steps of src/database/db.ts. SQLite keeps each table's creating statement as written, so the text
+//! steps. SQLite keeps each table's creating statement as written, so the text
 //! of every `CREATE` here is the TypeScript's, character for character: a graph made by either half
 //! has the same `sqlite_master` rows.
 use rusqlite::{Connection, OptionalExtension};
 
-/// The states of a call (`CALL_STATES` in src/resolve.ts), as SQL values.
+/// The states of a call, as SQL values.
 macro_rules! call_states_sql {
     () => {
         "'resolved', 'external', 'unresolved'"
     };
 }
 
-/// The resolution strategies (`RESOLUTION_STRATEGIES` in src/database/strategies.ts), as SQL values.
+/// The resolution strategies, as SQL values.
 macro_rules! strategies_sql {
     () => {
         "'name-based', 'type-based'"

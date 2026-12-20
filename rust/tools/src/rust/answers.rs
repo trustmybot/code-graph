@@ -1,6 +1,5 @@
-//! rust-analyzer's answers for the graph's calls, read from its output: `readAnswers` and
-//! `answerCalls` of src/languages/rust/tool.ts. For each call the built-in parser found, the symbol
-//! rust-analyzer gives at the call's name is:
+//! rust-analyzer's answers for the graph's calls, read from its output. For each call the built-in
+//! parser found, the symbol rust-analyzer gives at the call's name is:
 //! - resolved, when it is defined in the repo, at one place, and that place is one node of the
 //!   graph: in the same file, of the same name, its lines holding the definition; when two hold
 //!   it, the one that starts on its line. An enum's variant resolves to its enum, and a tuple

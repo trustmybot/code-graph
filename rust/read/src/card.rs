@@ -1,6 +1,5 @@
-//! A symbol's card and the lookup that answers with cards: the twins of `symbolCard`,
-//! `lookupSymbol` and `callsTo` in src/lookups.ts, with the same SQL, row order and cuts. Each object
-//! is shaped as the TypeScript one, so a key TypeScript adds only when present is absent otherwise.
+//! A symbol's card and the lookups that answer with cards: a symbol by name and the calls to it.
+//! A key the answer has only when present is absent otherwise.
 use crate::areas::{self, Area};
 use crate::find::{
     FILE_KIND, SETTING_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row, symbol_rows_named,
@@ -23,7 +22,7 @@ const ROW_LINES_MAX: usize = 10;
 const SYMBOL_MATCHES_MAX: usize = 10;
 /// The edge kinds that are calls: `CALL_EDGES`.
 pub(crate) const CALL_EDGES: [&str; 4] = ["calls", "instantiates", "runs", "sources"];
-/// The call states in their usual order: `CALL_STATES` in src/resolve.ts.
+/// The call states in their usual order.
 const CALL_STATES: [&str; 3] = ["resolved", "external", "unresolved"];
 /// A call edge whose call state is not set: `NO_CALL_STATE`.
 const NO_CALL_STATE: &str = "none";

@@ -1,8 +1,8 @@
-//! The name-based build of one layer, the twin of `buildLayer` in src/build.ts for a layer built by
-//! name-based resolution: the commit's files read from git and each parsed once per blob through the
-//! `parsed` cache (`planCommit`), their references resolved by name, and the whole layer written in
-//! one transaction (`applyLayer`), then, for the base layer, the knowledge re-check. Every row is
-//! written in the TypeScript's order, so both builds give the same graph.db, row ids included.
+//! The build of one layer by name-based resolution: the commit's files read from git and each
+//! parsed once per blob through the `parsed` cache (`planCommit`), their references resolved by
+//! name, and the whole layer written in one transaction (`applyLayer`), then, for the base layer,
+//! the knowledge re-check. Every row is written in the TypeScript's order, so both builds give the
+//! same graph.db, row ids included.
 use crate::database::write::{
     self, DirRow, EdgeRow, FileRow, MayEdgeRow, ShapeColumn, ShapeForeignKey, ShapeRow, SymbolRow,
     dir_of,
@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-/// Why a minified bundle has no symbols: `MINIFIED` in src/build.ts.
+/// Why a minified bundle has no symbols.
 pub const MINIFIED: &str = "minified; not parsed";
 /// The longest parse error kept, in UTF-16 code units: `MAX_ERROR_CHARS`.
 const MAX_ERROR_CHARS: usize = 200;

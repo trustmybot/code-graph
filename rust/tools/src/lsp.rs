@@ -1,5 +1,5 @@
-//! A language server's connection over its standard input and output (the LSP base protocol): the
-//! twin of the Connection class in src/languages/c/clangd.ts, for every adapter that drives a
+//! A language server's connection over its standard input and output (the LSP base protocol),
+//! for every adapter that drives a
 //! language server. Each message is framed by its Content-Length header; a request waits for the
 //! response of its id, a notification waits for nothing, and a request from the server, such as one
 //! for its work-done progress, is answered with nothing. The diagnostics the server publishes are

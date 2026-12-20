@@ -1,7 +1,6 @@
-//! The cap on each tool's answer: the twin of `capAnswer` in src/mcp/answer-cap.ts. An answer over
-//! the cap is cut at an item or line boundary, with a note that says what was left out and how to
-//! get the rest. Lengths count UTF-16 code units and JSON text is `JSON.stringify`'s, as the
-//! TypeScript measures and writes them, so both sides cut at the same place.
+//! The cap on each tool's answer. An answer over the cap is cut at an item or line boundary, with a
+//! note that says what was left out and how to get the rest. Lengths count UTF-16 code units and
+//! JSON text is `JSON.stringify`'s, so an answer is cut where a JavaScript reader would measure it.
 use crate::js_json::{number_text, parse, stringify, stringify_len};
 use crate::js_text::utf16_len;
 use serde_json::{Number, Value};

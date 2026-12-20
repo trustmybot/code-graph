@@ -1,13 +1,14 @@
-// The TypeScript twins' answers, frozen before the TypeScript was deleted (docs/RUST_MIGRATION.md,
-// "Step 4: the rest, and the switch"). The parity tests compared each Rust answer with its TypeScript
-// twin's on the same input; each now compares it with the twin's answer saved in
+// The saved answers the parity tests compare the Rust core with: one file per test file, in
 // tests/fixtures/expected/<test file's path below tests/>.json, such as unit/native/find.json, one
-// entry per named case.
+// entry per named case. They began as the answers of the TypeScript twins, frozen before the
+// TypeScript was deleted (docs/RUST_MIGRATION.md, "Step 4: the rest, and the switch").
 //
-// The answers were saved by running the tests with CODE_GRAPH_FREEZE=1 while the TypeScript still
-// existed: then `typeScript` is called and its answer written. Without it, the saved answer is read,
-// and `typeScript` is never called. An answer longer than DIGEST_OVER characters of JSON is saved as
-// its SHA-256 digest and length, which keeps the files small; a mismatch then names no difference.
+// A run with CODE_GRAPH_FREEZE=1 refreezes them: each `expect` saves the answer the Rust core gives
+// for its case in place of the saved one, and passes; `git diff tests/fixtures/expected` then names
+// the cases whose answer moved. Any other run reads the saved answer and compares. A `value`, a saved
+// fact no code gives anymore, is only ever read. An answer longer than DIGEST_OVER characters of
+// JSON is saved as its SHA-256 digest and length, which keeps the files small; a mismatch then names
+// no difference.
 import { expect } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -18,7 +19,7 @@ import path from "node:path";
 /** Where the frozen answers live, one file per test file. */
 export const EXPECTED_DIR = path.resolve(import.meta.dir, "..", "fixtures", "expected");
 
-/** Whether this run saves the TypeScript twins' answers instead of reading them. */
+/** Whether this run saves the Rust core's answers instead of comparing with the saved ones. */
 export const FREEZING = process.env.CODE_GRAPH_FREEZE === "1";
 
 /** Answers longer than this, as JSON text, are saved as their digest. */
@@ -42,36 +43,31 @@ export function asJson(value: unknown): Json {
 
 /** The answers of one test file, read once and, when freezing, written after each new one. */
 class Answers {
-  private readonly file: string;
   private readonly saved: Record<string, Json>;
   private readonly frozenNow = new Set<string>();
 
-  constructor(testFile: string) {
-    const below = path.relative(path.resolve(import.meta.dir, ".."), testFile);
-    if (below.startsWith("..")) throw new Error(`${testFile} is not a file under tests/`);
-    this.file = path.join(EXPECTED_DIR, `${below.replace(/\.test\.ts$|\.ts$/, "")}.json`);
-    this.saved = existsSync(this.file) ? (JSON.parse(readFileSync(this.file, "utf8")) as Record<string, Json>) : {};
+  constructor(private readonly file: string) {
+    this.saved = existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as Record<string, Json>) : {};
   }
 
-  /** The saved answer of case `name`; when freezing, `typeScript`'s answer, saved first. */
-  get(name: string, typeScript?: () => unknown): Json {
-    if (FREEZING) {
-      if (!typeScript) throw new Error(`case ${JSON.stringify(name)} has no TypeScript twin to freeze`);
-      const answer = saved(asJson(typeScript()));
-      if (this.frozenNow.has(name) && JSON.stringify(this.saved[name]) !== JSON.stringify(answer)) {
-        throw new Error(`case ${JSON.stringify(name)} of ${this.file} was frozen twice with different answers: give each case its own name`);
-      }
-      this.frozenNow.add(name);
-      this.saved[name] = answer;
-      const sorted = Object.fromEntries(Object.keys(this.saved).sort().map((key) => [key, this.saved[key]!]));
-      mkdirSync(path.dirname(this.file), { recursive: true });
-      // One case a line, so a re-freeze's diff names the cases that changed.
-      const body = Object.entries(sorted).map(([key, value]) => `  ${JSON.stringify(key)}: ${JSON.stringify(value)}`);
-      writeFileSync(this.file, `{\n${body.join(",\n")}\n}\n`);
-      return answer;
-    }
+  /** The saved answer of case `name`. */
+  get(name: string): Json {
     if (!(name in this.saved)) throw new Error(`no frozen answer for case ${JSON.stringify(name)} in ${this.file}`);
     return this.saved[name]!;
+  }
+
+  /** Saves `answer` as case `name`'s answer and rewrites the file. */
+  freeze(name: string, answer: Json): void {
+    if (this.frozenNow.has(name) && JSON.stringify(this.saved[name]) !== JSON.stringify(answer)) {
+      throw new Error(`case ${JSON.stringify(name)} of ${this.file} was frozen twice with different answers: give each case its own name`);
+    }
+    this.frozenNow.add(name);
+    this.saved[name] = answer;
+    const sorted = Object.fromEntries(Object.keys(this.saved).sort().map((key) => [key, this.saved[key]!]));
+    mkdirSync(path.dirname(this.file), { recursive: true });
+    // One case a line, so a refreeze's diff names the cases that changed.
+    const body = Object.entries(sorted).map(([key, value]) => `  ${JSON.stringify(key)}: ${JSON.stringify(value)}`);
+    writeFileSync(this.file, `{\n${body.join(",\n")}\n}\n`);
   }
 }
 
@@ -84,20 +80,37 @@ function saved(answer: Json): Json {
 
 const byFile = new Map<string, Answers>();
 
-/** The frozen answers of the test file at `testFile` (its import.meta.path). */
-export function frozenAnswers(testFile: string): {
-  /** Asserts that `actual` is the frozen answer of case `name`, down to its JSON key order, and returns `actual`. */
-  expect<T>(name: string, actual: T, typeScript?: () => unknown): T;
+/**
+ * The frozen answers of the test file at `testFile` (its import.meta.path), read once per file.
+ * `expectedDir` and `freezing` default to EXPECTED_DIR and FREEZING; a test of this module gives its
+ * own, and a given `expectedDir` is read anew on each call, as a later run would read it.
+ */
+export function frozenAnswers(
+  testFile: string,
+  { expectedDir, freezing = FREEZING }: { expectedDir?: string; freezing?: boolean } = {},
+): {
+  /** Asserts that `actual` is the frozen answer of case `name`, down to its JSON key order, and returns `actual`; when freezing, saves it as that answer. */
+  expect<T>(name: string, actual: T): T;
   /** The frozen answer of case `name`, as JSON. */
-  value<T = Json>(name: string, typeScript?: () => unknown): T;
+  value<T = Json>(name: string): T;
 } {
-  let answers = byFile.get(testFile);
-  if (!answers) byFile.set(testFile, (answers = new Answers(testFile)));
+  const below = path.relative(path.resolve(import.meta.dir, ".."), testFile);
+  if (below.startsWith("..")) throw new Error(`${testFile} is not a file under tests/`);
+  const file = path.join(expectedDir ?? EXPECTED_DIR, `${below.replace(/\.test\.ts$|\.ts$/, "")}.json`);
+  let answers = expectedDir === undefined ? byFile.get(file) : undefined;
+  if (!answers) {
+    answers = new Answers(file);
+    if (expectedDir === undefined) byFile.set(file, answers);
+  }
   const own = answers;
   return {
-    expect<T>(name: string, actual: T, typeScript?: () => unknown): T {
-      const expected = own.get(name, typeScript);
+    expect<T>(name: string, actual: T): T {
       const got = asJson(actual);
+      if (freezing) {
+        own.freeze(name, saved(got));
+        return actual;
+      }
+      const expected = own.get(name);
       if (isDigest(expected)) {
         expect(saved(got)).toEqual(expected);
         return actual;
@@ -107,8 +120,8 @@ export function frozenAnswers(testFile: string): {
       expect(JSON.stringify(got, null, 1)).toBe(JSON.stringify(expected, null, 1));
       return actual;
     },
-    value<T = Json>(name: string, typeScript?: () => unknown): T {
-      const value = own.get(name, typeScript);
+    value<T = Json>(name: string): T {
+      const value = own.get(name);
       if (isDigest(value)) throw new Error(`case ${JSON.stringify(name)} was saved as a digest, too long to read back as a value`);
       return value as T;
     },

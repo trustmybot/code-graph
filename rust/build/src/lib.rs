@@ -1,7 +1,6 @@
-//! The build's choice of files, the twin of the part of `planCommit` in src/build.ts that decides
-//! which files of a commit are read and as what: every file of the commit's tree, the rule that
-//! leaves it out, the languages Linguist's rules name it, the language module that reads it, and
-//! why none does.
+//! The build's choice of files: which files of a commit are read and as what: every file of the
+//! commit's tree, the rule that leaves it out, the languages Linguist's rules name it, the language
+//! module that reads it, and why none does.
 pub mod database;
 pub mod git_source;
 pub mod id;
@@ -21,10 +20,10 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-/// src/build.ts's MAX_PARSE_BYTES: a file larger than this keeps its language but is not parsed.
+/// A file larger than this keeps its language but is not parsed.
 pub const MAX_PARSE_BYTES: u64 = 1_000_000;
 
-/// src/build.ts's TOO_LARGE: why a file over MAX_PARSE_BYTES has no symbols.
+/// Why a file over MAX_PARSE_BYTES has no symbols.
 pub const TOO_LARGE: &str = "larger than 1000000 bytes; not parsed";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,7 +32,7 @@ enum Kind {
     Generated,
 }
 
-/// src/extract.ts's LEFT_OUT: the rules that leave a path out of the graph, by name and kind.
+/// The rules that leave a path out of the graph, by name and kind.
 static LEFT_OUT: LazyLock<Vec<(&'static str, Kind, Regex)>> = LazyLock::new(|| {
     let rule = |name, kind, pattern: &str| (name, kind, Regex::new(pattern).expect("a rule"));
     vec![

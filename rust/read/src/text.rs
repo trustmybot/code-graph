@@ -1,16 +1,16 @@
-//! The text `code-graph` prints for the graph's answers: the twins of the `*Lines` functions and
-//! `indexedLine` in src/cli/format.ts, `statsLines` and the count texts of src/read/stats.ts, and
-//! `notReadLines` and `notReadSummary` of src/not-read.ts. Each takes the answer as JSON, as either
-//! side's lookup gives it, and writes what the TypeScript writes, a missing field as `undefined`.
+//! The text `code-graph` prints for the graph's answers: the lines of each answer, the indexed
+//! line, the stats lines and their count texts, and the lines and summary of what a layer does not
+//! read. Each takes the answer as JSON and writes a missing field as `undefined`.
 use crate::js_json::{display, join, number_text, truthy};
 use crate::js_text::utf16_len;
 use serde_json::Value;
 
-/// The kinds of node `cardLines` treats apart, as NODE_LABELS in src/languages/contract.ts names them.
+/// The kinds of node `cardLines` treats apart, as NODE_LABELS in src/languages/contract.ts names
+/// them.
 const FILE_LABEL: &str = "file";
 const SETTING_LABEL: &str = "setting";
 
-/// The dead-code lists in the order their totals are written, as DEAD_CODE_CATEGORIES in src/audits/dead-code.ts.
+/// The dead-code lists in the order their totals are written.
 const DEAD_CODE_CATEGORIES: [&str; 4] = ["unused", "test-only", "file-local", "unwritten-table"];
 
 const NO_ROWS: &[Value] = &[];

@@ -1,4 +1,4 @@
-//! C++, read through tree-sitter-cpp: the Rust twin of src/languages/cpp/index.ts. Its namespaces,
+//! C++, read through tree-sitter-cpp: its namespaces,
 //! classes, structures, unions and enumerations, their member functions, the functions of its
 //! namespaces, its lambdas, its variables of the global namespace, and the calls each function
 //! makes. The rules are in ../c/family.rs, which C shares.

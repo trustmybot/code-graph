@@ -1,6 +1,5 @@
-//! The project's named SQL databases as the planner writes and reads them: `listDatabases`,
-//! `getDatabase`, `upsertDatabase`, `removeDatabase` and `databaseOfPath` in src/knowledge/databases.ts, each writing
-//! the rows its TypeScript twin writes and answering what it answers, refusals in the same words.
+//! The project's named SQL databases as the planner writes and reads them: listing, getting,
+//! setting and removing one, and the database a path belongs to.
 use crate::BASE_LAYER;
 use crate::clock::{new_id, now_iso};
 use crate::writes::Written;
@@ -13,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// A named database: `NamedDatabase` in src/knowledge/databases.ts.
+/// A named database.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NamedDatabase {

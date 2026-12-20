@@ -1,4 +1,4 @@
-//! Record ids, the twin of src/id.ts: ULIDs, 10 characters of millisecond time then 16 random
+//! Record ids: ULIDs, 10 characters of millisecond time then 16 random
 //! characters, all in Crockford base32. They sort as text in time order and never collide across
 //! machines, so a row can be copied to another database without renumbering.
 use std::sync::{LazyLock, Mutex};

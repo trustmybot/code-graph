@@ -1,4 +1,4 @@
-//! Resolves a reference to its definition only on proof, as src/resolve.ts does: the same file, a
+//! Resolves a reference to its definition only on proof: the same file, a
 //! resolved import, an explicit path, a declared receiver type, or the one definition of a script.
 //! A bare name that matches a symbol elsewhere is never proof, so such a reference stays
 //! unresolved rather than risk a wrong edge.

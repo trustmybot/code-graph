@@ -1,4 +1,4 @@
-//! src/knowledge/markdown-headings.ts: markdown headings and the anchors GitHub makes for them, by
+//! Markdown headings and the anchors GitHub makes for them, by
 //! which a concept's design page is matched. JavaScript's `\s` and `.` are spelled out, since
 //! Rust's differ from them on a few characters.
 use regex::Regex;

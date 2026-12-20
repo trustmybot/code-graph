@@ -1,5 +1,5 @@
-//! The edges from one area into another, read as graph.db stores them and never written: `areaEdges`
-//! in src/audits/area-edges.ts. The resolved calls and imports whose source symbol's file is in one
+//! The edges from one area into another, read as graph.db stores them and never written.
+//! The resolved calls and imports whose source symbol's file is in one
 //! area and whose target symbol's file is in another; a file in several areas counts for each, except
 //! that an edge counts for no pair of areas that both its files are in.
 use crate::areas::{self, Area};
@@ -20,7 +20,7 @@ pub const AREA_EDGES_LIMIT_MAX: f64 = 100.0;
 /// How many sample edges a file pair lists before it gives a more count: `AREA_EDGE_SAMPLES`.
 const AREA_EDGE_SAMPLES: usize = 5;
 
-/// The edges of a call: `CALL_EDGES` in src/lookups.ts.
+/// The edges of a call.
 const CALL_EDGES: [&str; 4] = ["calls", "instantiates", "runs", "sources"];
 const IMPORT_EDGE: &str = "imports";
 

@@ -1,7 +1,7 @@
-//! The change-sizing reads: the twins of `impact`, `testsFor` and `callPaths` in src/impact.ts, with
-//! `resolveName` and every helper they use, the same SQL, walk order, sorts and cuts. The walks follow
-//! must edges of the call kinds only; may edges are walked only when asked, and their callers are kept
-//! apart. Each object is shaped as the TypeScript one, so a key TypeScript adds only when present is
+//! The change-sizing reads: the impact of a change, the tests for a symbol and the call paths
+//! between two, with the name resolution and every helper they use. The walks follow must edges of
+//! the call kinds only; may edges are walked only when asked, and their callers are kept apart.
+//! Each object is shaped as the TypeScript one, so a key TypeScript adds only when present is
 //! absent otherwise, and a key it sets to null is null.
 use crate::areas::{self, Area};
 use crate::card::{

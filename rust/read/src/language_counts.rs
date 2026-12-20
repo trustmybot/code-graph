@@ -1,4 +1,4 @@
-//! The files of a layer per language, the twin of src/knowledge/language-counts.ts.
+//! The files of a layer per language.
 use rusqlite::Connection;
 
 /// The same query as the TypeScript lookup, so both give the same rows in the same order.

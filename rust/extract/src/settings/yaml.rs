@@ -1,4 +1,4 @@
-//! YAML files, as src/languages/settings/yaml.ts reads them through tree-sitter's YAML grammar: each
+//! YAML files, read through tree-sitter's YAML grammar: each
 //! key of a mapping is a key, its path the keys above it then its own, in each document of the
 //! file. A sequence is the one key that holds it, and nothing in it is a key. A merge key (`<<`) is
 //! no key and an alias is not expanded. A scalar key is named by its text as written, its quotes

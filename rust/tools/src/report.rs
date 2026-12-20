@@ -1,5 +1,5 @@
 //! Which tool each language of a repo would be built with now, and whose copy it is, as
-//! `code-graph tools` lists it: the twin of src/tooling/tool-report.ts. It runs the find order and
+//! `code-graph tools` lists it. It runs the find order and
 //! only that: it downloads and installs nothing.
 use serde::{Deserialize, Serialize};
 

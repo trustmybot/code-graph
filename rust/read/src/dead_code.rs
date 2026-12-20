@@ -1,6 +1,6 @@
-//! The dead-code listing: the twin of `deadCode` in src/audits/dead-code.ts, with the queries of the
-//! card it shares in src/lookups.ts (`refsInto`, `mayEdgesInto`, `namedSymbolsOfKinds`, `tablesOf`,
-//! `tableRefs`) and its rule for test code, so the listing and the card agree as they do in TypeScript.
+//! The dead-code listing, with the queries it shares with a symbol's card (the references and may
+//! edges into a symbol, the named symbols of some kinds, the tables and their references) and its
+//! rule for test code, so the listing and the card agree.
 use crate::areas::{self, Area, AreaFilter};
 use crate::card::{
     CALL_EDGES, NAMED_SOURCE, is_table_node, is_test_file, json_ids, placeholders, test_code_of,
@@ -30,15 +30,14 @@ const DATA_SOURCE_KIND: &str = "data_source";
 /// `DEAD_CODE_LIMIT` and `DEAD_CODE_LIMIT_MAX`.
 const DEAD_CODE_LIMIT: f64 = 50.0;
 const DEAD_CODE_LIMIT_MAX: f64 = 200.0;
-/// The extractor this build's graphs come from: `EXTRACTOR_VERSION` in src/build.ts.
+/// The extractor this build's graphs come from.
 const EXTRACTOR_VERSION: i64 = 127;
 /// The hint of a write that creates its table: `CREATING_WRITE` in src/languages/contract.ts.
 const CREATING_WRITE: &str = "creates";
 /// The prefixes of SQLite's own catalog: `CATALOG_PREFIXES`.
 const CATALOG_PREFIXES: [&str; 2] = ["sqlite_", "pragma_"];
 
-/// What the listing is asked: `DeadCodeOptions`, with the areas its filter is built from as
-/// src/mcp/tools.ts builds it.
+/// What the listing is asked: `DeadCodeOptions`, with the areas its filter is built from.
 #[derive(Clone, Debug, Default)]
 pub struct DeadCodeOptions {
     pub category: Option<String>,
@@ -574,8 +573,8 @@ fn surest_first(a: &DeadCodeRow, b: &DeadCodeRow) -> Ordering {
         .then_with(|| locale_compare(&a.qualified_name, &b.qualified_name))
 }
 
-/// `deadCode(db, layer, options)` with the filter src/mcp/tools.ts builds from the areas, which it
-/// builds first: an unknown area is refused before a layer built by an older extractor.
+/// The dead code of `layer`, filtered by the areas of `options`, whose filter it builds first: an
+/// unknown area is refused before a layer built by an older extractor.
 pub fn dead_code(
     db: &Connection,
     layer: &str,
@@ -669,8 +668,8 @@ fn count(n: usize) -> i64 {
 }
 
 /// The dead code of `layer`, as code_graph_dead answers it from `deadCode(db, layer, { category,
-/// kind, filter, limit, offset })` with the filter of `area` and `skip`; an unknown area and a layer
-/// built by an older extractor are refused in the TypeScript's words.
+/// kind, filter, limit, offset })` with the filter of `area` and `skip`; an unknown area and a
+/// layer built by an older extractor are refused in the TypeScript's words.
 pub fn dead_code_of(
     graph: &crate::Graph,
     layer: &str,

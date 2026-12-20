@@ -1,5 +1,5 @@
-//! Installing a language's tool (CODE_GRAPH.md, "Where a language's tool comes from"): the twin of
-//! src/tooling/tool-install.ts. An install is asked for, checked, and never part of a read:
+//! Installing a language's tool (CODE_GRAPH.md, "Where a language's tool comes from"). An install
+//! is asked for, checked, and never part of a read:
 //! - the pinned release is downloaded and checked against the digest code-graph carries; a failed
 //!   check installs nothing;
 //! - it is unpacked into a folder of its own in the tools folder and moved into place whole, so two

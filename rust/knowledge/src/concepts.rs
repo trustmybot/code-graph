@@ -1,4 +1,4 @@
-//! `recheckConcepts` in src/knowledge/concepts.ts: each concept's anchors checked against the base
+//! The re-check of the concepts: each concept's anchors checked against the base
 //! layer and its design page against the commit's files; a concept whose code or page is gone is
 //! marked broken, never dropped.
 use crate::clock::{new_id, now_iso};

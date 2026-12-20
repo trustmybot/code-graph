@@ -1,4 +1,4 @@
-//! src/git-source.ts: a repo at one commit, read straight from git's objects, never from the
+//! A repo at one commit, read straight from git's objects, never from the
 //! working folder. It runs the git command with the TypeScript's arguments, so both halves read
 //! the same tree, the same bytes and the same answer to a ref, whatever git's version and config.
 use std::collections::HashMap;

@@ -15,7 +15,7 @@ pub use areas::{ensure_tests_area, recheck_areas, test_files_of};
 pub use concepts::{parse_anchor, recheck_concepts};
 pub use markdown::{anchors_of, prose_lines, slugify};
 
-/// The layer of the base branch: `BASE_LAYER` in src/database/db.ts.
+/// The layer of the base branch.
 pub const BASE_LAYER: &str = "base";
 
 /// The program that writes graph.db, as a row's author names it: `PROGRAM_NAME` in src/program.ts.
