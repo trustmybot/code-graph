@@ -2,7 +2,9 @@
 //! command line and the MCP server, shared by the binary (src/main.rs) and the Node-API addon
 //! (../core), so tmb's in-process `GraphSession` answers from the same server code as the binary.
 pub mod args;
+pub mod build_setup;
 pub mod commands;
+pub mod diff;
 pub mod mcp;
 pub mod repo;
 pub mod usage;

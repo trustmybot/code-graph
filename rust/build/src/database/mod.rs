@@ -36,6 +36,26 @@ pub fn feature_layer(feature_id: &str) -> String {
     format!("feature:{feature_id}")
 }
 
+/// The prefix of the layers `code-graph diff` builds, one per commit it compares.
+pub const DIFF_LAYER_PREFIX: &str = "diff:";
+
+/// The layer `code-graph diff` builds a commit into.
+pub fn diff_layer(commit: &str) -> String {
+    format!("{DIFF_LAYER_PREFIX}{commit}")
+}
+
+/// Drops every diff layer but those in `keep`, so the layers of earlier diffs do not pile up.
+pub fn drop_diff_layers(db: &Connection, keep: &[&str]) -> rusqlite::Result<()> {
+    let held: Vec<String> = db
+        .prepare("SELECT layer FROM layers WHERE substr(layer, 1, length(?1)) = ?1")?
+        .query_map([DIFF_LAYER_PREFIX], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for layer in held.iter().filter(|layer| !keep.contains(&layer.as_str())) {
+        drop_layer(db, layer)?;
+    }
+    Ok(())
+}
+
 /// Opens the graph file at `file` for write, making it, its folder and its tables when missing and
 /// upgrading an older schema in one transaction, as `openGraphDb` does; `program` names the
 /// program that writes it, in its refusals and the built-in tests area. Refuses a graph a newer
@@ -255,6 +275,27 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&folder);
         folder.join("nested").join("graph.db")
+    }
+
+    #[test]
+    fn dropping_diff_layers_keeps_the_ones_named_and_every_other_layer() {
+        let db = open_graph(&scratch("diff-layers")).unwrap();
+        for layer in [BASE_LAYER, "diff:a", "diff:b", "diff:c", "task:x"] {
+            db.execute(
+                "INSERT INTO layers (layer, commit_sha, extractor, built_at, files, symbols, edges, unresolved) VALUES (?1, 'c', 1, 't', 0, 0, 0, 0)",
+                [layer],
+            )
+            .unwrap();
+        }
+        drop_diff_layers(&db, &[&diff_layer("b"), BASE_LAYER]).unwrap();
+        let left: Vec<String> = db
+            .prepare("SELECT layer FROM layers ORDER BY layer")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(left, ["base", "diff:b", "task:x"]);
     }
 
     #[test]

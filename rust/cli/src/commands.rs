@@ -1,5 +1,6 @@
 //! The read commands: find, symbol, scope, map, stats, edges,
-//! unresolved, duplicates, dead, impact, tests-for and path. Each answers from the base layer as it
+//! unresolved, duplicates, dead, impact, tests-for and path, and diff, which builds the two layers it
+//! compares. Each answers from the base layer as it
 //! was built, says what it was read from, and says when the graph is behind HEAD (or --ref).
 use crate::args::{self, Opt, Parsed, flag, text, texts};
 use crate::repo::{self, GraphRead, js_trim};
@@ -36,7 +37,7 @@ pub struct Command {
 }
 
 /// The read commands, by name.
-pub const COMMANDS: [Command; 12] = [
+pub const COMMANDS: [Command; 13] = [
     Command {
         name: "map",
         usage: usage::MAP_USAGE,
@@ -96,6 +97,11 @@ pub const COMMANDS: [Command; 12] = [
         name: "dead",
         usage: usage::DEAD_USAGE,
         run: dead,
+    },
+    Command {
+        name: "diff",
+        usage: usage::DIFF_USAGE,
+        run: crate::diff::diff,
     },
 ];
 

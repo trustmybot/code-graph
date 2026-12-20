@@ -10,6 +10,7 @@ pub mod areas;
 mod card;
 pub mod concepts;
 pub mod dead_code;
+pub mod diff;
 pub mod duplicates;
 mod error;
 mod find;
@@ -38,6 +39,7 @@ pub use area_list::{AreaAnswer, UnplacedFiles};
 pub use card::{LookupAnswer, SymbolCard};
 pub use concepts::ConceptAnswer;
 pub use dead_code::{DeadCodeAnswer, DeadCodeOptions};
+pub use diff::GraphDiff;
 pub use duplicates::{DuplicatesOptions, DuplicatesResult};
 pub use error::{ErrorKind, LookupError};
 pub use find::SymbolRow;
@@ -445,6 +447,22 @@ pub fn call_paths(
     graph.read(|db| {
         impact::call_paths(db, layer, from, to, max_depth)
             .map_err(|error| LookupError::read(graph.file(), error))
+    })
+}
+
+/// What the layer `candidate` added, removed and changed against the layer `base`, as
+/// `diff::diff` answers it; `blobs` hands the text of the blobs it asks for.
+pub fn graph_diff(
+    graph: &Graph,
+    base: &str,
+    candidate: &str,
+    blobs: &mut diff::BlobReader,
+) -> Result<GraphDiff, LookupError> {
+    graph.read(|db| {
+        diff::diff(db, base, candidate, blobs).map_err(|error| match error {
+            diff::DiffError::Read(error) => LookupError::read(graph.file(), error),
+            diff::DiffError::Blobs(message) => LookupError::failure(message),
+        })
     })
 }
 
