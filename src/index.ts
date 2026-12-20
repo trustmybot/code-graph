@@ -33,6 +33,8 @@ export { LANGUAGES, languageNamed, machinePlaces } from "./native/package.ts";
 export { NODE_LABELS } from "./native/constants.ts";
 export { programStateDir } from "./native/package.ts";
 export { PROGRAM_NAME, STATE_DIR_ENV } from "./native/constants.ts";
+export { ADDON_ENV } from "./native/constants.ts";
+export { AddonMissingError } from "./native/errors.ts";
 export type { AreaFilters, CalleeRow, CallCounts, CallerFile, CallsTo, CallsToState, Hit, MapResult, MayEdgeRow, NearName, PathFilter, RefRow, ScopeResult, SpanSymbol, SymbolCard } from "./types.ts";
 export { callerFilesOf, countsOf, find, lookupSymbol, nearestNames, projectMap, recordMiss, scope, symbolCard, symbolsInFile } from "./native/package.ts";
 export { CALL_EDGES, FIND_MAX } from "./native/constants.ts";

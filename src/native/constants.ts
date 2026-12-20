@@ -56,6 +56,12 @@ export const NODE_LABELS: typeof import("../languages/contract.ts").NODE_LABELS 
 export const FUNCTION_KINDS: ReadonlySet<string> = new Set<string>([NODE_LABELS.function, NODE_LABELS.method]);
 export const PROGRAM_NAME: typeof import("../program.ts").PROGRAM_NAME = "code-graph";
 export const STATE_DIR_ENV: typeof import("../program.ts").STATE_DIR_ENV = "CODE_GRAPH_STATE_DIR";
+/**
+ * The environment variable that names the native addon's file, read when the addon is first loaded
+ * and taken before a local build and the platform package: a host compiled into one binary sets it
+ * to the addon in its install folder, since such a binary resolves no package names on disk.
+ */
+export const ADDON_ENV = "CODE_GRAPH_ADDON";
 /** The edge kinds that are calls: a symbol's callers, its call edges drawn, and the references that reach its tests. */
 export const CALL_EDGES: readonly string[] = ["calls", "instantiates", "runs", "sources"];
 export const FIND_MAX = 50;

@@ -166,6 +166,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => session.call(
 
 A layer the database does not hold, or a path with no file, is an `isError` answer that names it.
 
+A host compiled into one binary with `bun build --compile`, which installs code-graph apart from
+itself and imports its `dist/index.js` from disk, sets `CODE_GRAPH_ADDON` to the absolute path of
+the addon (`code-graph.<target>.node`) in its install folder before it imports the package, which loads the addon as it is evaluated; a
+failed import is not retried in the same process, so a host sets it first or starts again. The
+TypeScript compiler's process script is then found beside that addon too, unless
+`CODE_GRAPH_TYPESCRIPT_SCRIPT` names another. A file `CODE_GRAPH_ADDON` names that is not there or
+does not load throws at once, with no fallback. Finding no addon throws `AddonMissingError`, whose
+`code` is `"CODE_GRAPH_ADDON_MISSING"`; the variable's name is exported as `ADDON_ENV`
+(docs/RUST_MIGRATION.md, "A host compiled into one binary").
+
 A host that reports the graph's freshness its own way calls `call(name, arguments, { freshness: false })`:
 the answer leaves out the freshness lines (what the graph was read from, whether it is behind HEAD,
 whether another reader built it) and is otherwise the same; a JSON answer keeps its `freshness` and

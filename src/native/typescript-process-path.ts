@@ -2,11 +2,13 @@
 // one binary"): the build passes its path to Rust, which runs it on Node or Bun. The package looks in
 // the order the `code-graph` binary does (rust/cli/src/build_commands.rs), so a host compiled with
 // `bun build --compile`, which has no platform package folder, supplies the script as the binary's
-// users do: CODE_GRAPH_TYPESCRIPT_SCRIPT, or typescript-process.js beside its executable.
+// users do: CODE_GRAPH_TYPESCRIPT_SCRIPT, typescript-process.js beside the addon CODE_GRAPH_ADDON names,
+// or typescript-process.js beside its executable.
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { ADDON_ENV } from "./constants.ts";
 import { platformPackage } from "./platform.ts";
 
 /** The environment variable that names the process script, read by the package and the binary alike. */
@@ -39,16 +41,20 @@ function installedPackageFolder(): string | null {
 
 /**
  * The TypeScript compiler's process script, the first of: the file CODE_GRAPH_TYPESCRIPT_SCRIPT
- * names; typescript-process.js of this platform's package; typescript-process.js beside the running
+ * names; typescript-process.js beside the addon CODE_GRAPH_ADDON names, as the platform package ships
+ * it; typescript-process.js of this platform's package; typescript-process.js beside the running
  * executable; src/languages/typescript/process.ts of a checkout. Undefined when none is there, and
  * TypeScript and JavaScript keep their name-based edges.
  */
 export function typescriptProcessScript(places: ScriptPlaces = {}): string | undefined {
-  const named = (places.env ?? process.env)[TYPESCRIPT_SCRIPT_ENV];
+  const env = places.env ?? process.env;
+  const named = env[TYPESCRIPT_SCRIPT_ENV];
   if (named !== undefined && named !== "") return named;
+  const addon = env[ADDON_ENV];
   const packageFolder = places.packageFolder === undefined ? installedPackageFolder() : places.packageFolder;
   const here = places.here ?? path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
+    ...(addon === undefined || addon === "" ? [] : [path.join(path.dirname(path.resolve(addon)), SHIPPED_TYPESCRIPT_SCRIPT)]),
     ...(packageFolder === null ? [] : [path.join(packageFolder, SHIPPED_TYPESCRIPT_SCRIPT)]),
     path.join(path.dirname(places.execPath ?? process.execPath), SHIPPED_TYPESCRIPT_SCRIPT),
     path.join(here, "..", "languages", "typescript", "process.ts"),

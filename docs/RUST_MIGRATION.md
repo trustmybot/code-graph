@@ -871,12 +871,15 @@ A host that ships as one binary made by `bun build --compile`, as tmb does, has 
 
 **The addon is embedded.** `src/native/index.ts` requires each platform package by its name written out (`require("@trustmybot/code-graph-darwin-arm64")` and one for each of the other five targets), as napi-rs's generated loader does. The bundler follows the require for the machine it compiles on and embeds that package's `.node` file. A repo checkout still loads its local build, `src/native/code-graph.<platform>-<arch>.node`, first. What the host must do: install `@trustmybot/code-graph` with its optional dependencies before it compiles, and compile on each target's own machine.
 
+**Or the addon is a file in the host's install folder.** A host that installs code-graph apart from itself, and imports its `dist/index.js` from disk, cannot have the platform package resolved by name: a compiled binary resolves no bare package names for files on disk. Such a host sets `CODE_GRAPH_ADDON` to the absolute path of the addon in its install folder (`code-graph.<target>.node`) before it imports the package: evaluating `dist/index.js` loads the addon (`LANGUAGES` in src/native/package.ts asks it for the language modules), once per process. A failed import stays failed in that process, because the runtime keeps the failed module, so a host sets the variable first or starts a new process. The loader takes that file before the local build and the platform package. A file it names that is not there, or does not load, throws at once with the path and the reason, and never falls back to another addon. Every way of finding no addon (that file, an absent platform package, a platform with no build) throws `AddonMissingError`, exported from the package with `code` `"CODE_GRAPH_ADDON_MISSING"`, so a host tells it apart without reading the message. The variable's name is exported as `ADDON_ENV`.
+
 **The TypeScript compiler's process is a file the host ships.** The process runs on Node or Bun as its own program, so it cannot run from inside the host's binary. The package looks for its script in the order the `code-graph` binary does (`src/native/typescript-process-path.ts`):
 
 1. the file `CODE_GRAPH_TYPESCRIPT_SCRIPT` names;
-2. `typescript-process.js` of this platform's package;
-3. `typescript-process.js` beside the running executable, which is the host's binary once compiled;
-4. `src/languages/typescript/process.ts` of a checkout.
+2. `typescript-process.js` beside the addon `CODE_GRAPH_ADDON` names, where the platform tarball ships it with its `*.wasm` files;
+3. `typescript-process.js` of this platform's package;
+4. `typescript-process.js` beside the running executable, which is the host's binary once compiled;
+5. `src/languages/typescript/process.ts` of a checkout.
 
 What the host must do for a type-based TypeScript layer:
 

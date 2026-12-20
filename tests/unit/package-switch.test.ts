@@ -39,8 +39,11 @@ const BEFORE: [string, string[]][] = [
 /** A constant as comparable data: a Set by its members. */
 const data = (value: unknown): unknown => (value instanceof Set ? [...value] : value);
 
-test("src/index.ts exports the names it did before the switch, and no other", () => {
-  expect(Object.keys(root).sort()).toEqual(BEFORE.flatMap(([, names]) => names).sort());
+/** Each name src/index.ts has exported since the switch: the addon's environment variable and its error. */
+const SINCE = ["ADDON_ENV", "AddonMissingError"];
+
+test("src/index.ts exports the names it did before the switch, those added since, and no other", () => {
+  expect(Object.keys(root).sort()).toEqual([...BEFORE.flatMap(([, names]) => names), ...SINCE].sort());
 });
 
 test("each constant has the value its TypeScript module held, and every other export is a function", () => {
