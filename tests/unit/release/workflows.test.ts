@@ -4,6 +4,7 @@ import path from "node:path";
 import { PINNED_HONO } from "../../lib/pinned-repo.ts";
 import { REPO_ROOT } from "../../lib/paths.ts";
 import { platformFiles } from "../../../scripts/build-package.ts";
+import { archiveName } from "../../../scripts/release-assets.ts";
 import { PLATFORM_TARGETS } from "../../../src/native/platform.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine.
@@ -329,18 +330,25 @@ function describeBuildAndPublish(name: string): void {
     for (const target of PLATFORM_TARGETS.filter((t) => t.os !== "win32")) expect(publish.steps[order[2]!]!.run).toContain(`npm/${target.target}/${platformFiles(target).binary}`);
   });
 
-  test("publish packs the six platform packages and the main package, writes SHA256SUMS over the seven, checks the assets, then attaches them all to the GitHub release", () => {
+  test("publish packs the six platform packages and the main package, archives the six platform packages, writes SHA256SUMS over the thirteen, checks the assets, then attaches them all to the GitHub release", () => {
     const pack = stepContaining(publish, "npm pack");
+    const archive = stepRunning(publish, 'bun scripts/release-assets.ts archive "$RUNNER_TEMP/assets"');
     const sums = stepContaining(publish, "sha256sum");
     const check = stepRunning(publish, 'bun scripts/release-assets.ts check "$VERSION" "$RUNNER_TEMP/assets"');
     const create = createsRelease(publish);
-    expect([pack, sums, check, create].every((index) => index >= 0)).toBe(true);
-    expect(pack < sums && sums < check && check < create).toBe(true);
+    expect([pack, archive, sums, check, create].every((index) => index >= 0)).toBe(true);
+    expect(pack < archive && archive < sums && sums < check && check < create).toBe(true);
+    // The archives are packed from the verified packages, their binaries already executable.
+    expect(archive).toBeGreaterThan(stepRunning(publish, "bun scripts/build-package.ts verify"));
+    expect(archive).toBeGreaterThan(stepContaining(publish, "chmod +x"));
     const packScript = publish.steps[pack]!.run!;
     expect(packScript).toContain('npm pack "./npm/$target" --pack-destination "$RUNNER_TEMP/assets"');
     expect(loopTargets(packScript)?.sort()).toEqual(PLATFORM_TARGETS.map((t) => t.target).sort());
     expect(packScript.trim().split("\n").at(-1)!.trim()).toBe('npm pack --pack-destination "$RUNNER_TEMP/assets"');
-    expect(publish.steps[sums]!.run).toBe('cd "$RUNNER_TEMP/assets" && sha256sum trustmybot-code-graph-*.tgz > SHA256SUMS');
+    expect(publish.steps[sums]!.run).toBe('cd "$RUNNER_TEMP/assets" && sha256sum trustmybot-code-graph-*.tgz code-graph-*.tar.gz code-graph-*.zip > SHA256SUMS');
+    // Every archive name matches one of the checksum line's patterns.
+    const patterns = ["code-graph-*.tar.gz", "code-graph-*.zip"].map((glob) => new Bun.Glob(glob));
+    for (const { target } of PLATFORM_TARGETS) expect(patterns.some((glob) => glob.match(archiveName(target)))).toBe(true);
     expect(publish.steps[create]!.run).toContain('"$RUNNER_TEMP"/assets/*');
   });
 

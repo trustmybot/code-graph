@@ -59,7 +59,7 @@ A person installs the main tarball's URL, `https://github.com/trustmybot/code-gr
 | `publish` | Sets the tag's version on all seven packages and packs the assets (section 3b), then creates the tag's GitHub release on this repo holding them, with notes made by `release-rules.ts notes` (section 5): a prerelease for an rc. |
 | `move-main` | Stable only: fast-forwards `main` to the tag's commit. |
 
-- **Example 1.** The tag `v0.2.0-rc.1` is pushed. GitHub gets the prerelease `v0.2.0-rc.1`, holding `trustmybot-code-graph-0.2.0-rc.1.tgz`, the six platform tarballs and `SHA256SUMS`.
+- **Example 1.** The tag `v0.2.0-rc.1` is pushed. GitHub gets the prerelease `v0.2.0-rc.1`, holding `trustmybot-code-graph-0.2.0-rc.1.tgz`, the six platform tarballs, the six archives and `SHA256SUMS`.
 - **Example 2.** A tag is neither `vX.Y.Z` nor `vX.Y.Z-rc.N`, such as `v0.2` or `release-1`. The `version` job fails and nothing is released.
 - **Example 3.** The same tag is pushed again. Its release already exists, so the run fails at `gh release create` and the release keeps its assets.
 
@@ -79,16 +79,29 @@ The workflows use only GitHub-owned actions (`actions/*`), `oven-sh/setup-bun` a
 
 ## 3b. The release assets
 
-**Every release, of every channel, holds the same eight assets: the `npm pack` tarball of each of the six platform packages, `trustmybot-code-graph-<target>-<version>.tgz`; the tarball of the main package, `trustmybot-code-graph-<version>.tgz`; and `SHA256SUMS`, the seven tarballs' SHA-256 in `sha256sum` format, the name trustmybot/tmb's releases use.** No npm registry holds the platform packages, so before the main package is packed, `bun scripts/release-assets.ts point <version>` sets each of its optional dependencies to that platform tarball's URL in the same release:
+**Every release, of every channel, holds the same fourteen assets: the `npm pack` tarball of each of the six platform packages, `trustmybot-code-graph-<target>-<version>.tgz`; the tarball of the main package, `trustmybot-code-graph-<version>.tgz`; an archive of each platform package's files, `code-graph-<target>.tar.gz`, or `code-graph-<target>.zip` for `win32-x64-msvc`; and `SHA256SUMS`, the SHA-256 of the seven tarballs and the six archives in `sha256sum` format, the name trustmybot/tmb's releases use.** No npm registry holds the platform packages, so before the main package is packed, `bun scripts/release-assets.ts point <version>` sets each of its optional dependencies to that platform tarball's URL in the same release:
 
 ```
 https://github.com/trustmybot/code-graph/releases/download/v<version>/trustmybot-code-graph-<target>-<version>.tgz
 ```
 
-The checked-in `package.json` keeps npm-style versions (`"@trustmybot/code-graph-darwin-arm64": "0.1.0"`); only the release job rewrites it. After `npm pack` writes the seven tarballs into one folder and `sha256sum` writes `SHA256SUMS`, `bun scripts/release-assets.ts check <version> <folder>` fails unless the folder holds exactly the eight assets, and `gh release create` attaches them all.
+The checked-in `package.json` keeps npm-style versions (`"@trustmybot/code-graph-darwin-arm64": "0.1.0"`); only the release job rewrites it.
+
+The archives install the `code-graph` command without npm or Node. Their names carry no version, so each release's archive of a target is at `https://github.com/trustmybot/code-graph/releases/download/<tag>/code-graph-<target>.tar.gz` (`.zip` for Windows). Each holds one top folder, `code-graph-<target>/`, with every file of the platform package `npm/<target>/` but its `package.json`:
+
+```
+code-graph-<target>/
+  code-graph                  the binary; code-graph.exe on Windows, executable in the tar
+  code-graph.<target>.node    the native addon, which tmb loads by path through CODE_GRAPH_ADDON
+  typescript-process.js       the TypeScript compiler's process
+  *.wasm                      the wasm files typescript-process.js loads
+```
+
+After `npm pack` writes the seven tarballs into one folder, `bun scripts/release-assets.ts archive <folder>` packs each verified `npm/<target>/` into it with `tar` or `zip`, keeping each file's mode. Then `sha256sum` writes `SHA256SUMS` over the tarballs and the archives, `bun scripts/release-assets.ts check <version> <folder>` fails unless the folder holds exactly the fourteen assets, and `gh release create` attaches them all.
 
 - **Example.** For `0.2.0-rc.1`, `package.json` in the packed main tarball names `@trustmybot/code-graph-linux-x64-musl` at `https://github.com/trustmybot/code-graph/releases/download/v0.2.0-rc.1/trustmybot-code-graph-linux-x64-musl-0.2.0-rc.1.tgz`.
-- **Example.** To check a download: fetch `SHA256SUMS` from the same release and run `sha256sum --check --ignore-missing SHA256SUMS` in the folder of the tarballs.
+- **Example.** To check a download: fetch `SHA256SUMS` from the same release and run `sha256sum --check --ignore-missing SHA256SUMS` in the folder of the tarballs or archives.
+- **Example.** On Linux x64 with glibc, `code-graph-linux-x64-gnu.tar.gz` unpacks to `code-graph-linux-x64-gnu/code-graph`, which runs as it is.
 - **Edge case.** npm names a tarball differently from the release's asset list. `release-assets.ts check` fails, naming what is missing and what is extra, and no release is made.
 
 ## 4. Cut an rc, then stable

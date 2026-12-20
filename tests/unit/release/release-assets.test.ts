@@ -1,8 +1,20 @@
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { assetNames, checkAssets, CHECKSUMS_FILE, main, platformTarballUrl, pointAtRelease, tarballName } from "../../../scripts/release-assets.ts";
+import {
+  archiveFolder,
+  archiveName,
+  assetNames,
+  checkAssets,
+  CHECKSUMS_FILE,
+  main,
+  packArchives,
+  platformTarballUrl,
+  pointAtRelease,
+  tarballName,
+} from "../../../scripts/release-assets.ts";
+import { platformFiles } from "../../../scripts/build-package.ts";
 import { setVersion } from "../../../scripts/set-version.ts";
 import { PLATFORM_TARGETS } from "../../../src/native/platform.ts";
 import { REPO_ROOT } from "../../lib/paths.ts";
@@ -28,12 +40,31 @@ describe("platformTarballUrl", () => {
   });
 });
 
+describe("archiveName", () => {
+  test("is code-graph-<target>.tar.gz for darwin and linux and code-graph-<target>.zip for Windows, with no version", () => {
+    expect(PLATFORM_TARGETS.map((t) => archiveName(t.target))).toEqual([
+      "code-graph-darwin-arm64.tar.gz",
+      "code-graph-darwin-x64.tar.gz",
+      "code-graph-linux-x64-gnu.tar.gz",
+      "code-graph-linux-arm64-gnu.tar.gz",
+      "code-graph-linux-x64-musl.tar.gz",
+      "code-graph-win32-x64-msvc.zip",
+    ]);
+    expect(archiveFolder("linux-x64-gnu")).toBe("code-graph-linux-x64-gnu");
+  });
+
+  test("refuses a target with no platform package", () => {
+    expect(() => archiveName("freebsd-x64")).toThrow("no platform package named freebsd-x64");
+  });
+});
+
 describe("assetNames", () => {
-  test("are the six platform tarballs, the main tarball and SHA256SUMS, named as npm pack names them", () => {
+  test("are the six platform tarballs, the main tarball, the six archives and SHA256SUMS", () => {
     expect(tarballName("@trustmybot/code-graph", "1.0.0")).toBe("trustmybot-code-graph-1.0.0.tgz");
     expect(assetNames("0.2.0-rc.1")).toEqual([
       ...PLATFORM_TARGETS.map((t) => `trustmybot-code-graph-${t.target}-0.2.0-rc.1.tgz`),
       "trustmybot-code-graph-0.2.0-rc.1.tgz",
+      ...PLATFORM_TARGETS.map((t) => `code-graph-${t.target}${t.os === "win32" ? ".zip" : ".tar.gz"}`),
       "SHA256SUMS",
     ]);
     expect(CHECKSUMS_FILE).toBe("SHA256SUMS");
@@ -123,13 +154,102 @@ describe("checkAssets", () => {
   test("names each missing asset and each file that is not one", () => {
     for (const name of assetNames("1.0.0").filter((name) => name !== "SHA256SUMS" && !name.includes("darwin-x64"))) writeFileSync(path.join(folder, name), "");
     writeFileSync(path.join(folder, "trustmybot-code-graph-0.9.0.tgz"), "");
-    expect(checkAssets("1.0.0", folder)).toEqual({ missing: ["trustmybot-code-graph-darwin-x64-1.0.0.tgz", "SHA256SUMS"], extra: ["trustmybot-code-graph-0.9.0.tgz"] });
+    expect(checkAssets("1.0.0", folder)).toEqual({
+      missing: ["trustmybot-code-graph-darwin-x64-1.0.0.tgz", "code-graph-darwin-x64.tar.gz", "SHA256SUMS"],
+      extra: ["trustmybot-code-graph-0.9.0.tgz"],
+    });
     const error = console.error;
     console.error = () => {};
     try {
       expect(main(["check", "1.0.0", folder])).toBe(1);
     } finally {
       console.error = error;
+    }
+  });
+});
+
+describe("checkAssets on the archives", () => {
+  let folder: string;
+  beforeEach(() => {
+    folder = mkdtempSync(path.join(tmpdir(), "code-graph-assets-"));
+  });
+  afterEach(() => rmSync(folder, { recursive: true, force: true }));
+
+  test("names a missing archive and an archive that is not one", () => {
+    for (const name of assetNames("1.0.0").filter((name) => name !== "code-graph-win32-x64-msvc.zip")) writeFileSync(path.join(folder, name), "");
+    writeFileSync(path.join(folder, "code-graph-win32-x64-msvc.tar.gz"), "");
+    expect(checkAssets("1.0.0", folder)).toEqual({ missing: ["code-graph-win32-x64-msvc.zip"], extra: ["code-graph-win32-x64-msvc.tar.gz"] });
+  });
+});
+
+describe("packArchives", () => {
+  let root: string;
+  let assets: string;
+  let unpacked: string;
+
+  /** The wasm files a fixture package holds beside its script, one in a subfolder. */
+  const WASM = ["tsc.wasm", path.join("wasm", "lib.wasm")];
+
+  beforeEach(() => {
+    root = mkdtempSync(path.join(tmpdir(), "code-graph-archive-root-"));
+    assets = mkdtempSync(path.join(tmpdir(), "code-graph-archive-assets-"));
+    unpacked = mkdtempSync(path.join(tmpdir(), "code-graph-archive-unpacked-"));
+    for (const target of PLATFORM_TARGETS) {
+      const dir = path.join(root, "npm", target.target);
+      mkdirSync(path.join(dir, "wasm"), { recursive: true });
+      const files = platformFiles(target);
+      writeFileSync(path.join(dir, "package.json"), "{}\n");
+      for (const file of [files.addon, files.script, ...WASM]) writeFileSync(path.join(dir, file), file);
+      writeFileSync(path.join(dir, files.binary), "#!/bin/sh\necho code-graph\n");
+      chmodSync(path.join(dir, files.binary), 0o755);
+    }
+  });
+  afterEach(() => {
+    for (const dir of [root, assets, unpacked]) rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** Every file under `dir`, relative to it, sorted. */
+  const filesUnder = (dir: string): string[] => (readdirSync(dir, { recursive: true }) as string[]).filter((file) => statSync(path.join(dir, file)).isFile()).sort();
+
+  const unpack = (archive: string): void => {
+    const command = archive.endsWith(".zip") ? ["unzip", "-q", archive, "-d", unpacked] : ["tar", "-xzf", archive, "-C", unpacked];
+    expect(Bun.spawnSync(command).exitCode).toBe(0);
+  };
+
+  test("writes one archive per target, named by archiveName, into the folder", () => {
+    const written = packArchives(assets, root);
+    expect(written).toEqual(PLATFORM_TARGETS.map((t) => path.join(assets, archiveName(t.target))));
+    expect(readdirSync(assets).sort()).toEqual(PLATFORM_TARGETS.map((t) => archiveName(t.target)).sort());
+  });
+
+  for (const target of PLATFORM_TARGETS) {
+    test(`${archiveName(target.target)} holds one top folder with the binary, the addon, the script and the wasm files, and no package.json`, () => {
+      packArchives(assets, root);
+      unpack(path.join(assets, archiveName(target.target)));
+      expect(readdirSync(unpacked)).toEqual([`code-graph-${target.target}`]);
+      const top = path.join(unpacked, `code-graph-${target.target}`);
+      const files = platformFiles(target);
+      expect(filesUnder(top)).toEqual([files.addon, files.binary, files.script, ...WASM].sort());
+      expect(readFileSync(path.join(top, files.addon), "utf8")).toBe(files.addon);
+      if (target.os !== "win32") {
+        expect(statSync(path.join(top, files.binary)).mode & 0o111).toBe(0o111);
+        expect(Bun.spawnSync([path.join(top, files.binary)]).stdout.toString()).toBe("code-graph\n");
+      }
+    });
+  }
+
+  test("the archive command packs them and exits 0; it refuses, exiting 1, when a platform package's folder is missing", () => {
+    const [log, error] = [console.log, console.error];
+    console.log = console.error = () => {};
+    try {
+      expect(main(["archive", assets], root)).toBe(0);
+      expect(readdirSync(assets)).toHaveLength(PLATFORM_TARGETS.length);
+      rmSync(path.join(root, "npm", "linux-x64-musl"), { recursive: true });
+      expect(() => packArchives(assets, root)).toThrow(`no platform package folder ${path.join(root, "npm", "linux-x64-musl")}`);
+      expect(main(["archive", assets], root)).toBe(1);
+      expect(main(["archive"], root)).toBe(2);
+    } finally {
+      [console.log, console.error] = [log, error];
     }
   });
 });

@@ -117,9 +117,11 @@ jobs:
             npm pack "./npm/$target" --pack-destination "$RUNNER_TEMP/assets"
           done
           npm pack --pack-destination "$RUNNER_TEMP/assets"
+      # An archive of each platform package's files, to install the code-graph command without npm.
+      - run: bun scripts/release-assets.ts archive "$RUNNER_TEMP/assets"
       - name: Write the checksums
-        run: cd "$RUNNER_TEMP/assets" && sha256sum trustmybot-code-graph-*.tgz > SHA256SUMS
-      # Fails unless the folder holds exactly the seven tarballs and SHA256SUMS.
+        run: cd "$RUNNER_TEMP/assets" && sha256sum trustmybot-code-graph-*.tgz code-graph-*.tar.gz code-graph-*.zip > SHA256SUMS
+      # Fails unless the folder holds exactly the seven tarballs, the six archives and SHA256SUMS.
       - run: bun scripts/release-assets.ts check "$VERSION" "$RUNNER_TEMP/assets"
       # GitHub's generated notes since the previous tag of the same kind; the one-line note when
       # the API fails.
