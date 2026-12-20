@@ -289,19 +289,30 @@ mod tests {
         git(repo, &["commit", "-q", "-m", message]);
     }
 
+    /// A temp folder removed when it goes out of scope, so a failed assertion does not leave it.
+    struct TempFolder(std::path::PathBuf);
+
+    impl Drop for TempFolder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn a_layer_another_run_dropped_before_the_read_fails_naming_it() {
-        let dir = std::env::temp_dir().join(format!("cg-diff-race-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        git(&dir, &["init", "-q"]);
-        commit_file(&dir, "def kept():\n    return 1\n", "first");
+        let folder =
+            TempFolder(std::env::temp_dir().join(format!("cg-diff-race-{}", std::process::id())));
+        let dir = &folder.0;
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q"]);
+        commit_file(dir, "def kept():\n    return 1\n", "first");
         commit_file(
-            &dir,
+            dir,
             "def kept():\n    return 1\n\ndef fresh():\n    return kept()\n",
             "second",
         );
-        let repo = std::fs::canonicalize(&dir)
+        let repo = std::fs::canonicalize(dir)
             .unwrap()
             .to_string_lossy()
             .into_owned();
@@ -319,7 +330,7 @@ mod tests {
         let candidate = side("HEAD", &db);
         assert!(build_sides(&mut db, &repo, &base, &candidate, NAME_BASED).is_ok());
         // Another run's start drops every diff layer between this run's build and its read.
-        drop_diff_layers(&db, &[]).unwrap();
+        drop_diff_layers(&mut db, &[]).unwrap();
         drop(db);
         let raced = read_diff(&file, &repo, &base.layer, &candidate.layer);
         let Err(Fail::Failure(message)) = raced else {
@@ -333,6 +344,5 @@ mod tests {
             )
         );
         assert_eq!(base.layer, format!("diff:{}", base.commit));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -44,16 +44,19 @@ pub fn diff_layer(commit: &str) -> String {
     format!("{DIFF_LAYER_PREFIX}{commit}")
 }
 
-/// Drops every diff layer but those in `keep`, so the layers of earlier diffs do not pile up.
-pub fn drop_diff_layers(db: &Connection, keep: &[&str]) -> rusqlite::Result<()> {
-    let held: Vec<String> = db
+/// Drops every diff layer but those in `keep`, so the layers of earlier diffs do not pile up. The
+/// drops are one write transaction, so another connection sees each dropped layer whole or not at
+/// all, never its `layers` row with its rows gone.
+pub fn drop_diff_layers(db: &mut Connection, keep: &[&str]) -> rusqlite::Result<()> {
+    let dropping = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let held: Vec<String> = dropping
         .prepare("SELECT layer FROM layers WHERE substr(layer, 1, length(?1)) = ?1")?
         .query_map([DIFF_LAYER_PREFIX], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     for layer in held.iter().filter(|layer| !keep.contains(&layer.as_str())) {
-        drop_layer(db, layer)?;
+        drop_layer(&dropping, layer)?;
     }
-    Ok(())
+    dropping.commit()
 }
 
 /// Opens the graph file at `file` for write, making it, its folder and its tables when missing and
@@ -279,7 +282,7 @@ mod tests {
 
     #[test]
     fn dropping_diff_layers_keeps_the_ones_named_and_every_other_layer() {
-        let db = open_graph(&scratch("diff-layers")).unwrap();
+        let mut db = open_graph(&scratch("diff-layers")).unwrap();
         for layer in [BASE_LAYER, "diff:a", "diff:b", "diff:c", "task:x"] {
             db.execute(
                 "INSERT INTO layers (layer, commit_sha, extractor, built_at, files, symbols, edges, unresolved) VALUES (?1, 'c', 1, 't', 0, 0, 0, 0)",
@@ -287,7 +290,7 @@ mod tests {
             )
             .unwrap();
         }
-        drop_diff_layers(&db, &[&diff_layer("b"), BASE_LAYER]).unwrap();
+        drop_diff_layers(&mut db, &[&diff_layer("b"), BASE_LAYER]).unwrap();
         let left: Vec<String> = db
             .prepare("SELECT layer FROM layers ORDER BY layer")
             .unwrap()
@@ -296,6 +299,85 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(left, ["base", "diff:b", "task:x"]);
+    }
+
+    /// A reader's view of one layer: whether its `layers` row is there, and how many symbols it holds.
+    fn layer_seen(db: &Connection, layer: &str) -> (bool, i64) {
+        let row: i64 = db
+            .query_row(
+                "SELECT count(*) FROM layers WHERE layer = ?1",
+                [layer],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let symbols: i64 = db
+            .query_row(
+                "SELECT count(*) FROM symbols WHERE layer = ?1",
+                [layer],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (row == 1, symbols)
+    }
+
+    struct Watch {
+        reader: Connection,
+        seen: Vec<(bool, i64)>,
+    }
+
+    /// SQLite's commit hook: runs just before each commit on the writer, while what it commits is
+    /// not yet visible to the reader, and records what the reader sees of "diff:a" then.
+    extern "C" fn read_before_commit(watch: *mut std::os::raw::c_void) -> std::os::raw::c_int {
+        // SAFETY: the pointer is the `Watch` the test registered, alive until the hook is removed.
+        let watch = unsafe { &mut *watch.cast::<Watch>() };
+        let seen = layer_seen(&watch.reader, "diff:a");
+        watch.seen.push(seen);
+        0
+    }
+
+    #[test]
+    fn dropping_diff_layers_shows_another_connection_each_layer_whole_or_not_at_all() {
+        let file = scratch("drop-race");
+        let mut db = open_graph(&file).unwrap();
+        db.execute(
+            "INSERT INTO layers (layer, commit_sha, extractor, built_at, files, symbols, edges, unresolved) VALUES ('diff:a', 'c', 1, 't', 0, 2, 0, 0)",
+            [],
+        )
+        .unwrap();
+        for name in ["kept", "fresh"] {
+            db.execute(
+                "INSERT INTO symbols (layer, path, kind, qualified_name, name) VALUES ('diff:a', 'shop.py', 'function', ?1, ?1)",
+                [name],
+            )
+            .unwrap();
+        }
+        let mut watch = Box::new(Watch {
+            reader: open_graph(&file).unwrap(),
+            seen: Vec::new(),
+        });
+        let pointer: *mut Watch = &mut *watch;
+        // SAFETY: `watch` outlives the hook, which is removed before `watch` is read or dropped.
+        unsafe {
+            rusqlite::ffi::sqlite3_commit_hook(
+                db.handle(),
+                Some(read_before_commit),
+                pointer.cast(),
+            );
+        }
+        let dropped = drop_diff_layers(&mut db, &[]);
+        unsafe {
+            rusqlite::ffi::sqlite3_commit_hook(db.handle(), None, std::ptr::null_mut());
+        }
+        dropped.unwrap();
+        assert!(!watch.seen.is_empty(), "the drop committed nothing");
+        for seen in &watch.seen {
+            assert!(
+                *seen == (true, 2) || *seen == (false, 0),
+                "a reader saw the layer half dropped: {seen:?} of {:?}",
+                watch.seen
+            );
+        }
+        assert_eq!(layer_seen(&watch.reader, "diff:a"), (false, 0));
     }
 
     #[test]
