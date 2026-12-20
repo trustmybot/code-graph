@@ -495,6 +495,9 @@ fn removed_lines(out: &mut Vec<String>, removed: &Removed) {
     out.push(format!("  {}", symbol_line(&removed.symbol)));
     rows(out, "callers", &removed.callers, caller_text);
     rows(out, "may callers", &removed.may_callers, may_caller_text);
+    rows(out, "test callers", &removed.test_callers, caller_text);
+    rows(out, "readers", &removed.readers, caller_text);
+    rows(out, "writers", &removed.writers, caller_text);
     rows(out, "tests", &removed.tests, String::clone);
 }
 
@@ -507,6 +510,9 @@ fn changed_lines(out: &mut Vec<String>, changed: &Changed) {
     ));
     rows(out, "callers", &changed.callers, caller_text);
     rows(out, "may callers", &changed.may_callers, may_caller_text);
+    rows(out, "test callers", &changed.test_callers, caller_text);
+    rows(out, "readers", &changed.readers, caller_text);
+    rows(out, "writers", &changed.writers, caller_text);
     rows(out, "tests", &changed.tests, String::clone);
     rows(out, "gained", &changed.gained, edge_text);
     rows(out, "lost", &changed.lost, edge_text);

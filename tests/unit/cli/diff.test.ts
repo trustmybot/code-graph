@@ -101,8 +101,9 @@ type Caller = { qualifiedName: string; kind: string; path: string; line: number 
 type MayCaller = Caller & { rule: string; label: string };
 type Edge = { edge: string; path: string; kind: string; qualifiedName: string };
 type Cut<T> = { total: number; items: T[] };
-type Removed = { symbol: Symbol; callers: Cut<Caller>; mayCallers: Cut<MayCaller>; tests: Cut<string> };
-type Changed = { base: Symbol; candidate: Symbol; why: string[]; callers: Cut<Caller>; mayCallers: Cut<MayCaller>; tests: Cut<string>; gained: Cut<Edge>; lost: Cut<Edge> };
+type References = { callers: Cut<Caller>; mayCallers: Cut<MayCaller>; testCallers: Cut<Caller>; readers: Cut<Caller>; writers: Cut<Caller>; tests: Cut<string> };
+type Removed = References & { symbol: Symbol };
+type Changed = References & { base: Symbol; candidate: Symbol; why: string[]; gained: Cut<Edge>; lost: Cut<Edge> };
 type Side = { ref: string; source: "commit" | "index" | "working-folder"; commit: string; layer: string };
 type Answer = {
   repo: string;
@@ -186,22 +187,59 @@ describe("code-graph diff", () => {
     expect(named(all)).not.toContain("shop.py#moved");
   });
 
-  test("a changed or removed symbol lists its callers on the base, may edges apart, and its tests", async () => {
+  test("a changed or removed symbol lists its production callers on the base, may edges apart, its test callers apart, and its tests", async () => {
     const answer = await diffJson("HEAD~1", "HEAD");
+    const row = (c: Caller) => `${c.path}#${c.qualifiedName}:${c.line} ${c.edge}`;
     const gone = answer.removed.items.find((r) => r.symbol.qualifiedName === "gone")!;
-    expect(gone.callers.items.map((c) => `${c.path}#${c.qualifiedName}:${c.line} ${c.edge}`)).toEqual(["app.py#main:5 calls", "tests/test_shop.py#test_gone:9 calls"]);
-    expect(gone.callers.total).toBe(2);
+    expect(gone.callers.items.map(row)).toEqual(["app.py#main:5 calls"]);
+    expect(gone.callers.total).toBe(1);
+    expect(gone.testCallers.items.map(row)).toEqual(["tests/test_shop.py#test_gone:9 calls"]);
+    expect(gone.testCallers.total).toBe(1);
     expect(gone.mayCallers).toEqual({ total: 0, items: [] });
     expect(gone.tests.items).toEqual(["tests/test_shop.py"]);
     const edited = answer.changed.items[0]!;
-    expect(edited.callers.items.map((c) => `${c.path}#${c.qualifiedName}`)).toEqual(["app.py#main", "tests/test_shop.py#test_edited"]);
+    expect(edited.callers.items.map((c) => `${c.path}#${c.qualifiedName}`)).toEqual(["app.py#main"]);
+    expect(edited.testCallers.items.map((c) => `${c.path}#${c.qualifiedName}`)).toEqual(["tests/test_shop.py#test_edited"]);
     expect(edited.mayCallers.total).toBe(0);
     expect(edited.tests.items).toEqual(["tests/test_shop.py"]);
     const text = await cg(["diff", "HEAD~1", "HEAD", "--strategy", "name-based"]);
     expect(text.code).toBe(0);
     expect(text.out).toContain(`HEAD~1 (${base.slice(0, 12)}) -> HEAD (${candidate.slice(0, 12)}): 1 added, 3 removed, 1 changed`);
-    expect(text.out).toContain("\n    callers (2):\n      function app.py#main:5 (calls)\n");
+    expect(text.out).toContain("\n    callers (1):\n      function app.py#main:5 (calls)\n    test callers (1):\n      function tests/test_shop.py#test_gone:9 (calls)\n");
     expect(text.out).toContain("\n    tests (1):\n      tests/test_shop.py");
+  });
+
+  test("a changed Python class constant lists its production readers and writers apart, and a test that reads it as a test caller", async () => {
+    commitFiles(
+      repo,
+      {
+        "conf.py": lines("class Config:", "    RATE = 2", "", "", "def setup():", "    Config.RATE = 5"),
+        "pricing.py": lines("from conf import Config", "", "", "def price():", "    return Config.RATE * 10"),
+        "tests/test_conf.py": lines("from conf import Config", "", "", "def test_rate():", "    assert Config.RATE == 2"),
+      },
+      "constant",
+    );
+    commitFiles(repo, { "conf.py": lines("class Config:", "    RATE = 3", "", "", "def setup():", "    Config.RATE = 5") }, "new rate");
+    const answer = await diffJson("HEAD~1", "HEAD");
+    const rate = answer.changed.items.find((c) => c.base.qualifiedName === "Config.RATE")!;
+    expect(rate.base.kind).toBe("field");
+    expect(rate.readers).toEqual({ total: 1, items: [{ path: "pricing.py", line: 5, qualifiedName: "price", kind: "function", edge: "reads_field" }] });
+    expect(rate.writers).toEqual({ total: 1, items: [{ path: "conf.py", line: 6, qualifiedName: "setup", kind: "function", edge: "writes_field" }] });
+    expect(rate.testCallers).toEqual({ total: 1, items: [{ path: "tests/test_conf.py", line: 5, qualifiedName: "test_rate", kind: "function", edge: "reads_field" }] });
+    expect(rate.callers.total).toBe(0);
+    expect(rate.mayCallers.total).toBe(0);
+    const text = await cg(["diff", "HEAD~1", "HEAD", "--strategy", "name-based"]);
+    expect(text.code).toBe(0);
+    expect(text.out).toContain(
+      [
+        "    test callers (1):",
+        "      function tests/test_conf.py#test_rate:5 (reads_field)",
+        "    readers (1):",
+        "      function pricing.py#price:5 (reads_field)",
+        "    writers (1):",
+        "      function conf.py#setup:6 (writes_field)",
+      ].join("\n"),
+    );
   });
 
   test("a changed symbol lists the call it gained and the one it lost", async () => {
@@ -389,7 +427,8 @@ describe("code-graph diff takes git diff's forms", () => {
     expect(named(shop.added.items)).toEqual(["shop.py#fresh"]);
     expect(named(shop.changed.items.map((c) => c.base))).toEqual(["shop.py#edited"]);
     const gone = shop.removed.items[0]!;
-    expect(gone.callers.items.map((c) => `${c.path}#${c.qualifiedName}`)).toEqual(["app.py#main", "tests/test_shop.py#test_gone"]);
+    expect(gone.callers.items.map((c) => `${c.path}#${c.qualifiedName}`)).toEqual(["app.py#main"]);
+    expect(gone.testCallers.items.map((c) => `${c.path}#${c.qualifiedName}`)).toEqual(["tests/test_shop.py#test_gone"]);
     expect(gone.tests.items).toEqual(["tests/test_shop.py"]);
     expect(listedFiles(shop)).toEqual(gitDiffFiles("HEAD~1", "HEAD", "--", "shop.py"));
     // A folder or a glob names the files under it, as git's pathspec does; one with no change lists nothing.
