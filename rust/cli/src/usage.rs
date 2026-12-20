@@ -33,8 +33,9 @@ pub const DIFF_USAGE: &str = r#"Usage: code-graph diff [<commit> [<commit>] | <c
   The working folder is its tracked files, as git diff reads them: untracked files are left out.
   The index and the working folder are each written as a commit object no ref names, as git stash
   create writes one, leaving the index, HEAD, refs and files as they were. Builds each side into a
-  diff layer of the graph, or reads the base layer when it holds that commit, and keeps only the
-  latest run's diff layers. Lists that are cut give their full count.
+  diff layer of the graph, or reads the base layer when it holds that commit. Of the diff layers,
+  it keeps this run's, the 4 built most recently and any built within the last hour, and drops the
+  rest. Lists that are cut give their full count.
   --strategy <name>  how calls are resolved: type-based (the default) or name-based
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output

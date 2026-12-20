@@ -15,7 +15,7 @@ use code_graph_build::database::{
 };
 use code_graph_build::git_source::{
     changed_paths, has_no_commit, index_commit, merge_base, read_blobs, resolve_commit,
-    working_folder_commit,
+    unmerged_paths, working_folder_commit,
 };
 use code_graph_build::layer::{BuildOptions, build_layer, layer_is_current};
 use code_graph_read::diff::{Caller, Changed, Cut, DiffSymbol, EdgeTarget, MayCaller, Removed};
@@ -290,6 +290,15 @@ fn run(repo: &str, pathspec_folder: &str, form: &DiffForm, strategy: &str) -> Re
         return Err(Fail::Failure(format!(
             "{repo} has no commit yet; the index and the working folder are compared against HEAD, so commit first"
         )));
+    }
+    if reads_index {
+        let unmerged = unmerged_paths(repo).map_err(Fail::Failure)?;
+        if !unmerged.is_empty() {
+            return Err(Fail::Failure(format!(
+                "the index of {repo} has unmerged paths, as in a merge conflict: {}; resolve them before comparing the index or the working folder, or compare two commits, such as diff HEAD <commit> or diff <commit>...<commit>",
+                unmerged.join(", ")
+            )));
+        }
     }
     let (base_ref, base_source, base_commit) = resolve(repo, &form.base)?;
     let (candidate_ref, candidate_source, candidate_commit) = resolve(repo, &form.candidate)?;

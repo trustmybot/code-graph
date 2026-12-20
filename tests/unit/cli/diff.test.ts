@@ -4,7 +4,7 @@
 // graph.db; and git diff's forms, each comparing the sides `git diff` compares with the same
 // arguments, the index and the working folder included. Each runs the Rust binary (tests/unit/rust-cli.ts).
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { runCli } from "../rust-cli.ts";
@@ -331,6 +331,9 @@ describe("code-graph diff", () => {
     for (const form of ["diff <a> <b>, diff <a>..<b>", "diff <a>...<b>", "diff <a>  ", "diff  ", "diff --cached [<a>]", "-- <path>..."]) {
       expect(help.out).toContain(form);
     }
+    // The cleanup rule: this run's diff layers, the 4 newest and any built within the last hour stay.
+    expect(help.out).toContain("Of the diff layers,\n  it keeps this run's, the 4 built most recently and any built within the last hour, and drops the\n  rest.");
+    expect(help.out).not.toContain("latest run");
   });
 
   test("README's Usage section lists diff's forms", () => {
@@ -454,6 +457,44 @@ describe("code-graph diff takes git diff's forms", () => {
     await diffJson("--cached");
     await diffJson("HEAD~1");
     expect(repoState()).toEqual(before);
+  });
+
+  test("no repo hook runs on the copy of the index, and the user's index stays byte for byte", async () => {
+    const marker = path.join(scratch, "hook-ran");
+    const hooks = path.join(repo, ".git", "hooks");
+    mkdirSync(hooks, { recursive: true });
+    for (const hook of ["post-index-change", "pre-commit", "post-commit"]) {
+      writeFileSync(path.join(hooks, hook), `#!/bin/sh\necho ${hook} >> '${marker}'\n`, { mode: 0o755 });
+    }
+    // The hook runs when git writes an index, as it would on the temp copy without the guard.
+    changeIndexAndWorkingFolder();
+    expect(existsSync(marker)).toBe(true);
+    rmSync(marker);
+    const before = repoState();
+    await diffJson();
+    await diffJson("--cached");
+    await diffJson("HEAD~1");
+    expect(existsSync(marker)).toBe(false);
+    expect(repoState()).toEqual(before);
+  });
+
+  test("during a merge conflict the index and working-folder forms fail naming the unmerged paths, and two commits still compare", async () => {
+    git(repo, "checkout", "-q", "-b", "side", base);
+    commitFiles(repo, { "shop.py": lines("def gone():", "    return 10") }, "side");
+    git(repo, "checkout", "-q", "main");
+    expect(() => git(repo, "merge", "-q", "side")).toThrow();
+    const index = readFileSync(path.join(repo, ".git", "index")).toString("base64");
+    for (const args of [[], ["--cached"], ["HEAD"]]) {
+      const run = await cg(["diff", ...args]);
+      expect(run.code).toBe(1);
+      expect(run.err).toBe(
+        `code-graph diff: the index of ${repo} has unmerged paths, as in a merge conflict: shop.py; resolve them before comparing the index or the working folder, or compare two commits, such as diff HEAD <commit> or diff <commit>...<commit>`,
+      );
+    }
+    expect(readFileSync(path.join(repo, ".git", "index")).toString("base64")).toBe(index);
+    const merged = await diffJson("main...side");
+    expect(merged.base.commit).toBe(base);
+    expect(named(merged.changed.items.map((c) => c.base))).toEqual(["shop.py#gone"]);
   });
 
   test("an unchanged working folder reuses its diff layer on a rerun; a change builds a new one", async () => {
