@@ -188,7 +188,7 @@ Debugging and review:
   path        list the call paths from one symbol to another, shortest first
   unresolved  list the calls the graph could not resolve, by reason or name
   dead        list unused, test-only and file-local code, and unwritten tables
-  diff        list the symbols two commits added, removed and changed, with callers and tests
+  diff        list the symbols a change added, removed and changed (git diff's forms), with callers, readers and tests
 
 Setup:
   index       build the repo's code graph from HEAD or --ref
