@@ -478,23 +478,51 @@ describe("code-graph diff takes git diff's forms", () => {
     expect(repoState()).toEqual(before);
   });
 
-  test("during a merge conflict the index and working-folder forms fail naming the unmerged paths, and two commits still compare", async () => {
+  test("during a merge conflict the index forms fail naming the unmerged paths, and two commits still compare", async () => {
     git(repo, "checkout", "-q", "-b", "side", base);
     commitFiles(repo, { "shop.py": lines("def gone():", "    return 10") }, "side");
     git(repo, "checkout", "-q", "main");
     expect(() => git(repo, "merge", "-q", "side")).toThrow();
     const index = readFileSync(path.join(repo, ".git", "index")).toString("base64");
-    for (const args of [[], ["--cached"], ["HEAD"]]) {
+    for (const args of [[], ["--cached"], ["--staged", "HEAD~1"]]) {
       const run = await cg(["diff", ...args]);
       expect(run.code).toBe(1);
       expect(run.err).toBe(
-        `code-graph diff: the index of ${repo} has unmerged paths, as in a merge conflict: shop.py; resolve them before comparing the index or the working folder, or compare two commits, such as diff HEAD <commit> or diff <commit>...<commit>`,
+        `code-graph diff: the index of ${repo} has unmerged paths, as in a merge conflict: shop.py; resolve them before comparing the index, or compare a commit against the working folder or two commits, such as diff HEAD, diff HEAD <commit> or diff <commit>...<commit>`,
       );
     }
     expect(readFileSync(path.join(repo, ".git", "index")).toString("base64")).toBe(index);
     const merged = await diffJson("main...side");
     expect(merged.base.commit).toBe(base);
     expect(named(merged.changed.items.map((c) => c.base))).toEqual(["shop.py#gone"]);
+  });
+
+  test("during a merge conflict diff HEAD compares HEAD against the working folder, conflict markers included, and leaves the index as it was", async () => {
+    git(repo, "checkout", "-q", "-b", "side", base);
+    commitFiles(repo, { "shop.py": lines("def gone():", "    return 10") }, "side");
+    git(repo, "checkout", "-q", "main");
+    expect(() => git(repo, "merge", "-q", "side")).toThrow();
+    const conflicted = readFileSync(path.join(repo, "shop.py"), "utf8");
+    expect(conflicted).toContain("<<<<<<<");
+    const state = () => ({
+      index: readFileSync(path.join(repo, ".git", "index")).toString("base64"),
+      status: git(repo, "--no-optional-locks", "status", "--porcelain"),
+      head: git(repo, "rev-parse", "HEAD"),
+      shop: readFileSync(path.join(repo, "shop.py"), "utf8"),
+    });
+    const before = state();
+    const run = await cg(["diff", "--strategy", "name-based", "--json", "HEAD"]);
+    expect(run.err).toBe("");
+    expect(run.code).toBe(0);
+    const answer = JSON.parse(run.out) as Answer;
+    expect(answer.base).toMatchObject({ ref: "HEAD", source: "commit", commit: candidate });
+    expect(answer.candidate.source).toBe("working-folder");
+    const tree = git(repo, "rev-parse", `${answer.candidate.commit}^{tree}`);
+    expect(git(repo, "cat-file", "-p", `${tree}:shop.py`)).toBe(conflicted.trimEnd());
+    const touched = [...answer.added.items, ...answer.removed.items.map((r) => r.symbol), ...answer.changed.items.map((c) => c.candidate)];
+    expect(touched.length).toBeGreaterThan(0);
+    expect(touched.every((s) => s.path === "shop.py")).toBe(true);
+    expect(state()).toEqual(before);
   });
 
   test("an unchanged working folder reuses its diff layer on a rerun; a change builds a new one", async () => {

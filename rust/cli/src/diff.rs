@@ -291,11 +291,17 @@ fn run(repo: &str, pathspec_folder: &str, form: &DiffForm, strategy: &str) -> Re
             "{repo} has no commit yet; the index and the working folder are compared against HEAD, so commit first"
         )));
     }
-    if reads_index {
+    // git cannot write an index with unmerged paths as a tree, so a side that is the index waits
+    // for the merge to be resolved; the working folder is written from each file as it is on disk,
+    // conflicted ones included, as git diff HEAD reads them.
+    let index_side = [&form.base, &form.candidate]
+        .iter()
+        .any(|side| matches!(side, Revision::Index));
+    if index_side {
         let unmerged = unmerged_paths(repo).map_err(Fail::Failure)?;
         if !unmerged.is_empty() {
             return Err(Fail::Failure(format!(
-                "the index of {repo} has unmerged paths, as in a merge conflict: {}; resolve them before comparing the index or the working folder, or compare two commits, such as diff HEAD <commit> or diff <commit>...<commit>",
+                "the index of {repo} has unmerged paths, as in a merge conflict: {}; resolve them before comparing the index, or compare a commit against the working folder or two commits, such as diff HEAD, diff HEAD <commit> or diff <commit>...<commit>",
                 unmerged.join(", ")
             )));
         }

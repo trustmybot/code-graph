@@ -393,7 +393,9 @@ pub fn index_commit(repo_dir: &str) -> Result<String, String> {
 
 /// `workingFolderCommit`: a commit of the working folder's tracked files, as `git diff` reads
 /// them: untracked files are left out. git stages every tracked file (`git add -u`) into a copy
-/// of the index, so the user's index, HEAD, refs and files stay as they were.
+/// of the index, so the user's index, HEAD, refs and files stay as they were. During a merge
+/// conflict `git add -u` stages each unmerged path as its working-folder file, conflict markers
+/// included, so the copy has no unmerged entries left when git writes it as a tree.
 pub fn working_folder_commit(repo_dir: &str) -> Result<String, String> {
     let index = TempIndex::of(repo_dir)?;
     index
@@ -565,6 +567,37 @@ mod tests {
             .output()
             .unwrap();
         assert!(!merge.status.success());
+        assert_eq!(unmerged_paths(repo.to_str().unwrap()).unwrap(), ["a.py"]);
+    }
+
+    #[test]
+    fn working_folder_commit_during_a_merge_conflict_holds_the_conflicted_file_and_leaves_the_index()
+     {
+        let _names = TEMP_INDEX_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        let (_scratch, repo) = repo("conflicted");
+        git(&repo, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(repo.join("a.py"), "def a():\n    return 2\n").unwrap();
+        git(&repo, &["commit", "-q", "--no-gpg-sign", "-am", "side"]);
+        git(&repo, &["checkout", "-q", "main"]);
+        std::fs::write(repo.join("a.py"), "def a():\n    return 3\n").unwrap();
+        git(&repo, &["commit", "-q", "--no-gpg-sign", "-am", "main"]);
+        let merge = Command::new("git")
+            .args(["merge", "-q", "--no-gpg-sign", "side"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(!merge.status.success());
+        let index_before = std::fs::read(repo.join(".git").join("index")).unwrap();
+        let on_disk = std::fs::read_to_string(repo.join("a.py")).unwrap();
+        assert!(on_disk.contains("<<<<<<<"));
+        let commit = working_folder_commit(repo.to_str().unwrap()).unwrap();
+        let tree = git(&repo, &["rev-parse", &format!("{commit}^{{tree}}")]);
+        let blob = git(&repo, &["rev-parse", &format!("{tree}:a.py")]);
+        assert_eq!(git(&repo, &["cat-file", "-p", &blob]), on_disk.trim_end());
+        assert_eq!(
+            std::fs::read(repo.join(".git").join("index")).unwrap(),
+            index_before
+        );
         assert_eq!(unmerged_paths(repo.to_str().unwrap()).unwrap(), ["a.py"]);
     }
 }
