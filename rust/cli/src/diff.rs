@@ -1,7 +1,9 @@
 //! `code-graph diff <base> <candidate>`: builds each commit into a layer of the repo's graph and
 //! answers what the candidate added, removed and changed against the base (code_graph_read's
 //! `graph_diff`). The base layer is reused when it holds the commit asked for, and is otherwise
-//! left as it was; the diff layers of earlier runs are dropped, so only the latest run's are kept.
+//! left as it was; a diff layer already holding its commit is reused too. A run drops only the
+//! diff layers of earlier runs that are neither among the newest few nor built within the hour, so
+//! it never drops a layer another recent run may be reading.
 use crate::args::{self, text};
 use crate::build_setup::{ignore_graph_folder, strategy_of, typescript_script};
 use crate::commands::{Fail, Out};
@@ -39,21 +41,27 @@ impl Side {
     }
 }
 
+/// Whether the layer `layer` holds `commit`, built by this extractor and `strategy`, so a run can
+/// read it as it is.
+fn holds(db: &Connection, layer: &str, commit: &str, strategy: &str) -> Result<bool, Fail> {
+    let row = layer_row(db, layer).map_err(|e| Fail::Failure(e.to_string()))?;
+    Ok(row.is_some_and(|row| {
+        row.commit_sha == commit && row.extractor == EXTRACTOR_VERSION && row.strategy == strategy
+    }))
+}
+
 /// The layer that holds `commit` built by `strategy`: the base layer when it does, else its diff layer.
 fn layer_for(db: &Connection, commit: &str, strategy: &str) -> Result<String, Fail> {
-    let base = layer_row(db, BASE_LAYER).map_err(|e| Fail::Failure(e.to_string()))?;
-    let held = base.is_some_and(|row| {
-        row.commit_sha == commit && row.extractor == EXTRACTOR_VERSION && row.strategy == strategy
-    });
-    Ok(if held {
+    Ok(if holds(db, BASE_LAYER, commit, strategy)? {
         BASE_LAYER.to_string()
     } else {
         diff_layer(commit)
     })
 }
 
-/// Drops the diff layers of earlier runs, keeping `base`'s and `candidate`'s, and builds each side
-/// whose layer is not the base layer.
+/// Drops the diff layers no recent run is likely still reading, never `base`'s or `candidate`'s,
+/// and builds each side whose layer does not already hold its commit: a diff layer is named by its
+/// commit, so runs of the same commits share it.
 fn build_sides(
     db: &mut Connection,
     repo: &str,
@@ -72,7 +80,7 @@ fn build_sides(
         typescript_script: typescript_script(&env),
     };
     for side in [base, candidate] {
-        if side.layer != BASE_LAYER {
+        if !holds(db, &side.layer, &side.commit, strategy)? {
             build_layer(db, repo, &side.commit, &side.layer, &options).map_err(Fail::Failure)?;
         }
     }
@@ -268,7 +276,7 @@ mod tests {
     use crate::build_setup::NAME_BASED;
     use crate::commands::Fail;
     use crate::repo::{self, PROGRAM};
-    use code_graph_build::database::{drop_diff_layers, open_graph_db};
+    use code_graph_build::database::{drop_layer, open_graph_db};
     use code_graph_build::git_source::resolve_commit;
     use std::path::Path;
     use std::process::Command;
@@ -329,8 +337,10 @@ mod tests {
         let base = side("HEAD~1", &db);
         let candidate = side("HEAD", &db);
         assert!(build_sides(&mut db, &repo, &base, &candidate, NAME_BASED).is_ok());
-        // Another run's start drops every diff layer between this run's build and its read.
-        drop_diff_layers(&mut db, &[]).unwrap();
+        // Another run drops this run's layers between its build and its read, as it may once five
+        // other diffs have been built since and an hour has passed.
+        drop_layer(&db, &base.layer).unwrap();
+        drop_layer(&db, &candidate.layer).unwrap();
         drop(db);
         let raced = read_diff(&file, &repo, &base.layer, &candidate.layer);
         let Err(Fail::Failure(message)) = raced else {

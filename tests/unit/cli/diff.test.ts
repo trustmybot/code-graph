@@ -179,7 +179,7 @@ describe("code-graph diff", () => {
     ]);
   });
 
-  test("leaves the base layer as it was and keeps only the latest run's diff layers", async () => {
+  test("leaves the base layer as it was; a second diff of other commits keeps the first run's diff layers", async () => {
     expect((await cg(["index", "--ref", "HEAD~1", "--strategy", "name-based"])).code).toBe(0);
     const baseLayer = layers().find((l) => l.layer === "base")!;
     expect(baseLayer.commit_sha).toBe(base);
@@ -192,10 +192,22 @@ describe("code-graph diff", () => {
     const second = await diffJson(candidate, third);
     expect(named(second.added.items)).toEqual(["extra.py#extra"]);
     expect(layers().map((l) => l.layer)).toEqual(["base", `diff:${candidate}`, `diff:${third}`].sort());
+    // A run comparing other commits leaves the first run's layer, which a concurrent first run may still read.
     const latest = await diffJson(base, third);
     expect(latest.base.layer).toBe("base");
-    expect(layers().map((l) => l.layer)).toEqual(["base", `diff:${third}`]);
+    expect(layers().map((l) => l.layer)).toEqual(["base", `diff:${candidate}`, `diff:${third}`].sort());
     expect(layers().find((l) => l.layer === "base")).toEqual(baseLayer);
+  });
+
+  test("a rerun of the same diff reuses its diff layers without rebuilding them and gives the same answer", async () => {
+    const first = await diffJson("HEAD~1", "HEAD");
+    expect(first.base.layer).toBe(`diff:${base}`);
+    expect(first.candidate.layer).toBe(`diff:${candidate}`);
+    const built = layers();
+    expect(built.map((l) => l.layer)).toEqual([`diff:${base}`, `diff:${candidate}`].sort());
+    const again = await diffJson("HEAD~1", "HEAD");
+    expect(again).toEqual(first);
+    expect(layers()).toEqual(built);
   });
 
   test("a ref that names no commit fails with a message naming it; a missing commit is a usage error", async () => {

@@ -39,22 +39,36 @@ pub fn feature_layer(feature_id: &str) -> String {
 /// The prefix of the layers `code-graph diff` builds, one per commit it compares.
 pub const DIFF_LAYER_PREFIX: &str = "diff:";
 
+/// How many of the most recently built diff layers a run never drops, whatever their age: those
+/// another run is likeliest still reading.
+pub const DIFF_LAYERS_KEPT_NEWEST: usize = 4;
+/// How long after it was built a diff layer is never dropped: an hour, longer than a run takes.
+pub const DIFF_LAYER_KEPT_FOR_MILLIS: i64 = 3_600_000;
+
 /// The layer `code-graph diff` builds a commit into.
 pub fn diff_layer(commit: &str) -> String {
     format!("{DIFF_LAYER_PREFIX}{commit}")
 }
 
-/// Drops every diff layer but those in `keep`, so the layers of earlier diffs do not pile up. The
-/// drops are one write transaction, so another connection sees each dropped layer whole or not at
-/// all, never its `layers` row with its rows gone.
+/// Drops the diff layers of earlier runs that no run is likely still reading, so they do not pile
+/// up: a diff layer is dropped only when it is not in `keep` (the calling run's), not among the
+/// `DIFF_LAYERS_KEPT_NEWEST` most recently built, and built more than `DIFF_LAYER_KEPT_FOR_MILLIS`
+/// ago. Every other layer is left as it is. The drops are one write transaction, so another
+/// connection sees each dropped layer whole or not at all, never its `layers` row with its rows gone.
 pub fn drop_diff_layers(db: &mut Connection, keep: &[&str]) -> rusqlite::Result<()> {
+    // `built_at` is `iso_time`'s fixed-width UTC text, so text order is time order.
+    let cutoff = iso_time(now_millis() - DIFF_LAYER_KEPT_FOR_MILLIS);
     let dropping = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let held: Vec<String> = dropping
-        .prepare("SELECT layer FROM layers WHERE substr(layer, 1, length(?1)) = ?1")?
-        .query_map([DIFF_LAYER_PREFIX], |row| row.get(0))?
+    let held: Vec<(String, String)> = dropping
+        .prepare(
+            "SELECT layer, built_at FROM layers WHERE substr(layer, 1, length(?1)) = ?1 ORDER BY built_at DESC, layer",
+        )?
+        .query_map([DIFF_LAYER_PREFIX], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    for layer in held.iter().filter(|layer| !keep.contains(&layer.as_str())) {
-        drop_layer(&dropping, layer)?;
+    for (layer, built_at) in held.iter().skip(DIFF_LAYERS_KEPT_NEWEST) {
+        if !keep.contains(&layer.as_str()) && *built_at <= cutoff {
+            drop_layer(&dropping, layer)?;
+        }
     }
     dropping.commit()
 }
@@ -280,25 +294,112 @@ mod tests {
         folder.join("nested").join("graph.db")
     }
 
-    #[test]
-    fn dropping_diff_layers_keeps_the_ones_named_and_every_other_layer() {
-        let mut db = open_graph(&scratch("diff-layers")).unwrap();
-        for layer in [BASE_LAYER, "diff:a", "diff:b", "diff:c", "task:x"] {
+    /// A graph holding `layers`, each `(name, minutes ago it was built)`.
+    fn graph_with_layers(name: &str, layers: &[(&str, i64)]) -> Connection {
+        let db = open_graph(&scratch(name)).unwrap();
+        let now = now_millis();
+        for (layer, minutes_ago) in layers {
             db.execute(
-                "INSERT INTO layers (layer, commit_sha, extractor, built_at, files, symbols, edges, unresolved) VALUES (?1, 'c', 1, 't', 0, 0, 0, 0)",
-                [layer],
+                "INSERT INTO layers (layer, commit_sha, extractor, built_at, files, symbols, edges, unresolved) VALUES (?1, 'c', 1, ?2, 0, 0, 0, 0)",
+                rusqlite::params![layer, iso_time(now - minutes_ago * 60_000)],
             )
             .unwrap();
         }
-        drop_diff_layers(&mut db, &[&diff_layer("b"), BASE_LAYER]).unwrap();
-        let left: Vec<String> = db
-            .prepare("SELECT layer FROM layers ORDER BY layer")
+        db
+    }
+
+    fn layers_left(db: &Connection) -> Vec<String> {
+        db.prepare("SELECT layer FROM layers ORDER BY layer")
             .unwrap()
             .query_map([], |row| row.get(0))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(left, ["base", "diff:b", "task:x"]);
+            .unwrap()
+    }
+
+    #[test]
+    fn drop_keeps_an_old_diff_layer_among_the_newest_four() {
+        // All built days ago: only the newest four by built_at stay.
+        let mut db = graph_with_layers(
+            "drop-newest",
+            &[
+                ("diff:a", 5000),
+                ("diff:b", 4000),
+                ("diff:c", 3000),
+                ("diff:d", 2000),
+                ("diff:e", 1000),
+            ],
+        );
+        drop_diff_layers(&mut db, &[]).unwrap();
+        assert_eq!(layers_left(&db), ["diff:b", "diff:c", "diff:d", "diff:e"]);
+    }
+
+    #[test]
+    fn drop_keeps_a_diff_layer_built_in_the_last_hour_outside_the_newest_four() {
+        let mut db = graph_with_layers(
+            "drop-recent",
+            &[
+                ("diff:a", 59),
+                ("diff:b", 50),
+                ("diff:c", 40),
+                ("diff:d", 30),
+                ("diff:e", 20),
+                ("diff:f", 10),
+            ],
+        );
+        drop_diff_layers(&mut db, &[]).unwrap();
+        assert_eq!(
+            layers_left(&db),
+            ["diff:a", "diff:b", "diff:c", "diff:d", "diff:e", "diff:f"]
+        );
+    }
+
+    #[test]
+    fn drop_drops_a_diff_layer_outside_the_newest_four_built_over_an_hour_ago() {
+        let mut db = graph_with_layers(
+            "drop-stale",
+            &[
+                ("diff:old", 61),
+                ("diff:a", 40),
+                ("diff:b", 30),
+                ("diff:c", 20),
+                ("diff:d", 10),
+            ],
+        );
+        drop_diff_layers(&mut db, &[]).unwrap();
+        assert_eq!(layers_left(&db), ["diff:a", "diff:b", "diff:c", "diff:d"]);
+    }
+
+    #[test]
+    fn drop_never_drops_the_runs_own_layers_or_a_layer_not_a_diff_layer() {
+        let mut db = graph_with_layers(
+            "drop-own",
+            &[
+                (BASE_LAYER, 9000),
+                ("task:x", 9000),
+                ("feature:y", 9000),
+                ("diff:mine", 9000),
+                ("diff:gone", 8000),
+                ("diff:a", 70),
+                ("diff:b", 70),
+                ("diff:c", 70),
+                ("diff:d", 70),
+            ],
+        );
+        drop_diff_layers(&mut db, &[&diff_layer("mine"), BASE_LAYER]).unwrap();
+        assert_eq!(
+            layers_left(&db),
+            [
+                "base",
+                "diff:a",
+                "diff:b",
+                "diff:c",
+                "diff:d",
+                "diff:mine",
+                "feature:y",
+                "task:x"
+            ]
+        );
     }
 
     /// A reader's view of one layer: whether its `layers` row is there, and how many symbols it holds.
@@ -340,10 +441,18 @@ mod tests {
         let file = scratch("drop-race");
         let mut db = open_graph(&file).unwrap();
         db.execute(
-            "INSERT INTO layers (layer, commit_sha, extractor, built_at, files, symbols, edges, unresolved) VALUES ('diff:a', 'c', 1, 't', 0, 2, 0, 0)",
-            [],
+            "INSERT INTO layers (layer, commit_sha, extractor, built_at, files, symbols, edges, unresolved) VALUES ('diff:a', 'c', 1, ?1, 0, 2, 0, 0)",
+            [iso_time(now_millis() - 2 * DIFF_LAYER_KEPT_FOR_MILLIS)],
         )
         .unwrap();
+        // Four newer layers, all past the hour, push "diff:a" out of the newest four, so it is dropped.
+        for newer in ["diff:n1", "diff:n2", "diff:n3", "diff:n4"] {
+            db.execute(
+                "INSERT INTO layers (layer, commit_sha, extractor, built_at, files, symbols, edges, unresolved) VALUES (?1, 'c', 1, ?2, 0, 0, 0, 0)",
+                rusqlite::params![newer, iso_time(now_millis() - DIFF_LAYER_KEPT_FOR_MILLIS - 60_000)],
+            )
+            .unwrap();
+        }
         for name in ["kept", "fresh"] {
             db.execute(
                 "INSERT INTO symbols (layer, path, kind, qualified_name, name) VALUES ('diff:a', 'shop.py', 'function', ?1, ?1)",
