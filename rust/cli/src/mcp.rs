@@ -1,10 +1,15 @@
 //! The code graph's MCP server over stdio.
 //! One repo's graph, read fresh on each call, served as read-only tools; a fixable failure is an
-//! isError answer that names the fix. The JSON-RPC is written by hand, not with rmcp: rmcp writes a
+//! isError answer that names the fix. The one tool that writes is `code_graph_diff`: it builds each
+//! side it compares into a diff layer of the repo's graph.db, a cache the diff's cleanup rule bounds,
+//! and never writes the repo, its index or its refs. The JSON-RPC is written by hand, not with rmcp: rmcp writes a
 //! response's keys as `jsonrpc, id, result` and a tool's in its own struct order, and the answers
 //! here must be the TypeScript server's text, `{"result":…,"jsonrpc":"2.0","id":…}`, key for key.
+use crate::build_setup::strategy_of;
 use crate::commands::{self, Fail};
+use crate::diff::{DIFF_FORMS, DiffForm, Revision, diff_form, diff_json};
 use crate::repo::{self, GraphRead, Source};
+use code_graph_build::git_source::resolve_commit;
 use code_graph_read::GraphCache;
 use code_graph_read::{
     self as read, AreaEdgesOptions, DeadCodeOptions, DuplicatesOptions, ImpactOptions,
@@ -457,6 +462,37 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
     Ok(Answer::Json(json))
 }
 
+/// The diff form `code_graph_diff`'s input names, as `code-graph diff` reads the same arguments:
+/// `base` and `candidate` are its commits, `cached` its `--cached` and `paths` those after `--`.
+fn diff_input_form(input: &Map<String, Value>) -> Result<DiffForm, String> {
+    let base = text_of(input, "base");
+    let candidate = text_of(input, "candidate");
+    if let (None, Some(candidate)) = (&base, &candidate) {
+        return Err(format!(
+            "diff takes git diff's forms: {DIFF_FORMS}; candidate {candidate} needs a base"
+        ));
+    }
+    let revisions: Vec<String> = base.into_iter().chain(candidate).collect();
+    let cached = input
+        .get("cached")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let paths = texts_of(input, "paths").unwrap_or_default();
+    diff_form(&revisions, cached, &paths)
+}
+
+/// The refs a diff form names, each to be resolved to a commit.
+fn named_refs(form: &DiffForm) -> Vec<&str> {
+    [&form.base, &form.candidate]
+        .into_iter()
+        .flat_map(|side| match side {
+            Revision::Commit(reference) => vec![reference.as_str()],
+            Revision::MergeBase(a, b) => vec![a.as_str(), b.as_str()],
+            Revision::Index | Revision::WorkingFolder => Vec::new(),
+        })
+        .collect()
+}
+
 /// One repo's tools. Each call reads the graph afresh, so an
 /// index run between calls is seen, but the graph file stays open across calls while it is the
 /// same file. `source` names another graph database and layer to answer from.
@@ -593,7 +629,33 @@ impl Session {
     fn answer(&self, tool: &Tool, input: &Value, freshness: bool) -> Result<Vec<String>, String> {
         // Bad input is named before the graph is opened, so it is said whatever state the graph is in.
         let checked = validate(tool, input)?;
+        if tool.name == "code_graph_diff" {
+            // A diff reads no layer the session serves: it builds its own sides' layers.
+            return self.diff(tool, &checked);
+        }
         self.with_read(|read| Self::answer_from(tool, read, &checked, freshness))?
+    }
+
+    /// `code_graph_diff`: the answer `code-graph diff --json` gives in the session's repo for the
+    /// form the input names, a pathspec read from the repo's top.
+    fn diff(&self, tool: &Tool, input: &Map<String, Value>) -> Result<Vec<String>, String> {
+        let form = diff_input_form(input)?;
+        for reference in named_refs(&form) {
+            if resolve_commit(&self.repo, reference).is_none() {
+                return Err(format!(
+                    "diff takes git diff's forms: {DIFF_FORMS}; {reference} names no commit in {}",
+                    self.repo
+                ));
+            }
+        }
+        let strategy = strategy_of(text_of(input, "strategy").as_deref()).map_err(fail_text)?;
+        let answer = diff_json(&self.repo, &self.repo, &form, &strategy).map_err(fail_text)?;
+        Ok(vec![answer_cap::cap_answer(
+            &js_json::stringify(&answer),
+            &tool.fields(),
+            answer_cap::TOOL_ANSWER_CAP,
+            None,
+        )])
     }
 
     fn answer_from(
@@ -835,7 +897,7 @@ mod tests {
 
     #[test]
     fn every_tool_is_read_from_tools_json() {
-        assert_eq!(TOOLS.len(), 14);
+        assert_eq!(TOOLS.len(), 15);
         assert_eq!(TOOLS[0].name, "code_graph_map");
     }
 
@@ -913,5 +975,189 @@ mod tests {
             "Invalid input: expected string, received undefined"
         );
         assert_eq!(issues[1]["expected"], "record");
+    }
+
+    /// A throwaway git repo removed when it goes out of scope, so a failed assertion does not
+    /// leave it: two commits, a change staged on top and a further change left unstaged.
+    struct DiffRepo(std::path::PathBuf);
+
+    impl Drop for DiffRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl DiffRepo {
+        fn new(name: &str) -> DiffRepo {
+            let dir =
+                std::env::temp_dir().join(format!("cg-mcp-diff-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let folder = DiffRepo(std::fs::canonicalize(&dir).unwrap());
+            let write = |text: &str| std::fs::write(folder.0.join("shop.py"), text).unwrap();
+            folder.git(&["init", "-q"]);
+            write("def kept():\n    return 1\n");
+            folder.git(&["add", "."]);
+            folder.git(&["commit", "-q", "-m", "first"]);
+            write("def kept():\n    return 2\n\ndef fresh():\n    return kept()\n");
+            folder.git(&["commit", "-q", "-am", "second"]);
+            write(
+                "def kept():\n    return 2\n\ndef fresh():\n    return kept()\n\ndef staged():\n    return 3\n",
+            );
+            folder.git(&["add", "."]);
+            write(
+                "def kept():\n    return 2\n\ndef fresh():\n    return kept()\n\ndef staged():\n    return 3\n\ndef unstaged():\n    return 4\n",
+            );
+            folder
+        }
+
+        fn git(&self, args: &[&str]) {
+            let status = std::process::Command::new("git")
+                .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .current_dir(&self.0)
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "git {args:?} failed");
+        }
+
+        fn repo(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+
+        fn session(&self) -> super::Session {
+            super::Session::new(self.repo(), super::Source::default())
+        }
+    }
+
+    /// The text of a `tools/call` answer and whether it is an isError answer.
+    fn call(session: &super::Session, args: serde_json::Value) -> (String, bool) {
+        let result = session.call("code_graph_diff", Some(&args), true);
+        let text = result["content"][0]["text"].as_str().unwrap().to_string();
+        (text, result["isError"] == json!(true))
+    }
+
+    fn names(answer: &serde_json::Value, list: &str) -> Vec<String> {
+        answer[list]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                item["qualifiedName"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn code_graph_diff_answers_as_code_graph_diff_json_does_for_each_form() {
+        let repo = DiffRepo::new("forms");
+        let session = repo.session();
+        for (cli, tool, added) in [
+            (
+                &["HEAD~1", "HEAD"][..],
+                json!({"base": "HEAD~1", "candidate": "HEAD"}),
+                &["fresh"][..],
+            ),
+            (
+                &["HEAD~1..HEAD", "--", "shop.py"][..],
+                json!({"base": "HEAD~1..HEAD", "paths": ["shop.py"]}),
+                &["fresh"][..],
+            ),
+            (
+                &["HEAD"][..],
+                json!({"base": "HEAD"}),
+                &["staged", "unstaged"][..],
+            ),
+            (&["--cached"][..], json!({"cached": true}), &["staged"][..]),
+        ] {
+            let mut args: Vec<String> = cli.iter().map(|a| a.to_string()).collect();
+            let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
+            args.splice(
+                at..at,
+                ["--strategy", "name-based", "--json"].map(String::from),
+            );
+            let printed = crate::diff::diff(&args, &repo.0).ok().unwrap();
+            let expected: serde_json::Value = serde_json::from_str(&printed.join("\n")).unwrap();
+            let mut tool = tool;
+            tool["strategy"] = json!("name-based");
+            let (text, is_error) = call(&session, tool.clone());
+            assert!(!is_error, "{tool}: {text}");
+            let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(answer, expected, "{tool}");
+            let mut found = names(&answer, "added");
+            found.sort();
+            assert_eq!(found, added, "{tool}");
+        }
+    }
+
+    #[test]
+    fn code_graph_diff_refuses_a_bad_ref_or_form_naming_it_and_the_forms() {
+        let repo = DiffRepo::new("refusals");
+        let session = repo.session();
+        let forms = format!("diff takes git diff's forms: {};", super::DIFF_FORMS);
+        for (args, why) in [
+            (
+                json!({"base": "no-such-ref"}),
+                format!("no-such-ref names no commit in {}", repo.repo()),
+            ),
+            (
+                json!({"base": "HEAD", "candidate": "no-such-ref"}),
+                format!("no-such-ref names no commit in {}", repo.repo()),
+            ),
+            (
+                json!({"base": "no-such-ref...HEAD"}),
+                format!("no-such-ref names no commit in {}", repo.repo()),
+            ),
+            (
+                json!({"base": "A..B..C"}),
+                "A..B..C has more than two sides".to_string(),
+            ),
+            (
+                json!({"base": "HEAD~1", "candidate": "HEAD", "cached": true}),
+                "--cached takes at most one commit, got HEAD~1 HEAD".to_string(),
+            ),
+            (
+                json!({"candidate": "HEAD"}),
+                "candidate HEAD needs a base".to_string(),
+            ),
+        ] {
+            let (text, is_error) = call(&session, args.clone());
+            assert!(is_error, "{args}: {text}");
+            assert_eq!(text, format!("{forms} {why}"), "{args}");
+        }
+        let (text, is_error) = call(&session, json!({"strategy": "fast"}));
+        assert!(is_error);
+        assert_eq!(
+            text,
+            "strategy must be one of type-based, name-based, got \"fast\""
+        );
+    }
+
+    #[test]
+    fn code_graph_diff_is_listed_in_debugging_review_with_its_schema() {
+        let diff = tool("code_graph_diff");
+        assert_eq!(diff.group, "debugging-review");
+        assert_eq!(
+            diff.fields(),
+            ["base", "candidate", "cached", "paths", "strategy"]
+        );
+        assert_eq!(diff.input_schema["additionalProperties"], json!(false));
+        assert_eq!(
+            diff.input_schema["properties"]["strategy"]["enum"],
+            json!(["type-based", "name-based"])
+        );
+        let listed = super::Session::new("/nowhere".into(), super::Source::default())
+            .list_tools()
+            .unwrap();
+        let entry = listed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "code_graph_diff")
+            .expect("code_graph_diff is listed");
+        assert_eq!(entry["_meta"]["trustmybot/group"], "debugging-review");
     }
 }

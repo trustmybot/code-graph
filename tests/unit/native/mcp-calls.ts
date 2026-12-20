@@ -77,4 +77,8 @@ export const CALLS: Call[] = [
   { tool: "code_graph_find", args: { query: "total" }, repo: "bare", shows: "no code graph" },
   { tool: "code_graph_find", args: {}, repo: "bare", shows: "needs query" },
   { tool: "code_graph_area_list", args: {}, repo: "plain", shows: '"areas"' },
+  // code_graph_diff's refusals; its answers are held in rust/cli/src/mcp.rs against code-graph diff --json.
+  { tool: "code_graph_diff", args: { base: "nope" }, shows: "nope names no commit" },
+  { tool: "code_graph_diff", args: { base: "A..B..C" }, shows: "more than two sides" },
+  { tool: "code_graph_diff", args: { strategy: "fast" }, shows: "must be one of" },
 ];

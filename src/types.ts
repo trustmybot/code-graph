@@ -1356,6 +1356,7 @@ export declare const TOOLS: {
   code_graph_area_list: ToolEntry<"planning">;
   code_graph_edges: ToolEntry<"coding">;
   code_graph_concept_list: ToolEntry<"planning">;
+  code_graph_diff: ToolEntry<"debugging-review">;
 };
 export type ToolName = keyof typeof TOOLS;
 

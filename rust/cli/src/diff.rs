@@ -271,6 +271,97 @@ fn read_diff(
     })?)
 }
 
+/// What one diff compared and what it found.
+struct Run {
+    repo: String,
+    strategy: String,
+    base: Side,
+    candidate: Side,
+    answer: GraphDiff,
+}
+
+/// Runs the diff `form` names in `repo` by `strategy`: resolves each side to a commit, builds the
+/// sides' layers and reads the answer. A pathspec is read relative to `pathspec_folder`.
+fn run(repo: &str, pathspec_folder: &str, form: &DiffForm, strategy: &str) -> Result<Run, Fail> {
+    let reads_index = [&form.base, &form.candidate]
+        .iter()
+        .any(|side| matches!(side, Revision::Index | Revision::WorkingFolder));
+    if reads_index && has_no_commit(repo) {
+        return Err(Fail::Failure(format!(
+            "{repo} has no commit yet; the index and the working folder are compared against HEAD, so commit first"
+        )));
+    }
+    let (base_ref, base_source, base_commit) = resolve(repo, &form.base)?;
+    let (candidate_ref, candidate_source, candidate_commit) = resolve(repo, &form.candidate)?;
+    let listed = if form.paths.is_empty() {
+        None
+    } else {
+        Some(
+            changed_paths(
+                pathspec_folder,
+                &base_commit,
+                &candidate_commit,
+                &form.paths,
+            )
+            .map_err(Fail::Failure)?,
+        )
+    };
+    let file = repo::graph_file(repo);
+    let mut db = open_graph_db(Path::new(&file), PROGRAM).map_err(Fail::Failure)?;
+    ignore_graph_folder(&file).map_err(Fail::Failure)?;
+    let env: HashMap<String, String> = std::env::vars().collect();
+    let places = machine_places(&env, PROGRAM);
+    let tools = Tools {
+        repo,
+        places: &places,
+    };
+    let base = Side {
+        reference: base_ref,
+        source: base_source,
+        layer: layer_for(&db, &base_commit, strategy, &tools)?,
+        commit: base_commit,
+    };
+    let candidate = Side {
+        reference: candidate_ref,
+        source: candidate_source,
+        layer: layer_for(&db, &candidate_commit, strategy, &tools)?,
+        commit: candidate_commit,
+    };
+    build_sides(&mut db, &tools, &base, &candidate, strategy)?;
+    drop(db);
+    let answer = read_diff(&file, repo, &base.layer, &candidate.layer, listed.as_ref())?;
+    Ok(Run {
+        repo: repo.to_string(),
+        strategy: strategy.to_string(),
+        base,
+        candidate,
+        answer,
+    })
+}
+
+/// The answer of `code-graph diff --json` and of the MCP tool `code_graph_diff`: runs the diff
+/// `form` names in `repo` by `strategy`, a pathspec read relative to `pathspec_folder`, and gives
+/// the repo, each side, the strategy and what the candidate added, removed and changed.
+pub fn diff_json(
+    repo: &str,
+    pathspec_folder: &str,
+    form: &DiffForm,
+    strategy: &str,
+) -> Result<Value, Fail> {
+    let run = run(repo, pathspec_folder, form, strategy)?;
+    let mut object = Map::new();
+    object.insert("repo".into(), Value::String(run.repo));
+    object.insert("base".into(), run.base.json());
+    object.insert("candidate".into(), run.candidate.json());
+    object.insert("strategy".into(), Value::String(run.strategy));
+    if let Value::Object(fields) = serde_json::to_value(&run.answer)
+        .map_err(|e| Fail::Failure(format!("could not write the answer as JSON: {e}")))?
+    {
+        object.extend(fields);
+    }
+    Ok(Value::Object(object))
+}
+
 /// The options `diff` takes, by the names a command line writes them, and whether each takes a value.
 const OPTIONS: [(&str, bool); 7] = [
     ("--strategy", true),
@@ -330,71 +421,23 @@ pub fn diff(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     .map_err(Fail::Usage)?;
     let strategy = strategy_of(values.text("strategy"))?;
     let repo = repo::repo_top(cwd, values.text("repo")).map_err(Fail::Failure)?;
-    let reads_index = [&form.base, &form.candidate]
-        .iter()
-        .any(|side| matches!(side, Revision::Index | Revision::WorkingFolder));
-    if reads_index && has_no_commit(&repo) {
-        return Err(Fail::Failure(format!(
-            "{repo} has no commit yet; the index and the working folder are compared against HEAD, so commit first"
-        )));
-    }
-    let (base_ref, base_source, base_commit) = resolve(&repo, &form.base)?;
-    let (candidate_ref, candidate_source, candidate_commit) = resolve(&repo, &form.candidate)?;
     // git reads a pathspec relative to the folder it runs in: the current one when it is in the repo.
-    let listed = if form.paths.is_empty() {
-        None
+    let in_repo = repo::repo_top(cwd, None).is_ok_and(|top| top == repo);
+    let pathspec_folder = if in_repo {
+        cwd.to_string_lossy().into_owned()
     } else {
-        let in_repo = repo::repo_top(cwd, None).is_ok_and(|top| top == repo);
-        let dir = if in_repo {
-            cwd.to_string_lossy().into_owned()
-        } else {
-            repo.clone()
-        };
-        Some(
-            changed_paths(&dir, &base_commit, &candidate_commit, &form.paths)
-                .map_err(Fail::Failure)?,
-        )
+        repo.clone()
     };
-    let file = repo::graph_file(&repo);
-    let mut db = open_graph_db(Path::new(&file), PROGRAM).map_err(Fail::Failure)?;
-    ignore_graph_folder(&file).map_err(Fail::Failure)?;
-    let env: HashMap<String, String> = std::env::vars().collect();
-    let places = machine_places(&env, PROGRAM);
-    let tools = Tools {
-        repo: &repo,
-        places: &places,
-    };
-    let base = Side {
-        reference: base_ref,
-        source: base_source,
-        layer: layer_for(&db, &base_commit, &strategy, &tools)?,
-        commit: base_commit,
-    };
-    let candidate = Side {
-        reference: candidate_ref,
-        source: candidate_source,
-        layer: layer_for(&db, &candidate_commit, &strategy, &tools)?,
-        commit: candidate_commit,
-    };
-    build_sides(&mut db, &tools, &base, &candidate, &strategy)?;
-    drop(db);
-    let answer = read_diff(&file, &repo, &base.layer, &candidate.layer, listed.as_ref())?;
     if values.flag("json") {
-        let mut object = Map::new();
-        object.insert("repo".into(), Value::String(repo.clone()));
-        object.insert("base".into(), base.json());
-        object.insert("candidate".into(), candidate.json());
-        object.insert("strategy".into(), Value::String(strategy));
-        if let Value::Object(fields) = serde_json::to_value(&answer)
-            .map_err(|e| Fail::Failure(format!("could not write the answer as JSON: {e}")))?
-        {
-            object.extend(fields);
-        }
-        return Ok(vec![js_json::stringify_indented(
-            &Value::Object(object),
-            "  ",
-        )]);
+        let answer = diff_json(&repo, &pathspec_folder, &form, &strategy)?;
+        return Ok(vec![js_json::stringify_indented(&answer, "  ")]);
     }
+    let Run {
+        base,
+        candidate,
+        answer,
+        ..
+    } = run(&repo, &pathspec_folder, &form, &strategy)?;
     let mut out = vec![format!(
         "{} -> {}: {} added, {} removed, {} changed",
         base.text(),
