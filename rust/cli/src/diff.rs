@@ -9,13 +9,15 @@ use crate::build_setup::{ignore_graph_folder, strategy_of, typescript_script};
 use crate::commands::{Fail, Out};
 use crate::repo::{self, BASE_LAYER, PROGRAM};
 use crate::usage;
-use code_graph_build::database::{diff_layer, drop_diff_layers, layer_row, open_graph_db};
+use code_graph_build::database::{
+    DIFF_LAYER_PREFIX, diff_layer, drop_diff_layers, layer_row, open_graph_db, refresh_built_at,
+};
 use code_graph_build::git_source::{read_blobs, resolve_commit};
-use code_graph_build::layer::{BuildOptions, build_layer};
+use code_graph_build::layer::{BuildOptions, build_layer, layer_is_current};
 use code_graph_read::diff::{Caller, Changed, Cut, DiffSymbol, EdgeTarget, MayCaller, Removed};
-use code_graph_read::{EXTRACTOR_VERSION, Graph, GraphDiff, graph_diff, js_json};
-use code_graph_tools::machine_places;
-use rusqlite::Connection;
+use code_graph_read::{Graph, GraphDiff, graph_diff, js_json};
+use code_graph_tools::{CopyPlaces, machine_places};
+use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::path::Path;
@@ -41,18 +43,49 @@ impl Side {
     }
 }
 
-/// Whether the layer `layer` holds `commit`, built by this extractor and `strategy`, so a run can
-/// read it as it is.
-fn holds(db: &Connection, layer: &str, commit: &str, strategy: &str) -> Result<bool, Fail> {
-    let row = layer_row(db, layer).map_err(|e| Fail::Failure(e.to_string()))?;
-    Ok(row.is_some_and(|row| {
-        row.commit_sha == commit && row.extractor == EXTRACTOR_VERSION && row.strategy == strategy
-    }))
+/// The tools of a type-based build of `repo` and where they are found: those of `layer_for`, the
+/// reuse check and the build alike.
+struct Tools<'a> {
+    repo: &'a str,
+    places: &'a CopyPlaces,
+}
+
+fn sql_failure(error: rusqlite::Error) -> Fail {
+    Fail::Failure(error.to_string())
+}
+
+/// Whether the layer `layer` holds `commit` as `build_layer` would build it now with `strategy`
+/// (its commit, extractor, strategy and language tools), so a run can read it as it is.
+fn holds(
+    db: &Connection,
+    layer: &str,
+    commit: &str,
+    strategy: &str,
+    tools: &Tools,
+) -> Result<bool, Fail> {
+    let row = layer_row(db, layer).map_err(sql_failure)?;
+    Ok(row.is_some_and(|row| layer_is_current(&row, commit, strategy, tools.repo, tools.places)))
+}
+
+/// Whether this run can read `side`'s layer as it is; when it can and the layer is a diff layer,
+/// its `built_at` is set to now in the same IMMEDIATE transaction as the check. `drop_diff_layers`
+/// is one IMMEDIATE transaction too, so another run's drop comes either before the check (and this
+/// run rebuilds the layer) or after the refresh (and keeps the layer as built in the last hour).
+fn reuse(db: &mut Connection, side: &Side, strategy: &str, tools: &Tools) -> Result<bool, Fail> {
+    let checking = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql_failure)?;
+    let held = holds(&checking, &side.layer, &side.commit, strategy, tools)?;
+    if held && side.layer.starts_with(DIFF_LAYER_PREFIX) {
+        refresh_built_at(&checking, &side.layer).map_err(sql_failure)?;
+    }
+    checking.commit().map_err(sql_failure)?;
+    Ok(held)
 }
 
 /// The layer that holds `commit` built by `strategy`: the base layer when it does, else its diff layer.
-fn layer_for(db: &Connection, commit: &str, strategy: &str) -> Result<String, Fail> {
-    Ok(if holds(db, BASE_LAYER, commit, strategy)? {
+fn layer_for(db: &Connection, commit: &str, strategy: &str, tools: &Tools) -> Result<String, Fail> {
+    Ok(if holds(db, BASE_LAYER, commit, strategy, tools)? {
         BASE_LAYER.to_string()
     } else {
         diff_layer(commit)
@@ -61,27 +94,27 @@ fn layer_for(db: &Connection, commit: &str, strategy: &str) -> Result<String, Fa
 
 /// Drops the diff layers no recent run is likely still reading, never `base`'s or `candidate`'s,
 /// and builds each side whose layer does not already hold its commit: a diff layer is named by its
-/// commit, so runs of the same commits share it.
+/// commit, so runs of the same commits share it. A diff layer reused is refreshed, as `reuse` says.
 fn build_sides(
     db: &mut Connection,
-    repo: &str,
+    tools: &Tools,
     base: &Side,
     candidate: &Side,
     strategy: &str,
 ) -> Result<(), Fail> {
-    drop_diff_layers(db, &[&base.layer, &candidate.layer])
-        .map_err(|e| Fail::Failure(e.to_string()))?;
+    drop_diff_layers(db, &[&base.layer, &candidate.layer]).map_err(sql_failure)?;
     let env: HashMap<String, String> = std::env::vars().collect();
     let options = BuildOptions {
         force: false,
         program: Some(PROGRAM.to_string()),
         strategy: Some(strategy.to_string()),
-        places: Some(machine_places(&env, PROGRAM)),
+        places: Some(tools.places.clone()),
         typescript_script: typescript_script(&env),
     };
     for side in [base, candidate] {
-        if !holds(db, &side.layer, &side.commit, strategy)? {
-            build_layer(db, repo, &side.commit, &side.layer, &options).map_err(Fail::Failure)?;
+        if !reuse(db, side, strategy, tools)? {
+            build_layer(db, tools.repo, &side.commit, &side.layer, &options)
+                .map_err(Fail::Failure)?;
         }
     }
     Ok(())
@@ -124,17 +157,23 @@ pub fn diff(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     let file = repo::graph_file(&repo);
     let mut db = open_graph_db(Path::new(&file), PROGRAM).map_err(Fail::Failure)?;
     ignore_graph_folder(&file).map_err(Fail::Failure)?;
+    let env: HashMap<String, String> = std::env::vars().collect();
+    let places = machine_places(&env, PROGRAM);
+    let tools = Tools {
+        repo: &repo,
+        places: &places,
+    };
     let base = Side {
         reference: base_ref.clone(),
-        layer: layer_for(&db, &base_commit, &strategy)?,
+        layer: layer_for(&db, &base_commit, &strategy, &tools)?,
         commit: base_commit,
     };
     let candidate = Side {
         reference: candidate_ref.clone(),
-        layer: layer_for(&db, &candidate_commit, &strategy)?,
+        layer: layer_for(&db, &candidate_commit, &strategy, &tools)?,
         commit: candidate_commit,
     };
-    build_sides(&mut db, &repo, &base, &candidate, &strategy)?;
+    build_sides(&mut db, &tools, &base, &candidate, &strategy)?;
     drop(db);
     let answer = read_diff(&file, &repo, &base.layer, &candidate.layer)?;
     if values.flag("json") {
@@ -272,12 +311,17 @@ fn changed_lines(out: &mut Vec<String>, changed: &Changed) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Side, build_sides, layer_for, read_diff};
+    use super::{Side, Tools, build_sides, layer_for, read_diff};
     use crate::build_setup::NAME_BASED;
     use crate::commands::Fail;
     use crate::repo::{self, PROGRAM};
-    use code_graph_build::database::{drop_layer, open_graph_db};
+    use code_graph_build::database::{
+        drop_diff_layers, drop_layer, iso_time, layer_row, now_millis, open_graph_db,
+    };
     use code_graph_build::git_source::resolve_commit;
+    use code_graph_tools::{CopyPlaces, machine_places};
+    use rusqlite::Connection;
+    use std::collections::HashMap;
     use std::path::Path;
     use std::process::Command;
 
@@ -306,43 +350,105 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_layer_another_run_dropped_before_the_read_fails_naming_it() {
-        let folder =
-            TempFolder(std::env::temp_dir().join(format!("cg-diff-race-{}", std::process::id())));
-        let dir = &folder.0;
-        let _ = std::fs::remove_dir_all(dir);
-        std::fs::create_dir_all(dir).unwrap();
-        git(dir, &["init", "-q"]);
-        commit_file(dir, "def kept():\n    return 1\n", "first");
-        commit_file(
-            dir,
-            "def kept():\n    return 1\n\ndef fresh():\n    return kept()\n",
-            "second",
-        );
-        let repo = std::fs::canonicalize(dir)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        let file = repo::graph_file(&repo);
-        let mut db = open_graph_db(Path::new(&file), PROGRAM).unwrap();
-        let side = |reference: &str, db: &rusqlite::Connection| {
-            let commit = resolve_commit(&repo, reference).unwrap();
+    /// A repo of two commits, its graph opened for write, and this machine's tool places.
+    struct Fixture {
+        _folder: TempFolder,
+        repo: String,
+        file: String,
+        db: Connection,
+        places: CopyPlaces,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Fixture {
+            let folder = TempFolder(
+                std::env::temp_dir().join(format!("cg-diff-{name}-{}", std::process::id())),
+            );
+            let dir = &folder.0;
+            let _ = std::fs::remove_dir_all(dir);
+            std::fs::create_dir_all(dir).unwrap();
+            git(dir, &["init", "-q"]);
+            commit_file(dir, "def kept():\n    return 1\n", "first");
+            commit_file(
+                dir,
+                "def kept():\n    return 1\n\ndef fresh():\n    return kept()\n",
+                "second",
+            );
+            let repo = std::fs::canonicalize(dir)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let file = repo::graph_file(&repo);
+            let db = open_graph_db(Path::new(&file), PROGRAM).unwrap();
+            let env: HashMap<String, String> = std::env::vars().collect();
+            Fixture {
+                _folder: folder,
+                repo,
+                file,
+                db,
+                places: machine_places(&env, PROGRAM),
+            }
+        }
+
+        fn tools(&self) -> Tools<'_> {
+            Tools {
+                repo: &self.repo,
+                places: &self.places,
+            }
+        }
+
+        fn side(&self, reference: &str) -> Side {
+            let commit = resolve_commit(&self.repo, reference).unwrap();
             Side {
                 reference: reference.to_string(),
-                layer: layer_for(db, &commit, NAME_BASED).ok().unwrap(),
+                layer: layer_for(&self.db, &commit, NAME_BASED, &self.tools())
+                    .ok()
+                    .unwrap(),
                 commit,
             }
-        };
-        let base = side("HEAD~1", &db);
-        let candidate = side("HEAD", &db);
-        assert!(build_sides(&mut db, &repo, &base, &candidate, NAME_BASED).is_ok());
+        }
+
+        /// Runs `build_sides` for HEAD~1 against HEAD, as one `code-graph diff` run does.
+        fn run(&mut self) -> (Side, Side) {
+            let base = self.side("HEAD~1");
+            let candidate = self.side("HEAD");
+            let tools = Tools {
+                repo: &self.repo,
+                places: &self.places,
+            };
+            assert!(build_sides(&mut self.db, &tools, &base, &candidate, NAME_BASED).is_ok());
+            (base, candidate)
+        }
+
+        fn set(&self, layer: &str, column: &str, value: &str) {
+            self.db
+                .execute(
+                    &format!("UPDATE layers SET {column} = ?1 WHERE layer = ?2"),
+                    [value, layer],
+                )
+                .unwrap();
+        }
+
+        fn layer_symbols(&self, layer: &str) -> i64 {
+            self.db
+                .query_row(
+                    "SELECT COUNT(*) FROM symbols WHERE layer = ?1",
+                    [layer],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn a_layer_another_run_dropped_before_the_read_fails_naming_it() {
+        let mut fixture = Fixture::new("race");
+        let (base, candidate) = fixture.run();
         // Another run drops this run's layers between its build and its read, as it may once five
         // other diffs have been built since and an hour has passed.
-        drop_layer(&db, &base.layer).unwrap();
-        drop_layer(&db, &candidate.layer).unwrap();
-        drop(db);
-        let raced = read_diff(&file, &repo, &base.layer, &candidate.layer);
+        drop_layer(&fixture.db, &base.layer).unwrap();
+        drop_layer(&fixture.db, &candidate.layer).unwrap();
+        let raced = read_diff(&fixture.file, &fixture.repo, &base.layer, &candidate.layer);
         let Err(Fail::Failure(message)) = raced else {
             panic!("expected the read to fail with exit status 1's failure");
         };
@@ -354,5 +460,54 @@ mod tests {
             )
         );
         assert_eq!(base.layer, format!("diff:{}", base.commit));
+    }
+
+    #[test]
+    fn a_run_reusing_an_old_diff_layer_refreshes_it_so_a_later_drop_keeps_it() {
+        let mut fixture = Fixture::new("refresh");
+        let (base, candidate) = fixture.run();
+        let now = now_millis();
+        // Both layers were built two hours ago, and four diffs have been built since.
+        for layer in [&base.layer, &candidate.layer] {
+            fixture.set(layer, "built_at", &iso_time(now - 120 * 60_000));
+        }
+        for (index, layer) in ["diff:n1", "diff:n2", "diff:n3", "diff:n4"]
+            .iter()
+            .enumerate()
+        {
+            fixture
+                .db
+                .execute(
+                    "INSERT INTO layers (layer, commit_sha, extractor, built_at, files, symbols, edges, unresolved) VALUES (?1, 'c', 1, ?2, 0, 0, 0, 0)",
+                    rusqlite::params![layer, iso_time(now - (90 - index as i64) * 60_000)],
+                )
+                .unwrap();
+        }
+        let symbols = fixture.layer_symbols(&candidate.layer);
+        let started = iso_time(now_millis());
+        fixture.run();
+        // Another run's cleanup, not keeping this run's layers, keeps them as recently built.
+        drop_diff_layers(&mut fixture.db, &[]).unwrap();
+        for layer in [&base.layer, &candidate.layer] {
+            let row = layer_row(&fixture.db, layer)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{layer} was dropped"));
+            assert!(row.built_at >= started, "{layer} built at {}", row.built_at);
+        }
+        // Reused, not rebuilt.
+        assert_eq!(fixture.layer_symbols(&candidate.layer), symbols);
+    }
+
+    #[test]
+    fn a_diff_layer_built_with_other_language_tools_is_rebuilt() {
+        let mut fixture = Fixture::new("tools");
+        let (_, candidate) = fixture.run();
+        // As if built by language tools this run would not build with.
+        fixture.set(&candidate.layer, "built_with", "{}");
+        fixture.run();
+        let row = layer_row(&fixture.db, &candidate.layer)
+            .unwrap()
+            .expect("rebuilt");
+        assert_eq!(row.built_with, None);
     }
 }
