@@ -1,5 +1,5 @@
-//! The words of a search query: `splitWords` and `STOPWORDS` in src/languages/kit.ts, and
-//! `queryWords` in src/lookups.ts.
+//! The words of a search query: `splitWords` and `STOPWORDS` in src/languages/kit.ts, and the
+//! query's words with the stopwords left out.
 
 /// Words too common to search by: `STOPWORDS` in src/languages/kit.ts.
 const STOPWORDS: &[&str] = &[

@@ -1,6 +1,5 @@
 //! The areas as code_graph_area_list lists them, read as graph.db stores them and never written:
-//! `listAreas` and `unplacedFiles` in src/knowledge/areas.ts, with `placementsOf` and the
-//! `filesPlacedIn` of every area in src/knowledge/area-placements.ts.
+//! each area with its rule and placements, the files each area holds, and the files in no area.
 use crate::areas::{holds, layer_files, list_areas, patterns};
 use rusqlite::{Connection, params};
 use std::collections::HashSet;
@@ -17,7 +16,7 @@ pub struct AreaPlacement {
     pub present: bool,
 }
 
-/// An area as `listAreas` gives it: `Area` in src/knowledge/areas.ts.
+/// An area as the list gives it.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AreaAnswer {

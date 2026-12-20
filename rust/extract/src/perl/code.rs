@@ -1,4 +1,4 @@
-//! src/languages/perl/code.ts: Perl's code apart from its text. Every UTF-16 code unit that is not
+//! Perl's code apart from its text. Every UTF-16 code unit that is not
 //! code (POD, comments, everything after __END__ or __DATA__, here-document bodies, and the inside of
 //! quoted strings, quote-like operators and regexes) turns into a space. Newlines stay, so offsets
 //! and line numbers still match the file.

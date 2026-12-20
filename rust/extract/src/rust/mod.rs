@@ -1,4 +1,4 @@
-//! Rust, read through tree-sitter-rust: the Rust twin of src/languages/rust/index.ts. Its
+//! Rust, read through tree-sitter-rust: its
 //! functions, the methods of its impl blocks and traits, its types, traits and inline modules, the
 //! closures in them, its global constants and statics, the fields of its structs, unions, modules,
 //! implementations and traits, and the calls each makes; each rule names the page of the Rust

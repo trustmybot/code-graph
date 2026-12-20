@@ -1,7 +1,7 @@
-//! What C and C++ share in the code graph: the Rust twin of `extractFamily` in
-//! src/languages/c/family.ts. The nodes of a file, the calls each makes, and the edges name-based
-//! resolution proves inside one file; each rule names the section of the C standard (ISO/IEC
-//! 9899:2011, "C11") or of the C++ standard (ISO/IEC 14882:2020, by its stable names) it reads.
+//! What C and C++ share in the code graph. The nodes of a file, the calls each makes, and the edges
+//! name-based resolution proves inside one file; each rule names the section of the C standard
+//! (ISO/IEC 9899:2011, "C11") or of the C++ standard (ISO/IEC 14882:2020, by its stable names) it
+//! reads.
 use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;

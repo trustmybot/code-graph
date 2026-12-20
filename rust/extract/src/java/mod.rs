@@ -1,7 +1,7 @@
-//! Java, read through tree-sitter-java: the Rust twin of src/languages/java/index.ts. Its classes,
+//! Java, read through tree-sitter-java: its classes,
 //! interfaces, enums, records and annotation interfaces, their fields, methods and constructors, the
 //! lambdas in them, and the calls each makes; each rule names the section of the Java Language
-//! Specification, Java SE 21, it reads, as the TypeScript module does.
+//! Specification, Java SE 21, it reads.
 pub mod builtins;
 
 use std::collections::{HashMap, HashSet};

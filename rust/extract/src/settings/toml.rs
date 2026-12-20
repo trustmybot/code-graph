@@ -1,4 +1,4 @@
-//! TOML files, as src/languages/settings/toml.ts reads them through tree-sitter's TOML grammar:
+//! TOML files, read through tree-sitter's TOML grammar:
 //! each key of a table or an inline table is a key, its path the keys above it then its own, so a
 //! dotted key `a.b = 1` and a table head `[a.b]` each give `a` and `a.b`. An array, and an array of
 //! tables `[[x]]`, is the one key that holds it, and nothing in it is a key: not the keys of each

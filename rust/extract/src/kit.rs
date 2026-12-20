@@ -1,5 +1,6 @@
-//! The helpers of src/languages/kit.ts and src/extract.ts that read text alone: banner lines, the
-//! file's leading comment and the file's own row, which every code language's extraction starts with.
+//! The helpers of src/languages/kit.ts, and of the extraction, that read text alone: banner lines,
+//! the file's leading comment and the file's own row, which every code language's extraction starts
+//! with.
 use crate::contract::{ExtractedSymbol, labels};
 use crate::js::{DOC_MAX, clip, is_line_terminator, is_space, is_word, trim};
 use crate::md5_hex::md5_hex;

@@ -1,7 +1,6 @@
 //! graph.db's writing side through the Rust build (docs/RUST_MIGRATION.md, "Step 2: the build, by
 //! name"): opening a graph for write, writing a layer's rows, the layer helpers, ids and summaries,
-//! for the parity tests to set beside src/database/db.ts, src/build.ts's writes, src/id.ts and
-//! src/summary.ts.
+//! as JavaScript calls them.
 use crate::handle::GraphRef;
 use code_graph_build::database::{
     self, BASE_LAYER, GRAPH_SCHEMA_VERSION, LayerRow, NAME_BASED, RESOLUTION_STRATEGIES,

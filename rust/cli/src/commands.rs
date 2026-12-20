@@ -1,4 +1,4 @@
-//! The read commands of src/cli/read-commands.ts: find, symbol, scope, map, stats, edges,
+//! The read commands: find, symbol, scope, map, stats, edges,
 //! unresolved, duplicates, dead, impact, tests-for and path. Each answers from the base layer as it
 //! was built, says what it was read from, and says when the graph is behind HEAD (or --ref).
 use crate::args::{self, Opt, Parsed, flag, text, texts};

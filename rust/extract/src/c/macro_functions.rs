@@ -1,5 +1,4 @@
-//! The functions a macro's expansion defines, from clangd's document symbols: the Rust twin of
-//! `macroFunctions` in src/languages/c/macro-functions.ts, which gives the rule. It reads only the
+//! The functions a macro's expansion defines, from clangd's document symbols. It reads only the
 //! symbols' kinds, tags, nesting and ranges, never a macro's name.
 use serde::{Deserialize, Serialize};
 

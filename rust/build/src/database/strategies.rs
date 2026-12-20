@@ -1,4 +1,4 @@
-//! The two resolution strategies that make the code graph's edges: src/database/strategies.ts. Every
+//! The two resolution strategies that make the code graph's edges. Every
 //! edge and layer records the strategy that made it, in its column `strategy`.
 
 /// Name-based resolution: the syntax tree and code-graph's own lookup rules.

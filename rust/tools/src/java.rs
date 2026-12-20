@@ -1,4 +1,4 @@
-//! Type-based resolution for Java: the twin of src/languages/java/tool.ts. javac makes the edges of
+//! Type-based resolution for Java. javac makes the edges of
 //! the graph's calls. code-graph carries a small adapter, src/languages/java/javac_links.java, that
 //! uses only the JDK's compiler API, and runs it with the user's own `java` in its source-file mode:
 //! the same file, run the same way, so both halves get the same answer. The repo's files are written

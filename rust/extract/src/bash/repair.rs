@@ -1,4 +1,4 @@
-//! src/languages/bash/repair.ts: repairs of two gaps of tree-sitter-bash 0.25 (trustmybot/tmb#141),
+//! Repairs of two gaps of tree-sitter-bash 0.25 (trustmybot/tmb#141),
 //! and the heads of the functions whose body still does not parse.
 //!
 //! bash takes any compound command as a function's body, but the grammar takes only `{ }`, `( )`,

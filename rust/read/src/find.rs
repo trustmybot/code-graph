@@ -1,12 +1,11 @@
-//! Where X lives: the twin of `find` in src/lookups.ts, its helpers ported beside it with the same
-//! SQL and order.
+//! Where X lives: the search by words over symbols and files, with its helpers.
 use crate::areas::{self, Area, AreaFilter};
 use crate::js_text::js_trim;
 use crate::words::query_words;
 use rusqlite::{Connection, params};
 use std::collections::HashSet;
 
-/// The most hits a search returns: `FIND_MAX` in src/lookups.ts.
+/// The most hits a search returns.
 pub const FIND_MAX: i64 = 50;
 /// Below this many hits for all the words, a search takes any of them: `MIN_AND_HITS`.
 const MIN_AND_HITS: usize = 3;
@@ -29,7 +28,7 @@ pub struct SymbolHit {
     pub doc: String,
 }
 
-/// A hit of `find`, before its areas: `Hit` in src/lookups.ts.
+/// A hit of `find`, before its areas.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Hit {
     Symbol(SymbolHit),
@@ -94,7 +93,7 @@ fn symbol_hit(row: &rusqlite::Row) -> rusqlite::Result<SymbolHit> {
     })
 }
 
-/// A symbol's row as the lookups read it: `SymbolRow` in src/lookups.ts.
+/// A symbol's row as the lookups read it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SymbolRow {
     pub id: i64,
@@ -109,7 +108,7 @@ pub struct SymbolRow {
     pub exported: i64,
 }
 
-/// The columns of a `SymbolRow`, of the symbol aliased `s`: `SYMBOL_COLUMNS` in src/lookups.ts.
+/// The columns of a `SymbolRow`, of the symbol aliased `s`.
 pub const SYMBOL_ROW_COLUMNS: &str = "s.id, s.path, s.kind, s.qualified_name, s.name, s.signature, s.doc, s.start_line, s.end_line, s.exported";
 
 /// A `SymbolRow` from a row read with `SYMBOL_ROW_COLUMNS` first.

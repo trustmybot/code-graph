@@ -19,7 +19,7 @@ pub struct GraphSource {
     pub layer: Option<String>,
 }
 
-/// One repo's tools, `GraphSession` of src/mcp/server.ts, as JavaScript holds them. Each call
+/// One repo's tools, as JavaScript holds them. Each call
 /// reads the graph afresh, the file kept open across calls while it is the same file.
 pub type GraphSessionHandle = Held<Arc<Session>>;
 
@@ -76,7 +76,7 @@ pub fn graph_session_handle(session: GraphSessionHandle, line: String) -> Option
     mcp::handle_line(&session.0, &line)
 }
 
-/// `TOOLS` of src/mcp/tools.ts as JSON text: each tool by name with its group, its own description
+/// The tools as JSON text: each tool by name with its group, its own description
 /// and its input schema.
 #[napi(js_name = "toolsJson")]
 pub fn tools_json() -> String {

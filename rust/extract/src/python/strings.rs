@@ -1,4 +1,4 @@
-//! A Python string's value as SQL reads it (`stringValue` in src/languages/python/index.ts):
+//! A Python string's value as SQL reads it:
 //! escapes as what they stand for, and each value the code puts in as SQL_HOLE.
 use tree_sitter::Node;
 

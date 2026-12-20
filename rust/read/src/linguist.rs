@@ -9,9 +9,8 @@ fn one_of(languages: &[String]) -> String {
     format!("one of {}", languages.join(", "))
 }
 
-/// `unreadLanguageOf(relPath, counted)` of src/languages/unread.ts: the language not read that the
-/// path is in by its name alone, among those a layer counted as not read; `None` when it counted
-/// none of them. Refused when Linguist's data cannot be read.
+/// The language not read that the path is in by its name alone, among those a layer counted as not
+/// read; `None` when it counted none of them. Refused when Linguist's data cannot be read.
 pub fn unread_language_of(
     rel_path: &str,
     counted: &HashSet<String>,

@@ -1,8 +1,8 @@
-//! A repair of one misreading of tree-sitter-typescript 0.23 (src/languages/typescript/repair.ts,
-//! trustmybot/tmb#247): a member of an interface or object type that starts with `<` on its own
-//! line, a generic call signature, is read as the type arguments of the type that ends the line
-//! before. The repair writes a `;` over the space before each such `<`, the same length, so every
-//! line and column stays where it was, and is kept only when the file then parses with fewer errors.
+//! A repair of one misreading of tree-sitter-typescript 0.23 (trustmybot/tmb#247): a member of an
+//! interface or object type that starts with `<` on its own line, a generic call signature, is read
+//! as the type arguments of the type that ends the line before. The repair writes a `;` over the
+//! space before each such `<`, the same length, so every line and column stays where it was, and is
+//! kept only when the file then parses with fewer errors.
 use tree_sitter::{Node, Parser, Point, Tree};
 
 use crate::tree16::{Source16, children};

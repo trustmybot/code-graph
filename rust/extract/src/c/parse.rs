@@ -1,4 +1,4 @@
-//! `parseFamily` of src/languages/c/family.ts: a C or C++ file parsed, then each span the grammar
+//! A C or C++ file parsed, then each span the grammar
 //! cannot read blanked, keeping every line and column, and the file parsed again. The spans are the
 //! macros around a function's head, the dialect's own (C++'s class-head macros), and the
 //! conditionals the grammar cannot place, read with their first group.

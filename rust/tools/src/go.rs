@@ -1,4 +1,4 @@
-//! Type-based resolution for Go: the twin of src/languages/go/tool.ts. Go's own type checker,
+//! Type-based resolution for Go. Go's own type checker,
 //! go/types, makes the edges of the graph's calls. code-graph carries a small helper,
 //! src/languages/go/gotypes.go, that uses only Go's standard library; it is built once with the
 //! user's own `go` into `<state>/tools/gotypes/<key>/gotypes`, under the same key as the TypeScript

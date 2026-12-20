@@ -1,5 +1,5 @@
 //! A command's arguments read as `parseArgs` of node:util reads them under Bun, strict and with
-//! positionals allowed (`parseCommand` in src/cli/io.ts), down to the words of each refusal: a
+//! positionals allowed, down to the words of each refusal: a
 //! malformed command line is refused at its first wrong argument, as Bun refuses it.
 use std::collections::HashMap;
 
@@ -49,7 +49,7 @@ pub const fn flag(name: &'static str) -> Opt {
     }
 }
 
-/// `COMMON_OPTIONS` of src/cli/io.ts: every command takes these.
+/// The options every command takes.
 pub const COMMON: [Opt; 3] = [
     text("repo"),
     flag("json"),

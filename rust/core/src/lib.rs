@@ -40,7 +40,8 @@ pub(crate) fn forget_stale_graph(db_file: &str) {
 }
 
 /// A lookup's answer, handed to JavaScript as the object its serde form describes: keys in the
-/// order the TypeScript lookup builds them, a key it leaves out absent and a key it sets to null null.
+/// order the TypeScript lookup builds them, a key it leaves out absent and a key it sets to null
+/// null.
 pub struct Js<T>(T);
 
 impl<T> TypeName for Js<T> {
@@ -90,8 +91,8 @@ pub(crate) fn with_graph_at<T: Serialize>(
     lookup(graph).map(Js).map_err(js_error)
 }
 
-/// The layer's files per language, as `languageCounts` in src/knowledge/language-counts.ts gives
-/// them: most files first, ties by name, the files with no language together and last.
+/// The layer's files per language: most files first, ties by name, the files with no language
+/// together and last.
 #[napi(js_name = "languageCounts")]
 pub fn language_counts(
     db: crate::handle::GraphRef,
@@ -201,9 +202,9 @@ pub struct ScopeOptions {
     pub skip: Option<Vec<String>>,
 }
 
-/// The files in scope for a task in `layer`, as `scope(db, layer, { objective, anchors, k, filter })`
-/// answers it with the filter src/mcp/tools.ts builds from `area` and `skip`; an area the graph lacks
-/// is refused as findNative refuses it.
+/// The files in scope for a task in `layer`, as `scope(db, layer, { objective, anchors, k, filter
+/// })` answers it with the filter built from `area` and `skip`; an area the graph lacks is refused
+/// as findNative refuses it.
 #[napi]
 pub fn scope(
     db: crate::handle::GraphRef,
@@ -403,8 +404,8 @@ pub struct UnresolvedOptions {
     pub offset: Option<f64>,
 }
 
-/// The unresolved calls of `layer` of the graph `db`, as `unresolvedCalls(db, layer,
-/// options)` answers them; an unknown reason and an unknown area are refused in the TypeScript's words.
+/// The unresolved calls of `layer` of the graph `db`, as `unresolvedCalls(db, layer, options)`
+/// answers them; an unknown reason and an unknown area are refused in the TypeScript's words.
 #[napi(js_name = "unresolvedCalls")]
 pub fn unresolved_calls_of(
     db: crate::handle::GraphRef,
@@ -438,9 +439,9 @@ pub struct DeadCodeOptions {
     pub offset: Option<f64>,
 }
 
-/// The dead code of `layer` of the graph `db`, as code_graph_dead answers it from
-/// `deadCode(db, layer, { category, kind, filter, limit, offset })` with the filter of `area` and
-/// `skip`; an unknown area and a layer built by an older extractor are refused in the TypeScript's words.
+/// The dead code of `layer` of the graph `db`, as code_graph_dead answers it from `deadCode(db,
+/// layer, { category, kind, filter, limit, offset })` with the filter of `area` and `skip`; an
+/// unknown area and a layer built by an older extractor are refused in the TypeScript's words.
 #[napi(js_name = "deadCode")]
 pub fn dead_code_of(
     db: crate::handle::GraphRef,
@@ -462,7 +463,7 @@ pub fn dead_code_of(
     })
 }
 
-/// `capAnswer(text, inputFields, cap, input)` of src/mcp/answer-cap.ts; `offset` is `input.offset`
+/// A tool's answer cut to `cap` characters from `offset`; `offset` is `input.offset`
 /// when it is a number, `cap` TOOL_ANSWER_CAP when absent.
 #[napi(js_name = "capAnswer")]
 pub fn cap_answer(
@@ -478,7 +479,7 @@ pub fn cap_answer(
 /// The export of a formatter: the answer's JSON text in, its lines out.
 macro_rules! lines_export {
     ($js_name:literal, $export:ident, $formatter:ident) => {
-        #[doc = concat!("`", $js_name, "` of src/cli/format.ts, on the answer's JSON text.")]
+        #[doc = concat!("`", $js_name, "`: the answer's text lines, from its JSON text.")]
         #[napi(js_name = $js_name)]
         pub fn $export(answer: String) -> Result<Vec<String>> {
             let answer = text::answer_of(&answer).map_err(js_error)?;
@@ -502,14 +503,14 @@ lines_export!("pathLines", path_lines, path_lines);
 lines_export!("statsLines", stats_lines, stats_lines);
 lines_export!("notReadLines", not_read_lines, not_read_lines);
 
-/// `indexedLine` of src/cli/format.ts, on the build stats' JSON text.
+/// The line `code-graph index` prints for a build, from the build stats' JSON text.
 #[napi(js_name = "indexedLine")]
 pub fn indexed_line(reference: String, stats: String) -> Result<String> {
     let stats = text::answer_of(&stats).map_err(js_error)?;
     Ok(text::indexed_line(&reference, &stats))
 }
 
-/// `notReadSummary` of src/not-read.ts, on the counts' JSON text.
+/// The summary of what a layer does not read, from the counts' JSON text.
 #[napi(js_name = "notReadSummary")]
 pub fn not_read_summary(not_read: String) -> Result<String> {
     let not_read = text::answer_of(&not_read).map_err(js_error)?;

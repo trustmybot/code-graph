@@ -1,5 +1,4 @@
-//! The project's map: the twin of `projectMap` in src/lookups.ts, with the same SQL, row order,
-//! node bound and cuts.
+//! The project's map: its folders, files and the edges between them, within a node bound.
 use crate::find::FILE_KIND;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -9,7 +8,7 @@ pub const MAP_MAX_NODES: usize = 500;
 /// The depth a map shows when none is asked.
 const DEFAULT_DEPTH: f64 = 2.0;
 
-/// A file of a map: `FileNode` in src/lookups.ts.
+/// A file of a map.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileNode {

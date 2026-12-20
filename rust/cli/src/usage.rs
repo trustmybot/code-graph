@@ -1,5 +1,4 @@
-//! The usage text of each command, word for word as src/cli/run.ts and src/cli/read-commands.ts
-//! write it; tests/unit/native/cli-parity.test.ts compares each with the TypeScript CLI's --help.
+//! The usage text of each command, as its --help writes it.
 
 pub const DEAD_USAGE: &str = r#"Usage: code-graph dead [--category <list>] [--kind <kind>] [--area <area>] [--skip-area <area>]... [--limit <n>] [--offset <n>]
   List dead code: production functions, methods and classes nothing references (unused), those only
@@ -173,7 +172,7 @@ Setup:
 
 Every command takes --repo <dir> and --help, and every one but mcp --json. Run `code-graph <command> --help` for its options."#;
 
-/// `INDEX_USAGE` of src/cli/index-command.ts.
+/// The usage of `code-graph index`.
 pub const INDEX_USAGE: &str = r#"Usage: code-graph index [--ref <ref>] [--strategy type-based|name-based] [--force]
   Build the repo's code graph from a git commit: --ref when given, else HEAD; never the working tree.
   Builds nothing when the graph is already current with that commit, unless --force.
@@ -184,7 +183,7 @@ pub const INDEX_USAGE: &str = r#"Usage: code-graph index [--ref <ref>] [--strate
   --json         print machine output
   --help         print this help"#;
 
-/// `TOOLS_USAGE` of src/cli/tools-command.ts.
+/// The usage of `code-graph tools`.
 pub const TOOLS_USAGE: &str = r#"Usage: code-graph tools
        code-graph tools install [<language>...]
   tools            list each language tool and whose copy the code graph would use, or that it is missing;

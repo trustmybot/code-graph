@@ -1,6 +1,6 @@
 # The shared tool layer of type-based resolution (docs/RUST_MIGRATION.md, "Step 3: the build, by
-# type"): the Rust twin of src/tooling and of the tool contract in src/languages/contract.ts, with
-# Java's adapter (src/languages/java/tool.ts). Every later type-based adapter builds on it.
+# type"): the find order, installs and tools report, and the tool contract of
+# src/languages/contract.ts, with Java's adapter. Every later type-based adapter builds on it.
 [package]
 name = "code-graph-tools"
 version = "0.1.0"
@@ -16,7 +16,7 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
-# The Rust adapter parses a file as the parser does, to find a call's extent (src/languages/rust/tool.ts).
+# The Rust adapter parses a file as the parser does, to find a call's extent.
 tree-sitter = "=0.27.2"
 tree-sitter-rust = "=0.24.0"
 # The pytest fixture module parses Python as the extractor does (rust/extract).

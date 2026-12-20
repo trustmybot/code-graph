@@ -1,4 +1,4 @@
-//! Type-based resolution for Rust: the twin of src/languages/rust/tool.ts. rust-analyzer makes the
+//! Type-based resolution for Rust. rust-analyzer makes the
 //! edges of the graph's calls. Its `scip` command writes, for every name of the repo's code it
 //! resolves, the symbol the name refers to and where that symbol is defined, and its `diagnostics`
 //! command the errors it reports. For each call the built-in parser found, the symbol

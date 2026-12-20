@@ -30,8 +30,7 @@ static TABLE: LazyLock<Result<Linguist, String>> = LazyLock::new(|| {
     })
 });
 
-/// `linguist()` of src/linguist/index.ts: Linguist's list, read once, at the first use. Refused, in
-/// the words of the TypeScript, when a data file cannot be read.
+/// Linguist's list, read once, at the first use. Refused when a data file cannot be read.
 pub fn linguist() -> Result<&'static Linguist, String> {
     TABLE.as_ref().map_err(Clone::clone)
 }

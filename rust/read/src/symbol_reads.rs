@@ -1,7 +1,6 @@
-//! The symbol, call and layer reads tmb calls one by one: the twins of `unresolvedCallsOf` in
-//! src/build.ts, `symbolCard`, `symbolsInFile` and `callerFilesOf` in src/lookups.ts, and
-//! `layerNotRead` and `notReadNote` in src/not-read.ts. Each reads one layer of an open graph and
-//! answers as its TypeScript twin does.
+//! The symbol, call and layer reads tmb calls one by one: a layer's unresolved calls, a symbol's
+//! card, the symbols in a file, the files that call a symbol, and what a layer does not read with
+//! its note. Each reads one layer of an open graph.
 use crate::card::{self, CALL_EDGES, NAMED_SOURCE, SETTING_READ_EDGE, SymbolCard, placeholders};
 use crate::error::LookupError;
 use crate::find::{SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row};
@@ -79,7 +78,7 @@ pub fn not_read_note(
     graph.not_read_note(layer, asked)
 }
 
-/// A named symbol of one file, with its span: `SpanSymbol` in src/lookups.ts.
+/// A named symbol of one file, with its span.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpanSymbol {
@@ -124,8 +123,8 @@ pub fn symbols_in_file(
     })
 }
 
-/// A symbol's row as a caller hands it to `symbolCard`: `SymbolRow` of src/lookups.ts, its columns
-/// by name. A row that lacks a column or holds one of another type is refused, naming it.
+/// A symbol's row as a caller hands it to `symbol_card`, its columns by name. A row that lacks a
+/// column or holds one of another type is refused, naming it.
 pub fn symbol_row_of(value: &Value) -> Result<SymbolRow, LookupError> {
     let Value::Object(row) = value else {
         return Err(LookupError::invalid(format!(
@@ -181,7 +180,7 @@ pub fn symbol_card(graph: &Graph, layer: &str, row: &SymbolRow) -> Result<Symbol
 }
 
 /// A file that calls, imports or reads a symbol, and the test files that call or import that
-/// file's code: `CallerFile` in src/lookups.ts.
+/// file's code.
 #[derive(Serialize, Debug, PartialEq)]
 pub struct CallerFile {
     pub path: String,

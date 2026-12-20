@@ -1,4 +1,4 @@
-//! The time and the ids a re-check writes: `new Date().toISOString()` and `newId` of src/id.ts.
+//! The time and the ids a re-check writes: the time as an ISO 8601 text in UTC, and record ids.
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};

@@ -1,6 +1,6 @@
-//! `.env` files (Linguist's "Dotenv"), as src/languages/settings/dotenv.ts reads them through
-//! tree-sitter's bash grammar: each name the file assigns at its top, as `KEY=value` or
-//! `export KEY=value`, is a key. A line bash does not read as an assignment is none.
+//! `.env` files (Linguist's "Dotenv"), read through tree-sitter's bash grammar: each name the file
+//! assigns at its top, as `KEY=value` or `export KEY=value`, is a key. A line bash does not read as
+//! an assignment is none.
 use tree_sitter::Node;
 
 use super::keys::SettingKey;

@@ -1,4 +1,4 @@
-//! Which language module reads a file, the twin of src/languages/registry.ts and unread.ts: each
+//! Which language module reads a file: each
 //! module's Linguist names and the file endings that are its own, as LANGUAGES lists them, and the
 //! rules that pick a module from the languages Linguist's rules leave a file.
 use code_graph_linguist::{AttributeValue, Attributes, Linguist, base_name, extensions_of};
@@ -35,7 +35,7 @@ const fn module(
     }
 }
 
-/// LANGUAGES of src/languages/registry.ts, in its order.
+/// The language modules, in the order a file's languages are matched against them.
 pub const LANGUAGES: [Module; 17] = [
     module("typescript", &["TypeScript"], &[".ts", ".mts", ".cts"]),
     module("tsx", &["TSX"], &[".tsx"]),
@@ -114,7 +114,7 @@ pub fn reading_module(rel_path: &str, languages: &[String]) -> Option<&'static M
         .then_some(owner)
 }
 
-/// `moduleOfLanguages` of src/extract.ts: the module that reads a file Linguist names `languages`;
+/// The module that reads a file Linguist names `languages`;
 /// `None` too for a file its module keeps with no symbols.
 pub fn module_of_languages(rel_path: &str, languages: &[String]) -> Option<&'static str> {
     let module = reading_module(rel_path, languages)?;

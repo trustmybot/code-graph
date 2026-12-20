@@ -1,5 +1,5 @@
-//! Where a language's tool comes from (CODE_GRAPH.md, "Where a language's tool comes from"): the
-//! twin of src/tooling/tool-copy.ts. One find order for every tool:
+//! Where a language's tool comes from (CODE_GRAPH.md, "Where a language's tool comes from"). One
+//! find order for every tool:
 //! 1. a setting names the path of the tool: that copy is used, and nothing is searched;
 //! 2. the user's own copy, on PATH or where the language's installer puts it, at or above the
 //!    lowest version code-graph supports;

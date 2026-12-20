@@ -1,5 +1,5 @@
-//! `recheckAreas` and `testFilesOf` in src/knowledge/areas.ts, with `recheckPlacements` of
-//! src/knowledge/area-placements.ts and `ensureTestsArea` of src/database/db.ts. An area's rule (its
+//! The re-check of the areas and their placements against a layer, the test files of a layer, and
+//! the built-in "tests" area, made when missing. An area's rule (its
 //! patterns, the glob and the test rule) is code-graph-read's, so a lookup and a re-check hold the
 //! same files.
 use crate::clock::{new_id, now_iso};
@@ -8,7 +8,7 @@ use code_graph_read::areas::{Area, TESTS_AREA, holds, layer_files, list_areas, p
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 
-/// What the built-in "tests" area is for: `TESTS_PURPOSE` in src/database/db.ts.
+/// What the built-in "tests" area is for.
 const TESTS_PURPOSE: &str =
     "Test code: every file the test rule matches, by the common conventions of each language.";
 

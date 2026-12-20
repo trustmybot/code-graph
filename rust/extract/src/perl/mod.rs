@@ -1,4 +1,4 @@
-//! Perl, read by patterns as src/languages/perl/index.ts reads it: subs, constants and the packages
+//! Perl, read by patterns: subs, constants and the packages
 //! they sit in. Each named sub with a body is a function (`perl_subs`), and each `use constant NAME
 //! => ...` or `use constant { A => ..., B => ... }` name a global variable. A leading underscore
 //! marks a name private (exported 0).

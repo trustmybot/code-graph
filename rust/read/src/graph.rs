@@ -8,14 +8,13 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
 
-/// The schema of graph.db this build reads: `GRAPH_SCHEMA_VERSION` in src/database/db.ts.
+/// The schema of graph.db this build reads.
 pub const GRAPH_SCHEMA_VERSION: i64 = 28;
 
 /// The program's name in what it says to the user: `PROGRAM_NAME` in src/program.ts.
 pub const PROGRAM_NAME: &str = "code-graph";
 
-/// Why `program` does not read the graph file `file` of schema `version`, one a newer program made:
-/// `newerGraphRefusal` in src/database/db.ts.
+/// Why `program` does not read the graph file `file` of schema `version`, one a newer program made.
 pub fn newer_graph_refusal(file: &str, version: i64, program: &str) -> String {
     format!(
         "the code graph at {file} was made by a newer {program} (schema {version}); update {program}"
@@ -30,8 +29,7 @@ pub fn open_read_only(file: &str) -> rusqlite::Result<Connection> {
     )
 }
 
-/// Why the graph at `file` cannot be read by this build, in the words of src/database/db.ts; `None`
-/// when its schema is this build's.
+/// Why the graph at `file` cannot be read by this build; `None` when its schema is this build's.
 fn schema_refusal_of(file: &str, version: i64) -> Option<String> {
     if version > GRAPH_SCHEMA_VERSION {
         Some(newer_graph_refusal(file, version, PROGRAM_NAME))

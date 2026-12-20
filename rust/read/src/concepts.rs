@@ -1,5 +1,5 @@
 //! The concepts as code_graph_concept_list reads them, as graph.db stores them and never written:
-//! `listConcepts`, `getConcept` and `conceptsOn` in src/knowledge/concepts.ts.
+//! every concept, one concept by name, and the concepts anchored on a file or symbol.
 use crate::js_text::is_js_space;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -12,7 +12,7 @@ pub struct ConceptAnchor {
     pub present: bool,
 }
 
-/// A concept as `getConcept` gives it: `Concept` in src/knowledge/concepts.ts.
+/// A concept as a read gives it.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConceptAnswer {

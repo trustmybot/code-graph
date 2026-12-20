@@ -1,11 +1,11 @@
-//! The writers of one layer's rows, each writing what `applyLayer` and its helpers in src/build.ts
-//! write for that row: the row itself, and its full-text row where it has one, with the same
-//! columns derived the same way. The build decides the rows and their order; these write them.
+//! The writers of one layer's rows, each writing for its row the row itself, and its full-text row
+//! where it has one, with the same columns derived the same way. The build decides the rows and
+//! their order; these write them.
 use code_graph_read::split_words;
 use rusqlite::{Connection, params};
 use serde::Deserialize;
 
-/// The folder of a repo file's path, "." at the top: `dirOf` in src/build.ts.
+/// The folder of a repo file's path, "." at the top.
 pub fn dir_of(path: &str) -> &str {
     match path.rfind('/') {
         Some(0) => "/",
@@ -144,7 +144,7 @@ pub fn write_symbol(db: &Connection, layer: &str, symbol: &SymbolRow) -> rusqlit
     let id = db.last_insert_rowid();
     // Unnamed functions stay out of search by name and by meaning.
     if !symbol.unnamed {
-        // symbolTerms and signatureTerms in src/extract.ts.
+        // The search terms: the words of its name, its kind and its file's name.
         let terms = format!(
             "{} {} {}",
             split_words(&symbol.qualified_name),

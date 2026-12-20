@@ -1,8 +1,7 @@
-//! The Python environment Pyrefly reads the repo's installed packages from, chosen as the pyright
-//! adapter chose it (src/languages/python/tool.ts, `chooseEnvironment`; CODE_GRAPH.md, "Type-based
-//! resolution for Python uses the developer's own Python"). Pyrefly runs in a scratch copy of the
-//! repo, so it never finds the repo's own environment itself: the choice is made here, against the
-//! repo's folder, and handed to it as `--site-package-path` folders.
+//! The Python environment Pyrefly reads the repo's installed packages from (CODE_GRAPH.md,
+//! "Type-based resolution for Python uses the developer's own Python"). Pyrefly runs in a scratch
+//! copy of the repo, so it never finds the repo's own environment itself: the choice is made here,
+//! against the repo's folder, and handed to it as `--site-package-path` folders.
 //!
 //! The order: the environment the repo's Pyrefly settings name (`site-package-path`,
 //! `python-interpreter-path` or `conda-environment`), which Pyrefly reads from the copied settings

@@ -1,4 +1,4 @@
-//! bash and sh, read through tree-sitter, as src/languages/bash/index.ts reads them: functions, the
+//! bash and sh, read through tree-sitter: functions, the
 //! commands they run and the files they source.
 //!
 //! bash has one flat function namespace: a function defined anywhere, even inside another, is a

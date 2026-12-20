@@ -1,4 +1,4 @@
-//! graph.db's writing side, the twin of src/database/db.ts: its schema, opening it for write (made
+//! graph.db's writing side: its schema, opening it for write (made
 //! when missing, an older one upgraded, a newer one refused), its layers, and the writers of a
 //! layer's rows. The read side, rust/read, holds the schema version and the refusal's words, so both
 //! halves of the Rust core agree on them with the TypeScript.

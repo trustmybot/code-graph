@@ -1,6 +1,5 @@
-//! The duplicates listing, read as graph.db stores it and never written: `duplicates` in
-//! src/audits/duplicates.ts, with `normalizeSignature` and the helpers it uses. Named symbols that
-//! share a short name across files, or a signature once parameter names are set aside.
+//! The duplicates listing, read as graph.db stores it and never written. Named symbols
+//! that share a short name across files, or a signature once parameter names are set aside.
 use crate::areas::AreaFilter;
 use crate::find::FILE_KIND;
 use crate::js_order::to_js_in_order;

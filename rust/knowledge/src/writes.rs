@@ -1,7 +1,6 @@
-//! The writes and reads of the areas that the planner's tools run: `upsertArea`, `removeArea`,
-//! `areasOf`, `mainAreasOfPaths` and `areaFlags` in src/knowledge/areas.ts, with `writePlacements`,
-//! `distinctPlacements` and `missingPlacements` of src/knowledge/area-placements.ts. Each writes the
-//! rows its TypeScript twin writes and answers what it answers, refusals in the same words.
+//! The writes and reads of the areas that the planner's tools run: setting and removing an area,
+//! the areas of paths and their flags, and writing an area's placements, without duplicates and
+//! with those whose symbol is missing named.
 use crate::areas::{ensure_tests_area, symbol_present, test_files_of};
 use crate::clock::{new_id, now_iso};
 use crate::{BASE_LAYER, PROGRAM_NAME};
@@ -12,7 +11,7 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// A function or a class an area holds by name: `Placement` in src/knowledge/area-placements.ts.
+/// A function or a class an area holds by name.
 #[derive(Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Placement {

@@ -1,14 +1,14 @@
-//! What a layer of the graph holds: the twin of `statsOf` in src/read/stats.ts, with the lookups it
-//! calls ported beside it, each with the same SQL.
+//! What a layer of the graph holds, with the lookups it calls.
 use crate::language_counts;
 use crate::not_read::{self, NotRead};
 use crate::notes;
 use rusqlite::{Connection, OptionalExtension};
 
-/// How an unresolved call with no reason is counted: `REASON_NOT_STATED` in src/languages/contract.ts.
+/// How an unresolved call with no reason is counted: `REASON_NOT_STATED` in
+/// src/languages/contract.ts.
 const REASON_NOT_STATED: &str = "not-stated";
 
-/// The `layers` row of one layer, the columns stats reads: `layerRow` in src/database/db.ts.
+/// The `layers` row of one layer, the columns stats reads.
 #[derive(Debug, PartialEq)]
 pub struct LayerRow {
     pub commit_sha: String,
@@ -25,7 +25,7 @@ pub struct LayerRow {
     pub actionable_note: Option<String>,
 }
 
-/// A layer's calls by state: `CallCounts` in src/lookups.ts.
+/// A layer's calls by state.
 #[derive(Debug, Default, PartialEq, serde::Serialize)]
 pub struct CallCounts {
     pub resolved: i64,
@@ -104,7 +104,8 @@ fn layer_row(db: &Connection, layer: &str) -> rusqlite::Result<Option<LayerRow>>
     .optional()
 }
 
-/// `callsOf` in src/build.ts: a call is counted once, on its first row, which alone carries its state.
+/// A layer's calls by state: a call is counted once, on its first row, which alone carries its
+/// state.
 pub fn calls_of(db: &Connection, layer: &str) -> rusqlite::Result<CallCounts> {
     let mut statement = db.prepare("SELECT call_state AS state, count(*) AS n FROM edges WHERE layer = ? AND call_state IS NOT NULL GROUP BY call_state")?;
     let rows = statement
@@ -115,7 +116,7 @@ pub fn calls_of(db: &Connection, layer: &str) -> rusqlite::Result<CallCounts> {
     Ok(counts_of(&rows))
 }
 
-/// `countsOf` in src/lookups.ts: call counts from rows of a call state and how many calls are in it,
+/// Call counts from rows of a call state and how many calls are in it,
 /// each state's first row counting and a state with no row counting none.
 pub fn counts_of(rows: &[(String, i64)]) -> CallCounts {
     let n = |state: &str| {
@@ -130,7 +131,7 @@ pub fn counts_of(rows: &[(String, i64)]) -> CallCounts {
     }
 }
 
-/// `unresolvedCallsOf` in src/build.ts: unresolved calls by reason, most first, then by name; a call
+/// Unresolved calls by reason, most first, then by name; a call
 /// with no reason counts as not stated.
 pub(crate) fn unresolved_calls_of(
     db: &Connection,
@@ -154,9 +155,8 @@ pub(crate) fn unresolved_calls_of(
     Ok(counts)
 }
 
-/// `sortedCounts` in src/build.ts: most first, then by name. The TypeScript breaks ties with
-/// `localeCompare`; the names here are the reason slugs of src/languages/contract.ts, lowercase
-/// letters and hyphens, on which a byte compare orders as `localeCompare` does.
+/// Counts most first, then by name. The names are the reason slugs of src/languages/contract.ts,
+/// lowercase letters and hyphens, on which a byte compare orders as `localeCompare` does.
 fn sort_counts(counts: &mut [(String, i64)]) {
     counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 }

@@ -1,5 +1,5 @@
-//! `interpreterOf` of src/linguist/table.ts: the first line's interpreter, as Linguist's
-//! Shebang.interpreter reads it, with JavaScript's `\s` and `\w` where the TypeScript writes them.
+//! The first line's interpreter, as Linguist's Shebang.interpreter reads it, with JavaScript's `\s`
+//! and `\w` for its regexes' classes.
 use crate::text::{JS_SPACE_CLASS, is_js_space};
 use regex::Regex;
 use std::sync::LazyLock;

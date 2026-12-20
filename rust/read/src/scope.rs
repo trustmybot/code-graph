@@ -1,5 +1,5 @@
-//! A task's scope: the twin of `scope` and `tableDefinersOf` in src/lookups.ts, with the same seeds,
-//! widening, table definers, area filter, order and split into files and tests.
+//! A task's scope: the files a task's objective and anchors reach, with their seeds, widening, the
+//! files that define a table, the area filter, order and split into files and tests.
 use crate::areas::{self, Area, AreaFilter, TEST_LANE};
 use crate::card::{is_table_node, module_of, symbol_card};
 use crate::find::{self, FILE_KIND, Found, SymbolRow, symbol_rows_named};
@@ -20,7 +20,7 @@ const DEFINES_REASON: &str = "defines";
 const ANCHOR: &str = "anchor";
 const SEARCH: &str = "search";
 
-/// A file in scope: `ScopeFile` in src/lookups.ts.
+/// A file in scope.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScopeFile {

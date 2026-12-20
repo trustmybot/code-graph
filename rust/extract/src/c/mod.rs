@@ -1,4 +1,4 @@
-//! C, read through tree-sitter-c: the Rust twin of src/languages/c/index.ts. Its functions, its
+//! C, read through tree-sitter-c: its functions, its
 //! structures, unions and enumerations, its global variables, and the calls each function makes. The
 //! rules are in family.rs, which C++ shares; each names the section of the C standard it reads.
 pub mod family;

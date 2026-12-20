@@ -1,8 +1,7 @@
-//! Type-based resolution for C and C++: the twin of src/languages/c/clangd.ts, whose head gives the
-//! rules. clangd makes the edges of the graph's calls; C and C++ share it, and a file's language is
-//! what the project's compile database says. clangd reads the repo as that database says
-//! (`compile_commands.json` at the repo's root, else in `build/`); with none, or a partial one,
-//! type-based resolution does not run.
+//! Type-based resolution for C and C++. clangd makes the edges of the graph's calls; C and C++
+//! share it, and a file's language is what the project's compile database says. clangd reads the
+//! repo as that database says (`compile_commands.json` at the repo's root, else in `build/`); with
+//! none, or a partial one, type-based resolution does not run.
 //!
 //! Each file the database compiles is opened, then each header those files include; for each call
 //! the built-in parser found, clangd's `textDocument/symbolInfo` names the symbol, which is:

@@ -1,5 +1,5 @@
-//! Short summaries of folders and files, taken from a README or a file's header: the twin of
-//! src/summary.ts. They come from file contents, so they are untrusted text. Lengths count UTF-16
+//! Short summaries of folders and files, taken from a README or a file's header.
+//! They come from file contents, so they are untrusted text. Lengths count UTF-16
 //! code units, as JavaScript's strings do, so a summary is clipped where the TypeScript clips it.
 use regex::Regex;
 use std::sync::LazyLock;
@@ -76,7 +76,7 @@ fn blank_line_follows(rest: &str) -> bool {
     rest.trim_start_matches([' ', '\t']).starts_with('\n')
 }
 
-/// The end of the tag that opens at `start` (a `<`), past its `>`: TAG in src/summary.ts,
+/// The end of the tag that opens at `start` (a `<`), past its `>`, as the pattern
 /// `<[A-Za-z/!?](?:[^<>\n]|\n(?![ \t]*\n))*>`, which stops at a `<`, a `>` or a newline before a
 /// blank line, and matches only when that stop is a `>`.
 fn tag_end(text: &str, start: usize) -> Option<usize> {

@@ -1,6 +1,5 @@
-//! A layer as a read answers from it: its row of `layers`, which says what the graph was built from,
-//! and the note an empty lookup adds when the graph holds code it does not read. The twins of
-//! `layerRow` in src/database/db.ts and `notReadNote` in src/not-read.ts.
+//! A layer as a read answers from it: its row of `layers`, which says what the graph was built
+//! from, and the note an empty lookup adds when the graph holds code it does not read.
 use crate::error::LookupError;
 use crate::graph::Graph;
 use crate::js_json;
@@ -9,8 +8,8 @@ use rusqlite::OptionalExtension;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 
-/// The version of code-graph's reader of the code: `EXTRACTOR_VERSION` in src/build.ts, which
-/// tests/unit/native compares with this one. A layer built by another is built again by an index.
+/// The version of code-graph's reader of the code. A layer built by another is built again by an
+/// index.
 pub const EXTRACTOR_VERSION: i64 = 127;
 
 /// The parts of a layer's row a read's freshness says.

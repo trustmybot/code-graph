@@ -1,18 +1,16 @@
 //! The areas of files and symbols as a search shows them, read as graph.db stores them and never
-//! written: `areasOf`, `placingAreas` and `areasByPattern` in src/knowledge/areas.ts, `areasOfSymbols`
-//! and `laneOfSymbolAreas` in src/knowledge/area-symbols.ts, with the glob of src/knowledge/glob.ts
-//! and the test rule of src/knowledge/test-paths.ts they use; and the area filters of a search,
-//! `areaFilter` in src/knowledge/areas.ts and `symbolAreaFilter` in src/knowledge/area-symbols.ts.
+//! written: the areas of a file by pattern and by placement, the areas and lane of a symbol, with
+//! the glob and the test rule they use; and the area filters of a search, by file and by symbol.
 use crate::js_text::{js_trim, locale_compare, utf16_len};
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-/// The built-in area of test code: `TESTS_AREA` in src/database/db.ts.
+/// The built-in area of test code.
 pub const TESTS_AREA: &str = "tests";
 
-/// A lane of code: `Lane` in src/knowledge/test-paths.ts.
+/// A lane of code: test or product.
 pub const TEST_LANE: &str = "test";
 pub const PRODUCT_LANE: &str = "product";
 

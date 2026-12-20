@@ -1,7 +1,6 @@
-//! Python, read through tree-sitter (src/languages/python/index.ts): classes, their fields,
-//! functions and methods, imports and calls, the names a module gives other modules, and the SQL in
-//! its strings. Only the extraction is ported: the type checker the TypeScript module also names
-//! (`tool`) and its stub rule (`declarationsOnly`) are no part of what `extractFile` gives.
+//! Python, read through tree-sitter: classes, their fields, functions and methods, imports and
+//! calls, the names a module gives other modules, and the SQL in its strings. Type-based resolution
+//! is no part of the extraction: code-graph-tools does it.
 pub mod builtins;
 mod scopes;
 mod strings;

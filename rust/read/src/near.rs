@@ -1,4 +1,4 @@
-//! The names nearest a lookup that found nothing: the twin of `nearestNames` in src/lookups.ts.
+//! The names nearest a lookup that found nothing.
 //! Lengths and edits count UTF-16 code units, as JavaScript counts them.
 use crate::areas::AreaFilter;
 use crate::js_text::{is_js_space, js_trim, locale_compare, utf16_len};
