@@ -12,28 +12,72 @@ The design, what the graph holds and why, is [docs/CODE_GRAPH.md](docs/CODE_GRAP
 
 ## Install
 
-The package ships as assets of this repo's GitHub releases, not on npm: install the main tarball's
-URL for the version you want. Its `code-graph` command is a prebuilt Rust binary, so it needs no Bun:
-npm, pnpm, yarn or Bun installs it alike.
+Each [GitHub release](https://github.com/trustmybot/code-graph/releases) holds the `code-graph`
+command for six platforms (darwin-arm64, darwin-x64, linux-x64-gnu, linux-arm64-gnu,
+linux-x64-musl, win32-x64-msvc), as per-platform archives and npm tarballs, with the install
+scripts beside them, all listed in its `SHA256SUMS` file. A stable
+release is tagged `vX.Y.Z`, a release candidate `vX.Y.Z-rc.N` and a build of the dev branch
+`vX.Y.Z-dev.<n>.gh<PR>`.
+
+There is no stable release yet, and `releases/latest` skips prereleases, so the commands below name
+a release by its tag: replace `<version>` with one from the releases page, such as
+`0.1.0-dev.18.gh52`. Releases made before the install scripts were added hold no `install.sh` or
+`install.ps1`. Once a stable release exists, `releases/latest/download/install.sh` works too.
+
+**macOS and Linux**, with no Node or npm:
 
 ```sh
-# https://github.com/trustmybot/code-graph/releases/download/v<version>/trustmybot-code-graph-<version>.tgz
-npm install -g https://github.com/trustmybot/code-graph/releases/download/v0.2.0/trustmybot-code-graph-0.2.0.tgz
+curl -fsSL https://github.com/trustmybot/code-graph/releases/download/v<version>/install.sh | sh -s -- --version <version>
+# or the newest dev build
+curl -fsSL https://github.com/trustmybot/code-graph/releases/download/v<version>/install.sh | sh -s -- --dev
 ```
 
-A stable release is tagged `vX.Y.Z`, a release candidate `vX.Y.Z-rc.N` and a build of the dev
-branch `vX.Y.Z-dev.<n>.gh<PR>`; the [releases page](https://github.com/trustmybot/code-graph/releases)
-lists them, each with a `SHA256SUMS` file. As with `@swc/core`, the binary and the native addon come
-in one optional dependency per platform, `@trustmybot/code-graph-<target>` (darwin-arm64,
-darwin-x64, linux-x64-gnu, linux-arm64-gnu, linux-x64-musl, win32-x64-msvc), a tarball in the same
-release that the main tarball names by its URL, and the package manager installs only the one for
-the machine; an install that leaves optional dependencies out leaves the command without its binary.
-`bin/code-graph.js` is a small Node launcher that runs that binary. TypeScript resolution runs the
-TypeScript compiler in a JavaScript process, on Node when it is on `PATH`, else on Bun. The package's
-imports run on Node or Bun. `bun run build:package` assembles this machine's platform package
-(`npm/<target>`) and the Node bundles (`dist/`) from a local build.
+It checks the archive against `SHA256SUMS` and installs nothing on a mismatch, unpacks it into
+`~/.local/lib/code-graph/<version>/`, and links `~/.local/bin/code-graph`. `--prefix DIR` installs
+under another folder. It never edits a shell profile: when the `bin` folder is not on `PATH` it
+prints the line to add. `install.sh --help` lists every option.
 
-How the three channels are released, and how to cut a release, is
+**Windows**, in PowerShell:
+
+```powershell
+& ([scriptblock]::Create((irm https://github.com/trustmybot/code-graph/releases/download/v<version>/install.ps1))) -Version <version>
+# or the newest dev build
+& ([scriptblock]::Create((irm https://github.com/trustmybot/code-graph/releases/download/v<version>/install.ps1))) -Dev
+```
+
+It makes the same check, unpacks into `%LOCALAPPDATA%\code-graph\<version>\`, writes
+`%LOCALAPPDATA%\code-graph\bin\code-graph.cmd`, and adds that `bin` folder to the user's `PATH`
+unless `-NoModifyPath`. `-InstallDir DIR` installs under another folder.
+
+**By hand:** download `code-graph-<target>.tar.gz` (`.zip` on Windows) and `SHA256SUMS` from a
+release, check it, and unpack it anywhere: its one folder holds the binary and the files it needs
+beside it.
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS   # shasum -a 256 --ignore-missing -c SHA256SUMS on macOS
+tar -xzf code-graph-linux-x64-gnu.tar.gz
+./code-graph-linux-x64-gnu/code-graph --help
+```
+
+**npm**, for JavaScript projects that import the package: install the main tarball's URL. Its
+`code-graph` command is the same prebuilt binary, so npm, pnpm, yarn or Bun installs it alike.
+
+```sh
+npm install -g https://github.com/trustmybot/code-graph/releases/download/v<version>/trustmybot-code-graph-<version>.tgz
+```
+
+As with `@swc/core`, the binary and the native addon come in one optional dependency per platform,
+`@trustmybot/code-graph-<target>`, a tarball in the same release that the main tarball names by its
+URL; the package manager installs only the one for the machine, and an install that leaves optional
+dependencies out leaves the command without its binary. `bin/code-graph.js` is a small Node launcher
+that runs that binary. The package's imports run on Node or Bun. `bun run build:package` assembles
+this machine's platform package (`npm/<target>`) and the Node bundles (`dist/`) from a local build.
+
+**Known limit, every channel:** type resolution for TypeScript repos runs the TypeScript compiler in
+a JavaScript process, on Node when it is on `PATH`, else on Bun, so those repos need one of them.
+Other languages don't.
+
+What each release holds, the archive layout and how to cut a release are in
 [docs/RELEASE.md](docs/RELEASE.md); the issue labels are [docs/LABELS.md](docs/LABELS.md).
 
 ## Development
