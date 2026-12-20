@@ -2,7 +2,8 @@ name: dev release
 
 # Ships every push to dev as a GitHub prerelease of this repo, tagged v<X.Y.Z-dev.<n>[.gh<PR>]>
 # on the pushed commit and never marked latest, holding the `npm pack` tarballs of the six platform
-# packages and of the main package, and SHA256SUMS over the seven (docs/RELEASE.md). Nothing goes
+# packages and of the main package, an archive of each platform package, install.sh, and SHA256SUMS
+# over them (docs/RELEASE.md). Nothing goes
 # to npm, so no npm account or token is needed. The run only builds and releases: a pull request's
 # own checks gate dev, and the tests run again on an rc or stable tag. The workflow's own token
 # creates the tag through `gh release create --target`, and GitHub starts no workflow from an event
@@ -81,9 +82,11 @@ jobs:
           npm pack --pack-destination "$RUNNER_TEMP/assets"
       # An archive of each platform package's files, to install the code-graph command without npm.
       - run: bun scripts/release-assets.ts archive "$RUNNER_TEMP/assets"
+      # The installer that fetches this machine's archive from a release, for macOS and Linux.
+      - run: cp install/install.sh "$RUNNER_TEMP/assets/install.sh"
       - name: Write the checksums
-        run: cd "$RUNNER_TEMP/assets" && sha256sum trustmybot-code-graph-*.tgz code-graph-*.tar.gz code-graph-*.zip > SHA256SUMS
-      # Fails unless the folder holds exactly the seven tarballs, the six archives and SHA256SUMS.
+        run: cd "$RUNNER_TEMP/assets" && sha256sum trustmybot-code-graph-*.tgz code-graph-*.tar.gz code-graph-*.zip install.sh > SHA256SUMS
+      # Fails unless the folder holds exactly the seven tarballs, the six archives, install.sh and SHA256SUMS.
       - run: bun scripts/release-assets.ts check "$VERSION" "$RUNNER_TEMP/assets"
       # A version whose release already exists fails here: a released version is never replaced.
       - name: Create the GitHub prerelease

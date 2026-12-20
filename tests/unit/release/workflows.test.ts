@@ -4,7 +4,7 @@ import path from "node:path";
 import { PINNED_HONO } from "../../lib/pinned-repo.ts";
 import { REPO_ROOT } from "../../lib/paths.ts";
 import { platformFiles } from "../../../scripts/build-package.ts";
-import { archiveName } from "../../../scripts/release-assets.ts";
+import { archiveName, INSTALL_SCRIPT } from "../../../scripts/release-assets.ts";
 import { PLATFORM_TARGETS } from "../../../src/native/platform.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine.
@@ -330,7 +330,7 @@ function describeBuildAndPublish(name: string): void {
     for (const target of PLATFORM_TARGETS.filter((t) => t.os !== "win32")) expect(publish.steps[order[2]!]!.run).toContain(`npm/${target.target}/${platformFiles(target).binary}`);
   });
 
-  test("publish packs the six platform packages and the main package, archives the six platform packages, writes SHA256SUMS over the thirteen, checks the assets, then attaches them all to the GitHub release", () => {
+  test("publish packs the six platform packages and the main package, archives the six platform packages, writes SHA256SUMS over them and install.sh, checks the assets, then attaches them all to the GitHub release", () => {
     const pack = stepContaining(publish, "npm pack");
     const archive = stepRunning(publish, 'bun scripts/release-assets.ts archive "$RUNNER_TEMP/assets"');
     const sums = stepContaining(publish, "sha256sum");
@@ -345,11 +345,21 @@ function describeBuildAndPublish(name: string): void {
     expect(packScript).toContain('npm pack "./npm/$target" --pack-destination "$RUNNER_TEMP/assets"');
     expect(loopTargets(packScript)?.sort()).toEqual(PLATFORM_TARGETS.map((t) => t.target).sort());
     expect(packScript.trim().split("\n").at(-1)!.trim()).toBe('npm pack --pack-destination "$RUNNER_TEMP/assets"');
-    expect(publish.steps[sums]!.run).toBe('cd "$RUNNER_TEMP/assets" && sha256sum trustmybot-code-graph-*.tgz code-graph-*.tar.gz code-graph-*.zip > SHA256SUMS');
+    expect(publish.steps[sums]!.run).toBe('cd "$RUNNER_TEMP/assets" && sha256sum trustmybot-code-graph-*.tgz code-graph-*.tar.gz code-graph-*.zip install.sh > SHA256SUMS');
     // Every archive name matches one of the checksum line's patterns.
     const patterns = ["code-graph-*.tar.gz", "code-graph-*.zip"].map((glob) => new Bun.Glob(glob));
     for (const { target } of PLATFORM_TARGETS) expect(patterns.some((glob) => glob.match(archiveName(target)))).toBe(true);
     expect(publish.steps[create]!.run).toContain('"$RUNNER_TEMP"/assets/*');
+  });
+
+  test("publish copies install/install.sh into the assets before SHA256SUMS is written, so the release attaches it and the checksums cover it", () => {
+    const copy = stepRunning(publish, `cp install/install.sh "$RUNNER_TEMP/assets/${INSTALL_SCRIPT}"`);
+    const sums = stepContaining(publish, "sha256sum");
+    expect(copy).toBeGreaterThan(stepContaining(publish, "npm pack"));
+    expect(copy).toBeLessThan(sums);
+    expect(publish.steps[sums]!.run!.split(" > ")[0]!.split(" ")).toContain(INSTALL_SCRIPT);
+    expect(sums).toBeLessThan(stepRunning(publish, 'bun scripts/release-assets.ts check "$VERSION" "$RUNNER_TEMP/assets"'));
+    expect(existsSync(path.join(REPO_ROOT, "install", "install.sh"))).toBe(true);
   });
 
   test("publish may write the repo's contents, for the release and its tag, and nothing else", () => {

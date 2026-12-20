@@ -59,7 +59,7 @@ A person installs the main tarball's URL, `https://github.com/trustmybot/code-gr
 | `publish` | Sets the tag's version on all seven packages and packs the assets (section 3b), then creates the tag's GitHub release on this repo holding them, with notes made by `release-rules.ts notes` (section 5): a prerelease for an rc. |
 | `move-main` | Stable only: fast-forwards `main` to the tag's commit. |
 
-- **Example 1.** The tag `v0.2.0-rc.1` is pushed. GitHub gets the prerelease `v0.2.0-rc.1`, holding `trustmybot-code-graph-0.2.0-rc.1.tgz`, the six platform tarballs, the six archives and `SHA256SUMS`.
+- **Example 1.** The tag `v0.2.0-rc.1` is pushed. GitHub gets the prerelease `v0.2.0-rc.1`, holding `trustmybot-code-graph-0.2.0-rc.1.tgz`, the six platform tarballs, the six archives, `install.sh` and `SHA256SUMS`.
 - **Example 2.** A tag is neither `vX.Y.Z` nor `vX.Y.Z-rc.N`, such as `v0.2` or `release-1`. The `version` job fails and nothing is released.
 - **Example 3.** The same tag is pushed again. Its release already exists, so the run fails at `gh release create` and the release keeps its assets.
 
@@ -79,7 +79,7 @@ The workflows use only GitHub-owned actions (`actions/*`), `oven-sh/setup-bun` a
 
 ## 3b. The release assets
 
-**Every release, of every channel, holds the same fourteen assets: the `npm pack` tarball of each of the six platform packages, `trustmybot-code-graph-<target>-<version>.tgz`; the tarball of the main package, `trustmybot-code-graph-<version>.tgz`; an archive of each platform package's files, `code-graph-<target>.tar.gz`, or `code-graph-<target>.zip` for `win32-x64-msvc`; and `SHA256SUMS`, the SHA-256 of the seven tarballs and the six archives in `sha256sum` format, the name trustmybot/tmb's releases use.** No npm registry holds the platform packages, so before the main package is packed, `bun scripts/release-assets.ts point <version>` sets each of its optional dependencies to that platform tarball's URL in the same release:
+**Every release, of every channel, holds the same fifteen assets: the `npm pack` tarball of each of the six platform packages, `trustmybot-code-graph-<target>-<version>.tgz`; the tarball of the main package, `trustmybot-code-graph-<version>.tgz`; an archive of each platform package's files, `code-graph-<target>.tar.gz`, or `code-graph-<target>.zip` for `win32-x64-msvc`; `install.sh`, the installer for macOS and Linux below; and `SHA256SUMS`, the SHA-256 of the seven tarballs, the six archives and `install.sh` in `sha256sum` format, the name trustmybot/tmb's releases use.** No npm registry holds the platform packages, so before the main package is packed, `bun scripts/release-assets.ts point <version>` sets each of its optional dependencies to that platform tarball's URL in the same release:
 
 ```
 https://github.com/trustmybot/code-graph/releases/download/v<version>/trustmybot-code-graph-<target>-<version>.tgz
@@ -97,12 +97,31 @@ code-graph-<target>/
   *.wasm                      the wasm files typescript-process.js loads
 ```
 
-After `npm pack` writes the seven tarballs into one folder, `bun scripts/release-assets.ts archive <folder>` packs each verified `npm/<target>/` into it with `tar` or `zip`, keeping each file's mode. Then `sha256sum` writes `SHA256SUMS` over the tarballs and the archives, `bun scripts/release-assets.ts check <version> <folder>` fails unless the folder holds exactly the fourteen assets, and `gh release create` attaches them all.
+After `npm pack` writes the seven tarballs into one folder, `bun scripts/release-assets.ts archive <folder>` packs each verified `npm/<target>/` into it with `tar` or `zip`, keeping each file's mode, and `install/install.sh` is copied in beside them. Then `sha256sum` writes `SHA256SUMS` over the tarballs, the archives and `install.sh`, `bun scripts/release-assets.ts check <version> <folder>` fails unless the folder holds exactly the fifteen assets, and `gh release create` attaches them all.
 
 - **Example.** For `0.2.0-rc.1`, `package.json` in the packed main tarball names `@trustmybot/code-graph-linux-x64-musl` at `https://github.com/trustmybot/code-graph/releases/download/v0.2.0-rc.1/trustmybot-code-graph-linux-x64-musl-0.2.0-rc.1.tgz`.
 - **Example.** To check a download: fetch `SHA256SUMS` from the same release and run `sha256sum --check --ignore-missing SHA256SUMS` in the folder of the tarballs or archives.
 - **Example.** On Linux x64 with glibc, `code-graph-linux-x64-gnu.tar.gz` unpacks to `code-graph-linux-x64-gnu/code-graph`, which runs as it is.
 - **Edge case.** npm names a tarball differently from the release's asset list. `release-assets.ts check` fails, naming what is missing and what is extra, and no release is made.
+
+`install.sh` installs the `code-graph` command on macOS or Linux from a release, with no npm or Node; it lives in this repo as `install/install.sh` and is plain POSIX `sh`, clean under `shellcheck -s sh`:
+
+```
+curl -fsSL https://github.com/trustmybot/code-graph/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/trustmybot/code-graph/releases/latest/download/install.sh | sh -s -- --dev
+curl -fsSL https://github.com/trustmybot/code-graph/releases/latest/download/install.sh | sh -s -- --version 0.1.0-dev.18.gh52
+```
+
+| Step | What it does |
+|---|---|
+| Target | `uname` picks `darwin-arm64`, `darwin-x64`, `linux-x64-gnu`, `linux-arm64-gnu` or `linux-x64-musl` (musl when `ldd --version` mentions musl or `/etc/alpine-release` exists); any other machine is refused, naming the five. |
+| Tag | `--version X` installs `vX`; `--dev` the newest prerelease the GitHub API lists at `repos/trustmybot/code-graph/releases`; neither, the API's `releases/latest`, which fails naming `--dev` while no stable release exists. |
+| Download | `code-graph-<target>.tar.gz` and `SHA256SUMS` from `<base-url>/<tag>/`, with `curl`, or `wget` when `curl` is missing. |
+| Check | The archive's line in `SHA256SUMS`, with `sha256sum -c` or `shasum -a 256 -c`; a mismatch or a missing line stops it with nothing installed. |
+| Install | Unpacks into `<prefix>/lib/code-graph/<version>/`, replacing that folder whole, points `<prefix>/lib/code-graph/current` at it and links `<prefix>/bin/code-graph` to `current/code-graph`. Earlier version folders stay. |
+| PATH | Prints where it installed and, when `<prefix>/bin` is not on `PATH`, the line to add; it never edits a shell profile. |
+
+Its options: `--prefix DIR` (default `$HOME/.local`), `--base-url URL` in place of `https://github.com/trustmybot/code-graph/releases/download` and `--api-url URL` in place of `https://api.github.com/repos/trustmybot/code-graph`, for a mirror and for `tests/unit/release/install-sh.test.ts`, which serves fixture releases locally, and `--help`.
 
 ## 4. Cut an rc, then stable
 
