@@ -33,7 +33,7 @@ const SHOP = {
 };
 
 // Listed by group: planning, coding, then debugging and review.
-const BASE_TOOLS = ["code_graph_map", "code_graph_find", "code_graph_scope", "code_graph_stats", "code_graph_impact", "code_graph_tests_for", "code_graph_symbol", "code_graph_duplicates", "code_graph_unresolved", "code_graph_dead", "code_graph_path"];
+const BASE_TOOLS = ["code_graph_map", "code_graph_find", "code_graph_scope", "code_graph_stats", "code_graph_impact", "code_graph_tests_for", "code_graph_symbol", "code_graph_duplicates", "code_graph_unresolved", "code_graph_dead", "code_graph_path", "code_graph_diff"];
 const ALL_TOOLS = [
   "code_graph_map",
   "code_graph_find",
@@ -49,11 +49,12 @@ const ALL_TOOLS = [
   "code_graph_unresolved",
   "code_graph_dead",
   "code_graph_path",
+  "code_graph_diff",
 ];
 const GROUPS: Record<string, string[]> = {
   planning: ["code_graph_map", "code_graph_find", "code_graph_scope", "code_graph_stats", "code_graph_area_list", "code_graph_concept_list", "code_graph_impact", "code_graph_tests_for"],
   coding: ["code_graph_symbol", "code_graph_edges", "code_graph_duplicates"],
-  "debugging-review": ["code_graph_path", "code_graph_unresolved", "code_graph_dead"],
+  "debugging-review": ["code_graph_path", "code_graph_unresolved", "code_graph_dead", "code_graph_diff"],
 };
 // Each tool's title: for the twelve tools tmb serves, the titles tmb gave them before code-graph listed its own.
 const TITLES: Record<string, string> = {
@@ -71,6 +72,7 @@ const TITLES: Record<string, string> = {
   code_graph_edges: "List calls between areas",
   code_graph_area_list: "List the repo's areas",
   code_graph_concept_list: "List the code graph's concepts",
+  code_graph_diff: "Diff two versions by symbol",
 };
 const LEADS: Record<string, string> = { planning: "code_graph_scope", coding: "code_graph_symbol", "debugging-review": "code_graph_path" };
 const TMB_ONLY_FIELDS = ["task_id", "feature", "role", "repo"];

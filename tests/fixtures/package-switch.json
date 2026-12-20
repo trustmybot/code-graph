@@ -144,7 +144,8 @@
    "code_graph_path",
    "code_graph_area_list",
    "code_graph_edges",
-   "code_graph_concept_list"
+   "code_graph_concept_list",
+   "code_graph_diff"
   ]
  }
 }
