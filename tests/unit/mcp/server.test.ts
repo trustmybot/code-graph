@@ -1,6 +1,6 @@
 // `code-graph mcp`: the server is started against a small git repo built and indexed in a temp
 // folder, and driven by the SDK's own client, in memory and over stdio. Each tool is listed with
-// its schema and its read-only annotations, and called for an answer and for a failure: no graph,
+// its schema and its annotations, read-only for all but code_graph_diff, and called for an answer and for a failure: no graph,
 // bad input, a graph behind HEAD. No call builds or writes the graph, and none uses the network.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
@@ -33,6 +33,11 @@ const SHOP = {
 };
 
 // Listed by group: planning, coding, then debugging and review.
+// Every tool only reads, but code_graph_diff, which writes diff layers to graph.db.
+const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const WRITES_DIFF_LAYERS = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const annotationsOf = (name: string) => (name === "code_graph_diff" ? WRITES_DIFF_LAYERS : READ_ONLY);
+
 const BASE_TOOLS = ["code_graph_map", "code_graph_find", "code_graph_scope", "code_graph_stats", "code_graph_impact", "code_graph_tests_for", "code_graph_symbol", "code_graph_duplicates", "code_graph_unresolved", "code_graph_dead", "code_graph_path", "code_graph_diff"];
 const ALL_TOOLS = [
   "code_graph_map",
@@ -127,7 +132,7 @@ afterAll(() => {
 });
 
 describe("the tool list", () => {
-  test("names the server code-graph with package.json's version, and lists the base tools with their schemas and read-only annotations", async () => {
+  test("names the server code-graph with package.json's version, and lists the base tools with their schemas and annotations, read-only for all but code_graph_diff", async () => {
     const repo = path.join(scratch, "shop");
     gitRepo(repo, SHOP);
     await index(repo);
@@ -138,7 +143,7 @@ describe("the tool list", () => {
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name)).toEqual(BASE_TOOLS);
     for (const tool of tools) {
-      expect(tool.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+      expect(tool.annotations).toEqual(annotationsOf(tool.name));
       expect(tool.inputSchema.type).toBe("object");
       expect(tool.inputSchema.additionalProperties).toBe(false);
       for (const field of TMB_ONLY_FIELDS) expect(Object.keys(tool.inputSchema.properties ?? {})).not.toContain(field);
@@ -173,7 +178,8 @@ describe("the tool list", () => {
     const client = await connect(repo);
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name)).toEqual(ALL_TOOLS);
-    for (const tool of tools) expect(tool.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+    for (const tool of tools) expect(tool.annotations).toEqual(annotationsOf(tool.name));
+    expect(tools.find((t) => t.name === "code_graph_diff")?.annotations).toEqual(WRITES_DIFF_LAYERS);
 
     const areas = await call(client, "code_graph_area_list", { unplaced: 1 });
     expect(areas.isError).toBeUndefined();
@@ -799,8 +805,10 @@ describe("a GraphSession a host mounts in its own process", () => {
       // The SDK v1 client types schema properties as object, no JsonValue, so the two lists compare as values.
       expect<unknown>(session.listTools()).toEqual((await client.listTools()).tools);
       expect(session.listTools().map((t) => t.name)).toEqual(BASE_TOOLS);
-      // A host serving read tools only filters on readOnlyHint: every tool listed carries it.
-      for (const tool of session.listTools()) expect(tool.annotations?.readOnlyHint).toBe(true);
+      // A host serving read tools only filters on readOnlyHint: every tool listed carries it but
+      // code_graph_diff, which writes diff layers to graph.db, so such a host leaves it out.
+      for (const tool of session.listTools()) expect(tool.annotations?.readOnlyHint).toBe(tool.name !== "code_graph_diff");
+      expect(session.listTools().filter((t) => t.annotations?.readOnlyHint).map((t) => t.name)).toEqual(BASE_TOOLS.filter((name) => name !== "code_graph_diff"));
       const direct = await session.call("code_graph_find", { query: "tax" });
       expect(direct).toEqual(await call(client, "code_graph_find", { query: "tax" }));
       expect((json(direct) as Hits).freshness.commit).toBe(first);

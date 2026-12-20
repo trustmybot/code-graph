@@ -50,9 +50,23 @@ pub struct Tool {
     listed_when: Option<String>,
     description: String,
     input_schema: Value,
+    /// tools.json's `annotations`, when the tool overrides `READ_ONLY_ANNOTATIONS`.
+    annotations: Option<Value>,
+}
+
+/// The MCP hints of a tool that only reads: every tool's unless tools.json gives its own.
+fn read_only_annotations() -> Value {
+    json!({ "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false })
 }
 
 impl Tool {
+    /// The hints `tools/list` gives the tool: its own from tools.json, or the read-only set.
+    fn annotations(&self) -> Value {
+        self.annotations
+            .clone()
+            .unwrap_or_else(read_only_annotations)
+    }
+
     fn fields(&self) -> Vec<String> {
         self.properties().keys().cloned().collect()
     }
@@ -79,6 +93,7 @@ pub static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
             listed_when: item["listedWhen"].as_str().map(str::to_string),
             description: item["description"].as_str().unwrap_or_default().to_string(),
             input_schema: item["inputSchema"].clone(),
+            annotations: item.get("annotations").filter(|v| v.is_object()).cloned(),
         })
         .collect()
 });
@@ -595,7 +610,7 @@ impl Session {
                     "name": tool.name,
                     "title": tool.title,
                     "description": tool.description,
-                    "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+                    "annotations": tool.annotations(),
                     "_meta": { "trustmybot/group": tool.group },
                     "inputSchema": tool.input_schema,
                 })
@@ -867,20 +882,21 @@ fn own_description(tool: &Tool) -> &str {
 }
 
 /// The tools as JSON text: each tool by name, in order, with its title, group, its own
-/// description and its input schema. Its listing rule and answer are code, which no JSON holds.
+/// description, its input schema and, when tools.json gives them, its annotations. Its listing rule and answer are code, which no JSON holds.
 pub fn tools_json() -> String {
     let tools: Map<String, Value> = TOOLS
         .iter()
         .map(|tool| {
-            (
-                tool.name.clone(),
-                json!({
-                    "title": tool.title,
-                    "group": tool.group,
-                    "description": own_description(tool),
-                    "inputSchema": tool.input_schema,
-                }),
-            )
+            let mut entry = json!({
+                "title": tool.title,
+                "group": tool.group,
+                "description": own_description(tool),
+                "inputSchema": tool.input_schema,
+            });
+            if let Some(annotations) = &tool.annotations {
+                entry["annotations"] = annotations.clone();
+            }
+            (tool.name.clone(), entry)
         })
         .collect();
     js_json::stringify(&Value::Object(tools))
@@ -939,6 +955,22 @@ mod tests {
             "query must be text that is not blank, got \" \""
         );
         assert!(validate(find, &json!({"query": "a", "k": 2})).is_ok());
+    }
+
+    #[test]
+    fn every_tool_but_diff_is_listed_read_only_and_diff_as_writing() {
+        let session = super::Session::new("/nowhere".into(), super::Source::default());
+        let listed = session.list_tools().unwrap();
+        let tools = listed["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "code_graph_diff"));
+        for tool in tools {
+            let expected = if tool["name"] == "code_graph_diff" {
+                json!({ "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false })
+            } else {
+                json!({ "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false })
+            };
+            assert_eq!(tool["annotations"], expected, "{}", tool["name"]);
+        }
     }
 
     #[test]
