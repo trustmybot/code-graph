@@ -1,0 +1,812 @@
+//! The difference between two layers of one graph, as `code-graph diff` answers it: the symbols the
+//! candidate layer added, removed and changed against the base layer, each changed or removed one
+//! with its callers and tests on the graph that still has it, and each changed one with the
+//! references it gained and lost. Symbols are matched by (path, kind, qualified name); a renamed
+//! symbol is one removed and one added. Whether a matched symbol changed is read from the text of
+//! its lines in each commit's blob of its file, so a symbol that only moved is not changed.
+use crate::areas::{self, Area};
+use crate::card::{CALL_EDGES, NAMED_SOURCE, TestCode, is_test_file, test_code_of};
+use crate::find::FILE_KIND;
+use rusqlite::{Connection, params};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// The most symbols each of the added, removed and changed lists shows.
+pub const SYMBOLS_MAX: usize = 200;
+/// The most rows each list of one symbol shows: its callers, may callers, tests, gained and lost.
+pub const ROWS_MAX: usize = 50;
+
+/// The edge kinds by which test code reaches a symbol it tests: the calls, imports and `covers`.
+const TEST_EDGES: [&str; 6] = [
+    "calls",
+    "instantiates",
+    "runs",
+    "sources",
+    "imports",
+    "covers",
+];
+
+/// A list that may be cut: the rows shown and how many there are in all.
+#[derive(Serialize, Debug)]
+pub struct Cut<T> {
+    pub total: usize,
+    pub items: Vec<T>,
+}
+
+impl<T> Cut<T> {
+    fn of(mut items: Vec<T>, max: usize) -> Self {
+        let total = items.len();
+        items.truncate(max);
+        Cut { total, items }
+    }
+}
+
+/// A symbol of one layer.
+#[derive(Serialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffSymbol {
+    pub qualified_name: String,
+    pub kind: String,
+    pub path: String,
+    pub start_line: Option<i64>,
+    pub end_line: Option<i64>,
+    pub signature: String,
+}
+
+/// A reference into a symbol, from the nearest named symbol around its site.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub struct Caller {
+    pub path: String,
+    pub line: Option<i64>,
+    pub qualified_name: String,
+    pub kind: String,
+    pub edge: String,
+}
+
+/// A may edge into a symbol: a possible but unproven reference, with its label.
+#[derive(Serialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct MayCaller {
+    pub qualified_name: String,
+    pub kind: String,
+    pub path: String,
+    pub line: Option<i64>,
+    pub edge: String,
+    pub rule: String,
+    pub label: String,
+}
+
+/// A reference out of a symbol, by its kind and the symbol it reaches.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub struct EdgeTarget {
+    pub edge: String,
+    pub path: String,
+    pub kind: String,
+    pub qualified_name: String,
+}
+
+/// A removed symbol, with its callers and tests on the base layer.
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Removed {
+    pub symbol: DiffSymbol,
+    pub callers: Cut<Caller>,
+    pub may_callers: Cut<MayCaller>,
+    pub tests: Cut<String>,
+}
+
+/// A changed symbol as each layer has it, why it counts as changed (`text`, `signature`), its
+/// callers on the base layer, its tests on the candidate layer, and the references it gained and lost.
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Changed {
+    pub base: DiffSymbol,
+    pub candidate: DiffSymbol,
+    pub why: Vec<&'static str>,
+    pub callers: Cut<Caller>,
+    pub may_callers: Cut<MayCaller>,
+    pub tests: Cut<String>,
+    pub gained: Cut<EdgeTarget>,
+    pub lost: Cut<EdgeTarget>,
+}
+
+/// What changed between the base layer and the candidate layer.
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphDiff {
+    pub added: Cut<DiffSymbol>,
+    pub removed: Cut<Removed>,
+    pub changed: Cut<Changed>,
+}
+
+/// Why a diff could not be read: the graph, the blob text the reader was handed, or a layer the
+/// graph does not hold, as when another diff run dropped it after this one built it.
+#[derive(Debug)]
+pub enum DiffError {
+    Read(rusqlite::Error),
+    Blobs(String),
+    MissingLayer(String),
+}
+
+impl From<rusqlite::Error> for DiffError {
+    fn from(error: rusqlite::Error) -> Self {
+        DiffError::Read(error)
+    }
+}
+
+/// What hands the text of each blob asked for, in one call, by blob id.
+pub type BlobReader<'a> = dyn FnMut(&[String]) -> Result<HashMap<String, String>, String> + 'a;
+
+/// A symbol row with what matching and comparing it needs.
+#[derive(Clone)]
+struct Row {
+    id: i64,
+    symbol: DiffSymbol,
+    blob: String,
+}
+
+type Key = (String, String, String);
+
+fn key_of(row: &Row) -> Key {
+    (
+        row.symbol.path.clone(),
+        row.symbol.kind.clone(),
+        row.symbol.qualified_name.clone(),
+    )
+}
+
+/// The layer's named symbols, but its files' own nodes, by key; symbols sharing a key in line order.
+fn symbols_of(db: &Connection, layer: &str) -> rusqlite::Result<BTreeMap<Key, Vec<Row>>> {
+    let mut statement = db.prepare(
+        "SELECT s.id, s.qualified_name, s.kind, s.path, s.start_line, s.end_line, s.signature, f.blob
+           FROM symbols s JOIN files f ON f.layer = s.layer AND f.path = s.path
+          WHERE s.layer = ?1 AND s.unnamed = 0 AND s.kind <> ?2
+          ORDER BY s.path, s.start_line, s.id",
+    )?;
+    let rows = statement.query_map(params![layer, FILE_KIND], |r| {
+        Ok(Row {
+            id: r.get(0)?,
+            symbol: DiffSymbol {
+                qualified_name: r.get(1)?,
+                kind: r.get(2)?,
+                path: r.get(3)?,
+                start_line: r.get(4)?,
+                end_line: r.get(5)?,
+                signature: r.get(6)?,
+            },
+            blob: r.get(7)?,
+        })
+    })?;
+    let mut by_key: BTreeMap<Key, Vec<Row>> = BTreeMap::new();
+    for row in rows {
+        let row = row?;
+        by_key.entry(key_of(&row)).or_default().push(row);
+    }
+    Ok(by_key)
+}
+
+/// The text of lines `start` through `end` (from 1) of `text`; empty when the symbol has no lines.
+fn lines_of(text: &str, start: Option<i64>, end: Option<i64>) -> Vec<&str> {
+    let (Some(start), Some(end)) = (start, end) else {
+        return Vec::new();
+    };
+    let skip = usize::try_from(start.max(1) - 1).unwrap_or(0);
+    let take = usize::try_from(end - start.max(1) + 1).unwrap_or(0);
+    text.lines().skip(skip).take(take).collect()
+}
+
+/// The must references into `id` on its layer, each from the nearest named symbol around its site,
+/// itself left out.
+fn callers_of(db: &Connection, id: i64) -> rusqlite::Result<Vec<Caller>> {
+    let kinds: Vec<String> = CALL_EDGES.iter().map(|k| format!("'{k}'")).collect();
+    let sql = format!(
+        "SELECT DISTINCT s.path, e.line, s.qualified_name, s.kind, e.kind FROM edges e {NAMED_SOURCE}
+          WHERE e.dst_id = ?1 AND s.id <> ?1 AND e.kind IN ({})",
+        kinds.join(", ")
+    );
+    let mut callers: Vec<Caller> = db
+        .prepare_cached(&sql)?
+        .query_map(params![id], |r| {
+            Ok(Caller {
+                path: r.get(0)?,
+                line: r.get(1)?,
+                qualified_name: r.get(2)?,
+                kind: r.get(3)?,
+                edge: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    callers.sort();
+    Ok(callers)
+}
+
+/// The may edges into `id` on `layer`, each labelled with how many candidates it is one of.
+fn may_callers_of(db: &Connection, layer: &str, id: i64) -> rusqlite::Result<Vec<MayCaller>> {
+    let sql = format!(
+        "SELECT DISTINCT s.qualified_name, s.kind, s.path, e.line, e.kind, e.rule, e.candidates FROM may_edges e {NAMED_SOURCE}
+          WHERE e.layer = ?1 AND e.dst_id = ?2 AND s.id <> ?2 ORDER BY s.path, e.line, s.qualified_name"
+    );
+    db.prepare_cached(&sql)?
+        .query_map(params![layer, id], |r| {
+            let candidates: i64 = r.get(6)?;
+            Ok(MayCaller {
+                qualified_name: r.get(0)?,
+                kind: r.get(1)?,
+                path: r.get(2)?,
+                line: r.get(3)?,
+                edge: r.get(4)?,
+                rule: r.get(5)?,
+                label: format!("may, 1 of {candidates}"),
+            })
+        })?
+        .collect()
+}
+
+/// The tests that reach `id` on `layer` by a call, an import or a `covers` edge: a test file by its
+/// path, a test placed in a production file as `path#Name`.
+fn tests_of(
+    db: &Connection,
+    all_areas: &[Area],
+    layer: &str,
+    id: i64,
+) -> rusqlite::Result<Vec<String>> {
+    let kinds: Vec<String> = TEST_EDGES.iter().map(|k| format!("'{k}'")).collect();
+    let sql = format!(
+        "SELECT DISTINCT s.path, s.qualified_name, s.kind FROM edges e {NAMED_SOURCE}
+          WHERE e.dst_id = ?1 AND s.id <> ?1 AND e.kind IN ({})",
+        kinds.join(", ")
+    );
+    let sources: Vec<(String, String, String)> = db
+        .prepare_cached(&sql)?
+        .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let pairs: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|(path, name, _)| (path.as_str(), name.as_str()))
+        .collect();
+    let symbol_areas = areas::areas_of_symbols(db, all_areas, layer, &pairs)?;
+    let mut tests = BTreeSet::new();
+    for ((path, name, kind), areas) in sources.iter().zip(&symbol_areas) {
+        match test_code_of(is_test_file(db, layer, path)?, kind, areas) {
+            Some(TestCode::File) => {
+                tests.insert(path.clone());
+            }
+            Some(TestCode::Symbol) => {
+                tests.insert(format!("{path}#{name}"));
+            }
+            None => {}
+        }
+    }
+    Ok(tests.into_iter().collect())
+}
+
+/// The resolved references out of `id` and the unnamed functions it owns, by kind and target.
+fn edges_out_of(db: &Connection, id: i64) -> rusqlite::Result<BTreeSet<EdgeTarget>> {
+    db.prepare_cached(
+        "SELECT DISTINCT e.kind, d.path, d.kind, d.qualified_name FROM edges e JOIN symbols d ON d.id = e.dst_id
+          WHERE (e.src_id = ?1 OR e.src_id IN (SELECT id FROM symbols WHERE named_id = ?1)) AND d.id <> ?1",
+    )?
+    .query_map(params![id], |r| {
+        Ok(EdgeTarget {
+            edge: r.get(0)?,
+            path: r.get(1)?,
+            kind: r.get(2)?,
+            qualified_name: r.get(3)?,
+        })
+    })?
+    .collect()
+}
+
+/// Refuses a layer with no row in `layers`: its symbols are gone or half gone, so diffing it would
+/// list every symbol of the other side as added or removed.
+fn require_layer(db: &Connection, layer: &str) -> Result<(), DiffError> {
+    let held = db
+        .prepare_cached("SELECT 1 FROM layers WHERE layer = ?1")?
+        .exists(params![layer])?;
+    if held {
+        Ok(())
+    } else {
+        Err(DiffError::MissingLayer(format!(
+            "the graph has no layer {layer}: another code-graph diff run may have replaced it; run the diff again"
+        )))
+    }
+}
+
+/// The difference between `base` and `candidate`, two layers of the graph `db`. `blobs` hands the
+/// text of each blob asked for, in one call; a blob it leaves out fails the diff, and so does a
+/// layer the graph does not hold. Run it in one read transaction, as `graph_diff` does, so both
+/// layers are read from one state of the graph.
+pub fn diff(
+    db: &Connection,
+    base: &str,
+    candidate: &str,
+    blobs: &mut BlobReader,
+) -> Result<GraphDiff, DiffError> {
+    require_layer(db, base)?;
+    require_layer(db, candidate)?;
+    let before = symbols_of(db, base)?;
+    let after = symbols_of(db, candidate)?;
+    let mut added: Vec<Row> = Vec::new();
+    let mut removed: Vec<Row> = Vec::new();
+    let mut matched: Vec<(Row, Row)> = Vec::new();
+    let keys: BTreeSet<&Key> = before.keys().chain(after.keys()).collect();
+    for key in keys {
+        let old = before.get(key).map(Vec::as_slice).unwrap_or_default();
+        let new = after.get(key).map(Vec::as_slice).unwrap_or_default();
+        for at in 0..old.len().max(new.len()) {
+            match (old.get(at), new.get(at)) {
+                (Some(o), Some(n)) => matched.push((o.clone(), n.clone())),
+                (Some(o), None) => removed.push(o.clone()),
+                (None, Some(n)) => added.push(n.clone()),
+                (None, None) => {}
+            }
+        }
+    }
+    // Two blobs that are one cannot differ, so only pairs whose file changed are read.
+    let wanted: BTreeSet<String> = matched
+        .iter()
+        .filter(|(o, n)| o.blob != n.blob)
+        .flat_map(|(o, n)| [o.blob.clone(), n.blob.clone()])
+        .collect();
+    let wanted: Vec<String> = wanted.into_iter().collect();
+    let texts = if wanted.is_empty() {
+        HashMap::new()
+    } else {
+        blobs(&wanted).map_err(DiffError::Blobs)?
+    };
+    let text_of = |blob: &str| {
+        texts
+            .get(blob)
+            .map(String::as_str)
+            .ok_or_else(|| DiffError::Blobs(format!("no text was read for blob {blob}")))
+    };
+    let all_areas = areas::list_areas(db)?;
+    let mut changed: Vec<Changed> = Vec::new();
+    for (old, new) in matched {
+        let mut why = Vec::new();
+        if old.blob != new.blob {
+            let old_lines = lines_of(
+                text_of(&old.blob)?,
+                old.symbol.start_line,
+                old.symbol.end_line,
+            );
+            let new_lines = lines_of(
+                text_of(&new.blob)?,
+                new.symbol.start_line,
+                new.symbol.end_line,
+            );
+            if old_lines != new_lines {
+                why.push("text");
+            }
+        }
+        if old.symbol.signature != new.symbol.signature {
+            why.push("signature");
+        }
+        if why.is_empty() {
+            continue;
+        }
+        let was = edges_out_of(db, old.id)?;
+        let is = edges_out_of(db, new.id)?;
+        changed.push(Changed {
+            callers: Cut::of(callers_of(db, old.id)?, ROWS_MAX),
+            may_callers: Cut::of(may_callers_of(db, base, old.id)?, ROWS_MAX),
+            tests: Cut::of(tests_of(db, &all_areas, candidate, new.id)?, ROWS_MAX),
+            gained: Cut::of(is.difference(&was).cloned().collect(), ROWS_MAX),
+            lost: Cut::of(was.difference(&is).cloned().collect(), ROWS_MAX),
+            base: old.symbol,
+            candidate: new.symbol,
+            why,
+        });
+    }
+    let removed = removed
+        .into_iter()
+        .map(|row| {
+            Ok(Removed {
+                callers: Cut::of(callers_of(db, row.id)?, ROWS_MAX),
+                may_callers: Cut::of(may_callers_of(db, base, row.id)?, ROWS_MAX),
+                tests: Cut::of(tests_of(db, &all_areas, base, row.id)?, ROWS_MAX),
+                symbol: row.symbol,
+            })
+        })
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(GraphDiff {
+        added: Cut::of(
+            added.into_iter().map(|row| row.symbol).collect(),
+            SYMBOLS_MAX,
+        ),
+        removed: Cut::of(removed, SYMBOLS_MAX),
+        changed: Cut::of(changed, SYMBOLS_MAX),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DiffError, GraphDiff, diff, lines_of};
+    use rusqlite::{Connection, params};
+    use std::collections::HashMap;
+
+    const TABLES: &str = "
+CREATE TABLE files (layer TEXT, path TEXT, blob TEXT, lane TEXT, summary TEXT DEFAULT '');
+CREATE TABLE symbols (id INTEGER PRIMARY KEY, layer TEXT, path TEXT, kind TEXT, qualified_name TEXT, name TEXT,
+  signature TEXT DEFAULT '', start_line INTEGER, end_line INTEGER, parent_id INTEGER, unnamed INTEGER DEFAULT 0, named_id INTEGER);
+CREATE TABLE edges (layer TEXT, src_id INTEGER, dst_id INTEGER, dst_name TEXT, kind TEXT, line INTEGER);
+CREATE TABLE may_edges (layer TEXT, src_id INTEGER, dst_id INTEGER, kind TEXT, line INTEGER, candidates INTEGER, rule TEXT);
+CREATE TABLE areas (id TEXT, name TEXT, parent_id TEXT, include TEXT, exclude TEXT, builtin INTEGER);
+CREATE TABLE area_placements (area_id TEXT, path TEXT, qualified_name TEXT);
+CREATE TABLE layers (layer TEXT PRIMARY KEY);
+INSERT INTO layers (layer) VALUES ('old'), ('new');
+";
+
+    /// A graph of two layers, `old` and `new`, and the text of each blob.
+    struct Fixture {
+        db: Connection,
+        blobs: HashMap<String, String>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(TABLES).unwrap();
+            Fixture {
+                db,
+                blobs: HashMap::new(),
+            }
+        }
+
+        fn file(&mut self, layer: &str, path: &str, text: &str, lane: &str) {
+            let blob = format!("{:x}", self.blobs.len() + 1);
+            self.blobs.insert(blob.clone(), text.to_string());
+            self.db
+                .execute(
+                    "INSERT INTO files (layer, path, blob, lane) VALUES (?1, ?2, ?3, ?4)",
+                    params![layer, path, blob, lane],
+                )
+                .unwrap();
+            self.symbol(layer, path, "file", path, (1, 1), "");
+        }
+
+        fn symbol(
+            &self,
+            layer: &str,
+            path: &str,
+            kind: &str,
+            name: &str,
+            lines: (i64, i64),
+            signature: &str,
+        ) -> i64 {
+            self.db
+                .execute(
+                    "INSERT INTO symbols (layer, path, kind, qualified_name, name, signature, start_line, end_line)
+                     VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7)",
+                    params![layer, path, kind, name, signature, lines.0, lines.1],
+                )
+                .unwrap();
+            self.db.last_insert_rowid()
+        }
+
+        fn edge(&self, layer: &str, from: i64, to: i64, kind: &str, line: i64) {
+            self.db
+                .execute(
+                    "INSERT INTO edges (layer, src_id, dst_id, dst_name, kind, line) VALUES (?1, ?2, ?3, '', ?4, ?5)",
+                    params![layer, from, to, kind, line],
+                )
+                .unwrap();
+        }
+
+        fn may_edge(&self, layer: &str, from: i64, to: i64, line: i64, candidates: i64) {
+            self.db
+                .execute(
+                    "INSERT INTO may_edges (layer, src_id, dst_id, kind, line, candidates, rule) VALUES (?1, ?2, ?3, 'calls', ?4, ?5, 'override')",
+                    params![layer, from, to, line, candidates],
+                )
+                .unwrap();
+        }
+
+        fn diff(&self) -> GraphDiff {
+            let blobs = self.blobs.clone();
+            diff(&self.db, "old", "new", &mut |wanted: &[String]| {
+                Ok(wanted
+                    .iter()
+                    .filter_map(|b| blobs.get(b).map(|t| (b.clone(), t.clone())))
+                    .collect())
+            })
+            .unwrap()
+        }
+    }
+
+    fn names<'a>(items: impl Iterator<Item = &'a String>) -> Vec<&'a str> {
+        items.map(String::as_str).collect()
+    }
+
+    const OLD: &str =
+        "def gone():\n    return 1\n\ndef edited():\n    return 2\n\ndef moved():\n    return 3\n";
+    const NEW: &str = "# a comment\n\n\ndef edited():\n    return 20\n\ndef moved():\n    return 3\n\ndef fresh():\n    return 4\n";
+
+    /// The four cases of #24: one added, one removed, one edited, one that only moved down.
+    fn four_cases() -> (Fixture, i64, i64) {
+        let mut f = Fixture::new();
+        f.file("old", "shop.py", OLD, "product");
+        let gone = f.symbol("old", "shop.py", "function", "gone", (1, 2), "def gone()");
+        let edited = f.symbol(
+            "old",
+            "shop.py",
+            "function",
+            "edited",
+            (4, 5),
+            "def edited()",
+        );
+        f.symbol("old", "shop.py", "function", "moved", (7, 8), "def moved()");
+        f.file("new", "shop.py", NEW, "product");
+        f.symbol(
+            "new",
+            "shop.py",
+            "function",
+            "edited",
+            (4, 5),
+            "def edited()",
+        );
+        f.symbol("new", "shop.py", "function", "moved", (7, 8), "def moved()");
+        f.symbol(
+            "new",
+            "shop.py",
+            "function",
+            "fresh",
+            (10, 11),
+            "def fresh()",
+        );
+        (f, gone, edited)
+    }
+
+    #[test]
+    fn a_symbol_is_added_removed_or_changed_by_its_text_never_by_its_place() {
+        let (mut f, _, _) = four_cases();
+        // `shifted` moves down three lines with the same text.
+        f.file(
+            "old",
+            "other.py",
+            "x\ndef shifted():\n    pass\n",
+            "product",
+        );
+        f.symbol(
+            "old",
+            "other.py",
+            "function",
+            "shifted",
+            (2, 3),
+            "def shifted()",
+        );
+        f.file(
+            "new",
+            "other.py",
+            "x\n\n\n\ndef shifted():\n    pass\n",
+            "product",
+        );
+        f.symbol(
+            "new",
+            "other.py",
+            "function",
+            "shifted",
+            (5, 6),
+            "def shifted()",
+        );
+        let answer = f.diff();
+        let added: Vec<&str> = answer
+            .added
+            .items
+            .iter()
+            .map(|s| s.qualified_name.as_str())
+            .collect();
+        let removed: Vec<&str> = answer
+            .removed
+            .items
+            .iter()
+            .map(|r| r.symbol.qualified_name.as_str())
+            .collect();
+        let changed: Vec<&str> = answer
+            .changed
+            .items
+            .iter()
+            .map(|c| c.base.qualified_name.as_str())
+            .collect();
+        assert_eq!(added, ["fresh"]);
+        assert_eq!(removed, ["gone"]);
+        assert_eq!(changed, ["edited"]);
+        assert_eq!(answer.changed.items[0].why, ["text"]);
+        assert_eq!(answer.changed.items[0].candidate.start_line, Some(4));
+    }
+
+    #[test]
+    fn a_new_signature_is_a_change_even_with_the_same_text() {
+        let mut f = Fixture::new();
+        f.file("old", "a.py", "def f(): pass\n", "product");
+        f.symbol("old", "a.py", "function", "f", (1, 1), "def f()");
+        f.file("new", "a.py", "def f(): pass\n", "product");
+        f.symbol("new", "a.py", "function", "f", (1, 1), "def f(x)");
+        let answer = f.diff();
+        assert_eq!(answer.changed.items[0].why, ["signature"]);
+    }
+
+    #[test]
+    fn a_changed_or_removed_symbol_lists_its_base_callers_may_callers_apart_and_its_tests() {
+        let (mut f, gone, edited) = four_cases();
+        f.file("old", "app.py", "", "product");
+        let main = f.symbol("old", "app.py", "function", "main", (1, 3), "");
+        f.edge("old", main, gone, "calls", 2);
+        f.edge("old", main, edited, "calls", 3);
+        f.may_edge("old", main, edited, 4, 3);
+        f.file("old", "tests/test_shop.py", "", "test");
+        let old_test = f.symbol(
+            "old",
+            "tests/test_shop.py",
+            "function",
+            "test_gone",
+            (1, 2),
+            "",
+        );
+        f.edge("old", old_test, gone, "calls", 2);
+        f.file("new", "tests/test_shop.py", "", "test");
+        let new_test = f.symbol(
+            "new",
+            "tests/test_shop.py",
+            "function",
+            "test_edited",
+            (1, 2),
+            "",
+        );
+        let new_edited: i64 =
+            f.db.query_row(
+                "SELECT id FROM symbols WHERE layer = 'new' AND name = 'edited'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        f.edge("new", new_test, new_edited, "covers", 2);
+        let answer = f.diff();
+        let removed = answer
+            .removed
+            .items
+            .iter()
+            .find(|r| r.symbol.qualified_name == "gone")
+            .unwrap();
+        assert_eq!(removed.callers.items.len(), 2);
+        assert_eq!(removed.callers.items[1].qualified_name, "test_gone");
+        assert_eq!(removed.callers.items[0].qualified_name, "main");
+        assert_eq!(removed.callers.items[0].line, Some(2));
+        assert_eq!(names(removed.tests.items.iter()), ["tests/test_shop.py"]);
+        let changed = &answer.changed.items[0];
+        assert_eq!(changed.callers.total, 1);
+        assert_eq!(changed.callers.items[0].edge, "calls");
+        assert_eq!(changed.may_callers.total, 1);
+        assert_eq!(changed.may_callers.items[0].label, "may, 1 of 3");
+        assert_eq!(changed.may_callers.items[0].rule, "override");
+        assert_eq!(names(changed.tests.items.iter()), ["tests/test_shop.py"]);
+    }
+
+    #[test]
+    fn a_changed_symbol_lists_the_references_it_gained_and_lost() {
+        let mut f = Fixture::new();
+        f.file(
+            "old",
+            "a.py",
+            "def run():\n    old()\ndef old(): pass\n",
+            "product",
+        );
+        let run = f.symbol("old", "a.py", "function", "run", (1, 2), "");
+        let old = f.symbol("old", "a.py", "function", "old", (3, 3), "");
+        f.edge("old", run, old, "calls", 2);
+        f.file(
+            "new",
+            "a.py",
+            "def run():\n    fresh()\ndef old(): pass\ndef fresh(): pass\n",
+            "product",
+        );
+        let new_run = f.symbol("new", "a.py", "function", "run", (1, 2), "");
+        f.symbol("new", "a.py", "function", "old", (3, 3), "");
+        let fresh = f.symbol("new", "a.py", "function", "fresh", (4, 4), "");
+        f.edge("new", new_run, fresh, "calls", 2);
+        let answer = f.diff();
+        let changed = &answer.changed.items[0];
+        assert_eq!(changed.base.qualified_name, "run");
+        assert_eq!(changed.gained.items.len(), 1);
+        assert_eq!(changed.gained.items[0].qualified_name, "fresh");
+        assert_eq!(changed.gained.items[0].edge, "calls");
+        assert_eq!(changed.lost.items.len(), 1);
+        assert_eq!(changed.lost.items[0].qualified_name, "old");
+    }
+
+    #[test]
+    fn a_deleted_file_removes_each_of_its_symbols_with_its_callers() {
+        let mut f = Fixture::new();
+        f.file(
+            "old",
+            "gone.py",
+            "def a(): pass\ndef b(): pass\n",
+            "product",
+        );
+        let a = f.symbol("old", "gone.py", "function", "a", (1, 1), "");
+        let b = f.symbol("old", "gone.py", "function", "b", (2, 2), "");
+        f.file("old", "app.py", "", "product");
+        let main = f.symbol("old", "app.py", "function", "main", (1, 3), "");
+        f.edge("old", main, a, "calls", 1);
+        f.edge("old", main, b, "calls", 2);
+        f.file("new", "app.py", "", "product");
+        f.symbol("new", "app.py", "function", "main", (1, 3), "");
+        let answer = f.diff();
+        let removed: Vec<(&str, usize)> = answer
+            .removed
+            .items
+            .iter()
+            .map(|r| (r.symbol.qualified_name.as_str(), r.callers.total))
+            .collect();
+        assert_eq!(removed, [("a", 1), ("b", 1)]);
+        assert_eq!(answer.added.total, 0);
+        assert_eq!(answer.changed.total, 0);
+    }
+
+    #[test]
+    fn a_cut_list_keeps_its_full_count() {
+        let mut f = Fixture::new();
+        f.file("new", "many.py", "", "product");
+        for at in 0..(super::SYMBOLS_MAX + 5) {
+            f.symbol(
+                "new",
+                "many.py",
+                "function",
+                &format!("f{at:03}"),
+                (at as i64 + 1, at as i64 + 1),
+                "",
+            );
+        }
+        let answer = f.diff();
+        assert_eq!(answer.added.total, super::SYMBOLS_MAX + 5);
+        assert_eq!(answer.added.items.len(), super::SYMBOLS_MAX);
+    }
+
+    #[test]
+    fn a_blob_the_reader_leaves_out_fails_the_diff() {
+        let (f, _, _) = four_cases();
+        let failed = diff(&f.db, "old", "new", &mut |_: &[String]| Ok(HashMap::new()));
+        assert!(
+            matches!(failed, Err(DiffError::Blobs(message)) if message.starts_with("no text was read for blob"))
+        );
+    }
+
+    #[test]
+    fn a_layer_with_no_row_fails_the_diff_naming_it_never_answers() {
+        let (f, _, _) = four_cases();
+        f.db.execute("DELETE FROM layers WHERE layer = 'new'", [])
+            .unwrap();
+        let blobs = f.blobs.clone();
+        let failed = diff(&f.db, "old", "new", &mut |wanted: &[String]| {
+            Ok(wanted
+                .iter()
+                .filter_map(|b| blobs.get(b).map(|t| (b.clone(), t.clone())))
+                .collect())
+        });
+        let Err(DiffError::MissingLayer(message)) = failed else {
+            panic!("expected a missing layer error, got {failed:?}");
+        };
+        assert_eq!(
+            message,
+            "the graph has no layer new: another code-graph diff run may have replaced it; run the diff again"
+        );
+        // A side whose layer was never built, symbols and all, is refused the same way.
+        let missing = diff(
+            &f.db,
+            "never",
+            "old",
+            &mut |_: &[String]| Ok(HashMap::new()),
+        );
+        assert!(
+            matches!(missing, Err(DiffError::MissingLayer(message)) if message.starts_with("the graph has no layer never:"))
+        );
+    }
+
+    #[test]
+    fn lines_are_counted_from_one_and_a_symbol_with_none_has_no_text() {
+        assert_eq!(lines_of("a\nb\nc\n", Some(2), Some(3)), ["b", "c"]);
+        assert!(lines_of("a\n", None, None).is_empty());
+    }
+}
