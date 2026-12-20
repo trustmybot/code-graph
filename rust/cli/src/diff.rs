@@ -1,10 +1,11 @@
-//! `code-graph diff <base> <candidate>`: builds each commit into a layer of the repo's graph and
-//! answers what the candidate added, removed and changed against the base (code_graph_read's
-//! `graph_diff`). The base layer is reused when it holds the commit asked for, and is otherwise
+//! `code-graph diff`: takes git diff's forms (`diff_form`), builds each side's commit into a layer
+//! of the repo's graph and answers what the candidate added, removed and changed against the base
+//! (code_graph_read's `graph_diff`). The index and the working folder are each made a commit
+//! object first, as `git stash create` makes one, so every later step reads a commit. The base layer is reused when it holds the commit asked for, and is otherwise
 //! left as it was; a diff layer already holding its commit is reused too. A run drops only the
 //! diff layers of earlier runs that are neither among the newest few nor built within the hour, so
 //! it never drops a layer another recent run may be reading.
-use crate::args::{self, text};
+use crate::args::{self, flag, text};
 use crate::build_setup::{ignore_graph_folder, strategy_of, typescript_script};
 use crate::commands::{Fail, Out};
 use crate::repo::{self, BASE_LAYER, PROGRAM};
@@ -12,26 +13,133 @@ use crate::usage;
 use code_graph_build::database::{
     DIFF_LAYER_PREFIX, diff_layer, drop_diff_layers, layer_row, open_graph_db, refresh_built_at,
 };
-use code_graph_build::git_source::{read_blobs, resolve_commit};
+use code_graph_build::git_source::{
+    changed_paths, has_no_commit, index_commit, merge_base, read_blobs, resolve_commit,
+    working_folder_commit,
+};
 use code_graph_build::layer::{BuildOptions, build_layer, layer_is_current};
 use code_graph_read::diff::{Caller, Changed, Cut, DiffSymbol, EdgeTarget, MayCaller, Removed};
 use code_graph_read::{Graph, GraphDiff, graph_diff, js_json};
 use code_graph_tools::{CopyPlaces, machine_places};
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
-/// One side of the diff: the ref asked for, its commit and the layer that holds it.
+/// What one side of a diff is, as git diff's arguments name it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Revision {
+    /// The commit a ref names.
+    Commit(String),
+    /// The merge base of two refs, the base of `A...B`.
+    MergeBase(String, String),
+    /// What the index stages.
+    Index,
+    /// The working folder's tracked files.
+    WorkingFolder,
+}
+
+/// The two sides a diff compares and the paths it lists symbols in; no paths lists them all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffForm {
+    pub base: Revision,
+    pub candidate: Revision,
+    pub paths: Vec<String>,
+}
+
+/// The forms `diff` takes, as a refusal names them.
+pub const DIFF_FORMS: &str = "<commit> <commit>, <commit>..<commit>, <commit>...<commit>, <commit> (against the working folder), none (the index against the working folder) or --cached [<commit>] (against the index), each then [-- <path>...]";
+
+fn refused(why: String) -> String {
+    format!("diff takes git diff's forms: {DIFF_FORMS}; {why}")
+}
+
+/// `A..B` or `A...B` split at its `separator`, an empty side read as HEAD, as git reads it; a
+/// range of more than two sides is refused. `None` when `revision` holds no `separator`.
+fn range(revision: &str, separator: &str) -> Option<Result<(String, String), String>> {
+    let (a, b) = revision.split_once(separator)?;
+    if a.contains("..") || b.contains("..") {
+        return Some(Err(refused(format!("{revision} has more than two sides"))));
+    }
+    let side = |s: &str| if s.is_empty() { "HEAD" } else { s }.to_string();
+    Some(Ok((side(a), side(b))))
+}
+
+/// The two sides `git diff` compares given these arguments: `revisions`, the positionals before
+/// `--`; `cached`, whether `--cached` or `--staged` was given; and `paths`, those after `--`.
+/// - `A B`, `A..B`: commit A against commit B; `A...B`: the merge base of A and B against B.
+/// - `A`: commit A against the working folder; none: the index against the working folder.
+/// - `--cached [A]`: commit A, default HEAD, against the index.
+pub fn diff_form(revisions: &[String], cached: bool, paths: &[String]) -> Result<DiffForm, String> {
+    let commit = |revision: &String| -> Result<Revision, String> {
+        if revision.is_empty() {
+            return Err(refused("an empty commit names none".into()));
+        }
+        if revision.contains("..") {
+            return Err(refused(format!(
+                "{revision} is a range, and this form takes a commit"
+            )));
+        }
+        Ok(Revision::Commit(revision.clone()))
+    };
+    let (base, candidate) = if cached {
+        match revisions {
+            [] => (Revision::Commit("HEAD".into()), Revision::Index),
+            [one] => (commit(one)?, Revision::Index),
+            _ => {
+                return Err(refused(format!(
+                    "--cached takes at most one commit, got {}",
+                    revisions.join(" ")
+                )));
+            }
+        }
+    } else {
+        match revisions {
+            [] => (Revision::Index, Revision::WorkingFolder),
+            [one] => {
+                if let Some(sides) = range(one, "...") {
+                    let (a, b) = sides?;
+                    (Revision::MergeBase(a, b.clone()), Revision::Commit(b))
+                } else if let Some(sides) = range(one, "..") {
+                    let (a, b) = sides?;
+                    (Revision::Commit(a), Revision::Commit(b))
+                } else {
+                    (commit(one)?, Revision::WorkingFolder)
+                }
+            }
+            [a, b] => (commit(a)?, commit(b)?),
+            _ => {
+                return Err(refused(format!(
+                    "got {} commits: {}",
+                    revisions.len(),
+                    revisions.join(" ")
+                )));
+            }
+        }
+    };
+    Ok(DiffForm {
+        base,
+        candidate,
+        paths: paths.to_vec(),
+    })
+}
+
+/// One side of the diff: how it was named, what it is, its commit and the layer that holds it.
 struct Side {
     reference: String,
+    source: &'static str,
     commit: String,
     layer: String,
 }
 
 impl Side {
     fn json(&self) -> Value {
-        json!({ "ref": self.reference, "commit": self.commit, "layer": self.layer })
+        json!({
+            "ref": self.reference,
+            "source": self.source,
+            "commit": self.commit,
+            "layer": self.layer,
+        })
     }
 
     fn text(&self) -> String {
@@ -41,6 +149,32 @@ impl Side {
             &self.commit[..self.commit.len().min(12)]
         )
     }
+}
+
+/// How `revision` is named in the answer, what it is, and its commit: a commit object made for it
+/// when it is the index or the working folder, as `git_source` makes one.
+fn resolve(repo: &str, revision: &Revision) -> Result<(String, &'static str, String), Fail> {
+    let commit_of = |reference: &str| {
+        resolve_commit(repo, reference)
+            .ok_or_else(|| Fail::Failure(format!("{reference} names no commit in {repo}")))
+    };
+    Ok(match revision {
+        Revision::Commit(reference) => (reference.clone(), "commit", commit_of(reference)?),
+        Revision::MergeBase(a, b) => {
+            let (a_commit, b_commit) = (commit_of(a)?, commit_of(b)?);
+            let base = merge_base(repo, &a_commit, &b_commit)
+                .ok_or_else(|| Fail::Failure(format!("{a} and {b} have no merge base")))?;
+            (format!("the merge base of {a} and {b}"), "commit", base)
+        }
+        Revision::Index => {
+            let commit = index_commit(repo).map_err(Fail::Failure)?;
+            ("index".into(), "index", commit)
+        }
+        Revision::WorkingFolder => {
+            let commit = working_folder_commit(repo).map_err(Fail::Failure)?;
+            ("working folder".into(), "working-folder", commit)
+        }
+    })
 }
 
 /// The tools of a type-based build of `repo` and where they are found: those of `layer_for`, the
@@ -120,40 +254,107 @@ fn build_sides(
     Ok(())
 }
 
-/// The answer of the graph in `file` for the layers `base` and `candidate`, reading changed blobs
-/// from `repo`; a layer another run dropped since the build fails, naming it.
-fn read_diff(file: &str, repo: &str, base: &str, candidate: &str) -> Result<GraphDiff, Fail> {
+/// The answer of the graph in `file` for the layers `base` and `candidate`, listing only the
+/// symbols of `paths` when given and reading changed blobs from `repo`; a layer another run
+/// dropped since the build fails, naming it.
+fn read_diff(
+    file: &str,
+    repo: &str,
+    base: &str,
+    candidate: &str,
+    paths: Option<&BTreeSet<String>>,
+) -> Result<GraphDiff, Fail> {
     let graph = Graph::open(file).map_err(Fail::from)?;
-    Ok(graph_diff(&graph, base, candidate, &mut |blobs| {
+    Ok(graph_diff(&graph, base, candidate, paths, &mut |blobs| {
         let blobs: Vec<&str> = blobs.iter().map(String::as_str).collect();
         read_blobs(repo, &blobs)
     })?)
 }
 
+/// The options `diff` takes, by the names a command line writes them, and whether each takes a value.
+const OPTIONS: [(&str, bool); 7] = [
+    ("--strategy", true),
+    ("--repo", true),
+    ("--json", false),
+    ("--help", false),
+    ("-h", false),
+    ("--cached", false),
+    ("--staged", false),
+];
+
+/// Refuses an option `diff` does not take, such as git diff's own `--no-index` or `--stat`,
+/// naming the forms it takes.
+fn refuse_other_options(args: &[String]) -> Result<(), Fail> {
+    let mut at = 0;
+    while at < args.len() {
+        let arg = &args[at];
+        at += 1;
+        if !arg.starts_with('-') || arg == "-" {
+            continue;
+        }
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, _)) => (name, true),
+            None => (arg.as_str(), false),
+        };
+        match OPTIONS.iter().find(|(option, _)| *option == name) {
+            Some((_, takes_value)) => {
+                if *takes_value && !inline {
+                    at += 1;
+                }
+            }
+            None => {
+                return Err(Fail::Usage(refused(format!("{name} is not one of them"))));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `diffCommand(args)`.
 pub fn diff(args: &[String], cwd: &Path) -> Result<Out, Fail> {
-    let values = args::parse(args, &[text("strategy")]).map_err(Fail::Usage)?;
+    let (options, paths) = match args.iter().position(|arg| arg == "--") {
+        Some(at) => (&args[..at], &args[at + 1..]),
+        None => (args, &[][..]),
+    };
+    refuse_other_options(options)?;
+    let values = args::parse(options, &[text("strategy"), flag("cached"), flag("staged")])
+        .map_err(Fail::Usage)?;
     if values.flag("help") {
         return Ok(vec![usage::DIFF_USAGE.to_string()]);
     }
-    let [base_ref, candidate_ref] = values.positionals.as_slice() else {
-        return Err(Fail::Usage(format!(
-            "diff takes a base and a candidate commit, got {}",
-            if values.positionals.is_empty() {
-                "none".to_string()
-            } else {
-                values.positionals.join(" ")
-            }
-        )));
-    };
+    let form = diff_form(
+        &values.positionals,
+        values.flag("cached") || values.flag("staged"),
+        paths,
+    )
+    .map_err(Fail::Usage)?;
     let strategy = strategy_of(values.text("strategy"))?;
     let repo = repo::repo_top(cwd, values.text("repo")).map_err(Fail::Failure)?;
-    let commit_of = |reference: &str| {
-        resolve_commit(&repo, reference)
-            .ok_or_else(|| Fail::Failure(format!("{reference} names no commit in {repo}")))
+    let reads_index = [&form.base, &form.candidate]
+        .iter()
+        .any(|side| matches!(side, Revision::Index | Revision::WorkingFolder));
+    if reads_index && has_no_commit(&repo) {
+        return Err(Fail::Failure(format!(
+            "{repo} has no commit yet; the index and the working folder are compared against HEAD, so commit first"
+        )));
+    }
+    let (base_ref, base_source, base_commit) = resolve(&repo, &form.base)?;
+    let (candidate_ref, candidate_source, candidate_commit) = resolve(&repo, &form.candidate)?;
+    // git reads a pathspec relative to the folder it runs in: the current one when it is in the repo.
+    let listed = if form.paths.is_empty() {
+        None
+    } else {
+        let in_repo = repo::repo_top(cwd, None).is_ok_and(|top| top == repo);
+        let dir = if in_repo {
+            cwd.to_string_lossy().into_owned()
+        } else {
+            repo.clone()
+        };
+        Some(
+            changed_paths(&dir, &base_commit, &candidate_commit, &form.paths)
+                .map_err(Fail::Failure)?,
+        )
     };
-    let base_commit = commit_of(base_ref)?;
-    let candidate_commit = commit_of(candidate_ref)?;
     let file = repo::graph_file(&repo);
     let mut db = open_graph_db(Path::new(&file), PROGRAM).map_err(Fail::Failure)?;
     ignore_graph_folder(&file).map_err(Fail::Failure)?;
@@ -164,18 +365,20 @@ pub fn diff(args: &[String], cwd: &Path) -> Result<Out, Fail> {
         places: &places,
     };
     let base = Side {
-        reference: base_ref.clone(),
+        reference: base_ref,
+        source: base_source,
         layer: layer_for(&db, &base_commit, &strategy, &tools)?,
         commit: base_commit,
     };
     let candidate = Side {
-        reference: candidate_ref.clone(),
+        reference: candidate_ref,
+        source: candidate_source,
         layer: layer_for(&db, &candidate_commit, &strategy, &tools)?,
         commit: candidate_commit,
     };
     build_sides(&mut db, &tools, &base, &candidate, &strategy)?;
     drop(db);
-    let answer = read_diff(&file, &repo, &base.layer, &candidate.layer)?;
+    let answer = read_diff(&file, &repo, &base.layer, &candidate.layer, listed.as_ref())?;
     if values.flag("json") {
         let mut object = Map::new();
         object.insert("repo".into(), Value::String(repo.clone()));
@@ -311,7 +514,7 @@ fn changed_lines(out: &mut Vec<String>, changed: &Changed) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Side, Tools, build_sides, layer_for, read_diff};
+    use super::{DiffForm, Revision, Side, Tools, build_sides, diff_form, layer_for, read_diff};
     use crate::build_setup::NAME_BASED;
     use crate::commands::Fail;
     use crate::repo::{self, PROGRAM};
@@ -401,6 +604,7 @@ mod tests {
             let commit = resolve_commit(&self.repo, reference).unwrap();
             Side {
                 reference: reference.to_string(),
+                source: "commit",
                 layer: layer_for(&self.db, &commit, NAME_BASED, &self.tools())
                     .ok()
                     .unwrap(),
@@ -430,6 +634,72 @@ mod tests {
         }
     }
 
+    fn form(revisions: &[&str], cached: bool) -> Result<DiffForm, String> {
+        let revisions: Vec<String> = revisions.iter().map(|r| r.to_string()).collect();
+        diff_form(&revisions, cached, &["src".to_string()])
+    }
+
+    fn sides(revisions: &[&str], cached: bool) -> (Revision, Revision) {
+        let form = form(revisions, cached).unwrap();
+        assert_eq!(form.paths, ["src"]);
+        (form.base, form.candidate)
+    }
+
+    fn commit(reference: &str) -> Revision {
+        Revision::Commit(reference.to_string())
+    }
+
+    #[test]
+    fn diff_form_reads_each_form_of_git_diff_as_git_does() {
+        use Revision::{Index, MergeBase, WorkingFolder};
+        assert_eq!(sides(&["A", "B"], false), (commit("A"), commit("B")));
+        assert_eq!(sides(&["A..B"], false), (commit("A"), commit("B")));
+        assert_eq!(sides(&["A.."], false), (commit("A"), commit("HEAD")));
+        assert_eq!(sides(&["..B"], false), (commit("HEAD"), commit("B")));
+        assert_eq!(
+            sides(&["A...B"], false),
+            (MergeBase("A".into(), "B".into()), commit("B"))
+        );
+        assert_eq!(
+            sides(&["A..."], false),
+            (MergeBase("A".into(), "HEAD".into()), commit("HEAD"))
+        );
+        assert_eq!(sides(&["A"], false), (commit("A"), WorkingFolder));
+        assert_eq!(sides(&[], false), (Index, WorkingFolder));
+        assert_eq!(sides(&[], true), (commit("HEAD"), Index));
+        assert_eq!(sides(&["A"], true), (commit("A"), Index));
+    }
+
+    #[test]
+    fn diff_form_refuses_more_than_two_sides_naming_the_forms() {
+        for (revisions, cached, why) in [
+            (&["A", "B", "C"][..], false, "got 3 commits: A B C"),
+            (&["A..B..C"][..], false, "A..B..C has more than two sides"),
+            (&["A...B..C"][..], false, "A...B..C has more than two sides"),
+            (
+                &["A..B", "C"][..],
+                false,
+                "A..B is a range, and this form takes a commit",
+            ),
+            (
+                &["A", "B"][..],
+                true,
+                "--cached takes at most one commit, got A B",
+            ),
+            (
+                &["A..B"][..],
+                true,
+                "A..B is a range, and this form takes a commit",
+            ),
+        ] {
+            let refusal = form(revisions, cached).unwrap_err();
+            assert_eq!(
+                refusal,
+                format!("diff takes git diff's forms: {}; {why}", super::DIFF_FORMS)
+            );
+        }
+    }
+
     #[test]
     fn a_layer_another_run_dropped_before_the_read_fails_naming_it() {
         let mut fixture = Fixture::new("race");
@@ -438,7 +708,13 @@ mod tests {
         // other diffs have been built since and an hour has passed.
         drop_layer(&fixture.db, &base.layer).unwrap();
         drop_layer(&fixture.db, &candidate.layer).unwrap();
-        let raced = read_diff(&fixture.file, &fixture.repo, &base.layer, &candidate.layer);
+        let raced = read_diff(
+            &fixture.file,
+            &fixture.repo,
+            &base.layer,
+            &candidate.layer,
+            None,
+        );
         let Err(Fail::Failure(message)) = raced else {
             panic!("expected the read to fail with exit status 1's failure");
         };

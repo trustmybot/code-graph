@@ -316,12 +316,15 @@ fn require_layer(db: &Connection, layer: &str) -> Result<(), DiffError> {
 
 /// The difference between `base` and `candidate`, two layers of the graph `db`. `blobs` hands the
 /// text of each blob asked for, in one call; a blob it leaves out fails the diff, and so does a
-/// layer the graph does not hold. Run it in one read transaction, as `graph_diff` does, so both
-/// layers are read from one state of the graph.
+/// layer the graph does not hold. With `paths`, only the symbols of those files are listed, as
+/// git's pathspec limits the files `git diff` lists; their callers and tests are read from the
+/// whole graph. Run it in one read transaction, as `graph_diff` does, so both layers are read from
+/// one state of the graph.
 pub fn diff(
     db: &Connection,
     base: &str,
     candidate: &str,
+    paths: Option<&BTreeSet<String>>,
     blobs: &mut BlobReader,
 ) -> Result<GraphDiff, DiffError> {
     require_layer(db, base)?;
@@ -331,7 +334,11 @@ pub fn diff(
     let mut added: Vec<Row> = Vec::new();
     let mut removed: Vec<Row> = Vec::new();
     let mut matched: Vec<(Row, Row)> = Vec::new();
-    let keys: BTreeSet<&Key> = before.keys().chain(after.keys()).collect();
+    let keys: BTreeSet<&Key> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|key| paths.is_none_or(|paths| paths.contains(&key.0)))
+        .collect();
     for key in keys {
         let old = before.get(key).map(Vec::as_slice).unwrap_or_default();
         let new = after.get(key).map(Vec::as_slice).unwrap_or_default();
@@ -425,7 +432,7 @@ pub fn diff(
 mod tests {
     use super::{DiffError, GraphDiff, diff, lines_of};
     use rusqlite::{Connection, params};
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
 
     const TABLES: &str = "
 CREATE TABLE files (layer TEXT, path TEXT, blob TEXT, lane TEXT, summary TEXT DEFAULT '');
@@ -505,13 +512,26 @@ INSERT INTO layers (layer) VALUES ('old'), ('new');
         }
 
         fn diff(&self) -> GraphDiff {
+            self.diff_in(None)
+        }
+
+        /// The diff listing only the symbols of `paths`, when given.
+        fn diff_in(&self, paths: Option<&[&str]>) -> GraphDiff {
             let blobs = self.blobs.clone();
-            diff(&self.db, "old", "new", &mut |wanted: &[String]| {
-                Ok(wanted
-                    .iter()
-                    .filter_map(|b| blobs.get(b).map(|t| (b.clone(), t.clone())))
-                    .collect())
-            })
+            let paths: Option<BTreeSet<String>> =
+                paths.map(|paths| paths.iter().map(|p| p.to_string()).collect());
+            diff(
+                &self.db,
+                "old",
+                "new",
+                paths.as_ref(),
+                &mut |wanted: &[String]| {
+                    Ok(wanted
+                        .iter()
+                        .filter_map(|b| blobs.get(b).map(|t| (b.clone(), t.clone())))
+                        .collect())
+                },
+            )
             .unwrap()
         }
     }
@@ -615,6 +635,40 @@ INSERT INTO layers (layer) VALUES ('old'), ('new');
         assert_eq!(changed, ["edited"]);
         assert_eq!(answer.changed.items[0].why, ["text"]);
         assert_eq!(answer.changed.items[0].candidate.start_line, Some(4));
+    }
+
+    #[test]
+    fn paths_list_only_their_symbols_while_callers_outside_them_still_show() {
+        let (mut f, gone, _) = four_cases();
+        f.file("old", "app.py", "def main(): gone()\n", "product");
+        let main = f.symbol("old", "app.py", "function", "main", (1, 1), "def main()");
+        f.edge("old", main, gone, "calls", 1);
+        f.file("new", "app.py", "def main(): pass\n", "product");
+        f.symbol("new", "app.py", "function", "main", (1, 1), "def main()");
+        let whole = f.diff_in(None);
+        assert_eq!(whole.changed.total, 2);
+        let shop = f.diff_in(Some(&["shop.py"]));
+        assert_eq!(shop.added.total, 1);
+        assert_eq!(shop.changed.total, 1);
+        assert_eq!(shop.changed.items[0].base.path, "shop.py");
+        assert_eq!(shop.removed.items[0].symbol.qualified_name, "gone");
+        let callers: Vec<&str> = shop.removed.items[0]
+            .callers
+            .items
+            .iter()
+            .map(|c| c.path.as_str())
+            .collect();
+        assert_eq!(callers, ["app.py"]);
+        let app = f.diff_in(Some(&["app.py"]));
+        assert_eq!(
+            (app.added.total, app.removed.total, app.changed.total),
+            (0, 0, 1)
+        );
+        let none = f.diff_in(Some(&[]));
+        assert_eq!(
+            (none.added.total, none.removed.total, none.changed.total),
+            (0, 0, 0)
+        );
     }
 
     #[test]
@@ -767,7 +821,9 @@ INSERT INTO layers (layer) VALUES ('old'), ('new');
     #[test]
     fn a_blob_the_reader_leaves_out_fails_the_diff() {
         let (f, _, _) = four_cases();
-        let failed = diff(&f.db, "old", "new", &mut |_: &[String]| Ok(HashMap::new()));
+        let failed = diff(&f.db, "old", "new", None, &mut |_: &[String]| {
+            Ok(HashMap::new())
+        });
         assert!(
             matches!(failed, Err(DiffError::Blobs(message)) if message.starts_with("no text was read for blob"))
         );
@@ -779,7 +835,7 @@ INSERT INTO layers (layer) VALUES ('old'), ('new');
         f.db.execute("DELETE FROM layers WHERE layer = 'new'", [])
             .unwrap();
         let blobs = f.blobs.clone();
-        let failed = diff(&f.db, "old", "new", &mut |wanted: &[String]| {
+        let failed = diff(&f.db, "old", "new", None, &mut |wanted: &[String]| {
             Ok(wanted
                 .iter()
                 .filter_map(|b| blobs.get(b).map(|t| (b.clone(), t.clone())))
@@ -793,12 +849,9 @@ INSERT INTO layers (layer) VALUES ('old'), ('new');
             "the graph has no layer new: another code-graph diff run may have replaced it; run the diff again"
         );
         // A side whose layer was never built, symbols and all, is refused the same way.
-        let missing = diff(
-            &f.db,
-            "never",
-            "old",
-            &mut |_: &[String]| Ok(HashMap::new()),
-        );
+        let missing = diff(&f.db, "never", "old", None, &mut |_: &[String]| {
+            Ok(HashMap::new())
+        });
         assert!(
             matches!(missing, Err(DiffError::MissingLayer(message)) if message.starts_with("the graph has no layer never:"))
         );

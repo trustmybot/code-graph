@@ -91,6 +91,8 @@ code-graph duplicates --by signature   # symbols that look like copies, by name 
 code-graph path runCli buildLayer      # call paths from one symbol to another, shortest first
 code-graph unresolved --by name        # the calls the graph could not resolve, by reason or name
 code-graph dead --category unused      # unused, test-only and file-local code, and unwritten tables
+code-graph diff main...HEAD -- src     # symbols added, removed and changed, with callers and tests; takes git diff's
+                                       # forms: <a> <b>, <a>..<b>, <a>...<b>, <a>, none, --cached [<a>], then -- <path>...
 
 # Setup
 code-graph index                       # build the graph from HEAD into .code-graph/; nothing when it is current

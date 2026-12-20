@@ -16,13 +16,23 @@ pub const DEAD_USAGE: &str = r#"Usage: code-graph dead [--category <list>] [--ki
   --json         print machine output
   --help         print this help"#;
 
-pub const DIFF_USAGE: &str = r#"Usage: code-graph diff <base> <candidate> [--strategy type-based|name-based]
-  List the symbols the candidate commit added, removed and changed against the base commit, each
+pub const DIFF_USAGE: &str = r#"Usage: code-graph diff [<commit> [<commit>] | <commit>..<commit> | <commit>...<commit> | --cached [<commit>]] [-- <path>...] [--strategy type-based|name-based]
+  Compare the two sides git diff compares with the same arguments, symbol by symbol:
+    diff <a> <b>, diff <a>..<b>   commit a against commit b
+    diff <a>...<b>                the merge base of a and b against commit b
+    diff <a>                      commit a against the working folder
+    diff                          the index against the working folder
+    diff --cached [<a>]           commit a, default HEAD, against the index (also --staged)
+    ... -- <path>...              list only the symbols in these paths; callers and tests outside them still show
+  List the symbols the candidate side added, removed and changed against the base side, each
   changed or removed one with its callers on the base (may edges apart, labelled) and its tests, and
   each changed one with the references it gained and lost. A symbol counts as changed when the text
   of its lines or its signature changed, not when it only moved; a renamed one is removed and added.
-  Builds each commit into a diff layer of the graph, or reads the base layer when it holds that
-  commit, and keeps only the latest run's diff layers. Lists that are cut give their full count.
+  The working folder is its tracked files, as git diff reads them: untracked files are left out.
+  The index and the working folder are each written as a commit object no ref names, as git stash
+  create writes one, leaving the index, HEAD, refs and files as they were. Builds each side into a
+  diff layer of the graph, or reads the base layer when it holds that commit, and keeps only the
+  latest run's diff layers. Lists that are cut give their full count.
   --strategy <name>  how calls are resolved: type-based (the default) or name-based
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output

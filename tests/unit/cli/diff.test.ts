@@ -1,13 +1,15 @@
-// `code-graph diff <base> <candidate>` (trustmybot/code-graph#24): on a small Python repo with two
-// commits, the symbols the candidate added, removed and changed, each changed or removed one with its
-// callers on the base and its tests, each changed one with the calls it gained and lost; and the
-// layers it leaves in graph.db. Each runs the Rust binary (tests/unit/rust-cli.ts).
+// `code-graph diff` (trustmybot/code-graph#24): on a small Python repo with two commits, the symbols
+// the candidate added, removed and changed, each changed or removed one with its callers on the base
+// and its tests, each changed one with the calls it gained and lost; the layers it leaves in
+// graph.db; and git diff's forms, each comparing the sides `git diff` compares with the same
+// arguments, the index and the working folder included. Each runs the Rust binary (tests/unit/rust-cli.ts).
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { runCli } from "../rust-cli.ts";
 import { openSqlite } from "../../lib/graph-file.ts";
+import { git } from "../../lib/git.ts";
 import { commitFiles, gitRepo } from "../../lib/project.ts";
 
 setDefaultTimeout(60_000);
@@ -87,10 +89,10 @@ afterEach(() => {
 
 type Run = { code: number; out: string; err: string };
 
-async function cg(args: string[]): Promise<Run> {
+async function cg(args: string[], cwd = repo): Promise<Run> {
   const out: string[] = [];
   const err: string[] = [];
-  const code = await runCli(args, { out: (t) => out.push(t), err: (t) => err.push(t), cwd: repo });
+  const code = await runCli(args, { out: (t) => out.push(t), err: (t) => err.push(t), cwd });
   return { code, out: out.join("\n"), err: err.join("\n") };
 }
 
@@ -101,10 +103,11 @@ type Edge = { edge: string; path: string; kind: string; qualifiedName: string };
 type Cut<T> = { total: number; items: T[] };
 type Removed = { symbol: Symbol; callers: Cut<Caller>; mayCallers: Cut<MayCaller>; tests: Cut<string> };
 type Changed = { base: Symbol; candidate: Symbol; why: string[]; callers: Cut<Caller>; mayCallers: Cut<MayCaller>; tests: Cut<string>; gained: Cut<Edge>; lost: Cut<Edge> };
+type Side = { ref: string; source: "commit" | "index" | "working-folder"; commit: string; layer: string };
 type Answer = {
   repo: string;
-  base: { ref: string; commit: string; layer: string };
-  candidate: { ref: string; commit: string; layer: string };
+  base: Side;
+  candidate: Side;
   strategy: string;
   added: Cut<Symbol>;
   removed: Cut<Removed>;
@@ -112,10 +115,49 @@ type Answer = {
 };
 
 async function diffJson(...args: string[]): Promise<Answer> {
-  const run = await cg(["diff", ...args, "--strategy", "name-based", "--json"]);
+  const run = await cg(["diff", "--strategy", "name-based", "--json", ...args]);
   expect(run.err).toBe("");
   expect(run.code).toBe(0);
   return JSON.parse(run.out) as Answer;
+}
+
+/** The files of every symbol the answer lists, sorted. */
+const listedFiles = (answer: Answer) =>
+  [...new Set([...answer.added.items.map((s) => s.path), ...answer.removed.items.map((r) => r.symbol.path), ...answer.changed.items.map((c) => c.base.path)])].sort();
+
+/** The files `git diff --name-only <args>` lists, sorted. */
+const gitDiffFiles = (...args: string[]) =>
+  git(repo, "diff", "--name-only", "--no-renames", ...args)
+    .split("\n")
+    .filter((f) => f !== "")
+    .sort();
+
+/** The tree a commit holds. */
+const treeOf = (commit: string) => git(repo, "rev-parse", `${commit}^{tree}`);
+
+/**
+ * Stages a new file, changes a tracked one only in the working folder and leaves an untracked one,
+ * so the index, the working folder and HEAD each hold another tree.
+ */
+function changeIndexAndWorkingFolder(): void {
+  writeFileSync(path.join(repo, "staged.py"), lines("def staged():", "    return 6"));
+  git(repo, "add", "staged.py");
+  writeFileSync(path.join(repo, "app.py"), BASE["app.py"] + lines("", "", "def later():", "    return 7"));
+  writeFileSync(path.join(repo, "untracked.py"), lines("def untracked():", "    return 8"));
+}
+
+/** What a diff must leave as it was: the status, the index file's bytes, the refs, HEAD and the files. */
+function repoState() {
+  const read = (file: string) => readFileSync(path.join(repo, file)).toString("base64");
+  const index = read(".git/index");
+  return {
+    index,
+    status: git(repo, "--no-optional-locks", "status", "--porcelain"),
+    refs: git(repo, "for-each-ref"),
+    head: git(repo, "rev-parse", "HEAD"),
+    symbolicHead: git(repo, "symbolic-ref", "HEAD"),
+    files: ["app.py", "staged.py", "untracked.py", "shop.py"].map(read),
+  };
 }
 
 const named = (symbols: { qualifiedName: string; path: string }[]) => symbols.map((s) => `${s.path}#${s.qualifiedName}`);
@@ -225,15 +267,192 @@ describe("code-graph diff", () => {
     }
   });
 
-  test("a ref that names no commit fails with a message naming it; a missing commit is a usage error", async () => {
+  test("a ref that names no commit fails with a message naming it; more than two sides is a usage error", async () => {
     const missing = await cg(["diff", "HEAD", "no-such-ref"]);
     expect(missing.code).toBe(1);
     expect(missing.err).toBe(`code-graph diff: no-such-ref names no commit in ${repo}`);
-    const one = await cg(["diff", "HEAD"]);
-    expect(one.code).toBe(2);
-    expect(one.err).toStartWith("code-graph diff: diff takes a base and a candidate commit, got HEAD\nUsage: code-graph diff");
+    const forms =
+      "diff takes git diff's forms: <commit> <commit>, <commit>..<commit>, <commit>...<commit>, <commit> (against the working folder), none (the index against the working folder) or --cached [<commit>] (against the index), each then [-- <path>...]";
+    const three = await cg(["diff", "HEAD~1", "HEAD", "main"]);
+    expect(three.code).toBe(2);
+    expect(three.err).toStartWith(`code-graph diff: ${forms}; got 3 commits: HEAD~1 HEAD main\nUsage: code-graph diff`);
+    const range = await cg(["diff", "HEAD~1..HEAD..main"]);
+    expect(range.code).toBe(2);
+    expect(range.err).toStartWith(`code-graph diff: ${forms}; HEAD~1..HEAD..main has more than two sides\n`);
+    const cached = await cg(["diff", "--cached", "HEAD~1", "HEAD"]);
+    expect(cached.code).toBe(2);
+    expect(cached.err).toStartWith(`code-graph diff: ${forms}; --cached takes at most one commit, got HEAD~1 HEAD\n`);
+    for (const option of ["--no-index", "--stat", "-M"]) {
+      const other = await cg(["diff", option, "HEAD~1", "HEAD"]);
+      expect(other.code).toBe(2);
+      expect(other.err).toStartWith(`code-graph diff: ${forms}; ${option} is not one of them\n`);
+    }
     const help = await cg(["diff", "--help"]);
     expect(help.code).toBe(0);
-    expect(help.out).toStartWith("Usage: code-graph diff <base> <candidate>");
+    expect(help.out).toStartWith("Usage: code-graph diff [<commit> [<commit>] | <commit>..<commit> | <commit>...<commit> | --cached [<commit>]] [-- <path>...]");
+    for (const form of ["diff <a> <b>, diff <a>..<b>", "diff <a>...<b>", "diff <a>  ", "diff  ", "diff --cached [<a>]", "-- <path>..."]) {
+      expect(help.out).toContain(form);
+    }
+  });
+
+  test("README's Usage section lists diff's forms", () => {
+    const readme = readFileSync(path.join(import.meta.dir, "..", "..", "..", "README.md"), "utf8");
+    const usage = readme.slice(readme.indexOf("## Usage"));
+    expect(usage).toContain("code-graph diff main...HEAD -- src");
+    expect(usage).toContain("<a> <b>, <a>..<b>, <a>...<b>, <a>, none, --cached [<a>], then -- <path>...");
+  });
+});
+
+describe("code-graph diff takes git diff's forms", () => {
+  test("diff A B and diff A..B compare commit A against commit B", async () => {
+    const two = await diffJson("HEAD~1", "HEAD");
+    const range = await diffJson("HEAD~1..HEAD");
+    expect(two.base).toMatchObject({ ref: "HEAD~1", source: "commit", commit: base });
+    expect(two.candidate).toMatchObject({ ref: "HEAD", source: "commit", commit: candidate });
+    expect(range.base).toEqual(two.base);
+    expect(range.candidate).toEqual(two.candidate);
+    expect({ ...range, base: null, candidate: null }).toEqual({ ...two, base: null, candidate: null });
+    expect(listedFiles(two)).toEqual(gitDiffFiles("HEAD~1", "HEAD"));
+    expect(listedFiles(range)).toEqual(gitDiffFiles("HEAD~1..HEAD"));
+  });
+
+  test("diff A...B compares the merge base of A and B against B", async () => {
+    git(repo, "checkout", "-q", "-b", "side", base);
+    const side = commitFiles(repo, { "side.py": lines("def branch():", "    return 9") }, "side");
+    git(repo, "checkout", "-q", "main");
+    const forward = await diffJson("main...side");
+    expect(forward.base).toMatchObject({ ref: "the merge base of main and side", source: "commit", commit: base });
+    expect(forward.candidate).toMatchObject({ ref: "side", source: "commit", commit: side });
+    expect(named(forward.added.items)).toEqual(["side.py#branch"]);
+    expect(forward.removed.total + forward.changed.total).toBe(0);
+    expect(listedFiles(forward)).toEqual(gitDiffFiles("main...side"));
+    // main..side compares main itself, so it lists what main added as removed.
+    const twoDots = await diffJson("main..side");
+    expect(twoDots.base.commit).toBe(candidate);
+    expect(listedFiles(twoDots)).toEqual(gitDiffFiles("main..side"));
+    expect(named(twoDots.removed.items.map((r) => r.symbol))).toContain("shop.py#fresh");
+    const back = await diffJson("side...main");
+    expect(back.base.commit).toBe(base);
+    expect(listedFiles(back)).toEqual(gitDiffFiles("side...main"));
+    const text = await cg(["diff", "main...side", "--strategy", "name-based"]);
+    expect(text.out).toStartWith(`the merge base of main and side (${base.slice(0, 12)}) -> side (${side.slice(0, 12)}): 1 added, 0 removed, 0 changed`);
+  });
+
+  test("diff A compares commit A against the working folder's tracked files", async () => {
+    changeIndexAndWorkingFolder();
+    const answer = await diffJson("HEAD");
+    expect(answer.base).toMatchObject({ ref: "HEAD", source: "commit", commit: candidate });
+    expect(answer.candidate).toMatchObject({ ref: "working folder", source: "working-folder" });
+    expect(answer.candidate.layer).toBe(`diff:${answer.candidate.commit}`);
+    expect(named(answer.added.items)).toEqual(["app.py#later", "staged.py#staged"]);
+    expect(listedFiles(answer)).toEqual(gitDiffFiles("HEAD"));
+    expect(listedFiles(await diffJson("HEAD~1"))).toEqual(gitDiffFiles("HEAD~1"));
+    const text = await cg(["diff", "HEAD", "--strategy", "name-based"]);
+    expect(text.out).toStartWith(`HEAD (${candidate.slice(0, 12)}) -> working folder (${answer.candidate.commit.slice(0, 12)}): 2 added, 0 removed, 0 changed`);
+  });
+
+  test("diff with no commit compares the index against the working folder; untracked files are left out", async () => {
+    changeIndexAndWorkingFolder();
+    const answer = await diffJson();
+    expect(answer.base).toMatchObject({ ref: "index", source: "index" });
+    expect(answer.candidate).toMatchObject({ ref: "working folder", source: "working-folder" });
+    expect(named(answer.added.items)).toEqual(["app.py#later"]);
+    expect(answer.removed.total + answer.changed.total).toBe(0);
+    expect(listedFiles(answer)).toEqual(gitDiffFiles());
+    // The index side holds the tree the index stages, as git write-tree writes it.
+    const staged = git(repo, "ls-files", "-s").split("\n").length;
+    expect(git(repo, "ls-tree", "-r", answer.base.commit).split("\n").length).toBe(staged);
+    expect(git(repo, "rev-parse", `${answer.base.commit}^`)).toBe(candidate);
+    const text = await cg(["diff", "--strategy", "name-based"]);
+    expect(text.out).toStartWith(`index (${answer.base.commit.slice(0, 12)}) -> working folder (${answer.candidate.commit.slice(0, 12)}): 1 added, 0 removed, 0 changed`);
+  });
+
+  test("diff --cached [A] and --staged compare commit A, default HEAD, against the index", async () => {
+    changeIndexAndWorkingFolder();
+    const cached = await diffJson("--cached");
+    expect(cached.base).toMatchObject({ ref: "HEAD", source: "commit", commit: candidate });
+    expect(cached.candidate).toMatchObject({ ref: "index", source: "index" });
+    expect(named(cached.added.items)).toEqual(["staged.py#staged"]);
+    expect(listedFiles(cached)).toEqual(gitDiffFiles("--cached"));
+    const staged = await diffJson("--staged", "HEAD~1");
+    expect(staged.base).toMatchObject({ ref: "HEAD~1", source: "commit", commit: base });
+    expect(staged.candidate).toEqual(cached.candidate);
+    expect(named(staged.added.items)).toEqual(["shop.py#fresh", "staged.py#staged"]);
+    expect(listedFiles(staged)).toEqual(gitDiffFiles("--staged", "HEAD~1"));
+    // The index side holds what the index stages, not the working folder's change to app.py.
+    expect(treeOf(cached.candidate.commit)).not.toBe(treeOf((await diffJson("HEAD")).candidate.commit));
+  });
+
+  test("-- <path>... lists only the symbols in those paths, while callers and tests outside them still show", async () => {
+    const shop = await diffJson("HEAD~1", "HEAD", "--", "shop.py");
+    expect(named(shop.removed.items.map((r) => r.symbol))).toEqual(["shop.py#gone"]);
+    expect(named(shop.added.items)).toEqual(["shop.py#fresh"]);
+    expect(named(shop.changed.items.map((c) => c.base))).toEqual(["shop.py#edited"]);
+    const gone = shop.removed.items[0]!;
+    expect(gone.callers.items.map((c) => `${c.path}#${c.qualifiedName}`)).toEqual(["app.py#main", "tests/test_shop.py#test_gone"]);
+    expect(gone.tests.items).toEqual(["tests/test_shop.py"]);
+    expect(listedFiles(shop)).toEqual(gitDiffFiles("HEAD~1", "HEAD", "--", "shop.py"));
+    // A folder or a glob names the files under it, as git's pathspec does; one with no change lists nothing.
+    expect(listedFiles(await diffJson("HEAD~1", "HEAD", "--", "*.py", "tests"))).toEqual(gitDiffFiles("HEAD~1", "HEAD", "--", "*.py", "tests"));
+    const tests = await diffJson("HEAD~1", "HEAD", "--", "tests");
+    expect([tests.added.total, tests.removed.total, tests.changed.total]).toEqual([0, 0, 0]);
+    // A path is read from the current folder, as git reads it.
+    const run = await cg(["diff", "HEAD~1", "HEAD", "--strategy", "name-based", "--json", "--", "../util.py"], path.join(repo, "tests"));
+    expect(run.code).toBe(0);
+    const util = JSON.parse(run.out) as Answer;
+    expect(named(util.removed.items.map((r) => r.symbol))).toEqual(["util.py#doomed", "util.py#spare"]);
+    expect(util.removed.items[0]!.callers.items.map((c) => `${c.path}#${c.qualifiedName}`)).toEqual(["user.py#use"]);
+    // With the working-folder form too.
+    changeIndexAndWorkingFolder();
+    const working = await diffJson("HEAD", "--", "app.py");
+    expect(named(working.added.items)).toEqual(["app.py#later"]);
+  });
+
+  test("building the index and working-folder sides leaves the index, HEAD, refs and files as they were", async () => {
+    changeIndexAndWorkingFolder();
+    const before = repoState();
+    await diffJson();
+    await diffJson("--cached");
+    await diffJson("HEAD~1");
+    expect(repoState()).toEqual(before);
+  });
+
+  test("an unchanged working folder reuses its diff layer on a rerun; a change builds a new one", async () => {
+    changeIndexAndWorkingFolder();
+    const first = await diffJson();
+    const db = openSqlite(path.join(repo, ".code-graph", "graph.db"));
+    try {
+      // A count the reuse check does not read: a rebuild writes it again, a reuse keeps it.
+      db.run("UPDATE layers SET files = 999");
+    } finally {
+      db.close();
+    }
+    const again = await diffJson();
+    expect(again).toEqual(first);
+    const db2 = openSqlite(path.join(repo, ".code-graph", "graph.db"));
+    try {
+      expect(db2.query("SELECT layer, files FROM layers ORDER BY layer").all()).toEqual(
+        [first.base.layer, first.candidate.layer].sort().map((layer) => ({ layer, files: 999 })),
+      );
+    } finally {
+      db2.close();
+    }
+    writeFileSync(path.join(repo, "app.py"), BASE["app.py"] + lines("", "", "def later():", "    return 70"));
+    const changed = await diffJson();
+    expect(changed.candidate.commit).not.toBe(first.candidate.commit);
+    expect(changed.base).toEqual(first.base);
+  });
+
+  test("a repo with no commit yet cannot use the index or working-folder forms, and says so", async () => {
+    const empty = path.join(scratch, "empty");
+    mkdirSync(empty);
+    git(empty, "init", "-q");
+    writeFileSync(path.join(empty, "a.py"), lines("def a():", "    return 1"));
+    git(empty, "add", "a.py");
+    for (const args of [[], ["--cached"], ["HEAD"]]) {
+      const run = await cg(["diff", ...args], empty);
+      expect(run.code).toBe(1);
+      expect(run.err).toBe(`code-graph diff: ${realpathSync(empty)} has no commit yet; the index and the working folder are compared against HEAD, so commit first`);
+    }
   });
 });
