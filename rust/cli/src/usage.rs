@@ -16,6 +16,18 @@ pub const DEAD_USAGE: &str = r#"Usage: code-graph dead [--category <list>] [--ki
   --json         print machine output
   --help         print this help"#;
 
+pub const DIFF_USAGE: &str = r#"Usage: code-graph diff <base> <candidate> [--strategy type-based|name-based]
+  List the symbols the candidate commit added, removed and changed against the base commit, each
+  changed or removed one with its callers on the base (may edges apart, labelled) and its tests, and
+  each changed one with the references it gained and lost. A symbol counts as changed when the text
+  of its lines or its signature changed, not when it only moved; a renamed one is removed and added.
+  Builds each commit into a diff layer of the graph, or reads the base layer when it holds that
+  commit, and keeps only the latest run's diff layers. Lists that are cut give their full count.
+  --strategy <name>  how calls are resolved: type-based (the default) or name-based
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
 pub const DUPLICATES_USAGE: &str = r#"Usage: code-graph duplicates [--by name|signature] [--kind <kind>] [--min <n>] [--area <area>] [--skip-area <area>]... [--limit <n>] [--offset <n>]
   List named symbols that look like copies: the same short name defined in two or more files,
   or the same signature once parameter names are set aside. Name groups come first, each by count.
@@ -164,6 +176,7 @@ Debugging and review:
   path        list the call paths from one symbol to another, shortest first
   unresolved  list the calls the graph could not resolve, by reason or name
   dead        list unused, test-only and file-local code, and unwritten tables
+  diff        list the symbols two commits added, removed and changed, with callers and tests
 
 Setup:
   index       build the repo's code graph from HEAD or --ref
