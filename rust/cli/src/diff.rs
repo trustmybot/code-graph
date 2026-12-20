@@ -105,6 +105,10 @@ pub fn diff(args: &[String], cwd: &Path) -> Result<Out, Fail> {
                 .map_err(Fail::Failure)?;
         }
     }
+    // A test hook: drops the diff layers between the build and the read, as another run's start does.
+    if std::env::var_os("CODE_GRAPH_TEST_DROP_DIFF_LAYERS_BEFORE_READ").is_some() {
+        drop_diff_layers(&db, &[]).map_err(|e| Fail::Failure(e.to_string()))?;
+    }
     drop(db);
     let graph = Graph::open(&file).map_err(Fail::from)?;
     let answer = graph_diff(&graph, &base.layer, &candidate.layer, &mut |blobs| {

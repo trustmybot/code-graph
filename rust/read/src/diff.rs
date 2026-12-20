@@ -121,11 +121,13 @@ pub struct GraphDiff {
     pub changed: Cut<Changed>,
 }
 
-/// Why a diff could not be read: the graph, or the blob text the reader was handed.
+/// Why a diff could not be read: the graph, the blob text the reader was handed, or a layer the
+/// graph does not hold, as when another diff run dropped it after this one built it.
 #[derive(Debug)]
 pub enum DiffError {
     Read(rusqlite::Error),
     Blobs(String),
+    MissingLayer(String),
 }
 
 impl From<rusqlite::Error> for DiffError {
@@ -297,14 +299,33 @@ fn edges_out_of(db: &Connection, id: i64) -> rusqlite::Result<BTreeSet<EdgeTarge
     .collect()
 }
 
+/// Refuses a layer with no row in `layers`: its symbols are gone or half gone, so diffing it would
+/// list every symbol of the other side as added or removed.
+fn require_layer(db: &Connection, layer: &str) -> Result<(), DiffError> {
+    let held = db
+        .prepare_cached("SELECT 1 FROM layers WHERE layer = ?1")?
+        .exists(params![layer])?;
+    if held {
+        Ok(())
+    } else {
+        Err(DiffError::MissingLayer(format!(
+            "the graph has no layer {layer}: another code-graph diff run may have replaced it; run the diff again"
+        )))
+    }
+}
+
 /// The difference between `base` and `candidate`, two layers of the graph `db`. `blobs` hands the
-/// text of each blob asked for, in one call; a blob it leaves out fails the diff.
+/// text of each blob asked for, in one call; a blob it leaves out fails the diff, and so does a
+/// layer the graph does not hold. Run it in one read transaction, as `graph_diff` does, so both
+/// layers are read from one state of the graph.
 pub fn diff(
     db: &Connection,
     base: &str,
     candidate: &str,
     blobs: &mut BlobReader,
 ) -> Result<GraphDiff, DiffError> {
+    require_layer(db, base)?;
+    require_layer(db, candidate)?;
     let before = symbols_of(db, base)?;
     let after = symbols_of(db, candidate)?;
     let mut added: Vec<Row> = Vec::new();
@@ -414,6 +435,8 @@ CREATE TABLE edges (layer TEXT, src_id INTEGER, dst_id INTEGER, dst_name TEXT, k
 CREATE TABLE may_edges (layer TEXT, src_id INTEGER, dst_id INTEGER, kind TEXT, line INTEGER, candidates INTEGER, rule TEXT);
 CREATE TABLE areas (id TEXT, name TEXT, parent_id TEXT, include TEXT, exclude TEXT, builtin INTEGER);
 CREATE TABLE area_placements (area_id TEXT, path TEXT, qualified_name TEXT);
+CREATE TABLE layers (layer TEXT PRIMARY KEY);
+INSERT INTO layers (layer) VALUES ('old'), ('new');
 ";
 
     /// A graph of two layers, `old` and `new`, and the text of each blob.
@@ -747,6 +770,37 @@ CREATE TABLE area_placements (area_id TEXT, path TEXT, qualified_name TEXT);
         let failed = diff(&f.db, "old", "new", &mut |_: &[String]| Ok(HashMap::new()));
         assert!(
             matches!(failed, Err(DiffError::Blobs(message)) if message.starts_with("no text was read for blob"))
+        );
+    }
+
+    #[test]
+    fn a_layer_with_no_row_fails_the_diff_naming_it_never_answers() {
+        let (f, _, _) = four_cases();
+        f.db.execute("DELETE FROM layers WHERE layer = 'new'", [])
+            .unwrap();
+        let blobs = f.blobs.clone();
+        let failed = diff(&f.db, "old", "new", &mut |wanted: &[String]| {
+            Ok(wanted
+                .iter()
+                .filter_map(|b| blobs.get(b).map(|t| (b.clone(), t.clone())))
+                .collect())
+        });
+        let Err(DiffError::MissingLayer(message)) = failed else {
+            panic!("expected a missing layer error, got {failed:?}");
+        };
+        assert_eq!(
+            message,
+            "the graph has no layer new: another code-graph diff run may have replaced it; run the diff again"
+        );
+        // A side whose layer was never built, symbols and all, is refused the same way.
+        let missing = diff(
+            &f.db,
+            "never",
+            "old",
+            &mut |_: &[String]| Ok(HashMap::new()),
+        );
+        assert!(
+            matches!(missing, Err(DiffError::MissingLayer(message)) if message.starts_with("the graph has no layer never:"))
         );
     }
 

@@ -461,7 +461,9 @@ pub fn graph_diff(
     graph.read(|db| {
         diff::diff(db, base, candidate, blobs).map_err(|error| match error {
             diff::DiffError::Read(error) => LookupError::read(graph.file(), error),
-            diff::DiffError::Blobs(message) => LookupError::failure(message),
+            diff::DiffError::Blobs(message) | diff::DiffError::MissingLayer(message) => {
+                LookupError::failure(message)
+            }
         })
     })
 }
