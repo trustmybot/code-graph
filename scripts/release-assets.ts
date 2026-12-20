@@ -1,8 +1,8 @@
 // The assets of a GitHub release of trustmybot/code-graph (docs/RELEASE.md, "The release assets"):
 // the `npm pack` tarball of each of the six platform packages, the main package's tarball, an
 // archive of each platform package's files for installing the `code-graph` command without npm,
-// install/install.sh, which installs that command from an archive on macOS and Linux, and SHA256SUMS
-// over the tarballs, the archives and install.sh. No npm registry holds them, so before the main package is packed its
+// install/install.sh, which installs that command from an archive on macOS and Linux, its Windows
+// twin install/install.ps1, and SHA256SUMS over the tarballs, the archives and both installers. No npm registry holds them, so before the main package is packed its
 // optionalDependencies name the platform tarballs' release URLs instead of npm versions. Only the
 // release job rewrites package.json; the checked-in one keeps its npm-style versions.
 //   bun scripts/release-assets.ts point <version>
@@ -13,7 +13,7 @@
 //       whose one top folder code-graph-<target>/ holds the package's files but its package.json
 //   bun scripts/release-assets.ts check <version> <folder>
 //       fails unless <folder> holds exactly the release's assets: the seven tarballs, the six
-//       archives, install.sh and SHA256SUMS
+//       archives, install.sh, install.ps1 and SHA256SUMS
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -31,6 +31,9 @@ export const MAIN_PACKAGE = "@trustmybot/code-graph";
 
 /** The POSIX sh installer, install/install.sh in this repo, attached to every release under this name. */
 export const INSTALL_SCRIPT = "install.sh";
+
+/** The PowerShell installer for Windows, install/install.ps1 in this repo, attached to every release under this name. */
+export const INSTALL_POWERSHELL_SCRIPT = "install.ps1";
 
 /** The checksum file, in `sha256sum` format, as trustmybot/tmb's releases name it. */
 export const CHECKSUMS_FILE = "SHA256SUMS";
@@ -70,7 +73,7 @@ export function archiveName(target: string): string {
   return `${archiveFolder(target)}${platform(target).os === "win32" ? ".zip" : ".tar.gz"}`;
 }
 
-/** Every asset of the release of `version`: the six platform tarballs, the main tarball, the six archives, the installer and the checksum file. */
+/** Every asset of the release of `version`: the six platform tarballs, the main tarball, the six archives, the two installers and the checksum file. */
 export function assetNames(version: string): string[] {
   checkVersion(version);
   return [
@@ -78,6 +81,7 @@ export function assetNames(version: string): string[] {
     tarballName(MAIN_PACKAGE, version),
     ...PLATFORM_TARGETS.map((t) => archiveName(t.target)),
     INSTALL_SCRIPT,
+    INSTALL_POWERSHELL_SCRIPT,
     CHECKSUMS_FILE,
   ];
 }

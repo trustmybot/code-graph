@@ -8,6 +8,7 @@ import {
   assetNames,
   checkAssets,
   CHECKSUMS_FILE,
+  INSTALL_POWERSHELL_SCRIPT,
   INSTALL_SCRIPT,
   main,
   packArchives,
@@ -60,17 +61,19 @@ describe("archiveName", () => {
 });
 
 describe("assetNames", () => {
-  test("are the six platform tarballs, the main tarball, the six archives, install.sh and SHA256SUMS", () => {
+  test("are the six platform tarballs, the main tarball, the six archives, install.sh, install.ps1 and SHA256SUMS", () => {
     expect(tarballName("@trustmybot/code-graph", "1.0.0")).toBe("trustmybot-code-graph-1.0.0.tgz");
     expect(assetNames("0.2.0-rc.1")).toEqual([
       ...PLATFORM_TARGETS.map((t) => `trustmybot-code-graph-${t.target}-0.2.0-rc.1.tgz`),
       "trustmybot-code-graph-0.2.0-rc.1.tgz",
       ...PLATFORM_TARGETS.map((t) => `code-graph-${t.target}${t.os === "win32" ? ".zip" : ".tar.gz"}`),
       "install.sh",
+      "install.ps1",
       "SHA256SUMS",
     ]);
     expect(CHECKSUMS_FILE).toBe("SHA256SUMS");
     expect(INSTALL_SCRIPT).toBe("install.sh");
+    expect(INSTALL_POWERSHELL_SCRIPT).toBe("install.ps1");
   });
 
   test("each platform tarball's name is the last part of its release URL", () => {
@@ -173,6 +176,11 @@ describe("checkAssets", () => {
   test("names install.sh when the folder lacks the installer", () => {
     for (const name of assetNames("1.0.0").filter((name) => name !== INSTALL_SCRIPT)) writeFileSync(path.join(folder, name), "");
     expect(checkAssets("1.0.0", folder)).toEqual({ missing: ["install.sh"], extra: [] });
+  });
+
+  test("names install.ps1 when the folder lacks the Windows installer", () => {
+    for (const name of assetNames("1.0.0").filter((name) => name !== INSTALL_POWERSHELL_SCRIPT)) writeFileSync(path.join(folder, name), "");
+    expect(checkAssets("1.0.0", folder)).toEqual({ missing: ["install.ps1"], extra: [] });
   });
 });
 

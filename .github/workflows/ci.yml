@@ -101,3 +101,27 @@ jobs:
   # (build-packages.yml), so a target that does not build fails a pull request, not a release.
   packages:
     uses: ./.github/workflows/build-packages.yml
+
+  # install/install.ps1, the Windows installer, run against fixture releases on disk in PowerShell 7
+  # and in Windows PowerShell 5.1 (tests/install/install-ps1.tests.ps1); no machine without Windows
+  # can run it. PSScriptAnalyzer lints it when the runner image has the module, and is skipped when not.
+  install-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint install.ps1 with PSScriptAnalyzer, when the runner image has it
+        shell: pwsh
+        run: |
+          if (Get-Module -ListAvailable -Name PSScriptAnalyzer) {
+            $findings = Invoke-ScriptAnalyzer -Path install/install.ps1 -Severity Warning, Error
+            $findings | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+            if ($findings) { exit 1 }
+          } else {
+            Write-Host 'PSScriptAnalyzer is not on this runner image; install.ps1 is not linted'
+          }
+      - name: Test install.ps1 in PowerShell 7
+        shell: pwsh
+        run: pwsh -NoProfile -File tests/install/install-ps1.tests.ps1
+      - name: Test install.ps1 in Windows PowerShell 5.1
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/install/install-ps1.tests.ps1

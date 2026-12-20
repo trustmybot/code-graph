@@ -59,7 +59,7 @@ A person installs the main tarball's URL, `https://github.com/trustmybot/code-gr
 | `publish` | Sets the tag's version on all seven packages and packs the assets (section 3b), then creates the tag's GitHub release on this repo holding them, with notes made by `release-rules.ts notes` (section 5): a prerelease for an rc. |
 | `move-main` | Stable only: fast-forwards `main` to the tag's commit. |
 
-- **Example 1.** The tag `v0.2.0-rc.1` is pushed. GitHub gets the prerelease `v0.2.0-rc.1`, holding `trustmybot-code-graph-0.2.0-rc.1.tgz`, the six platform tarballs, the six archives, `install.sh` and `SHA256SUMS`.
+- **Example 1.** The tag `v0.2.0-rc.1` is pushed. GitHub gets the prerelease `v0.2.0-rc.1`, holding `trustmybot-code-graph-0.2.0-rc.1.tgz`, the six platform tarballs, the six archives, `install.sh`, `install.ps1` and `SHA256SUMS`.
 - **Example 2.** A tag is neither `vX.Y.Z` nor `vX.Y.Z-rc.N`, such as `v0.2` or `release-1`. The `version` job fails and nothing is released.
 - **Example 3.** The same tag is pushed again. Its release already exists, so the run fails at `gh release create` and the release keeps its assets.
 
@@ -79,7 +79,7 @@ The workflows use only GitHub-owned actions (`actions/*`), `oven-sh/setup-bun` a
 
 ## 3b. The release assets
 
-**Every release, of every channel, holds the same fifteen assets: the `npm pack` tarball of each of the six platform packages, `trustmybot-code-graph-<target>-<version>.tgz`; the tarball of the main package, `trustmybot-code-graph-<version>.tgz`; an archive of each platform package's files, `code-graph-<target>.tar.gz`, or `code-graph-<target>.zip` for `win32-x64-msvc`; `install.sh`, the installer for macOS and Linux below; and `SHA256SUMS`, the SHA-256 of the seven tarballs, the six archives and `install.sh` in `sha256sum` format, the name trustmybot/tmb's releases use.** No npm registry holds the platform packages, so before the main package is packed, `bun scripts/release-assets.ts point <version>` sets each of its optional dependencies to that platform tarball's URL in the same release:
+**Every release, of every channel, holds the same sixteen assets: the `npm pack` tarball of each of the six platform packages, `trustmybot-code-graph-<target>-<version>.tgz`; the tarball of the main package, `trustmybot-code-graph-<version>.tgz`; an archive of each platform package's files, `code-graph-<target>.tar.gz`, or `code-graph-<target>.zip` for `win32-x64-msvc`; `install.sh`, the installer for macOS and Linux below; `install.ps1`, its Windows twin; and `SHA256SUMS`, the SHA-256 of the seven tarballs, the six archives, `install.sh` and `install.ps1` in `sha256sum` format, the name trustmybot/tmb's releases use.** No npm registry holds the platform packages, so before the main package is packed, `bun scripts/release-assets.ts point <version>` sets each of its optional dependencies to that platform tarball's URL in the same release:
 
 ```
 https://github.com/trustmybot/code-graph/releases/download/v<version>/trustmybot-code-graph-<target>-<version>.tgz
@@ -97,7 +97,7 @@ code-graph-<target>/
   *.wasm                      the wasm files typescript-process.js loads
 ```
 
-After `npm pack` writes the seven tarballs into one folder, `bun scripts/release-assets.ts archive <folder>` packs each verified `npm/<target>/` into it with `tar` or `zip`, keeping each file's mode, and `install/install.sh` is copied in beside them. Then `sha256sum` writes `SHA256SUMS` over the tarballs, the archives and `install.sh`, `bun scripts/release-assets.ts check <version> <folder>` fails unless the folder holds exactly the fifteen assets, and `gh release create` attaches them all.
+After `npm pack` writes the seven tarballs into one folder, `bun scripts/release-assets.ts archive <folder>` packs each verified `npm/<target>/` into it with `tar` or `zip`, keeping each file's mode, and `install/install.sh` and `install/install.ps1` are copied in beside them. Then `sha256sum` writes `SHA256SUMS` over the tarballs, the archives and both installers, `bun scripts/release-assets.ts check <version> <folder>` fails unless the folder holds exactly the sixteen assets, and `gh release create` attaches them all.
 
 - **Example.** For `0.2.0-rc.1`, `package.json` in the packed main tarball names `@trustmybot/code-graph-linux-x64-musl` at `https://github.com/trustmybot/code-graph/releases/download/v0.2.0-rc.1/trustmybot-code-graph-linux-x64-musl-0.2.0-rc.1.tgz`.
 - **Example.** To check a download: fetch `SHA256SUMS` from the same release and run `sha256sum --check --ignore-missing SHA256SUMS` in the folder of the tarballs or archives.
@@ -122,6 +122,25 @@ curl -fsSL https://github.com/trustmybot/code-graph/releases/latest/download/ins
 | PATH | Prints where it installed and, when `<prefix>/bin` is not on `PATH`, the line to add; it never edits a shell profile. |
 
 Its options: `--prefix DIR` (default `$HOME/.local`), `--base-url URL` in place of `https://github.com/trustmybot/code-graph/releases/download` and `--api-url URL` in place of `https://api.github.com/repos/trustmybot/code-graph`, for a mirror and for `tests/unit/release/install-sh.test.ts`, which serves fixture releases locally, and `--help`.
+
+`install.ps1` is `install.sh`'s twin for Windows, `win32-x64-msvc`, in Windows PowerShell 5.1 and PowerShell 7; it lives in this repo as `install/install.ps1`:
+
+```
+irm https://github.com/trustmybot/code-graph/releases/latest/download/install.ps1 | iex
+& ([scriptblock]::Create((irm https://github.com/trustmybot/code-graph/releases/latest/download/install.ps1))) -Dev
+& ([scriptblock]::Create((irm https://github.com/trustmybot/code-graph/releases/latest/download/install.ps1))) -Version 0.1.0-dev.18.gh52
+```
+
+| Step | What it does |
+|---|---|
+| Target | Only `win32-x64-msvc`: a machine whose processor is not `AMD64` is refused, naming it. |
+| Tag | As `install.sh`: `-Version X`, `-Dev`, or the API's `releases/latest`, which fails naming `-Dev` while no stable release exists. |
+| Download | `code-graph-win32-x64-msvc.zip` and `SHA256SUMS` from `<BaseUrl>/<tag>/`; a `file:///` URL is read from disk. |
+| Check | The zip's line in `SHA256SUMS` against `Get-FileHash -Algorithm SHA256`; a mismatch or a missing line stops it with nothing installed. |
+| Install | Unpacks into `<InstallDir>\<version>\`, replacing that folder whole, points the directory junction `<InstallDir>\current` at it and writes `<InstallDir>\bin\code-graph.cmd`, which runs `current\code-graph.exe` with all its arguments. A junction and a cmd shim need no administrator or symbolic-link right. |
+| PATH | Adds `<InstallDir>\bin` to the user's `PATH` (HKCU) when it is not there, and says so; with `-NoModifyPath` it prints the folder to add instead. |
+
+Its options: `-InstallDir DIR` (default `$env:LOCALAPPDATA\code-graph`), `-BaseUrl URL` and `-ApiUrl URL` as `install.sh`'s `--base-url` and `--api-url`, `-NoModifyPath` and `-Help`. A failure prints one line and, run as a file, exits 1; run with `irm | iex`, it leaves the PowerShell session open. `tests/install/install-ps1.tests.ps1` installs fixture releases from disk with it, and `ci.yml`'s `install-windows` job runs that test on `windows-latest` in PowerShell 7 and Windows PowerShell 5.1, after PSScriptAnalyzer when the runner image has it.
 
 ## 4. Cut an rc, then stable
 
