@@ -1,11 +1,14 @@
 //! The difference between two layers of one graph, as `code-graph diff` answers it: the symbols the
 //! candidate layer added, removed and changed against the base layer, each changed or removed one
-//! with its callers and tests on the graph that still has it, and each changed one with the
-//! references it gained and lost. Symbols are matched by (path, kind, qualified name); a renamed
-//! symbol is one removed and one added. Whether a matched symbol changed is read from the text of
+//! with its callers, test callers, readers, writers and tests on the graph that still has it, and
+//! each changed one with the references it gained and lost. Symbols are matched by (path, kind,
+//! qualified name); a renamed symbol is one removed and one added. Whether a matched symbol changed is read from the text of
 //! its lines in each commit's blob of its file, so a symbol that only moved is not changed.
 use crate::areas::{self, Area};
-use crate::card::{CALL_EDGES, NAMED_SOURCE, TestCode, is_test_file, test_code_of};
+use crate::card::{
+    CALL_EDGES, FIELD_READ_EDGE, FIELD_WRITE_EDGE, NAMED_SOURCE, SETTING_READ_EDGE, TestCode,
+    is_test_file, test_code_of,
+};
 use crate::find::FILE_KIND;
 use rusqlite::{Connection, params};
 use serde::Serialize;
@@ -13,7 +16,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The most symbols each of the added, removed and changed lists shows.
 pub const SYMBOLS_MAX: usize = 200;
-/// The most rows each list of one symbol shows: its callers, may callers, tests, gained and lost.
+/// The most rows each list of one symbol shows: its callers, may callers, test callers, readers,
+/// writers, tests, gained and lost.
 pub const ROWS_MAX: usize = 50;
 
 /// The edge kinds by which test code reaches a symbol it tests: the calls, imports and `covers`.
@@ -87,18 +91,24 @@ pub struct EdgeTarget {
     pub qualified_name: String,
 }
 
-/// A removed symbol, with its callers and tests on the base layer.
+/// A removed symbol, with its callers, test callers, readers, writers and tests on the base layer.
+/// `callers`, `mayCallers`, `readers` and `writers` are production code; every must reference from
+/// test code is in `testCallers`.
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Removed {
     pub symbol: DiffSymbol,
     pub callers: Cut<Caller>,
     pub may_callers: Cut<MayCaller>,
+    pub test_callers: Cut<Caller>,
+    pub readers: Cut<Caller>,
+    pub writers: Cut<Caller>,
     pub tests: Cut<String>,
 }
 
 /// A changed symbol as each layer has it, why it counts as changed (`text`, `signature`), its
-/// callers on the base layer, its tests on the candidate layer, and the references it gained and lost.
+/// callers, test callers, readers and writers on the base layer, split as `Removed` splits them, its
+/// tests on the candidate layer, and the references it gained and lost.
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Changed {
@@ -107,6 +117,9 @@ pub struct Changed {
     pub why: Vec<&'static str>,
     pub callers: Cut<Caller>,
     pub may_callers: Cut<MayCaller>,
+    pub test_callers: Cut<Caller>,
+    pub readers: Cut<Caller>,
+    pub writers: Cut<Caller>,
     pub tests: Cut<String>,
     pub gained: Cut<EdgeTarget>,
     pub lost: Cut<EdgeTarget>,
@@ -197,16 +210,56 @@ fn lines_of(text: &str, start: Option<i64>, end: Option<i64>) -> Vec<&str> {
     text.lines().skip(skip).take(take).collect()
 }
 
-/// The must references into `id` on its layer, each from the nearest named symbol around its site,
-/// itself left out.
-fn callers_of(db: &Connection, id: i64) -> rusqlite::Result<Vec<Caller>> {
-    let kinds: Vec<String> = CALL_EDGES.iter().map(|k| format!("'{k}'")).collect();
+/// Whether each `(path, qualified name, kind)` source on `layer` is test code, by the rule `tests_of`
+/// uses: a file of the test lane, or a symbol whose areas are test areas.
+fn are_test_code(
+    db: &Connection,
+    all_areas: &[Area],
+    layer: &str,
+    sources: &[(&str, &str, &str)],
+) -> rusqlite::Result<Vec<bool>> {
+    let pairs: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|(path, name, _)| (*path, *name))
+        .collect();
+    let symbol_areas = areas::areas_of_symbols(db, all_areas, layer, &pairs)?;
+    sources
+        .iter()
+        .zip(&symbol_areas)
+        .map(|((path, _, kind), areas)| {
+            Ok(test_code_of(is_test_file(db, layer, path)?, kind, areas).is_some())
+        })
+        .collect()
+}
+
+/// The must references into a symbol, split by who makes them: production code's calls, reads and
+/// writes, and every reference from test code.
+struct References {
+    callers: Vec<Caller>,
+    test_callers: Vec<Caller>,
+    readers: Vec<Caller>,
+    writers: Vec<Caller>,
+}
+
+/// The must calls, field reads, settings reads and field writes into `id` on `layer`, each from the
+/// nearest named symbol around its site, itself left out, split by `References`.
+fn references_of(
+    db: &Connection,
+    all_areas: &[Area],
+    layer: &str,
+    id: i64,
+) -> rusqlite::Result<References> {
+    let kinds: Vec<String> = CALL_EDGES
+        .iter()
+        .chain(&[FIELD_READ_EDGE, SETTING_READ_EDGE, FIELD_WRITE_EDGE])
+        .map(|k| format!("'{k}'"))
+        .collect();
     let sql = format!(
         "SELECT DISTINCT s.path, e.line, s.qualified_name, s.kind, e.kind FROM edges e {NAMED_SOURCE}
           WHERE e.dst_id = ?1 AND s.id <> ?1 AND e.kind IN ({})",
         kinds.join(", ")
     );
-    let mut callers: Vec<Caller> = db
+    let mut rows: Vec<Caller> = db
         .prepare_cached(&sql)?
         .query_map(params![id], |r| {
             Ok(Caller {
@@ -218,17 +271,47 @@ fn callers_of(db: &Connection, id: i64) -> rusqlite::Result<Vec<Caller>> {
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
-    callers.sort();
-    Ok(callers)
+    rows.sort();
+    let sources: Vec<(&str, &str, &str)> = rows
+        .iter()
+        .map(|c| (c.path.as_str(), c.qualified_name.as_str(), c.kind.as_str()))
+        .collect();
+    let in_tests = are_test_code(db, all_areas, layer, &sources)?;
+    let mut references = References {
+        callers: Vec::new(),
+        test_callers: Vec::new(),
+        readers: Vec::new(),
+        writers: Vec::new(),
+    };
+    for (row, in_test) in rows.into_iter().zip(in_tests) {
+        let list = if in_test {
+            &mut references.test_callers
+        } else if row.edge == FIELD_WRITE_EDGE {
+            &mut references.writers
+        } else if row.edge == FIELD_READ_EDGE || row.edge == SETTING_READ_EDGE {
+            &mut references.readers
+        } else {
+            &mut references.callers
+        };
+        list.push(row);
+    }
+    Ok(references)
 }
 
-/// The may edges into `id` on `layer`, each labelled with how many candidates it is one of.
-fn may_callers_of(db: &Connection, layer: &str, id: i64) -> rusqlite::Result<Vec<MayCaller>> {
+/// The may edges into `id` on `layer` from production code, each labelled with how many candidates
+/// it is one of. A may edge from test code is left out: the test is in the symbol's tests.
+fn may_callers_of(
+    db: &Connection,
+    all_areas: &[Area],
+    layer: &str,
+    id: i64,
+) -> rusqlite::Result<Vec<MayCaller>> {
     let sql = format!(
         "SELECT DISTINCT s.qualified_name, s.kind, s.path, e.line, e.kind, e.rule, e.candidates FROM may_edges e {NAMED_SOURCE}
           WHERE e.layer = ?1 AND e.dst_id = ?2 AND s.id <> ?2 ORDER BY s.path, e.line, s.qualified_name"
     );
-    db.prepare_cached(&sql)?
+    let all: Vec<MayCaller> = db
+        .prepare_cached(&sql)?
         .query_map(params![layer, id], |r| {
             let candidates: i64 = r.get(6)?;
             Ok(MayCaller {
@@ -241,7 +324,18 @@ fn may_callers_of(db: &Connection, layer: &str, id: i64) -> rusqlite::Result<Vec
                 label: format!("may, 1 of {candidates}"),
             })
         })?
-        .collect()
+        .collect::<rusqlite::Result<_>>()?;
+    let sources: Vec<(&str, &str, &str)> = all
+        .iter()
+        .map(|c| (c.path.as_str(), c.qualified_name.as_str(), c.kind.as_str()))
+        .collect();
+    let in_tests = are_test_code(db, all_areas, layer, &sources)?;
+    Ok(all
+        .into_iter()
+        .zip(in_tests)
+        .filter(|(_, in_test)| !in_test)
+        .map(|(caller, _)| caller)
+        .collect())
 }
 
 /// The tests that reach `id` on `layer` by a call, an import or a `covers` edge: a test file by its
@@ -396,9 +490,13 @@ pub fn diff(
         }
         let was = edges_out_of(db, old.id)?;
         let is = edges_out_of(db, new.id)?;
+        let references = references_of(db, &all_areas, base, old.id)?;
         changed.push(Changed {
-            callers: Cut::of(callers_of(db, old.id)?, ROWS_MAX),
-            may_callers: Cut::of(may_callers_of(db, base, old.id)?, ROWS_MAX),
+            callers: Cut::of(references.callers, ROWS_MAX),
+            may_callers: Cut::of(may_callers_of(db, &all_areas, base, old.id)?, ROWS_MAX),
+            test_callers: Cut::of(references.test_callers, ROWS_MAX),
+            readers: Cut::of(references.readers, ROWS_MAX),
+            writers: Cut::of(references.writers, ROWS_MAX),
             tests: Cut::of(tests_of(db, &all_areas, candidate, new.id)?, ROWS_MAX),
             gained: Cut::of(is.difference(&was).cloned().collect(), ROWS_MAX),
             lost: Cut::of(was.difference(&is).cloned().collect(), ROWS_MAX),
@@ -410,9 +508,13 @@ pub fn diff(
     let removed = removed
         .into_iter()
         .map(|row| {
+            let references = references_of(db, &all_areas, base, row.id)?;
             Ok(Removed {
-                callers: Cut::of(callers_of(db, row.id)?, ROWS_MAX),
-                may_callers: Cut::of(may_callers_of(db, base, row.id)?, ROWS_MAX),
+                callers: Cut::of(references.callers, ROWS_MAX),
+                may_callers: Cut::of(may_callers_of(db, &all_areas, base, row.id)?, ROWS_MAX),
+                test_callers: Cut::of(references.test_callers, ROWS_MAX),
+                readers: Cut::of(references.readers, ROWS_MAX),
+                writers: Cut::of(references.writers, ROWS_MAX),
                 tests: Cut::of(tests_of(db, &all_areas, base, row.id)?, ROWS_MAX),
                 symbol: row.symbol,
             })
@@ -700,6 +802,8 @@ INSERT INTO layers (layer) VALUES ('old'), ('new');
             "",
         );
         f.edge("old", old_test, gone, "calls", 2);
+        // A may edge from test code is no may caller.
+        f.may_edge("old", old_test, edited, 3, 2);
         f.file("new", "tests/test_shop.py", "", "test");
         let new_test = f.symbol(
             "new",
@@ -724,18 +828,88 @@ INSERT INTO layers (layer) VALUES ('old'), ('new');
             .iter()
             .find(|r| r.symbol.qualified_name == "gone")
             .unwrap();
-        assert_eq!(removed.callers.items.len(), 2);
-        assert_eq!(removed.callers.items[1].qualified_name, "test_gone");
+        assert_eq!(removed.callers.total, 1);
         assert_eq!(removed.callers.items[0].qualified_name, "main");
         assert_eq!(removed.callers.items[0].line, Some(2));
+        assert_eq!(removed.test_callers.total, 1);
+        assert_eq!(removed.test_callers.items[0].qualified_name, "test_gone");
+        assert_eq!(removed.test_callers.items[0].path, "tests/test_shop.py");
+        assert_eq!(removed.test_callers.items[0].line, Some(2));
         assert_eq!(names(removed.tests.items.iter()), ["tests/test_shop.py"]);
         let changed = &answer.changed.items[0];
         assert_eq!(changed.callers.total, 1);
         assert_eq!(changed.callers.items[0].edge, "calls");
         assert_eq!(changed.may_callers.total, 1);
+        assert_eq!(changed.may_callers.items[0].qualified_name, "main");
         assert_eq!(changed.may_callers.items[0].label, "may, 1 of 3");
         assert_eq!(changed.may_callers.items[0].rule, "override");
         assert_eq!(names(changed.tests.items.iter()), ["tests/test_shop.py"]);
+    }
+
+    #[test]
+    fn a_changed_or_removed_value_lists_its_production_readers_and_writers_apart_and_test_code_as_test_callers()
+     {
+        let mut f = Fixture::new();
+        f.file("old", "conf.py", "class Config:\n    RATE = 2\n", "product");
+        let rate = f.symbol("old", "conf.py", "field", "Config.RATE", (2, 2), "");
+        f.file("old", "settings.toml", "port = 1\n", "product");
+        let port = f.symbol("old", "settings.toml", "setting", "port", (1, 1), "");
+        f.file("old", "app.py", "", "product");
+        let price = f.symbol("old", "app.py", "function", "price", (1, 2), "");
+        let serve = f.symbol("old", "app.py", "function", "serve", (3, 4), "");
+        let tune = f.symbol("old", "app.py", "function", "tune", (5, 6), "");
+        f.edge("old", price, rate, "reads_field", 2);
+        f.edge("old", serve, port, "reads_config", 4);
+        f.edge("old", tune, rate, "writes_field", 6);
+        f.file("old", "tests/test_conf.py", "", "test");
+        let test_rate = f.symbol(
+            "old",
+            "tests/test_conf.py",
+            "function",
+            "test_rate",
+            (1, 2),
+            "",
+        );
+        f.edge("old", test_rate, rate, "reads_field", 2);
+        f.file("new", "conf.py", "class Config:\n    RATE = 3\n", "product");
+        f.symbol("new", "conf.py", "field", "Config.RATE", (2, 2), "");
+        let answer = f.diff();
+        let changed = answer
+            .changed
+            .items
+            .iter()
+            .find(|c| c.base.qualified_name == "Config.RATE")
+            .unwrap();
+        let rows = |list: &super::Cut<super::Caller>| -> Vec<String> {
+            list.items
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{}#{}:{} {}",
+                        c.path,
+                        c.qualified_name,
+                        c.line.unwrap(),
+                        c.edge
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(rows(&changed.readers), ["app.py#price:2 reads_field"]);
+        assert_eq!(rows(&changed.writers), ["app.py#tune:6 writes_field"]);
+        assert_eq!(
+            rows(&changed.test_callers),
+            ["tests/test_conf.py#test_rate:2 reads_field"]
+        );
+        assert_eq!(changed.callers.total, 0);
+        let removed = answer
+            .removed
+            .items
+            .iter()
+            .find(|r| r.symbol.qualified_name == "port")
+            .unwrap();
+        assert_eq!(rows(&removed.readers), ["app.py#serve:4 reads_config"]);
+        assert_eq!(removed.writers.total, 0);
+        assert_eq!(removed.test_callers.total, 0);
     }
 
     #[test]
