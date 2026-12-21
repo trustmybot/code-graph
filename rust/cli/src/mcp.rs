@@ -660,7 +660,8 @@ impl Session {
     }
 
     /// `code_graph_diff`: the answer `code-graph diff --json` gives in the session's repo for the
-    /// form the input names, a pathspec read from the repo's top.
+    /// form the input names, a pathspec read from the repo's top, its layers built in the graph
+    /// database the session's source names, the one every other tool reads.
     fn diff(&self, tool: &Tool, input: &Map<String, Value>) -> Result<Vec<String>, String> {
         let form = diff_input_form(input)?;
         for reference in named_refs(&form) {
@@ -672,7 +673,9 @@ impl Session {
             }
         }
         let strategy = strategy_of(text_of(input, "strategy").as_deref()).map_err(fail_text)?;
-        let answer = diff_json(&self.repo, &self.repo, &form, &strategy).map_err(fail_text)?;
+        let file = repo::source_file(&self.repo, &self.source);
+        let answer =
+            diff_json(&self.repo, &file, &self.repo, &form, &strategy).map_err(fail_text)?;
         Ok(vec![answer_cap::cap_answer(
             &js_json::stringify(&answer),
             &tool.fields(),
@@ -1131,6 +1134,76 @@ mod tests {
             found.sort();
             assert_eq!(found, added, "{tool}");
         }
+    }
+
+    #[test]
+    fn code_graph_diff_builds_its_layers_in_the_graph_database_the_session_names() {
+        let repo = DiffRepo::new("named-db");
+        let elsewhere = DiffRepo(
+            std::env::temp_dir().join(format!("cg-mcp-diff-named-db-file-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&elsewhere.0);
+        std::fs::create_dir_all(&elsewhere.0).unwrap();
+        let file = elsewhere.0.join("host.db");
+        let session = super::Session::new(
+            repo.repo(),
+            super::Source {
+                db: Some(file.to_string_lossy().into_owned()),
+                layer: None,
+            },
+        );
+        let (text, is_error) = call(
+            &session,
+            json!({"base": "HEAD~1", "candidate": "HEAD", "strategy": "name-based"}),
+        );
+        assert!(!is_error, "{text}");
+        let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(names(&answer, "added"), ["fresh"]);
+        assert!(
+            !repo.0.join(".code-graph").join("graph.db").exists(),
+            "code_graph_diff wrote the repo's own graph database"
+        );
+        let db = rusqlite::Connection::open(&file).unwrap();
+        let diff_layers: i64 = db
+            .query_row(
+                "SELECT count(*) FROM layers WHERE layer LIKE 'diff:%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(diff_layers, 2);
+        let lookup = session.call("code_graph_find", Some(&json!({"query": "fresh"})), true);
+        assert_eq!(lookup["isError"], json!(true));
+        let refusal = lookup["content"][0]["text"].as_str().unwrap();
+        assert!(
+            refusal.starts_with(&format!(
+                "the code graph at {} holds only the diff layers code-graph diff builds, no base layer;",
+                file.display()
+            )),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn a_lookup_of_a_repo_graph_holding_only_diff_layers_says_so_and_to_run_index() {
+        let repo = DiffRepo::new("only-diff-layers");
+        let session = repo.session();
+        let (text, is_error) = call(
+            &session,
+            json!({"base": "HEAD~1", "candidate": "HEAD", "strategy": "name-based"}),
+        );
+        assert!(!is_error, "{text}");
+        let lookup = session.call("code_graph_find", Some(&json!({"query": "fresh"})), true);
+        assert_eq!(lookup["isError"], json!(true));
+        let file = repo.0.join(".code-graph").join("graph.db");
+        assert_eq!(
+            lookup["content"][0]["text"].as_str().unwrap(),
+            format!(
+                "the code graph at {} holds only the diff layers code-graph diff builds, no base layer; run `code-graph index --repo {}` to build it",
+                file.display(),
+                repo.repo()
+            )
+        );
     }
 
     #[test]

@@ -281,8 +281,15 @@ struct Run {
 }
 
 /// Runs the diff `form` names in `repo` by `strategy`: resolves each side to a commit, builds the
-/// sides' layers and reads the answer. A pathspec is read relative to `pathspec_folder`.
-fn run(repo: &str, pathspec_folder: &str, form: &DiffForm, strategy: &str) -> Result<Run, Fail> {
+/// sides' layers in the graph database `file` and reads the answer. A pathspec is read relative to
+/// `pathspec_folder`.
+fn run(
+    repo: &str,
+    file: &str,
+    pathspec_folder: &str,
+    form: &DiffForm,
+    strategy: &str,
+) -> Result<Run, Fail> {
     let reads_index = [&form.base, &form.candidate]
         .iter()
         .any(|side| matches!(side, Revision::Index | Revision::WorkingFolder));
@@ -321,9 +328,11 @@ fn run(repo: &str, pathspec_folder: &str, form: &DiffForm, strategy: &str) -> Re
             .map_err(Fail::Failure)?,
         )
     };
-    let file = repo::graph_file(repo);
-    let mut db = open_graph_db(Path::new(&file), PROGRAM).map_err(Fail::Failure)?;
-    ignore_graph_folder(&file).map_err(Fail::Failure)?;
+    let mut db = open_graph_db(Path::new(file), PROGRAM).map_err(Fail::Failure)?;
+    // Only the repo's own graph folder is kept out of git; a database named elsewhere is its owner's.
+    if file == repo::graph_file(repo) {
+        ignore_graph_folder(file).map_err(Fail::Failure)?;
+    }
     let env: HashMap<String, String> = std::env::vars().collect();
     let places = machine_places(&env, PROGRAM);
     let tools = Tools {
@@ -344,7 +353,7 @@ fn run(repo: &str, pathspec_folder: &str, form: &DiffForm, strategy: &str) -> Re
     };
     build_sides(&mut db, &tools, &base, &candidate, strategy)?;
     drop(db);
-    let answer = read_diff(&file, repo, &base.layer, &candidate.layer, listed.as_ref())?;
+    let answer = read_diff(file, repo, &base.layer, &candidate.layer, listed.as_ref())?;
     Ok(Run {
         repo: repo.to_string(),
         strategy: strategy.to_string(),
@@ -355,15 +364,17 @@ fn run(repo: &str, pathspec_folder: &str, form: &DiffForm, strategy: &str) -> Re
 }
 
 /// The answer of `code-graph diff --json` and of the MCP tool `code_graph_diff`: runs the diff
-/// `form` names in `repo` by `strategy`, a pathspec read relative to `pathspec_folder`, and gives
-/// the repo, each side, the strategy and what the candidate added, removed and changed.
+/// `form` names in `repo` by `strategy`, its layers built in the graph database `file`, a pathspec
+/// read relative to `pathspec_folder`, and gives the repo, each side, the strategy and what the
+/// candidate added, removed and changed.
 pub fn diff_json(
     repo: &str,
+    file: &str,
     pathspec_folder: &str,
     form: &DiffForm,
     strategy: &str,
 ) -> Result<Value, Fail> {
-    let run = run(repo, pathspec_folder, form, strategy)?;
+    let run = run(repo, file, pathspec_folder, form, strategy)?;
     let mut object = Map::new();
     object.insert("repo".into(), Value::String(run.repo));
     object.insert("base".into(), run.base.json());
@@ -443,8 +454,9 @@ pub fn diff(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     } else {
         repo.clone()
     };
+    let file = repo::graph_file(&repo);
     if values.flag("json") {
-        let answer = diff_json(&repo, &pathspec_folder, &form, &strategy)?;
+        let answer = diff_json(&repo, &file, &pathspec_folder, &form, &strategy)?;
         return Ok(vec![js_json::stringify_indented(&answer, "  ")]);
     }
     let Run {
@@ -452,7 +464,7 @@ pub fn diff(args: &[String], cwd: &Path) -> Result<Out, Fail> {
         candidate,
         answer,
         ..
-    } = run(&repo, &pathspec_folder, &form, &strategy)?;
+    } = run(&repo, &file, &pathspec_folder, &form, &strategy)?;
     let mut out = vec![format!(
         "{} -> {}: {} added, {} removed, {} changed",
         base.text(),
