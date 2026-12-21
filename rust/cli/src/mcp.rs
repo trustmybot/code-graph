@@ -1,12 +1,15 @@
 //! The code graph's MCP server over stdio.
 //! One repo's graph, read fresh on each call, served as read-only tools; a fixable failure is an
 //! isError answer that names the fix. The one tool that writes is `code_graph_diff`, and only this:
-//! diff layers in `<repo>/.code-graph/graph.db`, a cache the diff's cleanup rule bounds, and
-//! `.code-graph/.gitignore` when missing; for an index or working-folder side, a temp copy of the
-//! index removed after the run, and objects in `.git/objects` that no ref names and `git gc` prunes;
-//! with type-based resolution, language tools' scratch folders removed after, and on a Go repo the
-//! Go helper, built once into code-graph's tools folder. It never writes the index, branches, tags,
-//! HEAD, stash or working files (docs/CODE_GRAPH.md, Consumers).
+//! in `<repo>/.code-graph/`, diff layers in graph.db, which the diff's cleanup rule drops, and parse
+//! rows it never drops, so graph.db grows with each new snapshot; the folder, graph.db and its WAL
+//! files when missing, an older schema upgraded; `.gitignore` when missing. For an index or
+//! working-folder side, a temp copy of the index removed after the run, and objects in `.git/objects`
+//! that no ref names and `git gc` prunes; with type-based resolution, language tools' scratch folders
+//! removed after, and on a Go repo the Go helper, rebuilt in code-graph's tools folder when its key
+//! changes (Go version, its source, build flags, machine type), other builds of it removed, with
+//! `go build` writing the user's GOCACHE. It never writes the index, branches, tags, HEAD, stash or
+//! working files (docs/CODE_GRAPH.md, Consumers).
 //! The JSON-RPC is written by hand, not with rmcp: rmcp writes a
 //! response's keys as `jsonrpc, id, result` and a tool's in its own struct order, and the answers
 //! here must be the TypeScript server's text, `{"result":…,"jsonrpc":"2.0","id":…}`, key for key.
