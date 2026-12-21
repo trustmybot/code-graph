@@ -1,5 +1,5 @@
 //! Installing a language's tool (CODE_GRAPH.md, "Where a language's tool comes from"). An install
-//! is asked for, checked, and never part of a read:
+//! is made by `tools install` or by a build, checked, and never part of a read:
 //! - the pinned release is downloaded and checked against the digest code-graph carries; a failed
 //!   check installs nothing;
 //! - it is unpacked into a folder of its own in the tools folder and moved into place whole, so two
@@ -19,7 +19,7 @@ use crate::contract::{
 };
 use crate::copy::{
     TOOL_PATHS_FILE, asset_for, copy_name, find_copy, installs_off, machine_kind, program_name,
-    tool_folder,
+    record_install, tool_folder,
 };
 use crate::kit::{CopyPlaces, SEP, file_name, join, tools_folder};
 use crate::tar::tar_entries;
@@ -379,4 +379,366 @@ pub fn missing_tools(
         }
     }
     (offers.into_iter().map(|(_, offer)| offer).collect(), notes)
+}
+
+/// What a build's install of one missing tool did: the tool, its languages, and where it went or
+/// why nothing was installed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuildInstall {
+    pub offer: Offer,
+    pub result: InstallResult,
+}
+
+/// A build's install, before it resolves: each tool the languages given miss that code-graph
+/// installs, from its pinned release, as `tools install` installs it. Nothing when the setting
+/// turns installs off; a language's own command is never installed, and a copy the find order
+/// finds, the user's first, is kept. A failure is kept for the tool's note, which then says why the
+/// build fell back to name-based resolution and names `tools install`.
+pub fn install_missing(
+    languages: &[String],
+    tool_of: &dyn Fn(&str) -> Option<&'static dyn LanguageTool>,
+    places: &CopyPlaces,
+    fetch: &dyn Fn(&str) -> Fetched,
+) -> Vec<BuildInstall> {
+    if installs_off(&places.state_dir) {
+        return Vec::new();
+    }
+    let (offers, _) = missing_tools(languages, tool_of, places);
+    offers
+        .into_iter()
+        .filter_map(|offer| {
+            let tool = offer
+                .languages
+                .first()
+                .and_then(|language| tool_of(language))
+                .filter(|tool| tool.name() == offer.tool)?;
+            let result = install_tool(tool.copy(), places, None, None, fetch);
+            let failed = match &result {
+                InstallResult::Failed(reason) => Some(reason.as_str()),
+                InstallResult::Installed(_) => None,
+            };
+            record_install(&places.state_dir, copy_name(tool.copy()), failed);
+            Some(BuildInstall { offer, result })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{BuiltWith, FoundCopy, LibraryCopy, Opened};
+    use crate::go::GO_TYPE_CHECKER;
+    use crate::typescript::TYPESCRIPT_COMPILER;
+    use flate2::{Compression, write::GzEncoder};
+    use std::cell::RefCell;
+    use std::io::Write;
+    use std::path::Path;
+
+    /// A folder of its own under the system's temp folder, removed when dropped.
+    struct Scratch(String);
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let folder = std::env::temp_dir().join(format!(
+                "code-graph-install-{name}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            Scratch(folder.to_string_lossy().into_owned())
+        }
+        fn places(&self) -> CopyPlaces {
+            CopyPlaces {
+                search_path: join(&[&self.0, "empty-path"]),
+                state_dir: join(&[&self.0, "state"]),
+                program: None,
+                home: None,
+            }
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A gzipped ustar archive of the files given.
+    fn tgz(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tar = Vec::new();
+        for (name, data) in files {
+            let mut header = vec![0u8; 512];
+            header[..name.len()].copy_from_slice(name.as_bytes());
+            header[124..135].copy_from_slice(format!("{:011o}", data.len()).as_bytes());
+            header[156] = b'0';
+            header[257..262].copy_from_slice(b"ustar");
+            tar.extend(header);
+            tar.extend(*data);
+            tar.resize(tar.len().div_ceil(512) * 512, 0);
+        }
+        tar.extend(vec![0u8; 1024]);
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&tar).unwrap();
+        gz.finish().unwrap()
+    }
+
+    const FAKE_URL: &str = "https://example.invalid/fakelib-1.0.0.tgz";
+
+    /// A library tool whose pinned release is `bytes`, as the TypeScript compiler's is npm's tarball.
+    struct FakeLibrary(ToolCopy);
+    impl LanguageTool for FakeLibrary {
+        fn name(&self) -> &str {
+            "the fake library"
+        }
+        fn copy(&self) -> &ToolCopy {
+            &self.0
+        }
+        fn open(&self, _: &Path, _: &FoundCopy, _: &CopyPlaces) -> Opened {
+            Opened::Unavailable("a test tool runs nothing".into())
+        }
+        fn built_with(&self, _: &Path, _: &[String], _: &FoundCopy, _: &CopyPlaces) -> BuiltWith {
+            BuiltWith {
+                packages: String::new(),
+            }
+        }
+    }
+
+    fn fake_library(bytes: &[u8]) -> &'static dyn LanguageTool {
+        let sha512 = base64::engine::general_purpose::STANDARD.encode(Sha512::digest(bytes));
+        Box::leak(Box::new(FakeLibrary(ToolCopy::Library(LibraryCopy {
+            library: "fakelib".into(),
+            what: "the fake library".into(),
+            holds: vec!["lib/fake.js".into()],
+            release: ToolRelease {
+                version: "1.0.0".into(),
+                page: "https://example.invalid/fakelib".into(),
+                assets: Default::default(),
+                every_machine: Some(ReleaseAsset {
+                    url: FAKE_URL.into(),
+                    archive: ReleaseArchive::Tgz {
+                        from: "package/".into(),
+                        to: String::new(),
+                    },
+                    sha256: None,
+                    sha512: Some(sha512),
+                }),
+            },
+        }))))
+    }
+
+    fn release_bytes() -> Vec<u8> {
+        tgz(&[
+            ("package/package.json", br#"{"version":"1.0.0"}"#),
+            ("package/lib/fake.js", b"module.exports = {};\n"),
+        ])
+    }
+
+    fn languages(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn a_build_install_puts_the_missing_tool_in_the_tools_folder_and_the_find_order_finds_it() {
+        let scratch = Scratch::new("installs");
+        let places = scratch.places();
+        let bytes = release_bytes();
+        let tool = fake_library(&bytes);
+        let asked = RefCell::new(Vec::new());
+        let fetch = |url: &str| {
+            asked.borrow_mut().push(url.to_string());
+            Fetched::Response {
+                status: 200,
+                body: bytes.clone(),
+            }
+        };
+        let done = install_missing(
+            &languages(&["typescript", "tsx"]),
+            &|_| Some(tool),
+            &places,
+            &fetch,
+        );
+        assert_eq!(asked.borrow().as_slice(), [FAKE_URL]);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].offer.languages, ["typescript", "tsx"]);
+        let folder = tool_folder(&places.state_dir, "fakelib");
+        assert_eq!(done[0].result, InstallResult::Installed(folder.clone()));
+        assert!(Path::new(&join(&[&folder, "lib", "fake.js"])).exists());
+        assert!(matches!(
+            find_copy(tool.copy(), &places),
+            CopySearch::Found(FoundCopy { path, .. }) if path == folder
+        ));
+        // Found now: a second build installs nothing.
+        assert!(
+            install_missing(
+                &languages(&["typescript"]),
+                &|_| Some(tool),
+                &places,
+                &fetch
+            )
+            .is_empty()
+        );
+        assert_eq!(asked.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_build_installs_the_pinned_typescript_compiler_and_a_failed_download_names_why_and_tools_install()
+     {
+        let scratch = Scratch::new("offline");
+        let places = scratch.places();
+        let asked = RefCell::new(Vec::new());
+        let fetch = |url: &str| {
+            asked.borrow_mut().push(url.to_string());
+            Fetched::Failed("offline".into())
+        };
+        let compiler: &'static dyn LanguageTool = &*TYPESCRIPT_COMPILER;
+        let done = install_missing(
+            &languages(&["typescript", "javascript"]),
+            &|_| Some(compiler),
+            &places,
+            &fetch,
+        );
+        assert_eq!(
+            asked.borrow().as_slice(),
+            ["https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz"]
+        );
+        assert!(matches!(&done[0].result, InstallResult::Failed(why) if why.contains("offline")));
+        assert!(!Path::new(&tool_folder(&places.state_dir, "typescript")).exists());
+        let CopySearch::Missing { missing } = find_copy(compiler.copy(), &places) else {
+            panic!("nothing was installed");
+        };
+        assert!(
+            missing.contains("the build's install failed: "),
+            "{missing}"
+        );
+        assert!(missing.contains("(offline)"), "{missing}");
+        assert!(
+            missing.ends_with("`code-graph tools install` installs it"),
+            "{missing}"
+        );
+    }
+
+    #[test]
+    fn a_download_that_fails_its_checksum_installs_nothing_and_the_note_says_so() {
+        let scratch = Scratch::new("checksum");
+        let places = scratch.places();
+        let tool = fake_library(&release_bytes());
+        let fetch = |_: &str| Fetched::Response {
+            status: 200,
+            body: b"not the release".to_vec(),
+        };
+        let done = install_missing(
+            &languages(&["typescript"]),
+            &|_| Some(tool),
+            &places,
+            &fetch,
+        );
+        assert!(
+            matches!(&done[0].result, InstallResult::Failed(why) if why.starts_with("checksum mismatch"))
+        );
+        assert!(!Path::new(&tool_folder(&places.state_dir, "fakelib")).exists());
+        let CopySearch::Missing { missing } = find_copy(tool.copy(), &places) else {
+            panic!("nothing was installed");
+        };
+        assert!(missing.contains("checksum mismatch"), "{missing}");
+        assert!(missing.contains("`code-graph tools install`"), "{missing}");
+    }
+
+    #[test]
+    fn with_installs_off_a_build_downloads_nothing_and_the_note_names_tools_install() {
+        let scratch = Scratch::new("off");
+        let places = scratch.places();
+        std::fs::create_dir_all(&places.state_dir).unwrap();
+        std::fs::write(
+            join(&[&places.state_dir, TOOL_PATHS_FILE]),
+            r#"{"install":false}"#,
+        )
+        .unwrap();
+        let compiler: &'static dyn LanguageTool = &*TYPESCRIPT_COMPILER;
+        let fetch = |url: &str| -> Fetched { panic!("installs are off, yet {url} was fetched") };
+        assert!(
+            install_missing(
+                &languages(&["typescript"]),
+                &|_| Some(compiler),
+                &places,
+                &fetch
+            )
+            .is_empty()
+        );
+        assert!(!Path::new(&tools_folder(&places.state_dir)).exists());
+        let CopySearch::Missing { missing } = find_copy(compiler.copy(), &places) else {
+            panic!("nothing was installed");
+        };
+        assert!(missing.contains("installs are off in"), "{missing}");
+        assert!(missing.contains("`code-graph tools install`"), "{missing}");
+    }
+
+    #[test]
+    fn a_build_install_never_installs_a_language() {
+        let scratch = Scratch::new("language");
+        let places = scratch.places();
+        let go: &'static dyn LanguageTool = &*GO_TYPE_CHECKER;
+        let fetch = |url: &str| -> Fetched { panic!("a language was fetched from {url}") };
+        assert!(install_missing(&languages(&["go"]), &|_| Some(go), &places, &fetch).is_empty());
+        assert!(!Path::new(&tools_folder(&places.state_dir)).exists());
+    }
+
+    /// A program tool code-graph installs, whose copy reports its version on standard output.
+    struct FakeProgram(ToolCopy);
+    impl LanguageTool for FakeProgram {
+        fn name(&self) -> &str {
+            "the fake program"
+        }
+        fn copy(&self) -> &ToolCopy {
+            &self.0
+        }
+        fn open(&self, _: &Path, _: &FoundCopy, _: &CopyPlaces) -> Opened {
+            Opened::Unavailable("a test tool runs nothing".into())
+        }
+        fn built_with(&self, _: &Path, _: &[String], _: &FoundCopy, _: &CopyPlaces) -> BuiltWith {
+            BuiltWith {
+                packages: String::new(),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_build_install_keeps_the_users_own_copy() {
+        use crate::contract::ProgramCopy;
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new("user");
+        let mut places = scratch.places();
+        let bin = join(&[&scratch.0, "bin"]);
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = join(&[&bin, "fakeprog"]);
+        std::fs::write(&program, "#!/bin/sh\necho 1.0.0\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        places.search_path = bin;
+        let tool: &'static dyn LanguageTool =
+            Box::leak(Box::new(FakeProgram(ToolCopy::Program(ProgramCopy {
+                program: "fakeprog".into(),
+                what: "the fake program".into(),
+                version_args: vec!["--version".into()],
+                env: Vec::new(),
+                report: Box::new(|out| out.stdout.trim().to_string()),
+                lowest: "1.0.0".into(),
+                supported: Box::new(|_| true),
+                user_places: None,
+                program_installs: true,
+                release: Some(ToolRelease {
+                    version: "1.0.0".into(),
+                    page: String::new(),
+                    assets: Default::default(),
+                    every_machine: Some(ReleaseAsset {
+                        url: FAKE_URL.into(),
+                        archive: ReleaseArchive::Gzip,
+                        sha256: Some(String::new()),
+                        sha512: None,
+                    }),
+                }),
+            }))));
+        let fetch = |url: &str| -> Fetched { panic!("the user's copy was passed over for {url}") };
+        assert!(
+            install_missing(&languages(&["fake"]), &|_| Some(tool), &places, &fetch).is_empty()
+        );
+    }
 }
