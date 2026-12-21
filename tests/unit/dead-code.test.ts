@@ -433,3 +433,51 @@ describe("classes, constructors and the catalog", () => {
     expect(langDead().totals["unwritten-table"]).toBe(0);
   });
 });
+
+// trustmybot/code-graph#58: TypeScript stores no may edge to an override, so a method that
+// overrides one its base class's callers call is used through that base, up the extends chain.
+describe("overrides called through their base", () => {
+  const OVERRIDE_FILES: Record<string, string> = {
+    "src/files.ts": [
+      "export abstract class MarkedFiles {",
+      "  abstract isEdited(): boolean;",
+      "  check(): boolean { return this.isEdited(); }",
+      "  label(): string { return 'm'; }",
+      "}",
+      "export class RoleFiles extends MarkedFiles { isEdited(): boolean { return true; } }",
+      "export class SkillFiles extends MarkedFiles { isEdited(): boolean { return false; } label(): string { return 's'; } }",
+      "export class DeepFiles extends RoleFiles { isEdited(): boolean { return super.isEdited(); } }",
+      "export class Other { isEdited(): boolean { return true; } }",
+      "",
+    ].join("\n"),
+    "src/use.ts": [
+      'import { MarkedFiles, RoleFiles, SkillFiles, DeepFiles, Other } from "./files.ts";',
+      "export function useFiles(f: MarkedFiles): boolean { return f.check(); }",
+      "export function make(): unknown[] { return [new RoleFiles(), new SkillFiles(), new DeepFiles(), new Other()]; }",
+      "",
+    ].join("\n"),
+  };
+
+  for (const strategy of ["name-based", "type-based"] as const) {
+    test(`an override of a base method that has callers is not unused, at any depth, and one of an uncalled or unrelated method still is (${strategy})`, async () => {
+      const overrideRepo = path.join(scratch, `overrides-${strategy}`);
+      gitRepo(overrideRepo, OVERRIDE_FILES);
+      const err: string[] = [];
+      expect(await runCli(["index", "--strategy", strategy], { out: () => {}, err: (t) => err.push(t), cwd: overrideRepo })).toBe(0);
+      expect(err.join("\n")).toBe("");
+      const db = openGraphDb(overrideRepo);
+      let answer: DeadCodeAnswer;
+      try {
+        answer = deadCode(db, BASE_LAYER, {});
+      } finally {
+        db.close();
+      }
+      const unused = names(answer.rows, "unused");
+      expect(unused).not.toContain("RoleFiles.isEdited");
+      expect(unused).not.toContain("SkillFiles.isEdited");
+      expect(unused).not.toContain("DeepFiles.isEdited");
+      // Nothing calls MarkedFiles.label, so its override is still unused; Other extends nothing.
+      expect(unused).toEqual(expect.arrayContaining(["SkillFiles.label", "Other.isEdited"]));
+    });
+  }
+});

@@ -446,13 +446,17 @@ fn symbol_rows(
     let callers = by_target(not_self(refs_into(db, &ids, &CALL_EDGES)?));
     let importers = by_target(refs_into(db, &ids, &["imports"])?);
     let mays = by_target(not_self(may_edges_into(db, layer, &ids)?));
+    let inherited = inherited_callers(db, layer, &symbols)?;
     let mut listed = Vec::new();
     for symbol in symbols {
         let cls = class_of(symbol);
         // Its own references and, for a constructor, its class's, but none from the constructor itself.
         let id = symbol.row.id;
         let into = |refs| refs_of(refs, id, cls);
-        let may_refs = into(&mays);
+        let may_refs: Vec<&RefInto> = into(&mays)
+            .into_iter()
+            .chain(inherited.get(&id).into_iter().flatten())
+            .collect();
         let may_judged: Vec<Judged> = may_refs.iter().map(|r| judged(r)).collect();
         let may_test = judge.is_test(db, layer, &may_judged)?;
         let may_callers: Vec<(&str, bool)> = may_refs
@@ -489,6 +493,129 @@ fn symbol_rows(
         });
     }
     Ok(listed)
+}
+
+/// The base classes of each class in `classes`, at every depth up the `instantiates` edges an
+/// extends clause makes from a class to a class, nearest first; a cycle is walked once.
+fn ancestors_of(db: &Connection, classes: &[i64]) -> rusqlite::Result<HashMap<i64, Vec<i64>>> {
+    let mut parents: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut asked: HashSet<i64> = HashSet::new();
+    let mut frontier: Vec<i64> = classes.to_vec();
+    while !frontier.is_empty() {
+        frontier.retain(|id| asked.insert(*id));
+        if frontier.is_empty() {
+            break;
+        }
+        let edges: Vec<(i64, i64)> = db
+            .prepare_cached(&format!(
+                "SELECT DISTINCT e.src_id, e.dst_id FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
+                WHERE e.src_id IN (SELECT value FROM json_each(?)) AND e.kind = 'instantiates' AND s.kind = '{TYPE_KIND}' AND d.kind = '{TYPE_KIND}' AND e.src_id <> e.dst_id ORDER BY e.src_id, e.dst_id"
+            ))?
+            .query_map(params![json_ids(&frontier)], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        frontier = Vec::new();
+        for (class, base) in edges {
+            parents.entry(class).or_default().push(base);
+            frontier.push(base);
+        }
+    }
+    let mut ancestors = HashMap::new();
+    for &class in classes {
+        let mut seen = HashSet::from([class]);
+        let mut order = Vec::new();
+        let mut level = vec![class];
+        while !level.is_empty() {
+            let mut next = Vec::new();
+            for id in level {
+                for &base in parents.get(&id).into_iter().flatten() {
+                    if seen.insert(base) {
+                        order.push(base);
+                        next.push(base);
+                    }
+                }
+            }
+            level = next;
+        }
+        ancestors.insert(class, order);
+    }
+    Ok(ancestors)
+}
+
+/// The callers each method of `symbols` has through a base class (trustmybot/code-graph#58): the
+/// calls and may edges into a method of the same name of a class up its class's `instantiates`
+/// chain, as a may edge to an override would be, where the language's resolution makes none. A
+/// call from the override itself, as through `super`, is no use of it.
+fn inherited_callers(
+    db: &Connection,
+    layer: &str,
+    symbols: &[&DeclaredSymbol],
+) -> rusqlite::Result<HashMap<i64, Vec<RefInto>>> {
+    let methods: Vec<&DeclaredSymbol> = symbols
+        .iter()
+        .copied()
+        .filter(|s| s.row.kind == METHOD_KIND && s.parent_id.is_some())
+        .collect();
+    let mut seen = HashSet::new();
+    let classes: Vec<i64> = methods
+        .iter()
+        .filter_map(|s| s.parent_id)
+        .filter(|id| seen.insert(*id))
+        .collect();
+    let ancestors = ancestors_of(db, &classes)?;
+    let bases: Vec<i64> = ancestors
+        .values()
+        .flatten()
+        .copied()
+        .collect::<HashSet<i64>>()
+        .into_iter()
+        .collect();
+    if bases.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut by_class_name: HashMap<(i64, String), Vec<i64>> = HashMap::new();
+    let rows: Vec<(i64, i64, String)> = db
+        .prepare_cached(&format!(
+            "SELECT id, parent_id, name FROM symbols WHERE parent_id IN (SELECT value FROM json_each(?)) AND kind = '{METHOD_KIND}' ORDER BY id"
+        ))?
+        .query_map(params![json_ids(&bases)], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, class, name) in rows {
+        by_class_name.entry((class, name)).or_default().push(id);
+    }
+    let base_methods: Vec<i64> = by_class_name.values().flatten().copied().collect();
+    let mut into_base = by_target(refs_into(db, &base_methods, &CALL_EDGES)?);
+    for (target, refs) in by_target(may_edges_into(db, layer, &base_methods)?) {
+        into_base.entry(target).or_default().extend(refs);
+    }
+    let mut inherited: HashMap<i64, Vec<RefInto>> = HashMap::new();
+    for method in methods {
+        let Some(class) = method.parent_id else {
+            continue;
+        };
+        let overridden = ancestors
+            .get(&class)
+            .into_iter()
+            .flatten()
+            .filter_map(|base| by_class_name.get(&(*base, method.row.name.clone())))
+            .flatten();
+        let callers: Vec<RefInto> = overridden
+            .flat_map(|base| into_base.get(base).into_iter().flatten())
+            .filter(|r| r.id != method.row.id && r.id != r.target)
+            .map(|r| RefInto {
+                id: r.id,
+                qualified_name: r.qualified_name.clone(),
+                kind: r.kind.clone(),
+                path: r.path.clone(),
+                target: r.target,
+            })
+            .collect();
+        if !callers.is_empty() {
+            inherited.insert(method.row.id, callers);
+        }
+    }
+    Ok(inherited)
 }
 
 /// `isCatalog`: SQLite's own catalog, whatever the case of its name.
