@@ -3,7 +3,8 @@ name: release
 # Ships an rc or stable release as a GitHub release of this repo when a tag is pushed
 # (docs/RELEASE.md): vX.Y.Z-rc.N makes the prerelease X.Y.Z-rc.N; vX.Y.Z makes the release X.Y.Z,
 # only when an rc of the same version passed on the same commit. Either holds the `npm pack`
-# tarballs of the six platform packages and of the main package, and SHA256SUMS over the seven.
+# tarballs of the six platform packages and of the main package, an archive of each platform
+# package, install.sh, install.ps1, and SHA256SUMS over them.
 # Any other tag fails. Nothing is released on a merge; only a pushed tag releases. The version
 # comes from the tag alone. Nothing goes to npm, so no npm account or token is needed. Ported from
 # trustmybot/tmb's release.yml.
@@ -117,9 +118,15 @@ jobs:
             npm pack "./npm/$target" --pack-destination "$RUNNER_TEMP/assets"
           done
           npm pack --pack-destination "$RUNNER_TEMP/assets"
+      # An archive of each platform package's files, to install the code-graph command without npm.
+      - run: bun scripts/release-assets.ts archive "$RUNNER_TEMP/assets"
+      # The installers that fetch this machine's archive from a release: install.sh for macOS and
+      # Linux, install.ps1 for Windows.
+      - run: cp install/install.sh "$RUNNER_TEMP/assets/install.sh"
+      - run: cp install/install.ps1 "$RUNNER_TEMP/assets/install.ps1"
       - name: Write the checksums
-        run: cd "$RUNNER_TEMP/assets" && sha256sum trustmybot-code-graph-*.tgz > SHA256SUMS
-      # Fails unless the folder holds exactly the seven tarballs and SHA256SUMS.
+        run: cd "$RUNNER_TEMP/assets" && sha256sum trustmybot-code-graph-*.tgz code-graph-*.tar.gz code-graph-*.zip install.sh install.ps1 > SHA256SUMS
+      # Fails unless the folder holds exactly the seven tarballs, the six archives, install.sh, install.ps1 and SHA256SUMS.
       - run: bun scripts/release-assets.ts check "$VERSION" "$RUNNER_TEMP/assets"
       # GitHub's generated notes since the previous tag of the same kind; the one-line note when
       # the API fails.

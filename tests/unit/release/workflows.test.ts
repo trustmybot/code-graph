@@ -4,6 +4,7 @@ import path from "node:path";
 import { PINNED_HONO } from "../../lib/pinned-repo.ts";
 import { REPO_ROOT } from "../../lib/paths.ts";
 import { platformFiles } from "../../../scripts/build-package.ts";
+import { archiveName, INSTALL_POWERSHELL_SCRIPT, INSTALL_SCRIPT } from "../../../scripts/release-assets.ts";
 import { PLATFORM_TARGETS } from "../../../src/native/platform.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine.
@@ -72,8 +73,27 @@ describe("ci.yml", () => {
     expect(ci.on.push).toEqual({ branches: ["dev", "main"] });
   });
 
-  test("has the job named test, the check the rulesets require, the native job of the Rust core and the packages job", () => {
-    expect(Object.keys(ci.jobs)).toEqual(["test", "native", "packages"]);
+  test("has the job named test, the check the rulesets require, the native job of the Rust core, the packages job and the Windows installer's job", () => {
+    expect(Object.keys(ci.jobs)).toEqual(["test", "native", "packages", "install-windows"]);
+  });
+
+  test("the install-windows job runs the install.ps1 test on windows-latest in PowerShell 7 and in Windows PowerShell 5.1", () => {
+    const job = ci.jobs["install-windows"] as Job & { "runs-on"?: string };
+    expect(job["runs-on"]).toBe("windows-latest");
+    expect(job.if).toBeUndefined();
+    const test7 = stepRunning(job, "pwsh -NoProfile -File tests/install/install-ps1.tests.ps1");
+    const test51 = stepRunning(job, "powershell -NoProfile -ExecutionPolicy Bypass -File tests/install/install-ps1.tests.ps1");
+    expect(test7).toBeGreaterThan(job.steps.findIndex((step) => step.uses?.startsWith("actions/checkout@")));
+    expect(test51).toBeGreaterThan(test7);
+    for (const file of [path.join("install", INSTALL_POWERSHELL_SCRIPT), path.join("tests", "install", "install-ps1.tests.ps1")]) expect(existsSync(path.join(REPO_ROOT, file))).toBe(true);
+  });
+
+  test("the install-windows job lints install.ps1 with PSScriptAnalyzer only when the runner image has it, before the tests", () => {
+    const job = ci.jobs["install-windows"]!;
+    const lint = stepContaining(job, "Invoke-ScriptAnalyzer -Path install/install.ps1");
+    expect(lint).toBeGreaterThanOrEqual(0);
+    expect(job.steps[lint]!.run).toContain("if (Get-Module -ListAvailable -Name PSScriptAnalyzer)");
+    expect(lint).toBeLessThan(stepContaining(job, "install-ps1.tests.ps1"));
   });
 
   test("builds and smoke-tests all six platform packages on every pull request and push, uploading nothing", () => {
@@ -329,20 +349,39 @@ function describeBuildAndPublish(name: string): void {
     for (const target of PLATFORM_TARGETS.filter((t) => t.os !== "win32")) expect(publish.steps[order[2]!]!.run).toContain(`npm/${target.target}/${platformFiles(target).binary}`);
   });
 
-  test("publish packs the six platform packages and the main package, writes SHA256SUMS over the seven, checks the assets, then attaches them all to the GitHub release", () => {
+  test("publish packs the six platform packages and the main package, archives the six platform packages, writes SHA256SUMS over them and both installers, checks the assets, then attaches them all to the GitHub release", () => {
     const pack = stepContaining(publish, "npm pack");
+    const archive = stepRunning(publish, 'bun scripts/release-assets.ts archive "$RUNNER_TEMP/assets"');
     const sums = stepContaining(publish, "sha256sum");
     const check = stepRunning(publish, 'bun scripts/release-assets.ts check "$VERSION" "$RUNNER_TEMP/assets"');
     const create = createsRelease(publish);
-    expect([pack, sums, check, create].every((index) => index >= 0)).toBe(true);
-    expect(pack < sums && sums < check && check < create).toBe(true);
+    expect([pack, archive, sums, check, create].every((index) => index >= 0)).toBe(true);
+    expect(pack < archive && archive < sums && sums < check && check < create).toBe(true);
+    // The archives are packed from the verified packages, their binaries already executable.
+    expect(archive).toBeGreaterThan(stepRunning(publish, "bun scripts/build-package.ts verify"));
+    expect(archive).toBeGreaterThan(stepContaining(publish, "chmod +x"));
     const packScript = publish.steps[pack]!.run!;
     expect(packScript).toContain('npm pack "./npm/$target" --pack-destination "$RUNNER_TEMP/assets"');
     expect(loopTargets(packScript)?.sort()).toEqual(PLATFORM_TARGETS.map((t) => t.target).sort());
     expect(packScript.trim().split("\n").at(-1)!.trim()).toBe('npm pack --pack-destination "$RUNNER_TEMP/assets"');
-    expect(publish.steps[sums]!.run).toBe('cd "$RUNNER_TEMP/assets" && sha256sum trustmybot-code-graph-*.tgz > SHA256SUMS');
+    expect(publish.steps[sums]!.run).toBe('cd "$RUNNER_TEMP/assets" && sha256sum trustmybot-code-graph-*.tgz code-graph-*.tar.gz code-graph-*.zip install.sh install.ps1 > SHA256SUMS');
+    // Every archive name matches one of the checksum line's patterns.
+    const patterns = ["code-graph-*.tar.gz", "code-graph-*.zip"].map((glob) => new Bun.Glob(glob));
+    for (const { target } of PLATFORM_TARGETS) expect(patterns.some((glob) => glob.match(archiveName(target)))).toBe(true);
     expect(publish.steps[create]!.run).toContain('"$RUNNER_TEMP"/assets/*');
   });
+
+  for (const script of [INSTALL_SCRIPT, INSTALL_POWERSHELL_SCRIPT]) {
+    test(`publish copies install/${script} into the assets before SHA256SUMS is written, so the release attaches it and the checksums cover it`, () => {
+      const copy = stepRunning(publish, `cp install/${script} "$RUNNER_TEMP/assets/${script}"`);
+      const sums = stepContaining(publish, "sha256sum");
+      expect(copy).toBeGreaterThan(stepContaining(publish, "npm pack"));
+      expect(copy).toBeLessThan(sums);
+      expect(publish.steps[sums]!.run!.split(" > ")[0]!.split(" ")).toContain(script);
+      expect(sums).toBeLessThan(stepRunning(publish, 'bun scripts/release-assets.ts check "$VERSION" "$RUNNER_TEMP/assets"'));
+      expect(existsSync(path.join(REPO_ROOT, "install", script))).toBe(true);
+    });
+  }
 
   test("publish may write the repo's contents, for the release and its tag, and nothing else", () => {
     expect(publish.permissions).toEqual({ contents: "write" });
