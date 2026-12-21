@@ -87,6 +87,10 @@ function dead(options: Parameters<typeof deadCode>[2] = {}): DeadCodeAnswer {
   }
 }
 
+// The first type-based index in a fresh state folder installs the TypeScript compiler and says so
+// on stderr; that notice is no error of the index.
+const errorsOf = (err: string[]): string => err.join("\n").split("\n").filter((line) => !/^Installed the .+ at /.test(line)).join("\n");
+
 const names = (rows: DeadCodeRow[], category?: string): string[] => rows.filter((row) => category === undefined || row.category === category).map((row) => row.qualifiedName);
 
 describe("the four lists", () => {
@@ -464,7 +468,7 @@ describe("overrides called through their base", () => {
       gitRepo(overrideRepo, OVERRIDE_FILES);
       const err: string[] = [];
       expect(await runCli(["index", "--strategy", strategy], { out: () => {}, err: (t) => err.push(t), cwd: overrideRepo })).toBe(0);
-      expect(err.join("\n")).toBe("");
+      expect(errorsOf(err)).toBe("");
       const db = openGraphDb(overrideRepo);
       let answer: DeadCodeAnswer;
       try {
@@ -502,7 +506,7 @@ describe("overrides called through their base", () => {
       });
       const err: string[] = [];
       expect(await runCli(["index", "--strategy", strategy], { out: () => {}, err: (t) => err.push(t), cwd: holderRepo })).toBe(0);
-      expect(err.join("\n")).toBe("");
+      expect(errorsOf(err)).toBe("");
       const db = openGraphDb(holderRepo);
       let answer: DeadCodeAnswer;
       try {
