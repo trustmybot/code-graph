@@ -45,7 +45,7 @@ Python has two candidate type checkers, Pyrefly and ty; code-graph uses one, cho
 3. Both are: the one the repo's top configures, `pyrefly.toml` or `[tool.pyrefly]` against `ty.toml` or `[tool.ty]`; configuring neither or both, rule 4's choice. For example, a repo with `[tool.ty]` in its `pyproject.toml` runs ty.
 4. Neither is: code-graph's pinned ty when `uv` or `ruff` is on PATH or in `~/.local/bin` or `~/.cargo/bin`, or the repo has `uv.lock`, `ruff.toml`, `.ruff.toml`, `[tool.uv]` or `[tool.ruff]`; else code-graph's pinned Pyrefly 1.5.3. For example, a repo with `uv.lock` on a machine with neither installs ty; one with no such sign installs Pyrefly. A user's copy below the lowest version counts as not found.
 
-The layer's note says which ran and why, such as `python: Pyrefly: code-graph's copy; no Pyrefly, ty, uv or ruff found`. code-graph's copies go in its tools folder, never into the user's Python.
+The layer's note says which ran, where and why, such as `python: code-graph's Pyrefly 1.5.3 at <tools folder>/pyrefly (no Pyrefly, ty, uv or ruff found), so type-based resolution`. code-graph's copies go in its tools folder, never into the user's Python.
 
 ## The fixture module
 

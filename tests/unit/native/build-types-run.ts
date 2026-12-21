@@ -21,10 +21,10 @@ export type BuildRun = {
   typescriptScript: string;
 };
 
-type Addon = { buildLayer(dbFile: string, repoDir: string, commit: string, layer: string, options?: string): string };
+type Addon = { buildLayer(dbFile: string, repoDir: string, commit: string, layer: string, options?: string): Promise<string> };
 
 const run = JSON.parse(process.argv[2]!) as BuildRun;
 
 const addon = createRequire(import.meta.url)(nativeAddonPath()) as Addon;
-const native = JSON.parse(addon.buildLayer(run.native, run.repoDir, run.commit, run.layer, JSON.stringify({ force: run.force, strategy: run.strategy, places: run.places, typescriptScript: run.typescriptScript }))) as BuildStats;
+const native = JSON.parse(await addon.buildLayer(run.native, run.repoDir, run.commit, run.layer, JSON.stringify({ force: run.force, strategy: run.strategy, places: run.places, typescriptScript: run.typescriptScript }))) as BuildStats;
 console.log(JSON.stringify({ native }));

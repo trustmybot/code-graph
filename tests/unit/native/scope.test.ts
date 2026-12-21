@@ -166,6 +166,14 @@ describe("scope from the Rust addon", () => {
     expect(result.concepts).toEqual([{ name: "pricing", kind: "rule", status: "verified", statusReason: null }]);
   });
 
+  test("a file anchor widens through its own symbols, as anchors naming them would (#59)", () => {
+    const byFile = scopeParity({ anchors: ["src/core/price.ts"] });
+    expect(viaOf(byFile, "src/core/checkout.ts")).toContain("caller:price");
+    expect(viaOf(byFile, "tests/price.test.ts")).toContain("test:price");
+    const bySymbols = scopeParity({ anchors: ["round", "price"] });
+    expect(all(byFile).map((f) => f.path)).toEqual(expect.arrayContaining(all(bySymbols).map((f) => f.path)));
+  });
+
   test("weight ties are broken by path, as localeCompare orders paths that differ in case", () => {
     const result = scopeParity({ anchors: ["fruit"] });
     const callers = result.files.filter((f) => f.via.join(" ") === "caller:fruit import:fruit").map((f) => f.path);

@@ -110,11 +110,20 @@ pub fn open_graph_db(file: &Path, program: &str) -> Result<Connection, String> {
         let upgrade = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failure)?;
-        schema::upgrade(&upgrade, version).map_err(failure)?;
-        ensure_tests_area(&upgrade, program).map_err(failure)?;
-        upgrade
-            .pragma_update(None, "user_version", GRAPH_SCHEMA_VERSION)
+        // Read again under the write lock: another open may have upgraded the file meanwhile.
+        let version: i64 = upgrade
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(failure)?;
+        if version > GRAPH_SCHEMA_VERSION {
+            return Err(newer_graph_refusal(&shown, version, program));
+        }
+        if version < GRAPH_SCHEMA_VERSION {
+            schema::upgrade(&upgrade, version).map_err(failure)?;
+            ensure_tests_area(&upgrade, program).map_err(failure)?;
+            upgrade
+                .pragma_update(None, "user_version", GRAPH_SCHEMA_VERSION)
+                .map_err(failure)?;
+        }
         upgrade.commit().map_err(failure)?;
     }
     Ok(db)
@@ -611,6 +620,58 @@ mod tests {
             .query_row("SELECT count(*) FROM areas", [], |row| row.get(0))
             .unwrap();
         assert_eq!(areas, 1);
+    }
+
+    #[test]
+    fn concurrent_opens_of_a_schema_2_graph_all_upgrade_it() {
+        let file = scratch("concurrent");
+        drop(open_graph(&file).unwrap());
+        let old = Connection::open(&file).unwrap();
+        old.execute_batch("ALTER TABLE layers DROP COLUMN unresolved_imports")
+            .unwrap();
+        old.pragma_update(None, "user_version", 2).unwrap();
+        drop(old);
+        let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let opens: Vec<_> = (0..8)
+            .map(|_| {
+                let (file, start) = (file.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    open_graph(&file).map(drop)
+                })
+            })
+            .collect();
+        for open in opens {
+            assert_eq!(open.join().unwrap(), Ok(()));
+        }
+        let db = open_graph(&file).unwrap();
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, GRAPH_SCHEMA_VERSION);
+        let columns: i64 = db
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('layers') WHERE name = 'unresolved_imports'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 1);
+    }
+
+    #[test]
+    fn a_schema_2_graph_holding_the_schema_3_column_upgrades() {
+        let file = scratch("guarded");
+        drop(open_graph(&file).unwrap());
+        Connection::open(&file)
+            .unwrap()
+            .pragma_update(None, "user_version", 2)
+            .unwrap();
+        let db = open_graph(&file).unwrap();
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, GRAPH_SCHEMA_VERSION);
     }
 
     #[test]

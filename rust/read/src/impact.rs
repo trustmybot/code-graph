@@ -10,15 +10,20 @@ use crate::card::{
 };
 use crate::find::{FILE_KIND, SymbolRow, symbol_rows_named};
 use crate::js_order::{Either, Null};
-use crate::js_text::{js_trim, locale_compare};
+use crate::js_text::{js_trim, locale_compare, utf16_compare};
 use crate::near;
 use rusqlite::types::Value;
-use rusqlite::{Connection, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-/// The edge kinds the walks follow from a symbol to its callers: `IMPACT_EDGES`.
-const IMPACT_EDGES: [&str; 2] = ["calls", "instantiates"];
+/// A name read as a value, not called: an argument, a loop's iterable, an element access's object.
+const VALUE_REFERENCE: &str = "references";
+/// The edge kinds the walks follow from a symbol to its callers: `IMPACT_EDGES`. A value reference
+/// carries the walk from a variable that holds a function on to the code that reads the variable.
+const IMPACT_EDGES: [&str; 3] = ["calls", "instantiates", VALUE_REFERENCE];
+/// The kinds of a symbol that can hold a function as a value: a table or map of functions.
+const HOLDER_KINDS: [&str; 2] = ["global_variable", "field"];
 /// The callers one impact page lists when no limit is given: `IMPACT_LIMIT`.
 const IMPACT_LIMIT: f64 = 50.0;
 /// The longest path, in calls, a path search looks for when no max depth is given: `PATH_MAX_DEPTH`.
@@ -69,6 +74,10 @@ pub struct ImpactCaller {
     pub depth: i64,
     pub calls: String,
     pub call_line: Option<i64>,
+    /// On a caller that reads a variable holding the symbol before it, not a call: the hop, as
+    /// "held in MACHINE_CHECKS, referenced by runChecks".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
 }
 
 /// A caller reached only through a may edge, with its label: `MayImpactCaller`.
@@ -100,6 +109,9 @@ pub struct CoveringTest {
     pub test: String,
     pub reaches: Reaches,
     pub depth: i64,
+    /// When the way from the symbol to the test passes a variable that holds a function: that hop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
 }
 
 /// A covering test with the symbol asked about: `CoveringTest & { symbol }`.
@@ -110,6 +122,9 @@ pub struct SymbolTest {
     pub reaches: Reaches,
     pub depth: i64,
     pub symbol: String,
+    /// When the way from the symbol to the test passes a variable that holds a function: that hop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
 }
 
 /// What `impact` answers for a symbol it found; the may keys only when asked for may callers.
@@ -256,14 +271,18 @@ struct Edge {
     target: i64,
     candidates: Option<i64>,
     may: bool,
+    kind: String,
 }
 
-/// A caller a walk reached: `Reached`.
+/// A caller a walk reached: `Reached`. `hop` labels its own edge when it reads a variable that
+/// holds the symbol before it; `held` is the first such hop on the way from the symbol walked from.
 #[derive(Clone)]
 struct Reached {
     edge: Edge,
     depth: i64,
     via: i64,
+    hop: Option<String>,
+    held: Option<String>,
 }
 
 /// A `Map` keyed by id or name that keeps the order keys were first set, as JavaScript's does.
@@ -374,7 +393,7 @@ fn seeds_of(db: &Connection, layer: &str, row: &SymbolRow) -> rusqlite::Result<V
         .collect()
 }
 
-const EDGE_COLUMNS: &str = "s.id, s.qualified_name AS qualifiedName, s.kind, s.path, s.start_line AS line, e.line AS callLine, e.dst_id AS target";
+const EDGE_COLUMNS: &str = "s.id, s.qualified_name AS qualifiedName, s.kind, s.path, s.start_line AS line, e.line AS callLine, e.dst_id AS target, e.kind AS edgeKind";
 
 fn edge_of(row: &rusqlite::Row, may: bool) -> rusqlite::Result<Edge> {
     Ok(Edge {
@@ -387,9 +406,50 @@ fn edge_of(row: &rusqlite::Row, may: bool) -> rusqlite::Result<Edge> {
         },
         call_line: row.get(5)?,
         target: row.get(6)?,
-        candidates: if may { Some(row.get(7)?) } else { None },
+        candidates: if may { Some(row.get(8)?) } else { None },
         may,
+        kind: row.get(7)?,
     })
+}
+
+/// The hop `edge` makes when it reads a variable that holds a function, named by the variable and
+/// the reader, as "held in MACHINE_CHECKS, referenced by runChecks"; none for any other edge.
+fn holder_hop(
+    db: &Connection,
+    edge: &Edge,
+    reached: &ReachedMap,
+) -> rusqlite::Result<Option<String>> {
+    if edge.kind != VALUE_REFERENCE {
+        return Ok(None);
+    }
+    let held_in: Option<(String, String)> = match reached.get(&edge.target) {
+        Some(node) => Some((
+            node.edge.source.qualified_name.clone(),
+            node.edge.source.kind.clone(),
+        )),
+        None => db
+            .prepare_cached("SELECT qualified_name, kind FROM symbols WHERE id = ?")?
+            .query_row(params![edge.target], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?,
+    };
+    Ok(held_in
+        .filter(|(_, kind)| HOLDER_KINDS.contains(&kind.as_str()))
+        .map(|(name, _)| {
+            format!(
+                "held in {name}, referenced by {}",
+                edge.source.qualified_name
+            )
+        }))
+}
+
+/// The hop of `edge` itself, else the first hop on the way to the symbol it reaches.
+fn held_on_way(
+    db: &Connection,
+    edge: &Edge,
+    reached: &ReachedMap,
+) -> rusqlite::Result<Option<String>> {
+    Ok(holder_hop(db, edge, reached)?
+        .or_else(|| reached.get(&edge.target).and_then(|node| node.held.clone())))
 }
 
 /// `mustEdgesInto`: the must edges of `kinds` into the symbols `ids`.
@@ -399,7 +459,7 @@ fn must_edges_into(db: &Connection, ids: &[i64], kinds: &[&str]) -> rusqlite::Re
     }
     let sql = format!(
         "SELECT DISTINCT {EDGE_COLUMNS} FROM edges e {NAMED_SOURCE}
-        WHERE e.dst_id IN (SELECT value FROM json_each(?)) AND e.kind IN ({}) ORDER BY s.path, e.line, s.qualified_name",
+        WHERE e.dst_id IN (SELECT value FROM json_each(?)) AND e.kind IN ({}) ORDER BY s.path, e.line, s.qualified_name, e.kind",
         placeholders(kinds.len())
     );
     let values: Vec<Value> = std::iter::once(Value::Text(json_ids(ids)))
@@ -535,18 +595,31 @@ fn walk_callers(
                 None => {
                     frontier.push(edge.source.id);
                     let via = edge.target;
-                    reached.set(edge.source.id, Reached { edge, depth, via });
+                    let hop = holder_hop(db, &edge, &reached)?;
+                    let held = held_on_way(db, &edge, &reached)?;
+                    reached.set(
+                        edge.source.id,
+                        Reached {
+                            edge,
+                            depth,
+                            via,
+                            hop,
+                            held,
+                        },
+                    );
                 }
                 Some(verdict) => {
                     let test = test_name(&verdict, &edge.source);
                     if !tests.contains(&test) {
                         let reaches = reaches_of(db, edge.target, &reached)?;
+                        let held = held_on_way(db, &edge, &reached)?;
                         tests.set(
                             test.clone(),
                             CoveringTest {
                                 test,
                                 reaches,
                                 depth,
+                                held,
                             },
                         );
                     }
@@ -580,12 +653,14 @@ fn add_covering_tests(
         let depth = depth_of(r.target) + 1;
         if tests.get(&test).is_none_or(|known| depth < known.depth) {
             let reaches = reaches_of(db, r.target, reached)?;
+            let held = held_on_way(db, r, reached)?;
             tests.set(
                 test.clone(),
                 CoveringTest {
                     test,
                     reaches,
                     depth,
+                    held,
                 },
             );
         }
@@ -627,6 +702,7 @@ fn caller_row(
         depth: node.depth,
         calls: reaches_of(db, node.via, reached)?.qualified_name,
         call_line: node.edge.call_line,
+        held: node.hop.clone(),
     })
 }
 
@@ -863,6 +939,7 @@ pub fn tests_for(
                         reaches: test.reaches,
                         depth: test.depth,
                         symbol: node.qualified_name.clone(),
+                        held: test.held,
                     },
                 );
             }
@@ -889,11 +966,120 @@ pub(crate) fn test_names_of(
     layer: &str,
     id: i64,
 ) -> rusqlite::Result<Vec<String>> {
-    let found = impact_of(db, layer, &[id], None, false)?;
-    Ok(sorted_tests(&found.must.tests)
-        .into_iter()
-        .map(|test| test.test)
-        .collect())
+    Ok(test_names_of_groups(db, layer, &[vec![id]])?.remove(0))
+}
+
+/// The tests `tests_for` gives for each of `rows`, a symbol or a file, in its order: by depth, then
+/// by name. One walk serves every row.
+pub(crate) fn test_names_of_rows(
+    db: &Connection,
+    layer: &str,
+    rows: &[&SymbolRow],
+) -> rusqlite::Result<Vec<Vec<String>>> {
+    let groups: Vec<Vec<i64>> = rows
+        .iter()
+        .map(|row| seeds_of(db, layer, row))
+        .collect::<rusqlite::Result<_>>()?;
+    test_names_of_groups(db, layer, &groups)
+}
+
+/// For each group of seeds, the tests `impact_of` finds for that group alone, ordered as
+/// `sorted_tests` orders them, from one read of the graph around all the groups. A group's tests are
+/// the test code with a walked or a test edge into the seeds or a production caller reached from
+/// them, each at one more than the least depth of what it reaches.
+fn test_names_of_groups(
+    db: &Connection,
+    layer: &str,
+    groups: &[Vec<i64>],
+) -> rusqlite::Result<Vec<Vec<String>>> {
+    let mut judge = TestJudge::new(db)?;
+    let mut kinds: Vec<&str> = IMPACT_EDGES.to_vec();
+    for kind in test_edges() {
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    // Each read node's sources: (source, by a walked edge), and each source's test name, if test code.
+    let mut sources_of: HashMap<i64, Vec<(i64, bool)>> = HashMap::new();
+    let mut test_of: HashMap<i64, Option<String>> = HashMap::new();
+    let mut read: HashSet<i64> = HashSet::new();
+    let mut frontier: Vec<i64> = Vec::new();
+    for id in groups.iter().flatten() {
+        if read.insert(*id) {
+            frontier.push(*id);
+        }
+    }
+    while !frontier.is_empty() {
+        let edges = must_edges_into(db, &frontier, &kinds)?;
+        let mut fresh: Vec<&Node> = Vec::new();
+        let mut fresh_ids: HashSet<i64> = HashSet::new();
+        for edge in &edges {
+            if !test_of.contains_key(&edge.source.id) && fresh_ids.insert(edge.source.id) {
+                fresh.push(&edge.source);
+            }
+        }
+        let verdicts = judge.verdicts(db, layer, fresh.iter().copied())?;
+        for (node, verdict) in fresh.iter().zip(verdicts) {
+            test_of.insert(node.id, verdict.map(|verdict| test_name(&verdict, node)));
+        }
+        frontier = Vec::new();
+        for edge in &edges {
+            let walked = IMPACT_EDGES.contains(&edge.kind.as_str());
+            sources_of
+                .entry(edge.target)
+                .or_default()
+                .push((edge.source.id, walked));
+            if walked && test_of[&edge.source.id].is_none() && read.insert(edge.source.id) {
+                frontier.push(edge.source.id);
+            }
+        }
+    }
+    let no_sources: Vec<(i64, bool)> = Vec::new();
+    let mut answers = Vec::with_capacity(groups.len());
+    for seeds in groups {
+        let own: HashSet<i64> = seeds.iter().copied().collect();
+        // The production callers reached from the group, at their least depth, seeds at 0.
+        let mut depth_of: HashMap<i64, i64> = seeds.iter().map(|id| (*id, 0)).collect();
+        let mut reached: Vec<i64> = seeds.clone();
+        let mut level = seeds.clone();
+        let mut depth = 0;
+        while !level.is_empty() {
+            depth += 1;
+            let mut next = Vec::new();
+            for id in &level {
+                for (source, walked) in sources_of.get(id).unwrap_or(&no_sources) {
+                    if *walked && test_of[source].is_none() && !depth_of.contains_key(source) {
+                        depth_of.insert(*source, depth);
+                        next.push(*source);
+                    }
+                }
+            }
+            reached.extend(&next);
+            level = next;
+        }
+        let mut tests: HashMap<String, i64> = HashMap::new();
+        for id in &reached {
+            for (source, _) in sources_of.get(id).unwrap_or(&no_sources) {
+                let Some(Some(test)) = test_of.get(source) else {
+                    continue;
+                };
+                if own.contains(source) {
+                    continue;
+                }
+                let depth = depth_of[id] + 1;
+                let known = tests.entry(test.clone()).or_insert(depth);
+                *known = (*known).min(depth);
+            }
+        }
+        let mut tests: Vec<(String, i64)> = tests.into_iter().collect();
+        tests.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| locale_compare(&a.0, &b.0))
+                .then_with(|| utf16_compare(&a.0, &b.0))
+        });
+        answers.push(tests.into_iter().map(|(test, _)| test).collect());
+    }
+    Ok(answers)
 }
 
 /// A number as JavaScript writes it in a template string, for the whole and simple numbers a max

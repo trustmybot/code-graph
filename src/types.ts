@@ -249,6 +249,8 @@ export type UnresolvedOptions = {
   skipAreas?: string[];
   limit?: number;
   offset?: number;
+  /** Call sites each group lists, from 1 to `UNRESOLVED_SITES_MAX`; default `UNRESOLVED_SITES_DEFAULT`. */
+  sites?: number;
 };
 export type UnresolvedCalls = {
   /** The groups and the calls in them, after the filters, on every page. */
@@ -297,8 +299,13 @@ export type BuildStats = {
   notParsed: number;
   /** What the graph does not read: code in languages code-graph has no module for, and files left out by rule (trustmybot/tmb#234). */
   notRead: NotRead;
-  /** The resolution strategy the layer was asked to be built by (trustmybot/tmb#311). */
-  strategy: ResolutionStrategy;
+  /**
+   * The resolution strategy the layer's calls were resolved by (trustmybot/tmb#311): the strategy it
+   * was asked to be built by, except that a layer asked to be type-based is "name-based" when none of
+   * its calls was resolved by a type tool, and "mixed" when some were and a language with a tool fell
+   * back to name-based resolution (strategyNote says which).
+   */
+  strategy: ResolutionStrategy | "mixed";
   /** Why a language was resolved by name although type-based resolution was asked for, and what a checker's answers rest on that the reader should know; null when neither. */
   strategyNote: string | null;
   /** The parts of the strategy note the user can act on (NoteKind "actionable"), in its order; null when none is. */
@@ -573,6 +580,8 @@ export type ImpactCaller = ImpactNode & {
   depth: number;
   calls: string;
   callLine: number | null;
+  /** On a caller that reads a variable holding the symbol before it, not a call: "held in MACHINE_CHECKS, referenced by runChecks". */
+  held?: string;
 };
 /** A caller reached only through a may edge: "may, 1 of N" when its own call is the may edge, else "may". */
 export type MayImpactCaller = ImpactCaller & {
@@ -586,6 +595,8 @@ export type CoveringTest = {
     path: string;
   };
   depth: number;
+  /** When the way from the symbol to the test passes a variable that holds a function: that hop, as a caller's `held` names it. */
+  held?: string;
 };
 /** A name that resolved to no single symbol: the candidates when several share it, else the nearest names. */
 export type NameMiss = {

@@ -212,17 +212,27 @@ describe("paging and caps", () => {
     expect(unresolvedCalls(db, BASE_LAYER, { limit: 0 }).groups).toHaveLength(1);
   });
 
-  test("a group lists at most 50 call sites and counts the rest; a reason lists its ten top names and counts the rest", () => {
+  test("a group lists 5 call sites by default and counts the rest; a reason lists its ten top names and counts the rest", () => {
     const byName = unresolvedCalls(db, CAP_LAYER, { by: "name", name: "spam" }).groups as UnresolvedNameGroup[];
     expect(byName[0]!.calls).toBe(60);
-    expect(byName[0]!.sites).toHaveLength(50);
-    expect(byName[0]!.more).toBe(10);
+    expect(byName[0]!.sites).toHaveLength(5);
+    expect(byName[0]!.more).toBe(55);
     const byReason = unresolvedCalls(db, CAP_LAYER).groups as UnresolvedReasonGroup[];
     expect(byReason[0]!.calls).toBe(72);
     expect(byReason[0]!.names[0]).toEqual({ name: "spam", calls: 60 });
     expect(byReason[0]!.names).toHaveLength(10);
     expect(byReason[0]!.moreNames).toBe(3);
-    expect(byReason[0]!.more).toBe(22);
+    expect(byReason[0]!.more).toBe(67);
+  });
+
+  test("the sites option lists more call sites per group, from 1 to 100", () => {
+    const all = unresolvedCalls(db, CAP_LAYER, { by: "name", name: "spam", sites: 60 }).groups as UnresolvedNameGroup[];
+    expect(all[0]!.sites).toHaveLength(60);
+    expect(all[0]!.more).toBe(0);
+    const one = unresolvedCalls(db, CAP_LAYER, { by: "name", name: "spam", sites: 0 }).groups as UnresolvedNameGroup[];
+    expect(one[0]!.sites).toHaveLength(1);
+    const byReason = unresolvedCalls(db, CAP_LAYER, { sites: 1000 }).groups as UnresolvedReasonGroup[];
+    expect(byReason[0]!.sites).toHaveLength(72);
   });
 });
 
@@ -230,7 +240,7 @@ describe("the MCP tool's schema", () => {
   test("its schema takes no other field and names the groupings and reasons as enums", () => {
     const schema = TOOLS.code_graph_unresolved.inputSchema;
     expect(schema.additionalProperties).toBe(false);
-    expect(Object.keys(schema.properties)).toEqual(["by", "reason", "name", "area", "skip_areas", "limit", "offset"]);
+    expect(Object.keys(schema.properties)).toEqual(["by", "reason", "name", "area", "skip_areas", "limit", "offset", "sites"]);
     // Read into copies: bun's toMatchObject with an asymmetric matcher writes the matcher into the object it checks.
     expect([...((schema.properties.by as { enum: string[] }).enum)]).toEqual(["reason", "name"]);
     const reasons = [...(schema.properties.reason as { enum: string[] }).enum];
@@ -253,7 +263,7 @@ describe("on an indexed repo", () => {
 
   beforeAll(async () => {
     repo = path.join(scratch, "app");
-    // Under name-based resolution both calls are unresolved with no reason stated.
+    // Under name-based resolution both calls are unresolved, and no-declaration: no symbol of the repo is named `gone` or `map`.
     gitRepo(repo, { "src/app.ts": ['import { gone } from "./gone";', "export function run(items: number[]) {", "  gone();", "  return items.map((n) => n + 1);", "}", ""].join("\n") });
     expect((await cg(["index", "--strategy", "name-based"])).code).toBe(0);
   });
@@ -265,7 +275,7 @@ describe("on an indexed repo", () => {
     const lines = run.out.split("\n");
     expect(lines.slice(1)).toEqual([
       "Unresolved calls: 2 in 1 group by reason; showing 1 to 1.",
-      "not-stated  2 calls",
+      "no-declaration  2 calls",
       "  names: gone 1, items.map 1",
       "  called at:",
       "    run  src/app.ts:3",
@@ -280,8 +290,11 @@ describe("on an indexed repo", () => {
     expect(json.freshness).toBeDefined();
     const page = JSON.parse((await cg(["unresolved", "--by", "name", "--limit", "1", "--offset", "1", "--json"])).out);
     expect(page.groups.map((g: UnresolvedNameGroup) => g.name)).toEqual(["items.map"]);
-    expect((await cg(["unresolved", "--by", "name", "--name", "items.map"])).out).toContain("items.map  1 call\n  reasons: not-stated 1");
+    expect((await cg(["unresolved", "--by", "name", "--name", "items.map"])).out).toContain("items.map  1 call\n  reasons: no-declaration 1");
     expect((await cg(["unresolved", "--reason", "indirect"])).out).toContain("No unresolved calls.");
+    const capped = JSON.parse((await cg(["unresolved", "--sites", "1", "--json"])).out);
+    expect(capped.groups[0]).toMatchObject({ calls: 2, more: 1 });
+    expect(capped.groups[0].sites).toHaveLength(1);
   });
 
   test("bad options are usage errors (exit 2); an unknown area is a failure it explains (exit 1)", async () => {
@@ -290,6 +303,7 @@ describe("on an indexed repo", () => {
       [["unresolved", "--reason", "guess"], "--reason must be one of indirect"],
       [["unresolved", "--limit", "0"], "--limit must be a whole number from 1 to 100, got 0"],
       [["unresolved", "--offset=-1"], "--offset must be a whole number"],
+      [["unresolved", "--sites", "0"], "--sites must be a whole number from 1 to 100, got 0"],
       [["unresolved", "now"], "unresolved takes no arguments"],
     ] as const) {
       const run = await cg([...args]);
@@ -326,5 +340,11 @@ describe("on an indexed repo", () => {
     const limit = await session.call("code_graph_unresolved", { limit: 101 });
     expect(limit.isError).toBe(true);
     expect((limit.content[0] as { text: string }).text).toMatch(/limit must be an integer from 1 to 100/);
+    const one = JSON.parse((((await session.call("code_graph_unresolved", { sites: 1 })).content[0]) as { text: string }).text);
+    expect(one.groups[0]).toMatchObject({ calls: 2, more: 1 });
+    expect(one.groups[0].sites).toHaveLength(1);
+    const sites = await session.call("code_graph_unresolved", { sites: 101 });
+    expect(sites.isError).toBe(true);
+    expect((sites.content[0] as { text: string }).text).toMatch(/sites must be an integer from 1 to 100/);
   });
 });

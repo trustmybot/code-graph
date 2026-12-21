@@ -20,8 +20,8 @@ pub const AREA_EDGES_LIMIT_MAX: f64 = 100.0;
 /// How many sample edges a file pair lists before it gives a more count: `AREA_EDGE_SAMPLES`.
 const AREA_EDGE_SAMPLES: usize = 5;
 
-/// The edges of a call.
-const CALL_EDGES: [&str; 4] = ["calls", "instantiates", "runs", "sources"];
+/// The edges of a call, and a value reference, which uses what it names as a call does.
+const CALL_EDGES: [&str; 5] = ["calls", "instantiates", "runs", "sources", "references"];
 const IMPORT_EDGE: &str = "imports";
 
 /// What the listing is asked: `AreaEdgesOptions`.
@@ -485,9 +485,9 @@ mod tests {
     fn a_kind_asks_for_its_edges() {
         assert_eq!(
             edge_kinds_of(Some("call")),
-            ["calls", "instantiates", "runs", "sources"]
+            ["calls", "instantiates", "runs", "sources", "references"]
         );
         assert_eq!(edge_kinds_of(Some("import")), ["imports"]);
-        assert_eq!(edge_kinds_of(None).len(), 5);
+        assert_eq!(edge_kinds_of(None).len(), 6);
     }
 }

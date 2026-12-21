@@ -374,6 +374,7 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
                 skip_areas: texts_of(input, "skip_areas"),
                 limit: number_of(input, "limit"),
                 offset: number_of(input, "offset"),
+                sites: number_of(input, "sites"),
             };
             let result = unresolved::unresolved_calls_of(graph, layer, &options).map_err(|e| {
                 if e.message.starts_with("no area ") {

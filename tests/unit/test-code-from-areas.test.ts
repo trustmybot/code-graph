@@ -172,8 +172,9 @@ describe("a function or a class is test code when tests is among its areas", () 
       expect(fileHit(db, "src/money.ts")).toMatchObject({ lane: "product" });
       // A function of a test file is test code by its file.
       expect(lanesOfSymbols(db, BASE_LAYER, [{ path: "tests/legacy/old.ts", qualifiedName: "old" }, { path: "src/money.ts", qualifiedName: "total" }])).toEqual(["test", "product"]);
-      // The test function is a test of what it calls, by name.
-      expect(card(db, "round").tests).toEqual(["src/money.ts#testRound"]);
+      // The test function is a test of what it calls, by name, and the card's tests reach as deep as
+      // testsFor: checkTotal calls total, which calls round.
+      expect(card(db, "round").tests).toEqual(["src/money.ts#testRound", "src/money.ts#MoneyTests.checkTotal"]);
       expect(card(db, "total").tests).toEqual(["src/money.ts#MoneyTests.checkTotal"]);
     });
   });

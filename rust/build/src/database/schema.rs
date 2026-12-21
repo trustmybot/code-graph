@@ -400,16 +400,39 @@ const SCHEMA_4_TO_5: &[&str] =
     &["ALTER TABLE layers ADD COLUMN not_read TEXT NOT NULL DEFAULT '{}'"];
 
 /// Schema 3: the imports of the repo's own code that resolve to no file.
-const SCHEMA_2_TO_3: &[&str] =
-    &["ALTER TABLE layers ADD COLUMN unresolved_imports INTEGER NOT NULL DEFAULT 0"];
+const SCHEMA_2_TO_3: &[(&str, &str, &str)] = &[(
+    "layers",
+    "unresolved_imports",
+    "ALTER TABLE layers ADD COLUMN unresolved_imports INTEGER NOT NULL DEFAULT 0",
+)];
 
 /// Schema 2: each symbol's container, and the counts of functions and of files not parsed.
-const SCHEMA_1_TO_2: &[&str] = &[
-    "ALTER TABLE layers ADD COLUMN functions INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE layers ADD COLUMN not_parsed INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE symbols ADD COLUMN parent_id INTEGER",
-    "ALTER TABLE symbols ADD COLUMN unnamed INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE symbols ADD COLUMN named_id INTEGER",
+const SCHEMA_1_TO_2: &[(&str, &str, &str)] = &[
+    (
+        "layers",
+        "functions",
+        "ALTER TABLE layers ADD COLUMN functions INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "layers",
+        "not_parsed",
+        "ALTER TABLE layers ADD COLUMN not_parsed INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "symbols",
+        "parent_id",
+        "ALTER TABLE symbols ADD COLUMN parent_id INTEGER",
+    ),
+    (
+        "symbols",
+        "unnamed",
+        "ALTER TABLE symbols ADD COLUMN unnamed INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "symbols",
+        "named_id",
+        "ALTER TABLE symbols ADD COLUMN named_id INTEGER",
+    ),
 ];
 
 /// Schema 16: a miss names its lookup by the tool's code_graph_ name.
@@ -470,6 +493,16 @@ fn run(db: &Connection, statements: &[&str]) -> rusqlite::Result<()> {
         .try_for_each(|statement| db.execute_batch(statement))
 }
 
+/// Runs each `(table, column, ALTER)` whose column the table does not hold yet.
+fn add_missing_columns(db: &Connection, columns: &[(&str, &str, &str)]) -> rusqlite::Result<()> {
+    for (table, column, statement) in columns {
+        if !has_column(db, table, column)? {
+            db.execute_batch(statement)?;
+        }
+    }
+    Ok(())
+}
+
 fn has_column(db: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2",
@@ -486,10 +519,10 @@ fn has_column(db: &Connection, table: &str, column: &str) -> rusqlite::Result<bo
 pub fn upgrade(db: &Connection, version: i64) -> rusqlite::Result<()> {
     let from = |first: i64, last: i64| version >= first && version <= last;
     if version == 1 {
-        run(db, SCHEMA_1_TO_2)?;
+        add_missing_columns(db, SCHEMA_1_TO_2)?;
     }
     if from(1, 2) {
-        run(db, SCHEMA_2_TO_3)?;
+        add_missing_columns(db, SCHEMA_2_TO_3)?;
     }
     if from(1, 4) && !has_column(db, "layers", "not_read")? {
         run(db, SCHEMA_4_TO_5)?;

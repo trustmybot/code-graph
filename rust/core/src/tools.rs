@@ -20,7 +20,8 @@ use code_graph_tools::{
     ty::TY_TOOL,
     typescript::{self as typescript_tool, TYPESCRIPT_COMPILER},
 };
-use napi::bindgen_prelude::{Buffer, Error, Result, Status};
+use napi::bindgen_prelude::{AsyncTask, Buffer, Error, Result, Status};
+use napi::{Env, Task};
 use napi_derive::napi;
 use serde::{Deserialize, Serialize};
 
@@ -869,7 +870,80 @@ pub fn typescript_built_with(places: Vec<String>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::first_version;
+    use super::{environment_changes, environment_read, environment_write, first_version};
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    #[test]
+    fn a_write_waits_for_a_held_read_guard() {
+        let reading = environment_read();
+        let written = Arc::new(AtomicBool::new(false));
+        let (started, waiting) = mpsc::channel();
+        let writer = {
+            let written = Arc::clone(&written);
+            std::thread::spawn(move || {
+                started.send(()).unwrap();
+                let _writing = environment_write();
+                written.store(true, Ordering::SeqCst);
+            })
+        };
+        waiting.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !written.load(Ordering::SeqCst),
+            "the write went ahead while a read guard was held"
+        );
+        drop(reading);
+        writer.join().unwrap();
+        assert!(written.load(Ordering::SeqCst));
+    }
+
+    fn vars(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        pairs
+            .iter()
+            .map(|(n, v)| (OsString::from(n), OsString::from(v)))
+            .collect()
+    }
+
+    fn wanted(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn an_environment_already_given_changes_nothing() {
+        let same = [("PATH", "/bin"), ("HOME", "/h")];
+        let (stale, set) = environment_changes(vars(&same).into_iter(), &wanted(&same));
+        assert!(stale.is_empty() && set.is_empty());
+    }
+
+    #[test]
+    fn a_changed_environment_names_what_to_remove_and_set() {
+        let (stale, set) = environment_changes(
+            vars(&[("PATH", "/bin"), ("GONE", "1"), ("HOME", "/h")]).into_iter(),
+            &wanted(&[
+                ("PATH", "/usr/bin"),
+                ("HOME", "/h"),
+                ("NEW", "2"),
+                ("A=B", "x"),
+            ]),
+        );
+        assert_eq!(stale, vec![OsString::from("GONE")]);
+        let mut set = set;
+        set.sort();
+        assert_eq!(
+            set,
+            vec![
+                ("NEW".to_string(), "2".to_string()),
+                ("PATH".to_string(), "/usr/bin".to_string())
+            ]
+        );
+    }
 
     #[test]
     fn the_first_version_a_report_prints() {
@@ -940,50 +1014,119 @@ fn described_tool(tool: &dyn LanguageTool) -> String {
     to_json(&serde_json::json!({ "name": tool.name(), "copy": copy }))
 }
 
+/// A tool's install, its inputs taken from JavaScript before it starts, run on libuv's thread pool
+/// so the caller's event loop keeps running while it downloads.
+pub struct InstallTool {
+    copy: CopyOf,
+    places: CopyPlaces,
+    platform: Option<String>,
+}
+
+impl Task for InstallTool {
+    type Output = String;
+    type JsValue = String;
+
+    fn compute(&mut self) -> Result<String> {
+        let _environment = environment_read();
+        Ok(to_json(&tools::install_tool(
+            self.copy.get(),
+            &self.places,
+            self.platform.as_deref(),
+            None,
+            &code_graph_cli::build_setup::download,
+        )))
+    }
+
+    fn resolve(&mut self, _env: Env, output: String) -> Result<String> {
+        Ok(output)
+    }
+}
+
 /// Installs the tool named `tool` (a name `languageTool` gives) into the places given (JSON text of
 /// `CopyPlaces`), downloading its release, as `installTool` does; `platform` is the machine's kind
-/// when not this one's. JSON text of `{ installed }` or `{ failed }`.
-#[napi(js_name = "toolsInstallNamed")]
+/// when not this one's. Answers a Promise of JSON text of `{ installed }` or `{ failed }`; the
+/// download runs on libuv's thread pool.
+#[napi(js_name = "toolsInstallNamed", ts_return_type = "Promise<string>")]
 pub fn tools_install_named(
     tool: String,
     places: String,
     platform: Option<String>,
-) -> Result<String> {
+) -> Result<AsyncTask<InstallTool>> {
     let copy = copy_of(&to_json(&serde_json::json!({ "tool": tool })))?;
     let places: CopyPlaces = parse("places", &places)?;
-    Ok(to_json(&tools::install_tool(
-        copy.get(),
-        &places,
-        platform.as_deref(),
-        None,
-        &code_graph_cli::build_setup::download,
-    )))
+    Ok(AsyncTask::new(InstallTool {
+        copy,
+        places,
+        platform,
+    }))
+}
+
+/// The process environment's lock: a task running on libuv's thread pool (a build, an install)
+/// holds a read guard while it runs, and `syncEnvironment` the write guard while it changes a
+/// variable, so the environment never changes under a running task's C code (getaddrinfo, a
+/// tool's spawn), which reads it without Rust's own lock.
+static ENVIRONMENT: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// A read guard on the process environment, which a task holds while it runs.
+pub(crate) fn environment_read() -> std::sync::RwLockReadGuard<'static, ()> {
+    ENVIRONMENT
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The write guard on the process environment: it waits until no task holds a read guard.
+fn environment_write() -> std::sync::RwLockWriteGuard<'static, ()> {
+    ENVIRONMENT
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What making `current` the environment `wanted` changes: the variables to remove, and those to
+/// set with their values. A variable whose name or value the C environment cannot hold is left out.
+fn environment_changes(
+    current: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    wanted: &HashMap<String, String>,
+) -> (Vec<std::ffi::OsString>, Vec<(String, String)>) {
+    let current: HashMap<std::ffi::OsString, std::ffi::OsString> = current.collect();
+    let stale = current
+        .keys()
+        .filter(|name| name.to_str().is_none_or(|name| !wanted.contains_key(name)))
+        .cloned()
+        .collect();
+    let set = wanted
+        .iter()
+        .filter(|(name, value)| {
+            !(name.is_empty() || name.contains('=') || name.contains('\0') || value.contains('\0'))
+        })
+        .filter(|(name, value)| {
+            current
+                .get(std::ffi::OsStr::new(name.as_str()))
+                .is_none_or(|held| held != value.as_str())
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    (stale, set)
 }
 
 /// Makes the process environment the one given: each variable set as given, and each one the map
 /// leaves out removed. Bun's `process.env` is a copy the C environment never sees, so the
 /// package's wrappers call this on Bun before a call whose answer reads the environment (the
 /// PATH, the state folder, Go's and Cargo's caches), as Node's `process.env` does by itself.
+/// When a variable would change, it waits for the running builds and installs to end first.
 #[napi(js_name = "syncEnvironment")]
 pub fn sync_environment(environment: HashMap<String, String>) {
-    let stale: Vec<std::ffi::OsString> = std::env::vars_os()
-        .map(|(name, _)| name)
-        .filter(|name| {
-            name.to_str()
-                .is_none_or(|name| !environment.contains_key(name))
-        })
-        .collect();
+    let (stale, set) = environment_changes(std::env::vars_os(), &environment);
+    if stale.is_empty() && set.is_empty() {
+        return;
+    }
+    let _writing = environment_write();
     for name in stale {
-        // SAFETY: called on the JavaScript thread, between calls, while no thread of the addon runs.
+        // SAFETY: the write guard is held, so no task of the addon runs, and JavaScript calls
+        // the addon from its one thread.
         unsafe { std::env::remove_var(name) };
     }
-    for (name, value) in environment {
-        if name.is_empty() || name.contains('=') || name.contains('\0') || value.contains('\0') {
-            continue;
-        }
-        if std::env::var_os(&name).is_none_or(|held| held != *value) {
-            // SAFETY: as above.
-            unsafe { std::env::set_var(&name, &value) };
-        }
+    for (name, value) in set {
+        // SAFETY: as above.
+        unsafe { std::env::set_var(&name, &value) };
     }
 }

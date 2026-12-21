@@ -16,7 +16,7 @@ import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { BASE_LAYER, type BuildStats, graphDbPath, openGraphDb, taskLayer, TESTS_AREA, upsertArea, upsertConcept } from "../../../src/index.ts";
+import { BASE_LAYER, buildLayer, type BuildStats, graphDbPath, openGraphDb, taskLayer, TESTS_AREA, upsertArea, upsertConcept } from "../../../src/index.ts";
 import { nativeAddonPath } from "../../../src/native/index.ts";
 import { frozenAnswers } from "../../lib/frozen.ts";
 import { git } from "../../lib/git.ts";
@@ -394,6 +394,75 @@ describe("this repo", () => {
     const { stats } = await expectFrozenBuild("this repo", newGraphs(), frozenRepo(), FROZEN_COMMIT, BASE_LAYER, true, true);
     expect(stats.files).toBeGreaterThan(500);
     expect(query(newestGraph(), "SELECT 1 FROM files WHERE path = 'rust/build/src/layer.rs'").length).toBe(1);
+  });
+});
+
+/**
+ * Runs `work` while a timer set to fire every 50 ms records when it fires, and answers how long the
+ * work took and the longest gap between the timer's firings, the work's start and its end.
+ */
+async function timerGaps<T>(work: () => Promise<T>): Promise<{ answer: T; took: number; longestGap: number }> {
+  const ticks: number[] = [];
+  const timer = setInterval(() => ticks.push(performance.now()), 50);
+  const started = performance.now();
+  let answer: T;
+  try {
+    answer = await work();
+  } finally {
+    clearInterval(timer);
+  }
+  const ended = performance.now();
+  const marks = [started, ...ticks, ended];
+  const gaps = marks.slice(1).map((mark, i) => mark - marks[i]!);
+  return { answer, took: ended - started, longestGap: Math.max(...gaps) };
+}
+
+describe("the package's buildLayer, awaited", () => {
+  test.skipIf(FROZEN_COMMIT_SKIP !== null)("builds off the JavaScript thread: a 50 ms timer keeps firing, and the answer is the build's by name", async () => {
+    const graphs = newGraphs();
+    const db = openGraphDb(graphs.home, null, { dataDir: "rs" });
+    let awaited: Awaited<ReturnType<typeof timerGaps<BuildStats>>>;
+    try {
+      awaited = await timerGaps(() => buildLayer(db, frozenRepo(), FROZEN_COMMIT, BASE_LAYER, { force: true }));
+    } finally {
+      db.close();
+    }
+    // The build must take long enough for the timer's gaps to show a blocked event loop.
+    expect(awaited.took).toBeGreaterThan(1_000);
+    expect(awaited.longestGap).toBeLessThanOrEqual(250);
+
+    // The negative control: the same harness around the synchronous build sees the loop blocked.
+    const byName = newGraphs();
+    const blocked = await timerGaps(async () => JSON.parse(addon().buildLayerByName(byName.native, frozenRepo(), FROZEN_COMMIT, BASE_LAYER, true)) as BuildStats);
+    expect(blocked.longestGap).toBeGreaterThan(250);
+
+    expect(awaited.answer).toEqual(blocked.answer);
+  });
+
+  test("an error the Rust build throws rejects with the error buildLayerByName throws", async () => {
+    const repo = path.join(scratch, "refused");
+    gitRepo(repo, { "a.ts": "export const a = 1;\n" });
+    const missing = "0".repeat(40);
+    let thrown: unknown;
+    try {
+      addon().buildLayerByName(newGraphs().native, repo, missing, BASE_LAYER, true);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    const graphs = newGraphs();
+    const db = openGraphDb(graphs.home, null, { dataDir: "rs" });
+    try {
+      const rejected = await buildLayer(db, repo, missing, BASE_LAYER, { force: true }).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(rejected).toBeInstanceOf(Error);
+      expect((rejected as Error).constructor).toBe((thrown as Error).constructor);
+      expect((rejected as Error).message).toBe((thrown as Error).message);
+    } finally {
+      db.close();
+    }
   });
 });
 

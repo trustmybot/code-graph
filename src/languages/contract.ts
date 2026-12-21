@@ -26,6 +26,9 @@ export type NodeLabel = (typeof NODE_LABELS)[keyof typeof NODE_LABELS];
 
 export type EdgeType =
   | 'calls'
+  // A name read as a value, not called (TypeScript and JavaScript only): an argument, a loop's
+  // iterable, an element access's object. It ends at the variable, function or class it names.
+  | 'references'
   | 'imports'
   | 'instantiates'
   | 'sources'

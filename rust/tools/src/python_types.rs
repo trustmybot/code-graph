@@ -13,7 +13,7 @@ use std::sync::{LazyLock, Mutex};
 
 use crate::contract::{LanguageTool, ToolAnswer, ToolCall, ToolNode};
 use crate::copy::{
-    TOOL_PATHS_FILE, copy_name, installer_places, program_name, tool_folder, tool_paths, user_copy,
+    TOOL_PATHS_FILE, copy_name, installer_places, tool_folder, tool_paths, user_copy,
 };
 use crate::kit::{
     CopyPlaces, PATH_DELIMITER, PROGRAM_NAME, cwd, file_name, join, machine_places, on_path,
@@ -112,8 +112,8 @@ pub fn python_tool_named(chosen: Option<&str>) -> &'static dyn LanguageTool {
     }
 }
 
-/// Python's tool and why it was chosen, for the layer's note: such as "ty: the user's own, and the
-/// repo configures ty (ty.toml)".
+/// Python's tool and why it was chosen, for the layer's note: such as "Pyrefly found too; the repo
+/// configures ty (ty.toml)". The note names whose copy it is, its version and its path.
 #[derive(Clone)]
 pub struct PythonChoice {
     pub tool: &'static dyn LanguageTool,
@@ -223,7 +223,7 @@ pub fn choose_python_tool(
         let tool = python_tool_named(Some(named));
         return PythonChoice {
             tool,
-            why: format!("{}: {PYTHON_TOOL_ENV}={named} names it", tool.name()),
+            why: format!("{PYTHON_TOOL_ENV}={named} names it"),
         };
     }
     let paths = tool_paths(&places.state_dir);
@@ -234,17 +234,16 @@ pub fn choose_python_tool(
         let tool = if set_pyrefly { pyrefly() } else { ty() };
         return PythonChoice {
             tool,
-            why: format!("{}: {settings_file} names its path", tool.name()),
+            why: format!("{settings_file} names its path"),
         };
     }
-    let whose = if set_pyrefly {
-        format!("the one {settings_file} names")
+    let named = if set_pyrefly {
+        format!(", as {settings_file} names both")
     } else {
-        "the user's own".to_string()
+        String::new()
     };
     let has_pyrefly = set_pyrefly || user_copy(pyrefly().copy(), places).is_some();
     let has_ty = set_ty || user_copy(ty().copy(), places).is_some();
-    let program = program_name(places);
     let install_choice = |found: &str| match astral_sign(places, repo) {
         Some(sign) => (ty(), sign),
         None => (pyrefly(), format!("no {found} found")),
@@ -252,22 +251,22 @@ pub fn choose_python_tool(
     match (has_pyrefly, has_ty) {
         (true, false) => PythonChoice {
             tool: pyrefly(),
-            why: format!("Pyrefly: {whose}; no ty found"),
+            why: format!("ty not found{named}"),
         },
         (false, true) => PythonChoice {
             tool: ty(),
-            why: format!("ty: {whose}; no Pyrefly found"),
+            why: format!("Pyrefly not found{named}"),
         },
         (true, true) => {
             let configured = |signs: &RepoSigns| repo.and_then(|repo| repo_sign(repo, signs));
             match (configured(&PYREFLY_CONFIG), configured(&TY_CONFIG)) {
                 (Some(sign), None) => PythonChoice {
                     tool: pyrefly(),
-                    why: format!("Pyrefly: {whose}, and the repo configures Pyrefly ({sign})"),
+                    why: format!("ty found too{named}; the repo configures Pyrefly ({sign})"),
                 },
                 (None, Some(sign)) => PythonChoice {
                     tool: ty(),
-                    why: format!("ty: {whose}, and the repo configures ty ({sign})"),
+                    why: format!("Pyrefly found too{named}; the repo configures ty ({sign})"),
                 },
                 (pyrefly_sign, _) => {
                     let configures = if pyrefly_sign.is_some() {
@@ -279,8 +278,7 @@ pub fn choose_python_tool(
                     PythonChoice {
                         tool,
                         why: format!(
-                            "{}: {whose}, as is the other; the repo configures {configures}, and {why}",
-                            tool.name()
+                            "both found{named}; the repo configures {configures}, and {why}"
                         ),
                     }
                 }
@@ -290,7 +288,11 @@ pub fn choose_python_tool(
             let (tool, why) = install_choice("Pyrefly, ty, uv or ruff");
             PythonChoice {
                 tool,
-                why: format!("{}: {program}'s copy; {why}", tool.name()),
+                why: if why.starts_with("no ") {
+                    why
+                } else {
+                    format!("no Pyrefly or ty found; {why}")
+                },
             }
         }
     }
@@ -733,7 +735,7 @@ mod choice_tests {
         let choice = choose_python_tool(Some(" ty "), &m.places(), Some(&m.at("repo")));
         assert_eq!(
             chosen(&choice),
-            ("ty", "ty: CODE_GRAPH_PYTHON_TOOL=ty names it")
+            ("ty", "CODE_GRAPH_PYTHON_TOOL=ty names it")
         );
         let choice = choose_python_tool(Some("pyrefly"), &m.places(), None);
         assert_eq!(choice.tool.name(), "Pyrefly");
@@ -763,20 +765,14 @@ mod choice_tests {
         let m = Machine::new();
         m.program("bin", "pyrefly", "pyrefly 1.5.3");
         m.program("bin", "uv", "uv 0.9.0");
-        assert_eq!(
-            chosen(&m.choose()),
-            ("Pyrefly", "Pyrefly: the user's own; no ty found")
-        );
+        assert_eq!(chosen(&m.choose()), ("Pyrefly", "ty not found"));
     }
 
     #[test]
     fn only_the_users_ty_is_used_and_nothing_installed() {
         let m = Machine::new();
         m.program("bin", "ty", "ty 1.5.0 (0942e1bcb 2026-12-17)");
-        assert_eq!(
-            chosen(&m.choose()),
-            ("ty", "ty: the user's own; no Pyrefly found")
-        );
+        assert_eq!(chosen(&m.choose()), ("ty", "Pyrefly not found"));
     }
 
     fn both() -> Machine {
@@ -794,7 +790,7 @@ mod choice_tests {
             chosen(&m.choose()),
             (
                 "Pyrefly",
-                "Pyrefly: the user's own, and the repo configures Pyrefly (pyrefly.toml)"
+                "ty found too; the repo configures Pyrefly (pyrefly.toml)"
             )
         );
         let m = both();
@@ -804,7 +800,7 @@ mod choice_tests {
         );
         assert_eq!(
             m.choose().why,
-            "Pyrefly: the user's own, and the repo configures Pyrefly ([tool.pyrefly] in pyproject.toml)"
+            "ty found too; the repo configures Pyrefly ([tool.pyrefly] in pyproject.toml)"
         );
     }
 
@@ -814,10 +810,7 @@ mod choice_tests {
         m.repo_file("ty.toml", "");
         assert_eq!(
             chosen(&m.choose()),
-            (
-                "ty",
-                "ty: the user's own, and the repo configures ty (ty.toml)"
-            )
+            ("ty", "Pyrefly found too; the repo configures ty (ty.toml)")
         );
         let m = both();
         m.repo_file("pyproject.toml", "[tool.ty.rules]\nx = \"ignore\"\n");
@@ -831,7 +824,7 @@ mod choice_tests {
             chosen(&m.choose()),
             (
                 "Pyrefly",
-                "Pyrefly: the user's own, as is the other; the repo configures neither, and no uv or ruff found"
+                "both found; the repo configures neither, and no uv or ruff found"
             )
         );
         let m = both();
@@ -840,7 +833,7 @@ mod choice_tests {
             chosen(&m.choose()),
             (
                 "ty",
-                "ty: the user's own, as is the other; the repo configures neither, and the repo uses uv (uv.lock)"
+                "both found; the repo configures neither, and the repo uses uv (uv.lock)"
             )
         );
     }
@@ -871,7 +864,7 @@ mod choice_tests {
             chosen(&m.choose()),
             (
                 "ty",
-                format!("ty: code-graph's copy; uv is found at {uv}").as_str()
+                format!("no Pyrefly or ty found; uv is found at {uv}").as_str()
             )
         );
     }
@@ -884,7 +877,7 @@ mod choice_tests {
             chosen(&m.choose()),
             (
                 "ty",
-                format!("ty: code-graph's copy; ruff is found at {ruff}").as_str()
+                format!("no Pyrefly or ty found; ruff is found at {ruff}").as_str()
             )
         );
         let m = Machine::new();
@@ -913,7 +906,7 @@ mod choice_tests {
             m.repo_file(file, text);
             assert_eq!(
                 chosen(&m.choose()),
-                ("ty", format!("ty: code-graph's copy; {sign}").as_str())
+                ("ty", format!("no Pyrefly or ty found; {sign}").as_str())
             );
         }
     }
@@ -927,10 +920,7 @@ mod choice_tests {
         );
         assert_eq!(
             chosen(&m.choose()),
-            (
-                "Pyrefly",
-                "Pyrefly: code-graph's copy; no Pyrefly, ty, uv or ruff found"
-            )
+            ("Pyrefly", "no Pyrefly, ty, uv or ruff found")
         );
         // No repo read: the repo's signs count for nothing.
         let m = Machine::new();
@@ -944,18 +934,12 @@ mod choice_tests {
         let m = Machine::new();
         m.program("bin", "pyrefly", "pyrefly 0.44.1");
         m.program("bin", "ty", "ty 1.5.0");
-        assert_eq!(
-            chosen(&m.choose()),
-            ("ty", "ty: the user's own; no Pyrefly found")
-        );
+        assert_eq!(chosen(&m.choose()), ("ty", "Pyrefly not found"));
         let m = Machine::new();
         m.program("bin", "ty", "ty 1.4.0");
         assert_eq!(
             chosen(&m.choose()),
-            (
-                "Pyrefly",
-                "Pyrefly: code-graph's copy; no Pyrefly, ty, uv or ruff found"
-            )
+            ("Pyrefly", "no Pyrefly, ty, uv or ruff found")
         );
     }
 
@@ -963,16 +947,10 @@ mod choice_tests {
     fn the_users_own_copies_are_found_where_their_installers_put_them() {
         let m = Machine::new();
         m.program("home/.local/bin", "pyrefly", "pyrefly 1.5.3");
-        assert_eq!(
-            chosen(&m.choose()),
-            ("Pyrefly", "Pyrefly: the user's own; no ty found")
-        );
+        assert_eq!(chosen(&m.choose()), ("Pyrefly", "ty not found"));
         let m = Machine::new();
         m.program("home/.cargo/bin", "ty", "ty 1.5.0");
-        assert_eq!(
-            chosen(&m.choose()),
-            ("ty", "ty: the user's own; no Pyrefly found")
-        );
+        assert_eq!(chosen(&m.choose()), ("ty", "Pyrefly not found"));
         // Without a home, only PATH is searched.
         let m = Machine::new();
         m.program("home/.local/bin", "ty", "ty 1.5.0");
@@ -1016,11 +994,7 @@ mod choice_tests {
             std::fs::create_dir_all(&sub).unwrap();
             let choice = python_tool_in(&m.places(), Some(&sub));
             assert_eq!(choice.tool.name(), tool, "{file}: {}", choice.why);
-            assert!(
-                choice.why.contains("and the repo configures"),
-                "{}",
-                choice.why
-            );
+            assert!(choice.why.contains("the repo configures"), "{}", choice.why);
         }
     }
 
@@ -1077,10 +1051,7 @@ mod choice_tests {
         // ty installed where its installer puts it.
         m.program("home/.local/bin", "ty", "ty 1.5.0");
         let after = python_tool_in(&m.places(), Some(&m.at("repo")));
-        assert_eq!(
-            chosen(&after),
-            ("ty", "ty: the user's own; no Pyrefly found")
-        );
+        assert_eq!(chosen(&after), ("ty", "Pyrefly not found"));
         // Removed again: the next choice no longer finds it.
         std::fs::remove_file(m.at("home/.local/bin/ty")).unwrap();
         let gone = python_tool_in(&m.places(), Some(&m.at("repo")));

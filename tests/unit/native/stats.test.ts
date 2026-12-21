@@ -8,7 +8,7 @@
 // Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { BASE_LAYER, buildLayer, GRAPH_SCHEMA_VERSION, graphDbPath, newerGraphRefusal, openGraphDb, openGraphFileReadOnly } from "../../../src/index.ts";
@@ -18,6 +18,7 @@ import { restoreEnv, setEnv } from "../../lib/env.ts";
 import { git } from "../../lib/git.ts";
 import { commitFiles, RECORD_IGNORE } from "../../lib/project.ts";
 import { ensureNativeAddon } from "./parity.ts";
+import { type Io, runCli } from "../rust-cli.ts";
 import { openSqlite } from "../../lib/graph-file.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
@@ -72,6 +73,17 @@ function writeLayer(db: Database, layer: string, set: { strategy_note?: string |
   db.run("DROP TABLE copied");
 }
 
+/** A copy of the base layer's call edges under `layer`, each resolved by `strategy`, the first by `first`. */
+function writeCalls(db: Database, layer: string, strategy: string, first: string): void {
+  db.run("CREATE TEMP TABLE copied AS SELECT * FROM edges WHERE layer = ? AND call_state IS NOT NULL ORDER BY rowid", [BASE_LAYER]);
+  db.run("UPDATE copied SET layer = ?, strategy = ?", [layer, strategy]);
+  db.run("UPDATE copied SET strategy = ? WHERE rowid = (SELECT min(rowid) FROM copied)", [first]);
+  db.run("INSERT INTO edges SELECT * FROM copied");
+  db.run("DROP TABLE copied");
+}
+
+const RUST_FELL_BACK = "rust: rust-analyzer cannot run (it exited 1), so name-based resolution";
+
 beforeAll(async () => {
   ensureNativeAddon();
   project = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-native-stats-")));
@@ -99,6 +111,13 @@ beforeAll(async () => {
     writeLayer(db, "no-notes", { strategy_note: null, actionable_note: null });
     writeLayer(db, "statements", { not_read: JSON.stringify({ languages: [{ name: "Ruby", files: 1 }], leftOut: [], statements: 3 }) });
     writeLayer(db, "bad-not-read", { not_read: "not json" });
+    // Asked to be type-based: every language fell back, or only some did.
+    writeLayer(db, "fell-back", { strategy_note: JSON.stringify(["bash: no language tool, so name-based resolution", RUST_FELL_BACK]), actionable_note: JSON.stringify([RUST_FELL_BACK]) });
+    writeCalls(db, "fell-back", "name-based", "name-based");
+    writeLayer(db, "some-fell-back", { strategy_note: JSON.stringify([RUST_FELL_BACK, "python: the user's own Pyrefly 1.5.3 at /bin/pyrefly (ty not found), so type-based resolution"]), actionable_note: JSON.stringify([RUST_FELL_BACK]) });
+    writeCalls(db, "some-fell-back", "name-based", "type-based");
+    writeLayer(db, "no-tool", { strategy_note: JSON.stringify(["bash: no language tool, so name-based resolution"]) });
+    writeCalls(db, "no-tool", "name-based", "type-based");
   } finally {
     db.close();
   }
@@ -181,6 +200,27 @@ describe("stats from the Rust addon", () => {
   test("answers as statsOf did on stored statements not parsed, and on a not_read that is not JSON", () => {
     expect(statsParity("statements").notRead).toEqual({ languages: [{ name: "Ruby", files: 1 }], leftOut: [], statements: 3 });
     expect(statsParity("bad-not-read").notRead).toEqual({ languages: [], leftOut: [] });
+  });
+
+  test("a type-based layer says name-based when every language fell back, mixed when some did, and type-based when only a toolless one did", () => {
+    expect(statsNative(dbFile, "fell-back").strategy).toBe("name-based");
+    expect(statsNative(dbFile, "some-fell-back").strategy).toBe("mixed");
+    expect(statsNative(dbFile, "no-tool").strategy).toBe("type-based");
+  });
+
+  test("code-graph stats and a read's freshness say name-based for a type-based layer whose every language fell back", async () => {
+    const copy = path.join(scratch, "fell-back-repo");
+    cpSync(project, copy, { recursive: true });
+    const db = openSqlite(graphDbPath(copy));
+    db.run("UPDATE layers SET strategy_note = ?, actionable_note = ? WHERE layer = ?", [JSON.stringify([RUST_FELL_BACK]), JSON.stringify([RUST_FELL_BACK]), BASE_LAYER]);
+    db.run("UPDATE edges SET strategy = 'name-based' WHERE layer = ?", [BASE_LAYER]);
+    db.close();
+    const out: string[] = [];
+    const io: Io = { out: (t) => out.push(t), err: () => {}, cwd: copy };
+    expect(await runCli(["stats", "--json"], io)).toBe(0);
+    const answer = JSON.parse(out.join("\n"));
+    expect(answer.strategy).toBe("name-based");
+    expect(answer.freshness.strategy).toBe("name-based");
   });
 
   test("an unknown layer is refused in the words of the TypeScript read", () => {

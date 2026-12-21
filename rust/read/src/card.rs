@@ -4,9 +4,10 @@ use crate::areas::{self, Area};
 use crate::find::{
     FILE_KIND, SETTING_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row, symbol_rows_named,
 };
+use crate::impact;
 use crate::js_order::{Either, Null};
 use crate::js_order::{JsRecord, to_js_in_order};
-use crate::js_text::{js_trim, locale_compare, utf16_compare};
+use crate::js_text::{js_trim, locale_compare};
 use crate::near;
 use crate::{CallCounts, counts_of};
 use rusqlite::types::Value;
@@ -20,8 +21,8 @@ pub(crate) const CARD_LIST_MAX: usize = 50;
 const ROW_LINES_MAX: usize = 10;
 /// The most cards a lookup answers: `SYMBOL_MATCHES_MAX`.
 const SYMBOL_MATCHES_MAX: usize = 10;
-/// The edge kinds that are calls: `CALL_EDGES`.
-pub(crate) const CALL_EDGES: [&str; 4] = ["calls", "instantiates", "runs", "sources"];
+/// The edge kinds a symbol's callers come by, a value reference among them: `CALL_EDGES`.
+pub(crate) const CALL_EDGES: [&str; 5] = ["calls", "instantiates", "runs", "sources", "references"];
 /// The call states in their usual order.
 const CALL_STATES: [&str; 3] = ["resolved", "external", "unresolved"];
 /// A call edge whose call state is not set: `NO_CALL_STATE`.
@@ -826,15 +827,14 @@ fn card_concepts(
     Ok(kept)
 }
 
-/// `symbolCard(db, layer, row)`.
-pub fn symbol_card(
+/// The ids a card of `row` is about (a file's symbols, or the symbol), and their must callers and
+/// importers as the card reads them.
+fn callers_and_importers(
     db: &Connection,
-    all_areas: &[Area],
     layer: &str,
     row: &SymbolRow,
-) -> rusqlite::Result<SymbolCard> {
+) -> rusqlite::Result<(Vec<i64>, Vec<Ref>, Vec<Ref>)> {
     let is_module = row.kind == FILE_KIND;
-    let is_setting = row.kind == SETTING_KIND;
     let target_ids: Vec<i64> = if is_module {
         db.prepare_cached("SELECT id FROM symbols WHERE layer = ? AND path = ?")?
             .query_map(params![layer, row.path], |r| r.get(0))?
@@ -859,6 +859,33 @@ pub fn symbol_card(
         .into_iter()
         .filter(|r| r.path != row.path)
         .collect();
+    Ok((target_ids, callers, importers))
+}
+
+/// The callers and importers the card of `row` lists, without the rest of the card.
+pub(crate) fn listed_callers_and_importers(
+    db: &Connection,
+    layer: &str,
+    row: &SymbolRow,
+) -> rusqlite::Result<(Vec<RefRow>, Vec<RefRow>)> {
+    let (_, callers, importers) = callers_and_importers(db, layer, row)?;
+    Ok((
+        cut(ref_rows(&callers), CARD_LIST_MAX),
+        cut(ref_rows(&importers), CARD_LIST_MAX),
+    ))
+}
+
+/// `symbolCard(db, layer, row)`.
+pub fn symbol_card(
+    db: &Connection,
+    all_areas: &[Area],
+    layer: &str,
+    row: &SymbolRow,
+) -> rusqlite::Result<SymbolCard> {
+    let is_module = row.kind == FILE_KIND;
+    let is_setting = row.kind == SETTING_KIND;
+    let (target_ids, callers, importers) = callers_and_importers(db, layer, row)?;
+    let targets: HashSet<i64> = target_ids.iter().copied().collect();
     let callees = callee_rows(db, row)?;
     let calls = call_counts(db, row.id)?;
     let caller_rows = ref_rows(&callers);
@@ -898,9 +925,7 @@ pub fn symbol_card(
         Vec::new()
     };
 
-    let mut tests: HashSet<String> = HashSet::new();
     let direct: Vec<&Ref> = callers.iter().chain(&importers).collect();
-    // A test function or class placed inside a production file is test code: listed by name, and its own callers not followed.
     let mut symbols: Vec<(&str, &str)> = direct
         .iter()
         .map(|r| (r.path.as_str(), r.qualified_name.as_str()))
@@ -909,27 +934,8 @@ pub fn symbol_card(
         symbols.push((&row.path, &row.qualified_name));
     }
     let symbol_areas = areas::areas_of_symbols(db, all_areas, layer, &symbols)?;
-    let mut product_callers: Vec<i64> = Vec::new();
-    for (i, r) in direct.iter().enumerate() {
-        match test_code_of(is_test_file(db, layer, &r.path)?, &r.kind, &symbol_areas[i]) {
-            Some(TestCode::File) => {
-                tests.insert(r.path.clone());
-            }
-            Some(TestCode::Symbol) => {
-                tests.insert(format!("{}#{}", r.path, r.qualified_name));
-            }
-            None if r.kind != FILE_KIND => product_callers.push(r.id),
-            None => {}
-        }
-    }
-    let second_hop_kinds: Vec<&str> = CALL_EDGES.iter().copied().chain(["imports"]).collect();
-    for r in refs_into(db, &product_callers, &second_hop_kinds)? {
-        if is_test_file(db, layer, &r.path)? {
-            tests.insert(r.path);
-        }
-    }
-    let mut tests: Vec<String> = tests.into_iter().collect();
-    tests.sort_by(|a, b| utf16_compare(a, b));
+    // The same walk as `tests_for`, at every depth, so the card never lists fewer tests than it.
+    let tests = impact::test_names_of_rows(db, layer, &[row])?.remove(0);
 
     // A key is never a reference's target, so no unresolved name may mean it.
     let unresolved: Vec<SymbolRef> = if is_module || is_setting {

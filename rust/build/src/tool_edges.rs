@@ -477,17 +477,20 @@ pub(crate) fn tool_edges(
         }
         let who = langs.join(", ");
         let name = tool.name().to_string();
-        // Python has two tools: the note says which one ran and why.
-        if langs.contains(&"python") {
-            notes.push((NoteKind::Informational, format!("{who}: {}", python.why)));
-        }
+        // Python has two tools: its notes say why this one was chosen, whether or not it ran.
+        let is_python = langs.contains(&"python");
+        let chosen = if is_python {
+            format!("{name} ({})", python.why)
+        } else {
+            name.clone()
+        };
         // The copy of the tool, in the one find order; the layer records whose it was.
         let found = find_copy(tool.copy(), places);
         let copy: FoundCopy = match &found {
             CopySearch::Missing { missing } => {
                 notes.push((
                     NoteKind::Actionable,
-                    format!("{who}: {name} cannot run ({missing}){NAME_BASED_FALLBACK}"),
+                    format!("{who}: {chosen} cannot run ({missing}){NAME_BASED_FALLBACK}"),
                 ));
                 // A tool that is missing is recorded too: once a copy is found, the layer is stale.
                 built_with.push((
@@ -506,7 +509,7 @@ pub(crate) fn tool_edges(
             Opened::Unavailable(why) => {
                 notes.push((
                     NoteKind::Actionable,
-                    format!("{who}: {name} cannot run ({why}){NAME_BASED_FALLBACK}"),
+                    format!("{who}: {chosen} cannot run ({why}){NAME_BASED_FALLBACK}"),
                 ));
                 built_with.push((
                     name.clone(),
@@ -714,7 +717,7 @@ pub(crate) fn tool_edges(
                 notes.push((
                     NoteKind::Actionable,
                     format!(
-                        "{who}: {name} failed ({}){NAME_BASED_FALLBACK}",
+                        "{who}: {chosen} failed ({}){NAME_BASED_FALLBACK}",
                         utf16_prefix(&message, MAX_ERROR_CHARS)
                     ),
                 ));
@@ -723,12 +726,27 @@ pub(crate) fn tool_edges(
             Ok(Answered::Unavailable(why)) => {
                 notes.push((
                     NoteKind::Actionable,
-                    format!("{who}: {name} cannot run ({why}){NAME_BASED_FALLBACK}"),
+                    format!("{who}: {chosen} cannot run ({why}){NAME_BASED_FALLBACK}"),
                 ));
                 continue;
             }
             Ok(Answered::Answers(answered)) => answered,
         };
+        // Once Python's tool has answered, its note says whose copy ran, where, and why it was chosen.
+        if is_python {
+            notes.push((
+                NoteKind::Informational,
+                format!(
+                    "{who}: {} {name} {} at {} ({}), so type-based resolution",
+                    whose_copy(&copy.whose),
+                    copy.version
+                        .strip_prefix(&format!("{} ", name.to_lowercase()))
+                        .unwrap_or(&copy.version),
+                    copy.path,
+                    python.why
+                ),
+            ));
+        }
         let node_row = |n: usize| node_rows[n];
         for (i, answer) in answered.into_iter().enumerate() {
             if let Some(&row) = call_rows.get(i) {
@@ -807,6 +825,16 @@ pub(crate) fn tool_edges(
         })
         .collect();
     Ok(edges)
+}
+
+/// Whose copy of a tool ran, as a note words it: the one a setting names, the user's own, or the
+/// program's own copy.
+fn whose_copy(whose: &str) -> String {
+    match whose {
+        "setting" => "the configured".to_string(),
+        "user" => "the user's own".to_string(),
+        program => format!("{program}'s"),
+    }
 }
 
 #[cfg(test)]

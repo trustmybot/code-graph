@@ -7,6 +7,12 @@ use rusqlite::{Connection, OptionalExtension};
 /// How an unresolved call with no reason is counted: `REASON_NOT_STATED` in
 /// src/languages/contract.ts.
 const REASON_NOT_STATED: &str = "not-stated";
+/// The strategies a layer's calls were resolved by: `RESOLUTION_STRATEGIES` in src/types.ts.
+const TYPE_BASED: &str = "type-based";
+const NAME_BASED: &str = "name-based";
+/// What a type-based layer says when some languages reached their type tool and others fell back
+/// to name-based resolution; the notes say which.
+pub const MIXED: &str = "mixed";
 
 /// The `layers` row of one layer, the columns stats reads.
 #[derive(Debug, PartialEq)]
@@ -68,6 +74,8 @@ pub fn of_layer(read: &Connection, file: &str, layer: &str) -> Result<Stats, Sta
             "no layer {quoted} in the code graph at {file}; name a layer the graph holds"
         )));
     };
+    let mut row = row;
+    row.strategy = resolved_strategy(read, layer, &row.strategy, row.strategy_note.as_deref())?;
     let stats = Stats {
         calls: calls_of(read, layer)?,
         unresolved_calls: unresolved_calls_of(read, layer)?,
@@ -155,6 +163,40 @@ pub(crate) fn unresolved_calls_of(
     Ok(counts)
 }
 
+/// The strategy the layer's calls were resolved by. A layer asked to be type-based is name-based
+/// when none of its calls was resolved by a type tool, mixed when some were and a language with a
+/// tool fell back to name-based resolution (its note says so), and type-based otherwise: a
+/// language with no tool at all leaves it type-based. A layer asked to be name-based says so.
+pub fn resolved_strategy(
+    db: &Connection,
+    layer: &str,
+    asked: &str,
+    strategy_note: Option<&str>,
+) -> rusqlite::Result<String> {
+    let parts = notes::note_parts(strategy_note);
+    let fell_back: Vec<&String> = parts
+        .iter()
+        .filter(|part| part.ends_with(notes::NAME_BASED_FALLBACK))
+        .collect();
+    if asked != TYPE_BASED || fell_back.is_empty() {
+        return Ok(asked.to_string());
+    }
+    let any_type_based: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM edges WHERE layer = ? AND call_state IS NOT NULL AND strategy = 'type-based')",
+        [layer],
+        |row| row.get(0),
+    )?;
+    let tool_fell_back = fell_back
+        .iter()
+        .any(|part| !part.ends_with(notes::NO_LANGUAGE_TOOL));
+    Ok(match (any_type_based, tool_fell_back) {
+        (false, _) => NAME_BASED,
+        (true, true) => MIXED,
+        (true, false) => TYPE_BASED,
+    }
+    .to_string())
+}
+
 /// Counts most first, then by name. The names are the reason slugs of src/languages/contract.ts,
 /// lowercase letters and hyphens, on which a byte compare orders as `localeCompare` does.
 fn sort_counts(counts: &mut [(String, i64)]) {
@@ -163,7 +205,77 @@ fn sort_counts(counts: &mut [(String, i64)]) {
 
 #[cfg(test)]
 mod tests {
-    use super::sort_counts;
+    use super::{resolved_strategy, sort_counts};
+    use rusqlite::Connection;
+
+    /// A layer with one call resolved by each strategy in `strategies`.
+    fn layer_with(strategies: &[&str]) -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE edges (layer TEXT, call_state TEXT, strategy TEXT);")
+            .unwrap();
+        for strategy in strategies {
+            db.execute(
+                "INSERT INTO edges VALUES ('base', 'unresolved', ?)",
+                [strategy],
+            )
+            .unwrap();
+        }
+        // A reference that is no call says nothing of how calls were resolved.
+        db.execute("INSERT INTO edges VALUES ('base', NULL, 'type-based')", [])
+            .unwrap();
+        db
+    }
+
+    const TS_FELL_BACK: &str =
+        "typescript: the TypeScript compiler cannot run (it is missing), so name-based resolution";
+    const PY_FELL_BACK: &str = "python: Pyrefly failed (it crashed), so name-based resolution";
+    const BASH: &str = "bash: no language tool, so name-based resolution";
+
+    fn note(parts: &[&str]) -> String {
+        serde_json::to_string(parts).unwrap()
+    }
+
+    #[test]
+    fn a_type_based_layer_whose_every_language_fell_back_says_name_based() {
+        let db = layer_with(&["name-based", "name-based"]);
+        let note = note(&[BASH, TS_FELL_BACK, PY_FELL_BACK]);
+        assert_eq!(
+            resolved_strategy(&db, "base", "type-based", Some(&note)).unwrap(),
+            "name-based"
+        );
+    }
+
+    #[test]
+    fn a_type_based_layer_where_only_some_languages_reached_their_tool_says_mixed() {
+        let db = layer_with(&["type-based", "name-based"]);
+        let note = note(&[
+            TS_FELL_BACK,
+            "python: the user's own Pyrefly, so type-based resolution",
+        ]);
+        assert_eq!(
+            resolved_strategy(&db, "base", "type-based", Some(&note)).unwrap(),
+            "mixed"
+        );
+    }
+
+    #[test]
+    fn a_layer_whose_tools_all_ran_says_type_based_and_a_name_based_one_says_name_based() {
+        let db = layer_with(&["type-based", "name-based"]);
+        assert_eq!(
+            resolved_strategy(&db, "base", "type-based", None).unwrap(),
+            "type-based"
+        );
+        // A language with no tool has none to reach.
+        let bash = note(&[BASH]);
+        assert_eq!(
+            resolved_strategy(&db, "base", "type-based", Some(&bash)).unwrap(),
+            "type-based"
+        );
+        assert_eq!(
+            resolved_strategy(&layer_with(&["name-based"]), "base", "name-based", None).unwrap(),
+            "name-based"
+        );
+    }
 
     #[test]
     fn most_first_then_by_name() {

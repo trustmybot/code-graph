@@ -151,7 +151,7 @@
     "title": "List unresolved calls",
     "group": "debugging-review",
     "listedWhen": null,
-    "description": "List the project's unresolved calls, those the graph could not prove go to the project or outside it, grouped by the reason the language's tool gave or by the called name, with counts and sample call sites. Use it when you need to tell a defect of the graph from an expected miss, such as a dynamic import or a runtime global, without a name to start from. Returns JSON: one page of groups, the most calls first, each with its count, its top names or its reasons, and its first call sites with how many more; and the total groups and calls. To debug or review, code_graph_path shows how one symbol reaches another.",
+    "description": "List the project's unresolved calls, those the graph could not prove go to the project or outside it, grouped by the reason the language's tool gave or by the called name, with counts and sample call sites. Use it when you need to tell a defect of the graph from an expected miss, such as a dynamic import or a runtime global, without a name to start from. Returns JSON: one page of groups, the most calls first, each with its count, its top names or its reasons, and its first 5 call sites (more with sites) with how many more; and the total groups and calls. To debug or review, code_graph_path shows how one symbol reaches another.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -206,6 +206,12 @@
           "description": "How many groups to skip, to page.",
           "minimum": 0,
           "maximum": 9007199254740991
+        },
+        "sites": {
+          "type": "integer",
+          "description": "How many call sites each group lists; default 5.",
+          "minimum": 1,
+          "maximum": 100
         }
       },
       "required": [],
@@ -538,7 +544,7 @@
       "idempotentHint": true,
       "openWorldHint": false
     },
-    "description": "List the symbols a change added, removed and changed between two versions of the repo, named as git diff names them, with the callers, may callers and tests of each removed or changed symbol and the calls a changed one gained or lost. Use it when you review a change, to learn what it touched and who depends on it at symbol level beside git diff's file level. Returns JSON: the repo, each side's ref, source, commit and layer, the strategy, and the added, removed and changed lists, each with its total and the rows kept. It writes in the repo's .code-graph/: diff layers in graph.db, dropping old ones by its cleanup rule, and parse rows it never drops, so graph.db grows with each new snapshot; the folder, graph.db and its WAL files when missing; .gitignore when missing. For an index or working-folder side, also a temp copy of the index, removed after the run, and git objects in .git/objects that no ref names and git gc prunes; type-based resolution also writes language tools' scratch folders, removed after, and on a Go repo rebuilds code-graph's Go helper in code-graph's tools folder when its key (Go version, source, build flags, machine type) changes, removing other builds, with go build writing the user's GOCACHE. It never writes the index, branches, tags, HEAD, stash or working files. So it is not read-only, a host that offers only read-only tools leaves it out, and the first call on a commit can take minutes on a big repo. To debug or review, code_graph_path shows how one symbol reaches another.",
+    "description": "List the symbols a change added, removed and changed between two versions of the repo, named as git diff names them, with the callers, may callers and tests of each removed or changed symbol and the calls a changed one gained or lost. Use it when you review a change, to see at symbol level what git diff shows at file level. Returns JSON: each side's ref, commit and layer, the strategy, and the added, removed and changed lists with their totals. Not read-only: it writes only in the repo's .code-graph/ and git objects no ref names, never the index, branches or working files (docs/CODE_GRAPH.md, Consumers). Its first call on a commit can take minutes on a big repo. To debug or review, code_graph_path shows how one symbol reaches another.",
     "inputSchema": {
       "type": "object",
       "properties": {

@@ -40,7 +40,8 @@
    "calls",
    "instantiates",
    "runs",
-   "sources"
+   "sources",
+   "references"
   ],
   "FIND_MAX": 50,
   "IMPACT_LIMIT": 50,

@@ -1,8 +1,11 @@
 //! A task's scope: the files a task's objective and anchors reach, with their seeds, widening, the
 //! files that define a table, the area filter, order and split into files and tests.
 use crate::areas::{self, Area, AreaFilter, TEST_LANE};
-use crate::card::{is_table_node, module_of, symbol_card};
-use crate::find::{self, FILE_KIND, Found, SymbolRow, symbol_rows_named};
+use crate::card::{is_table_node, listed_callers_and_importers, module_of};
+use crate::find::{
+    self, FILE_KIND, Found, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row, symbol_rows_named,
+};
+use crate::impact;
 use crate::js_text::{js_trim, locale_compare, utf16_compare};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
@@ -69,6 +72,16 @@ fn file_row(
     db.prepare_cached("SELECT path, summary, lane FROM files WHERE layer = ? AND path = ?")?
         .query_row(params![layer, path], |row| Ok((row.get(1)?, row.get(2)?)))
         .optional()
+}
+
+/// The named symbols defined in `path`, in line order; the file itself and unnamed functions left out.
+fn named_symbols_in(db: &Connection, layer: &str, path: &str) -> rusqlite::Result<Vec<SymbolRow>> {
+    let sql = format!(
+        "SELECT {SYMBOL_ROW_COLUMNS} FROM symbols s WHERE s.layer = ? AND s.path = ? AND s.kind <> '{FILE_KIND}' AND s.unnamed = 0 ORDER BY s.start_line, s.qualified_name"
+    );
+    db.prepare_cached(&sql)?
+        .query_map(params![layer, path], symbol_row)?
+        .collect()
 }
 
 /// The reasons of each path, paths in the order first added and each reason once, in the order first
@@ -191,26 +204,8 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
     let filter = input.filter;
     let all_areas: Vec<Area> = areas::list_areas(db)?;
     let mut reasons = Reasons::default();
+    // The rows to widen, in order: each brings in its callers, importers and tests, read together below.
     let mut seeds: Vec<SymbolRow> = Vec::new();
-    let mut widen = |reasons: &mut Reasons, row: SymbolRow| -> rusqlite::Result<()> {
-        let card = symbol_card(db, &all_areas, layer, &row)?;
-        let label = if row.kind == FILE_KIND {
-            row.path.clone()
-        } else {
-            row.qualified_name.clone()
-        };
-        for caller in &card.callers {
-            reasons.add(&caller.path, format!("caller:{label}"));
-        }
-        for importer in &card.importers {
-            reasons.add(&importer.path, format!("import:{label}"));
-        }
-        for test in &card.tests {
-            reasons.add(test, format!("test:{label}"));
-        }
-        seeds.push(row);
-        Ok(())
-    };
 
     let mut unresolved_anchors = Vec::new();
     for anchor in input.anchors {
@@ -220,7 +215,11 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
         if module.is_some() || file_row(db, layer, text)?.is_some() {
             reasons.add(text, ANCHOR.to_string());
             if let Some(module) = module {
-                widen(&mut reasons, module)?;
+                seeds.push(module);
+            }
+            // A file widens through its own symbols too, each as an anchor naming it would.
+            for row in named_symbols_in(db, layer, text)? {
+                seeds.push(row);
             }
             continue;
         }
@@ -240,7 +239,7 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
         }
         for row in rows.into_iter().take(SYMBOL_MATCHES_MAX) {
             reasons.add(&row.path, ANCHOR.to_string());
-            widen(&mut reasons, row)?;
+            seeds.push(row);
         }
     }
 
@@ -258,12 +257,32 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
                             .into_iter()
                             .find(|row| row.path == hit.path);
                         if let Some(row) = row {
-                            widen(&mut reasons, row)?;
+                            seeds.push(row);
                             widened += 1;
                         }
                     }
                 }
             }
+        }
+    }
+
+    // One walk finds the tests of every widened row, as each row's card lists them.
+    let tests_of = impact::test_names_of_rows(db, layer, &seeds.iter().collect::<Vec<_>>())?;
+    for (row, tests) in seeds.iter().zip(tests_of) {
+        let (callers, importers) = listed_callers_and_importers(db, layer, row)?;
+        let label = if row.kind == FILE_KIND {
+            &row.path
+        } else {
+            &row.qualified_name
+        };
+        for caller in &callers {
+            reasons.add(&caller.path, format!("caller:{label}"));
+        }
+        for importer in &importers {
+            reasons.add(&importer.path, format!("import:{label}"));
+        }
+        for test in &tests {
+            reasons.add(test, format!("test:{label}"));
         }
     }
 

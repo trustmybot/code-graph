@@ -20,7 +20,7 @@ type ChoiceAddon = {
   toolNamed(tool: string): string | null;
   toolsMissing(languages: string[], places: string, repo?: string): string;
   toolsRows(languages: string[], places: string, repo?: string): string;
-  buildLayer(dbFile: string, repoDir: string, commit: string, layer: string, options?: string): string;
+  buildLayer(dbFile: string, repoDir: string, commit: string, layer: string, options?: string): Promise<string>;
 };
 
 const addon = (): ChoiceAddon => createRequire(import.meta.url)(nativeAddonPath()) as ChoiceAddon;
@@ -41,7 +41,7 @@ afterAll(() => {
 });
 
 describe("with neither tool and a repo holding uv.lock", () => {
-  test("the tools report, the offer, the install's copy, languageTool and the build all name ty", () => {
+  test("the tools report, the offer, the install's copy, languageTool and the build all name ty", async () => {
     const json = JSON.stringify(places);
     const rows = JSON.parse(addon().toolsRows(["python"], json, repo)) as { tool: string }[];
     expect(rows.map((row) => row.tool)).toEqual(["ty"]);
@@ -57,9 +57,10 @@ describe("with neither tool and a repo holding uv.lock", () => {
     expect(described.name).toBe("ty");
 
     const stats = JSON.parse(
-      addon().buildLayer(path.join(scratch, "graph.db"), repo, commit, "base", JSON.stringify({ force: true, strategy: "type-based", places })),
+      await addon().buildLayer(path.join(scratch, "graph.db"), repo, commit, "base", JSON.stringify({ force: true, strategy: "type-based", places })),
     ) as { strategyNote: string };
-    expect(stats.strategyNote).toContain("python: ty: code-graph's copy; the repo uses uv (uv.lock)");
+    // No copy of ty is installed here, so the build falls back, and the note says why ty was chosen.
+    expect(stats.strategyNote).toContain("python: ty (no Pyrefly or ty found; the repo uses uv (uv.lock)) cannot run (");
   });
 
   test("run from a subfolder, the offer reads the repo's top", () => {

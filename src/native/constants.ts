@@ -6,7 +6,7 @@ import packageJson from "../../package.json" with { type: "json" };
 /** The area every project has: the test files. Its patterns add to and take from the built-in test rule. */
 export const TESTS_AREA = "tests";
 /** Bumped whenever extraction changes what it returns, so cached parses and built layers are redone. */
-export const EXTRACTOR_VERSION = 127;
+export const EXTRACTOR_VERSION = 128;
 /** Why a minified bundle has no symbols: by design, so the doctor does not count it as a problem. */
 export const MINIFIED = "minified; not parsed";
 /** Why a file over MAX_PARSE_BYTES has no symbols: by design, so the doctor does not count it as a problem. */
@@ -63,7 +63,7 @@ export const STATE_DIR_ENV: typeof import("../program.ts").STATE_DIR_ENV = "CODE
  */
 export const ADDON_ENV = "CODE_GRAPH_ADDON";
 /** The edge kinds that are calls: a symbol's callers, its call edges drawn, and the references that reach its tests. */
-export const CALL_EDGES: readonly string[] = ["calls", "instantiates", "runs", "sources"];
+export const CALL_EDGES: readonly string[] = ["calls", "instantiates", "runs", "sources", "references"];
 export const FIND_MAX = 50;
 export const IMPACT_LIMIT = 50;
 export const IMPACT_LIMIT_MAX = 500;
@@ -94,6 +94,9 @@ export const UNRESOLVED_GROUPINGS: readonly ["reason", "name"] = ["reason", "nam
 /** Groups per page when no limit is given, and the most a page holds. */
 export const UNRESOLVED_LIMIT_DEFAULT = 20;
 export const UNRESOLVED_LIMIT_MAX = 100;
+/** Call sites each unresolved group lists when no number is given, and the most it lists. */
+export const UNRESOLVED_SITES_DEFAULT = 5;
+export const UNRESOLVED_SITES_MAX = 100;
 export const DUPLICATE_BY: readonly ["name", "signature"] = ["name", "signature"];
 /** The symbol kinds the `kind` option takes: every kind but a file. */
 export const DUPLICATE_KINDS: readonly string[] = Object.values(NODE_LABELS).filter((kind) => kind !== NODE_LABELS.file);

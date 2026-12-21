@@ -668,8 +668,9 @@ function fieldsOf(cls: Node): string[] {
 const isField = (parent: Node, field: string, node: Node): boolean => parent.childForFieldName(field)?.id === node.id;
 
 // Whether an identifier sits where it is read as a value (GH 1988): a call
-// argument, an object property value, an array element, an assigned or
-// initial value, a return value, a local export specifier or a default export.
+// argument, an object property value, an array element, a spread, an assigned or
+// initial value, a for-of's or for-in's right-hand side, the object of a member
+// read or an element access, a return value, a local export specifier or a default export.
 function inValuePosition(node: Node): boolean {
   const p = node.parent;
   if (!p) return false;
@@ -678,12 +679,17 @@ function inValuePosition(node: Node): boolean {
     case 'arguments':
     case 'array':
     case 'return_statement':
+    case 'spread_element':
       return true;
     case 'pair':
     case 'variable_declarator':
       return isField(p, 'value', node);
     case 'assignment_expression':
+    case 'for_in_statement':
       return isField(p, 'right', node);
+    case 'member_expression':
+    case 'subscript_expression':
+      return isField(p, 'object', node);
     case 'export_statement':
       return isField(p, 'value', node);
     case 'export_specifier':
@@ -1408,7 +1414,7 @@ export function extractTs(file: SourceFile, out: Collector): void {
           const type = typeOf(objectNode);
           receiver = type ?? object;
           if (type === null) bound = 'value';
-          if (/^[A-Z]/.test(object) && boundValue(objectNode, object)) reference(scope, 'calls', object, objectNode);
+          if (/^[A-Z]/.test(object) && boundValue(objectNode, object)) reference(scope, 'references', object, objectNode);
           if (callee !== undefined && localBinding(objectNode, object) === null) mark = externalMark(object, callee);
         } else receiver = objectNode && object !== undefined ? (typeOf(objectNode) ?? object) : undefined;
       }
@@ -1443,7 +1449,7 @@ export function extractTs(file: SourceFile, out: Collector): void {
         if (text && ownerRow) ownerRow.doc = clip(ownerRow.doc ? `${ownerRow.doc} ${text}` : text, DOC_MAX);
       }
     } else if (t === 'identifier' || t === 'shorthand_property_identifier') {
-      if (inValuePosition(node) && boundValue(node, node.text)) reference(scope, 'calls', node.text, node);
+      if (inValuePosition(node) && boundValue(node, node.text)) reference(scope, 'references', node.text, node);
       if (t === 'identifier') keyRead(scope, node);
     } else if (t === 'extends_clause') {
       const base = node.childForFieldName('value');

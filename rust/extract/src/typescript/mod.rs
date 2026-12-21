@@ -700,7 +700,10 @@ fn bases_of(src: &Source16, cls: Node<'_>) -> Vec<String> {
     }
 }
 
-/// Whether an identifier sits where it is read as a value (`inValuePosition`).
+/// Whether an identifier sits where it is read as a value (`inValuePosition`): a call argument, an
+/// array element, a spread, a return value, an object property value, an assigned or initial value,
+/// a for-of's or for-in's right-hand side, the object of a member read or an element access, a
+/// local export specifier or a default export.
 fn in_value_position(node: Node<'_>) -> bool {
     let Some(p) = node.parent() else {
         return false;
@@ -709,9 +712,10 @@ fn in_value_position(node: Node<'_>) -> bool {
         return p.kind() == "object";
     }
     match p.kind() {
-        "arguments" | "array" | "return_statement" => true,
+        "arguments" | "array" | "return_statement" | "spread_element" => true,
         "pair" | "variable_declarator" | "export_statement" => is_field(p, "value", node),
-        "assignment_expression" => is_field(p, "right", node),
+        "assignment_expression" | "for_in_statement" => is_field(p, "right", node),
+        "member_expression" | "subscript_expression" => is_field(p, "object", node),
         "export_specifier" => {
             is_field(p, "name", node)
                 && p.parent()
@@ -1454,7 +1458,7 @@ impl<'t> Walk<'t, '_> {
         } else if t == "identifier" || t == "shorthand_property_identifier" {
             let name = text(src, node);
             if in_value_position(node) && self.bound_value(node, &name) {
-                self.reference(at.scope, "calls", &name, node);
+                self.reference(at.scope, "references", &name, node);
             }
             if t == "identifier" {
                 self.key_read(at.scope, node);
@@ -1727,7 +1731,7 @@ impl<'t> Walk<'t, '_> {
                         if name.starts_with(|c: char| c.is_ascii_uppercase())
                             && self.bound_value(object, &name)
                         {
-                            self.reference(scope, "calls", &name, object);
+                            self.reference(scope, "references", &name, object);
                         }
                         if let Some(member) = &callee
                             && local_binding(object, &name, src).is_none()

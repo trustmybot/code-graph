@@ -40,11 +40,14 @@ struct ResolveInput {
     references: Vec<Pending>,
 }
 
-/// One reference's answer: its target, and a call's state (null on any other reference).
+/// One reference's answer: its target, a call's state (null on any other reference), and why an
+/// unresolved call has no target when name-based resolution can tell.
 #[derive(Serialize)]
 struct Answer {
     target: Option<ResolvedTarget>,
     state: Option<CallState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -81,7 +84,14 @@ pub fn resolve_references(input: String) -> Result<String> {
             let target = resolver.resolve(from, edge);
             let state =
                 (edge.call == Some(1)).then(|| resolve::call_state(&resolver, from, edge, target));
-            Answer { target, state }
+            let reason = (state == Some(CallState::Unresolved))
+                .then(|| resolve::unresolved_reason(&resolver, from, edge))
+                .flatten();
+            Answer {
+                target,
+                state,
+                reason,
+            }
         })
         .collect();
     Ok(to_json(&ResolveAnswer {

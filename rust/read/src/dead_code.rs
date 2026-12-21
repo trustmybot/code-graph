@@ -31,7 +31,7 @@ const DATA_SOURCE_KIND: &str = "data_source";
 const DEAD_CODE_LIMIT: f64 = 50.0;
 const DEAD_CODE_LIMIT_MAX: f64 = 200.0;
 /// The extractor this build's graphs come from.
-const EXTRACTOR_VERSION: i64 = 127;
+const EXTRACTOR_VERSION: i64 = 128;
 /// The hint of a write that creates its table: `CREATING_WRITE` in src/languages/contract.ts.
 const CREATING_WRITE: &str = "creates";
 /// The prefixes of SQLite's own catalog: `CATALOG_PREFIXES`.
@@ -327,6 +327,67 @@ fn judged_symbols(
         .collect())
 }
 
+/// The kinds of a symbol that hold the functions written as its value, as a table or map of them.
+const HOLDER_KINDS: [&str; 2] = ["global_variable", "field"];
+/// The edges that read a holder: a call kind, a value reference among them, or a field read.
+const HOLDER_READ_EDGES: [&str; 6] = [
+    CALL_EDGES[0],
+    CALL_EDGES[1],
+    CALL_EDGES[2],
+    CALL_EDGES[3],
+    CALL_EDGES[4],
+    "reads_field",
+];
+
+/// `holdersOf`: for each of `symbols` written in the value of a variable or a field, as a table or
+/// a map of functions is, the innermost such holder whose lines hold it. A function nested in
+/// another function is that function's, never a holder's.
+fn holders_of(
+    db: &Connection,
+    layer: &str,
+    symbols: &[&DeclaredSymbol],
+) -> rusqlite::Result<HashMap<i64, i64>> {
+    let kinds = serde_json::to_string(&HOLDER_KINDS)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let mut by_path: HashMap<String, Vec<(i64, i64, i64)>> = HashMap::new();
+    for holder in db
+        .prepare_cached("SELECT id, path, start_line, end_line FROM symbols WHERE layer = ? AND kind IN (SELECT value FROM json_each(?)) AND start_line IS NOT NULL AND end_line IS NOT NULL")?
+        .query_map(params![layer, kinds], |row| {
+            Ok((row.get::<_, String>(1)?, (row.get(0)?, row.get(2)?, row.get(3)?)))
+        })?
+    {
+        let (path, span) = holder?;
+        by_path.entry(path).or_default().push(span);
+    }
+    if by_path.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let parents: Vec<i64> = symbols.iter().filter_map(|s| s.parent_id).collect();
+    let nested: HashSet<i64> = db
+        .prepare_cached("SELECT id FROM symbols WHERE id IN (SELECT value FROM json_each(?)) AND kind IN ('function', 'method')")?
+        .query_map(params![json_ids(&parents)], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut holders = HashMap::new();
+    for symbol in symbols {
+        if symbol.parent_id.is_some_and(|p| nested.contains(&p)) {
+            continue;
+        }
+        let (Some(start), Some(end)) = (symbol.row.start_line, symbol.row.end_line) else {
+            continue;
+        };
+        let innermost = by_path
+            .get(&symbol.row.path)
+            .into_iter()
+            .flatten()
+            .filter(|(_, from, to)| *from <= start && end <= *to)
+            .max_by_key(|(_, from, _)| *from);
+        if let Some((holder, _, _)) = innermost {
+            holders.insert(symbol.row.id, *holder);
+        }
+    }
+    Ok(holders)
+}
+
 /// `classOf`: the class a constructor held by its class constructs.
 fn class_of(symbol: &DeclaredSymbol) -> Option<i64> {
     if symbol.constructs == 1 {
@@ -365,6 +426,20 @@ fn refs_of(refs: &HashMap<i64, Vec<RefInto>>, id: i64, cls: Option<i64>) -> Vec<
         .flatten()
         .filter(|r| r.id != id);
     own.chain(of_class).collect()
+}
+
+/// The references into the holder of the symbol `id`, none from the symbol itself.
+fn refs_of_holder(
+    refs: &HashMap<i64, Vec<RefInto>>,
+    holder: Option<i64>,
+    id: i64,
+) -> Vec<&RefInto> {
+    holder
+        .and_then(|h| refs.get(&h))
+        .into_iter()
+        .flatten()
+        .filter(|r| r.id != id)
+        .collect()
 }
 
 fn judged(r: &RefInto) -> Judged<'_> {
@@ -445,14 +520,29 @@ fn symbol_rows(
     let not_self = |refs: Vec<RefInto>| refs.into_iter().filter(|r| r.id != r.target).collect();
     let callers = by_target(not_self(refs_into(db, &ids, &CALL_EDGES)?));
     let importers = by_target(refs_into(db, &ids, &["imports"])?);
+    // A function written in the value of a variable or a field is used where that holder is read
+    // (trustmybot/code-graph#58): the holder's readers and importers count as its own.
+    let holders = holders_of(db, layer, &symbols)?;
+    let holder_ids: Vec<i64> = holders
+        .values()
+        .copied()
+        .collect::<HashSet<i64>>()
+        .into_iter()
+        .collect();
+    let holder_readers = by_target(refs_into(db, &holder_ids, &HOLDER_READ_EDGES)?);
+    let holder_importers = by_target(refs_into(db, &holder_ids, &["imports"])?);
     let mays = by_target(not_self(may_edges_into(db, layer, &ids)?));
+    let inherited = inherited_callers(db, layer, &symbols)?;
     let mut listed = Vec::new();
     for symbol in symbols {
         let cls = class_of(symbol);
         // Its own references and, for a constructor, its class's, but none from the constructor itself.
         let id = symbol.row.id;
         let into = |refs| refs_of(refs, id, cls);
-        let may_refs = into(&mays);
+        let may_refs: Vec<&RefInto> = into(&mays)
+            .into_iter()
+            .chain(inherited.get(&id).into_iter().flatten())
+            .collect();
         let may_judged: Vec<Judged> = may_refs.iter().map(|r| judged(r)).collect();
         let may_test = judge.is_test(db, layer, &may_judged)?;
         let may_callers: Vec<(&str, bool)> = may_refs
@@ -460,15 +550,20 @@ fn symbol_rows(
             .zip(may_test)
             .map(|(r, test)| (r.path.as_str(), test))
             .collect();
+        let holder = holders.get(&id).copied();
+        let of_holder = |refs| refs_of_holder(refs, holder, id);
         let importing: Vec<&RefInto> = into(&importers)
             .into_iter()
+            .chain(of_holder(&holder_importers))
             .filter(|r| r.path != symbol.row.path)
             .collect();
+        let mut calling = into(&callers);
+        calling.extend(of_holder(&holder_readers));
         let Some(category) = category_of(
             db,
             layer,
             &symbol.row,
-            &into(&callers),
+            &calling,
             &importing,
             &may_callers,
             judge,
@@ -489,6 +584,131 @@ fn symbol_rows(
         });
     }
     Ok(listed)
+}
+
+/// The base classes of each class in `classes`, at every depth up the `instantiates` edges an
+/// extends clause makes from a class to a class, nearest first; a cycle is walked once. A class
+/// that a field initializer constructs (`helper = new Helper()`) is an `instantiates` edge from the
+/// class too, but a call, so it has a `call_state`; an extends clause is no call and has none.
+fn ancestors_of(db: &Connection, classes: &[i64]) -> rusqlite::Result<HashMap<i64, Vec<i64>>> {
+    let mut parents: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut asked: HashSet<i64> = HashSet::new();
+    let mut frontier: Vec<i64> = classes.to_vec();
+    while !frontier.is_empty() {
+        frontier.retain(|id| asked.insert(*id));
+        if frontier.is_empty() {
+            break;
+        }
+        let edges: Vec<(i64, i64)> = db
+            .prepare_cached(&format!(
+                "SELECT DISTINCT e.src_id, e.dst_id FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
+                WHERE e.src_id IN (SELECT value FROM json_each(?)) AND e.kind = 'instantiates' AND e.call_state IS NULL AND s.kind = '{TYPE_KIND}' AND d.kind = '{TYPE_KIND}' AND e.src_id <> e.dst_id ORDER BY e.src_id, e.dst_id"
+            ))?
+            .query_map(params![json_ids(&frontier)], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        frontier = Vec::new();
+        for (class, base) in edges {
+            parents.entry(class).or_default().push(base);
+            frontier.push(base);
+        }
+    }
+    let mut ancestors = HashMap::new();
+    for &class in classes {
+        let mut seen = HashSet::from([class]);
+        let mut order = Vec::new();
+        let mut level = vec![class];
+        while !level.is_empty() {
+            let mut next = Vec::new();
+            for id in level {
+                for &base in parents.get(&id).into_iter().flatten() {
+                    if seen.insert(base) {
+                        order.push(base);
+                        next.push(base);
+                    }
+                }
+            }
+            level = next;
+        }
+        ancestors.insert(class, order);
+    }
+    Ok(ancestors)
+}
+
+/// The callers each method of `symbols` has through a base class (trustmybot/code-graph#58): the
+/// calls and may edges into a method of the same name of a class up its class's extends
+/// chain (`ancestors_of`), as a may edge to an override would be, where the language's resolution makes none. A
+/// call from the override itself, as through `super`, is no use of it.
+fn inherited_callers(
+    db: &Connection,
+    layer: &str,
+    symbols: &[&DeclaredSymbol],
+) -> rusqlite::Result<HashMap<i64, Vec<RefInto>>> {
+    let methods: Vec<&DeclaredSymbol> = symbols
+        .iter()
+        .copied()
+        .filter(|s| s.row.kind == METHOD_KIND && s.parent_id.is_some())
+        .collect();
+    let mut seen = HashSet::new();
+    let classes: Vec<i64> = methods
+        .iter()
+        .filter_map(|s| s.parent_id)
+        .filter(|id| seen.insert(*id))
+        .collect();
+    let ancestors = ancestors_of(db, &classes)?;
+    let bases: Vec<i64> = ancestors
+        .values()
+        .flatten()
+        .copied()
+        .collect::<HashSet<i64>>()
+        .into_iter()
+        .collect();
+    if bases.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut by_class_name: HashMap<(i64, String), Vec<i64>> = HashMap::new();
+    let rows: Vec<(i64, i64, String)> = db
+        .prepare_cached(&format!(
+            "SELECT id, parent_id, name FROM symbols WHERE parent_id IN (SELECT value FROM json_each(?)) AND kind = '{METHOD_KIND}' ORDER BY id"
+        ))?
+        .query_map(params![json_ids(&bases)], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, class, name) in rows {
+        by_class_name.entry((class, name)).or_default().push(id);
+    }
+    let base_methods: Vec<i64> = by_class_name.values().flatten().copied().collect();
+    let mut into_base = by_target(refs_into(db, &base_methods, &CALL_EDGES)?);
+    for (target, refs) in by_target(may_edges_into(db, layer, &base_methods)?) {
+        into_base.entry(target).or_default().extend(refs);
+    }
+    let mut inherited: HashMap<i64, Vec<RefInto>> = HashMap::new();
+    for method in methods {
+        let Some(class) = method.parent_id else {
+            continue;
+        };
+        let overridden = ancestors
+            .get(&class)
+            .into_iter()
+            .flatten()
+            .filter_map(|base| by_class_name.get(&(*base, method.row.name.clone())))
+            .flatten();
+        let callers: Vec<RefInto> = overridden
+            .flat_map(|base| into_base.get(base).into_iter().flatten())
+            .filter(|r| r.id != method.row.id && r.id != r.target)
+            .map(|r| RefInto {
+                id: r.id,
+                qualified_name: r.qualified_name.clone(),
+                kind: r.kind.clone(),
+                path: r.path.clone(),
+                target: r.target,
+            })
+            .collect();
+        if !callers.is_empty() {
+            inherited.insert(method.row.id, callers);
+        }
+    }
+    Ok(inherited)
 }
 
 /// `isCatalog`: SQLite's own catalog, whatever the case of its name.
@@ -687,7 +907,8 @@ pub fn dead_code_of(
 
 #[cfg(test)]
 mod tests {
-    use super::{DeadCodeRow, is_catalog, surest_first};
+    use super::{DeadCodeRow, ancestors_of, is_catalog, surest_first};
+    use rusqlite::Connection;
     use std::cmp::Ordering;
 
     fn row(unresolved: i64, path: &str, line: Option<i64>, name: &str) -> DeadCodeRow {
@@ -727,5 +948,23 @@ mod tests {
         assert!(is_catalog("SQLITE_sequence"));
         assert!(is_catalog("Pragma_table_info"));
         assert!(!is_catalog("orders"));
+    }
+
+    #[test]
+    fn a_class_a_field_initializer_constructs_is_no_base_class() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE symbols (id INTEGER PRIMARY KEY, kind TEXT);
+            CREATE TABLE edges (src_id INTEGER, dst_id INTEGER, kind TEXT, call_state TEXT);
+            INSERT INTO symbols VALUES (1, 'type'), (2, 'type'), (3, 'type'), (4, 'type');
+            -- Owner (1) extends Base (2), which extends Root (3); Owner's field initializer and
+            -- Base's both construct a Helper (4), as a call.
+            INSERT INTO edges VALUES (1, 2, 'instantiates', NULL), (2, 3, 'instantiates', NULL),
+              (1, 4, 'instantiates', 'resolved'), (2, 4, 'instantiates', 'unresolved');",
+        )
+        .unwrap();
+        let ancestors = ancestors_of(&db, &[1, 4]).unwrap();
+        assert_eq!(ancestors[&1], vec![2, 3]);
+        assert_eq!(ancestors[&4], Vec::<i64>::new());
     }
 }

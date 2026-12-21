@@ -23,6 +23,7 @@ use code_graph_read::{CallCounts, EXTRACTOR_VERSION, calls_of};
 use code_graph_resolve::{
     CallState, Candidate, FIELD_EDGES, How, ImportConfig, NAME_ONLY_EDGES, PROOF_ONLY_EDGES,
     Pending, ResolvedTarget, Resolver, call_state, is_import_config_path, short_name,
+    unresolved_reason,
 };
 use code_graph_tools::{CopyPlaces, ToolAnswer, machine_places, may_candidates};
 use regex::Regex;
@@ -116,8 +117,15 @@ pub(crate) struct FilePlan {
 /// A parse the `parsed` cache holds: its extraction or why there is none.
 type Cached = (Option<Extraction>, Option<String>);
 
-/// `cachedParse`: the stored parse of a blob as a language by this extractor, or `None`.
-fn cached_parse(db: &Connection, blob: &str, lang: &str) -> Result<Option<Cached>, String> {
+/// `cachedParse`: the stored parse of a blob as a language by this extractor, or `None`, read for
+/// the file at `path`. The cache is keyed by blob, so a renamed file reuses its parse; the file
+/// symbol, which names the path the blob was parsed at, is renamed to `path`.
+fn cached_parse(
+    db: &Connection,
+    blob: &str,
+    lang: &str,
+    path: &str,
+) -> Result<Option<Cached>, String> {
     let row: Option<(Option<String>, Option<String>)> = db
         .query_row(
             "SELECT extraction, error FROM parsed WHERE blob = ? AND lang = ? AND extractor = ?",
@@ -129,7 +137,17 @@ fn cached_parse(db: &Connection, blob: &str, lang: &str) -> Result<Option<Cached
     let Some((extraction, error)) = row else {
         return Ok(None);
     };
-    let extraction = extraction.map(|text| parse_extraction(&text)).transpose()?;
+    let mut extraction = extraction.map(|text| parse_extraction(&text)).transpose()?;
+    if let Some(extraction) = &mut extraction {
+        for file in extraction
+            .symbols
+            .iter_mut()
+            .filter(|s| s.kind == code_graph_extract::contract::labels::FILE)
+        {
+            file.qualified_name = path.to_string();
+            file.signature = path.to_string();
+        }
+    }
     Ok(Some((extraction, error)))
 }
 
@@ -246,7 +264,7 @@ fn plan_commit(db: &Connection, repo_dir: &str, commit: &str) -> Result<Planned,
             waiting.insert(entry.path.clone());
         }
         let cached = match lang {
-            Some(lang) => cached_parse(db, &entry.blob, lang)?,
+            Some(lang) => cached_parse(db, &entry.blob, lang, &entry.path)?,
             None => None,
         };
         let is_cached = cached.is_some();
@@ -305,7 +323,8 @@ fn plan_commit(db: &Connection, repo_dir: &str, commit: &str) -> Result<Planned,
         };
         plan.lang = module_of_languages(&plan.entry.path, &plan.languages);
         if let Some(lang) = plan.lang
-            && let Some((extraction, error)) = cached_parse(db, &plan.entry.blob, lang)?
+            && let Some((extraction, error)) =
+                cached_parse(db, &plan.entry.blob, lang, &plan.entry.path)?
         {
             reused += 1;
             plan.extraction = extraction;
@@ -345,7 +364,11 @@ fn plan_commit(db: &Connection, repo_dir: &str, commit: &str) -> Result<Planned,
         let module_doc = plan
             .extraction
             .as_ref()
-            .and_then(|e| e.symbols.iter().find(|s| s.kind == "file"))
+            .and_then(|e| {
+                e.symbols
+                    .iter()
+                    .find(|s| s.kind == code_graph_extract::contract::labels::FILE)
+            })
             .map(|s| s.doc.as_str());
         plan.summary = file_summary(&plan.entry.path, module_doc, text.map(String::as_str));
         if is_readme(&plan.entry.path)
@@ -894,7 +917,8 @@ fn apply_layer(
         } else {
             TYPE_BASED
         };
-        // Why an unresolved call has no target, as its tool states it.
+        // Why an unresolved call has no target: as its tool states it, else as name-based
+        // resolution can tell.
         let reason = match answer {
             Some(ToolAnswer::Unresolved {
                 reason: Some(reason),
@@ -902,6 +926,9 @@ fn apply_layer(
             }) => serde_json::to_value(reason)
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_string)),
+            None if !unasked && state == Some(CallState::Unresolved) => {
+                unresolved_reason(&resolver, file, edge).map(str::to_string)
+            }
             _ => None,
         };
         write::write_edge(
@@ -1196,6 +1223,70 @@ mod tests {
             "x".repeat(111),
             "x".repeat(111)
         )));
+    }
+
+    fn git(repo: &std::path::Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// The file symbol of `path` in `layer`: its name, qualified name and signature.
+    fn file_symbol(db: &Connection, layer: &str, path: &str) -> (String, String, String) {
+        db.query_row(
+            "SELECT name, qualified_name, signature FROM symbols WHERE layer = ?1 AND path = ?2 AND kind = 'file'",
+            params![layer, path],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_renamed_file_reusing_its_cached_parse_names_its_new_path() {
+        let top = std::env::temp_dir().join(format!(
+            "code-graph-build-rename-{}-{}",
+            std::process::id(),
+            crate::database::now_millis()
+        ));
+        let repo = top.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(
+            repo.join("before.ts"),
+            "export function f() {\n  return 1;\n}\n",
+        )
+        .unwrap();
+        git(&repo, &["add", "before.ts"]);
+        git(&repo, &["commit", "-q", "--no-gpg-sign", "-m", "first"]);
+        let first = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["mv", "before.ts", "after.ts"]);
+        git(&repo, &["commit", "-q", "--no-gpg-sign", "-m", "rename"]);
+        let renamed = git(&repo, &["rev-parse", "HEAD"]);
+        let repo_dir = repo.to_str().unwrap();
+        let options = BuildOptions::default();
+
+        let mut db = crate::database::open_graph(&top.join("incremental.db")).unwrap();
+        build_layer(&mut db, repo_dir, &first, BASE_LAYER, &options).unwrap();
+        let stats = build_layer(&mut db, repo_dir, &renamed, BASE_LAYER, &options).unwrap();
+        assert_eq!((stats.parsed, stats.reused), (0, 1), "the parse is reused");
+        let incremental = file_symbol(&db, BASE_LAYER, "after.ts");
+
+        let mut fresh = crate::database::open_graph(&top.join("full.db")).unwrap();
+        build_layer(&mut fresh, repo_dir, &renamed, BASE_LAYER, &options).unwrap();
+        let full = file_symbol(&fresh, BASE_LAYER, "after.ts");
+
+        assert_eq!(incremental, full);
+        assert_eq!(incremental.1, "after.ts");
+        assert_eq!(incremental.2, "after.ts");
+        let _ = std::fs::remove_dir_all(&top);
     }
 
     #[test]

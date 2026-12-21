@@ -402,6 +402,7 @@ pub struct UnresolvedOptions {
     pub skip_areas: Option<Vec<String>>,
     pub limit: Option<f64>,
     pub offset: Option<f64>,
+    pub sites: Option<f64>,
 }
 
 /// The unresolved calls of `layer` of the graph `db`, as `unresolvedCalls(db, layer, options)`
@@ -421,6 +422,7 @@ pub fn unresolved_calls_of(
             skip_areas: options.skip_areas,
             limit: options.limit,
             offset: options.offset,
+            sites: options.sites,
         }
     });
     with_graph(&db, |graph| {

@@ -258,62 +258,108 @@ fn fts_query(words: &[String], joiner: &str) -> String {
         .join(&format!(" {joiner} "))
 }
 
+/// One list's hits, each with its rank in the list read unfiltered.
+type RankedHits = Vec<(usize, Hit)>;
+
+/// The first `pool` rows of a list in rank order, a `None` row read but never a hit; with `kept`, the
+/// rows are read on past the pool until `pool` of them pass it or the list ends, so a filter that
+/// drops the best rows still fills the list. Each hit keeps its rank among the hits read unfiltered,
+/// so the fused order of the hits kept is the order they had before. Also answers how many hits
+/// the first `pool` rows held.
+fn take_ranked(
+    rows: impl Iterator<Item = rusqlite::Result<Option<Hit>>>,
+    pool: i64,
+    kept: Option<KeptRow>,
+) -> rusqlite::Result<(RankedHits, usize)> {
+    let pool = usize::try_from(pool).unwrap_or(usize::MAX);
+    let mut hits = Vec::new();
+    let mut rank = 0;
+    let mut pooled = 0;
+    for (read, row) in rows.enumerate() {
+        let in_pool = read < pool;
+        if kept.is_none() && !in_pool {
+            break;
+        }
+        let Some(hit) = row? else { continue };
+        let at = rank;
+        rank += 1;
+        if in_pool {
+            pooled += 1;
+        }
+        if let Some(kept) = kept
+            && !kept(&hit)?
+        {
+            continue;
+        }
+        hits.push((at, hit));
+        if hits.len() >= pool {
+            break;
+        }
+    }
+    Ok((hits, pooled))
+}
+
 /// `ftsHits`: the full-text hits of symbols, files and directories, each ranked by its own bm25, the
-/// three lists merged by reciprocal rank fusion.
+/// three lists merged by reciprocal rank fusion. With `kept`, each list is read on until `pool` of
+/// its hits pass it. Also answers how many hits the lists' first `pool` rows held.
 fn fts_hits(
     db: &Connection,
     layer: &str,
     words: &[String],
     joiner: &str,
-    limit: i64,
-) -> rusqlite::Result<Vec<Hit>> {
+    pool: i64,
+    kept: Option<KeptRow>,
+) -> rusqlite::Result<(Vec<Hit>, usize)> {
     let matching = fts_query(words, joiner);
+    // A filter may drop any number of hits, so each list is read unlimited (-1) until `pool` pass it.
+    let read_max = if kept.is_some() { -1 } else { pool };
     let symbol_sql = format!(
         "SELECT {SYMBOL_COLUMNS}, bm25(symbols_fts, 0, 0, 1, 1, 0) AS rank FROM symbols_fts JOIN symbols s ON s.id = symbols_fts.symbol_id
          WHERE symbols_fts MATCH ? AND symbols_fts.layer = ? ORDER BY rank, bm25(symbols_fts) LIMIT ?"
     );
-    let symbols: Vec<Hit> = db
-        .prepare(&symbol_sql)?
-        .query_map(params![matching, layer, limit], symbol_hit)?
-        .filter(|row| !matches!(row, Ok(symbol) if symbol.kind == FILE_KIND))
-        .map(|row| row.map(Hit::Symbol))
-        .collect::<rusqlite::Result<_>>()?;
-    let files: Vec<Hit> = db
-        .prepare(
-            "SELECT f.path, f.summary, f.lane, bm25(files_fts) AS rank FROM files_fts JOIN files f ON f.layer = files_fts.layer AND f.path = files_fts.path
-             WHERE files_fts MATCH ? AND files_fts.layer = ? ORDER BY rank LIMIT ?",
-        )?
-        .query_map(params![matching, layer, limit], |row| {
-            Ok(Hit::File {
-                path: row.get(0)?,
-                summary: row.get(1)?,
-                lane: row.get(2)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    let dirs: Vec<Hit> = db
-        .prepare(
-            "SELECT d.path, d.summary, bm25(dirs_fts) AS rank FROM dirs_fts JOIN dirs d ON d.layer = dirs_fts.layer AND d.path = dirs_fts.path
-             WHERE dirs_fts MATCH ? AND dirs_fts.layer = ? ORDER BY rank LIMIT ?",
-        )?
-        .query_map(params![matching, layer, limit], |row| {
-            Ok(Hit::Dir {
-                path: row.get(0)?,
-                summary: row.get(1)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(fuse_ranks(vec![symbols, files, dirs]))
+    let mut statement = db.prepare(&symbol_sql)?;
+    let rows = statement.query_map(params![matching, layer, read_max], symbol_hit)?;
+    let (symbols, symbols_pooled) = take_ranked(
+        rows.map(|row| row.map(|symbol| (symbol.kind != FILE_KIND).then_some(Hit::Symbol(symbol)))),
+        pool,
+        kept,
+    )?;
+    let mut statement = db.prepare(
+        "SELECT f.path, f.summary, f.lane, bm25(files_fts) AS rank FROM files_fts JOIN files f ON f.layer = files_fts.layer AND f.path = files_fts.path
+         WHERE files_fts MATCH ? AND files_fts.layer = ? ORDER BY rank LIMIT ?",
+    )?;
+    let rows = statement.query_map(params![matching, layer, read_max], |row| {
+        Ok(Some(Hit::File {
+            path: row.get(0)?,
+            summary: row.get(1)?,
+            lane: row.get(2)?,
+        }))
+    })?;
+    let (files, files_pooled) = take_ranked(rows, pool, kept)?;
+    let mut statement = db.prepare(
+        "SELECT d.path, d.summary, bm25(dirs_fts) AS rank FROM dirs_fts JOIN dirs d ON d.layer = dirs_fts.layer AND d.path = dirs_fts.path
+         WHERE dirs_fts MATCH ? AND dirs_fts.layer = ? ORDER BY rank LIMIT ?",
+    )?;
+    let rows = statement.query_map(params![matching, layer, read_max], |row| {
+        Ok(Some(Hit::Dir {
+            path: row.get(0)?,
+            summary: row.get(1)?,
+        }))
+    })?;
+    let (dirs, dirs_pooled) = take_ranked(rows, pool, kept)?;
+    Ok((
+        fuse_ranks(vec![symbols, files, dirs]),
+        symbols_pooled + files_pooled + dirs_pooled,
+    ))
 }
 
 /// `fuseRanks`: each list ranked best first, merged by reciprocal rank fusion; the sort is stable,
 /// so a tie keeps the lists' order. Only each hit's rank in its list counts, never its bm25 score.
-fn fuse_ranks(lists: Vec<Vec<Hit>>) -> Vec<Hit> {
+fn fuse_ranks(lists: Vec<RankedHits>) -> Vec<Hit> {
     let mut scored: Vec<(f64, Hit)> = lists
         .into_iter()
         .flat_map(|list| {
             list.into_iter()
-                .enumerate()
                 .map(|(i, hit)| (1.0 / (RRF_K + i as f64 + 1.0), hit))
         })
         .collect();
@@ -403,9 +449,10 @@ pub fn find(
     }
     let words = query_words(trimmed);
     if !words.is_empty() {
-        let mut found = fts_hits(db, layer, &words, "AND", ranked)?;
-        if found.len() < MIN_AND_HITS && words.len() > 1 {
-            found.extend(fts_hits(db, layer, &words, "OR", ranked)?);
+        // Each list is drawn from the areas, so an area's hits that rank below the others' still fill it.
+        let (mut found, pooled) = fts_hits(db, layer, &words, "AND", ranked, row_kept)?;
+        if pooled < MIN_AND_HITS && words.len() > 1 {
+            found.extend(fts_hits(db, layer, &words, "OR", ranked, row_kept)?.0);
         }
         for hit in found {
             add(hit)?;
@@ -458,7 +505,89 @@ fn with_areas(db: &Connection, layer: &str, hits: Vec<Hit>) -> rusqlite::Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{Hit, SymbolHit, clamped_limit, fuse_ranks, like_escaped, settings_after_code};
+    use super::{
+        Found, Hit, SymbolHit, clamped_limit, find, fuse_ranks, like_escaped, settings_after_code,
+    };
+    use crate::areas::AreaFilter;
+    use rusqlite::{Connection, params};
+
+    /// A graph of `outside` symbols in src/ whose words match "widget" better than the one symbol
+    /// in the tests area does.
+    fn graph_with_one_test_widget_below(outside: usize) -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE files (layer TEXT, path TEXT, lane TEXT, summary TEXT DEFAULT '');
+             CREATE TABLE dirs (layer TEXT, path TEXT, summary TEXT DEFAULT '');
+             CREATE TABLE symbols (id INTEGER PRIMARY KEY, layer TEXT, path TEXT, kind TEXT, qualified_name TEXT,
+               name TEXT, signature TEXT DEFAULT '', doc TEXT DEFAULT '', start_line INTEGER, end_line INTEGER, exported INTEGER DEFAULT 0, unnamed INTEGER DEFAULT 0,
+               parent_id INTEGER);
+             CREATE VIRTUAL TABLE symbols_fts USING fts5(symbol_id UNINDEXED, layer UNINDEXED, terms, doc, signature);
+             CREATE VIRTUAL TABLE files_fts USING fts5(layer UNINDEXED, path UNINDEXED, terms, summary);
+             CREATE VIRTUAL TABLE dirs_fts USING fts5(layer UNINDEXED, path UNINDEXED, terms, summary);
+             CREATE TABLE areas (id TEXT, name TEXT, parent_id TEXT, include TEXT, exclude TEXT, builtin INTEGER);
+             CREATE TABLE area_placements (area_id TEXT, path TEXT, qualified_name TEXT);
+             INSERT INTO areas VALUES ('t', 'tests', NULL, '[\"tests/**\"]', '[]', 1);",
+        )
+        .unwrap();
+        let add = |path: &str, name: &str, terms: &str| {
+            db.execute(
+                "INSERT INTO files (layer, path, lane) VALUES ('base', ?1, 'code')",
+                [path],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO symbols (layer, path, kind, qualified_name, name) VALUES ('base', ?1, 'function', ?2, ?2)",
+                [path, name],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO symbols_fts (symbol_id, layer, terms, doc, signature) VALUES (last_insert_rowid(), 'base', ?1, '', '')",
+                params![terms],
+            )
+            .unwrap();
+        };
+        for i in 0..outside {
+            add(
+                &format!("src/w{i}.ts"),
+                &format!("makeWidget{i}"),
+                "widget widget",
+            );
+        }
+        add(
+            "tests/widget.test.ts",
+            "checksWidget",
+            "widget checks the many parts it is given one by one",
+        );
+        db
+    }
+
+    fn names(found: &[Found]) -> Vec<String> {
+        found
+            .iter()
+            .map(|hit| match hit {
+                Found::Symbol { hit, .. } => hit.name.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_area_gets_its_matches_at_small_k_below_more_than_k_times_8_others() {
+        let db = graph_with_one_test_widget_below(40);
+        let tests = AreaFilter::new(&db, "base", Some("tests"), &[])
+            .unwrap()
+            .unwrap();
+        // At k=2 the pool was 16 per list, all from src/, so the area's one match was never ranked.
+        let found = find(&db, "base", "widget", 2, Some(&tests)).unwrap();
+        assert_eq!(names(&found), ["checksWidget"]);
+        // Unfiltered, the 40 better matches still come first.
+        let all = find(&db, "base", "widget", 2, None).unwrap();
+        assert!(
+            names(&all)
+                .iter()
+                .all(|name| name.starts_with("makeWidget"))
+        );
+    }
 
     fn symbol(name: &str, kind: &str) -> Hit {
         Hit::Symbol(SymbolHit {
@@ -495,9 +624,9 @@ mod tests {
     #[test]
     fn fused_ties_keep_the_lists_order() {
         let fused = fuse_ranks(vec![
-            vec![symbol("s1", "function"), symbol("s2", "function")],
+            vec![(0, symbol("s1", "function")), (1, symbol("s2", "function"))],
             vec![],
-            vec![dir("d1")],
+            vec![(0, dir("d1"))],
         ]);
         assert_eq!(
             fused,
