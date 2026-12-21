@@ -16,7 +16,7 @@ import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { BASE_LAYER, type BuildStats, graphDbPath, openGraphDb, taskLayer, TESTS_AREA, upsertArea, upsertConcept } from "../../../src/index.ts";
+import { BASE_LAYER, buildLayer, type BuildStats, graphDbPath, openGraphDb, taskLayer, TESTS_AREA, upsertArea, upsertConcept } from "../../../src/index.ts";
 import { nativeAddonPath } from "../../../src/native/index.ts";
 import { frozenAnswers } from "../../lib/frozen.ts";
 import { git } from "../../lib/git.ts";
@@ -394,6 +394,58 @@ describe("this repo", () => {
     const { stats } = await expectFrozenBuild("this repo", newGraphs(), frozenRepo(), FROZEN_COMMIT, BASE_LAYER, true, true);
     expect(stats.files).toBeGreaterThan(500);
     expect(query(newestGraph(), "SELECT 1 FROM files WHERE path = 'rust/build/src/layer.rs'").length).toBe(1);
+  });
+});
+
+describe("the package's buildLayer, awaited", () => {
+  test.skipIf(FROZEN_COMMIT_SKIP !== null)("builds off the JavaScript thread: a 50 ms timer keeps firing, and the answer is the build's by name", async () => {
+    const graphs = newGraphs();
+    const db = openGraphDb(graphs.home, null, { dataDir: "rs" });
+    const ticks: number[] = [];
+    const timer = setInterval(() => ticks.push(performance.now()), 50);
+    let stats: BuildStats;
+    const started = performance.now();
+    try {
+      stats = await buildLayer(db, frozenRepo(), FROZEN_COMMIT, BASE_LAYER, { force: true });
+    } finally {
+      clearInterval(timer);
+      db.close();
+    }
+    const ended = performance.now();
+    // The build must take long enough for the timer's gaps to show a blocked event loop.
+    expect(ended - started).toBeGreaterThan(1_000);
+    const marks = [started, ...ticks, ended];
+    const gaps = marks.slice(1).map((mark, i) => mark - marks[i]!);
+    expect(Math.max(...gaps)).toBeLessThanOrEqual(250);
+
+    const byName = newGraphs();
+    expect(stats).toEqual(JSON.parse(addon().buildLayerByName(byName.native, frozenRepo(), FROZEN_COMMIT, BASE_LAYER, true)) as BuildStats);
+  });
+
+  test("an error the Rust build throws rejects with the error buildLayerByName throws", async () => {
+    const repo = path.join(scratch, "refused");
+    gitRepo(repo, { "a.ts": "export const a = 1;\n" });
+    const missing = "0".repeat(40);
+    let thrown: unknown;
+    try {
+      addon().buildLayerByName(newGraphs().native, repo, missing, BASE_LAYER, true);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    const graphs = newGraphs();
+    const db = openGraphDb(graphs.home, null, { dataDir: "rs" });
+    try {
+      const rejected = await buildLayer(db, repo, missing, BASE_LAYER, { force: true }).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(rejected).toBeInstanceOf(Error);
+      expect((rejected as Error).constructor).toBe((thrown as Error).constructor);
+      expect((rejected as Error).message).toBe((thrown as Error).message);
+    } finally {
+      db.close();
+    }
   });
 });
 

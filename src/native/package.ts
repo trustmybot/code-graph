@@ -16,7 +16,7 @@
 import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { GRAPH_SCHEMA_VERSION, PROGRAM_NAME, READ_ONLY_BUSY_TIMEOUT_MS } from "./constants.ts";
-import { classifying } from "./errors.ts";
+import { classified, classifying } from "./errors.ts";
 import { connectionOf, GraphDatabase } from "./graph-database.ts";
 import * as native from "./index.ts";
 import { typescriptProcessScript } from "./typescript-process-path.ts";
@@ -48,7 +48,7 @@ const addon = native.nativeAddon as unknown as () => {
   graphDbDropLayer(db: GraphArg, layer: string): void;
   graphDbLayerRow(db: GraphArg, layer: string): string;
   layerNoteText(column: string | null): string | null;
-  buildLayer(db: GraphArg, repoDir: string, commit: string, layer: string, options?: string): string;
+  buildLayer(db: GraphArg, repoDir: string, commit: string, layer: string, options?: string): Promise<string>;
   testFilesOf(db: GraphArg, paths: string[]): string[];
   callsOf(db: GraphArg, layer: string): string;
   countsOf(rows: string): string;
@@ -57,7 +57,7 @@ const addon = native.nativeAddon as unknown as () => {
   languageModules(): string;
   languageTool(language: string, places?: string, repo?: string): string | null;
   toolNamed(tool: string): string | null;
-  toolsInstallNamed(tool: string, places: string, platform?: string): string;
+  toolsInstallNamed(tool: string, places: string, platform?: string): Promise<string>;
   toolsMissing(languages: string[], places: string, repo?: string): string;
   toolsRows(languages: string[], places: string, repo?: string): string;
   toolsLine(row: string): string;
@@ -112,7 +112,13 @@ export const buildLayer: Build["buildLayer"] = async (db, repoDir, commit, layer
   // The machine's places as JavaScript sees its environment, as the TypeScript build reads them when none are given.
   const places = options.places ?? machinePlaces();
   const json = JSON.stringify({ ...options, places, program: places.program, typescriptScript: typescriptScript() });
-  return JSON.parse(classifying(() => addon().buildLayer(on(db), repoDir, commit, layer, json)));
+  // The addon builds on libuv's thread pool, so the caller's event loop runs meanwhile; its
+  // rejection is thrown as the class its words name, as a synchronous refusal is.
+  try {
+    return JSON.parse(await addon().buildLayer(on(db), repoDir, commit, layer, json));
+  } catch (error) {
+    throw classified(error);
+  }
 };
 export const callsOf: Build["callsOf"] = (db, layer) => JSON.parse(addon().callsOf(on(db), layer));
 export const unresolvedCallsOf: Build["unresolvedCallsOf"] = (db, layer) => native.unresolvedCallsOfNative(on(db), layer);
@@ -217,7 +223,8 @@ export const missingTools: Tooling["missingTools"] = (languages, places, repo) =
 export const installTool: Tooling["installTool"] = async (copy, options) => {
   const tool = (copy as unknown as Partial<DescribedCopy>).tool;
   if (typeof tool !== "string") throw new Error("installTool installs a tool's copy as languageNamed or missingTools give it");
-  return JSON.parse(addon().toolsInstallNamed(tool, JSON.stringify(options.places), options.platform));
+  // The addon downloads on libuv's thread pool, so the caller's event loop runs meanwhile.
+  return JSON.parse(await addon().toolsInstallNamed(tool, JSON.stringify(options.places), options.platform));
 };
 
 // ---- lookups

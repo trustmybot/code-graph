@@ -20,7 +20,8 @@ use code_graph_tools::{
     ty::TY_TOOL,
     typescript::{self as typescript_tool, TYPESCRIPT_COMPILER},
 };
-use napi::bindgen_prelude::{Buffer, Error, Result, Status};
+use napi::bindgen_prelude::{AsyncTask, Buffer, Error, Result, Status};
+use napi::{Env, Task};
 use napi_derive::napi;
 use serde::{Deserialize, Serialize};
 
@@ -940,24 +941,50 @@ fn described_tool(tool: &dyn LanguageTool) -> String {
     to_json(&serde_json::json!({ "name": tool.name(), "copy": copy }))
 }
 
+/// A tool's install, its inputs taken from JavaScript before it starts, run on libuv's thread pool
+/// so the caller's event loop keeps running while it downloads.
+pub struct InstallTool {
+    copy: CopyOf,
+    places: CopyPlaces,
+    platform: Option<String>,
+}
+
+impl Task for InstallTool {
+    type Output = String;
+    type JsValue = String;
+
+    fn compute(&mut self) -> Result<String> {
+        Ok(to_json(&tools::install_tool(
+            self.copy.get(),
+            &self.places,
+            self.platform.as_deref(),
+            None,
+            &code_graph_cli::build_setup::download,
+        )))
+    }
+
+    fn resolve(&mut self, _env: Env, output: String) -> Result<String> {
+        Ok(output)
+    }
+}
+
 /// Installs the tool named `tool` (a name `languageTool` gives) into the places given (JSON text of
 /// `CopyPlaces`), downloading its release, as `installTool` does; `platform` is the machine's kind
-/// when not this one's. JSON text of `{ installed }` or `{ failed }`.
-#[napi(js_name = "toolsInstallNamed")]
+/// when not this one's. Answers a Promise of JSON text of `{ installed }` or `{ failed }`; the
+/// download runs on libuv's thread pool.
+#[napi(js_name = "toolsInstallNamed", ts_return_type = "Promise<string>")]
 pub fn tools_install_named(
     tool: String,
     places: String,
     platform: Option<String>,
-) -> Result<String> {
+) -> Result<AsyncTask<InstallTool>> {
     let copy = copy_of(&to_json(&serde_json::json!({ "tool": tool })))?;
     let places: CopyPlaces = parse("places", &places)?;
-    Ok(to_json(&tools::install_tool(
-        copy.get(),
-        &places,
-        platform.as_deref(),
-        None,
-        &code_graph_cli::build_setup::download,
-    )))
+    Ok(AsyncTask::new(InstallTool {
+        copy,
+        places,
+        platform,
+    }))
 }
 
 /// Makes the process environment the one given: each variable set as given, and each one the map

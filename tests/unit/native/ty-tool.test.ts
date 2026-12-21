@@ -30,7 +30,7 @@ const TYPESCRIPT_SCRIPT = path.join(import.meta.dir, "..", "..", "..", "src", "l
 
 type Addon = {
   toolsFindCopy(copy: string, places: string): string;
-  toolsInstallNamed(tool: string, places: string, platform: string | null): string;
+  toolsInstallNamed(tool: string, places: string, platform: string | null): Promise<string>;
   tyAnswer(input: string, program: string): string;
   pyreflyAnswer(input: string, program: string): string;
 };
@@ -114,7 +114,7 @@ function ownTy(): string {
   return "";
 }
 
-beforeAll(() => {
+beforeAll(async () => {
   ensureNativeAddon();
   scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-native-ty-")));
   stateDir = path.join(scratch, "state");
@@ -122,7 +122,7 @@ beforeAll(() => {
   ty = ownTy();
   if (ty === "") {
     // No ty of the user's: code-graph's pinned 1.5.0, downloaded from PyPI and checked against the pin.
-    const installed = JSON.parse(addon().toolsInstallNamed("ty", JSON.stringify({ searchPath: path.join(scratch, "empty"), stateDir }), null)) as { installed?: string; failed?: string };
+    const installed = JSON.parse(await addon().toolsInstallNamed("ty", JSON.stringify({ searchPath: path.join(scratch, "empty"), stateDir }), null)) as { installed?: string; failed?: string };
     if (installed.installed === undefined) throw new Error(`no ty 1.5.0 or later found, and code-graph's install of its pinned ty failed: ${installed.failed}`);
     ty = installed.installed;
   }
