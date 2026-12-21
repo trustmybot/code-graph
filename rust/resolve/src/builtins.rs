@@ -26,22 +26,27 @@ pub fn has_method(type_name: &str, method: &str) -> bool {
 
 /// The built-in type a call's receiver, as the extractor writes it, is known to be: a type it is
 /// annotated with (`Map<string, number>` is `Map`), or a literal of one (a string, a template, an
-/// array, a regular expression, a number) or `String(...)`. None for any other receiver.
+/// array, a regular expression, a number) or `String(...)`, when that literal is the whole
+/// receiver. A member, an index or a call after it, `[a, b][0]` or `"a,b".split(",")[0]`, is a
+/// value of no known type. None for any other receiver.
 pub fn type_of_receiver(receiver: &str) -> Option<&'static str> {
     let receiver = receiver.trim();
-    let first = receiver.chars().next()?;
-    let literal = match first {
-        '"' | '\'' | '`' => Some("String"),
-        '[' => Some("Array"),
-        '/' if receiver.len() > 1 && !receiver.starts_with("//") => Some("RegExp"),
+    let text: Vec<char> = receiver.chars().collect();
+    let whole = |end: Option<usize>| end == Some(text.len());
+    let literal = match *text.first()? {
+        '"' | '\'' | '`' if whole(literal_end(&text, 0)) => Some("String"),
+        '[' if whole(group_end(&text, 0)) => Some("Array"),
+        '/' if whole(regex_end(&text)) => Some("RegExp"),
         '0'..='9'
-            if receiver
-                .chars()
-                .all(|c| c.is_ascii_digit() || c == '.' || c == '_') =>
+            if text
+                .iter()
+                .all(|c| c.is_ascii_digit() || *c == '.' || *c == '_') =>
         {
             Some("Number")
         }
-        _ if receiver.starts_with("String(") && receiver.ends_with(')') => Some("String"),
+        'S' if receiver.starts_with("String(") && whole(group_end(&text, "String".len())) => {
+            Some("String")
+        }
         _ => None,
     };
     if literal.is_some() {
@@ -49,6 +54,70 @@ pub fn type_of_receiver(receiver: &str) -> Option<&'static str> {
     }
     let name = receiver.split('<').next().unwrap_or("").trim();
     METHODS.get_key_value(name).map(|(name, _)| *name)
+}
+
+/// Where the string or template literal opening at `start` ends: the index after its closing
+/// quote, the code of a template's `${...}` skipped whole. None when it is not closed.
+fn literal_end(text: &[char], start: usize) -> Option<usize> {
+    let quote = text[start];
+    let mut at = start + 1;
+    while at < text.len() {
+        match text[at] {
+            '\\' => at += 2,
+            c if c == quote => return Some(at + 1),
+            '$' if quote == '`' && text.get(at + 1) == Some(&'{') => {
+                at = group_end(text, at + 1)?;
+            }
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+/// Where the bracket, parenthesis or brace opening at `start` closes: the index after its match,
+/// brackets and literals inside skipped whole. None when it is not closed.
+fn group_end(text: &[char], start: usize) -> Option<usize> {
+    let close = match text[start] {
+        '[' => ']',
+        '(' => ')',
+        '{' => '}',
+        _ => return None,
+    };
+    let mut at = start + 1;
+    while at < text.len() {
+        match text[at] {
+            '"' | '\'' | '`' => at = literal_end(text, at)?,
+            '[' | '(' | '{' => at = group_end(text, at)?,
+            c if c == close => return Some(at + 1),
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+/// Where the regular expression literal that `text` opens with ends: the index after its flags.
+/// None when it is not one: unclosed, or a comment.
+fn regex_end(text: &[char]) -> Option<usize> {
+    if text.get(1).is_none_or(|c| *c == '/' || *c == '*') {
+        return None;
+    }
+    let (mut at, mut in_class) = (1, false);
+    while at < text.len() {
+        match text[at] {
+            '\\' => at += 1,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '/' if !in_class => {
+                let flags = text[at + 1..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphabetic());
+                return Some(at + 1 + flags.count());
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    None
 }
 
 /// Whether `path` is a TypeScript or JavaScript file, whose calls these methods are of.
@@ -77,5 +146,45 @@ mod tests {
         assert_eq!(type_of_receiver("seen"), None);
         assert_eq!(type_of_receiver("Database"), None);
         assert!(is_script("src/a.ts") && is_script("b.mjs") && !is_script("c.py"));
+    }
+
+    #[test]
+    fn a_receiver_is_a_literal_only_when_the_whole_of_it_is_one() {
+        for (receiver, type_name) in [
+            ("[1, 2]", "Array"),
+            ("[[1], [a[0]]]", "Array"),
+            ("\"x\"", "String"),
+            ("'it\\'s'", "String"),
+            ("\"a]\"", "String"),
+            ("`t`", "String"),
+            ("`a${b[0]}c`", "String"),
+            ("`a${`b`}c`", "String"),
+            ("/r/", "RegExp"),
+            ("/a\\/[/]b/gi", "RegExp"),
+            ("1.5", "Number"),
+            ("String(x)", "String"),
+            ("String(f(a)(b))", "String"),
+        ] {
+            assert_eq!(type_of_receiver(receiver), Some(type_name), "{receiver}");
+        }
+        // A member, an index or a call after the literal is a value of no known type.
+        for receiver in [
+            "[a, b][0]",
+            "[a, b].map(f)",
+            "\"a,b\".split(\",\")[0]",
+            "\"a\".length",
+            "`t`.x",
+            "`a${b}`[0]",
+            "/r/.source",
+            "/r/g.exec(s)",
+            "String(x)[0]",
+            "String(x).y",
+            "String(a)(b)",
+            "1..toString()",
+            "\"unclosed",
+            "[unclosed",
+        ] {
+            assert_eq!(type_of_receiver(receiver), None, "{receiver}");
+        }
     }
 }

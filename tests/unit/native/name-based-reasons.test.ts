@@ -36,6 +36,8 @@ beforeAll(async () => {
       '  db.query("SELECT 1");',
       '  const n = seen.get("a") ?? 0;',
       '  "a,b".split(",");',
+      "  [seen, seen][0].map(String);",
+      '  "a,b".split(",")[0].trim();',
       "  frobnicate();",
       "  helper.put(\"c\");",
       "  return n;",
@@ -69,6 +71,13 @@ describe("name-based reasons for an unresolved call", () => {
     expect(states.split).toEqual({ state: "external", reason: null });
   });
 
+  test("a member, an index or a call after a literal is a value of no known type, so its call is not external", () => {
+    const states = calls();
+    // `[seen, seen][0]` is an element, and `"a,b".split(",")[0]` a part: no rule says what they are.
+    expect(states.map).toEqual({ state: "unresolved", reason: "no-declaration" });
+    expect(states.trim).toEqual({ state: "unresolved", reason: "no-declaration" });
+  });
+
   test("a method on a value of a package is outside-produced, a name the repo lacks no-declaration, any other miss none", () => {
     const states = calls();
     expect(states.query).toEqual({ state: "unresolved", reason: "outside-produced" });
@@ -80,12 +89,12 @@ describe("name-based reasons for an unresolved call", () => {
   test("unresolved groups them by those reasons, and stats counts them", () => {
     const groups = unresolvedCalls(db, BASE_LAYER, {}).groups as UnresolvedReasonGroup[];
     expect(groups.map((g) => [g.reason, g.calls])).toEqual([
-      ["no-declaration", 1],
+      ["no-declaration", 3],
       ["not-stated", 1],
       ["outside-produced", 1],
     ]);
     expect(statsNative(graphDbPath(project), BASE_LAYER).unresolvedCalls).toEqual([
-      { reason: "no-declaration", calls: 1 },
+      { reason: "no-declaration", calls: 3 },
       { reason: "not-stated", calls: 1 },
       { reason: "outside-produced", calls: 1 },
     ]);
