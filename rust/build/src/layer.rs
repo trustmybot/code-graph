@@ -23,6 +23,7 @@ use code_graph_read::{CallCounts, EXTRACTOR_VERSION, calls_of};
 use code_graph_resolve::{
     CallState, Candidate, FIELD_EDGES, How, ImportConfig, NAME_ONLY_EDGES, PROOF_ONLY_EDGES,
     Pending, ResolvedTarget, Resolver, call_state, is_import_config_path, short_name,
+    unresolved_reason,
 };
 use code_graph_tools::{CopyPlaces, ToolAnswer, machine_places, may_candidates};
 use regex::Regex;
@@ -916,7 +917,8 @@ fn apply_layer(
         } else {
             TYPE_BASED
         };
-        // Why an unresolved call has no target, as its tool states it.
+        // Why an unresolved call has no target: as its tool states it, else as name-based
+        // resolution can tell.
         let reason = match answer {
             Some(ToolAnswer::Unresolved {
                 reason: Some(reason),
@@ -924,6 +926,9 @@ fn apply_layer(
             }) => serde_json::to_value(reason)
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_string)),
+            None if !unasked && state == Some(CallState::Unresolved) => {
+                unresolved_reason(&resolver, file, edge).map(str::to_string)
+            }
             _ => None,
         };
         write::write_edge(

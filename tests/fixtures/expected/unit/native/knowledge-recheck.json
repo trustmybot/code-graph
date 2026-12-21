@@ -23,7 +23,7 @@
   "anchorsOf text 3": ["shown","three-spaces"],
   "callsOf fixture": {"resolved":2,"external":0,"unresolved":0},
   "callsOf fixture, no such layer": {"resolved":0,"external":0,"unresolved":0},
-  "callsOf this repo": {"resolved":21506,"external":19647,"unresolved":46839},
+  "callsOf this repo": {"resolved":21506,"external":22018,"unresolved":44468},
   "callsOf this repo, no such layer": {"resolved":0,"external":0,"unresolved":0},
   "countsOf case 0": {"resolved":0,"external":0,"unresolved":0},
   "countsOf case 1": {"resolved":3,"external":0,"unresolved":0},

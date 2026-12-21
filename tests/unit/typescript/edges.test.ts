@@ -98,8 +98,9 @@ describe("the graph's edges agree with the compiler on a fixture", () => {
     expectCallsAccounted(calls);
     // use(): renderA, renderB, make and `.map` written in it, and `render()` in its arrow; and
     // `parseInt` at the top of outside.ts, a global, outside the repo; and `inner()` in local.ts.
+    // `.map` on an array literal and `parseInt` are outside the repo.
     expect(calls.classified).toBe(7);
-    expect(calls.external).toBe(1);
+    expect(calls.external).toBe(2);
   });
 
   test("a call written in a type is no call, and one in a class body outside its methods counts for the file", () => {

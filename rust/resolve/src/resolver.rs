@@ -9,6 +9,7 @@ use code_graph_extract::contract::{ExternalLookup, ExtractedEdge, ExtractedExpor
 use code_graph_extract::settings::keys::setting_name;
 use serde::{Deserialize, Serialize};
 
+use crate::builtins;
 use crate::import_config::{ImportConfig, ImportTarget, file_candidates};
 use crate::posix;
 
@@ -253,6 +254,8 @@ pub struct Resolver {
     sourced: HashMap<String, Vec<String>>,
     /// The names each file declares at its top level.
     top_level: HashMap<String, HashSet<String>>,
+    /// Each file's names bound by its own top-level imports of a package, not of the repo's code.
+    package_names: HashMap<String, HashSet<String>>,
     followed: RefCell<HashMap<(String, String), Option<Origin>>>,
     /// Each settings file's keys: the id of each `setting` node by its name.
     settings: HashMap<String, HashMap<String, u64>>,
@@ -284,6 +287,7 @@ impl Resolver {
             import_bindings: HashMap::new(),
             sourced: HashMap::new(),
             top_level: HashMap::new(),
+            package_names: HashMap::new(),
             followed: RefCell::new(HashMap::new()),
             settings: HashMap::new(),
             packages: RefCell::new(HashMap::new()),
@@ -347,8 +351,16 @@ impl Resolver {
                             .or_default()
                             .insert(edge.dst_name.clone(), target.clone());
                     }
+                    let bound_name = edge.local.clone().unwrap_or_else(|| edge.dst_name.clone());
+                    if target.is_none() && !local {
+                        resolver
+                            .package_names
+                            .entry(from.clone())
+                            .or_default()
+                            .insert(bound_name.clone());
+                    }
                     let names = resolver.import_bindings.entry(from.clone()).or_default();
-                    let local = edge.local.clone().unwrap_or_else(|| edge.dst_name.clone());
+                    let local = bound_name;
                     let binding = ImportBinding {
                         file: target,
                         name: edge.dst_name.clone(),
@@ -777,6 +789,42 @@ impl Resolver {
         }
     }
 
+    /// Whether a symbol of the repo, a member or not, is named `name`.
+    pub fn names(&self, name: &str) -> bool {
+        self.by_name.contains_key(name)
+    }
+
+    /// Whether `receiver`, a call's receiver as written or typed, starts with a name `from` binds by
+    /// an import of a package.
+    pub fn of_package(&self, from: &str, receiver: &str) -> bool {
+        let root = receiver
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .next()
+            .unwrap_or("");
+        !root.is_empty()
+            && self
+                .package_names
+                .get(from)
+                .is_some_and(|names| names.contains(root))
+    }
+
+    /// Whether a TypeScript or JavaScript call of `edge`'s member goes to a built-in type's method:
+    /// its receiver is typed as that type, which the repo declares no top-level name of, or is a
+    /// literal of it ([`builtins::type_of_receiver`]); never on a receiver bound by an import of a
+    /// package. A receiver of no known type proves nothing, whatever the method's name: a class of
+    /// the repo may hold a function of that name in a field, which no symbol names.
+    fn calls_builtin(&self, from: &str, edge: &ExtractedEdge) -> bool {
+        let Some(receiver) = edge.hint.as_deref() else {
+            return false;
+        };
+        if edge.kind != "calls" || !builtins::is_script(from) || self.of_package(from, receiver) {
+            return false;
+        }
+        builtins::type_of_receiver(receiver).is_some_and(|type_name| {
+            builtins::has_method(type_name, &edge.dst_name) && !self.declares_at_top(type_name)
+        })
+    }
+
     /// Whether a file of the repo declares `name` at its top level.
     pub fn declares_at_top(&self, name: &str) -> bool {
         self.top_level.values().any(|names| names.contains(name))
@@ -999,6 +1047,7 @@ pub fn call_state(
         return CallState::Resolved;
     }
     match &edge.external {
+        None if resolver.calls_builtin(from, edge) => CallState::External,
         None => CallState::Unresolved,
         Some(ExternalLookup::Builtin { name }) => {
             if resolver.declares_at_top(name) {
@@ -1015,6 +1064,27 @@ pub fn call_state(
             }
         }
     }
+}
+
+/// Why name-based resolution leaves a call unresolved, where it can tell: `outside-produced` when
+/// its receiver is a value of a package the file imports, `no-declaration` when no symbol of the
+/// repo has the called name; else None, counted as `not-stated`.
+pub fn unresolved_reason(
+    resolver: &Resolver,
+    from: &str,
+    edge: &ExtractedEdge,
+) -> Option<&'static str> {
+    if let Some(receiver) = edge.hint.as_deref()
+        && resolver.of_package(from, receiver)
+    {
+        return Some("outside-produced");
+    }
+    let name = edge.dst_name.as_str();
+    let is_name = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    (is_name && !resolver.names(name)).then_some("no-declaration")
 }
 
 #[cfg(test)]
@@ -1081,6 +1151,89 @@ mod tests {
             candidate(3, "b.ts", labels::FUNCTION, "helper"),
             candidate(4, "a.ts", labels::FUNCTION, "local"),
         ]
+    }
+
+    fn member_call(name: &str, receiver: &str) -> ExtractedEdge {
+        ExtractedEdge {
+            hint: Some(receiver.to_string()),
+            ..call(name, 2)
+        }
+    }
+
+    #[test]
+    fn a_built_in_method_on_a_receiver_of_its_type_is_external_unless_the_repo_declares_the_type() {
+        let r = resolver(files(), &[]);
+        // A receiver typed as the built-in, or a literal of it, is the built-in's.
+        let get = member_call("get", "Map");
+        assert_eq!(call_state(&r, "a.ts", &get, None), CallState::External);
+        assert_eq!(
+            call_state(&r, "a.ts", &member_call("get", "Map<string, number>"), None),
+            CallState::External
+        );
+        for (method, receiver) in [
+            ("startsWith", "\"x\""),
+            ("trim", "`a${b}`"),
+            ("join", "[a, b]"),
+            ("test", "/a+/g"),
+            ("toFixed", "1.5"),
+            ("padStart", "String(i)"),
+        ] {
+            let edge = member_call(method, receiver);
+            assert_eq!(
+                call_state(&r, "a.ts", &edge, None),
+                CallState::External,
+                "{receiver}.{method}"
+            );
+        }
+        // Only TypeScript and JavaScript calls are a built-in's.
+        assert_eq!(call_state(&r, "a.py", &get, None), CallState::Unresolved);
+        // A method the type does not have, and a receiver of no known type, prove nothing.
+        assert_eq!(
+            call_state(&r, "a.ts", &member_call("push", "Map"), None),
+            CallState::Unresolved
+        );
+        assert_eq!(
+            call_state(&r, "a.ts", &member_call("get", "seen"), None),
+            CallState::Unresolved
+        );
+        // A class of the repo named as the built-in is the repo's.
+        let mut declared = files();
+        declared.push(candidate(5, "b.ts", "class", "Map"));
+        let r = resolver(declared, &[]);
+        assert_eq!(call_state(&r, "a.ts", &get, None), CallState::Unresolved);
+    }
+
+    #[test]
+    fn a_method_on_a_value_of_a_package_is_outside_produced() {
+        let r = resolver(files(), &[("a.ts", import("Database", "bun:sqlite"))]);
+        let query = member_call("query", "Database");
+        assert_eq!(call_state(&r, "a.ts", &query, None), CallState::Unresolved);
+        assert_eq!(
+            unresolved_reason(&r, "a.ts", &query),
+            Some("outside-produced")
+        );
+        // A name imported from a file of the repo is not a package's.
+        let r = resolver(files(), &[("a.ts", import("helper", "./b"))]);
+        assert_eq!(
+            unresolved_reason(&r, "a.ts", &member_call("helper", "helper")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_name_no_symbol_of_the_repo_has_is_no_declaration() {
+        let r = resolver(files(), &[]);
+        assert_eq!(
+            unresolved_reason(&r, "a.ts", &call("frobnicate", 2)),
+            Some("no-declaration")
+        );
+        assert_eq!(
+            unresolved_reason(&r, "a.py", &member_call("frobnicate", "x")),
+            Some("no-declaration")
+        );
+        // A name the repo declares elsewhere, and a callee that is no name, state none.
+        assert_eq!(unresolved_reason(&r, "a.ts", &call("helper", 2)), None);
+        assert_eq!(unresolved_reason(&r, "a.ts", &call("(a || b)", 2)), None);
     }
 
     #[test]

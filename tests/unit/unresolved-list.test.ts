@@ -263,7 +263,7 @@ describe("on an indexed repo", () => {
 
   beforeAll(async () => {
     repo = path.join(scratch, "app");
-    // Under name-based resolution both calls are unresolved with no reason stated.
+    // Under name-based resolution both calls are unresolved, and no-declaration: no symbol of the repo is named `gone` or `map`.
     gitRepo(repo, { "src/app.ts": ['import { gone } from "./gone";', "export function run(items: number[]) {", "  gone();", "  return items.map((n) => n + 1);", "}", ""].join("\n") });
     expect((await cg(["index", "--strategy", "name-based"])).code).toBe(0);
   });
@@ -275,7 +275,7 @@ describe("on an indexed repo", () => {
     const lines = run.out.split("\n");
     expect(lines.slice(1)).toEqual([
       "Unresolved calls: 2 in 1 group by reason; showing 1 to 1.",
-      "not-stated  2 calls",
+      "no-declaration  2 calls",
       "  names: gone 1, items.map 1",
       "  called at:",
       "    run  src/app.ts:3",
@@ -290,7 +290,7 @@ describe("on an indexed repo", () => {
     expect(json.freshness).toBeDefined();
     const page = JSON.parse((await cg(["unresolved", "--by", "name", "--limit", "1", "--offset", "1", "--json"])).out);
     expect(page.groups.map((g: UnresolvedNameGroup) => g.name)).toEqual(["items.map"]);
-    expect((await cg(["unresolved", "--by", "name", "--name", "items.map"])).out).toContain("items.map  1 call\n  reasons: not-stated 1");
+    expect((await cg(["unresolved", "--by", "name", "--name", "items.map"])).out).toContain("items.map  1 call\n  reasons: no-declaration 1");
     expect((await cg(["unresolved", "--reason", "indirect"])).out).toContain("No unresolved calls.");
     const capped = JSON.parse((await cg(["unresolved", "--sites", "1", "--json"])).out);
     expect(capped.groups[0]).toMatchObject({ calls: 2, more: 1 });

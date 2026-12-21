@@ -1,6 +1,7 @@
 //! Name-based resolution of code-graph's build (docs/RUST_MIGRATION.md, "Step 2: the build, by
 //! name"): given the candidates, references, import settings and exports, it gives each reference
 //! its target and each call its state, and resolves only on proof.
+pub mod builtins;
 pub mod import_config;
 pub mod json;
 pub mod posix;
@@ -13,4 +14,5 @@ pub use import_config::{
 pub use resolver::{
     CallState, Candidate, FIELD_EDGES, How, NAME_ONLY_EDGES, PROOF_ONLY_EDGES, Pending,
     ResolvedTarget, Resolver, call_state, resolve_import, resolve_python_import, short_name,
+    unresolved_reason,
 };
