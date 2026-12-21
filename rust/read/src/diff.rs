@@ -2,8 +2,11 @@
 //! candidate layer added, removed and changed against the base layer, each changed or removed one
 //! with its callers, test callers, readers, writers and tests on the base layer (a changed one's
 //! tests with those the candidate adds), and
-//! each changed one with the references it gained and lost. Symbols are matched by (path, kind,
-//! qualified name); a renamed symbol is one removed and one added. Whether a matched symbol changed is read from the text of
+//! each changed one with the references it gained and lost, and the changed files that hold no
+//! symbol. Symbols are matched by (path, kind, qualified name), a nested symbol's name led by the
+//! named symbols that hold it (`oldBuildChecks › fix.apply`), as the diff also reports it; symbols
+//! still sharing a key pair by identical text first, then by order. A renamed symbol is one removed
+//! and one added. Whether a matched symbol changed is read from the text of
 //! its lines in each commit's blob of its file, so a symbol that only moved is not changed.
 use crate::areas::{self, Area};
 use crate::card::{
@@ -118,13 +121,15 @@ pub struct Changed {
     pub lost: Cut<EdgeTarget>,
 }
 
-/// What changed between the base layer and the candidate layer.
+/// What changed between the base layer and the candidate layer; `files_without_symbols` lists the
+/// files added, removed or changed that hold no named symbol on either layer.
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphDiff {
     pub added: Cut<DiffSymbol>,
     pub removed: Cut<Removed>,
     pub changed: Cut<Changed>,
+    pub files_without_symbols: Cut<String>,
 }
 
 /// Why a diff could not be read: the graph, the blob text the reader was handed, or a layer the
@@ -155,6 +160,9 @@ struct Row {
 
 type Key = (String, String, String);
 
+/// What separates a nested symbol's holders from it in the name the diff reports.
+const HOLDER_SEPARATOR: &str = " › ";
+
 fn key_of(row: &Row) -> Key {
     (
         row.symbol.path.clone(),
@@ -163,19 +171,73 @@ fn key_of(row: &Row) -> Key {
     )
 }
 
+/// Whether `name` already names `holder` as what holds it, as `Shop.buy` names `Shop`.
+fn names_holder(name: &str, holder: &str) -> bool {
+    name.strip_prefix(holder)
+        .is_some_and(|rest| rest.starts_with(['.', ':', '#', '/', '\\']))
+}
+
+/// `qualified_name` with the named symbols that hold it before it, outermost first, as
+/// `oldBuildChecks › fix.apply`; a holder the name already shows, as `Shop` in `Shop.buy`, is left
+/// out, and so are unnamed symbols and the file. `holders` maps a symbol's id to its qualified
+/// name, whether it is named, and its holder's id.
+fn holder_qualified_name(
+    qualified_name: &str,
+    mut parent: Option<i64>,
+    holders: &HashMap<i64, (String, bool, Option<i64>)>,
+) -> String {
+    let mut chain: Vec<&str> = Vec::new();
+    let mut seen = BTreeSet::new();
+    while let Some(id) = parent {
+        if !seen.insert(id) {
+            break;
+        }
+        let Some((name, named, next)) = holders.get(&id) else {
+            break;
+        };
+        if *named {
+            chain.push(name);
+        }
+        parent = *next;
+    }
+    chain.reverse();
+    chain.push(qualified_name);
+    let kept: Vec<&str> = chain
+        .iter()
+        .enumerate()
+        .filter(|(at, name)| {
+            chain
+                .get(at + 1)
+                .is_none_or(|inner| !names_holder(inner, name))
+        })
+        .map(|(_, name)| *name)
+        .collect();
+    kept.join(HOLDER_SEPARATOR)
+}
+
 /// The layer's named symbols, but its files' own nodes, by key; symbols sharing a key in line order.
+/// A nested symbol's key and reported name carry its holders, as `holder_qualified_name` writes them.
 fn symbols_of(db: &Connection, layer: &str) -> rusqlite::Result<BTreeMap<Key, Vec<Row>>> {
+    let holders: HashMap<i64, (String, bool, Option<i64>)> = db
+        .prepare(
+            "SELECT id, qualified_name, unnamed = 0 AND kind <> ?2, parent_id FROM symbols WHERE layer = ?1",
+        )?
+        .query_map(params![layer, FILE_KIND], |r| {
+            Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
     let mut statement = db.prepare(
-        "SELECT s.id, s.qualified_name, s.kind, s.path, s.start_line, s.end_line, s.signature, f.blob
+        "SELECT s.id, s.qualified_name, s.kind, s.path, s.start_line, s.end_line, s.signature, f.blob, s.parent_id
            FROM symbols s JOIN files f ON f.layer = s.layer AND f.path = s.path
           WHERE s.layer = ?1 AND s.unnamed = 0 AND s.kind <> ?2
           ORDER BY s.path, s.start_line, s.id",
     )?;
     let rows = statement.query_map(params![layer, FILE_KIND], |r| {
+        let qualified_name: String = r.get(1)?;
         Ok(Row {
             id: r.get(0)?,
             symbol: DiffSymbol {
-                qualified_name: r.get(1)?,
+                qualified_name: holder_qualified_name(&qualified_name, r.get(8)?, &holders),
                 kind: r.get(2)?,
                 path: r.get(3)?,
                 start_line: r.get(4)?,
@@ -191,6 +253,73 @@ fn symbols_of(db: &Connection, layer: &str) -> rusqlite::Result<BTreeMap<Key, Ve
         by_key.entry(key_of(&row)).or_default().push(row);
     }
     Ok(by_key)
+}
+
+/// The paths of `layer`'s files, each with its blob.
+fn files_of(db: &Connection, layer: &str) -> rusqlite::Result<BTreeMap<String, Option<String>>> {
+    db.prepare("SELECT path, blob FROM files WHERE layer = ?1")?
+        .query_map(params![layer], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+}
+
+/// Whether the symbols sharing one key must be paired by their text: several on a side, and the
+/// file changed between the layers. In an unchanged file the same symbols come in the same order.
+fn pairs_by_text(old: &[Row], new: &[Row]) -> bool {
+    !old.is_empty()
+        && !new.is_empty()
+        && (old.len() > 1 || new.len() > 1)
+        && old[0].blob != new[0].blob
+}
+
+/// The symbols of one key paired across the layers, and those of each side left over.
+struct Pairing<'a> {
+    pairs: Vec<(&'a Row, &'a Row)>,
+    removed: Vec<&'a Row>,
+    added: Vec<&'a Row>,
+}
+
+/// Pairs the symbols sharing one key: those with the same signature and the same text first, each
+/// with the first such one left on the other side, then the rest by their order.
+fn pair_by_text<'a>(
+    old: &'a [Row],
+    new: &'a [Row],
+    text_of: &dyn Fn(&str) -> Result<&'a str, DiffError>,
+) -> Result<Pairing<'a>, DiffError> {
+    let lines = |row: &'a Row| -> Result<Vec<&'a str>, DiffError> {
+        Ok(lines_of(
+            text_of(&row.blob)?,
+            row.symbol.start_line,
+            row.symbol.end_line,
+        ))
+    };
+    let old_lines = old.iter().map(lines).collect::<Result<Vec<_>, _>>()?;
+    let new_lines = new.iter().map(lines).collect::<Result<Vec<_>, _>>()?;
+    let mut partner: Vec<Option<usize>> = vec![None; old.len()];
+    let mut taken = vec![false; new.len()];
+    for (at, o) in old.iter().enumerate() {
+        partner[at] = (0..new.len()).find(|&j| {
+            !taken[j]
+                && old_lines[at] == new_lines[j]
+                && o.symbol.signature == new[j].symbol.signature
+        });
+        if let Some(j) = partner[at] {
+            taken[j] = true;
+        }
+    }
+    let mut rest_new = (0..new.len()).filter(|&j| !taken[j]);
+    let mut pairs = Vec::new();
+    let mut left_old = Vec::new();
+    for (at, o) in old.iter().enumerate() {
+        match partner[at].or_else(|| rest_new.next()) {
+            Some(j) => pairs.push((o, &new[j])),
+            None => left_old.push(o),
+        }
+    }
+    Ok(Pairing {
+        pairs,
+        removed: left_old,
+        added: rest_new.map(|j| &new[j]).collect(),
+    })
 }
 
 /// The text of lines `start` through `end` (from 1) of `text`; empty when the symbol has no lines.
@@ -389,29 +518,30 @@ pub fn diff(
     require_layer(db, candidate)?;
     let before = symbols_of(db, base)?;
     let after = symbols_of(db, candidate)?;
-    let mut added: Vec<Row> = Vec::new();
-    let mut removed: Vec<Row> = Vec::new();
-    let mut matched: Vec<(Row, Row)> = Vec::new();
-    let keys: BTreeSet<&Key> = before
+    let keys: Vec<(&[Row], &[Row])> = before
         .keys()
         .chain(after.keys())
         .filter(|key| paths.is_none_or(|paths| paths.contains(&key.0)))
+        .collect::<BTreeSet<&Key>>()
+        .into_iter()
+        .map(|key| {
+            (
+                before.get(key).map(Vec::as_slice).unwrap_or_default(),
+                after.get(key).map(Vec::as_slice).unwrap_or_default(),
+            )
+        })
         .collect();
-    for key in keys {
-        let old = before.get(key).map(Vec::as_slice).unwrap_or_default();
-        let new = after.get(key).map(Vec::as_slice).unwrap_or_default();
-        for at in 0..old.len().max(new.len()) {
-            match (old.get(at), new.get(at)) {
-                (Some(o), Some(n)) => matched.push((o.clone(), n.clone())),
-                (Some(o), None) => removed.push(o.clone()),
-                (None, Some(n)) => added.push(n.clone()),
-                (None, None) => {}
-            }
-        }
-    }
-    // Two blobs that are one cannot differ, so only pairs whose file changed are read.
-    let wanted: BTreeSet<String> = matched
+    // Two blobs that are one cannot differ, so only the blobs of files that changed are read: those
+    // of a key whose symbols pair by text, and those of each other pair.
+    let wanted: BTreeSet<String> = keys
         .iter()
+        .flat_map(|(old, new)| {
+            if pairs_by_text(old, new) {
+                vec![(&old[0], &new[0])]
+            } else {
+                old.iter().zip(new.iter()).collect()
+            }
+        })
         .filter(|(o, n)| o.blob != n.blob)
         .flat_map(|(o, n)| [o.blob.clone(), n.blob.clone()])
         .collect();
@@ -427,6 +557,38 @@ pub fn diff(
             .map(String::as_str)
             .ok_or_else(|| DiffError::Blobs(format!("no text was read for blob {blob}")))
     };
+    let mut added: Vec<&Row> = Vec::new();
+    let mut removed: Vec<&Row> = Vec::new();
+    let mut matched: Vec<(&Row, &Row)> = Vec::new();
+    for (old, new) in keys {
+        if pairs_by_text(old, new) {
+            let pairing = pair_by_text(old, new, &text_of)?;
+            matched.extend(pairing.pairs);
+            removed.extend(pairing.removed);
+            added.extend(pairing.added);
+        } else {
+            matched.extend(old.iter().zip(new.iter()));
+            removed.extend(old.iter().skip(new.len()));
+            added.extend(new.iter().skip(old.len()));
+        }
+    }
+    let symbol_paths: BTreeSet<&String> = before
+        .keys()
+        .chain(after.keys())
+        .map(|key| &key.0)
+        .collect();
+    let base_files = files_of(db, base)?;
+    let candidate_files = files_of(db, candidate)?;
+    let files_without_symbols: Vec<String> = base_files
+        .keys()
+        .chain(candidate_files.keys())
+        .collect::<BTreeSet<&String>>()
+        .into_iter()
+        .filter(|path| paths.is_none_or(|paths| paths.contains(*path)))
+        .filter(|path| !symbol_paths.contains(path))
+        .filter(|path| base_files.get(*path) != candidate_files.get(*path))
+        .cloned()
+        .collect();
     let all_areas = areas::list_areas(db)?;
     let mut changed: Vec<Changed> = Vec::new();
     for (old, new) in matched {
@@ -467,8 +629,8 @@ pub fn diff(
             ),
             gained: Cut::of(is.difference(&was).cloned().collect(), ROWS_MAX),
             lost: Cut::of(was.difference(&is).cloned().collect(), ROWS_MAX),
-            base: old.symbol,
-            candidate: new.symbol,
+            base: old.symbol.clone(),
+            candidate: new.symbol.clone(),
             why,
         });
     }
@@ -483,17 +645,18 @@ pub fn diff(
                 readers: Cut::of(references.readers, ROWS_MAX),
                 writers: Cut::of(references.writers, ROWS_MAX),
                 tests: Cut::of(tests_of(db, &[(base, row.id)])?, ROWS_MAX),
-                symbol: row.symbol,
+                symbol: row.symbol.clone(),
             })
         })
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(GraphDiff {
         added: Cut::of(
-            added.into_iter().map(|row| row.symbol).collect(),
+            added.into_iter().map(|row| row.symbol.clone()).collect(),
             SYMBOLS_MAX,
         ),
         removed: Cut::of(removed, SYMBOLS_MAX),
         changed: Cut::of(changed, SYMBOLS_MAX),
+        files_without_symbols: Cut::of(files_without_symbols, SYMBOLS_MAX),
     })
 }
 
@@ -560,6 +723,25 @@ INSERT INTO layers (layer) VALUES ('old'), ('new');
                 )
                 .unwrap();
             self.db.last_insert_rowid()
+        }
+
+        /// A function named `name` held by the symbol `parent`.
+        fn nested(
+            &self,
+            layer: &str,
+            path: &str,
+            name: &str,
+            lines: (i64, i64),
+            parent: i64,
+        ) -> i64 {
+            let id = self.symbol(layer, path, "function", name, lines, "");
+            self.db
+                .execute(
+                    "UPDATE symbols SET parent_id = ?1 WHERE id = ?2",
+                    params![parent, id],
+                )
+                .unwrap();
+            id
         }
 
         fn edge(&self, layer: &str, from: i64, to: i64, kind: &str, line: i64) {
@@ -646,6 +828,178 @@ INSERT INTO layers (layer) VALUES ('old'), ('new');
             "def fresh()",
         );
         (f, gone, edited)
+    }
+
+    /// The names of the added, removed and changed lists.
+    fn lists(answer: &GraphDiff) -> (Vec<&str>, Vec<&str>, Vec<&str>) {
+        (
+            names(answer.added.items.iter().map(|s| &s.qualified_name)),
+            names(
+                answer
+                    .removed
+                    .items
+                    .iter()
+                    .map(|r| &r.symbol.qualified_name),
+            ),
+            names(answer.changed.items.iter().map(|c| &c.base.qualified_name)),
+        )
+    }
+
+    const CHECKS_OLD: &str = "function oldBuildChecks() {\n  const fix = { apply() { return 1; } };\n}\nfunction sessionEntryChecks() {\n  const fix = { apply() { return 2; } };\n}\n";
+    const CHECKS_NEW: &str = "function freshChecks() {\n  const fix = { apply() { return 3; } };\n}\nfunction oldBuildChecks() {\n  const fix = { apply() { return 1; } };\n}\nfunction sessionEntryChecks() {\n  const fix = { apply() { return 2; } };\n}\n";
+
+    #[test]
+    fn a_new_nested_function_before_others_of_its_name_is_the_only_one_added() {
+        let mut f = Fixture::new();
+        f.file("old", "checks.ts", CHECKS_OLD, "product");
+        let a = f.symbol("old", "checks.ts", "function", "oldBuildChecks", (1, 3), "");
+        f.nested("old", "checks.ts", "fix.apply", (2, 2), a);
+        let b = f.symbol(
+            "old",
+            "checks.ts",
+            "function",
+            "sessionEntryChecks",
+            (4, 6),
+            "",
+        );
+        f.nested("old", "checks.ts", "fix.apply", (5, 5), b);
+        f.file("new", "checks.ts", CHECKS_NEW, "product");
+        let c = f.symbol("new", "checks.ts", "function", "freshChecks", (1, 3), "");
+        f.nested("new", "checks.ts", "fix.apply", (2, 2), c);
+        let a = f.symbol("new", "checks.ts", "function", "oldBuildChecks", (4, 6), "");
+        f.nested("new", "checks.ts", "fix.apply", (5, 5), a);
+        let b = f.symbol(
+            "new",
+            "checks.ts",
+            "function",
+            "sessionEntryChecks",
+            (7, 9),
+            "",
+        );
+        f.nested("new", "checks.ts", "fix.apply", (8, 8), b);
+        let answer = f.diff();
+        let (added, removed, changed) = lists(&answer);
+        assert_eq!(added, ["freshChecks", "freshChecks › fix.apply"]);
+        assert!(removed.is_empty(), "{removed:?}");
+        assert!(changed.is_empty(), "{changed:?}");
+    }
+
+    #[test]
+    fn same_named_nested_functions_pair_by_their_holder_and_are_named_with_it() {
+        let mut f = Fixture::new();
+        f.file("old", "checks.ts", CHECKS_OLD, "product");
+        let a = f.symbol("old", "checks.ts", "function", "oldBuildChecks", (1, 3), "");
+        f.nested("old", "checks.ts", "fix.apply", (2, 2), a);
+        let b = f.symbol(
+            "old",
+            "checks.ts",
+            "function",
+            "sessionEntryChecks",
+            (4, 6),
+            "",
+        );
+        f.nested("old", "checks.ts", "fix.apply", (5, 5), b);
+        // The second `apply` returns 20 now; the file loses a line above it.
+        let new = "function oldBuildChecks() {\n  const fix = { apply() { return 1; } };\n}\nfunction sessionEntryChecks() {\n  const fix = { apply() { return 20; } };\n}\n";
+        f.file("new", "checks.ts", new, "product");
+        let a = f.symbol("new", "checks.ts", "function", "oldBuildChecks", (1, 3), "");
+        f.nested("new", "checks.ts", "fix.apply", (2, 2), a);
+        let b = f.symbol(
+            "new",
+            "checks.ts",
+            "function",
+            "sessionEntryChecks",
+            (4, 6),
+            "",
+        );
+        f.nested("new", "checks.ts", "fix.apply", (5, 5), b);
+        let answer = f.diff();
+        let (added, removed, changed) = lists(&answer);
+        assert!(added.is_empty(), "{added:?}");
+        assert!(removed.is_empty(), "{removed:?}");
+        assert_eq!(
+            changed,
+            ["sessionEntryChecks", "sessionEntryChecks › fix.apply"]
+        );
+        assert_eq!(
+            answer.changed.items[1].candidate.qualified_name,
+            "sessionEntryChecks › fix.apply"
+        );
+    }
+
+    #[test]
+    fn symbols_sharing_a_holder_and_a_name_pair_by_identical_body_then_by_order() {
+        let mut f = Fixture::new();
+        let old = "const checks = [\n  { apply() { return 1; } },\n  { apply() { return 2; } },\n  { apply() { return 3; } },\n];\n";
+        f.file("old", "list.ts", old, "product");
+        let h = f.symbol("old", "list.ts", "variable", "checks", (1, 5), "");
+        f.nested("old", "list.ts", "apply", (2, 2), h);
+        f.nested("old", "list.ts", "apply", (3, 3), h);
+        f.nested("old", "list.ts", "apply", (4, 4), h);
+        // A new `apply` comes first, and the last one is edited.
+        let new = "const checks = [\n  { apply() { return 0; } },\n  { apply() { return 1; } },\n  { apply() { return 2; } },\n  { apply() { return 30; } },\n];\n";
+        f.file("new", "list.ts", new, "product");
+        let h = f.symbol("new", "list.ts", "variable", "checks", (1, 6), "");
+        f.nested("new", "list.ts", "apply", (2, 2), h);
+        f.nested("new", "list.ts", "apply", (3, 3), h);
+        f.nested("new", "list.ts", "apply", (4, 4), h);
+        f.nested("new", "list.ts", "apply", (5, 5), h);
+        let answer = f.diff();
+        let (added, removed, changed) = lists(&answer);
+        assert!(removed.is_empty(), "{removed:?}");
+        // Symbols are listed by kind first: the functions come before the variable.
+        assert_eq!(changed, ["checks › apply", "checks"]);
+        // `return 1` and `return 2` pair by their bodies; the one left of each side pairs by order.
+        assert_eq!(answer.changed.items[0].base.start_line, Some(4));
+        assert_eq!(answer.changed.items[0].candidate.start_line, Some(2));
+        assert_eq!(added, ["checks › apply"]);
+        assert_eq!(answer.added.items[0].start_line, Some(5));
+    }
+
+    #[test]
+    fn a_holder_already_in_the_qualified_name_is_not_repeated() {
+        let mut f = Fixture::new();
+        f.file(
+            "old",
+            "shop.py",
+            "class Shop:\n    def buy(self): pass\n",
+            "product",
+        );
+        let shop = f.symbol("old", "shop.py", "class", "Shop", (1, 2), "");
+        f.nested("old", "shop.py", "Shop.buy", (2, 2), shop);
+        f.file(
+            "new",
+            "shop.py",
+            "class Shop:\n    def buy(self): return 1\n",
+            "product",
+        );
+        let shop = f.symbol("new", "shop.py", "class", "Shop", (1, 2), "");
+        f.nested("new", "shop.py", "Shop.buy", (2, 2), shop);
+        let answer = f.diff();
+        let (_, _, changed) = lists(&answer);
+        assert_eq!(changed, ["Shop", "Shop.buy"]);
+    }
+
+    #[test]
+    fn a_changed_file_with_no_symbols_is_listed_apart() {
+        let (mut f, _, _) = four_cases();
+        f.file("old", "README.md", "old\n", "docs");
+        f.file("new", "README.md", "new\n", "docs");
+        f.file("old", "same.md", "same\n", "docs");
+        f.db
+            .execute(
+                "INSERT INTO files (layer, path, blob, lane) SELECT 'new', path, blob, lane FROM files WHERE layer = 'old' AND path = 'same.md'",
+                [],
+            )
+            .unwrap();
+        f.file("new", "added.md", "x\n", "docs");
+        let answer = f.diff();
+        assert_eq!(
+            names(answer.files_without_symbols.items.iter()),
+            ["README.md", "added.md"]
+        );
+        let only = f.diff_in(Some(&["shop.py"]));
+        assert_eq!(only.files_without_symbols.total, 0);
     }
 
     #[test]
