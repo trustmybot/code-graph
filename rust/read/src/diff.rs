@@ -1,15 +1,17 @@
 //! The difference between two layers of one graph, as `code-graph diff` answers it: the symbols the
 //! candidate layer added, removed and changed against the base layer, each changed or removed one
-//! with its callers, test callers, readers, writers and tests on the graph that still has it, and
+//! with its callers, test callers, readers, writers and tests on the base layer (a changed one's
+//! tests with those the candidate adds), and
 //! each changed one with the references it gained and lost. Symbols are matched by (path, kind,
 //! qualified name); a renamed symbol is one removed and one added. Whether a matched symbol changed is read from the text of
 //! its lines in each commit's blob of its file, so a symbol that only moved is not changed.
 use crate::areas::{self, Area};
 use crate::card::{
-    CALL_EDGES, FIELD_READ_EDGE, FIELD_WRITE_EDGE, NAMED_SOURCE, SETTING_READ_EDGE, TestCode,
-    is_test_file, test_code_of,
+    CALL_EDGES, FIELD_READ_EDGE, FIELD_WRITE_EDGE, NAMED_SOURCE, SETTING_READ_EDGE, is_test_file,
+    test_code_of,
 };
 use crate::find::FILE_KIND;
+use crate::impact;
 use rusqlite::{Connection, params};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -19,16 +21,6 @@ pub const SYMBOLS_MAX: usize = 200;
 /// The most rows each list of one symbol shows: its callers, may callers, test callers, readers,
 /// writers, tests, gained and lost.
 pub const ROWS_MAX: usize = 50;
-
-/// The edge kinds by which test code reaches a symbol it tests: the calls, imports and `covers`.
-const TEST_EDGES: [&str; 6] = [
-    "calls",
-    "instantiates",
-    "runs",
-    "sources",
-    "imports",
-    "covers",
-];
 
 /// A list that may be cut: the rows shown and how many there are in all.
 #[derive(Serialize, Debug)]
@@ -108,7 +100,8 @@ pub struct Removed {
 
 /// A changed symbol as each layer has it, why it counts as changed (`text`, `signature`), its
 /// callers, test callers, readers and writers on the base layer, split as `Removed` splits them, its
-/// tests on the candidate layer, and the references it gained and lost.
+/// tests on the base layer with those the candidate layer adds, and the references it gained and lost.
+/// A symbol's tests are those `tests_for` gives: test code that reaches it or any of its callers.
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Changed {
@@ -210,7 +203,7 @@ fn lines_of(text: &str, start: Option<i64>, end: Option<i64>) -> Vec<&str> {
     text.lines().skip(skip).take(take).collect()
 }
 
-/// Whether each `(path, qualified name, kind)` source on `layer` is test code, by the rule `tests_of`
+/// Whether each `(path, qualified name, kind)` source on `layer` is test code, by the rule `tests_for`
 /// uses: a file of the test lane, or a symbol whose areas are test areas.
 fn are_test_code(
     db: &Connection,
@@ -338,40 +331,11 @@ fn may_callers_of(
         .collect())
 }
 
-/// The tests that reach `id` on `layer` by a call, an import or a `covers` edge: a test file by its
-/// path, a test placed in a production file as `path#Name`.
-fn tests_of(
-    db: &Connection,
-    all_areas: &[Area],
-    layer: &str,
-    id: i64,
-) -> rusqlite::Result<Vec<String>> {
-    let kinds: Vec<String> = TEST_EDGES.iter().map(|k| format!("'{k}'")).collect();
-    let sql = format!(
-        "SELECT DISTINCT s.path, s.qualified_name, s.kind FROM edges e {NAMED_SOURCE}
-          WHERE e.dst_id = ?1 AND s.id <> ?1 AND e.kind IN ({})",
-        kinds.join(", ")
-    );
-    let sources: Vec<(String, String, String)> = db
-        .prepare_cached(&sql)?
-        .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let pairs: Vec<(&str, &str)> = sources
-        .iter()
-        .map(|(path, name, _)| (path.as_str(), name.as_str()))
-        .collect();
-    let symbol_areas = areas::areas_of_symbols(db, all_areas, layer, &pairs)?;
+/// The tests of a symbol on each `(layer, id)` it has, as `tests_for` walks them, united and sorted.
+fn tests_of(db: &Connection, sides: &[(&str, i64)]) -> rusqlite::Result<Vec<String>> {
     let mut tests = BTreeSet::new();
-    for ((path, name, kind), areas) in sources.iter().zip(&symbol_areas) {
-        match test_code_of(is_test_file(db, layer, path)?, kind, areas) {
-            Some(TestCode::File) => {
-                tests.insert(path.clone());
-            }
-            Some(TestCode::Symbol) => {
-                tests.insert(format!("{path}#{name}"));
-            }
-            None => {}
-        }
+    for (layer, id) in sides {
+        tests.extend(impact::test_names_of(db, layer, *id)?);
     }
     Ok(tests.into_iter().collect())
 }
@@ -497,7 +461,10 @@ pub fn diff(
             test_callers: Cut::of(references.test_callers, ROWS_MAX),
             readers: Cut::of(references.readers, ROWS_MAX),
             writers: Cut::of(references.writers, ROWS_MAX),
-            tests: Cut::of(tests_of(db, &all_areas, candidate, new.id)?, ROWS_MAX),
+            tests: Cut::of(
+                tests_of(db, &[(base, old.id), (candidate, new.id)])?,
+                ROWS_MAX,
+            ),
             gained: Cut::of(is.difference(&was).cloned().collect(), ROWS_MAX),
             lost: Cut::of(was.difference(&is).cloned().collect(), ROWS_MAX),
             base: old.symbol,
@@ -515,7 +482,7 @@ pub fn diff(
                 test_callers: Cut::of(references.test_callers, ROWS_MAX),
                 readers: Cut::of(references.readers, ROWS_MAX),
                 writers: Cut::of(references.writers, ROWS_MAX),
-                tests: Cut::of(tests_of(db, &all_areas, base, row.id)?, ROWS_MAX),
+                tests: Cut::of(tests_of(db, &[(base, row.id)])?, ROWS_MAX),
                 symbol: row.symbol,
             })
         })
@@ -844,6 +811,66 @@ INSERT INTO layers (layer) VALUES ('old'), ('new');
         assert_eq!(changed.may_callers.items[0].label, "may, 1 of 3");
         assert_eq!(changed.may_callers.items[0].rule, "override");
         assert_eq!(names(changed.tests.items.iter()), ["tests/test_shop.py"]);
+    }
+
+    #[test]
+    fn a_changed_or_removed_symbol_lists_the_tests_that_reach_it_through_its_callers() {
+        let (mut f, gone, edited) = four_cases();
+        // On both layers a test reaches `edited` and `gone` only through `main`.
+        f.file("old", "app.py", "", "product");
+        let main = f.symbol("old", "app.py", "function", "main", (1, 3), "");
+        f.edge("old", main, gone, "calls", 2);
+        f.edge("old", main, edited, "calls", 3);
+        f.file("old", "tests/test_app.py", "", "test");
+        let old_test = f.symbol(
+            "old",
+            "tests/test_app.py",
+            "function",
+            "test_main",
+            (1, 2),
+            "",
+        );
+        f.edge("old", old_test, main, "calls", 2);
+        let new_edited: i64 =
+            f.db.query_row(
+                "SELECT id FROM symbols WHERE layer = 'new' AND name = 'edited'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        f.file("new", "app.py", "", "product");
+        let new_main = f.symbol("new", "app.py", "function", "main", (1, 3), "");
+        f.edge("new", new_main, new_edited, "calls", 3);
+        // The candidate adds a test that reaches `edited` through `main`, and drops the old one.
+        f.file("new", "tests/test_new.py", "", "test");
+        let new_test = f.symbol(
+            "new",
+            "tests/test_new.py",
+            "function",
+            "test_new",
+            (1, 2),
+            "",
+        );
+        f.edge("new", new_test, new_main, "calls", 2);
+        let answer = f.diff();
+        let removed = answer
+            .removed
+            .items
+            .iter()
+            .find(|r| r.symbol.qualified_name == "gone")
+            .unwrap();
+        assert_eq!(names(removed.tests.items.iter()), ["tests/test_app.py"]);
+        let changed = answer
+            .changed
+            .items
+            .iter()
+            .find(|c| c.base.qualified_name == "edited")
+            .unwrap();
+        assert_eq!(
+            names(changed.tests.items.iter()),
+            ["tests/test_app.py", "tests/test_new.py"]
+        );
+        assert_eq!(changed.tests.total, 2);
     }
 
     #[test]
