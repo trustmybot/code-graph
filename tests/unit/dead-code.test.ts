@@ -479,5 +479,40 @@ describe("overrides called through their base", () => {
       // Nothing calls MarkedFiles.label, so its override is still unused; Other extends nothing.
       expect(unused).toEqual(expect.arrayContaining(["SkillFiles.label", "Other.isEdited"]));
     });
+
+    // A `new` in a field initializer is an `instantiates` edge from the class too, but no extends
+    // clause: Helper is no base of Owner, so a caller of Helper.run is none of Owner.run.
+    test(`a class a field initializer constructs is no base class (${strategy})`, async () => {
+      const holderRepo = path.join(scratch, `field-holder-${strategy}`);
+      gitRepo(holderRepo, {
+        "src/a.ts": [
+          "export class Helper {",
+          "  run(): number { return 1; }",
+          "}",
+          "export class Owner {",
+          "  helper = new Helper();",
+          "  run(): number { return 2; }",
+          "}",
+          "export function main(h: Helper): number {",
+          "  return h.run();",
+          "}",
+          "",
+        ].join("\n"),
+        "src/b.ts": ['import { main, Helper, Owner } from "./a";', "main(new Helper());", "new Owner();", ""].join("\n"),
+      });
+      const err: string[] = [];
+      expect(await runCli(["index", "--strategy", strategy], { out: () => {}, err: (t) => err.push(t), cwd: holderRepo })).toBe(0);
+      expect(err.join("\n")).toBe("");
+      const db = openGraphDb(holderRepo);
+      let answer: DeadCodeAnswer;
+      try {
+        answer = deadCode(db, BASE_LAYER, {});
+      } finally {
+        db.close();
+      }
+      const unused = names(answer.rows, "unused");
+      expect(unused).toContain("Owner.run");
+      expect(unused).not.toContain("Helper.run");
+    });
   }
 });

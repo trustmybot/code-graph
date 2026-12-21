@@ -587,7 +587,9 @@ fn symbol_rows(
 }
 
 /// The base classes of each class in `classes`, at every depth up the `instantiates` edges an
-/// extends clause makes from a class to a class, nearest first; a cycle is walked once.
+/// extends clause makes from a class to a class, nearest first; a cycle is walked once. A class
+/// that a field initializer constructs (`helper = new Helper()`) is an `instantiates` edge from the
+/// class too, but a call, so it has a `call_state`; an extends clause is no call and has none.
 fn ancestors_of(db: &Connection, classes: &[i64]) -> rusqlite::Result<HashMap<i64, Vec<i64>>> {
     let mut parents: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut asked: HashSet<i64> = HashSet::new();
@@ -600,7 +602,7 @@ fn ancestors_of(db: &Connection, classes: &[i64]) -> rusqlite::Result<HashMap<i6
         let edges: Vec<(i64, i64)> = db
             .prepare_cached(&format!(
                 "SELECT DISTINCT e.src_id, e.dst_id FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
-                WHERE e.src_id IN (SELECT value FROM json_each(?)) AND e.kind = 'instantiates' AND s.kind = '{TYPE_KIND}' AND d.kind = '{TYPE_KIND}' AND e.src_id <> e.dst_id ORDER BY e.src_id, e.dst_id"
+                WHERE e.src_id IN (SELECT value FROM json_each(?)) AND e.kind = 'instantiates' AND e.call_state IS NULL AND s.kind = '{TYPE_KIND}' AND d.kind = '{TYPE_KIND}' AND e.src_id <> e.dst_id ORDER BY e.src_id, e.dst_id"
             ))?
             .query_map(params![json_ids(&frontier)], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
@@ -633,8 +635,8 @@ fn ancestors_of(db: &Connection, classes: &[i64]) -> rusqlite::Result<HashMap<i6
 }
 
 /// The callers each method of `symbols` has through a base class (trustmybot/code-graph#58): the
-/// calls and may edges into a method of the same name of a class up its class's `instantiates`
-/// chain, as a may edge to an override would be, where the language's resolution makes none. A
+/// calls and may edges into a method of the same name of a class up its class's extends
+/// chain (`ancestors_of`), as a may edge to an override would be, where the language's resolution makes none. A
 /// call from the override itself, as through `super`, is no use of it.
 fn inherited_callers(
     db: &Connection,
@@ -905,7 +907,8 @@ pub fn dead_code_of(
 
 #[cfg(test)]
 mod tests {
-    use super::{DeadCodeRow, is_catalog, surest_first};
+    use super::{DeadCodeRow, ancestors_of, is_catalog, surest_first};
+    use rusqlite::Connection;
     use std::cmp::Ordering;
 
     fn row(unresolved: i64, path: &str, line: Option<i64>, name: &str) -> DeadCodeRow {
@@ -945,5 +948,23 @@ mod tests {
         assert!(is_catalog("SQLITE_sequence"));
         assert!(is_catalog("Pragma_table_info"));
         assert!(!is_catalog("orders"));
+    }
+
+    #[test]
+    fn a_class_a_field_initializer_constructs_is_no_base_class() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE symbols (id INTEGER PRIMARY KEY, kind TEXT);
+            CREATE TABLE edges (src_id INTEGER, dst_id INTEGER, kind TEXT, call_state TEXT);
+            INSERT INTO symbols VALUES (1, 'type'), (2, 'type'), (3, 'type'), (4, 'type');
+            -- Owner (1) extends Base (2), which extends Root (3); Owner's field initializer and
+            -- Base's both construct a Helper (4), as a call.
+            INSERT INTO edges VALUES (1, 2, 'instantiates', NULL), (2, 3, 'instantiates', NULL),
+              (1, 4, 'instantiates', 'resolved'), (2, 4, 'instantiates', 'unresolved');",
+        )
+        .unwrap();
+        let ancestors = ancestors_of(&db, &[1, 4]).unwrap();
+        assert_eq!(ancestors[&1], vec![2, 3]);
+        assert_eq!(ancestors[&4], Vec::<i64>::new());
     }
 }
