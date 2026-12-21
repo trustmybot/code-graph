@@ -59,7 +59,7 @@ beforeAll(async () => {
 /** Each calls or instantiates edge of the file, as `name@pos`, with whether it is a call. */
 function placed(file: string, lang: "typescript" | "tsx" | "python" | "bash", text: string): string[] {
   const { edges } = extractFile(parsers, file, lang, text);
-  return edges.filter((e: ExtractedEdge) => e.kind === "calls" || e.kind === "instantiates").map((e) => `${e.dst_name}@${e.pos ?? "none"}${e.call === 1 ? " call" : ""}`);
+  return edges.filter((e: ExtractedEdge) => e.kind === "calls" || e.kind === "references" || e.kind === "instantiates").map((e) => `${e.dst_name}@${e.pos ?? "none"}${e.call === 1 ? " call" : ""}`);
 }
 
 /** Where `name` is written in `text`: at the first `before` + `name`, after `before`. */

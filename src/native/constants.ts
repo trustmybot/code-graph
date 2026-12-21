@@ -62,11 +62,8 @@ export const STATE_DIR_ENV: typeof import("../program.ts").STATE_DIR_ENV = "CODE
  * to the addon in its install folder, since such a binary resolves no package names on disk.
  */
 export const ADDON_ENV = "CODE_GRAPH_ADDON";
-/**
- * The edge kinds a symbol's callers come by: its callers, its call edges drawn, and the references that reach its
- * tests. A value reference is one too: a function passed as an argument, or a table read, is used where it is named.
- */
-export const CALL_EDGES: readonly string[] = ["calls", "instantiates", "runs", "sources", "references"];
+/** The edge kinds that are calls: a symbol's callers, its call edges drawn, and the references that reach its tests. */
+export const CALL_EDGES: readonly string[] = ["calls", "instantiates", "runs", "sources"];
 export const FIND_MAX = 50;
 export const IMPACT_LIMIT = 50;
 export const IMPACT_LIMIT_MAX = 500;
