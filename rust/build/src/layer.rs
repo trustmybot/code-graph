@@ -14,7 +14,7 @@ use crate::database::{
 use crate::git_source::{TreeEntry, commit_reader, list_tree, read_blobs};
 use crate::languages::{file_languages, module_of_languages, unread_language};
 use crate::summary::{file_summary, is_readme, readme_summary};
-use crate::tool_edges::{ToolEdges, tool_edges};
+use crate::tool_edges::{ToolEdges, still_built_with, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
 use code_graph_extract::contract::{ExtractedEdge, ExtractedExport};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
@@ -1038,6 +1038,41 @@ pub struct BuildOptions {
     pub typescript_script: Option<String>,
 }
 
+/// Whether the layer whose row is `held` holds `commit` as a build by `strategy` would make it: the
+/// same commit, this extractor, the same strategy, and a built-with record `same_tools` accepts.
+/// `build_layer` keeps a layer it holds; the other callers decide reuse with `layer_is_current`.
+fn layer_holds(
+    held: &LayerRow,
+    commit: &str,
+    strategy: &str,
+    same_tools: impl FnOnce(Option<&str>) -> bool,
+) -> bool {
+    held.commit_sha == commit
+        && held.extractor == EXTRACTOR_VERSION
+        && held.strategy == strategy
+        && same_tools(held.built_with.as_deref())
+}
+
+/// Whether the layer whose row is `held` holds `commit` as `build_layer` would build it now with
+/// `strategy` in `repo_dir`, so a caller can read it as it is: as `build_layer`'s own check, with
+/// the tools a type-based build would use now, found through `places`, in place of those it runs.
+pub fn layer_is_current(
+    held: &LayerRow,
+    commit: &str,
+    strategy: &str,
+    repo_dir: &str,
+    places: &CopyPlaces,
+) -> bool {
+    layer_holds(held, commit, strategy, |built_with| {
+        if strategy == TYPE_BASED {
+            still_built_with(repo_dir, built_with, places)
+        } else {
+            // A name-based build runs no tool and records none.
+            built_with.is_none()
+        }
+    })
+}
+
 /// `buildLayer` with name-based resolution: indexes the repo at `commit` into `layer`, replacing it
 /// in one transaction, unless the layer is already at `commit`, built by this extractor by name,
 /// and `force` is not set. A base layer then re-checks every concept, then every area.
@@ -1083,10 +1118,9 @@ pub fn build_layer(
     let current = layer_row(&transaction, layer).map_err(sql)?;
     if let Some(current) = current.filter(|c| {
         !options.force
-            && c.commit_sha == commit
-            && c.extractor == EXTRACTOR_VERSION
-            && c.strategy == strategy
-            && c.built_with == by_tool.built_with
+            && layer_holds(c, commit, strategy, |built_with| {
+                built_with == by_tool.built_with.as_deref()
+            })
     }) {
         let (unresolved_calls, calls) = calls_and_reasons(&transaction)?;
         transaction.commit().map_err(sql)?;

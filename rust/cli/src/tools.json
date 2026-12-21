@@ -526,5 +526,52 @@
       "required": [],
       "additionalProperties": false
     }
+  },
+  {
+    "name": "code_graph_diff",
+    "title": "Diff two versions by symbol",
+    "group": "debugging-review",
+    "listedWhen": null,
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "description": "List the symbols a change added, removed and changed between two versions of the repo, named as git diff names them, with the callers, may callers and tests of each removed or changed symbol and the calls a changed one gained or lost. Use it when you review a change, to learn what it touched and who depends on it at symbol level beside git diff's file level. Returns JSON: the repo, each side's ref, source, commit and layer, the strategy, and the added, removed and changed lists, each with its total and the rows kept. It writes in the repo's .code-graph/: diff layers in graph.db, dropping old ones by its cleanup rule, and parse rows it never drops, so graph.db grows with each new snapshot; the folder, graph.db and its WAL files when missing; .gitignore when missing. For an index or working-folder side, also a temp copy of the index, removed after the run, and git objects in .git/objects that no ref names and git gc prunes; type-based resolution also writes language tools' scratch folders, removed after, and on a Go repo rebuilds code-graph's Go helper in code-graph's tools folder when its key (Go version, source, build flags, machine type) changes, removing other builds, with go build writing the user's GOCACHE. It never writes the index, branches, tags, HEAD, stash or working files. So it is not read-only, a host that offers only read-only tools leaves it out, and the first call on a commit can take minutes on a big repo. To debug or review, code_graph_path shows how one symbol reaches another.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "base": {
+          "type": "string",
+          "description": "The base commit; alone, compared against the working folder. A..B or A...B here alone is read as git diff reads it. Left out with candidate: the index against the working folder."
+        },
+        "candidate": {
+          "type": "string",
+          "description": "The candidate commit, compared against base; needs base."
+        },
+        "cached": {
+          "type": "boolean",
+          "description": "Compare base, HEAD when left out, against the index, as git diff --cached does."
+        },
+        "paths": {
+          "type": "array",
+          "description": "Only the symbols of these paths, as git diff's -- <path>... takes them, from the repo's top.",
+          "items": {
+            "type": "string"
+          }
+        },
+        "strategy": {
+          "type": "string",
+          "description": "How calls are resolved: type-based, the default, or name-based.",
+          "enum": [
+            "type-based",
+            "name-based"
+          ]
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
   }
 ]

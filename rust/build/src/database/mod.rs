@@ -73,6 +73,16 @@ pub fn drop_diff_layers(db: &mut Connection, keep: &[&str]) -> rusqlite::Result<
     dropping.commit()
 }
 
+/// Sets the `built_at` of the layer `layer` to now, so `drop_diff_layers` keeps it as built in the
+/// last `DIFF_LAYER_KEPT_FOR_MILLIS`; every other column and row is left as it is.
+pub fn refresh_built_at(db: &Connection, layer: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE layers SET built_at = ?1 WHERE layer = ?2",
+        rusqlite::params![iso_time(now_millis()), layer],
+    )?;
+    Ok(())
+}
+
 /// Opens the graph file at `file` for write, making it, its folder and its tables when missing and
 /// upgrading an older schema in one transaction, as `openGraphDb` does; `program` names the
 /// program that writes it, in its refusals and the built-in tests area. Refuses a graph a newer
