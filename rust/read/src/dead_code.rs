@@ -339,18 +339,53 @@ const HOLDER_READ_EDGES: [&str; 6] = [
     "reads_field",
 ];
 
-/// `holdersOf`: of the parents of `symbols`, those that hold functions as a value: a variable or a
-/// field whose value is an object or an array of them.
-fn holders_of(db: &Connection, symbols: &[&DeclaredSymbol]) -> rusqlite::Result<HashSet<i64>> {
-    let parents: Vec<i64> = symbols.iter().filter_map(|s| s.parent_id).collect();
-    if parents.is_empty() {
-        return Ok(HashSet::new());
-    }
+/// `holdersOf`: for each of `symbols` written in the value of a variable or a field, as a table or
+/// a map of functions is, the innermost such holder whose lines hold it. A function nested in
+/// another function is that function's, never a holder's.
+fn holders_of(
+    db: &Connection,
+    layer: &str,
+    symbols: &[&DeclaredSymbol],
+) -> rusqlite::Result<HashMap<i64, i64>> {
     let kinds = serde_json::to_string(&HOLDER_KINDS)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    db.prepare_cached("SELECT id FROM symbols WHERE id IN (SELECT value FROM json_each(?)) AND kind IN (SELECT value FROM json_each(?))")?
-        .query_map(params![json_ids(&parents), kinds], |row| row.get(0))?
-        .collect()
+    let mut by_path: HashMap<String, Vec<(i64, i64, i64)>> = HashMap::new();
+    for holder in db
+        .prepare_cached("SELECT id, path, start_line, end_line FROM symbols WHERE layer = ? AND kind IN (SELECT value FROM json_each(?)) AND start_line IS NOT NULL AND end_line IS NOT NULL")?
+        .query_map(params![layer, kinds], |row| {
+            Ok((row.get::<_, String>(1)?, (row.get(0)?, row.get(2)?, row.get(3)?)))
+        })?
+    {
+        let (path, span) = holder?;
+        by_path.entry(path).or_default().push(span);
+    }
+    if by_path.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let parents: Vec<i64> = symbols.iter().filter_map(|s| s.parent_id).collect();
+    let nested: HashSet<i64> = db
+        .prepare_cached("SELECT id FROM symbols WHERE id IN (SELECT value FROM json_each(?)) AND kind IN ('function', 'method')")?
+        .query_map(params![json_ids(&parents)], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut holders = HashMap::new();
+    for symbol in symbols {
+        if symbol.parent_id.is_some_and(|p| nested.contains(&p)) {
+            continue;
+        }
+        let (Some(start), Some(end)) = (symbol.row.start_line, symbol.row.end_line) else {
+            continue;
+        };
+        let innermost = by_path
+            .get(&symbol.row.path)
+            .into_iter()
+            .flatten()
+            .filter(|(_, from, to)| *from <= start && end <= *to)
+            .max_by_key(|(_, from, _)| *from);
+        if let Some((holder, _, _)) = innermost {
+            holders.insert(symbol.row.id, *holder);
+        }
+    }
+    Ok(holders)
 }
 
 /// `classOf`: the class a constructor held by its class constructs.
@@ -487,8 +522,13 @@ fn symbol_rows(
     let importers = by_target(refs_into(db, &ids, &["imports"])?);
     // A function written in the value of a variable or a field is used where that holder is read
     // (trustmybot/code-graph#58): the holder's readers and importers count as its own.
-    let holders = holders_of(db, &symbols)?;
-    let holder_ids: Vec<i64> = holders.iter().copied().collect();
+    let holders = holders_of(db, layer, &symbols)?;
+    let holder_ids: Vec<i64> = holders
+        .values()
+        .copied()
+        .collect::<HashSet<i64>>()
+        .into_iter()
+        .collect();
     let holder_readers = by_target(refs_into(db, &holder_ids, &HOLDER_READ_EDGES)?);
     let holder_importers = by_target(refs_into(db, &holder_ids, &["imports"])?);
     let mays = by_target(not_self(may_edges_into(db, layer, &ids)?));
@@ -510,7 +550,7 @@ fn symbol_rows(
             .zip(may_test)
             .map(|(r, test)| (r.path.as_str(), test))
             .collect();
-        let holder = symbol.parent_id.filter(|p| holders.contains(p));
+        let holder = holders.get(&id).copied();
         let of_holder = |refs| refs_of_holder(refs, holder, id);
         let importing: Vec<&RefInto> = into(&importers)
             .into_iter()

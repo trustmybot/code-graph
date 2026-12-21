@@ -18,7 +18,8 @@ const FILES: Record<string, string> = {
     "export function oldBuildChecks() { return 1; }",
     "export function loopedCheck() { return 2; }",
     "export const MACHINE_CHECKS = [{ name: 'old builds', run: oldBuildChecks }];",
-    "export const LOOPED = [loopedCheck];",
+    "export const arrowCheck = () => 6;",
+    "export const LOOPED = [loopedCheck, arrowCheck];",
     "export const HOOKS: Record<string, () => number> = {",
     "  start: () => 3,",
     "  stop() { return 4; },",
@@ -93,6 +94,10 @@ describe("the edge kind", () => {
   });
 
   test("a function written as a value is referenced by what holds it, and no value reference is a call or left unresolved", () => {
+    expect(edgesFrom("LOOPED").map((e) => [e.dst, e.kind])).toEqual([
+      ["arrowCheck", "references"],
+      ["loopedCheck", "references"],
+    ]);
     expect(edgesFrom("MACHINE_CHECKS")).toEqual([{ src: "MACHINE_CHECKS", dst: "oldBuildChecks", dstName: "oldBuildChecks", kind: "references", callState: null }]);
     const unresolvedValues = read((db) => db.query("SELECT count(*) AS n FROM edges WHERE layer = ? AND kind = 'references' AND dst_id IS NULL").get(BASE_LAYER) as { n: number });
     expect(unresolvedValues.n).toBe(0);
@@ -100,8 +105,8 @@ describe("the edge kind", () => {
 
   test("the calls of a function that also reads a table are as before: one resolved call each", () => {
     expect(edgesFrom("count").filter((e) => e.kind === "calls")).toEqual([
-      { src: "count", dst: "runEach", dstName: "runEach", kind: "calls", callState: "resolved" },
       { src: "count", dst: "helper", dstName: "helper", kind: "calls", callState: "resolved" },
+      { src: "count", dst: "runEach", dstName: "runEach", kind: "calls", callState: "resolved" },
     ]);
     expect(edgesFrom("runChecks").filter((e) => e.kind === "calls")).toEqual([{ src: "runChecks", dst: "runEach", dstName: "runEach", kind: "calls", callState: "resolved" }]);
   });
@@ -142,9 +147,10 @@ describe("dead code", () => {
   test("a function written in an object that is read is not unused; one in an object nothing reads is", () => {
     const rows = read((db) => deadCode(db, BASE_LAYER, {})).rows;
     const unused = rows.filter((r) => r.category === "unused").map((r) => r.qualifiedName);
-    expect(unused).not.toContain("HOOKS.start");
-    expect(unused).not.toContain("HOOKS.stop");
+    const listed = rows.map((r) => r.qualifiedName);
+    expect(listed).not.toContain("start");
+    expect(listed).not.toContain("stop");
     expect(unused).not.toContain("oldBuildChecks");
-    expect(unused.some((name) => name.endsWith("lost"))).toBe(true);
+    expect(unused).toContain("lost");
   });
 });
