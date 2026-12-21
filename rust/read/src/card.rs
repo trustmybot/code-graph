@@ -827,15 +827,14 @@ fn card_concepts(
     Ok(kept)
 }
 
-/// `symbolCard(db, layer, row)`.
-pub fn symbol_card(
+/// The ids a card of `row` is about (a file's symbols, or the symbol), and their must callers and
+/// importers as the card reads them.
+fn callers_and_importers(
     db: &Connection,
-    all_areas: &[Area],
     layer: &str,
     row: &SymbolRow,
-) -> rusqlite::Result<SymbolCard> {
+) -> rusqlite::Result<(Vec<i64>, Vec<Ref>, Vec<Ref>)> {
     let is_module = row.kind == FILE_KIND;
-    let is_setting = row.kind == SETTING_KIND;
     let target_ids: Vec<i64> = if is_module {
         db.prepare_cached("SELECT id FROM symbols WHERE layer = ? AND path = ?")?
             .query_map(params![layer, row.path], |r| r.get(0))?
@@ -860,6 +859,33 @@ pub fn symbol_card(
         .into_iter()
         .filter(|r| r.path != row.path)
         .collect();
+    Ok((target_ids, callers, importers))
+}
+
+/// The callers and importers the card of `row` lists, without the rest of the card.
+pub(crate) fn listed_callers_and_importers(
+    db: &Connection,
+    layer: &str,
+    row: &SymbolRow,
+) -> rusqlite::Result<(Vec<RefRow>, Vec<RefRow>)> {
+    let (_, callers, importers) = callers_and_importers(db, layer, row)?;
+    Ok((
+        cut(ref_rows(&callers), CARD_LIST_MAX),
+        cut(ref_rows(&importers), CARD_LIST_MAX),
+    ))
+}
+
+/// `symbolCard(db, layer, row)`.
+pub fn symbol_card(
+    db: &Connection,
+    all_areas: &[Area],
+    layer: &str,
+    row: &SymbolRow,
+) -> rusqlite::Result<SymbolCard> {
+    let is_module = row.kind == FILE_KIND;
+    let is_setting = row.kind == SETTING_KIND;
+    let (target_ids, callers, importers) = callers_and_importers(db, layer, row)?;
+    let targets: HashSet<i64> = target_ids.iter().copied().collect();
     let callees = callee_rows(db, row)?;
     let calls = call_counts(db, row.id)?;
     let caller_rows = ref_rows(&callers);
@@ -909,7 +935,7 @@ pub fn symbol_card(
     }
     let symbol_areas = areas::areas_of_symbols(db, all_areas, layer, &symbols)?;
     // The same walk as `tests_for`, at every depth, so the card never lists fewer tests than it.
-    let tests = impact::test_names_of_row(db, layer, row)?;
+    let tests = impact::test_names_of_rows(db, layer, &[row])?.remove(0);
 
     // A key is never a reference's target, so no unresolved name may mean it.
     let unresolved: Vec<SymbolRef> = if is_module || is_setting {

@@ -10,7 +10,7 @@ use crate::card::{
 };
 use crate::find::{FILE_KIND, SymbolRow, symbol_rows_named};
 use crate::js_order::{Either, Null};
-use crate::js_text::{js_trim, locale_compare};
+use crate::js_text::{js_trim, locale_compare, utf16_compare};
 use crate::near;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
@@ -966,28 +966,120 @@ pub(crate) fn test_names_of(
     layer: &str,
     id: i64,
 ) -> rusqlite::Result<Vec<String>> {
-    test_names_of_seeds(db, layer, &[id])
+    Ok(test_names_of_groups(db, layer, &[vec![id]])?.remove(0))
 }
 
-/// The tests `tests_for` gives for `row`, a symbol or a file, in its order: by depth, then by name.
-pub(crate) fn test_names_of_row(
+/// The tests `tests_for` gives for each of `rows`, a symbol or a file, in its order: by depth, then
+/// by name. One walk serves every row.
+pub(crate) fn test_names_of_rows(
     db: &Connection,
     layer: &str,
-    row: &SymbolRow,
-) -> rusqlite::Result<Vec<String>> {
-    test_names_of_seeds(db, layer, &seeds_of(db, layer, row)?)
+    rows: &[&SymbolRow],
+) -> rusqlite::Result<Vec<Vec<String>>> {
+    let groups: Vec<Vec<i64>> = rows
+        .iter()
+        .map(|row| seeds_of(db, layer, row))
+        .collect::<rusqlite::Result<_>>()?;
+    test_names_of_groups(db, layer, &groups)
 }
 
-fn test_names_of_seeds(
+/// For each group of seeds, the tests `impact_of` finds for that group alone, ordered as
+/// `sorted_tests` orders them, from one read of the graph around all the groups. A group's tests are
+/// the test code with a walked or a test edge into the seeds or a production caller reached from
+/// them, each at one more than the least depth of what it reaches.
+fn test_names_of_groups(
     db: &Connection,
     layer: &str,
-    seeds: &[i64],
-) -> rusqlite::Result<Vec<String>> {
-    let found = impact_of(db, layer, seeds, None, false)?;
-    Ok(sorted_tests(&found.must.tests)
-        .into_iter()
-        .map(|test| test.test)
-        .collect())
+    groups: &[Vec<i64>],
+) -> rusqlite::Result<Vec<Vec<String>>> {
+    let mut judge = TestJudge::new(db)?;
+    let mut kinds: Vec<&str> = IMPACT_EDGES.to_vec();
+    for kind in test_edges() {
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    // Each read node's sources: (source, by a walked edge), and each source's test name, if test code.
+    let mut sources_of: HashMap<i64, Vec<(i64, bool)>> = HashMap::new();
+    let mut test_of: HashMap<i64, Option<String>> = HashMap::new();
+    let mut read: HashSet<i64> = HashSet::new();
+    let mut frontier: Vec<i64> = Vec::new();
+    for id in groups.iter().flatten() {
+        if read.insert(*id) {
+            frontier.push(*id);
+        }
+    }
+    while !frontier.is_empty() {
+        let edges = must_edges_into(db, &frontier, &kinds)?;
+        let mut fresh: Vec<&Node> = Vec::new();
+        let mut fresh_ids: HashSet<i64> = HashSet::new();
+        for edge in &edges {
+            if !test_of.contains_key(&edge.source.id) && fresh_ids.insert(edge.source.id) {
+                fresh.push(&edge.source);
+            }
+        }
+        let verdicts = judge.verdicts(db, layer, fresh.iter().copied())?;
+        for (node, verdict) in fresh.iter().zip(verdicts) {
+            test_of.insert(node.id, verdict.map(|verdict| test_name(&verdict, node)));
+        }
+        frontier = Vec::new();
+        for edge in &edges {
+            let walked = IMPACT_EDGES.contains(&edge.kind.as_str());
+            sources_of
+                .entry(edge.target)
+                .or_default()
+                .push((edge.source.id, walked));
+            if walked && test_of[&edge.source.id].is_none() && read.insert(edge.source.id) {
+                frontier.push(edge.source.id);
+            }
+        }
+    }
+    let no_sources: Vec<(i64, bool)> = Vec::new();
+    let mut answers = Vec::with_capacity(groups.len());
+    for seeds in groups {
+        let own: HashSet<i64> = seeds.iter().copied().collect();
+        // The production callers reached from the group, at their least depth, seeds at 0.
+        let mut depth_of: HashMap<i64, i64> = seeds.iter().map(|id| (*id, 0)).collect();
+        let mut reached: Vec<i64> = seeds.clone();
+        let mut level = seeds.clone();
+        let mut depth = 0;
+        while !level.is_empty() {
+            depth += 1;
+            let mut next = Vec::new();
+            for id in &level {
+                for (source, walked) in sources_of.get(id).unwrap_or(&no_sources) {
+                    if *walked && test_of[source].is_none() && !depth_of.contains_key(source) {
+                        depth_of.insert(*source, depth);
+                        next.push(*source);
+                    }
+                }
+            }
+            reached.extend(&next);
+            level = next;
+        }
+        let mut tests: HashMap<String, i64> = HashMap::new();
+        for id in &reached {
+            for (source, _) in sources_of.get(id).unwrap_or(&no_sources) {
+                let Some(Some(test)) = test_of.get(source) else {
+                    continue;
+                };
+                if own.contains(source) {
+                    continue;
+                }
+                let depth = depth_of[id] + 1;
+                let known = tests.entry(test.clone()).or_insert(depth);
+                *known = (*known).min(depth);
+            }
+        }
+        let mut tests: Vec<(String, i64)> = tests.into_iter().collect();
+        tests.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| locale_compare(&a.0, &b.0))
+                .then_with(|| utf16_compare(&a.0, &b.0))
+        });
+        answers.push(tests.into_iter().map(|(test, _)| test).collect());
+    }
+    Ok(answers)
 }
 
 /// A number as JavaScript writes it in a template string, for the whole and simple numbers a max
