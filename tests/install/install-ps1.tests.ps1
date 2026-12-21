@@ -58,18 +58,41 @@ function New-Api([string]$Name, [hashtable]$Files) {
   return Get-FileUrl $folder
 }
 
-# Runs install.ps1 with Arguments in a child PowerShell; returns its exit code and its output, both streams.
-function Invoke-Installer([string[]]$Arguments, [hashtable]$Environment = @{}) {
-  $saved = @{}
-  foreach ($key in $Environment.Keys) {
-    $saved[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
-    [Environment]::SetEnvironmentVariable($key, $Environment[$key], 'Process')
+# The process environment as a case-insensitive table, like Windows' own variable names.
+function Get-ProcessEnvironment {
+  $table = @{}
+  foreach ($entry in [Environment]::GetEnvironmentVariables('Process').GetEnumerator()) { $table[[string]$entry.Key] = [string]$entry.Value }
+  return $table
+}
+
+# Makes the process environment exactly Table: a variable not in it, or null in it, is removed. PowerShell
+# passes $null to a .NET string parameter as "", and from .NET 9 (PowerShell 7.5) on, an empty value sets
+# a variable to "" instead of removing it, so a removal passes [NullString]::Value, a real null.
+function Set-ProcessEnvironment([hashtable]$Table) {
+  foreach ($name in @((Get-ProcessEnvironment).Keys)) {
+    if ($null -eq $Table[$name]) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process') }
   }
+  foreach ($name in $Table.Keys) {
+    if ($null -ne $Table[$name] -and [Environment]::GetEnvironmentVariable($name, 'Process') -cne $Table[$name]) {
+      [Environment]::SetEnvironmentVariable($name, $Table[$name], 'Process')
+    }
+  }
+}
+
+# Runs install.ps1 with Arguments in a child PowerShell; returns its exit code and its output, both
+# streams. The child gets this script's starting environment with Environment's changes (a null value
+# unsets the variable), never an earlier case's leftovers; afterwards the process environment is put back
+# exactly as it was.
+function Invoke-Installer([string[]]$Arguments, [hashtable]$Environment = @{}) {
+  $before = Get-ProcessEnvironment
+  $child = $StartEnvironment.Clone()
+  foreach ($key in $Environment.Keys) { $child[$key] = $Environment[$key] }
   try {
+    Set-ProcessEnvironment $child
     $output = & $Shell -NoProfile -ExecutionPolicy Bypass -File $Script @Arguments 2>&1 | ForEach-Object { "$_" }
     $code = $LASTEXITCODE
   } finally {
-    foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key], 'Process') }
+    Set-ProcessEnvironment $before
   }
   return [pscustomobject]@{ Code = $code; Output = ($output -join "`n") }
 }
@@ -105,6 +128,7 @@ New-Release 'v7.7.7' -NoLine
 $BaseUrl = Get-FileUrl $Base
 $NoApi = Get-FileUrl (New-Item -ItemType Directory -Path (Join-Path $Root 'api-none') -Force).FullName
 $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+$StartEnvironment = Get-ProcessEnvironment
 
 try {
   Test-Case 'installs -Version into <dir>\<version>, links current to it, and code-graph.cmd runs the binary with its arguments' {
@@ -196,9 +220,14 @@ try {
   }
 
   Test-Case 'a machine that is not x64 is refused, naming win32-x64-msvc' {
+    $before = Get-ProcessEnvironment
     $run = Invoke-Installer @('-Version', '1.2.3', '-InstallDir', (New-InstallDir), '-BaseUrl', $BaseUrl, '-ApiUrl', $NoApi, '-NoModifyPath') @{ PROCESSOR_ARCHITECTURE = 'ARM64'; PROCESSOR_ARCHITEW6432 = $null }
     Assert ($run.Code -ne 0) "exit code 0: $($run.Output)"
+    Assert ($run.Output -match 'no code-graph build for Win32NT ARM64;') "the child did not see ARM64: $($run.Output)"
     Assert ($run.Output -match 'the supported target is win32-x64-msvc') "no message naming the target: $($run.Output)"
+    $after = Get-ProcessEnvironment
+    $changed = @(@($before.Keys) + @($after.Keys) | Sort-Object -Unique | Where-Object { $before[$_] -cne $after[$_] })
+    Assert ($changed.Count -eq 0) "the case left the process environment changed: $($changed -join ', ')"
   }
 
   Test-Case 'without -NoModifyPath, adds <dir>\bin to the user PATH once' {
