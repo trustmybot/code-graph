@@ -966,7 +966,24 @@ pub(crate) fn test_names_of(
     layer: &str,
     id: i64,
 ) -> rusqlite::Result<Vec<String>> {
-    let found = impact_of(db, layer, &[id], None, false)?;
+    test_names_of_seeds(db, layer, &[id])
+}
+
+/// The tests `tests_for` gives for `row`, a symbol or a file, in its order: by depth, then by name.
+pub(crate) fn test_names_of_row(
+    db: &Connection,
+    layer: &str,
+    row: &SymbolRow,
+) -> rusqlite::Result<Vec<String>> {
+    test_names_of_seeds(db, layer, &seeds_of(db, layer, row)?)
+}
+
+fn test_names_of_seeds(
+    db: &Connection,
+    layer: &str,
+    seeds: &[i64],
+) -> rusqlite::Result<Vec<String>> {
+    let found = impact_of(db, layer, seeds, None, false)?;
     Ok(sorted_tests(&found.must.tests)
         .into_iter()
         .map(|test| test.test)

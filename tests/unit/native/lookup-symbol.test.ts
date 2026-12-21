@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { BASE_LAYER, openGraphDb, type SymbolCard, TESTS_AREA, upsertArea, upsertConcept } from "../../../src/index.ts";
 import { frozenAnswers } from "../../lib/frozen.ts";
-import { lookupSymbolNative, type SymbolLookup } from "../../../src/native/index.ts";
+import { lookupSymbolNative, type SymbolLookup, testsForNative } from "../../../src/native/index.ts";
 import { git } from "../../lib/git.ts";
 import { installPinnedTools } from "../../lib/pinned-tools.ts";
 import { graphDbPath, indexProject, openProjectStore, writeSetting } from "../../lib/workspace.ts";
@@ -202,6 +202,17 @@ describe("lookupSymbol from the Rust addon: a function's card", () => {
   test("a concept on the symbol, and none of a concept on another symbol of the file", () => {
     expect(cardParity("price", "src/core/price.ts").concepts.map((c) => c.name)).toEqual(["pricing"]);
     expect(cardParity("round").concepts.map((c) => c.name)).toEqual(["rounding"]);
+  });
+
+  test("tests at any depth, the same list testsFor gives (#70)", () => {
+    // round <- price <- checkout <- tests/checkout.test.ts: three hops, past the card's old two.
+    const card = cardParity("round");
+    expect(card.tests).toContain("tests/checkout.test.ts");
+    expect(card.tests).toEqual(testsForNative(dbFile, BASE_LAYER, ["round"]).tests.map((t) => t.test));
+  });
+
+  test("a module's tests, the same list testsFor gives for the file (#70)", () => {
+    expect(cardParity("src/core/price.ts").tests).toEqual(testsForNative(dbFile, BASE_LAYER, ["src/core/price.ts"]).tests.map((t) => t.test));
   });
 
   test("more callers than a card lists", () => {

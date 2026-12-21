@@ -2,7 +2,9 @@
 //! files that define a table, the area filter, order and split into files and tests.
 use crate::areas::{self, Area, AreaFilter, TEST_LANE};
 use crate::card::{is_table_node, module_of, symbol_card};
-use crate::find::{self, FILE_KIND, Found, SymbolRow, symbol_rows_named};
+use crate::find::{
+    self, FILE_KIND, Found, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row, symbol_rows_named,
+};
 use crate::js_text::{js_trim, locale_compare, utf16_compare};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
@@ -69,6 +71,16 @@ fn file_row(
     db.prepare_cached("SELECT path, summary, lane FROM files WHERE layer = ? AND path = ?")?
         .query_row(params![layer, path], |row| Ok((row.get(1)?, row.get(2)?)))
         .optional()
+}
+
+/// The named symbols defined in `path`, in line order; the file itself and unnamed functions left out.
+fn named_symbols_in(db: &Connection, layer: &str, path: &str) -> rusqlite::Result<Vec<SymbolRow>> {
+    let sql = format!(
+        "SELECT {SYMBOL_ROW_COLUMNS} FROM symbols s WHERE s.layer = ? AND s.path = ? AND s.kind <> '{FILE_KIND}' AND s.unnamed = 0 ORDER BY s.start_line, s.qualified_name"
+    );
+    db.prepare_cached(&sql)?
+        .query_map(params![layer, path], symbol_row)?
+        .collect()
 }
 
 /// The reasons of each path, paths in the order first added and each reason once, in the order first
@@ -221,6 +233,10 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
             reasons.add(text, ANCHOR.to_string());
             if let Some(module) = module {
                 widen(&mut reasons, module)?;
+            }
+            // A file widens through its own symbols too, each as an anchor naming it would.
+            for row in named_symbols_in(db, layer, text)? {
+                widen(&mut reasons, row)?;
             }
             continue;
         }

@@ -4,9 +4,10 @@ use crate::areas::{self, Area};
 use crate::find::{
     FILE_KIND, SETTING_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row, symbol_rows_named,
 };
+use crate::impact;
 use crate::js_order::{Either, Null};
 use crate::js_order::{JsRecord, to_js_in_order};
-use crate::js_text::{js_trim, locale_compare, utf16_compare};
+use crate::js_text::{js_trim, locale_compare};
 use crate::near;
 use crate::{CallCounts, counts_of};
 use rusqlite::types::Value;
@@ -898,9 +899,7 @@ pub fn symbol_card(
         Vec::new()
     };
 
-    let mut tests: HashSet<String> = HashSet::new();
     let direct: Vec<&Ref> = callers.iter().chain(&importers).collect();
-    // A test function or class placed inside a production file is test code: listed by name, and its own callers not followed.
     let mut symbols: Vec<(&str, &str)> = direct
         .iter()
         .map(|r| (r.path.as_str(), r.qualified_name.as_str()))
@@ -909,27 +908,8 @@ pub fn symbol_card(
         symbols.push((&row.path, &row.qualified_name));
     }
     let symbol_areas = areas::areas_of_symbols(db, all_areas, layer, &symbols)?;
-    let mut product_callers: Vec<i64> = Vec::new();
-    for (i, r) in direct.iter().enumerate() {
-        match test_code_of(is_test_file(db, layer, &r.path)?, &r.kind, &symbol_areas[i]) {
-            Some(TestCode::File) => {
-                tests.insert(r.path.clone());
-            }
-            Some(TestCode::Symbol) => {
-                tests.insert(format!("{}#{}", r.path, r.qualified_name));
-            }
-            None if r.kind != FILE_KIND => product_callers.push(r.id),
-            None => {}
-        }
-    }
-    let second_hop_kinds: Vec<&str> = CALL_EDGES.iter().copied().chain(["imports"]).collect();
-    for r in refs_into(db, &product_callers, &second_hop_kinds)? {
-        if is_test_file(db, layer, &r.path)? {
-            tests.insert(r.path);
-        }
-    }
-    let mut tests: Vec<String> = tests.into_iter().collect();
-    tests.sort_by(|a, b| utf16_compare(a, b));
+    // The same walk as `tests_for`, at every depth, so the card never lists fewer tests than it.
+    let tests = impact::test_names_of_row(db, layer, row)?;
 
     // A key is never a reference's target, so no unresolved name may mean it.
     let unresolved: Vec<SymbolRef> = if is_module || is_setting {
