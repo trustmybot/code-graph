@@ -113,6 +113,7 @@ type Answer = {
   added: Cut<Symbol>;
   removed: Cut<Removed>;
   changed: Cut<Changed>;
+  filesWithoutSymbols: Cut<string>;
 };
 
 async function diffJson(...args: string[]): Promise<Answer> {
@@ -562,5 +563,15 @@ describe("code-graph diff takes git diff's forms", () => {
       expect(run.code).toBe(1);
       expect(run.err).toBe(`code-graph diff: ${realpathSync(empty)} has no commit yet; the index and the working folder are compared against HEAD, so commit first`);
     }
+  });
+  test("a new same-named nested function is the only one added, named with what holds it; a changed file with no symbol is listed apart", async () => {
+    const checks = (names: string[]) => lines(...names.flatMap((name, at) => [`export function ${name}() {`, `  const fix = { apply() { return ${at}; } };`, "  return fix;", "}", ""]));
+    const before = commitFiles(repo, { "checks.ts": checks(["oldBuildChecks", "sessionEntryChecks"]), "notes.txt": "one\n" }, "checks");
+    const after = commitFiles(repo, { "checks.ts": checks(["freshChecks", "oldBuildChecks", "sessionEntryChecks"]).replace(/return (\d); \}/g, (_, n) => `return ${Number(n) - 1}; }`), "notes.txt": "two\n" }, "fresh checks");
+    const answer = await diffJson(before, after);
+    expect(named(answer.added.items).filter((n) => n.includes("apply"))).toEqual(["checks.ts#freshChecks › apply"]);
+    expect(answer.removed.total).toBe(0);
+    expect(answer.changed.total).toBe(0);
+    expect(answer.filesWithoutSymbols.items).toEqual(["notes.txt"]);
   });
 });
