@@ -10,6 +10,7 @@
 //! version command, and reads a library's package file: it downloads and installs nothing.
 use std::collections::HashMap;
 use std::process::Command;
+use std::sync::Mutex;
 
 use crate::contract::{
     CopySearch, FoundCopy, LibraryCopy, ProgramCopy, ReleaseAsset, ToolCopy, ToolRelease,
@@ -87,12 +88,39 @@ pub fn program_name(places: &CopyPlaces) -> &str {
     places.program.as_deref().unwrap_or(PROGRAM_NAME)
 }
 
+/// Why the last install a build made of a tool failed in this process, by the tool's folder: a
+/// build installs a missing tool before it resolves (`install_missing`), and the note of a tool it
+/// could not install says why. A later install that succeeds forgets it.
+static FAILED_INSTALLS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Records why a build's install of the tool named `name` failed, or forgets it when `failed` is None.
+pub fn record_install(state_dir: &str, name: &str, failed: Option<&str>) {
+    let folder = tool_folder(state_dir, name);
+    let mut failures = FAILED_INSTALLS.lock().unwrap_or_else(|e| e.into_inner());
+    failures.retain(|(held, _)| *held != folder);
+    if let Some(reason) = failed {
+        failures.push((folder, reason.to_string()));
+    }
+}
+
+/// Why this process's last install of the tool named `name` failed, when it did.
+fn failed_install(state_dir: &str, name: &str) -> Option<String> {
+    let folder = tool_folder(state_dir, name);
+    FAILED_INSTALLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(held, _)| *held == folder)
+        .map(|(_, reason)| reason.clone())
+}
+
 /// How a tool code-graph does not have yet can come: the command that installs it, or why it cannot.
 fn how_to_install(tool: &ToolCopy, places: &CopyPlaces) -> String {
     let state_dir = &places.state_dir;
+    let command = format!("`{} tools install`", program_name(places));
     if installs_off(state_dir) {
         return format!(
-            "installs are off in {}",
+            "installs are off in {}; {command} installs it once they are on",
             join(&[state_dir, TOOL_PATHS_FILE])
         );
     }
@@ -103,7 +131,10 @@ fn how_to_install(tool: &ToolCopy, places: &CopyPlaces) -> String {
             machine_kind()
         );
     }
-    format!("`{} tools install` installs it", program_name(places))
+    match failed_install(state_dir, copy_name(tool)) {
+        Some(reason) => format!("the build's install failed: {reason}; {command} installs it"),
+        None => format!("{command} installs it"),
+    }
 }
 
 /// The version a package names in its package file, or None when it names none.

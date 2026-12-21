@@ -8,8 +8,8 @@ use crate::database::write::{
     dir_of,
 };
 use crate::database::{
-    BASE_LAYER, LayerRow, NAME_BASED, TYPE_BASED, drop_layer, iso_time, layer_note_text, layer_row,
-    now_millis,
+    BASE_LAYER, LayerRow, NAME_BASED, TYPE_BASED, clear_layer, iso_time, layer_note_text,
+    layer_row, now_millis,
 };
 use crate::git_source::{TreeEntry, commit_reader, list_tree, read_blobs};
 use crate::languages::{file_languages, module_of_languages, unread_language};
@@ -509,7 +509,8 @@ fn apply_layer(
 ) -> Result<Applied, String> {
     let sql = |e: rusqlite::Error| e.to_string();
     let plans = &planned.plans;
-    drop_layer(db, layer).map_err(sql)?;
+    // The layer's new parses are stored but no file holds them yet: keep the cache as it is here.
+    clear_layer(db, layer).map_err(sql)?;
     let mut dir_order: Vec<(&str, i64)> = Vec::new();
     let mut dir_at: HashMap<&str, usize> = HashMap::new();
     for plan in plans {

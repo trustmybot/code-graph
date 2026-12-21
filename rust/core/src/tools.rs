@@ -940,29 +940,6 @@ fn described_tool(tool: &dyn LanguageTool) -> String {
     to_json(&serde_json::json!({ "name": tool.name(), "copy": copy }))
 }
 
-/// Downloads an address for an install, as the `code-graph tools install` command does.
-fn download(url: &str) -> Fetched {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .build()
-        .into();
-    match agent.get(url).call() {
-        Ok(mut response) => {
-            let status = response.status().as_u16();
-            match response
-                .body_mut()
-                .with_config()
-                .limit(u64::MAX)
-                .read_to_vec()
-            {
-                Ok(body) => Fetched::Response { status, body },
-                Err(error) => Fetched::Failed(error.to_string()),
-            }
-        }
-        Err(error) => Fetched::Failed(error.to_string()),
-    }
-}
-
 /// Installs the tool named `tool` (a name `languageTool` gives) into the places given (JSON text of
 /// `CopyPlaces`), downloading its release, as `installTool` does; `platform` is the machine's kind
 /// when not this one's. JSON text of `{ installed }` or `{ failed }`.
@@ -979,7 +956,7 @@ pub fn tools_install_named(
         &places,
         platform.as_deref(),
         None,
-        &download,
+        &code_graph_cli::build_setup::download,
     )))
 }
 

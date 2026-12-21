@@ -36,6 +36,8 @@ pub use contract::{
     ToolRelease, ToolSink, UNRESOLVED_REASONS, UnresolvedReason, VersionOutput, may_candidates,
 };
 pub use copy::{find_copy, installs_off, machine_kind, tool_folder, tool_paths};
-pub use install::{Fetched, InstallResult, Offer, install_tool, missing_tools};
+pub use install::{
+    BuildInstall, Fetched, InstallResult, Offer, install_missing, install_tool, missing_tools,
+};
 pub use kit::{CopyPlaces, PROGRAM_NAME, TOOLS_FOLDER, machine_places, tools_folder};
 pub use report::{ToolOf, ToolRow, base_languages, tool_line, tool_rows};

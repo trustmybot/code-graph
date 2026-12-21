@@ -56,8 +56,21 @@ async function cg(args: string[], cwd = repo): Promise<Run> {
 
 const short = (sha: string): string => sha.slice(0, 12);
 
+/**
+ * A type-based index installs the tools its languages miss: a test's state folder of its own, whose
+ * tools.json turns installs off, so no test downloads one. Answers the folder.
+ */
+function noInstalls(name = "no-installs"): string {
+  const stateDir = path.join(scratch, name);
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(path.join(stateDir, "tools.json"), JSON.stringify({ install: false }));
+  setEnv("CODE_GRAPH_STATE_DIR", stateDir);
+  return stateDir;
+}
+
 describe("code-graph index", () => {
   test("builds the graph from HEAD into <repo>/.code-graph/ and prints the headline with calls by state", async () => {
+    noInstalls();
     const run = await cg(["index"]);
     expect(run.err).toBe("");
     expect(run.code).toBe(0);
@@ -79,6 +92,7 @@ describe("code-graph index", () => {
   });
 
   test("another strategy than the graph's is no current graph: it builds", async () => {
+    noInstalls();
     await cg(["index", "--strategy", "name-based"]);
     expect((await cg(["index", "--strategy", "type-based"])).out).toStartWith("Indexed HEAD");
   });
@@ -239,10 +253,25 @@ describe("the reads", () => {
     ]);
   });
 
+  test("with installs off, a type-based index installs nothing, still builds, and the note names `tools install`", async () => {
+    const stateDir = noInstalls("installs-off");
+    setEnv("PATH", path.dirname(spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim()));
+    const run = await cg(["index", "--strategy", "type-based"]);
+    expect(run.code).toBe(0);
+    expect(run.err).toBe("");
+    expect(existsSync(path.join(stateDir, "tools"))).toBe(false);
+    const json = JSON.parse((await cg(["stats", "--json"])).out);
+    expect(json.strategy).toBe("type-based");
+    const [note] = json.notes.actionable as string[];
+    expect(note).toContain(`installs are off in ${path.join(stateDir, "tools.json")}`);
+    expect(note).toContain("`code-graph tools install`");
+    expect(note).toEndWith("so name-based resolution");
+  });
+
   test("stats lists the layer's notes, actionable apart from informational", async () => {
     // Type-based with no TypeScript compiler in an empty state folder of its own (another test file may
     // install one in the shared one): the note names the tool to install.
-    setEnv("CODE_GRAPH_STATE_DIR", path.join(scratch, "empty-state"));
+    noInstalls("empty-state");
     setEnv("PATH", path.dirname(spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim()));
     await cg(["index", "--strategy", "type-based"]);
     const json = JSON.parse((await cg(["stats", "--json"])).out);
@@ -252,7 +281,7 @@ describe("the reads", () => {
   });
 
   test("a note that holds \"; \" is one note, on a new graph and on one an older build wrote as prose", async () => {
-    setEnv("CODE_GRAPH_STATE_DIR", path.join(scratch, "empty-state"));
+    noInstalls("empty-state");
     setEnv("PATH", path.dirname(spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim()));
     await cg(["index", "--strategy", "type-based"]);
     const notesNow = async () => ({ json: JSON.parse((await cg(["stats", "--json"])).out).notes, lines: (await cg(["stats"])).out.split("\n").filter((line) => line.startsWith("Note (")) });
@@ -276,7 +305,7 @@ describe("the reads", () => {
   });
 
   test("an older graph's prose note shows its actionable part once, and the rest once as informational", async () => {
-    setEnv("CODE_GRAPH_STATE_DIR", path.join(scratch, "empty-state"));
+    noInstalls("empty-state");
     setEnv("PATH", path.dirname(spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim()));
     await cg(["index", "--strategy", "type-based"]);
     const [actionable] = JSON.parse((await cg(["stats", "--json"])).out).notes.actionable as string[];

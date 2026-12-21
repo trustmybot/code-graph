@@ -1,5 +1,6 @@
 //! The repo a command works on and the graph a read answers from.
 //! A read never builds; it says what `code-graph index` would bring the graph to.
+use code_graph_build::database::DIFF_LAYER_PREFIX;
 use code_graph_read::{EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, Graph, LayerInfo, js_json};
 use serde_json::{Map, Value, json};
 use std::path::{Component, Path, PathBuf};
@@ -298,7 +299,7 @@ pub fn open_source(
             index_command_text(repo, &target, name_repo)
         )
     };
-    let named = source.db.as_deref().map(|db| resolve(&current_dir(), db));
+    let named = named_file(source);
     if let Some(file) = &named
         && !Path::new(file).exists()
     {
@@ -306,7 +307,7 @@ pub fn open_source(
             "no code graph at {file}; name the graph database file a code-graph index or a host built"
         ));
     }
-    let file = named.clone().unwrap_or_else(|| graph_file(repo));
+    let file = source_file(repo, source);
     if named.is_none() && !Path::new(&file).exists() {
         return Err(no_graph());
     }
@@ -343,6 +344,19 @@ pub fn open_source(
         .layer_info(layer_name)
         .map_err(|error| error.message)?
     else {
+        if source.layer.is_none() && holds_diff_layers(&file) {
+            let build = if named.is_none() {
+                format!(
+                    "run {} to build it",
+                    index_command_text(repo, &target, name_repo)
+                )
+            } else {
+                "run a code-graph index or a host build into it, or name the graph database file one built".to_string()
+            };
+            return Err(format!(
+                "the code graph at {file} holds only the diff layers code-graph diff builds, no base layer; {build}"
+            ));
+        }
         if named.is_none() && source.layer.is_none() {
             return Err(no_graph());
         }
@@ -361,6 +375,33 @@ pub fn open_source(
             target_commit,
         },
     })
+}
+
+/// Whether the graph database `file` holds a layer `code-graph diff` built; false when it cannot
+/// be read, as then the refusal it explains is the plain one.
+fn holds_diff_layers(file: &str) -> bool {
+    let Ok(db) =
+        rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return false;
+    };
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM layers WHERE substr(layer, 1, length(?1)) = ?1)",
+        [DIFF_LAYER_PREFIX],
+        |row| row.get(0),
+    )
+    .unwrap_or(false)
+}
+
+/// The graph database file `source` names, read against the current folder.
+fn named_file(source: &Source) -> Option<String> {
+    source.db.as_deref().map(|db| resolve(&current_dir(), db))
+}
+
+/// The graph database file a read of `repo` from `source` opens: the one `source` names, else the
+/// repo's own.
+pub fn source_file(repo: &str, source: &Source) -> String {
+    named_file(source).unwrap_or_else(|| graph_file(repo))
 }
 
 /// The folder a relative path in a message is read against: the current one.

@@ -9,7 +9,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Actor } from "../../../src/index.ts";
@@ -503,6 +503,9 @@ describe("code_graph_stats and a note that holds \"; \"", () => {
     const repo = path.join(scratch, "shop");
     gitRepo(repo, SHOP);
     // Type-based with no TypeScript compiler, in an empty state folder: the note says, after a "; ", what installs it.
+    // Installs off, so the type-based index downloads no tool.
+    mkdirSync(path.join(scratch, "empty-state"), { recursive: true });
+    writeFileSync(path.join(scratch, "empty-state", "tools.json"), JSON.stringify({ install: false }));
     setEnv("CODE_GRAPH_STATE_DIR", path.join(scratch, "empty-state"));
     setEnv("PATH", path.dirname(Bun.which("git")!));
     expect(await runCli(["index", "--strategy", "type-based"], { out: () => {}, err: () => {}, cwd: repo })).toBe(0);
@@ -528,6 +531,9 @@ describe("code_graph_stats and a note that holds \"; \"", () => {
   test("an older graph's prose note shows its actionable part once, and the rest once as informational", async () => {
     const repo = path.join(scratch, "shop");
     gitRepo(repo, SHOP);
+    // Installs off, so the type-based index downloads no tool.
+    mkdirSync(path.join(scratch, "empty-state"), { recursive: true });
+    writeFileSync(path.join(scratch, "empty-state", "tools.json"), JSON.stringify({ install: false }));
     setEnv("CODE_GRAPH_STATE_DIR", path.join(scratch, "empty-state"));
     setEnv("PATH", path.dirname(Bun.which("git")!));
     expect(await runCli(["index", "--strategy", "type-based"], { out: () => {}, err: () => {}, cwd: repo })).toBe(0);

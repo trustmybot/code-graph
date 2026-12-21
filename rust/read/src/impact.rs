@@ -645,18 +645,17 @@ struct ImpactOf {
     may: Option<MayImpact>,
 }
 
-/// `impactOf`: the must callers of `row` and the tests covering it or any of them; with `may`, the
-/// may callers and their tests apart.
+/// `impactOf`: the must callers of `seeds` (a symbol, or a file's symbols as `seeds_of` gives them)
+/// and the tests covering it or any of them; with `may`, the may callers and their tests apart.
 fn impact_of(
     db: &Connection,
     layer: &str,
-    row: &SymbolRow,
+    seeds: &[i64],
     max_depth: Option<f64>,
     may: bool,
 ) -> rusqlite::Result<ImpactOf> {
     let mut judge = TestJudge::new(db)?;
-    let seeds = seeds_of(db, layer, row)?;
-    let mut must = walk_callers(db, layer, &seeds, max_depth, false, &mut judge)?;
+    let mut must = walk_callers(db, layer, seeds, max_depth, false, &mut judge)?;
     let must_ids: Vec<i64> = seeds
         .iter()
         .copied()
@@ -686,7 +685,7 @@ fn impact_of(
             may: None,
         });
     }
-    let mut mixed = walk_callers(db, layer, &seeds, max_depth, true, &mut judge)?;
+    let mut mixed = walk_callers(db, layer, seeds, max_depth, true, &mut judge)?;
     let mut may_only: Vec<Reached> = mixed
         .reached
         .values
@@ -777,7 +776,7 @@ pub fn impact(
     let found = impact_of(
         db,
         layer,
-        &row,
+        &seeds_of(db, layer, &row)?,
         options.max_depth,
         options.may.unwrap_or(false),
     )?;
@@ -851,7 +850,7 @@ pub fn tests_for(
             }
         };
         let node = Node::of_row(&row).shown();
-        let found = impact_of(db, layer, &row, None, false)?;
+        let found = impact_of(db, layer, &seeds_of(db, layer, &row)?, None, false)?;
         for test in sorted_tests(&found.must.tests) {
             if tests
                 .get(&test.test)
@@ -881,6 +880,20 @@ pub fn tests_for(
         tests,
         misses,
     })
+}
+
+/// The tests `tests_for` gives for the symbol `id` on `layer`, at any depth: a test file by its path,
+/// a test placed in a production file as `path#Name`. `id` is a symbol, never a file's own node.
+pub(crate) fn test_names_of(
+    db: &Connection,
+    layer: &str,
+    id: i64,
+) -> rusqlite::Result<Vec<String>> {
+    let found = impact_of(db, layer, &[id], None, false)?;
+    Ok(sorted_tests(&found.must.tests)
+        .into_iter()
+        .map(|test| test.test)
+        .collect())
 }
 
 /// A number as JavaScript writes it in a template string, for the whole and simple numbers a max

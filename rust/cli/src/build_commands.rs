@@ -2,7 +2,8 @@
 //! code-graph-build and code-graph-tools. The one part that is not Rust is
 //! the TypeScript compiler's JS process, which the type-based build of TypeScript and JavaScript
 //! runs: its script is `typescript_script`'s, and without one those languages stay name-based and
-//! the layer's note says so.
+//! the layer's note says so. A type-based `index` first installs the pinned tool of each language of
+//! the commit that the find order finds no copy of, as `tools install` does.
 use code_graph_build::database::{layer_row, open_graph_db};
 use code_graph_build::git_source::{has_no_commit, resolve_commit};
 use code_graph_build::languages::LANGUAGES;
@@ -10,7 +11,7 @@ use code_graph_build::layer::{BuildOptions, build_layer};
 use code_graph_build::tool_edges::{still_built_with, tool_in};
 use code_graph_cli::args::{self, Opt, Parsed, flag, text};
 use code_graph_cli::build_setup::{
-    TYPE_BASED, ignore_graph_folder, strategy_of, typescript_script,
+    TYPE_BASED, download, ignore_graph_folder, install_build_tools, strategy_of, typescript_script,
 };
 use code_graph_cli::commands::Fail;
 use code_graph_cli::repo::{self, BASE_LAYER, PROGRAM};
@@ -18,8 +19,8 @@ use code_graph_cli::usage;
 use code_graph_extract::settings::FORMATS;
 use code_graph_read::{EXTRACTOR_VERSION, Graph, js_json, text as lines};
 use code_graph_tools::{
-    CopyPlaces, Fetched, InstallResult, LanguageTool, ToolCopy, ToolOf, install_tool,
-    machine_places, missing_tools, tool_line, tool_rows,
+    CopyPlaces, InstallResult, LanguageTool, ToolCopy, ToolOf, install_tool, machine_places,
+    missing_tools, tool_line, tool_rows,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -39,6 +40,11 @@ impl Done {
             err: Vec::new(),
             code: 0,
         }
+    }
+
+    /// What succeeded, with what it says on the error stream: the tools a build installed or could not.
+    fn with_err(out: Vec<String>, err: Vec<String>) -> Self {
+        Done { out, err, code: 0 }
     }
 }
 
@@ -85,6 +91,14 @@ pub fn index(args: &[String], cwd: &Path) -> Result<Done, Fail> {
     ignore_graph_folder(&file).map_err(Fail::Failure)?;
     let env = environment();
     let places = machine_places(&env, PROGRAM);
+    // Before the layer is judged current, so a tool installed now makes a layer built without it stale.
+    let (installed, failed) = if strategy == TYPE_BASED {
+        install_build_tools(&repo, &commit, &places, &download)
+    } else {
+        Default::default()
+    };
+    let mut err: Vec<String> = installed;
+    err.extend(failed.iter().map(|line| format!("{PROGRAM}: {line}")));
     let held = layer_row(&db, BASE_LAYER).map_err(|e| Fail::Failure(e.to_string()))?;
     let current = held.is_some_and(|held| {
         held.commit_sha == commit
@@ -94,16 +108,19 @@ pub fn index(args: &[String], cwd: &Path) -> Result<Done, Fail> {
                 || still_built_with(&repo, held.built_with.as_deref(), &places))
     });
     if !values.flag("force") && current {
-        return Ok(Done::out(vec![if json {
-            stringify(
-                &json!({ "repo": repo, "ref": reference, "commit": commit, "current": true, "strategy": strategy }),
-            )
-        } else {
-            format!(
-                "The code graph of {repo} is current: built from {reference} at {} by this {PROGRAM}; nothing to build (--force builds it again).",
-                &commit[..commit.len().min(12)]
-            )
-        }]));
+        return Ok(Done::with_err(
+            vec![if json {
+                stringify(
+                    &json!({ "repo": repo, "ref": reference, "commit": commit, "current": true, "strategy": strategy }),
+                )
+            } else {
+                format!(
+                    "The code graph of {repo} is current: built from {reference} at {} by this {PROGRAM}; nothing to build (--force builds it again).",
+                    &commit[..commit.len().min(12)]
+                )
+            }],
+            err,
+        ));
     }
     let options = BuildOptions {
         force: true,
@@ -128,7 +145,7 @@ pub fn index(args: &[String], cwd: &Path) -> Result<Done, Fail> {
             answer.extend(stats);
         }
         answer.insert("languages".into(), languages);
-        return Ok(Done::out(vec![stringify(&Value::Object(answer))]));
+        return Ok(Done::with_err(vec![stringify(&Value::Object(answer))], err));
     }
     let mut out = vec![lines::indexed_line(reference, &stats)];
     // Every part of the layer's note, of either kind, as written.
@@ -139,7 +156,7 @@ pub fn index(args: &[String], cwd: &Path) -> Result<Done, Fail> {
     if !line.is_empty() {
         out.push(line);
     }
-    Ok(Done::out(out))
+    Ok(Done::with_err(out, err))
 }
 
 /// `languageCountsLine`: each language with its files, the files of no language as "no language".
@@ -248,29 +265,6 @@ fn indexed_languages(cwd: &Path, repo_option: Option<&str>) -> Result<Vec<String
     code_graph_tools::base_languages(&db).map_err(failure)
 }
 
-/// Downloads an address, as `fetch` does for an install.
-fn fetch(url: &str) -> Fetched {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .build()
-        .into();
-    match agent.get(url).call() {
-        Ok(mut response) => {
-            let status = response.status().as_u16();
-            match response
-                .body_mut()
-                .with_config()
-                .limit(u64::MAX)
-                .read_to_vec()
-            {
-                Ok(body) => Fetched::Response { status, body },
-                Err(error) => Fetched::Failed(error.to_string()),
-            }
-        }
-        Err(error) => Fetched::Failed(error.to_string()),
-    }
-}
-
 /// `installTools`: installs each tool the languages miss; a tool the find order finds a copy of is
 /// not installed again, and a language's own command never is.
 fn install_tools(
@@ -338,7 +332,7 @@ fn install_tools(
             else {
                 continue;
             };
-            match install_tool(tool.copy(), places, None, None, &fetch) {
+            match install_tool(tool.copy(), places, None, None, &download) {
                 InstallResult::Installed(path) => installed.push(json!({
                     "tool": offer.tool,
                     "languages": offer.languages,

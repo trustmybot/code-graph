@@ -70,6 +70,6 @@
   "the user's copy at a version code-graph supports is used as it is / 1": {"whose":"user","path":"<scratch>/user-bin/widget","version":"widget 3.1"},
   "with neither, the tool is missing, and why names where it was looked for and how to install it / 1": {"missing":"widget is missing: no `widget` on PATH or in code-graph's tools folder; code-graph has no release of it for <machine kind>"},
   "with neither, the tool is missing, and why names where it was looked for and how to install it / 2": {"missing":"widget is missing: no `widget` on PATH or in code-graph's tools folder; `code-graph tools install` installs it"},
-  "with neither, the tool is missing, and why names where it was looked for and how to install it / 3": {"missing":"widget is missing: no `widget` on PATH or in code-graph's tools folder; installs are off in <scratch>/state/tools.json"},
+  "with neither, the tool is missing, and why names where it was looked for and how to install it / 3": {"missing":"widget is missing: no `widget` on PATH or in code-graph's tools folder; installs are off in <scratch>/state/tools.json; `code-graph tools install` installs it once they are on"},
   "with no copy of the user's, code-graph's own is used / 1": {"whose":"code-graph","path":"<scratch>/state/tools/widget/bin/widget","version":"widget 2.5"}
 }
