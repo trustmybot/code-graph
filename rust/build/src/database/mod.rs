@@ -144,8 +144,15 @@ pub fn ensure_tests_area(db: &Connection, program: &str) -> rusqlite::Result<()>
     Ok(())
 }
 
-/// Removes every row of one layer: `dropLayer`.
+/// Removes every row of one layer, and then the parses no remaining layer holds: `dropLayer`.
 pub fn drop_layer(db: &Connection, layer: &str) -> rusqlite::Result<()> {
+    clear_layer(db, layer)?;
+    drop_unheld_parses(db)
+}
+
+/// Removes every row of one layer but leaves the `parsed` cache as it is: for a build that is about
+/// to write the layer again, whose own new parses no file holds yet.
+pub fn clear_layer(db: &Connection, layer: &str) -> rusqlite::Result<()> {
     for table in [
         "edges",
         "may_edges",
@@ -162,6 +169,16 @@ pub fn drop_layer(db: &Connection, layer: &str) -> rusqlite::Result<()> {
     ] {
         db.execute(&format!("DELETE FROM {table} WHERE layer = ?1"), [layer])?;
     }
+    Ok(())
+}
+
+/// Removes the `parsed` rows whose blob no file of any layer holds, so the parses of dropped
+/// layers do not pile up; a parse another layer still reads stays.
+pub fn drop_unheld_parses(db: &Connection) -> rusqlite::Result<()> {
+    db.execute(
+        "DELETE FROM parsed WHERE blob NOT IN (SELECT blob FROM files)",
+        [],
+    )?;
     Ok(())
 }
 
@@ -497,6 +514,71 @@ mod tests {
             );
         }
         assert_eq!(layer_seen(&watch.reader, "diff:a"), (false, 0));
+    }
+
+    /// Puts a file of blob `blob` into `layer`, and that blob's parse into the `parsed` cache.
+    fn file_with_parse(db: &Connection, layer: &str, path: &str, blob: &str) {
+        db.execute(
+            "INSERT INTO files (layer, path, dir, lang, blob, size, lane) VALUES (?1, ?2, '', 'python', ?3, 1, 'code')",
+            rusqlite::params![layer, path, blob],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO parsed (blob, lang, extractor, extraction, error) VALUES (?1, 'python', 1, '{}', NULL)",
+            [blob],
+        )
+        .unwrap();
+    }
+
+    fn parsed_blobs(db: &Connection) -> Vec<String> {
+        db.prepare("SELECT blob FROM parsed ORDER BY blob")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn dropping_a_layer_drops_the_parses_no_remaining_layer_holds() {
+        let db = graph_with_layers("drop-parsed", &[(BASE_LAYER, 0), ("diff:a", 0)]);
+        file_with_parse(&db, BASE_LAYER, "shared.py", "shared");
+        file_with_parse(&db, "diff:a", "shared.py", "shared");
+        file_with_parse(&db, "diff:a", "own.py", "own");
+        drop_layer(&db, "diff:a").unwrap();
+        assert_eq!(parsed_blobs(&db), ["shared"]);
+        // The base layer's file still reads its parse.
+        let held: i64 = db
+            .query_row(
+                "SELECT count(*) FROM files JOIN parsed USING (blob) WHERE files.layer = ?1",
+                [BASE_LAYER],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(held, 1);
+    }
+
+    #[test]
+    fn dropping_diff_layers_drops_their_parses_and_keeps_the_ones_another_layer_holds() {
+        let mut db = graph_with_layers(
+            "drop-diff-parsed",
+            &[
+                (BASE_LAYER, 9000),
+                ("diff:old", 9000),
+                ("diff:a", 70),
+                ("diff:b", 70),
+                ("diff:c", 70),
+                ("diff:d", 70),
+            ],
+        );
+        file_with_parse(&db, BASE_LAYER, "base.py", "base");
+        file_with_parse(&db, "diff:old", "base.py", "base");
+        file_with_parse(&db, "diff:old", "gone.py", "gone");
+        file_with_parse(&db, "diff:old", "kept.py", "kept");
+        file_with_parse(&db, "diff:a", "kept.py", "kept");
+        drop_diff_layers(&mut db, &[]).unwrap();
+        assert!(!layers_left(&db).contains(&"diff:old".to_string()));
+        assert_eq!(parsed_blobs(&db), ["base", "kept"]);
     }
 
     #[test]
