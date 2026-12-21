@@ -1,6 +1,6 @@
 // The TypeScript compiler and pyright are not in the code-graph program (CODE_GRAPH.md, "Where a
 // language's tool comes from"; trustmybot/tmb#395): a developer who writes neither language carries
-// neither tool. Each is installed on ask into code-graph's tools folder and loaded from there. The package
+// neither tool. Each is installed, by a build that misses it or by `code-graph tools install`, into code-graph's tools folder and loaded from there. The package
 // is bundled from its entry, src/index.ts; no file of it, code or a file it
 // carries, holds the compiler's code, pyright's, or the language files each reads.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
