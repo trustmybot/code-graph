@@ -36,6 +36,14 @@ pub const DIFF_USAGE: &str = r#"Usage: code-graph diff [<commit> [<commit>] | <c
   diff layer of the graph, or reads the base layer when it holds that commit. Of the diff layers,
   it keeps this run's, the 4 built most recently and any built within the last hour, and drops the
   rest. Lists that are cut give their full count.
+  Writes: in <repo>/.code-graph/, diff layers in graph.db and the parse rows they add, which the
+  cleanup does not drop, so graph.db grows with each new snapshot; the folder, graph.db and its WAL
+  files when missing; .gitignore when missing. For an index or working-folder side, a temp copy of
+  the index, removed after the run, and the blob, tree and commit objects in .git/objects that no
+  ref names, which git gc prunes; with type-based resolution, language tools' scratch folders,
+  removed after, and on a Go repo the Go helper, rebuilt in code-graph's tools folder when its key
+  (Go version, source, build flags, machine type) changes, other builds removed, and go build's
+  outputs in the user's GOCACHE. Never the index, branches, tags, HEAD, stash or working files.
   --strategy <name>  how calls are resolved: type-based (the default) or name-based
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output
