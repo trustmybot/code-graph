@@ -53,6 +53,10 @@ const FILES: Record<string, string> = {
   "src/case/apple.ts": lines('import { fruit } from "./fruit";', "export function apple(): number { return fruit(); }"),
   "src/case/Banana.ts": lines('import { fruit } from "./fruit";', "export function banana(): number { return fruit(); }"),
   "src/case/cherry.ts": lines('import { fruit } from "./fruit";', "export function cherry(): number { return fruit(); }"),
+  // Files of one name in different folders, for an anchor naming a path none of them is at.
+  "src/dashboard/record/queries.ts": "export function loadRecords(): number { return 1; }\n",
+  "src/queries.ts": "export function srcQueries(): number { return 2; }\n",
+  "lib/queries.ts": "export function libQueries(): number { return 3; }\n",
 };
 
 let project: string;
@@ -137,9 +141,28 @@ describe("scope from the Rust addon", () => {
     expect(viaOf(result, "src/core/checkout.ts")).toEqual(expect.arrayContaining(["caller:price", "search"]));
   });
 
-  test(`a table read by a seed brings in the first ${TABLE_DEFINERS_MAX} of its ${MIGRATIONS} defining files`, () => {
+  test("a table the seeds only read brings in none of its defining files (#57)", () => {
     const result = scopeParity({ anchors: ["readEvents"] });
+    expect(withVia(result, "defines:events")).toEqual([]);
+  });
+
+  test(`a table read by a seed and named by the objective brings in the first ${TABLE_DEFINERS_MAX} of its ${MIGRATIONS} defining files`, () => {
+    const result = scopeParity({ objective: "events", anchors: ["readEvents"] });
     expect(withVia(result, "defines:events")).toHaveLength(TABLE_DEFINERS_MAX);
+  });
+
+  test("an old path whose file moved gets the files of its name, nearest its folder first; a typo gets the nearest names (#56)", () => {
+    const result = scopeParity({ anchors: ["src/dashboard/queries.ts", "loadRecrds"] });
+    expect(result.unresolvedAnchors).toEqual(["src/dashboard/queries.ts", "loadRecrds"]);
+    expect(result.anchorSuggestions?.map((s) => [s.anchor, s.nearest.map((n) => `${n.kind} ${n.qualifiedName} ${n.path}`)])).toEqual([
+      ["src/dashboard/queries.ts", ["file src/dashboard/record/queries.ts src/dashboard/record/queries.ts", "file src/queries.ts src/queries.ts", "file lib/queries.ts lib/queries.ts"]],
+      ["loadRecrds", ["function loadRecords src/dashboard/record/queries.ts"]],
+    ]);
+    expect(all(result)).toEqual([]);
+  });
+
+  test("a scope whose anchors all resolve has no suggestions", () => {
+    expect("anchorSuggestions" in scopeParity({ anchors: ["fruit"] })).toBe(false);
   });
 
   test("an area keeps an anchor outside it, and its defining files out", () => {
