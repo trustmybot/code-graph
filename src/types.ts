@@ -353,6 +353,14 @@ export type BuildOptions = {
    * tests area name. machinePlaces() when not given, as the code-graph command builds.
    */
   places?: CopyPlaces;
+  /**
+   * A host's build, as `code-graph index` is: a type-based build first installs the pinned tool of
+   * each language of the commit that the find order finds no copy of, unless the machine's tools.json
+   * turns installs off; a failed install falls back to name-based resolution, and the layer's note
+   * says why and names `code-graph tools install`. Leave it out for a read's rebuild, which installs
+   * nothing.
+   */
+  installTools?: boolean;
 };
 /**
  * Indexes the repo at `commit` into `layer`, replacing it in one step, unless the layer is
