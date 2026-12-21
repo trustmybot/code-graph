@@ -18,8 +18,8 @@ const SEARCH_WIDENED_MAX: usize = 3;
 /// The most files one table brings into a scope: `TABLE_DEFINERS_MAX`.
 const TABLE_DEFINERS_MAX: usize = 5;
 /// The most files all tables together bring into a scope as definers: eight, so a seed writing many
-/// tables does not flood the draft, and a file brought in only by tables weighs less than a search
-/// hit (trustmybot/code-graph#57).
+/// tables does not flood the draft (trustmybot/code-graph#57). It bounds files, not a file's reasons:
+/// `DEFINES_WEIGHT_MAX` keeps those files after the search hits.
 const DEFINERS_TOTAL_MAX: usize = 8;
 /// The hint of a table's creating write: `CREATING_WRITE` in src/languages/contract.ts.
 const CREATING_WRITE: &str = "creates";
@@ -27,6 +27,13 @@ const CREATING_WRITE: &str = "creates";
 const DEFINES_REASON: &str = "defines";
 const ANCHOR: &str = "anchor";
 const SEARCH: &str = "search";
+/// What being an anchor, or a search hit, adds to a file's weight, besides 1 for each reason.
+const ANCHOR_WEIGHT: usize = 100;
+const SEARCH_WEIGHT: usize = 10;
+/// The most a file's `defines:` reasons add to its weight together. A search hit weighs at least
+/// `SEARCH_WEIGHT` + 1, so a file brought in only by tables ranks after every anchor and search hit,
+/// however many tables it defines (trustmybot/code-graph#57).
+const DEFINES_WEIGHT_MAX: usize = SEARCH_WEIGHT;
 
 /// A file in scope.
 #[derive(serde::Serialize)]
@@ -138,19 +145,31 @@ fn anchor_suggestions(db: &Connection, layer: &str, text: &str) -> rusqlite::Res
     near::nearest_names(db, layer, text, None)
 }
 
-/// The words of `objective`, lower case: runs of letters, digits and `_`.
-fn objective_words(objective: &str) -> HashSet<String> {
-    objective
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .filter(|word| !word.is_empty())
-        .map(str::to_lowercase)
-        .collect()
+/// Whether `c` is a character of a word: a letter, a digit or `_`.
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
-/// Whether the objective's `words` name `table`: its last name part is one of them, case ignored.
-fn objective_names_table(words: &HashSet<String>, table: &str) -> bool {
-    let name = table.rsplit('.').next().unwrap_or(table);
-    words.contains(&name.to_lowercase())
+/// Whether `objective` names `table`: the table's last name part stands in it as a whole word, case
+/// ignored, with no word character on either side. The part itself may hold any character, as the
+/// quoted name `"order-items"` does, so the objective is searched and not split into words.
+fn objective_names_table(objective: &str, table: &str) -> bool {
+    let objective = objective.to_lowercase();
+    let name = table.rsplit('.').next().unwrap_or(table).to_lowercase();
+    if name.is_empty() {
+        return false;
+    }
+    let mut before: Option<char> = None;
+    for (at, c) in objective.char_indices() {
+        if !before.is_some_and(is_word_char)
+            && let Some(rest) = objective[at..].strip_prefix(name.as_str())
+            && !rest.starts_with(is_word_char)
+        {
+            return true;
+        }
+        before = Some(c);
+    }
+    false
 }
 
 /// `tableDefinersOf`: for the tables the seeds write, and those they read that the objective names,
@@ -182,7 +201,6 @@ fn table_definers_of(
           GROUP BY t.id",
         is_table_node("t")
     );
-    let words = objective_words(objective);
     let tables: Vec<i64> = db
         .prepare_cached(&tables_sql)?
         .query_map(
@@ -201,7 +219,7 @@ fn table_definers_of(
         )?
         .filter_map(|row| match row {
             Ok((id, table, written)) => {
-                (written || objective_names_table(&words, &table)).then_some(Ok(id))
+                (written || objective_names_table(objective, &table)).then_some(Ok(id))
             }
             Err(error) => Some(Err(error)),
         })
@@ -416,9 +434,18 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
             areas: areas_by_path.remove(path.as_str()).unwrap_or_default(),
         });
     }
+    let defines_prefix = format!("{DEFINES_REASON}:");
     let weight = |file: &ScopeFile| {
         let has = |reason: &str| file.via.iter().any(|v| v == reason);
-        (if has(ANCHOR) { 100 } else { 0 }) + (if has(SEARCH) { 10 } else { 0 }) + file.via.len()
+        let defines = file
+            .via
+            .iter()
+            .filter(|v| v.starts_with(&defines_prefix))
+            .count();
+        (if has(ANCHOR) { ANCHOR_WEIGHT } else { 0 })
+            + (if has(SEARCH) { SEARCH_WEIGHT } else { 0 })
+            + (file.via.len() - defines)
+            + defines.min(DEFINES_WEIGHT_MAX)
     };
     entries.sort_by(|a, b| {
         weight(b)
@@ -445,17 +472,41 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{Reasons, objective_names_table, objective_words};
+    use super::{Reasons, objective_names_table};
 
     #[test]
     fn an_objective_names_a_table_by_its_last_name_part_as_a_whole_word() {
-        let words = objective_words("Count the ORDERS, and audit_log rows; countOrders");
-        assert!(objective_names_table(&words, "orders"));
-        assert!(objective_names_table(&words, "main.orders"));
-        assert!(objective_names_table(&words, "audit_log"));
-        assert!(!objective_names_table(&words, "order"));
-        assert!(!objective_names_table(&words, "audit"));
-        assert!(!objective_names_table(&objective_words(""), "orders"));
+        let objective = "Count the ORDERS, and audit_log rows; countOrders";
+        assert!(objective_names_table(objective, "orders"));
+        assert!(objective_names_table(objective, "main.orders"));
+        assert!(objective_names_table(objective, "audit_log"));
+        assert!(!objective_names_table(objective, "order"));
+        assert!(!objective_names_table(objective, "audit"));
+        assert!(!objective_names_table("", "orders"));
+        assert!(!objective_names_table("orders", ""));
+    }
+
+    #[test]
+    fn an_objective_names_a_table_whose_name_holds_other_characters() {
+        for objective in [
+            "order-items",
+            "fix `Order-Items`.",
+            "reorder-items, then order-items",
+        ] {
+            assert!(objective_names_table(objective, "order-items"));
+        }
+        for objective in [
+            "reorder-items",
+            "order-items2",
+            "order-items_old",
+            "order items",
+        ] {
+            assert!(!objective_names_table(objective, "order-items"));
+        }
+        // A match that is part of a longer word may overlap the whole word after it.
+        assert!(objective_names_table("xa-a-a", "a-a"));
+        assert!(objective_names_table("the größe-maß table", "Größe-Maß"));
+        assert!(!objective_names_table("übergröße", "größe"));
     }
 
     #[test]

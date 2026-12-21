@@ -1221,7 +1221,8 @@ export type NearName = {
 export declare function nearestNames(db: Database, layer: string, query: string, filter?: AreaFilters | null): NearName[];
 /**
  * The files in scope for a task: seeded by the objective's search and by named anchors, widened by
- * their callers, importers and tests, and by the files that define the tables they read or write.
+ * their callers, importers and tests, and by the files that define the tables they write, or read when
+ * the objective names the table.
  */
 export declare function scope(db: Database, layer: string, input: {
   objective: string;

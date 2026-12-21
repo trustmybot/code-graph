@@ -24,6 +24,8 @@ const MIGRATIONS = TABLE_DEFINERS_MAX + 3;
 const DEFINERS_TOTAL_MAX = 8;
 /** More tables, each with its own defining file, than one scope brings definers in for. */
 const BULK_TABLES = DEFINERS_TOTAL_MAX + 2;
+/** Enough tables in one schema file that a reason counted for each would outweigh a search hit, which weighs 11. */
+const LEDGER_TABLES = 12;
 
 const FILES: Record<string, string> = {
   ".gitignore": ".code-graph/\n",
@@ -102,6 +104,26 @@ const FILES: Record<string, string> = {
     "declare const db: { run(s: string): unknown };",
     "export function fillBulk() {",
     ...Array.from({ length: BULK_TABLES }, (_, i) => `  db.run("INSERT INTO bulk${String(i).padStart(2, "0")} (id) VALUES (1)");`),
+    "}",
+    "",
+  ].join("\n"),
+  // Many tables, all created in one file whose path sorts first, all written by one function.
+  "db/ledger.sql": Array.from({ length: LEDGER_TABLES }, (_, i) => `CREATE TABLE ledger${String(i).padStart(2, "0")} (id INTEGER);\n`).join(""),
+  "src/seed.ts": [
+    "declare const db: { run(s: string): unknown };",
+    "export function fillAll() {",
+    ...Array.from({ length: LEDGER_TABLES }, (_, i) => `  db.run("INSERT INTO ledger${String(i).padStart(2, "0")} (id) VALUES (1)");`),
+    "}",
+    "",
+  ].join("\n"),
+  // Touches no table: only a search finds it.
+  "src/invoice.ts": 'export function renderInvoice() {\n  return "invoice";\n}\n',
+  // A table whose name holds a character no word does, and its reader.
+  "db/items.sql": 'CREATE TABLE "order-items" (id INTEGER PRIMARY KEY);\n',
+  "src/items.ts": [
+    "declare const db: { query(s: string): unknown };",
+    "export function listItems() {",
+    "  return db.query('SELECT id FROM \"order-items\"');",
     "}",
     "",
   ].join("\n"),
@@ -190,6 +212,14 @@ describe("a symbol that writes a table, or reads one the objective names, brings
     expect(viaOf(result, "db/schema.sql")).toEqual(["defines:orders"]);
   });
 
+  test("a reader whose table the objective names, when the name holds a character no word does", async () => {
+    const result = await scoped({ objective: "Fix the Order-Items list", anchors: ["listItems"] });
+    expect(viaOf(result, "db/items.sql")).toContain("defines:order-items");
+    // The search may widen other symbols, whose tables come in on their own.
+    for (const objective of ["Fix the reorder-items list", "Fix the order-items_old list"])
+      expect(definers(await scoped({ objective, anchors: ["listItems"] }))).not.toContain("db/items.sql defines:order-items");
+  });
+
   test("a file anchor: the tables the code in that file writes", async () => {
     const result = await scoped({ anchors: ["src/save.ts"] });
     expect(viaOf(result, "src/save.ts")).toEqual(["anchor"]);
@@ -273,5 +303,12 @@ describe("the files tables bring in are bounded", () => {
     const firstDefiningOnly = result.files.findIndex((f, i) => !named[i] && f.via.some((v) => v.startsWith("defines:")));
     expect(lastNamed).toBeGreaterThanOrEqual(0);
     expect(firstDefiningOnly).toBeGreaterThan(lastNamed);
+  });
+
+  test(`a file that defines ${LEDGER_TABLES} written tables ranks after every anchor and search hit`, async () => {
+    const result = await scoped({ objective: "renderInvoice", anchors: ["fillAll"] });
+    expect(viaOf(result, "db/ledger.sql")).toHaveLength(LEDGER_TABLES);
+    expect(viaOf(result, "src/invoice.ts")).toEqual(["search"]);
+    expect(result.draft.files).toEqual(["src/seed.ts", "src/invoice.ts", "db/ledger.sql"]);
   });
 });
