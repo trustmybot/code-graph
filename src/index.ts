@@ -64,7 +64,7 @@ export type {
   UnresolvedReasonGroup,
 } from "./types.ts";
 export { isUnresolvedCallReason, unresolvedCalls } from "./native/package.ts";
-export { UNRESOLVED_CALL_REASONS, UNRESOLVED_GROUPINGS, UNRESOLVED_LIMIT_DEFAULT, UNRESOLVED_LIMIT_MAX } from "./native/constants.ts";
+export { UNRESOLVED_CALL_REASONS, UNRESOLVED_GROUPINGS, UNRESOLVED_LIMIT_DEFAULT, UNRESOLVED_LIMIT_MAX, UNRESOLVED_SITES_DEFAULT, UNRESOLVED_SITES_MAX } from "./native/constants.ts";
 export { UnknownReasonError } from "./native/errors.ts";
 export type { DuplicateBy, DuplicateGroup, DuplicateMember, DuplicatesOptions, DuplicatesResult } from "./types.ts";
 export { duplicates, normalizeSignature } from "./native/package.ts";

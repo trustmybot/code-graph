@@ -1,7 +1,6 @@
 //! The project's unresolved calls, listed and paged, grouped by the reason the language's tool gave
 //! or by the called name.
 use crate::areas::AreaFilter;
-use crate::card::CARD_LIST_MAX;
 use crate::impact::page;
 use crate::js_number::{js_clamp, js_max};
 use crate::js_order::{Either, to_js_in_order};
@@ -27,6 +26,10 @@ const BY_REASON: &str = "reason";
 /// Groups per page when no limit is given, and the most a page holds: `UNRESOLVED_LIMIT_DEFAULT` and `UNRESOLVED_LIMIT_MAX`.
 const UNRESOLVED_LIMIT_DEFAULT: f64 = 20.0;
 const UNRESOLVED_LIMIT_MAX: f64 = 100.0;
+/// Call sites per group when no number is given, and the most a group lists: `UNRESOLVED_SITES_DEFAULT`
+/// and `UNRESOLVED_SITES_MAX`.
+const UNRESOLVED_SITES_DEFAULT: f64 = 5.0;
+const UNRESOLVED_SITES_MAX: f64 = 100.0;
 /// The called names a reason's group lists: `TOP_NAMES_MAX`.
 const TOP_NAMES_MAX: usize = 10;
 
@@ -40,6 +43,8 @@ pub struct UnresolvedOptions {
     pub skip_areas: Option<Vec<String>>,
     pub limit: Option<f64>,
     pub offset: Option<f64>,
+    /// Call sites per group: from 1 to `UNRESOLVED_SITES_MAX`, default `UNRESOLVED_SITES_DEFAULT`.
+    pub sites: Option<f64>,
 }
 
 /// A call site: `UnresolvedCallSite`.
@@ -198,18 +203,31 @@ fn ranked<'a>(keys: impl Iterator<Item = &'a str>) -> Vec<(String, i64)> {
     counts.into_iter().map(|(k, n)| (k, count(n))).collect()
 }
 
-/// `sitesOf`: the first call sites and how many more.
-fn sites_of(rows: &[CallRow]) -> (Vec<CallSite>, i64) {
+/// `sitesOf`: the first `cap` call sites and how many more.
+fn sites_of(rows: &[CallRow], cap: usize) -> (Vec<CallSite>, i64) {
     let sites = rows
         .iter()
-        .take(CARD_LIST_MAX)
+        .take(cap)
         .map(|r| CallSite {
             caller: r.caller.clone(),
             path: r.path.clone(),
             line: r.line,
         })
         .collect();
-    (sites, count(rows.len().saturating_sub(CARD_LIST_MAX)))
+    (sites, count(rows.len().saturating_sub(cap)))
+}
+
+/// The call sites each group lists: the number asked, held from 1 to `UNRESOLVED_SITES_MAX`.
+fn sites_cap(asked: Option<f64>) -> usize {
+    let cap = js_clamp(
+        asked.unwrap_or(UNRESOLVED_SITES_DEFAULT).trunc(),
+        1.0,
+        UNRESOLVED_SITES_MAX,
+    );
+    // Held from 1 to 100, so the cast keeps the number.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let cap = cap as usize;
+    cap
 }
 
 /// `unresolvedCalls(db, layer, options)`: the layer's unresolved calls grouped by reason or called
@@ -246,6 +264,7 @@ pub fn unresolved_calls(
         UNRESOLVED_LIMIT_MAX,
     );
     let offset = js_max(options.offset.unwrap_or(0.0).trunc(), 0.0);
+    let sites_cap = sites_cap(options.sites);
 
     let mut clauses = vec!["e.layer = ?", "e.call_state = 'unresolved'"];
     let mut values: Vec<String> = vec![layer.to_string()];
@@ -329,7 +348,7 @@ pub fn unresolved_calls(
                 .iter()
                 .map(|(reason, calls)| {
                     let names = ranked(calls.iter().map(|c| c.name.as_str()));
-                    let (sites, more) = sites_of(calls);
+                    let (sites, more) = sites_of(calls, sites_cap);
                     ReasonGroup {
                         reason: reason.clone(),
                         calls: count(calls.len()),
@@ -350,7 +369,7 @@ pub fn unresolved_calls(
             shown
                 .iter()
                 .map(|(name, calls)| {
-                    let (sites, more) = sites_of(calls);
+                    let (sites, more) = sites_of(calls, sites_cap);
                     NameGroup {
                         name: name.clone(),
                         calls: count(calls.len()),
@@ -395,7 +414,15 @@ pub fn unresolved_calls_of(
 
 #[cfg(test)]
 mod tests {
-    use super::{grouped_by, ranked};
+    use super::{grouped_by, ranked, sites_cap};
+
+    #[test]
+    fn a_group_lists_five_sites_unless_asked_and_at_most_a_hundred() {
+        assert_eq!(sites_cap(None), 5);
+        assert_eq!(sites_cap(Some(60.0)), 60);
+        assert_eq!(sites_cap(Some(0.0)), 1);
+        assert_eq!(sites_cap(Some(1000.0)), 100);
+    }
 
     #[test]
     fn groups_keep_first_seen_order() {

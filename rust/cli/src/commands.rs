@@ -520,6 +520,7 @@ fn unresolved_command(args: &[String], cwd: &Path) -> Result<Out, Fail> {
             texts("skip-area"),
             text("limit"),
             text("offset"),
+            text("sites"),
         ],
     )?;
     if values.flag("help") {
@@ -553,6 +554,7 @@ fn unresolved_command(args: &[String], cwd: &Path) -> Result<Out, Fail> {
         skip_areas: values.texts("skip-area").map(<[String]>::to_vec),
         limit: whole_number("limit", values.text("limit"), 1.0, Some(100.0))?,
         offset: whole_number("offset", values.text("offset"), 0.0, None)?,
+        sites: whole_number("sites", values.text("sites"), 1.0, Some(100.0))?,
     };
     answer_read(
         &values,

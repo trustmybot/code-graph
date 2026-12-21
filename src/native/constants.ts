@@ -94,6 +94,9 @@ export const UNRESOLVED_GROUPINGS: readonly ["reason", "name"] = ["reason", "nam
 /** Groups per page when no limit is given, and the most a page holds. */
 export const UNRESOLVED_LIMIT_DEFAULT = 20;
 export const UNRESOLVED_LIMIT_MAX = 100;
+/** Call sites each unresolved group lists when no number is given, and the most it lists. */
+export const UNRESOLVED_SITES_DEFAULT = 5;
+export const UNRESOLVED_SITES_MAX = 100;
 export const DUPLICATE_BY: readonly ["name", "signature"] = ["name", "signature"];
 /** The symbol kinds the `kind` option takes: every kind but a file. */
 export const DUPLICATE_KINDS: readonly string[] = Object.values(NODE_LABELS).filter((kind) => kind !== NODE_LABELS.file);

@@ -37,7 +37,7 @@ impl Graph {
                     let note: Option<String> = row.get(3)?;
                     let stored: Option<String> = row.get(4)?;
                     let parts = notes::note_parts(note.as_deref());
-                    Ok(LayerInfo {
+                    let info = LayerInfo {
                         commit_sha: row.get(0)?,
                         built_at: row.get(1)?,
                         strategy: row.get(2)?,
@@ -46,10 +46,23 @@ impl Graph {
                             .statements
                             .unwrap_or(0.0),
                         extractor: row.get(5)?,
-                    })
+                    };
+                    Ok((info, note))
                 },
             )
             .optional()
+            .and_then(|read| {
+                read.map(|(mut info, note)| {
+                    info.strategy = crate::stats::resolved_strategy(
+                        db,
+                        layer,
+                        &info.strategy,
+                        note.as_deref(),
+                    )?;
+                    Ok(info)
+                })
+                .transpose()
+            })
             .map_err(|error| LookupError::read(self.file(), error))
         })
     }

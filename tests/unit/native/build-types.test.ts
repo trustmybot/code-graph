@@ -32,6 +32,7 @@ import type { BuildRun } from "./build-types-run.ts";
 import { contentsOf, fileJournalMode, schemaOf } from "./graph-db.ts";
 import { frozenAnswers } from "../../lib/frozen.ts";
 import { ensureNativeAddon, lines } from "./parity.ts";
+import { statsNative } from "../../../src/native/index.ts";
 import { pyrefly } from "./pyrefly-tool.ts";
 import { scrubbed } from "./saved-inputs.ts";
 import { openSqlite } from "../../lib/graph-file.ts";
@@ -703,6 +704,10 @@ describe("a repo mixing languages, then a second commit on it", () => {
     }
     // bash has no tool: its note is the informational one, in both.
     expect(first.strategyNote).toContain(`bash: no language tool${NAME_BASED_FALLBACK}`);
+    // Only bash, which has no tool, fell back, so stats still says type-based.
+    expect(statsNative(graphs.native, BASE_LAYER).strategy).toBe("type-based");
+    // Python's note names whose copy ran, where, and why it was chosen, once it has run.
+    expect(first.strategyNote).toMatch(/python: \S.* (Pyrefly|ty) \S+ at \S+ \(.+\), so type-based resolution/);
     const second = commitFiles(
       repo.dir,
       {
@@ -734,6 +739,9 @@ describe("no tool to ask", () => {
     const actionable = noteParts(graphs.native, "actionable_note");
     for (const language of ["typescript, tsx, javascript", "java", "go", "python", "c, cpp"]) expect(actionable.filter((part) => part.startsWith(`${language}: `) && part.includes(" cannot run (") && part.includes("missing"))).toHaveLength(1);
     expect(query<{ n: number }>(graphs.native, "SELECT count(*) AS n FROM edges WHERE strategy = 'type-based'")[0]!.n).toBe(0);
+    // Asked to be type-based, every language fell back: the build answers the strategy asked, and stats says name-based.
+    expect(stats.strategy).toBe("type-based");
+    expect(statsNative(graphs.native, BASE_LAYER).strategy).toBe("name-based");
     expect(Object.values(JSON.parse(stats.builtWith!) as Record<string, { whose: string }>).every((entry) => entry.whose === "missing")).toBe(true);
   });
 

@@ -39,8 +39,8 @@ const BEFORE: [string, string[]][] = [
 /** A constant as comparable data: a Set by its members. */
 const data = (value: unknown): unknown => (value instanceof Set ? [...value] : value);
 
-/** Each name src/index.ts has exported since the switch: the addon's environment variable and its error. */
-const SINCE = ["ADDON_ENV", "AddonMissingError"];
+/** Each name src/index.ts has exported since the switch: the addon's environment variable and its error, and how many call sites an unresolved group lists. */
+const SINCE = ["ADDON_ENV", "AddonMissingError", "UNRESOLVED_SITES_DEFAULT", "UNRESOLVED_SITES_MAX"];
 
 test("src/index.ts exports the names it did before the switch, those added since, and no other", () => {
   expect(Object.keys(root).sort()).toEqual([...BEFORE.flatMap(([, names]) => names), ...SINCE].sort());

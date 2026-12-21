@@ -151,7 +151,7 @@
     "title": "List unresolved calls",
     "group": "debugging-review",
     "listedWhen": null,
-    "description": "List the project's unresolved calls, those the graph could not prove go to the project or outside it, grouped by the reason the language's tool gave or by the called name, with counts and sample call sites. Use it when you need to tell a defect of the graph from an expected miss, such as a dynamic import or a runtime global, without a name to start from. Returns JSON: one page of groups, the most calls first, each with its count, its top names or its reasons, and its first call sites with how many more; and the total groups and calls. To debug or review, code_graph_path shows how one symbol reaches another.",
+    "description": "List the project's unresolved calls, those the graph could not prove go to the project or outside it, grouped by the reason the language's tool gave or by the called name, with counts and sample call sites. Use it when you need to tell a defect of the graph from an expected miss, such as a dynamic import or a runtime global, without a name to start from. Returns JSON: one page of groups, the most calls first, each with its count, its top names or its reasons, and its first 5 call sites (more with sites) with how many more; and the total groups and calls. To debug or review, code_graph_path shows how one symbol reaches another.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -206,6 +206,12 @@
           "description": "How many groups to skip, to page.",
           "minimum": 0,
           "maximum": 9007199254740991
+        },
+        "sites": {
+          "type": "integer",
+          "description": "How many call sites each group lists; default 5.",
+          "minimum": 1,
+          "maximum": 100
         }
       },
       "required": [],

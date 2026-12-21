@@ -261,7 +261,8 @@ describe("the reads", () => {
     expect(run.err).toBe("");
     expect(existsSync(path.join(stateDir, "tools"))).toBe(false);
     const json = JSON.parse((await cg(["stats", "--json"])).out);
-    expect(json.strategy).toBe("type-based");
+    // Asked to be type-based, the layer fell back for its every language, so stats says name-based.
+    expect(json.strategy).toBe("name-based");
     const [note] = json.notes.actionable as string[];
     expect(note).toContain(`installs are off in ${path.join(stateDir, "tools.json")}`);
     expect(note).toContain("`code-graph tools install`");
@@ -275,7 +276,7 @@ describe("the reads", () => {
     setEnv("PATH", path.dirname(spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim()));
     await cg(["index", "--strategy", "type-based"]);
     const json = JSON.parse((await cg(["stats", "--json"])).out);
-    expect(json.strategy).toBe("type-based");
+    expect(json.strategy).toBe("name-based");
     expect(json.notes.actionable.join("; ")).toContain("`code-graph tools install");
     expect((await cg(["stats"])).out).toContain("Note (actionable): ");
   });

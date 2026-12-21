@@ -249,6 +249,8 @@ export type UnresolvedOptions = {
   skipAreas?: string[];
   limit?: number;
   offset?: number;
+  /** Call sites each group lists, from 1 to `UNRESOLVED_SITES_MAX`; default `UNRESOLVED_SITES_DEFAULT`. */
+  sites?: number;
 };
 export type UnresolvedCalls = {
   /** The groups and the calls in them, after the filters, on every page. */

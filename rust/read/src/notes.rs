@@ -1,6 +1,11 @@
 //! A layer's note columns read into parts: its notes and its informational notes.
 
 const NOTE_SEPARATOR: &str = "; ";
+/// How a note part of a language resolved by name ends: `NAME_BASED_FALLBACK` in
+/// rust/build/src/tool_edges.rs.
+pub const NAME_BASED_FALLBACK: &str = ", so name-based resolution";
+/// How the note part of the languages with no tool ends.
+pub const NO_LANGUAGE_TOOL: &str = ": no language tool, so name-based resolution";
 
 /// The parts of a note column (`strategy_note` or `actionable_note`): the JSON array of strings a
 /// build writes, or, for a note an older build wrote as prose, the whole note as one part.

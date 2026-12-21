@@ -162,7 +162,7 @@ pub const TESTS_FOR_USAGE: &str = r#"Usage: code-graph tests-for <name or file>.
   --json         print machine output
   --help         print this help"#;
 
-pub const UNRESOLVED_USAGE: &str = r#"Usage: code-graph unresolved [--by reason|name] [--reason <reason>] [--name <name>] [--area <area>] [--skip-area <area>]... [--limit <n>] [--offset <n>]
+pub const UNRESOLVED_USAGE: &str = r#"Usage: code-graph unresolved [--by reason|name] [--reason <reason>] [--name <name>] [--area <area>] [--skip-area <area>]... [--limit <n>] [--offset <n>] [--sites <n>]
   List the calls the graph could not resolve, grouped by reason or by called name, the most first,
   each with its first call sites.
   --by <how>         group by reason (default) or by name
@@ -172,6 +172,7 @@ pub const UNRESOLVED_USAGE: &str = r#"Usage: code-graph unresolved [--by reason|
   --skip-area <area> leave out calls whose caller's file is in this area; repeatable
   --limit <n>        groups per page, 1 to 100; default 20
   --offset <n>       groups to skip, to page; default 0
+  --sites <n>        call sites each group lists, 1 to 100; default 5
   --ref <ref>    the commit to compare the graph to; default HEAD
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output

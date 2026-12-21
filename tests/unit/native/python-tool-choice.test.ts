@@ -59,7 +59,8 @@ describe("with neither tool and a repo holding uv.lock", () => {
     const stats = JSON.parse(
       addon().buildLayer(path.join(scratch, "graph.db"), repo, commit, "base", JSON.stringify({ force: true, strategy: "type-based", places })),
     ) as { strategyNote: string };
-    expect(stats.strategyNote).toContain("python: ty: code-graph's copy; the repo uses uv (uv.lock)");
+    // No copy of ty is installed here, so the build falls back, and the note says why ty was chosen.
+    expect(stats.strategyNote).toContain("python: ty (no Pyrefly or ty found; the repo uses uv (uv.lock)) cannot run (");
   });
 
   test("run from a subfolder, the offer reads the repo's top", () => {
