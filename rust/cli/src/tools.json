@@ -544,7 +544,7 @@
       "idempotentHint": true,
       "openWorldHint": false
     },
-    "description": "List the symbols a change added, removed and changed between two versions of the repo, named as git diff names them, with the callers, may callers and tests of each removed or changed symbol and the calls a changed one gained or lost. Use it when you review a change, to see at symbol level what git diff shows at file level. Returns JSON: each side's ref, commit and layer, the strategy, and the added, removed and changed lists with their totals. Not read-only: it writes only in the repo's .code-graph/ and git objects no ref names, never the index, branches or working files (docs/CODE_GRAPH.md, Consumers). Its first call on a commit can take minutes on a big repo.",
+    "description": "List the symbols a change added, removed and changed between two versions of the repo, named as git diff names them, with the callers, may callers and tests of each removed or changed symbol and the calls a changed one gained or lost. Use it when you review a change, to see at symbol level what git diff shows at file level. Returns JSON: each side's ref, commit and layer, the strategy, and the added, removed and changed lists with their totals. Not read-only: it writes only in the repo's .code-graph/ and git objects no ref names, never the index, branches or working files (docs/CODE_GRAPH.md, Consumers). Its first call on a commit can take minutes on a big repo. To debug or review, code_graph_path shows how one symbol reaches another.",
     "inputSchema": {
       "type": "object",
       "properties": {
