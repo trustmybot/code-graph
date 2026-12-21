@@ -460,8 +460,10 @@ mod tests {
     /// Held by each test that takes temp index names, so one test's names are never another's.
     static TEMP_INDEX_NAMES: Mutex<()> = Mutex::new(());
 
-    fn git(repo: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
+    /// Runs git with a fixed author and committer, so a commit or merge never depends on the
+    /// machine's git identity: CI runners have none, and git there refuses to commit or merge.
+    fn git_output(repo: &Path, args: &[&str]) -> std::process::Output {
+        Command::new("git")
             .args(args)
             .current_dir(repo)
             .env("GIT_AUTHOR_NAME", "t")
@@ -469,9 +471,26 @@ mod tests {
             .env("GIT_COMMITTER_NAME", "t")
             .env("GIT_COMMITTER_EMAIL", "t@example.com")
             .output()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let output = git_output(repo, args);
         assert!(output.status.success(), "git {args:?}: {output:?}");
         String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// Merges `branch` into the checked-out branch, which must stop on a conflict; a merge that
+    /// succeeds or fails for any other reason fails the test with git's output.
+    fn merge_with_conflict(repo: &Path, branch: &str) {
+        let merge = git_output(repo, &["merge", "--no-gpg-sign", branch]);
+        let stdout = String::from_utf8_lossy(&merge.stdout);
+        assert!(
+            !merge.status.success() && stdout.contains("CONFLICT"),
+            "git merge {branch} did not stop on a conflict: status {}, stdout {stdout}, stderr {}",
+            merge.status,
+            String::from_utf8_lossy(&merge.stderr)
+        );
     }
 
     /// A throwaway folder in the temp folder, removed when dropped.
@@ -561,12 +580,7 @@ mod tests {
         git(&repo, &["checkout", "-q", "main"]);
         std::fs::write(repo.join("a.py"), "def a():\n    return 3\n").unwrap();
         git(&repo, &["commit", "-q", "--no-gpg-sign", "-am", "main"]);
-        let merge = Command::new("git")
-            .args(["merge", "-q", "--no-gpg-sign", "side"])
-            .current_dir(&repo)
-            .output()
-            .unwrap();
-        assert!(!merge.status.success());
+        merge_with_conflict(&repo, "side");
         assert_eq!(unmerged_paths(repo.to_str().unwrap()).unwrap(), ["a.py"]);
     }
 
@@ -581,12 +595,7 @@ mod tests {
         git(&repo, &["checkout", "-q", "main"]);
         std::fs::write(repo.join("a.py"), "def a():\n    return 3\n").unwrap();
         git(&repo, &["commit", "-q", "--no-gpg-sign", "-am", "main"]);
-        let merge = Command::new("git")
-            .args(["merge", "-q", "--no-gpg-sign", "side"])
-            .current_dir(&repo)
-            .output()
-            .unwrap();
-        assert!(!merge.status.success());
+        merge_with_conflict(&repo, "side");
         let index_before = std::fs::read(repo.join(".git").join("index")).unwrap();
         let on_disk = std::fs::read_to_string(repo.join("a.py")).unwrap();
         assert!(on_disk.contains("<<<<<<<"));
