@@ -99,6 +99,7 @@ impl Task for BuildLayer {
     type JsValue = String;
 
     fn compute(&mut self) -> Result<String> {
+        let _environment = crate::tools::environment_read();
         self.run()
     }
 

@@ -397,29 +397,46 @@ describe("this repo", () => {
   });
 });
 
+/**
+ * Runs `work` while a timer set to fire every 50 ms records when it fires, and answers how long the
+ * work took and the longest gap between the timer's firings, the work's start and its end.
+ */
+async function timerGaps<T>(work: () => Promise<T>): Promise<{ answer: T; took: number; longestGap: number }> {
+  const ticks: number[] = [];
+  const timer = setInterval(() => ticks.push(performance.now()), 50);
+  const started = performance.now();
+  let answer: T;
+  try {
+    answer = await work();
+  } finally {
+    clearInterval(timer);
+  }
+  const ended = performance.now();
+  const marks = [started, ...ticks, ended];
+  const gaps = marks.slice(1).map((mark, i) => mark - marks[i]!);
+  return { answer, took: ended - started, longestGap: Math.max(...gaps) };
+}
+
 describe("the package's buildLayer, awaited", () => {
   test.skipIf(FROZEN_COMMIT_SKIP !== null)("builds off the JavaScript thread: a 50 ms timer keeps firing, and the answer is the build's by name", async () => {
     const graphs = newGraphs();
     const db = openGraphDb(graphs.home, null, { dataDir: "rs" });
-    const ticks: number[] = [];
-    const timer = setInterval(() => ticks.push(performance.now()), 50);
-    let stats: BuildStats;
-    const started = performance.now();
+    let awaited: Awaited<ReturnType<typeof timerGaps<BuildStats>>>;
     try {
-      stats = await buildLayer(db, frozenRepo(), FROZEN_COMMIT, BASE_LAYER, { force: true });
+      awaited = await timerGaps(() => buildLayer(db, frozenRepo(), FROZEN_COMMIT, BASE_LAYER, { force: true }));
     } finally {
-      clearInterval(timer);
       db.close();
     }
-    const ended = performance.now();
     // The build must take long enough for the timer's gaps to show a blocked event loop.
-    expect(ended - started).toBeGreaterThan(1_000);
-    const marks = [started, ...ticks, ended];
-    const gaps = marks.slice(1).map((mark, i) => mark - marks[i]!);
-    expect(Math.max(...gaps)).toBeLessThanOrEqual(250);
+    expect(awaited.took).toBeGreaterThan(1_000);
+    expect(awaited.longestGap).toBeLessThanOrEqual(250);
 
+    // The negative control: the same harness around the synchronous build sees the loop blocked.
     const byName = newGraphs();
-    expect(stats).toEqual(JSON.parse(addon().buildLayerByName(byName.native, frozenRepo(), FROZEN_COMMIT, BASE_LAYER, true)) as BuildStats);
+    const blocked = await timerGaps(async () => JSON.parse(addon().buildLayerByName(byName.native, frozenRepo(), FROZEN_COMMIT, BASE_LAYER, true)) as BuildStats);
+    expect(blocked.longestGap).toBeGreaterThan(250);
+
+    expect(awaited.answer).toEqual(blocked.answer);
   });
 
   test("an error the Rust build throws rejects with the error buildLayerByName throws", async () => {
