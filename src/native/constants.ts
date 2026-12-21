@@ -63,7 +63,7 @@ export const STATE_DIR_ENV: typeof import("../program.ts").STATE_DIR_ENV = "CODE
  */
 export const ADDON_ENV = "CODE_GRAPH_ADDON";
 /** The edge kinds that are calls: a symbol's callers, its call edges drawn, and the references that reach its tests. */
-export const CALL_EDGES: readonly string[] = ["calls", "instantiates", "runs", "sources"];
+export const CALL_EDGES: readonly string[] = ["calls", "instantiates", "runs", "sources", "references"];
 export const FIND_MAX = 50;
 export const IMPACT_LIMIT = 50;
 export const IMPACT_LIMIT_MAX = 500;

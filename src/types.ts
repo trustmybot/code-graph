@@ -299,8 +299,13 @@ export type BuildStats = {
   notParsed: number;
   /** What the graph does not read: code in languages code-graph has no module for, and files left out by rule (trustmybot/tmb#234). */
   notRead: NotRead;
-  /** The resolution strategy the layer was asked to be built by (trustmybot/tmb#311). */
-  strategy: ResolutionStrategy;
+  /**
+   * The resolution strategy the layer's calls were resolved by (trustmybot/tmb#311): the strategy it
+   * was asked to be built by, except that a layer asked to be type-based is "name-based" when none of
+   * its calls was resolved by a type tool, and "mixed" when some were and a language with a tool fell
+   * back to name-based resolution (strategyNote says which).
+   */
+  strategy: ResolutionStrategy | "mixed";
   /** Why a language was resolved by name although type-based resolution was asked for, and what a checker's answers rest on that the reader should know; null when neither. */
   strategyNote: string | null;
   /** The parts of the strategy note the user can act on (NoteKind "actionable"), in its order; null when none is. */
