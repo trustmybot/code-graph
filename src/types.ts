@@ -1127,6 +1127,14 @@ export type ScopeResult = {
   files: ScopeFile[];
   tests: ScopeFile[];
   unresolvedAnchors: string[];
+  /**
+   * For each unresolved anchor with any, the nearest files or symbols to retry with: for a file path,
+   * the files of its name nearest its folder, else the nearest names. Absent when no anchor has any.
+   */
+  anchorSuggestions?: {
+    anchor: string;
+    nearest: NearName[];
+  }[];
   concepts: {
     name: string;
     kind: string;

@@ -628,6 +628,19 @@ pub fn scope_lines(answer: &Value) -> Vec<String> {
     let anchors = list(answer, "unresolvedAnchors");
     if !anchors.is_empty() {
         lines.push(format!("Not found: {}", join(anchors, ", ")));
+        for suggestion in list(answer, "anchorSuggestions") {
+            lines.push(format!("  {}, nearest:", text(suggestion, "anchor")));
+            lines.extend(list(suggestion, "nearest").iter().map(|n| {
+                let name = text(n, "qualifiedName");
+                let path = text(n, "path");
+                let at = if path == name {
+                    String::new()
+                } else {
+                    format!("  {path}")
+                };
+                format!("    {} {name}{at}", pad_end(text(n, "kind"), 9))
+            }));
+        }
     }
     let concepts = list(answer, "concepts");
     if !concepts.is_empty() {
@@ -1120,8 +1133,35 @@ pub fn answer_of(json: &str) -> Result<Value, crate::LookupError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{call_counts_text, dead_lines, not_read_summary, pad_end};
+    use super::{call_counts_text, dead_lines, not_read_summary, pad_end, scope_lines};
     use serde_json::json;
+
+    #[test]
+    fn an_unresolved_anchor_lists_its_suggestions_under_it() {
+        let answer = json!({
+            "files": [], "tests": [], "concepts": [],
+            "unresolvedAnchors": ["src/dashboard/queries.ts", "loadRecrds", "zzz"],
+            "anchorSuggestions": [
+                {"anchor": "src/dashboard/queries.ts", "nearest": [
+                    {"qualifiedName": "src/dashboard/record/queries.ts", "kind": "file", "path": "src/dashboard/record/queries.ts"}
+                ]},
+                {"anchor": "loadRecrds", "nearest": [
+                    {"qualifiedName": "loadRecords", "kind": "function", "path": "src/dashboard/record/queries.ts"}
+                ]}
+            ]
+        });
+        assert_eq!(
+            scope_lines(&answer),
+            vec![
+                "No files in scope.",
+                "Not found: src/dashboard/queries.ts, loadRecrds, zzz",
+                "  src/dashboard/queries.ts, nearest:",
+                "    file      src/dashboard/record/queries.ts",
+                "  loadRecrds, nearest:",
+                "    function  loadRecords  src/dashboard/record/queries.ts",
+            ]
+        );
+    }
 
     #[test]
     fn counts_and_plurals_read_as_the_typescript_writes_them() {

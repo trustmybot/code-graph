@@ -250,6 +250,21 @@ describe("lookups", () => {
       view.db.close();
     }
   });
+
+  test("scope keeps an anchor it cannot find unresolved and suggests the nearest files or symbols (#56)", async () => {
+    const view = await openView(project, store);
+    try {
+      const result = scope(view.db, view.layer, { objective: "", anchors: ["src/discount.ts", "applyDiscont", "applyDiscount"] });
+      expect(result.unresolvedAnchors).toEqual(["src/discount.ts", "applyDiscont"]);
+      expect(result.anchorSuggestions?.map((s) => s.anchor)).toEqual(["src/discount.ts", "applyDiscont"]);
+      expect(result.anchorSuggestions?.[0]?.nearest[0]).toEqual({ qualifiedName: "src/pricing/discount.ts", kind: "file", path: "src/pricing/discount.ts" });
+      expect(result.anchorSuggestions?.[1]?.nearest[0]).toMatchObject({ qualifiedName: "applyDiscount", path: "src/pricing/discount.ts" });
+      // Suggestions are for retrying: the scope does not take them in.
+      expect(result.files.find((f) => f.path === "src/pricing/discount.ts")?.via).toEqual(["anchor"]);
+    } finally {
+      view.db.close();
+    }
+  });
 });
 
 describe("resolution never guesses", () => {

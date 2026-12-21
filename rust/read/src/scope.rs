@@ -7,8 +7,9 @@ use crate::find::{
 };
 use crate::impact;
 use crate::js_text::{js_trim, locale_compare, utf16_compare};
+use crate::near::{self, NearName};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The most symbols one anchor names that the scope widens: `SYMBOL_MATCHES_MAX`.
 const SYMBOL_MATCHES_MAX: usize = 10;
@@ -16,6 +17,10 @@ const SYMBOL_MATCHES_MAX: usize = 10;
 const SEARCH_WIDENED_MAX: usize = 3;
 /// The most files one table brings into a scope: `TABLE_DEFINERS_MAX`.
 const TABLE_DEFINERS_MAX: usize = 5;
+/// The most files all tables together bring into a scope as definers: eight, so a seed writing many
+/// tables does not flood the draft, and a file brought in only by tables weighs less than a search
+/// hit (trustmybot/code-graph#57).
+const DEFINERS_TOTAL_MAX: usize = 8;
 /// The hint of a table's creating write: `CREATING_WRITE` in src/languages/contract.ts.
 const CREATING_WRITE: &str = "creates";
 /// The reason a scope gives a file that holds a table's creating write: `DEFINES_REASON`.
@@ -52,6 +57,14 @@ pub struct ScopeDraft {
     pub tests: Vec<String>,
 }
 
+/// An anchor the scope could not resolve, with the files or symbols nearest it, to retry with.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnchorSuggestion {
+    pub anchor: String,
+    pub nearest: Vec<NearName>,
+}
+
 /// `ScopeResult`.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,6 +72,9 @@ pub struct ScopeResult {
     pub files: Vec<ScopeFile>,
     pub tests: Vec<ScopeFile>,
     pub unresolved_anchors: Vec<String>,
+    /// For each unresolved anchor with any, the nearest files or symbols; left out when none has any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub anchor_suggestions: Vec<AnchorSuggestion>,
     pub concepts: Vec<ScopeConcept>,
     pub draft: ScopeDraft,
 }
@@ -110,12 +126,41 @@ impl Reasons {
     }
 }
 
-/// `tableDefinersOf`: for the tables the seeds read or write, the files that hold each table's
-/// creating write, by table then path.
+/// The files or symbols nearest an anchor that resolved to nothing: for a file path (no `#`), the
+/// files of its name nearest its folder; else, or when no file has its name, the nearest names.
+fn anchor_suggestions(db: &Connection, layer: &str, text: &str) -> rusqlite::Result<Vec<NearName>> {
+    if !text.contains('#') && near::is_file_path(db, layer, text)? {
+        let files = near::nearest_files(db, layer, text)?;
+        if !files.is_empty() {
+            return Ok(files);
+        }
+    }
+    near::nearest_names(db, layer, text, None)
+}
+
+/// The words of `objective`, lower case: runs of letters, digits and `_`.
+fn objective_words(objective: &str) -> HashSet<String> {
+    objective
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Whether the objective's `words` name `table`: its last name part is one of them, case ignored.
+fn objective_names_table(words: &HashSet<String>, table: &str) -> bool {
+    let name = table.rsplit('.').next().unwrap_or(table);
+    words.contains(&name.to_lowercase())
+}
+
+/// `tableDefinersOf`: for the tables the seeds write, and those they read that the objective names,
+/// the files that hold each table's creating write, by table then path. A test file's creating write
+/// counts only for a table no product file creates, so a fixture's CREATE is no product table's definer.
 fn table_definers_of(
     db: &Connection,
     layer: &str,
     seeds: &[SymbolRow],
+    objective: &str,
 ) -> rusqlite::Result<Vec<(String, String)>> {
     if seeds.is_empty() {
         return Ok(Vec::new());
@@ -131,11 +176,13 @@ fn table_definers_of(
         .map(|row| row.path.as_str())
         .collect();
     let tables_sql = format!(
-        "SELECT DISTINCT t.id FROM edges e JOIN symbols src ON src.id = e.src_id JOIN symbols t ON t.id = e.dst_id
+        "SELECT t.id, t.qualified_name, MAX(e.kind = 'writes_data') FROM edges e JOIN symbols src ON src.id = e.src_id JOIN symbols t ON t.id = e.dst_id
           WHERE e.layer = ? AND e.kind IN ('reads_data', 'writes_data') AND {}
-            AND (COALESCE(src.named_id, src.id) IN (SELECT value FROM json_each(?)) OR src.path IN (SELECT value FROM json_each(?)))",
+            AND (COALESCE(src.named_id, src.id) IN (SELECT value FROM json_each(?)) OR src.path IN (SELECT value FROM json_each(?)))
+          GROUP BY t.id",
         is_table_node("t")
     );
+    let words = objective_words(objective);
     let tables: Vec<i64> = db
         .prepare_cached(&tables_sql)?
         .query_map(
@@ -144,22 +191,51 @@ fn table_definers_of(
                 serde_json::json!(named).to_string(),
                 serde_json::json!(files).to_string()
             ],
-            |row| row.get(0),
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
         )?
+        .filter_map(|row| match row {
+            Ok((id, table, written)) => {
+                (written || objective_names_table(&words, &table)).then_some(Ok(id))
+            }
+            Err(error) => Some(Err(error)),
+        })
         .collect::<rusqlite::Result<_>>()?;
     if tables.is_empty() {
         return Ok(Vec::new());
     }
-    db.prepare_cached(
-        "SELECT DISTINCT t.qualified_name AS \"table\", src.path FROM edges e JOIN symbols src ON src.id = e.src_id JOIN symbols t ON t.id = e.dst_id
-          WHERE e.layer = ? AND e.kind = 'writes_data' AND e.hint = ? AND e.dst_id IN (SELECT value FROM json_each(?))
-          ORDER BY t.qualified_name, src.path",
-    )?
-    .query_map(
-        params![layer, CREATING_WRITE, serde_json::json!(tables).to_string()],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?
-    .collect()
+    let definers: Vec<(String, String, bool)> = db
+        .prepare_cached(
+            "SELECT DISTINCT t.qualified_name AS \"table\", src.path, COALESCE(f.lane = ?, 0) FROM edges e JOIN symbols src ON src.id = e.src_id JOIN symbols t ON t.id = e.dst_id
+               LEFT JOIN files f ON f.layer = e.layer AND f.path = src.path
+              WHERE e.layer = ? AND e.kind = 'writes_data' AND e.hint = ? AND e.dst_id IN (SELECT value FROM json_each(?))
+              ORDER BY t.qualified_name, src.path",
+        )?
+        .query_map(
+            params![
+                TEST_LANE,
+                layer,
+                CREATING_WRITE,
+                serde_json::json!(tables).to_string()
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    let product_defined: HashSet<&str> = definers
+        .iter()
+        .filter(|(_, _, test)| !test)
+        .map(|(table, _, _)| table.as_str())
+        .collect();
+    Ok(definers
+        .iter()
+        .filter(|(table, _, test)| !test || !product_defined.contains(table.as_str()))
+        .map(|(table, path, _)| (table.clone(), path.clone()))
+        .collect())
 }
 
 /// `conceptsOn` for `paths`, with the columns a scope shows.
@@ -208,6 +284,7 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
     let mut seeds: Vec<SymbolRow> = Vec::new();
 
     let mut unresolved_anchors = Vec::new();
+    let mut anchor_suggestions_found = Vec::new();
     for anchor in input.anchors {
         let trimmed = js_trim(anchor);
         let text = trimmed.strip_prefix("./").unwrap_or(trimmed);
@@ -235,6 +312,13 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
         };
         if rows.is_empty() {
             unresolved_anchors.push(anchor.clone());
+            let nearest = anchor_suggestions(db, layer, text)?;
+            if !nearest.is_empty() {
+                anchor_suggestions_found.push(AnchorSuggestion {
+                    anchor: anchor.clone(),
+                    nearest,
+                });
+            }
             continue;
         }
         for row in rows.into_iter().take(SYMBOL_MATCHES_MAX) {
@@ -286,15 +370,22 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
         }
     }
 
-    // A table brings in its defining files after the area filter, so the bound counts only files kept.
+    // A table brings in its defining files after the area filter, so the bounds count only files kept.
     let mut definers_per_table: HashMap<String, usize> = HashMap::new();
-    for (table, path) in table_definers_of(db, layer, &seeds)? {
+    let mut definer_files: HashSet<String> = HashSet::new();
+    for (table, path) in table_definers_of(db, layer, &seeds, input.objective)? {
         if filter.is_some_and(|filter| !filter.keeps_path(&path)) && !reasons.has(&path, ANCHOR) {
             continue;
         }
         let count = definers_per_table.entry(table.clone()).or_insert(0);
         if *count >= TABLE_DEFINERS_MAX {
             continue;
+        }
+        if !definer_files.contains(&path) {
+            if definer_files.len() >= DEFINERS_TOTAL_MAX {
+                continue;
+            }
+            definer_files.insert(path.clone());
         }
         *count += 1;
         reasons.add(&path, format!("{DEFINES_REASON}:{table}"));
@@ -346,6 +437,7 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
         files,
         tests,
         unresolved_anchors,
+        anchor_suggestions: anchor_suggestions_found,
         concepts,
         draft,
     })
@@ -353,7 +445,18 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
 
 #[cfg(test)]
 mod tests {
-    use super::Reasons;
+    use super::{Reasons, objective_names_table, objective_words};
+
+    #[test]
+    fn an_objective_names_a_table_by_its_last_name_part_as_a_whole_word() {
+        let words = objective_words("Count the ORDERS, and audit_log rows; countOrders");
+        assert!(objective_names_table(&words, "orders"));
+        assert!(objective_names_table(&words, "main.orders"));
+        assert!(objective_names_table(&words, "audit_log"));
+        assert!(!objective_names_table(&words, "order"));
+        assert!(!objective_names_table(&words, "audit"));
+        assert!(!objective_names_table(&objective_words(""), "orders"));
+    }
 
     #[test]
     fn reasons_keep_paths_in_the_order_first_added_and_each_reason_once() {

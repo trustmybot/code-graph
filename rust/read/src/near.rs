@@ -1,6 +1,7 @@
 //! The names nearest a lookup that found nothing.
 //! Lengths and edits count UTF-16 code units, as JavaScript counts them.
 use crate::areas::AreaFilter;
+use crate::find::FILE_KIND;
 use crate::js_text::{is_js_space, js_trim, locale_compare, utf16_len};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -42,23 +43,28 @@ fn letters_extension(query: &str) -> Option<&str> {
         .then_some(extension)
 }
 
+/// Whether `query` reads as a file path: it holds a `/`, or it ends in the extension of a file the
+/// layer holds.
+pub fn is_file_path(db: &Connection, layer: &str, query: &str) -> rusqlite::Result<bool> {
+    if query.contains('/') {
+        return Ok(true);
+    }
+    let Some(extension) = letters_extension(query) else {
+        return Ok(false);
+    };
+    let held = db
+        .prepare_cached("SELECT 1 FROM files WHERE layer = ? AND path LIKE ? LIMIT 1")?
+        .query_row(params![layer, format!("%.{extension}")], |_| Ok(()))
+        .optional()?;
+    Ok(held.is_some())
+}
+
 /// `nearKey`: the name part of a lookup query, lower case; `None` for a file path (one holding a `/`,
 /// or ending in the extension of a file the layer holds), whose last part is no name.
 pub fn near_key(db: &Connection, layer: &str, query: &str) -> rusqlite::Result<Option<String>> {
     let parts: Vec<&str> = query.split("::").flat_map(|part| part.split('#')).collect();
-    if parts.len() == 1 {
-        if query.contains('/') {
-            return Ok(None);
-        }
-        if let Some(extension) = letters_extension(query) {
-            let held = db
-                .prepare_cached("SELECT 1 FROM files WHERE layer = ? AND path LIKE ? LIMIT 1")?
-                .query_row(params![layer, format!("%.{extension}")], |_| Ok(()))
-                .optional()?;
-            if held.is_some() {
-                return Ok(None);
-            }
-        }
+    if parts.len() == 1 && is_file_path(db, layer, query)? {
+        return Ok(None);
     }
     let last = parts.last().copied().unwrap_or("");
     let name = last.rsplit('.').next().unwrap_or("");
@@ -142,9 +148,77 @@ pub fn nearest_names(
     Ok(ranked.into_iter().map(|(near, _, _)| near).collect())
 }
 
+/// `text` for a SQL `LIKE ? ESCAPE '\\'` pattern that matches it literally.
+fn like_literal(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
+/// How many leading folders two folder lists share.
+fn shared_folders(a: &[&str], b: &[&str]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// `nearestFiles(db, layer, path)`: up to five files whose last path part is `path`'s last part, case
+/// ignored, as a file that moved keeps its name. Those under `path`'s own folder or the nearest parent
+/// of it come first (the most leading folders shared), then those the fewest folders below what they
+/// share, then by path as `localeCompare` orders them. Each is offered as a name of kind `file`, its
+/// qualified name its path.
+pub fn nearest_files(db: &Connection, layer: &str, path: &str) -> rusqlite::Result<Vec<NearName>> {
+    let mut parts: Vec<&str> = path.split('/').collect();
+    let base = parts.pop().unwrap_or("");
+    if base.is_empty() {
+        return Ok(Vec::new());
+    }
+    let folders = parts;
+    let literal = like_literal(base);
+    let base_lower = base.to_lowercase();
+    let candidates: Vec<String> = db
+        .prepare_cached(
+            "SELECT path FROM files WHERE layer = ? AND (path LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\')",
+        )?
+        .query_map(params![layer, literal, format!("%/{literal}")], |row| {
+            row.get(0)
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut ranked: Vec<(String, usize, usize)> = candidates
+        .into_iter()
+        .filter_map(|candidate| {
+            let mut candidate_parts: Vec<&str> = candidate.split('/').collect();
+            let name = candidate_parts.pop()?;
+            if name.to_lowercase() != base_lower {
+                return None;
+            }
+            let shared = shared_folders(&folders, &candidate_parts);
+            let below = candidate_parts.len() - shared;
+            Some((candidate.clone(), shared, below))
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then(a.2.cmp(&b.2))
+            .then_with(|| locale_compare(&a.0, &b.0))
+    });
+    ranked.truncate(NEAREST_MAX);
+    Ok(ranked
+        .into_iter()
+        .map(|(path, _, _)| NearName {
+            qualified_name: path.clone(),
+            kind: FILE_KIND.to_string(),
+            path,
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{edit_distance, near_key, utf16_prefix};
+    use super::{edit_distance, like_literal, near_key, nearest_files, utf16_prefix};
     use rusqlite::Connection;
 
     #[test]
@@ -194,5 +268,57 @@ mod tests {
     fn a_prefix_cut_in_a_surrogate_pair_is_lossy() {
         assert_eq!(utf16_prefix("abcd", 3), "abc");
         assert_eq!(utf16_prefix("ab😀", 3), "ab\u{FFFD}");
+    }
+
+    fn graph_with_files(paths: &[&str]) -> Connection {
+        let db = graph_with_file(paths[0]);
+        for path in &paths[1..] {
+            db.execute("INSERT INTO files VALUES ('base', ?)", [path])
+                .unwrap();
+        }
+        db
+    }
+
+    #[test]
+    fn a_moved_file_is_found_by_its_name_nearest_the_old_folder_first() {
+        let db = graph_with_files(&[
+            "lib/queries.ts",
+            "src/queries.ts",
+            "src/dashboard/record/queries.ts",
+            "src/dashboard/queries.tsx",
+            "src/dashboard/a/b/Queries.ts",
+            "src/dashboard/record/other.ts",
+        ]);
+        let paths = |query: &str| -> Vec<String> {
+            nearest_files(&db, "base", query)
+                .unwrap()
+                .into_iter()
+                .map(|near| near.path)
+                .collect()
+        };
+        assert_eq!(
+            paths("src/dashboard/queries.ts"),
+            [
+                "src/dashboard/record/queries.ts",
+                "src/dashboard/a/b/Queries.ts",
+                "src/queries.ts",
+                "lib/queries.ts"
+            ]
+        );
+        assert_eq!(paths("queries.tsx"), ["src/dashboard/queries.tsx"]);
+        assert!(paths("src/nowhere.ts").is_empty());
+        assert!(paths("src/").is_empty());
+        let first = &nearest_files(&db, "base", "src/dashboard/queries.ts").unwrap()[0];
+        assert_eq!(first.kind, "file");
+        assert_eq!(first.qualified_name, first.path);
+    }
+
+    #[test]
+    fn a_name_with_like_wildcards_matches_only_itself() {
+        assert_eq!(like_literal("a_b%c\\d"), "a\\_b\\%c\\\\d");
+        let db = graph_with_files(&["src/a_b.ts", "src/axb.ts"]);
+        let found = nearest_files(&db, "base", "lib/a_b.ts").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, "src/a_b.ts");
     }
 }
