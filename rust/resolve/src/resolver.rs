@@ -16,9 +16,17 @@ use crate::posix;
 pub const FIELD_EDGES: [&str; 2] = ["reads_field", "writes_field"];
 /// Edges that name something no node of the graph is: they are never resolved (`NAME_ONLY_EDGES`).
 pub const NAME_ONLY_EDGES: [&str; 1] = ["covers"];
+/// A name read as a value, not called: an argument, a loop's iterable, an element access's object
+/// (`references`). It ends at the variable, the function or the class it names.
+pub const VALUE_REFERENCE: &str = "references";
 /// Edges kept only on proof (`PROOF_ONLY_EDGES`): one the resolver cannot tie to a node is neither
 /// stored nor counted as unresolved.
-pub const PROOF_ONLY_EDGES: [&str; 3] = ["reads_config", FIELD_EDGES[0], FIELD_EDGES[1]];
+pub const PROOF_ONLY_EDGES: [&str; 4] = [
+    "reads_config",
+    FIELD_EDGES[0],
+    FIELD_EDGES[1],
+    VALUE_REFERENCE,
+];
 
 /// A symbol an edge may end at (`Candidate`); `id` is the caller's own index for it. `reach` marks
 /// a function nested in another (`nested`), or one bound as an object's key or an assignment's
@@ -65,7 +73,8 @@ impl Candidate {
         self.kind == labels::FUNCTION || self.kind == labels::METHOD || self.is_class()
     }
 
-    /// Whether a reference may name it: a callable always, a global variable only from a call.
+    /// Whether a reference may name it: a callable always, a global variable only from a call or a
+    /// value reference.
     fn namable(&self, call: bool) -> bool {
         self.callable() || (call && self.kind == labels::GLOBAL_VARIABLE)
     }
@@ -852,7 +861,8 @@ impl Resolver {
         if kind == "runs" || kind == "sources" {
             return exact(self.script_target(&edge.dst_name).map(|(id, _)| id));
         }
-        let call = edge.call == Some(1);
+        // A call, or a value reference, may name a global variable; a callable name alone may not.
+        let call = edge.call == Some(1) || kind == VALUE_REFERENCE;
         let name = edge.dst_name.as_str();
         // A bare or imported name is never a class's method of that name. A call of it may name a global variable too.
         let declared: Vec<&Candidate> = self
@@ -1090,6 +1100,42 @@ mod tests {
         assert_eq!(r.resolve("a.ts", &call("helper", 2)), exact(Some(3)));
         assert_eq!(r.resolve("a.ts", &import("helper", "./b")), exact(Some(3)));
         assert_eq!(r.unresolved_imports, 0);
+    }
+
+    fn value_reference(name: &str, line: u32) -> ExtractedEdge {
+        ExtractedEdge {
+            kind: VALUE_REFERENCE.to_string(),
+            dst_name: name.to_string(),
+            line,
+            ..ExtractedEdge::default()
+        }
+    }
+
+    #[test]
+    fn a_value_reference_names_a_global_variable_a_bare_name_does_not() {
+        let mut all = files();
+        all.push(candidate(5, "b.ts", labels::GLOBAL_VARIABLE, "CHECKS"));
+        all.push(candidate(6, "a.ts", labels::GLOBAL_VARIABLE, "LOCAL_TABLE"));
+        let r = resolver(all, &[("a.ts", import("CHECKS", "./b"))]);
+        assert_eq!(
+            r.resolve("a.ts", &value_reference("CHECKS", 2)),
+            exact(Some(5))
+        );
+        assert_eq!(
+            r.resolve("a.ts", &value_reference("LOCAL_TABLE", 2)),
+            exact(Some(6))
+        );
+        assert_eq!(
+            r.resolve("a.ts", &value_reference("local", 2)),
+            exact(Some(4))
+        );
+        // The same name written as no call and no value reference names no variable.
+        let named = ExtractedEdge {
+            kind: "calls".to_string(),
+            ..value_reference("LOCAL_TABLE", 2)
+        };
+        assert_eq!(r.resolve("a.ts", &named), None);
+        assert!(PROOF_ONLY_EDGES.contains(&VALUE_REFERENCE));
     }
 
     #[test]

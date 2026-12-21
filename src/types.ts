@@ -573,6 +573,8 @@ export type ImpactCaller = ImpactNode & {
   depth: number;
   calls: string;
   callLine: number | null;
+  /** On a caller that reads a variable holding the symbol before it, not a call: "held in MACHINE_CHECKS, referenced by runChecks". */
+  held?: string;
 };
 /** A caller reached only through a may edge: "may, 1 of N" when its own call is the may edge, else "may". */
 export type MayImpactCaller = ImpactCaller & {
@@ -586,6 +588,8 @@ export type CoveringTest = {
     path: string;
   };
   depth: number;
+  /** When the way from the symbol to the test passes a variable that holds a function: that hop, as a caller's `held` names it. */
+  held?: string;
 };
 /** A name that resolved to no single symbol: the candidates when several share it, else the nearest names. */
 export type NameMiss = {

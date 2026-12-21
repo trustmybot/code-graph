@@ -13,12 +13,17 @@ use crate::js_order::{Either, Null};
 use crate::js_text::{js_trim, locale_compare};
 use crate::near;
 use rusqlite::types::Value;
-use rusqlite::{Connection, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-/// The edge kinds the walks follow from a symbol to its callers: `IMPACT_EDGES`.
-const IMPACT_EDGES: [&str; 2] = ["calls", "instantiates"];
+/// A name read as a value, not called: an argument, a loop's iterable, an element access's object.
+const VALUE_REFERENCE: &str = "references";
+/// The edge kinds the walks follow from a symbol to its callers: `IMPACT_EDGES`. A value reference
+/// carries the walk from a variable that holds a function on to the code that reads the variable.
+const IMPACT_EDGES: [&str; 3] = ["calls", "instantiates", VALUE_REFERENCE];
+/// The kinds of a symbol that can hold a function as a value: a table or map of functions.
+const HOLDER_KINDS: [&str; 2] = ["global_variable", "field"];
 /// The callers one impact page lists when no limit is given: `IMPACT_LIMIT`.
 const IMPACT_LIMIT: f64 = 50.0;
 /// The longest path, in calls, a path search looks for when no max depth is given: `PATH_MAX_DEPTH`.
@@ -69,6 +74,10 @@ pub struct ImpactCaller {
     pub depth: i64,
     pub calls: String,
     pub call_line: Option<i64>,
+    /// On a caller that reads a variable holding the symbol before it, not a call: the hop, as
+    /// "held in MACHINE_CHECKS, referenced by runChecks".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
 }
 
 /// A caller reached only through a may edge, with its label: `MayImpactCaller`.
@@ -100,6 +109,9 @@ pub struct CoveringTest {
     pub test: String,
     pub reaches: Reaches,
     pub depth: i64,
+    /// When the way from the symbol to the test passes a variable that holds a function: that hop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
 }
 
 /// A covering test with the symbol asked about: `CoveringTest & { symbol }`.
@@ -110,6 +122,9 @@ pub struct SymbolTest {
     pub reaches: Reaches,
     pub depth: i64,
     pub symbol: String,
+    /// When the way from the symbol to the test passes a variable that holds a function: that hop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
 }
 
 /// What `impact` answers for a symbol it found; the may keys only when asked for may callers.
@@ -256,14 +271,18 @@ struct Edge {
     target: i64,
     candidates: Option<i64>,
     may: bool,
+    kind: String,
 }
 
-/// A caller a walk reached: `Reached`.
+/// A caller a walk reached: `Reached`. `hop` labels its own edge when it reads a variable that
+/// holds the symbol before it; `held` is the first such hop on the way from the symbol walked from.
 #[derive(Clone)]
 struct Reached {
     edge: Edge,
     depth: i64,
     via: i64,
+    hop: Option<String>,
+    held: Option<String>,
 }
 
 /// A `Map` keyed by id or name that keeps the order keys were first set, as JavaScript's does.
@@ -374,7 +393,7 @@ fn seeds_of(db: &Connection, layer: &str, row: &SymbolRow) -> rusqlite::Result<V
         .collect()
 }
 
-const EDGE_COLUMNS: &str = "s.id, s.qualified_name AS qualifiedName, s.kind, s.path, s.start_line AS line, e.line AS callLine, e.dst_id AS target";
+const EDGE_COLUMNS: &str = "s.id, s.qualified_name AS qualifiedName, s.kind, s.path, s.start_line AS line, e.line AS callLine, e.dst_id AS target, e.kind AS edgeKind";
 
 fn edge_of(row: &rusqlite::Row, may: bool) -> rusqlite::Result<Edge> {
     Ok(Edge {
@@ -387,9 +406,50 @@ fn edge_of(row: &rusqlite::Row, may: bool) -> rusqlite::Result<Edge> {
         },
         call_line: row.get(5)?,
         target: row.get(6)?,
-        candidates: if may { Some(row.get(7)?) } else { None },
+        candidates: if may { Some(row.get(8)?) } else { None },
         may,
+        kind: row.get(7)?,
     })
+}
+
+/// The hop `edge` makes when it reads a variable that holds a function, named by the variable and
+/// the reader, as "held in MACHINE_CHECKS, referenced by runChecks"; none for any other edge.
+fn holder_hop(
+    db: &Connection,
+    edge: &Edge,
+    reached: &ReachedMap,
+) -> rusqlite::Result<Option<String>> {
+    if edge.kind != VALUE_REFERENCE {
+        return Ok(None);
+    }
+    let held_in: Option<(String, String)> = match reached.get(&edge.target) {
+        Some(node) => Some((
+            node.edge.source.qualified_name.clone(),
+            node.edge.source.kind.clone(),
+        )),
+        None => db
+            .prepare_cached("SELECT qualified_name, kind FROM symbols WHERE id = ?")?
+            .query_row(params![edge.target], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?,
+    };
+    Ok(held_in
+        .filter(|(_, kind)| HOLDER_KINDS.contains(&kind.as_str()))
+        .map(|(name, _)| {
+            format!(
+                "held in {name}, referenced by {}",
+                edge.source.qualified_name
+            )
+        }))
+}
+
+/// The hop of `edge` itself, else the first hop on the way to the symbol it reaches.
+fn held_on_way(
+    db: &Connection,
+    edge: &Edge,
+    reached: &ReachedMap,
+) -> rusqlite::Result<Option<String>> {
+    Ok(holder_hop(db, edge, reached)?
+        .or_else(|| reached.get(&edge.target).and_then(|node| node.held.clone())))
 }
 
 /// `mustEdgesInto`: the must edges of `kinds` into the symbols `ids`.
@@ -399,7 +459,7 @@ fn must_edges_into(db: &Connection, ids: &[i64], kinds: &[&str]) -> rusqlite::Re
     }
     let sql = format!(
         "SELECT DISTINCT {EDGE_COLUMNS} FROM edges e {NAMED_SOURCE}
-        WHERE e.dst_id IN (SELECT value FROM json_each(?)) AND e.kind IN ({}) ORDER BY s.path, e.line, s.qualified_name",
+        WHERE e.dst_id IN (SELECT value FROM json_each(?)) AND e.kind IN ({}) ORDER BY s.path, e.line, s.qualified_name, e.kind",
         placeholders(kinds.len())
     );
     let values: Vec<Value> = std::iter::once(Value::Text(json_ids(ids)))
@@ -535,18 +595,31 @@ fn walk_callers(
                 None => {
                     frontier.push(edge.source.id);
                     let via = edge.target;
-                    reached.set(edge.source.id, Reached { edge, depth, via });
+                    let hop = holder_hop(db, &edge, &reached)?;
+                    let held = held_on_way(db, &edge, &reached)?;
+                    reached.set(
+                        edge.source.id,
+                        Reached {
+                            edge,
+                            depth,
+                            via,
+                            hop,
+                            held,
+                        },
+                    );
                 }
                 Some(verdict) => {
                     let test = test_name(&verdict, &edge.source);
                     if !tests.contains(&test) {
                         let reaches = reaches_of(db, edge.target, &reached)?;
+                        let held = held_on_way(db, &edge, &reached)?;
                         tests.set(
                             test.clone(),
                             CoveringTest {
                                 test,
                                 reaches,
                                 depth,
+                                held,
                             },
                         );
                     }
@@ -580,12 +653,14 @@ fn add_covering_tests(
         let depth = depth_of(r.target) + 1;
         if tests.get(&test).is_none_or(|known| depth < known.depth) {
             let reaches = reaches_of(db, r.target, reached)?;
+            let held = held_on_way(db, r, reached)?;
             tests.set(
                 test.clone(),
                 CoveringTest {
                     test,
                     reaches,
                     depth,
+                    held,
                 },
             );
         }
@@ -627,6 +702,7 @@ fn caller_row(
         depth: node.depth,
         calls: reaches_of(db, node.via, reached)?.qualified_name,
         call_line: node.edge.call_line,
+        held: node.hop.clone(),
     })
 }
 
@@ -863,6 +939,7 @@ pub fn tests_for(
                         reaches: test.reaches,
                         depth: test.depth,
                         symbol: node.qualified_name.clone(),
+                        held: test.held,
                     },
                 );
             }

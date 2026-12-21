@@ -20,8 +20,8 @@ pub(crate) const CARD_LIST_MAX: usize = 50;
 const ROW_LINES_MAX: usize = 10;
 /// The most cards a lookup answers: `SYMBOL_MATCHES_MAX`.
 const SYMBOL_MATCHES_MAX: usize = 10;
-/// The edge kinds that are calls: `CALL_EDGES`.
-pub(crate) const CALL_EDGES: [&str; 4] = ["calls", "instantiates", "runs", "sources"];
+/// The edge kinds a symbol's callers come by, a value reference among them: `CALL_EDGES`.
+pub(crate) const CALL_EDGES: [&str; 5] = ["calls", "instantiates", "runs", "sources", "references"];
 /// The call states in their usual order.
 const CALL_STATES: [&str; 3] = ["resolved", "external", "unresolved"];
 /// A call edge whose call state is not set: `NO_CALL_STATE`.

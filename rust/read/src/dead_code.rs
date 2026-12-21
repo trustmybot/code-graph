@@ -31,7 +31,7 @@ const DATA_SOURCE_KIND: &str = "data_source";
 const DEAD_CODE_LIMIT: f64 = 50.0;
 const DEAD_CODE_LIMIT_MAX: f64 = 200.0;
 /// The extractor this build's graphs come from.
-const EXTRACTOR_VERSION: i64 = 127;
+const EXTRACTOR_VERSION: i64 = 128;
 /// The hint of a write that creates its table: `CREATING_WRITE` in src/languages/contract.ts.
 const CREATING_WRITE: &str = "creates";
 /// The prefixes of SQLite's own catalog: `CATALOG_PREFIXES`.
@@ -327,6 +327,32 @@ fn judged_symbols(
         .collect())
 }
 
+/// The kinds of a symbol that hold the functions written as its value, as a table or map of them.
+const HOLDER_KINDS: [&str; 2] = ["global_variable", "field"];
+/// The edges that read a holder: a call kind, a value reference among them, or a field read.
+const HOLDER_READ_EDGES: [&str; 6] = [
+    CALL_EDGES[0],
+    CALL_EDGES[1],
+    CALL_EDGES[2],
+    CALL_EDGES[3],
+    CALL_EDGES[4],
+    "reads_field",
+];
+
+/// `holdersOf`: of the parents of `symbols`, those that hold functions as a value: a variable or a
+/// field whose value is an object or an array of them.
+fn holders_of(db: &Connection, symbols: &[&DeclaredSymbol]) -> rusqlite::Result<HashSet<i64>> {
+    let parents: Vec<i64> = symbols.iter().filter_map(|s| s.parent_id).collect();
+    if parents.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let kinds = serde_json::to_string(&HOLDER_KINDS)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    db.prepare_cached("SELECT id FROM symbols WHERE id IN (SELECT value FROM json_each(?)) AND kind IN (SELECT value FROM json_each(?))")?
+        .query_map(params![json_ids(&parents), kinds], |row| row.get(0))?
+        .collect()
+}
+
 /// `classOf`: the class a constructor held by its class constructs.
 fn class_of(symbol: &DeclaredSymbol) -> Option<i64> {
     if symbol.constructs == 1 {
@@ -365,6 +391,20 @@ fn refs_of(refs: &HashMap<i64, Vec<RefInto>>, id: i64, cls: Option<i64>) -> Vec<
         .flatten()
         .filter(|r| r.id != id);
     own.chain(of_class).collect()
+}
+
+/// The references into the holder of the symbol `id`, none from the symbol itself.
+fn refs_of_holder(
+    refs: &HashMap<i64, Vec<RefInto>>,
+    holder: Option<i64>,
+    id: i64,
+) -> Vec<&RefInto> {
+    holder
+        .and_then(|h| refs.get(&h))
+        .into_iter()
+        .flatten()
+        .filter(|r| r.id != id)
+        .collect()
 }
 
 fn judged(r: &RefInto) -> Judged<'_> {
@@ -445,6 +485,12 @@ fn symbol_rows(
     let not_self = |refs: Vec<RefInto>| refs.into_iter().filter(|r| r.id != r.target).collect();
     let callers = by_target(not_self(refs_into(db, &ids, &CALL_EDGES)?));
     let importers = by_target(refs_into(db, &ids, &["imports"])?);
+    // A function written in the value of a variable or a field is used where that holder is read
+    // (trustmybot/code-graph#58): the holder's readers and importers count as its own.
+    let holders = holders_of(db, &symbols)?;
+    let holder_ids: Vec<i64> = holders.iter().copied().collect();
+    let holder_readers = by_target(refs_into(db, &holder_ids, &HOLDER_READ_EDGES)?);
+    let holder_importers = by_target(refs_into(db, &holder_ids, &["imports"])?);
     let mays = by_target(not_self(may_edges_into(db, layer, &ids)?));
     let inherited = inherited_callers(db, layer, &symbols)?;
     let mut listed = Vec::new();
@@ -464,15 +510,20 @@ fn symbol_rows(
             .zip(may_test)
             .map(|(r, test)| (r.path.as_str(), test))
             .collect();
+        let holder = symbol.parent_id.filter(|p| holders.contains(p));
+        let of_holder = |refs| refs_of_holder(refs, holder, id);
         let importing: Vec<&RefInto> = into(&importers)
             .into_iter()
+            .chain(of_holder(&holder_importers))
             .filter(|r| r.path != symbol.row.path)
             .collect();
+        let mut calling = into(&callers);
+        calling.extend(of_holder(&holder_readers));
         let Some(category) = category_of(
             db,
             layer,
             &symbol.row,
-            &into(&callers),
+            &calling,
             &importing,
             &may_callers,
             judge,

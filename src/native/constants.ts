@@ -6,7 +6,7 @@ import packageJson from "../../package.json" with { type: "json" };
 /** The area every project has: the test files. Its patterns add to and take from the built-in test rule. */
 export const TESTS_AREA = "tests";
 /** Bumped whenever extraction changes what it returns, so cached parses and built layers are redone. */
-export const EXTRACTOR_VERSION = 127;
+export const EXTRACTOR_VERSION = 128;
 /** Why a minified bundle has no symbols: by design, so the doctor does not count it as a problem. */
 export const MINIFIED = "minified; not parsed";
 /** Why a file over MAX_PARSE_BYTES has no symbols: by design, so the doctor does not count it as a problem. */
@@ -62,8 +62,11 @@ export const STATE_DIR_ENV: typeof import("../program.ts").STATE_DIR_ENV = "CODE
  * to the addon in its install folder, since such a binary resolves no package names on disk.
  */
 export const ADDON_ENV = "CODE_GRAPH_ADDON";
-/** The edge kinds that are calls: a symbol's callers, its call edges drawn, and the references that reach its tests. */
-export const CALL_EDGES: readonly string[] = ["calls", "instantiates", "runs", "sources"];
+/**
+ * The edge kinds a symbol's callers come by: its callers, its call edges drawn, and the references that reach its
+ * tests. A value reference is one too: a function passed as an argument, or a table read, is used where it is named.
+ */
+export const CALL_EDGES: readonly string[] = ["calls", "instantiates", "runs", "sources", "references"];
 export const FIND_MAX = 50;
 export const IMPACT_LIMIT = 50;
 export const IMPACT_LIMIT_MAX = 500;
