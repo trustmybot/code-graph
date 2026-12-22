@@ -151,8 +151,9 @@ Every command takes `--repo <dir>` (default: the git repo holding the current fo
 usage error. A read never builds: with no graph it says to run `code-graph index`, and on a graph
 built from another commit than HEAD (or `--ref`) it answers and says the graph is behind. The index
 command it names carries the read's `--repo` and `--ref`, so it builds the same repo from the same
-folder. When `code-graph index` makes `.code-graph/`, it writes a `.gitignore` in it holding `*`, so
-git ignores the graph without a change to the repo's own `.gitignore`.
+folder. When `code-graph index`, or a host through the package, makes `.code-graph/`, it writes a
+`.gitignore` in it holding `*`, so git ignores the graph without a change to the repo's own
+`.gitignore`.
 
 One graph file can hold the layers of a host such as tmb beside the command's own:
 
@@ -164,7 +165,13 @@ One graph file can hold the layers of a host such as tmb beside the command's ow
   the checkout's own, else `base`. `index` builds nothing when either already holds the commit;
   `--force` builds the checkout's own.
 - A graph built by an older `code-graph` holds its layer as `base`. It answers until the next `index`
-  builds the checkout's own, and stays in the file, since it cannot be told from a host's.
+  builds the checkout's own, and stays in the file.
+- A host that opens the graph for write under its own name marks the file as a host's (SQLite's
+  `application_id`). The areas, concepts and databases declared in a marked graph are checked against
+  the host's `base`, whatever `index` builds; in an unmarked one, against the layer built last.
+- `code-graph` never upgrades a marked graph of an older schema, as its host could then no longer read
+  it: `index`, `tools install`, `diff` and `code_graph_diff` refuse and leave the file as it was.
+  Update the host, or run the host's own `code-graph`.
 
 [docs/CODE_GRAPH.md](docs/CODE_GRAPH.md#what-the-file-holds) has the full rules.
 
