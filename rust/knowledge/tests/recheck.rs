@@ -2,7 +2,8 @@
 //! concept is marked, and which paths are test files. The parity with the TypeScript re-check on
 //! graphs the TypeScript build wrote is tests/unit/native/knowledge-recheck.test.ts.
 use code_graph_knowledge::{
-    BASE_LAYER, checked_layer, recheck_areas, recheck_concepts, rechecks_after, test_files_of,
+    BASE_LAYER, checked_layer, host_mark, recheck_areas, recheck_concepts, rechecks_after,
+    test_files_of,
 };
 use rusqlite::{Connection, params};
 
@@ -218,7 +219,7 @@ fn a_file_the_reader_cannot_read_stops_the_recheck_with_its_words() {
 }
 
 #[test]
-fn declared_rows_are_checked_against_base_else_the_checkout_layer_built_last() {
+fn declared_rows_are_checked_against_a_hosts_base_else_the_layer_built_last() {
     let db = graph();
     let build = |layer: &str, built_at: &str| {
         db.execute("INSERT INTO layers VALUES (?, ?)", [layer, built_at])
@@ -235,10 +236,53 @@ fn declared_rows_are_checked_against_base_else_the_checkout_layer_built_last() {
     assert_eq!(checked_layer(&db).unwrap(), "checkout:fix");
     assert!(rechecks_after(&db, "checkout:main").unwrap());
     assert!(!rechecks_after(&db, "task:x").unwrap());
+    // An unmarked graph's base is an older command's: it counts only when built last.
     build(BASE_LAYER, "2026-01-01");
-    assert_eq!(checked_layer(&db).unwrap(), BASE_LAYER);
-    assert!(!rechecks_after(&db, "checkout:main").unwrap());
+    assert_eq!(checked_layer(&db).unwrap(), "checkout:fix");
+    assert!(rechecks_after(&db, "checkout:main").unwrap());
     assert!(rechecks_after(&db, BASE_LAYER).unwrap());
+    db.execute(
+        "UPDATE layers SET built_at = '2026-01-10' WHERE layer = 'base'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(checked_layer(&db).unwrap(), BASE_LAYER);
+    assert!(rechecks_after(&db, "checkout:main").unwrap());
+    db.execute(
+        "UPDATE layers SET built_at = '2026-01-01' WHERE layer = 'base'",
+        [],
+    )
+    .unwrap();
+    // Marked, with the re-check due and with it done: the host's base, whenever it was built.
+    for due in [true, false] {
+        host_mark::mark(&db).unwrap();
+        assert_eq!(host_mark::recheck_is_due(&db).unwrap(), due);
+        assert_eq!(checked_layer(&db).unwrap(), BASE_LAYER);
+        assert!(!rechecks_after(&db, "checkout:main").unwrap());
+        assert!(rechecks_after(&db, BASE_LAYER).unwrap());
+        host_mark::recheck_done(&db).unwrap();
+    }
+    db.execute("DELETE FROM layers WHERE layer = 'base'", [])
+        .unwrap();
+    assert_eq!(checked_layer(&db).unwrap(), "checkout:fix");
+    assert!(rechecks_after(&db, "checkout:main").unwrap());
+}
+
+#[test]
+fn a_graph_is_marked_once_and_a_recheck_is_due_only_when_it_holds_base() {
+    let db = graph();
+    assert!(!host_mark::is_marked(&db).unwrap());
+    // Nothing to record in a graph with no mark.
+    host_mark::recheck_done(&db).unwrap();
+    assert!(!host_mark::is_marked(&db).unwrap());
+    host_mark::mark(&db).unwrap();
+    assert!(host_mark::is_marked(&db).unwrap());
+    assert!(!host_mark::recheck_is_due(&db).unwrap());
+    // A base built after the mark is re-checked by its own build.
+    db.execute("INSERT INTO layers VALUES ('base', '2026-01-01')", [])
+        .unwrap();
+    host_mark::mark(&db).unwrap();
+    assert!(!host_mark::recheck_is_due(&db).unwrap());
 }
 
 #[test]

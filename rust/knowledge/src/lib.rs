@@ -1,5 +1,5 @@
 //! The knowledge re-check a build runs after writing a commit's base layer, or a checkout's layer in
-//! a graph with no base layer: each area and each placement checked against that layer's files and symbols
+//! a graph that holds no host's base layer: each area and each placement checked against that layer's files and symbols
 //! (`recheckAreas`), each concept's anchors and design page (`recheckConcepts`), and the one rule
 //! that says which files are test files (`testFilesOf`). Each writes the rows its TypeScript twin
 //! writes, on a connection the caller holds, inside the caller's transaction.
@@ -8,6 +8,7 @@ mod clock;
 pub mod concepts;
 pub mod databases;
 pub mod diagrams;
+pub mod host_mark;
 pub mod markdown;
 pub mod writes;
 
@@ -23,11 +24,17 @@ pub const BASE_LAYER: &str = "base";
 /// The prefix of the layers `code-graph index` builds, one per checkout of the repo.
 pub const CHECKOUT_LAYER_PREFIX: &str = "checkout:";
 
-/// The layer the declared areas, concepts and databases are checked against: `base` when the graph
-/// holds it, else the checkout layer built last; `base`, which holds nothing, when there is neither.
+/// The layer the declared areas, concepts and databases are checked against. In a graph a host
+/// marked (`host_mark`) that is its `base`. A `base` in an unmarked graph is one an older
+/// `code-graph index` built, no host's, so there it is whichever of `base` and the checkout layers
+/// was built last, as it is of the checkout layers in a marked graph with no `base` yet. `base`,
+/// which holds nothing, when there is none of them.
 pub fn checked_layer(db: &Connection) -> rusqlite::Result<String> {
+    if host_mark::holds_hosts_base(db)? {
+        return Ok(BASE_LAYER.to_string());
+    }
     db.query_row(
-        "SELECT layer FROM layers WHERE layer = ?1 OR substr(layer, 1, length(?2)) = ?2 ORDER BY layer = ?1 DESC, built_at DESC, rowid DESC LIMIT 1",
+        "SELECT layer FROM layers WHERE layer = ?1 OR substr(layer, 1, length(?2)) = ?2 ORDER BY built_at DESC, rowid DESC LIMIT 1",
         [BASE_LAYER, CHECKOUT_LAYER_PREFIX],
         |row| row.get(0),
     )
@@ -36,10 +43,10 @@ pub fn checked_layer(db: &Connection) -> rusqlite::Result<String> {
 }
 
 /// Whether a build of `layer` re-checks the declared rows against it: `base` always, a checkout
-/// layer only in a graph that holds no `base`.
+/// layer unless the graph holds a host's `base`.
 pub fn rechecks_after(db: &Connection, layer: &str) -> rusqlite::Result<bool> {
     Ok(layer == BASE_LAYER
-        || (layer.starts_with(CHECKOUT_LAYER_PREFIX) && checked_layer(db)? != BASE_LAYER))
+        || (layer.starts_with(CHECKOUT_LAYER_PREFIX) && !host_mark::holds_hosts_base(db)?))
 }
 
 /// How a refusal names the layer a write was checked against.
