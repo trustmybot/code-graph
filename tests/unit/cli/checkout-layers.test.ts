@@ -451,10 +451,6 @@ describe("a host's mark", () => {
     const answer = await new GraphSession(repo).call("code_graph_diff", { base: first, candidate: second, strategy: "name-based" });
     expect(answer.isError).toBe(true);
     refused(JSON.stringify(answer.content));
-    // A read refuses as it did, and no longer names index as the way out.
-    const read = await cg(["stats"]);
-    expect(read.code).toBe(1);
-    refused(read.err);
     // A reader of schema 27 still reads the graph.
     const reader = openSqlite(file, { readonly: true });
     expect(reader.query("SELECT commit_sha FROM layers WHERE layer = 'base'").get()).toEqual({ commit_sha: first });
@@ -463,6 +459,22 @@ describe("a host's mark", () => {
     await asHost(() => {});
     expect(header()).toEqual({ mark: HOST_MARK, schema: GRAPH_SCHEMA_VERSION });
     expect(await index()).toMatchObject({ current: false, layer: MAIN_LAYER });
+  });
+
+  test("makes a read of an older graph name the host's two ways out, never index, which would refuse too", async () => {
+    await asHost((db) => buildLayer(db, repo, first, BASE_LAYER, { strategy: "name-based" }));
+    makeOlder();
+    const before = readFileSync(graphDbPath(repo));
+    const command = await cg(["symbol", "total"]);
+    expect(command.code).toBe(1);
+    const call = await new GraphSession(repo).call("code_graph_symbol", { name: "total" });
+    expect(call.isError).toBe(true);
+    for (const said of [command.err, JSON.stringify(call.content)]) {
+      expect(said).toContain("update the host");
+      expect(said).toContain("run the host's own code-graph");
+      expect(said).not.toContain("code-graph index");
+    }
+    expect(readFileSync(graphDbPath(repo)).equals(before)).toBe(true);
   });
 
   test("index upgrades an older graph with no mark", async () => {
