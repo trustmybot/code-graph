@@ -8,7 +8,7 @@ pub mod write;
 
 use crate::git_source::lazy_commit_reader;
 use crate::id::new_id;
-use code_graph_knowledge::{RecheckError, recheck_areas, recheck_concepts};
+use code_graph_knowledge::{RecheckError, checked_layer, recheck_areas, recheck_concepts};
 use code_graph_read::{PROGRAM_NAME, newer_graph_refusal, open_read_only};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
@@ -111,8 +111,8 @@ pub fn drop_diff_layers(db: &mut Connection, keep: &[&str]) -> rusqlite::Result<
     dropping.commit()
 }
 
-/// Sets the `built_at` of the layer `layer` to now, so `drop_diff_layers` keeps it as built in the
-/// last `DIFF_LAYER_KEPT_FOR_MILLIS`; every other column and row is left as it is.
+/// Sets the `built_at` of the layer `layer` to now, so `drop_diff_layers` keeps a diff layer as built
+/// in the last `DIFF_LAYER_KEPT_FOR_MILLIS`, and `checked_layer` takes a checkout's as built last; every other column and row is left as it is.
 pub fn refresh_built_at(db: &Connection, layer: &str) -> rusqlite::Result<()> {
     db.execute(
         "UPDATE layers SET built_at = ?1 WHERE layer = ?2",
@@ -285,6 +285,40 @@ fn recheck_against_base(
     host_mark::recheck_done(&checking)?;
     checking.commit()?;
     Ok(())
+}
+
+/// Checks the declared rows against `layer`, which holds `commit` already and so is not built, as a
+/// build of it would, as `program`: every concept and area, reading the commit from `repo_dir`, and
+/// the layer's `built_at` set to now, so a write is checked against it too (`checked_layer`), in one
+/// transaction. Nothing changes in a graph a host marked, when the layer is the one built last, or
+/// when another process built it at another commit or dropped it meanwhile.
+pub fn recheck_against_current(
+    db: &mut Connection,
+    program: &str,
+    repo_dir: &str,
+    layer: &str,
+    commit: &str,
+) -> Result<(), String> {
+    let sql = |error: rusqlite::Error| error.to_string();
+    let due = |db: &Connection| -> rusqlite::Result<bool> {
+        Ok(!host_mark::is_marked(db)?
+            && checked_layer(db)? != layer
+            && layer_row(db, layer)?.is_some_and(|row| row.commit_sha == commit))
+    };
+    // Asked first with no write lock, which an `index` with nothing to do then never waits for.
+    if !due(db).map_err(sql)? {
+        return Ok(());
+    }
+    let checking = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql)?;
+    if due(&checking).map_err(sql)? {
+        let mut read = lazy_commit_reader(repo_dir, commit);
+        recheck_concepts(&checking, layer, commit, &mut read).map_err(|e| e.to_string())?;
+        recheck_areas(&checking, layer, commit, Some(program)).map_err(sql)?;
+        refresh_built_at(&checking, layer).map_err(sql)?;
+    }
+    checking.commit().map_err(sql)
 }
 
 /// Opens the graph file at `file` for write as the code-graph program.

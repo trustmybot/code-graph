@@ -4,7 +4,7 @@
 //! runs: its script is `typescript_script`'s, and without one those languages stay name-based and
 //! the layer's note says so. A type-based `index` first installs the pinned tool of each language of
 //! the commit that the find order finds no copy of, as `tools install` does.
-use code_graph_build::database::{BASE_LAYER, open_graph_db};
+use code_graph_build::database::{BASE_LAYER, open_graph_db, recheck_against_current};
 use code_graph_build::git_source::{has_no_commit, resolve_commit};
 use code_graph_build::languages::LANGUAGES;
 use code_graph_build::layer::{BuildOptions, build_layer};
@@ -112,6 +112,8 @@ pub fn index(args: &[String], cwd: &Path) -> Result<Done, Fail> {
         repo::current_layer(&db, &repo, &commit, &strategy, &places).map_err(sql_failure)?
     };
     if let Some(layer) = current {
+        // Before a layer is dropped: the rows may follow the one to go, which is then built last no more.
+        recheck_against_current(&mut db, PROGRAM, &repo, &layer, &commit).map_err(Fail::Failure)?;
         repo::drop_gone_checkouts(&mut db, &repo).map_err(sql_failure)?;
         return Ok(Done::with_err(
             vec![if json {

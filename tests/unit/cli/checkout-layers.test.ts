@@ -804,3 +804,66 @@ describe("graphDbPath", () => {
     expect(graphDbPath(scratch)).toBe(ownFile(scratch));
   });
 });
+
+describe("the declared rows when index builds nothing", () => {
+  const shop = (db: Database) => db.query("SELECT status, file_count, checked_sha FROM areas WHERE name = 'shop'").get();
+  const concept = (db: Database) => db.query("SELECT status, checked_sha FROM concepts").get();
+  let linked: string;
+  let gone: string;
+
+  beforeEach(async () => {
+    await index();
+    await withDb((db) => declare(db, first));
+    linked = worktree("fix");
+    git(linked, "rm", "-q", "src/shop.ts", "tests/shop.test.ts");
+    git(linked, "commit", "-q", "-m", "remove");
+    gone = git(linked, "rev-parse", "HEAD");
+  });
+
+  test("follow an index in a worktree, and the next index in the main checkout brings them back", async () => {
+    await index(linked);
+    expect(await withDb(shop)).toEqual({ status: "broken", file_count: 0, checked_sha: gone });
+    expect(await withDb(concept)).toEqual({ status: "broken", checked_sha: gone });
+    const rows = await withDb((db) => rowsOf(db, MAIN_LAYER));
+
+    expect(await index()).toMatchObject({ current: true, layer: MAIN_LAYER });
+    expect(await withDb(shop)).toEqual({ status: "ok", file_count: 1, checked_sha: first });
+    expect(await withDb(concept)).toEqual({ status: "verified", checked_sha: first });
+    // Nothing was built, and a write is checked against the main checkout's layer again.
+    const { layers: _, ...kept } = await withDb((db) => rowsOf(db, MAIN_LAYER));
+    const { layers: __, ...were } = rows;
+    expect(kept).toEqual(were);
+    await withDb((db) => expect(upsertArea(db, HUMAN, { name: "again", purpose: "The shop.", include: ["src/shop.ts"], exclude: [] }, first)).toHaveProperty("area"));
+
+    // The layer built last is left as it is, its time too.
+    const builtAt = () => withDb((db) => db.query("SELECT layer, built_at FROM layers ORDER BY layer").all());
+    const times = await builtAt();
+    await index();
+    expect(await builtAt()).toEqual(times);
+  });
+
+  test("come back though the worktree is gone and its layer dropped by that index", async () => {
+    await index(linked);
+    git(repo, "worktree", "remove", linked);
+    expect(await index()).toMatchObject({ current: true });
+    expect(await layers()).toEqual([MAIN_LAYER]);
+    expect(await withDb(shop)).toEqual({ status: "ok", file_count: 1, checked_sha: first });
+  });
+
+  test("of a host's graph are changed by neither, nor is a layer's time", async () => {
+    await asHost((db) => buildLayer(db, repo, first, BASE_LAYER, { strategy: "name-based" }));
+    const before = await withDb(declared);
+    await index(linked);
+    await index();
+    expect(await withDb(declared)).toEqual(before);
+  });
+
+  test("of a marked graph with no base stay as the last build left them", async () => {
+    await index(linked);
+    await asHost(() => {});
+    const state = () => withDb((db) => [declared(db), db.query("SELECT * FROM layers ORDER BY layer").all()]);
+    const before = await state();
+    expect(await index()).toMatchObject({ current: true });
+    expect(await state()).toEqual(before);
+  });
+});
