@@ -498,7 +498,7 @@ describe.each(["name-based", "type-based"])("where Python reads a name, %s", (st
           `SELECT s.qualified_name AS name, d.path, d.qualified_name AS target FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id
            WHERE e.layer = ? AND e.kind = 'references' AND s.path = ? ORDER BY 1, 2, 3`,
         )
-        .all(BASE_LAYER, src) as { name: string; path: string; target: string }[];
+        .all(MAIN_LAYER, src) as { name: string; path: string; target: string }[];
       return rows.map((r) => [r.name, r.path, r.target]);
     } finally {
       db.close();
@@ -548,7 +548,7 @@ describe.each(["name-based", "type-based"])("where Python reads a name, %s", (st
   test("an unproven read is no edge and is not counted as unresolved", () => {
     const db = openGraphDb(project);
     try {
-      expect(db.query("SELECT count(*) AS n FROM edges WHERE layer = ? AND kind = 'references' AND dst_id IS NULL").get(BASE_LAYER)).toEqual({ n: 0 });
+      expect(db.query("SELECT count(*) AS n FROM edges WHERE layer = ? AND kind = 'references' AND dst_id IS NULL").get(MAIN_LAYER)).toEqual({ n: 0 });
     } finally {
       db.close();
     }
@@ -569,7 +569,7 @@ describe("a call of a name Python binds nearer than the module", () => {
     try {
       const callers = db
         .query("SELECT s.qualified_name AS name FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND e.kind = 'calls' AND d.qualified_name = 'go'")
-        .all(BASE_LAYER);
+        .all(MAIN_LAYER);
       expect(callers).toEqual([{ name: "plain" }]);
     } finally {
       db.close();

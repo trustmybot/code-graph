@@ -144,13 +144,18 @@ pub fn short_name(kind: &str, qualified_name: &str) -> String {
 }
 
 /// A relative import specifier resolved against the importing file, trying the TS forms of a `.js` specifier.
+/// One whose last part is empty, `.` or `..` names a folder, so only the folder's index file.
 pub fn resolve_import(
     from_file: &str,
     spec: Option<&str>,
     files: &HashSet<String>,
 ) -> Option<String> {
     let spec = spec.filter(|s| s.starts_with('.'))?;
-    let base = posix::normalize(&posix::join(&[posix::dirname(from_file).as_str(), spec]));
+    let mut base = posix::join(&[posix::dirname(from_file).as_str(), spec]);
+    // Joining drops a last `.` or `..`, which says a folder as a slash does.
+    if matches!(posix::basename(spec).as_str(), "." | "..") && !base.ends_with('/') {
+        base.push('/');
+    }
     file_candidates(&base)
         .into_iter()
         .find(|c| files.contains(c))
@@ -1585,6 +1590,37 @@ mod tests {
         let r = resolver(files(), &[("a.ts", import("gone", "./missing"))]);
         assert_eq!(r.unresolved_imports, 1);
         assert_eq!(r.resolve("a.ts", &call("gone", 2)), None);
+    }
+
+    #[test]
+    fn a_relative_import_of_a_folder_names_its_index_file() {
+        let files: HashSet<String> = ["index.ts", "src.ts", "src/index.ts", "src/a.ts", "lib/b.ts"]
+            .map(str::to_string)
+            .into();
+        for (from, spec, file) in [
+            ("main.ts", "./", Some("index.ts")),
+            ("main.ts", ".", Some("index.ts")),
+            ("main.ts", "./src", Some("src.ts")),
+            ("main.ts", "./src/", Some("src/index.ts")),
+            ("main.ts", "./src/.", Some("src/index.ts")),
+            ("src/a.ts", "./", Some("src/index.ts")),
+            ("src/a.ts", ".", Some("src/index.ts")),
+            ("src/a.ts", "../", Some("index.ts")),
+            ("src/a.ts", "..", Some("index.ts")),
+            ("src/x/c.ts", "..", Some("src/index.ts")),
+            ("src/x/c.ts", "../../", Some("index.ts")),
+            ("main.ts", "./lib/", None),
+            ("lib/b.ts", ".", None),
+            ("main.ts", "../", None),
+            ("main.ts", "..", None),
+            ("src/a.ts", "../../", None),
+        ] {
+            assert_eq!(
+                resolve_import(from, Some(spec), &files).as_deref(),
+                file,
+                "{spec} in {from}"
+            );
+        }
     }
 
     #[test]

@@ -803,6 +803,8 @@ The cases of [Edges on proof](#edges-on-proof).
   - Left unresolved by name-based resolution, and resolved by type-based resolution: a call on the parent, the object itself inside a class written as an expression, and a Python class with several parents unless exactly one of them has the method.
 - **Imports through a path alias or a package name resolve to their files**. A TypeScript or JavaScript import that is not a relative path is resolved the way the TypeScript compiler does it: through the nearest project settings file above the importing file, read at the indexed commit. An import of a package that lives in the same repo resolves to that package's entry file. Two packages of the same name are not resolved.
   - **Example.** `import { total } from "@app/cart"` and `import { total } from "../cart"` reach the same file, so both resolve to the one `total` symbol. An alias adds a name, never a second symbol.
+- **A TypeScript or JavaScript import that names a folder resolves to the folder's index file.** A slash at the end of the path, or a last part of `.` or `..`, names a folder and never a file. The same holds for a re-export, and a slash at the end of a path alias. A folder with no index file, and a path that leaves the repo, give no file, and the import counts as unresolved.
+  - **Example.** With both `shop.ts` and `shop/index.ts`, `"./shop"` is `shop.ts` and `"./shop/"` is `shop/index.ts`. In `src/a.ts`, `"../"` and `".."` are the `index.ts` at the repo's top.
 - **A name that reaches a file through a re-export resolves to where it is declared**. A re-export is proof. The import's edge to the re-exporting file stays.
   - **A TypeScript or JavaScript import has a second edge, to the definition** (trustmybot/code-graph#76), whatever the definition is: a function, a class, a variable, an interface, a type alias or an enum. So the symbol's card lists the importer and its tests, and the re-exporting file's card keeps its own. The second edge's `hint` is `<re-exported>`. A name that leads to no one declaration has only the edge to the file.
   - **Example.** `ui/index.ts` has `export { COLUMNS } from "./columns.ts"` and `a.ts` has `import { COLUMNS } from "./ui/index.ts"`. `a.ts` is an importer of both `ui/index.ts` and `COLUMNS`.
@@ -817,7 +819,7 @@ The cases of [Edges on proof](#edges-on-proof).
 | Python | A top-level `from .a import f`, with or without a new name; `from .a import *`, which follows `__all__` when it is a plain list of names and otherwise the public top-level names | An import under `if` or `try`; an `__all__` built by code; `import pkg` followed by `pkg.f()`, which is not a re-export |
 | Ties | A name the file declares or exports by name wins over a star | A name two stars bring from different declarations stays unresolved |
 
-- **An import that names a folder of files makes no import edge.** Import edges run from file to file. The calls into that folder's files carry the dependency.
+- **An import of a package that is a whole folder of files makes no import edge.** Import edges run from file to file. The calls into that folder's files carry the dependency.
   - **Example.** Go's `import "shop/cart"` names a package, which is every file in the folder `cart`. `cart.Total()` resolves to the function; the import line resolves to nothing.
 
 ### Who owns a call

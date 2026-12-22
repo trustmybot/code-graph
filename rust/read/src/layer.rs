@@ -10,7 +10,7 @@ use std::collections::HashSet;
 
 /// The version of code-graph's reader of the code. A layer built by another is built again by an
 /// index.
-pub const EXTRACTOR_VERSION: i64 = 131;
+pub const EXTRACTOR_VERSION: i64 = 132;
 
 /// The parts of a layer's row a read's freshness says.
 #[derive(Debug, Clone, PartialEq)]
