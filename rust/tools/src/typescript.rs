@@ -422,6 +422,11 @@ impl LanguageTool for TypeScriptCompiler {
                 "the TypeScript compiler's process script is not set".to_string(),
             );
         };
+        if !Path::new(script).is_file() {
+            return Opened::Unavailable(format!(
+                "the TypeScript compiler's process script is not a file: {script}"
+            ));
+        }
         let Some(runtime) = find_runtime(&places.search_path) else {
             return Opened::Unavailable(format!(
                 "no `{}` on PATH to run the TypeScript compiler",
@@ -685,7 +690,9 @@ mod tests {
     #[test]
     fn no_runtime_on_the_search_path_opens_unavailable() {
         let dir = scratch("noruntime");
-        let tool = TypeScriptCompiler::with_script("/s.ts");
+        let script = dir.join("s.ts");
+        std::fs::write(&script, "").unwrap();
+        let tool = TypeScriptCompiler::with_script(&script.to_string_lossy());
         let found = FoundCopy {
             whose: "code-graph".into(),
             path: "/c".into(),

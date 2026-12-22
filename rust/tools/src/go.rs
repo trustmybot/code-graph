@@ -273,6 +273,14 @@ pub fn go_helper(program: &str, state_dir: &str) -> Option<BuiltHelper> {
     go_env(program).ok().map(|env| helper_of(&env, state_dir))
 }
 
+/// Whether a folder, or the nearest folder above it that exists, takes a new folder.
+fn takes_a_folder(dir: &str) -> bool {
+    let Some(there) = Path::new(dir).ancestors().find(|dir| dir.exists()) else {
+        return false;
+    };
+    new_folder(there, ".code-graph-probe-").is_ok_and(|made| std::fs::remove_dir(made).is_ok())
+}
+
 /// A new, empty folder in `base` whose name starts with `prefix`, as Node's `mkdtemp`.
 pub(crate) fn new_folder(base: &Path, prefix: &str) -> Result<std::path::PathBuf, String> {
     let stamp = std::time::SystemTime::now()
@@ -727,6 +735,33 @@ impl LanguageTool for GoTypeChecker {
             })),
             Err(why) => Opened::Unavailable(why),
         }
+    }
+
+    /// Opening builds the helper, a compile of go/types, so a check reads what that build needs
+    /// instead: a `go` that reports its settings, its root with go/types' source, and a build cache
+    /// and a tools folder it can write.
+    fn open_conditions(&self, found: &FoundCopy, places: &CopyPlaces) -> Option<String> {
+        let env = match go_env(&found.path) {
+            Ok(env) => env,
+            Err(_) => return Some("go env: none".to_string()),
+        };
+        let get = |name: &str| env.get(name).map(String::as_str).unwrap_or_default();
+        let says = |held: bool, yes: &str, no: &str| (if held { yes } else { no }).to_string();
+        let source = join(&[get("GOROOT"), "src", "go", "types"]);
+        let mut lines = vec![
+            format!("helper: {}", helper_of(&env, &places.state_dir).key),
+            format!(
+                "{source}: {}",
+                says(Path::new(&source).exists(), "held", "not held")
+            ),
+        ];
+        for folder in [get("GOCACHE"), &tools_folder(&places.state_dir)] {
+            lines.push(format!(
+                "{folder}: {}",
+                says(takes_a_folder(folder), "writable", "not writable")
+            ));
+        }
+        Some(lines.join("\n"))
     }
 
     /// The module cache: of each module version go.sum lists, whether the cache holds it; then the

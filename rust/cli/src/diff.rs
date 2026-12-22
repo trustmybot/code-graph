@@ -182,6 +182,8 @@ fn resolve(repo: &str, revision: &Revision) -> Result<(String, &'static str, Str
 struct Tools<'a> {
     repo: &'a str,
     places: &'a CopyPlaces,
+    /// The TypeScript compiler's process script.
+    typescript_script: Option<&'a str>,
 }
 
 fn sql_failure(error: rusqlite::Error) -> Fail {
@@ -198,7 +200,16 @@ fn holds(
     tools: &Tools,
 ) -> Result<bool, Fail> {
     let row = layer_row(db, layer).map_err(sql_failure)?;
-    Ok(row.is_some_and(|row| layer_is_current(&row, commit, strategy, tools.repo, tools.places)))
+    Ok(row.is_some_and(|row| {
+        layer_is_current(
+            &row,
+            commit,
+            strategy,
+            tools.repo,
+            tools.places,
+            tools.typescript_script,
+        )
+    }))
 }
 
 /// Whether this run can read `side`'s layer as it is; when it can and the layer is a diff layer,
@@ -237,13 +248,12 @@ fn build_sides(
     strategy: &str,
 ) -> Result<(), Fail> {
     drop_diff_layers(db, &[&base.layer, &candidate.layer]).map_err(sql_failure)?;
-    let env: HashMap<String, String> = std::env::vars().collect();
     let options = BuildOptions {
         force: false,
         program: Some(PROGRAM.to_string()),
         strategy: Some(strategy.to_string()),
         places: Some(tools.places.clone()),
-        typescript_script: typescript_script(&env),
+        typescript_script: tools.typescript_script.map(str::to_string),
     };
     for side in [base, candidate] {
         if !reuse(db, side, strategy, tools)? {
@@ -335,9 +345,11 @@ fn run(
     }
     let env: HashMap<String, String> = std::env::vars().collect();
     let places = machine_places(&env, PROGRAM);
+    let script = typescript_script(&env);
     let tools = Tools {
         repo,
         places: &places,
+        typescript_script: script.as_deref(),
     };
     let base = Side {
         reference: base_ref,
@@ -673,6 +685,7 @@ mod tests {
             Tools {
                 repo: &self.repo,
                 places: &self.places,
+                typescript_script: None,
             }
         }
 
@@ -695,6 +708,7 @@ mod tests {
             let tools = Tools {
                 repo: &self.repo,
                 places: &self.places,
+                typescript_script: None,
             };
             assert!(build_sides(&mut self.db, &tools, &base, &candidate, NAME_BASED).is_ok());
             (base, candidate)

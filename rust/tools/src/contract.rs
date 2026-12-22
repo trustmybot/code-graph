@@ -247,6 +247,11 @@ pub trait LanguageTool: Sync {
         false
     }
     fn open(&self, repo_dir: &Path, found: &FoundCopy, places: &CopyPlaces) -> Opened;
+    /// For a tool whose `open` is too slow to try only to learn whether it works: the conditions
+    /// `open` rests on, read cheaply, as one text. None for a tool whose `open` is itself cheap.
+    fn open_conditions(&self, _found: &FoundCopy, _places: &CopyPlaces) -> Option<String> {
+        None
+    }
     /// What its answers rest on beyond the commit and the copy.
     fn built_with(
         &self,

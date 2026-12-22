@@ -1083,17 +1083,19 @@ fn layer_holds(
 
 /// Whether the layer whose row is `held` holds `commit` as `build_layer` would build it now with
 /// `strategy` in `repo_dir`, so a caller can read it as it is: as `build_layer`'s own check, with
-/// the tools a type-based build would use now, found through `places`, in place of those it runs.
+/// the tools a type-based build would use now, found through `places` and given
+/// `typescript_script`, in place of those it runs.
 pub fn layer_is_current(
     held: &LayerRow,
     commit: &str,
     strategy: &str,
     repo_dir: &str,
     places: &CopyPlaces,
+    typescript_script: Option<&str>,
 ) -> bool {
     layer_holds(held, commit, strategy, |built_with| {
         if strategy == TYPE_BASED {
-            still_built_with(repo_dir, built_with, places)
+            still_built_with(repo_dir, built_with, places, typescript_script)
         } else {
             // A name-based build runs no tool and records none.
             built_with.is_none()

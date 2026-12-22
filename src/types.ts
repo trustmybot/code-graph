@@ -340,8 +340,11 @@ export declare function callsOf(db: Database, layer: string): CallCounts;
 /**
  * Whether what a type-based layer was built with is what it would be built with now: each tool it
  * records is the same copy, found by the same order, reporting the same version, with the same
- * helper, and finds the same installed packages at the same places. A
- * layer that records nothing, as one built before it was recorded, is not; nor is one that names a
+ * helper, and finds the same installed packages at the same places. A tool the build found and could
+ * not open, as the TypeScript compiler with no JS runtime, is what it was built with until it can be
+ * opened; one that opened and then failed is not tried again. A
+ * layer that records nothing, as one built before it was recorded, is not; nor is one whose
+ * record, an earlier code-graph's, does not say whether each tool was opened; nor one that names a
  * tool code-graph no longer has. `places` are the machine's places the copies are found in and the
  * helpers kept in, as the build was given them (BuildOptions.places); machinePlaces() when not given.
  */

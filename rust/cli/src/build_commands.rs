@@ -99,13 +99,19 @@ pub fn index(args: &[String], cwd: &Path) -> Result<Done, Fail> {
     };
     let mut err: Vec<String> = installed;
     err.extend(failed.iter().map(|line| format!("{PROGRAM}: {line}")));
+    let typescript_script = typescript_script(&env);
     let held = layer_row(&db, BASE_LAYER).map_err(|e| Fail::Failure(e.to_string()))?;
     let current = held.is_some_and(|held| {
         held.commit_sha == commit
             && held.extractor == EXTRACTOR_VERSION
             && held.strategy == strategy
             && (held.strategy != TYPE_BASED
-                || still_built_with(&repo, held.built_with.as_deref(), &places))
+                || still_built_with(
+                    &repo,
+                    held.built_with.as_deref(),
+                    &places,
+                    typescript_script.as_deref(),
+                ))
     });
     if !values.flag("force") && current {
         return Ok(Done::with_err(
@@ -127,7 +133,7 @@ pub fn index(args: &[String], cwd: &Path) -> Result<Done, Fail> {
         program: Some(PROGRAM.to_string()),
         strategy: Some(strategy),
         places: Some(places),
-        typescript_script: typescript_script(&env),
+        typescript_script,
     };
     let stats =
         build_layer(&mut db, &repo, &commit, BASE_LAYER, &options).map_err(Fail::Failure)?;
