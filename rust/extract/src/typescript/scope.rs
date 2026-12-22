@@ -6,9 +6,9 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 use super::{
-    CLASS_DECLARATIONS, FUNCTION_NODES, FUNCTION_VALUES, METHOD_SIGNATURES, declaration_of,
-    declares_type, field, is_constructor, key_text, member_key, named, static_modifier,
-    symbol_start, text, unwrapped,
+    CLASS_DECLARATIONS, DECLARATIONS, FUNCTION_NODES, FUNCTION_VALUES, METHOD_SIGNATURES,
+    declaration_of, declares_type, field, innermost_declaration, is_constructor, key_text,
+    member_key, named, static_modifier, symbol_start, text, unwrapped,
 };
 use crate::tree16::{Source16, descendants_of_type};
 
@@ -256,13 +256,34 @@ pub fn member_of(src: &Source16, cls: Node<'_>, name: &str) -> Option<Member> {
 /// The names an identifier may reference by value (`ModuleBindings`).
 pub struct ModuleBindings {
     pub aliases: HashMap<String, String>,
+    /// The names the file imports, and its functions and classes.
     pub names: HashSet<String>,
+    /// The file's own variables whose value is no function.
+    pub variables: HashSet<String>,
+}
+
+impl ModuleBindings {
+    /// Adds each name a declarator of the file binds: to `names` when its value is a function,
+    /// else to `variables`.
+    fn add_declarator(&mut self, src: &Source16, declarator: Node<'_>) {
+        let function =
+            field(declarator, "value").is_some_and(|v| FUNCTION_VALUES.contains(&v.kind()));
+        let bound = pattern_names(src, field(declarator, "name"));
+        if function {
+            self.names.extend(bound);
+        } else {
+            self.variables.extend(bound);
+        }
+    }
 }
 
 /// `moduleBindings`.
 pub fn module_bindings(src: &Source16, root: Node<'_>) -> ModuleBindings {
-    let mut aliases = HashMap::new();
-    let mut names = HashSet::new();
+    let mut bindings = ModuleBindings {
+        aliases: HashMap::new(),
+        names: HashSet::new(),
+        variables: HashSet::new(),
+    };
     let mut declared = HashSet::new();
     for s in descendants_of_type(root, &["import_specifier"]) {
         let Some(n) = field(s, "name")
@@ -272,11 +293,13 @@ pub fn module_bindings(src: &Source16, root: Node<'_>) -> ModuleBindings {
             continue;
         };
         let alias = field(s, "alias").map(|a| text(src, a));
-        names.insert(alias.clone().unwrap_or_else(|| n.clone()));
+        bindings
+            .names
+            .insert(alias.clone().unwrap_or_else(|| n.clone()));
         if let Some(alias) = alias.filter(|a| !a.is_empty())
             && super::import_source(src, s).is_some_and(|m| m.starts_with('.'))
         {
-            aliases.insert(alias, n);
+            bindings.aliases.insert(alias, n);
         }
     }
     for top in named(root) {
@@ -290,12 +313,9 @@ pub fn module_bindings(src: &Source16, root: Node<'_>) -> ModuleBindings {
         };
         if decl.kind() == "lexical_declaration" || decl.kind() == "variable_declaration" {
             for d in named(decl) {
-                let Some(n) = field(d, "name").filter(|n| n.kind() == "identifier") else {
-                    continue;
-                };
-                declared.insert(text(src, n));
-                if field(d, "value").is_some_and(|v| FUNCTION_VALUES.contains(&v.kind())) {
-                    names.insert(text(src, n));
+                bindings.add_declarator(src, d);
+                if let Some(n) = field(d, "name").filter(|n| n.kind() == "identifier") {
+                    declared.insert(text(src, n));
                 }
             }
             continue;
@@ -307,24 +327,30 @@ pub fn module_bindings(src: &Source16, root: Node<'_>) -> ModuleBindings {
             continue;
         };
         if MODULE_CALLABLES.contains(&decl.kind()) {
-            names.insert(n.clone());
+            bindings.names.insert(n.clone());
         }
         declared.insert(n);
     }
     for d in descendants_of_type(root, &["variable_declarator"]) {
-        let Some(n) = field(d, "name").filter(|n| n.kind() == "identifier") else {
-            continue;
-        };
         if !d.parent().is_some_and(|p| file_var(p, src)) {
             continue;
         }
-        declared.insert(text(src, n));
-        if field(d, "value").is_some_and(|v| FUNCTION_VALUES.contains(&v.kind())) {
-            names.insert(text(src, n));
+        bindings.add_declarator(src, d);
+        if let Some(n) = field(d, "name").filter(|n| n.kind() == "identifier") {
+            declared.insert(text(src, n));
         }
     }
-    aliases.retain(|_, original| !declared.contains(original));
-    ModuleBindings { aliases, names }
+    for f in descendants_of_type(root, &["for_in_statement"]) {
+        if loop_var_of_file(f, src) {
+            bindings
+                .variables
+                .extend(pattern_names(src, field(f, "left")));
+        }
+    }
+    bindings
+        .aliases
+        .retain(|_, original| !declared.contains(original));
+    bindings
 }
 
 /// Whether `stringValue` reads the node's value: a string, a template string or a `+` (`holdsString`).
@@ -364,7 +390,7 @@ pub fn file_string_constants<'t>(
                     values.insert(text(src, n), value);
                 }
             }
-        } else if super::DECLARATIONS.contains(&decl.kind())
+        } else if DECLARATIONS.contains(&decl.kind())
             && let Some(n) = field(decl, "name")
         {
             bind(text(src, n));
@@ -562,6 +588,41 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Whether a binding below the file hides the file's `name` from `node` in a way
+    /// `local_binding` does not follow: a `var` hoisted out of a block, a declaration of another
+    /// `case`, one a namespace exports, an enum or a namespace, and a class expression's own name.
+    pub fn hides(&self, node: Node<'_>, name: &str) -> bool {
+        let src = self.src;
+        let declares = |block: Node<'_>| {
+            named(block)
+                .into_iter()
+                .map(innermost_declaration)
+                .any(|s| {
+                    !declarators_of(Some(s), name, src).is_empty() && !file_var(s, src)
+                        || DECLARATIONS.contains(&s.kind())
+                            && field(s, "name").is_some_and(|n| text(src, n) == name)
+                })
+        };
+        let mut a = node.parent();
+        while let Some(at) = a.filter(|a| a.kind() != "program") {
+            let kind = at.kind();
+            let hidden = if kind == "switch_body" {
+                named(at).into_iter().any(declares)
+            } else if BLOCK_SCOPES.contains(&kind) {
+                declares(at)
+            } else if kind == "class" {
+                field(at, "name").is_some_and(|n| text(src, n) == name)
+            } else {
+                false
+            };
+            if hidden || VAR_SCOPES.contains(&kind) && !self.hoisted(at, name).is_empty() {
+                return true;
+            }
+            a = at.parent();
+        }
+        false
     }
 
     fn of_name(&self, object: Node<'t>) -> Receiver {
