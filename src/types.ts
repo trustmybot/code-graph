@@ -417,7 +417,11 @@ export type GraphFiles = {
   dataDir?: string;
   program?: string;
 };
-/** The graph file of the project folder (repo null), or of one repo of a workspace, in the data folder `dataDir`. */
+/**
+ * The graph file of the project folder (repo null), or of one repo of a workspace, in the data folder `dataDir`.
+ * With no repo and no `dataDir` given, the top folder of a linked git worktree gives its main checkout's file;
+ * a worktree of a bare repo, or one whose main checkout is missing or cannot be told, and a submodule give their own.
+ */
 export declare function graphDbPath(projectDir: string, repo?: string | null, dataDir?: string): string;
 /** Why the program does not read the graph file `file` of schema `version`, one a newer program made: what to say, whoever finds it. */
 export declare function newerGraphRefusal(file: string, version: number, program?: string): string;
@@ -437,6 +441,7 @@ export type GraphDatabase = import("./native/graph-database.ts").GraphDatabase;
  * Opens a graph file, the project's or a repo's, making it and its tables when missing and upgrading
  * an older schema. Refuses one a newer program made, and, opened as code-graph, an older one a host
  * marked. In a data folder named .code-graph it writes a .gitignore holding `*` when there is none.
+ * For a linked worktree both are its main checkout's, as graphDbPath says.
  *
  * A host's first open marks the file. When it already holds `base`, that open also checks the areas and
  * concepts against `base` again; when git cannot read base's commit, its next open or build of `base` does.
@@ -1295,7 +1300,7 @@ export type InputSchema = {
 /**
  * Answers the tools of one repo; each call opens the graph afresh, so an index run between calls is seen.
  * A host serving the tools in its own process passes MCP `tools/list` to listTools() and `tools/call` to
- * call(). By default it reads the repo's .code-graph/graph.db at the checkout's layer or `base`, whichever is
+ * call(). By default it reads the repo's graph file (graphDbPath) at the checkout's layer or `base`, whichever is
  * at HEAD, else the checkout's own, else `base`; `source` names another
  * graph database, open or by path (an open one is never closed here), and the layer to answer from.
  */
@@ -1450,7 +1455,7 @@ export type GraphRead = {
 };
 /**
  * The graph a read answers from, when not the repo's own: `db`, a graph database the host opened or
- * the path of one, read in place of the repo's .code-graph/graph.db, and `layer`, the layer to answer
+ * the path of one, read in place of the repo's own (graphDbPath), and `layer`, the layer to answer
  * from in place of the one the session chooses, such as a task's or a feature's.
  */
 export type GraphSource = {

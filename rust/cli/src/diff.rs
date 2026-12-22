@@ -339,7 +339,8 @@ fn run(
         )
     };
     let mut db = open_graph_db(Path::new(file), PROGRAM).map_err(Fail::Failure)?;
-    // Only the repo's own graph folder is kept out of git; a database named elsewhere is its owner's.
+    // Only the folder of the repo's own graph file is kept out of git, in a linked worktree its main
+    // checkout's; a database named elsewhere is its owner's.
     if file == repo::graph_file(repo) {
         ignore_graph_folder(file).map_err(Fail::Failure)?;
     }

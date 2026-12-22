@@ -40,7 +40,12 @@ pub fn resolve(cwd: &Path, dir: &str) -> String {
 
 /// git's output for `args` run in `dir`, or `None` when git fails or is missing.
 fn git(dir: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
+    output_of(Command::new("git"), dir, args)
+}
+
+/// The output of `command` for `args` run in `dir`, or `None` when it fails or is missing.
+fn output_of(mut command: Command, dir: &str, args: &[&str]) -> Option<String> {
+    let output = command
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -105,14 +110,21 @@ fn resolve_commit(repo: &str, reference: &str) -> Option<String> {
     (!sha.is_empty()).then_some(sha)
 }
 
+/// The paths of `lines` that git gives for the folder `dir`, read against it with links followed;
+/// `None` for one that is missing.
+fn real_paths<'a>(
+    dir: &'a str,
+    lines: std::str::Lines<'a>,
+) -> impl Iterator<Item = Option<PathBuf>> + 'a {
+    lines.map(move |line| std::fs::canonicalize(Path::new(dir).join(line)).ok())
+}
+
 /// The folder of the git folder all of `repo`'s checkouts share, where git keeps one folder per
 /// linked worktree, and the name of `repo`'s own there, `None` for the main checkout; `None` when
 /// git does not say.
 fn worktrees_folder(repo: &str) -> Option<(PathBuf, Option<String>)> {
     let out = git(repo, &["rev-parse", "--git-dir", "--git-common-dir"])?;
-    let mut folders = out
-        .lines()
-        .map(|line| std::fs::canonicalize(Path::new(repo).join(line)).ok());
+    let mut folders = real_paths(repo, out.lines());
     let (own, shared) = (folders.next()??, folders.next()??);
     let worktrees = shared.join("worktrees");
     let name = (own.parent() == Some(worktrees.as_path()))
@@ -202,13 +214,52 @@ pub fn drop_gone_checkouts(db: &mut Connection, repo: &str) -> rusqlite::Result<
     drop_layers(db, &held)
 }
 
-/// `graphDbPath(repo)`: where the repo's graph lives.
+/// The folder that holds a project's graph: `DATA_DIR_NAME` in src/program.ts.
+pub const DATA_DIR_NAME: &str = ".code-graph";
+
+/// The graph file of the folder `repo`, for the command, the MCP server and the package's
+/// `graphDbPath` alike: the one in its main checkout when it is the top of a linked worktree
+/// (`main_checkout_of`), else the one in the folder itself.
 pub fn graph_file(repo: &str) -> String {
-    Path::new(repo)
-        .join(".code-graph")
-        .join("graph.db")
-        .to_string_lossy()
-        .into_owned()
+    let main = main_checkout_of(repo);
+    let top = main.as_deref().unwrap_or(repo).trim_end_matches('/');
+    format!("{top}/{DATA_DIR_NAME}/graph.db")
+}
+
+/// The main checkout of the linked worktree whose top folder is `dir`; `None` for any other folder,
+/// and for a worktree whose main checkout is bare, missing or cannot be told. A main checkout's
+/// `.git` is a folder, so it is told apart without running git.
+fn main_checkout_of(dir: &str) -> Option<String> {
+    if !Path::new(dir).join(".git").is_file() {
+        return None;
+    }
+    let out = git_of_folder(dir, &["rev-parse", "--git-dir", "--git-common-dir"])?;
+    let mut folders = real_paths(dir, out.lines());
+    let (own, shared) = (folders.next()??, folders.next()??);
+    if own == shared {
+        return None;
+    }
+    let listed = git_of_folder(dir, &["worktree", "list", "--porcelain"])?;
+    let main = listed.lines().next()?.strip_prefix("worktree ")?;
+    // With a separate git folder git lists that folder itself, which holds no `.git`.
+    if !Path::new(main).join(".git").exists() {
+        return None;
+    }
+    let out = git_of_folder(main, &["rev-parse", "--is-bare-repository", "--git-dir"])?;
+    let mut lines = out.lines();
+    let checked_out = lines.next() == Some("false");
+    let its_own = real_paths(main, lines).next()?? == shared;
+    (checked_out && its_own).then(|| main.to_string())
+}
+
+/// `git` for the repo the folder `dir` itself is in, whatever repo the environment names: in a hook
+/// git sets GIT_DIR, which would answer for that checkout in every folder.
+fn git_of_folder(dir: &str, args: &[&str]) -> Option<String> {
+    let mut command = Command::new("git");
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
+        command.env_remove(name);
+    }
+    output_of(command, dir, args)
 }
 
 /// A word as a POSIX shell reads it back.
@@ -355,7 +406,7 @@ impl GraphRead {
 }
 
 /// The graph a read answers from when not the repo's own. `db`
-/// is the path of a graph database read in place of the repo's .code-graph/graph.db, always read
+/// is the path of a graph database read in place of the repo's own (`graph_file`), always read
 /// only; `layer` the layer answered from in place of the one `read_layer` chooses, such as a task's
 /// or a feature's.
 #[derive(Debug, Clone, Default)]

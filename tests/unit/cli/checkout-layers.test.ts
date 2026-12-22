@@ -1,15 +1,16 @@
 // The layers of one graph file that a host and the `code-graph` command share: `index` writes the
 // layer of the checkout it runs in, never a host's `base`; a host's open for write marks the file,
 // and the command then never upgrades it under the host; a read with no layer named takes the one
-// at the commit asked about; `index` drops only the layers of worktrees git no longer lists; and the
-// declared areas, concepts and databases keep what a host's `base` says of them.
+// at the commit asked about; `index` drops only the layers of worktrees git no longer lists; the
+// declared areas, concepts and databases keep what a host's `base` says of them; and a linked worktree
+// uses its main checkout's file.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { runCli } from "../rust-cli.ts";
-import { BASE_LAYER, buildLayer, dropLayer, EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, graphDbPath, listAreas, openGraphDb, unplacedFiles, upsertArea, upsertConcept, upsertDatabase } from "../../../src/index.ts";
+import { BASE_LAYER, buildLayer, dropLayer, EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, graphDbPath, listAreas, openGraphDb, openGraphDbReadOnly, unplacedFiles, upsertArea, upsertConcept, upsertDatabase } from "../../../src/index.ts";
 import { GraphSession } from "../../../src/mcp/index.ts";
 import { git } from "../../lib/git.ts";
 import { openSqlite } from "../../lib/graph-file.ts";
@@ -103,19 +104,13 @@ function worktree(folder: string): string {
   return top;
 }
 
-/** Puts a copy of the main checkout's graph in the worktree `top`, so one file holds both checkouts. */
-function shareGraph(top: string): void {
-  mkdirSync(path.join(top, ".code-graph"), { recursive: true });
-  copyFileSync(graphDbPath(repo), graphDbPath(top));
-}
-
 describe("the layer index writes", () => {
   test("the main checkout's is checkout:main and a linked worktree's its name under .git/worktrees; never base", async () => {
     expect(await index()).toMatchObject({ current: false, layer: MAIN_LAYER });
     expect(await layers()).toEqual([MAIN_LAYER]);
     const linked = worktree("fix");
     expect(await index(linked)).toMatchObject({ layer: "checkout:fix" });
-    expect(await layers(linked)).toEqual(["checkout:fix"]);
+    expect(await layers()).toEqual(["checkout:fix", MAIN_LAYER]);
     // From a folder below the worktree's top, and for a second worktree whose folder has the same name.
     expect(await index(path.join(linked, "src"))).toMatchObject({ current: true, layer: "checkout:fix" });
     expect(await index(worktree("other/fix"))).toMatchObject({ layer: "checkout:fix1" });
@@ -125,10 +120,9 @@ describe("the layer index writes", () => {
     await index();
     const linked = worktree("trees/main");
     expect(git(linked, "rev-parse", "--git-dir")).toEndWith("/worktrees/main");
-    shareGraph(linked);
     commitFiles(linked, { "src/linked.ts": "export const linked = 1;\n" }, "linked");
     expect(await index(linked)).toMatchObject({ current: false, layer: "checkout:worktrees/main" });
-    expect(await layers(linked)).toEqual([MAIN_LAYER, "checkout:worktrees/main"]);
+    expect(await layers()).toEqual([MAIN_LAYER, "checkout:worktrees/main"]);
   });
 
   test("a build of base or of a checkout layer leaves the other row for row as it was", async () => {
@@ -146,12 +140,11 @@ describe("the layer index writes", () => {
   test("a worktree on another commit leaves the main checkout's layer in the same file as it was", async () => {
     await index();
     const linked = worktree("fix");
-    shareGraph(linked);
-    const main = await withDb((db) => rowsOf(db, MAIN_LAYER), linked);
+    const main = await withDb((db) => rowsOf(db, MAIN_LAYER));
     commitFiles(linked, { "src/fixed.ts": "export const fixed = 1;\n" }, "fixed");
     await index(linked);
-    expect(await layers(linked)).toEqual(["checkout:fix", MAIN_LAYER]);
-    expect(await withDb((db) => rowsOf(db, MAIN_LAYER), linked)).toEqual(main);
+    expect(await layers()).toEqual(["checkout:fix", MAIN_LAYER]);
+    expect(await withDb((db) => rowsOf(db, MAIN_LAYER))).toEqual(main);
   });
 });
 
@@ -581,4 +574,211 @@ test("a session's next call sees that a host dropped the layer it reads, and nam
   const next = await session.call("code_graph_find", { query: "total" });
   expect(next.isError).toBe(true);
   expect(JSON.stringify(next.content)).toContain("task:01T");
+});
+
+/** The graph file in the folder `top` itself, whatever checkout it is. */
+const ownFile = (top: string): string => path.join(top, ".code-graph", "graph.db");
+
+/** What `code-graph find` answers in `cwd`: the commit it read, the repo it names and the name of its first hit, if any. */
+async function finds(query: string, cwd: string, env: Record<string, string> = {}): Promise<{ commit: string; repo: string; best?: string }> {
+  const run = await cg(["find", query, "--json"], cwd, env);
+  expect(run.err).toBe("");
+  const { freshness, hits } = JSON.parse(run.out);
+  return { commit: freshness.commit, repo: freshness.repo, best: hits[0]?.name };
+}
+
+/** Every file under `folder` with its bytes; none when it is missing. */
+function filesIn(folder: string): Record<string, string> {
+  if (!existsSync(folder)) return {};
+  const files = readdirSync(folder, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile());
+  return Object.fromEntries(files.map((entry) => path.join(entry.parentPath, entry.name)).sort().map((file) => [file, readFileSync(file, "base64")]));
+}
+
+describe("a linked worktree", () => {
+  test("reads its main checkout's graph, and index adds its layer there and leaves the main checkout's as it was", async () => {
+    await index();
+    const main = await withDb((db) => rowsOf(db, MAIN_LAYER));
+    const linked = worktree("fix");
+    const fixed = commitFiles(linked, { "src/fixed.ts": "export function fixedTotal(): number {\n  return 3;\n}\n" }, "fixed");
+    expect(await index(linked)).toMatchObject({ repo: linked, commit: fixed, current: false, layer: "checkout:fix" });
+    expect(await finds("fixedTotal", linked)).toMatchObject({ commit: fixed, repo: linked, best: "fixedTotal" });
+    expect((await finds("fixedTotal", repo)).commit).toBe(first);
+    expect(await layers()).toEqual(["checkout:fix", MAIN_LAYER]);
+    expect(await withDb((db) => rowsOf(db, MAIN_LAYER))).toEqual(main);
+    expect(existsSync(path.join(linked, ".code-graph"))).toBe(false);
+  });
+
+  test("builds its own layer though the main checkout's holds its commit", async () => {
+    await index();
+    expect(await index(worktree("fix"))).toMatchObject({ current: false, layer: "checkout:fix" });
+    expect(await layers()).toEqual(["checkout:fix", MAIN_LAYER]);
+  });
+
+  test("makes the main checkout's graph when it has none, kept out of git there", async () => {
+    const plain = path.join(scratch, "plain");
+    gitRepo(plain, { "a.ts": "export const a = 1;\n" });
+    git(plain, "worktree", "add", "-q", "--detach", path.join(scratch, "linked"));
+    await index(path.join(scratch, "linked"));
+    openGraphDb(path.join(scratch, "linked")).close();
+    expect(readFileSync(path.join(plain, ".code-graph", ".gitignore"), "utf8")).toBe("*\n");
+    expect(git(plain, "status", "--porcelain")).toBe("");
+    expect(existsSync(path.join(scratch, "linked", ".code-graph"))).toBe(false);
+  });
+
+  test("a host's open there marks the main checkout's graph and makes no folder in the worktree", async () => {
+    await index();
+    const linked = worktree("fix");
+    await asHost(() => {}, linked);
+    expect(header().mark).toBe(HOST_MARK);
+    expect(existsSync(path.join(linked, ".code-graph"))).toBe(false);
+  });
+
+  test("diff compares the worktree's own files, in the main checkout's graph", async () => {
+    await index();
+    const linked = worktree("fix");
+    writeFileSync(path.join(linked, "src/shop.ts"), "export function total(): number {\n  return 1;\n}\nexport function draft(): number {\n  return 4;\n}\n");
+    const run = await cg(["diff", "HEAD", ...BY_NAME, "--json"], linked);
+    expect(run.err).toBe("");
+    const answer = JSON.parse(run.out);
+    expect(answer).toMatchObject({ repo: linked, base: { commit: first }, candidate: { source: "working-folder" } });
+    expect(answer.added.items.map((symbol: { qualifiedName: string }) => symbol.qualifiedName)).toEqual(["draft"]);
+    expect(await layers()).toContain(answer.candidate.layer);
+    expect(existsSync(path.join(linked, ".code-graph"))).toBe(false);
+  });
+
+  test("leaves an old graph of its own byte for byte as it was, and no command answers from it", async () => {
+    const linked = worktree("fix");
+    commitFiles(linked, { "src/old.ts": "export function oldOnly(): number {\n  return 5;\n}\n" }, "old");
+    // The graph an older index built there: a data folder named outright is opened where it lies.
+    const old = openGraphDb(linked, null, { dataDir: ".code-graph" });
+    await buildLayer(old, linked, git(linked, "rev-parse", "HEAD"), "checkout:fix", { strategy: "name-based" });
+    old.close();
+    const before = filesIn(path.join(linked, ".code-graph"));
+    expect(Object.keys(before)).toContain(ownFile(linked));
+    expect((await cg(["find", "oldOnly"], linked)).err).toContain("no code graph of");
+
+    git(linked, "rm", "-q", "src/old.ts");
+    git(linked, "commit", "-q", "-m", "gone");
+    const run = await cg(["diff", first, "HEAD", ...BY_NAME], linked);
+    expect(run.code).toBe(0);
+    await index(linked);
+    expect((await finds("oldOnly", linked)).best).toBeUndefined();
+    expect(JSON.stringify(await new GraphSession(linked).call("code_graph_find", { query: "oldOnly" }))).not.toContain("src/old.ts");
+    expect(filesIn(path.join(linked, ".code-graph"))).toEqual(before);
+  });
+
+  test("a read makes no file in either checkout when the main one has no graph", async () => {
+    const linked = worktree("fix");
+    for (const args of [["find", "total"], ["stats"], ["tools", "install"]]) {
+      const run = await cg(args, linked, { CODE_GRAPH_STATE_DIR: noInstalls() });
+      expect([args[0], run.code]).toEqual([args[0], 1]);
+      expect(run.err).toContain("run `code-graph index`");
+    }
+    expect((await new GraphSession(linked).call("code_graph_find", { query: "total" })).isError).toBe(true);
+    expect(() => openGraphDbReadOnly(linked)).toThrow(`no code graph at ${ownFile(repo)}`);
+    for (const top of [repo, linked]) expect(existsSync(path.join(top, ".code-graph"))).toBe(false);
+  });
+
+  test("two that index at the same time both end with their own whole layer", async () => {
+    const names = ["left", "right"];
+    const tops = names.map(worktree);
+    const commits = tops.map((top, i) => commitFiles(top, { [`src/${names[i]}.ts`]: `export function ${names[i]}Total(): number {\n  return ${i};\n}\n` }, names[i]));
+    // The first open of the file, which makes its tables, is raced as well.
+    await Promise.all(tops.map((top) => index(top)));
+    expect(await layers()).toEqual(["checkout:left", "checkout:right"]);
+    for (const [i, top] of tops.entries()) {
+      expect(await finds(`${names[i]}Total`, top)).toMatchObject({ commit: commits[i], best: `${names[i]}Total` });
+      const raced = await withDb((db) => rowsOf(db, `checkout:${names[i]}`));
+      const counts = Object.fromEntries(Object.entries(raced).map(([table, rows]) => [table, rows.length]));
+      await index(top, "--force");
+      const alone = await withDb((db) => rowsOf(db, `checkout:${names[i]}`));
+      expect(Object.fromEntries(Object.entries(alone).map(([table, rows]) => [table, rows.length]))).toEqual(counts);
+    }
+  });
+
+  test("is found from a git hook, whose environment names the worktree's git folder", async () => {
+    await index();
+    const linked = worktree("fix");
+    const run = await cg(["index", ...BY_NAME], linked, { GIT_DIR: git(linked, "rev-parse", "--absolute-git-dir") });
+    expect([run.err, run.code]).toEqual(["", 0]);
+    expect(await layers()).toEqual(["checkout:fix", MAIN_LAYER]);
+    expect(existsSync(path.join(linked, ".code-graph"))).toBe(false);
+  });
+});
+
+describe("the checkouts that keep their own graph", () => {
+  /** `git worktree add` run on the git folder or checkout `of`; the new worktree. */
+  const worktreeOf = (of: string, name: string): string => {
+    const top = path.join(scratch, name);
+    git(of, "worktree", "add", "-q", "--detach", top);
+    return top;
+  };
+  const clone = (...args: string[]): string => git(scratch, "-c", "protocol.file.allow=always", "clone", "-q", ...args);
+
+  const KEEPING: Record<string, () => string> = {
+    "a worktree of a bare repo": () => {
+      clone("--bare", repo, "shop.git");
+      return worktreeOf(path.join(scratch, "shop.git"), "of-bare");
+    },
+    "a worktree of a bare repo in a folder's .git": () => {
+      clone("--bare", repo, "project/.git");
+      return worktreeOf(path.join(scratch, "project"), "project/tree");
+    },
+    "a worktree whose main checkout has a separate git folder": () => {
+      clone(`--separate-git-dir=${path.join(scratch, "store")}`, repo, "apart");
+      return worktreeOf(path.join(scratch, "apart"), "of-apart");
+    },
+    "a worktree whose main checkout is missing": () => {
+      clone(`--separate-git-dir=${path.join(scratch, "store")}`, repo, "apart");
+      const top = worktreeOf(path.join(scratch, "apart"), "of-missing");
+      rmSync(path.join(scratch, "apart"), { recursive: true });
+      return top;
+    },
+    "a submodule": () => {
+      const outer = path.join(scratch, "outer");
+      gitRepo(outer, { "a.ts": "export const a = 1;\n" });
+      git(outer, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", repo, "shop");
+      return path.join(outer, "shop");
+    },
+    "a worktree of a submodule": () => worktreeOf(KEEPING["a submodule"]!(), "of-submodule"),
+    "a main checkout": () => {
+      clone(repo, "copy");
+      return path.join(scratch, "copy");
+    },
+  };
+
+  for (const [name, make] of Object.entries(KEEPING)) {
+    test(`${name}: the command, the MCP server and the package agree`, async () => {
+      const top = make();
+      await index(top);
+      expect(existsSync(ownFile(top))).toBe(true);
+      expect(graphDbPath(top)).toBe(ownFile(top));
+      expect(await finds("total", top)).toMatchObject({ commit: first, repo: top });
+      expect(JSON.stringify(await new GraphSession(top).call("code_graph_find", { query: "total" }))).toContain(`commit\\":\\"${first}`);
+      // The one graph made, so none lies in a git folder or beside a missing checkout.
+      const graphs = readdirSync(scratch, { recursive: true, encoding: "utf8" }).filter((file) => path.basename(file) === "graph.db");
+      expect(graphs.map((file) => path.join(scratch, file))).toEqual([ownFile(top)]);
+    });
+  }
+
+  test("a worktree git can no longer read, as its main checkout was deleted whole", () => {
+    const linked = worktree("fix");
+    rmSync(repo, { recursive: true });
+    expect(graphDbPath(linked)).toBe(ownFile(linked));
+  });
+});
+
+describe("graphDbPath", () => {
+  test("gives a linked worktree its main checkout's file, only at its top, in the default folder and with no repo named", () => {
+    const linked = worktree("fix");
+    expect(graphDbPath(linked)).toBe(ownFile(repo));
+    expect(graphDbPath(`${linked}/`)).toBe(ownFile(repo));
+    expect(graphDbPath(path.join(linked, "src"))).toBe(ownFile(path.join(linked, "src")));
+    for (const dataDir of [".tmb", ".code-graph"]) expect(graphDbPath(linked, null, dataDir)).toBe(path.join(linked, dataDir, "graph.db"));
+    expect(graphDbPath(linked, "org/api")).toBe(path.join(linked, ".code-graph/graphs/org/api.db"));
+    // A repo of a workspace that is itself a worktree keeps the workspace's file.
+    expect(graphDbPath(scratch, "fix")).toBe(path.join(scratch, ".code-graph/graphs/fix.db"));
+    expect(graphDbPath(repo)).toBe(ownFile(repo));
+    expect(graphDbPath(scratch)).toBe(ownFile(scratch));
+  });
 });

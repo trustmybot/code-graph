@@ -79,7 +79,8 @@ export const openGraphDb: Db["openGraphDb"] = (projectDir, repo = null, files = 
   const repoDir = repo === null ? projectDir : path.join(projectDir, repo);
   const db = new GraphDatabase(new native.NativeGraphConnection(classifying(() => addon().openGraphConnection(file, files.program, undefined, undefined, repoDir))));
   try {
-    ignoreGraphFolder(path.join(projectDir, files.dataDir ?? DATA_DIR_NAME));
+    // The project's graph lies in its data folder, a linked worktree's in its main checkout's; a workspace's in folders below it.
+    ignoreGraphFolder(repo === null ? path.dirname(file) : path.join(projectDir, files.dataDir ?? DATA_DIR_NAME));
   } catch (error) {
     db.close();
     throw error;

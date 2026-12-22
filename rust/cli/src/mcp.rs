@@ -1,7 +1,7 @@
 //! The code graph's MCP server over stdio.
 //! One repo's graph, read fresh on each call, served as read-only tools; a fixable failure is an
 //! isError answer that names the fix. The one tool that writes is `code_graph_diff`, and only this:
-//! in `<repo>/.code-graph/`, diff layers in graph.db, which the diff's cleanup rule drops, and parse
+//! in the folder of the repo's graph file (`repo::graph_file`), diff layers in graph.db, which the diff's cleanup rule drops, and parse
 //! rows it never drops, so graph.db grows with each new snapshot; the folder, graph.db and its WAL
 //! files when missing, an older schema upgraded unless a host uses the file; `.gitignore` when
 //! missing. For an index or working-folder side, a temp copy of the index removed after the run, and objects in `.git/objects`
