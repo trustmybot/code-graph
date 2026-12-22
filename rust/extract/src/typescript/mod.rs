@@ -1213,6 +1213,22 @@ fn description_text(src: &Source16, pair: Node<'_>) -> Option<String> {
     letters.then_some(joined)
 }
 
+/// The name a file exports its default under, and the name an import of it reads (`export default`).
+const DEFAULT: &str = "default";
+
+/// The name a default import binds, as `import Name from` writes it.
+fn default_import(statement: Node<'_>) -> Option<Node<'_>> {
+    named(statement)
+        .into_iter()
+        .find(|c| c.kind() == "import_clause")
+        .and_then(|clause| named(clause).into_iter().find(|c| c.kind() == "identifier"))
+}
+
+/// Whether a clause's name is one an import or an export can name: `default` is a keyword there.
+fn is_exported_name(name: Node<'_>) -> bool {
+    name.kind() == "identifier" || name.kind() == DEFAULT
+}
+
 /// The module an import specifier's statement imports, without its quotes (`importSource`).
 fn import_source(src: &Source16, specifier: Node<'_>) -> Option<String> {
     let mut stmt = specifier.parent();
@@ -1510,6 +1526,17 @@ impl<'t> Walk<'t, '_> {
             self.reexports(node);
         } else if t == "import_statement" {
             let spec = field(node, "source").map(|s| inner_text(src, s));
+            if let Some(local) = default_import(node) {
+                self.out.push_edge(ExtractedEdge {
+                    src: self.module,
+                    kind: "imports".to_string(),
+                    dst_name: DEFAULT.to_string(),
+                    line: line(node),
+                    hint: spec.clone(),
+                    local: Some(text(src, local)),
+                    ..Default::default()
+                });
+            }
             for s in descendants_of_type(node, &["import_specifier"]) {
                 let Some(n) = field(s, "name")
                     .map(|n| text(src, n))
@@ -1906,11 +1933,21 @@ impl<'t> Walk<'t, '_> {
             }
             return;
         }
+        if source.is_none() && children(stmt).iter().any(|c| c.kind() == DEFAULT) {
+            // A default export names a declaration, or a value the file declares or imports. Any
+            // other value, such as an object or a call, has no name another file can reach.
+            let declared = field(stmt, "declaration").and_then(|d| field(d, "name"));
+            let value = unwrapped(field(stmt, "value")).filter(|v| v.kind() == "identifier");
+            if let Some(original) = declared.or(value).map(|n| text(src, n)) {
+                self.export_own(DEFAULT.to_string(), original);
+            }
+            return;
+        }
         for s in clause.map(|c| named(*c)).unwrap_or_default() {
             if s.kind() != "export_specifier" {
                 continue;
             }
-            let Some(original) = field(s, "name").filter(|o| o.kind() == "identifier") else {
+            let Some(original) = field(s, "name").filter(|o| is_exported_name(*o)) else {
                 continue;
             };
             let original = text(src, original);
@@ -1923,19 +1960,25 @@ impl<'t> Walk<'t, '_> {
                 });
                 continue;
             }
-            if let Some((from_name, from_source)) = self.imported.get(&original) {
-                self.out.export(ExtractedExport::Name {
-                    name,
-                    original: from_name.clone(),
-                    source: Some(from_source.clone()),
-                });
-            } else if name != original {
-                self.out.export(ExtractedExport::Name {
-                    name,
-                    original,
-                    source: None,
-                });
-            }
+            self.export_own(name, original);
+        }
+    }
+
+    /// Records that the file exports `original`, a name it imports or declares, as `name`; a
+    /// declaration exported under its own name needs no record.
+    fn export_own(&mut self, name: String, original: String) {
+        if let Some((from_name, from_source)) = self.imported.get(&original) {
+            self.out.export(ExtractedExport::Name {
+                name,
+                original: from_name.clone(),
+                source: Some(from_source.clone()),
+            });
+        } else if name != original {
+            self.out.export(ExtractedExport::Name {
+                name,
+                original,
+                source: None,
+            });
         }
     }
 
@@ -1998,11 +2041,21 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
     let string_constants = scope::file_string_constants(&text, root, &names.imports);
     let mut imported = HashMap::new();
     for s in descendants_of_type(root, &["import_specifier"]) {
-        if let Some(n) = field(s, "name").filter(|n| n.kind() == "identifier")
+        if let Some(n) = field(s, "name").filter(|n| is_exported_name(*n))
             && let Some(source) = import_source(&text, s)
         {
             let local = field(s, "alias").unwrap_or(n);
             imported.insert(text.text(local), (text.text(n), source));
+        }
+    }
+    for statement in descendants_of_type(root, &["import_statement"]) {
+        if let Some(local) = default_import(statement)
+            && let Some(source) = field(statement, "source")
+        {
+            imported.insert(
+                text.text(local),
+                (DEFAULT.to_string(), inner_text(&text, source)),
+            );
         }
     }
     let mut walk = Walk {

@@ -94,7 +94,7 @@ describe("TypeScript reads of a JSON file's keys", () => {
   });
 
   test("no edge, and no unresolved reference, for a hidden name, a computed key, a bare use, a type, or a file the graph does not read as settings", async () => {
-    const { stats, reads, db } = await built({
+    const { reads, db } = await built({
       "config/app.json": CONFIG,
       "config/list.json": lines('["a", "b"]'),
       "dist/built.json": lines('{ "version": "1" }'),
@@ -123,7 +123,12 @@ describe("TypeScript reads of a JSON file's keys", () => {
       ),
     });
     expect(reads).toEqual([]);
-    expect(stats.unresolved).toBe(0);
+    // The two imports that reach no file of the graph are unresolved as imports; no read is.
+    const unresolved = db.query("SELECT kind, hint FROM edges WHERE resolution = 'unresolved' ORDER BY hint").all();
+    expect(unresolved).toEqual([
+      { kind: "imports", hint: "../dist/built.json" },
+      { kind: "imports", hint: "./gone.json" },
+    ]);
     db.close();
   });
 

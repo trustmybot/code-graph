@@ -296,10 +296,16 @@ pub fn module_bindings(src: &Source16, root: Node<'_>) -> ModuleBindings {
         bindings
             .names
             .insert(alias.clone().unwrap_or_else(|| n.clone()));
-        if let Some(alias) = alias.filter(|a| !a.is_empty())
+        // `default` is no name a reference could go by: the resolver follows the import's own name.
+        if let Some(alias) = alias.filter(|a| !a.is_empty() && n != super::DEFAULT)
             && super::import_source(src, s).is_some_and(|m| m.starts_with('.'))
         {
             bindings.aliases.insert(alias, n);
+        }
+    }
+    for statement in descendants_of_type(root, &["import_statement"]) {
+        if let Some(local) = super::default_import(statement) {
+            bindings.names.insert(text(src, local));
         }
     }
     for top in named(root) {

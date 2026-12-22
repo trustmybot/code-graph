@@ -304,7 +304,7 @@ flowchart TD
     E -- no --> L
     E -- yes --> F["Follow the chain step by step"]
     F -- "each step proven" --> L
-    F -- "a file seen twice, or a step not proven" --> U
+    F -- "a name of a file seen twice, or a step not proven" --> U
 ```
 
 - **Example 1.** Two files each declare `total`. A call in `checkout.ts` resolves to the one `checkout.ts` imports, never to the other.
@@ -806,12 +806,14 @@ The cases of [Edges on proof](#edges-on-proof).
 - **A name that reaches a file through a re-export resolves to where it is declared**. A re-export is proof. The import's edge to the re-exporting file stays.
   - **A TypeScript or JavaScript import has a second edge, to the definition** (trustmybot/code-graph#76), whatever the definition is: a function, a class, a variable, an interface, a type alias or an enum. So the symbol's card lists the importer and its tests, and the re-exporting file's card keeps its own. The second edge's `hint` is `<re-exported>`. A name that leads to no one declaration has only the edge to the file.
   - **Example.** `ui/index.ts` has `export { COLUMNS } from "./columns.ts"` and `a.ts` has `import { COLUMNS } from "./ui/index.ts"`. `a.ts` is an importer of both `ui/index.ts` and `COLUMNS`.
+  - **An import that reaches a default export links to the symbol the default export names**, in the same two edges, directly or through any chain of re-exporting files and new names. The default export names a declaration (`export default function total() {}`), or a name the file declares or imports (`export default total`, `export { total as default }`), read through parentheses and a cast. Any other value has no symbol of its own, so the import has only the edge to the file, and a use of the name has none: an object, a call such as `memo(Button)`, a function or a class with no name.
+  - **Example.** `ui/Button.tsx` ends with `export default Button`, `ui/index.ts` has `export { default as Action } from "./Button"` and `Page.tsx` has `import { Action } from "./ui"`. `Page.tsx` is an importer of `Button`, and `<Action />` there resolves to it.
 - **A JSX element resolves to its component, a `const` included**. `<Card />` resolves to `const Card = memo(...)` as it does to `function Card()`.
 - **A TypeScript or JavaScript class resolves to the parent it extends, a `const` included**. `class A extends Base` resolves to `const Base = mixin(X)` as it does to `class Base`.
 
 | Re-exports | Followed | Not followed |
 |---|---|---|
-| TypeScript and JavaScript | By name, with or without a new name; an import followed by an export; a star, which never gives the default export; a star under a name | CommonJS; a re-export of a default export |
+| TypeScript and JavaScript | By name, with or without a new name; an import followed by an export; a default export that names a symbol; a star, which never gives the default export; a star under a name | CommonJS; a default export with no symbol of its own |
 | Python | A top-level `from .a import f`, with or without a new name; `from .a import *`, which follows `__all__` when it is a plain list of names and otherwise the public top-level names | An import under `if` or `try`; an `__all__` built by code; `import pkg` followed by `pkg.f()`, which is not a re-export |
 | Ties | A name the file declares or exports by name wins over a star | A name two stars bring from different declarations stays unresolved |
 

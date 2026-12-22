@@ -9,6 +9,7 @@ import { indexProject, openView } from "../lib/workspace.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
 import { git } from "../lib/git.ts";
+import { gitRepo } from "../lib/project.ts";
 import { installPinnedTools } from "../lib/pinned-tools.ts";
 import { type AreaEdges, areaEdges, BASE_LAYER, buildLayer, deadCode, lookupSymbol, openGraphDb, testsFor, upsertArea } from "../../src/index.ts";
 
@@ -347,5 +348,187 @@ describe.each(["name-based", "type-based"] as const)("an import through a re-exp
   test("a class that extends a const resolves to it, and the dead-code listing leaves the const out", () => {
     expect(callers("Base")).toEqual(["src/Child.ts:Child", "src/Far.ts:Far", "src/mixin.ts:Same"]);
     expect(deadCode(db, LAYER).rows.map((r) => r.qualifiedName)).not.toContain("Base");
+  });
+});
+
+// An import that reaches a file's default export, directly or through any chain of re-exporting
+// files and renames, links to the symbol the default export names.
+const DEFAULTS: Record<string, string> = {
+  ".gitignore": ".code-graph/\n",
+  "tsconfig.json": JSON.stringify({ compilerOptions: { target: "ESNext", module: "ESNext", moduleResolution: "bundler", allowImportingTsExtensions: true, allowJs: true, noEmit: true, strict: true, jsx: "preserve", paths: { "@app/*": ["./src/*"] } }, include: ["**/*.ts", "**/*.tsx", "**/*.js"] }),
+  // What a default export names: a function, a class, a const, a name given in a clause, and one in a cast.
+  "src/total.ts": "export default function total(n: number): number { return n; }\n",
+  "src/Cart.ts": "export default class Cart { size() { return 1; } }\n",
+  "src/Panel.tsx": "const Panel = (p: { n: number }) => <i>{p.n}</i>;\nexport default Panel;\n",
+  "src/limits.ts": "const LIMITS = [1, 2];\nexport { LIMITS as default };\n",
+  "src/cast.ts": "function rounded(n: number): number { return n; }\nexport default rounded as (n: number) => number;\n",
+  "src/over.ts": "export default function over(a: string): string;\nexport default function over(a: number): number;\nexport default function over(a: any): any { return a; }\n",
+  "src/plain.js": "function plain() { return 1; }\nexport default plain;\n",
+  // The chains.
+  "src/index.ts": [
+    'export { default as sum } from "./total.ts";',
+    'import Basket from "./Cart.ts";',
+    'import { default as Pane } from "./Panel.tsx";',
+    "export { Basket, Pane as Board };",
+    'export { default } from "./limits.ts";',
+    "",
+  ].join("\n"),
+  "src/again.ts": 'import { sum } from "./index.ts";\nexport default sum;\n',
+  "src/twice-named.ts": 'export { default } from "./hub.ts";\nexport { fetched } from "./fetched.ts";\n',
+  "src/hub.ts": 'import { fetched } from "./twice-named.ts";\nexport default fetched;\n',
+  "src/fetched.ts": "export function fetched() { return 1; }\n",
+  // The uses: a call, a `new`, a JSX element, a value read and an extended class.
+  "src/direct.tsx": [
+    'import addUp from "./total.ts";',
+    'import Box, { type Nothing } from "./Cart.ts";',
+    'import { default as Side } from "./Panel.tsx";',
+    'import caps from "./limits.ts";',
+    'import cut from "./cast.ts";',
+    'import both from "./over.ts";',
+    'import simple from "./plain.js";',
+    "export function directCalls() { return addUp(1) + cut(2) + both(3) + simple(); }",
+    "export function directNew() { return new Box(); }",
+    "export function directElement() { return <Side n={1} />; }",
+    "export function directRead() { return [caps]; }",
+    "export class Bigger extends Box {}",
+    "export function shadow(addUp: () => number) { return addUp(); }",
+    "",
+  ].join("\n"),
+  "src/far.tsx": [
+    'import caps, { sum, Basket, Board as Wall } from "./index.ts";',
+    'import again from "./again.ts";',
+    'import got from "./twice-named.ts";',
+    "export function farCalls() { return sum(1) + again(2) + got(); }",
+    "export function farNew() { return new Basket(); }",
+    "export function farElement() { return <Wall n={1}></Wall>; }",
+    "export function farRead() { return [caps]; }",
+    "",
+  ].join("\n"),
+  "src/aliased.tsx": [
+    'import addUp from "@app/total";',
+    'import Side from "@app/Panel";',
+    "export function aliasedCall() { return addUp(1); }",
+    "export function aliasedElement() { return <Side n={1} />; }",
+    "",
+  ].join("\n"),
+  "tests/total.test.ts": 'import addUp from "../src/total.ts";\naddUp(1);\n',
+  "tests/cart.test.ts": 'import { Basket } from "../src/index.ts";\nexport const n = 1;\n',
+  // No symbol of its own, a star, a cycle and two declarations.
+  "src/wrapped.tsx": "declare function memo<T>(f: T): T;\nfunction Inner(p: { n: number }) { return <i>{p.n}</i>; }\nexport default memo(Inner);\n",
+  "src/table.ts": "export default { default: () => 1, run() { return 1; } };\n",
+  "src/nameless.ts": "export default function () { return 1; }\n",
+  "src/namelessClass.ts": "export default class { size() { return 1; } }\n",
+  "src/star.ts": 'export * from "./total.ts";\n',
+  "src/ring-a.ts": 'export { default } from "./ring-b.ts";\n',
+  "src/ring-b.ts": 'import back from "./ring-a.ts";\nexport default back;\n',
+  "src/one.ts": "export function either() { return 1; }\n",
+  "src/two.ts": "export function either() { return 2; }\n",
+  "src/both.ts": 'export * from "./one.ts";\nexport * from "./two.ts";\n',
+  "src/unsure.ts": 'export { either as default } from "./both.ts";\n',
+  "src/none.tsx": [
+    'import Wrapped from "./wrapped.tsx";',
+    'import table from "./table.ts";',
+    'import nameless from "./nameless.ts";',
+    'import Nameless from "./namelessClass.ts";',
+    'import star from "./star.ts";',
+    'import ring from "./ring-a.ts";',
+    'import unsure from "./unsure.ts";',
+    'import outside from "some-package";',
+    "export function none() { ring(); star(); unsure(); outside(); return [<Wrapped n={1} />, table, nameless, new Nameless()]; }",
+    "",
+  ].join("\n"),
+};
+
+describe.each(["name-based", "type-based"] as const)("an import that reaches a default export, %s", (strategy) => {
+  const LAYER = BASE_LAYER;
+  let dir: string;
+  let db: ReturnType<typeof openGraphDb>;
+
+  beforeAll(async () => {
+    await installPinnedTools();
+    dir = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-default-exports-")));
+    gitRepo(dir, DEFAULTS);
+    db = openGraphDb(dir, null);
+    expect((await buildLayer(db, dir, git(dir, "rev-parse", "HEAD"), LAYER, { force: true, strategy })).strategy).toBe(strategy);
+  });
+
+  afterAll(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const card = (name: string, file?: string) => {
+    const { cards } = lookupSymbol(db, LAYER, name, file);
+    expect(cards).toHaveLength(1);
+    return cards[0]!;
+  };
+  const importers = (name: string, file?: string) => [...new Set(card(name, file).importers.map((r) => r.path))].sort();
+  const callers = (name: string, file?: string) => card(name, file).callers.map((r) => r.qualifiedName).sort();
+  /** Each resolved edge out of a file to a symbol, as `kind symbol`. */
+  const symbolsFrom = (file: string) =>
+    (
+      db
+        .query(
+          `SELECT DISTINCT e.kind || ' ' || d.path || ':' || d.qualified_name AS edge FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
+           WHERE e.layer = ? AND s.path = ? AND d.kind <> 'file' ORDER BY 1`,
+        )
+        .all(LAYER, file) as { edge: string }[]
+    ).map((r) => r.edge);
+
+  test("the import links to the exported symbol, directly, through a tsconfig path and through re-exporting files", () => {
+    expect(importers("total")).toEqual(["src/again.ts", "src/aliased.tsx", "src/direct.tsx", "src/far.tsx", "tests/total.test.ts"]);
+    expect(importers("Cart")).toEqual(["src/direct.tsx", "src/far.tsx", "src/index.ts", "tests/cart.test.ts"]);
+    expect(importers("Panel")).toEqual(["src/aliased.tsx", "src/direct.tsx", "src/far.tsx", "src/index.ts"]);
+    expect(importers("LIMITS")).toEqual(["src/direct.tsx", "src/far.tsx"]);
+    for (const name of ["rounded", "over", "plain"]) expect(importers(name)).toEqual(["src/direct.tsx"]);
+  });
+
+  test("the import has an edge to the file it names as well", () => {
+    const files = (file: string) =>
+      (
+        db
+          .query("SELECT DISTINCT d.path FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND s.path = ? AND e.kind = 'imports' AND d.kind = 'file' ORDER BY 1")
+          .all(LAYER, file) as { path: string }[]
+      ).map((r) => r.path);
+    expect(files("tests/total.test.ts")).toEqual(["src/total.ts"]);
+    expect(files("src/far.tsx")).toEqual(["src/again.ts", "src/index.ts", "src/twice-named.ts"]);
+    expect(files("src/aliased.tsx")).toEqual(["src/Panel.tsx", "src/total.ts"]);
+  });
+
+  test("a call, a new, a JSX element, a value read and an extended class link to it", () => {
+    expect(callers("total")).toEqual(expect.arrayContaining(["aliasedCall", "directCalls", "farCalls", "tests/total.test.ts"]));
+    expect(callers("total")).not.toContain("shadow");
+    expect(callers("Cart")).toEqual(expect.arrayContaining(["Bigger", "directNew", "farNew"]));
+    expect(callers("Panel")).toEqual(expect.arrayContaining(["aliasedElement", "directElement", "farElement"]));
+    for (const name of ["over", "plain"]) expect(callers(name)).toContain("directCalls");
+    // The compiler types a call through a cast by the cast, so only name-based resolution links that call.
+    if (strategy === "name-based") expect(callers("rounded")).toContain("directCalls");
+    const readers = db
+      .query("SELECT s.qualified_name AS name FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND e.kind = 'references' AND d.qualified_name = 'LIMITS' ORDER BY 1")
+      .all(LAYER) as { name: string }[];
+    expect(readers.map((r) => r.name)).toEqual(["directRead", "farRead"]);
+  });
+
+  test("the symbol's tests are those that reach it through the default export", () => {
+    expect(card("total").tests).toEqual(["tests/total.test.ts"]);
+    expect(card("Cart").tests).toEqual(["tests/cart.test.ts"]);
+    expect(testsFor(db, LAYER, ["total"]).tests.map((t) => t.test)).toEqual(["tests/total.test.ts"]);
+  });
+
+  test("a chain that passes one file twice under two names is no cycle", () => {
+    expect(importers("fetched")).toEqual(["src/far.tsx", "src/hub.ts"]);
+    expect(callers("fetched")).toContain("farCalls");
+  });
+
+  test("a default export with no symbol, a star, a cycle and an ambiguous name give the edge to the file alone", () => {
+    const imports = symbolsFrom("src/none.tsx").filter((e) => e.startsWith("imports "));
+    expect(imports).toEqual([]);
+    expect(importers("Inner")).toEqual([]);
+    for (const file of ["wrapped.tsx", "table.ts", "nameless.ts", "namelessClass.ts", "star.ts", "ring-a.ts", "unsure.ts"]) expect(importers(`src/${file}`)).toContain("src/none.tsx");
+  });
+
+  test("no use of such an import makes an edge by name", () => {
+    if (strategy === "name-based") expect(symbolsFrom("src/none.tsx")).toEqual([]);
+    expect(callers("Inner")).not.toContain("none");
   });
 });

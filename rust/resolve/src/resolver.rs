@@ -478,13 +478,14 @@ impl Resolver {
     }
 
     /// Where `name`, as `path` exports it, is declared: the file itself, or the end of its
-    /// re-exports, followed step by step. None when a step cannot be proven, when a file comes twice
-    /// in one chain, or when two stars give the name from two declarations.
+    /// re-exports, followed step by step. None when a step cannot be proven, when a file's name comes
+    /// twice in one chain, or when two stars give the name from two declarations.
     fn origin_of(&self, path: &str, name: &str) -> Option<Origin> {
         self.follow(path, name, &HashSet::new()).origin
     }
 
-    fn follow(&self, path: &str, name: &str, seen: &HashSet<String>) -> Followed {
+    /// `seen` holds each file and name the chain has passed: a file may come twice under two names.
+    fn follow(&self, path: &str, name: &str, seen: &HashSet<(String, String)>) -> Followed {
         if self.declares(path, name) {
             return Followed {
                 origin: Some(Origin::Declared {
@@ -494,13 +495,13 @@ impl Resolver {
                 cut: false,
             };
         }
-        if seen.contains(path) {
+        let key = (path.to_string(), name.to_string());
+        if seen.contains(&key) {
             return Followed {
                 origin: None,
                 cut: true,
             };
         }
-        let key = (path.to_string(), name.to_string());
         if let Some(known) = self.followed.borrow().get(&key) {
             return Followed {
                 origin: known.clone(),
@@ -508,7 +509,7 @@ impl Resolver {
             };
         }
         let mut deeper = seen.clone();
-        deeper.insert(path.to_string());
+        deeper.insert(key.clone());
         let result = self.follow_exports(path, name, &deeper);
         // An answer cut short by a cycle holds only for the chain that asked.
         if !result.cut {
@@ -519,7 +520,7 @@ impl Resolver {
         result
     }
 
-    fn follow_exports(&self, path: &str, name: &str, seen: &HashSet<String>) -> Followed {
+    fn follow_exports(&self, path: &str, name: &str, seen: &HashSet<(String, String)>) -> Followed {
         let none = |cut| Followed { origin: None, cut };
         let entries: &[ExtractedExport] = self.exports.get(path).map_or(&[], Vec::as_slice);
         // A name the file exports by name wins over every star.
@@ -531,7 +532,8 @@ impl Resolver {
                 _ => false,
             })
             .collect();
-        if by_name.len() > 1 {
+        // The signatures of an overloaded default export each export the one name.
+        if by_name.iter().any(|e| e != &by_name[0]) {
             return none(false);
         }
         match by_name.first() {
@@ -977,8 +979,10 @@ impl Resolver {
                 .import_target(from, edge, None)
                 .file
                 .filter(|t| !t.is_empty())?;
+            // No declaration is named `default`: only an object's key or a class's member can be.
             let hit = self
                 .named(&edge.dst_name)
+                .filter(|_| edge.dst_name != "default" || !builtins::is_script(from))
                 .find(|c| c.path == target)
                 .map(|c| c.id);
             return exact(hit.or_else(|| self.modules.get(&target).copied()));
@@ -1097,7 +1101,20 @@ impl Resolver {
         if nested.len() == 1 {
             return exact(Some(nested[0]));
         }
-        if let Some(via_import) = self.import_map.get(from).and_then(|names| names.get(name)) {
+        // A name a TypeScript or JavaScript file imports is the one its import binds there, whatever
+        // the imported file calls it.
+        if builtins::is_script(from) {
+            let bound = self
+                .import_bindings
+                .get(from)
+                .and_then(|names| names.get(name));
+            if let Some(bound) = bound {
+                let bound = bound.as_ref()?;
+                let file = bound.file.as_deref()?;
+                return exact(self.declaration_at(self.origin_of(file, &bound.name), call));
+            }
+        } else if let Some(via_import) = self.import_map.get(from).and_then(|names| names.get(name))
+        {
             let direct: Vec<&Candidate> = declared
                 .iter()
                 .copied()
@@ -1339,6 +1356,134 @@ mod tests {
         assert_eq!(r.resolve("a.ts", &call("helper", 2)), exact(Some(3)));
         assert_eq!(r.resolve("a.ts", &import("helper", "./b")), exact(Some(3)));
         assert_eq!(r.unresolved_imports, 0);
+    }
+
+    fn exported(name: &str, original: &str, source: Option<&str>) -> ExtractedExport {
+        ExtractedExport::Name {
+            name: name.to_string(),
+            original: original.to_string(),
+            source: source.map(str::to_string),
+        }
+    }
+
+    /// `main` of a.ts reads `Local`, a default import of `spec`: the ids its import and its use
+    /// reach, over b.ts, which declares `helper`, and the files and exports given.
+    fn default_import_of(
+        spec: &str,
+        more: Vec<Candidate>,
+        exports: Vec<(&str, Vec<ExtractedExport>)>,
+    ) -> (Option<u64>, Option<u64>, Option<u64>) {
+        let edge = ExtractedEdge {
+            local: Some("Local".to_string()),
+            ..import("default", spec)
+        };
+        let mut candidates = files();
+        candidates.extend(more);
+        let r = Resolver::new(
+            candidates,
+            &[Pending {
+                from: "a.ts".to_string(),
+                edge: edge.clone(),
+            }],
+            ImportConfig::default(),
+            exports
+                .into_iter()
+                .map(|(path, list)| (path.to_string(), list))
+                .collect(),
+            &HashSet::new(),
+        );
+        (
+            r.resolve("a.ts", &edge).map(|t| t.dst),
+            r.re_exported_definition("a.ts", &edge),
+            r.resolve("a.ts", &call("Local", 2)).map(|t| t.dst),
+        )
+    }
+
+    fn file(id: u64, path: &str) -> Candidate {
+        candidate(id, path, labels::FILE, path)
+    }
+
+    #[test]
+    fn a_default_import_reaches_the_symbol_the_default_export_names() {
+        let direct = vec![("b.ts", vec![exported("default", "helper", None)])];
+        assert_eq!(
+            default_import_of("./b", vec![], direct),
+            (Some(2), Some(3), Some(3))
+        );
+        // Through two files and two names, and past one file twice.
+        let chain = vec![
+            ("c.ts", vec![exported("default", "Named", Some("./d"))]),
+            (
+                "d.ts",
+                vec![
+                    exported("Named", "default", Some("./e")),
+                    exported("inner", "helper", Some("./b")),
+                ],
+            ),
+            ("e.ts", vec![exported("default", "inner", Some("./d"))]),
+        ];
+        let more = vec![file(5, "c.ts"), file(6, "d.ts"), file(7, "e.ts")];
+        assert_eq!(
+            default_import_of("./c", more, chain),
+            (Some(5), Some(3), Some(3))
+        );
+        // The signatures of an overloaded function export the one name.
+        let overloaded = vec![exported("default", "helper", None); 2];
+        assert_eq!(
+            default_import_of("./b", vec![], vec![("b.ts", overloaded)]),
+            (Some(2), Some(3), Some(3))
+        );
+    }
+
+    #[test]
+    fn a_default_import_with_no_proof_reaches_the_file_alone() {
+        // No name exported as the default, not even a key of an object named so.
+        let key = Candidate {
+            reach: Some("member".to_string()),
+            ..candidate(5, "b.ts", labels::FUNCTION, "default")
+        };
+        assert_eq!(
+            default_import_of("./b", vec![key], vec![]),
+            (Some(2), None, None)
+        );
+        // A star never gives the default export.
+        let star = vec![
+            (
+                "c.ts",
+                vec![ExtractedExport::Star {
+                    source: "./b".to_string(),
+                }],
+            ),
+            ("b.ts", vec![exported("default", "helper", None)]),
+        ];
+        assert_eq!(
+            default_import_of("./c", vec![file(5, "c.ts")], star),
+            (Some(5), None, None)
+        );
+        // A cycle ends, and two names under one default give neither.
+        let cycle = vec![
+            ("c.ts", vec![exported("default", "default", Some("./d"))]),
+            ("d.ts", vec![exported("default", "default", Some("./c"))]),
+        ];
+        assert_eq!(
+            default_import_of("./c", vec![file(5, "c.ts"), file(6, "d.ts")], cycle),
+            (Some(5), None, None)
+        );
+        let two = vec![(
+            "b.ts",
+            vec![
+                exported("default", "helper", None),
+                exported("default", "other", None),
+            ],
+        )];
+        assert_eq!(
+            default_import_of(
+                "./b",
+                vec![candidate(5, "b.ts", labels::FUNCTION, "other")],
+                two
+            ),
+            (Some(2), None, None)
+        );
     }
 
     fn value_reference(name: &str, line: u32) -> ExtractedEdge {
