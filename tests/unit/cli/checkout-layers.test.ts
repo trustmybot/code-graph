@@ -325,8 +325,8 @@ describe("the layers index drops", () => {
     const gone = ["diff:1", "diff:2", "diff:3", "diff:4", "diff:5"];
     await asHost(async (db) => {
       for (const layer of [...hosts, "checkout:gone", ...gone]) await buildLayer(db, repo, first, layer, { strategy: "name-based" });
-      // Old enough for a diff's cleanup to drop them, were they its own.
-      db.run("UPDATE layers SET built_at = '2020-01-01T00:00:00.000Z'");
+      // Old enough for a diff's cleanup to drop them, were they its own, and the host's the oldest: it keeps the newest.
+      db.run("UPDATE layers SET built_at = CASE WHEN layer IN (SELECT value FROM json_each(?)) THEN '2019-01-01T00:00:00.000Z' ELSE '2020-01-01T00:00:00.000Z' END", [JSON.stringify(hosts)]);
     });
     const rows = () => withDb((db) => hosts.map((layer) => rowsOf(db, layer)));
     const before = await rows();
