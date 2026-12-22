@@ -270,7 +270,7 @@ fn indexed_languages(cwd: &Path, repo_option: Option<&str>) -> Result<Vec<String
     let head = resolve_commit(&repo, "HEAD");
     // One read transaction, so a layer a host drops meanwhile is still read whole.
     let reading = db.unchecked_transaction().map_err(failure)?;
-    let layer = repo::read_layer(&reading, &repo, head.as_deref(), &|_| true)
+    let layer = repo::read_layer(&reading, &repo, head.as_deref())
         .map_err(failure)?
         .ok_or_else(refusal)?;
     code_graph_tools::layer_languages(&reading, &layer).map_err(failure)

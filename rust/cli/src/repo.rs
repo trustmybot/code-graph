@@ -141,31 +141,46 @@ pub fn own_layer(repo: &str) -> Option<String> {
 }
 
 /// The layer a read of `repo` answers from when none is named, of its checkout's own layer and
-/// `base`, those the graph holds and `usable` takes: the one at the commit `target`; with both
-/// there, the one this extractor version built, then the checkout's own; with neither there, the
-/// checkout's own, then `base`. `None` when there is neither.
+/// `base`: the one at the commit `target`; with both there, the one this extractor version built,
+/// then the checkout's own; with neither there, the checkout's own, then `base`. When
+/// neither is there but the main checkout's layer is, that one: a linked worktree shares its file,
+/// so a new one has answers before its first `index`. `None` when there is none of them.
 pub fn read_layer(
     db: &Connection,
     repo: &str,
     target: Option<&str>,
-    usable: &dyn Fn(&LayerRow) -> bool,
 ) -> rusqlite::Result<Option<String>> {
+    let mut held = own_or_base(db, repo)?;
+    let at_target = |row: &LayerRow| target == Some(row.commit_sha.as_str());
+    if !held.iter().any(at_target) {
+        held.extend(layer_row(db, &checkout_layer(None))?.filter(at_target));
+    }
+    Ok(first_choice(held, target))
+}
+
+/// The rows of the checkout's own layer and `base`, in that order, those the graph holds.
+fn own_or_base(db: &Connection, repo: &str) -> rusqlite::Result<Vec<LayerRow>> {
     let mut held = Vec::new();
     for layer in own_layer(repo).into_iter().chain([BASE_LAYER.to_string()]) {
-        held.extend(layer_row(db, &layer)?.filter(|row| usable(row)));
+        held.extend(layer_row(db, &layer)?);
     }
-    // The first of equals: the checkout's own.
-    Ok(held
-        .into_iter()
+    Ok(held)
+}
+
+/// The layer of `held` at the commit `target`, there the one this extractor version built; the
+/// first of equals.
+fn first_choice(held: Vec<LayerRow>, target: Option<&str>) -> Option<String> {
+    held.into_iter()
         .min_by_key(|row| {
             let at_target = target == Some(row.commit_sha.as_str());
             (!at_target, at_target && row.extractor != EXTRACTOR_VERSION)
         })
-        .map(|row| row.layer))
+        .map(|row| row.layer)
 }
 
-/// The layer `read_layer` gives of those that hold `commit` as a build would write it now with
-/// `strategy` and the tools found through `places`; `None` when one has to be built.
+/// The checkout's own layer or `base`, as `read_layer` chooses, of those that hold `commit` as a
+/// build would write it now with `strategy` and the tools found through `places`; `None` when one
+/// has to be built.
 pub fn current_layer(
     db: &Connection,
     repo: &str,
@@ -173,9 +188,9 @@ pub fn current_layer(
     strategy: &str,
     places: &CopyPlaces,
 ) -> rusqlite::Result<Option<String>> {
-    read_layer(db, repo, Some(commit), &|row| {
-        layer_is_current(row, commit, strategy, repo, places)
-    })
+    let mut held = own_or_base(db, repo)?;
+    held.retain(|row| layer_is_current(row, commit, strategy, repo, places));
+    Ok(first_choice(held, Some(commit)))
 }
 
 /// The layers of the worktrees git lists for `repo`; `None` when it cannot list them. A worktree
@@ -504,10 +519,8 @@ pub fn open_source(
     graph.begin_reading().map_err(|error| error.message)?;
     let layer_name = match &source.layer {
         Some(layer) => Some(layer.clone()),
-        None => read_layer(graph.connection(), repo, target_commit.as_deref(), &|_| {
-            true
-        })
-        .map_err(|error| format!("{file}: {error}"))?,
+        None => read_layer(graph.connection(), repo, target_commit.as_deref())
+            .map_err(|error| format!("{file}: {error}"))?,
     };
     let info = match &layer_name {
         Some(layer) => graph.layer_info(layer).map_err(|error| error.message)?,

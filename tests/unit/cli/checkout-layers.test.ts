@@ -599,6 +599,10 @@ describe("a linked worktree", () => {
     await index();
     const main = await withDb((db) => rowsOf(db, MAIN_LAYER));
     const linked = worktree("fix");
+    // Before any index there, the main checkout's layer holds the worktree's commit.
+    for (const cwd of [linked, path.join(linked, "src")]) expect(await finds("total", cwd)).toMatchObject({ commit: first, repo: linked });
+    expect(JSON.stringify(await new GraphSession(linked).call("code_graph_find", { query: "total" }))).toContain(`commit\\":\\"${first}`);
+
     const fixed = commitFiles(linked, { "src/fixed.ts": "export function fixedTotal(): number {\n  return 3;\n}\n" }, "fixed");
     expect(await index(linked)).toMatchObject({ repo: linked, commit: fixed, current: false, layer: "checkout:fix" });
     expect(await finds("fixedTotal", linked)).toMatchObject({ commit: fixed, repo: linked, best: "fixedTotal" });
@@ -612,6 +616,14 @@ describe("a linked worktree", () => {
     await index();
     expect(await index(worktree("fix"))).toMatchObject({ current: false, layer: "checkout:fix" });
     expect(await layers()).toEqual(["checkout:fix", MAIN_LAYER]);
+  });
+
+  test("whose commit no layer holds is told to run index, never answered from the main checkout's commit", async () => {
+    await index();
+    const linked = worktree("fix");
+    commitFiles(linked, { "src/fixed.ts": "export const fixed = 1;\n" }, "fixed");
+    const run = await cg(["find", "total"], linked);
+    expect(run).toMatchObject({ code: 1, err: `code-graph find: no code graph of ${linked} yet; run \`code-graph index\` to build it` });
   });
 
   test("makes the main checkout's graph when it has none, kept out of git there", async () => {
@@ -677,6 +689,16 @@ describe("a linked worktree", () => {
     expect((await new GraphSession(linked).call("code_graph_find", { query: "total" })).isError).toBe(true);
     expect(() => openGraphDbReadOnly(linked)).toThrow(`no code graph at ${ownFile(repo)}`);
     for (const top of [repo, linked]) expect(existsSync(path.join(top, ".code-graph"))).toBe(false);
+  });
+
+  test("a read makes nothing but SQLite's files beside the main checkout's graph", async () => {
+    await index();
+    const linked = worktree("fix");
+    const before = Object.keys(filesIn(path.join(repo, ".code-graph")));
+    await finds("total", linked);
+    const made = Object.keys(filesIn(path.join(repo, ".code-graph"))).filter((file) => !before.includes(file));
+    expect(made.filter((file) => !/graph\.db-(wal|shm)$/.test(file))).toEqual([]);
+    expect(existsSync(path.join(linked, ".code-graph"))).toBe(false);
   });
 
   test("two that index at the same time both end with their own whole layer", async () => {
