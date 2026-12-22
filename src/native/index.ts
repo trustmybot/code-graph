@@ -706,7 +706,7 @@ type RestAddon = {
   resolveCommit(repoDir: string, ref: string): string | null;
   hasNoCommit(repoDir: string): boolean;
   baseCommit(repoDir: string, baseBranch: string): string | null;
-  stillBuiltWith(repoDir: string, recorded: string | null, places?: string, env?: string): boolean;
+  stillBuiltWith(repoDir: string, recorded: string | null, places?: string, env?: string, typescriptScript?: string): boolean;
   installsOff(stateDir: string): boolean;
   programStateDir(name?: string, env?: string, platform?: string): string;
   isUnresolvedCallReason(reason: string): boolean;
@@ -785,11 +785,14 @@ export function baseCommitNative(repoDir: string, baseBranch: string): string | 
 /**
  * Whether what a type-based layer was built with is what it would be built with now: the Rust twin
  * of stillBuiltWith, the machine's places read from this process's environment as JavaScript sees
- * it when none are given. Python's tool is Pyrefly here, where the TypeScript's is pyright, so a
+ * it when none are given; `typescriptScript` is the script the build is given (BuildOptions of the
+ * addon). Python's tool is Pyrefly here, where the TypeScript's is pyright, so a
  * record of either answers false on the other side.
  */
-export function stillBuiltWithNative(repoDir: string, recorded: string | null, places?: import("../types.ts").CopyPlaces): boolean {
-  return places === undefined ? restAddon().stillBuiltWith(repoDir, recorded, undefined, JSON.stringify(process.env)) : restAddon().stillBuiltWith(repoDir, recorded, JSON.stringify(places));
+export function stillBuiltWithNative(repoDir: string, recorded: string | null, places?: import("../types.ts").CopyPlaces, typescriptScript?: string): boolean {
+  return places === undefined
+    ? restAddon().stillBuiltWith(repoDir, recorded, undefined, JSON.stringify(process.env), typescriptScript)
+    : restAddon().stillBuiltWith(repoDir, recorded, JSON.stringify(places), undefined, typescriptScript);
 }
 
 /** Whether the machine's tool settings in `stateDir` turn installs off: the Rust twin of installsOff. */

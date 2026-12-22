@@ -13,6 +13,6 @@ pub use import_config::{
 };
 pub use resolver::{
     CallState, Candidate, FIELD_EDGES, How, NAME_ONLY_EDGES, PROOF_ONLY_EDGES, Pending,
-    ResolvedTarget, Resolver, call_state, resolve_import, resolve_python_import, short_name,
-    unresolved_reason,
+    RE_EXPORTED_IMPORT, ResolvedTarget, Resolver, call_state, resolve_import,
+    resolve_python_import, short_name, unresolved_reason,
 };

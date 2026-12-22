@@ -151,6 +151,8 @@ function machine(): Record<string, string> {
  */
 function builtWithFree(text: string): string {
   return text
+    // Whether each tool was opened, and why not, came after the answers were frozen (tool-cannot-run.test.ts checks it).
+    .replace(/,"opened":(?:true|false)(?:,"why":"(?:[^"\\]|\\.)*")?(?:,"openConditions":"(?:[^"\\]|\\.)*")?/g, "")
     .replace(/"tool":"(?:[^"\\]|\\.)*"/g, '"tool":"<tool>"')
     .replace(/"packages":"(?:[^"\\]|\\.)*"/g, '"packages":"<packages>"')
     // Go's helper: its key and the Go that built it name this machine's Go.

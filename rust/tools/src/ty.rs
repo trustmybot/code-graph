@@ -59,6 +59,7 @@ use crate::python_env::{Environment, NO_ENVIRONMENT, environment_of};
 use crate::python_init::Constructions;
 use crate::python_types::{ClassId, PythonModules, PythonTool, PythonTypes, RunAgain};
 use crate::python_values::{Infer, answer_values};
+use crate::spawn::{absolute, command_in_own_folder};
 
 /// The program: the user's own `ty`, else code-graph's copy.
 pub const TY: &str = "ty";
@@ -1825,8 +1826,12 @@ impl PythonTypes for TyTypes {
 
     /// The file of site-packages ty's definitions lead to for a module; none for typeshed's
     /// standard library.
-    fn library_source(&self, module: &str) -> Option<&str> {
-        self.sources.get(module).map(String::as_str)
+    fn library_sources(&self, module: &str) -> Vec<&str> {
+        self.sources
+            .get(module)
+            .map(String::as_str)
+            .into_iter()
+            .collect()
     }
 
     /// The first method of its name in the order of the one class of its name at the top of the
@@ -1883,13 +1888,17 @@ impl PythonTypes for TyTypes {
     }
 }
 
+/// The environment ty's server runs in, over the process's: ty starts no uv, which a project's or a
+/// script's `project-manager` settings may ask for, and which may install what they name.
+const SERVER_ENV: [(&str, &str); 1] = [("TY_UV", "off")];
+
 /// ty's settings: no diagnostics, return types inferred, and the environment chosen for the repo.
 fn settings_of(environment: &Environment) -> Value {
     let mut chosen = json!({});
     match environment {
-        Environment::Interpreter(program) => chosen["python"] = json!(program),
-        Environment::Folder(dir) => chosen["python"] = json!(dir.to_string_lossy()),
-        Environment::Configured | Environment::None(_) => {}
+        Environment::Interpreter(program) => chosen["python"] = json!(absolute(program)),
+        Environment::Folder(dir) => chosen["python"] = json!(absolute(&dir.to_string_lossy())),
+        Environment::None(_) => {}
     }
     json!({
         "diagnosticMode": "off",
@@ -1935,7 +1944,8 @@ fn run_in(
         let (program, folder, root, uri) = (program.to_string(), folder.clone(), root.clone(), uri);
         let first = rels.first().cloned();
         move || {
-            let mut lsp = LanguageServer::start(TY, &program, &["server".to_string()], &folder)?;
+            let mut lsp =
+                LanguageServer::start(TY, &program, &["server".to_string()], &folder, &SERVER_ENV)?;
             lsp.answer_configuration(settings.clone());
             match start_session(&mut lsp, &uri, &root, settings.clone(), first.as_ref()) {
                 Ok(()) => Ok(lsp),
@@ -2043,11 +2053,10 @@ struct OpenedTy {
 impl OpenedTool for OpenedTy {
     fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
         match packages_of(&self.environment) {
-            Some(Ok(places)) => sink.read_from(&places),
-            Some(Err(why)) => sink.note(&format!(
+            Ok(places) => sink.read_from(&places),
+            Err(why) => sink.note(&format!(
                 "{NO_ENVIRONMENT}: {why}; calls into installed packages are left unresolved"
             )),
-            None => {}
         }
         answer_with_ty(input, &self.program, &self.environment).map(Answered::Answers)
     }
@@ -2082,7 +2091,7 @@ impl LanguageTool for TyTool {
         found: &FoundCopy,
         copy_places: &CopyPlaces,
     ) -> BuiltWith {
-        let version = std::process::Command::new(&found.path)
+        let version = command_in_own_folder(&found.path)
             .arg("--version")
             .output()
             .ok()
@@ -2874,5 +2883,40 @@ class Other:
                 may: Vec::new()
             }
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_version_is_asked_in_the_programs_folder() {
+        let tool = crate::spawn::recorder::Recorder::new("ty", "echo 'ty 9.9.9'");
+        let found = FoundCopy {
+            whose: "user".to_string(),
+            path: tool.program.clone(),
+            version: String::new(),
+            note: None,
+        };
+        let repo = Path::new("/nowhere");
+        let built = TY_TOOL.built_with(repo, &[], &found, &CopyPlaces::default());
+        assert!(built.packages.starts_with("ty: ty 9.9.9\n"));
+        tool.assert_started_in_own_folder(1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_server_is_told_to_start_no_uv() {
+        let ty = crate::spawn::recorder::Recorder::new("ty-server", "echo \"$TY_UV\" > \"$0.uv\"");
+        let input = ToolInput {
+            files: vec![("app.py".to_string(), "print()\n".to_string())],
+            configs: vec![],
+            read: &|_| None,
+            nodes: vec![],
+            calls: vec![],
+            fields: None,
+            accesses: None,
+        };
+        let none = Environment::None(String::new());
+        assert!(answer_with_ty(&input, &ty.program, &none).is_err());
+        let told = std::fs::read_to_string(format!("{}.uv", ty.program)).unwrap();
+        assert_eq!(told, "off\n");
     }
 }

@@ -248,9 +248,11 @@ describe("Pyrefly answers each call shape", () => {
     const repoDir = path.join(scratch, "repo");
     mkdirSync(repoDir, { recursive: true });
     writeFileSync(path.join(repoDir, "pyrefly.toml"), `site-package-path = [${JSON.stringify(site)}]\n`);
+    mkdirSync(path.join(repoDir, ".venv"));
+    writeFileSync(path.join(repoDir, ".venv", "pyvenv.cfg"), "");
     const { packages } = JSON.parse(addon().pyreflyBuiltWith(repoDir, [site], pyrefly())) as { packages: string };
     const version = spawnSync(pyrefly(), ["--version"], { encoding: "utf8" }).stdout.trim();
-    expect(packages).toBe([`pyrefly: ${version}`, "check: --check-unannotated-defs=true --infer-return-types=checked", "config: pyrefly.toml", "environment: the one Pyrefly's settings name", `site-packages ${site}: extpkg-1.0.dist-info`].join("\n"));
+    expect(packages).toBe([`pyrefly: ${version}`, "check: --check-unannotated-defs=true --infer-return-types=checked", "config: pyrefly.toml", `environment: folder ${path.join(repoDir, ".venv")}`, `site-packages ${site}: extpkg-1.0.dist-info`].join("\n"));
     expect(addon().pyreflySupported(version)).toBe(true);
   });
 });

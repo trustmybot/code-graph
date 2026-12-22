@@ -19,6 +19,8 @@ use std::hash::Hash;
 pub(crate) const CARD_LIST_MAX: usize = 50;
 /// The most lines one row lists: `ROW_LINES_MAX`.
 const ROW_LINES_MAX: usize = 10;
+/// The most members one row of a class's member callers names.
+const ROW_MEMBERS_MAX: usize = 10;
 /// The most cards a lookup answers: `SYMBOL_MATCHES_MAX`.
 const SYMBOL_MATCHES_MAX: usize = 10;
 /// The edge kinds a symbol's callers come by, a value reference among them: `CALL_EDGES`.
@@ -30,6 +32,8 @@ const NO_CALL_STATE: &str = "none";
 pub(crate) const SETTING_READ_EDGE: &str = "reads_config";
 pub(crate) const FIELD_READ_EDGE: &str = "reads_field";
 pub(crate) const FIELD_WRITE_EDGE: &str = "writes_field";
+/// `NODE_LABELS.type`: a class, or any other type.
+pub(crate) const TYPE_KIND: &str = "type";
 /// `NODE_LABELS.field`, `NODE_LABELS.dataSource` and `SQL_DATA.table`.
 const FIELD_KIND: &str = "field";
 const DATA_SOURCE_KIND: &str = "data_source";
@@ -113,6 +117,19 @@ pub struct MayEdgeRow {
     pub label: String,
 }
 
+/// One symbol outside a class that calls its members, with the members' names: `MemberCallerRow`.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberCallerRow {
+    pub qualified_name: String,
+    pub kind: String,
+    pub path: String,
+    pub lines: Vec<i64>,
+    pub more_lines: i64,
+    pub members: Vec<String>,
+    pub more_members: i64,
+}
+
 /// One reader of a table the symbol writes: `TableReaderRow`.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -164,6 +181,9 @@ pub struct FieldRow {
 #[serde(rename_all = "camelCase")]
 pub struct CardMore {
     pub callers: i64,
+    /// Only on a card with `memberCallers`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member_callers: Option<i64>,
     pub importers: i64,
     pub callees: i64,
     pub may_callers: i64,
@@ -178,7 +198,7 @@ pub struct CardMore {
 }
 
 /// A reference that names the symbol but could not be proven to mean it: `SymbolRef`.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct SymbolRef {
     pub qualified_name: String,
@@ -203,11 +223,12 @@ pub struct CardConcept {
     pub status: String,
 }
 
-/// What the graph knows of one symbol: `SymbolCard`; `callsNote` only when a call is unresolved,
-/// right after `calls`.
+/// What the graph knows of one symbol: `SymbolCard`; `memberCallers` only on a class whose members
+/// are called from outside it; `callsNote` only when a call is unresolved, right after `calls`.
 pub struct SymbolCard {
     pub symbol: CardSymbol,
     pub callers: Vec<RefRow>,
+    pub member_callers: Option<Vec<MemberCallerRow>>,
     pub importers: Vec<RefRow>,
     pub callees: Vec<CalleeRow>,
     pub may_callers: Vec<MayEdgeRow>,
@@ -232,6 +253,7 @@ pub struct SymbolCard {
 to_js_in_order!(SymbolCard {
     symbol: "symbol",
     callers: "callers",
+    member_callers: "memberCallers" present,
     importers: "importers",
     callees: "callees",
     may_callers: "mayCallers",
@@ -402,6 +424,81 @@ fn ref_rows(refs: &[Ref]) -> Vec<RefRow> {
             }
         })
         .collect()
+}
+
+/// The ids of what the type `id` contains at any depth: its methods, constructor, accessors, fields
+/// and nested types, and what those contain; the type itself left out.
+pub(crate) fn contained_in(db: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
+    db.prepare_cached(
+        "WITH RECURSIVE held(id) AS (SELECT id FROM symbols WHERE parent_id = ?
+           UNION SELECT s.id FROM symbols s JOIN held h ON s.parent_id = h.id)
+         SELECT id FROM held ORDER BY id",
+    )?
+    .query_map(params![id], |row| row.get(0))?
+    .collect()
+}
+
+/// The symbols outside the type `row` that call what it contains, one row per caller, with the
+/// members it calls in the order of their first calls; none for a symbol that is no type.
+fn member_caller_rows(db: &Connection, row: &SymbolRow) -> rusqlite::Result<Vec<MemberCallerRow>> {
+    if row.kind != TYPE_KIND {
+        return Ok(Vec::new());
+    }
+    let members = contained_in(db, row.id)?;
+    if members.is_empty() {
+        return Ok(Vec::new());
+    }
+    let inside: HashSet<i64> = members.iter().copied().chain([row.id]).collect();
+    let sql = format!(
+        "SELECT DISTINCT s.id, s.qualified_name, s.kind, s.path, e.line, d.qualified_name AS member FROM edges e {NAMED_SOURCE} JOIN symbols d ON d.id = e.dst_id
+          WHERE e.dst_id IN (SELECT value FROM json_each(?)) AND e.kind IN ({}) ORDER BY s.path, e.line, s.qualified_name, d.qualified_name",
+        placeholders(CALL_EDGES.len())
+    );
+    let values: Vec<Value> = std::iter::once(Value::Text(json_ids(&members)))
+        .chain(CALL_EDGES.iter().map(|kind| text(kind)))
+        .collect();
+    let refs: Vec<(Ref, String)> = db
+        .prepare_cached(&sql)?
+        .query_map(params_from_iter(values), |row| {
+            Ok((
+                Ref {
+                    id: row.get(0)?,
+                    qualified_name: row.get(1)?,
+                    kind: row.get(2)?,
+                    path: row.get(3)?,
+                    line: row.get(4)?,
+                },
+                row.get(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let outside: Vec<(Ref, String)> = refs
+        .into_iter()
+        .filter(|(r, _)| !inside.contains(&r.id))
+        .collect();
+    let mut called: HashMap<i64, Vec<String>> = HashMap::new();
+    for (r, member) in &outside {
+        let names = called.entry(r.id).or_default();
+        if !names.contains(member) {
+            names.push(member.clone());
+        }
+    }
+    Ok(grouped(outside, |(r, _)| r.id, |(r, _)| r.line)
+        .into_iter()
+        .map(|((first, _), lines)| {
+            let (lines, more_lines) = cut_lines(lines);
+            let members = called.remove(&first.id).unwrap_or_default();
+            MemberCallerRow {
+                qualified_name: first.qualified_name,
+                kind: first.kind,
+                path: first.path,
+                lines,
+                more_lines,
+                more_members: past(members.len(), ROW_MEMBERS_MAX),
+                members: cut(members, ROW_MEMBERS_MAX),
+            }
+        })
+        .collect())
 }
 
 /// A may edge's other end: `MayEdgeRef`.
@@ -875,6 +972,35 @@ pub(crate) fn listed_callers_and_importers(
     ))
 }
 
+/// The unresolved references on `layer` to the short name of `row`, each from the nearest named
+/// symbol around it, by path and line; an unresolved import is not one, and neither is a call whose
+/// target is known: one proven external, or resolved to code that has no node. A file has none, and
+/// neither has a settings key: a key is never a reference's target, so no unresolved name may mean it.
+pub(crate) fn unresolved_references(
+    db: &Connection,
+    layer: &str,
+    row: &SymbolRow,
+) -> rusqlite::Result<Vec<SymbolRef>> {
+    if row.kind == FILE_KIND || row.kind == SETTING_KIND {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT s.qualified_name, s.kind, s.path, e.line FROM edges e {NAMED_SOURCE}
+          WHERE e.layer = ? AND e.dst_name = ? AND e.resolution = 'unresolved' AND e.kind <> 'imports'
+            AND (e.call_state IS NULL OR e.call_state = 'unresolved') ORDER BY s.path, e.line"
+    );
+    db.prepare_cached(&sql)?
+        .query_map(params![layer, row.name], |r| {
+            Ok(SymbolRef {
+                qualified_name: r.get(0)?,
+                kind: r.get(1)?,
+                path: r.get(2)?,
+                line: r.get(3)?,
+            })
+        })?
+        .collect()
+}
+
 /// `symbolCard(db, layer, row)`.
 pub fn symbol_card(
     db: &Connection,
@@ -890,6 +1016,8 @@ pub fn symbol_card(
     let calls = call_counts(db, row.id)?;
     let caller_rows = ref_rows(&callers);
     let importer_rows = ref_rows(&importers);
+    let member_caller_rows = member_caller_rows(db, row)?;
+    let has_member_callers = !member_caller_rows.is_empty();
     // May edges are read apart and feed none of the must edge lists, counts or tests.
     let may_caller_rows = may_edge_rows(
         may_edges_into(db, layer, &target_ids)?
@@ -937,25 +1065,7 @@ pub fn symbol_card(
     // The same walk as `tests_for`, at every depth, so the card never lists fewer tests than it.
     let tests = impact::test_names_of_rows(db, layer, &[row])?.remove(0);
 
-    // A key is never a reference's target, so no unresolved name may mean it.
-    let unresolved: Vec<SymbolRef> = if is_module || is_setting {
-        Vec::new()
-    } else {
-        let sql = format!(
-            "SELECT s.qualified_name, s.kind, s.path, e.line FROM edges e {NAMED_SOURCE}
-              WHERE e.layer = ? AND e.dst_name = ? AND e.resolution = 'unresolved' AND e.kind <> 'imports' ORDER BY s.path, e.line"
-        );
-        db.prepare_cached(&sql)?
-            .query_map(params![layer, row.name], |r| {
-                Ok(SymbolRef {
-                    qualified_name: r.get(0)?,
-                    kind: r.get(1)?,
-                    path: r.get(2)?,
-                    line: r.get(3)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?
-    };
+    let unresolved = unresolved_references(db, layer, row)?;
     let areas: Vec<String> = if is_module {
         areas::areas_of(db, all_areas, &[&row.path])?
             .remove(&row.path)
@@ -987,6 +1097,8 @@ pub fn symbol_card(
         },
         more: CardMore {
             callers: past(caller_rows.len(), CARD_LIST_MAX),
+            member_callers: has_member_callers
+                .then(|| past(member_caller_rows.len(), CARD_LIST_MAX)),
             importers: past(importer_rows.len(), CARD_LIST_MAX),
             callees: past(callees.len(), CARD_LIST_MAX),
             may_callers: past(may_caller_rows.len(), CARD_LIST_MAX),
@@ -1000,6 +1112,7 @@ pub fn symbol_card(
             field_writers: past(field_writers.len(), CARD_LIST_MAX),
         },
         callers: cut(caller_rows, CARD_LIST_MAX),
+        member_callers: has_member_callers.then(|| cut(member_caller_rows, CARD_LIST_MAX)),
         importers: cut(importer_rows, CARD_LIST_MAX),
         callees: cut(callees, CARD_LIST_MAX),
         may_callers: cut(may_caller_rows, CARD_LIST_MAX),

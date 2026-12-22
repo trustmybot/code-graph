@@ -122,7 +122,7 @@ export const buildLayer: Build["buildLayer"] = async (db, repoDir, commit, layer
 };
 export const callsOf: Build["callsOf"] = (db, layer) => JSON.parse(addon().callsOf(on(db), layer));
 export const unresolvedCallsOf: Build["unresolvedCallsOf"] = (db, layer) => native.unresolvedCallsOfNative(on(db), layer);
-export const stillBuiltWith: Build["stillBuiltWith"] = (repoDir, recorded, places) => native.stillBuiltWithNative(repoDir, recorded, places);
+export const stillBuiltWith: Build["stillBuiltWith"] = (repoDir, recorded, places) => native.stillBuiltWithNative(repoDir, recorded, places, typescriptScript());
 
 // ---- areas and concepts
 

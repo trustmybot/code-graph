@@ -18,7 +18,9 @@ use code_graph_build::git_source::{
     unmerged_paths, working_folder_commit,
 };
 use code_graph_build::layer::{BuildOptions, build_layer, layer_is_current};
-use code_graph_read::diff::{Caller, Changed, Cut, DiffSymbol, EdgeTarget, MayCaller, Removed};
+use code_graph_read::diff::{
+    Caller, Changed, Cut, DiffSymbol, EdgeTarget, MayCaller, Removed, SymbolRef,
+};
 use code_graph_read::{Graph, GraphDiff, graph_diff, js_json};
 use code_graph_tools::{CopyPlaces, machine_places};
 use rusqlite::{Connection, TransactionBehavior};
@@ -182,6 +184,8 @@ fn resolve(repo: &str, revision: &Revision) -> Result<(String, &'static str, Str
 struct Tools<'a> {
     repo: &'a str,
     places: &'a CopyPlaces,
+    /// The TypeScript compiler's process script.
+    typescript_script: Option<&'a str>,
 }
 
 fn sql_failure(error: rusqlite::Error) -> Fail {
@@ -198,7 +202,16 @@ fn holds(
     tools: &Tools,
 ) -> Result<bool, Fail> {
     let row = layer_row(db, layer).map_err(sql_failure)?;
-    Ok(row.is_some_and(|row| layer_is_current(&row, commit, strategy, tools.repo, tools.places)))
+    Ok(row.is_some_and(|row| {
+        layer_is_current(
+            &row,
+            commit,
+            strategy,
+            tools.repo,
+            tools.places,
+            tools.typescript_script,
+        )
+    }))
 }
 
 /// Whether this run can read `side`'s layer as it is; when it can and the layer is a diff layer,
@@ -237,13 +250,12 @@ fn build_sides(
     strategy: &str,
 ) -> Result<(), Fail> {
     drop_diff_layers(db, &[&base.layer, &candidate.layer]).map_err(sql_failure)?;
-    let env: HashMap<String, String> = std::env::vars().collect();
     let options = BuildOptions {
         force: false,
         program: Some(PROGRAM.to_string()),
         strategy: Some(strategy.to_string()),
         places: Some(tools.places.clone()),
-        typescript_script: typescript_script(&env),
+        typescript_script: tools.typescript_script.map(str::to_string),
     };
     for side in [base, candidate] {
         if !reuse(db, side, strategy, tools)? {
@@ -335,9 +347,11 @@ fn run(
     }
     let env: HashMap<String, String> = std::env::vars().collect();
     let places = machine_places(&env, PROGRAM);
+    let script = typescript_script(&env);
     let tools = Tools {
         repo,
         places: &places,
+        typescript_script: script.as_deref(),
     };
     let base = Side {
         reference: base_ref,
@@ -542,6 +556,14 @@ fn may_caller_text(caller: &MayCaller) -> String {
     )
 }
 
+fn reference_text(reference: &SymbolRef) -> String {
+    let line = reference.line.map(|l| format!(":{l}")).unwrap_or_default();
+    format!(
+        "{} {}#{}{line}",
+        reference.kind, reference.path, reference.qualified_name
+    )
+}
+
 fn edge_text(edge: &EdgeTarget) -> String {
     format!(
         "{} {} {}#{}",
@@ -561,6 +583,9 @@ fn rows<T>(out: &mut Vec<String>, title: &str, list: &Cut<T>, row: impl Fn(&T) -
     more(out, "      ", list);
 }
 
+/// What heads the unresolved references: they are not callers, as each may mean another symbol.
+const UNRESOLVED_TITLE: &str = "unresolved references to its name, which may or may not mean it";
+
 fn removed_lines(out: &mut Vec<String>, removed: &Removed) {
     out.push(format!("  {}", symbol_line(&removed.symbol)));
     rows(out, "callers", &removed.callers, caller_text);
@@ -568,6 +593,7 @@ fn removed_lines(out: &mut Vec<String>, removed: &Removed) {
     rows(out, "test callers", &removed.test_callers, caller_text);
     rows(out, "readers", &removed.readers, caller_text);
     rows(out, "writers", &removed.writers, caller_text);
+    rows(out, UNRESOLVED_TITLE, &removed.unresolved, reference_text);
     rows(out, "tests", &removed.tests, String::clone);
 }
 
@@ -583,6 +609,7 @@ fn changed_lines(out: &mut Vec<String>, changed: &Changed) {
     rows(out, "test callers", &changed.test_callers, caller_text);
     rows(out, "readers", &changed.readers, caller_text);
     rows(out, "writers", &changed.writers, caller_text);
+    rows(out, UNRESOLVED_TITLE, &changed.unresolved, reference_text);
     rows(out, "tests", &changed.tests, String::clone);
     rows(out, "gained", &changed.gained, edge_text);
     rows(out, "lost", &changed.lost, edge_text);
@@ -673,6 +700,7 @@ mod tests {
             Tools {
                 repo: &self.repo,
                 places: &self.places,
+                typescript_script: None,
             }
         }
 
@@ -695,6 +723,7 @@ mod tests {
             let tools = Tools {
                 repo: &self.repo,
                 places: &self.places,
+                typescript_script: None,
             };
             assert!(build_sides(&mut self.db, &tools, &base, &candidate, NAME_BASED).is_ok());
             (base, candidate)

@@ -27,9 +27,10 @@ pub const DIFF_USAGE: &str = r#"Usage: code-graph diff [<commit> [<commit>] | <c
   List the symbols the candidate side added, removed and changed against the base side, each
   changed or removed one with, on the base, its callers in production code (may edges apart,
   labelled), its test callers (every call, read or write from test code), its readers (field and
-  settings reads) and writers (field writes) in production code, and its tests; each changed one
-  also with the references it gained and lost. A symbol counts as changed when the text
-  of its lines or its signature changed, not when it only moved; a renamed one is removed and added.
+  settings reads) and writers (field writes) in production code, the unresolved references to its
+  name, which may or may not mean it, and its tests; each changed one also with the references it
+  gained and lost. A symbol counts as changed when the text of its lines or its signature changed,
+  not when it only moved; a renamed one is removed and added.
   The working folder is its tracked files, as git diff reads them: untracked files are left out.
   The index and the working folder are each written as a commit object no ref names, as git stash
   create writes one, leaving the index, HEAD, refs and files as they were. Builds each side into a

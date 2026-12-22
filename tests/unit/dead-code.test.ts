@@ -12,7 +12,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Actor } from "../../src/index.ts";
-import { runCli } from "./rust-cli.ts";
+import { errorsOf, runCli } from "./rust-cli.ts";
 import { BASE_LAYER, buildLayer, deadCode, type DeadCodeAnswer, type DeadCodeRow, EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, layerRow, lookupSymbol, OlderExtractorError, openGraphDb, openGraphDbReadOnly, upsertArea } from "../../src/index.ts";
 import { createServer } from "../../src/mcp/index.ts";
 import { gitRepo } from "../lib/project.ts";
@@ -86,10 +86,6 @@ function dead(options: Parameters<typeof deadCode>[2] = {}): DeadCodeAnswer {
     db.close();
   }
 }
-
-// The first type-based index in a fresh state folder installs the TypeScript compiler and says so
-// on stderr; that notice is no error of the index.
-const errorsOf = (err: string[]): string => err.join("\n").split("\n").filter((line) => !/^Installed the .+ at /.test(line)).join("\n");
 
 const names = (rows: DeadCodeRow[], category?: string): string[] => rows.filter((row) => category === undefined || row.category === category).map((row) => row.qualifiedName);
 

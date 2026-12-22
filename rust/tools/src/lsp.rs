@@ -8,11 +8,11 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
-use crate::spawn::spawn_failure;
+use crate::spawn::{command_in, spawn_failure};
 
 /// LSP's error code for a request the server dropped as the document changed under it.
 const CONTENT_MODIFIED: i64 = -32801;
@@ -101,12 +101,19 @@ fn read_message(reader: &mut impl BufRead) -> Option<Value> {
 }
 
 impl LanguageServer {
-    /// Starts the server `program` with `args` in the folder `cwd`; its standard error is dropped.
+    /// Starts the server `program` with `args` in the folder `cwd`, with the variables `env` over the
+    /// process's; its standard error is dropped.
     /// A program that does not start is an error in the words of the TypeScript half's runtime.
-    pub fn start(name: &str, program: &str, args: &[String], cwd: &Path) -> Result<Self, String> {
-        let mut child = Command::new(program)
+    pub fn start(
+        name: &str,
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        env: &[(&str, &str)],
+    ) -> Result<Self, String> {
+        let mut child = command_in(program, cwd)
             .args(args)
-            .current_dir(cwd)
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -430,7 +437,8 @@ mod tests {
 
     #[test]
     fn a_server_that_does_not_start_is_worded_as_bun_words_it() {
-        let Err(why) = LanguageServer::start("x", "/nowhere/server", &[], Path::new("/")) else {
+        let Err(why) = LanguageServer::start("x", "/nowhere/server", &[], Path::new("/"), &[])
+        else {
             panic!("no server starts");
         };
         assert_eq!(
