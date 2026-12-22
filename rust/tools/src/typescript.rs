@@ -8,7 +8,7 @@
 //! the adapter's failure, worded as the other adapters word theirs.
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::LazyLock;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -21,7 +21,7 @@ use crate::contract::{
     UnresolvedReason,
 };
 use crate::kit::{CopyPlaces, PATH_DELIMITER, join, on_path};
-use crate::spawn::spawn_failure;
+use crate::spawn::{absolute, command_in, folder_of, spawn_failure};
 
 /// The compiler's package and the version code-graph pins, as TYPESCRIPT_PIN in tool.ts.
 pub const TYPESCRIPT_PACKAGE: &str = "typescript";
@@ -171,12 +171,12 @@ fn failed(why: &str) -> String {
 }
 
 impl OpenedTypeScript {
-    /// The request's line: the compiler's folder, the repo's folder, its files and settings files,
-    /// and the graph's nodes and calls.
+    /// The request's line: the compiler's folder and the repo's, absolute as the process starts in
+    /// another folder, the repo's files and settings files, and the graph's nodes and calls.
     fn request(&self, input: &ToolInput) -> String {
         json!({
-            "compiler": self.compiler,
-            "repoDir": self.repo_dir,
+            "compiler": absolute(&self.compiler),
+            "repoDir": absolute(&self.repo_dir),
             "files": input.files,
             "configs": input.configs,
             "nodes": input.nodes,
@@ -185,11 +185,12 @@ impl OpenedTypeScript {
         .to_string()
     }
 
-    /// Runs the process on the input and reads its last line; every file of the commit it asks
-    /// for is answered from the input's reader.
+    /// Runs the process on the input, in its script's folder, and reads its last line; every file of
+    /// the commit it asks for is answered from the input's reader.
     fn run(&self, input: &ToolInput) -> Result<Reply, String> {
-        let mut child = Command::new(&self.runtime)
-            .arg(&self.script)
+        let script = absolute(&self.script);
+        let mut child = command_in(&self.runtime, &folder_of(&script))
+            .arg(&script)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -590,6 +591,35 @@ mod tests {
         assert_eq!(
             answer(&tool, &|_| None),
             Err("the TypeScript compiler's process failed: ENOENT: no such file or directory, posix_spawn '/nowhere/node'".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_process_starts_in_its_scripts_folder_with_absolute_paths() {
+        let dir = scratch("folder");
+        let mut tool = opened(
+            &dir,
+            "read request\npwd -P > folder\nprintf '%s' \"$request\" > request\necho '{\"answers\":[]}'\n",
+            PROCESS_TIMEOUT,
+        );
+        tool.compiler = "tools/typescript".to_string();
+        tool.repo_dir = ".".to_string();
+        assert_eq!(answer(&tool, &|_| None), Ok(Answered::Answers(vec![])));
+        let written = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(
+            Path::new(written("folder").trim()),
+            dir.canonicalize().unwrap()
+        );
+        let request: Value = serde_json::from_str(&written("request")).unwrap();
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(
+            Path::new(request["repoDir"].as_str().unwrap()),
+            here.as_path()
+        );
+        assert_eq!(
+            Path::new(request["compiler"].as_str().unwrap()),
+            here.join("tools/typescript")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

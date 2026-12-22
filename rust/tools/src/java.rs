@@ -14,7 +14,6 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::Command;
 use std::sync::LazyLock;
 
 use crate::contract::{
@@ -22,7 +21,7 @@ use crate::contract::{
     ToolAnswer, ToolCopy, ToolInput, ToolNode, ToolSink,
 };
 use crate::kit::{CopyPlaces, at_least, join, version_numbers};
-use crate::spawn::spawn_failure;
+use crate::spawn::{command_in, spawn_failure};
 
 /// The adapter javac runs, the very file the TypeScript adapter runs.
 pub const ADAPTER: &str = include_str!("../../../src/languages/java/javac_links.java");
@@ -175,11 +174,10 @@ fn run_in(
     let adapter = scratch.join("adapter");
     std::fs::create_dir(&adapter).map_err(io)?;
     std::fs::write(adapter.join(ADAPTER_FILE), ADAPTER).map_err(io)?;
-    let run = Command::new(program)
+    let run = command_in(program, &adapter)
         .arg(adapter.join(ADAPTER_FILE))
         .arg(&repo)
         .arg(&classes)
-        .current_dir(&adapter)
         .output();
     let output = match run {
         Err(error) => {

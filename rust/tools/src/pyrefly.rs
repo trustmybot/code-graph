@@ -20,11 +20,12 @@
 //!
 //! A call of a method Pyrefly marks `Overrides`, a method a subclass may override, also gets a may
 //! edge, rule `override`, to each override in the repo of a class at or below the receiver's class.
+use regex::Regex;
 use serde_json::Value;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::LazyLock;
 
 use crate::contract::{
@@ -35,11 +36,11 @@ use crate::contract::{
 use crate::go::{folders_of, new_folder};
 use crate::kit::{CopyPlaces, at_least, join, version_numbers};
 use crate::python_env::{
-    Environment, NO_ENVIRONMENT, ask_package_paths, config_names_environment, environment_of,
+    Environment, NO_ENVIRONMENT, Named, ask_package_paths, environment_of, named_environment,
 };
 use crate::python_init::Constructions;
 use crate::python_types::{PythonModules, PythonTool, PythonTypes, RunAgain};
-use crate::spawn::spawn_failure;
+use crate::spawn::{absolute, command_in, command_in_own_folder, spawn_failure};
 
 /// The program: the user's own `pyrefly`, else code-graph's copy.
 pub const PYREFLY: &str = "pyrefly";
@@ -1157,20 +1158,23 @@ fn reason_of(
     }
 }
 
-/// What a Pyrefly run read: its report on the files, the site-packages folders it read from, and,
-/// when it read no environment's packages, why.
+/// What a Pyrefly run read: its report on the files; the site-packages folders it read from; why it
+/// read no environment's packages, when it read none; and the settings files it was not given.
 pub struct Checked {
     pub report: Report,
     pub site_packages: Vec<String>,
     pub no_environment: Option<String>,
+    pub settings_left_out: Vec<String>,
 }
 
 /// The site-packages folders the environment gives Pyrefly, or why it gives none; None for the
-/// environment Pyrefly's own settings name, which it finds itself.
+/// folders Pyrefly's own settings name, which it reads itself.
 pub(crate) fn packages_of(environment: &Environment) -> Option<Result<Vec<String>, String>> {
     match environment {
         Environment::Configured => None,
-        Environment::Folder(dir) => Some(Ok(crate::python_env::site_packages_of(dir))),
+        Environment::Folder(dir) => Some(Ok(crate::python_env::site_packages_of(Path::new(
+            &absolute(&dir.to_string_lossy()),
+        )))),
         Environment::Interpreter(program) => Some(ask_package_paths(program).map_err(|why| {
             format!("the Python on the PATH ({program}) did not say where its packages are ({why})")
         })),
@@ -1253,6 +1257,31 @@ pub(crate) fn write_repo<'a>(
     Ok(python)
 }
 
+/// Whether a settings file may name a program Pyrefly starts though told to start no interpreter: a
+/// build system, the command that finds a script's environment, or another settings file it extends,
+/// which may name either. A key written with a `\u`, `\U` or `\x` escape may be any of them. The
+/// `[build-system]` table of a `pyproject.toml` is Python packaging's own (PEP 518), and Pyrefly
+/// does not read it.
+fn may_name_a_program(file: &str, text: &str) -> bool {
+    static ESCAPED_KEY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""[^"\n]*\\[uUx][^"\n]*"[ \t]*[.=\]]"#).expect("a valid pattern")
+    });
+    static PACKAGING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^[ \t]*\[[ \t]*build-system[ \t]*\]").expect("a valid pattern")
+    });
+    static NAMES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\b(?:build[-_]system|script[-_]command|extends)["']?[ \t]*[.=\]]"#)
+            .expect("a valid pattern")
+    });
+    if ESCAPED_KEY.is_match(text) {
+        return true;
+    }
+    if file.rsplit('/').next() == Some("pyproject.toml") {
+        return text.contains("pyrefly") && NAMES.is_match(&PACKAGING.replace_all(text, ""));
+    }
+    NAMES.is_match(text)
+}
+
 fn run_in(
     scratch: &Path,
     files: &[(String, String)],
@@ -1262,32 +1291,42 @@ fn run_in(
 ) -> Result<Checked, String> {
     let repo = scratch.join("repo");
     let out = scratch.join("pysa");
-    let python = write_repo(&repo, files, read)?;
+    // A settings file that may name a program is given empty: its folder is still a project's root.
+    let left_out = RefCell::new(Vec::new());
+    let given = |rel: &str| {
+        let text = read(rel)?;
+        if may_name_a_program(rel, &text) {
+            left_out.borrow_mut().push(rel.to_string());
+            return Some(String::new());
+        }
+        Some(text)
+    };
+    let python = write_repo(&repo, files, &given)?;
+    let settings_left_out = left_out.take();
     // The environment chosen for the repo, as folders: Pyrefly in the scratch copy would otherwise
     // ask the first Python on the PATH, never the repo's own.
     // The commit's own settings file at the root decides first, as Pyrefly reads that one.
-    let configured = CONFIG_FILES.iter().find_map(|name| {
+    let named = CONFIG_FILES.iter().find_map(|name| {
         let text = read(name)?;
         (*name == "pyrefly.toml" || text.lines().any(|l| l.trim().starts_with("[tool.pyrefly")))
-            .then(|| config_names_environment(name, &text))
+            .then(|| named_environment(name, &text))
     });
-    let packages = if configured == Some(true) {
+    let packages = if named == Some(Some(Named::SitePackages)) {
         None
     } else {
         packages_of(environment)
     };
-    let mut environment_args: Vec<String> = Vec::new();
+    // Pyrefly starts no interpreter, whatever its settings name.
+    let mut environment_args = vec!["--skip-interpreter-query".to_string()];
     if let Some(chosen) = &packages {
-        environment_args.push("--skip-interpreter-query".to_string());
         for place in chosen.as_deref().unwrap_or_default() {
             environment_args.push("--site-package-path".to_string());
             environment_args.push(place.clone());
         }
     }
-    let mut check = Command::new(program);
+    let mut check = command_in(program, &repo);
     check
         .arg("check")
-        .args(python.iter().map(|(rel, _)| rel.as_str()))
         .arg("--report-pysa")
         .arg(&out)
         .args([
@@ -1300,7 +1339,8 @@ fn run_in(
         ])
         .args(CHECK_SETTINGS)
         .args(&environment_args)
-        .current_dir(&repo);
+        .arg("--")
+        .args(python.iter().map(|(rel, _)| rel.as_str()));
     let output = check
         .output()
         .map_err(|error| format!("Pyrefly failed: {}", spawn_failure(program, &error)))?;
@@ -1313,9 +1353,10 @@ fn run_in(
     let report = Report::read(&out, &repo, files)?;
     let site_packages = match (&packages, python.first()) {
         (Some(chosen), _) => chosen.clone().unwrap_or_default(),
-        (None, Some((first, _))) => Command::new(program)
-            .args(["dump-config", first.as_str()])
-            .current_dir(&repo)
+        (None, Some((first, _))) => command_in(program, &repo)
+            .arg("dump-config")
+            .args(&environment_args)
+            .args(["--", first.as_str()])
             .output()
             .map(|o| {
                 site_packages_of(&format!(
@@ -1331,6 +1372,7 @@ fn run_in(
         report,
         site_packages,
         no_environment: packages.and_then(Result::err),
+        settings_left_out,
     })
 }
 
@@ -1394,6 +1436,11 @@ impl OpenedTool for OpenedPyrefly {
         if let Some(why) = &checked.no_environment {
             sink.note(&format!(
                 "{NO_ENVIRONMENT}: {why}; calls into installed packages are left unresolved"
+            ));
+        }
+        for file in &checked.settings_left_out {
+            sink.note(&format!(
+                "{file} names a program for Pyrefly to start, or a settings file it extends, so Pyrefly ran without that file's settings"
             ));
         }
         sink.read_from(&checked.site_packages);
@@ -1479,7 +1526,7 @@ impl LanguageTool for PyreflyTool {
         found: &FoundCopy,
         copy_places: &CopyPlaces,
     ) -> BuiltWith {
-        let version = Command::new(&found.path)
+        let version = command_in_own_folder(&found.path)
             .arg("--version")
             .output()
             .ok()
@@ -1769,5 +1816,54 @@ mod tests {
             );
         }
         assert!(supported_pyrefly(&format!("pyrefly {PYREFLY_RELEASE}")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_version_is_asked_in_the_programs_folder() {
+        let tool = crate::spawn::recorder::Recorder::new("pyrefly", "echo 'pyrefly 9.9.9'");
+        let found = FoundCopy {
+            whose: "user".to_string(),
+            path: tool.program.clone(),
+            version: String::new(),
+            note: None,
+        };
+        let repo = Path::new("/nowhere");
+        let built = PYREFLY_TOOL.built_with(repo, &[], &found, &CopyPlaces::default());
+        assert!(built.packages.starts_with("pyrefly: pyrefly 9.9.9\n"));
+        tool.assert_started_in_own_folder(1);
+    }
+
+    #[test]
+    fn settings_that_may_name_a_program_are_told_from_the_rest() {
+        let toml = |text: &str| may_name_a_program("a/pyrefly.toml", text);
+        for text in [
+            "[build-system]\ntype = \"custom\"\n",
+            "build-system = { type = \"buck\" }\n",
+            "script-command = [\"run\"]\n",
+            "\"script_command\" = [\"run\"]\n",
+            "extends = \"other.toml\"\n",
+            "\"\\u0065xtends\" = \"other.toml\"\n",
+        ] {
+            assert!(toml(text), "{text}");
+        }
+        assert!(!toml(
+            "search-path = [\"src\"]\npython-version = \"3.12\"\n"
+        ));
+        assert!(!toml("python-interpreter-path = \"/p\"\n"));
+        assert!(!toml("python-interpreter-find-command = [\"run\"]\n"));
+        let project = |text: &str| may_name_a_program("pyproject.toml", text);
+        let packaging = "[build-system]\nrequires = [\"hatchling\"]\n";
+        assert!(!project(packaging));
+        assert!(!project(&format!(
+            "{packaging}[tool.pyrefly]\nsearch-path = [\"src\"]\n"
+        )));
+        for text in [
+            "[tool.pyrefly.build-system]\ntype = \"custom\"\n",
+            "[tool.pyrefly]\nbuild-system.type = \"custom\"\n",
+            "[tool]\npyrefly = { script-command = [\"run\"] }\n",
+        ] {
+            assert!(project(&format!("{packaging}{text}")), "{text}");
+        }
     }
 }

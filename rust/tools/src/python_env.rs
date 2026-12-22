@@ -3,20 +3,24 @@
 //! copy of the repo, so it never finds the repo's own environment itself: the choice is made here,
 //! against the repo's folder, and handed to it as `--site-package-path` folders.
 //!
-//! The order: the environment the repo's Pyrefly settings name (`site-package-path`,
-//! `python-interpreter-path` or `conda-environment`), which Pyrefly reads from the copied settings
-//! file itself; else the one folder at the top of the repo that holds `pyvenv.cfg`; else `python3`,
-//! else `python`, on the PATH. Several folders at the top is none, and the PATH is not tried. Neither
-//! is an environment git tracks: a folder whose `pyvenv.cfg` git tracks, or a Python on the PATH
-//! whose file, or the file it links to, git tracks. The only Python ever started is the one on the
-//! PATH, once, in a fresh empty folder, to ask where its packages are; a folder environment's
-//! packages are read from its `site-packages` folders.
+//! The order: the environment the repo's Pyrefly settings name; else the one folder at the top of
+//! the repo that holds `pyvenv.cfg`; else `python3`, else `python`, on the PATH. Several folders at
+//! the top is none, and the PATH is not tried. Neither is an environment git tracks: a folder whose
+//! `pyvenv.cfg` git tracks, or a Python on the PATH whose file, or the file it links to, git tracks.
+//! The only Python ever started is the one on the PATH, once, in a fresh empty folder, to ask where
+//! its packages are; a folder environment's packages are read from its `site-packages` folders.
+//!
+//! Of the settings that name an environment, `site-package-path` names folders, which Pyrefly reads
+//! from the copied settings file itself. `python-interpreter-path` names the virtual environment
+//! that holds the interpreter, or the Python on the PATH when it is that one. `conda-environment`
+//! names a folder conda lists in its own record of its environments. Any other is no environment.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::go::new_folder;
 use crate::kit::{PATH_DELIMITER, on_path};
+use crate::spawn::command_in;
 
 /// The file that marks a folder as a virtual environment (PEP 405).
 pub const ENVIRONMENT_MARK: &str = "pyvenv.cfg";
@@ -30,15 +34,25 @@ pub const NO_ENVIRONMENT: &str = "no Python environment found";
 /// How long the Python on the PATH has to say where its packages are.
 pub const ASK_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The keys of a Pyrefly settings file that choose the environment.
-const ENVIRONMENT_KEYS: [&str; 3] = [
-    "site-package-path",
-    "python-interpreter-path",
-    "conda-environment",
-];
+/// The file that marks a folder as a conda environment.
+const CONDA_MARK: &str = "conda-meta/history";
 
-/// The environment Pyrefly reads: the one its settings name, which it finds itself; a virtual
-/// environment's folder; the Python on the PATH; or none, with why.
+/// Conda's record of the environments it made, a folder a line, in the user's home folder.
+const CONDA_RECORD: &str = ".conda/environments.txt";
+
+/// The environment a Pyrefly settings file names, by the setting that names it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Named {
+    /// `site-package-path`: the folders themselves, which Pyrefly reads.
+    SitePackages,
+    /// `python-interpreter-path`: an interpreter.
+    Interpreter(String),
+    /// `conda-environment`: a conda environment's name.
+    Conda(String),
+}
+
+/// The environment Pyrefly reads: the site-packages folders its settings name, which it finds
+/// itself; an environment's folder; the Python on the PATH; or none, with why.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Environment {
     Configured,
@@ -63,11 +77,13 @@ impl Environment {
     }
 }
 
-/// Whether a Pyrefly settings file's text names the environment: one of [`ENVIRONMENT_KEYS`] at
-/// the top of a `pyrefly.toml`, or in the `[tool.pyrefly]` table of a `pyproject.toml`.
-pub fn config_names_environment(file: &str, text: &str) -> bool {
+/// The environment a Pyrefly settings file's text names, at the top of a `pyrefly.toml` or in the
+/// `[tool.pyrefly]` table of a `pyproject.toml`: folders before an interpreter, an interpreter
+/// before a conda environment.
+pub fn named_environment(file: &str, text: &str) -> Option<Named> {
     let pyproject = file.rsplit('/').next() == Some("pyproject.toml");
     let mut in_table = !pyproject;
+    let (mut interpreter, mut conda) = (None, None);
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
@@ -82,22 +98,41 @@ pub fn config_names_environment(file: &str, text: &str) -> bool {
         if !in_table {
             continue;
         }
-        if let Some((key, _)) = line.split_once('=') {
-            let key = key.trim().trim_matches('"').replace('_', "-");
-            if ENVIRONMENT_KEYS.contains(&key.as_str()) {
-                return true;
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim().trim_matches('"').replace('_', "-").as_str() {
+            "site-package-path" | "site-packages-path" => return Some(Named::SitePackages),
+            "python-interpreter-path" | "python-interpreter" => {
+                interpreter = Some(Named::Interpreter(string_value(value)));
             }
+            "conda-environment" => conda = Some(Named::Conda(string_value(value))),
+            _ => {}
         }
     }
-    false
+    interpreter.or(conda)
+}
+
+/// The text of a setting's string value: what its quotes hold; empty for a value that is no string.
+fn string_value(value: &str) -> String {
+    let value = value.trim();
+    value
+        .chars()
+        .next()
+        .filter(|quote| matches!(quote, '"' | '\''))
+        .and_then(|quote| value[1..].split(quote).next())
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// What the choice of an environment reads, each given so a test can stand in for the machine.
 pub struct EnvironmentFacts<'a> {
     /// The repo's folder.
     pub root: &'a Path,
-    /// Whether the Pyrefly settings file at the root names the environment.
-    pub configured: bool,
+    /// The environment the Pyrefly settings file at the root names.
+    pub configured: Option<Named>,
+    /// The folders conda's record of its environments lists.
+    pub conda_environments: Vec<String>,
     /// The folders at the top of the repo that hold `pyvenv.cfg`, by name, sorted.
     pub tops: Vec<String>,
     /// The first `python3`, else `python`, on the PATH, or None.
@@ -108,8 +143,11 @@ pub struct EnvironmentFacts<'a> {
 
 /// Which environment, in the pyright adapter's order.
 pub fn choose(facts: &EnvironmentFacts) -> Environment {
-    if facts.configured {
-        return Environment::Configured;
+    match &facts.configured {
+        Some(Named::SitePackages) => return Environment::Configured,
+        Some(Named::Interpreter(named)) => return of_interpreter(facts, named),
+        Some(Named::Conda(name)) => return of_conda(facts, name),
+        None => {}
     }
     if facts.tops.len() > 1 {
         return Environment::None(format!(
@@ -119,13 +157,7 @@ pub fn choose(facts: &EnvironmentFacts) -> Environment {
         ));
     }
     if let Some(top) = facts.tops.first() {
-        let dir = facts.root.join(top);
-        if (facts.tracked)(&dir.join(ENVIRONMENT_MARK)) {
-            return Environment::None(format!(
-                "the virtual environment {top} is in a folder git tracks, so it is not used"
-            ));
-        }
-        return Environment::Folder(dir);
+        return of_folder(facts, facts.root.join(top), top);
     }
     let Some(program) = &facts.python_on_path else {
         return Environment::None(
@@ -133,6 +165,63 @@ pub fn choose(facts: &EnvironmentFacts) -> Environment {
                 .to_string(),
         );
     };
+    of_python_on_path(facts, program)
+}
+
+/// A virtual environment's folder, shown as `shown`, unless git tracks it.
+fn of_folder(facts: &EnvironmentFacts, dir: PathBuf, shown: &str) -> Environment {
+    if (facts.tracked)(&dir.join(ENVIRONMENT_MARK)) {
+        return Environment::None(format!(
+            "the virtual environment {shown} is in a folder git tracks, so it is not used"
+        ));
+    }
+    Environment::Folder(dir)
+}
+
+/// The environment of the interpreter the settings name, which is not started: the virtual
+/// environment whose `bin`, or `Scripts` on Windows, holds it, or the Python on the PATH when the two
+/// are one file.
+fn of_interpreter(facts: &EnvironmentFacts, named: &str) -> Environment {
+    let file = facts.root.join(named);
+    if let Some(programs) = file.parent()
+        && (programs.ends_with("bin") || programs.ends_with("Scripts"))
+        && let Some(dir) = programs.parent()
+        && dir.join(ENVIRONMENT_MARK).is_file()
+    {
+        return of_folder(facts, dir.to_path_buf(), &dir.to_string_lossy());
+    }
+    if let Some(program) = &facts.python_on_path
+        && let (Ok(asked), Ok(found)) = (file.canonicalize(), Path::new(program).canonicalize())
+        && asked == found
+    {
+        return of_python_on_path(facts, program);
+    }
+    Environment::None(format!(
+        "the interpreter Pyrefly's settings name ({named}) is in no virtual environment and is not the Python on the PATH, so it is not started"
+    ))
+}
+
+/// The conda environment the settings name, when conda's record lists one folder of that name.
+fn of_conda(facts: &EnvironmentFacts, name: &str) -> Environment {
+    let mut listed = facts
+        .conda_environments
+        .iter()
+        .map(PathBuf::from)
+        .filter(|dir| {
+            dir.file_name()
+                .is_some_and(|last| last.to_string_lossy() == name)
+                && dir.join(CONDA_MARK).is_file()
+        });
+    match (listed.next(), listed.next()) {
+        (Some(dir), None) if !(facts.tracked)(&dir.join(CONDA_MARK)) => Environment::Folder(dir),
+        _ => Environment::None(format!(
+            "conda's record of its environments gives no one folder for the conda environment Pyrefly's settings name ({name}), and conda is not started"
+        )),
+    }
+}
+
+/// The Python on the PATH, unless git tracks it.
+fn of_python_on_path(facts: &EnvironmentFacts, program: &String) -> Environment {
     if interpreter_files(program)
         .iter()
         .any(|f| (facts.tracked)(Path::new(f)))
@@ -148,19 +237,26 @@ pub fn choose(facts: &EnvironmentFacts) -> Environment {
 pub fn environment_of(root: &Path, search_path: &str) -> Environment {
     choose(&EnvironmentFacts {
         root,
-        configured: root_config_names_environment(root),
+        configured: root_config_environment(root),
+        conda_environments: conda_environments(),
         tops: tops_of(root),
         python_on_path: python_on(search_path),
         tracked: &git_tracks,
     })
 }
 
-/// Whether the settings file Pyrefly reads at the repo's root names the environment.
-fn root_config_names_environment(root: &Path) -> bool {
-    crate::pyrefly::config_of(root).is_some_and(|name| {
-        std::fs::read_to_string(root.join(name))
-            .is_ok_and(|text| config_names_environment(name, &text))
-    })
+/// The environment the settings file Pyrefly reads at the repo's root names.
+fn root_config_environment(root: &Path) -> Option<Named> {
+    let name = crate::pyrefly::config_of(root)?;
+    named_environment(name, &std::fs::read_to_string(root.join(name)).ok()?)
+}
+
+/// The folders conda's record lists; none when there is no record.
+fn conda_environments() -> Vec<String> {
+    std::env::home_dir()
+        .and_then(|home| std::fs::read_to_string(home.join(CONDA_RECORD)).ok())
+        .map(|text| text.lines().map(|line| line.trim().to_string()).collect())
+        .unwrap_or_default()
 }
 
 /// The folders at the top of the repo that hold `pyvenv.cfg`, by name, sorted.
@@ -284,9 +380,8 @@ pub fn ask_package_paths(program: &str) -> Result<Vec<String>, String> {
 }
 
 fn run_for(program: &str, cwd: &Path) -> Result<String, String> {
-    let mut child = Command::new(program)
+    let mut child = command_in(program, cwd)
         .args(["-c", PATHS_SCRIPT])
-        .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -330,7 +425,7 @@ mod tests {
 
     fn facts<'a>(
         root: &'a Path,
-        configured: bool,
+        configured: Option<Named>,
         tops: &[&str],
         python: Option<&str>,
         tracked: &'a dyn Fn(&Path) -> bool,
@@ -338,6 +433,7 @@ mod tests {
         EnvironmentFacts {
             root,
             configured,
+            conda_environments: Vec::new(),
             tops: tops.iter().map(|t| t.to_string()).collect(),
             python_on_path: python.map(str::to_string),
             tracked,
@@ -349,25 +445,25 @@ mod tests {
         let root = Path::new("/repo");
         let never = |_: &Path| false;
         assert_eq!(
-            choose(&facts(root, true, &[".venv"], Some("/bin/python3"), &never)),
-            Environment::Configured
-        );
-        assert_eq!(
             choose(&facts(
                 root,
-                false,
+                Some(Named::SitePackages),
                 &[".venv"],
                 Some("/bin/python3"),
                 &never
             )),
+            Environment::Configured
+        );
+        assert_eq!(
+            choose(&facts(root, None, &[".venv"], Some("/bin/python3"), &never)),
             Environment::Folder(PathBuf::from("/repo/.venv"))
         );
         assert_eq!(
-            choose(&facts(root, false, &[], Some("/no/such/python3"), &never)),
+            choose(&facts(root, None, &[], Some("/no/such/python3"), &never)),
             Environment::Interpreter("/no/such/python3".to_string())
         );
         assert!(matches!(
-            choose(&facts(root, false, &[], None, &never)),
+            choose(&facts(root, None, &[], None, &never)),
             Environment::None(_)
         ));
     }
@@ -378,7 +474,7 @@ mod tests {
         let never = |_: &Path| false;
         let Environment::None(why) = choose(&facts(
             root,
-            false,
+            None,
             &[".venv", "venv"],
             Some("/bin/python3"),
             &never,
@@ -390,7 +486,7 @@ mod tests {
         assert!(matches!(
             choose(&facts(
                 root,
-                false,
+                None,
                 &[".venv"],
                 Some("/bin/python3"),
                 &cfg_tracked
@@ -401,7 +497,7 @@ mod tests {
         assert!(matches!(
             choose(&facts(
                 root,
-                false,
+                None,
                 &[],
                 Some("/repo/bin/python3"),
                 &python_tracked
@@ -430,25 +526,114 @@ mod tests {
 
     #[test]
     fn settings_that_name_the_environment() {
-        assert!(config_names_environment(
-            "pyrefly.toml",
-            "site-package-path = [\"/a\"]\n"
+        let named = |file: &str, text: &str| named_environment(file, text);
+        let interpreter = |path: &str| Some(Named::Interpreter(path.to_string()));
+        let toml = "pyrefly.toml";
+        assert_eq!(
+            named(toml, "site-package-path = [\"/a\"]\n"),
+            Some(Named::SitePackages)
+        );
+        assert_eq!(
+            named(toml, "python_interpreter_path = \"/p\" # mine\n"),
+            interpreter("/p")
+        );
+        assert_eq!(
+            named(toml, "python-interpreter = '/p'\n"),
+            interpreter("/p")
+        );
+        assert_eq!(
+            named(
+                toml,
+                "conda-environment = \"e\"\npython-interpreter-path = \"/p\"\n"
+            ),
+            interpreter("/p")
+        );
+        assert_eq!(named(toml, "project-includes = [\"a\"]\n"), None);
+        assert_eq!(
+            named(
+                "pyproject.toml",
+                "[project]\nname = \"x\"\n[tool.pyrefly]\nconda-environment = \"e\"\n"
+            ),
+            Some(Named::Conda("e".to_string()))
+        );
+        assert_eq!(
+            named(
+                "pyproject.toml",
+                "[tool.other]\nsite-package-path = [\"/a\"]\n"
+            ),
+            None
+        );
+    }
+
+    /// A new folder of this test's own, made real.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("code-graph-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn a_named_interpreter_gives_its_virtual_environment_or_the_python_on_the_path() {
+        let root = scratch("named-interpreter");
+        std::fs::create_dir_all(root.join("env/bin")).unwrap();
+        std::fs::write(root.join("env").join(ENVIRONMENT_MARK), "").unwrap();
+        std::fs::write(root.join("python3"), "").unwrap();
+        std::fs::write(root.join("other"), "").unwrap();
+        let at = |rel: &str| root.join(rel).to_string_lossy().into_owned();
+        let on_path = at("python3");
+        let never = |_: &Path| false;
+        let chosen = |named: &str, tracked: &dyn Fn(&Path) -> bool| {
+            choose(&EnvironmentFacts {
+                root: &root,
+                configured: Some(Named::Interpreter(named.to_string())),
+                conda_environments: Vec::new(),
+                tops: vec!["env".to_string()],
+                python_on_path: Some(on_path.clone()),
+                tracked,
+            })
+        };
+        let env = Environment::Folder(root.join("env"));
+        assert_eq!(chosen("env/bin/python", &never), env);
+        assert_eq!(chosen(&at("env/bin/python"), &never), env);
+        assert!(matches!(
+            chosen("env/bin/python", &|p| p.ends_with(ENVIRONMENT_MARK)),
+            Environment::None(_)
         ));
-        assert!(config_names_environment(
-            "pyrefly.toml",
-            "python_interpreter_path = \"/p\"\n"
-        ));
-        assert!(!config_names_environment(
-            "pyrefly.toml",
-            "project-includes = [\"a\"]\n"
-        ));
-        assert!(config_names_environment(
-            "pyproject.toml",
-            "[project]\nname = \"x\"\n[tool.pyrefly]\nconda-environment = \"e\"\n"
-        ));
-        assert!(!config_names_environment(
-            "pyproject.toml",
-            "[tool.other]\nsite-package-path = [\"/a\"]\n"
-        ));
+        assert_eq!(
+            chosen(&on_path, &never),
+            Environment::Interpreter(on_path.clone())
+        );
+        for other in [at("other"), "other".to_string(), at("gone"), String::new()] {
+            assert!(matches!(chosen(&other, &never), Environment::None(_)));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_named_conda_environment_is_the_one_folder_condas_record_lists() {
+        let root = scratch("named-conda");
+        for dir in ["a/web", "a/twice", "b/twice"] {
+            std::fs::create_dir_all(root.join(dir).join("conda-meta")).unwrap();
+            std::fs::write(root.join(dir).join(CONDA_MARK), "").unwrap();
+        }
+        let chosen = |name: &str| {
+            choose(&EnvironmentFacts {
+                root: &root,
+                configured: Some(Named::Conda(name.to_string())),
+                conda_environments: ["a/web", "a/twice", "b/twice", "a/gone"]
+                    .iter()
+                    .map(|dir| root.join(dir).to_string_lossy().into_owned())
+                    .collect(),
+                tops: Vec::new(),
+                python_on_path: None,
+                tracked: &|_| false,
+            })
+        };
+        assert_eq!(chosen("web"), Environment::Folder(root.join("a/web")));
+        for name in ["twice", "gone", "unknown"] {
+            assert!(matches!(chosen(name), Environment::None(_)));
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
