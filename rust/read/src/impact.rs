@@ -671,8 +671,8 @@ fn walk_callers(
     Ok(Walk { reached, tests })
 }
 
-/// `addCoveringTests`: adds to `walk` the tests that reach `ids` by a reference the walk does not follow, each one
-/// level past the symbol it reaches; a test already found keeps its least depth.
+/// `addCoveringTests`: adds to `walk` the tests that reach `ids` by a reference the walk does not
+/// follow, each one level past the symbol it reaches; a test already found keeps its least depth.
 fn add_covering_tests(
     db: &Connection,
     layer: &str,
