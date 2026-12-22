@@ -198,7 +198,7 @@ pub struct CardMore {
 }
 
 /// A reference that names the symbol but could not be proven to mean it: `SymbolRef`.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct SymbolRef {
     pub qualified_name: String,
@@ -972,6 +972,33 @@ pub(crate) fn listed_callers_and_importers(
     ))
 }
 
+/// The unresolved references on `layer` to the short name of `row`, each from the nearest named
+/// symbol around it, by path and line; an unresolved import is not one. A file has none, and neither
+/// has a settings key: a key is never a reference's target, so no unresolved name may mean it.
+pub(crate) fn unresolved_references(
+    db: &Connection,
+    layer: &str,
+    row: &SymbolRow,
+) -> rusqlite::Result<Vec<SymbolRef>> {
+    if row.kind == FILE_KIND || row.kind == SETTING_KIND {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT s.qualified_name, s.kind, s.path, e.line FROM edges e {NAMED_SOURCE}
+          WHERE e.layer = ? AND e.dst_name = ? AND e.resolution = 'unresolved' AND e.kind <> 'imports' ORDER BY s.path, e.line"
+    );
+    db.prepare_cached(&sql)?
+        .query_map(params![layer, row.name], |r| {
+            Ok(SymbolRef {
+                qualified_name: r.get(0)?,
+                kind: r.get(1)?,
+                path: r.get(2)?,
+                line: r.get(3)?,
+            })
+        })?
+        .collect()
+}
+
 /// `symbolCard(db, layer, row)`.
 pub fn symbol_card(
     db: &Connection,
@@ -1036,25 +1063,7 @@ pub fn symbol_card(
     // The same walk as `tests_for`, at every depth, so the card never lists fewer tests than it.
     let tests = impact::test_names_of_rows(db, layer, &[row])?.remove(0);
 
-    // A key is never a reference's target, so no unresolved name may mean it.
-    let unresolved: Vec<SymbolRef> = if is_module || is_setting {
-        Vec::new()
-    } else {
-        let sql = format!(
-            "SELECT s.qualified_name, s.kind, s.path, e.line FROM edges e {NAMED_SOURCE}
-              WHERE e.layer = ? AND e.dst_name = ? AND e.resolution = 'unresolved' AND e.kind <> 'imports' ORDER BY s.path, e.line"
-        );
-        db.prepare_cached(&sql)?
-            .query_map(params![layer, row.name], |r| {
-                Ok(SymbolRef {
-                    qualified_name: r.get(0)?,
-                    kind: r.get(1)?,
-                    path: r.get(2)?,
-                    line: r.get(3)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?
-    };
+    let unresolved = unresolved_references(db, layer, row)?;
     let areas: Vec<String> = if is_module {
         areas::areas_of(db, all_areas, &[&row.path])?
             .remove(&row.path)

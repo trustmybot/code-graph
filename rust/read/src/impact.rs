@@ -1006,17 +1006,6 @@ pub fn tests_for(
     })
 }
 
-/// The tests `tests_for` gives for the symbol `id` alone on `layer`, at any depth: a test file by its
-/// path, a test placed in a production file as `path#Name`. `id` is never a file's own node, and a
-/// class's tests here are its own, without those of its members.
-pub(crate) fn test_names_of(
-    db: &Connection,
-    layer: &str,
-    id: i64,
-) -> rusqlite::Result<Vec<String>> {
-    Ok(test_names_of_groups(db, layer, &[Seeds::new(vec![id], false)])?.remove(0))
-}
-
 /// The tests `tests_for` gives for each of `rows`, a symbol, a class or a file, in its order:
 /// by depth, then by name. One walk serves every row.
 pub(crate) fn test_names_of_rows(

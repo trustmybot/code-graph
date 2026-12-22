@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { runCli } from "../rust-cli.ts";
 import { openSqlite } from "../../lib/graph-file.ts";
+import { lookupSymbol, openGraphDb, testsFor } from "../../../src/index.ts";
 import { git } from "../../lib/git.ts";
 import { commitFiles, gitRepo } from "../../lib/project.ts";
 
@@ -99,9 +100,10 @@ async function cg(args: string[], cwd = repo): Promise<Run> {
 type Symbol = { qualifiedName: string; kind: string; path: string; startLine: number | null; endLine: number | null; signature: string };
 type Caller = { qualifiedName: string; kind: string; path: string; line: number | null; edge: string };
 type MayCaller = Caller & { rule: string; label: string };
+type Reference = { qualifiedName: string; kind: string; path: string; line: number | null };
 type Edge = { edge: string; path: string; kind: string; qualifiedName: string };
 type Cut<T> = { total: number; items: T[] };
-type References = { callers: Cut<Caller>; mayCallers: Cut<MayCaller>; testCallers: Cut<Caller>; readers: Cut<Caller>; writers: Cut<Caller>; tests: Cut<string> };
+type References = { callers: Cut<Caller>; mayCallers: Cut<MayCaller>; testCallers: Cut<Caller>; readers: Cut<Caller>; writers: Cut<Caller>; unresolved: Cut<Reference>; tests: Cut<string> };
 type Removed = References & { symbol: Symbol };
 type Changed = References & { base: Symbol; candidate: Symbol; why: string[]; gained: Cut<Edge>; lost: Cut<Edge> };
 type Side = { ref: string; source: "commit" | "index" | "working-folder"; commit: string; layer: string };
@@ -241,6 +243,88 @@ describe("code-graph diff", () => {
         "      function conf.py#setup:6 (writes_field)",
       ].join("\n"),
     );
+  });
+
+  test("a changed or removed symbol counts the unresolved references to its name on the base, as its card does, in a row of their own", async () => {
+    const mirror = (...load: string[]) => lines("class Mirror:", ...load, "", "    def quiet(self):", `        return ${load.length}`);
+    const before = commitFiles(
+      repo,
+      {
+        "mirror.py": mirror("    def release(self):", "        return 1", "", "    def load(self):", "        return 2"),
+        "sync.py": lines("def push(mirror):", "    mirror.release()", "    return mirror.load()", "", "", "def pull(mirror):", "    mirror.release()"),
+      },
+      "mirror",
+    );
+    const after = commitFiles(repo, { "mirror.py": mirror("    def load(self):", "        return 3"), "sync.py": lines("def push(mirror):", "    return mirror.load()") }, "no release");
+    const answer = await diffJson(before, after);
+    const release = answer.removed.items.find((r) => r.symbol.qualifiedName === "Mirror.release")!;
+    const changed = (name: string) => answer.changed.items.find((c) => c.base.qualifiedName === name)!;
+    expect(release.callers.total).toBe(0);
+    expect(release.unresolved).toEqual({
+      total: 2,
+      items: [
+        { qualifiedName: "push", kind: "function", path: "sync.py", line: 2 },
+        { qualifiedName: "pull", kind: "function", path: "sync.py", line: 7 },
+      ],
+    });
+    expect(changed("Mirror.load").unresolved).toEqual({ total: 1, items: [{ qualifiedName: "push", kind: "function", path: "sync.py", line: 3 }] });
+    expect(changed("Mirror.quiet").unresolved).toEqual({ total: 0, items: [] });
+    const db = openGraphDb(repo);
+    try {
+      for (const [name, unresolved] of [
+        ["Mirror.release", release.unresolved],
+        ["Mirror.load", changed("Mirror.load").unresolved],
+        ["Mirror.quiet", changed("Mirror.quiet").unresolved],
+      ] as const) {
+        const card = lookupSymbol(db, answer.base.layer, name).cards[0]!;
+        expect({ total: card.unresolved.count, items: card.unresolved.sample }).toEqual(unresolved);
+      }
+    } finally {
+      db.close();
+    }
+    const text = await cg(["diff", before, after, "--strategy", "name-based"]);
+    expect(text.code).toBe(0);
+    const blockOf = (name: string) => text.out.split(/\n(?=  \S)/).find((block) => block.includes(`#${name} (`))!;
+    expect(blockOf("Mirror.release")).toContain(
+      ["", "    unresolved references to its name, which may or may not mean it (2):", "      function sync.py#push:2", "      function sync.py#pull:7"].join("\n"),
+    );
+    expect(blockOf("Mirror.release")).not.toContain("callers");
+    expect(blockOf("Mirror.load")).toContain("unresolved references to its name, which may or may not mean it (1):");
+    expect(blockOf("Mirror.quiet")).not.toContain("unresolved");
+  });
+
+  test("a changed or removed class lists the tests tests-for gives for it on each layer, those of its methods included", async () => {
+    const shape = (name: string, factor: number) => lines(`class ${name}:`, "    @staticmethod", "    def scale(x):", `        return x * ${factor}`);
+    // Each test reaches the class only through a function that calls its method.
+    const area = (module: string, name: string) => lines(`from ${module} import ${name}`, "", "", `def ${module}_area():`, `    return ${name}.scale(1)`);
+    const testOf = (module: string, test: string) => lines(`from ${module}_area import ${module}_area`, "", "", `def ${test}():`, `    assert ${module}_area()`);
+    const before = commitFiles(
+      repo,
+      {
+        "box.py": shape("Box", 2),
+        "box_area.py": area("box", "Box"),
+        "jar.py": shape("Jar", 2),
+        "jar_area.py": area("jar", "Jar"),
+        "tests/test_box.py": testOf("box", "test_box"),
+        "tests/test_jar.py": testOf("jar", "test_jar"),
+      },
+      "shapes",
+    );
+    for (const file of ["jar.py", "jar_area.py", "tests/test_box.py", "tests/test_jar.py"]) rmSync(path.join(repo, file));
+    const after = commitFiles(repo, { "box.py": shape("Box", 3), "tests/test_box_again.py": testOf("box", "test_box_again") }, "one shape");
+    const answer = await diffJson(before, after);
+    const box = answer.changed.items.find((c) => c.base.qualifiedName === "Box")!;
+    const jar = answer.removed.items.find((r) => r.symbol.qualifiedName === "Jar")!;
+    expect(box.tests.items).toEqual(["tests/test_box.py", "tests/test_box_again.py"]);
+    expect(jar.tests.items).toEqual(["tests/test_jar.py"]);
+    const db = openGraphDb(repo);
+    try {
+      const tests = (layer: string, name: string) => testsFor(db, layer, [name]).tests.map((t) => t.test);
+      expect([...tests(answer.base.layer, "Box"), ...tests(answer.candidate.layer, "Box")].sort()).toEqual(box.tests.items);
+      expect(tests(answer.base.layer, "Jar")).toEqual(jar.tests.items);
+    } finally {
+      db.close();
+    }
   });
 
   test("a changed symbol lists the call it gained and the one it lost", async () => {
