@@ -268,10 +268,12 @@ fn indexed_languages(cwd: &Path, repo_option: Option<&str>) -> Result<Vec<String
     let db = open_graph_db(Path::new(&file), PROGRAM).map_err(Fail::Failure)?;
     let failure = |e: rusqlite::Error| Fail::Failure(e.to_string());
     let head = resolve_commit(&repo, "HEAD");
-    let layer = repo::read_layer(&db, &repo, head.as_deref(), &|_| true)
+    // One read transaction, so a layer a host drops meanwhile is still read whole.
+    let reading = db.unchecked_transaction().map_err(failure)?;
+    let layer = repo::read_layer(&reading, &repo, head.as_deref(), &|_| true)
         .map_err(failure)?
         .ok_or_else(refusal)?;
-    code_graph_tools::layer_languages(&db, &layer).map_err(failure)
+    code_graph_tools::layer_languages(&reading, &layer).map_err(failure)
 }
 
 /// `installTools`: installs each tool the languages miss; a tool the find order finds a copy of is

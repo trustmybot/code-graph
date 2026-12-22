@@ -2,7 +2,7 @@
 //! A read never builds; it says what `code-graph index` would bring the graph to.
 use code_graph_build::database::{
     BASE_LAYER, DIFF_LAYER_PREFIX, LayerRow, checkout_layer, checkout_layers, drop_layers,
-    layer_row,
+    host_graph_refusal, host_mark, layer_row,
 };
 use code_graph_build::layer::layer_is_current;
 use code_graph_read::{EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, Graph, LayerInfo, js_json};
@@ -330,7 +330,9 @@ fn short(commit: &str) -> String {
     commit.chars().take(12).collect()
 }
 
-/// An open graph and what it was read from.
+/// An open graph and what it was read from, in the one read transaction `open_source` begins: the
+/// layer answers whole although a host drops or builds it again meanwhile. The transaction ends when
+/// the graph closes; a graph kept open past the answer ends it with `end_reading`.
 pub struct GraphRead {
     pub graph: Graph,
     /// The layer the read answers from: `read_layer`'s unless the source named one.
@@ -383,7 +385,8 @@ pub fn open_read(
 
 /// `openRead(repo, ref, { readOnly, nameRepo, db, layer })`: as `open_read`, from the graph database
 /// and layer `source` names when it names them. `open` opens the graph file at a path, so a caller
-/// that keeps graphs open across reads hands one it holds.
+/// that keeps graphs open across reads hands one it holds. Choosing the layer and every lookup of the
+/// answer run in one read transaction, begun here (`GraphRead`).
 pub fn open_source(
     repo: &str,
     reference: Option<&str>,
@@ -433,6 +436,13 @@ pub fn open_source(
                 "the code graph at {file} was made by a newer {PROGRAM} (schema {version}); update {PROGRAM}"
             ));
         }
+        // `index` would refuse it too, so it is not named as the way out.
+        if version < GRAPH_SCHEMA_VERSION
+            && host_mark::is_marked(graph.connection())
+                .map_err(|error| format!("{file}: {error}"))?
+        {
+            return Err(host_graph_refusal(&file, version));
+        }
         if version != GRAPH_SCHEMA_VERSION {
             return Err(format!(
                 "the code graph at {file} has schema {version}, not {GRAPH_SCHEMA_VERSION}; an ordinary open upgrades an older one, and a newer one needs a newer {PROGRAM}; run {} to upgrade an older one",
@@ -440,6 +450,7 @@ pub fn open_source(
             ));
         }
     }
+    graph.begin_reading().map_err(|error| error.message)?;
     let layer_name = match &source.layer {
         Some(layer) => Some(layer.clone()),
         None => read_layer(graph.connection(), repo, target_commit.as_deref(), &|_| {

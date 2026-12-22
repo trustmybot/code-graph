@@ -3,8 +3,8 @@
 //! isError answer that names the fix. The one tool that writes is `code_graph_diff`, and only this:
 //! in `<repo>/.code-graph/`, diff layers in graph.db, which the diff's cleanup rule drops, and parse
 //! rows it never drops, so graph.db grows with each new snapshot; the folder, graph.db and its WAL
-//! files when missing, an older schema upgraded; `.gitignore` when missing. For an index or
-//! working-folder side, a temp copy of the index removed after the run, and objects in `.git/objects`
+//! files when missing, an older schema upgraded unless a host uses the file; `.gitignore` when
+//! missing. For an index or working-folder side, a temp copy of the index removed after the run, and objects in `.git/objects`
 //! that no ref names and `git gc` prunes; with type-based resolution, language tools' scratch folders
 //! removed after, and on a Go repo the Go helper, rebuilt in code-graph's tools folder when its key
 //! changes (Go version, its source, build flags, machine type), other builds of it removed, with
@@ -565,9 +565,12 @@ impl Session {
         })
     }
 
-    /// Hands the read's graph back to be kept open for the next read.
+    /// Ends the read and hands its graph back to be kept open for the next read; a graph whose
+    /// transaction does not end is closed instead, as the next read would see this one's state.
     fn done(&self, read: GraphRead) {
-        self.graphs().put(read.graph);
+        if read.graph.end_reading().is_ok() {
+            self.graphs().put(read.graph);
+        }
     }
 
     /// Runs `answer` on a read of the graph, then keeps the graph open.
@@ -1206,6 +1209,94 @@ mod tests {
                 repo.repo()
             )
         );
+    }
+
+    /// The text of the answer to a search for `fresh` from the graph `read` reads.
+    fn found(read: &super::GraphRead) -> String {
+        let input = json!({"query": "fresh"});
+        match super::answer("code_graph_find", read, input.as_object().unwrap()).unwrap() {
+            super::Answer::Json(answer) => answer.to_string(),
+            super::Answer::Text(lines) => lines.join("\n"),
+        }
+    }
+
+    /// A host's connection to the repo's graph, holding each of `layers` built at HEAD.
+    fn host_graph(repo: &DiffRepo, layers: &[&str]) -> rusqlite::Connection {
+        use code_graph_build::layer::{BuildOptions, build_layer};
+        let file = repo.0.join(".code-graph").join("graph.db");
+        let mut host = code_graph_build::database::open_graph_db(&file, "tmb").unwrap();
+        let head = super::resolve_commit(&repo.repo(), "HEAD").unwrap();
+        for layer in layers {
+            build_layer(
+                &mut host,
+                &repo.repo(),
+                &head,
+                layer,
+                &BuildOptions::default(),
+            )
+            .unwrap();
+        }
+        host
+    }
+
+    #[test]
+    fn a_layer_a_host_drops_during_a_call_is_read_whole_and_the_next_call_names_it() {
+        let repo = DiffRepo::new("dropped-in-call");
+        let mut host = host_graph(&repo, &["task:x"]);
+        let session = super::Session::new(
+            repo.repo(),
+            super::Source {
+                db: None,
+                layer: Some("task:x".into()),
+            },
+        );
+        let read = session.open().unwrap();
+        let whole = found(&read);
+        assert!(whole.contains("shop.py"), "{whole}");
+        code_graph_build::database::drop_layers(&mut host, &["task:x".to_string()]).unwrap();
+        assert_eq!(found(&read), whole);
+        session.done(read);
+        let next = session.call("code_graph_find", Some(&json!({"query": "fresh"})), true);
+        assert_eq!(next["isError"], json!(true));
+        let refusal = next["content"][0]["text"].as_str().unwrap();
+        assert!(
+            refusal.starts_with("no layer \"task:x\" in the code graph at "),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn a_layer_a_host_drops_during_a_command_is_read_whole() {
+        let repo = DiffRepo::new("dropped-in-command");
+        let mut host = host_graph(&repo, &["base"]);
+        let read = crate::repo::open_read(&repo.repo(), None, false, false).unwrap();
+        assert_eq!(read.layer, "base");
+        let whole = found(&read);
+        assert!(whole.contains("shop.py"), "{whole}");
+        code_graph_build::database::drop_layers(&mut host, &["base".to_string()]).unwrap();
+        assert_eq!(found(&read), whole);
+        drop(read);
+        assert!(crate::repo::open_read(&repo.repo(), None, false, false).is_err());
+    }
+
+    #[test]
+    fn a_graph_kept_open_between_calls_does_not_stop_a_checkpoint() {
+        let repo = DiffRepo::new("checkpoint");
+        let mut host = host_graph(&repo, &["base", "task:x"]);
+        host.busy_timeout(std::time::Duration::ZERO).unwrap();
+        // The first column says whether a reader kept the checkpoint from finishing.
+        let blocked = |host: &rusqlite::Connection| -> bool {
+            host.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                .unwrap()
+        };
+        let session = repo.session();
+        session.done(session.open().unwrap());
+        let read = session.open().unwrap();
+        assert_eq!(session.graphs().opens(), 1, "the graph was not kept open");
+        code_graph_build::database::drop_layers(&mut host, &["task:x".to_string()]).unwrap();
+        assert!(blocked(&host), "the call reads in no transaction");
+        session.done(read);
+        assert!(!blocked(&host), "the call's transaction is still open");
     }
 
     #[test]

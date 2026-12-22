@@ -96,6 +96,22 @@ impl Graph {
         &mut self.db
     }
 
+    /// Begins one read transaction that every lookup runs in until `end_reading`, so several answer
+    /// from one state of the graph whatever another connection writes or drops meanwhile. Until it
+    /// ends, the WAL cannot be checkpointed past it; closing the graph ends it too.
+    pub fn begin_reading(&self) -> Result<(), LookupError> {
+        self.db
+            .execute_batch("BEGIN")
+            .map_err(|error| LookupError::read(&self.file, error))
+    }
+
+    /// Ends the read transaction `begin_reading` began, so the next lookup sees what was written since.
+    pub fn end_reading(&self) -> Result<(), LookupError> {
+        self.db
+            .execute_batch("COMMIT")
+            .map_err(|error| LookupError::read(&self.file, error))
+    }
+
     /// Runs `lookup` in one read transaction, so it reads one build of the graph; a graph of another
     /// schema is refused in the words of the TypeScript read. On a connection already inside a
     /// transaction, such as one its host opened, the lookup runs in that one and sees its writes.
