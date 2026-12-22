@@ -22,16 +22,76 @@ pub fn is_scope(kind: &str) -> bool {
     PY_SCOPES.contains(&kind)
 }
 
-/// The scopes a walk of a scope's own names does not enter: the comprehensions and lambdas.
-fn is_inner_expression_scope(kind: &str) -> bool {
-    matches!(
-        kind,
-        "lambda"
-            | "list_comprehension"
-            | "set_comprehension"
-            | "dictionary_comprehension"
-            | "generator_expression"
-    )
+/// The parts of a definition or a lambda evaluated in the scope around it, where a `:=` binds: its
+/// parameters, for their defaults, and a class's arguments.
+fn outer_parts(definition: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    ["parameters", "superclasses"]
+        .into_iter()
+        .filter_map(move |field| definition.child_by_field_name(field))
+}
+
+/// The names a statement or an expression binds to a value in the scope it is written in, itself and
+/// not what is inside it: an assignment, a loop, an `as`, a `:=` (one in a comprehension binds in
+/// the scope around the comprehension), a `case`'s captures and a `type` statement.
+fn value_names(node: Node<'_>, src: &Source16) -> Vec<String> {
+    let mut names = Vec::new();
+    match node.kind() {
+        "assignment" | "augmented_assignment" | "for_statement" => {
+            target_names(node.child_by_field_name("left"), src, &mut names);
+        }
+        "named_expression" => target_names(node.child_by_field_name("name"), src, &mut names),
+        "as_pattern_target" => target_names(Some(node), src, &mut names),
+        "case_clause" => {
+            for pattern in named(node)
+                .into_iter()
+                .filter(|c| c.kind() == "case_pattern")
+            {
+                captures(pattern, src, &mut names);
+            }
+        }
+        "type_alias_statement" => {
+            let left = node.child_by_field_name("left");
+            let name =
+                left.and_then(|l| descendants_of_type(l, &["identifier"]).into_iter().next());
+            names.extend(name.map(|n| src.text(n)));
+        }
+        _ => {}
+    }
+    names
+}
+
+/// The names a `case` pattern captures. A dotted name, the class of a class pattern and the keyword
+/// of a keyword pattern are none, and neither is `_`.
+fn captures(pattern: Node<'_>, src: &Source16, into: &mut Vec<String>) {
+    let parts = named(pattern);
+    match pattern.kind() {
+        "dotted_name" if parts.len() > 1 => {}
+        "class_pattern" | "keyword_pattern" => {
+            for part in parts.into_iter().filter(|c| c.kind() != "comment").skip(1) {
+                captures(part, src, into);
+            }
+        }
+        "identifier" => into.extend(Some(src.text(pattern)).filter(|n| n != "_")),
+        _ => {
+            for part in parts {
+                captures(part, src, into);
+            }
+        }
+    }
+}
+
+/// Whether a function or a class has a type parameter `name` (`def f[T]()`, `class A[T]`).
+pub fn has_type_parameter(definition: Node<'_>, name: &str, src: &Source16) -> bool {
+    definition
+        .child_by_field_name("type_parameters")
+        .is_some_and(|params| {
+            named(params).into_iter().any(|p| {
+                // `T`, `T: Bound`, `*Ts` and `**P` each write the name first.
+                descendants_of_type(p, &["identifier"])
+                    .first()
+                    .is_some_and(|n| src.text(*n) == name)
+            })
+        })
 }
 
 /// How a scope binds a name (`PyBinding`): an import of `name` from `module`, a module itself, a
@@ -103,14 +163,15 @@ pub fn import_names(n: Node<'_>, src: &Source16) -> (Option<String>, Option<Stri
     }
 }
 
-/// What a scope's walk found: each name with its bindings in order, the names declared `nonlocal`
-/// and those declared `global`.
+/// What a scope's walk found: each name with its bindings in order, the names declared `nonlocal`,
+/// those declared `global` and those a `del` names.
 #[derive(Default)]
 pub struct Found {
     pub names: Vec<(String, Vec<Binding>)>,
     index: HashMap<String, usize>,
     pub not_own: HashSet<String>,
     pub globals: Vec<String>,
+    deleted: Vec<String>,
 }
 
 impl Found {
@@ -161,7 +222,32 @@ impl Found {
             let same = list.len() == 1 || list.iter().all(same_import);
             out.insert(name, if same { first } else { Binding::Value });
         }
+        // A `del` makes a name the scope's own, and says nothing of what another binding there gave it.
+        for name in self.deleted {
+            if !self.not_own.contains(&name) {
+                out.entry(name).or_insert(Binding::Value);
+            }
+        }
         out
+    }
+
+    /// The names the scope binds once, each with that binding: `@overload` stubs are no
+    /// binding beside the definition they describe, and one function when nothing follows them.
+    fn once(self) -> HashMap<String, Binding> {
+        let is_stub = |b: &Binding| matches!(b, Binding::Stub { .. });
+        self.names
+            .into_iter()
+            .filter_map(|(name, all)| {
+                if let Some(Binding::Stub { line }) = all.first()
+                    && all.iter().all(is_stub)
+                {
+                    return Some((name, Binding::Function { line: *line }));
+                }
+                let mut own = all.into_iter().filter(|b| !is_stub(b));
+                let first = own.next()?;
+                own.next().is_none().then_some((name, first))
+            })
+            .collect()
     }
 }
 
@@ -174,14 +260,30 @@ fn definition_line(c: Node<'_>) -> u32 {
     crate::tree16::start_line(anchor)
 }
 
+/// The names a module's own body binds once, under `if` and `try` too, each with how it is bound.
+pub fn module_bindings_once(
+    root: Node<'_>,
+    src: &Source16,
+    is_stub: &dyn Fn(Node<'_>) -> bool,
+) -> HashMap<String, Binding> {
+    let mut found = Found::default();
+    walk_scope(root, src, is_stub, &mut found);
+    found.once()
+}
+
 /// `pyScopeBindings`: every name a scope binds, and how: its parameters, and in its body each
-/// assignment, loop, `with … as`, `except … as`, `:=`, import, and function or class defined there.
-/// Scopes inside it are not entered. `is_stub` says which definitions are `@overload` stubs.
+/// assignment, loop, `with … as`, `except … as`, `:=`, `case` capture, `type` statement, `del`,
+/// import, and function or class defined there. Scopes inside it are not entered, except a
+/// comprehension for its `:=`. `is_stub` says which definitions are `@overload` stubs.
 pub fn scope_bindings(
     scope: Node<'_>,
     src: &Source16,
     is_stub: &dyn Fn(Node<'_>) -> bool,
 ) -> HashMap<String, Binding> {
+    scope_found(scope, src, is_stub).bindings()
+}
+
+fn scope_found(scope: Node<'_>, src: &Source16, is_stub: &dyn Fn(Node<'_>) -> bool) -> Found {
     let mut found = Found::default();
     if let Some(params) = scope.child_by_field_name("parameters") {
         for p in named(params) {
@@ -197,7 +299,11 @@ pub fn scope_bindings(
             }
         }
         "module" => walk_scope(scope, src, is_stub, &mut found),
-        "lambda" => {}
+        "lambda" => {
+            if let Some(body) = scope.child_by_field_name("body") {
+                walk_node(body, src, is_stub, &mut found);
+            }
+        }
         _ => {
             for clause in named(scope)
                 .into_iter()
@@ -211,7 +317,7 @@ pub fn scope_bindings(
             }
         }
     }
-    found.bindings()
+    found
 }
 
 fn walk_scope(
@@ -221,98 +327,101 @@ fn walk_scope(
     found: &mut Found,
 ) {
     for c in named(node) {
-        match c.kind() {
-            "function_definition" | "class_definition" => {
-                if let Some(n) = field_text(c, "name", src).filter(|n| !n.is_empty()) {
-                    let line = definition_line(c);
-                    let binding = if c.kind() != "function_definition" {
-                        Binding::Class { line }
-                    } else if is_stub(c) {
-                        Binding::Stub { line }
-                    } else {
-                        Binding::Function { line }
-                    };
-                    found.add(n, binding);
-                }
-                continue;
-            }
-            kind if is_inner_expression_scope(kind) => continue,
-            "assignment"
-            | "augmented_assignment"
-            | "for_statement"
-            | "as_pattern_target"
-            | "named_expression" => {
-                let target = match c.kind() {
-                    "named_expression" => c.child_by_field_name("name"),
-                    "as_pattern_target" => Some(c),
-                    _ => c.child_by_field_name("left"),
-                };
-                let mut names = Vec::new();
-                target_names(target, src, &mut names);
-                for n in names {
-                    found.add(n, Binding::Value);
-                }
-            }
-            "global_statement" | "nonlocal_statement" => {
-                for n in named(c).into_iter().filter(|n| n.kind() == "identifier") {
-                    let name = src.text(n);
-                    if c.kind() == "global_statement" {
-                        if !found.globals.contains(&name) {
-                            found.globals.push(name);
-                        }
-                    } else {
-                        found.not_own.insert(name);
-                    }
-                }
-                continue;
-            }
-            "import_statement" => {
-                for n in field_children(c, "name") {
-                    let (dotted, alias) = import_names(n, src);
-                    let name = match &alias {
-                        Some(alias) => Some(alias.clone()),
-                        None => dotted
-                            .as_deref()
-                            .map(|d| d.split('.').next().unwrap_or("").to_string()),
-                    };
-                    if let (Some(name), Some(dotted)) = (name, dotted)
-                        && !name.is_empty()
-                        && !dotted.is_empty()
-                    {
-                        let module = if alias.as_deref().is_some_and(|a| !a.is_empty()) {
-                            dotted
-                        } else {
-                            name.clone()
-                        };
-                        found.add(name, Binding::Module { module });
-                    }
-                }
-                continue;
-            }
-            "import_from_statement" => {
-                let module = field_text(c, "module_name", src);
-                for n in field_children(c, "name") {
-                    let (original, alias) = import_names(n, src);
-                    if let (Some(original), Some(module)) = (original, &module)
-                        && !original.is_empty()
-                        && !module.is_empty()
-                    {
-                        let name = alias.unwrap_or_else(|| original.clone());
-                        found.add(
-                            name,
-                            Binding::Import {
-                                name: original,
-                                module: module.clone(),
-                            },
-                        );
-                    }
-                }
-                continue;
-            }
-            _ => {}
-        }
-        walk_scope(c, src, is_stub, found);
+        walk_node(c, src, is_stub, found);
     }
+}
+
+fn walk_node(c: Node<'_>, src: &Source16, is_stub: &dyn Fn(Node<'_>) -> bool, found: &mut Found) {
+    match c.kind() {
+        "function_definition" | "class_definition" => {
+            if let Some(n) = field_text(c, "name", src).filter(|n| !n.is_empty()) {
+                let line = definition_line(c);
+                let binding = if c.kind() != "function_definition" {
+                    Binding::Class { line }
+                } else if is_stub(c) {
+                    Binding::Stub { line }
+                } else {
+                    Binding::Function { line }
+                };
+                found.add(n, binding);
+            }
+            for part in outer_parts(c) {
+                walk_scope(part, src, is_stub, found);
+            }
+            return;
+        }
+        "lambda" => {
+            for part in outer_parts(c) {
+                walk_scope(part, src, is_stub, found);
+            }
+            return;
+        }
+        "delete_statement" => {
+            target_names(Some(c), src, &mut found.deleted);
+        }
+        "global_statement" | "nonlocal_statement" => {
+            for n in named(c).into_iter().filter(|n| n.kind() == "identifier") {
+                let name = src.text(n);
+                if c.kind() == "global_statement" {
+                    if !found.globals.contains(&name) {
+                        found.globals.push(name);
+                    }
+                } else {
+                    found.not_own.insert(name);
+                }
+            }
+            return;
+        }
+        "import_statement" => {
+            for n in field_children(c, "name") {
+                let (dotted, alias) = import_names(n, src);
+                let name = match &alias {
+                    Some(alias) => Some(alias.clone()),
+                    None => dotted
+                        .as_deref()
+                        .map(|d| d.split('.').next().unwrap_or("").to_string()),
+                };
+                if let (Some(name), Some(dotted)) = (name, dotted)
+                    && !name.is_empty()
+                    && !dotted.is_empty()
+                {
+                    let module = if alias.as_deref().is_some_and(|a| !a.is_empty()) {
+                        dotted
+                    } else {
+                        name.clone()
+                    };
+                    found.add(name, Binding::Module { module });
+                }
+            }
+            return;
+        }
+        "import_from_statement" => {
+            let module = field_text(c, "module_name", src);
+            for n in field_children(c, "name") {
+                let (original, alias) = import_names(n, src);
+                if let (Some(original), Some(module)) = (original, &module)
+                    && !original.is_empty()
+                    && !module.is_empty()
+                {
+                    let name = alias.unwrap_or_else(|| original.clone());
+                    found.add(
+                        name,
+                        Binding::Import {
+                            name: original,
+                            module: module.clone(),
+                        },
+                    );
+                }
+            }
+            return;
+        }
+        _ => {
+            for n in value_names(c, src) {
+                found.add(n, Binding::Value);
+            }
+        }
+    }
+    walk_scope(c, src, is_stub, found);
 }
 
 /// The names a module's or a class's own body binds (`BodyNames`): `imports` holds each name
@@ -325,9 +434,9 @@ pub struct BodyNames {
     pub star: bool,
 }
 
-/// `bodyNames`: each assignment, loop, `with … as`, `except … as`, `:=`, import, and function or
-/// class defined in a body, under `if`, `try`, `for`, `while` and `with` too, not inside the
-/// functions, lambdas, classes and comprehensions there.
+/// `bodyNames`: each assignment, loop, `with … as`, `except … as`, `:=`, `case` capture, `type`
+/// statement, import, and function or class defined in a body, under `if`, `try`, `for`, `while` and
+/// `with` too, not inside the functions, lambdas and classes there.
 pub fn body_names(body: Node<'_>, src: &Source16) -> BodyNames {
     let mut names = BodyNames::default();
     let mut once: HashMap<String, Option<String>> = HashMap::new();
@@ -360,24 +469,16 @@ fn walk_body(
                 if let Some(n) = field_text(c, "name", src) {
                     bind(names, n, None);
                 }
+                for part in outer_parts(c) {
+                    walk_body(part, src, names, bind);
+                }
                 continue;
             }
-            kind if is_inner_expression_scope(kind) => continue,
-            "assignment"
-            | "augmented_assignment"
-            | "for_statement"
-            | "as_pattern_target"
-            | "named_expression" => {
-                let target = match c.kind() {
-                    "named_expression" => c.child_by_field_name("name"),
-                    "as_pattern_target" => Some(c),
-                    _ => c.child_by_field_name("left"),
-                };
-                let mut found = Vec::new();
-                target_names(target, src, &mut found);
-                for n in found {
-                    bind(names, n, None);
+            "lambda" => {
+                for part in outer_parts(c) {
+                    walk_body(part, src, names, bind);
                 }
+                continue;
             }
             "import_statement" => {
                 for n in field_children(c, "name") {
@@ -413,7 +514,11 @@ fn walk_body(
                 }
                 continue;
             }
-            _ => {}
+            _ => {
+                for n in value_names(c, src) {
+                    bind(names, n, None);
+                }
+            }
         }
         walk_body(c, src, names, bind);
     }
@@ -426,5 +531,35 @@ pub fn global_names(root: Node<'_>, src: &Source16) -> HashSet<String> {
         .flat_map(named)
         .filter(|n| n.kind() == "identifier")
         .map(|n| src.text(n))
+        .collect()
+}
+
+/// The module's names a function or a class binds or deletes through its own `global` statement.
+pub fn rebound_globals(root: Node<'_>, src: &Source16) -> HashSet<String> {
+    let mut scopes = HashMap::new();
+    for statement in descendants_of_type(root, &["global_statement"]) {
+        let mut at = statement.parent();
+        while let Some(scope) = at {
+            if matches!(scope.kind(), "function_definition" | "class_definition") {
+                scopes.insert(scope.id(), scope);
+                break;
+            }
+            at = scope.parent();
+        }
+    }
+    scopes
+        .into_values()
+        .flat_map(|scope| {
+            let found = scope_found(scope, src, &|_| false);
+            let Found {
+                globals,
+                index,
+                deleted,
+                ..
+            } = found;
+            globals
+                .into_iter()
+                .filter(move |name| index.contains_key(name) || deleted.contains(name))
+        })
         .collect()
 }

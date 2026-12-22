@@ -912,6 +912,54 @@ impl Resolver {
             .find_map(|depth| keys.get(&setting_name(&key[..depth])).copied())
     }
 
+    /// The variable, function or class a Python value reference names: one the file declares, or, with
+    /// a module in its hint, one that module gives, through its own imports to where it is declared.
+    /// A name some file on the way binds by an import and by a declaration too, or by two imports, is
+    /// not proven, and neither is a submodule: `from pkg import part` may name pkg/part.py itself.
+    fn python_value(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
+        let mut name = edge.dst_name.clone();
+        let Some(module) = edge.hint.as_deref() else {
+            let path = from.to_string();
+            return self.declaration_at(Some(Origin::Declared { path, name }), true);
+        };
+        let import_of = |path: &str, name: &str| {
+            self.import_bindings
+                .get(path)
+                .and_then(|names| names.get(name))
+        };
+        let mut path = self.module_file(from, module)?;
+        let mut seen = HashSet::new();
+        while seen.insert((path.clone(), name.clone())) {
+            match import_of(&path, &name) {
+                None => {
+                    // Declared there, or given by a star, whose own end has to hold no import of it.
+                    let origin = self.origin_of(&path, &name)?;
+                    if let Origin::Declared { path, name } = &origin
+                        && import_of(path, name).is_some()
+                    {
+                        return None;
+                    }
+                    return self.declaration_at(Some(origin), true);
+                }
+                Some(Some(_)) if !self.declares(&path, &name) => {
+                    let entries = self.exports.get(&path)?;
+                    let (original, source) = entries.iter().find_map(|e| match e {
+                        ExtractedExport::Name {
+                            name: n,
+                            original,
+                            source: Some(source),
+                        } if *n == name => Some((original, source)),
+                        _ => None,
+                    })?;
+                    path = self.module_file(&path, source)?;
+                    name.clone_from(original);
+                }
+                Some(_) => return None,
+            }
+        }
+        None
+    }
+
     /// The definition `edge`, written in `from`, names on proof, or None.
     pub fn resolve(&self, from: &str, edge: &ExtractedEdge) -> Option<ResolvedTarget> {
         let kind = edge.kind.as_str();
@@ -940,6 +988,9 @@ impl Resolver {
         }
         if kind == "runs" || kind == "sources" {
             return exact(self.script_target(&edge.dst_name).map(|(id, _)| id));
+        }
+        if kind == VALUE_REFERENCE && from.ends_with(".py") {
+            return exact(self.python_value(from, edge));
         }
         // A JSX element names its component, which a const may hold (`const Card = memo(...)`): an
         // `instantiates` edge that is no call. A class's `extends` clause makes the same edge.

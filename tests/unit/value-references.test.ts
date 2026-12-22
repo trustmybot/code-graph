@@ -270,3 +270,308 @@ describe.each(["name-based", "type-based"])("where a variable is read, %s", (str
     expect(readers("src/none-same.ts", "src/none-same.ts", "V")).toEqual([]);
   });
 });
+
+// Python reads a name by the same rule, its scopes Python's own. Each
+// position is read in the file that binds the name, through `from conf import V`, and through
+// `from conf import V as R`; the function of each case is named by its key.
+const PY_READS: Record<string, string> = {
+  argument: "def argument(): return str(V)",
+  keyword_value: "def keyword_value(): return dict(a=V)",
+  splat: "def splat(): return dict(*V)",
+  double_splat: "def double_splat(): return dict(**V)",
+  operand: "def operand(): return 'a' + V",
+  negated: "def negated(): return not V",
+  either: "def either(x): return x or V",
+  compared: "def compared(x): return x == V",
+  contained: "def contained(x): return x in V",
+  returned: "def returned(): return V",
+  returned_pair: "def returned_pair(): return 1, V",
+  yielded: "def yielded(): yield V",
+  yielded_from: "def yielded_from(): yield from V",
+  awaited: "async def awaited(): await V",
+  raised: "def raised(): raise V",
+  asserted: "def asserted(x): assert x, V",
+  assigned: "def assigned():\n    x = V\n    return x",
+  chained: "def chained():\n    x = y = V\n    return x, y",
+  annotated_value: "def annotated_value():\n    x: str = V\n    return x",
+  added: "def added(x):\n    x += V\n    return x",
+  walrus_value: "def walrus_value():\n    if (x := V): return x",
+  list_element: "def list_element(): return [V]",
+  tuple_element: "def tuple_element(): return (V, 1)",
+  set_element: "def set_element(): return {V}",
+  dict_key: "def dict_key(): return {V: 1}",
+  dict_value: "def dict_value(): return {'a': V}",
+  hole: "def hole(): return f'a {V}'",
+  hole_format: "def hole_format(x): return f'{x:{V}}'",
+  hole_pair: "def hole_pair(): return f'{V, 1}'",
+  condition: "def condition():\n    if V: return 1",
+  elif_condition: "def elif_condition(x):\n    if x: return 1\n    elif V: return 2",
+  while_condition: "def while_condition():\n    while V: pass",
+  ternary: "def ternary(x): return 1 if V else x",
+  iterable: "def iterable():\n    for x in V: print(x)",
+  comprehension_iterable: "def comprehension_iterable(): return [x for x in V]",
+  comprehension_element: "def comprehension_element(xs): return [V for x in xs]",
+  comprehension_condition: "def comprehension_condition(xs): return {x for x in xs if V}",
+  own_iterable: "def own_iterable(): return [V for V in V]",
+  attribute_object: "def attribute_object(): return V.size",
+  method_receiver: "def method_receiver(): return V.upper()",
+  subscript_object: "def subscript_object(): return V[0]",
+  subscript_index: "def subscript_index(x): return x[V]",
+  slice_bound: "def slice_bound(x): return x[1:V]",
+  written_item: "def written_item(): V[0] = 1",
+  written_attribute: "def written_attribute(): V.size = 1",
+  deleted_item: "def deleted_item(): del V[0]",
+  managed: "def managed():\n    with V: pass",
+  managed_as: "def managed_as():\n    with V as f: return f",
+  caught: "def caught():\n    try: pass\n    except V: pass",
+  matched: "def matched():\n    match V:\n        case _: return 1",
+  case_value: "def case_value(x):\n    match x:\n        case V.size: return 1",
+  case_class: "def case_class(x):\n    match x:\n        case V(): return 1",
+  case_guard: "def case_guard(x):\n    match x:\n        case y if V: return y",
+  parenthesized: "def parenthesized(): return (V)",
+  declared_global: "def declared_global():\n    global V\n    return V",
+  used_in_class: "class used_in_class:\n    size = V",
+  past_class_name: "def past_class_name():\n    class Inner:\n        V = 1\n        def get(self): return 1\n    return V, Inner",
+  metaclass_like: "def metaclass_like():\n    class Inner(metaclass=V): pass\n    return Inner",
+  local_default: "def local_default():\n    def inner(V=V): return 1\n    return inner()",
+  decorator_argument: "def decorator_argument(wrap):\n    @wrap(V)\n    def inner(): return 1\n    return inner()",
+};
+
+const PY_NO_READS = [
+  // Uses that have an edge already, or name nothing.
+  "def callee(): return V()",
+  "def callee_in_parentheses(): return (V)()",
+  "def decorated():\n    @V\n    def inner(): return 1\n    return inner()",
+  "def decorated_dotted():\n    @V.start\n    def inner(): return 1\n    return inner()",
+  "def based():\n    class Inner(V): pass\n    return Inner",
+  "def annotated(x: V, *y: V, z: list[V] = None) -> V:\n    w: V = x\n    return w, y, z",
+  "def keyword_name(): return dict(V=1)",
+  "def keyword_pattern(x):\n    match x:\n        case dict(V=1): return 1",
+  "def imported():\n    import V.part\n    return 1",
+  "def attribute_name(x): return x.V",
+  // Names Python binds nearer than the module.
+  "def parameter(V): return V",
+  "def parameter_default(V=1): return V",
+  "def parameter_typed(V: int, *a): return V",
+  "def parameter_splat(*V): return V",
+  "def parameter_double_splat(**V): return V",
+  "def local():\n    V = 1\n    return V",
+  "def local_after():\n    print(V)\n    V = 1",
+  "def local_annotated():\n    V: int\n    return V",
+  "def local_added():\n    V += 1",
+  "def unpacked(x):\n    a, (V, *b) = x\n    return V, a, b",
+  "def unpacked_rest(x):\n    a, *V = x\n    return V, a",
+  "def looped(x):\n    for V in x: print(V)",
+  "def opened(x):\n    with x as V: return V",
+  "def opened_pair(x):\n    with x as (a, V): return V, a",
+  "def caught_as():\n    try: pass\n    except OSError as V: return V",
+  "def walrus(x):\n    if (V := x): return V",
+  "def nested_def():\n    def V(): return 1\n    return V",
+  "def nested_class():\n    class V: pass\n    return V",
+  "def local_import():\n    import V\n    return V",
+  "def deleted():\n    del V\n    return V",
+  "def outer_local():\n    V = 1\n    def inner(): return V\n    return inner()",
+  "def in_nonlocal():\n    V = 1\n    def inner():\n        nonlocal V\n        V = 2\n        return V\n    return inner()",
+  "def comprehension(x): return [V for V in x]",
+  "def comprehension_pair(x): return {k: V for k, V in x}",
+  "def generator(x): return sum(V for V in x if V)",
+  "def lambda_parameter(): return lambda V: V",
+  "class body:\n    V = 1\n    size = V",
+  "def walrus_in_comprehension(x):\n    y = [V := a for a in x]\n    return V, y",
+  "def walrus_in_condition(x): return any((V := a) for a in x) and V",
+  "def walrus_in_nested(x):\n    y = [[(V := b) for b in a] for a in x]\n    return V, y",
+  "def walrus_in_default():\n    def inner(a=(V := 1)): return a\n    return V, inner",
+  "def walrus_in_lambda(): return lambda x: ([V := a for a in x], V)",
+  "def captured(x):\n    match x:\n        case V: return V",
+  "def captured_in_list(x):\n    match x:\n        case [a, V]: return V, a",
+  "def captured_rest(x):\n    match x:\n        case [a, *V]: return V, a",
+  "def captured_mapping(x):\n    match x:\n        case {'a': V}: return V",
+  "def captured_mapping_rest(x):\n    match x:\n        case {'a': 1, **V}: return V",
+  "def captured_as(x):\n    match x:\n        case (1 | 2) as V: return V",
+  "def captured_in_class(x):\n    match x:\n        case dict(a=V): return V",
+  "def captured_positional(x):\n    match x:\n        case int(V): return V",
+  "def type_parameter[V](x): return V",
+  "def type_parameter_bound[V: int](x): return V",
+  "def type_parameter_many[*V](x): return V",
+  "class generic[V]:\n    size = V\n    def get(self): return V",
+  "def aliased():\n    type V = int\n    return V",
+];
+
+const PY_NAMES = "from conf import V\n";
+const renamed = (text: string): string => text.replace(/\bV\b/g, "R");
+const PY_READ_FILES: Record<string, string> = {
+  "conf.py": [
+    "V = 'v'",
+    "TWICE = 1",
+    "TWICE = 2",
+    "def handler(): return 1",
+    "class Shape: pass",
+    "try:",
+    "    from missing import EITHER",
+    "except ImportError:",
+    "    EITHER = None",
+    "",
+  ].join("\n"),
+  "cross.py": `${PY_NAMES}${Object.values(PY_READS).join("\n")}\n`,
+  "alias.py": `from conf import V as R\n${Object.values(PY_READS).map(renamed).join("\n")}\n`,
+  "same.py": `V = 'v'\n${Object.values(PY_READS).join("\n")}\n`,
+  "none_cross.py": `${PY_NAMES}${PY_NO_READS.join("\n")}\n`,
+  "none_alias.py": `from conf import V as R\n${PY_NO_READS.map(renamed).join("\n")}\n`,
+  "none_same.py": `V = 'v'\n${PY_NO_READS.join("\n")}\ndef writes():\n    global V\n    V = 1\n    del V\n    V += 1\n`,
+  "holders.py": [
+    "from conf import handler, Shape as Form",
+    "from typing import TYPE_CHECKING, overload",
+    "if TYPE_CHECKING:",
+    "    from conf import V",
+    "def own(): return 1",
+    "TABLE = {'a': own, 'b': handler, 'c': Form, 'd': own}",
+    "def with_default(x=own): return x",
+    "def later():",
+    "    from conf import V as late",
+    "    return late, V",
+    "@overload",
+    "def many(x: int): ...",
+    "@overload",
+    "def many(x: str): ...",
+    "def many(x): return x",
+    "def reads_many(): return [many]",
+    "count = 0",
+    "def bump():",
+    "    global count",
+    "    count = count + 1",
+    "",
+  ].join("\n"),
+  "twice.py": "from conf import TWICE\ndef reads_twice(): return TWICE\n",
+  // Names no one binding proves.
+  "unproven.py": [
+    "from conf import EITHER, V as SWAPPED",
+    "from os import sep",
+    "try:",
+    "    from conf import V",
+    "except ImportError:",
+    "    V = None",
+    "try:",
+    "    from conf import V as R",
+    "except ImportError:",
+    "    from os import sep as R",
+    "again = 1",
+    "again = 2",
+    "grown = 1",
+    "grown += 1",
+    "def replaced(): return 1",
+    "def install(x):",
+    "    global replaced, SWAPPED",
+    "    replaced = SWAPPED = x",
+    "[drawn := x for x in 'ab']",
+    "drawn = 1",
+    "def reads(): return [EITHER, SWAPPED, sep, V, R, again, grown, replaced, drawn, unknown]",
+    "",
+  ].join("\n"),
+  // A package's name is its own before it is a submodule's.
+  "pkg/__init__.py": "from .shapes import Square\nfrom .shapes import make as build\nfrom .stars import *\nfrom .fast import SPEED\ntry:\n    from .slow import SPEED\nexcept ImportError:\n    pass\n",
+  "pkg/shapes.py": "class Square: pass\ndef make(): return 1\n",
+  "pkg/stars.py": "SKY = 1\n",
+  "pkg/fast.py": "SPEED = 2\n",
+  "pkg/slow.py": "SPEED = 1\n",
+  "pkg/palette.py": "palette = {}\n",
+  "pkg/user.py": "from . import Square, build as construct, SKY, SPEED, palette\ndef reads_package(): return [Square, construct, SKY]\ndef reads_unproven(): return [SPEED, palette, palette.palette]\n",
+};
+
+describe.each(["name-based", "type-based"])("where Python reads a name, %s", (strategy) => {
+  let project: string;
+
+  beforeAll(async () => {
+    project = path.join(scratch, `python-reads-${strategy}`);
+    gitRepo(project, { ".gitignore": ".code-graph/\n", ...PY_READ_FILES });
+    const err: string[] = [];
+    const code = await runCli(["index", "--strategy", strategy], { out: () => {}, err: (t) => err.push(t), cwd: project });
+    expect([code, errorsOf(err)]).toEqual([0, ""]);
+  });
+
+  /** Each `references` edge out of the file `src`, as `[reader, target's file, target]`, sorted. */
+  const references = (src: string): string[][] => {
+    const db = openGraphDb(project);
+    try {
+      const rows = db
+        .query(
+          `SELECT s.qualified_name AS name, d.path, d.qualified_name AS target FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id
+           WHERE e.layer = ? AND e.kind = 'references' AND s.path = ? ORDER BY 1, 2, 3`,
+        )
+        .all(BASE_LAYER, src) as { name: string; path: string; target: string }[];
+      return rows.map((r) => [r.name, r.path, r.target]);
+    } finally {
+      db.close();
+    }
+  };
+
+  test.each([
+    ["cross.py", "conf.py"],
+    ["alias.py", "conf.py"],
+    ["same.py", "same.py"],
+  ])("each value position of %s makes one edge from its reader", (src, dst) => {
+    expect(references(src)).toEqual(Object.keys(PY_READS).sort().map((name) => [name, dst, "V"]));
+  });
+
+  test.each(["none_cross.py", "none_alias.py", "none_same.py"])("a use that is no read and a shadowed name make no edge in %s", (src) => {
+    expect(references(src)).toEqual([]);
+  });
+
+  test("a function and a class are read as a variable is, once per reader, a default's by the code around the function", () => {
+    expect(references("holders.py")).toEqual([
+      ["TABLE", "conf.py", "Shape"],
+      ["TABLE", "conf.py", "handler"],
+      ["TABLE", "holders.py", "own"],
+      ["bump", "holders.py", "count"],
+      ["holders.py", "holders.py", "own"],
+      ["later", "conf.py", "V"],
+      ["reads_many", "holders.py", "many"],
+    ]);
+  });
+
+  test("a name bound twice, by an import and by a value, or rebound through `global` makes no edge", () => {
+    expect(references("unproven.py")).toEqual([]);
+  });
+
+  test("a variable another module assigns twice is one symbol, which its importer reads", () => {
+    expect(references("twice.py")).toEqual([["reads_twice", "conf.py", "TWICE"]]);
+  });
+
+  test("a name a package gives is followed to its declaration, and a submodule is no value of its name", () => {
+    expect(references("pkg/user.py")).toEqual([
+      ["reads_package", "pkg/shapes.py", "Square"],
+      ["reads_package", "pkg/shapes.py", "make"],
+      ["reads_package", "pkg/stars.py", "SKY"],
+    ]);
+  });
+
+  test("an unproven read is no edge and is not counted as unresolved", () => {
+    const db = openGraphDb(project);
+    try {
+      expect(db.query("SELECT count(*) AS n FROM edges WHERE layer = ? AND kind = 'references' AND dst_id IS NULL").get(BASE_LAYER)).toEqual({ n: 0 });
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("a call of a name Python binds nearer than the module", () => {
+  test.each([
+    ["`:=` in a comprehension", "def use(xs):\n    [go := x for x in xs]\n    return go()"],
+    ["a `match` capture", "def use(x):\n    match x:\n        case [go]: return go()"],
+    ["`del`", "def use():\n    del go\n    return go()"],
+    ["a type parameter", "def use[go](x): return go()"],
+  ])("%s is no call of the module's function", async (_, use) => {
+    const project = mkdtempSync(path.join(scratch, "python-calls-"));
+    gitRepo(project, { ".gitignore": ".code-graph/\n", "a.py": `def go(): return 1\n${use}\ndef plain(): return go()\n` });
+    expect(await runCli(["index", "--strategy", "name-based"], { out: () => {}, err: () => {}, cwd: project })).toBe(0);
+    const db = openGraphDb(project);
+    try {
+      const callers = db
+        .query("SELECT s.qualified_name AS name FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND e.kind = 'calls' AND d.qualified_name = 'go'")
+        .all(BASE_LAYER);
+      expect(callers).toEqual([{ name: "plain" }]);
+    } finally {
+      db.close();
+    }
+  });
+});

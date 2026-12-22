@@ -2,6 +2,7 @@
 //! calls, the names a module gives other modules, and the SQL in its strings. Type-based resolution
 //! is no part of the extraction: code-graph-tools does it.
 pub mod builtins;
+mod reads;
 mod scopes;
 mod strings;
 
@@ -24,9 +25,11 @@ use crate::tree16::{
     named, normalized_hash, signature_of, start, start_line,
 };
 use builtins::BUILTINS;
+use reads::is_read;
 use scopes::{
-    Binding, BodyNames, body_names, field_text, global_names, import_names, is_scope, param_name,
-    scope_bindings, target_names, with_targets,
+    Binding, BodyNames, body_names, field_text, global_names, has_type_parameter, import_names,
+    is_scope, module_bindings_once, param_name, rebound_globals, scope_bindings, target_names,
+    with_targets,
 };
 use strings::{joins_strings, string_value};
 
@@ -773,6 +776,12 @@ struct Py<'t> {
     stub_groups: RefCell<HashMap<usize, StubGroups<'t>>>,
     stub_nodes: HashMap<usize, usize>,
     module_names: BodyNames,
+    /// The names the module binds once, and how; filled before the walk.
+    module_once: HashMap<String, Binding>,
+    /// The module's names a function or a class rebinds through `global`.
+    rebound: HashSet<String>,
+    /// Each value read already written, by its symbol, its name and the module it is imported from.
+    read: HashSet<(usize, String, Option<String>)>,
     globals: HashSet<String>,
     class_names: RefCell<HashMap<usize, Rc<BodyNames>>>,
     /// The names handed bare to a database call as its SQL.
@@ -837,10 +846,9 @@ impl<'t> Py<'t> {
         let mut a = node.parent();
         while let Some(scope) = a {
             let class_scope = scope.kind() == "class_definition";
-            if (class_scope || is_scope(scope.kind()))
-                && !evaluated_outside(scope, child, grandchild)
-                && !(class_scope && crossed)
-            {
+            let own_scope = class_scope || is_scope(scope.kind());
+            let outside = own_scope && evaluated_outside(scope, child, grandchild);
+            if own_scope && !outside && !(class_scope && crossed) {
                 let bindings = if stubs {
                     self.bindings_of(scope)
                 } else {
@@ -854,6 +862,10 @@ impl<'t> Py<'t> {
                 if !class_scope {
                     crossed = true;
                 }
+            }
+            // A class's type parameters are seen in its bases and in its methods, unlike its names.
+            if own_scope && (class_scope || !outside) && has_type_parameter(scope, name, self.src) {
+                return Some((Binding::Value, scope));
             }
             grandchild = Some(child);
             child = scope;
@@ -1043,6 +1055,43 @@ impl<'t> Py<'t> {
                 local: None,
                 call,
                 at,
+            },
+        );
+    }
+
+    /// A name read as a value: a `references` edge, once per symbol and target, to what the name is
+    /// on proof. That is an import, or a name the module binds once and no scope around the read
+    /// hides; a function, a class or an import some function rebinds through `global` is
+    /// not proven.
+    fn value_read(&mut self, node: Node<'_>, scope: usize) {
+        let name = self.text(node);
+        let binding = match self.binding_where(true, node, &name) {
+            Some((local, _)) => Some(local).filter(|b| matches!(b, Binding::Import { .. })),
+            None => self
+                .module_once
+                .get(&name)
+                .filter(|b| **b == Binding::Value || !self.rebound.contains(&name))
+                .cloned(),
+        };
+        let (dst, module) = match binding {
+            Some(Binding::Import { name, module }) => (name, Some(module)),
+            Some(Binding::Value | Binding::Function { .. } | Binding::Class { .. }) => (name, None),
+            _ => return,
+        };
+        if !self.read.insert((scope, dst.clone(), module.clone())) {
+            return;
+        }
+        self.edge(
+            scope,
+            Edge {
+                kind: "references",
+                dst,
+                line: start_line(node),
+                bound: module.is_some().then_some("import"),
+                hint: module,
+                local: None,
+                call: None,
+                at: Some(start(node)),
             },
         );
     }
@@ -1608,6 +1657,7 @@ impl<'t> Py<'t> {
                     }
                 }
             }
+            "identifier" if is_read(node) => self.value_read(node, at.scope),
             "decorator" => {
                 if let Some(expression) = named(node).into_iter().find(|c| c.kind() != "comment")
                     && is_dotted_name(expression)
@@ -1852,11 +1902,15 @@ pub fn extract_python(rel_path: &str, src: &str) -> Result<Extraction, String> {
         stub_groups: RefCell::default(),
         stub_nodes: HashMap::new(),
         module_names: body_names(root, &source),
+        module_once: HashMap::new(),
+        rebound: rebound_globals(root, &source),
+        read: HashSet::new(),
         globals: global_names(root, &source),
         class_names: RefCell::default(),
         sql_bound: sql_bound_names(root, &source),
         language_marked: language_marked_lines(src),
     };
+    py.module_once = module_bindings_once(root, &source, &|d| py.is_stub(d));
     py.imports();
     py.exports();
     let at = Around {

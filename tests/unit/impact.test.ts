@@ -230,7 +230,7 @@ describe("a class and its members", () => {
     expect(answer.callers.find((c) => c.qualifiedName === "report")).toMatchObject({ depth: 1, calls: "Queries.summary" });
     expect(testsOf("Queries.summary")).toEqual(["tests/page.test.ts"]);
     expect(testsOf("Queries").sort()).toEqual(["tests/make.test.ts", "tests/page.test.ts"]);
-    // Nothing names Cart or Held but the calls of their methods, so only the members lead anywhere.
+    // Held is named by nothing but the calls of its methods, so only its members lead anywhere.
     expect(callersOf("Cart")).toEqual(["bill"]);
     expect(testsOf("Cart")).toEqual(["tests/test_bill.py"]);
     expect(callersOf("Held")).toEqual(["callsHeld"]);
@@ -283,7 +283,8 @@ describe("a class and its members", () => {
     const answer = read((db) => scope(db, BASE_LAYER, { objective: "", anchors: ["Cart"] }));
     expect(Object.fromEntries([...answer.files, ...answer.tests].map((f) => [f.path, f.via]))).toEqual({
       "shop/cart.py": ["anchor"],
-      "shop/bill.py": ["import:Cart"],
+      // `Cart.total()` reads the name Cart, so bill is a caller of the class too.
+      "shop/bill.py": ["caller:Cart", "import:Cart"],
       "tests/test_bill.py": ["test:Cart"],
     });
     // Only a member's call reaches src/holder.ts: the card lists it, the scope does not widen by it.

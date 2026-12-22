@@ -11,6 +11,7 @@ use crate::impact::page;
 use crate::js_number::{js_clamp, js_max};
 use crate::js_order::to_js_in_order;
 use crate::js_text::locale_compare;
+use crate::layer::EXTRACTOR_VERSION;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::cmp::Ordering;
@@ -30,8 +31,6 @@ const DATA_SOURCE_KIND: &str = "data_source";
 /// `DEAD_CODE_LIMIT` and `DEAD_CODE_LIMIT_MAX`.
 const DEAD_CODE_LIMIT: f64 = 50.0;
 const DEAD_CODE_LIMIT_MAX: f64 = 200.0;
-/// The extractor this build's graphs come from.
-const EXTRACTOR_VERSION: i64 = 129;
 /// The hint of a write that creates its table: `CREATING_WRITE` in src/languages/contract.ts.
 const CREATING_WRITE: &str = "creates";
 /// The prefixes of SQLite's own catalog: `CATALOG_PREFIXES`.
