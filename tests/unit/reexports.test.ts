@@ -249,6 +249,16 @@ const THROUGH: Record<string, string> = {
   "src/cards.ts": 'export { Card } from "./Card.tsx";\n',
   "src/Page.tsx": 'import { Card } from "./Card.tsx";\nexport function Page() { return <Card n={2}></Card>; }\n',
   "src/Barrel.tsx": 'import { Card } from "./cards.ts";\nexport function Barrel() { return <Card n={3} />; }\n',
+  "src/mixin.ts": [
+    "export class Root { id = 1; }",
+    "function mixin<T extends new (...args: any[]) => object>(base: T) { return class extends base { extra = 1; }; }",
+    "export const Base = mixin(Root);",
+    "export class Same extends Base {}",
+    "",
+  ].join("\n"),
+  "src/mixins.ts": 'export { Base } from "./mixin.ts";\n',
+  "src/Child.ts": 'import { Base } from "./mixin.ts";\nexport class Child extends Base {}\n',
+  "src/Far.ts": 'import { Base } from "./mixins.ts";\nexport class Far extends Base {}\n',
 };
 
 describe.each(["name-based", "type-based"] as const)("an import through a re-exporting file, %s", (strategy) => {
@@ -332,5 +342,10 @@ describe.each(["name-based", "type-based"] as const)("an import through a re-exp
 
   test("a JSX element resolves to a component held by a const", () => {
     expect(callers("Card")).toEqual(["src/Barrel.tsx:Barrel", "src/Card.tsx:Own", "src/Page.tsx:Page"]);
+  });
+
+  test("a class that extends a const resolves to it, and the dead-code listing leaves the const out", () => {
+    expect(callers("Base")).toEqual(["src/Child.ts:Child", "src/Far.ts:Far", "src/mixin.ts:Same"]);
+    expect(deadCode(db, LAYER).rows.map((r) => r.qualifiedName)).not.toContain("Base");
   });
 });

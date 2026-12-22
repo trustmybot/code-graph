@@ -798,6 +798,7 @@ The cases of [Edges on proof](#edges-on-proof).
   - **A TypeScript or JavaScript import has a second edge, to the definition** (trustmybot/code-graph#76), whatever the definition is: a function, a class, a variable, an interface, a type alias or an enum. So the symbol's card lists the importer and its tests, and the re-exporting file's card keeps its own. The second edge's `hint` is `<re-exported>`. A name that leads to no one declaration has only the edge to the file.
   - **Example.** `ui/index.ts` has `export { COLUMNS } from "./columns.ts"` and `a.ts` has `import { COLUMNS } from "./ui/index.ts"`. `a.ts` is an importer of both `ui/index.ts` and `COLUMNS`.
 - **A JSX element resolves to its component, a `const` included**. `<Card />` resolves to `const Card = memo(...)` as it does to `function Card()`.
+- **A TypeScript or JavaScript class resolves to the parent it extends, a `const` included**. `class A extends Base` resolves to `const Base = mixin(X)` as it does to `class Base`.
 
 | Re-exports | Followed | Not followed |
 |---|---|---|
