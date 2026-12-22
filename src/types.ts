@@ -409,7 +409,9 @@ export declare const featureLayer: (featureId: string) => string;
 /**
  * Where a program that embeds the package keeps its graph files, and the name it writes and
  * speaks as: the data folder inside the project folder (DATA_DIR_NAME unless given), and the
- * program's name (PROGRAM_NAME unless given).
+ * program's name (PROGRAM_NAME unless given). A host names itself: opening a graph for write with a
+ * name of its own marks the file as a host's, which keeps the code-graph command from upgrading its
+ * schema and keeps the declared areas, concepts and databases checked against the host's `base`.
  */
 export type GraphFiles = {
   dataDir?: string;
@@ -431,7 +433,14 @@ export declare function newerGraphRefusal(file: string, version: number, program
  * typed arrays and null bind, and rows hold numbers, strings, Uint8Arrays and null.
  */
 export type GraphDatabase = import("./native/graph-database.ts").GraphDatabase;
-/** Opens a graph file, the project's or a repo's, making it and its tables when missing. Refuses one a newer program made. */
+/**
+ * Opens a graph file, the project's or a repo's, making it and its tables when missing and upgrading
+ * an older schema. Refuses one a newer program made, and, opened as code-graph, an older one a host
+ * marked. In a data folder named .code-graph it writes a .gitignore holding `*` when there is none.
+ *
+ * A host's first open marks the file. When it already holds `base`, that open also checks the areas and
+ * concepts against `base` again; when git cannot read base's commit, its next open or build of `base` does.
+ */
 export declare function openGraphDb(projectDir: string, repo?: string | null, files?: GraphFiles): GraphDatabase;
 /**
  * Opens an existing graph file, the project's or a repo's, for reading only: it never makes the file,

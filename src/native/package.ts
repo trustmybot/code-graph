@@ -13,9 +13,9 @@
 //   (docs/RUST_MIGRATION.md, "One SQLite library per process");
 // - a language module (LANGUAGES, languageNamed) holds its data and its tool's facts, not functions;
 //   installTool installs a copy they give, downloading with Rust's own client.
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { GRAPH_SCHEMA_VERSION, PROGRAM_NAME, READ_ONLY_BUSY_TIMEOUT_MS } from "./constants.ts";
+import { DATA_DIR_NAME, GRAPH_SCHEMA_VERSION, PROGRAM_NAME, READ_ONLY_BUSY_TIMEOUT_MS } from "./constants.ts";
 import { classified, classifying } from "./errors.ts";
 import { connectionOf, GraphDatabase } from "./graph-database.ts";
 import * as native from "./index.ts";
@@ -44,7 +44,7 @@ type GraphHandle = native.GraphHandle;
 
 /** The addon's methods these exports call that src/native/index.ts does not wrap. */
 const addon = native.nativeAddon as unknown as () => {
-  openGraphConnection(file: string, program?: string, readOnly?: boolean, busyTimeoutMs?: number): GraphHandle;
+  openGraphConnection(file: string, program?: string, readOnly?: boolean, busyTimeoutMs?: number, repoDir?: string): GraphHandle;
   graphDbDropLayer(db: GraphArg, layer: string): void;
   graphDbLayerRow(db: GraphArg, layer: string): string;
   layerNoteText(column: string | null): string | null;
@@ -75,8 +75,23 @@ export const graphDbPath: Db["graphDbPath"] = (projectDir, repo = null, dataDir)
 export const openGraphDb: Db["openGraphDb"] = (projectDir, repo = null, files = {}) => {
   const file = graphDbPath(projectDir, repo, files.dataDir);
   mkdirSync(path.dirname(file), { recursive: true });
-  return new GraphDatabase(new native.NativeGraphConnection(classifying(() => addon().openGraphConnection(file, files.program))));
+  // The repo whose commits the graph's layers hold: a host's open may read `base`'s commit from it.
+  const repoDir = repo === null ? projectDir : path.join(projectDir, repo);
+  const db = new GraphDatabase(new native.NativeGraphConnection(classifying(() => addon().openGraphConnection(file, files.program, undefined, undefined, repoDir))));
+  try {
+    ignoreGraphFolder(path.join(projectDir, files.dataDir ?? DATA_DIR_NAME));
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  return db;
 };
+
+/** Writes the .gitignore of a data folder named .code-graph when it has none, as `code-graph index` does (rust/cli/src/build_setup.rs); a folder of another name is its host's to ignore. */
+function ignoreGraphFolder(folder: string): void {
+  const ignore = path.join(folder, ".gitignore");
+  if (path.basename(folder) === DATA_DIR_NAME && !existsSync(ignore)) writeFileSync(ignore, "*\n");
+}
 
 export const openGraphFileReadOnly: Db["openGraphFileReadOnly"] = (file, program = PROGRAM_NAME) => {
   if (!existsSync(file)) throw new Error(`no code graph at ${file}`);

@@ -1,16 +1,18 @@
 // The layers of one graph file that a host and the `code-graph` command share: `index` writes the
-// layer of the checkout it runs in, never a host's `base`; a read with no layer named takes the one
+// layer of the checkout it runs in, never a host's `base`; a host's open for write marks the file,
+// and the command then never upgrades it under the host; a read with no layer named takes the one
 // at the commit asked about; `index` drops only the layers of worktrees git no longer lists; and the
-// declared areas, concepts and databases keep what the host's `base` says of them.
+// declared areas, concepts and databases keep what a host's `base` says of them.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { runCli } from "../rust-cli.ts";
-import { BASE_LAYER, buildLayer, dropLayer, EXTRACTOR_VERSION, graphDbPath, listAreas, openGraphDb, unplacedFiles, upsertArea, upsertConcept, upsertDatabase } from "../../../src/index.ts";
+import { BASE_LAYER, buildLayer, dropLayer, EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, graphDbPath, listAreas, openGraphDb, unplacedFiles, upsertArea, upsertConcept, upsertDatabase } from "../../../src/index.ts";
 import { GraphSession } from "../../../src/mcp/index.ts";
 import { git } from "../../lib/git.ts";
+import { openSqlite } from "../../lib/graph-file.ts";
 import { commitFiles, gitRepo, RECORD_IGNORE } from "../../lib/project.ts";
 import { MAIN_LAYER } from "../../lib/values.ts";
 
@@ -53,8 +55,14 @@ async function index(cwd = repo, ...more: string[]): Promise<Record<string, unkn
   return JSON.parse(run.out);
 }
 
-async function withDb<T>(body: (db: Database) => T | Promise<T>, top = repo): Promise<T> {
-  const db = openGraphDb(top);
+/** Runs `body` on the graph as the package opens it with no program named, which marks nothing. */
+const withDb = <T>(body: (db: Database) => T | Promise<T>, top = repo): Promise<T> => openedBy(undefined, body, top);
+
+/** Runs `body` on the graph as a host that names itself opens it, which marks the graph. */
+const asHost = <T>(body: (db: Database) => T | Promise<T>, top = repo): Promise<T> => openedBy("tmb", body, top);
+
+async function openedBy<T>(program: string | undefined, body: (db: Database) => T | Promise<T>, top: string): Promise<T> {
+  const db = openGraphDb(top, null, { program });
   try {
     return await body(db);
   } finally {
@@ -301,22 +309,27 @@ describe("the layers index drops", () => {
   });
 });
 
+/** The page `declare` names when told to. */
+const DESIGN_PAGE = "docs/pricing.md";
+
+/** Declares an area, a concept, with the design page `designPage` when given, and a database, each true of the shop at `commit`. */
+function declare(db: Database, commit: string, designPage?: string): void {
+  expect(upsertArea(db, HUMAN, { name: "shop", purpose: "The shop.", include: ["src/shop.ts"], exclude: [], placements: [{ path: "tests/shop.test.ts", qualifiedName: "totalTest" }] }, commit)).toHaveProperty("area");
+  const concept = { name: "pricing", kind: "rule" as const, body: "How a total is made.", anchors: [{ path: "src/shop.ts", qualifiedName: "total" }], ...(designPage === undefined ? {} : { designPage }) };
+  expect(upsertConcept(db, HUMAN, concept, { repoDir: repo, commit }).concept).not.toBeNull();
+  expect(upsertDatabase(db, HUMAN, { name: "orders", purpose: "The orders.", include: ["db/**"] })).toHaveProperty("database");
+}
+
+/** Commits the shop without its code and SQL, so every declared row would be broken there. */
+function removeDeclared(): void {
+  git(repo, "rm", "-q", "src/shop.ts", "tests/shop.test.ts", "db/schema.sql");
+  git(repo, "commit", "-q", "-m", "remove");
+}
+
 describe("the declared areas, concepts and databases", () => {
-  function declare(db: Database, commit: string): void {
-    expect(upsertArea(db, HUMAN, { name: "shop", purpose: "The shop.", include: ["src/shop.ts"], exclude: [], placements: [{ path: "tests/shop.test.ts", qualifiedName: "totalTest" }] }, commit)).toHaveProperty("area");
-    expect(upsertConcept(db, HUMAN, { name: "pricing", kind: "rule", body: "How a total is made.", anchors: [{ path: "src/shop.ts", qualifiedName: "total" }] }, { repoDir: repo, commit })).toHaveProperty("concept");
-    expect(upsertDatabase(db, HUMAN, { name: "orders", purpose: "The orders.", include: ["db/**"] })).toHaveProperty("database");
-  }
-
-  /** Commits the shop without its code and SQL, so every declared row would be broken there. */
-  function removeDeclared(): void {
-    git(repo, "rm", "-q", "src/shop.ts", "tests/shop.test.ts", "db/schema.sql");
-    git(repo, "commit", "-q", "-m", "remove");
-  }
-
-  test("a checkout build in a graph that holds base changes none of them", async () => {
+  test("a checkout build in a host's graph that holds base changes none of them", async () => {
     await hostBuilds(first);
-    await withDb((db) => declare(db, first));
+    await asHost((db) => declare(db, first));
     const before = await withDb(declared);
     commitNext("second");
     removeDeclared();
@@ -355,4 +368,205 @@ describe("the declared areas, concepts and databases", () => {
       expect(upsertArea(db, HUMAN, { name: "second", purpose: "New.", include: ["src/second.ts"], exclude: [] }, second)).toHaveProperty("reason");
     });
   });
+});
+
+/** The two marks of a host's graph (rust/knowledge/src/host_mark.rs). */
+const HOST_MARK = 0x63676873;
+const RECHECK_DUE_MARK = 0x63676864;
+
+/** The graph's mark and schema version, read on a connection that writes nothing. */
+function header(top = repo): { mark: number; schema: number } {
+  const db = openSqlite(graphDbPath(top), { readonly: true });
+  try {
+    const one = (name: string) => Object.values(db.query(`PRAGMA ${name}`).get() as Record<string, number>)[0]!;
+    return { mark: one("application_id"), schema: one("user_version") };
+  } finally {
+    db.close();
+  }
+}
+
+/** Takes the graph back to schema 27, as a program of that schema made it. */
+function makeOlder(): void {
+  const db = openSqlite(graphDbPath(repo));
+  try {
+    for (const column of ["makes_objects", "constructs"]) db.run(`ALTER TABLE symbols DROP COLUMN ${column}`);
+    db.run("PRAGMA user_version = 27");
+  } finally {
+    db.close();
+  }
+}
+
+describe("a host's mark", () => {
+  test("is set by a host's open, never by code-graph's, and stays after a rebuild, a cleanup and an upgrade", async () => {
+    await index();
+    await hostBuilds(first, "task:01T");
+    expect(header().mark).toBe(0);
+    await asHost(() => {});
+    expect(header().mark).toBe(HOST_MARK);
+    await asHost((db) => buildLayer(db, repo, first, BASE_LAYER, { force: true, strategy: "name-based" }));
+    await index(repo, "--force");
+    expect(header().mark).toBe(HOST_MARK);
+    await asHost((db) => dropLayer(db, "task:01T"));
+    expect(header().mark).toBe(HOST_MARK);
+    makeOlder();
+    await asHost(() => {});
+    expect(header()).toEqual({ mark: HOST_MARK, schema: GRAPH_SCHEMA_VERSION });
+  });
+
+  test("a graph the package makes in .code-graph keeps itself out of git; a folder of another name gets nothing", async () => {
+    const plain = path.join(scratch, "plain");
+    gitRepo(plain, { "a.ts": "export const a = 1;\n" });
+    const status = () => git(plain, "status", "--porcelain", "--untracked-files=all");
+    await asHost(() => {}, plain);
+    expect(readFileSync(path.join(plain, ".code-graph", ".gitignore"), "utf8")).toBe("*\n");
+    expect(status()).toBe("");
+    writeFileSync(path.join(plain, ".code-graph", ".gitignore"), "graph.db*\n.gitignore\n");
+    await asHost(() => {}, plain);
+    expect(readFileSync(path.join(plain, ".code-graph", ".gitignore"), "utf8")).toBe("graph.db*\n.gitignore\n");
+    openGraphDb(plain, null, { dataDir: ".host", program: "tmb" }).close();
+    expect(existsSync(path.join(plain, ".host", "graph.db"))).toBe(true);
+    expect(existsSync(path.join(plain, ".host", ".gitignore"))).toBe(false);
+    // A workspace's graph lies in folders below the data folder, which is the one that ignores itself.
+    const workspace = path.join(scratch, "workspace");
+    openGraphDb(workspace, "org/api", { program: "tmb" }).close();
+    expect(readFileSync(path.join(workspace, ".code-graph", ".gitignore"), "utf8")).toBe("*\n");
+  });
+
+  test("keeps index, tools install, diff and code_graph_diff from changing a byte of an older graph, which its host then upgrades", async () => {
+    await asHost((db) => buildLayer(db, repo, first, BASE_LAYER, { strategy: "name-based" }));
+    const second = commitNext("second");
+    makeOlder();
+    const file = graphDbPath(repo);
+    const before = readFileSync(file);
+    const refused = (said: string) => {
+      expect(said).toContain("update the host");
+      expect(said).toContain("run the host's own code-graph");
+      expect(readFileSync(file).equals(before)).toBe(true);
+    };
+    for (const args of [["index", ...BY_NAME], ["tools", "install"], ["diff", first, second, ...BY_NAME]]) {
+      const run = await cg(args, repo, { CODE_GRAPH_STATE_DIR: noInstalls() });
+      expect([args[0], run.code]).toEqual([args[0], 1]);
+      refused(run.err);
+    }
+    const answer = await new GraphSession(repo).call("code_graph_diff", { base: first, candidate: second, strategy: "name-based" });
+    expect(answer.isError).toBe(true);
+    refused(JSON.stringify(answer.content));
+    // A read refuses as it did, and no longer names index as the way out.
+    const read = await cg(["stats"]);
+    expect(read.code).toBe(1);
+    refused(read.err);
+    // A reader of schema 27 still reads the graph.
+    const reader = openSqlite(file, { readonly: true });
+    expect(reader.query("SELECT commit_sha FROM layers WHERE layer = 'base'").get()).toEqual({ commit_sha: first });
+    reader.close();
+    expect(header()).toEqual({ mark: HOST_MARK, schema: 27 });
+    await asHost(() => {});
+    expect(header()).toEqual({ mark: HOST_MARK, schema: GRAPH_SCHEMA_VERSION });
+    expect(await index()).toMatchObject({ current: false, layer: MAIN_LAYER });
+  });
+
+  test("index upgrades an older graph with no mark", async () => {
+    await hostBuilds(first);
+    makeOlder();
+    commitNext("second");
+    await index();
+    expect(header()).toEqual({ mark: 0, schema: GRAPH_SCHEMA_VERSION });
+  });
+
+  test("decides whether index re-checks the declared rows of a graph that holds base", async () => {
+    await hostBuilds(first);
+    await withDb((db) => expect(upsertArea(db, HUMAN, { name: "code", purpose: "The code.", include: ["src/**"], exclude: [] }, first)).toHaveProperty("area"));
+    const area = () => withDb((db) => db.query("SELECT file_count, status, checked_sha FROM areas WHERE name = 'code'").get());
+    const second = commitNext("second");
+    await index();
+    // The base is an older command's: the area follows the checkout, and so does a write.
+    expect(await area()).toEqual({ file_count: 2, status: "review", checked_sha: second });
+    await withDb((db) => expect(upsertArea(db, HUMAN, { name: "second", purpose: "New.", include: ["src/second.ts"], exclude: [] }, second)).toHaveProperty("area"));
+    await asHost(() => {});
+    const before = await withDb(declared);
+    expect(await area()).toEqual({ file_count: 1, status: "ok", checked_sha: first });
+    const third = commitNext("third");
+    expect(await index()).toMatchObject({ current: false, commit: third });
+    expect(await withDb(declared)).toEqual(before);
+    await asHost((db) => expect(upsertArea(db, HUMAN, { name: "third", purpose: "New.", include: ["src/third.ts"], exclude: [] }, first)).toEqual({ reason: "these patterns match no file of the base branch: src/third.ts" }));
+    // No row was deleted, broken or not, and the old base is still there.
+    expect(await withDb((db) => listAreas(db).map((a) => a.name).sort())).toEqual(["code", "second", "tests"]);
+    expect(await layers()).toEqual([BASE_LAYER, MAIN_LAYER]);
+  });
+});
+
+describe("the first mark of a graph whose declared rows follow a checkout", () => {
+  let base: string;
+
+  /** What was last said of each declared row, and at which commit. */
+  const said = (db: Database) => ({
+    area: db.query("SELECT status, checked_sha FROM areas WHERE name = 'shop'").get(),
+    concept: db.query("SELECT status, checked_sha FROM concepts").get(),
+  });
+  const onBase = () => ({ area: { status: "ok", checked_sha: base }, concept: { status: "verified", checked_sha: base } });
+
+  /** Runs `body` while git finds no repo in the project's folder. */
+  async function withoutGit<T>(body: () => T | Promise<T>): Promise<T> {
+    renameSync(path.join(repo, ".git"), path.join(scratch, "git-away"));
+    try {
+      return await body();
+    } finally {
+      renameSync(path.join(scratch, "git-away"), path.join(repo, ".git"));
+    }
+  }
+
+  beforeEach(async () => {
+    base = commitFiles(repo, { [DESIGN_PAGE]: "# Pricing\n" }, "design");
+    await hostBuilds(base);
+    await withDb((db) => declare(db, base, DESIGN_PAGE));
+    git(repo, "rm", "-q", DESIGN_PAGE);
+    removeDeclared();
+    await index();
+    const head = git(repo, "rev-parse", "HEAD");
+    expect(await withDb(said)).toEqual({ area: { status: "broken", checked_sha: head }, concept: { status: "broken", checked_sha: head } });
+  });
+
+  test("puts them back on base, though the host exits before it builds", async () => {
+    await asHost(() => {});
+    expect(header().mark).toBe(HOST_MARK);
+    expect(await withDb(said)).toEqual(onBase());
+  });
+
+  test("leaves them and the re-check due when base's commit cannot be read, and the next open does it", async () => {
+    const before = await withDb(declared);
+    await withoutGit(() => asHost(() => {}));
+    expect(header().mark).toBe(RECHECK_DUE_MARK);
+    expect(await withDb(declared)).toEqual(before);
+    // A graph with the re-check due is a host's: a checkout build leaves its rows alone.
+    await index(repo, "--force");
+    expect(await withDb(declared)).toEqual(before);
+    await asHost(() => {});
+    expect(header().mark).toBe(HOST_MARK);
+    expect(await withDb(said)).toEqual(onBase());
+  });
+
+  test("a build of base that finds it current does the re-check due", async () => {
+    const db = await withoutGit(() => openGraphDb(repo, null, { program: "tmb" }));
+    try {
+      expect(header().mark).toBe(RECHECK_DUE_MARK);
+      const builtAt = () => db.query("SELECT built_at FROM layers WHERE layer = 'base'").get();
+      const kept = builtAt();
+      await buildLayer(db, repo, base, BASE_LAYER, { strategy: "name-based" });
+      expect(builtAt()).toEqual(kept);
+      expect(said(db)).toEqual(onBase());
+      expect(header().mark).toBe(HOST_MARK);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test("a session's next call sees that a host dropped the layer it reads, and names it", async () => {
+  await asHost((db) => buildLayer(db, repo, first, "task:01T", { strategy: "name-based" }));
+  const session = new GraphSession(repo, { layer: "task:01T" });
+  expect((await session.call("code_graph_find", { query: "total" })).isError).toBeUndefined();
+  await asHost((db) => dropLayer(db, "task:01T"));
+  const next = await session.call("code_graph_find", { query: "total" });
+  expect(next.isError).toBe(true);
+  expect(JSON.stringify(next.content)).toContain("task:01T");
 });
