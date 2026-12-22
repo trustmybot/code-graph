@@ -58,8 +58,18 @@ export async function index(repo: string): Promise<void> {
   expect(done.exitCode).toBe(0);
 }
 
+/** The length of each repo's path: past that of a repo in macOS's own temp folder. */
+const REPO_PATH_LENGTH = 110;
+/** How many characters mkdtemp adds to a name. */
+const RANDOM_CHARS = 6;
+
+/**
+ * A new folder whose path has the same length whatever the temp folder is: an answer names the repo,
+ * so where a long one is cut, and with it the frozen answer, would follow the temp folder's length.
+ */
 function tempRepo(name: string): string {
-  return realpathSync(mkdtempSync(path.join(tmpdir(), `code-graph-cli-parity-${name}-`)));
+  const start = path.join(realpathSync(tmpdir()), `code-graph-cli-parity-${name}-`);
+  return mkdtempSync(start.padEnd(REPO_PATH_LENGTH - RANDOM_CHARS, "-"));
 }
 
 /** One commit time for every commit of the repos, so the four repos' first commits are one commit on every run, and answers frozen from them (frozen-repos.ts) never depend on whether two commits fell in one second. */
