@@ -4,6 +4,7 @@
 //! settings from the folder they start in, and the caller's is usually the repo being indexed. With
 //! no folder of its own to work in, such as a scratch copy, a program starts in the folder that
 //! holds it. A relative path is read against the caller's folder first, so it names the same file.
+//! Nor does a tool get the variable by which the caller's environment would choose its settings file.
 //!
 //! A failed start is told in the words of the runtime the TypeScript half runs on: Bun's message for
 //! a failed `spawn` or `spawnSync`, which names the system's error code, its description and the
@@ -13,6 +14,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::kit::{PATH_DELIMITER, SEP, on_path};
+
+/// The variable that names one settings file for Pyrefly to read instead of all those beside the
+/// code. The repo's own files decide, whoever runs the command. No other tool reads it, so it is
+/// removed from every start, here where all starts pass.
+const PYREFLY_CONFIG_VARIABLE: &str = "PYREFLY_CONFIG";
 
 /// A path made absolute against the caller's working folder.
 pub fn absolute(path: &str) -> String {
@@ -83,6 +89,7 @@ pub fn command_on(program: &str, search_path: &str, folder: Option<&Path>) -> Co
     let file = program_file(program, search_path);
     let mut command = Command::new(&file);
     command.current_dir(folder.map_or_else(|| folder_of(&file), Path::to_path_buf));
+    command.env_remove(PYREFLY_CONFIG_VARIABLE);
     set_search_path(&mut command, search_path);
     command
 }
@@ -213,6 +220,21 @@ mod tests {
         assert_eq!(command.get_current_dir(), Some(Path::new("/bin")));
         let command = command_on("sh", "/bin", Some(Path::new("/usr")));
         assert_eq!(command.get_current_dir(), Some(Path::new("/usr")));
+    }
+
+    #[test]
+    fn every_way_to_start_a_tool_removes_the_variable_that_names_pyreflys_settings_file() {
+        let folder = Path::new("/usr");
+        for command in [
+            command_on("sh", "/bin", None),
+            command_in("sh", folder),
+            command_in_own_folder("sh"),
+        ] {
+            let removed = command
+                .get_envs()
+                .any(|(name, value)| name == PYREFLY_CONFIG_VARIABLE && value.is_none());
+            assert!(removed, "{command:?}");
+        }
     }
 
     #[test]

@@ -18,6 +18,7 @@ import { runCli } from "./rust-cli.ts";
 setDefaultTimeout(600_000);
 
 const GIT = Bun.which("git")!;
+const GREP = Bun.which("grep")!;
 const NO_ENVIRONMENT = "no Python environment found";
 const FOLDERS_NOT_READ = "the folders site-package-path names were not read";
 const ONLY_THE_FOLDERS = "only those in the folders site-package-path names are read";
@@ -86,7 +87,7 @@ function countChecks(): () => number {
 }
 
 /** Runs `code-graph index` in the repo, and gives what it printed. */
-async function runIndex(env: Record<string, string> = {}): Promise<string> {
+async function runIndex(env: Record<string, string | undefined> = {}): Promise<string> {
   const printed: string[] = [];
   const keep = (text: string) => void printed.push(text);
   const code = await runCli(["index"], { cwd: repo, out: keep, err: keep, env: { PATH: bin, PWD: repo, HOME: scratch, ...env } });
@@ -95,7 +96,7 @@ async function runIndex(env: Record<string, string> = {}): Promise<string> {
 }
 
 /** Indexes a repo of these files, and gives what its graph has. */
-async function indexed(files: Record<string, string>, env: Record<string, string> = {}): Promise<{ calls: { path: string; src: string; state: string; dst: string | null }[]; note: string }> {
+async function indexed(files: Record<string, string>, env: Record<string, string | undefined> = {}): Promise<{ calls: { path: string; src: string; state: string; dst: string | null }[]; note: string }> {
   gitRepo(repo, { ".gitignore": `${RECORD_IGNORE}.venv/\n`, ...files });
   await runIndex(env);
   return read();
@@ -468,12 +469,42 @@ describe("a settings file Pyrefly cannot be given in full", () => {
     expect(note).toContain(`Pyrefly could not read its settings in ${file}: `);
   });
 
-  test("with PYREFLY_CONFIG set, Pyrefly reads none of the repo's settings files and still reads the environment's packages", async () => {
-    environmentOf(["reqs"]);
-    const named = path.join(scratch, "named.toml");
-    writeFileSync(named, "");
-    const { calls } = await indexed(rootNames("pyrefly.toml", LIBS), { PYREFLY_CONFIG: named });
-    expect(goOf(calls)).toEqual(["external", "external"]);
+  /** The values PYREFLY_CONFIG has below; each file named sets another folder than the repo's settings do. */
+  const VALUES: [string, () => string][] = [
+    ["the repo's own file, by a relative path", () => "pyrefly.toml"],
+    ["the repo's own file, by an absolute path", () => path.join(repo, "pyrefly.toml")],
+    ["a file outside the repo", () => path.join(scratch, "named.toml")],
+    ["a file in the repo of another name", () => path.join(repo, "other.toml")],
+    ["a missing file", () => path.join(scratch, "missing.toml")],
+    ["nothing", () => ""],
+  ];
+  test.each(ENVIRONMENTS)("with %s, the repo's settings decide the edges and the note, whatever PYREFLY_CONFIG names", async (_, packages) => {
+    environmentOf(packages);
+    writeFiles(scratch, { "named.toml": 'search-path = ["/nowhere"]\n' });
+    const files = { ...rootNames("pyrefly.toml", LIBS), "other.toml": 'search-path = ["tools"]\n' };
+    const unset = await indexed(files, { PYREFLY_CONFIG: undefined });
+    expect(goOf(unset.calls)).toEqual(["libs/reqs/__init__.py", "libs/reqs/__init__.py"]);
+    for (const [name, value] of VALUES) {
+      rmSync(repo, { recursive: true });
+      expect({ name, ...(await indexed(files, { PYREFLY_CONFIG: value() })) }).toEqual({ name, ...unset });
+    }
+  });
+
+  /** A file code-graph edits a copy of to ask Pyrefly again, and what only the original holds. */
+  const EDITED: [string, string, string][] = [
+    ["types written in", "def same(value):\n    return value\n", "def same(value):"],
+    ["a class bound again", "def keep(cls: type, attrs):\n    cls.__hash__ = None\n    return cls\n\n\nclass Bound:\n    def __init__(self, name):\n        self.name = name\n\n\nBound = keep(Bound, attrs=1)\nx = Bound(\"a\")\n", "Bound = keep(Bound"],
+  ];
+  test.each(EDITED)("no start of Pyrefly has PYREFLY_CONFIG: its version, the repo's check, and the check of a copy with %s", async (_, text, original) => {
+    const starts = path.join(scratch, "starts");
+    rmSync(path.join(bin, "pyrefly"));
+    program(
+      "bin/pyrefly",
+      `kind="$1"\n[ "$1" = check ] && ! '${GREP}' -qF '${original}' edited.py && kind="check of an edited copy"\necho "$kind: \${PYREFLY_CONFIG-unset}" >> '${starts}'\nexec '${realpathSync(pyrefly())}' "$@"`,
+    );
+    await indexed({ "edited.py": text }, { PYREFLY_CONFIG: path.join(repo, "pyrefly.toml") });
+    const started = readFileSync(starts, "utf8").trim().split("\n");
+    expect([...new Set(started)].sort()).toEqual(["--version: unset", "check of an edited copy: unset", "check: unset"]);
   });
 
   test("a second index says current, and once the file is fixed the next one runs Pyrefly", async () => {

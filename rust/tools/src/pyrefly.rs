@@ -63,9 +63,6 @@ pub const CHECK_SETTINGS: [&str; 2] = [
 /// The settings files Pyrefly reads beside the code, in the order it prefers them in one folder.
 pub const CONFIG_FILES: [&str; 2] = ["pyrefly.toml", "pyproject.toml"];
 
-/// The variable that names one settings file for Pyrefly to read instead of all those beside the code.
-const CONFIG_VARIABLE: &str = "PYREFLY_CONFIG";
-
 /// The settings file that marks the root of a repo with none there, empty.
 const PROJECT_MARKER: &str = "pyproject.toml";
 
@@ -1506,11 +1503,8 @@ fn run_in(
     // The copy's own folders by the path Pyrefly has of it, its links resolved: by another path a
     // file in one is a second module, outside the repo.
     let own = repo.canonicalize().unwrap_or_else(|_| repo.clone());
-    // With the variable set Pyrefly reads none of the copy's settings files, so the environment's
-    // packages reach it only as arguments.
     let projects: Vec<(&SettingsFile, Vec<String>)> = projects_of(&configs)
         .into_iter()
-        .filter(|_| std::env::var_os(CONFIG_VARIABLE).is_none())
         .map(|settings| (settings, own_packages(&own, settings)))
         .collect();
     let named = projects.iter().any(|(_, folders)| !folders.is_empty());
