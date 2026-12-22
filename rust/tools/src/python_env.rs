@@ -1,7 +1,7 @@
 //! The Python environment Pyrefly reads the repo's installed packages from (CODE_GRAPH.md,
 //! "Type-based resolution for Python uses the developer's own Python"). Pyrefly runs in a scratch
 //! copy of the repo, so it never finds the repo's own environment itself: the choice is made here,
-//! against the repo's folder, and handed to it as `--site-package-path` folders.
+//! against the repo's folder, and its folders handed to Pyrefly's run (pyrefly.rs, `run_in`).
 //!
 //! The order: the environment the repo's Pyrefly settings name; else the one folder at the top of
 //! the repo that holds `pyvenv.cfg`; else `python3`, else `python`, on the PATH. Several folders at

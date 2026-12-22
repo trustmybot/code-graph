@@ -1826,8 +1826,12 @@ impl PythonTypes for TyTypes {
 
     /// The file of site-packages ty's definitions lead to for a module; none for typeshed's
     /// standard library.
-    fn library_source(&self, module: &str) -> Option<&str> {
-        self.sources.get(module).map(String::as_str)
+    fn library_sources(&self, module: &str) -> Vec<&str> {
+        self.sources
+            .get(module)
+            .map(String::as_str)
+            .into_iter()
+            .collect()
     }
 
     /// The first method of its name in the order of the one class of its name at the top of the
