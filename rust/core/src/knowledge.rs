@@ -4,7 +4,7 @@
 //! TypeScript's. A re-check opens graph.db for writing and runs in one transaction, as the build
 //! runs it; the commit's files are read from git's objects.
 use crate::handle::GraphRef;
-use code_graph_build::git_source::{TreeEntry, commit_reader, list_tree};
+use code_graph_build::git_source::lazy_commit_reader;
 use code_graph_knowledge as knowledge;
 use napi::bindgen_prelude::{Error, Result, Status};
 use napi_derive::napi;
@@ -41,25 +41,6 @@ fn in_transaction(
     db.write(open, |db| write(db).map_err(failure))
 }
 
-/// A reader of a commit's files by path.
-type FileReader = Box<dyn FnMut(&str) -> std::result::Result<Option<String>, String>>;
-
-/// The build's `commit_reader` over a tree listed when the first file is asked for, as `readerAt`
-/// reads it: a re-check that reads no file never lists the tree.
-fn lazy_commit_reader(
-    repo_dir: String,
-    commit: String,
-) -> impl FnMut(&str) -> std::result::Result<Option<String>, String> {
-    let mut reader: Option<FileReader> = None;
-    move |path| {
-        if reader.is_none() {
-            let entries: Vec<TreeEntry> = list_tree(&repo_dir, &commit)?;
-            reader = Some(Box::new(commit_reader(&repo_dir, &entries)));
-        }
-        reader.as_mut().expect("the reader was just made")(path)
-    }
-}
-
 /// `recheckAreas(db, commit, program)` on the graph `db`.
 #[napi(js_name = "recheckAreas")]
 pub fn recheck_areas(db: GraphRef, commit: String, program: Option<String>) -> Result<()> {
@@ -77,7 +58,7 @@ pub fn recheck_areas(db: GraphRef, commit: String, program: Option<String>) -> R
 /// `recheckConcepts(db, { repoDir, commit })` on the graph `db`.
 #[napi(js_name = "recheckConcepts")]
 pub fn recheck_concepts(db: GraphRef, repo_dir: String, commit: String) -> Result<()> {
-    let mut read = lazy_commit_reader(repo_dir, commit.clone());
+    let mut read = lazy_commit_reader(&repo_dir, &commit);
     in_transaction(&db, |db| {
         let layer = knowledge::checked_layer(db)?;
         knowledge::recheck_concepts(db, &layer, &commit, &mut read)
@@ -264,7 +245,7 @@ pub fn upsert_concept(
 ) -> Result<String> {
     let input: knowledge::concepts::ConceptInput =
         input_of(&input, "{ name, kind, body, anchors, designPage? }")?;
-    let mut read = lazy_commit_reader(repo_dir, commit.clone());
+    let mut read = lazy_commit_reader(&repo_dir, &commit);
     let answer = db.write(open, |db| {
         knowledge::concepts::upsert_concept(db, &actor, &input, &commit, &mut read).map_err(failure)
     })?;
