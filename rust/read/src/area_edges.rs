@@ -23,6 +23,9 @@ const AREA_EDGE_SAMPLES: usize = 5;
 /// The edges of a call, and a value reference, which uses what it names as a call does.
 const CALL_EDGES: [&str; 5] = ["calls", "instantiates", "runs", "sources", "references"];
 const IMPORT_EDGE: &str = "imports";
+/// The hint of an import's edge to the definition a re-exporting file leads to: `RE_EXPORTED_IMPORT`
+/// of rust/resolve. The layering judges an import by the file its statement names, which has its own edge.
+const RE_EXPORTED_IMPORT: &str = "<re-exported>";
 
 /// What the listing is asked: `AreaEdgesOptions`.
 #[derive(Clone, Debug, Default)]
@@ -210,6 +213,7 @@ fn read_edges(db: &Connection, layer: &str, kinds: &[&str]) -> rusqlite::Result<
         "SELECT e.kind, e.line, s.path, s.qualified_name, d.path, d.qualified_name, e.dst_name
            FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
           WHERE e.layer = ? AND e.dst_id IS NOT NULL AND e.kind IN ({marks})
+            AND NOT (e.kind = '{IMPORT_EDGE}' AND e.hint IS '{RE_EXPORTED_IMPORT}')
           ORDER BY s.path, d.path, e.line, s.qualified_name, d.qualified_name"
     );
     let mut statement = db.prepare(&sql)?;

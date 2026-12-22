@@ -547,7 +547,7 @@ The rest holds for patterns and placements alike.
 
 What happens when a pattern matches no file, a file is in no area or an area breaks, and where an area shows in answers, search and the dashboard, are in [Areas: cases](#areas-cases).
 
-**The edges between areas check the layering.** The tool `code_graph_edges` and the command `code-graph edges` list the resolved calls and imports whose source symbol's file is in one area and whose target symbol's file is in another ([area_edges.rs](../rust/read/src/area_edges.rs)), so the planner can hold the project's layers against its design without running the project's linter.
+**The edges between areas check the layering.** The tool `code_graph_edges` and the command `code-graph edges` list the resolved calls and imports whose source symbol's file is in one area and whose target symbol's file is in another ([area_edges.rs](../rust/read/src/area_edges.rs)), so the planner can hold the project's layers against its design without running the project's linter. An import counts by the file its statement names: its second edge, to the definition behind a re-export ([How a name is looked up](#how-a-name-is-looked-up)), is left out.
 
 - **With `from` and `to`**, the file pairs between the two areas, most edges first, each with its count and up to five sample edges (caller, callee, kind, line) and a more count.
 - **With only `from` or only `to`**, the edge counts to or from each other area, the files in no area counted as no area. **With neither**, the counts between every pair of areas that has edges.
@@ -795,6 +795,9 @@ The cases of [Edges on proof](#edges-on-proof).
 - **Imports through a path alias or a package name resolve to their files**. A TypeScript or JavaScript import that is not a relative path is resolved the way the TypeScript compiler does it: through the nearest project settings file above the importing file, read at the indexed commit. An import of a package that lives in the same repo resolves to that package's entry file. Two packages of the same name are not resolved.
   - **Example.** `import { total } from "@app/cart"` and `import { total } from "../cart"` reach the same file, so both resolve to the one `total` symbol. An alias adds a name, never a second symbol.
 - **A name that reaches a file through a re-export resolves to where it is declared**. A re-export is proof. The import's edge to the re-exporting file stays.
+  - **A TypeScript or JavaScript import has a second edge, to the definition** (trustmybot/code-graph#76), whatever the definition is: a function, a class, a variable, an interface, a type alias or an enum. So the symbol's card lists the importer and its tests, and the re-exporting file's card keeps its own. The second edge's `hint` is `<re-exported>`. A name that leads to no one declaration has only the edge to the file.
+  - **Example.** `ui/index.ts` has `export { COLUMNS } from "./columns.ts"` and `a.ts` has `import { COLUMNS } from "./ui/index.ts"`. `a.ts` is an importer of both `ui/index.ts` and `COLUMNS`.
+- **A JSX element resolves to its component, a `const` included**. `<Card />` resolves to `const Card = memo(...)` as it does to `function Card()`.
 
 | Re-exports | Followed | Not followed |
 |---|---|---|

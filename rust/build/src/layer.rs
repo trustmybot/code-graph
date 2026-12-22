@@ -22,8 +22,8 @@ use code_graph_read::js_text::locale_compare;
 use code_graph_read::{CallCounts, EXTRACTOR_VERSION, calls_of};
 use code_graph_resolve::{
     CallState, Candidate, FIELD_EDGES, How, ImportConfig, NAME_ONLY_EDGES, PROOF_ONLY_EDGES,
-    Pending, ResolvedTarget, Resolver, call_state, is_import_config_path, short_name,
-    unresolved_reason,
+    Pending, RE_EXPORTED_IMPORT, ResolvedTarget, Resolver, call_state, is_import_config_path,
+    short_name, unresolved_reason,
 };
 use code_graph_tools::{CopyPlaces, ToolAnswer, machine_places, may_candidates};
 use regex::Regex;
@@ -949,6 +949,21 @@ fn apply_layer(
             },
         )
         .map_err(sql)?;
+        // An import through a re-exporting file has an edge to the definition as well.
+        if let Some(definition) = resolver.re_exported_definition(file, edge) {
+            written += 1;
+            write::write_edge(
+                db,
+                layer,
+                &EdgeRow {
+                    dst_id: Some(ids[definition as usize]),
+                    resolution: "exact".to_string(),
+                    hint: Some(RE_EXPORTED_IMPORT.to_string()),
+                    ..edge_row(*symbol_index, edge)
+                },
+            )
+            .map_err(sql)?;
+        }
         // A call that can go to more than one node has an edge to each, its state on its first row alone.
         for dst in targets.map_or(&[][..], |t| &t[1..]) {
             write::write_edge(
