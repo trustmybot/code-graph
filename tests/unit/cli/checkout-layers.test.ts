@@ -6,7 +6,7 @@
 // uses its main checkout's file.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { runCli } from "../rust-cli.ts";
@@ -207,12 +207,23 @@ describe("the layer a read answers from when none is named", () => {
   });
 
   test("tools install reads the languages of the checkout's layer", async () => {
+    // A PATH that holds git alone, so no `java` is found on any machine.
+    const bin = path.join(scratch, "bin");
+    mkdirSync(bin);
+    symlinkSync(Bun.which("git")!, path.join(bin, "git"));
+    const env = { CODE_GRAPH_STATE_DIR: noInstalls(), PATH: bin };
+    /** The tools the answer could not install, and the languages whose own command it says is missing. */
+    const missing = async (): Promise<{ tools: string[]; languages: string[] }> => {
+      const answer = JSON.parse((await cg(["tools", "install", "--json"], repo, env)).out) as { failed: { tool: string }[]; notes: string[] };
+      return { tools: answer.failed.map((row) => row.tool), languages: answer.notes.map((note) => note.split(":")[0]!) };
+    };
     await hostBuilds(first);
     commitFiles(repo, { "src/tool.java": "class Tool {}\n" }, "java");
+    // HEAD holds Java, but base, the one layer there is, does not.
+    expect(await missing()).toEqual({ tools: ["the TypeScript compiler"], languages: [] });
     await index();
-    const run = await cg(["tools", "install", "--json"], repo, { CODE_GRAPH_STATE_DIR: noInstalls(), PATH: `${path.dirname(Bun.which("git")!)}` });
-    // base holds no Java; the layer at HEAD does.
-    expect(run.out + run.err).toMatch(/java/i);
+    expect(await layers()).toEqual([BASE_LAYER, MAIN_LAYER]);
+    expect(await missing()).toEqual({ tools: ["the TypeScript compiler"], languages: ["java"] });
   });
 });
 
