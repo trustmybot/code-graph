@@ -10,13 +10,18 @@
 //! The only Python ever started is the one on the PATH, once, in a fresh empty folder, to ask where
 //! its packages are; a folder environment's packages are read from its `site-packages` folders.
 //!
-//! Of the settings that name an environment, `site-package-path` names folders, which Pyrefly reads
-//! from the copied settings file itself. `python-interpreter-path` names the virtual environment
-//! that holds the interpreter, or the Python on the PATH when it is that one. `conda-environment`
-//! names a folder conda lists in its own record of its environments. Any other is no environment.
+//! Two settings name an environment. `python-interpreter-path` names the virtual environment that
+//! holds the interpreter, or the Python on the PATH when it is that one. `conda-environment` names a
+//! folder conda lists in its own record of its environments. Any other is no environment.
+//! `site-package-path` names more folders to read, and no environment: it leaves the order as it is.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
+
+use code_graph_extract::settings::quoted::unquoted;
+use regex::{Captures, Regex};
+use tree_sitter::{Node, Parser};
 
 use crate::go::new_folder;
 use crate::kit::{PATH_DELIMITER, on_path};
@@ -43,19 +48,15 @@ const CONDA_RECORD: &str = ".conda/environments.txt";
 /// The environment a Pyrefly settings file names, by the setting that names it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Named {
-    /// `site-package-path`: the folders themselves, which Pyrefly reads.
-    SitePackages,
     /// `python-interpreter-path`: an interpreter.
     Interpreter(String),
     /// `conda-environment`: a conda environment's name.
     Conda(String),
 }
 
-/// The environment Pyrefly reads: the site-packages folders its settings name, which it finds
-/// itself; an environment's folder; the Python on the PATH; or none, with why.
+/// The environment Pyrefly reads: an environment's folder; the Python on the PATH; or none, with why.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Environment {
-    Configured,
     Folder(PathBuf),
     Interpreter(String),
     None(String),
@@ -66,7 +67,6 @@ impl Environment {
     /// different line.
     pub fn describe(&self) -> String {
         match self {
-            Environment::Configured => "environment: the one Pyrefly's settings name".to_string(),
             Environment::Folder(dir) => format!("environment: folder {}", dir.display()),
             Environment::Interpreter(program) => {
                 let files = interpreter_files(program);
@@ -77,52 +77,227 @@ impl Environment {
     }
 }
 
-/// The environment a Pyrefly settings file's text names, at the top of a `pyrefly.toml` or in the
-/// `[tool.pyrefly]` table of a `pyproject.toml`: folders before an interpreter, an interpreter
-/// before a conda environment.
-pub fn named_environment(file: &str, text: &str) -> Option<Named> {
-    let pyproject = file.rsplit('/').next() == Some("pyproject.toml");
-    let mut in_table = !pyproject;
-    let (mut interpreter, mut conda) = (None, None);
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            let table = line.trim_matches(|c| c == '[' || c == ']').trim();
-            in_table = if pyproject {
-                table == "tool.pyrefly" || table.starts_with("tool.pyrefly.")
-            } else {
-                false
-            };
-            continue;
-        }
-        if !in_table {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        match key.trim().trim_matches('"').replace('_', "-").as_str() {
-            "site-package-path" | "site-packages-path" => return Some(Named::SitePackages),
-            "python-interpreter-path" | "python-interpreter" => {
-                interpreter = Some(Named::Interpreter(string_value(value)));
-            }
-            "conda-environment" => conda = Some(Named::Conda(string_value(value))),
-            _ => {}
-        }
-    }
-    interpreter.or(conda)
+/// The settings Pyrefly reads from one settings file: the whole of a `pyrefly.toml`, or the
+/// `[tool.pyrefly]` table of a `pyproject.toml`, however the file writes its tables and keys.
+#[derive(Debug, Default)]
+pub struct PyreflySettings {
+    /// Whether the file has a table for Pyrefly; a `pyrefly.toml` is one.
+    pub present: bool,
+    settings: Vec<Setting>,
 }
 
-/// The text of a setting's string value: what its quotes hold; empty for a value that is no string.
-fn string_value(value: &str) -> String {
-    let value = value.trim();
-    value
-        .chars()
-        .next()
-        .filter(|quote| matches!(quote, '"' | '\''))
-        .and_then(|quote| value[1..].split(quote).next())
-        .unwrap_or_default()
-        .to_string()
+/// One setting: its key, and the text its value holds, one for each string of an array.
+#[derive(Debug)]
+struct Setting {
+    key: Key,
+    texts: Vec<String>,
+}
+
+/// One part of a key: its name, and whether it is written with an escape. The readers of TOML differ
+/// in the escapes they know, so an escaped part may be any name.
+#[derive(Clone, Debug)]
+struct Key {
+    name: String,
+    escaped: bool,
+}
+
+impl Key {
+    fn may_be(&self, name: &str) -> bool {
+        self.escaped || self.name == name
+    }
+}
+
+/// The table of a `pyproject.toml` Pyrefly reads.
+const PYPROJECT_TABLE: [&str; 2] = ["tool", "pyrefly"];
+
+impl PyreflySettings {
+    /// The settings in a settings file's text; None when the text is not read as TOML.
+    pub fn read(file: &str, text: &str) -> Option<PyreflySettings> {
+        // TOML allows a byte order mark at the start; tree-sitter counts it as text.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_toml_ng::LANGUAGE.into())
+            .ok()?;
+        let tree = parser.parse(text, None)?;
+        if tree.root_node().has_error() {
+            return None;
+        }
+        let above: &[&str] = if is_pyproject(file) {
+            &PYPROJECT_TABLE
+        } else {
+            &[]
+        };
+        let mut found = PyreflySettings {
+            present: above.is_empty(),
+            settings: Vec::new(),
+        };
+        found.read_pairs(tree.root_node(), &[], above, text);
+        for table in children(tree.root_node()) {
+            if matches!(table.kind(), "table" | "table_array_element") {
+                let head = key_of(table, text);
+                found.keep(&head, Vec::new(), above);
+                found.read_pairs(table, &head, above, text);
+            }
+        }
+        Some(found)
+    }
+
+    /// Keeps each pair of a table, or of an inline table, whose keys are all below `path`.
+    fn read_pairs(&mut self, table: Node, path: &[Key], above: &[&str], text: &str) {
+        for pair in children(table).into_iter().filter(|c| c.kind() == "pair") {
+            let path = [path, &key_of(pair, text)].concat();
+            let Some(value) = children(pair).pop() else {
+                continue;
+            };
+            let texts = match value.kind() {
+                "string" => vec![string_text(value, text)],
+                "array" => children(value)
+                    .into_iter()
+                    .filter(|item| item.kind() == "string")
+                    .map(|item| string_text(item, text))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            self.keep(&path, texts, above);
+            if value.kind() == "inline_table" {
+                self.read_pairs(value, &path, above, text);
+            }
+        }
+    }
+
+    /// Keeps the setting of Pyrefly's that a key at `path` writes, or writes a part of.
+    fn keep(&mut self, path: &[Key], texts: Vec<String>, above: &[&str]) {
+        if path.len() < above.len() || !path.iter().zip(above).all(|(key, name)| key.may_be(name)) {
+            return;
+        }
+        let (table, below) = path.split_at(above.len());
+        let named = table.iter().zip(above).all(|(key, name)| key.name == *name);
+        self.present |= named;
+        let Some((key, rest)) = below.split_first() else {
+            return;
+        };
+        let unknown = Key {
+            name: String::new(),
+            escaped: true,
+        };
+        self.settings.push(Setting {
+            key: if named { key.clone() } else { unknown },
+            // A key further down is a part of the setting's value, not the value.
+            texts: if rest.is_empty() { texts } else { Vec::new() },
+        });
+    }
+
+    /// The settings written with one of these keys.
+    fn of<'a>(&'a self, keys: &'a [&str]) -> impl Iterator<Item = &'a Setting> {
+        self.settings
+            .iter()
+            .filter(|s| keys.contains(&s.key.name.as_str()))
+    }
+
+    /// The environment the settings name: an interpreter before a conda environment.
+    pub fn environment(&self) -> Option<Named> {
+        let text = |keys: &[&str]| {
+            let setting = self.of(keys).last()?;
+            Some(setting.texts.first().cloned().unwrap_or_default())
+        };
+        text(&INTERPRETER_KEYS)
+            .map(Named::Interpreter)
+            .or_else(|| text(&CONDA_KEYS).map(Named::Conda))
+    }
+
+    /// The folders `site-package-path` names, as written.
+    pub fn site_packages(&self) -> Vec<String> {
+        self.of(&SITE_PACKAGES_KEYS)
+            .flat_map(|setting| setting.texts.iter().cloned())
+            .collect()
+    }
+
+    /// Whether a setting may have one of these keys: an escaped key may be any.
+    pub fn may_set(&self, keys: &[&str]) -> bool {
+        self.settings
+            .iter()
+            .any(|s| keys.iter().any(|key| s.key.may_be(key)))
+    }
+}
+
+/// The keys of the setting that names an interpreter.
+const INTERPRETER_KEYS: [&str; 4] = [
+    "python-interpreter-path",
+    "python_interpreter_path",
+    "python-interpreter",
+    "python_interpreter",
+];
+
+/// The keys of the setting that names a conda environment.
+const CONDA_KEYS: [&str; 2] = ["conda-environment", "conda_environment"];
+
+/// The keys Pyrefly 1.5.3 reads as `site-package-path`; it ignores `site_packages_path`.
+const SITE_PACKAGES_KEYS: [&str; 3] = [
+    "site-package-path",
+    "site_package_path",
+    "site-packages-path",
+];
+
+/// Whether a settings file is a `pyproject.toml`, which other tools' settings share.
+fn is_pyproject(file: &str) -> bool {
+    file.rsplit('/').next() == Some("pyproject.toml")
+}
+
+fn children<'t>(node: Node<'t>) -> Vec<Node<'t>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|c| c.kind() != "comment")
+        .collect()
+}
+
+/// The parts of the key a pair, or a table's head, is written with.
+fn key_of(node: Node, text: &str) -> Vec<Key> {
+    children(node)
+        .first()
+        .map_or(Vec::new(), |key| key_parts(*key, text))
+}
+
+fn key_parts(key: Node, text: &str) -> Vec<Key> {
+    let written = &text[key.byte_range()];
+    match key.kind() {
+        "dotted_key" => children(key)
+            .into_iter()
+            .flat_map(|part| key_parts(part, text))
+            .collect(),
+        "quoted_key" => vec![Key {
+            name: unquoted(written),
+            escaped: written.starts_with('"') && written.contains('\\'),
+        }],
+        _ => vec![Key {
+            name: written.to_string(),
+            escaped: false,
+        }],
+    }
+}
+
+/// The text a TOML string holds, of any of its four kinds.
+fn string_text(string: Node, text: &str) -> String {
+    /// An escaped line end, which TOML drops with the blanks after it, or any other escape.
+    static ESCAPES: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\\(?:[ \t]*\r?\n\s*|.)").expect("a valid pattern"));
+    let written = &text[string.byte_range()];
+    let multiline = |quotes: &str| {
+        let body = written.strip_prefix(quotes)?.strip_suffix(quotes)?;
+        let body = body.strip_prefix('\r').unwrap_or(body);
+        Some(body.strip_prefix('\n').unwrap_or(body))
+    };
+    if let Some(body) = multiline("\'\'\'") {
+        return body.to_string();
+    }
+    let Some(body) = multiline("\"\"\"") else {
+        return unquoted(written);
+    };
+    let joined = ESCAPES.replace_all(body, |escape: &Captures| {
+        let whole = &escape[0];
+        if whole.contains('\n') { "" } else { whole }.to_string()
+    });
+    unquoted(&format!("\"{joined}\""))
 }
 
 /// What the choice of an environment reads, each given so a test can stand in for the machine.
@@ -144,7 +319,6 @@ pub struct EnvironmentFacts<'a> {
 /// Which environment, in the pyright adapter's order.
 pub fn choose(facts: &EnvironmentFacts) -> Environment {
     match &facts.configured {
-        Some(Named::SitePackages) => return Environment::Configured,
         Some(Named::Interpreter(named)) => return of_interpreter(facts, named),
         Some(Named::Conda(name)) => return of_conda(facts, name),
         None => {}
@@ -248,7 +422,7 @@ pub fn environment_of(root: &Path, search_path: &str) -> Environment {
 /// The environment the settings file Pyrefly reads at the repo's root names.
 fn root_config_environment(root: &Path) -> Option<Named> {
     let name = crate::pyrefly::config_of(root)?;
-    named_environment(name, &std::fs::read_to_string(root.join(name)).ok()?)
+    PyreflySettings::read(name, &std::fs::read_to_string(root.join(name)).ok()?)?.environment()
 }
 
 /// The folders conda's record lists; none when there is no record.
@@ -441,19 +615,9 @@ mod tests {
     }
 
     #[test]
-    fn the_config_then_one_folder_at_the_top_then_the_path() {
+    fn one_folder_at_the_top_then_the_path() {
         let root = Path::new("/repo");
         let never = |_: &Path| false;
-        assert_eq!(
-            choose(&facts(
-                root,
-                Some(Named::SitePackages),
-                &[".venv"],
-                Some("/bin/python3"),
-                &never
-            )),
-            Environment::Configured
-        );
         assert_eq!(
             choose(&facts(root, None, &[".venv"], Some("/bin/python3"), &never)),
             Environment::Folder(PathBuf::from("/repo/.venv"))
@@ -526,12 +690,20 @@ mod tests {
 
     #[test]
     fn settings_that_name_the_environment() {
-        let named = |file: &str, text: &str| named_environment(file, text);
+        let named = |file: &str, text: &str| {
+            PyreflySettings::read(file, text)
+                .expect("TOML")
+                .environment()
+        };
         let interpreter = |path: &str| Some(Named::Interpreter(path.to_string()));
         let toml = "pyrefly.toml";
+        assert_eq!(named(toml, "site-package-path = [\"/a\"]\n"), None);
         assert_eq!(
-            named(toml, "site-package-path = [\"/a\"]\n"),
-            Some(Named::SitePackages)
+            named(
+                toml,
+                "site-package-path = [\"/a\"]\nconda-environment = \"e\"\n"
+            ),
+            Some(Named::Conda("e".to_string()))
         );
         assert_eq!(
             named(toml, "python_interpreter_path = \"/p\" # mine\n"),
@@ -559,10 +731,52 @@ mod tests {
         assert_eq!(
             named(
                 "pyproject.toml",
-                "[tool.other]\nsite-package-path = [\"/a\"]\n"
+                "[tool.other]\npython-interpreter-path = \"/p\"\n"
             ),
             None
         );
+    }
+
+    #[test]
+    fn site_package_path_is_read_however_it_is_written() {
+        let read = |file: &str, text: &str| PyreflySettings::read(file, text).expect("TOML");
+        for text in [
+            "site-package-path = [\"/a\", '/b']",
+            "site_package_path = [\n  \"/a\", # one\n  '/b',\n]\n",
+            "'site-packages-path' = [\"\"\"\n/\\\n  a\"\"\", '''/b''']\n",
+            "\u{feff}\"site-package-path\" = [\"\\u002Fa\", \"/b\"]\r\n",
+        ] {
+            let found = read("pyrefly.toml", text);
+            assert_eq!(found.site_packages(), ["/a", "/b"], "{text}");
+        }
+        for text in [
+            "[tool.pyrefly]\nsite-package-path = [\n\"/a\"]\n",
+            "[ tool . 'pyrefly' ] # ours\nsite-package-path = ['/a']\n",
+            "[tool]\npyrefly = { site-package-path = ['/a'] }\n",
+            "[tool]\npyrefly.site-package-path = ['/a']\n[tool.other]\nsite-package-path = ['/c']\n",
+        ] {
+            let found = read("a/pyproject.toml", text);
+            assert!(found.present, "{text}");
+            assert_eq!(found.site_packages(), ["/a"], "{text}");
+        }
+        for text in [
+            "site-package-path = ['/a']\n",
+            "[tool.other]\nsite-package-path = ['/a']\n",
+        ] {
+            let found = read("pyproject.toml", text);
+            assert!(!found.present && found.site_packages().is_empty(), "{text}");
+        }
+        for text in [
+            "site-packages = ['/a']\n",
+            "site_packages_path = ['/a']\n",
+            "[errors]\nsite-package-path = ['/a']\n",
+        ] {
+            assert!(
+                read("pyrefly.toml", text).site_packages().is_empty(),
+                "{text}"
+            );
+        }
+        assert!(PyreflySettings::read("pyrefly.toml", "site-package-path = [\n").is_none());
     }
 
     /// A new folder of this test's own, made real.

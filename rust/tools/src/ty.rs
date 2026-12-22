@@ -1894,7 +1894,7 @@ fn settings_of(environment: &Environment) -> Value {
     match environment {
         Environment::Interpreter(program) => chosen["python"] = json!(absolute(program)),
         Environment::Folder(dir) => chosen["python"] = json!(absolute(&dir.to_string_lossy())),
-        Environment::Configured | Environment::None(_) => {}
+        Environment::None(_) => {}
     }
     json!({
         "diagnosticMode": "off",
@@ -2049,11 +2049,10 @@ struct OpenedTy {
 impl OpenedTool for OpenedTy {
     fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
         match packages_of(&self.environment) {
-            Some(Ok(places)) => sink.read_from(&places),
-            Some(Err(why)) => sink.note(&format!(
+            Ok(places) => sink.read_from(&places),
+            Err(why) => sink.note(&format!(
                 "{NO_ENVIRONMENT}: {why}; calls into installed packages are left unresolved"
             )),
-            None => {}
         }
         answer_with_ty(input, &self.program, &self.environment).map(Answered::Answers)
     }
