@@ -23,6 +23,7 @@ import { neutral } from "./frozen-repos.ts";
 import { CALLS, type RepoName } from "./mcp-calls.ts";
 import { ensureNativeAddon, ROOT } from "./parity.ts";
 import { openSqlite } from "../../lib/graph-file.ts";
+import { MAIN_LAYER } from "../../lib/values.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(60_000);
@@ -110,8 +111,8 @@ describe("GraphSessionNative answers from the graph and layer a source names", (
     }
   });
 
-  test("the base layer named, and a layer the graph does not hold", async () => {
-    expect(await sameCall("shop, layer base: code_graph_stats", sessions(repos.shop, { layer: "base" }), "code_graph_stats", {})).toContain("TypeScript");
+  test("the checkout's layer named, and a layer the graph does not hold", async () => {
+    expect(await sameCall(`shop, layer ${MAIN_LAYER}: code_graph_stats`, sessions(repos.shop, { layer: MAIN_LAYER }), "code_graph_stats", {})).toContain("TypeScript");
     const missing = sessions(repos.shop, { layer: "task:nope" });
     expect(await sameCall("shop, layer task:nope: code_graph_stats", missing, "code_graph_stats", {})).toContain('no layer "task:nope"');
     expect(sameList("listTools shop, layer task:nope", missing)).not.toContain("code_graph_concept_list");
