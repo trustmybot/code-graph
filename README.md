@@ -5,8 +5,9 @@ calls, imports and data access, kept in a SQLite file the package reads its answ
 core is Rust ([docs/RUST_MIGRATION.md](docs/RUST_MIGRATION.md)), shipped prebuilt for each
 platform, and it depends on no other program: a program
 that embeds it passes its own data folder, state folder and name, and by default the graph files
-live in `.code-graph/` in the repo's top folder and the language tools it installs in the
-`code-graph` state folder (`$XDG_STATE_HOME/code-graph`, or `CODE_GRAPH_STATE_DIR`).
+live in `.code-graph/` in the repo's top folder (a linked worktree uses its main checkout's)
+and the language tools it installs in the `code-graph` state folder
+(`$XDG_STATE_HOME/code-graph`, or `CODE_GRAPH_STATE_DIR`).
 
 The design, what the graph holds and why, is [docs/CODE_GRAPH.md](docs/CODE_GRAPH.md).
 
@@ -155,6 +156,12 @@ folder. When `code-graph index`, or a host through the package, makes `.code-gra
 `.gitignore` in it holding `*`, so git ignores the graph without a change to the repo's own
 `.gitignore`.
 
+A linked git worktree reads and writes its main checkout's `.code-graph/graph.db` and gets no
+`.code-graph/` of its own. The commit asked about is still the worktree's HEAD (or `--ref`). These keep
+a graph in their own top folder: a worktree of a bare repo, a worktree whose main checkout is missing
+or cannot be told (as with a separate git folder), and a submodule. A graph an older version built in
+a worktree is no longer read, and can be deleted.
+
 One graph file can hold the layers of a host such as tmb beside the command's own:
 
 - `code-graph index` writes the layer of the checkout it runs in: `checkout:main` for the main
@@ -162,13 +169,16 @@ One graph file can hold the layers of a host such as tmb beside the command's ow
   lists the worktree, and never writes or drops `base`, `task:<id>` or `feature:<id>`, which are the
   host's.
 - A read uses the checkout's layer or `base`, whichever is at HEAD (or `--ref`); with neither there,
-  the checkout's own, else `base`. `index` builds nothing when either already holds the commit;
-  `--force` builds the checkout's own.
+  the checkout's own, else `base`. A linked worktree also reads the main checkout's layer when that
+  one alone is at the commit. `index` builds nothing when the checkout's own or `base` already holds
+  the commit; `--force` builds the checkout's own.
 - A graph built by an older `code-graph` holds its layer as `base`. It answers until the next `index`
   builds the checkout's own, and stays in the file.
 - A host that opens the graph for write under its own name marks the file as a host's (SQLite's
   `application_id`). The areas, concepts and databases declared in a marked graph are checked against
   the host's `base`, whatever `index` builds; in an unmarked one, against the layer built last.
+  So in a graph no host uses, `index` in any worktree checks them against that worktree's commit, and
+  the next `index` in the main checkout brings them back.
 - `code-graph` never upgrades a marked graph of an older schema, as its host could then no longer read
   it: `index`, `tools install`, `diff` and `code_graph_diff` refuse and leave the file as it was.
   Update the host, or run the host's own `code-graph`.
@@ -187,8 +197,9 @@ same groups as the commands, listed in this order, each tool's group in its `_me
   graph holds areas.
 - `debugging-review`: `code_graph_path` (the lead), `code_graph_unresolved`, `code_graph_dead`.
 
-Each tool's description points to its group's lead. Each call reads `<repo>/.code-graph/` afresh, so an index run between calls is
-seen; the server never builds or writes the graph and never uses the network, so run
+Each tool's description points to its group's lead. Each call reads `<repo>/.code-graph/`, or a
+linked worktree's main checkout's, afresh, so an index run between calls is seen; the server never
+builds or writes the graph and never uses the network, so run
 `code-graph index` first and again after new commits (a tool says so when the graph is behind HEAD).
 
 To add it to Claude Code, from the repo:
@@ -223,8 +234,8 @@ Every tool listed carries `annotations.readOnlyHint: true`; a host that must ser
 should filter `listTools()` on `annotations.readOnlyHint`, so a tool added later that writes is left
 out until the host chooses to serve it.
 
-By default a session reads `<repo>/.code-graph/graph.db` at the checkout's layer or `base`, chosen on
-each call as the commands choose it. A host that keeps its
+By default a session reads `<repo>/.code-graph/graph.db`, or for a linked worktree its main checkout's,
+at the checkout's layer or `base`, chosen on each call as the commands choose it. A host that keeps its
 graph elsewhere names the database, by path (opened read only) or as its own open `bun:sqlite`
 `Database` (on Node, `node:sqlite`'s) (never closed by the session), and the layer to answer from:
 

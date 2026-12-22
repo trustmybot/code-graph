@@ -36,14 +36,15 @@ pub const DIFF_USAGE: &str = r#"Usage: code-graph diff [<commit> [<commit>] | <c
   diff layer of the graph, or reads this checkout's layer or base at that commit. Of the diff layers,
   it keeps this run's, the 4 built most recently and any built within the last hour, and drops the
   rest. Lists that are cut give their full count.
-  Writes: in <repo>/.code-graph/, diff layers in graph.db and the parse rows they add, which the
-  cleanup does not drop, so graph.db grows with each new snapshot; the folder, graph.db and its WAL
-  files when missing; .gitignore when missing. For an index or working-folder side, a temp copy of
-  the index, removed after the run, and the blob, tree and commit objects in .git/objects that no
-  ref names, which git gc prunes; with type-based resolution, language tools' scratch folders,
-  removed after, and on a Go repo the Go helper, rebuilt in code-graph's tools folder when its key
-  (Go version, source, build flags, machine type) changes, other builds removed, and go build's
-  outputs in the user's GOCACHE. Never the index, branches, tags, HEAD, stash or working files.
+  Writes: in <repo>/.code-graph/, or a linked worktree's main checkout's, diff layers in graph.db
+  and the parse rows they add, which the cleanup does not drop, so graph.db grows with each new
+  snapshot; the folder, graph.db and its WAL files when missing; .gitignore when missing. For an
+  index or working-folder side, a temp copy of the index, removed after the run, and the blob, tree
+  and commit objects in .git/objects that no ref names, which git gc prunes; with type-based
+  resolution, language tools' scratch folders, removed after, and on a Go repo the Go helper,
+  rebuilt in code-graph's tools folder when its key (Go version, source, build flags, machine type)
+  changes, other builds removed, and go build's outputs in the user's GOCACHE. Never the index,
+  branches, tags, HEAD, stash or working files.
   --strategy <name>  how calls are resolved: type-based (the default) or name-based
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output
@@ -113,7 +114,7 @@ pub const MAP_USAGE: &str = r#"Usage: code-graph map [<dir>] [--depth <n>]
 
 pub const MCP_USAGE: &str = r#"Usage: code-graph mcp [--repo <dir>]
   Serve the repo's code graph as MCP tools over stdio, for an agent host such as an MCP client.
-  The tools read <repo>/.code-graph/ afresh on each call; they never build or write it: run `code-graph index` for that.
+  The tools read <repo>/.code-graph/, or a linked worktree's main checkout's, afresh on each call; they never build or write it: run `code-graph index` for that.
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output
   --help         print this help"#;
@@ -179,7 +180,8 @@ pub const UNRESOLVED_USAGE: &str = r#"Usage: code-graph unresolved [--by reason|
   --help         print this help"#;
 
 pub const USAGE: &str = r#"Usage: code-graph <command> [options]
-  Build a git repo's code graph and look things up in it. The graph lives in <repo>/.code-graph/.
+  Build a git repo's code graph and look things up in it. The graph lives in <repo>/.code-graph/;
+  a linked git worktree uses its main checkout's.
 
 Planning:
   map         show the repo's directories and files
@@ -211,7 +213,7 @@ Every command takes --repo <dir> and --help, and every one but mcp --json. Run `
 pub const INDEX_USAGE: &str = r#"Usage: code-graph index [--ref <ref>] [--strategy type-based|name-based] [--force]
   Build the repo's code graph from a git commit: --ref when given, else HEAD; never the working tree.
   Writes the layer of this checkout: checkout:main for the main checkout, checkout:<name> for a linked
-  worktree. Never writes base, the layer a host such as tmb builds. Builds nothing when this
+  worktree, in its main checkout's graph. Never writes base, the layer a host such as tmb builds. Builds nothing when this
   checkout's layer or base already holds that commit, unless --force. Drops the layers of worktrees
   git no longer lists.
   --ref <ref>        the commit to build from (a branch, tag or commit)
