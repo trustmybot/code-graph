@@ -214,9 +214,9 @@ Every command takes --repo <dir> and --help, and every one but mcp --json. Run `
 pub const INDEX_USAGE: &str = r#"Usage: code-graph index [--ref <ref>] [--strategy type-based|name-based] [--force]
   Build the repo's code graph from a git commit: --ref when given, else HEAD; never the working tree.
   Writes the layer of this checkout: checkout:main for the main checkout, checkout:<name> for a linked
-  worktree, in its main checkout's graph. Never writes base, the layer a host such as tmb builds. Builds nothing when this
-  checkout's layer or base already holds that commit, unless --force. Drops the layers of worktrees
-  git no longer lists.
+  worktree, in its main checkout's graph. Never writes base, the layer a host program builds. Builds
+  nothing when this checkout's layer or base already holds that commit, unless --force. Drops the
+  layers of worktrees git no longer lists.
   --ref <ref>        the commit to build from (a branch, tag or commit)
   --strategy <name>  how calls are resolved: type-based (the default) or name-based
   --force            build this checkout's layer again even when the graph is current

@@ -1222,9 +1222,14 @@ mod tests {
 
     /// A host's connection to the repo's graph, holding each of `layers` built at HEAD.
     fn host_graph(repo: &DiffRepo, layers: &[&str]) -> rusqlite::Connection {
+        graph_of("acme", repo, layers)
+    }
+
+    /// As `host_graph`, the graph opened as `program`.
+    fn graph_of(program: &str, repo: &DiffRepo, layers: &[&str]) -> rusqlite::Connection {
         use code_graph_build::layer::{BuildOptions, build_layer};
         let file = repo.0.join(".code-graph").join("graph.db");
-        let mut host = code_graph_build::database::open_graph_db(&file, "tmb").unwrap();
+        let mut host = code_graph_build::database::open_graph_db(&file, program).unwrap();
         let head = super::resolve_commit(&repo.repo(), "HEAD").unwrap();
         for layer in layers {
             build_layer(
@@ -1277,6 +1282,36 @@ mod tests {
         assert_eq!(found(&read), whole);
         drop(read);
         assert!(crate::repo::open_read(&repo.repo(), None, false, false).is_err());
+    }
+
+    #[test]
+    fn a_main_checkouts_layer_built_again_during_a_linked_worktrees_read_is_read_whole_and_not_read_next()
+     {
+        use code_graph_build::layer::{BuildOptions, build_layer};
+        let repo = DiffRepo::new("moved-in-read");
+        let mut graph = graph_of(crate::repo::PROGRAM, &repo, &["checkout:main"]);
+        let linked = DiffRepo(repo.0.with_extension("linked"));
+        let _ = std::fs::remove_dir_all(&linked.0);
+        repo.git(&["worktree", "add", "-q", "--detach", &linked.repo()]);
+        let read = crate::repo::open_read(&linked.repo(), None, false, false).unwrap();
+        assert_eq!(read.layer, "checkout:main");
+        let whole = found(&read);
+        assert!(whole.contains("shop.py"), "{whole}");
+        // The commit before, whose shop.py has no `fresh`.
+        let other = super::resolve_commit(&repo.repo(), "HEAD~1").unwrap();
+        build_layer(
+            &mut graph,
+            &repo.repo(),
+            &other,
+            "checkout:main",
+            &BuildOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(found(&read), whole);
+        assert_eq!(read.freshness.json()["behind"], json!(false));
+        drop(read);
+        let next = crate::repo::open_read(&linked.repo(), None, false, false);
+        assert!(next.err().unwrap().starts_with("no code graph of "));
     }
 
     #[test]

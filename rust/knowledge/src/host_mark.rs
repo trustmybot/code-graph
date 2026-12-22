@@ -1,8 +1,8 @@
-//! The mark that says a host program, such as tmb, uses a graph file beside the `code-graph`
-//! command: the file's `application_id`, which SQLite keeps in the file's header, so a rebuild, a
-//! cleanup and a schema upgrade leave it. A host's first open for write sets it and nothing unsets
-//! it. It says whose `base` the file holds, and so what the declared rows are checked against
-//! (`checked_layer`), and that the command must not upgrade the file's schema under its host.
+//! The mark that says a host program uses a graph file beside the `code-graph` command: the file's
+//! `application_id`, which SQLite keeps in the file's header, so a rebuild, a cleanup and a schema
+//! upgrade leave it. A host's first open for write sets it and nothing unsets it. It says whose
+//! `base` the file holds, and so what the declared rows are checked against (`checked_layer`), and
+//! that the command must not upgrade the file's schema under its host.
 use crate::BASE_LAYER;
 use rusqlite::Connection;
 

@@ -147,9 +147,10 @@ impl Side {
 
     fn text(&self) -> String {
         format!(
-            "{} ({})",
+            "{} ({}, layer {})",
             self.reference,
-            &self.commit[..self.commit.len().min(12)]
+            &self.commit[..self.commit.len().min(12)],
+            self.layer
         )
     }
 }

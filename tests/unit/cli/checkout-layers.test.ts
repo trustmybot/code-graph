@@ -20,6 +20,8 @@ import { MAIN_LAYER } from "../../lib/values.ts";
 setDefaultTimeout(30_000);
 
 const HUMAN = { kind: "human" } as const;
+/** The host program of these tests, one of no real name. */
+const HOST = "acme";
 const BY_NAME = ["--strategy", "name-based"];
 
 let scratch: string;
@@ -60,7 +62,7 @@ async function index(cwd = repo, ...more: string[]): Promise<Record<string, unkn
 const withDb = <T>(body: (db: Database) => T | Promise<T>, top = repo): Promise<T> => openedBy(undefined, body, top);
 
 /** Runs `body` on the graph as a host that names itself opens it, which marks the graph. */
-const asHost = <T>(body: (db: Database) => T | Promise<T>, top = repo): Promise<T> => openedBy("tmb", body, top);
+const asHost = <T>(body: (db: Database) => T | Promise<T>, top = repo): Promise<T> => openedBy(HOST, body, top);
 
 async function openedBy<T>(program: string | undefined, body: (db: Database) => T | Promise<T>, top: string): Promise<T> {
   const db = openGraphDb(top, null, { program });
@@ -222,6 +224,45 @@ function noInstalls(): string {
   return dir;
 }
 
+describe("the layer an answer names", () => {
+  /** The layer the text and the JSON of a command and of a session's tools name. */
+  async function named(top: string, layer?: string): Promise<string[]> {
+    const session = new GraphSession(top, { layer });
+    const text = async (name: string, args: Record<string, unknown>): Promise<string> => ((await session.call(name, args)).content[0] as { text: string }).text;
+    const inLine = (answer: string): string => /^Code graph of .+ at [0-9a-f]{12}, layer (.+?)\. /.exec(answer.split("\n")[0]!)?.[1] ?? "none";
+    const said = [JSON.parse(await text("code_graph_find", { query: "total" })).freshness.layer, inLine(await text("code_graph_stats", {}))];
+    if (layer !== undefined) return said;
+    return [...said, JSON.parse((await cg(["find", "total", "--json"], top)).out).freshness.layer, inLine((await cg(["find", "total"], top)).out)];
+  }
+  const all = (layer: string): string[] => [layer, layer, layer, layer];
+
+  test("is the one it read: the checkout's, the main checkout's in a new worktree, a host's base", async () => {
+    await index();
+    expect(await named(repo)).toEqual(all(MAIN_LAYER));
+    const linked = worktree("fix");
+    expect(await named(linked)).toEqual(all(MAIN_LAYER));
+    await index(linked);
+    expect(await named(linked)).toEqual(all("checkout:fix"));
+    await asHost((db) => buildLayer(db, repo, commitNext("second"), BASE_LAYER, { strategy: "name-based" }));
+    expect(await named(repo)).toEqual(all(BASE_LAYER));
+  });
+
+  test("is a host's base before the main checkout's layer, when a linked worktree finds both at its commit", async () => {
+    await index();
+    const linked = worktree("fix");
+    await asHost((db) => buildLayer(db, repo, first, BASE_LAYER, { strategy: "name-based" }));
+    expect(await named(linked)).toEqual(all(BASE_LAYER));
+  });
+
+  test("is the one the caller named, whatever a host calls it", async () => {
+    await index();
+    const second = commitNext("second");
+    await asHost((db) => buildLayer(db, repo, second, "release/7", { strategy: "name-based" }));
+    expect(await named(repo, "release/7")).toEqual(["release/7", "release/7"]);
+    expect(await named(repo)).toEqual(all(MAIN_LAYER));
+  });
+});
+
 describe("what index builds again", () => {
   test("nothing when base holds the commit as index would build it, unless --force, which builds the checkout's own", async () => {
     await hostBuilds(first);
@@ -276,6 +317,29 @@ describe("the layers index drops", () => {
     git(repo, "worktree", "remove", "kept");
     await index(repo, "--force");
     expect(await layers()).toEqual([...OTHERS, MAIN_LAYER].sort());
+  });
+
+  test("none of a host's, whatever it is called, by index or diff", async () => {
+    // The nearest names to the command's own prefixes among them.
+    const hosts = [BASE_LAYER, "Checkout:x", "DIFF:x", "checkout", "checkouts:x", "diff", "nightly", "release/7", "x:diff:y"];
+    const gone = ["diff:1", "diff:2", "diff:3", "diff:4", "diff:5"];
+    await asHost(async (db) => {
+      for (const layer of [...hosts, "checkout:gone", ...gone]) await buildLayer(db, repo, first, layer, { strategy: "name-based" });
+      // Old enough for a diff's cleanup to drop them, were they its own.
+      db.run("UPDATE layers SET built_at = '2020-01-01T00:00:00.000Z'");
+    });
+    const rows = () => withDb((db) => hosts.map((layer) => rowsOf(db, layer)));
+    const before = await rows();
+    const second = commitNext("second");
+    await index();
+    expect((await cg(["diff", first, second, ...BY_NAME])).code).toBe(0);
+    commitNext("third");
+    expect((await cg(["diff", first, "HEAD", ...BY_NAME])).code).toBe(0);
+    expect(await rows()).toEqual(before);
+    const left = await layers();
+    // Both cleanups ran: each dropped a layer of the command's own.
+    expect(left).not.toContain("checkout:gone");
+    expect(gone.filter((layer) => left.includes(layer)).length).toBeLessThan(gone.length);
   });
 
   test("a locked worktree whose folder is missing keeps its layer", async () => {
@@ -416,12 +480,12 @@ describe("a host's mark", () => {
     writeFileSync(path.join(plain, ".code-graph", ".gitignore"), "graph.db*\n.gitignore\n");
     await asHost(() => {}, plain);
     expect(readFileSync(path.join(plain, ".code-graph", ".gitignore"), "utf8")).toBe("graph.db*\n.gitignore\n");
-    openGraphDb(plain, null, { dataDir: ".host", program: "tmb" }).close();
-    expect(existsSync(path.join(plain, ".host", "graph.db"))).toBe(true);
-    expect(existsSync(path.join(plain, ".host", ".gitignore"))).toBe(false);
+    openGraphDb(plain, null, { dataDir: ".acme", program: HOST }).close();
+    expect(existsSync(path.join(plain, ".acme", "graph.db"))).toBe(true);
+    expect(existsSync(path.join(plain, ".acme", ".gitignore"))).toBe(false);
     // A workspace's graph lies in folders below the data folder, which is the one that ignores itself.
     const workspace = path.join(scratch, "workspace");
-    openGraphDb(workspace, "org/api", { program: "tmb" }).close();
+    openGraphDb(workspace, "org/api", { program: HOST }).close();
     expect(readFileSync(path.join(workspace, ".code-graph", ".gitignore"), "utf8")).toBe("*\n");
   });
 
@@ -432,8 +496,9 @@ describe("a host's mark", () => {
     const file = graphDbPath(repo);
     const before = readFileSync(file);
     const refused = (said: string) => {
+      expect(said).toContain("is used by a host program and has schema 27");
       expect(said).toContain("update the host");
-      expect(said).toContain("run the host's own code-graph");
+      expect(said).toContain("run the host's own code-graph, if it has one");
       expect(readFileSync(file).equals(before)).toBe(true);
     };
     for (const args of [["index", ...BY_NAME], ["tools", "install"], ["diff", first, second, ...BY_NAME]]) {
@@ -463,8 +528,9 @@ describe("a host's mark", () => {
     const call = await new GraphSession(repo).call("code_graph_symbol", { name: "total" });
     expect(call.isError).toBe(true);
     for (const said of [command.err, JSON.stringify(call.content)]) {
+      expect(said).toContain("is used by a host program and has schema 27");
       expect(said).toContain("update the host");
-      expect(said).toContain("run the host's own code-graph");
+      expect(said).toContain("run the host's own code-graph, if it has one");
       expect(said).not.toContain("code-graph index");
     }
     expect(readFileSync(graphDbPath(repo)).equals(before)).toBe(true);
@@ -551,7 +617,7 @@ describe("the first mark of a graph whose declared rows follow a checkout", () =
   });
 
   test("a build of base that finds it current does the re-check due", async () => {
-    const db = await withoutGit(() => openGraphDb(repo, null, { program: "tmb" }));
+    const db = await withoutGit(() => openGraphDb(repo, null, { program: HOST }));
     try {
       expect(header().mark).toBe(RECHECK_DUE_MARK);
       const builtAt = () => db.query("SELECT built_at FROM layers WHERE layer = 'base'").get();
@@ -796,7 +862,7 @@ describe("graphDbPath", () => {
     expect(graphDbPath(linked)).toBe(ownFile(repo));
     expect(graphDbPath(`${linked}/`)).toBe(ownFile(repo));
     expect(graphDbPath(path.join(linked, "src"))).toBe(ownFile(path.join(linked, "src")));
-    for (const dataDir of [".tmb", ".code-graph"]) expect(graphDbPath(linked, null, dataDir)).toBe(path.join(linked, dataDir, "graph.db"));
+    for (const dataDir of [".acme", ".code-graph"]) expect(graphDbPath(linked, null, dataDir)).toBe(path.join(linked, dataDir, "graph.db"));
     expect(graphDbPath(linked, "org/api")).toBe(path.join(linked, ".code-graph/graphs/org/api.db"));
     // A repo of a workspace that is itself a worktree keeps the workspace's file.
     expect(graphDbPath(scratch, "fix")).toBe(path.join(scratch, ".code-graph/graphs/fix.db"));

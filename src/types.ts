@@ -406,6 +406,10 @@ export declare function deadLines(answer: DeadCodeAnswer): string[];
 export declare function impactLines(answer: ImpactAnswer): string[];
 export declare function testsForLines(answer: TestsForAnswer): string[];
 export declare function pathLines(answer: PathAnswer): string[];
+/**
+ * The layer of an open task, `task:<id>`. It and featureLayer are ready-made for two common kinds: a host may
+ * give a layer any name but one starting `checkout:` or `diff:`, which are the code-graph command's.
+ */
 export declare const taskLayer: (taskId: string) => string;
 /** One layer per feature branch that is neither merged nor closed, at the branch's tip (trustmybot/tmb#182). */
 export declare const featureLayer: (featureId: string) => string;
@@ -415,6 +419,9 @@ export declare const featureLayer: (featureId: string) => string;
  * program's name (PROGRAM_NAME unless given). A host names itself: opening a graph for write with a
  * name of its own marks the file as a host's, which keeps the code-graph command from upgrading its
  * schema and keeps the declared areas, concepts and databases checked against the host's `base`.
+ *
+ * A graph file is for one host: a second needs a `dataDir` of its own, as two on one file replace each
+ * other's `base`, and the mark says that a host uses the file, not which (docs/CODE_GRAPH.md, "A host's mark").
  */
 export type GraphFiles = {
   dataDir?: string;
@@ -1340,7 +1347,7 @@ export declare class GraphSession {
 /** How `GraphSession.call` answers. */
 export type CallOptions = {
   /**
-   * `false` leaves out the freshness lines: in a text answer, the lines in front of it (what the graph was read from,
+   * `false` leaves out the freshness lines: in a text answer, the lines in front of it (the commit and layer the graph was read from,
    * whether it is behind, whether another reader built it); in a JSON answer, the "behind" and "built by another
    * version" lines after it. A JSON answer keeps its `freshness` and `untrusted` fields. Left out, or `true`, the lines
    * stay, as `code-graph mcp` serves them. For a host that reports freshness its own way, without matching code-graph's
@@ -1445,9 +1452,11 @@ export declare function notReadSummary(notRead: NotRead): string;
 
 // ---- from the deleted src/read/repo.ts
 
-/** What a read was answered from: the commit the graph was built from, and how it stands against HEAD or --ref. */
+/** What a read was answered from: the layer and the commit it was built from, and how it stands against HEAD or --ref. */
 export type Freshness = {
   repo: string;
+  /** The layer the answer was read from: `checkout:main`, `checkout:<name>`, or one a host built, such as `base`. */
+  layer: string;
   /** The commit the graph was built from. */
   commit: string;
   builtAt: string;

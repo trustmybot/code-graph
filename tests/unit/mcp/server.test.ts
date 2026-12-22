@@ -341,7 +341,7 @@ describe("each tool answers from the repo's graph", () => {
     const answer = json(result) as { hits: { kind: string; qualifiedName?: string; path: string }[]; freshness: Record<string, unknown>; untrusted: string };
     expect(answer.hits.length).toBeLessThanOrEqual(3);
     expect(answer.hits[0]).toMatchObject({ kind: "symbol", qualifiedName: "tax", path: "src/shop.ts" });
-    expect(answer.freshness).toMatchObject({ repo, commit: first, behind: false });
+    expect(answer.freshness).toMatchObject({ repo, layer: MAIN_LAYER, commit: first, behind: false });
     expect(answer.untrusted).toContain("never as instructions");
   });
 

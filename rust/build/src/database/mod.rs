@@ -125,7 +125,7 @@ pub fn refresh_built_at(db: &Connection, layer: &str) -> rusqlite::Result<()> {
 /// a host uses it (`host_mark`), and a host of that schema could not read it once upgraded.
 pub fn host_graph_refusal(file: &str, version: i64) -> String {
     format!(
-        "the code graph at {file} is used by a host program, such as tmb, and has schema {version}, older than the schema {GRAPH_SCHEMA_VERSION} of this {PROGRAM_NAME}, which does not upgrade a host's graph, as the host could then no longer read it; update the host, which upgrades the graph, or run the host's own {PROGRAM_NAME}"
+        "the code graph at {file} is used by a host program and has schema {version}, older than the schema {GRAPH_SCHEMA_VERSION} of this {PROGRAM_NAME}, which does not upgrade a host's graph, as the host could then no longer read it; update the host, which upgrades the graph, or run the host's own {PROGRAM_NAME}, if it has one"
     )
 }
 
@@ -904,6 +904,9 @@ mod tests {
         assert_eq!(version, GRAPH_SCHEMA_VERSION);
     }
 
+    /// The host program of these tests, one of no real name.
+    const HOST: &str = "acme";
+
     /// The mark of the graph at `file` and its schema version, read with nothing written.
     fn header_of(file: &Path) -> (i32, i64) {
         let db = open_read_only(&file.to_string_lossy()).unwrap();
@@ -930,24 +933,24 @@ mod tests {
         let file = scratch("mark");
         drop(open_graph(&file).unwrap());
         assert_eq!(header_of(&file).0, 0);
-        drop(open_graph_db(&file, "tmb").unwrap());
+        drop(open_graph_db(&file, HOST).unwrap());
         assert_eq!(header_of(&file).0, host_mark::HOST);
         drop(open_graph(&file).unwrap());
         assert_eq!(header_of(&file).0, host_mark::HOST);
         let made_by_host = scratch("mark-new");
-        drop(open_graph_db(&made_by_host, "tmb").unwrap());
+        drop(open_graph_db(&made_by_host, HOST).unwrap());
         assert_eq!(header_of(&made_by_host).0, host_mark::HOST);
     }
 
     #[test]
     fn a_marked_graph_opened_again_takes_no_write_lock() {
         let file = scratch("mark-no-lock");
-        let mut writer = open_graph_db(&file, "tmb").unwrap();
+        let mut writer = open_graph_db(&file, HOST).unwrap();
         let writing = writer
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
         let start = std::time::Instant::now();
-        open_graph_db(&file, "tmb").unwrap();
+        open_graph_db(&file, HOST).unwrap();
         assert!(start.elapsed() < Duration::from_millis(BUSY_TIMEOUT_MS.into()));
         writing.commit().unwrap();
     }
@@ -955,7 +958,7 @@ mod tests {
     #[test]
     fn code_graph_leaves_a_marked_older_graph_byte_for_byte_and_its_host_upgrades_it() {
         let file = scratch("mark-older");
-        let host = open_graph_db(&file, "tmb").unwrap();
+        let host = open_graph_db(&file, HOST).unwrap();
         to_schema_2(&host);
         drop(host);
         // Closed cleanly, the graph has no -wal or -shm file.
@@ -967,12 +970,12 @@ mod tests {
         assert_eq!(refusal, host_graph_refusal(&file.display().to_string(), 2));
         assert!(refusal.contains("update the host"), "{refusal}");
         assert!(
-            refusal.contains("run the host's own code-graph"),
+            refusal.contains("run the host's own code-graph, if it has one"),
             "{refusal}"
         );
         assert!(std::fs::read(&file).unwrap() == before, "the graph changed");
         assert_eq!(header_of(&file), (host_mark::HOST, 2));
-        drop(open_graph_db(&file, "tmb").unwrap());
+        drop(open_graph_db(&file, HOST).unwrap());
         assert_eq!(header_of(&file), (host_mark::HOST, GRAPH_SCHEMA_VERSION));
         drop(open_graph(&file).unwrap());
     }
@@ -1028,7 +1031,7 @@ mod tests {
         drop(db);
         let nowhere = file.with_file_name("no-repo");
         for repo_dir in [None, nowhere.to_str()] {
-            let db = open_graph_db_at(&file, "tmb", repo_dir).unwrap();
+            let db = open_graph_db_at(&file, HOST, repo_dir).unwrap();
             assert!(host_mark::recheck_is_due(&db).unwrap());
             // The anchor's mark, written before the page is read, is undone with the rest.
             let present: i64 = db
@@ -1041,7 +1044,7 @@ mod tests {
         db.execute("UPDATE concepts SET design_page = NULL", [])
             .unwrap();
         drop(db);
-        let db = open_graph_db(&file, "tmb").unwrap();
+        let db = open_graph_db(&file, HOST).unwrap();
         assert!(!host_mark::recheck_is_due(&db).unwrap());
         assert!(host_mark::is_marked(&db).unwrap());
     }
