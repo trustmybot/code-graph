@@ -253,6 +253,7 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-python",
  "tree-sitter-rust",
+ "tree-sitter-toml-ng",
 ]
 
 [[package]]

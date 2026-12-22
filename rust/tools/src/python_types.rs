@@ -66,8 +66,9 @@ pub trait PythonTypes {
     /// Every class from outside the repo in the order of a class of the repo.
     fn library_classes(&self) -> Vec<&(String, String)>;
 
-    /// The source file of a module of an installed package; none for the standard library's.
-    fn library_source(&self, module: &str) -> Option<&str>;
+    /// The source files of a module of an installed package, several when projects of the repo read
+    /// their own; none for the standard library's.
+    fn library_sources(&self, module: &str) -> Vec<&str>;
 
     /// The node of the method a call of `method` on an instance of the class named `class`, written
     /// at the top of `file`, runs; none when no one node is proven.

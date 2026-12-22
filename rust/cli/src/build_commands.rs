@@ -105,11 +105,13 @@ pub fn index(args: &[String], cwd: &Path) -> Result<Done, Fail> {
     };
     let mut err: Vec<String> = installed;
     err.extend(failed.iter().map(|line| format!("{PROGRAM}: {line}")));
+    let typescript_script = typescript_script(&env);
     // The checkout's own layer, or a host's `base` a read would answer from just as well.
     let current = if values.flag("force") {
         None
     } else {
-        repo::current_layer(&db, &repo, &commit, &strategy, &places).map_err(sql_failure)?
+        let script = typescript_script.as_deref();
+        repo::current_layer(&db, &repo, &commit, &strategy, &places, script).map_err(sql_failure)?
     };
     if let Some(layer) = current {
         // Before a layer is dropped: the rows may follow the one to go, which is then built last no more.
@@ -139,7 +141,7 @@ pub fn index(args: &[String], cwd: &Path) -> Result<Done, Fail> {
         program: Some(PROGRAM.to_string()),
         strategy: Some(strategy),
         places: Some(places),
-        typescript_script: typescript_script(&env),
+        typescript_script,
     };
     let stats =
         build_layer(&mut db, &repo, &commit, &own_layer, &options).map_err(Fail::Failure)?;

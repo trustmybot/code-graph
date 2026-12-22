@@ -31,7 +31,7 @@ const DATA_SOURCE_KIND: &str = "data_source";
 const DEAD_CODE_LIMIT: f64 = 50.0;
 const DEAD_CODE_LIMIT_MAX: f64 = 200.0;
 /// The extractor this build's graphs come from.
-const EXTRACTOR_VERSION: i64 = 128;
+const EXTRACTOR_VERSION: i64 = 129;
 /// The hint of a write that creates its table: `CREATING_WRITE` in src/languages/contract.ts.
 const CREATING_WRITE: &str = "creates";
 /// The prefixes of SQLite's own catalog: `CATALOG_PREFIXES`.

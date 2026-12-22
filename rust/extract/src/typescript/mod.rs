@@ -701,10 +701,13 @@ fn bases_of(src: &Source16, cls: Node<'_>) -> Vec<String> {
 }
 
 /// Whether an identifier sits where it is read as a value (`inValuePosition`): a call argument, an
-/// array element, a spread, a return value, an object property value, an assigned or initial value,
-/// a for-of's or for-in's right-hand side, the object of a member read or an element access, a
-/// local export specifier or a default export.
-fn in_value_position(node: Node<'_>) -> bool {
+/// array element, a spread, a return value, an object property value, an assigned, initial or
+/// default value, a for-of's or for-in's right-hand side, the object of a member read, the object
+/// or the index of an element access, an operand, a hole of a template string or of JSX, an arrow
+/// function's body, a computed key, a `case`, a condition or a thrown value, and in a local export
+/// specifier or a default export (`exports_name`). A callee, a target of an assignment and a name
+/// in a type are none.
+fn in_value_position(node: Node<'_>, typed: bool) -> bool {
     let Some(p) = node.parent() else {
         return false;
     };
@@ -712,10 +715,48 @@ fn in_value_position(node: Node<'_>) -> bool {
         return p.kind() == "object";
     }
     match p.kind() {
-        "arguments" | "array" | "return_statement" | "spread_element" => true,
-        "pair" | "variable_declarator" | "export_statement" => is_field(p, "value", node),
-        "assignment_expression" | "for_in_statement" => is_field(p, "right", node),
-        "member_expression" | "subscript_expression" => is_field(p, "object", node),
+        "arguments"
+        | "array"
+        | "return_statement"
+        | "spread_element"
+        | "template_substitution"
+        | "jsx_expression"
+        | "ternary_expression"
+        | "yield_expression"
+        | "throw_statement"
+        | "sequence_expression" => true,
+        "binary_expression" => misread_generic_call(p.parent(), typed)
+            .is_none_or(|(callee, _)| callee.id() != node.id()),
+        "unary_expression" | "await_expression" => !is_callee(p),
+        kind if VALUE_WRAPPERS.contains(&kind) => !is_callee(p) && !is_target(p),
+        "computed_property_name" => !p.parent().is_some_and(|member| {
+            member.kind() == "property_signature" || METHOD_SIGNATURES.contains(&member.kind())
+        }),
+        "arrow_function" => is_field(p, "body", node),
+        "for_statement" => is_field(p, "condition", node),
+        "pair"
+        | "variable_declarator"
+        | "required_parameter"
+        | "optional_parameter"
+        | "public_field_definition"
+        | "field_definition"
+        | "enum_assignment"
+        | "switch_case" => is_field(p, "value", node),
+        "assignment_expression"
+        | "augmented_assignment_expression"
+        | "assignment_pattern"
+        | "object_assignment_pattern"
+        | "for_in_statement" => is_field(p, "right", node),
+        "member_expression" => is_field(p, "object", node) && !in_type_query(p),
+        "subscript_expression" => !in_type_query(p),
+        _ => exports_name(node),
+    }
+}
+
+/// Whether an identifier is a name a local export specifier or a default export gives other files.
+fn exports_name(node: Node<'_>) -> bool {
+    node.parent().is_some_and(|p| match p.kind() {
+        "export_statement" => is_field(p, "value", node),
         "export_specifier" => {
             is_field(p, "name", node)
                 && p.parent()
@@ -724,7 +765,50 @@ fn in_value_position(node: Node<'_>) -> bool {
                     .is_none()
         }
         _ => false,
+    })
+}
+
+/// Whether a wrapper of a name is a call's callee, as `unwrap_callee` reads through it: the call's
+/// own edge records that use.
+fn is_callee(wrapper: Node<'_>) -> bool {
+    let mut at = wrapper;
+    while wrapped(at).is_ok() {
+        let Some(up) = at.parent() else {
+            return false;
+        };
+        if up.kind() == "call_expression" {
+            return is_field(up, "function", at);
+        }
+        at = up;
     }
+    false
+}
+
+/// Whether a wrapper of a name is written to, as in `(total as number) = 1` and `[total!] = list`.
+fn is_target(wrapper: Node<'_>) -> bool {
+    let mut at = wrapper;
+    while let Some(up) = at.parent() {
+        match up.kind() {
+            kind if VALUE_WRAPPERS.contains(&kind) => at = up,
+            "assignment_expression"
+            | "augmented_assignment_expression"
+            | "assignment_pattern"
+            | "object_assignment_pattern"
+            | "for_in_statement" => return is_field(up, "left", at),
+            "update_expression" | "array_pattern" | "rest_pattern" | "pair_pattern" => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether a chain of member reads and element accesses is the operand of a `typeof` in a type.
+fn in_type_query(link: Node<'_>) -> bool {
+    let mut at = link;
+    while let Some(up) = at.parent().filter(|up| CHAIN_LINKS.contains(&up.kind())) {
+        at = up;
+    }
+    at.parent().is_some_and(|up| up.kind() == "type_query")
 }
 
 /// What a parenthesis or a prefix operator wraps: `Err` for any other node (`treeSitterWrapped`).
@@ -1284,8 +1368,12 @@ impl<'t> Walk<'t, '_> {
         clip(&one_line(&written), SIGNATURE_MAX)
     }
 
+    /// Whether a name read as a value is the file's own or an import, which no binding around it
+    /// hides. A variable of the file that is only exported is not read.
     fn bound_value(&self, node: Node<'_>, name: &str) -> bool {
-        self.bindings.names.contains(name) && local_binding(node, name, self.src).is_none()
+        let of_file = self.bindings.names.contains(name)
+            || (self.bindings.variables.contains(name) && !exports_name(node));
+        of_file && local_binding(node, name, self.src).is_none() && !self.types.hides(node, name)
     }
 
     /// `definition`: a type, field or declared method's symbol.
@@ -1457,7 +1545,7 @@ impl<'t> Walk<'t, '_> {
             }
         } else if t == "identifier" || t == "shorthand_property_identifier" {
             let name = text(src, node);
-            if in_value_position(node) && self.bound_value(node, &name) {
+            if in_value_position(node, self.typed) && self.bound_value(node, &name) {
                 self.reference(at.scope, "references", &name, node);
             }
             if t == "identifier" {

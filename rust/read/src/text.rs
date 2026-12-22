@@ -442,6 +442,23 @@ pub fn card_lines(card: &Value) -> Vec<String> {
             reference,
         ));
         lines.extend(list_lines(
+            "members called by",
+            list(card, "memberCallers"),
+            number(more, "memberCallers"),
+            |r| {
+                let rest = if number(r, "moreMembers") > 0.0 {
+                    format!(" (+{} more)", text(r, "moreMembers"))
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}  calls {}{rest}",
+                    reference(r),
+                    join(list(r, "members"), ", ")
+                )
+            },
+        ));
+        lines.extend(list_lines(
             "imported by",
             list(card, "importers"),
             number(more, "importers"),

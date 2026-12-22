@@ -1126,7 +1126,7 @@ pub fn answer_calls(
     let mut external = BTreeSet::new();
     let mut args = vec![format!("--compile-commands-dir={}", database.folder)];
     args.extend(CLANGD_FLAGS.iter().map(|f| (*f).to_string()));
-    let mut server = LanguageServer::start(CLANGD, program, &args, Path::new(&root))?;
+    let mut server = LanguageServer::start(CLANGD, program, &args, Path::new(&root), &[])?;
     let asked = ask_all(
         &mut server,
         &root,

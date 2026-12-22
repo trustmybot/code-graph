@@ -1,7 +1,7 @@
 //! The difference between two layers of one graph, as `code-graph diff` answers it: the symbols the
 //! candidate layer added, removed and changed against the base layer, each changed or removed one
-//! with its callers, test callers, readers, writers and tests on the base layer (a changed one's
-//! tests with those the candidate adds), and
+//! with its callers, test callers, readers, writers, unresolved references to its name and tests on
+//! the base layer (a changed one's tests with those the candidate adds), and
 //! each changed one with the references it gained and lost, and the changed files that hold no
 //! symbol. Symbols are matched by (path, kind, qualified name), a nested symbol's name led by the
 //! named symbols that hold it (`oldBuildChecks › fix.apply`), as the diff also reports it; symbols
@@ -9,11 +9,12 @@
 //! and one added. Whether a matched symbol changed is read from the text of
 //! its lines in each commit's blob of its file, so a symbol that only moved is not changed.
 use crate::areas::{self, Area};
+pub use crate::card::SymbolRef;
 use crate::card::{
     CALL_EDGES, FIELD_READ_EDGE, FIELD_WRITE_EDGE, NAMED_SOURCE, SETTING_READ_EDGE, is_test_file,
-    test_code_of,
+    test_code_of, unresolved_references,
 };
-use crate::find::FILE_KIND;
+use crate::find::{FILE_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row};
 use crate::impact;
 use rusqlite::{Connection, params};
 use serde::Serialize;
@@ -22,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 /// The most symbols each of the added, removed and changed lists shows.
 pub const SYMBOLS_MAX: usize = 200;
 /// The most rows each list of one symbol shows: its callers, may callers, test callers, readers,
-/// writers, tests, gained and lost.
+/// writers, unresolved references, tests, gained and lost.
 pub const ROWS_MAX: usize = 50;
 
 /// A list that may be cut: the rows shown and how many there are in all.
@@ -88,7 +89,9 @@ pub struct EdgeTarget {
 
 /// A removed symbol, with its callers, test callers, readers, writers and tests on the base layer.
 /// `callers`, `mayCallers`, `readers` and `writers` are production code; every must reference from
-/// test code is in `testCallers`.
+/// test code is in `testCallers`. `unresolved` is the references on the base layer to the symbol's
+/// short name that the graph could not prove to mean it or any other symbol, from production and test
+/// code alike: the ones the symbol's card counts. With some, no callers means not known.
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Removed {
@@ -98,13 +101,15 @@ pub struct Removed {
     pub test_callers: Cut<Caller>,
     pub readers: Cut<Caller>,
     pub writers: Cut<Caller>,
+    pub unresolved: Cut<SymbolRef>,
     pub tests: Cut<String>,
 }
 
 /// A changed symbol as each layer has it, why it counts as changed (`text`, `signature`), its
 /// callers, test callers, readers and writers on the base layer, split as `Removed` splits them, its
 /// tests on the base layer with those the candidate layer adds, and the references it gained and lost.
-/// A symbol's tests are those `tests_for` gives: test code that reaches it or any of its callers.
+/// `unresolved` is read on the base layer, as `Removed` has it. A symbol's tests are those `tests_for`
+/// gives: test code that reaches it, any of its callers or, for a class, anything it contains.
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Changed {
@@ -116,6 +121,7 @@ pub struct Changed {
     pub test_callers: Cut<Caller>,
     pub readers: Cut<Caller>,
     pub writers: Cut<Caller>,
+    pub unresolved: Cut<SymbolRef>,
     pub tests: Cut<String>,
     pub gained: Cut<EdgeTarget>,
     pub lost: Cut<EdgeTarget>,
@@ -150,10 +156,10 @@ impl From<rusqlite::Error> for DiffError {
 /// What hands the text of each blob asked for, in one call, by blob id.
 pub type BlobReader<'a> = dyn FnMut(&[String]) -> Result<HashMap<String, String>, String> + 'a;
 
-/// A symbol row with what matching and comparing it needs.
-#[derive(Clone)]
+/// A symbol row with what matching and comparing it needs. `symbol` is the row as the diff reports
+/// it, its name led by its holders.
 struct Row {
-    id: i64,
+    row: SymbolRow,
     symbol: DiffSymbol,
     blob: String,
 }
@@ -226,25 +232,29 @@ fn symbols_of(db: &Connection, layer: &str) -> rusqlite::Result<BTreeMap<Key, Ve
             Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let mut statement = db.prepare(
-        "SELECT s.id, s.qualified_name, s.kind, s.path, s.start_line, s.end_line, s.signature, f.blob, s.parent_id
+    let mut statement = db.prepare(&format!(
+        "SELECT {SYMBOL_ROW_COLUMNS}, f.blob, s.parent_id
            FROM symbols s JOIN files f ON f.layer = s.layer AND f.path = s.path
           WHERE s.layer = ?1 AND s.unnamed = 0 AND s.kind <> ?2
-          ORDER BY s.path, s.start_line, s.id",
-    )?;
+          ORDER BY s.path, s.start_line, s.id"
+    ))?;
     let rows = statement.query_map(params![layer, FILE_KIND], |r| {
-        let qualified_name: String = r.get(1)?;
+        let row = symbol_row(r)?;
         Ok(Row {
-            id: r.get(0)?,
             symbol: DiffSymbol {
-                qualified_name: holder_qualified_name(&qualified_name, r.get(8)?, &holders),
-                kind: r.get(2)?,
-                path: r.get(3)?,
-                start_line: r.get(4)?,
-                end_line: r.get(5)?,
-                signature: r.get(6)?,
+                qualified_name: holder_qualified_name(
+                    &row.qualified_name,
+                    r.get("parent_id")?,
+                    &holders,
+                ),
+                kind: row.kind.clone(),
+                path: row.path.clone(),
+                start_line: row.start_line,
+                end_line: row.end_line,
+                signature: row.signature.clone(),
             },
-            blob: r.get(7)?,
+            blob: r.get("blob")?,
+            row,
         })
     })?;
     let mut by_key: BTreeMap<Key, Vec<Row>> = BTreeMap::new();
@@ -460,13 +470,10 @@ fn may_callers_of(
         .collect())
 }
 
-/// The tests of a symbol on each `(layer, id)` it has, as `tests_for` walks them, united and sorted.
-fn tests_of(db: &Connection, sides: &[(&str, i64)]) -> rusqlite::Result<Vec<String>> {
-    let mut tests = BTreeSet::new();
-    for (layer, id) in sides {
-        tests.extend(impact::test_names_of(db, layer, *id)?);
-    }
-    Ok(tests.into_iter().collect())
+/// The tests of a symbol on each layer it is on, united and sorted.
+fn united(sides: impl IntoIterator<Item = Vec<String>>) -> Vec<String> {
+    let tests: BTreeSet<String> = sides.into_iter().flatten().collect();
+    tests.into_iter().collect()
 }
 
 /// The resolved references out of `id` and the unnamed functions it owns, by kind and target.
@@ -590,7 +597,7 @@ pub fn diff(
         .cloned()
         .collect();
     let all_areas = areas::list_areas(db)?;
-    let mut changed: Vec<Changed> = Vec::new();
+    let mut edited: Vec<(&Row, &Row, Vec<&'static str>)> = Vec::new();
     for (old, new) in matched {
         let mut why = Vec::new();
         if old.blob != new.blob {
@@ -611,22 +618,35 @@ pub fn diff(
         if old.symbol.signature != new.symbol.signature {
             why.push("signature");
         }
-        if why.is_empty() {
-            continue;
+        if !why.is_empty() {
+            edited.push((old, new, why));
         }
-        let was = edges_out_of(db, old.id)?;
-        let is = edges_out_of(db, new.id)?;
-        let references = references_of(db, &all_areas, base, old.id)?;
+    }
+    // One walk of each layer finds the tests of every changed and removed symbol on it.
+    let on_base: Vec<&SymbolRow> = edited
+        .iter()
+        .map(|(old, _, _)| &old.row)
+        .chain(removed.iter().map(|row| &row.row))
+        .collect();
+    let on_candidate: Vec<&SymbolRow> = edited.iter().map(|(_, new, _)| &new.row).collect();
+    let mut base_tests = impact::test_names_of_rows(db, base, &on_base)?;
+    let removed_tests = base_tests.split_off(edited.len());
+    let candidate_tests = impact::test_names_of_rows(db, candidate, &on_candidate)?;
+    let mut changed: Vec<Changed> = Vec::new();
+    for (((old, new, why), new_tests), old_tests) in
+        edited.into_iter().zip(candidate_tests).zip(base_tests)
+    {
+        let was = edges_out_of(db, old.row.id)?;
+        let is = edges_out_of(db, new.row.id)?;
+        let references = references_of(db, &all_areas, base, old.row.id)?;
         changed.push(Changed {
             callers: Cut::of(references.callers, ROWS_MAX),
-            may_callers: Cut::of(may_callers_of(db, &all_areas, base, old.id)?, ROWS_MAX),
+            may_callers: Cut::of(may_callers_of(db, &all_areas, base, old.row.id)?, ROWS_MAX),
             test_callers: Cut::of(references.test_callers, ROWS_MAX),
             readers: Cut::of(references.readers, ROWS_MAX),
             writers: Cut::of(references.writers, ROWS_MAX),
-            tests: Cut::of(
-                tests_of(db, &[(base, old.id), (candidate, new.id)])?,
-                ROWS_MAX,
-            ),
+            unresolved: Cut::of(unresolved_references(db, base, &old.row)?, ROWS_MAX),
+            tests: Cut::of(united([old_tests, new_tests]), ROWS_MAX),
             gained: Cut::of(is.difference(&was).cloned().collect(), ROWS_MAX),
             lost: Cut::of(was.difference(&is).cloned().collect(), ROWS_MAX),
             base: old.symbol.clone(),
@@ -636,15 +656,17 @@ pub fn diff(
     }
     let removed = removed
         .into_iter()
-        .map(|row| {
-            let references = references_of(db, &all_areas, base, row.id)?;
+        .zip(removed_tests)
+        .map(|(row, tests)| {
+            let references = references_of(db, &all_areas, base, row.row.id)?;
             Ok(Removed {
                 callers: Cut::of(references.callers, ROWS_MAX),
-                may_callers: Cut::of(may_callers_of(db, &all_areas, base, row.id)?, ROWS_MAX),
+                may_callers: Cut::of(may_callers_of(db, &all_areas, base, row.row.id)?, ROWS_MAX),
                 test_callers: Cut::of(references.test_callers, ROWS_MAX),
                 readers: Cut::of(references.readers, ROWS_MAX),
                 writers: Cut::of(references.writers, ROWS_MAX),
-                tests: Cut::of(tests_of(db, &[(base, row.id)])?, ROWS_MAX),
+                unresolved: Cut::of(unresolved_references(db, base, &row.row)?, ROWS_MAX),
+                tests: Cut::of(united([tests]), ROWS_MAX),
                 symbol: row.symbol.clone(),
             })
         })
@@ -669,8 +691,8 @@ mod tests {
     const TABLES: &str = "
 CREATE TABLE files (layer TEXT, path TEXT, blob TEXT, lane TEXT, summary TEXT DEFAULT '');
 CREATE TABLE symbols (id INTEGER PRIMARY KEY, layer TEXT, path TEXT, kind TEXT, qualified_name TEXT, name TEXT,
-  signature TEXT DEFAULT '', start_line INTEGER, end_line INTEGER, parent_id INTEGER, unnamed INTEGER DEFAULT 0, named_id INTEGER);
-CREATE TABLE edges (layer TEXT, src_id INTEGER, dst_id INTEGER, dst_name TEXT, kind TEXT, line INTEGER);
+  signature TEXT DEFAULT '', doc TEXT DEFAULT '', exported INTEGER DEFAULT 0, start_line INTEGER, end_line INTEGER, parent_id INTEGER, unnamed INTEGER DEFAULT 0, named_id INTEGER);
+CREATE TABLE edges (layer TEXT, src_id INTEGER, dst_id INTEGER, dst_name TEXT, kind TEXT, line INTEGER, resolution TEXT DEFAULT 'exact', call_state TEXT);
 CREATE TABLE may_edges (layer TEXT, src_id INTEGER, dst_id INTEGER, kind TEXT, line INTEGER, candidates INTEGER, rule TEXT);
 CREATE TABLE areas (id TEXT, name TEXT, parent_id TEXT, include TEXT, exclude TEXT, builtin INTEGER);
 CREATE TABLE area_placements (area_id TEXT, path TEXT, qualified_name TEXT);
@@ -749,6 +771,16 @@ INSERT INTO layers (layer) VALUES ('old'), ('new');
                 .execute(
                     "INSERT INTO edges (layer, src_id, dst_id, dst_name, kind, line) VALUES (?1, ?2, ?3, '', ?4, ?5)",
                     params![layer, from, to, kind, line],
+                )
+                .unwrap();
+        }
+
+        /// A reference to `name` that no symbol is proven to be the target of.
+        fn unresolved(&self, layer: &str, from: i64, name: &str, kind: &str, line: i64) {
+            self.db
+                .execute(
+                    "INSERT INTO edges (layer, src_id, dst_id, dst_name, kind, line, resolution) VALUES (?1, ?2, NULL, ?3, ?4, ?5, 'unresolved')",
+                    params![layer, from, name, kind, line],
                 )
                 .unwrap();
         }
@@ -1291,6 +1323,116 @@ INSERT INTO layers (layer) VALUES ('old'), ('new');
         assert_eq!(rows(&removed.readers), ["app.py#serve:4 reads_config"]);
         assert_eq!(removed.writers.total, 0);
         assert_eq!(removed.test_callers.total, 0);
+    }
+
+    #[test]
+    fn a_changed_or_removed_symbol_counts_the_unresolved_references_to_its_name_on_the_base() {
+        let (mut f, _, edited) = four_cases();
+        f.file("old", "app.py", "", "product");
+        let main = f.symbol("old", "app.py", "function", "main", (1, 90), "");
+        for line in 1..=51 {
+            f.unresolved("old", main, "gone", "calls", line);
+        }
+        // An import of the name, a proven call and a reference on the candidate layer do not count.
+        f.unresolved("old", main, "gone", "imports", 60);
+        f.edge("old", main, edited, "calls", 61);
+        f.file("new", "app.py", "", "product");
+        let new_main = f.symbol("new", "app.py", "function", "main", (1, 90), "");
+        f.unresolved("new", new_main, "edited", "calls", 62);
+        let answer = f.diff();
+        let gone = &answer.removed.items[0];
+        assert_eq!(gone.symbol.qualified_name, "gone");
+        assert_eq!(gone.callers.total, 0);
+        assert_eq!(gone.unresolved.total, 51);
+        assert_eq!(gone.unresolved.items.len(), super::ROWS_MAX);
+        let first = &gone.unresolved.items[0];
+        assert_eq!(
+            (first.path.as_str(), first.qualified_name.as_str()),
+            ("app.py", "main")
+        );
+        assert_eq!(first.line, Some(1));
+        let changed = &answer.changed.items[0];
+        assert_eq!(changed.base.qualified_name, "edited");
+        assert_eq!(changed.unresolved.total, 0);
+    }
+
+    #[test]
+    fn a_call_whose_target_is_known_is_no_unresolved_reference() {
+        let (mut f, _, _) = four_cases();
+        f.file("old", "app.py", "", "product");
+        let main = f.symbol("old", "app.py", "function", "main", (1, 9), "");
+        // A reference that is no call has no state.
+        let states = [None, Some("unresolved"), Some("external"), Some("resolved")];
+        for (line, state) in (1..).zip(states) {
+            f.unresolved("old", main, "gone", "calls", line);
+            f.db.execute(
+                "UPDATE edges SET call_state = ?1 WHERE line = ?2",
+                params![state, line],
+            )
+            .unwrap();
+        }
+        let answer = f.diff();
+        let gone = answer
+            .removed
+            .items
+            .iter()
+            .find(|r| r.symbol.qualified_name == "gone")
+            .unwrap();
+        let lines: Vec<Option<i64>> = gone.unresolved.items.iter().map(|r| r.line).collect();
+        assert_eq!(lines, [Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn a_nested_method_counts_the_unresolved_references_to_its_short_name_and_a_setting_none() {
+        let mut f = Fixture::new();
+        f.file(
+            "old",
+            "shop.py",
+            "class Shop:\n    def buy(self): pass\n",
+            "product",
+        );
+        let shop = f.symbol("old", "shop.py", "class", "Shop", (1, 2), "");
+        let buy = f.nested("old", "shop.py", "Shop.buy", (2, 2), shop);
+        f.db.execute("UPDATE symbols SET name = 'buy' WHERE id = ?1", [buy])
+            .unwrap();
+        f.file("old", "conf.toml", "port = 1\n", "product");
+        f.symbol("old", "conf.toml", "setting", "port", (1, 1), "");
+        f.unresolved("old", shop, "buy", "calls", 1);
+        f.unresolved("old", shop, "port", "calls", 1);
+        let answer = f.diff();
+        let totals: Vec<(&str, usize)> = answer
+            .removed
+            .items
+            .iter()
+            .map(|r| (r.symbol.qualified_name.as_str(), r.unresolved.total))
+            .collect();
+        assert_eq!(totals, [("port", 0), ("Shop", 0), ("Shop.buy", 1)]);
+    }
+
+    #[test]
+    fn a_class_lists_the_tests_of_its_methods_on_each_layer() {
+        let mut f = Fixture::new();
+        for (layer, factor) in [("old", 1), ("new", 2)] {
+            let text = format!("class Shop:\n    def buy(self): return {factor}\n");
+            f.file(layer, "shop.py", &text, "product");
+            let shop = f.symbol(layer, "shop.py", "type", "Shop", (1, 2), "");
+            let buy = f.nested(layer, "shop.py", "Shop.buy", (2, 2), shop);
+            let path = format!("tests/test_{layer}.py");
+            f.file(layer, &path, "", "test");
+            let test = f.symbol(layer, &path, "function", "test_buy", (1, 2), "");
+            f.edge(layer, test, buy, "calls", 2);
+        }
+        let answer = f.diff();
+        let changed = answer
+            .changed
+            .items
+            .iter()
+            .find(|c| c.base.kind == "type")
+            .unwrap();
+        assert_eq!(
+            names(changed.tests.items.iter()),
+            ["tests/test_new.py", "tests/test_old.py"]
+        );
     }
 
     #[test]

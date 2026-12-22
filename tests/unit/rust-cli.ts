@@ -22,3 +22,9 @@ export async function runCli(args: readonly string[], io: Io): Promise<number> {
   if (stderr !== "") io.err(trimmed(stderr));
   return code;
 }
+
+/**
+ * What a run's `err` lines say, less the notice of an installed tool: the first type-based index in a
+ * fresh state folder installs the TypeScript compiler and says so on stderr, which is no error.
+ */
+export const errorsOf = (err: string[]): string => err.join("\n").split("\n").filter((line) => !/^Installed the .+ at /.test(line)).join("\n");

@@ -9,7 +9,6 @@
 //! A library is only ever code-graph's copy, at code-graph's pin. Finding runs only the copy's
 //! version command, and reads a library's package file: it downloads and installs nothing.
 use std::collections::HashMap;
-use std::process::Command;
 use std::sync::Mutex;
 
 use crate::contract::{
@@ -20,7 +19,7 @@ use crate::kit::{
     self, CopyPlaces, PATH_DELIMITER, PROGRAM_NAME, file_name, join, on_path, runnable,
     tools_folder,
 };
-use crate::spawn::spawn_failure;
+use crate::spawn::{command_in_own_folder, spawn_failure};
 
 /// The machine's tool settings, a file in the state folder the user edits.
 pub const TOOL_PATHS_FILE: &str = "tools.json";
@@ -192,7 +191,7 @@ fn find_library(tool: &LibraryCopy, whole: &ToolCopy, places: &CopyPlaces) -> Co
 
 /// A copy's version, as it reports it, or why it does not run.
 fn report_of(tool: &ProgramCopy, file: &str) -> Result<String, String> {
-    let output = Command::new(file)
+    let output = command_in_own_folder(file)
         .args(&tool.version_args)
         .envs(tool.env.iter().map(|(k, v)| (k, v)))
         .output()

@@ -138,6 +138,9 @@ enum NoteKind {
     Informational,
 }
 
+/// Whose copy an entry of the built-with record names when the find order found none.
+const MISSING: &str = "missing";
+
 /// One tool's entry of the built-with record: `BuiltWithRecord[string]`, its keys in the
 /// TypeScript's order.
 #[derive(serde::Serialize)]
@@ -149,6 +152,14 @@ struct BuiltWithEntry {
     places: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     helper: Option<HelperEntry>,
+    /// Whether the tool was opened, so its answers were asked for: false for a missing copy too.
+    opened: bool,
+    /// Why it was not opened.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    why: Option<String>,
+    /// What opening it rested on, for a tool a check does not open (`open_conditions`).
+    #[serde(rename = "openConditions", skip_serializing_if = "Option::is_none")]
+    open_conditions: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -171,13 +182,15 @@ fn js_sort(values: &mut [String]) {
     values.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
 }
 
-/// `builtWithEntry`: one tool's entry, made now, with the copy the find order found.
+/// `builtWithEntry`: one tool's entry, made now, with the copy the find order found, and why that
+/// copy could not be opened, None when it was.
 fn built_with_entry(
     tool: &dyn LanguageTool,
     repo_dir: &str,
     places: &[String],
     found: &CopySearch,
     copy_places: &CopyPlaces,
+    cannot_open: Option<&str>,
 ) -> BuiltWithEntry {
     let mut sorted: Vec<String> = Vec::new();
     for place in places {
@@ -188,12 +201,15 @@ fn built_with_entry(
     js_sort(&mut sorted);
     match found {
         CopySearch::Missing { missing } => BuiltWithEntry {
-            whose: "missing".to_string(),
+            whose: MISSING.to_string(),
             path: None,
             tool: format!("missing: {missing}"),
             packages: sha256_hex(""),
             places: sorted,
             helper: None,
+            opened: false,
+            why: Some(missing.clone()),
+            open_conditions: None,
         },
         CopySearch::Found(copy) => {
             let packages = tool
@@ -213,6 +229,9 @@ fn built_with_entry(
                 packages: sha256_hex(&packages),
                 places: sorted,
                 helper,
+                opened: cannot_open.is_none(),
+                why: cannot_open.map(str::to_string),
+                open_conditions: cannot_open.and_then(|_| tool.open_conditions(copy, copy_places)),
             }
         }
     }
@@ -236,11 +255,43 @@ fn record_text(record: Vec<(String, BuiltWithEntry)>) -> String {
     format!("{{{}}}", parts.join(","))
 }
 
+/// Whether a tool the build could not open can be opened now, with the copy found now. One whose
+/// `open` is slow is not opened: it can be when its helper is built by now, and is tried again when
+/// what opening it rests on is not what the build recorded.
+fn opens_now(
+    tool: &dyn LanguageTool,
+    repo_dir: &str,
+    copy: &FoundCopy,
+    places: &CopyPlaces,
+    recorded_conditions: Option<&str>,
+) -> bool {
+    match tool.open_conditions(copy, places) {
+        None => matches!(
+            tool.open(Path::new(repo_dir), copy, places),
+            Opened::Tool(_)
+        ),
+        Some(now) => {
+            recorded_conditions != Some(now.as_str())
+                || tool
+                    .helper(copy, &places.state_dir)
+                    .is_some_and(|helper| helper.built)
+        }
+    }
+}
+
 /// `stillBuiltWith`: whether a type-based layer whose built-with record is `recorded` would be built
 /// with the same tools now: every tool it names is one the build has, and each finds the same copy,
-/// at the same version, with the same packages and helper, as the record holds. False with no
-/// record, and with one that is not JSON.
-pub fn still_built_with(repo_dir: &str, recorded: Option<&str>, places: &CopyPlaces) -> bool {
+/// at the same version, with the same packages and helper, as the record holds. A tool whose copy was
+/// found and could not be opened is compared by that alone: true while it still cannot be, false once
+/// it can, with `typescript_script` as the build is given it. A tool that opened and then failed is
+/// compared as one that answered, so no check asks for the same failure again. False with no record,
+/// with one that is not JSON, and with an earlier build's, which does not say whether a tool opened.
+pub fn still_built_with(
+    repo_dir: &str,
+    recorded: Option<&str>,
+    places: &CopyPlaces,
+    typescript_script: Option<&str>,
+) -> bool {
     let Some(recorded) = recorded else {
         return false;
     };
@@ -249,26 +300,29 @@ pub fn still_built_with(repo_dir: &str, recorded: Option<&str>, places: &CopyPla
         return false;
     };
     let python = python_tool_in(places, Some(Path::new(repo_dir))).tool;
-    let mut tools: Vec<&'static dyn LanguageTool> = Vec::new();
-    for module in &LANGUAGES {
-        let tool = if module.name == "python" {
-            Some(python)
-        } else {
-            tool_of(module.name)
-        };
-        if let Some(tool) = tool
-            && !tools.iter().any(|t| t.name() == tool.name())
-        {
-            tools.push(tool);
-        }
-    }
+    let with_script = typescript_script.map(TypeScriptCompiler::with_script);
+    let typescript = with_script.as_ref().unwrap_or(&*TYPESCRIPT_COMPILER);
+    let tools = language_tools(typescript, python);
     let text = |value: Option<&serde_json::Value>| -> Option<String> {
         value.and_then(|v| v.as_str()).map(str::to_string)
     };
     for (name, entry) in &record {
-        let Some(tool) = tools.iter().find(|tool| tool.name() == name) else {
+        let Some((tool, _)) = tools.iter().find(|(tool, _)| tool.name() == name) else {
             return false;
         };
+        let Some(opened) = entry.get("opened").and_then(|v| v.as_bool()) else {
+            return false;
+        };
+        let found = find_copy(tool.copy(), places);
+        if !opened && text(entry.get("whose")).as_deref() != Some(MISSING) {
+            let conditions = text(entry.get("openConditions"));
+            if let CopySearch::Found(copy) = &found
+                && opens_now(*tool, repo_dir, copy, places, conditions.as_deref())
+            {
+                return false;
+            }
+            continue;
+        }
         let read_places: Vec<String> = entry
             .get("places")
             .and_then(|v| v.as_array())
@@ -279,13 +333,7 @@ pub fn still_built_with(repo_dir: &str, recorded: Option<&str>, places: &CopyPla
                     .collect()
             })
             .unwrap_or_default();
-        let now = built_with_entry(
-            *tool,
-            repo_dir,
-            &read_places,
-            &find_copy(tool.copy(), places),
-            places,
-        );
+        let now = built_with_entry(*tool, repo_dir, &read_places, &found, places, None);
         if Some(now.whose) != text(entry.get("whose"))
             || now.path != text(entry.get("path"))
             || Some(now.tool) != text(entry.get("tool"))
@@ -495,7 +543,7 @@ pub(crate) fn tool_edges(
                 // A tool that is missing is recorded too: once a copy is found, the layer is stale.
                 built_with.push((
                     name.clone(),
-                    built_with_entry(tool, repo_dir, &[], &found, places),
+                    built_with_entry(tool, repo_dir, &[], &found, places, None),
                 ));
                 continue;
             }
@@ -511,9 +559,10 @@ pub(crate) fn tool_edges(
                     NoteKind::Actionable,
                     format!("{who}: {chosen} cannot run ({why}){NAME_BASED_FALLBACK}"),
                 ));
+                // Recorded with why: once it can be opened, the layer is stale.
                 built_with.push((
                     name.clone(),
-                    built_with_entry(tool, repo_dir, &[], &found, places),
+                    built_with_entry(tool, repo_dir, &[], &found, places, Some(&why)),
                 ));
                 continue;
             }
@@ -684,7 +733,7 @@ pub(crate) fn tool_edges(
         } = heard;
         built_with.push((
             name.clone(),
-            built_with_entry(tool, repo_dir, &read_places, &found, places),
+            built_with_entry(tool, repo_dir, &read_places, &found, places, None),
         ));
         // The nodes a tool made are kept even when its answer then fails, as the build's callback keeps them.
         for node in made {
@@ -871,7 +920,7 @@ mod tests {
         };
         let places = CopyPlaces::default();
         let entry = |places_read: &[String]| {
-            built_with_entry(&*GO_TYPE_CHECKER, ".", places_read, &missing, &places)
+            built_with_entry(&*GO_TYPE_CHECKER, ".", places_read, &missing, &places, None)
         };
         let text = record_text(vec![
             ("javac".to_string(), entry(&[])),
@@ -884,7 +933,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                r#"{{"clangd":{{"whose":"missing","path":null,"tool":"missing: no `go`","packages":"{empty}","places":["a","b"]}},"javac":{{"whose":"missing","path":null,"tool":"missing: no `go`","packages":"{empty}","places":[]}}}}"#
+                r#"{{"clangd":{{"whose":"missing","path":null,"tool":"missing: no `go`","packages":"{empty}","places":["a","b"],"opened":false,"why":"no `go`"}},"javac":{{"whose":"missing","path":null,"tool":"missing: no `go`","packages":"{empty}","places":[],"opened":false,"why":"no `go`"}}}}"#
             )
         );
         assert_eq!(record_text(Vec::new()), "{}");
@@ -893,23 +942,195 @@ mod tests {
     #[test]
     fn a_layer_is_still_built_with_its_tools_only_when_each_finds_the_same_copy() {
         let places = CopyPlaces::default();
-        assert!(!still_built_with(".", None, &places));
-        assert!(!still_built_with(".", Some("not json"), &places));
-        assert!(still_built_with(".", Some("{}"), &places));
-        let unknown = r#"{"a tool no language has":{"whose":"missing","path":null,"tool":"x","packages":"","places":[]}}"#;
-        assert!(!still_built_with(".", Some(unknown), &places));
+        assert!(!still_built_with(".", None, &places, None));
+        assert!(!still_built_with(".", Some("not json"), &places, None));
+        assert!(still_built_with(".", Some("{}"), &places, None));
+        let unknown = r#"{"a tool no language has":{"whose":"missing","path":null,"tool":"x","packages":"","places":[],"opened":true}}"#;
+        assert!(!still_built_with(".", Some(unknown), &places, None));
         let missing = CopySearch::Missing {
             missing: "no `go`".to_string(),
         };
         let then = record_text(vec![(
             GO_TYPE_CHECKER.name().to_string(),
-            built_with_entry(&*GO_TYPE_CHECKER, ".", &[], &missing, &places),
+            built_with_entry(&*GO_TYPE_CHECKER, ".", &[], &missing, &places, None),
         )]);
         let now = find_copy(GO_TYPE_CHECKER.copy(), &places);
         assert_eq!(
-            still_built_with(".", Some(&then), &places),
+            still_built_with(".", Some(&then), &places, None),
             matches!(now, CopySearch::Missing { missing: ref m } if m == "no `go`")
         );
+    }
+
+    /// A TypeScript repo with one commit, and places whose tools folder holds a compiler and
+    /// whose search path is an empty folder, in a new folder of `name`.
+    struct Shop {
+        top: std::path::PathBuf,
+        repo_dir: String,
+        places: CopyPlaces,
+        commit: String,
+    }
+
+    impl Shop {
+        fn new(name: &str) -> Shop {
+            let top = std::env::temp_dir().join(format!(
+                "code-graph-cannot-open-{name}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&top);
+            let repo = top.join("repo");
+            let bin = top.join("bin");
+            let state_dir = top.join("state").to_string_lossy().into_owned();
+            for dir in [&repo, &bin] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            let git = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                    .args(args)
+                    .current_dir(&repo)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "git {args:?}: {output:?}");
+                String::from_utf8_lossy(&output.stdout).trim().to_string()
+            };
+            std::fs::write(repo.join("a.ts"), "export function f() {\n  return 1;\n}\n").unwrap();
+            git(&["init", "-q", "-b", "main"]);
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "--no-gpg-sign", "-m", "first"]);
+            let copy =
+                Path::new(&code_graph_tools::tool_folder(&state_dir, "typescript")).to_path_buf();
+            for file in code_graph_tools::typescript::COMPILER_HOLDS {
+                std::fs::create_dir_all(copy.join(file).parent().unwrap()).unwrap();
+                std::fs::write(copy.join(file), "").unwrap();
+            }
+            let version = code_graph_tools::typescript::TYPESCRIPT_VERSION;
+            std::fs::write(
+                copy.join("package.json"),
+                format!(r#"{{"version":"{version}"}}"#),
+            )
+            .unwrap();
+            Shop {
+                commit: git(&["rev-parse", "HEAD"]),
+                repo_dir: repo.to_string_lossy().into_owned(),
+                places: CopyPlaces {
+                    search_path: bin.to_string_lossy().into_owned(),
+                    state_dir,
+                    ..CopyPlaces::default()
+                },
+                top,
+            }
+        }
+
+        /// The built-with record of a build given this process script.
+        fn built_with(&self, script: Option<&str>) -> String {
+            let mut db = crate::database::open_graph(&self.top.join("graph.db")).unwrap();
+            let options = crate::layer::BuildOptions {
+                force: true,
+                strategy: Some("type-based".to_string()),
+                places: Some(self.places.clone()),
+                typescript_script: script.map(str::to_string),
+                ..Default::default()
+            };
+            crate::layer::build_layer(&mut db, &self.repo_dir, &self.commit, "base", &options)
+                .unwrap()
+                .built_with
+                .unwrap()
+        }
+
+        fn still(&self, record: &str, script: Option<&str>) -> bool {
+            still_built_with(&self.repo_dir, Some(record), &self.places, script)
+        }
+
+        /// Where the process script goes; no file is there until `add_script`.
+        fn script_path(&self) -> String {
+            self.top.join("process.js").to_string_lossy().into_owned()
+        }
+
+        /// Writes the process script and answers its path.
+        fn add_script(&self) -> String {
+            let script = self.script_path();
+            std::fs::write(&script, "").unwrap();
+            script
+        }
+
+        /// Puts a JS runtime on the search path that fails whatever it is asked to run.
+        #[cfg(unix)]
+        fn add_failing_runtime(&self) {
+            use std::os::unix::fs::PermissionsExt;
+            let node = self.top.join("bin").join("node");
+            std::fs::write(&node, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    impl Drop for Shop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.top);
+        }
+    }
+
+    fn entry_of(record: &str) -> serde_json::Value {
+        let record: serde_json::Value = serde_json::from_str(record).unwrap();
+        record[TYPESCRIPT_COMPILER.name()].clone()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_layer_built_with_no_process_script_is_stale_once_the_compiler_opens_with_one() {
+        let shop = Shop::new("script");
+        let script = shop.add_script();
+        shop.add_failing_runtime();
+        let record = shop.built_with(None);
+        assert_eq!(entry_of(&record)["opened"], false);
+        assert_eq!(
+            entry_of(&record)["why"],
+            "the TypeScript compiler's process script is not set"
+        );
+        assert!(shop.still(&record, None));
+        assert!(shop.still(&record, None));
+        assert!(!shop.still(&record, Some(&script)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_that_cannot_open_for_another_reason_now_is_still_what_the_layer_was_built_with() {
+        let shop = Shop::new("reason");
+        let script = shop.add_script();
+        let record = shop.built_with(None);
+        // With the script there, what lacks is the runtime.
+        assert!(shop.still(&record, Some(&script)));
+        shop.add_failing_runtime();
+        assert!(!shop.still(&record, Some(&script)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_that_opened_and_failed_while_answering_is_not_tried_again() {
+        let shop = Shop::new("failed");
+        let script = shop.add_script();
+        shop.add_failing_runtime();
+        let record = shop.built_with(Some(&script));
+        assert_eq!(entry_of(&record)["opened"], true);
+        assert!(shop.still(&record, Some(&script)));
+        assert!(shop.still(&record, Some(&script)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_layer_built_with_a_script_path_that_holds_no_file_is_stale_once_the_file_is_there() {
+        let shop = Shop::new("no-file");
+        shop.add_failing_runtime();
+        let script = shop.script_path();
+        let record = shop.built_with(Some(&script));
+        assert_eq!(entry_of(&record)["opened"], false);
+        assert_eq!(
+            entry_of(&record)["why"],
+            format!("the TypeScript compiler's process script is not a file: {script}")
+        );
+        assert!(shop.still(&record, Some(&script)));
+        assert!(shop.still(&record, Some(&script)));
+        shop.add_script();
+        assert!(!shop.still(&record, Some(&script)));
     }
 
     #[test]

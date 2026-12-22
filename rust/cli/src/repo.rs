@@ -179,17 +179,18 @@ fn first_choice(held: Vec<LayerRow>, target: Option<&str>) -> Option<String> {
 }
 
 /// The checkout's own layer or `base`, as `read_layer` chooses, of those that hold `commit` as a
-/// build would write it now with `strategy` and the tools found through `places`; `None` when one
-/// has to be built.
+/// build would write it now with `strategy`, the tools found through `places` and the TypeScript
+/// compiler's process script; `None` when one has to be built.
 pub fn current_layer(
     db: &Connection,
     repo: &str,
     commit: &str,
     strategy: &str,
     places: &CopyPlaces,
+    typescript_script: Option<&str>,
 ) -> rusqlite::Result<Option<String>> {
     let mut held = own_or_base(db, repo)?;
-    held.retain(|row| layer_is_current(row, commit, strategy, repo, places));
+    held.retain(|row| layer_is_current(row, commit, strategy, repo, places, typescript_script));
     Ok(first_choice(held, Some(commit)))
 }
 

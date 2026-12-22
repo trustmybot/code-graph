@@ -328,8 +328,10 @@ impl Reader<'_> {
         for class in self.report.library_classes() {
             if class.0 == "enum" {
                 self.out.own_call.insert(class.clone());
-            } else if let Some(source) = self.report.library_source(&class.0) {
-                by_source.entry(source).or_default().push(class);
+            } else {
+                for source in self.report.library_sources(&class.0) {
+                    by_source.entry(source).or_default().push(class);
+                }
             }
         }
         for (source, classes) in by_source {

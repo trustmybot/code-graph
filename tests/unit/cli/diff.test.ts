@@ -4,12 +4,14 @@
 // graph.db; and git diff's forms, each comparing the sides `git diff` compares with the same
 // arguments, the index and the working folder included. Each runs the Rust binary (tests/unit/rust-cli.ts).
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { runCli } from "../rust-cli.ts";
 import { openSqlite } from "../../lib/graph-file.ts";
+import { lookupSymbol, openGraphDb, testsFor } from "../../../src/index.ts";
 import { git } from "../../lib/git.ts";
+import { dependencyFolder } from "../../lib/pinned-tools.ts";
 import { commitFiles, gitRepo } from "../../lib/project.ts";
 import { MAIN_LAYER } from "../../lib/values.ts";
 
@@ -90,19 +92,20 @@ afterEach(() => {
 
 type Run = { code: number; out: string; err: string };
 
-async function cg(args: string[], cwd = repo): Promise<Run> {
+async function cg(args: string[], cwd = repo, env: Record<string, string> = {}): Promise<Run> {
   const out: string[] = [];
   const err: string[] = [];
-  const code = await runCli(args, { out: (t) => out.push(t), err: (t) => err.push(t), cwd });
+  const code = await runCli(args, { out: (t) => out.push(t), err: (t) => err.push(t), cwd, env });
   return { code, out: out.join("\n"), err: err.join("\n") };
 }
 
 type Symbol = { qualifiedName: string; kind: string; path: string; startLine: number | null; endLine: number | null; signature: string };
 type Caller = { qualifiedName: string; kind: string; path: string; line: number | null; edge: string };
 type MayCaller = Caller & { rule: string; label: string };
+type Reference = { qualifiedName: string; kind: string; path: string; line: number | null };
 type Edge = { edge: string; path: string; kind: string; qualifiedName: string };
 type Cut<T> = { total: number; items: T[] };
-type References = { callers: Cut<Caller>; mayCallers: Cut<MayCaller>; testCallers: Cut<Caller>; readers: Cut<Caller>; writers: Cut<Caller>; tests: Cut<string> };
+type References = { callers: Cut<Caller>; mayCallers: Cut<MayCaller>; testCallers: Cut<Caller>; readers: Cut<Caller>; writers: Cut<Caller>; unresolved: Cut<Reference>; tests: Cut<string> };
 type Removed = References & { symbol: Symbol };
 type Changed = References & { base: Symbol; candidate: Symbol; why: string[]; gained: Cut<Edge>; lost: Cut<Edge> };
 type Side = { ref: string; source: "commit" | "index" | "working-folder"; commit: string; layer: string };
@@ -242,6 +245,125 @@ describe("code-graph diff", () => {
         "      function conf.py#setup:6 (writes_field)",
       ].join("\n"),
     );
+  });
+
+  test("a changed or removed symbol counts the unresolved references to its name on the base, as its card does, in a row of their own", async () => {
+    const mirror = (...load: string[]) => lines("class Mirror:", ...load, "", "    def quiet(self):", `        return ${load.length}`);
+    const before = commitFiles(
+      repo,
+      {
+        "mirror.py": mirror("    def release(self):", "        return 1", "", "    def load(self):", "        return 2"),
+        "sync.py": lines("def push(mirror):", "    mirror.release()", "    return mirror.load()", "", "", "def pull(mirror):", "    mirror.release()"),
+      },
+      "mirror",
+    );
+    const after = commitFiles(repo, { "mirror.py": mirror("    def load(self):", "        return 3"), "sync.py": lines("def push(mirror):", "    return mirror.load()") }, "no release");
+    const answer = await diffJson(before, after);
+    const release = answer.removed.items.find((r) => r.symbol.qualifiedName === "Mirror.release")!;
+    const changed = (name: string) => answer.changed.items.find((c) => c.base.qualifiedName === name)!;
+    expect(release.callers.total).toBe(0);
+    expect(release.unresolved).toEqual({
+      total: 2,
+      items: [
+        { qualifiedName: "push", kind: "function", path: "sync.py", line: 2 },
+        { qualifiedName: "pull", kind: "function", path: "sync.py", line: 7 },
+      ],
+    });
+    expect(changed("Mirror.load").unresolved).toEqual({ total: 1, items: [{ qualifiedName: "push", kind: "function", path: "sync.py", line: 3 }] });
+    expect(changed("Mirror.quiet").unresolved).toEqual({ total: 0, items: [] });
+    const db = openGraphDb(repo);
+    try {
+      for (const [name, unresolved] of [
+        ["Mirror.release", release.unresolved],
+        ["Mirror.load", changed("Mirror.load").unresolved],
+        ["Mirror.quiet", changed("Mirror.quiet").unresolved],
+      ] as const) {
+        const card = lookupSymbol(db, answer.base.layer, name).cards[0]!;
+        expect({ total: card.unresolved.count, items: card.unresolved.sample }).toEqual(unresolved);
+      }
+    } finally {
+      db.close();
+    }
+    const text = await cg(["diff", before, after, "--strategy", "name-based"]);
+    expect(text.code).toBe(0);
+    const blockOf = (name: string) => text.out.split(/\n(?=  \S)/).find((block) => block.includes(`#${name} (`))!;
+    expect(blockOf("Mirror.release")).toContain(
+      ["", "    unresolved references to its name, which may or may not mean it (2):", "      function sync.py#push:2", "      function sync.py#pull:7"].join("\n"),
+    );
+    expect(blockOf("Mirror.release")).not.toContain("callers");
+    expect(blockOf("Mirror.load")).toContain("unresolved references to its name, which may or may not mean it (1):");
+    expect(blockOf("Mirror.quiet")).not.toContain("unresolved");
+  });
+
+  test.each(["name-based", "type-based"])("a call proven to reach a library is no unresolved reference to a symbol of its name, in the diff as on the card (%s)", async (strategy) => {
+    const registry = (value: number) => lines("export class Registry {", `  get(key: string): number { return key.length + ${value}; }`, "}");
+    const use = lines(
+      "const seen = new Map<string, number>();",
+      'export function library() { return seen.get("a"); }',
+      "",
+      'export function unknown(registry: any) { return registry.get("b"); }',
+    );
+    // The compiler's default library has no Map, so the project names one that does.
+    const tsconfig = JSON.stringify({ compilerOptions: { target: "ES2022" } });
+    const before = commitFiles(repo, { "registry.ts": registry(1), "tsconfig.json": tsconfig, "use.ts": use }, "registry");
+    const after = commitFiles(repo, { "registry.ts": registry(2) }, "another value");
+    // A state folder of its own, with the TypeScript compiler and with installs off: a type-based
+    // build would install the tools it misses.
+    const stateDir = path.join(scratch, "state");
+    mkdirSync(path.join(stateDir, "tools"), { recursive: true });
+    symlinkSync(dependencyFolder("typescript5"), path.join(stateDir, "tools", "typescript"), "dir");
+    writeFileSync(path.join(stateDir, "tools.json"), JSON.stringify({ install: false }));
+    const run = await cg(["diff", before, after, "--json", "--strategy", strategy], repo, { CODE_GRAPH_STATE_DIR: stateDir });
+    expect(run.code).toBe(0);
+    const answer = JSON.parse(run.out) as Answer;
+    const get = answer.changed.items.find((c) => c.base.qualifiedName === "Registry.get")!;
+    expect(get.unresolved).toEqual({ total: 1, items: [{ qualifiedName: "unknown", kind: "function", path: "use.ts", line: 4 }] });
+    const db = openGraphDb(repo);
+    try {
+      const states = db.query("SELECT line, call_state, strategy FROM edges WHERE layer = ? AND dst_name = 'get' ORDER BY line").all(answer.base.layer);
+      expect(states).toEqual([
+        { line: 2, call_state: "external", strategy },
+        { line: 4, call_state: "unresolved", strategy },
+      ]);
+      const card = lookupSymbol(db, answer.base.layer, "Registry.get").cards[0]!;
+      expect({ total: card.unresolved.count, items: card.unresolved.sample }).toEqual(get.unresolved);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("a changed or removed class lists the tests tests-for gives for it on each layer, those of its methods included", async () => {
+    const shape = (name: string, factor: number) => lines(`class ${name}:`, "    @staticmethod", "    def scale(x):", `        return x * ${factor}`);
+    // Each test reaches the class only through a function that calls its method.
+    const area = (module: string, name: string) => lines(`from ${module} import ${name}`, "", "", `def ${module}_area():`, `    return ${name}.scale(1)`);
+    const testOf = (module: string, test: string) => lines(`from ${module}_area import ${module}_area`, "", "", `def ${test}():`, `    assert ${module}_area()`);
+    const before = commitFiles(
+      repo,
+      {
+        "box.py": shape("Box", 2),
+        "box_area.py": area("box", "Box"),
+        "jar.py": shape("Jar", 2),
+        "jar_area.py": area("jar", "Jar"),
+        "tests/test_box.py": testOf("box", "test_box"),
+        "tests/test_jar.py": testOf("jar", "test_jar"),
+      },
+      "shapes",
+    );
+    for (const file of ["jar.py", "jar_area.py", "tests/test_box.py", "tests/test_jar.py"]) rmSync(path.join(repo, file));
+    const after = commitFiles(repo, { "box.py": shape("Box", 3), "tests/test_box_again.py": testOf("box", "test_box_again") }, "one shape");
+    const answer = await diffJson(before, after);
+    const box = answer.changed.items.find((c) => c.base.qualifiedName === "Box")!;
+    const jar = answer.removed.items.find((r) => r.symbol.qualifiedName === "Jar")!;
+    expect(box.tests.items).toEqual(["tests/test_box.py", "tests/test_box_again.py"]);
+    expect(jar.tests.items).toEqual(["tests/test_jar.py"]);
+    const db = openGraphDb(repo);
+    try {
+      const tests = (layer: string, name: string) => testsFor(db, layer, [name]).tests.map((t) => t.test);
+      expect([...tests(answer.base.layer, "Box"), ...tests(answer.candidate.layer, "Box")].sort()).toEqual(box.tests.items);
+      expect(tests(answer.base.layer, "Jar")).toEqual(jar.tests.items);
+    } finally {
+      db.close();
+    }
   });
 
   test("a changed symbol lists the call it gained and the one it lost", async () => {
@@ -408,6 +530,23 @@ describe("code-graph diff takes git diff's forms", () => {
     expect(git(repo, "rev-parse", `${answer.base.commit}^`)).toBe(candidate);
     const text = await cg(["diff", "--strategy", "name-based"]);
     expect(text.out).toStartWith(`index (${answer.base.commit.slice(0, 12)}) -> working folder (${answer.candidate.commit.slice(0, 12)}): 1 added, 0 removed, 0 changed`);
+  });
+
+  test("diff with no commit lists a same-size edit made in the second its file was staged", async () => {
+    // A file's change time cannot be set, so git must not compare it: only the times set here decide.
+    git(repo, "config", "core.trustctime", "false");
+    const shop = path.join(repo, "shop.py");
+    const stagedAt = 1_600_000_000;
+    writeFileSync(shop, CANDIDATE_SHOP.replace("return 4", "return 5"));
+    utimesSync(shop, stagedAt, stagedAt);
+    git(repo, "add", "shop.py");
+    utimesSync(path.join(repo, ".git", "index"), stagedAt, stagedAt);
+    writeFileSync(shop, CANDIDATE_SHOP.replace("return 4", "return 6"));
+    utimesSync(shop, stagedAt, stagedAt);
+
+    const answer = await diffJson();
+    expect(answer.changed.items.map((c) => c.candidate.qualifiedName)).toEqual(["fresh"]);
+    expect(listedFiles(answer)).toEqual(["shop.py"]);
   });
 
   test("diff --cached [A] and --staged compare commit A, default HEAD, against the index", async () => {

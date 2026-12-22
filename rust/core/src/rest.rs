@@ -283,7 +283,8 @@ fn env_of(env: Option<String>) -> Result<HashMap<String, String>> {
 
 /// `stillBuiltWith(repoDir, recorded, places)`, `places` as JSON text of `CopyPlaces`; when absent,
 /// the machine's places of code-graph in `env` (JSON text of a string record, this process's when
-/// absent), as `machinePlaces()` reads them. Python's tool is Pyrefly here, where the TypeScript
+/// absent), as `machinePlaces()` reads them. `typescript_script` is the TypeScript compiler's process
+/// script, as `buildLayer` is given it. Python's tool is Pyrefly here, where the TypeScript
 /// build's is pyright (docs/RUST_MIGRATION.md, "Step 3: the build, by type").
 #[napi(js_name = "stillBuiltWith")]
 pub fn still_built_with_export(
@@ -291,12 +292,18 @@ pub fn still_built_with_export(
     recorded: Option<String>,
     places: Option<String>,
     env: Option<String>,
+    typescript_script: Option<String>,
 ) -> Result<bool> {
     let places: CopyPlaces = match places {
         Some(text) => serde_json::from_str(&text).map_err(|error| invalid("places", error))?,
         None => kit::machine_places(&env_of(env)?, PROGRAM_NAME),
     };
-    Ok(still_built_with(&repo_dir, recorded.as_deref(), &places))
+    Ok(still_built_with(
+        &repo_dir,
+        recorded.as_deref(),
+        &places,
+        typescript_script.as_deref(),
+    ))
 }
 
 /// `installsOff(stateDir)`: whether the machine's tool settings turn installs off.

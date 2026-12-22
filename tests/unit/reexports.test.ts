@@ -1,6 +1,7 @@
 // A name that reaches a file through a re-export is resolved where it is declared, in
-// TypeScript and Python (trustmybot/tmb#233). The import's resolve to the re-exporting file stays.
-import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
+// TypeScript and Python (trustmybot/tmb#233). The import's resolve to the re-exporting file stays,
+// and in TypeScript the import has a second edge, to the definition (trustmybot/code-graph#76).
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,6 +9,8 @@ import { indexProject, openView } from "../lib/workspace.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
 import { git } from "../lib/git.ts";
+import { installPinnedTools } from "../lib/pinned-tools.ts";
+import { type AreaEdges, areaEdges, BASE_LAYER, buildLayer, deadCode, lookupSymbol, openGraphDb, testsFor, upsertArea } from "../../src/index.ts";
 
 const HUMAN: Actor = { kind: "human" };
 
@@ -110,17 +113,20 @@ afterAll(() => {
   rmSync(project, { recursive: true, force: true });
 });
 
-/** Each name a file's edges of `kinds` name, to `path:qualified_name` of what it resolves to, or null. */
-async function linksFrom(file: string, kinds: string[]): Promise<Links> {
+/**
+ * Each name a file's edges of `kinds` name, to `path:qualified_name` of what it resolves to, or null.
+ * An import's edge to the definition behind a re-export is left out, or is read alone with `reExported`.
+ */
+async function linksFrom(file: string, kinds: string[], reExported = false): Promise<Links> {
   const view = await openView(project, store);
   try {
     const rows = view.db
       .query(
         `SELECT e.dst_name AS name, d.path AS path, d.qualified_name AS qualified FROM edges e
          JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id
-         WHERE e.layer = ? AND s.path = ? AND e.kind IN (${kinds.map(() => "?").join(", ")})`,
+         WHERE e.layer = ? AND s.path = ? AND (e.kind = 'imports' AND e.hint IS '<re-exported>') = ? AND e.kind IN (${kinds.map(() => "?").join(", ")})`,
       )
-      .all(view.layer, file, ...kinds) as { name: string; path: string | null; qualified: string | null }[];
+      .all(view.layer, file, reExported ? 1 : 0, ...kinds) as { name: string; path: string | null; qualified: string | null }[];
     const out: Links = {};
     for (const r of rows) out[r.name] = r.path === null ? null : r.path === r.qualified ? r.path : `${r.path}:${r.qualified}`;
     return out;
@@ -149,6 +155,20 @@ test("TypeScript: the import's resolve to the re-exporting file stays", async ()
   const imports = await linksFrom("ts/use.ts", ["imports"]);
   expect(imports.plain).toBe("ts/index.ts");
   expect(imports.deep).toBe("ts/chain/a.ts");
+});
+
+test("TypeScript: the import has a second edge, to the definition; Python's has none", async () => {
+  const { plain, renamed, deep, starred, picked, ...rest } = await linksFrom("ts/use.ts", ["imports"], true);
+  expect({ plain, renamed, deep, starred, picked }).toEqual({
+    plain: "ts/a.ts:plain",
+    renamed: "ts/a.ts:original",
+    deep: "ts/chain/c.ts:deep",
+    starred: "ts/a.ts:starred",
+    picked: "ts/other.ts:picked",
+  });
+  // A name the file declares, a module under a name, a cycle and two stars add no edge.
+  expect(Object.keys(rest).sort()).toEqual(["imported", "onlyOne", "reAliased"]);
+  expect(await linksFrom("use.py", ["imports"], true)).toEqual({});
 });
 
 test("a chain of three files is followed step by step", async () => {
@@ -184,4 +204,148 @@ test("Python: `import *` follows a plain `__all__` list or tuple, else the publi
 
 test("Python: an `__all__` built by code is not followed", async () => {
   expect((await linksFrom("use.py", ["calls"])).built).toBeNull();
+});
+
+// A name imported through re-exporting files reaches its definition, under both strategies, and the
+// file the import names keeps its edge (trustmybot/code-graph#76).
+const THROUGH: Record<string, string> = {
+  ".gitignore": ".code-graph/\n",
+  "tsconfig.json": JSON.stringify({ compilerOptions: { target: "ESNext", module: "ESNext", moduleResolution: "bundler", allowImportingTsExtensions: true, noEmit: true, strict: true, jsx: "preserve" }, include: ["**/*.ts", "**/*.tsx"] }),
+  "src/ui/columns.ts": [
+    'export const COLUMNS = ["a", "b"];',
+    "export function format(s: string): string { return s; }",
+    "export class Grid { rows = 1; }",
+    "export interface Shape { ok: boolean }",
+    "export type Alias = Shape | null;",
+    "export enum Side { Left, Right }",
+    "export const STARRED = 3;",
+    "export function twice() { return 1; }",
+    "export function renamedHere() { return 1; }",
+    "export function nobody() { return 1; }",
+    "",
+  ].join("\n"),
+  "src/ui/other.ts": "export function twice() { return 2; }\n",
+  "src/ui/index.ts": [
+    'export { COLUMNS, format, Grid, Side, renamedHere as renamed, nobody } from "./columns.ts";',
+    'export type { Shape, Alias } from "./columns.ts";',
+    "",
+  ].join("\n"),
+  "src/star.ts": 'export * from "./ui/columns.ts";\n',
+  "src/stars.ts": 'export * from "./ui/columns.ts";\nexport * from "./ui/other.ts";\n',
+  "src/chain.ts": 'export { COLUMNS } from "./ui/index.ts";\n',
+  "src/direct.ts": 'import { COLUMNS } from "./ui/columns.ts";\nexport const direct = 1;\n',
+  "src/a.ts": 'import { COLUMNS, format, Grid, Side, renamed } from "./ui/index.ts";\nexport const a = 1;\n',
+  "src/types.ts": 'import type { Shape, Alias } from "./ui/index.ts";\nexport const t = 1;\n',
+  "src/by-star.ts": 'import { STARRED } from "./star.ts";\nexport const s = 1;\n',
+  "src/by-chain.ts": 'import { COLUMNS } from "./chain.ts";\nexport const c = 1;\n',
+  "src/by-stars.ts": 'import { twice } from "./stars.ts";\nexport const w = 1;\n',
+  "tests/columns.test.ts": 'import { COLUMNS } from "../src/ui/index.ts";\nexport const n = 1;\n',
+  "src/Card.tsx": [
+    "declare function memo<T>(f: T): T;",
+    "export const Card = memo((p: { n: number }) => <i>{p.n}</i>);",
+    "export function Own() { return <Card n={1} />; }",
+    "",
+  ].join("\n"),
+  "src/cards.ts": 'export { Card } from "./Card.tsx";\n',
+  "src/Page.tsx": 'import { Card } from "./Card.tsx";\nexport function Page() { return <Card n={2}></Card>; }\n',
+  "src/Barrel.tsx": 'import { Card } from "./cards.ts";\nexport function Barrel() { return <Card n={3} />; }\n',
+  "src/mixin.ts": [
+    "export class Root { id = 1; }",
+    "function mixin<T extends new (...args: any[]) => object>(base: T) { return class extends base { extra = 1; }; }",
+    "export const Base = mixin(Root);",
+    "export class Same extends Base {}",
+    "",
+  ].join("\n"),
+  "src/mixins.ts": 'export { Base } from "./mixin.ts";\n',
+  "src/Child.ts": 'import { Base } from "./mixin.ts";\nexport class Child extends Base {}\n',
+  "src/Far.ts": 'import { Base } from "./mixins.ts";\nexport class Far extends Base {}\n',
+};
+
+describe.each(["name-based", "type-based"] as const)("an import through a re-exporting file, %s", (strategy) => {
+  const LAYER = BASE_LAYER;
+  let dir: string;
+  let db: ReturnType<typeof openGraphDb>;
+
+  beforeAll(async () => {
+    await installPinnedTools();
+    dir = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-through-reexports-")));
+    git(dir, "init", "-q", "-b", "main");
+    for (const [file, text] of Object.entries(THROUGH)) {
+      mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+      writeFileSync(path.join(dir, file), text);
+    }
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "first");
+    const sha = git(dir, "rev-parse", "HEAD");
+    db = openGraphDb(dir, null);
+    expect((await buildLayer(db, dir, sha, LAYER, { force: true, strategy })).strategy).toBe(strategy);
+    const area = (name: string, include: string[]) => expect("area" in upsertArea(db, HUMAN, { name, purpose: name, include, exclude: [] }, sha)).toBe(true);
+    area("ui", ["src/ui/**"]);
+    area("app", ["src/*.ts", "src/*.tsx"]);
+  });
+
+  afterAll(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const card = (name: string, file?: string) => {
+    const { cards } = lookupSymbol(db, LAYER, name, file);
+    expect(cards).toHaveLength(1);
+    return cards[0]!;
+  };
+  const importers = (name: string, file?: string) => card(name, file).importers.map((r) => r.path).sort();
+  const callers = (name: string) => card(name).callers.map((r) => `${r.path}:${r.qualifiedName}`).sort();
+
+  test("the symbol's card lists the importers through one or more files, and the test that only imports it", () => {
+    expect(importers("COLUMNS")).toEqual(["src/a.ts", "src/by-chain.ts", "src/direct.ts", "tests/columns.test.ts"]);
+    expect(card("COLUMNS").tests).toEqual(["tests/columns.test.ts"]);
+    expect(testsFor(db, LAYER, ["COLUMNS"]).tests.map((t) => t.test)).toEqual(["tests/columns.test.ts"]);
+  });
+
+  test("functions, classes, enums, interfaces, type aliases, a renamed export and a star are followed", () => {
+    for (const name of ["format", "Grid", "Side", "renamedHere"]) expect(importers(name)).toEqual(["src/a.ts"]);
+    for (const name of ["Shape", "Alias"]) expect(importers(name)).toEqual(["src/types.ts"]);
+    expect(importers("STARRED")).toEqual(["src/by-star.ts"]);
+  });
+
+  test("a name two stars bring from two declarations keeps only the edge to the named file", () => {
+    expect(importers("twice", "src/ui/columns.ts")).toEqual([]);
+    expect(importers("twice", "src/ui/other.ts")).toEqual([]);
+    expect(importers("src/stars.ts")).toEqual(["src/by-stars.ts"]);
+  });
+
+  test("the re-exporting file keeps its importers and tests", () => {
+    expect(importers("src/ui/index.ts")).toEqual(["src/a.ts", "src/types.ts", "tests/columns.test.ts"]);
+    expect(card("src/ui/index.ts").tests).toEqual(["tests/columns.test.ts"]);
+    expect(testsFor(db, LAYER, ["src/ui/index.ts"]).tests.map((t) => t.test)).toEqual(["tests/columns.test.ts"]);
+    expect(importers("src/chain.ts")).toEqual(["src/by-chain.ts"]);
+  });
+
+  test("the edges between areas judge an import by the file it names", () => {
+    const rows = (kind?: "import"): AreaEdges => areaEdges(db, LAYER, { from: "app", to: "ui", ...(kind && { kind }) });
+    for (const answer of [rows("import"), rows()]) {
+      if (answer.view !== "pairs") throw new Error(`expected pairs, got ${answer.view}`);
+      expect(answer.pairs.map((p) => [p.source, p.target, p.count])).toEqual([
+        ["src/a.ts", "src/ui/index.ts", 5],
+        ["src/types.ts", "src/ui/index.ts", 2],
+        ["src/direct.ts", "src/ui/columns.ts", 1],
+      ]);
+    }
+  });
+
+  test("the dead-code listing counts such an import as a use, and a bare re-export as none", () => {
+    const listed = deadCode(db, LAYER).rows.map((r) => r.qualifiedName);
+    for (const name of ["format", "Grid", "renamedHere"]) expect(listed).not.toContain(name);
+    expect(listed).toContain("nobody");
+  });
+
+  test("a JSX element resolves to a component held by a const", () => {
+    expect(callers("Card")).toEqual(["src/Barrel.tsx:Barrel", "src/Card.tsx:Own", "src/Page.tsx:Page"]);
+  });
+
+  test("a class that extends a const resolves to it, and the dead-code listing leaves the const out", () => {
+    expect(callers("Base")).toEqual(["src/Child.ts:Child", "src/Far.ts:Far", "src/mixin.ts:Same"]);
+    expect(deadCode(db, LAYER).rows.map((r) => r.qualifiedName)).not.toContain("Base");
+  });
 });

@@ -29,6 +29,11 @@ pub const PROOF_ONLY_EDGES: [&str; 4] = [
     VALUE_REFERENCE,
 ];
 
+/// The hint of the edge an import has to the definition a re-exporting file leads it to, beside its
+/// edge to the file its statement names, whose hint is the specifier as written. No package name or
+/// relative path is spelled so.
+pub const RE_EXPORTED_IMPORT: &str = "<re-exported>";
+
 /// A symbol an edge may end at (`Candidate`); `id` is the caller's own index for it. `reach` marks
 /// a function nested in another (`nested`), or one bound as an object's key or an assignment's
 /// target (`member`); `within` is a nested symbol's parent's lines.
@@ -74,8 +79,8 @@ impl Candidate {
         self.kind == labels::FUNCTION || self.kind == labels::METHOD || self.is_class()
     }
 
-    /// Whether a reference may name it: a callable always, a global variable only from a call or a
-    /// value reference.
+    /// Whether a reference may name it: a callable always, a global variable only from a call, a
+    /// value reference or a JSX element.
     fn namable(&self, call: bool) -> bool {
         self.callable() || (call && self.kind == labels::GLOBAL_VARIABLE)
     }
@@ -620,6 +625,33 @@ impl Resolver {
         sole(&ids)
     }
 
+    /// The definition an import written in `from` reaches through the re-exports of the file it names,
+    /// of any kind a file declares at its top level; None when that file declares the name itself, or
+    /// when the name leads to no one declaration. TypeScript and JavaScript only.
+    pub fn re_exported_definition(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
+        if edge.kind != "imports" || !builtins::is_script(from) {
+            return None;
+        }
+        let file = self.import_target(from, edge, None).file?;
+        let Origin::Declared { path, name } = self.origin_of(&file, &edge.dst_name)? else {
+            return None;
+        };
+        // The file the import names declares the name itself.
+        if path == file && name == edge.dst_name {
+            return None;
+        }
+        // Declarations of one name in one file are one name to an import: its first stands for them,
+        // as for an import that names the file.
+        self.named(&name)
+            .find(|c| {
+                c.path == path
+                    && c.reach.is_none()
+                    && c.kind != labels::METHOD
+                    && c.kind != labels::FIELD
+            })
+            .map(|c| c.id)
+    }
+
     /// The classes named `name` that `path` declares and a lookup written on `line` of it sees.
     fn classes_at(&self, path: &str, name: &str, line: Option<u32>) -> Vec<&Candidate> {
         let all: Vec<&Candidate> = self
@@ -909,8 +941,11 @@ impl Resolver {
         if kind == "runs" || kind == "sources" {
             return exact(self.script_target(&edge.dst_name).map(|(id, _)| id));
         }
-        // A call, or a value reference, may name a global variable; a callable name alone may not.
-        let call = edge.call == Some(1) || kind == VALUE_REFERENCE;
+        // A JSX element names its component, which a const may hold (`const Card = memo(...)`): an
+        // `instantiates` edge that is no call. A class's `extends` clause makes the same edge.
+        let component = kind == "instantiates" && edge.call != Some(1) && builtins::is_script(from);
+        // A call, a value reference or a component may name a global variable; a callable name alone may not.
+        let call = edge.call == Some(1) || kind == VALUE_REFERENCE || component;
         let name = edge.dst_name.as_str();
         // A bare or imported name is never a class's method of that name. A call of it may name a global variable too.
         let declared: Vec<&Candidate> = self
@@ -1289,6 +1324,64 @@ mod tests {
         };
         assert_eq!(r.resolve("a.ts", &named), None);
         assert!(PROOF_ONLY_EDGES.contains(&VALUE_REFERENCE));
+    }
+
+    #[test]
+    fn a_jsx_element_names_a_component_a_const_holds() {
+        let mut all = files();
+        all.push(candidate(5, "b.ts", labels::GLOBAL_VARIABLE, "Card"));
+        let r = resolver(all, &[("a.ts", import("Card", "./b"))]);
+        let element = ExtractedEdge {
+            kind: "instantiates".to_string(),
+            ..value_reference("Card", 2)
+        };
+        assert_eq!(r.resolve("a.ts", &element), exact(Some(5)));
+    }
+
+    #[test]
+    fn an_import_through_a_re_exporting_file_reaches_the_definition() {
+        let by_name = |name: &str, original: &str, source: Option<&str>| ExtractedExport::Name {
+            name: name.to_string(),
+            original: original.to_string(),
+            source: source.map(str::to_string),
+        };
+        let star = |source: &str| ExtractedExport::Star {
+            source: source.to_string(),
+        };
+        let mut all = files();
+        for (id, path, kind, name) in [
+            (5, "b.ts", labels::TYPE, "Shape"),
+            (6, "index.ts", labels::FILE, "index.ts"),
+            (7, "c.ts", labels::FILE, "c.ts"),
+            (8, "c.ts", labels::FUNCTION, "helper"),
+            (9, "stars.ts", labels::FILE, "stars.ts"),
+        ] {
+            all.push(candidate(id, path, kind, name));
+        }
+        let exports = HashMap::from([
+            (
+                "index.ts".to_string(),
+                vec![
+                    by_name("Shape", "Shape", Some("./b")),
+                    by_name("renamed", "helper", Some("./b")),
+                ],
+            ),
+            ("stars.ts".to_string(), vec![star("./b"), star("./c")]),
+        ]);
+        let r = Resolver::new(all, &[], ImportConfig::default(), exports, &HashSet::new());
+        let through = |name, file| r.re_exported_definition("a.ts", &import(name, file));
+        assert_eq!(through("Shape", "./index"), Some(5));
+        assert_eq!(through("renamed", "./index"), Some(3));
+        assert_eq!(through("Shape", "./stars"), Some(5));
+        // Two stars give the name; the named file declares it itself; the name is nowhere.
+        assert_eq!(through("helper", "./stars"), None);
+        assert_eq!(through("helper", "./b"), None);
+        assert_eq!(through("gone", "./index"), None);
+        // The import still resolves to the file it names.
+        assert_eq!(
+            r.resolve("a.ts", &import("Shape", "./index")),
+            exact(Some(6))
+        );
     }
 
     #[test]

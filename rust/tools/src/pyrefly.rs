@@ -24,7 +24,6 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::LazyLock;
 
 use crate::contract::{
@@ -35,11 +34,11 @@ use crate::contract::{
 use crate::go::{folders_of, new_folder};
 use crate::kit::{CopyPlaces, at_least, join, version_numbers};
 use crate::python_env::{
-    Environment, NO_ENVIRONMENT, ask_package_paths, config_names_environment, environment_of,
+    Environment, NO_ENVIRONMENT, PyreflySettings, ask_package_paths, environment_of,
 };
 use crate::python_init::Constructions;
 use crate::python_types::{PythonModules, PythonTool, PythonTypes, RunAgain};
-use crate::spawn::spawn_failure;
+use crate::spawn::{absolute, command_in, command_in_own_folder, spawn_failure};
 
 /// The program: the user's own `pyrefly`, else code-graph's copy.
 pub const PYREFLY: &str = "pyrefly";
@@ -66,6 +65,18 @@ pub const CONFIG_FILES: [&str; 2] = ["pyrefly.toml", "pyproject.toml"];
 
 /// The settings file that marks the root of a repo with none there, empty.
 const PROJECT_MARKER: &str = "pyproject.toml";
+
+/// The table of a `pyproject.toml` that holds no settings of Pyrefly's, its head left open, by which
+/// Pyrefly, with no settings file of its own, takes the file's folder for the project's root before
+/// one a plain `pyproject.toml` marks.
+const ROOT_TABLE: &str = "[tool.ruff";
+
+/// The tools whose tables in a `pyproject.toml` Pyrefly takes settings from: its own, and with none,
+/// mypy's or pyright's, basedpyright's among them.
+const SETTINGS_TOOLS: [&str; 3] = ["pyrefly", "mypy", "pyright"];
+
+/// The name a folder's own `pyrefly.toml` has in the scratch copy once another one extends it.
+const OWN_SETTINGS: &str = "pyrefly.own.toml";
 
 /// The method a construction runs on the new object.
 const INIT: &str = "__init__";
@@ -294,8 +305,13 @@ pub struct Report {
     classes: HashMap<(u64, u64), Class>,
     /// Each class from outside the repo in the order of one of the repo: its module and its name.
     library: HashMap<(u64, u64), (String, String)>,
-    /// Each module of an installed package: its source file.
-    sources: HashMap<String, String>,
+    /// Each module of an installed package: its source files, one for each project that reads its own.
+    sources: HashMap<String, Vec<String>>,
+    /// In a repo whose settings files name packages, the other names a file has: its module name, and
+    /// the file. A project may import a file another project holds, by a name of its own.
+    other_names: HashSet<(String, String)>,
+    /// In such a repo, the name of every module loaded from outside the repo.
+    outside: HashSet<String>,
     sites: HashMap<String, Vec<Site>>,
     /// Per file, the type of each expression Pyrefly gives, by its start and end.
     types: HashMap<String, HashMap<(usize, usize), String>>,
@@ -332,14 +348,41 @@ fn function_of(v: &Value) -> Option<(u64, String)> {
     ))
 }
 
+/// Writes each module id in a part of the report as the id it stands for.
+fn rename_modules(value: &mut Value, stands_for: &HashMap<u64, u64>) {
+    match value {
+        Value::Object(fields) => {
+            for (key, field) in fields.iter_mut() {
+                match id_of(field).and_then(|id| stands_for.get(&id)) {
+                    Some(id) if key == "module_id" => *field = Value::from(*id),
+                    _ => rename_modules(field, stands_for),
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                rename_modules(item, stands_for);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// A class reference, `{module_id, class_id}`.
 fn class_of(v: &Value) -> Option<(u64, u64)> {
     Some((id_of(v.get("module_id")?)?, id_of(v.get("class_id")?)?))
 }
 
 impl Report {
-    /// Reads the Pysa report in `out` of the files given, copied under `root`.
-    pub fn read(out: &Path, root: &Path, files: &[(String, String)]) -> Result<Report, String> {
+    /// Reads the Pysa report in `out` of the files given, copied under `root`. When the settings
+    /// files name packages (`named`), one module name may be a file of the repo in one project and an
+    /// installed package in another, and one file may be loaded again under another project's name.
+    pub fn read(
+        out: &Path,
+        root: &Path,
+        files: &[(String, String)],
+        named: bool,
+    ) -> Result<Report, String> {
         let index = read_json(&out.join("pyrefly.pysa.json"))?;
         let version = index.get("format_version").and_then(Value::as_u64);
         if version != Some(PYSA_FORMAT_VERSION) {
@@ -359,6 +402,8 @@ impl Report {
             .collect();
         let mut report = Report::default();
         let mut infos: Vec<(u64, String, String)> = Vec::new();
+        // Each module of a file of the repo that is not the one Pyrefly checked: its id and name.
+        let mut again: Vec<(u64, String, String)> = Vec::new();
         let modules: Vec<&Value> = match index.get("modules") {
             Some(Value::Object(m)) => m.values().collect(),
             Some(Value::Array(m)) => m.iter().collect(),
@@ -368,10 +413,27 @@ impl Report {
             if let Some(name) = m.get("module_name").and_then(Value::as_str) {
                 report.loaded.insert(name.to_string());
                 if let Some(source) = m.pointer("/source_path/FileSystem").and_then(Value::as_str) {
-                    report.sources.insert(name.to_string(), source.to_string());
+                    let sources = report.sources.entry(name.to_string()).or_default();
+                    if !sources.iter().any(|s| s == source) {
+                        sources.push(source.to_string());
+                    }
                 }
             }
             if m.get("is_internal").and_then(Value::as_bool) != Some(true) {
+                if named && let Some(name) = m.get("module_name").and_then(Value::as_str) {
+                    let source = m.pointer("/source_path/FileSystem").and_then(Value::as_str);
+                    let rel = source
+                        .and_then(|s| roots.iter().find_map(|r| s.strip_prefix(r.as_str())))
+                        .filter(|rel| texts.contains_key(rel));
+                    match (m.get("module_id").and_then(id_of), rel) {
+                        (Some(id), Some(rel)) => {
+                            again.push((id, rel.to_string(), name.to_string()));
+                        }
+                        _ => {
+                            report.outside.insert(name.to_string());
+                        }
+                    }
+                }
                 continue;
             }
             let (Some(id), Some(source), Some(info)) = (
@@ -394,15 +456,33 @@ impl Report {
             report.checked.insert(rel.to_string());
             infos.push((id, rel.to_string(), info.to_string()));
         }
+        let checked: HashMap<&str, u64> = infos
+            .iter()
+            .map(|(id, rel, _)| (rel.as_str(), *id))
+            .collect();
+        let mut stands_for: HashMap<u64, u64> = HashMap::new();
+        for (id, rel, name) in again {
+            if let Some(of) = checked.get(rel.as_str()) {
+                stands_for.insert(id, *of);
+                report.other_names.insert((name, rel));
+            }
+        }
+        let read_part = |path: &Path| -> Result<Value, String> {
+            let mut part = read_json(path)?;
+            if !stands_for.is_empty() {
+                rename_modules(&mut part, &stands_for);
+            }
+            Ok(part)
+        };
         for (id, rel, info) in &infos {
             let text = &texts[rel.as_str()];
             let defs = out.join("definitions").join(info);
             if defs.exists() {
-                report.read_definitions(*id, &read_json(&defs)?);
+                report.read_definitions(*id, &read_part(&defs)?);
             }
             let graphs = out.join("call_graphs").join(info);
             if graphs.exists() {
-                let sites = sites_of(&read_json(&graphs)?, text);
+                let sites = sites_of(&read_part(&graphs)?, text);
                 report.sites.entry(rel.clone()).or_default().extend(sites);
             }
             let types = out.join("type_of_expressions").join(info);
@@ -537,20 +617,26 @@ impl PythonTypes for Report {
 
     fn is_repo_module(&self, module: &str) -> bool {
         self.names.values().any(|m| m == module)
+            || self.other_names.iter().any(|(name, _)| name == module)
     }
 
     /// The one class of the repo a type names, as `app.made.App`; its arguments, as `App[int]`,
-    /// are left out.
+    /// are left out. None when the module's name is also one from outside the repo.
     fn class_of_type(&self, ty: &str) -> Option<(u64, u64)> {
         let (module, name) = ty.split('[').next()?.rsplit_once('.')?;
-        let mut found = self.classes.iter().filter(|(id, c)| {
-            c.name == name
-                && self
-                    .modules
-                    .get(&id.0)
-                    .and_then(|f| self.names.get(f))
-                    .is_some_and(|m| m == module)
-        });
+        if self.outside.contains(module) {
+            return None;
+        }
+        let named = |file: &String| {
+            self.names.get(file).is_some_and(|m| m == module)
+                || self
+                    .other_names
+                    .contains(&(module.to_string(), file.clone()))
+        };
+        let mut found = self
+            .classes
+            .iter()
+            .filter(|(id, c)| c.name == name && self.modules.get(&id.0).is_some_and(named));
         match (found.next(), found.next()) {
             (Some((id, _)), None) => Some(*id),
             _ => None,
@@ -593,9 +679,10 @@ impl PythonTypes for Report {
         self.library.values().collect()
     }
 
-    /// The source file of a module of an installed package; none for the standard library's.
-    fn library_source(&self, module: &str) -> Option<&str> {
-        self.sources.get(module).map(String::as_str)
+    /// The source files of a module of an installed package; none for the standard library's.
+    fn library_sources(&self, module: &str) -> Vec<&str> {
+        let sources = self.sources.get(module).into_iter().flatten();
+        sources.map(String::as_str).collect()
     }
 
     /// The class of the repo written at a line of a file.
@@ -1157,25 +1244,157 @@ fn reason_of(
     }
 }
 
-/// What a Pyrefly run read: its report on the files, the site-packages folders it read from, and,
-/// when it read no environment's packages, why.
+/// What a Pyrefly run read: its report on the files; the site-packages folders it read from, but for
+/// the commit's own; whether its settings name a folder of packages; the file under no settings file
+/// for which those folders were not read; and why it read no environment's packages, when it read
+/// none.
 pub struct Checked {
     pub report: Report,
     pub site_packages: Vec<String>,
+    pub settings_name_packages: bool,
+    pub folders_not_read_for: Option<String>,
     pub no_environment: Option<String>,
 }
 
-/// The site-packages folders the environment gives Pyrefly, or why it gives none; None for the
-/// environment Pyrefly's own settings name, which it finds itself.
-pub(crate) fn packages_of(environment: &Environment) -> Option<Result<Vec<String>, String>> {
+/// The site-packages folders the environment gives a type checker, or why it gives none.
+pub(crate) fn packages_of(environment: &Environment) -> Result<Vec<String>, String> {
     match environment {
-        Environment::Configured => None,
-        Environment::Folder(dir) => Some(Ok(crate::python_env::site_packages_of(dir))),
-        Environment::Interpreter(program) => Some(ask_package_paths(program).map_err(|why| {
+        Environment::Folder(dir) => Ok(crate::python_env::site_packages_of(Path::new(&absolute(
+            &dir.to_string_lossy(),
+        )))),
+        Environment::Interpreter(program) => ask_package_paths(program).map_err(|why| {
             format!("the Python on the PATH ({program}) did not say where its packages are ({why})")
-        })),
-        Environment::None(why) => Some(Err(why.clone())),
+        }),
+        Environment::None(why) => Err(why.clone()),
     }
+}
+
+/// A settings file of the repo, as Pyrefly's run takes it.
+struct SettingsFile {
+    rel: String,
+    text: String,
+    /// Whether it makes its folder a project of Pyrefly's: a `pyproject.toml` does with a table for
+    /// Pyrefly.
+    is_pyreflys: bool,
+    /// The folders `site-package-path` names, as written.
+    folders: Vec<String>,
+}
+
+impl SettingsFile {
+    /// The file, or why Pyrefly is not started. The settings decide where imports are found, so
+    /// Pyrefly runs with every settings file of its own in full or not at all: not when one names a
+    /// program for it to start, nor when one that is its own or may hold settings it takes is not
+    /// read as TOML 1.0.
+    fn read(rel: String, text: String) -> Result<SettingsFile, String> {
+        let Some(settings) = PyreflySettings::read(&rel, &text) else {
+            if !may_hold_settings(&rel, &text) {
+                // It marks its folder all the same, as it would were it read.
+                let head = if text.contains(ROOT_TABLE) {
+                    format!("{ROOT_TABLE}]\n")
+                } else {
+                    String::new()
+                };
+                return Ok(SettingsFile {
+                    rel,
+                    text: head,
+                    is_pyreflys: false,
+                    folders: Vec::new(),
+                });
+            }
+            return Err(format!(
+                "{rel} is not read as TOML 1.0 and may hold Pyrefly's settings, so Pyrefly was not started"
+            ));
+        };
+        if settings.sets(&PROGRAM_KEYS) {
+            return Err(format!(
+                "{rel} names a program for Pyrefly to start, or a settings file it extends, so Pyrefly was not started"
+            ));
+        }
+        Ok(SettingsFile {
+            is_pyreflys: settings.present,
+            folders: settings.site_packages(),
+            rel,
+            text,
+        })
+    }
+
+    /// The folder it is in; empty at the repo's root.
+    fn folder(&self) -> &str {
+        self.rel.rsplit_once('/').map_or("", |(dir, _)| dir)
+    }
+}
+
+/// The settings file of each project: the one Pyrefly reads in its folder. `configs` lists a
+/// folder's in the order Pyrefly prefers them.
+fn projects_of(configs: &[SettingsFile]) -> Vec<&SettingsFile> {
+    let mut out: Vec<&SettingsFile> = Vec::new();
+    for file in configs.iter().filter(|f| f.is_pyreflys) {
+        if !out.iter().any(|p| p.folder() == file.folder()) {
+            out.push(file);
+        }
+    }
+    out
+}
+
+/// Whether a settings file of Pyrefly's is in a file's folder or in one above it.
+fn is_in_a_project(file: &str, projects: &[(&SettingsFile, Vec<String>)]) -> bool {
+    projects.iter().any(|(settings, _)| {
+        let rest = file.strip_prefix(settings.folder());
+        settings.folder().is_empty() || rest.is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// The folders a settings file names in `site-package-path`, in the repo's copy at `repo`: a
+/// relative one is in the settings file's folder. One that is not there is left out, since Pyrefly
+/// refuses to run when an argument names it. One of the copy's own is given by the path Pyrefly has
+/// of it.
+fn own_packages(repo: &Path, settings: &SettingsFile) -> Vec<String> {
+    let dir = repo.join(settings.folder());
+    let folders = settings.folders.iter().map(|folder| dir.join(folder));
+    folders
+        .filter(|folder| folder.exists())
+        .map(|folder| match folder.canonicalize() {
+            Ok(real) if real.starts_with(repo) => real,
+            _ => folder,
+        })
+        .map(|folder| folder.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Folders as a TOML array of strings. JSON writes a string as TOML does, but for the delete
+/// character, which TOML wants escaped.
+fn toml_strings(folders: &[String]) -> String {
+    Value::from(folders.to_vec())
+        .to_string()
+        .replace('\u{7f}', "\\u007F")
+}
+
+/// Gives a project of the repo's copy its packages: a `pyrefly.toml`, which Pyrefly prefers in its
+/// folder, that sets them and extends the project's own settings file, whose other settings stand.
+fn write_packages(repo: &Path, settings: &SettingsFile, packages: &[String]) -> Result<(), String> {
+    let dir = repo.join(settings.folder());
+    let [first, _] = CONFIG_FILES;
+    let mut own = settings.rel.rsplit('/').next().unwrap_or(&settings.rel);
+    if own == first {
+        std::fs::rename(dir.join(first), dir.join(OWN_SETTINGS)).map_err(|e| e.to_string())?;
+        own = OWN_SETTINGS;
+    }
+    let text = format!(
+        "extends = \"{own}\"\nsite-package-path = {}\n",
+        toml_strings(packages)
+    );
+    std::fs::write(dir.join(first), text).map_err(|e| e.to_string())
+}
+
+/// `folders`, each once, as first given.
+fn each_once(folders: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for folder in folders {
+        if !out.contains(&folder) {
+            out.push(folder);
+        }
+    }
+    out
 }
 
 /// The settings files of every folder that holds Python code and of each folder above it.
@@ -1193,27 +1412,6 @@ fn configs_of(
             };
             if let Some(text) = read(&rel) {
                 out.push((rel, text));
-            }
-        }
-    }
-    out
-}
-
-/// The site-packages folders a `pyrefly dump-config` report names.
-pub fn site_packages_of(dump: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for line in dump.lines() {
-        let Some((lead, list)) = line.split_once(": ") else {
-            continue;
-        };
-        if !lead.contains("Site packages path") {
-            continue;
-        }
-        if let Ok(paths) = serde_json::from_str::<Vec<String>>(list.trim()) {
-            for p in paths {
-                if !out.contains(&p) {
-                    out.push(p);
-                }
             }
         }
     }
@@ -1253,6 +1451,40 @@ pub(crate) fn write_repo<'a>(
     Ok(python)
 }
 
+/// The keys of the settings that name a program Pyrefly starts though told to start no interpreter:
+/// a build system, the command that finds a script's environment, or another settings file it
+/// extends, which may name either.
+const PROGRAM_KEYS: [&str; 5] = [
+    "build-system",
+    "build_system",
+    "script-command",
+    "script_command",
+    "extends",
+];
+
+/// Whether a settings file that is not read as TOML 1.0 may hold settings Pyrefly takes: any but a
+/// `pyproject.toml` that names none of the tools and holds no backslash, by which a key may spell one.
+fn may_hold_settings(file: &str, text: &str) -> bool {
+    !file.ends_with(PROJECT_MARKER)
+        || text.contains('\\')
+        || SETTINGS_TOOLS.iter().any(|tool| text.contains(tool))
+}
+
+/// The first settings file Pyrefly says it cannot read, and why: it checked the code under that one
+/// without its settings. Pyrefly names it by its path in the repo's copy, at one of `roots`.
+fn unread_settings(stderr: &str, roots: [&Path; 2]) -> Option<String> {
+    let is_of_settings = |line: &&str| {
+        let mut names = CONFIG_FILES.iter();
+        line.starts_with("ERROR ") && names.any(|name| line.contains(&format!("{name}: ")))
+    };
+    let line = stderr.lines().map(str::trim).find(is_of_settings)?;
+    let mut said = line.trim_start_matches("ERROR ").to_string();
+    for root in roots {
+        said = said.replace(&format!("{}/", root.display()), "");
+    }
+    Some(said.replace(OWN_SETTINGS, CONFIG_FILES[0]))
+}
+
 fn run_in(
     scratch: &Path,
     files: &[(String, String)],
@@ -1262,32 +1494,51 @@ fn run_in(
 ) -> Result<Checked, String> {
     let repo = scratch.join("repo");
     let out = scratch.join("pysa");
-    let python = write_repo(&repo, files, read)?;
-    // The environment chosen for the repo, as folders: Pyrefly in the scratch copy would otherwise
-    // ask the first Python on the PATH, never the repo's own.
-    // The commit's own settings file at the root decides first, as Pyrefly reads that one.
-    let configured = CONFIG_FILES.iter().find_map(|name| {
-        let text = read(name)?;
-        (*name == "pyrefly.toml" || text.lines().any(|l| l.trim().starts_with("[tool.pyrefly")))
-            .then(|| config_names_environment(name, &text))
-    });
-    let packages = if configured == Some(true) {
-        None
+    let configs: Vec<SettingsFile> = configs_of(files, read)
+        .into_iter()
+        .map(|(rel, text)| SettingsFile::read(rel, text))
+        .collect::<Result<_, _>>()?;
+    let given = |rel: &str| Some(configs.iter().find(|f| f.rel == rel)?.text.clone());
+    let python = write_repo(&repo, files, &given)?;
+    // The copy's own folders by the path Pyrefly has of it, its links resolved: by another path a
+    // file in one is a second module, outside the repo.
+    let own = repo.canonicalize().unwrap_or_else(|_| repo.clone());
+    let projects: Vec<(&SettingsFile, Vec<String>)> = projects_of(&configs)
+        .into_iter()
+        .map(|settings| (settings, own_packages(&own, settings)))
+        .collect();
+    let named = projects.iter().any(|(_, folders)| !folders.is_empty());
+    let packages = packages_of(environment);
+    let installed = packages.iter().flatten();
+    // A file under no settings file reads the arguments alone, and an argument replaces the folders
+    // of every settings file. Were it left without the environment's packages, its import of one
+    // could find a folder of the repo instead, also for the code that imports it. A settings file
+    // added above it would change how Pyrefly resolves its imports.
+    let folders_not_read_for = python
+        .iter()
+        .map(|(rel, _)| rel)
+        .find(|rel| !is_in_a_project(rel, &projects))
+        .filter(|_| named && installed.clone().next().is_some())
+        .cloned();
+    // Pyrefly starts no interpreter, whatever its settings name. In the scratch copy it would ask the
+    // first Python on the PATH, never the repo's own.
+    let mut environment_args = vec!["--skip-interpreter-query".to_string()];
+    if named && folders_not_read_for.is_none() {
+        // The folders the project's settings name, then the environment's: the order Pyrefly 1.5.3
+        // looks them up in when it asks an interpreter itself.
+        for (settings, folders) in &projects {
+            let places = each_once(folders.iter().chain(installed.clone()).cloned());
+            write_packages(&own, settings, &places)?;
+        }
     } else {
-        packages_of(environment)
-    };
-    let mut environment_args: Vec<String> = Vec::new();
-    if let Some(chosen) = &packages {
-        environment_args.push("--skip-interpreter-query".to_string());
-        for place in chosen.as_deref().unwrap_or_default() {
+        for place in each_once(installed.clone().cloned()) {
             environment_args.push("--site-package-path".to_string());
-            environment_args.push(place.clone());
+            environment_args.push(place);
         }
     }
-    let mut check = Command::new(program);
+    let mut check = command_in(program, &repo);
     check
         .arg("check")
-        .args(python.iter().map(|(rel, _)| rel.as_str()))
         .arg("--report-pysa")
         .arg(&out)
         .args([
@@ -1300,7 +1551,8 @@ fn run_in(
         ])
         .args(CHECK_SETTINGS)
         .args(&environment_args)
-        .current_dir(&repo);
+        .arg("--")
+        .args(python.iter().map(|(rel, _)| rel.as_str()));
     let output = check
         .output()
         .map_err(|error| format!("Pyrefly failed: {}", spawn_failure(program, &error)))?;
@@ -1310,27 +1562,21 @@ fn run_in(
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    let report = Report::read(&out, &repo, files)?;
-    let site_packages = match (&packages, python.first()) {
-        (Some(chosen), _) => chosen.clone().unwrap_or_default(),
-        (None, Some((first, _))) => Command::new(program)
-            .args(["dump-config", first.as_str()])
-            .current_dir(&repo)
-            .output()
-            .map(|o| {
-                site_packages_of(&format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                ))
-            })
-            .unwrap_or_default(),
-        (None, None) => Vec::new(),
-    };
+    if let Some(said) = unread_settings(&String::from_utf8_lossy(&output.stderr), [&own, &repo]) {
+        return Err(format!("Pyrefly could not read its settings in {said}"));
+    }
+    let report = Report::read(&out, &repo, files, named)?;
+    let folders = projects.iter().flat_map(|(_, folders)| folders);
+    let read = folders.filter(|_| folders_not_read_for.is_none());
     Ok(Checked {
         report,
-        site_packages,
-        no_environment: packages.and_then(Result::err),
+        site_packages: each_once(read.chain(installed).cloned())
+            .into_iter()
+            .filter(|place| !Path::new(place).starts_with(&own))
+            .collect(),
+        settings_name_packages: named,
+        folders_not_read_for,
+        no_environment: packages.as_ref().err().cloned(),
     })
 }
 
@@ -1355,9 +1601,8 @@ pub fn config_of(repo_dir: &Path) -> Option<&'static str> {
         return Some("pyrefly.toml");
     }
     let pyproject = std::fs::read_to_string(repo_dir.join("pyproject.toml")).ok()?;
-    pyproject
-        .lines()
-        .any(|l| l.trim().starts_with("[tool.pyrefly"))
+    PyreflySettings::read("pyproject.toml", &pyproject)?
+        .present
         .then_some("pyproject.toml")
 }
 
@@ -1392,8 +1637,16 @@ impl OpenedTool for OpenedPyrefly {
         let mut checked = run_pyrefly(&input.files, input.read, &self.program, &self.environment)?;
         checked.report.aliases = modules.aliases;
         if let Some(why) = &checked.no_environment {
+            let read = if checked.settings_name_packages {
+                "of the installed packages, only those in the folders site-package-path names are read"
+            } else {
+                "calls into installed packages are left unresolved"
+            };
+            sink.note(&format!("{NO_ENVIRONMENT}: {why}; {read}"));
+        }
+        if let Some(file) = &checked.folders_not_read_for {
             sink.note(&format!(
-                "{NO_ENVIRONMENT}: {why}; calls into installed packages are left unresolved"
+                "the folders site-package-path names were not read: {file} is under no settings file of Pyrefly's, so all code reads the environment's packages alone"
             ));
         }
         sink.read_from(&checked.site_packages);
@@ -1479,7 +1732,7 @@ impl LanguageTool for PyreflyTool {
         found: &FoundCopy,
         copy_places: &CopyPlaces,
     ) -> BuiltWith {
-        let version = Command::new(&found.path)
+        let version = command_in_own_folder(&found.path)
             .arg("--version")
             .output()
             .ok()
@@ -1725,12 +1978,6 @@ mod tests {
     }
 
     #[test]
-    fn site_packages_from_a_dump_config_report() {
-        let dump = "  Site packages path from user: [\"/a\"]\n  Site packages path queried from interpreter: [\"/b\", \"/a\"]\n";
-        assert_eq!(site_packages_of(dump), ["/a", "/b"]);
-    }
-
-    #[test]
     fn settings_files_are_read() {
         assert!(reads_file("pyrefly.toml"));
         assert!(reads_file("a/b/pyproject.toml"));
@@ -1769,5 +2016,270 @@ mod tests {
             );
         }
         assert!(supported_pyrefly(&format!("pyrefly {PYREFLY_RELEASE}")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_version_is_asked_in_the_programs_folder() {
+        let tool = crate::spawn::recorder::Recorder::new("pyrefly", "echo 'pyrefly 9.9.9'");
+        let found = FoundCopy {
+            whose: "user".to_string(),
+            path: tool.program.clone(),
+            version: String::new(),
+            note: None,
+        };
+        let repo = Path::new("/nowhere");
+        let built = PYREFLY_TOOL.built_with(repo, &[], &found, &CopyPlaces::default());
+        assert!(built.packages.starts_with("pyrefly: pyrefly 9.9.9\n"));
+        tool.assert_started_in_own_folder(1);
+    }
+
+    /// Whether Pyrefly is not started because this settings file names a program.
+    fn names_a_program(file: &str, text: &str) -> bool {
+        SettingsFile::read(file.to_string(), text.to_string())
+            .is_err_and(|why| why.starts_with(&format!("{file} names a program for Pyrefly")))
+    }
+
+    #[test]
+    fn settings_that_name_a_program_are_told_from_the_rest() {
+        let toml = |text: &str| names_a_program("a/pyrefly.toml", text);
+        for text in [
+            "[build-system]\ntype = \"custom\"\n",
+            "build-system = { type = \"buck\" }\n",
+            "script-command = [\"run\"]\n",
+            "\"script_command\" = [\"run\"]\n",
+            "extends = \"other.toml\"\n",
+            "\"\\u0065xtends\" = \"other.toml\"\n",
+            "\"script\\U0000002Dcommand\" = [\"run\"]\n",
+        ] {
+            assert!(toml(text), "{text}");
+        }
+        assert!(!toml(
+            "search-path = [\"src\"]\npython-version = \"3.12\"\n"
+        ));
+        assert!(!toml("\"search\\u002Dpath\" = [\"extends\"]\n"));
+        assert!(!toml("python-interpreter-path = \"/p\"\n"));
+        assert!(!toml("python-interpreter-find-command = [\"run\"]\n"));
+        let project = |text: &str| names_a_program("pyproject.toml", text);
+        let packaging = "[build-system]\nrequires = [\"hatchling\"]\n";
+        assert!(!project(packaging));
+        assert!(!project(&format!(
+            "{packaging}[tool.pyrefly]\nsearch-path = [\"src\"]\n"
+        )));
+        for text in [
+            "[tool.pyrefly.build-system]\ntype = \"custom\"\n",
+            "[tool.pyrefly]\nbuild-system.type = \"custom\"\n",
+            "[tool]\npyrefly = { script-command = [\"run\"] }\n",
+        ] {
+            assert!(project(&format!("{packaging}{text}")), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_pyreflys_own_keys_name_a_program_for_it() {
+        let project = |text: &str| names_a_program("a/pyproject.toml", text);
+        let own = "[tool.pyrefly]\nsearch-path = [\"src\"]\n";
+        for other in [
+            "[tool.ruff]\nextends = \"ruff.toml\"\n",
+            "[tool.ruff]\n\"\\u0065xtends\" = \"ruff.toml\"\n",
+            "[tool.\"r\\u0075ff\"]\nextends = \"ruff.toml\"\n",
+            "[tool]\nruff = { extends = \"ruff.toml\" }\n",
+            "tool.ruff.extends = \"ruff.toml\"\n",
+            "[project]\ndescription = \"\"\"\n[tool.pyrefly]\nextends = 'x'\n\"\"\"\n",
+            "# extends = \"x\"\n",
+        ] {
+            assert!(!project(&format!("{other}{own}")), "{other}");
+        }
+        for text in [
+            "[tool.pyrefly]\nextends = \"x.toml\"\n",
+            "[tool.pyrefly]\n'extends' = \"x.toml\"\n",
+            "[tool.pyrefly]\n\"\\u0065xtends\" = \"x.toml\"\n",
+            "[ tool . \"pyrefly\" ]\nextends = \"x.toml\"\n",
+            "[\"\\u0074ool\".pyrefly]\nextends = \"x.toml\"\n",
+            "[tool]\npyrefly.extends = \"x.toml\"\n",
+            "tool = { pyrefly = { extends = \"x.toml\" } }\n",
+            "tool.pyrefly.extends = \"x.toml\"\n",
+            "[[tool.pyrefly.build-system]]\ntype = \"custom\"\n",
+        ] {
+            assert!(project(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_settings_file_not_read_as_toml_stops_pyrefly_unless_it_cannot_hold_settings() {
+        let read = |file: &str, text: &str| SettingsFile::read(file.to_string(), text.to_string());
+        for (file, text) in [
+            // Not read as TOML 1.0, though Pyrefly reads it as TOML 1.1.
+            (
+                "a/pyproject.toml",
+                "[tool]\npyrefly = {\n  extends = \"x.toml\",\n}\n",
+            ),
+            ("pyproject.toml", "[tool.pyrefly]\nsearch-path = [\n"),
+            (
+                "pyproject.toml",
+                "[\"\\x74ool\".pyrefly]\nextends = \"x.toml\"\n",
+            ),
+            ("pyproject.toml", "[tool.\"\\u0070yrefl\\u0079\"\n"),
+            ("pyrefly.toml", "search-path = [\n"),
+            // Pyrefly takes mypy's and pyright's settings when it has none of its own.
+            (
+                "pyproject.toml",
+                "[x]\na = {\n  b = 1,\n}\n[tool.mypy]\nmypy_path = \"libs\"\n",
+            ),
+            (
+                "a/pyproject.toml",
+                "[x]\na = {\n  b = 1,\n}\n[tool.pyright]\nextraPaths = [\"libs\"]\n",
+            ),
+            (
+                "pyproject.toml",
+                "[tool]\nbasedpyright = {\n  extraPaths = [\"libs\"],\n}\n",
+            ),
+            (
+                "pyproject.toml",
+                "[tool.\"m\\u0079py\"]\nmypy_path = \"libs\"\n[x\n",
+            ),
+        ] {
+            let why = read(file, text).err();
+            let expected = format!(
+                "{file} is not read as TOML 1.0 and may hold Pyrefly's settings, so Pyrefly was not started"
+            );
+            assert_eq!(why, Some(expected), "{text}");
+        }
+        let other = read("pyproject.toml", "[tool.ruff\n").unwrap();
+        assert!(!other.is_pyreflys);
+        assert_eq!(other.text, "[tool.ruff]\n");
+        assert_eq!(read("pyproject.toml", "[project\n").unwrap().text, "");
+    }
+
+    #[test]
+    fn a_settings_file_pyrefly_cannot_read_is_named_and_a_warning_is_not() {
+        let stderr = " WARN /s/repo/pyrefly.toml: Extra keys found in config: a\n\
+            ERROR /s/repo/a b/pyrefly.toml: While loading extended config `/s/repo/a b/pyrefly.own.toml`: TOML parse error at line 1, column 13\n";
+        let said =
+            |text: &str| unread_settings(text, [Path::new("/r/s/repo"), Path::new("/s/repo")]);
+        assert_eq!(
+            said(stderr).unwrap(),
+            "a b/pyrefly.toml: While loading extended config `a b/pyrefly.toml`: TOML parse error at line 1, column 13"
+        );
+        assert_eq!(said(stderr.lines().next().unwrap()), None);
+        assert_eq!(said("ERROR something else\n"), None);
+    }
+
+    #[test]
+    fn each_project_has_the_folders_its_own_settings_file_names() {
+        let repo = new_folder(&std::env::temp_dir(), "code-graph-pyrefly-folders-").unwrap();
+        let repo = repo.canonicalize().unwrap();
+        for dir in ["vendor", "app/vendor", "installed"] {
+            std::fs::create_dir_all(repo.join(dir)).unwrap();
+        }
+        let installed = repo.join("installed").to_string_lossy().into_owned();
+        let read = |rel: &str| match rel {
+            "app/pyproject.toml" => {
+                Some("[tool.pyrefly]\nsite-package-path = ['vendor', '../vendor']\n".into())
+            }
+            "pyrefly.toml" => Some(format!(
+                "site-package-path = [\n  'vendor',\n  'gone',\n  '{installed}',\n]\n"
+            )),
+            // Pyrefly prefers the folder's pyrefly.toml.
+            "pyproject.toml" => Some("[tool.pyrefly]\nsite-package-path = ['app']\n".into()),
+            "bare/pyproject.toml" => Some("[tool.pyrefly]\n".into()),
+            "other/pyproject.toml" => Some("[project]\nname = 'other'\n".into()),
+            _ => None,
+        };
+        let files = ["app/main.py", "bare/main.py", "other/main.py"]
+            .map(|file| (file.to_string(), String::new()));
+        let configs: Vec<SettingsFile> = configs_of(&files, &read)
+            .into_iter()
+            .map(|(rel, text)| SettingsFile::read(rel, text).unwrap())
+            .collect();
+        let found: HashMap<&str, Vec<String>> = projects_of(&configs)
+            .into_iter()
+            .map(|settings| (settings.folder(), own_packages(&repo, settings)))
+            .collect();
+        let _ = std::fs::remove_dir_all(&repo);
+        let at = |dirs: &[&str]| -> Vec<String> {
+            let paths = dirs.iter().map(|dir| repo.join(dir));
+            paths.map(|p| p.to_string_lossy().into_owned()).collect()
+        };
+        let expected = HashMap::from([
+            ("", at(&["vendor", "installed"])),
+            ("app", at(&["app/vendor", "vendor"])),
+            ("bare", Vec::new()),
+        ]);
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn a_file_is_in_a_project_when_a_settings_file_is_above_it() {
+        let toml = |rel: &str| SettingsFile::read(rel.to_string(), String::new()).unwrap();
+        let [one, two, root] =
+            ["one/pyrefly.toml", "two/in/pyrefly.toml", "pyrefly.toml"].map(toml);
+        let projects = [&one, &two].map(|settings| (settings, Vec::new()));
+        for file in ["one/a.py", "one/b/a.py", "two/in/b/a.py"] {
+            assert!(is_in_a_project(file, &projects), "{file}");
+        }
+        for file in ["a.py", "one.py", "onemore/a.py", "two/a.py"] {
+            assert!(!is_in_a_project(file, &projects), "{file}");
+        }
+        assert!(is_in_a_project("a.py", &[(&root, Vec::new())]));
+    }
+
+    #[test]
+    fn folders_are_written_as_toml_strings() {
+        let folders =
+            ["/a b/\"q\"", "C:\\new\\x", "/é/日本", "/tab\t\u{1}\u{7f}"].map(str::to_string);
+        let text = format!("site-package-path = {}\n", toml_strings(&folders));
+        assert_eq!(
+            text,
+            "site-package-path = [\"/a b/\\\"q\\\"\",\"C:\\\\new\\\\x\",\"/é/日本\",\"/tab\\t\\u0001\\u007F\"]\n"
+        );
+        assert!(PyreflySettings::read("pyrefly.toml", &text).is_some());
+    }
+
+    #[test]
+    fn a_file_a_second_project_loads_is_the_one_checked() {
+        let folder = new_folder(&std::env::temp_dir(), "code-graph-pyrefly-report-").unwrap();
+        let root = folder.join("repo");
+        let source = |rel: &str| root.join(rel).to_string_lossy().into_owned();
+        let write = |rel: &str, value: Value| {
+            let file = folder.join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, value.to_string()).unwrap();
+        };
+        write(
+            "pyrefly.pysa.json",
+            serde_json::json!({ "format_version": 1, "modules": [
+                { "module_id": 1, "module_name": "libs.ext", "is_internal": true, "info_filename": "1.json",
+                  "source_path": { "FileSystem": source("libs/ext.py") } },
+                { "module_id": 2, "module_name": "ext", "source_path": { "FileSystem": source("libs/ext.py") } },
+                { "module_id": 3, "module_name": "app", "is_internal": true, "info_filename": "3.json",
+                  "source_path": { "FileSystem": source("app.py") } },
+                { "module_id": 4, "module_name": "other", "source_path": { "FileSystem": "/site/other.py" } },
+            ] }),
+        );
+        write(
+            "definitions/1.json",
+            serde_json::json!({ "class_definitions": { "0": { "class_id": 0, "name": "C", "name_location": "1:7-1:8" } } }),
+        );
+        write(
+            "call_graphs/3.json",
+            serde_json::json!({ "call_graphs": { "f": { "2:1-2:5": { "Call": { "call_targets": [
+                { "target": { "Function": { "module_id": 2, "function_id": "go" } } },
+            ] } } } } }),
+        );
+        let files = [
+            ("libs/ext.py".to_string(), "class C: ...\n".to_string()),
+            ("app.py".to_string(), "import ext\ngo()\n".to_string()),
+        ];
+        let read = |named: bool| Report::read(&folder, &root, &files, named).unwrap();
+        let (by_project, plain) = (read(true), read(false));
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(by_project.sites["app.py"][0].targets[0].module, 1);
+        assert_eq!(by_project.class_of_type("ext.C"), Some((1, 0)));
+        assert_eq!(by_project.class_of_type("libs.ext.C"), Some((1, 0)));
+        assert!(by_project.is_repo_module("ext"));
+        assert!(by_project.outside.contains("other"));
+        assert_eq!(plain.sites["app.py"][0].targets[0].module, 2);
+        assert_eq!(plain.class_of_type("ext.C"), None);
     }
 }

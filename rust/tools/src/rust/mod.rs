@@ -25,7 +25,7 @@ use crate::contract::{
     ReleaseAsset, ToolCopy, ToolInput, ToolRelease, ToolSink,
 };
 use crate::kit::{self, CopyPlaces, at_least, join, version_numbers};
-use crate::spawn::spawn_failure;
+use crate::spawn::{command_on, program_path, set_search_path, spawn_failure};
 
 pub use answers::answer_calls;
 use scip::{ScipDocument, read_scip};
@@ -316,33 +316,31 @@ fn rustc_program(env: &Env) -> String {
     "rustc".to_string()
 }
 
-/// The environment a command of the tool runs in: the process's, then TOOL_ENV, then `more`.
-fn command(program: &str, env: &Env, more: &[(&str, &str)]) -> Command {
-    let mut run = Command::new(program);
+/// A command of the tool, run in `folder`, or in the program's own when none is given. Its
+/// environment is the process's, then TOOL_ENV, then `more`.
+fn command(program: &str, env: &Env, more: &[(&str, &str)], folder: Option<&Path>) -> Command {
+    let search_path = env.get("PATH").map(String::as_str);
+    let mut run = command_on(program, search_path.unwrap_or_default(), folder);
     run.env_clear()
         .envs(env)
         .envs(TOOL_ENV)
         .envs(more.iter().copied());
+    if let Some(search_path) = search_path {
+        set_search_path(&mut run, search_path);
+    }
     run
 }
 
-/// A path made real, as `realpathSync`; the path itself when it cannot be.
-fn real(path: &str) -> String {
-    std::fs::canonicalize(path)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| path.to_string())
-}
-
 /// The toolchain rust-analyzer's run sees, as lines: `rustc --version`, `rustc --print sysroot`,
-/// and whether the sysroot holds the standard library's sources. `rustc` is asked from the
-/// temporary folder, with the tool's environment. No rustc: one line, `toolchain: none`.
+/// and whether the sysroot holds the standard library's sources. `rustc` is asked in its own
+/// folder, as rustup reads the settings files of the folder it starts in and of each above it, and
+/// a machine's users share the temporary folder; it has the tool's environment. No rustc: one line,
+/// `toolchain: none`.
 pub fn rust_toolchain(env: &Env) -> Vec<String> {
-    let cwd = real(&tmp_dir(env));
     let program = rustc_program(env);
     let ask = |args: &[&str]| {
-        command(&program, env, &[])
+        command(&program, env, &[], None)
             .args(args)
-            .current_dir(&cwd)
             .output()
             .ok()
             .filter(|out| out.status.success())
@@ -663,7 +661,7 @@ fn run_in(
     let roots = workspace_roots(&write_repo(input, &repo)?);
     let settings = scratch.join("settings.json");
     let settings_json = serde_json::json!({
-        "cargo": { "buildScripts": { "enable": false, "overrideCommand": [program, "--version"] } },
+        "cargo": { "buildScripts": { "enable": false, "overrideCommand": [program_path(program), "--version"] } },
         "procMacro": { "enable": false },
     });
     std::fs::write(&settings, settings_json.to_string()).map_err(|e| e.to_string())?;
@@ -684,12 +682,11 @@ fn run_in(
             repo.join(root)
         };
         let index = scratch.join(format!("index-{i}.scip"));
-        let scip = command(program, env, &more)
+        let scip = command(program, env, &more, Some(&cwd))
             .args(["scip", ".", "--output"])
             .arg(&index)
             .arg("--config-path")
             .arg(&settings)
-            .current_dir(&cwd)
             .output();
         let why = match &scip {
             Err(error) => Some(spawn_failure(program, error)),
@@ -707,11 +704,10 @@ fn run_in(
         let bytes = std::fs::read(&index).map_err(|e| e.to_string())?;
         let documents = read_scip(&bytes)?;
         // It exits with an error when it reports one; its report ends with this line.
-        let diagnostics = command(program, env, &more)
+        let diagnostics = command(program, env, &more, Some(&cwd))
             .arg("diagnostics")
             .arg(".")
             .args(DIAGNOSTICS_FLAGS)
-            .current_dir(&cwd)
             .output();
         let why = match &diagnostics {
             Err(error) => Some(spawn_failure(program, error)),
@@ -946,5 +942,13 @@ mod tests {
         assert_eq!(failure_reason(&output("", 256)), "no output, exit status 1");
         assert_eq!(failure_reason(&output("", 9)), "no output, signal SIGKILL");
         assert_eq!(capped("é".repeat(600)).encode_utf16().count(), 500);
+    }
+
+    #[test]
+    fn rustc_is_asked_in_its_own_folder() {
+        let rustc = crate::spawn::recorder::Recorder::new("rustc", "echo 'rustc 1.92.0'");
+        let env = Env::from([("RUSTC".to_string(), rustc.program.clone())]);
+        assert_eq!(rust_toolchain(&env)[0], "toolchain: rustc 1.92.0");
+        rustc.assert_started_in_own_folder(2);
     }
 }

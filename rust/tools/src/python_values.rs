@@ -1482,8 +1482,8 @@ pub(crate) mod tests {
         fn library_classes(&self) -> Vec<&(String, String)> {
             Vec::new()
         }
-        fn library_source(&self, _: &str) -> Option<&str> {
-            None
+        fn library_sources(&self, _: &str) -> Vec<&str> {
+            Vec::new()
         }
         fn method_node(&self, _: &[ToolNode], _: &str, _: &str, _: &str) -> Option<usize> {
             None
