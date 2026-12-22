@@ -1236,14 +1236,14 @@ fn reason_of(
 }
 
 /// What a Pyrefly run read: its report on the files; the site-packages folders it read from, but for
-/// the commit's own; whether its settings named one of the folders it read; the folders of the
-/// projects its settings files make; why it read no environment's packages, when it read none; and
-/// the settings files it was not given.
+/// the commit's own; whether its settings name a folder of packages; the file under no settings file
+/// for which those folders were not read; why it read no environment's packages, when it read none;
+/// and the settings files it was not given.
 pub struct Checked {
     pub report: Report,
     pub site_packages: Vec<String>,
     pub settings_name_packages: bool,
-    pub projects: Vec<String>,
+    pub folders_not_read_for: Option<String>,
     pub no_environment: Option<String>,
     pub settings_left_out: Vec<(String, LeftOut)>,
 }
@@ -1269,18 +1269,6 @@ impl LeftOut {
     }
 }
 
-/// How a run gives Pyrefly the packages, in a repo whose settings files name some. When none does,
-/// the environment's folders are arguments, whichever is asked for.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Handed {
-    /// In each settings file: the folders it names, then the environment's. An argument would
-    /// replace those of every settings file.
-    InSettings,
-    /// As arguments, the environment's alone: for the files under no settings file. Pyrefly resolves
-    /// their imports otherwise once a settings file is added above them.
-    AsArguments,
-}
-
 /// The site-packages folders the environment gives a type checker, or why it gives none.
 pub(crate) fn packages_of(environment: &Environment) -> Result<Vec<String>, String> {
     match environment {
@@ -1301,8 +1289,8 @@ struct SettingsFile {
     text: String,
     left_out: Option<LeftOut>,
     /// Whether it makes its folder a project of Pyrefly's: a `pyproject.toml` does with a table for
-    /// Pyrefly, and one left out may hold one.
-    is_pyreflys: bool,
+    /// Pyrefly. None when it is not known: one left out may hold one.
+    is_pyreflys: Option<bool>,
     /// The folders `site-package-path` names, as written.
     folders: Vec<String>,
 }
@@ -1313,8 +1301,10 @@ impl SettingsFile {
         let settings = PyreflySettings::read(&rel, &text);
         SettingsFile {
             is_pyreflys: match &settings {
-                Some(settings) => settings.present || left_out.is_some(),
-                None => may_hold_pyreflys_table(&rel, &text),
+                Some(settings) if settings.present => Some(true),
+                Some(_) => left_out.is_none().then_some(false),
+                None if !rel.ends_with(PROJECT_MARKER) => Some(true),
+                None => (!may_hold_pyreflys_table(&text)).then_some(false),
             },
             folders: match (&settings, left_out) {
                 (Some(settings), None) => settings.site_packages(),
@@ -1341,7 +1331,7 @@ impl SettingsFile {
 /// folder's in the order Pyrefly prefers them.
 fn projects_of(configs: &[SettingsFile]) -> Vec<&SettingsFile> {
     let mut out: Vec<&SettingsFile> = Vec::new();
-    for file in configs.iter().filter(|f| f.is_pyreflys) {
+    for file in configs.iter().filter(|f| f.is_pyreflys != Some(false)) {
         if !out.iter().any(|p| p.folder() == file.folder()) {
             out.push(file);
         }
@@ -1349,14 +1339,15 @@ fn projects_of(configs: &[SettingsFile]) -> Vec<&SettingsFile> {
     out
 }
 
-/// Whether a file is in one of the projects' folders, or below it.
-fn in_a_project(file: &str, projects: &[String]) -> bool {
-    projects.iter().any(|dir| {
-        dir.is_empty()
-            || file
-                .strip_prefix(dir.as_str())
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
+/// Whether the settings file above a file, the nearest of the projects', is known to be Pyrefly's.
+fn is_in_a_project(file: &str, projects: &[(&SettingsFile, Vec<String>)]) -> bool {
+    let above = projects.iter().map(|(settings, _)| settings).filter(|s| {
+        let rest = file.strip_prefix(s.folder());
+        s.folder().is_empty() || rest.is_some_and(|rest| rest.starts_with('/'))
+    });
+    above
+        .max_by_key(|settings| settings.folder().len())
+        .is_some_and(|settings| settings.is_pyreflys == Some(true))
 }
 
 /// The folders a settings file names in `site-package-path`, in the repo's copy at `repo`: a
@@ -1490,12 +1481,10 @@ fn left_out(file: &str, text: &str) -> Option<LeftOut> {
     }
 }
 
-/// Whether a settings file that is not read as TOML may hold settings of Pyrefly's: not a
-/// `pyproject.toml` that cannot hold Pyrefly's name.
-fn may_hold_pyreflys_table(file: &str, text: &str) -> bool {
-    file.rsplit('/').next() != Some("pyproject.toml")
-        || text.contains("pyrefly")
-        || text.contains('\\')
+/// Whether a `pyproject.toml` that is not read as TOML may hold settings of Pyrefly's: not when it
+/// cannot hold Pyrefly's name.
+fn may_hold_pyreflys_table(text: &str) -> bool {
+    text.contains("pyrefly") || text.contains('\\')
 }
 
 fn run_in(
@@ -1504,7 +1493,6 @@ fn run_in(
     read: &dyn Fn(&str) -> Option<String>,
     program: &str,
     environment: &Environment,
-    handed: Handed,
 ) -> Result<Checked, String> {
     let repo = scratch.join("repo");
     let out = scratch.join("pysa");
@@ -1524,10 +1512,21 @@ fn run_in(
     let named = projects.iter().any(|(_, folders)| !folders.is_empty());
     let packages = packages_of(environment);
     let installed = packages.iter().flatten();
+    // A file under no settings file reads the arguments alone, and an argument replaces the folders
+    // of every settings file. Were it left without the environment's packages, its import of one
+    // could find a folder of the repo instead, also for the code that imports it. A settings file
+    // added above it would change how Pyrefly resolves its imports. The same holds for a file
+    // under one that is not known to be Pyrefly's.
+    let folders_not_read_for = python
+        .iter()
+        .map(|(rel, _)| rel)
+        .find(|rel| !is_in_a_project(rel, &projects))
+        .filter(|_| named && installed.clone().next().is_some())
+        .cloned();
     // Pyrefly starts no interpreter, whatever its settings name. In the scratch copy it would ask the
     // first Python on the PATH, never the repo's own.
     let mut environment_args = vec!["--skip-interpreter-query".to_string()];
-    if named && handed == Handed::InSettings {
+    if named && folders_not_read_for.is_none() {
         // The folders the project's settings name, then the environment's: the order Pyrefly 1.5.3
         // looks them up in when it asks an interpreter itself.
         for (settings, folders) in &projects {
@@ -1567,18 +1566,16 @@ fn run_in(
         ));
     }
     let report = Report::read(&out, &repo, files, named)?;
-    let places = projects.iter().flat_map(|(_, folders)| folders);
+    let folders = projects.iter().flat_map(|(_, folders)| folders);
+    let read = folders.filter(|_| folders_not_read_for.is_none());
     Ok(Checked {
         report,
-        site_packages: each_once(places.chain(installed).cloned())
+        site_packages: each_once(read.chain(installed).cloned())
             .into_iter()
             .filter(|place| !Path::new(place).starts_with(&own))
             .collect(),
         settings_name_packages: named,
-        projects: projects
-            .iter()
-            .map(|(settings, _)| settings.folder().to_string())
-            .collect(),
+        folders_not_read_for,
         no_environment: packages.as_ref().err().cloned(),
         settings_left_out: configs
             .iter()
@@ -1594,10 +1591,9 @@ pub fn run_pyrefly(
     read: &dyn Fn(&str) -> Option<String>,
     program: &str,
     environment: &Environment,
-    handed: Handed,
 ) -> Result<Checked, String> {
     let scratch = new_folder(&std::env::temp_dir(), "code-graph-pyrefly-")?;
-    let checked = run_in(&scratch, files, read, program, environment, handed);
+    let checked = run_in(&scratch, files, read, program, environment);
     let _ = std::fs::remove_dir_all(&scratch);
     checked
 }
@@ -1639,25 +1635,28 @@ struct OpenedPyrefly {
     environment: Environment,
 }
 
-impl OpenedPyrefly {
-    fn check(
-        &self,
-        files: &[(String, String)],
-        input: &ToolInput,
-        handed: Handed,
-    ) -> Result<Checked, String> {
-        run_pyrefly(files, input.read, &self.program, &self.environment, handed)
-    }
-
-    /// The answers for the graph's calls from a run handed its packages one way, and what it read.
-    fn answers(
-        &self,
-        input: &ToolInput,
-        modules: &PythonModules,
-        handed: Handed,
-    ) -> Result<(Checked, Vec<ToolAnswer>), String> {
-        let mut checked = self.check(&input.files, input, handed)?;
+impl OpenedTool for OpenedPyrefly {
+    fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
+        let modules = PythonModules::chosen(PythonTool::Pyrefly)?;
+        let mut checked = run_pyrefly(&input.files, input.read, &self.program, &self.environment)?;
         checked.report.aliases = modules.aliases;
+        if let Some(why) = &checked.no_environment {
+            let read = if checked.settings_name_packages {
+                "of the installed packages, only those in the folders site-package-path names are read"
+            } else {
+                "calls into installed packages are left unresolved"
+            };
+            sink.note(&format!("{NO_ENVIRONMENT}: {why}; {read}"));
+        }
+        if let Some(file) = &checked.folders_not_read_for {
+            sink.note(&format!(
+                "the folders site-package-path names were not read: {file} is under no settings file known to be Pyrefly's, so all code reads the environment's packages alone"
+            ));
+        }
+        for (file, why) in &checked.settings_left_out {
+            sink.note(&why.note(file));
+        }
+        sink.read_from(&checked.site_packages);
         let constructions = if modules.construction {
             Constructions::read(&input.files, &checked.report)
         } else {
@@ -1671,7 +1670,7 @@ impl OpenedPyrefly {
             &constructions,
         );
         let again = |files: &[(String, String)]| {
-            self.check(files, input, handed).map(|c| {
+            run_pyrefly(files, input.read, &self.program, &self.environment).map(|c| {
                 let mut report = c.report;
                 report.aliases = modules.aliases;
                 Box::new(report) as Box<dyn PythonTypes>
@@ -1706,58 +1705,6 @@ impl OpenedPyrefly {
             && let Some(overlay) = crate::python_own::rebound_overlay(&input.files)
         {
             crate::python_own::answer_again(input, &overlay, again, &constructions, &mut answers);
-        }
-        Ok((checked, answers))
-    }
-}
-
-/// The answer for a call in a file under no settings file, from the run that gives such files the
-/// environment. That run hides the packages a project names, so a value the project makes may be of
-/// another package there: where the projects' own run leads the call to other code of the repo,
-/// neither is proven.
-fn outside_projects(answer: ToolAnswer, in_settings: &ToolAnswer) -> ToolAnswer {
-    let ToolAnswer::Resolved { nodes: other, .. } = in_settings else {
-        return answer;
-    };
-    let agree = match &answer {
-        ToolAnswer::Resolved { nodes, .. } => nodes == other,
-        ToolAnswer::External { .. } => false,
-        _ => true,
-    };
-    if agree {
-        answer
-    } else {
-        ToolAnswer::Unresolved {
-            reason: None,
-            may: Vec::new(),
-        }
-    }
-}
-
-impl OpenedTool for OpenedPyrefly {
-    fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
-        let modules = PythonModules::chosen(PythonTool::Pyrefly)?;
-        let (checked, mut answers) = self.answers(input, &modules, Handed::InSettings)?;
-        if let Some(why) = &checked.no_environment {
-            let read = if checked.settings_name_packages {
-                "of the installed packages, only those in the folders site-package-path names are read"
-            } else {
-                "calls into installed packages are left unresolved"
-            };
-            sink.note(&format!("{NO_ENVIRONMENT}: {why}; {read}"));
-        }
-        for (file, why) in &checked.settings_left_out {
-            sink.note(&why.note(file));
-        }
-        sink.read_from(&checked.site_packages);
-        let outside = |call: &ToolCall| !in_a_project(&call.path, &checked.projects);
-        if checked.settings_name_packages && input.calls.iter().any(outside) {
-            let (_, given) = self.answers(input, &modules, Handed::AsArguments)?;
-            for ((call, answer), given) in input.calls.iter().zip(&mut answers).zip(given) {
-                if outside(call) {
-                    *answer = outside_projects(given, answer);
-                }
-            }
         }
         Ok(Answered::Answers(answers))
     }
@@ -2164,16 +2111,16 @@ mod tests {
             (
                 "a/pyproject.toml",
                 "[tool]\npyrefly = {\n  extends = \"x.toml\",\n}\n",
-                true,
+                None,
             ),
-            ("pyproject.toml", "[tool.pyrefly]\nsearch-path = [\n", true),
+            ("pyproject.toml", "[tool.pyrefly]\nsearch-path = [\n", None),
             (
                 "pyproject.toml",
                 "[\"\\x74ool\".pyrefly]\nextends = \"x.toml\"\n",
-                true,
+                None,
             ),
-            ("pyproject.toml", "[tool.ruff\n", false),
-            ("pyrefly.toml", "search-path = [\n", true),
+            ("pyproject.toml", "[tool.ruff\n", Some(false)),
+            ("pyrefly.toml", "search-path = [\n", Some(true)),
         ] {
             let found = SettingsFile::read(file.to_string(), text.to_string());
             assert_eq!(found.left_out, Some(LeftOut::NotToml), "{text}");
@@ -2231,14 +2178,20 @@ mod tests {
     }
 
     #[test]
-    fn a_file_is_in_the_projects_above_it() {
-        let projects = ["one".to_string(), "two/in".to_string()];
-        assert!(in_a_project("one/a.py", &projects));
-        assert!(in_a_project("two/in/b/a.py", &projects));
-        for file in ["a.py", "one.py", "onemore/a.py", "two/a.py"] {
-            assert!(!in_a_project(file, &projects), "{file}");
+    fn a_file_is_in_the_project_of_the_nearest_settings_file() {
+        let toml = |rel: &str| SettingsFile::read(rel.to_string(), String::new());
+        let [one, two, root] =
+            ["one/pyrefly.toml", "two/in/pyrefly.toml", "pyrefly.toml"].map(toml);
+        let escaped = "[tool.\"\\u0072uff\"]\nextends = \"x.toml\"\n";
+        let unknown = SettingsFile::read("one/in/pyproject.toml".into(), escaped.into());
+        let projects = [&one, &unknown, &two].map(|settings| (settings, Vec::new()));
+        for file in ["one/a.py", "one/b/a.py", "two/in/b/a.py"] {
+            assert!(is_in_a_project(file, &projects), "{file}");
         }
-        assert!(in_a_project("a.py", &[String::new()]));
+        for file in ["a.py", "one.py", "onemore/a.py", "two/a.py", "one/in/a.py"] {
+            assert!(!is_in_a_project(file, &projects), "{file}");
+        }
+        assert!(is_in_a_project("a.py", &[(&root, Vec::new())]));
     }
 
     #[test]
@@ -2251,24 +2204,6 @@ mod tests {
             "site-package-path = [\"/a b/\\\"q\\\"\",\"C:\\\\new\\\\x\",\"/é/日本\",\"/tab\\t\\u0001\\u007F\"]\n"
         );
         assert!(PyreflySettings::read("pyrefly.toml", &text).is_some());
-    }
-
-    #[test]
-    fn two_runs_that_lead_a_call_to_different_code_prove_neither() {
-        let resolved = |node: usize| ToolAnswer::Resolved {
-            nodes: vec![node],
-            may: Vec::new(),
-        };
-        let external = ToolAnswer::External { may: Vec::new() };
-        let neither = ToolAnswer::Unresolved {
-            reason: None,
-            may: Vec::new(),
-        };
-        assert_eq!(outside_projects(resolved(1), &resolved(1)), resolved(1));
-        assert_eq!(outside_projects(resolved(1), &external), resolved(1));
-        assert_eq!(outside_projects(external.clone(), &neither), external);
-        assert_eq!(outside_projects(external, &resolved(1)), neither);
-        assert_eq!(outside_projects(resolved(2), &resolved(1)), neither);
     }
 
     #[test]

@@ -1,9 +1,9 @@
 // The packages Pyrefly reads (rust/tools/src/pyrefly.rs, python_env.rs; docs/CODE_GRAPH.md, "Which
 // environment"): for each file, the folders its own settings file names, then the environment chosen
-// for the repo. The command line indexes a repo with the real Pyrefly; every other program is a
+// for the repo; the environment alone once some file is under no settings file. The command line indexes a repo with the real Pyrefly; every other program is a
 // stand-in.
 import { afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { graphDbPath } from "../../src/index.ts";
@@ -18,6 +18,7 @@ setDefaultTimeout(600_000);
 
 const GIT = Bun.which("git")!;
 const NO_ENVIRONMENT = "no Python environment found";
+const FOLDERS_NOT_READ = "the folders site-package-path names were not read";
 const ONLY_THE_FOLDERS = "only those in the folders site-package-path names are read";
 
 beforeAll(async () => {
@@ -74,13 +75,19 @@ function environment(dir: string, mark: string): string {
   return program(path.relative(scratch, path.join(dir, "bin", "python")), `echo "$0" >> '${started}'; exit 1`);
 }
 
-/** Indexes a repo of these files, and gives each call written in a function `of_<name>`, by its file and that name, and the layer's note. */
-async function indexed(files: Record<string, string>): Promise<{ calls: { path: string; src: string; state: string; dst: string | null }[]; note: string }> {
-  gitRepo(repo, { ".gitignore": `${RECORD_IGNORE}.venv/\n`, ...files });
+/** Runs `code-graph index` in the repo, and gives what it printed. */
+async function runIndex(): Promise<string> {
   const printed: string[] = [];
   const keep = (text: string) => void printed.push(text);
   const code = await runCli(["index"], { cwd: repo, out: keep, err: keep, env: { PATH: bin, PWD: repo, HOME: scratch } });
   expect({ code, printed: code === 0 ? "" : printed.join("\n") }).toEqual({ code: 0, printed: "" });
+  return printed.join("\n");
+}
+
+/** Indexes a repo of these files, and gives each call written in a function `of_<name>`, by its file and that name, and the layer's note. */
+async function indexed(files: Record<string, string>): Promise<{ calls: { path: string; src: string; state: string; dst: string | null }[]; note: string }> {
+  gitRepo(repo, { ".gitignore": `${RECORD_IGNORE}.venv/\n`, ...files });
+  await runIndex();
   return withGraphFile(
     graphDbPath(repo),
     (db) => {
@@ -236,9 +243,15 @@ describe("in a repo of several projects", () => {
     });
   });
 
-  test("a project that names no folder, and files under no settings file, read the environment's package", async () => {
-    const files = { ...ONE, "two/app.py": calls, "two/pyproject.toml": "[tool.pyrefly]\n", "tool.py": calls, "tools/pyproject.toml": '[project]\nname = "tools"\n', "tools/run.py": calls };
-    expect(await extpkgOf(files)).toEqual({ "one/app.py": "one/libs/extpkg/__init__.py", "two/app.py": "external", "tool.py": "external", "tools/run.py": "external" });
+  test("a project that names no folder reads the environment's package", async () => {
+    const files = { ...ONE, "two/app.py": calls, "two/pyproject.toml": "[tool.pyrefly]\n" };
+    expect(await extpkgOf(files)).toEqual({ "one/app.py": "one/libs/extpkg/__init__.py", "two/app.py": "external" });
+  });
+
+  test("with a file under no settings file, every file reads the environment alone, and the note says so", async () => {
+    const files = { ...ONE, ...TWO, "tools/pyproject.toml": '[project]\nname = "tools"\n', "tools/run.py": calls };
+    expect(await extpkgOf(files)).toEqual({ "one/app.py": "external", "two/app.py": "external", "tools/run.py": "external" });
+    expect((await indexed({ ...files, "one/more.py": calls })).note).toContain(`${FOLDERS_NOT_READ}: tools/run.py is under no settings file known to be Pyrefly's`);
   });
 
   test("a project in another's folder has only its own folders; a pyproject.toml without Pyrefly's table is no project", async () => {
@@ -263,6 +276,7 @@ describe("in a repo of several projects", () => {
   test("a folder outside the project, and one whose name TOML must escape, are read", async () => {
     const files = {
       ...ONE,
+      "pyrefly.toml": "",
       "one/pyrefly.toml": 'site-package-path = ["../common"]\n',
       "common/extpkg/__init__.py": copy("go"),
       ...TWO,
@@ -295,16 +309,58 @@ describe("in a repo of several projects", () => {
     expect(note).toContain("one/in/pyproject.toml is not read as TOML, so Pyrefly ran without that file's settings");
   });
 
-  test("a value a project makes, used under no settings file, never leads to another package's code", async () => {
-    const files = {
-      ...ONE,
-      "one/libs/extpkg/__init__.py": "class Thing:\n    def go(self) -> None:\n        return None\n",
-      "one/app.py": "import extpkg\n\n\ndef make() -> extpkg.Thing:\n    return extpkg.Thing()\n",
-      "tool.py": "from one.app import make\n\nthing = make()\n\n\ndef of_thing() -> None:\n    thing.go()\n",
-    };
-    const found = (await indexed(files)).calls;
-    expect(found).toHaveLength(1);
-    expect(["unresolved", "one/libs/extpkg/__init__.py"]).toContain(found[0]!.dst ?? found[0]!.state);
+  describe("and a folder of the repo named as an installed package", () => {
+    const THING = "class Thing:\n    def go(self) -> None:\n        return None\n";
+    const USE = "from reqs import Thing\n\n\ndef build():\n    return Thing()\n\n\nclass Holder:\n    def __init__(self):\n        self.t = Thing()\n";
+    const usesOf = (module: string) => `from ${module} import build, Holder\n\n\ndef of_built() -> None:\n    build().go()\n\n\ndef of_held() -> None:\n    Holder().t.go()\n`;
+    beforeEach(() => writeFiles(path.join(scratch, "python", "site-packages"), { "reqs/__init__.py": THING }));
+
+    /** Where the project's calls of `go`, on the installed package's class, lead. */
+    async function goOf(files: Record<string, string>): Promise<string[]> {
+      const found = (await indexed({ ...ONE, ...files })).calls.filter((c) => c.src === "built" || c.src === "held");
+      const callees = found.map((c) => c.dst ?? c.state).filter((dst) => !dst.endsWith("/use.py"));
+      expect(new Set(found.map((c) => c.src)).size).toBe(2);
+      return [...new Set(callees)];
+    }
+
+    const SEARCH = `search-path = [".", ".."]\n${LIBS}`;
+    test.each([
+      ["beside the folder above", SEARCH, "tools/reqs", "external"],
+      ["beside the folder above, no search-path", LIBS, "tools/reqs", "unresolved"],
+      ["beside the file", SEARCH, "tools/x/reqs", "external"],
+      ["beside the file, no search-path", LIBS, "tools/x/reqs", "unresolved"],
+    ])("%s: a value made under no settings file never leads there", async (_, settings, folder, state) => {
+      expect(await goOf({ "one/pyrefly.toml": settings, "one/app.py": usesOf("tools.x.use"), "tools/x/use.py": USE, [`${folder}/__init__.py`]: THING })).toEqual([state]);
+    });
+
+    test.each([
+      ["another tool's key written with an escape", '[tool."r\\u0075ff"]\nextends = "x.toml"\n'],
+      ["another tool's table, not read as TOML 1.0", '[tool]\nruff = {\n  a = "pyrefly",\n}\n'],
+    ])("nor one made under a pyproject.toml not known to be Pyrefly's: %s", async (_, text) => {
+      expect(await goOf({ "one/app.py": usesOf("inner.use"), "one/inner/use.py": USE, "one/inner/reqs/__init__.py": THING, "one/inner/pyproject.toml": text })).toEqual(["external"]);
+    });
+  });
+
+  test("an environment with no folder of packages leaves each project its own folders", async () => {
+    writeFiles(repo, { ".venv/pyvenv.cfg": "" });
+    const { calls: found, note } = await indexed({ ...ONE, "tool.py": calls });
+    expect(found).toContainEqual({ path: "one/app.py", src: "extpkg", state: "resolved", dst: "one/libs/extpkg/__init__.py" });
+    expect(found).toContainEqual({ path: "tool.py", src: "extpkg", state: "unresolved", dst: null });
+    expect(note).not.toContain(FOLDERS_NOT_READ);
+  });
+
+  test.each([
+    ["no settings file names a folder", { "one/app.py": calls, "one/pyrefly.toml": "", "tool.py": calls }],
+    ["every file is under a settings file", { ...ONE, ...TWO }],
+    ["a file is under none", { ...ONE, ...TWO, "tool.py": calls }],
+  ])("Pyrefly checks once when %s, and a second index says current", async (_, files) => {
+    const checks = path.join(scratch, "checks");
+    rmSync(path.join(bin, "pyrefly"));
+    program("bin/pyrefly", `[ "$1" = check ] && echo check >> '${checks}'\nexec '${realpathSync(pyrefly())}' "$@"`);
+    await indexed(files);
+    expect(readFileSync(checks, "utf8")).toBe("check\n");
+    expect(await runIndex()).toContain("current");
+    expect(readFileSync(checks, "utf8")).toBe("check\n");
   });
 });
 
