@@ -15,11 +15,12 @@ import path from "node:path";
 import type { Actor } from "../../../src/index.ts";
 import { ensureCliBinary } from "../native/cli-binary.ts";
 import { runCli } from "../rust-cli.ts";
-import { BASE_LAYER, buildLayer, graphDbPath, layerNoteText, layerRow, openGraphDb, parseAnchor, upsertArea, upsertConcept } from "../../../src/index.ts";
+import { buildLayer, graphDbPath, layerNoteText, layerRow, openGraphDb, parseAnchor, upsertArea, upsertConcept } from "../../../src/index.ts";
 import { createServer, GraphSession, SERVER_NAME, SERVER_VERSION, TOOL_GROUP_KEY, TOOL_GROUPS, TOOLS } from "../../../src/mcp/index.ts";
 import { restoreEnv, setEnv } from "../../lib/env.ts";
 import { commitFiles, gitRepo } from "../../lib/project.ts";
 import { openSqlite } from "../../lib/graph-file.ts";
+import { MAIN_LAYER } from "../../lib/values.ts";
 
 setDefaultTimeout(30_000);
 
@@ -470,7 +471,7 @@ describe("a graph that cannot answer as it stands", () => {
     expect(texts(stats)[0]!.split("\n")[1]).toBe(behind);
     const db = openGraphDb(repo);
     try {
-      expect(layerRow(db, BASE_LAYER)?.commit_sha).toBe(first);
+      expect(layerRow(db, MAIN_LAYER)?.commit_sha).toBe(first);
     } finally {
       db.close();
     }
@@ -519,8 +520,8 @@ describe("code_graph_stats and a note that holds \"; \"", () => {
     // A graph an older build wrote holds each column as prose, its parts joined by "; ": each column reads as one part.
     const db = openSqlite(graphDbPath(repo), { strict: true });
     try {
-      const row = db.query("SELECT strategy_note, actionable_note FROM layers WHERE layer = 'base'").get() as { strategy_note: string; actionable_note: string };
-      db.run("UPDATE layers SET strategy_note = ?, actionable_note = ? WHERE layer = 'base'", [layerNoteText(row.strategy_note), layerNoteText(row.actionable_note)]);
+      const row = db.query(`SELECT strategy_note, actionable_note FROM layers WHERE layer = '${MAIN_LAYER}'`).get() as { strategy_note: string; actionable_note: string };
+      db.run(`UPDATE layers SET strategy_note = ?, actionable_note = ? WHERE layer = '${MAIN_LAYER}'`, [layerNoteText(row.strategy_note), layerNoteText(row.actionable_note)]);
     } finally {
       db.close();
     }
@@ -542,8 +543,8 @@ describe("code_graph_stats and a note that holds \"; \"", () => {
     const db = openSqlite(graphDbPath(repo), { strict: true });
     let actionable: string;
     try {
-      actionable = layerNoteText((db.query("SELECT actionable_note FROM layers WHERE layer = 'base'").get() as { actionable_note: string }).actionable_note)!;
-      db.run("UPDATE layers SET strategy_note = ?, actionable_note = ? WHERE layer = 'base'", [`${informational}; ${actionable}`, actionable]);
+      actionable = layerNoteText((db.query(`SELECT actionable_note FROM layers WHERE layer = '${MAIN_LAYER}'`).get() as { actionable_note: string }).actionable_note)!;
+      db.run(`UPDATE layers SET strategy_note = ?, actionable_note = ? WHERE layer = '${MAIN_LAYER}'`, [`${informational}; ${actionable}`, actionable]);
     } finally {
       db.close();
     }

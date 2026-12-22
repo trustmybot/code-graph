@@ -1,7 +1,7 @@
 //! The read commands: find, symbol, scope, map, stats, edges,
 //! unresolved, duplicates, dead, impact, tests-for and path, and diff, which builds the two layers it
-//! compares. Each answers from the base layer as it
-//! was built, says what it was read from, and says when the graph is behind HEAD (or --ref).
+//! compares. Each answers from the layer `repo::read_layer` chooses as it was built,
+//! says what it was read from, and says when the graph is behind HEAD (or --ref).
 use crate::args::{self, Opt, Parsed, flag, text, texts};
 use crate::repo::{self, GraphRead, js_trim};
 use crate::usage;

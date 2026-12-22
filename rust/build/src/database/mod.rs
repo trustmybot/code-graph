@@ -50,6 +50,41 @@ pub fn diff_layer(commit: &str) -> String {
     format!("{DIFF_LAYER_PREFIX}{commit}")
 }
 
+/// The prefix of the layers `code-graph index` builds, one per checkout of the repo.
+pub use code_graph_knowledge::CHECKOUT_LAYER_PREFIX;
+
+/// The layer `code-graph index` builds in a checkout: the main checkout's when `worktree` is `None`,
+/// else that of the linked worktree git keeps under the name `worktree` in its `worktrees` folder.
+/// A worktree git names `main` gets `checkout:worktrees/main`: a worktree's name is one folder's
+/// name, so it holds no `/`, and no other checkout's layer can be named so.
+pub fn checkout_layer(worktree: Option<&str>) -> String {
+    match worktree {
+        None => format!("{CHECKOUT_LAYER_PREFIX}main"),
+        Some("main") => format!("{CHECKOUT_LAYER_PREFIX}worktrees/main"),
+        Some(name) => format!("{CHECKOUT_LAYER_PREFIX}{name}"),
+    }
+}
+
+/// The checkout layers the graph holds, by name.
+pub fn checkout_layers(db: &Connection) -> rusqlite::Result<Vec<String>> {
+    db.prepare("SELECT layer FROM layers WHERE substr(layer, 1, length(?1)) = ?1 ORDER BY layer")?
+        .query_map([CHECKOUT_LAYER_PREFIX], |row| row.get(0))?
+        .collect()
+}
+
+/// Drops the layers named, all in one write transaction, so another connection sees each whole or
+/// not at all; with none named it takes no write lock.
+pub fn drop_layers(db: &mut Connection, layers: &[String]) -> rusqlite::Result<()> {
+    if layers.is_empty() {
+        return Ok(());
+    }
+    let dropping = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for layer in layers {
+        drop_layer(&dropping, layer)?;
+    }
+    dropping.commit()
+}
+
 /// Drops the diff layers of earlier runs that no run is likely still reading, so they do not pile
 /// up: a diff layer is dropped only when it is not in `keep` (the calling run's), not among the
 /// `DIFF_LAYERS_KEPT_NEWEST` most recently built, and built more than `DIFF_LAYER_KEPT_FOR_MILLIS`
@@ -351,6 +386,44 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap()
+    }
+
+    #[test]
+    fn no_worktree_name_gives_the_main_checkouts_layer_or_another_worktrees() {
+        assert_eq!(checkout_layer(None), "checkout:main");
+        assert_eq!(checkout_layer(Some("fix")), "checkout:fix");
+        assert_eq!(checkout_layer(Some("main")), "checkout:worktrees/main");
+        // The names nearest to the escaped one; git's names are folder names, with no `/`.
+        let names = ["main", "main1", "worktrees", "worktrees-main", "Main"];
+        let mut layers: Vec<String> = names.map(|name| checkout_layer(Some(name))).to_vec();
+        layers.push(checkout_layer(None));
+        layers.sort();
+        layers.dedup();
+        assert_eq!(layers.len(), names.len() + 1);
+    }
+
+    #[test]
+    fn dropping_named_layers_leaves_every_other_and_checkout_layers_lists_only_those() {
+        let mut db = graph_with_layers(
+            "drop-named",
+            &[
+                (BASE_LAYER, 0),
+                ("checkout:a", 0),
+                ("checkout:main", 0),
+                ("diff:a", 0),
+                ("later:checkout:x", 0),
+            ],
+        );
+        assert_eq!(
+            checkout_layers(&db).unwrap(),
+            ["checkout:a", "checkout:main"]
+        );
+        drop_layers(&mut db, &[]).unwrap();
+        drop_layers(&mut db, &["checkout:a".to_string()]).unwrap();
+        assert_eq!(
+            layers_left(&db),
+            ["base", "checkout:main", "diff:a", "later:checkout:x"]
+        );
     }
 
     #[test]

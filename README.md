@@ -1,6 +1,6 @@
 # graph
 
-`@trustmybot/code-graph` builds a code graph of a git repo's base branch: its files, symbols,
+`@trustmybot/code-graph` builds a code graph of a git repo at a commit: its files, symbols,
 calls, imports and data access, kept in a SQLite file the package reads its answers from. Its
 core is Rust ([docs/RUST_MIGRATION.md](docs/RUST_MIGRATION.md)), shipped prebuilt for each
 platform, and it depends on no other program: a program
@@ -154,6 +154,20 @@ command it names carries the read's `--repo` and `--ref`, so it builds the same 
 folder. When `code-graph index` makes `.code-graph/`, it writes a `.gitignore` in it holding `*`, so
 git ignores the graph without a change to the repo's own `.gitignore`.
 
+One graph file can hold the layers of a host such as tmb beside the command's own:
+
+- `code-graph index` writes the layer of the checkout it runs in: `checkout:main` for the main
+  checkout, `checkout:<name>` for a linked worktree. It drops a worktree's layer once git no longer
+  lists the worktree, and never writes or drops `base`, `task:<id>` or `feature:<id>`, which are the
+  host's.
+- A read uses the checkout's layer or `base`, whichever is at HEAD (or `--ref`); with neither there,
+  the checkout's own, else `base`. `index` builds nothing when either already holds the commit;
+  `--force` builds the checkout's own.
+- A graph built by an older `code-graph` holds its layer as `base`. It answers until the next `index`
+  builds the checkout's own, and stays in the file, since it cannot be told from a host's.
+
+[docs/CODE_GRAPH.md](docs/CODE_GRAPH.md#what-the-file-holds) has the full rules.
+
 ### As an MCP server
 
 `code-graph mcp` serves one repo's graph to any MCP client over stdio, as read-only tools in the
@@ -202,7 +216,8 @@ Every tool listed carries `annotations.readOnlyHint: true`; a host that must ser
 should filter `listTools()` on `annotations.readOnlyHint`, so a tool added later that writes is left
 out until the host chooses to serve it.
 
-By default a session reads `<repo>/.code-graph/graph.db` at its base layer. A host that keeps its
+By default a session reads `<repo>/.code-graph/graph.db` at the checkout's layer or `base`, chosen on
+each call as the commands choose it. A host that keeps its
 graph elsewhere names the database, by path (opened read only) or as its own open `bun:sqlite`
 `Database` (on Node, `node:sqlite`'s) (never closed by the session), and the layer to answer from:
 

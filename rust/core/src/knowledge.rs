@@ -64,7 +64,13 @@ fn lazy_commit_reader(
 #[napi(js_name = "recheckAreas")]
 pub fn recheck_areas(db: GraphRef, commit: String, program: Option<String>) -> Result<()> {
     in_transaction(&db, |db| {
-        Ok(knowledge::recheck_areas(db, &commit, program.as_deref())?)
+        let layer = knowledge::checked_layer(db)?;
+        Ok(knowledge::recheck_areas(
+            db,
+            &layer,
+            &commit,
+            program.as_deref(),
+        )?)
     })
 }
 
@@ -73,7 +79,8 @@ pub fn recheck_areas(db: GraphRef, commit: String, program: Option<String>) -> R
 pub fn recheck_concepts(db: GraphRef, repo_dir: String, commit: String) -> Result<()> {
     let mut read = lazy_commit_reader(repo_dir, commit.clone());
     in_transaction(&db, |db| {
-        knowledge::recheck_concepts(db, &commit, &mut read)
+        let layer = knowledge::checked_layer(db)?;
+        knowledge::recheck_concepts(db, &layer, &commit, &mut read)
     })
 }
 

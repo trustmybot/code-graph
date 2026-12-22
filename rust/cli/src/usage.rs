@@ -33,7 +33,7 @@ pub const DIFF_USAGE: &str = r#"Usage: code-graph diff [<commit> [<commit>] | <c
   The working folder is its tracked files, as git diff reads them: untracked files are left out.
   The index and the working folder are each written as a commit object no ref names, as git stash
   create writes one, leaving the index, HEAD, refs and files as they were. Builds each side into a
-  diff layer of the graph, or reads the base layer when it holds that commit. Of the diff layers,
+  diff layer of the graph, or reads this checkout's layer or base at that commit. Of the diff layers,
   it keeps this run's, the 4 built most recently and any built within the last hour, and drops the
   rest. Lists that are cut give their full count.
   Writes: in <repo>/.code-graph/, diff layers in graph.db and the parse rows they add, which the
@@ -210,10 +210,13 @@ Every command takes --repo <dir> and --help, and every one but mcp --json. Run `
 /// The usage of `code-graph index`.
 pub const INDEX_USAGE: &str = r#"Usage: code-graph index [--ref <ref>] [--strategy type-based|name-based] [--force]
   Build the repo's code graph from a git commit: --ref when given, else HEAD; never the working tree.
-  Builds nothing when the graph is already current with that commit, unless --force.
+  Writes the layer of this checkout: checkout:main for the main checkout, checkout:<name> for a linked
+  worktree. Never writes base, the layer a host such as tmb builds. Builds nothing when this
+  checkout's layer or base already holds that commit, unless --force. Drops the layers of worktrees
+  git no longer lists.
   --ref <ref>        the commit to build from (a branch, tag or commit)
   --strategy <name>  how calls are resolved: type-based (the default) or name-based
-  --force            build it again even when it is current
+  --force            build this checkout's layer again even when the graph is current
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output
   --help         print this help"#;

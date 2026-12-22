@@ -4,20 +4,20 @@
 //! runs: its script is `typescript_script`'s, and without one those languages stay name-based and
 //! the layer's note says so. A type-based `index` first installs the pinned tool of each language of
 //! the commit that the find order finds no copy of, as `tools install` does.
-use code_graph_build::database::{layer_row, open_graph_db};
+use code_graph_build::database::{BASE_LAYER, open_graph_db};
 use code_graph_build::git_source::{has_no_commit, resolve_commit};
 use code_graph_build::languages::LANGUAGES;
 use code_graph_build::layer::{BuildOptions, build_layer};
-use code_graph_build::tool_edges::{still_built_with, tool_in};
+use code_graph_build::tool_edges::tool_in;
 use code_graph_cli::args::{self, Opt, Parsed, flag, text};
 use code_graph_cli::build_setup::{
     TYPE_BASED, download, ignore_graph_folder, install_build_tools, strategy_of, typescript_script,
 };
 use code_graph_cli::commands::Fail;
-use code_graph_cli::repo::{self, BASE_LAYER, PROGRAM};
+use code_graph_cli::repo::{self, PROGRAM};
 use code_graph_cli::usage;
 use code_graph_extract::settings::FORMATS;
-use code_graph_read::{EXTRACTOR_VERSION, Graph, js_json, text as lines};
+use code_graph_read::{Graph, js_json, text as lines};
 use code_graph_tools::{
     CopyPlaces, InstallResult, LanguageTool, ToolCopy, ToolOf, install_tool, machine_places,
     missing_tools, tool_line, tool_rows,
@@ -86,6 +86,12 @@ pub fn index(args: &[String], cwd: &Path) -> Result<Done, Fail> {
     }
     let commit = resolve_commit(&repo, reference)
         .ok_or_else(|| Fail::Failure(format!("{reference} names no commit in {repo}")))?;
+    let own_layer = repo::own_layer(&repo).ok_or_else(|| {
+        Fail::Failure(format!(
+            "git does not say which checkout {repo} is, so there is no layer to build; run `git -C {repo} rev-parse --git-dir --git-common-dir` to see why"
+        ))
+    })?;
+    let sql_failure = |e: rusqlite::Error| Fail::Failure(e.to_string());
     let file = repo::graph_file(&repo);
     let mut db = open_graph_db(Path::new(&file), PROGRAM).map_err(Fail::Failure)?;
     ignore_graph_folder(&file).map_err(Fail::Failure)?;
@@ -99,19 +105,23 @@ pub fn index(args: &[String], cwd: &Path) -> Result<Done, Fail> {
     };
     let mut err: Vec<String> = installed;
     err.extend(failed.iter().map(|line| format!("{PROGRAM}: {line}")));
-    let held = layer_row(&db, BASE_LAYER).map_err(|e| Fail::Failure(e.to_string()))?;
-    let current = held.is_some_and(|held| {
-        held.commit_sha == commit
-            && held.extractor == EXTRACTOR_VERSION
-            && held.strategy == strategy
-            && (held.strategy != TYPE_BASED
-                || still_built_with(&repo, held.built_with.as_deref(), &places))
-    });
-    if !values.flag("force") && current {
+    // The checkout's own layer, or a host's `base` a read would answer from just as well.
+    let current = if values.flag("force") {
+        None
+    } else {
+        repo::current_layer(&db, &repo, &commit, &strategy, &places).map_err(sql_failure)?
+    };
+    if let Some(layer) = current {
+        repo::drop_gone_checkouts(&mut db, &repo).map_err(sql_failure)?;
         return Ok(Done::with_err(
             vec![if json {
                 stringify(
-                    &json!({ "repo": repo, "ref": reference, "commit": commit, "current": true, "strategy": strategy }),
+                    &json!({ "repo": repo, "ref": reference, "commit": commit, "current": true, "layer": layer, "strategy": strategy }),
+                )
+            } else if layer == BASE_LAYER {
+                format!(
+                    "The code graph of {repo} is current: its layer {layer} was built from {reference} at {} by this {PROGRAM}; nothing to build (--force builds this checkout's own layer).",
+                    &commit[..commit.len().min(12)]
                 )
             } else {
                 format!(
@@ -130,10 +140,12 @@ pub fn index(args: &[String], cwd: &Path) -> Result<Done, Fail> {
         typescript_script: typescript_script(&env),
     };
     let stats =
-        build_layer(&mut db, &repo, &commit, BASE_LAYER, &options).map_err(Fail::Failure)?;
+        build_layer(&mut db, &repo, &commit, &own_layer, &options).map_err(Fail::Failure)?;
+    // After the build, which reuses the parses the dropped layers held.
+    repo::drop_gone_checkouts(&mut db, &repo).map_err(sql_failure)?;
     drop(db);
     let graph = Graph::open(&file).map_err(Fail::from)?;
-    let languages = code_graph_read::language_counts(&graph, BASE_LAYER).map_err(Fail::from)?;
+    let languages = code_graph_read::language_counts(&graph, &own_layer).map_err(Fail::from)?;
     let stats = serde_json::to_value(&stats).map_err(|e| Fail::Failure(e.to_string()))?;
     let languages = serde_json::to_value(&languages).map_err(|e| Fail::Failure(e.to_string()))?;
     if json {
@@ -255,14 +267,11 @@ fn indexed_languages(cwd: &Path, repo_option: Option<&str>) -> Result<Vec<String
     }
     let db = open_graph_db(Path::new(&file), PROGRAM).map_err(Fail::Failure)?;
     let failure = |e: rusqlite::Error| Fail::Failure(e.to_string());
-    let indexed = db
-        .prepare("SELECT 1 FROM layers WHERE layer = 'base'")
-        .and_then(|mut query| query.exists([]))
-        .map_err(failure)?;
-    if !indexed {
-        return Err(refusal());
-    }
-    code_graph_tools::base_languages(&db).map_err(failure)
+    let head = resolve_commit(&repo, "HEAD");
+    let layer = repo::read_layer(&db, &repo, head.as_deref(), &|_| true)
+        .map_err(failure)?
+        .ok_or_else(refusal)?;
+    code_graph_tools::layer_languages(&db, &layer).map_err(failure)
 }
 
 /// `installTools`: installs each tool the languages miss; a tool the find order finds a copy of is

@@ -11,6 +11,7 @@ import { runCli } from "../rust-cli.ts";
 import { openSqlite } from "../../lib/graph-file.ts";
 import { git } from "../../lib/git.ts";
 import { commitFiles, gitRepo } from "../../lib/project.ts";
+import { MAIN_LAYER } from "../../lib/values.ts";
 
 setDefaultTimeout(60_000);
 
@@ -260,24 +261,24 @@ describe("code-graph diff", () => {
     ]);
   });
 
-  test("leaves the base layer as it was; a second diff of other commits keeps the first run's diff layers", async () => {
+  test("leaves the checkout's layer as it was; a second diff of other commits keeps the first run's diff layers", async () => {
     expect((await cg(["index", "--ref", "HEAD~1", "--strategy", "name-based"])).code).toBe(0);
-    const baseLayer = layers().find((l) => l.layer === "base")!;
-    expect(baseLayer.commit_sha).toBe(base);
-    // The base layer holds the base commit: the diff reads it and builds only the candidate.
+    const ownLayer = layers().find((l) => l.layer === MAIN_LAYER)!;
+    expect(ownLayer.commit_sha).toBe(base);
+    // The checkout's layer holds the base commit: the diff reads it and builds only the candidate.
     const first = await diffJson("HEAD~1", "HEAD");
-    expect(first.base.layer).toBe("base");
+    expect(first.base.layer).toBe(MAIN_LAYER);
     expect(first.candidate.layer).toBe(`diff:${candidate}`);
-    expect(layers().map((l) => l.layer)).toEqual(["base", `diff:${candidate}`]);
+    expect(layers().map((l) => l.layer)).toEqual([MAIN_LAYER, `diff:${candidate}`]);
     const third = commitFiles(repo, { "extra.py": lines("def extra():", "    return 5") }, "third");
     const second = await diffJson(candidate, third);
     expect(named(second.added.items)).toEqual(["extra.py#extra"]);
-    expect(layers().map((l) => l.layer)).toEqual(["base", `diff:${candidate}`, `diff:${third}`].sort());
+    expect(layers().map((l) => l.layer)).toEqual([MAIN_LAYER, `diff:${candidate}`, `diff:${third}`].sort());
     // A run comparing other commits leaves the first run's layer, which a concurrent first run may still read.
     const latest = await diffJson(base, third);
-    expect(latest.base.layer).toBe("base");
-    expect(layers().map((l) => l.layer)).toEqual(["base", `diff:${candidate}`, `diff:${third}`].sort());
-    expect(layers().find((l) => l.layer === "base")).toEqual(baseLayer);
+    expect(latest.base.layer).toBe(MAIN_LAYER);
+    expect(layers().map((l) => l.layer)).toEqual([MAIN_LAYER, `diff:${candidate}`, `diff:${third}`].sort());
+    expect(layers().find((l) => l.layer === MAIN_LAYER)).toEqual(ownLayer);
   });
 
   test("a rerun of the same diff reuses its diff layers without rebuilding them, refreshes their built time and gives the same answer", async () => {

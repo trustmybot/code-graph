@@ -1,14 +1,15 @@
 //! `code-graph diff`: takes git diff's forms (`diff_form`), builds each side's commit into a layer
 //! of the repo's graph and answers what the candidate added, removed and changed against the base
 //! (code_graph_read's `graph_diff`). The index and the working folder are each made a commit
-//! object first, as `git stash create` makes one, so every later step reads a commit. The base layer is reused when it holds the commit asked for, and is otherwise
-//! left as it was; a diff layer already holding its commit is reused too. A run drops only the
-//! diff layers of earlier runs that are neither among the newest few nor built within the hour, so
-//! it never drops a layer another recent run may be reading.
+//! object first, as `git stash create` makes one, so every later step reads a commit. The checkout's
+//! own layer or `base` is reused when it holds the commit asked for, and is otherwise left
+//! as it was; a diff layer already holding its commit is reused too. A run drops only the diff layers
+//! of earlier runs that are neither among the newest few nor built within the hour, so it never drops
+//! a layer another recent run may be reading.
 use crate::args::{self, flag, text};
 use crate::build_setup::{ignore_graph_folder, strategy_of, typescript_script};
 use crate::commands::{Fail, Out};
-use crate::repo::{self, BASE_LAYER, PROGRAM};
+use crate::repo::{self, PROGRAM};
 use crate::usage;
 use code_graph_build::database::{
     DIFF_LAYER_PREFIX, diff_layer, drop_diff_layers, layer_row, open_graph_db, refresh_built_at,
@@ -217,23 +218,26 @@ fn reuse(db: &mut Connection, side: &Side, strategy: &str, tools: &Tools) -> Res
     Ok(held)
 }
 
-/// The layer that holds `commit` built by `strategy`: the base layer when it does, else its diff layer.
+/// The layer that holds `commit` built by `strategy`: the checkout's own or `base` when one does
+/// (`repo::current_layer`), else its diff layer.
 fn layer_for(db: &Connection, commit: &str, strategy: &str, tools: &Tools) -> Result<String, Fail> {
-    Ok(if holds(db, BASE_LAYER, commit, strategy, tools)? {
-        BASE_LAYER.to_string()
-    } else {
-        diff_layer(commit)
-    })
+    Ok(
+        repo::current_layer(db, tools.repo, commit, strategy, tools.places)
+            .map_err(sql_failure)?
+            .unwrap_or_else(|| diff_layer(commit)),
+    )
 }
 
 /// Drops the diff layers no recent run is likely still reading, never `base`'s or `candidate`'s,
 /// and builds each side whose layer does not already hold its commit: a diff layer is named by its
 /// commit, so runs of the same commits share it. A diff layer reused is refreshed, as `reuse` says.
+/// Only diff layers are built: a side whose checkout layer or `base` was built again at another
+/// commit since it was chosen moves to its diff layer.
 fn build_sides(
     db: &mut Connection,
     tools: &Tools,
-    base: &Side,
-    candidate: &Side,
+    base: &mut Side,
+    candidate: &mut Side,
     strategy: &str,
 ) -> Result<(), Fail> {
     drop_diff_layers(db, &[&base.layer, &candidate.layer]).map_err(sql_failure)?;
@@ -246,6 +250,12 @@ fn build_sides(
         typescript_script: typescript_script(&env),
     };
     for side in [base, candidate] {
+        if reuse(db, side, strategy, tools)? {
+            continue;
+        }
+        if !side.layer.starts_with(DIFF_LAYER_PREFIX) {
+            side.layer = diff_layer(&side.commit);
+        }
         if !reuse(db, side, strategy, tools)? {
             build_layer(db, tools.repo, &side.commit, &side.layer, &options)
                 .map_err(Fail::Failure)?;
@@ -339,19 +349,19 @@ fn run(
         repo,
         places: &places,
     };
-    let base = Side {
+    let mut base = Side {
         reference: base_ref,
         source: base_source,
         layer: layer_for(&db, &base_commit, strategy, &tools)?,
         commit: base_commit,
     };
-    let candidate = Side {
+    let mut candidate = Side {
         reference: candidate_ref,
         source: candidate_source,
         layer: layer_for(&db, &candidate_commit, strategy, &tools)?,
         commit: candidate_commit,
     };
-    build_sides(&mut db, &tools, &base, &candidate, strategy)?;
+    build_sides(&mut db, &tools, &mut base, &mut candidate, strategy)?;
     drop(db);
     let answer = read_diff(file, repo, &base.layer, &candidate.layer, listed.as_ref())?;
     Ok(Run {
@@ -690,13 +700,18 @@ mod tests {
 
         /// Runs `build_sides` for HEAD~1 against HEAD, as one `code-graph diff` run does.
         fn run(&mut self) -> (Side, Side) {
-            let base = self.side("HEAD~1");
-            let candidate = self.side("HEAD");
+            let (base, candidate) = (self.side("HEAD~1"), self.side("HEAD"));
+            self.build(base, candidate)
+        }
+
+        fn build(&mut self, mut base: Side, mut candidate: Side) -> (Side, Side) {
             let tools = Tools {
                 repo: &self.repo,
                 places: &self.places,
             };
-            assert!(build_sides(&mut self.db, &tools, &base, &candidate, NAME_BASED).is_ok());
+            assert!(
+                build_sides(&mut self.db, &tools, &mut base, &mut candidate, NAME_BASED).is_ok()
+            );
             (base, candidate)
         }
 
@@ -839,6 +854,24 @@ mod tests {
         }
         let row = layer_row(&fixture.db, &candidate.layer).unwrap().unwrap();
         assert_eq!(row.files, 999, "reused, not rebuilt");
+    }
+
+    #[test]
+    fn a_side_whose_layer_moved_since_it_was_chosen_is_built_into_its_diff_layer() {
+        let mut fixture = Fixture::new("moved");
+        fixture.run();
+        // The host's base layer holds HEAD when the run chooses it, and another commit when it builds.
+        fixture
+            .db
+            .execute("UPDATE layers SET layer = 'base' WHERE layer LIKE 'diff:%' AND commit_sha = (SELECT commit_sha FROM layers ORDER BY symbols DESC LIMIT 1)", [])
+            .unwrap();
+        let (base, candidate) = (fixture.side("HEAD~1"), fixture.side("HEAD"));
+        assert_eq!(candidate.layer, "base");
+        fixture.set("base", "commit_sha", "moved");
+        let (_, candidate) = fixture.build(base, candidate);
+        assert_eq!(candidate.layer, format!("diff:{}", candidate.commit));
+        let base = layer_row(&fixture.db, "base").unwrap().unwrap();
+        assert_eq!(base.commit_sha, "moved", "a diff never writes base");
     }
 
     #[test]

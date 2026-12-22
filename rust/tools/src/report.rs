@@ -45,11 +45,16 @@ pub struct ToolRow {
 
 /// The languages of the repo's indexed base branch, by name; none when it is not indexed yet.
 pub fn base_languages(db: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
+    layer_languages(db, BASE_LAYER)
+}
+
+/// The languages of the files of `layer`, by name; none when the graph does not hold it.
+pub fn layer_languages(db: &rusqlite::Connection, layer: &str) -> rusqlite::Result<Vec<String>> {
     let mut query = db.prepare(
         "SELECT DISTINCT lang FROM files WHERE layer = ? AND lang IS NOT NULL ORDER BY lang",
     )?;
     query
-        .query_map([BASE_LAYER], |row| row.get::<_, String>(0))?
+        .query_map([layer], |row| row.get::<_, String>(0))?
         .collect()
 }
 

@@ -13,9 +13,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Actor } from "../../src/index.ts";
 import { runCli } from "./rust-cli.ts";
-import { BASE_LAYER, buildLayer, deadCode, type DeadCodeAnswer, type DeadCodeRow, EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, layerRow, lookupSymbol, OlderExtractorError, openGraphDb, openGraphDbReadOnly, upsertArea } from "../../src/index.ts";
+import { buildLayer, deadCode, type DeadCodeAnswer, type DeadCodeRow, EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, layerRow, lookupSymbol, OlderExtractorError, openGraphDb, openGraphDbReadOnly, upsertArea } from "../../src/index.ts";
 import { createServer } from "../../src/mcp/index.ts";
 import { gitRepo } from "../lib/project.ts";
+import { MAIN_LAYER } from "../lib/values.ts";
 
 setDefaultTimeout(30_000);
 
@@ -81,7 +82,7 @@ afterAll(() => {
 function dead(options: Parameters<typeof deadCode>[2] = {}): DeadCodeAnswer {
   const db = openGraphDb(repo);
   try {
-    return deadCode(db, BASE_LAYER, options);
+    return deadCode(db, MAIN_LAYER, options);
   } finally {
     db.close();
   }
@@ -110,7 +111,7 @@ describe("the four lists", () => {
   test("the listing agrees with the card: a test-only function's card lists only the test file as caller", () => {
     const db = openGraphDb(repo);
     try {
-      const [card] = lookupSymbol(db, BASE_LAYER, "onlyTest").cards;
+      const [card] = lookupSymbol(db, MAIN_LAYER, "onlyTest").cards;
       expect(card!.callers.map((c) => c.path)).toEqual(["tests/a.test.ts"]);
       expect(card!.tests).toEqual(["tests/a.test.ts"]);
     } finally {
@@ -305,7 +306,7 @@ describe("classes, constructors and the catalog", () => {
   function langDead(options: Parameters<typeof deadCode>[2] = {}): DeadCodeAnswer {
     const db = openGraphDb(langRepo);
     try {
-      return deadCode(db, BASE_LAYER, options);
+      return deadCode(db, MAIN_LAYER, options);
     } finally {
       db.close();
     }
@@ -332,7 +333,7 @@ describe("classes, constructors and the catalog", () => {
   test("the extractors mark classes and constructors as TypeScript, Python, Java and C++ declare them, and the graph stores both", () => {
     const db = openGraphDb(langRepo);
     try {
-      const marked = db.query("SELECT qualified_name AS name, makes_objects, constructs FROM symbols WHERE layer = ? AND (makes_objects = 1 OR constructs = 1) ORDER BY qualified_name").all(BASE_LAYER);
+      const marked = db.query("SELECT qualified_name AS name, makes_objects, constructs FROM symbols WHERE layer = ? AND (makes_objects = 1 OR constructs = 1) ORDER BY qualified_name").all(MAIN_LAYER);
       expect(marked).toEqual([
         { name: "Bag", makes_objects: 1, constructs: 0 },
         { name: "Bag.Bag", makes_objects: 0, constructs: 1 },
@@ -358,7 +359,7 @@ describe("classes, constructors and the catalog", () => {
 
   test("a graph of schema 27 is refused by a read-only open, and an ordinary open adds the columns and rebuilds its layers before any is read", async () => {
     const old = openGraphDb(langRepo);
-    const sha = layerRow(old, BASE_LAYER)!.commit_sha;
+    const sha = layerRow(old, MAIN_LAYER)!.commit_sha;
     // The symbols table as schema 27 made it: no columns for what a declaration says.
     old.run("ALTER TABLE symbols DROP COLUMN makes_objects");
     old.run("ALTER TABLE symbols DROP COLUMN constructs");
@@ -370,11 +371,11 @@ describe("classes, constructors and the catalog", () => {
       expect(GRAPH_SCHEMA_VERSION).toBe(28);
       expect(upgraded.query("SELECT name FROM pragma_table_info('symbols') WHERE name IN ('makes_objects', 'constructs') ORDER BY name").all()).toEqual([{ name: "constructs" }, { name: "makes_objects" }]);
       // Marked as built by an older extractor, which the listing refuses; a build at the same commit fills the columns.
-      expect(layerRow(upgraded, BASE_LAYER)).toMatchObject({ commit_sha: sha, extractor: 0 });
-      expect(() => deadCode(upgraded, BASE_LAYER)).toThrow(OlderExtractorError);
-      await buildLayer(upgraded, langRepo, sha, BASE_LAYER, { strategy: "name-based" });
-      expect(layerRow(upgraded, BASE_LAYER)).toMatchObject({ extractor: EXTRACTOR_VERSION });
-      expect(upgraded.query("SELECT count(*) AS n FROM symbols WHERE layer = ? AND constructs = 1").get(BASE_LAYER)).toEqual({ n: 8 });
+      expect(layerRow(upgraded, MAIN_LAYER)).toMatchObject({ commit_sha: sha, extractor: 0 });
+      expect(() => deadCode(upgraded, MAIN_LAYER)).toThrow(OlderExtractorError);
+      await buildLayer(upgraded, langRepo, sha, MAIN_LAYER, { strategy: "name-based" });
+      expect(layerRow(upgraded, MAIN_LAYER)).toMatchObject({ extractor: EXTRACTOR_VERSION });
+      expect(upgraded.query("SELECT count(*) AS n FROM symbols WHERE layer = ? AND constructs = 1").get(MAIN_LAYER)).toEqual({ n: 8 });
     } finally {
       upgraded.close();
     }
@@ -384,8 +385,8 @@ describe("classes, constructors and the catalog", () => {
   test("a layer built by an older extractor is refused by the query, `code-graph dead` and code_graph_dead, naming `code-graph index`; once rebuilt it answers", async () => {
     const before = langDead();
     const db = openGraphDb(langRepo);
-    const sha = layerRow(db, BASE_LAYER)!.commit_sha;
-    db.run("UPDATE layers SET extractor = ? WHERE layer = ?", [EXTRACTOR_VERSION - 1, BASE_LAYER]);
+    const sha = layerRow(db, MAIN_LAYER)!.commit_sha;
+    db.run("UPDATE layers SET extractor = ? WHERE layer = ?", [EXTRACTOR_VERSION - 1, MAIN_LAYER]);
     db.close();
 
     expect(() => langDead()).toThrow(OlderExtractorError);
@@ -415,7 +416,7 @@ describe("classes, constructors and the catalog", () => {
 
     const rebuild = openGraphDb(langRepo);
     try {
-      await buildLayer(rebuild, langRepo, sha, BASE_LAYER, { strategy: "name-based" });
+      await buildLayer(rebuild, langRepo, sha, MAIN_LAYER, { strategy: "name-based" });
     } finally {
       rebuild.close();
     }
@@ -427,7 +428,7 @@ describe("classes, constructors and the catalog", () => {
     const db = openGraphDb(langRepo);
     try {
       // The tables the graph holds: data_source symbols whose signature is `table` (tablesOf of the deleted src/lookups.ts).
-      const tables = db.query("SELECT qualified_name FROM symbols WHERE layer = ? AND kind = 'data_source' AND signature = 'table'").all(BASE_LAYER) as { qualified_name: string }[];
+      const tables = db.query("SELECT qualified_name FROM symbols WHERE layer = ? AND kind = 'data_source' AND signature = 'table'").all(MAIN_LAYER) as { qualified_name: string }[];
       expect(tables.map((table) => table.qualified_name)).toEqual(expect.arrayContaining(["sqlite_master", "sqlite_schema", "pragma_database_list"]));
     } finally {
       db.close();
@@ -472,7 +473,7 @@ describe("overrides called through their base", () => {
       const db = openGraphDb(overrideRepo);
       let answer: DeadCodeAnswer;
       try {
-        answer = deadCode(db, BASE_LAYER, {});
+        answer = deadCode(db, MAIN_LAYER, {});
       } finally {
         db.close();
       }
@@ -510,7 +511,7 @@ describe("overrides called through their base", () => {
       const db = openGraphDb(holderRepo);
       let answer: DeadCodeAnswer;
       try {
-        answer = deadCode(db, BASE_LAYER, {});
+        answer = deadCode(db, MAIN_LAYER, {});
       } finally {
         db.close();
       }

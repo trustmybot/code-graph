@@ -1,7 +1,9 @@
 //! The re-check on a graph with the columns it reads and writes: what each area, placement and
 //! concept is marked, and which paths are test files. The parity with the TypeScript re-check on
 //! graphs the TypeScript build wrote is tests/unit/native/knowledge-recheck.test.ts.
-use code_graph_knowledge::{recheck_areas, recheck_concepts, test_files_of};
+use code_graph_knowledge::{
+    BASE_LAYER, checked_layer, recheck_areas, recheck_concepts, rechecks_after, test_files_of,
+};
 use rusqlite::{Connection, params};
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -9,7 +11,8 @@ const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 fn graph() -> Connection {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(
-        "CREATE TABLE files (layer TEXT, path TEXT);
+        "CREATE TABLE layers (layer TEXT PRIMARY KEY, built_at TEXT);
+         CREATE TABLE files (layer TEXT, path TEXT);
          CREATE TABLE symbols (id INTEGER PRIMARY KEY, layer TEXT, path TEXT, qualified_name TEXT, parent_id INTEGER);
          CREATE TABLE areas (id TEXT PRIMARY KEY, name TEXT UNIQUE, purpose TEXT, parent_id TEXT, include TEXT, exclude TEXT,
            builtin INTEGER, status TEXT, status_reason TEXT, file_count INTEGER, written_count INTEGER, checked_sha TEXT,
@@ -67,8 +70,8 @@ fn areas_are_marked_ok_broken_or_for_review_and_tests_is_written_once() {
         [],
     )
     .unwrap();
-    recheck_areas(&db, COMMIT, Some("tmb")).unwrap();
-    recheck_areas(&db, COMMIT, None).unwrap();
+    recheck_areas(&db, BASE_LAYER, COMMIT, Some("tmb")).unwrap();
+    recheck_areas(&db, BASE_LAYER, COMMIT, None).unwrap();
     assert_eq!(status(&db, "steady"), ("ok".into(), None, 4));
     assert_eq!(
         status(&db, "empty"),
@@ -164,7 +167,7 @@ fn concepts_name_their_anchors_and_design_page_gone() {
         asked.push(path.to_string());
         Ok((path == "README.md").then(|| "# Fixture\n## Été\n".to_string()))
     };
-    recheck_concepts(&db, COMMIT, &mut read).unwrap();
+    recheck_concepts(&db, BASE_LAYER, COMMIT, &mut read).unwrap();
     let marks: Vec<(String, String, Option<String>, String)> = db
         .prepare("SELECT id, status, status_reason, checked_sha FROM concepts ORDER BY id")
         .unwrap()
@@ -210,6 +213,57 @@ fn a_file_the_reader_cannot_read_stops_the_recheck_with_its_words() {
     db.execute("INSERT INTO concepts (id, name, design_page, status) VALUES ('c', 'c', 'README.md', 'verified')", [])
         .unwrap();
     let mut read = |_: &str| Err("git could not list the tree of abc".to_string());
-    let error = recheck_concepts(&db, COMMIT, &mut read).unwrap_err();
+    let error = recheck_concepts(&db, BASE_LAYER, COMMIT, &mut read).unwrap_err();
     assert_eq!(error.to_string(), "git could not list the tree of abc");
+}
+
+#[test]
+fn declared_rows_are_checked_against_base_else_the_checkout_layer_built_last() {
+    let db = graph();
+    let build = |layer: &str, built_at: &str| {
+        db.execute("INSERT INTO layers VALUES (?, ?)", [layer, built_at])
+            .unwrap();
+    };
+    assert_eq!(checked_layer(&db).unwrap(), BASE_LAYER);
+    build("task:x", "2026-01-09");
+    assert_eq!(checked_layer(&db).unwrap(), BASE_LAYER);
+    build("checkout:main", "2026-01-03");
+    build("checkout:old", "2026-01-02");
+    assert_eq!(checked_layer(&db).unwrap(), "checkout:main");
+    // Built in the same millisecond, the later one written.
+    build("checkout:fix", "2026-01-03");
+    assert_eq!(checked_layer(&db).unwrap(), "checkout:fix");
+    assert!(rechecks_after(&db, "checkout:main").unwrap());
+    assert!(!rechecks_after(&db, "task:x").unwrap());
+    build(BASE_LAYER, "2026-01-01");
+    assert_eq!(checked_layer(&db).unwrap(), BASE_LAYER);
+    assert!(!rechecks_after(&db, "checkout:main").unwrap());
+    assert!(rechecks_after(&db, BASE_LAYER).unwrap());
+}
+
+#[test]
+fn a_recheck_reads_the_layer_it_is_given() {
+    let db = graph();
+    area(&db, "steady", r#"["src/*.ts"]"#, "[]", 1);
+    db.execute("INSERT INTO files VALUES ('checkout:main', 'src/a.ts')", [])
+        .unwrap();
+    recheck_areas(&db, "checkout:main", COMMIT, None).unwrap();
+    assert_eq!(status(&db, "steady"), ("ok".into(), None, 1));
+    assert_eq!(
+        tests_area_files(&db),
+        0,
+        "the tests area holds the checkout's test files, none"
+    );
+    recheck_areas(&db, BASE_LAYER, COMMIT, None).unwrap();
+    assert_eq!(tests_area_files(&db), 1);
+}
+
+/// How many files the built-in tests area holds.
+fn tests_area_files(db: &Connection) -> i64 {
+    db.query_row(
+        "SELECT file_count FROM areas WHERE name = 'tests'",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
 }

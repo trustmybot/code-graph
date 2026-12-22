@@ -1,5 +1,5 @@
-//! The knowledge re-check a build runs after writing a commit's base layer, the twin of
-//! src/knowledge: each area and each placement checked against the base layer's files and symbols
+//! The knowledge re-check a build runs after writing a commit's base layer, or a checkout's layer in
+//! a graph with no base layer: each area and each placement checked against that layer's files and symbols
 //! (`recheckAreas`), each concept's anchors and design page (`recheckConcepts`), and the one rule
 //! that says which files are test files (`testFilesOf`). Each writes the rows its TypeScript twin
 //! writes, on a connection the caller holds, inside the caller's transaction.
@@ -11,12 +11,45 @@ pub mod diagrams;
 pub mod markdown;
 pub mod writes;
 
+use rusqlite::{Connection, OptionalExtension};
+
 pub use areas::{ensure_tests_area, recheck_areas, test_files_of};
 pub use concepts::{parse_anchor, recheck_concepts};
 pub use markdown::{anchors_of, prose_lines, slugify};
 
 /// The layer of the base branch.
 pub const BASE_LAYER: &str = "base";
+
+/// The prefix of the layers `code-graph index` builds, one per checkout of the repo.
+pub const CHECKOUT_LAYER_PREFIX: &str = "checkout:";
+
+/// The layer the declared areas, concepts and databases are checked against: `base` when the graph
+/// holds it, else the checkout layer built last; `base`, which holds nothing, when there is neither.
+pub fn checked_layer(db: &Connection) -> rusqlite::Result<String> {
+    db.query_row(
+        "SELECT layer FROM layers WHERE layer = ?1 OR substr(layer, 1, length(?2)) = ?2 ORDER BY layer = ?1 DESC, built_at DESC, rowid DESC LIMIT 1",
+        [BASE_LAYER, CHECKOUT_LAYER_PREFIX],
+        |row| row.get(0),
+    )
+    .optional()
+    .map(|layer| layer.unwrap_or_else(|| BASE_LAYER.to_string()))
+}
+
+/// Whether a build of `layer` re-checks the declared rows against it: `base` always, a checkout
+/// layer only in a graph that holds no `base`.
+pub fn rechecks_after(db: &Connection, layer: &str) -> rusqlite::Result<bool> {
+    Ok(layer == BASE_LAYER
+        || (layer.starts_with(CHECKOUT_LAYER_PREFIX) && checked_layer(db)? != BASE_LAYER))
+}
+
+/// How a refusal names the layer a write was checked against.
+fn layer_words(layer: &str) -> String {
+    if layer == BASE_LAYER {
+        "the base branch".to_string()
+    } else {
+        format!("the layer {layer}")
+    }
+}
 
 /// The program that writes graph.db, as a row's author names it: `PROGRAM_NAME` in src/program.ts.
 pub const PROGRAM_NAME: &str = "code-graph";

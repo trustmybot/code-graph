@@ -8,8 +8,7 @@ use crate::database::write::{
     dir_of,
 };
 use crate::database::{
-    BASE_LAYER, LayerRow, NAME_BASED, TYPE_BASED, clear_layer, iso_time, layer_note_text,
-    layer_row, now_millis,
+    LayerRow, NAME_BASED, TYPE_BASED, clear_layer, iso_time, layer_note_text, layer_row, now_millis,
 };
 use crate::git_source::{TreeEntry, commit_reader, list_tree, read_blobs};
 use crate::languages::{file_languages, module_of_languages, unread_language};
@@ -1103,7 +1102,8 @@ pub fn layer_is_current(
 
 /// `buildLayer` with name-based resolution: indexes the repo at `commit` into `layer`, replacing it
 /// in one transaction, unless the layer is already at `commit`, built by this extractor by name,
-/// and `force` is not set. A base layer then re-checks every concept, then every area.
+/// and `force` is not set. A build of the layer the declared rows are checked against (`rechecks_after`)
+/// then re-checks every concept, then every area.
 pub fn build_layer(
     db: &mut Connection,
     repo_dir: &str,
@@ -1174,11 +1174,11 @@ pub fn build_layer(
         });
     }
     let applied = apply_layer(&transaction, layer, commit, &planned, strategy, &by_tool)?;
-    if layer == BASE_LAYER {
+    if code_graph_knowledge::rechecks_after(&transaction, layer).map_err(sql)? {
         let mut read = commit_reader(repo_dir, &planned.tree);
-        code_graph_knowledge::recheck_concepts(&transaction, commit, &mut read)
+        code_graph_knowledge::recheck_concepts(&transaction, layer, commit, &mut read)
             .map_err(|e| e.to_string())?;
-        code_graph_knowledge::recheck_areas(&transaction, commit, places.program.as_deref())
+        code_graph_knowledge::recheck_areas(&transaction, layer, commit, places.program.as_deref())
             .map_err(sql)?;
     }
     let (unresolved_calls, calls) = calls_and_reasons(&transaction)?;
@@ -1208,6 +1208,7 @@ pub fn build_layer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::BASE_LAYER;
 
     #[test]
     fn a_script_is_minified_when_its_lines_average_over_110_characters() {

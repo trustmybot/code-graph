@@ -539,7 +539,8 @@ fn text_result(texts: Vec<String>, is_error: bool) -> Value {
 }
 
 impl Session {
-    /// The session of `repo`'s tools, answering from its own graph at the base layer unless
+    /// The session of `repo`'s tools, answering from its own graph at the layer
+    /// `repo::read_layer` chooses on each call unless
     /// `source` names another graph database or layer.
     pub fn new(repo: String, source: Source) -> Self {
         Session {
@@ -1178,7 +1179,7 @@ mod tests {
         let refusal = lookup["content"][0]["text"].as_str().unwrap();
         assert!(
             refusal.starts_with(&format!(
-                "the code graph at {} holds only the diff layers code-graph diff builds, no base layer;",
+                "the code graph at {} holds the diff layers code-graph diff builds, but neither this checkout's layer (checkout:main) nor the layer base;",
                 file.display()
             )),
             "{refusal}"
@@ -1200,7 +1201,7 @@ mod tests {
         assert_eq!(
             lookup["content"][0]["text"].as_str().unwrap(),
             format!(
-                "the code graph at {} holds only the diff layers code-graph diff builds, no base layer; run `code-graph index --repo {}` to build it",
+                "the code graph at {} holds the diff layers code-graph diff builds, but neither this checkout's layer (checkout:main) nor the layer base; run `code-graph index --repo {}` to build it",
                 file.display(),
                 repo.repo()
             )

@@ -40,4 +40,4 @@ pub use install::{
     BuildInstall, Fetched, InstallResult, Offer, install_missing, install_tool, missing_tools,
 };
 pub use kit::{CopyPlaces, PROGRAM_NAME, TOOLS_FOLDER, machine_places, tools_folder};
-pub use report::{ToolOf, ToolRow, base_languages, tool_line, tool_rows};
+pub use report::{ToolOf, ToolRow, base_languages, layer_languages, tool_line, tool_rows};

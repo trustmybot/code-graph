@@ -1,9 +1,9 @@
-//! The re-check of the concepts: each concept's anchors checked against the base
+//! The re-check of the concepts: each concept's anchors checked against a
 //! layer and its design page against the commit's files; a concept whose code or page is gone is
 //! marked broken, never dropped.
 use crate::clock::{new_id, now_iso};
 use crate::markdown::anchors_of;
-use crate::{BASE_LAYER, RecheckError, short_commit};
+use crate::{RecheckError, checked_layer, short_commit};
 use code_graph_read::js_text::js_trim;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
@@ -29,17 +29,22 @@ fn anchor_text(path: &str, qualified_name: &str) -> String {
     }
 }
 
-/// `anchorPresent` on the base layer: the file, or the symbol in it when the anchor names one.
-fn anchor_present(db: &Connection, path: &str, qualified_name: &str) -> rusqlite::Result<bool> {
+/// `anchorPresent` on `layer`: the file, or the symbol in it when the anchor names one.
+fn anchor_present(
+    db: &Connection,
+    layer: &str,
+    path: &str,
+    qualified_name: &str,
+) -> rusqlite::Result<bool> {
     let found = if qualified_name.is_empty() {
         db.prepare_cached("SELECT 1 FROM files WHERE layer = ? AND path = ?")?
-            .query_row(params![BASE_LAYER, path], |_| Ok(()))
+            .query_row(params![layer, path], |_| Ok(()))
             .optional()?
     } else {
         db.prepare_cached(
             "SELECT 1 FROM symbols WHERE layer = ? AND path = ? AND qualified_name = ?",
         )?
-        .query_row(params![BASE_LAYER, path, qualified_name], |_| Ok(()))
+        .query_row(params![layer, path, qualified_name], |_| Ok(()))
         .optional()?
     };
     Ok(found.is_some())
@@ -62,11 +67,12 @@ fn design_page_gone(
     Ok(None)
 }
 
-/// `recheckConcepts`: marks whether each anchor is in the base layer, then each concept verified or
+/// `recheckConcepts`: marks whether each anchor is in `layer`, then each concept verified or
 /// broken at `commit`, naming its anchors gone and what of its design page is gone. `read` answers a
 /// file of the commit by path, none when the commit lacks it, as `commitReader` does.
 pub fn recheck_concepts(
     db: &Connection,
+    layer: &str,
     commit: &str,
     read: &mut dyn FnMut(&str) -> Result<Option<String>, String>,
 ) -> Result<(), RecheckError> {
@@ -79,7 +85,7 @@ pub fn recheck_concepts(
         .collect::<rusqlite::Result<_>>()?;
     let mut gone: HashMap<String, Vec<String>> = HashMap::new();
     for (concept_id, ordinal, path, qualified_name) in anchors {
-        let present = anchor_present(db, &path, &qualified_name)?;
+        let present = anchor_present(db, layer, &path, &qualified_name)?;
         db.prepare_cached(
             "UPDATE concept_anchors SET present = ? WHERE concept_id = ? AND ordinal = ?",
         )?
@@ -148,7 +154,7 @@ pub struct ConceptWritten {
 }
 
 /// `upsertConcept`: writes a concept as `actor` (its JSON text) at `commit`, replacing the one of the
-/// same name, when every anchor is in the base layer and its design page in the commit; `read`
+/// same name, when every anchor is in the `checked_layer` and its design page in the commit; `read`
 /// answers a file of the commit, as `readerAt` does, and is called only for a design page.
 pub fn upsert_concept(
     db: &Connection,
@@ -157,9 +163,10 @@ pub fn upsert_concept(
     commit: &str,
     read: &mut dyn FnMut(&str) -> Result<Option<String>, String>,
 ) -> Result<ConceptWritten, RecheckError> {
+    let layer = checked_layer(db)?;
     let mut missing = Vec::new();
     for anchor in &input.anchors {
-        if !anchor_present(db, &anchor.path, &anchor.qualified_name)? {
+        if !anchor_present(db, &layer, &anchor.path, &anchor.qualified_name)? {
             missing.push(anchor_text(&anchor.path, &anchor.qualified_name));
         }
     }

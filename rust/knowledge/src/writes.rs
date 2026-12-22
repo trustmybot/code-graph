@@ -3,7 +3,7 @@
 //! with those whose symbol is missing named.
 use crate::areas::{ensure_tests_area, symbol_present, test_files_of};
 use crate::clock::{new_id, now_iso};
-use crate::{BASE_LAYER, PROGRAM_NAME};
+use crate::{PROGRAM_NAME, checked_layer, layer_words};
 use code_graph_read::AreaAnswer;
 use code_graph_read::area_list::{area_answer, area_answers, unplaced};
 use code_graph_read::areas::{Area, TESTS_AREA, glob_matcher, holds, layer_files, list_areas};
@@ -94,7 +94,8 @@ pub fn upsert_area(
     commit: &str,
 ) -> rusqlite::Result<Written<AreaAnswer>> {
     ensure_tests_area(db, PROGRAM_NAME)?;
-    let files = layer_files(db, BASE_LAYER)?;
+    let layer = checked_layer(db)?;
+    let files = layer_files(db, &layer)?;
     let existing = area_answer(db, &input.name)?;
     let builtin = existing.as_ref().is_some_and(|area| area.builtin);
     let placements = distinct_placements(input.placements.as_deref().unwrap_or_default());
@@ -106,13 +107,14 @@ pub fn upsert_area(
     }
     let mut missing = Vec::new();
     for placement in &placements {
-        if !symbol_present(db, &placement.path, &placement.qualified_name)? {
+        if !symbol_present(db, &layer, &placement.path, &placement.qualified_name)? {
             missing.push(placement_text(placement));
         }
     }
     if !missing.is_empty() {
         return refused(format!(
-            "these placements name no symbol of the base branch: {}",
+            "these placements name no symbol of {}: {}",
+            layer_words(&layer),
             missing.join(", ")
         ));
     }
@@ -127,7 +129,8 @@ pub fn upsert_area(
         .collect();
     if !empty.is_empty() {
         return refused(format!(
-            "these patterns match no file of the base branch: {}",
+            "these patterns match no file of {}: {}",
+            layer_words(&layer),
             empty.join(", ")
         ));
     }
@@ -249,10 +252,10 @@ pub fn areas_of(db: &Connection, paths: &[String]) -> rusqlite::Result<Vec<(Stri
     Ok(out)
 }
 
-/// `mainAreasOfPaths`: the main area of each file of the base layer that is a path given or under a
+/// `mainAreasOfPaths`: the main area of each file of the `checked_layer` that is a path given or under a
 /// folder given, each area once, in the order of the files' paths.
 pub fn main_areas_of_paths(db: &Connection, paths: &[String]) -> rusqlite::Result<Vec<String>> {
-    let named: Vec<String> = layer_files(db, BASE_LAYER)?
+    let named: Vec<String> = layer_files(db, &checked_layer(db)?)?
         .into_iter()
         .filter(|file| {
             paths.iter().any(|p| {

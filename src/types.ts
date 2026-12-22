@@ -713,7 +713,7 @@ export type Area = {
   builtin: boolean;
   status: AreaStatus;
   statusReason: string | null;
-  /** How many files of the base branch it holds now. */
+  /** How many files of the layer it was last checked against it holds: `base`, or in a graph with none the checkout layer built last. */
   files: number;
   /** How many it held when it was last written; a move of more than a quarter marks it for review. */
   filesWhenWritten: number;
@@ -733,8 +733,8 @@ export type AreaRefusal = {
 };
 /**
  * Writes an area, replacing the one of the same name and its placements. Each include pattern must
- * match a file of the base branch and each placement name a symbol of it; an area needs a pattern
- * or a placement. The parent must exist and be top-level, and "tests" keeps its built-in rule.
+ * match a file of the base branch and each placement name a symbol of it (in a graph with no `base`
+ * layer, of the checkout layer built last); an area needs a pattern or a placement. The parent must exist and be top-level, and "tests" keeps its built-in rule.
  */
 export declare function upsertArea(db: Database, actor: Actor, input: {
   name: string;
@@ -759,7 +759,7 @@ export declare function removeArea(db: Database, name: string): {
  */
 export declare function areasOf(db: Database, paths: readonly string[]): Map<string, string[]>;
 /**
- * The main area of each file of the base branch that a path names, as the file itself or as a
+ * The main area of each file of the base branch (in a graph with no `base` layer, of the checkout layer built last) that a path names, as the file itself or as a
  * folder with files under it, each area once, in the order of the files' paths. A path the graph does not hold,
  * or one whose files are in no area, adds none.
  */
@@ -810,7 +810,7 @@ export type Concept = {
 export declare function parseAnchor(text: string): Anchor;
 /**
  * Writes a concept, replacing the one of the same name. Every anchor must be in the current
- * base graph, and its design page, when it names one, in the base branch's commit: a concept is
+ * base graph (in a graph with no `base` layer, the checkout layer built last), and its design page, when it names one, in the base branch's commit: a concept is
  * anchored only on proof. Returns the concept, or the anchors not found and what of the page is not.
  */
 export declare function upsertConcept(db: Database, actor: Actor, input: {
@@ -848,7 +848,7 @@ export declare function getDatabase(db: Database, idOrName: string): NamedDataba
 /**
  * Writes a database, replacing the one of the same name. Its name is not blank, its purpose is one
  * line, and it includes at least one pattern, none blank. A write whose patterns hold a file of the
- * base branch that another database holds is refused, naming both and the file.
+ * base branch (in a graph with no `base` layer, of the checkout layer built last) that another database holds is refused, naming both and the file.
  */
 export declare function upsertDatabase(db: Database, actor: Actor, input: {
   name: string;
@@ -1286,7 +1286,8 @@ export type InputSchema = {
 /**
  * Answers the tools of one repo; each call opens the graph afresh, so an index run between calls is seen.
  * A host serving the tools in its own process passes MCP `tools/list` to listTools() and `tools/call` to
- * call(). By default it reads the repo's .code-graph/graph.db at its base layer; `source` names another
+ * call(). By default it reads the repo's .code-graph/graph.db at the checkout's layer or `base`, whichever is
+ * at HEAD, else the checkout's own, else `base`; `source` names another
  * graph database, open or by path (an open one is never closed here), and the layer to answer from.
  */
 export declare class GraphSession {
@@ -1441,7 +1442,7 @@ export type GraphRead = {
 /**
  * The graph a read answers from, when not the repo's own: `db`, a graph database the host opened or
  * the path of one, read in place of the repo's .code-graph/graph.db, and `layer`, the layer to answer
- * from in place of the base layer, such as a task's or a feature's.
+ * from in place of the one the session chooses, such as a task's or a feature's.
  */
 export type GraphSource = {
   db?: Database | string;

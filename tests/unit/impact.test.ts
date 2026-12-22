@@ -10,9 +10,10 @@ import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { runCli } from "./rust-cli.ts";
-import { BASE_LAYER, callPaths, impact, type ImpactAnswer, openGraphDb, type PathAnswer, testsFor, type TestsForAnswer } from "../../src/index.ts";
+import { callPaths, impact, type ImpactAnswer, openGraphDb, type PathAnswer, testsFor, type TestsForAnswer } from "../../src/index.ts";
 import { createServer } from "../../src/mcp/index.ts";
 import { gitRepo } from "../lib/project.ts";
+import { MAIN_LAYER } from "../lib/values.ts";
 
 setDefaultTimeout(30_000);
 
@@ -47,8 +48,8 @@ beforeAll(async () => {
   // A may edge, as a type-based tool would make for a call it cannot pin to one target: viaMay may call leaf.
   const db = openGraphDb(repo);
   try {
-    const id = (name: string) => (db.query("SELECT id FROM symbols WHERE layer = ? AND qualified_name = ? AND path = 'src/core.ts'").get(BASE_LAYER, name) as { id: number }).id;
-    db.query("INSERT INTO may_edges (layer, src_id, dst_id, kind, line, pos, candidates, rule) VALUES (?, ?, ?, 'calls', 7, 0, 2, 'override')").run(BASE_LAYER, id("viaMay"), id("leaf"));
+    const id = (name: string) => (db.query("SELECT id FROM symbols WHERE layer = ? AND qualified_name = ? AND path = 'src/core.ts'").get(MAIN_LAYER, name) as { id: number }).id;
+    db.query("INSERT INTO may_edges (layer, src_id, dst_id, kind, line, pos, candidates, rule) VALUES (?, ?, ?, 'calls', 7, 0, 2, 'override')").run(MAIN_LAYER, id("viaMay"), id("leaf"));
   } finally {
     db.close();
   }
@@ -76,7 +77,7 @@ const depths = (answer: Found) => Object.fromEntries(answer.callers.map((c) => [
 
 describe("impact", () => {
   test("lists the callers at every depth over must edges, each with its depth, a cycle walked once", () => {
-    const answer = found(withDb((db) => impact(db, BASE_LAYER, "leaf")));
+    const answer = found(withDb((db) => impact(db, MAIN_LAYER, "leaf")));
     expect(answer.symbol).toEqual({ qualifiedName: "leaf", kind: "function", path: "src/core.ts", line: 1 });
     expect(depths(answer)).toEqual({ mid: 1, ping: 1, pong: 2, top: 2 });
     expect(answer.total).toBe(4);
@@ -88,7 +89,7 @@ describe("impact", () => {
   });
 
   test("ends with the tests covering the symbol or any caller, test code never listed as a caller", () => {
-    const answer = found(withDb((db) => impact(db, BASE_LAYER, "leaf")));
+    const answer = found(withDb((db) => impact(db, MAIN_LAYER, "leaf")));
     expect(answer.callers.some((c) => c.path.startsWith("tests/"))).toBe(false);
     expect(answer.tests.map((t) => t.test)).toEqual(["tests/core.test.ts", "tests/mid.test.ts"]);
     expect(answer.tests.find((t) => t.test === "tests/core.test.ts")).toEqual({ test: "tests/core.test.ts", reaches: { qualifiedName: "ping", path: "src/core.ts" }, depth: 2 });
@@ -96,17 +97,17 @@ describe("impact", () => {
   });
 
   test("caps the walk at depth and pages the callers", () => {
-    const shallow = found(withDb((db) => impact(db, BASE_LAYER, "leaf", { maxDepth: 1 })));
+    const shallow = found(withDb((db) => impact(db, MAIN_LAYER, "leaf", { maxDepth: 1 })));
     expect(depths(shallow)).toEqual({ mid: 1, ping: 1 });
     expect(shallow.depth).toBe(1);
-    const page = found(withDb((db) => impact(db, BASE_LAYER, "leaf", { limit: 2, offset: 1 })));
+    const page = found(withDb((db) => impact(db, MAIN_LAYER, "leaf", { limit: 2, offset: 1 })));
     expect(page.callers.map((c) => c.qualifiedName)).toEqual(["ping", "pong"]);
     expect(page).toMatchObject({ total: 4, offset: 1, limit: 2, more: 1 });
   });
 
   test("with may, lists the callers reached only through may edges apart, labelled, and leaves the must list and counts as they are", () => {
-    const plain = found(withDb((db) => impact(db, BASE_LAYER, "leaf")));
-    const answer = found(withDb((db) => impact(db, BASE_LAYER, "leaf", { may: true })));
+    const plain = found(withDb((db) => impact(db, MAIN_LAYER, "leaf")));
+    const answer = found(withDb((db) => impact(db, MAIN_LAYER, "leaf", { may: true })));
     expect(answer.callers).toEqual(plain.callers);
     expect(answer.total).toBe(plain.total);
     expect(answer.tests).toEqual(plain.tests);
@@ -119,29 +120,29 @@ describe("impact", () => {
   });
 
   test("a file's impact is the callers of each of its symbols, from outside it", () => {
-    const answer = found(withDb((db) => impact(db, BASE_LAYER, "src/dup.ts")));
+    const answer = found(withDb((db) => impact(db, MAIN_LAYER, "src/dup.ts")));
     expect(answer.symbol.kind).toBe("file");
     expect(answer.callers).toEqual([]);
-    const core = found(withDb((db) => impact(db, BASE_LAYER, "src/core.ts")));
+    const core = found(withDb((db) => impact(db, MAIN_LAYER, "src/core.ts")));
     expect(core.callers).toEqual([]);
     expect(core.tests.map((t) => t.test)).toEqual(["tests/core.test.ts", "tests/mid.test.ts"]);
   });
 
   test("an ambiguous name answers with the candidates, and --path or path#name picks one; a missing name gives the nearest", () => {
-    const ambiguous = withDb((db) => impact(db, BASE_LAYER, "twin"));
+    const ambiguous = withDb((db) => impact(db, MAIN_LAYER, "twin"));
     expect(ambiguous.symbol).toBeNull();
     if (ambiguous.symbol !== null) return;
     expect(ambiguous.miss.candidates?.map((c) => c.path).sort()).toEqual(["src/core.ts", "src/dup.ts"]);
-    expect(found(withDb((db) => impact(db, BASE_LAYER, "twin", { path: "src/dup.ts" }))).symbol.path).toBe("src/dup.ts");
-    expect(found(withDb((db) => impact(db, BASE_LAYER, "src/dup.ts#twin"))).symbol.path).toBe("src/dup.ts");
-    const missing = withDb((db) => impact(db, BASE_LAYER, "leafs"));
+    expect(found(withDb((db) => impact(db, MAIN_LAYER, "twin", { path: "src/dup.ts" }))).symbol.path).toBe("src/dup.ts");
+    expect(found(withDb((db) => impact(db, MAIN_LAYER, "src/dup.ts#twin"))).symbol.path).toBe("src/dup.ts");
+    const missing = withDb((db) => impact(db, MAIN_LAYER, "leafs"));
     expect(missing.symbol === null && missing.miss.nearest?.map((n) => n.qualifiedName)).toContain("leaf");
   });
 });
 
 describe("tests-for", () => {
   test("returns the deduplicated tests covering the symbols directly or through their callers", () => {
-    const answer = withDb((db) => testsFor(db, BASE_LAYER, ["mid", "leaf", "pong"]));
+    const answer = withDb((db) => testsFor(db, MAIN_LAYER, ["mid", "leaf", "pong"]));
     expect(answer.symbols.map((s) => s.qualifiedName)).toEqual(["mid", "leaf", "pong"]);
     // Nearest first: mid.test.ts calls mid; core.test.ts calls top, which calls mid, so it is two calls away.
     expect(answer.tests.map((t) => [t.test, t.depth])).toEqual([
@@ -153,7 +154,7 @@ describe("tests-for", () => {
   });
 
   test("names a symbol with no test as covered by none, and an unknown name as a miss", () => {
-    const answer = withDb((db) => testsFor(db, BASE_LAYER, ["lonely", "nothingLikeThis"]));
+    const answer = withDb((db) => testsFor(db, MAIN_LAYER, ["lonely", "nothingLikeThis"]));
     expect(answer.tests).toEqual([]);
     expect(answer.misses.map((m) => m.name)).toEqual(["nothingLikeThis"]);
   });
@@ -161,7 +162,7 @@ describe("tests-for", () => {
 
 describe("path", () => {
   test("returns the call paths shortest first, with the line of each call", () => {
-    const answer = withDb((db) => callPaths(db, BASE_LAYER, "top", "leaf"));
+    const answer = withDb((db) => callPaths(db, MAIN_LAYER, "top", "leaf"));
     if ("misses" in answer) throw new Error("expected paths");
     expect(answer.paths).toEqual([
       {
@@ -177,22 +178,22 @@ describe("path", () => {
   });
 
   test("orders several paths by length, a cycle never repeated in one", () => {
-    const answer = withDb((db) => callPaths(db, BASE_LAYER, "pong", "leaf"));
+    const answer = withDb((db) => callPaths(db, MAIN_LAYER, "pong", "leaf"));
     if ("misses" in answer) throw new Error("expected paths");
     expect(answer.paths.map((p) => p.steps.map((s) => s.qualifiedName))).toEqual([["pong", "ping", "leaf"]]);
   });
 
   test("says so, with the cap, when no path is within it", () => {
-    const none = withDb((db) => callPaths(db, BASE_LAYER, "leaf", "top")) as Extract<PathAnswer, { paths: unknown }>;
+    const none = withDb((db) => callPaths(db, MAIN_LAYER, "leaf", "top")) as Extract<PathAnswer, { paths: unknown }>;
     expect(none.paths).toEqual([]);
     expect(none.note).toBe("No call path from leaf to top within 8 calls; pass a larger max depth to look further.");
-    const capped = withDb((db) => callPaths(db, BASE_LAYER, "top", "leaf", 1)) as Extract<PathAnswer, { paths: unknown }>;
+    const capped = withDb((db) => callPaths(db, MAIN_LAYER, "top", "leaf", 1)) as Extract<PathAnswer, { paths: unknown }>;
     expect(capped.paths).toEqual([]);
     expect(capped.note).toContain("within 1 calls");
   });
 
   test("an ambiguous end answers with its candidates", () => {
-    const answer = withDb((db) => callPaths(db, BASE_LAYER, "top", "twin"));
+    const answer = withDb((db) => callPaths(db, MAIN_LAYER, "top", "twin"));
     expect("misses" in answer && answer.misses[0]?.candidates?.length).toBe(2);
   });
 });
@@ -272,10 +273,10 @@ describe("the command line and the MCP tools", () => {
       }
       expect(Object.keys(tools.find((t) => t.name === "code_graph_impact")?.inputSchema.properties ?? {})).toEqual(["name", "path", "depth", "may", "limit", "offset"]);
       const impactAnswer = JSON.parse(text((await client.callTool({ name: "code_graph_impact", arguments: { name: "leaf", may: true } })) as CallToolResult)) as Found;
-      expect(impactAnswer.callers).toEqual(withDb((db) => found(impact(db, BASE_LAYER, "leaf"))).callers);
+      expect(impactAnswer.callers).toEqual(withDb((db) => found(impact(db, MAIN_LAYER, "leaf"))).callers);
       expect(impactAnswer.mayCallers?.map((c) => c.label)).toEqual(["may, 1 of 2", "may"]);
       const testsAnswer = JSON.parse(text((await client.callTool({ name: "code_graph_tests_for", arguments: { names: ["mid", "leaf"] } })) as CallToolResult)) as TestsForAnswer;
-      expect(testsAnswer.tests).toEqual(withDb((db) => testsFor(db, BASE_LAYER, ["mid", "leaf"])).tests);
+      expect(testsAnswer.tests).toEqual(withDb((db) => testsFor(db, MAIN_LAYER, ["mid", "leaf"])).tests);
       const pathAnswer = JSON.parse(text((await client.callTool({ name: "code_graph_path", arguments: { from: "top", to: "leaf", max_depth: 2 } })) as CallToolResult)) as PathAnswer;
       expect("paths" in pathAnswer && pathAnswer.paths.length).toBe(1);
       const badMay = (await client.callTool({ name: "code_graph_impact", arguments: { name: "leaf", may: "yes" } })) as CallToolResult;
