@@ -200,13 +200,13 @@ describe("Pyrefly's settings", () => {
       writeFiles(scratch, { "more.toml": SCRIPT_COMMAND(file) });
       return `extends = "${path.join(scratch, "more.toml")}"\n`;
     }],
-  ])("%s is not started, and the note names the settings file left out", async (_, file, settings) => {
+  ])("%s is not started, and the note names the settings file", async (_, file, settings) => {
     const script = "# /// script\n# dependencies = []\n# ///\ndef one() -> int:\n    return 1\n\n\none()\n";
     gitRepo(repo, python({ [file]: settings(interpreter("named/command")), "app/script.py": script }));
     await run(["index"], repo);
     expect(existsSync(started)).toBe(false);
     expect(layer().strategy_note).toContain(`${file} names a program for Pyrefly to start`);
-    expect(graph().edges).toContainEqual(expect.objectContaining({ dst: "one", call_state: "resolved", strategy: "type-based" }));
+    expect(graph().edges).toContainEqual(expect.objectContaining({ dst: "one", call_state: "resolved", strategy: "name-based" }));
   });
 
   test.each([

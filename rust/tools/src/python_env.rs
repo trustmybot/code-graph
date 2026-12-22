@@ -89,29 +89,15 @@ pub struct PyreflySettings {
 /// One setting: its key, and the text its value holds, one for each string of an array.
 #[derive(Debug)]
 struct Setting {
-    key: Key,
+    key: String,
     texts: Vec<String>,
-}
-
-/// One part of a key: its name, and whether it is written with an escape. The readers of TOML differ
-/// in the escapes they know, so an escaped part may be any name.
-#[derive(Clone, Debug)]
-struct Key {
-    name: String,
-    escaped: bool,
-}
-
-impl Key {
-    fn may_be(&self, name: &str) -> bool {
-        self.escaped || self.name == name
-    }
 }
 
 /// The table of a `pyproject.toml` Pyrefly reads.
 const PYPROJECT_TABLE: [&str; 2] = ["tool", "pyrefly"];
 
 impl PyreflySettings {
-    /// The settings in a settings file's text; None when the text is not read as TOML.
+    /// The settings in a settings file's text; None when the text is not read as TOML 1.0.
     pub fn read(file: &str, text: &str) -> Option<PyreflySettings> {
         // TOML allows a byte order mark at the start; tree-sitter counts it as text.
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -144,7 +130,7 @@ impl PyreflySettings {
     }
 
     /// Keeps each pair of a table, or of an inline table, whose keys are all below `path`.
-    fn read_pairs(&mut self, table: Node, path: &[Key], above: &[&str], text: &str) {
+    fn read_pairs(&mut self, table: Node, path: &[String], above: &[&str], text: &str) {
         for pair in children(table).into_iter().filter(|c| c.kind() == "pair") {
             let path = [path, &key_of(pair, text)].concat();
             let Some(value) = children(pair).pop() else {
@@ -167,22 +153,16 @@ impl PyreflySettings {
     }
 
     /// Keeps the setting of Pyrefly's that a key at `path` writes, or writes a part of.
-    fn keep(&mut self, path: &[Key], texts: Vec<String>, above: &[&str]) {
-        if path.len() < above.len() || !path.iter().zip(above).all(|(key, name)| key.may_be(name)) {
+    fn keep(&mut self, path: &[String], texts: Vec<String>, above: &[&str]) {
+        if path.len() < above.len() || !path.iter().zip(above).all(|(key, name)| key == name) {
             return;
         }
-        let (table, below) = path.split_at(above.len());
-        let named = table.iter().zip(above).all(|(key, name)| key.name == *name);
-        self.present |= named;
-        let Some((key, rest)) = below.split_first() else {
+        self.present = true;
+        let Some((key, rest)) = path[above.len()..].split_first() else {
             return;
         };
-        let unknown = Key {
-            name: String::new(),
-            escaped: true,
-        };
         self.settings.push(Setting {
-            key: if named { key.clone() } else { unknown },
+            key: key.clone(),
             // A key further down is a part of the setting's value, not the value.
             texts: if rest.is_empty() { texts } else { Vec::new() },
         });
@@ -192,7 +172,7 @@ impl PyreflySettings {
     fn of<'a>(&'a self, keys: &'a [&str]) -> impl Iterator<Item = &'a Setting> {
         self.settings
             .iter()
-            .filter(|s| keys.contains(&s.key.name.as_str()))
+            .filter(|s| keys.contains(&s.key.as_str()))
     }
 
     /// The environment the settings name: an interpreter before a conda environment.
@@ -213,11 +193,9 @@ impl PyreflySettings {
             .collect()
     }
 
-    /// Whether a setting may have one of these keys: an escaped key may be any.
-    pub fn may_set(&self, keys: &[&str]) -> bool {
-        self.settings
-            .iter()
-            .any(|s| keys.iter().any(|key| s.key.may_be(key)))
+    /// Whether a setting has one of these keys.
+    pub fn sets(&self, keys: &[&str]) -> bool {
+        self.of(keys).next().is_some()
     }
 }
 
@@ -251,28 +229,20 @@ fn children<'t>(node: Node<'t>) -> Vec<Node<'t>> {
         .collect()
 }
 
-/// The parts of the key a pair, or a table's head, is written with.
-fn key_of(node: Node, text: &str) -> Vec<Key> {
+/// The names of the key a pair, or a table's head, is written with, their escapes decoded.
+fn key_of(node: Node, text: &str) -> Vec<String> {
     children(node)
         .first()
         .map_or(Vec::new(), |key| key_parts(*key, text))
 }
 
-fn key_parts(key: Node, text: &str) -> Vec<Key> {
-    let written = &text[key.byte_range()];
+fn key_parts(key: Node, text: &str) -> Vec<String> {
     match key.kind() {
         "dotted_key" => children(key)
             .into_iter()
             .flat_map(|part| key_parts(part, text))
             .collect(),
-        "quoted_key" => vec![Key {
-            name: unquoted(written),
-            escaped: written.starts_with('"') && written.contains('\\'),
-        }],
-        _ => vec![Key {
-            name: written.to_string(),
-            escaped: false,
-        }],
+        _ => vec![unquoted(&text[key.byte_range()])],
     }
 }
 
