@@ -10,7 +10,7 @@ import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { runCli } from "./rust-cli.ts";
-import { BASE_LAYER, callPaths, impact, type ImpactAnswer, openGraphDb, type PathAnswer, testsFor, type TestsForAnswer } from "../../src/index.ts";
+import { BASE_LAYER, callPaths, impact, type ImpactAnswer, lookupSymbol, openGraphDb, type PathAnswer, scope, testsFor, type TestsForAnswer } from "../../src/index.ts";
 import { createServer } from "../../src/mcp/index.ts";
 import { gitRepo } from "../lib/project.ts";
 
@@ -156,6 +156,146 @@ describe("tests-for", () => {
     const answer = withDb((db) => testsFor(db, BASE_LAYER, ["lonely", "nothingLikeThis"]));
     expect(answer.tests).toEqual([]);
     expect(answer.misses.map((m) => m.name)).toEqual(["nothingLikeThis"]);
+  });
+});
+
+// A class answers for its members, as a file does for its symbols (trustmybot/code-graph#76). The rule
+// is by containment in the graph, so the Python class follows it as the TypeScript one does.
+describe("a class and its members", () => {
+  /** More callers of one method than a card lists (CARD_LIST_MAX of rust/read/src/card.rs). */
+  const MANY = 53;
+  const CLASS_FILES: Record<string, string> = {
+    "src/queries.ts": [
+      "export class Queries {",
+      "  static made = 0;",
+      "  constructor() {}",
+      "  static summary() { return Queries.detail(); }",
+      "  static detail() { return 1; }",
+      "  static unused() { return 2; }",
+      "}",
+      "export class Lone { static quiet() { return 3; } }",
+      "export class Busy { static run() { return 4; } }",
+      "export class Held { go() { return 5; } }",
+      "",
+    ].join("\n"),
+    "src/make.ts": ['import { Queries } from "./queries.ts";', "export function make() { return new Queries(); }", ""].join("\n"),
+    "src/report.ts": [
+      'import { Queries } from "./queries.ts";',
+      "export function report() { return Queries.summary() + Queries.detail(); }",
+      "export function page() { return report(); }",
+      "",
+    ].join("\n"),
+    "src/busy.ts": ['import { Busy } from "./queries.ts";', ...Array.from({ length: MANY }, (_, i) => `export function busy${String(i).padStart(2, "0")}() { return Busy.run(); }`), ""].join("\n"),
+    "tests/make.test.ts": ['import { make } from "../src/make.ts";', "make();", ""].join("\n"),
+    "tests/page.test.ts": ['import { page } from "../src/report.ts";', "page();", ""].join("\n"),
+    // One caller of more members than a row names (ROW_MEMBERS_MAX of rust/read/src/card.rs).
+    "src/wide.ts": ["export class Wide {", ...Array.from({ length: 12 }, (_, i) => `  static m${String(i).padStart(2, "0")}() { return ${i}; }`), "}", `export function all() { return ${Array.from({ length: 12 }, (_, i) => `Wide.m${String(i).padStart(2, "0")}()`).join(" + ")}; }`, ""].join("\n"),
+    "src/holder.ts": "export function callsHeld() { return 6; }\n",
+    "shop/cart.py": ["class Cart:", "    @staticmethod", "    def total():", "        return 1", ""].join("\n"),
+    "shop/bill.py": ["from shop.cart import Cart", "", "def bill():", "    return Cart.total()", ""].join("\n"),
+    "tests/test_bill.py": ["from shop.bill import bill", "", "def test_bill():", "    assert bill() == 1", ""].join("\n"),
+    // A test class: its own test method is what covers its helper.
+    "tests/test_kit.py": ["class TestKit:", "    @staticmethod", "    def helper():", "        return 1", "    def test_it(self):", "        assert TestKit.helper() == 1", ""].join("\n"),
+  };
+  let classRepo: string;
+
+  beforeAll(async () => {
+    classRepo = path.join(scratch, "classes");
+    gitRepo(classRepo, CLASS_FILES);
+    expect(await runCli(["index", "--strategy", "name-based"], { out: () => {}, err: () => {}, cwd: classRepo })).toBe(0);
+    // A call on a held instance, as a type-based tool would prove it: its file never imports the class.
+    read((db) => {
+      const id = (name: string) => (db.query("SELECT id FROM symbols WHERE layer = ? AND qualified_name = ?").get(BASE_LAYER, name) as { id: number }).id;
+      db.query("INSERT INTO edges (layer, src_id, dst_id, dst_name, kind, line, resolution, call_state) VALUES (?, ?, ?, 'go', 'calls', 1, 'exact', 'resolved')").run(BASE_LAYER, id("callsHeld"), id("Held.go"));
+    });
+  });
+
+  function read<T>(ask: (db: ReturnType<typeof openGraphDb>) => T): T {
+    const db = openGraphDb(classRepo);
+    try {
+      return ask(db);
+    } finally {
+      db.close();
+    }
+  }
+  const cardOf = (name: string) => read((db) => lookupSymbol(db, BASE_LAYER, name)).cards[0]!;
+  const testsOf = (name: string) => read((db) => testsFor(db, BASE_LAYER, [name])).tests.map((t) => t.test);
+  const callersOf = (name: string) => found(read((db) => impact(db, BASE_LAYER, name))).callers.map((c) => c.qualifiedName);
+
+  test("impact and tests-for on a class hold the outside callers and the tests of each member", () => {
+    expect(callersOf("Queries.summary")).toEqual(["report", "page"]);
+    expect(callersOf("Queries")).toEqual(["make", "report", "page"]);
+    const answer = found(read((db) => impact(db, BASE_LAYER, "Queries")));
+    expect(answer.symbol.qualifiedName).toBe("Queries");
+    expect(answer.callers.find((c) => c.qualifiedName === "report")).toMatchObject({ depth: 1, calls: "Queries.summary" });
+    expect(testsOf("Queries.summary")).toEqual(["tests/page.test.ts"]);
+    expect(testsOf("Queries").sort()).toEqual(["tests/make.test.ts", "tests/page.test.ts"]);
+    // Nothing names Cart or Held but the calls of their methods, so only the members lead anywhere.
+    expect(callersOf("Cart")).toEqual(["bill"]);
+    expect(testsOf("Cart")).toEqual(["tests/test_bill.py"]);
+    expect(callersOf("Held")).toEqual(["callsHeld"]);
+    for (const member of ["Queries.summary", "Queries.detail", "Queries.unused", "Queries.made"]) {
+      for (const covering of testsOf(member)) expect(testsOf("Queries")).toContain(covering);
+    }
+  });
+
+  test("the card lists the members' outside callers once each, apart from the class's own callers", () => {
+    const card = cardOf("Queries");
+    // The class's own callers stay as they are: who constructs it or names it.
+    expect(card.callers.map((c) => c.qualifiedName)).toEqual(["make", "Queries.summary", "report"]);
+    expect(cardOf("Held").callers).toEqual([]);
+    // summary calling detail is inside the class; report calls both members and is one row.
+    expect(card.memberCallers).toEqual([
+      { qualifiedName: "report", kind: "function", path: "src/report.ts", lines: [2], moreLines: 0, members: ["Queries.detail", "Queries.summary"], moreMembers: 0 },
+    ]);
+    expect(card.more.memberCallers).toBe(0);
+  });
+
+  test("the card's member callers are bounded, with a count of the rest", () => {
+    const card = cardOf("Busy");
+    expect(card.memberCallers).toHaveLength(50);
+    expect(card.more.memberCallers).toBe(MANY - 50);
+    const [wide] = cardOf("Wide").memberCallers ?? [];
+    expect(wide).toMatchObject({ qualifiedName: "all", lines: [15], moreMembers: 2 });
+    expect(wide?.members).toEqual(Array.from({ length: 10 }, (_, i) => `Wide.m0${i}`));
+  });
+
+  test("a card with no member caller has neither the list nor its count", () => {
+    for (const name of ["Lone", "Queries.summary", "report", "src/queries.ts"]) {
+      const card = cardOf(name);
+      expect("memberCallers" in card).toBe(false);
+      expect("memberCallers" in card.more).toBe(false);
+    }
+  });
+
+  test("the card's tests are those of tests-for, on a class of either language", () => {
+    for (const name of ["Queries", "Cart", "TestKit", "Lone"]) expect(cardOf(name).tests).toEqual(testsOf(name));
+    expect(testsOf("Cart")).toEqual(["tests/test_bill.py"]);
+    expect(cardOf("Cart").memberCallers?.map((c) => [c.qualifiedName, c.members])).toEqual([["bill", ["Cart.total"]]]);
+  });
+
+  test("a test class keeps the test its members give: a test method calling a helper of the class", () => {
+    expect(testsOf("TestKit.helper")).toEqual(["tests/test_kit.py"]);
+    expect(testsOf("TestKit")).toEqual(["tests/test_kit.py"]);
+  });
+
+  test("a scope anchored on a class gains its members' tests, and no file through the member callers", () => {
+    const answer = read((db) => scope(db, BASE_LAYER, { objective: "", anchors: ["Cart"] }));
+    expect(Object.fromEntries([...answer.files, ...answer.tests].map((f) => [f.path, f.via]))).toEqual({
+      "shop/cart.py": ["anchor"],
+      "shop/bill.py": ["import:Cart"],
+      "tests/test_bill.py": ["test:Cart"],
+    });
+    // Only a member's call reaches src/holder.ts: the card lists it, the scope does not widen by it.
+    expect(cardOf("Held").memberCallers?.map((c) => c.path)).toEqual(["src/holder.ts"]);
+    const held = read((db) => scope(db, BASE_LAYER, { objective: "", anchors: ["Held"] }));
+    expect([...held.files, ...held.tests].map((f) => f.path)).toEqual(["src/queries.ts"]);
+  });
+
+  test("`code-graph symbol` prints the member callers under their own title", async () => {
+    const out: string[] = [];
+    expect(await runCli(["symbol", "Queries"], { out: (t) => out.push(t), err: () => {}, cwd: classRepo })).toBe(0);
+    expect(out.join("\n")).toContain("  members called by:\n    report  src/report.ts:2  calls Queries.detail, Queries.summary");
   });
 });
 

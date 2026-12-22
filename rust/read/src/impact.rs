@@ -5,8 +5,8 @@
 //! absent otherwise, and a key it sets to null is null.
 use crate::areas::{self, Area};
 use crate::card::{
-    CALL_EDGES, NAMED_SOURCE, TestCode, is_test_file, json_ids, module_of, placeholders,
-    test_code_of, text,
+    CALL_EDGES, NAMED_SOURCE, TYPE_KIND, TestCode, contained_in, is_test_file, json_ids, module_of,
+    placeholders, test_code_of, text,
 };
 use crate::find::{FILE_KIND, SymbolRow, symbol_rows_named};
 use crate::js_order::{Either, Null};
@@ -383,14 +383,51 @@ fn resolve_name(
     }))
 }
 
-/// `seedsOf`: the symbol itself, or every symbol of a file with the file's own node.
-fn seeds_of(db: &Connection, layer: &str, row: &SymbolRow) -> rusqlite::Result<Vec<i64>> {
-    if row.kind != FILE_KIND {
-        return Ok(vec![row.id]);
+/// The symbols a walk starts from.
+struct Seeds {
+    ids: Vec<i64>,
+    set: HashSet<i64>,
+    /// Whether they are a class with what it contains.
+    class: bool,
+}
+
+impl Seeds {
+    fn new(ids: Vec<i64>, class: bool) -> Seeds {
+        Seeds {
+            set: ids.iter().copied().collect(),
+            ids,
+            class,
+        }
     }
-    db.prepare_cached("SELECT id FROM symbols WHERE layer = ? AND path = ?")?
+
+    fn contains(&self, id: i64) -> bool {
+        self.set.contains(&id)
+    }
+
+    /// Whether the reference is made by a seed that may still be a covering test: in a class, a test
+    /// method that calls a helper of its own class covers it, as it does when the helper is asked
+    /// about alone. A file's own symbols, and a symbol's reference to itself, never are.
+    fn may_test(&self, source: i64, target: i64) -> bool {
+        self.class && source != target && self.contains(source)
+    }
+}
+
+/// `seedsOf`: the symbol itself, a class with every symbol it contains, or every symbol of a file
+/// with the file's own node.
+fn seeds_of(db: &Connection, layer: &str, row: &SymbolRow) -> rusqlite::Result<Seeds> {
+    if row.kind == TYPE_KIND {
+        let mut ids = vec![row.id];
+        ids.extend(contained_in(db, row.id)?);
+        return Ok(Seeds::new(ids, true));
+    }
+    if row.kind != FILE_KIND {
+        return Ok(Seeds::new(vec![row.id], false));
+    }
+    let ids = db
+        .prepare_cached("SELECT id FROM symbols WHERE layer = ? AND path = ?")?
         .query_map(params![layer, row.path], |r| r.get(0))?
-        .collect()
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Seeds::new(ids, false))
 }
 
 const EDGE_COLUMNS: &str = "s.id, s.qualified_name AS qualifiedName, s.kind, s.path, s.start_line AS line, e.line AS callLine, e.dst_id AS target, e.kind AS edgeKind";
@@ -568,15 +605,15 @@ struct Walk {
 fn walk_callers(
     db: &Connection,
     layer: &str,
-    seeds: &[i64],
+    seeds: &Seeds,
     max_depth: Option<f64>,
     may: bool,
     judge: &mut TestJudge,
 ) -> rusqlite::Result<Walk> {
     let mut reached = ReachedMap::default();
     let mut tests = TestMap::default();
-    let mut seen: HashSet<i64> = seeds.iter().copied().collect();
-    let mut frontier = seeds.to_vec();
+    let mut seen: HashSet<i64> = seeds.set.clone();
+    let mut frontier = seeds.ids.clone();
     let mut depth: i64 = 0;
     while !frontier.is_empty() && max_depth.is_none_or(|max| (depth as f64) < max) {
         depth += 1;
@@ -586,12 +623,16 @@ fn walk_callers(
         }
         let fresh: Vec<Edge> = edges
             .into_iter()
-            .filter(|edge| seen.insert(edge.source.id))
+            .filter(|edge| {
+                seen.insert(edge.source.id) || seeds.may_test(edge.source.id, edge.target)
+            })
             .collect();
         let verdicts = judge.verdicts(db, layer, fresh.iter().map(|edge| &edge.source))?;
         frontier = Vec::new();
         for (edge, verdict) in fresh.into_iter().zip(verdicts) {
             match verdict {
+                // Production code inside what is asked about is no caller of it.
+                None if seeds.contains(edge.source.id) => {}
                 None => {
                     frontier.push(edge.source.id);
                     let via = edge.target;
@@ -630,31 +671,35 @@ fn walk_callers(
     Ok(Walk { reached, tests })
 }
 
-/// `addCoveringTests`: the tests that reach `ids` by a reference the walk does not follow, each one
+/// `addCoveringTests`: adds to `walk` the tests that reach `ids` by a reference the walk does not follow, each one
 /// level past the symbol it reaches; a test already found keeps its least depth.
 fn add_covering_tests(
     db: &Connection,
     layer: &str,
+    seeds: &Seeds,
     ids: &[i64],
     depth_of: impl Fn(i64) -> i64,
-    reached: &ReachedMap,
+    walk: &mut Walk,
     judge: &mut TestJudge,
-    tests: &mut TestMap,
 ) -> rusqlite::Result<()> {
     let own: HashSet<i64> = ids.iter().copied().collect();
     let refs: Vec<Edge> = must_edges_into(db, ids, &test_edges())?
         .into_iter()
-        .filter(|r| !own.contains(&r.source.id))
+        .filter(|r| !own.contains(&r.source.id) || seeds.may_test(r.source.id, r.target))
         .collect();
     let verdicts = judge.verdicts(db, layer, refs.iter().map(|r| &r.source))?;
     for (r, verdict) in refs.iter().zip(verdicts) {
         let Some(verdict) = verdict else { continue };
         let test = test_name(&verdict, &r.source);
         let depth = depth_of(r.target) + 1;
-        if tests.get(&test).is_none_or(|known| depth < known.depth) {
-            let reaches = reaches_of(db, r.target, reached)?;
-            let held = held_on_way(db, r, reached)?;
-            tests.set(
+        if walk
+            .tests
+            .get(&test)
+            .is_none_or(|known| depth < known.depth)
+        {
+            let reaches = reaches_of(db, r.target, &walk.reached)?;
+            let held = held_on_way(db, r, &walk.reached)?;
+            walk.tests.set(
                 test.clone(),
                 CoveringTest {
                     test,
@@ -721,18 +766,19 @@ struct ImpactOf {
     may: Option<MayImpact>,
 }
 
-/// `impactOf`: the must callers of `seeds` (a symbol, or a file's symbols as `seeds_of` gives them)
-/// and the tests covering it or any of them; with `may`, the may callers and their tests apart.
+/// `impactOf`: the must callers of `seeds` (a symbol, or a class's or a file's as `seeds_of` gives
+/// them) and the tests covering it or any of them; with `may`, the may callers and their tests apart.
 fn impact_of(
     db: &Connection,
     layer: &str,
-    seeds: &[i64],
+    seeds: &Seeds,
     max_depth: Option<f64>,
     may: bool,
 ) -> rusqlite::Result<ImpactOf> {
     let mut judge = TestJudge::new(db)?;
     let mut must = walk_callers(db, layer, seeds, max_depth, false, &mut judge)?;
     let must_ids: Vec<i64> = seeds
+        .ids
         .iter()
         .copied()
         .chain(must.reached.values.iter().map(|r| r.edge.source.id))
@@ -746,11 +792,11 @@ fn impact_of(
     add_covering_tests(
         db,
         layer,
+        seeds,
         &must_ids,
         |id| must_depths.get(&id).copied().unwrap_or(0),
-        &must.reached,
+        &mut must,
         &mut judge,
-        &mut must.tests,
     )?;
     let mut callers = must.reached.values.clone();
     callers.sort_by(by_depth);
@@ -780,11 +826,11 @@ fn impact_of(
     add_covering_tests(
         db,
         layer,
+        seeds,
         &may_ids,
         |id| mixed_depths[&id],
-        &mixed.reached,
+        &mut mixed,
         &mut judge,
-        &mut mixed.tests,
     )?;
     let mut may_tests = TestMap::default();
     for test in &mixed.tests.values {
@@ -834,9 +880,10 @@ pub(crate) fn page<T>(rows: &[T], offset: f64, limit: f64) -> (&[T], f64) {
     (shown, js_max_zero(rows.len() as f64 - offset - limit))
 }
 
-/// `impact(db, layer, name, options)`: the callers of a symbol (of each symbol of a file) at every
-/// depth over must edges, a page of them, and the tests that cover the symbol or a caller; with
-/// `may`, the callers reached only through may edges apart, labelled, with their own tests.
+/// `impact(db, layer, name, options)`: the callers of a symbol (of each symbol of a file, of a class
+/// and each symbol it contains) at every depth over must edges, a page of them, and the tests that
+/// cover the symbol or a caller; with `may`, the callers reached only through may edges apart,
+/// labelled, with their own tests.
 pub fn impact(
     db: &Connection,
     layer: &str,
@@ -959,24 +1006,25 @@ pub fn tests_for(
     })
 }
 
-/// The tests `tests_for` gives for the symbol `id` on `layer`, at any depth: a test file by its path,
-/// a test placed in a production file as `path#Name`. `id` is a symbol, never a file's own node.
+/// The tests `tests_for` gives for the symbol `id` alone on `layer`, at any depth: a test file by its
+/// path, a test placed in a production file as `path#Name`. `id` is never a file's own node, and a
+/// class's tests here are its own, without those of its members.
 pub(crate) fn test_names_of(
     db: &Connection,
     layer: &str,
     id: i64,
 ) -> rusqlite::Result<Vec<String>> {
-    Ok(test_names_of_groups(db, layer, &[vec![id]])?.remove(0))
+    Ok(test_names_of_groups(db, layer, &[Seeds::new(vec![id], false)])?.remove(0))
 }
 
-/// The tests `tests_for` gives for each of `rows`, a symbol or a file, in its order: by depth, then
-/// by name. One walk serves every row.
+/// The tests `tests_for` gives for each of `rows`, a symbol, a class or a file, in its order:
+/// by depth, then by name. One walk serves every row.
 pub(crate) fn test_names_of_rows(
     db: &Connection,
     layer: &str,
     rows: &[&SymbolRow],
 ) -> rusqlite::Result<Vec<Vec<String>>> {
-    let groups: Vec<Vec<i64>> = rows
+    let groups: Vec<Seeds> = rows
         .iter()
         .map(|row| seeds_of(db, layer, row))
         .collect::<rusqlite::Result<_>>()?;
@@ -990,7 +1038,7 @@ pub(crate) fn test_names_of_rows(
 fn test_names_of_groups(
     db: &Connection,
     layer: &str,
-    groups: &[Vec<i64>],
+    groups: &[Seeds],
 ) -> rusqlite::Result<Vec<Vec<String>>> {
     let mut judge = TestJudge::new(db)?;
     let mut kinds: Vec<&str> = IMPACT_EDGES.to_vec();
@@ -1004,7 +1052,7 @@ fn test_names_of_groups(
     let mut test_of: HashMap<i64, Option<String>> = HashMap::new();
     let mut read: HashSet<i64> = HashSet::new();
     let mut frontier: Vec<i64> = Vec::new();
-    for id in groups.iter().flatten() {
+    for id in groups.iter().flat_map(|seeds| &seeds.ids) {
         if read.insert(*id) {
             frontier.push(*id);
         }
@@ -1037,11 +1085,10 @@ fn test_names_of_groups(
     let no_sources: Vec<(i64, bool)> = Vec::new();
     let mut answers = Vec::with_capacity(groups.len());
     for seeds in groups {
-        let own: HashSet<i64> = seeds.iter().copied().collect();
         // The production callers reached from the group, at their least depth, seeds at 0.
-        let mut depth_of: HashMap<i64, i64> = seeds.iter().map(|id| (*id, 0)).collect();
-        let mut reached: Vec<i64> = seeds.clone();
-        let mut level = seeds.clone();
+        let mut depth_of: HashMap<i64, i64> = seeds.ids.iter().map(|id| (*id, 0)).collect();
+        let mut reached: Vec<i64> = seeds.ids.clone();
+        let mut level = seeds.ids.clone();
         let mut depth = 0;
         while !level.is_empty() {
             depth += 1;
@@ -1063,7 +1110,7 @@ fn test_names_of_groups(
                 let Some(Some(test)) = test_of.get(source) else {
                     continue;
                 };
-                if own.contains(source) {
+                if seeds.contains(*source) && !seeds.may_test(*source, *id) {
                     continue;
                 }
                 let depth = depth_of[id] + 1;

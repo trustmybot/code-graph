@@ -649,8 +649,9 @@ export type PathAnswer = {
   misses: NameMiss[];
 };
 /**
- * The callers of a symbol (of each symbol of a file) at every depth over must edges, each with its
- * depth, a page of them by `offset` and `limit`, and the tests that cover the symbol or a caller.
+ * The callers of a symbol (of each symbol of a file, of a class and each of its members) at every
+ * depth over must edges, each with its depth, a page of them by `offset` and `limit`, and the tests
+ * that cover the symbol or a caller.
  * With `may`, the callers reached only through may edges come apart, labelled, with their own tests.
  */
 export declare function impact(db: Database, layer: string, name: string, options?: {
@@ -996,6 +997,14 @@ export type MayEdgeRow = RefRow & {
   candidates: number;
   label: string;
 };
+/**
+ * One symbol outside a class that calls its members, once, with the lines of those calls and the
+ * qualified names of the members it calls: the first few of each, and a count of the rest.
+ */
+export type MemberCallerRow = RefRow & {
+  members: string[];
+  moreMembers: number;
+};
 /** One symbol that reads a table the card's symbol writes, with the lines of its reading statements (trustmybot/tmb#148). */
 export type TableReaderRow = RefRow & {
   table: string;
@@ -1042,6 +1051,11 @@ export type SymbolCard = {
   };
   /** Proven references that call, construct, run or source it, one row per caller. */
   callers: RefRow[];
+  /**
+   * For a class (any type): the symbols outside it that call one of its members, one row per caller,
+   * apart from `callers` and never counted in them; absent when there is none.
+   */
+  memberCallers?: MemberCallerRow[];
   /** Proven imports of it, or of its file when it is a file, one row per importer. */
   importers: RefRow[];
   /** What it references, one row each, resolved to its definition only on proof; a read of a settings key is in `settingsRead` instead. */
@@ -1078,6 +1092,8 @@ export type SymbolCard = {
   /** How many distinct rows of each list were left out past the cap. */
   more: {
     callers: number;
+    /** Present with `memberCallers` only. */
+    memberCallers?: number;
     importers: number;
     callees: number;
     mayCallers: number;
