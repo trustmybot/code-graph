@@ -692,7 +692,7 @@ mod tests {
 CREATE TABLE files (layer TEXT, path TEXT, blob TEXT, lane TEXT, summary TEXT DEFAULT '');
 CREATE TABLE symbols (id INTEGER PRIMARY KEY, layer TEXT, path TEXT, kind TEXT, qualified_name TEXT, name TEXT,
   signature TEXT DEFAULT '', doc TEXT DEFAULT '', exported INTEGER DEFAULT 0, start_line INTEGER, end_line INTEGER, parent_id INTEGER, unnamed INTEGER DEFAULT 0, named_id INTEGER);
-CREATE TABLE edges (layer TEXT, src_id INTEGER, dst_id INTEGER, dst_name TEXT, kind TEXT, line INTEGER, resolution TEXT DEFAULT 'exact');
+CREATE TABLE edges (layer TEXT, src_id INTEGER, dst_id INTEGER, dst_name TEXT, kind TEXT, line INTEGER, resolution TEXT DEFAULT 'exact', call_state TEXT);
 CREATE TABLE may_edges (layer TEXT, src_id INTEGER, dst_id INTEGER, kind TEXT, line INTEGER, candidates INTEGER, rule TEXT);
 CREATE TABLE areas (id TEXT, name TEXT, parent_id TEXT, include TEXT, exclude TEXT, builtin INTEGER);
 CREATE TABLE area_placements (area_id TEXT, path TEXT, qualified_name TEXT);
@@ -1354,6 +1354,32 @@ INSERT INTO layers (layer) VALUES ('old'), ('new');
         let changed = &answer.changed.items[0];
         assert_eq!(changed.base.qualified_name, "edited");
         assert_eq!(changed.unresolved.total, 0);
+    }
+
+    #[test]
+    fn a_call_whose_target_is_known_is_no_unresolved_reference() {
+        let (mut f, _, _) = four_cases();
+        f.file("old", "app.py", "", "product");
+        let main = f.symbol("old", "app.py", "function", "main", (1, 9), "");
+        // A reference that is no call has no state.
+        let states = [None, Some("unresolved"), Some("external"), Some("resolved")];
+        for (line, state) in (1..).zip(states) {
+            f.unresolved("old", main, "gone", "calls", line);
+            f.db.execute(
+                "UPDATE edges SET call_state = ?1 WHERE line = ?2",
+                params![state, line],
+            )
+            .unwrap();
+        }
+        let answer = f.diff();
+        let gone = answer
+            .removed
+            .items
+            .iter()
+            .find(|r| r.symbol.qualified_name == "gone")
+            .unwrap();
+        let lines: Vec<Option<i64>> = gone.unresolved.items.iter().map(|r| r.line).collect();
+        assert_eq!(lines, [Some(1), Some(2)]);
     }
 
     #[test]

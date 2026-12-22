@@ -4,13 +4,14 @@
 // graph.db; and git diff's forms, each comparing the sides `git diff` compares with the same
 // arguments, the index and the working folder included. Each runs the Rust binary (tests/unit/rust-cli.ts).
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { runCli } from "../rust-cli.ts";
 import { openSqlite } from "../../lib/graph-file.ts";
 import { lookupSymbol, openGraphDb, testsFor } from "../../../src/index.ts";
 import { git } from "../../lib/git.ts";
+import { dependencyFolder } from "../../lib/pinned-tools.ts";
 import { commitFiles, gitRepo } from "../../lib/project.ts";
 
 setDefaultTimeout(60_000);
@@ -90,10 +91,10 @@ afterEach(() => {
 
 type Run = { code: number; out: string; err: string };
 
-async function cg(args: string[], cwd = repo): Promise<Run> {
+async function cg(args: string[], cwd = repo, env: Record<string, string> = {}): Promise<Run> {
   const out: string[] = [];
   const err: string[] = [];
-  const code = await runCli(args, { out: (t) => out.push(t), err: (t) => err.push(t), cwd });
+  const code = await runCli(args, { out: (t) => out.push(t), err: (t) => err.push(t), cwd, env });
   return { code, out: out.join("\n"), err: err.join("\n") };
 }
 
@@ -291,6 +292,43 @@ describe("code-graph diff", () => {
     expect(blockOf("Mirror.release")).not.toContain("callers");
     expect(blockOf("Mirror.load")).toContain("unresolved references to its name, which may or may not mean it (1):");
     expect(blockOf("Mirror.quiet")).not.toContain("unresolved");
+  });
+
+  test.each(["name-based", "type-based"])("a call proven to reach a library is no unresolved reference to a symbol of its name, in the diff as on the card (%s)", async (strategy) => {
+    const registry = (value: number) => lines("export class Registry {", `  get(key: string): number { return key.length + ${value}; }`, "}");
+    const use = lines(
+      "const seen = new Map<string, number>();",
+      'export function library() { return seen.get("a"); }',
+      "",
+      'export function unknown(registry: any) { return registry.get("b"); }',
+    );
+    // The compiler's default library has no Map, so the project names one that does.
+    const tsconfig = JSON.stringify({ compilerOptions: { target: "ES2022" } });
+    const before = commitFiles(repo, { "registry.ts": registry(1), "tsconfig.json": tsconfig, "use.ts": use }, "registry");
+    const after = commitFiles(repo, { "registry.ts": registry(2) }, "another value");
+    // A state folder of its own, with the TypeScript compiler and with installs off: a type-based
+    // build would install the tools it misses.
+    const stateDir = path.join(scratch, "state");
+    mkdirSync(path.join(stateDir, "tools"), { recursive: true });
+    symlinkSync(dependencyFolder("typescript5"), path.join(stateDir, "tools", "typescript"), "dir");
+    writeFileSync(path.join(stateDir, "tools.json"), JSON.stringify({ install: false }));
+    const run = await cg(["diff", before, after, "--json", "--strategy", strategy], repo, { CODE_GRAPH_STATE_DIR: stateDir });
+    expect(run.code).toBe(0);
+    const answer = JSON.parse(run.out) as Answer;
+    const get = answer.changed.items.find((c) => c.base.qualifiedName === "Registry.get")!;
+    expect(get.unresolved).toEqual({ total: 1, items: [{ qualifiedName: "unknown", kind: "function", path: "use.ts", line: 4 }] });
+    const db = openGraphDb(repo);
+    try {
+      const states = db.query("SELECT line, call_state, strategy FROM edges WHERE layer = ? AND dst_name = 'get' ORDER BY line").all(answer.base.layer);
+      expect(states).toEqual([
+        { line: 2, call_state: "external", strategy },
+        { line: 4, call_state: "unresolved", strategy },
+      ]);
+      const card = lookupSymbol(db, answer.base.layer, "Registry.get").cards[0]!;
+      expect({ total: card.unresolved.count, items: card.unresolved.sample }).toEqual(get.unresolved);
+    } finally {
+      db.close();
+    }
   });
 
   test("a changed or removed class lists the tests tests-for gives for it on each layer, those of its methods included", async () => {
