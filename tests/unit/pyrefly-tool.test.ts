@@ -86,18 +86,18 @@ function countChecks(): () => number {
 }
 
 /** Runs `code-graph index` in the repo, and gives what it printed. */
-async function runIndex(): Promise<string> {
+async function runIndex(env: Record<string, string> = {}): Promise<string> {
   const printed: string[] = [];
   const keep = (text: string) => void printed.push(text);
-  const code = await runCli(["index"], { cwd: repo, out: keep, err: keep, env: { PATH: bin, PWD: repo, HOME: scratch } });
+  const code = await runCli(["index"], { cwd: repo, out: keep, err: keep, env: { PATH: bin, PWD: repo, HOME: scratch, ...env } });
   expect({ code, printed: code === 0 ? "" : printed.join("\n") }).toEqual({ code: 0, printed: "" });
   return printed.join("\n");
 }
 
 /** Indexes a repo of these files, and gives what its graph has. */
-async function indexed(files: Record<string, string>): Promise<{ calls: { path: string; src: string; state: string; dst: string | null }[]; note: string }> {
+async function indexed(files: Record<string, string>, env: Record<string, string> = {}): Promise<{ calls: { path: string; src: string; state: string; dst: string | null }[]; note: string }> {
   gitRepo(repo, { ".gitignore": `${RECORD_IGNORE}.venv/\n`, ...files });
-  await runIndex();
+  await runIndex(env);
   return read();
 }
 
@@ -392,6 +392,21 @@ describe("a settings file Pyrefly cannot be given in full", () => {
 
   /** A repo whose root settings, of this file and text, name `libs`, where `reqs` is. */
   const rootNames = (file: string, text: string) => ({ [file]: text, "libs/reqs/__init__.py": THING, "tools/reqs/__init__.py": THING, "tools/use.py": USE });
+  /** Tables of other tools that Pyrefly takes its import paths from when it has no settings of its own. */
+  const MYPY = '[tool.mypy]\nmypy_path = "libs"\n';
+  const PYRIGHT = '[tool.pyright]\nextraPaths = ["libs"]\n';
+  /** An inline table over several lines, which TOML 1.0 does not read, and the same on one line. */
+  const OVER_LINES = "[x]\na = {\n  b = 1,\n}\n";
+  const ON_ONE_LINE = "[x]\na = { b = 1 }\n";
+  /** A repo whose `pyproject.toml` in `dir` is this text; `libs` and `tools` there both hold `reqs`. */
+  const callsThrough = (dir: string, text: string) => ({
+    ...(dir === "" ? {} : { "pyproject.toml": "" }),
+    [`${dir}pyproject.toml`]: text,
+    [`${dir}libs/reqs/__init__.py`]: THING,
+    [`${dir}tools/reqs/__init__.py`]: THING,
+    [`${dir}tools/x/use.py`]: USE,
+    [`${dir}app.py`]: "from tools.x.use import build\n\n\ndef of_cross() -> None:\n    build().go()\n",
+  });
   const LAYOUTS: [string, string, Record<string, string>][] = [
     [
       "a pyproject.toml that may be Pyrefly's, below a project",
@@ -406,6 +421,9 @@ describe("a settings file Pyrefly cannot be given in full", () => {
     ["the root's, not TOML 1.0", NOT_TOML("pyrefly.toml"), rootNames("pyrefly.toml", LIBS + NOT_TOML_1_0)],
     ["the root's, with a build system", PROGRAM("pyrefly.toml"), rootNames("pyrefly.toml", `${LIBS}build-system = { type = "buck" }\n`)],
     ["the root's pyproject.toml, with an escaped key", PROGRAM("pyproject.toml"), rootNames("pyproject.toml", `[tool.pyrefly]\n${LIBS}"\\u0065xtends" = "more.toml"\n`)],
+    ["a nested project's settings for mypy", NOT_TOML("one/pyproject.toml"), callsThrough("one/", OVER_LINES + MYPY)],
+    ["the root's settings for mypy", NOT_TOML("pyproject.toml"), callsThrough("", OVER_LINES + MYPY)],
+    ["the root's settings for pyright", NOT_TOML("pyproject.toml"), callsThrough("", OVER_LINES + PYRIGHT)],
   ];
   const ENVIRONMENTS: [string, string[] | null][] = [["no environment", null], ["an environment without the package", ["other"]], ["an environment with it", ["reqs"]]];
   test.each(LAYOUTS.flatMap(([layout, why, files]) => ENVIRONMENTS.map(([name, packages]) => [layout, name, why, files, packages] as const)))(
@@ -417,9 +435,20 @@ describe("a settings file Pyrefly cannot be given in full", () => {
       expect(checks()).toBe(0);
       expect(note).toContain(why);
       expect(note).toContain("so name-based resolution");
-      expect(goOf(calls)).toEqual(["unresolved", "unresolved"]);
+      const reached = goOf(calls);
+      expect(reached.length).toBeGreaterThanOrEqual(2);
+      expect(reached.filter((dst) => dst !== "unresolved")).toEqual([]);
     },
   );
+
+  test.each([
+    ["mypy", MYPY],
+    ["pyright", PYRIGHT],
+  ])("settings for %s that are read as TOML 1.0 decide where the imports are found", async (_, table) => {
+    const { calls, note } = await indexed(callsThrough("", ON_ONE_LINE + table));
+    expect(goOf(calls)).toEqual(["libs/reqs/__init__.py", "libs/reqs/__init__.py", "libs/reqs/__init__.py"]);
+    expect(note).not.toContain("pyproject.toml");
+  });
 
   test("a broken pyproject.toml of another tool marks its folder as one that is read does", async () => {
     environmentOf(["reqs"]);
@@ -437,6 +466,14 @@ describe("a settings file Pyrefly cannot be given in full", () => {
     const { calls, note } = await indexed({ ...rootNames("pyrefly.toml", LIBS), [file]: text });
     expect(goOf(calls)).toEqual(["unresolved", "unresolved"]);
     expect(note).toContain(`Pyrefly could not read its settings in ${file}: `);
+  });
+
+  test("with PYREFLY_CONFIG set, Pyrefly reads none of the repo's settings files and still reads the environment's packages", async () => {
+    environmentOf(["reqs"]);
+    const named = path.join(scratch, "named.toml");
+    writeFileSync(named, "");
+    const { calls } = await indexed(rootNames("pyrefly.toml", LIBS), { PYREFLY_CONFIG: named });
+    expect(goOf(calls)).toEqual(["external", "external"]);
   });
 
   test("a second index says current, and once the file is fixed the next one runs Pyrefly", async () => {

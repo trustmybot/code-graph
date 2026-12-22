@@ -63,12 +63,20 @@ pub const CHECK_SETTINGS: [&str; 2] = [
 /// The settings files Pyrefly reads beside the code, in the order it prefers them in one folder.
 pub const CONFIG_FILES: [&str; 2] = ["pyrefly.toml", "pyproject.toml"];
 
+/// The variable that names one settings file for Pyrefly to read instead of all those beside the code.
+const CONFIG_VARIABLE: &str = "PYREFLY_CONFIG";
+
 /// The settings file that marks the root of a repo with none there, empty.
 const PROJECT_MARKER: &str = "pyproject.toml";
 
-/// The tables of a `pyproject.toml`, their heads left open, by which Pyrefly, with no settings file of
-/// its own, takes the file's folder for the project's root before one a plain `pyproject.toml` marks.
-const ROOT_TABLES: [&str; 3] = ["[tool.mypy", "[tool.pyright", "[tool.ruff"];
+/// The table of a `pyproject.toml` that holds no settings of Pyrefly's, its head left open, by which
+/// Pyrefly, with no settings file of its own, takes the file's folder for the project's root before
+/// one a plain `pyproject.toml` marks.
+const ROOT_TABLE: &str = "[tool.ruff";
+
+/// The tools whose tables in a `pyproject.toml` Pyrefly takes settings from: its own, and with none,
+/// mypy's or pyright's, basedpyright's among them.
+const SETTINGS_TOOLS: [&str; 3] = ["pyrefly", "mypy", "pyright"];
 
 /// The name a folder's own `pyrefly.toml` has in the scratch copy once another one extends it.
 const OWN_SETTINGS: &str = "pyrefly.own.toml";
@@ -1278,15 +1286,20 @@ struct SettingsFile {
 impl SettingsFile {
     /// The file, or why Pyrefly is not started. The settings decide where imports are found, so
     /// Pyrefly runs with every settings file of its own in full or not at all: not when one names a
-    /// program for it to start, nor when one that is or may be its own is not read as TOML 1.0.
+    /// program for it to start, nor when one that is its own or may hold settings it takes is not
+    /// read as TOML 1.0.
     fn read(rel: String, text: String) -> Result<SettingsFile, String> {
         let Some(settings) = PyreflySettings::read(&rel, &text) else {
-            if !may_be_pyreflys(&rel, &text) {
+            if !may_hold_settings(&rel, &text) {
                 // It marks its folder all the same, as it would were it read.
-                let table = ROOT_TABLES.iter().find(|table| text.contains(**table));
+                let head = if text.contains(ROOT_TABLE) {
+                    format!("{ROOT_TABLE}]\n")
+                } else {
+                    String::new()
+                };
                 return Ok(SettingsFile {
                     rel,
-                    text: table.map_or(String::new(), |table| format!("{table}]\n")),
+                    text: head,
                     is_pyreflys: false,
                     folders: Vec::new(),
                 });
@@ -1452,10 +1465,12 @@ const PROGRAM_KEYS: [&str; 5] = [
     "extends",
 ];
 
-/// Whether a settings file that is not read as TOML 1.0 may hold settings of Pyrefly's: any but a
-/// `pyproject.toml` that cannot hold Pyrefly's name.
-fn may_be_pyreflys(file: &str, text: &str) -> bool {
-    !file.ends_with(PROJECT_MARKER) || text.contains("pyrefly") || text.contains('\\')
+/// Whether a settings file that is not read as TOML 1.0 may hold settings Pyrefly takes: any but a
+/// `pyproject.toml` that names none of the tools and holds no backslash, by which a key may spell one.
+fn may_hold_settings(file: &str, text: &str) -> bool {
+    !file.ends_with(PROJECT_MARKER)
+        || text.contains('\\')
+        || SETTINGS_TOOLS.iter().any(|tool| text.contains(tool))
 }
 
 /// The first settings file Pyrefly says it cannot read, and why: it checked the code under that one
@@ -1491,8 +1506,11 @@ fn run_in(
     // The copy's own folders by the path Pyrefly has of it, its links resolved: by another path a
     // file in one is a second module, outside the repo.
     let own = repo.canonicalize().unwrap_or_else(|_| repo.clone());
+    // With the variable set Pyrefly reads none of the copy's settings files, so the environment's
+    // packages reach it only as arguments.
     let projects: Vec<(&SettingsFile, Vec<String>)> = projects_of(&configs)
         .into_iter()
+        .filter(|_| std::env::var_os(CONFIG_VARIABLE).is_none())
         .map(|settings| (settings, own_packages(&own, settings)))
         .collect();
     let named = projects.iter().any(|(_, folders)| !folders.is_empty());
@@ -2094,7 +2112,7 @@ mod tests {
     }
 
     #[test]
-    fn a_settings_file_not_read_as_toml_stops_pyrefly_unless_it_cannot_be_its_own() {
+    fn a_settings_file_not_read_as_toml_stops_pyrefly_unless_it_cannot_hold_settings() {
         let read = |file: &str, text: &str| SettingsFile::read(file.to_string(), text.to_string());
         for (file, text) in [
             // Not read as TOML 1.0, though Pyrefly reads it as TOML 1.1.
@@ -2109,6 +2127,23 @@ mod tests {
             ),
             ("pyproject.toml", "[tool.\"\\u0070yrefl\\u0079\"\n"),
             ("pyrefly.toml", "search-path = [\n"),
+            // Pyrefly takes mypy's and pyright's settings when it has none of its own.
+            (
+                "pyproject.toml",
+                "[x]\na = {\n  b = 1,\n}\n[tool.mypy]\nmypy_path = \"libs\"\n",
+            ),
+            (
+                "a/pyproject.toml",
+                "[x]\na = {\n  b = 1,\n}\n[tool.pyright]\nextraPaths = [\"libs\"]\n",
+            ),
+            (
+                "pyproject.toml",
+                "[tool]\nbasedpyright = {\n  extraPaths = [\"libs\"],\n}\n",
+            ),
+            (
+                "pyproject.toml",
+                "[tool.\"m\\u0079py\"]\nmypy_path = \"libs\"\n[x\n",
+            ),
         ] {
             let why = read(file, text).err();
             let expected = format!(
