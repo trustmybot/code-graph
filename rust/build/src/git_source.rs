@@ -290,12 +290,15 @@ impl TempIndex {
         if index.is_file() {
             let copy = || -> std::io::Result<()> {
                 let mut from = std::fs::File::open(&index)?;
+                let modified = from.metadata()?.modified()?;
                 let mut to = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .open(&temp.index)?;
                 std::io::copy(&mut from, &mut to)?;
-                Ok(())
+                // git reads a file again when its entry is no older than the index: a copy with a
+                // newer time would hide an edit made right after the file was staged.
+                to.set_modified(modified)
             };
             copy().map_err(|error| format!("could not copy the index of {repo_dir}: {error}"))?;
         } else {
@@ -456,6 +459,7 @@ pub fn unmerged_paths(repo_dir: &str) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use std::time::{Duration, SystemTime};
 
     /// Held by each test that takes temp index names, so one test's names are never another's.
     static TEMP_INDEX_NAMES: Mutex<()> = Mutex::new(());
@@ -568,6 +572,47 @@ mod tests {
         assert!(Path::new(&temp.hooks).is_dir());
         drop(temp);
         assert!(!folder.exists());
+    }
+
+    fn set_modified(path: &Path, time: SystemTime) {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn the_temp_index_keeps_the_modification_time_of_the_index() {
+        let _names = TEMP_INDEX_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        let (_scratch, repo) = repo("index-time");
+        let index = repo.join(".git").join("index");
+        set_modified(
+            &index,
+            SystemTime::UNIX_EPOCH + Duration::new(1_600_000_000, 123_456_789),
+        );
+        let temp = TempIndex::of(repo.to_str().unwrap()).unwrap();
+        let modified = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+        assert_eq!(modified(Path::new(&temp.index)), modified(&index));
+    }
+
+    #[test]
+    fn working_folder_commit_holds_a_same_size_edit_made_in_the_second_its_file_was_staged() {
+        let _names = TEMP_INDEX_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        let (_scratch, repo) = repo("same-second");
+        // A file's change time cannot be set, so git must not compare it: only the modification
+        // times set here decide what git sees, however slowly the test runs.
+        git(&repo, &["config", "core.trustctime", "false"]);
+        let file = repo.join("a.py");
+        let staged_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        std::fs::write(&file, "def a():\n    return 2\n").unwrap();
+        set_modified(&file, staged_at);
+        git(&repo, &["add", "a.py"]);
+        set_modified(&repo.join(".git").join("index"), staged_at);
+        std::fs::write(&file, "def a():\n    return 3\n").unwrap();
+        set_modified(&file, staged_at);
+        let commit = working_folder_commit(repo.to_str().unwrap()).unwrap();
+        assert_eq!(
+            git(&repo, &["cat-file", "-p", &format!("{commit}:a.py")]),
+            "def a():\n    return 3"
+        );
     }
 
     #[test]

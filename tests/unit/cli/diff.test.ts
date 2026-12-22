@@ -4,7 +4,7 @@
 // graph.db; and git diff's forms, each comparing the sides `git diff` compares with the same
 // arguments, the index and the working folder included. Each runs the Rust binary (tests/unit/rust-cli.ts).
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { runCli } from "../rust-cli.ts";
@@ -407,6 +407,23 @@ describe("code-graph diff takes git diff's forms", () => {
     expect(git(repo, "rev-parse", `${answer.base.commit}^`)).toBe(candidate);
     const text = await cg(["diff", "--strategy", "name-based"]);
     expect(text.out).toStartWith(`index (${answer.base.commit.slice(0, 12)}) -> working folder (${answer.candidate.commit.slice(0, 12)}): 1 added, 0 removed, 0 changed`);
+  });
+
+  test("diff with no commit lists a same-size edit made in the second its file was staged", async () => {
+    // A file's change time cannot be set, so git must not compare it: only the times set here decide.
+    git(repo, "config", "core.trustctime", "false");
+    const shop = path.join(repo, "shop.py");
+    const stagedAt = 1_600_000_000;
+    writeFileSync(shop, CANDIDATE_SHOP.replace("return 4", "return 5"));
+    utimesSync(shop, stagedAt, stagedAt);
+    git(repo, "add", "shop.py");
+    utimesSync(path.join(repo, ".git", "index"), stagedAt, stagedAt);
+    writeFileSync(shop, CANDIDATE_SHOP.replace("return 4", "return 6"));
+    utimesSync(shop, stagedAt, stagedAt);
+
+    const answer = await diffJson();
+    expect(answer.changed.items.map((c) => c.candidate.qualifiedName)).toEqual(["fresh"]);
+    expect(listedFiles(answer)).toEqual(["shop.py"]);
   });
 
   test("diff --cached [A] and --staged compare commit A, default HEAD, against the index", async () => {
