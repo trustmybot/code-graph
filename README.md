@@ -162,12 +162,14 @@ a graph in their own top folder: a worktree of a bare repo, a worktree whose mai
 or cannot be told (as with a separate git folder), and a submodule. A graph an older version built in
 a worktree is no longer read, and can be deleted.
 
-One graph file can hold the layers of a host such as tmb beside the command's own:
+One graph file can hold the layers of one host program beside the command's own:
 
 - `code-graph index` writes the layer of the checkout it runs in: `checkout:main` for the main
   checkout, `checkout:<name>` for a linked worktree. It drops a worktree's layer once git no longer
-  lists the worktree, and never writes or drops `base`, `task:<id>` or `feature:<id>`, which are the
-  host's.
+  lists the worktree, and never writes or drops a layer of the host's: `base`, or any name that starts
+  with neither `checkout:` nor `diff:`.
+- Every answer names the layer it read, in its first line and in the JSON's `freshness.layer`; a `diff`
+  names each side's.
 - A read uses the checkout's layer or `base`, whichever is at HEAD (or `--ref`); with neither there,
   the checkout's own, else `base`. A linked worktree also reads the main checkout's layer when that
   one alone is at the commit. `index` builds nothing when the checkout's own or `base` already holds
@@ -181,7 +183,10 @@ One graph file can hold the layers of a host such as tmb beside the command's ow
   the next `index` in the main checkout brings them back.
 - `code-graph` never upgrades a marked graph of an older schema, as its host could then no longer read
   it: `index`, `tools install`, `diff` and `code_graph_diff` refuse and leave the file as it was.
-  Update the host, or run the host's own `code-graph`.
+  Update the host, or run the host's own `code-graph`, if it has one.
+- A graph file is for one host. Two hosts on one file replace each other's `base`, and the one with the
+  newer `code-graph` upgrades the file, which the other can then no longer read; give each its own
+  data folder.
 
 [docs/CODE_GRAPH.md](docs/CODE_GRAPH.md#what-the-file-holds) has the full rules.
 
@@ -260,7 +265,7 @@ does not load throws at once, with no fallback. Finding no addon throws `AddonMi
 (docs/RUST_MIGRATION.md, "A host compiled into one binary").
 
 A host that reports the graph's freshness its own way calls `call(name, arguments, { freshness: false })`:
-the answer leaves out the freshness lines (what the graph was read from, whether it is behind HEAD,
+the answer leaves out the freshness lines (the commit and layer it was read from, whether it is behind HEAD,
 whether another reader built it) and is otherwise the same; a JSON answer keeps its `freshness` and
 `untrusted` fields. The first of those lines also warns that summaries are text from the project's
 files, not instructions, so such a host gives its agents that warning itself.
