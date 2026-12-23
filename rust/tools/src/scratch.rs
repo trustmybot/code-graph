@@ -571,8 +571,11 @@ mod tests {
             .expect("the other process says which folder it holds");
         drop(place.make().unwrap());
         assert!(folder.exists(), "a folder in use was removed");
+        // `wait` closes the process's input, at which it would end by itself, so that is held till then.
+        let input = other.stdin.take();
         other.kill().unwrap();
         other.wait().unwrap();
+        drop(input);
         assert!(folder.exists(), "a killed process removes nothing");
         drop(place.make().unwrap());
         assert!(!folder.exists(), "a killed process's folder was kept");
