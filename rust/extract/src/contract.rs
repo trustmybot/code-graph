@@ -23,6 +23,12 @@ pub const LOADED_VARIABLE: &str = "loaded-variable";
 /// The hint of an `imports` edge whose module's path cannot be known from the file; its `dst_name`
 /// is the path's text. No package name or relative path is spelled so.
 pub const UNKNOWN_PATH: &str = "<unknown path>";
+/// The kind of an edge to a script something runs in a process of its own. With a `hint`, the path
+/// of the script from the file's folder, it is made only when that file is a program of the repo;
+/// with none, as a shell script writes it, `dst_name` is the script's file name.
+pub const RUNS: &str = "runs";
+/// The kind of an edge to a file the code reads as text; `hint` is its path from the file's folder.
+pub const READS_FILE: &str = "reads_file";
 
 /// One definition of a file (`ExtractedSymbol`), with the fields the languages ported so far write.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]

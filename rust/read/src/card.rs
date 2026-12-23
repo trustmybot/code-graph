@@ -4,7 +4,7 @@ use crate::areas::{self, Area, SymbolAreas, SymbolAt};
 use crate::find::{
     FILE_KIND, SETTING_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row, symbol_rows_named,
 };
-use crate::impact;
+use crate::impact::{self, NotFollowed, RUN_EDGE, TestThrough};
 use crate::js_order::{Either, Null};
 use crate::js_order::{JsRecord, to_js_in_order};
 use crate::js_text::{js_trim, locale_compare};
@@ -67,6 +67,10 @@ pub struct RefRow {
     pub path: String,
     pub lines: Vec<i64>,
     pub more_lines: i64,
+    /// On a caller of a file that runs it in a process of its own: the run, as
+    /// "startSync runs src/sync.ts".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub through: Option<String>,
 }
 
 /// Where a resolved call goes.
@@ -224,7 +228,9 @@ pub struct CardConcept {
 }
 
 /// What the graph knows of one symbol: `SymbolCard`; `memberCallers` only on a class whose members
-/// are called from outside it; `callsNote` only when a call is unresolved, right after `calls`.
+/// are called from outside it; `callsNote` only when a call is unresolved, right after `calls`;
+/// `testsThrough` only when the way to a test runs a script or reads the file as text; `notFollowed`
+/// only when it has no test and a test file loads a module by a path the graph cannot know.
 pub struct SymbolCard {
     pub symbol: CardSymbol,
     pub callers: Vec<RefRow>,
@@ -244,6 +250,8 @@ pub struct SymbolCard {
     pub calls: CallCounts,
     pub calls_note: Option<String>,
     pub tests: Vec<String>,
+    pub tests_through: Option<Vec<TestThrough>>,
+    pub not_followed: Option<NotFollowed>,
     pub unresolved: Unresolved,
     pub concepts: Vec<CardConcept>,
     pub areas: Vec<String>,
@@ -269,6 +277,8 @@ to_js_in_order!(SymbolCard {
     calls: "calls",
     calls_note: "callsNote" present,
     tests: "tests",
+    tests_through: "testsThrough" present,
+    not_followed: "notFollowed" present,
     unresolved: "unresolved",
     concepts: "concepts",
     areas: "areas",
@@ -421,6 +431,7 @@ fn ref_rows(refs: &[Ref]) -> Vec<RefRow> {
                 path: first.path.clone(),
                 lines,
                 more_lines,
+                through: None,
             }
         })
         .collect()
@@ -1034,6 +1045,24 @@ fn callers_and_importers(
     Ok((target_ids, callers, importers))
 }
 
+/// The callers of `row` as rows; one that runs the file `row` is says so.
+fn caller_rows(db: &Connection, row: &SymbolRow, callers: &[Ref]) -> rusqlite::Result<Vec<RefRow>> {
+    let mut rows = ref_rows(callers);
+    if row.kind != FILE_KIND || rows.is_empty() {
+        return Ok(rows);
+    }
+    let runs: HashSet<(String, String)> = refs_into(db, &[row.id], &[RUN_EDGE])?
+        .into_iter()
+        .map(|r| (r.path, r.qualified_name))
+        .collect();
+    for caller in &mut rows {
+        if runs.contains(&(caller.path.clone(), caller.qualified_name.clone())) {
+            caller.through = Some(format!("{} runs {}", caller.qualified_name, row.path));
+        }
+    }
+    Ok(rows)
+}
+
 /// The callers and importers the card of `row` lists, without the rest of the card.
 pub(crate) fn listed_callers_and_importers(
     db: &Connection,
@@ -1042,7 +1071,7 @@ pub(crate) fn listed_callers_and_importers(
 ) -> rusqlite::Result<(Vec<RefRow>, Vec<RefRow>)> {
     let (_, callers, importers) = callers_and_importers(db, layer, row)?;
     Ok((
-        cut(ref_rows(&callers), CARD_LIST_MAX),
+        cut(caller_rows(db, row, &callers)?, CARD_LIST_MAX),
         cut(ref_rows(&importers), CARD_LIST_MAX),
     ))
 }
@@ -1089,7 +1118,7 @@ pub fn symbol_card(
     let targets: HashSet<i64> = target_ids.iter().copied().collect();
     let callees = callee_rows(db, row)?;
     let calls = call_counts(db, row.id)?;
-    let caller_rows = ref_rows(&callers);
+    let caller_rows = caller_rows(db, row, &callers)?;
     let importer_rows = ref_rows(&importers);
     let member_caller_rows = member_caller_rows(db, row)?;
     let has_member_callers = !member_caller_rows.is_empty();
@@ -1129,7 +1158,22 @@ pub fn symbol_card(
     };
 
     // The same walk as `tests_for`, at every depth, so the card never lists fewer tests than it.
-    let tests = impact::test_names_of_rows(db, layer, &[row])?.remove(0);
+    let covering = impact::tests_of_row(db, layer, row)?;
+    let not_followed = if covering.is_empty() {
+        impact::not_followed(db, layer)?
+    } else {
+        None
+    };
+    let tests: Vec<String> = covering.iter().map(|t| t.test.clone()).collect();
+    let tests_through: Vec<TestThrough> = covering
+        .into_iter()
+        .filter_map(|t| {
+            Some(TestThrough {
+                test: t.test,
+                through: t.through?,
+            })
+        })
+        .collect();
 
     let unresolved = unresolved_references(db, layer, row)?;
     let (areas, lane) = if is_module {
@@ -1197,6 +1241,8 @@ pub fn symbol_card(
         calls,
         calls_note,
         tests,
+        tests_through: (!tests_through.is_empty()).then_some(tests_through),
+        not_followed,
         unresolved: Unresolved {
             count: count(unresolved.len()),
             sample: cut(unresolved, CARD_LIST_MAX),

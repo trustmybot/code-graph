@@ -93,6 +93,18 @@ const FORMS: Record<string, { body: string; calls?: string[]; instantiates?: str
   "a name re-exported under another": { body: 'const { sum } = await import("../../src/shop"); sum(1);', calls: ["total"], imports: ["", "total"] },
   "a name a star re-exports": { body: 'const m = await import("../../src/shop/index.ts"); m.starred();', calls: ["starred"], imports: ["", "", "starred"] },
   "a CommonJS file": { body: 'const { legacy } = require("../../src/shop/old.cjs"); legacy();', calls: ["legacy"], imports: ["legacy"] },
+  "awaited with others, by place": {
+    body: `const [{ total }, m] = await Promise.all([import(${L}), import("../../src/shop/more")]); total(m.starred());`,
+    calls: ["starred", "total"],
+    imports: ["", "starred", "total"],
+  },
+  "awaited with others at the top of the file": {
+    top: `const [, { total: t, RATE }] = await Promise.all([1, import(${L})]);`,
+    body: "t(RATE);",
+    calls: ["total"],
+    references: ["RATE"],
+    imports: ["RATE", "total"],
+  },
   "nothing taken": { body: `await import(${L});`, imports: [""] },
 };
 

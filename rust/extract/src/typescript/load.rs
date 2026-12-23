@@ -1,5 +1,6 @@
 //! The modules a TypeScript or JavaScript file loads by a call, `import(p)` or `require(p)`: the
-//! path of each when the file itself gives it, and the names the file takes from the module.
+//! path of each when the file itself gives it, and the names the file takes from the module. The same
+//! reading of paths serves the files it runs and reads (files.rs).
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
@@ -10,7 +11,7 @@ use super::strings::unescaped;
 use super::{FileNames, VALUE_WRAPPERS, field, import_type, is_plus, key_text, named, text};
 use crate::contract::UNKNOWN_PATH;
 use crate::js::{clip, one_line};
-use crate::tree16::{Source16, descendants_of_type};
+use crate::tree16::{Source16, children, descendants_of_type};
 
 /// The name an import edge to a module as a whole carries: no declaration has it, so the edge ends
 /// at the module's file.
@@ -63,14 +64,14 @@ impl Load {
 /// A value a path is made of: a text, a path from the file's own folder, or a file URL, as the path
 /// it names from that folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Value {
+pub(super) enum Value {
     Text(String),
     Path(String),
     Url(String),
 }
 
 /// A node through the parentheses and type assertions around it.
-fn bare(node: Node<'_>) -> Node<'_> {
+pub(super) fn bare(node: Node<'_>) -> Node<'_> {
     let mut at = node;
     while VALUE_WRAPPERS.contains(&at.kind()) {
         let mut parts = named(at).into_iter().filter(|c| c.kind() != "comment");
@@ -100,7 +101,7 @@ fn wrapped_whole(node: Node<'_>) -> Node<'_> {
 }
 
 /// The arguments of a call or a `new`, past comments.
-fn arguments_of(call: Node<'_>) -> Vec<Node<'_>> {
+pub(super) fn arguments_of(call: Node<'_>) -> Vec<Node<'_>> {
     field(call, "arguments")
         .filter(|a| a.kind() == "arguments")
         .map(|a| {
@@ -114,7 +115,7 @@ fn arguments_of(call: Node<'_>) -> Vec<Node<'_>> {
 
 /// A path from the file's folder as an import statement writes it; `None` for the file itself, whose
 /// name is not known here.
-fn relative(path: &str) -> Option<String> {
+pub(super) fn relative(path: &str) -> Option<String> {
     let folder = path.ends_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
@@ -301,7 +302,12 @@ impl<'t, 's> Loads<'t, 's> {
     }
 
     /// Whether nothing in the file binds `name` where `node` reads it.
-    fn is_free(&self, node: Node<'t>, name: &str, types: &ReceiverTypes<'t, 's>) -> bool {
+    pub(super) fn is_free(
+        &self,
+        node: Node<'t>,
+        name: &str,
+        types: &ReceiverTypes<'t, 's>,
+    ) -> bool {
         !self.modules.contains_key(name) && types.binder(node, name) == Binder::Free
     }
 
@@ -319,7 +325,7 @@ impl<'t, 's> Loads<'t, 's> {
             self.by_call.insert(call, load);
             return;
         };
-        let names = self.take(call, import, &module);
+        let names = self.take(call, import, &module, types);
         self.by_call.insert(
             call,
             Load {
@@ -332,7 +338,13 @@ impl<'t, 's> Loads<'t, 's> {
 
     /// Records what the code around a load holds of its module, and gives the names it imports: the
     /// module as a whole unless the load is only taken apart.
-    fn take(&mut self, call: Node<'t>, import: bool, module: &str) -> Vec<LoadedName> {
+    fn take(
+        &mut self,
+        call: Node<'t>,
+        import: bool,
+        module: &str,
+        types: &ReceiverTypes<'t, 's>,
+    ) -> Vec<LoadedName> {
         let whole = vec![LoadedName {
             name: WHOLE_MODULE.to_string(),
             local: None,
@@ -341,6 +353,9 @@ impl<'t, 's> Loads<'t, 's> {
         if import {
             match at.parent() {
                 Some(up) if up.kind() == "await_expression" => at = wrapped_whole(up),
+                Some(up) if up.kind() == "array" => {
+                    return self.take_of_all(at, up, module, types).unwrap_or(whole);
+                }
                 Some(up) => {
                     let Some(binder) = then_parameter(self.src, at, up) else {
                         return whole;
@@ -375,6 +390,35 @@ impl<'t, 's> Loads<'t, 's> {
             local
         });
         vec![LoadedName { name, local }]
+    }
+
+    /// The names `const [{ a }, m] = await Promise.all([import(p), import(q)])` takes from the load
+    /// `at`, an element of the array `list`: those of the pattern at its place.
+    fn take_of_all(
+        &mut self,
+        at: Node<'t>,
+        list: Node<'t>,
+        module: &str,
+        types: &ReceiverTypes<'t, 's>,
+    ) -> Option<Vec<LoadedName>> {
+        let call = wrapped_whole(list).parent()?.parent()?;
+        let callee = field(call, "function").filter(|_| call.kind() == "call_expression")?;
+        let object = field(callee, "object").filter(|o| o.kind() == "identifier")?;
+        let all = member_name(self.src, callee)? == "all"
+            && text(self.src, object) == "Promise"
+            && self.is_free(object, "Promise", types)
+            && arguments_of(call).first().copied().map(bare) == Some(list);
+        let awaited = wrapped_whole(call)
+            .parent()
+            .filter(|up| all && up.kind() == "await_expression")?;
+        let held = wrapped_whole(awaited);
+        let declarator = held
+            .parent()
+            .filter(|d| d.kind() == "variable_declarator" && field(*d, "value") == Some(held))?;
+        let places = field(declarator, "name").filter(|n| n.kind() == "array_pattern")?;
+        let place = elements_of(list).iter().position(|e| *e == Some(at))?;
+        let pattern = elements_of(places).into_iter().nth(place)??;
+        self.hold(declarator, pattern, module, of_file(declarator))
     }
 
     fn hold_name(
@@ -461,6 +505,11 @@ impl<'t, 's> Loads<'t, 's> {
         (!names.is_empty()).then_some(names)
     }
 
+    /// The source of the file.
+    pub(super) fn src(&self) -> &'s Source16 {
+        self.src
+    }
+
     /// The load a call makes, when it makes one.
     pub fn of_call(&self, call: Node<'t>) -> Option<&Load> {
         self.by_call.get(&call)
@@ -514,7 +563,7 @@ impl<'t, 's> Loads<'t, 's> {
     }
 
     /// The value of an expression a path is made of, when the file itself gives it.
-    fn value(&self, node: Node<'t>, types: &ReceiverTypes<'t, 's>) -> Option<Value> {
+    pub(super) fn value(&self, node: Node<'t>, types: &ReceiverTypes<'t, 's>) -> Option<Value> {
         let node = bare(node);
         let src = self.src;
         match node.kind() {
@@ -625,7 +674,7 @@ impl<'t, 's> Loads<'t, 's> {
 
     /// The export of Node's `library` a callee names: a name imported or required from it, or a
     /// member of the module itself.
-    fn library_name(
+    pub(super) fn library_name(
         &self,
         callee: Node<'t>,
         library: &str,
@@ -661,6 +710,24 @@ impl<'t, 's> Loads<'t, 's> {
     }
 }
 
+/// The elements of an array or of an array pattern by their place, none where one is left out, up to
+/// a spread or a rest element, after which no place is known.
+fn elements_of(list: Node<'_>) -> Vec<Option<Node<'_>>> {
+    let mut elements = vec![None];
+    for part in children(list) {
+        match part.kind() {
+            "," => elements.push(None),
+            "[" | "]" | "comment" => {}
+            "spread_element" | "rest_pattern" => break,
+            _ => {
+                elements.pop();
+                elements.push(Some(part));
+            }
+        }
+    }
+    elements
+}
+
 /// Whether an `import()` is written in a type. The grammar reads some types as broken code, such as
 /// `import("m").T[]`, so a member no promise has says it too.
 fn in_a_type(src: &Source16, call: Node<'_>, typed: bool) -> bool {
@@ -672,7 +739,7 @@ fn in_a_type(src: &Source16, call: Node<'_>, typed: bool) -> bool {
 }
 
 /// The plain name a member expression reads.
-fn member_name(src: &Source16, node: Node<'_>) -> Option<String> {
+pub(super) fn member_name(src: &Source16, node: Node<'_>) -> Option<String> {
     (node.kind() == "member_expression")
         .then(|| field(node, "property"))
         .flatten()

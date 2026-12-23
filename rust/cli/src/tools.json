@@ -68,7 +68,7 @@
     "title": "Look up a symbol",
     "group": "coding",
     "listedWhen": null,
-    "description": "Look up a symbol, or a file by path, in the code graph: definition, callers or importers, calls and tests; references link only on proof. May edges, possible but unproven calls such as to an override, are listed apart as mayCallers and mayCallees, labelled \"may, 1 of N\". tableReaders lists the symbols that read a table it writes, with the table's name. settingsRead lists the keys it reads, with file and line. settingReaders lists the readers of a setting or a key below it. A name with no definition that the project calls, such as a library function, returns its callers as callsTo, grouped by call state. Use it when you are about to change a symbol, to see what may break. Returns JSON: one card per symbol of that name, and how many more share it.",
+    "description": "Look up a symbol, or a file by path, in the code graph: definition, callers or importers, calls and tests; references link only on proof. May edges, possible but unproven calls such as to an override, are listed apart as mayCallers and mayCallees, labelled \"may, 1 of N\". tableReaders lists the symbols that read a table it writes, with the table's name. settingsRead lists the keys it reads, with file and line. settingReaders lists the readers of a setting or a key below it. A name with no definition that the project calls, such as a library function, returns its callers as callsTo, grouped by call state. testsThrough lists the tests that reach it by running a script in its own process, or that read the file as text; with no test, notFollowed names the test files that load a module by a path the graph could not follow. Use it when you are about to change a symbol, to see what may break. Returns JSON: one card per symbol of that name, and how many more share it.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -348,7 +348,7 @@
     "title": "List a change's impact",
     "group": "planning",
     "listedWhen": null,
-    "description": "List what a change to a symbol (or to each symbol of a file) may break: its callers at every depth over proven calls and constructions, each with its depth, the symbol it calls and the line, a cycle walked once; then the tests that cover the symbol or any caller. With may, callers reached only through may edges, possible but unproven calls, are listed apart as mayCallers, labelled, and never counted in callers. Use it when you size a change before editing, instead of following callers one symbol card at a time. Returns JSON: the symbol, a page of callers nearest first with the total, and the tests; or, for a name several symbols share, the candidates. To plan a change, code_graph_scope drafts its files and tests in one call.",
+    "description": "List what a change to a symbol (or to each symbol of a file) may break: its callers at every depth over proven calls and constructions, each with its depth, the symbol it calls and the line, a cycle walked once; then the tests that cover the symbol or any caller. A caller or a test with through runs a script in its own process, or reads the file as text: no call. With may, callers reached only through may edges, possible but unproven calls, are listed apart as mayCallers, labelled, and never counted in callers. Use it when you size a change before editing, instead of following callers one symbol card at a time. Returns JSON: the symbol, a page of callers nearest first with the total, and the tests; or, for a name several symbols share, the candidates. To plan a change, code_graph_scope drafts its files and tests in one call.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -395,7 +395,7 @@
     "title": "List the tests for a change",
     "group": "planning",
     "listedWhen": null,
-    "description": "List the tests to run for a change: the tests that cover the named symbols directly or through their callers at any depth, over proven calls, each once, with the symbol it reaches and how many calls away. Use it when you have made a change, to pick the tests to run instead of running them all. Returns JSON: the symbols found, the tests nearest first, and the names that matched no single symbol, with candidates or nearest names; when a symbol has no test, notFollowed names the test files that load a module by a path the graph could not follow, which may test it. To plan a change, code_graph_scope drafts its files and tests in one call.",
+    "description": "List the tests to run for a change: the tests that cover the named symbols directly or through their callers at any depth, over proven calls, each once, with the symbol it reaches and how many calls away. Use it when you have made a change, to pick the tests to run instead of running them all. Returns JSON: the symbols found, the tests nearest first, and the names that matched no single symbol, with candidates or nearest names; through marks a test that runs a script in its own process or reads the file as text, which is no call; when a symbol has no test, notFollowed names the test files that load a module by a path the graph could not follow, which may test it. To plan a change, code_graph_scope drafts its files and tests in one call.",
     "inputSchema": {
       "type": "object",
       "properties": {

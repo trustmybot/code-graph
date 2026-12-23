@@ -95,7 +95,8 @@ pub const FIND_USAGE: &str = r#"Usage: code-graph find <query>
 pub const IMPACT_USAGE: &str = r#"Usage: code-graph impact <name or file> [--path <file>] [--depth <n>] [--may] [--limit <n>] [--offset <n>]
   List what a change to a symbol (or to each symbol of a file) may break: its callers at every depth
   over proven calls and constructions, each with its depth, then the tests that cover the symbol or
-  any caller. A cycle is walked once. With --may, callers reached only through a may edge, a possible
+  any caller. Code that runs a script in a process of its own is listed as running it, and is
+  followed as a caller is. A cycle is walked once. With --may, callers reached only through a may edge, a possible
   but unproven call, are listed apart and labelled, never counted with the proven ones.
   --path <file>  the symbol's file, when several share the name (or write path#name)
   --depth <n>    the most calls away to walk, 1 or more; no limit by default
@@ -149,7 +150,8 @@ pub const STATS_USAGE: &str = r#"Usage: code-graph stats
   --help         print this help"#;
 
 pub const SYMBOL_USAGE: &str = r#"Usage: code-graph symbol <name or file> [--path <file>]
-  Show a symbol's (or a file's) callers, importers, callees and tests.
+  Show a symbol's (or a file's) callers, importers, callees and tests. When it has no test, the test
+  files that load a module by a path the graph could not follow are named.
   For a name the project calls but never defines, such as a library function, lists its callers.
   --path <file>  the symbol's file, when several share the name
   --ref <ref>    the commit to compare the graph to; default HEAD
@@ -160,7 +162,8 @@ pub const SYMBOL_USAGE: &str = r#"Usage: code-graph symbol <name or file> [--pat
 pub const TESTS_FOR_USAGE: &str = r#"Usage: code-graph tests-for <name or file>...
   List the tests to run for a change: those that cover each named symbol (or file) directly or
   through its callers at any depth, over proven calls, each once, with the symbol it reaches and
-  how many calls away it is. When a symbol has no test, the test files that load a module by a path
+  how many calls away it is. A test that runs a script in a process of its own covers what the
+  script loads and calls, and one that reads a file as text covers the file; the line says so. When a symbol has no test, the test files that load a module by a path
   the graph could not follow are named too. Write path#name for a name several files define.
   --ref <ref>    the commit to compare the graph to; default HEAD
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder

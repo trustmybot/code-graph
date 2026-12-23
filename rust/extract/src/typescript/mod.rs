@@ -3,6 +3,7 @@
 //! imports and value references each makes, in one walk of the tree; the SQL in its strings; the
 //! keys it reads of a JSON file it imports. A TypeScript or TSX file is parsed through the repair
 //! of repair.ts.
+mod files;
 pub mod globals;
 mod load;
 mod repair;
@@ -1427,6 +1428,22 @@ impl<'t> Walk<'t, '_> {
         }
     }
 
+    /// The files a call runs in a process of their own, or reads as text.
+    fn files_used(&mut self, call: Node<'t>, scope: usize) {
+        for used in self.loads.files_used(call, &self.types) {
+            let name = used.path.rsplit('/').next().unwrap_or(&used.path);
+            self.out.push_edge(ExtractedEdge {
+                src: scope,
+                kind: used.kind.to_string(),
+                dst_name: name.to_string(),
+                line: line(used.at),
+                hint: Some(used.path.clone()),
+                pos: Some(start(used.at)),
+                ..Default::default()
+            });
+        }
+    }
+
     /// A member of a loaded module used at `member`: its import, and the use as `kind`.
     fn loaded_member(&mut self, scope: usize, kind: &str, member: Node<'t>) -> bool {
         let Some((module, property)) = self.module_member(member) else {
@@ -1664,6 +1681,7 @@ impl<'t> Walk<'t, '_> {
         {
             self.call(node, at.scope);
             self.load(node);
+            self.files_used(node, at.scope);
         } else if t == "export_statement" && node.parent().is_some_and(|p| p.kind() == "program") {
             self.reexports(node);
         } else if t == "import_statement" {

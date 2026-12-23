@@ -6,7 +6,8 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use code_graph_extract::contract::{
-    ExternalLookup, ExtractedEdge, ExtractedExport, LOADED, LOADED_VARIABLE, UNKNOWN_PATH, labels,
+    ExternalLookup, ExtractedEdge, ExtractedExport, LOADED, LOADED_VARIABLE, READS_FILE, RUNS,
+    UNKNOWN_PATH, labels,
 };
 use code_graph_extract::settings::keys::setting_name;
 use serde::{Deserialize, Serialize};
@@ -24,17 +25,20 @@ pub const NAME_ONLY_EDGES: [&str; 1] = ["covers"];
 pub const VALUE_REFERENCE: &str = "references";
 /// Edges kept only on proof (`PROOF_ONLY_EDGES`): one the resolver cannot tie to a node is neither
 /// stored nor counted as unresolved.
-pub const PROOF_ONLY_EDGES: [&str; 4] = [
+pub const PROOF_ONLY_EDGES: [&str; 5] = [
     "reads_config",
     FIELD_EDGES[0],
     FIELD_EDGES[1],
     VALUE_REFERENCE,
+    READS_FILE,
 ];
 
-/// Whether an edge is kept only on proof: one of `PROOF_ONLY_EDGES`, or a base class written
-/// through a Python module's name, `class A(conf.Shop)`.
+/// Whether an edge is kept only on proof: one of `PROOF_ONLY_EDGES`, a run of a script by its path,
+/// or a base class written through a Python module's name, `class A(conf.Shop)`.
 pub fn proof_only(edge: &ExtractedEdge) -> bool {
-    PROOF_ONLY_EDGES.contains(&edge.kind.as_str()) || is_module_base(edge)
+    PROOF_ONLY_EDGES.contains(&edge.kind.as_str())
+        || edge.kind == RUNS && edge.hint.is_some()
+        || is_module_base(edge)
 }
 
 /// Whether an edge is a class's base named through what may be a module: no other `instantiates`
@@ -1316,7 +1320,15 @@ impl Resolver {
         if kind == "bundles" {
             return exact(self.modules.get(&edge.dst_name).copied());
         }
-        if kind == "runs" || kind == "sources" {
+        if let Some(path) = &edge.hint
+            && [RUNS, READS_FILE].contains(&kind)
+        {
+            // The one file at that path: a runtime adds no ending to it. A file's use of itself says
+            // nothing of another.
+            let file = posix::join(&[posix::dirname(from).as_str(), path]);
+            return exact(self.modules.get(&file).copied().filter(|_| file != from));
+        }
+        if kind == RUNS || kind == "sources" {
             return exact(self.script_target(&edge.dst_name).map(|(id, _)| id));
         }
         if kind == VALUE_REFERENCE && from.ends_with(".py") {

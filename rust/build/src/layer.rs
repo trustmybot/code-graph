@@ -16,7 +16,7 @@ use crate::languages::{file_languages, module_of_languages, unread_language};
 use crate::summary::{file_summary, is_readme, readme_summary};
 use crate::tool_edges::{ToolEdges, still_built_with, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
-use code_graph_extract::contract::{ExtractedEdge, ExtractedExport};
+use code_graph_extract::contract::{ExtractedEdge, ExtractedExport, RUNS};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
 use code_graph_read::js_text::locale_compare;
 use code_graph_read::{CallCounts, EXTRACTOR_VERSION, calls_of};
@@ -569,6 +569,8 @@ fn apply_layer(
     let mut pending: Vec<(&str, usize, &ExtractedEdge)> = Vec::new();
     let mut symbol_rows: Vec<(&str, &Symbol, usize)> = Vec::new();
     let mut exports: HashMap<String, Vec<ExtractedExport>> = HashMap::new();
+    // The files in a programming language, which something can run.
+    let mut programs: HashSet<&str> = HashSet::new();
     let mut statements_not_read = 0;
     let paths: Vec<String> = plans.iter().map(|p| p.entry.path.clone()).collect();
     // A file's lane is the "tests" area's answer, so every layer agrees with the area.
@@ -594,6 +596,9 @@ fn apply_layer(
             .as_deref()
             .and_then(|name| table.language(name))
             .map(|l| l.kind.clone());
+        if language_type.as_deref() == Some("programming") {
+            programs.insert(file);
+        }
         write::write_file(
             db,
             layer,
@@ -862,6 +867,8 @@ fn apply_layer(
         if proof_only(edge) {
             // Made by the resolver alone, and only on proof.
             if let Some(proof) = resolver.resolve(file, edge)
+                // A file of data given to a program, such as its settings, is not run.
+                && (kind != RUNS || programs.contains(symbol_rows[proof.dst as usize].0))
                 && (kind != VALUE_REFERENCE
                     || !file.ends_with(".py")
                     || value_reads.insert((*symbol_index, proof.dst)))

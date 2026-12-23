@@ -390,11 +390,50 @@ fn callee_where(callee: &Value) -> String {
 
 fn reference(row: &Value) -> String {
     format!(
-        "{}  {}:{}",
+        "{}  {}:{}{}",
         text(row, "qualifiedName"),
         text(row, "path"),
-        lines_text(row)
+        lines_text(row),
+        through(row)
     )
+}
+
+/// The run of a script, or the read of a file as text, a row goes through; nothing when it has none.
+fn through(row: &Value) -> String {
+    if row.get("through").is_some() {
+        format!("  ({})", text(row, "through"))
+    } else {
+        String::new()
+    }
+}
+
+/// What a listed reference does to a file, when it is no call.
+fn file_use(callee: &Value) -> &'static str {
+    match callee.get("edge").and_then(Value::as_str) {
+        Some("runs") => "  (runs it)",
+        Some("reads_file") => "  (reads it as text)",
+        _ => "",
+    }
+}
+
+/// The test files whose load of a module could not be followed.
+fn not_followed_lines(answer: &Value, tested: &str) -> Vec<String> {
+    let Some(not_followed) = answer.get("notFollowed") else {
+        return Vec::new();
+    };
+    let more = number(not_followed, "more");
+    let mut lines = vec![format!(
+        "These test files load a module by a path the graph could not follow, so they may test {tested}:"
+    )];
+    lines.extend(
+        list(not_followed, "files")
+            .iter()
+            .map(|f| format!("  {}:{}", text(f, "path"), or_unknown(f, "line"))),
+    );
+    if more > 0.0 {
+        lines.push(format!("  …and {} more.", text(not_followed, "more")));
+    }
+    lines
 }
 
 fn setting_reader_lines(card: &Value, more: &Value) -> Vec<String> {
@@ -472,10 +511,11 @@ pub fn card_lines(card: &Value) -> Vec<String> {
             lines.push("  calls:".to_string());
             lines.extend(calls.iter().map(|c| {
                 format!(
-                    "    {}  {}  at {}",
+                    "    {}  {}  at {}{}",
                     text(c, "name"),
                     callee_where(c),
-                    lines_text(c)
+                    lines_text(c),
+                    file_use(c)
                 )
             }));
         }
@@ -545,8 +585,21 @@ pub fn card_lines(card: &Value) -> Vec<String> {
     let tests = list(card, "tests");
     if !tests.is_empty() {
         lines.push("  tests:".to_string());
-        lines.extend(tests.iter().map(|t| format!("    {}", display(Some(t)))));
+        let ways = list(card, "testsThrough");
+        lines.extend(tests.iter().map(|t| {
+            let way = ways.iter().find(|way| way.get("test") == Some(t));
+            format!(
+                "    {}{}",
+                display(Some(t)),
+                way.map(through).unwrap_or_default()
+            )
+        }));
     }
+    lines.extend(
+        not_followed_lines(card, "it")
+            .iter()
+            .map(|line| format!("  {line}")),
+    );
     let unresolved = card.get("unresolved").unwrap_or(&Value::Null);
     if number(unresolved, "count") > 0.0 {
         lines.push(format!(
@@ -1000,11 +1053,12 @@ fn miss_lines(miss: &Value) -> Vec<String> {
 fn test_line(test: &Value) -> String {
     let reaches = test.get("reaches").unwrap_or(&Value::Null);
     format!(
-        "  {}  depth {}, reaches {}  {}",
+        "  {}  depth {}, reaches {}  {}{}",
         text(test, "test"),
         text(test, "depth"),
         text(reaches, "qualifiedName"),
-        text(reaches, "path")
+        text(reaches, "path"),
+        through(test)
     )
 }
 
@@ -1016,8 +1070,14 @@ pub fn impact_lines(answer: &Value) -> Vec<String> {
         Some(symbol) => symbol,
     };
     let caller_line = |c: &Value| {
+        // A run of a script is no call.
+        let verb = if c.get("through").is_some() {
+            "runs"
+        } else {
+            "calls"
+        };
         format!(
-            "  {}  {}  {}:{}  calls {}",
+            "  {}  {}  {}:{}  {verb} {}",
             pad_start(text(c, "depth"), 2),
             text(c, "qualifiedName"),
             text(c, "path"),
@@ -1104,22 +1164,7 @@ pub fn tests_for_lines(answer: &Value) -> Vec<String> {
             .iter()
             .map(|t| format!("{}, for {}", test_line(t), text(t, "symbol"))),
     );
-    if let Some(not_followed) = answer.get("notFollowed") {
-        let files = list(not_followed, "files");
-        let more = number(not_followed, "more");
-        lines.push(
-            "These test files load a module by a path the graph could not follow, so they may test a symbol with no test above:"
-                .to_string(),
-        );
-        lines.extend(
-            files
-                .iter()
-                .map(|f| format!("  {}:{}", text(f, "path"), or_unknown(f, "line"))),
-        );
-        if more > 0.0 {
-            lines.push(format!("  …and {} more.", text(not_followed, "more")));
-        }
-    }
+    lines.extend(not_followed_lines(answer, "a symbol with no test above"));
     lines
 }
 

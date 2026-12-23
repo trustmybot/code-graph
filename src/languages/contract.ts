@@ -33,7 +33,11 @@ export type EdgeType =
   | 'imports'
   | 'instantiates'
   | 'sources'
+  // From code to a script it runs in a process of its own: a shell script's, by the script's name,
+  // or TypeScript's and JavaScript's, whose hint is the script's path from the file's folder.
   | 'runs'
+  // From code to a file it reads as text; its hint is the file's path from the reading file's folder.
+  | 'reads_file'
   | 'reads_data'
   | 'writes_data'
   | 'triggers_on'

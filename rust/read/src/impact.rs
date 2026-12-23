@@ -21,6 +21,12 @@ const VALUE_REFERENCE: &str = "references";
 /// The edge kinds the walks follow from a symbol to its callers: `IMPACT_EDGES`. A value reference
 /// carries the walk from a variable that holds a function on to the code that reads the variable.
 const IMPACT_EDGES: [&str; 3] = ["calls", "instantiates", VALUE_REFERENCE];
+/// The edge from code to a script it runs in a process of its own.
+pub(crate) const RUN_EDGE: &str = "runs";
+/// The edge from code to a file it reads as text.
+pub(crate) const FILE_READ_EDGE: &str = "reads_file";
+/// The edges a walk follows to the code a change may reach: the calls, and the runs of a script.
+const WALK_EDGES: [&str; 4] = [IMPACT_EDGES[0], IMPACT_EDGES[1], IMPACT_EDGES[2], RUN_EDGE];
 /// The kinds of a symbol that can hold a function as a value: a table or map of functions.
 const HOLDER_KINDS: [&str; 2] = ["global_variable", "field"];
 /// The callers one impact page lists when no limit is given: `IMPACT_LIMIT`.
@@ -83,6 +89,10 @@ pub struct ImpactCaller {
     /// "held in MACHINE_CHECKS, referenced by runChecks".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held: Option<String>,
+    /// On a caller that runs a script in a process of its own, not a call: the hop, as
+    /// "startSync runs src/sync.ts".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub through: Option<String>,
 }
 
 /// A caller reached only through a may edge, with its label: `MayImpactCaller`.
@@ -96,6 +106,8 @@ pub struct MayImpactCaller {
     pub depth: i64,
     pub calls: String,
     pub call_line: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub through: Option<String>,
     pub label: String,
 }
 
@@ -117,6 +129,10 @@ pub struct CoveringTest {
     /// When the way from the symbol to the test passes a variable that holds a function: that hop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held: Option<String>,
+    /// When the way from the symbol to the test passes a script something runs in a process of its
+    /// own, or the test reads the file asked about as text: that hop, as "seed runs src/seed.ts".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub through: Option<String>,
 }
 
 /// A covering test with the symbol asked about: `CoveringTest & { symbol }`.
@@ -130,6 +146,10 @@ pub struct SymbolTest {
     /// When the way from the symbol to the test passes a variable that holds a function: that hop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held: Option<String>,
+    /// When the way from the symbol to the test passes a script something runs in a process of its
+    /// own, or the test reads the file asked about as text: that hop, as "seed runs src/seed.ts".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub through: Option<String>,
 }
 
 /// What `impact` answers for a symbol it found; the may keys only when asked for may callers.
@@ -173,6 +193,13 @@ pub struct ImpactOptions {
     pub may: Option<bool>,
     pub limit: Option<f64>,
     pub offset: Option<f64>,
+}
+
+/// The way to a test by a script it, or what it calls, runs, or by the file it reads as text.
+#[derive(serde::Serialize)]
+pub struct TestThrough {
+    pub test: String,
+    pub through: String,
 }
 
 /// A test file that loads a module by an `import()` or a `require()` whose path cannot be known, at
@@ -310,6 +337,9 @@ struct Reached {
     via: i64,
     hop: Option<String>,
     held: Option<String>,
+    /// Its own edge when that runs a script, and the last such edge on the way.
+    run: Option<String>,
+    through: Option<String>,
 }
 
 /// A `Map` keyed by id or name that keeps the order keys were first set, as JavaScript's does.
@@ -416,6 +446,8 @@ struct Seeds {
     set: HashSet<i64>,
     /// Whether they are a class with what it contains.
     class: bool,
+    /// The file's own node, when a file is asked about.
+    file: Option<i64>,
 }
 
 impl Seeds {
@@ -424,6 +456,7 @@ impl Seeds {
             set: ids.iter().copied().collect(),
             ids,
             class,
+            file: None,
         }
     }
 
@@ -454,7 +487,10 @@ fn seeds_of(db: &Connection, layer: &str, row: &SymbolRow) -> rusqlite::Result<S
         .prepare_cached("SELECT id FROM symbols WHERE layer = ? AND path = ?")?
         .query_map(params![layer, row.path], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    Ok(Seeds::new(ids, false))
+    Ok(Seeds {
+        file: Some(row.id),
+        ..Seeds::new(ids, false)
+    })
 }
 
 const EDGE_COLUMNS: &str = "s.id, s.qualified_name AS qualifiedName, s.kind, s.path, s.start_line AS line, e.line AS callLine, e.dst_id AS target, e.kind AS edgeKind";
@@ -514,6 +550,55 @@ fn held_on_way(
 ) -> rusqlite::Result<Option<String>> {
     Ok(holder_hop(db, edge, reached)?
         .or_else(|| reached.get(&edge.target).and_then(|node| node.held.clone())))
+}
+
+/// The hop `edge` makes when it runs a script or reads a file as text, as "seed runs src/seed.ts";
+/// none for any other edge.
+fn file_hop(
+    db: &Connection,
+    edge: &Edge,
+    reached: &ReachedMap,
+) -> rusqlite::Result<Option<String>> {
+    let (verb, rest) = match edge.kind.as_str() {
+        RUN_EDGE => ("runs", ""),
+        FILE_READ_EDGE => ("reads", " as text"),
+        _ => return Ok(None),
+    };
+    let name = &edge.source.qualified_name;
+    let file = reaches_of(db, edge.target, reached)?.path;
+    Ok(Some(format!("{name} {verb} {file}{rest}")))
+}
+
+/// The run or read `edge` itself makes, else the last run on the way to the symbol it reaches.
+fn through_on_way(
+    db: &Connection,
+    edge: &Edge,
+    reached: &ReachedMap,
+) -> rusqlite::Result<Option<String>> {
+    Ok(file_hop(db, edge, reached)?.or_else(|| {
+        reached
+            .get(&edge.target)
+            .and_then(|node| node.through.clone())
+    }))
+}
+
+/// The scripts of production code that something runs among the files that import the symbols
+/// `ids`: running one loads what it imports.
+fn run_importers(db: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<i64>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    db.prepare_cached(&format!(
+        "SELECT DISTINCT s.id FROM edges e
+          JOIN symbols s ON s.id = e.src_id
+          JOIN files f ON f.layer = s.layer AND f.path = s.path
+          WHERE e.dst_id IN (SELECT value FROM json_each(?)) AND e.kind = 'imports'
+            AND s.kind = '{FILE_KIND}' AND f.lane <> 'test'
+            AND EXISTS (SELECT 1 FROM edges r WHERE r.dst_id = s.id AND r.kind = '{RUN_EDGE}')
+          ORDER BY s.path"
+    ))?
+    .query_map(params![json_ids(ids)], |row| row.get(0))?
+    .collect()
 }
 
 /// `mustEdgesInto`: the must edges of `kinds` into the symbols `ids`.
@@ -581,10 +666,14 @@ fn reaches_of(db: &Connection, id: i64, reached: &ReachedMap) -> rusqlite::Resul
 struct Walk {
     reached: ReachedMap,
     tests: TestMap,
+    /// The scripts something runs that import a symbol of the walk, each at its least depth. One is
+    /// a caller only when it is in `reached` too.
+    loaders: Ordered<i64, i64>,
 }
 
 /// `walkCallers`: from `seeds` to their callers a level at a time, each symbol once at its least
-/// depth; with `may`, over may edges too; test code is a covering test, not walked through.
+/// depth; with `may`, over may edges too; test code is a covering test, not walked through. What
+/// runs a script is reached from what the script calls, and from what it only imports.
 fn walk_callers(
     db: &Connection,
     layer: &str,
@@ -595,12 +684,22 @@ fn walk_callers(
 ) -> rusqlite::Result<Walk> {
     let mut reached = ReachedMap::default();
     let mut tests = TestMap::default();
+    let mut loaders: Ordered<i64, i64> = Ordered::default();
     let mut seen: HashSet<i64> = seeds.set.clone();
     let mut frontier = seeds.ids.clone();
+    let mut loading: Vec<i64> = Vec::new();
     let mut depth: i64 = 0;
-    while !frontier.is_empty() && max_depth.is_none_or(|max| (depth as f64) < max) {
+    while !(frontier.is_empty() && loading.is_empty())
+        && max_depth.is_none_or(|max| (depth as f64) < max)
+    {
         depth += 1;
-        let mut edges = must_edges_into(db, &frontier, &IMPACT_EDGES)?;
+        let mut edges = must_edges_into(db, &frontier, &WALK_EDGES)?;
+        edges.extend(must_edges_into(db, &loading, &[RUN_EDGE])?);
+        loading = run_importers(db, &frontier)?;
+        loading.retain(|id| !seen.contains(id) && !loaders.contains(id));
+        for id in &loading {
+            loaders.set(*id, depth);
+        }
         if may {
             edges.extend(may_edges_into(db, layer, &frontier)?);
         }
@@ -622,6 +721,8 @@ fn walk_callers(
                     let via = edge.target;
                     let hop = holder_hop(db, &edge, &reached)?;
                     let held = held_on_way(db, &edge, &reached)?;
+                    let run = file_hop(db, &edge, &reached)?;
+                    let through = through_on_way(db, &edge, &reached)?;
                     reached.set(
                         edge.source.id,
                         Reached {
@@ -630,6 +731,8 @@ fn walk_callers(
                             via,
                             hop,
                             held,
+                            run,
+                            through,
                         },
                     );
                 }
@@ -638,6 +741,7 @@ fn walk_callers(
                     if !tests.contains(&test) {
                         let reaches = reaches_of(db, edge.target, &reached)?;
                         let held = held_on_way(db, &edge, &reached)?;
+                        let through = through_on_way(db, &edge, &reached)?;
                         tests.set(
                             test.clone(),
                             CoveringTest {
@@ -645,6 +749,7 @@ fn walk_callers(
                                 reaches,
                                 depth,
                                 held,
+                                through,
                             },
                         );
                     }
@@ -652,22 +757,25 @@ fn walk_callers(
             }
         }
     }
-    Ok(Walk { reached, tests })
+    Ok(Walk {
+        reached,
+        tests,
+        loaders,
+    })
 }
 
-/// `addCoveringTests`: adds to `walk` the tests that reach `ids` by a reference the walk does not
-/// follow, each one level past the symbol it reaches; a test already found keeps its least depth.
+/// `addCoveringTests`: adds to `walk` the tests that reach `ids` by a reference of `kinds`, each one level past the symbol it reaches; a test already found keeps its least depth.
 fn add_covering_tests(
     db: &Connection,
     layer: &str,
     seeds: &Seeds,
-    ids: &[i64],
+    (ids, kinds): (&[i64], &[&str]),
     depth_of: impl Fn(i64) -> i64,
     walk: &mut Walk,
     judge: &mut TestJudge,
 ) -> rusqlite::Result<()> {
     let own: HashSet<i64> = ids.iter().copied().collect();
-    let refs: Vec<Edge> = must_edges_into(db, ids, &test_edges())?
+    let refs: Vec<Edge> = must_edges_into(db, ids, kinds)?
         .into_iter()
         .filter(|r| !own.contains(&r.source.id) || seeds.may_test(r.source.id, r.target))
         .collect();
@@ -684,6 +792,7 @@ fn add_covering_tests(
         {
             let reaches = reaches_of(db, r.target, &walk.reached)?;
             let held = held_on_way(db, r, &walk.reached)?;
+            let through = through_on_way(db, r, &walk.reached)?;
             walk.tests.set(
                 test.clone(),
                 CoveringTest {
@@ -691,11 +800,126 @@ fn add_covering_tests(
                     reaches,
                     depth,
                     held,
+                    through,
                 },
             );
         }
     }
     Ok(())
+}
+
+/// Adds to `walk` the tests of `ids`, the callers it reached at `depths` with what is asked about;
+/// the tests that run a script it found loading them; the readers of the file asked about; and the
+/// tests that run a test script found so far.
+fn add_tests(
+    db: &Connection,
+    layer: &str,
+    seeds: &Seeds,
+    ids: &[i64],
+    max_depth: Option<f64>,
+    walk: &mut Walk,
+    judge: &mut TestJudge,
+) -> rusqlite::Result<()> {
+    let depths: HashMap<i64, i64> = walk
+        .reached
+        .values
+        .iter()
+        .map(|r| (r.edge.source.id, r.depth))
+        .collect();
+    let depth_of = |id: i64| depths.get(&id).copied().unwrap_or(0);
+    add_covering_tests(
+        db,
+        layer,
+        seeds,
+        (ids, &test_edges()),
+        depth_of,
+        walk,
+        judge,
+    )?;
+    let loaded: HashMap<i64, i64> = walk
+        .loaders
+        .index
+        .iter()
+        .map(|(id, at)| (*id, walk.loaders.values[*at]))
+        .collect();
+    let mut loaders: Vec<i64> = loaded.keys().copied().collect();
+    loaders.sort_unstable();
+    let runs = (loaders.as_slice(), &[RUN_EDGE][..]);
+    add_covering_tests(db, layer, seeds, runs, |id| loaded[&id], walk, judge)?;
+    if let Some(file) = seeds.file {
+        let reads = (&[file][..], &[FILE_READ_EDGE][..]);
+        add_covering_tests(db, layer, seeds, reads, |_| 0, walk, judge)?;
+    }
+    let mut asked: Vec<String> = walk.tests.values.iter().map(|t| t.test.clone()).collect();
+    while !asked.is_empty() {
+        let mut next = Vec::new();
+        for run in test_script_runs(db, layer, &asked, judge)? {
+            let depth = match walk.tests.get(&run.script) {
+                Some(script) if max_depth.is_none_or(|max| script.depth as f64 <= max) => {
+                    script.depth + 1
+                }
+                _ => continue,
+            };
+            if walk
+                .tests
+                .get(&run.test)
+                .is_some_and(|known| known.depth <= depth)
+            {
+                continue;
+            }
+            let test = CoveringTest {
+                test: run.test.clone(),
+                reaches: reaches_of(db, run.edge.target, &walk.reached)?,
+                depth,
+                held: None,
+                through: file_hop(db, &run.edge, &walk.reached)?,
+            };
+            walk.tests.set(run.test.clone(), test);
+            next.push(run.test);
+        }
+        asked = next;
+    }
+    Ok(())
+}
+
+/// A run of a test file as a script by other test code.
+struct TestScriptRun {
+    script: String,
+    test: String,
+    edge: Edge,
+}
+
+/// The runs of the test files among `tests`, each a file's path or `path#Name`, by other test code.
+fn test_script_runs(
+    db: &Connection,
+    layer: &str,
+    tests: &[String],
+    judge: &mut TestJudge,
+) -> rusqlite::Result<Vec<TestScriptRun>> {
+    let paths = serde_json::to_string(tests)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let files: HashMap<i64, String> = db
+        .prepare_cached(&format!(
+            "SELECT id, path FROM symbols WHERE layer = ? AND path IN (SELECT value FROM json_each(?)) AND kind = '{FILE_KIND}'"
+        ))?
+        .query_map(params![layer, paths], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut ids: Vec<i64> = files.keys().copied().collect();
+    ids.sort_unstable();
+    let edges = must_edges_into(db, &ids, &[RUN_EDGE])?;
+    let sources: Vec<Judged> = edges.iter().map(|edge| edge.source.judged()).collect();
+    let verdicts = judge.verdicts(db, layer, &sources)?;
+    Ok(edges
+        .into_iter()
+        .zip(verdicts)
+        .filter_map(|(edge, verdict)| {
+            Some(TestScriptRun {
+                script: files[&edge.target].clone(),
+                test: test_name(verdict?, &edge.source.path, &edge.source.qualified_name),
+                edge,
+            })
+        })
+        .collect())
 }
 
 /// `byDepth` on reached callers: by depth, then path and qualified name as `localeCompare` orders them.
@@ -733,6 +957,7 @@ fn caller_row(
         calls: reaches_of(db, node.via, reached)?.qualified_name,
         call_line: node.edge.call_line,
         held: node.hop.clone(),
+        through: node.run.clone(),
     })
 }
 
@@ -768,20 +993,8 @@ fn impact_of(
         .copied()
         .chain(must.reached.values.iter().map(|r| r.edge.source.id))
         .collect();
-    let must_depths: HashMap<i64, i64> = must
-        .reached
-        .values
-        .iter()
-        .map(|r| (r.edge.source.id, r.depth))
-        .collect();
-    add_covering_tests(
-        db,
-        layer,
-        seeds,
-        &must_ids,
-        |id| must_depths.get(&id).copied().unwrap_or(0),
-        &mut must,
-        &mut judge,
+    add_tests(
+        db, layer, seeds, &must_ids, max_depth, &mut must, &mut judge,
     )?;
     let mut callers = must.reached.values.clone();
     callers.sort_by(by_depth);
@@ -802,20 +1015,8 @@ fn impact_of(
         .collect();
     may_only.sort_by(by_depth);
     let may_ids: Vec<i64> = may_only.iter().map(|n| n.edge.source.id).collect();
-    let mixed_depths: HashMap<i64, i64> = mixed
-        .reached
-        .values
-        .iter()
-        .map(|r| (r.edge.source.id, r.depth))
-        .collect();
-    add_covering_tests(
-        db,
-        layer,
-        seeds,
-        &may_ids,
-        |id| mixed_depths[&id],
-        &mut mixed,
-        &mut judge,
+    add_tests(
+        db, layer, seeds, &may_ids, max_depth, &mut mixed, &mut judge,
     )?;
     let mut may_tests = TestMap::default();
     for test in &mixed.tests.values {
@@ -927,6 +1128,7 @@ pub fn impact(
                     depth: row.depth,
                     calls: row.calls,
                     call_line: row.call_line,
+                    through: row.through,
                     label,
                 })
             })
@@ -939,13 +1141,14 @@ pub fn impact(
 }
 
 /// The test files that hold a load whose path cannot be known; None when there are none.
-fn not_followed(db: &Connection, layer: &str) -> rusqlite::Result<Option<NotFollowed>> {
+pub(crate) fn not_followed(db: &Connection, layer: &str) -> rusqlite::Result<Option<NotFollowed>> {
     let mut files = db
         .prepare_cached(
-            "SELECT s.path, min(e.line) FROM edges e
-              JOIN symbols s ON s.id = e.src_id
-              JOIN files f ON f.layer = e.layer AND f.path = s.path
-              WHERE e.layer = ? AND e.kind = 'imports' AND e.hint = ? AND f.lane = 'test'
+            // From the test files on, so that a card reads their imports alone.
+            "SELECT s.path, min(e.line) FROM files f
+              CROSS JOIN symbols s ON s.layer = f.layer AND s.path = f.path AND s.kind = 'file'
+              CROSS JOIN edges e ON e.src_id = s.id
+              WHERE f.layer = ? AND f.lane = 'test' AND e.kind = 'imports' AND e.hint = ?
               GROUP BY s.path ORDER BY s.path",
         )?
         .query_map([layer, UNKNOWN_PATH], |row| {
@@ -1000,6 +1203,7 @@ pub fn tests_for(
                         depth: test.depth,
                         symbol: node.qualified_name.clone(),
                         held: test.held,
+                        through: test.through,
                     },
                 );
             }
@@ -1025,6 +1229,16 @@ pub fn tests_for(
     })
 }
 
+/// The tests `tests_for` gives for `row`, in its order, each with the way to it.
+pub(crate) fn tests_of_row(
+    db: &Connection,
+    layer: &str,
+    row: &SymbolRow,
+) -> rusqlite::Result<Vec<CoveringTest>> {
+    let found = impact_of(db, layer, &seeds_of(db, layer, row)?, None, false)?;
+    Ok(sorted_tests(&found.must.tests))
+}
+
 /// The tests `tests_for` gives for each of `rows`, a symbol, a class or a file, in its order:
 /// by depth, then by name. One walk serves every row.
 pub(crate) fn test_names_of_rows(
@@ -1039,24 +1253,62 @@ pub(crate) fn test_names_of_rows(
     test_names_of_groups(db, layer, &groups)
 }
 
+/// What an edge into a node comes from, in the read `test_names_of_groups` makes.
+struct Source {
+    id: i64,
+    walked: bool,
+    run: bool,
+    import: bool,
+    read: bool,
+}
+
+/// The test code that runs each test file as a script, by the script's path, for the test files among
+/// `tests` and those found on the way.
+fn script_runs_of<'a>(
+    db: &Connection,
+    layer: &str,
+    tests: impl Iterator<Item = &'a String>,
+    judge: &mut TestJudge,
+) -> rusqlite::Result<HashMap<String, Vec<String>>> {
+    let mut runs: HashMap<String, Vec<String>> = HashMap::new();
+    let mut asked: HashSet<String> = tests.cloned().collect();
+    let mut frontier: Vec<String> = asked.iter().cloned().collect();
+    while !frontier.is_empty() {
+        let found = test_script_runs(db, layer, &frontier, judge)?;
+        frontier = Vec::new();
+        for run in found {
+            if asked.insert(run.test.clone()) {
+                frontier.push(run.test.clone());
+            }
+            runs.entry(run.script).or_default().push(run.test);
+        }
+    }
+    Ok(runs)
+}
+
 /// For each group of seeds, the tests `impact_of` finds for that group alone, ordered as
 /// `sorted_tests` orders them, from one read of the graph around all the groups. A group's tests are
 /// the test code with a walked or a test edge into the seeds or a production caller reached from
-/// them, each at one more than the least depth of what it reaches.
+/// them, each at one more than the least depth of what it reaches; what runs a script is reached from
+/// what the script imports too; a reader of a file's text counts for the file alone; and test code
+/// that runs a test script is one more past it.
 fn test_names_of_groups(
     db: &Connection,
     layer: &str,
     groups: &[Seeds],
 ) -> rusqlite::Result<Vec<Vec<String>>> {
     let mut judge = TestJudge::new(db)?;
-    let mut kinds: Vec<&str> = IMPACT_EDGES.to_vec();
+    let mut kinds: Vec<&str> = WALK_EDGES.to_vec();
+    kinds.push(FILE_READ_EDGE);
     for kind in test_edges() {
         if !kinds.contains(&kind) {
             kinds.push(kind);
         }
     }
-    // Each read node's sources: (source, by a walked edge), and each source's test name, if test code.
-    let mut sources_of: HashMap<i64, Vec<(i64, bool)>> = HashMap::new();
+    // Each read node's sources, and each source's test name, if test code.
+    let mut sources_of: HashMap<i64, Vec<Source>> = HashMap::new();
+    // The scripts of production code that something runs and that import each read node.
+    let mut loaders: HashSet<i64> = HashSet::new();
     let mut test_of: HashMap<i64, Option<String>> = HashMap::new();
     let mut read: HashSet<i64> = HashSet::new();
     let mut frontier: Vec<i64> = Vec::new();
@@ -1082,52 +1334,92 @@ fn test_names_of_groups(
                 verdict.map(|verdict| test_name(verdict, &node.path, &node.qualified_name)),
             );
         }
+        let loading = run_importers(db, &frontier)?;
         frontier = Vec::new();
         for edge in &edges {
-            let walked = IMPACT_EDGES.contains(&edge.kind.as_str());
-            sources_of
-                .entry(edge.target)
-                .or_default()
-                .push((edge.source.id, walked));
+            let walked = WALK_EDGES.contains(&edge.kind.as_str());
+            sources_of.entry(edge.target).or_default().push(Source {
+                id: edge.source.id,
+                walked,
+                run: edge.kind == RUN_EDGE,
+                import: edge.kind == "imports",
+                read: edge.kind == FILE_READ_EDGE,
+            });
             if walked && test_of[&edge.source.id].is_none() && read.insert(edge.source.id) {
                 frontier.push(edge.source.id);
             }
         }
+        for id in loading {
+            loaders.insert(id);
+            if read.insert(id) {
+                frontier.push(id);
+            }
+        }
     }
-    let no_sources: Vec<(i64, bool)> = Vec::new();
+    let script_runs = script_runs_of(db, layer, test_of.values().flatten(), &mut judge)?;
+    let no_sources: Vec<Source> = Vec::new();
     let mut answers = Vec::with_capacity(groups.len());
     for seeds in groups {
         // The production callers reached from the group, at their least depth, seeds at 0.
         let mut depth_of: HashMap<i64, i64> = seeds.ids.iter().map(|id| (*id, 0)).collect();
         let mut reached: Vec<i64> = seeds.ids.clone();
+        let mut loaded: HashMap<i64, i64> = HashMap::new();
         let mut level = seeds.ids.clone();
+        let mut loading: Vec<i64> = Vec::new();
         let mut depth = 0;
-        while !level.is_empty() {
+        while !(level.is_empty() && loading.is_empty()) {
             depth += 1;
             let mut next = Vec::new();
-            for id in &level {
-                for (source, walked) in sources_of.get(id).unwrap_or(&no_sources) {
-                    if *walked && test_of[source].is_none() && !depth_of.contains_key(source) {
-                        depth_of.insert(*source, depth);
-                        next.push(*source);
+            let mut next_loading = Vec::new();
+            let runs = loading.iter().map(|id| (id, true));
+            for (id, only_runs) in level.iter().map(|id| (id, false)).chain(runs) {
+                for source in sources_of.get(id).unwrap_or(&no_sources) {
+                    if only_runs && !source.run || test_of[&source.id].is_some() {
+                        continue;
+                    }
+                    if source.walked && !depth_of.contains_key(&source.id) {
+                        depth_of.insert(source.id, depth);
+                        next.push(source.id);
+                    } else if source.import
+                        && loaders.contains(&source.id)
+                        && !depth_of.contains_key(&source.id)
+                        && !loaded.contains_key(&source.id)
+                    {
+                        loaded.insert(source.id, depth);
+                        next_loading.push(source.id);
                     }
                 }
             }
             reached.extend(&next);
             level = next;
+            loading = next_loading;
         }
         let mut tests: HashMap<String, i64> = HashMap::new();
-        for id in &reached {
-            for (source, _) in sources_of.get(id).unwrap_or(&no_sources) {
-                let Some(Some(test)) = test_of.get(source) else {
+        let called = reached.iter().map(|id| (id, depth_of[id], false));
+        let imported = loaded.iter().map(|(id, depth)| (id, *depth, true));
+        for (id, depth, only_runs) in called.chain(imported) {
+            for source in sources_of.get(id).unwrap_or(&no_sources) {
+                let Some(Some(test)) = test_of.get(&source.id) else {
                     continue;
                 };
-                if seeds.contains(*source) && !seeds.may_test(*source, *id) {
+                if only_runs && !source.run
+                    || source.read && seeds.file != Some(*id)
+                    || seeds.contains(source.id) && !seeds.may_test(source.id, *id)
+                {
                     continue;
                 }
-                let depth = depth_of[id] + 1;
-                let known = tests.entry(test.clone()).or_insert(depth);
-                *known = (*known).min(depth);
+                let known = tests.entry(test.clone()).or_insert(depth + 1);
+                *known = (*known).min(depth + 1);
+            }
+        }
+        let mut asked: Vec<String> = tests.keys().cloned().collect();
+        while let Some(script) = asked.pop() {
+            let depth = tests[&script] + 1;
+            for test in script_runs.get(&script).into_iter().flatten() {
+                if tests.get(test).is_none_or(|known| depth < *known) {
+                    tests.insert(test.clone(), depth);
+                    asked.push(test.clone());
+                }
             }
         }
         let mut tests: Vec<(String, i64)> = tests.into_iter().collect();

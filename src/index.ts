@@ -38,7 +38,7 @@ export { AddonMissingError } from "./native/errors.ts";
 export type { AreaFilters, CalleeRow, CallCounts, CallerFile, CallsTo, CallsToState, Hit, MapResult, MayEdgeRow, NearName, PathFilter, RefRow, ScopeResult, SpanSymbol, SymbolCard } from "./types.ts";
 export { callerFilesOf, countsOf, find, lookupSymbol, nearestNames, projectMap, recordMiss, scope, symbolCard, symbolsInFile } from "./native/package.ts";
 export { CALL_EDGES, FIND_MAX } from "./native/constants.ts";
-export type { CallPath, CoveringTest, ImpactAnswer, ImpactCaller, ImpactNode, MayImpactCaller, NameMiss, PathAnswer, PathStep, TestsForAnswer } from "./types.ts";
+export type { CallPath, CoveringTest, ImpactAnswer, ImpactCaller, ImpactNode, MayImpactCaller, NameMiss, NotFollowed, PathAnswer, PathStep, TestsForAnswer } from "./types.ts";
 export { callPaths, impact, testsFor } from "./native/package.ts";
 export { IMPACT_LIMIT, IMPACT_LIMIT_MAX, PATH_MAX_DEPTH, PATH_MAX_DEPTH_CAP, PATHS_MAX } from "./native/constants.ts";
 export type { NotReadNote } from "./types.ts";

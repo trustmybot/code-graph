@@ -286,3 +286,163 @@ fn a_path_the_file_does_not_give_is_said() {
         assert_eq!(found.last(), Some(&wanted), "{head}{written}");
     }
 }
+
+#[test]
+fn a_load_awaited_among_others_gives_its_names() {
+    let load = |pattern: &str, list: &str| {
+        imports(&format!("const {pattern} = await Promise.all({list});\n"))
+    };
+    let two = "[import('./b'), import('./c')]";
+    for (pattern, list, wanted) in [
+        ("[{ a }, m]", two, ["a from ./b as a", "* from ./c as -"]),
+        ("[{ a: x, d }]", two, ["a from ./b as x", "d from ./b as d"]),
+        ("[, { d }]", two, ["* from ./b as -", "d from ./c as d"]),
+        ("[...all]", two, ["* from ./b as -", "* from ./c as -"]),
+        (
+            "[one, { a }, { d }]",
+            "[f(), import('./b'), import('./c'), ...rest]",
+            ["a from ./b as a", "d from ./c as d"],
+        ),
+        (
+            "[{ a }, { d }]",
+            "[...rest, import('./b'), import('./c')]",
+            ["* from ./b as -", "* from ./c as -"],
+        ),
+    ] {
+        let found = load(pattern, list);
+        assert_eq!(found[..2], wanted, "{pattern} of {list}");
+    }
+    let own =
+        "const Promise = { all: (l) => l };\nconst [{ a }] = await Promise.all([import('./b')]);\n";
+    assert_eq!(imports(own), ["* from ./b as -"]);
+}
+
+/// The files a source runs or reads, as `kind path`.
+fn files(src: &str) -> Vec<String> {
+    let out = extract_typescript("typescript", "src/a.ts", src).expect("an extraction");
+    let used = out
+        .edges
+        .iter()
+        .filter(|e| ["runs", "reads_file"].contains(&e.kind.as_str()));
+    used.map(|e| format!("{} {}", e.kind, e.hint.as_deref().unwrap_or("-")))
+        .collect()
+}
+
+#[test]
+fn a_call_of_the_runtime_names_the_files_it_runs_and_reads() {
+    let head = "import { join } from 'node:path';\nconst S = join(import.meta.dir, 's.ts');\n";
+    let child = "import { spawn, spawnSync as start, execFile, execFileSync, fork } from 'node:child_process';\n";
+    let fs = "import { readFileSync, promises } from 'fs';\nimport { readFile } from 'node:fs/promises';\n";
+    for (import, call, wanted) in [
+        (child, "spawn(S)", "runs ./s.ts"),
+        (
+            child,
+            "start(process.execPath, ['run', S, '--dry'])",
+            "runs ./s.ts",
+        ),
+        (child, "execFile(S, () => {})", "runs ./s.ts"),
+        (
+            child,
+            "execFileSync('node', [S as string, ...more])",
+            "runs ./s.ts",
+        ),
+        (
+            child,
+            "fork(new URL('../b.ts', import.meta.url))",
+            "runs ../b.ts",
+        ),
+        (
+            "import * as cp from 'child_process';\n",
+            "cp.spawn('node', [S])",
+            "runs ./s.ts",
+        ),
+        (
+            "const cp = require('child_process');\n",
+            "cp.fork(S)",
+            "runs ./s.ts",
+        ),
+        ("", "Bun.spawn(['bun', S], { cwd: here })", "runs ./s.ts"),
+        ("", "Bun.spawnSync({ cmd: ['bun', S] })", "runs ./s.ts"),
+        (
+            "import { spawn } from 'bun';\n",
+            "spawn(['bun', S])",
+            "runs ./s.ts",
+        ),
+        (
+            "",
+            "new Worker(new URL('./w.ts', import.meta.url).href)",
+            "runs ./w.ts",
+        ),
+        (
+            "import { Worker as W } from 'node:worker_threads';\n",
+            "new W(S)",
+            "runs ./s.ts",
+        ),
+        (fs, "readFileSync(S, 'utf8')", "reads_file ./s.ts"),
+        (
+            fs,
+            "readFile(new URL('../b.md', import.meta.url))",
+            "reads_file ../b.md",
+        ),
+        (fs, "promises.readFile(S)", "reads_file ./s.ts"),
+        (
+            "import fs from 'node:fs';\n",
+            "fs.promises.readFile(S)",
+            "reads_file ./s.ts",
+        ),
+        (
+            "import fs from 'node:fs';\n",
+            "fs.readFile(S, () => {})",
+            "reads_file ./s.ts",
+        ),
+        ("", "Bun.file(S).text()", "reads_file ./s.ts"),
+    ] {
+        assert_eq!(
+            files(&format!("{import}{head}{call};\n")),
+            [wanted],
+            "{import}{call}"
+        );
+    }
+}
+
+#[test]
+fn a_run_or_a_read_that_is_not_proven_names_no_file() {
+    let head = "import { join } from 'node:path';\nconst S = join(import.meta.dir, 's.ts');\n";
+    let child = "import { spawn, exec, execSync } from 'node:child_process';\n";
+    for (import, call) in [
+        (child, "execSync(`node ${S}`)"),
+        (child, "exec('node ' + S)"),
+        (child, "spawn(`node ${S}`, { shell: true })"),
+        // The working folder is not known.
+        (child, "spawn('node', ['./s.ts'])"),
+        (child, "spawn('node', [join(process.cwd(), 's.ts')])"),
+        (child, "spawn('node', [name, `./${name}.ts`])"),
+        (child, "spawn('node', args)"),
+        (child, "spawn('node', [], { cwd: S })"),
+        (child, "function f(spawn) { spawn('node', [S]); }"),
+        ("", "spawn('node', [S])"),
+        ("import { spawn } from './own';\n", "spawn('node', [S])"),
+        (
+            "import { spawn } from 'cross-spawn';\n",
+            "spawn('node', [S])",
+        ),
+        (
+            "const Bun = { spawn() {}, file() {} };\n",
+            "Bun.spawn(['bun', S]); Bun.file(S)",
+        ),
+        ("class Worker {}\n", "new Worker(S)"),
+        ("import { Worker } from './own';\n", "new Worker(S)"),
+        ("", "readFileSync(S)"),
+        ("import fs from './own';\n", "fs.readFileSync(S)"),
+        ("import fs from 'fs';\n", "fs.writeFileSync(S, '')"),
+        ("import fs from 'fs';\n", "fs.readFileSync('s.ts')"),
+        (
+            "import fs from 'fs';\n",
+            "fs.readFileSync(import.meta.filename)",
+        ),
+        ("import fs from 'fs';\n", "store.promises.readFile(S)"),
+    ] {
+        let found = files(&format!("{import}{head}{call};\n"));
+        assert!(found.is_empty(), "{import}{call}: {found:?}");
+    }
+}

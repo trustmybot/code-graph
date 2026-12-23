@@ -608,6 +608,8 @@ export type ImpactCaller = ImpactNode & {
   callLine: number | null;
   /** On a caller that reads a variable holding the symbol before it, not a call: "held in MACHINE_CHECKS, referenced by runChecks". */
   held?: string;
+  /** On a caller that runs a script in a process of its own, not a call: "startSync runs src/sync.ts". */
+  through?: string;
 };
 /** A caller reached only through a may edge: "may, 1 of N" when its own call is the may edge, else "may". */
 export type MayImpactCaller = ImpactCaller & {
@@ -623,6 +625,12 @@ export type CoveringTest = {
   depth: number;
   /** When the way from the symbol to the test passes a variable that holds a function: that hop, as a caller's `held` names it. */
   held?: string;
+  /**
+   * When the way from the symbol to the test passes a script something runs in a process of its own,
+   * or the test reads the file asked about as text: that hop, "tests/sync.test.ts runs src/sync.ts" or
+   * "tests/page.test.ts reads src/page.ts as text". The run nearest to the test, when there are several.
+   */
+  through?: string;
 };
 /** A name that resolved to no single symbol: the candidates when several share it, else the nearest names. */
 export type NameMiss = {
@@ -648,20 +656,23 @@ export type ImpactAnswer = {
   symbol: null;
   miss: NameMiss;
 };
+/**
+ * The test files that load a module by an `import()` or a `require()` whose path cannot be known, each
+ * at its first such load, at most 20, and how many more there are: a symbol with no test may have one
+ * among them.
+ */
+export type NotFollowed = {
+  files: { path: string; line: number | null }[];
+  more: number;
+};
 export type TestsForAnswer = {
   symbols: ImpactNode[];
   tests: (CoveringTest & {
     symbol: string;
   })[];
   misses: NameMiss[];
-  /**
-   * When a symbol has no test, the test files that load a module by an `import()` or a `require()`
-   * whose path cannot be known, each at its first such load, at most 20, and how many more there are.
-   */
-  notFollowed?: {
-    files: { path: string; line: number | null }[];
-    more: number;
-  };
+  /** Present when a symbol has no test. */
+  notFollowed?: NotFollowed;
 };
 export type PathStep = ImpactNode & {
   callLine?: number | null;
@@ -1001,6 +1012,8 @@ export type RefRow = {
   path: string;
   lines: number[];
   moreLines: number;
+  /** On a caller of a file that runs it in a process of its own: "startSync runs src/sync.ts". */
+  through?: string;
 };
 /** One thing a symbol refers to, listed once with the lines it is referred to on. */
 export type CalleeRow = {
@@ -1149,10 +1162,14 @@ export type SymbolCard = {
   /** One line when some of its calls are unresolved, so the reader searches its body for the rest. */
   callsNote?: string;
   /**
-   * The tests that reach it through proven references, directly or through its callers: a test file by
+   * The tests that reach it through proven references, at any depth, as `testsFor` gives them: a test file by
    * path, and a test function or class inside a production file as `path#QualifiedName`.
    */
   tests: string[];
+  /** The tests whose way to it runs a script in a process of its own, or that read the file as text, each with that hop. */
+  testsThrough?: { test: string; through: string }[];
+  /** Present when it has no test. */
+  notFollowed?: NotFollowed;
   /** References that name it but could not be proven to mean it: possible callers, not facts. */
   unresolved: {
     count: number;
