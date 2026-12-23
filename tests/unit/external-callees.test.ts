@@ -11,10 +11,11 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { ensureCliBinary } from "./native/cli-binary.ts";
-import { BASE_LAYER, openGraphDb, type CallsTo, lookupSymbol } from "../../src/index.ts";
+import { openGraphDb, type CallsTo, lookupSymbol } from "../../src/index.ts";
 import { CARD_LIST_MAX } from "./helpers/lookups.ts";
 import { createServer } from "../../src/mcp/index.ts";
 import { gitRepo } from "../lib/project.ts";
+import { MAIN_LAYER } from "../lib/values.ts";
 
 setDefaultTimeout(30_000);
 
@@ -67,7 +68,7 @@ const callerNames = (calls: CallsTo): string[] => calls.states.flatMap((s) => s.
 
 describe("lookupSymbol for a name the project never defines", () => {
   test("createHash: no cards, and a callsTo block listing both callers with file and line", () => {
-    const answer = lookupSymbol(db, BASE_LAYER, "createHash");
+    const answer = lookupSymbol(db, MAIN_LAYER, "createHash");
     expect(answer.cards).toEqual([]);
     expect(answer.more).toBe(0);
     expect(answer.nearest).toBeUndefined();
@@ -83,17 +84,17 @@ describe("lookupSymbol for a name the project never defines", () => {
   });
 
   test("the callers are grouped by call state, with a count per state that adds to the total", () => {
-    const calls = lookupSymbol(db, BASE_LAYER, "createHash").callsTo!;
+    const calls = lookupSymbol(db, MAIN_LAYER, "createHash").callsTo!;
     expect(calls.byState).toEqual({ external: 2 });
     expect(calls.states.map((s) => [s.state, s.count, s.more])).toEqual([["external", 2, 0]]);
-    const report = lookupSymbol(db, BASE_LAYER, "report").callsTo!;
+    const report = lookupSymbol(db, MAIN_LAYER, "report").callsTo!;
     const counted = Object.values(report.byState).reduce((a, b) => a + b, 0);
     expect(counted).toBe(report.total);
     expect(report.states.map((s) => s.state)).toEqual(Object.keys(report.byState));
   });
 
   test("a list longer than the cap keeps the cap and says how many more", () => {
-    const calls = lookupSymbol(db, BASE_LAYER, "report").callsTo!;
+    const calls = lookupSymbol(db, MAIN_LAYER, "report").callsTo!;
     expect(calls.total).toBe(MANY);
     expect(calls.states).toHaveLength(1);
     const [state] = calls.states;
@@ -103,26 +104,26 @@ describe("lookupSymbol for a name the project never defines", () => {
   });
 
   test("a member call matches as receiver.member, as the edge stores it, and by the member's name alone", () => {
-    expect(callerNames(lookupSymbol(db, BASE_LAYER, "console.log").callsTo!)).toEqual(["shout"]);
-    expect(callerNames(lookupSymbol(db, BASE_LAYER, "log").callsTo!)).toEqual(["shout"]);
-    expect(lookupSymbol(db, BASE_LAYER, "other.log").callsTo).toBeUndefined();
-    expect(lookupSymbol(db, BASE_LAYER, "sink.report").callsTo!.total).toBe(MANY);
+    expect(callerNames(lookupSymbol(db, MAIN_LAYER, "console.log").callsTo!)).toEqual(["shout"]);
+    expect(callerNames(lookupSymbol(db, MAIN_LAYER, "log").callsTo!)).toEqual(["shout"]);
+    expect(lookupSymbol(db, MAIN_LAYER, "other.log").callsTo).toBeUndefined();
+    expect(lookupSymbol(db, MAIN_LAYER, "sink.report").callsTo!.total).toBe(MANY);
   });
 
   test("the match is exact and case-sensitive; a name nothing calls still gives the nearest names", () => {
-    expect(lookupSymbol(db, BASE_LAYER, "createhash").callsTo).toBeUndefined();
-    const miss = lookupSymbol(db, BASE_LAYER, "totl");
+    expect(lookupSymbol(db, MAIN_LAYER, "createhash").callsTo).toBeUndefined();
+    const miss = lookupSymbol(db, MAIN_LAYER, "totl");
     expect(miss.callsTo).toBeUndefined();
     expect((miss.nearest ?? []).map((n) => n.qualifiedName)).toContain("total");
   });
 
   test("a name a project symbol defines returns its cards as before, with no callsTo", () => {
-    const answer = lookupSymbol(db, BASE_LAYER, "total");
+    const answer = lookupSymbol(db, MAIN_LAYER, "total");
     expect(answer.cards).toHaveLength(1);
     expect(answer.cards[0]!.callers.map((c) => c.qualifiedName)).toEqual(["checkout"]);
     expect(Object.keys(answer).sort()).toEqual(["cards", "more"]);
     // With a path naming another file, the name is still defined: no callsTo.
-    const elsewhere = lookupSymbol(db, BASE_LAYER, "total", "src/hash.ts");
+    const elsewhere = lookupSymbol(db, MAIN_LAYER, "total", "src/hash.ts");
     expect(elsewhere.cards).toEqual([]);
     expect(elsewhere.callsTo).toBeUndefined();
   });

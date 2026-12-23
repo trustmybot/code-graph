@@ -45,6 +45,7 @@ pub use error::{ErrorKind, LookupError};
 pub use find::SymbolRow;
 pub use graph::{
     GRAPH_SCHEMA_VERSION, Graph, GraphCache, PROGRAM_NAME, SharedGraph, newer_graph_refusal,
+    open_read_only,
 };
 pub use impact::{ImpactAnswer, ImpactOptions, PathAnswer, TestsForAnswer};
 pub use layer::{EXTRACTOR_VERSION, LayerInfo};

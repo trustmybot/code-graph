@@ -13,6 +13,7 @@ import { lookupSymbol, openGraphDb, testsFor } from "../../../src/index.ts";
 import { git } from "../../lib/git.ts";
 import { dependencyFolder } from "../../lib/pinned-tools.ts";
 import { commitFiles, gitRepo } from "../../lib/project.ts";
+import { MAIN_LAYER } from "../../lib/values.ts";
 
 setDefaultTimeout(60_000);
 
@@ -208,7 +209,7 @@ describe("code-graph diff", () => {
     expect(edited.tests.items).toEqual(["tests/test_shop.py"]);
     const text = await cg(["diff", "HEAD~1", "HEAD", "--strategy", "name-based"]);
     expect(text.code).toBe(0);
-    expect(text.out).toContain(`HEAD~1 (${base.slice(0, 12)}) -> HEAD (${candidate.slice(0, 12)}): 1 added, 3 removed, 1 changed`);
+    expect(text.out).toContain(`HEAD~1 (${base.slice(0, 12)}, layer diff:${base}) -> HEAD (${candidate.slice(0, 12)}, layer diff:${candidate}): 1 added, 3 removed, 1 changed`);
     expect(text.out).toContain("\n    callers (1):\n      function app.py#main:5 (calls)\n    test callers (1):\n      function tests/test_shop.py#test_gone:9 (calls)\n");
     expect(text.out).toContain("\n    tests (1):\n      tests/test_shop.py");
   });
@@ -382,24 +383,24 @@ describe("code-graph diff", () => {
     ]);
   });
 
-  test("leaves the base layer as it was; a second diff of other commits keeps the first run's diff layers", async () => {
+  test("leaves the checkout's layer as it was; a second diff of other commits keeps the first run's diff layers", async () => {
     expect((await cg(["index", "--ref", "HEAD~1", "--strategy", "name-based"])).code).toBe(0);
-    const baseLayer = layers().find((l) => l.layer === "base")!;
-    expect(baseLayer.commit_sha).toBe(base);
-    // The base layer holds the base commit: the diff reads it and builds only the candidate.
+    const ownLayer = layers().find((l) => l.layer === MAIN_LAYER)!;
+    expect(ownLayer.commit_sha).toBe(base);
+    // The checkout's layer holds the base commit: the diff reads it and builds only the candidate.
     const first = await diffJson("HEAD~1", "HEAD");
-    expect(first.base.layer).toBe("base");
+    expect(first.base.layer).toBe(MAIN_LAYER);
     expect(first.candidate.layer).toBe(`diff:${candidate}`);
-    expect(layers().map((l) => l.layer)).toEqual(["base", `diff:${candidate}`]);
+    expect(layers().map((l) => l.layer)).toEqual([MAIN_LAYER, `diff:${candidate}`]);
     const third = commitFiles(repo, { "extra.py": lines("def extra():", "    return 5") }, "third");
     const second = await diffJson(candidate, third);
     expect(named(second.added.items)).toEqual(["extra.py#extra"]);
-    expect(layers().map((l) => l.layer)).toEqual(["base", `diff:${candidate}`, `diff:${third}`].sort());
+    expect(layers().map((l) => l.layer)).toEqual([MAIN_LAYER, `diff:${candidate}`, `diff:${third}`].sort());
     // A run comparing other commits leaves the first run's layer, which a concurrent first run may still read.
     const latest = await diffJson(base, third);
-    expect(latest.base.layer).toBe("base");
-    expect(layers().map((l) => l.layer)).toEqual(["base", `diff:${candidate}`, `diff:${third}`].sort());
-    expect(layers().find((l) => l.layer === "base")).toEqual(baseLayer);
+    expect(latest.base.layer).toBe(MAIN_LAYER);
+    expect(layers().map((l) => l.layer)).toEqual([MAIN_LAYER, `diff:${candidate}`, `diff:${third}`].sort());
+    expect(layers().find((l) => l.layer === MAIN_LAYER)).toEqual(ownLayer);
   });
 
   test("a rerun of the same diff reuses its diff layers without rebuilding them, refreshes their built time and gives the same answer", async () => {
@@ -499,7 +500,7 @@ describe("code-graph diff takes git diff's forms", () => {
     expect(back.base.commit).toBe(base);
     expect(listedFiles(back)).toEqual(gitDiffFiles("side...main"));
     const text = await cg(["diff", "main...side", "--strategy", "name-based"]);
-    expect(text.out).toStartWith(`the merge base of main and side (${base.slice(0, 12)}) -> side (${side.slice(0, 12)}): 1 added, 0 removed, 0 changed`);
+    expect(text.out).toStartWith(`the merge base of main and side (${base.slice(0, 12)}, layer diff:${base}) -> side (${side.slice(0, 12)}, layer diff:${side}): 1 added, 0 removed, 0 changed`);
   });
 
   test("diff A compares commit A against the working folder's tracked files", async () => {
@@ -512,7 +513,7 @@ describe("code-graph diff takes git diff's forms", () => {
     expect(listedFiles(answer)).toEqual(gitDiffFiles("HEAD"));
     expect(listedFiles(await diffJson("HEAD~1"))).toEqual(gitDiffFiles("HEAD~1"));
     const text = await cg(["diff", "HEAD", "--strategy", "name-based"]);
-    expect(text.out).toStartWith(`HEAD (${candidate.slice(0, 12)}) -> working folder (${answer.candidate.commit.slice(0, 12)}): 2 added, 0 removed, 0 changed`);
+    expect(text.out).toStartWith(`HEAD (${candidate.slice(0, 12)}, layer ${answer.base.layer}) -> working folder (${answer.candidate.commit.slice(0, 12)}, layer ${answer.candidate.layer}): 2 added, 0 removed, 0 changed`);
   });
 
   test("diff with no commit compares the index against the working folder; untracked files are left out", async () => {
@@ -528,7 +529,7 @@ describe("code-graph diff takes git diff's forms", () => {
     expect(git(repo, "ls-tree", "-r", answer.base.commit).split("\n").length).toBe(staged);
     expect(git(repo, "rev-parse", `${answer.base.commit}^`)).toBe(candidate);
     const text = await cg(["diff", "--strategy", "name-based"]);
-    expect(text.out).toStartWith(`index (${answer.base.commit.slice(0, 12)}) -> working folder (${answer.candidate.commit.slice(0, 12)}): 1 added, 0 removed, 0 changed`);
+    expect(text.out).toStartWith(`index (${answer.base.commit.slice(0, 12)}, layer ${answer.base.layer}) -> working folder (${answer.candidate.commit.slice(0, 12)}, layer ${answer.candidate.layer}): 1 added, 0 removed, 0 changed`);
   });
 
   test("diff with no commit lists a same-size edit made in the second its file was staged", async () => {

@@ -1,6 +1,6 @@
 //! The project's named SQL databases as the planner writes and reads them: listing, getting,
 //! setting and removing one, and the database a path belongs to.
-use crate::BASE_LAYER;
+use crate::checked_layer;
 use crate::clock::{new_id, now_iso};
 use crate::writes::Written;
 use code_graph_read::areas::{glob_matcher, layer_files, patterns};
@@ -157,7 +157,7 @@ pub fn upsert_database(
             json_text(Value::Array(given))
         ));
     }
-    let files = layer_files(db, BASE_LAYER)?;
+    let files = layer_files(db, &checked_layer(db)?)?;
     let holds = Holds::new(&include, &exclude);
     for other in list_databases(db)? {
         if other.name == name {

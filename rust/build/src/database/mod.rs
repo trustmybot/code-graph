@@ -6,12 +6,14 @@ pub mod schema;
 pub mod strategies;
 pub mod write;
 
+use crate::git_source::lazy_commit_reader;
 use crate::id::new_id;
-use code_graph_read::{PROGRAM_NAME, newer_graph_refusal};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use code_graph_knowledge::{RecheckError, checked_layer, recheck_areas, recheck_concepts};
+use code_graph_read::{PROGRAM_NAME, newer_graph_refusal, open_read_only};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use code_graph_read::GRAPH_SCHEMA_VERSION;
 pub use strategies::{NAME_BASED, RESOLUTION_STRATEGIES, TYPE_BASED};
@@ -50,6 +52,42 @@ pub fn diff_layer(commit: &str) -> String {
     format!("{DIFF_LAYER_PREFIX}{commit}")
 }
 
+/// The prefix of the layers `code-graph index` builds, one per checkout of the repo.
+pub use code_graph_knowledge::CHECKOUT_LAYER_PREFIX;
+pub use code_graph_knowledge::host_mark;
+
+/// The layer `code-graph index` builds in a checkout: the main checkout's when `worktree` is `None`,
+/// else that of the linked worktree git keeps under the name `worktree` in its `worktrees` folder.
+/// A worktree git names `main` gets `checkout:worktrees/main`: a worktree's name is one folder's
+/// name, so it holds no `/`, and no other checkout's layer can be named so.
+pub fn checkout_layer(worktree: Option<&str>) -> String {
+    match worktree {
+        None => format!("{CHECKOUT_LAYER_PREFIX}main"),
+        Some("main") => format!("{CHECKOUT_LAYER_PREFIX}worktrees/main"),
+        Some(name) => format!("{CHECKOUT_LAYER_PREFIX}{name}"),
+    }
+}
+
+/// The checkout layers the graph holds, by name.
+pub fn checkout_layers(db: &Connection) -> rusqlite::Result<Vec<String>> {
+    db.prepare("SELECT layer FROM layers WHERE substr(layer, 1, length(?1)) = ?1 ORDER BY layer")?
+        .query_map([CHECKOUT_LAYER_PREFIX], |row| row.get(0))?
+        .collect()
+}
+
+/// Drops the layers named, all in one write transaction, so another connection sees each whole or
+/// not at all; with none named it takes no write lock.
+pub fn drop_layers(db: &mut Connection, layers: &[String]) -> rusqlite::Result<()> {
+    if layers.is_empty() {
+        return Ok(());
+    }
+    let dropping = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for layer in layers {
+        drop_layer(&dropping, layer)?;
+    }
+    dropping.commit()
+}
+
 /// Drops the diff layers of earlier runs that no run is likely still reading, so they do not pile
 /// up: a diff layer is dropped only when it is not in `keep` (the calling run's), not among the
 /// `DIFF_LAYERS_KEPT_NEWEST` most recently built, and built more than `DIFF_LAYER_KEPT_FOR_MILLIS`
@@ -73,8 +111,8 @@ pub fn drop_diff_layers(db: &mut Connection, keep: &[&str]) -> rusqlite::Result<
     dropping.commit()
 }
 
-/// Sets the `built_at` of the layer `layer` to now, so `drop_diff_layers` keeps it as built in the
-/// last `DIFF_LAYER_KEPT_FOR_MILLIS`; every other column and row is left as it is.
+/// Sets the `built_at` of the layer `layer` to now, so `drop_diff_layers` keeps a diff layer as built
+/// in the last `DIFF_LAYER_KEPT_FOR_MILLIS`, and `checked_layer` takes a checkout's as built last; every other column and row is left as it is.
 pub fn refresh_built_at(db: &Connection, layer: &str) -> rusqlite::Result<()> {
     db.execute(
         "UPDATE layers SET built_at = ?1 WHERE layer = ?2",
@@ -83,16 +121,53 @@ pub fn refresh_built_at(db: &Connection, layer: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Why the `code-graph` command leaves the graph file `file`, of the older schema `version`, as it is:
+/// a host uses it (`host_mark`), and a host of that schema could not read it once upgraded.
+pub fn host_graph_refusal(file: &str, version: i64) -> String {
+    format!(
+        "the code graph at {file} is used by a host program and has schema {version}, older than the schema {GRAPH_SCHEMA_VERSION} of this {PROGRAM_NAME}, which does not upgrade a host's graph, as the host could then no longer read it; update the host, which upgrades the graph, or run the host's own {PROGRAM_NAME}, if it has one"
+    )
+}
+
+/// `open_graph_db_at` with no repo to read a commit from.
+pub fn open_graph_db(file: &Path, program: &str) -> Result<Connection, String> {
+    open_graph_db_at(file, program, None)
+}
+
 /// Opens the graph file at `file` for write, making it, its folder and its tables when missing and
 /// upgrading an older schema in one transaction, as `openGraphDb` does; `program` names the
 /// program that writes it, in its refusals and the built-in tests area. Refuses a graph a newer
 /// program made.
-pub fn open_graph_db(file: &Path, program: &str) -> Result<Connection, String> {
+///
+/// Any program but code-graph is a host: its open marks the file as a host's (`host_mark`), and
+/// does the re-check a first mark leaves due, reading `base`'s commit from the git repo at
+/// `repo_dir`. As code-graph, an older schema in a marked file is refused with the file untouched.
+pub fn open_graph_db_at(
+    file: &Path,
+    program: &str,
+    repo_dir: Option<&str>,
+) -> Result<Connection, String> {
     let shown = file.display().to_string();
+    let failure = |error: rusqlite::Error| format!("{shown}: {error}");
+    let is_host = program != PROGRAM_NAME;
+    let refuse_of = |version: i64, marked: bool| {
+        if version > GRAPH_SCHEMA_VERSION {
+            Err(newer_graph_refusal(&shown, version, program))
+        } else if version < GRAPH_SCHEMA_VERSION && marked && !is_host {
+            Err(host_graph_refusal(&shown, version))
+        } else {
+            Ok(())
+        }
+    };
+    if !is_host
+        && file.exists()
+        && let Some((version, marked)) = seen_unwritten(file).map_err(failure)?
+    {
+        refuse_of(version, marked)?;
+    }
     if let Some(folder) = file.parent() {
         std::fs::create_dir_all(folder).map_err(|error| format!("{shown}: {error}"))?;
     }
-    let failure = |error: rusqlite::Error| format!("{shown}: {error}");
     let mut db = Connection::open(file).map_err(failure)?;
     db.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)
         .map_err(failure)?;
@@ -100,23 +175,16 @@ pub fn open_graph_db(file: &Path, program: &str) -> Result<Connection, String> {
         .map_err(failure)?;
     db.pragma_update(None, "foreign_keys", "ON")
         .map_err(failure)?;
-    let version: i64 = db
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(failure)?;
-    if version > GRAPH_SCHEMA_VERSION {
-        return Err(newer_graph_refusal(&shown, version, program));
-    }
+    let (version, marked) = version_and_mark(&db).map_err(failure)?;
+    refuse_of(version, marked)?;
     if version < GRAPH_SCHEMA_VERSION {
         let upgrade = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failure)?;
-        // Read again under the write lock: another open may have upgraded the file meanwhile.
-        let version: i64 = upgrade
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .map_err(failure)?;
-        if version > GRAPH_SCHEMA_VERSION {
-            return Err(newer_graph_refusal(&shown, version, program));
-        }
+        // Read again under the write lock: another open may have upgraded the file meanwhile, or a
+        // host marked it.
+        let (version, marked) = version_and_mark(&upgrade).map_err(failure)?;
+        refuse_of(version, marked)?;
         if version < GRAPH_SCHEMA_VERSION {
             schema::upgrade(&upgrade, version).map_err(failure)?;
             ensure_tests_area(&upgrade, program).map_err(failure)?;
@@ -124,9 +192,133 @@ pub fn open_graph_db(file: &Path, program: &str) -> Result<Connection, String> {
                 .pragma_update(None, "user_version", GRAPH_SCHEMA_VERSION)
                 .map_err(failure)?;
         }
+        if is_host {
+            host_mark::mark(&upgrade).map_err(failure)?;
+        }
         upgrade.commit().map_err(failure)?;
+    } else if is_host && !marked {
+        let marking = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(failure)?;
+        host_mark::mark(&marking).map_err(failure)?;
+        marking.commit().map_err(failure)?;
+    }
+    if is_host {
+        recheck_if_due(&mut db, program, repo_dir).map_err(failure)?;
     }
     Ok(db)
+}
+
+/// The graph's schema version and whether it is marked as a host's. The mark is read first: a host's
+/// upgrade commits both, so a file it upgrades in between is seen as current, never as marked and older.
+fn version_and_mark(db: &Connection) -> rusqlite::Result<(i64, bool)> {
+    let marked = host_mark::is_marked(db)?;
+    let version = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    Ok((version, marked))
+}
+
+/// `version_and_mark` of the existing file `file`, read with no byte of it changed: SQLite opens it
+/// read-only, so it can neither upgrade it, set its journal mode, nor copy the WAL into it as the last
+/// read-write connection does when it closes, `query_only` or not. The SQLite this crate bundles
+/// makes a WAL file's missing `-wal` and `-shm` beside it, as macOS's own does not.
+///
+/// `None` for a file whose write a crash cut short outside WAL mode: only a connection that writes
+/// can undo it. No host's file is one, as a file is in WAL mode before it is marked.
+fn seen_unwritten(file: &Path) -> rusqlite::Result<Option<(i64, bool)>> {
+    let look = || {
+        let db = open_read_only(&file.to_string_lossy())?;
+        db.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS.into()))?;
+        version_and_mark(&db)
+    };
+    match look() {
+        Ok(seen) => Ok(Some(seen)),
+        Err(error) if error.sqlite_error_code() == Some(ErrorCode::ReadOnly) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Does the re-check a first mark left due, if it still is, as `program`. It stays due, with every
+/// row as it was, when `base`'s commit cannot be read from `repo_dir` or another connection is
+/// writing the file: the host's next open or build of `base` does it then, and this open never waits.
+fn recheck_if_due(
+    db: &mut Connection,
+    program: &str,
+    repo_dir: Option<&str>,
+) -> rusqlite::Result<()> {
+    if !host_mark::recheck_is_due(db)? {
+        return Ok(());
+    }
+    db.busy_timeout(Duration::ZERO)?;
+    let rechecked = recheck_against_base(db, program, repo_dir);
+    db.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS.into()))?;
+    match rechecked {
+        Ok(()) | Err(RecheckError::Git(_)) => Ok(()),
+        Err(RecheckError::Graph(error))
+            if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) =>
+        {
+            Ok(())
+        }
+        Err(RecheckError::Graph(error)) => Err(error),
+    }
+}
+
+/// Checks every concept and area against `base` at its commit and records it done, in one transaction.
+fn recheck_against_base(
+    db: &mut Connection,
+    program: &str,
+    repo_dir: Option<&str>,
+) -> Result<(), RecheckError> {
+    let checking = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Read again under the write lock: another open or build may have done it meanwhile.
+    if !host_mark::recheck_is_due(&checking)? {
+        return Ok(());
+    }
+    if let Some(base) = layer_row(&checking, BASE_LAYER)? {
+        let mut commit_file = repo_dir.map(|dir| lazy_commit_reader(dir, &base.commit_sha));
+        let mut read = |path: &str| match &mut commit_file {
+            Some(read) => read(path),
+            None => Err("no repo was given to read the commit from".to_string()),
+        };
+        recheck_concepts(&checking, BASE_LAYER, &base.commit_sha, &mut read)?;
+        recheck_areas(&checking, BASE_LAYER, &base.commit_sha, Some(program))?;
+    }
+    host_mark::recheck_done(&checking)?;
+    checking.commit()?;
+    Ok(())
+}
+
+/// Checks the declared rows against `layer`, which holds `commit` already and so is not built, as a
+/// build of it would, as `program`: every concept and area, reading the commit from `repo_dir`, and
+/// the layer's `built_at` set to now, so a write is checked against it too (`checked_layer`), in one
+/// transaction. Nothing changes in a graph a host marked, when the layer is the one built last, or
+/// when another process built it at another commit or dropped it meanwhile.
+pub fn recheck_against_current(
+    db: &mut Connection,
+    program: &str,
+    repo_dir: &str,
+    layer: &str,
+    commit: &str,
+) -> Result<(), String> {
+    let sql = |error: rusqlite::Error| error.to_string();
+    let due = |db: &Connection| -> rusqlite::Result<bool> {
+        Ok(!host_mark::is_marked(db)?
+            && checked_layer(db)? != layer
+            && layer_row(db, layer)?.is_some_and(|row| row.commit_sha == commit))
+    };
+    // Asked first with no write lock, which an `index` with nothing to do then never waits for.
+    if !due(db).map_err(sql)? {
+        return Ok(());
+    }
+    let checking = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql)?;
+    if due(&checking).map_err(sql)? {
+        let mut read = lazy_commit_reader(repo_dir, commit);
+        recheck_concepts(&checking, layer, commit, &mut read).map_err(|e| e.to_string())?;
+        recheck_areas(&checking, layer, commit, Some(program)).map_err(sql)?;
+        refresh_built_at(&checking, layer).map_err(sql)?;
+    }
+    checking.commit().map_err(sql)
 }
 
 /// Opens the graph file at `file` for write as the code-graph program.
@@ -351,6 +543,44 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap()
+    }
+
+    #[test]
+    fn no_worktree_name_gives_the_main_checkouts_layer_or_another_worktrees() {
+        assert_eq!(checkout_layer(None), "checkout:main");
+        assert_eq!(checkout_layer(Some("fix")), "checkout:fix");
+        assert_eq!(checkout_layer(Some("main")), "checkout:worktrees/main");
+        // The names nearest to the escaped one; git's names are folder names, with no `/`.
+        let names = ["main", "main1", "worktrees", "worktrees-main", "Main"];
+        let mut layers: Vec<String> = names.map(|name| checkout_layer(Some(name))).to_vec();
+        layers.push(checkout_layer(None));
+        layers.sort();
+        layers.dedup();
+        assert_eq!(layers.len(), names.len() + 1);
+    }
+
+    #[test]
+    fn dropping_named_layers_leaves_every_other_and_checkout_layers_lists_only_those() {
+        let mut db = graph_with_layers(
+            "drop-named",
+            &[
+                (BASE_LAYER, 0),
+                ("checkout:a", 0),
+                ("checkout:main", 0),
+                ("diff:a", 0),
+                ("later:checkout:x", 0),
+            ],
+        );
+        assert_eq!(
+            checkout_layers(&db).unwrap(),
+            ["checkout:a", "checkout:main"]
+        );
+        drop_layers(&mut db, &[]).unwrap();
+        drop_layers(&mut db, &["checkout:a".to_string()]).unwrap();
+        assert_eq!(
+            layers_left(&db),
+            ["base", "checkout:main", "diff:a", "later:checkout:x"]
+        );
     }
 
     #[test]
@@ -672,6 +902,151 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, GRAPH_SCHEMA_VERSION);
+    }
+
+    /// The host program of these tests, one of no real name.
+    const HOST: &str = "acme";
+
+    /// The mark of the graph at `file` and its schema version, read with nothing written.
+    fn header_of(file: &Path) -> (i32, i64) {
+        let db = open_read_only(&file.to_string_lossy()).unwrap();
+        let one = |pragma: &str| -> i64 {
+            db.query_row(&format!("PRAGMA {pragma}"), [], |row| row.get(0))
+                .unwrap()
+        };
+        (
+            i32::try_from(one("application_id")).unwrap(),
+            one("user_version"),
+        )
+    }
+
+    /// Takes the graph on `db` back to schema 2, as `concurrent_opens_of_a_schema_2_graph` does.
+    fn to_schema_2(db: &Connection) {
+        db.execute_batch(
+            "ALTER TABLE layers DROP COLUMN unresolved_imports; PRAGMA user_version = 2",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_hosts_open_marks_the_graph_and_code_graphs_never_does() {
+        let file = scratch("mark");
+        drop(open_graph(&file).unwrap());
+        assert_eq!(header_of(&file).0, 0);
+        drop(open_graph_db(&file, HOST).unwrap());
+        assert_eq!(header_of(&file).0, host_mark::HOST);
+        drop(open_graph(&file).unwrap());
+        assert_eq!(header_of(&file).0, host_mark::HOST);
+        let made_by_host = scratch("mark-new");
+        drop(open_graph_db(&made_by_host, HOST).unwrap());
+        assert_eq!(header_of(&made_by_host).0, host_mark::HOST);
+    }
+
+    #[test]
+    fn a_marked_graph_opened_again_takes_no_write_lock() {
+        let file = scratch("mark-no-lock");
+        let mut writer = open_graph_db(&file, HOST).unwrap();
+        let writing = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let start = std::time::Instant::now();
+        open_graph_db(&file, HOST).unwrap();
+        assert!(start.elapsed() < Duration::from_millis(BUSY_TIMEOUT_MS.into()));
+        writing.commit().unwrap();
+    }
+
+    #[test]
+    fn code_graph_leaves_a_marked_older_graph_byte_for_byte_and_its_host_upgrades_it() {
+        let file = scratch("mark-older");
+        let host = open_graph_db(&file, HOST).unwrap();
+        to_schema_2(&host);
+        drop(host);
+        // Closed cleanly, the graph has no -wal or -shm file.
+        for side in ["-wal", "-shm"] {
+            assert!(!Path::new(&format!("{}{side}", file.display())).exists());
+        }
+        let before = std::fs::read(&file).unwrap();
+        let refusal = open_graph(&file).unwrap_err();
+        assert_eq!(refusal, host_graph_refusal(&file.display().to_string(), 2));
+        assert!(refusal.contains("update the host"), "{refusal}");
+        assert!(
+            refusal.contains("run the host's own code-graph, if it has one"),
+            "{refusal}"
+        );
+        assert!(std::fs::read(&file).unwrap() == before, "the graph changed");
+        assert_eq!(header_of(&file), (host_mark::HOST, 2));
+        drop(open_graph_db(&file, HOST).unwrap());
+        assert_eq!(header_of(&file), (host_mark::HOST, GRAPH_SCHEMA_VERSION));
+        drop(open_graph(&file).unwrap());
+    }
+
+    #[test]
+    fn a_mark_still_in_the_wal_is_seen_and_the_wal_is_not_copied_into_the_graph() {
+        let file = scratch("mark-in-wal");
+        drop(open_graph(&file).unwrap());
+        let host = open_graph(&file).unwrap();
+        host.query_row("PRAGMA wal_autocheckpoint = 0", [], |_| Ok(()))
+            .unwrap();
+        to_schema_2(&host);
+        host_mark::mark(&host).unwrap();
+        // The files as a host that crashed here leaves them.
+        let crashed = scratch("mark-in-wal-crashed");
+        std::fs::create_dir_all(crashed.parent().unwrap()).unwrap();
+        for side in ["", "-wal"] {
+            std::fs::copy(
+                format!("{}{side}", file.display()),
+                format!("{}{side}", crashed.display()),
+            )
+            .unwrap();
+        }
+        let before = std::fs::read(&crashed).unwrap();
+        assert_eq!(
+            open_graph(&crashed).unwrap_err(),
+            host_graph_refusal(&crashed.display().to_string(), 2)
+        );
+        assert!(
+            std::fs::read(&crashed).unwrap() == before,
+            "the graph changed"
+        );
+    }
+
+    #[test]
+    fn code_graph_upgrades_an_unmarked_older_graph_and_leaves_it_unmarked() {
+        let file = scratch("unmarked-older");
+        to_schema_2(&open_graph(&file).unwrap());
+        drop(open_graph(&file).unwrap());
+        assert_eq!(header_of(&file), (0, GRAPH_SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn a_recheck_whose_commit_cannot_be_read_stays_due_and_the_open_succeeds() {
+        let file = scratch("mark-due");
+        let db = open_graph(&file).unwrap();
+        db.execute_batch(
+            "INSERT INTO layers (layer, commit_sha, extractor, built_at, files, symbols, edges, unresolved) VALUES ('base', 'c', 1, 't', 0, 0, 0, 0);
+             INSERT INTO concepts (id, name, kind, body, design_page, status, created_by, updated_by, created_at, updated_at) VALUES ('C', 'flow', 'flow', 'b', 'd.md', 'broken', 'a', 'a', 't', 't');
+             INSERT INTO concept_anchors (concept_id, ordinal, path, qualified_name, present) VALUES ('C', 0, 'gone.py', '', 1)",
+        )
+        .unwrap();
+        drop(db);
+        let nowhere = file.with_file_name("no-repo");
+        for repo_dir in [None, nowhere.to_str()] {
+            let db = open_graph_db_at(&file, HOST, repo_dir).unwrap();
+            assert!(host_mark::recheck_is_due(&db).unwrap());
+            // The anchor's mark, written before the page is read, is undone with the rest.
+            let present: i64 = db
+                .query_row("SELECT present FROM concept_anchors", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(present, 1);
+        }
+        // With no design page there is nothing to read from the commit.
+        let db = open_graph(&file).unwrap();
+        db.execute("UPDATE concepts SET design_page = NULL", [])
+            .unwrap();
+        drop(db);
+        let db = open_graph_db(&file, HOST).unwrap();
+        assert!(!host_mark::recheck_is_due(&db).unwrap());
+        assert!(host_mark::is_marked(&db).unwrap());
     }
 
     #[test]

@@ -859,8 +859,8 @@ type GraphSource = import("../types.ts").GraphSource;
 type CallOptions = import("../types.ts").CallOptions;
 
 /**
- * `GraphSession` of src/mcp/server.ts in Rust: the tools of one repo, from its own graph at the base layer
- * unless `source` names another graph database (open, or by path) and the layer to answer from. The
+ * `GraphSession` of src/mcp/server.ts in Rust: the tools of one repo, from its own graph at the
+ * checkout's layer or `base`, chosen on each call, unless `source` names another graph database (open, or by path) and the layer to answer from. The
  * session keeps each graph file open across calls, and opens it again once it is rebuilt.
  */
 export class GraphSessionNative {

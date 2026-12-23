@@ -152,6 +152,23 @@ pub fn commit_reader(
     }
 }
 
+/// The `commit_reader` of `commit`, its tree listed when the first file is asked for: a re-check that
+/// reads no file never runs git.
+pub fn lazy_commit_reader(
+    repo_dir: &str,
+    commit: &str,
+) -> impl FnMut(&str) -> Result<Option<String>, String> + use<> {
+    let (repo_dir, commit) = (repo_dir.to_string(), commit.to_string());
+    let mut reader = None;
+    move |path| {
+        let read = match &mut reader {
+            Some(read) => read,
+            None => reader.insert(commit_reader(&repo_dir, &list_tree(&repo_dir, &commit)?)),
+        };
+        read(path)
+    }
+}
+
 /// `readBlobs`: the text of each blob, read in one `git cat-file --batch`, each decoded as
 /// JavaScript decodes UTF-8, with U+FFFD for each malformed sequence.
 pub fn read_blobs(repo_dir: &str, blobs: &[&str]) -> Result<HashMap<String, String>, String> {

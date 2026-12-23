@@ -3,7 +3,7 @@
 //! patterns, the glob and the test rule) is code-graph-read's, so a lookup and a re-check hold the
 //! same files.
 use crate::clock::{new_id, now_iso};
-use crate::{BASE_LAYER, PROGRAM_NAME, short_commit};
+use crate::{PROGRAM_NAME, short_commit};
 use code_graph_read::areas::{Area, TESTS_AREA, holds, layer_files, list_areas, patterns};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
@@ -55,9 +55,10 @@ pub fn test_files_of(db: &Connection, paths: &[String]) -> rusqlite::Result<Vec<
         .collect())
 }
 
-/// `symbolPresent` on the base layer: whether it holds a symbol of the path and exact qualified name.
+/// `symbolPresent`: whether `layer` holds a symbol of the path and exact qualified name.
 pub(crate) fn symbol_present(
     db: &Connection,
+    layer: &str,
     path: &str,
     qualified_name: &str,
 ) -> rusqlite::Result<bool> {
@@ -65,21 +66,24 @@ pub(crate) fn symbol_present(
         return Ok(false);
     }
     db.prepare_cached("SELECT 1 FROM symbols WHERE layer = ? AND path = ? AND qualified_name = ?")?
-        .query_row(params![BASE_LAYER, path, qualified_name], |_| Ok(()))
+        .query_row(params![layer, path, qualified_name], |_| Ok(()))
         .optional()
         .map(|found| found.is_some())
 }
 
-/// `recheckPlacements`: marks whether each placement's symbol is in the base layer, and answers the
+/// `recheckPlacements`: marks whether each placement's symbol is in `layer`, and answers the
 /// placements gone, as `path#QualifiedName`, by area id.
-fn recheck_placements(db: &Connection) -> rusqlite::Result<HashMap<String, Vec<String>>> {
+fn recheck_placements(
+    db: &Connection,
+    layer: &str,
+) -> rusqlite::Result<HashMap<String, Vec<String>>> {
     let rows: Vec<(String, i64, String, String)> = db
         .prepare("SELECT area_id, ordinal, path, qualified_name FROM area_placements ORDER BY area_id, ordinal")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut gone: HashMap<String, Vec<String>> = HashMap::new();
     for (area_id, ordinal, path, qualified_name) in rows {
-        let present = symbol_present(db, &path, &qualified_name)?;
+        let present = symbol_present(db, layer, &path, &qualified_name)?;
         db.prepare_cached(
             "UPDATE area_placements SET present = ? WHERE area_id = ? AND ordinal = ?",
         )?
@@ -93,14 +97,19 @@ fn recheck_placements(db: &Connection) -> rusqlite::Result<HashMap<String, Vec<S
     Ok(gone)
 }
 
-/// `recheckAreas`: re-checks every area against the base layer at `commit`, after writing the
+/// `recheckAreas`: re-checks every area against `layer`, built at `commit`, after writing the
 /// "tests" area as `program` (`PROGRAM_NAME` when none) if the graph lacks it. An area that matches
 /// no file, or places a symbol gone, is broken; one whose size moved by more than a quarter since it
 /// was written is for review.
-pub fn recheck_areas(db: &Connection, commit: &str, program: Option<&str>) -> rusqlite::Result<()> {
+pub fn recheck_areas(
+    db: &Connection,
+    layer: &str,
+    commit: &str,
+    program: Option<&str>,
+) -> rusqlite::Result<()> {
     ensure_tests_area(db, program.unwrap_or(PROGRAM_NAME))?;
-    let files = layer_files(db, BASE_LAYER)?;
-    let gone = recheck_placements(db)?;
+    let files = layer_files(db, layer)?;
+    let gone = recheck_placements(db, layer)?;
     let written: HashMap<String, i64> = db
         .prepare("SELECT id, written_count FROM areas")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?

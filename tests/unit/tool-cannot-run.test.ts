@@ -13,6 +13,7 @@ import { openSqlite } from "../lib/graph-file.ts";
 import { installPinnedTools } from "../lib/pinned-tools.ts";
 import { commitFiles, gitRepo, RECORD_IGNORE } from "../lib/project.ts";
 import { REPO_ROOT } from "../lib/paths.ts";
+import { MAIN_LAYER } from "../lib/values.ts";
 import { ensureCliBinary } from "./native/cli-binary.ts";
 
 setDefaultTimeout(120_000);
@@ -196,10 +197,10 @@ describe("the code-graph command, run from a folder that ships no process script
   test("index: current while there is no script, built again by type once there is, then current", () => {
     gitRepo(repo, TILL);
     expect(run(["index"], undefined)).toContain("cannot run (the TypeScript compiler's process script is not set)");
-    expect(typeBasedEdges()[BASE_LAYER]).toBe(0);
+    expect(typeBasedEdges()[MAIN_LAYER]).toBe(0);
     expect(run(["index"], undefined)).toContain("nothing to build");
     expect(run(["index"], PROCESS_SCRIPT)).not.toContain("nothing to build");
-    expect(typeBasedEdges()[BASE_LAYER]).toBeGreaterThan(0);
+    expect(typeBasedEdges()[MAIN_LAYER]).toBeGreaterThan(0);
     expect(run(["index"], PROCESS_SCRIPT)).toContain("nothing to build");
   });
 
@@ -221,5 +222,14 @@ describe("the code-graph command, run from a folder that ships no process script
     expect(builtRows()).toEqual(held);
     run(["diff", "HEAD~1", "HEAD"], PROCESS_SCRIPT);
     expect(Object.values(typeBasedEdges()).every((n) => n > 0)).toBe(true);
+  });
+
+  test("diff: reads the checkout's own layer while there is no script, and not once there is one", () => {
+    gitRepo(repo, TILL);
+    commitFiles(repo, { "more.ts": 'import { sell, Till } from "./till";\n\nexport function day(): number {\n  return sell(new Till());\n}\n' }, "second");
+    run(["index"], undefined);
+    const candidate = (script: string | undefined): string => JSON.parse(run(["diff", "HEAD~1", "HEAD", "--json"], script)).candidate.layer;
+    expect(candidate(undefined)).toBe(MAIN_LAYER);
+    expect(candidate(PROCESS_SCRIPT)).toStartWith("diff:");
   });
 });

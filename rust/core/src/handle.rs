@@ -275,7 +275,9 @@ fn on_shared<T>(
 }
 
 /// Opens the graph file at `file` as a handle. For writing (the default) it is made or upgraded as
-/// `program` (code-graph when absent) and waits 30 seconds on a lock. Read-only, it is opened
+/// `program` (code-graph when absent) and waits 30 seconds on a lock; any other program is a host,
+/// which marks the file and re-checks what that leaves due from the git repo at `repo_dir`
+/// (`open_graph_db_at`). Read-only, it is opened
 /// read-write without create and made query-only, waiting `busy_timeout_ms` on a lock: a SQLite
 /// read-only connection cannot open a WAL file whose -wal and -shm files are absent.
 #[napi(js_name = "openGraphConnection")]
@@ -284,6 +286,7 @@ pub fn open_graph_connection(
     program: Option<String>,
     read_only: Option<bool>,
     busy_timeout_ms: Option<u32>,
+    repo_dir: Option<String>,
 ) -> Result<External<Arc<SharedGraph>>> {
     crate::forget_stale_graph(&file);
     let db = if read_only.unwrap_or(false) {
@@ -300,8 +303,12 @@ pub fn open_graph_connection(
         db
     } else {
         let writer = program.as_deref().unwrap_or(code_graph_read::PROGRAM_NAME);
-        let db =
-            code_graph_build::database::open_graph_db(Path::new(&file), writer).map_err(failure)?;
+        let db = code_graph_build::database::open_graph_db_at(
+            Path::new(&file),
+            writer,
+            repo_dir.as_deref(),
+        )
+        .map_err(failure)?;
         let wait = busy_timeout_ms.map_or(BUSY_TIMEOUT_MS, u64::from);
         db.busy_timeout(Duration::from_millis(wait))
             .map_err(failure)?;
