@@ -5,7 +5,9 @@
 //! own layer or `base` is reused when it holds the commit asked for, and is otherwise left
 //! as it was; a diff layer already holding its commit is reused too. A run drops only the diff layers
 //! of earlier runs that are neither among the newest few nor built within the hour, so it never drops
-//! a layer another recent run may be reading.
+//! a layer another recent run may be reading. The answer is read in one transaction that first checks
+//! that both layers still hold their commits; when another program moved or dropped one since, its
+//! side is built again (`build_and_read`).
 use crate::args::{self, flag, text};
 use crate::build_setup::{ignore_graph_folder, strategy_of, typescript_script};
 use crate::commands::{Fail, Out};
@@ -18,9 +20,9 @@ use code_graph_build::git_source::{
     changed_paths, has_no_commit, index_commit, merge_base, read_blobs, resolve_commit,
     unmerged_paths, working_folder_commit,
 };
-use code_graph_build::layer::{BuildOptions, build_layer, layer_is_current};
+use code_graph_build::layer::{BuildOptions, build_layer, layer_holds, layer_is_current};
 use code_graph_read::diff::{
-    Caller, Changed, Cut, DiffSymbol, EdgeTarget, MayCaller, Removed, SymbolRef,
+    BlobReader, Caller, Changed, Cut, DiffSymbol, EdgeTarget, MayCaller, Removed, SymbolRef,
 };
 use code_graph_read::{Graph, GraphDiff, graph_diff, js_json};
 use code_graph_tools::{CopyPlaces, machine_places};
@@ -282,21 +284,68 @@ fn build_sides(
     Ok(())
 }
 
-/// The answer of the graph in `file` for the layers `base` and `candidate`, listing only the
-/// symbols of `paths` when given and reading changed blobs from `repo`; a layer another run
-/// dropped since the build fails, naming it.
+/// The text of each of `blobs` in `repo`, as `graph_diff` asks for them.
+fn blob_texts(repo: &str, blobs: &[String]) -> Result<HashMap<String, String>, String> {
+    let blobs: Vec<&str> = blobs.iter().map(String::as_str).collect();
+    read_blobs(repo, &blobs)
+}
+
+/// The answer of the graph in `file` for the sides `base` and `candidate`, listing only the symbols
+/// of `paths` when given, `blobs` handing the text of the changed blobs; `None` when a side's layer
+/// no longer holds its commit built by `strategy`, as when another program built it again or
+/// dropped it. The check and every read run in one read transaction, so they see one state of the
+/// graph; it ends with this call, and in WAL mode holds back no writer.
 fn read_diff(
     file: &str,
-    repo: &str,
-    base: &str,
-    candidate: &str,
+    base: &Side,
+    candidate: &Side,
+    strategy: &str,
     paths: Option<&BTreeSet<String>>,
-) -> Result<GraphDiff, Fail> {
-    let graph = Graph::open(file).map_err(Fail::from)?;
-    Ok(graph_diff(&graph, base, candidate, paths, &mut |blobs| {
-        let blobs: Vec<&str> = blobs.iter().map(String::as_str).collect();
-        read_blobs(repo, &blobs)
-    })?)
+    blobs: &mut BlobReader,
+) -> Result<Option<GraphDiff>, Fail> {
+    let mut graph = Graph::open(file)?;
+    graph.begin_reading()?;
+    for side in [base, candidate] {
+        let row = layer_row(graph.connection(), &side.layer).map_err(sql_failure)?;
+        // The language tools are not compared: a layer built with others is still of its commit.
+        if !row.is_some_and(|row| layer_holds(&row, &side.commit, strategy, |_| true)) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(graph_diff(
+        &graph,
+        &base.layer,
+        &candidate.layer,
+        paths,
+        blobs,
+    )?))
+}
+
+/// How often one diff builds its sides and reads them. Each side leaves a layer of another program
+/// at most once, for its diff layer, so three reads do unless a diff layer is dropped or built by
+/// the other strategy meanwhile.
+const READS_MAX: usize = 5;
+
+/// Builds the sides' layers (`build_sides`) and reads the answer with `read`, again while `read`
+/// finds a layer that no longer holds its side's commit (`None`), at most `READS_MAX` times.
+fn build_and_read<T>(
+    db: &mut Connection,
+    tools: &Tools,
+    base: &mut Side,
+    candidate: &mut Side,
+    strategy: &str,
+    mut read: impl FnMut(&Side, &Side) -> Result<Option<T>, Fail>,
+) -> Result<T, Fail> {
+    for _ in 0..READS_MAX {
+        build_sides(db, tools, base, candidate, strategy)?;
+        if let Some(answer) = read(base, candidate)? {
+            return Ok(answer);
+        }
+    }
+    Err(Fail::Failure(format!(
+        "another program built again or dropped layer {} or {} each of the {READS_MAX} times this diff built and read them; run the diff again once that program is done",
+        base.layer, candidate.layer
+    )))
 }
 
 /// What one diff compared and what it found.
@@ -382,9 +431,23 @@ fn run(
         layer: layer_for(&db, &candidate_commit, strategy, &tools)?,
         commit: candidate_commit,
     };
-    build_sides(&mut db, &tools, &mut base, &mut candidate, strategy)?;
-    drop(db);
-    let answer = read_diff(file, repo, &base.layer, &candidate.layer, listed.as_ref())?;
+    let answer = build_and_read(
+        &mut db,
+        &tools,
+        &mut base,
+        &mut candidate,
+        strategy,
+        |base, candidate| {
+            read_diff(
+                file,
+                base,
+                candidate,
+                strategy,
+                listed.as_ref(),
+                &mut |blobs| blob_texts(repo, blobs),
+            )
+        },
+    )?;
     Ok(Run {
         repo: repo.to_string(),
         strategy: strategy.to_string(),
@@ -634,7 +697,10 @@ fn changed_lines(out: &mut Vec<String>, changed: &Changed) {
 
 #[cfg(test)]
 mod tests {
-    use super::{DiffForm, Revision, Side, Tools, build_sides, diff_form, layer_for, read_diff};
+    use super::{
+        DiffForm, READS_MAX, Revision, Side, Tools, blob_texts, build_and_read, build_sides,
+        diff_form, layer_for, read_diff,
+    };
     use crate::build_setup::NAME_BASED;
     use crate::commands::Fail;
     use crate::repo::{self, PROGRAM};
@@ -642,6 +708,8 @@ mod tests {
         drop_diff_layers, drop_layer, iso_time, layer_row, now_millis, open_graph_db,
     };
     use code_graph_build::git_source::resolve_commit;
+    use code_graph_build::layer::{BuildOptions, build_layer};
+    use code_graph_read::GraphDiff;
     use code_graph_tools::{CopyPlaces, machine_places};
     use rusqlite::Connection;
     use std::collections::HashMap;
@@ -751,6 +819,47 @@ mod tests {
             (base, candidate)
         }
 
+        /// Builds `base` against `candidate` and reads the answer as one `code-graph diff` run does,
+        /// `between` run on each round's sides after they are built and before they are read.
+        fn diff_with(
+            &mut self,
+            base: &mut Side,
+            candidate: &mut Side,
+            mut between: impl FnMut(&Side, &Side),
+        ) -> Result<GraphDiff, Fail> {
+            let tools = Tools {
+                repo: &self.repo,
+                places: &self.places,
+                typescript_script: None,
+            };
+            build_and_read(
+                &mut self.db,
+                &tools,
+                base,
+                candidate,
+                NAME_BASED,
+                |base, candidate| {
+                    between(base, candidate);
+                    read_diff(
+                        &self.file,
+                        base,
+                        candidate,
+                        NAME_BASED,
+                        None,
+                        &mut |blobs| blob_texts(&self.repo, blobs),
+                    )
+                },
+            )
+        }
+
+        /// Another program that writes the same graph file.
+        fn other_program(&self) -> OtherProgram {
+            OtherProgram {
+                repo: self.repo.clone(),
+                db: open_graph_db(Path::new(&self.file), PROGRAM).unwrap(),
+            }
+        }
+
         fn set(&self, layer: &str, column: &str, value: &str) {
             self.db
                 .execute(
@@ -758,6 +867,39 @@ mod tests {
                     [value, layer],
                 )
                 .unwrap();
+        }
+    }
+
+    struct OtherProgram {
+        repo: String,
+        db: Connection,
+    }
+
+    impl OtherProgram {
+        /// Builds `layer` at the commit `reference` names, replacing what it held.
+        fn build(&mut self, layer: &str, reference: &str) {
+            let commit = resolve_commit(&self.repo, reference).unwrap();
+            build_layer(
+                &mut self.db,
+                &self.repo,
+                &commit,
+                layer,
+                &BuildOptions::default(),
+            )
+            .unwrap();
+        }
+    }
+
+    fn added(answer: &GraphDiff) -> Vec<&str> {
+        let items = answer.added.items.iter();
+        items.map(|symbol| symbol.qualified_name.as_str()).collect()
+    }
+
+    /// The answer, or a panic with the failure's message.
+    fn answered(answer: Result<GraphDiff, Fail>) -> GraphDiff {
+        match answer {
+            Ok(answer) => answer,
+            Err(Fail::Failure(message) | Fail::Usage(message)) => panic!("{message}"),
         }
     }
 
@@ -828,31 +970,126 @@ mod tests {
     }
 
     #[test]
-    fn a_layer_another_run_dropped_before_the_read_fails_naming_it() {
-        let mut fixture = Fixture::new("race");
-        let (base, candidate) = fixture.run();
-        // Another run drops this run's layers between its build and its read, as it may once five
-        // other diffs have been built since and an hour has passed.
-        drop_layer(&fixture.db, &base.layer).unwrap();
-        drop_layer(&fixture.db, &candidate.layer).unwrap();
-        let raced = read_diff(
-            &fixture.file,
-            &fixture.repo,
-            &base.layer,
-            &candidate.layer,
-            None,
+    fn a_reused_layer_built_at_another_commit_before_the_read_does_not_change_the_answer() {
+        for layer in ["base", "checkout:main"] {
+            let mut fixture = Fixture::new(&format!("raced-{}", layer.replace(':', "-")));
+            let mut other = fixture.other_program();
+            other.build(layer, "HEAD");
+            let (mut base, mut candidate) = (fixture.side("HEAD~1"), fixture.side("HEAD"));
+            assert_eq!(candidate.layer, layer);
+            let mut reads = 0;
+            let answer = answered(fixture.diff_with(&mut base, &mut candidate, |_, _| {
+                reads += 1;
+                if reads == 1 {
+                    other.build(layer, "HEAD~1");
+                }
+            }));
+            assert_eq!(added(&answer), ["fresh"]);
+            assert_eq!(reads, 2);
+            assert_eq!(candidate.layer, format!("diff:{}", candidate.commit));
+            let row = layer_row(&fixture.db, layer).unwrap().unwrap();
+            assert_eq!(row.commit_sha, base.commit, "a diff never writes {layer}");
+        }
+    }
+
+    #[test]
+    fn a_layer_no_other_program_moves_is_read_once_where_it_is() {
+        let mut fixture = Fixture::new("alone");
+        fixture.other_program().build("base", "HEAD");
+        let (mut base, mut candidate) = (fixture.side("HEAD~1"), fixture.side("HEAD"));
+        let mut reads = 0;
+        let answer = answered(fixture.diff_with(&mut base, &mut candidate, |_, _| reads += 1));
+        assert_eq!(added(&answer), ["fresh"]);
+        assert_eq!((reads, candidate.layer.as_str()), (1, "base"));
+    }
+
+    #[test]
+    fn a_layer_built_at_another_commit_during_the_read_neither_waits_nor_changes_the_answer() {
+        let mut fixture = Fixture::new("snapshot");
+        commit_file(
+            Path::new(&fixture.repo),
+            "def kept():\n    return 2\n\ndef fresh():\n    return kept()\n",
+            "third",
         );
+        let mut other = fixture.other_program();
+        // A build that had to wait for the reader would fail at once instead.
+        other.db.pragma_update(None, "busy_timeout", 0).unwrap();
+        other.build("base", "HEAD~1");
+        let (base, candidate) = fixture.run();
+        assert_eq!(base.layer, "base");
+        let mut built = false;
+        // The blobs are asked for after the symbols are read and before their callers are.
+        let answer = read_diff(
+            &fixture.file,
+            &base,
+            &candidate,
+            NAME_BASED,
+            None,
+            &mut |blobs| {
+                other.build("base", "HEAD~2");
+                built = true;
+                blob_texts(&fixture.repo, blobs)
+            },
+        );
+        let answer = answered(answer.map(|answer| answer.expect("both layers held their commits")));
+        assert!(built);
+        let row = layer_row(&fixture.db, "base").unwrap().unwrap();
+        assert_ne!(row.commit_sha, base.commit);
+        assert!(added(&answer).is_empty());
+        let [changed] = &answer.changed.items[..] else {
+            panic!("expected one changed symbol, got {:?}", answer.changed);
+        };
+        assert_eq!(changed.base.qualified_name, "kept");
+        assert_eq!(changed.callers.items[0].qualified_name, "fresh");
+    }
+
+    #[test]
+    fn a_diff_layer_dropped_or_built_by_the_other_strategy_before_the_read_is_built_again() {
+        let mut fixture = Fixture::new("dropped");
+        let other = fixture.other_program();
+        let (mut base, mut candidate) = (fixture.side("HEAD~1"), fixture.side("HEAD"));
+        let mut reads = 0;
+        let answer = answered(
+            fixture.diff_with(&mut base, &mut candidate, |base, candidate| {
+                reads += 1;
+                if reads == 1 {
+                    drop_layer(&other.db, &base.layer).unwrap();
+                    other
+                        .db
+                        .execute(
+                            "UPDATE layers SET strategy = 'type-based' WHERE layer = ?1",
+                            [&candidate.layer],
+                        )
+                        .unwrap();
+                }
+            }),
+        );
+        assert_eq!(added(&answer), ["fresh"]);
+        assert_eq!(reads, 2);
+        assert_eq!(base.layer, format!("diff:{}", base.commit));
+    }
+
+    #[test]
+    fn a_layer_dropped_before_every_read_fails_after_a_bounded_number_of_reads() {
+        let mut fixture = Fixture::new("bound");
+        let other = fixture.other_program();
+        let (mut base, mut candidate) = (fixture.side("HEAD~1"), fixture.side("HEAD"));
+        let mut reads = 0;
+        let raced = fixture.diff_with(&mut base, &mut candidate, |base, _| {
+            reads += 1;
+            drop_layer(&other.db, &base.layer).unwrap();
+        });
         let Err(Fail::Failure(message)) = raced else {
-            panic!("expected the read to fail with exit status 1's failure");
+            panic!("expected exit status 1's failure");
         };
         assert_eq!(
             message,
             format!(
-                "the graph has no layer {}: another code-graph diff run may have replaced it; run the diff again",
-                base.layer
+                "another program built again or dropped layer {} or {} each of the 5 times this diff built and read them; run the diff again once that program is done",
+                base.layer, candidate.layer
             )
         );
-        assert_eq!(base.layer, format!("diff:{}", base.commit));
+        assert_eq!(reads, READS_MAX);
     }
 
     #[test]

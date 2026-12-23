@@ -1083,8 +1083,9 @@ pub struct BuildOptions {
 
 /// Whether the layer whose row is `held` holds `commit` as a build by `strategy` would make it: the
 /// same commit, this extractor, the same strategy, and a built-with record `same_tools` accepts.
-/// `build_layer` keeps a layer it holds; the other callers decide reuse with `layer_is_current`.
-fn layer_holds(
+/// `build_layer` keeps a layer it holds, and `code-graph diff` checks each layer it reads by it; the
+/// other callers decide reuse with `layer_is_current`.
+pub fn layer_holds(
     held: &LayerRow,
     commit: &str,
     strategy: &str,
