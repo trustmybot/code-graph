@@ -1,29 +1,24 @@
 //! The modules a TypeScript or JavaScript file loads by a call, `import(p)` or `require(p)`: the
-//! path of each when the file itself gives it, and the names the file takes from the module. The same
-//! reading of paths serves the files it runs and reads (files.rs).
+//! path of each when the file itself gives it or names the constants of other files it is made of
+//! (paths.rs), and the names the file takes from the module. The same reading of paths serves the
+//! files it runs and reads (files.rs).
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
+use super::paths::{By, Value, is_made, make, relative};
 use super::scope::{Binder, ReceiverTypes, pattern_names};
 use super::strings::unescaped;
 use super::{FileNames, VALUE_WRAPPERS, field, import_type, is_plus, key_text, named, text};
-use crate::contract::UNKNOWN_PATH;
 use crate::js::{clip, one_line};
 use crate::tree16::{Source16, children, descendants_of_type};
 
 /// The name an import edge to a module as a whole carries: no declaration has it, so the edge ends
 /// at the module's file.
 pub const WHOLE_MODULE: &str = "*";
-/// The longest a path is followed, in characters.
-const PATH_MAX: usize = 4096;
 /// The longest the text of a path that cannot be known is kept.
 const UNKNOWN_TEXT_MAX: usize = 80;
-/// The file's own name in a path from its folder: an extraction is kept by a file's text, so it does
-/// not know the name.
-const OWN_FILE: &str = "\0";
-
 /// What a name of the file holds of a module it loads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Taken {
@@ -44,30 +39,17 @@ pub struct LoadedName {
     pub local: Option<String>,
 }
 
-/// One load: its module as an import statement would write it, or `Err` with the text of a path
-/// that cannot be known, and the names it takes.
+/// One load: its module as an import statement would write it, or as the text of what the path is
+/// made of when another file gives a part (`Value::as_hint`), or `Err` with the text of a path that
+/// cannot be known; and the names it takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Load {
     /// Whether it is an `import()`, which gives a promise of its module.
     import: bool,
     pub module: Result<String, String>,
     pub names: Vec<LoadedName>,
-}
-
-impl Load {
-    /// The hint of the load's import edges.
-    pub fn hint(&self) -> &str {
-        self.module.as_deref().unwrap_or(UNKNOWN_PATH)
-    }
-}
-
-/// A value a path is made of: a text, a path from the file's own folder, or a file URL, as the path
-/// it names from that folder.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Value {
-    Text(String),
-    Path(String),
-    Url(String),
+    /// The path as the code writes it, when another file may still not give it.
+    pub written: Option<String>,
 }
 
 /// A node through the parentheses and type assertions around it.
@@ -113,131 +95,6 @@ pub(super) fn arguments_of(call: Node<'_>) -> Vec<Node<'_>> {
         .unwrap_or_default()
 }
 
-/// A path from the file's folder as an import statement writes it; `None` for the file itself, whose
-/// name is not known here.
-pub(super) fn relative(path: &str) -> Option<String> {
-    let folder = path.ends_with('/');
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." if parts.last().is_some_and(|p| *p != "..") => {
-                parts.pop();
-            }
-            part => parts.push(part),
-        }
-    }
-    if parts.iter().any(|p| p.contains(OWN_FILE)) {
-        return None;
-    }
-    let dots = if parts.first() == Some(&"..") {
-        ""
-    } else {
-        "./"
-    };
-    let slash = if folder && !parts.is_empty() { "/" } else { "" };
-    Some(format!("{dots}{}{slash}", parts.join("/")))
-}
-
-/// The folder of a text path, as `dirname` gives it.
-fn folder_of(path: &str) -> String {
-    match path.trim_end_matches('/').rsplit_once('/') {
-        Some(("", _)) => "/".to_string(),
-        Some((folder, _)) => folder.to_string(),
-        None => ".".to_string(),
-    }
-}
-
-/// Two parts written one after the other, by a `+` or in a template.
-fn joined(left: Value, right: Value) -> Option<Value> {
-    let value = match (left, right) {
-        (Value::Text(a), Value::Text(b)) => Value::Text(a + &b),
-        (Value::Text(a), other) if a.is_empty() => other,
-        (Value::Text(a), Value::Path(b)) if a == "file://" => Value::Url(b),
-        (Value::Path(a), Value::Text(b)) => {
-            // After `.` or `..` more text would extend a folder's name, which is not known.
-            let folder = matches!(a.rsplit('/').next(), Some("." | ".."));
-            if folder && !b.is_empty() && !b.starts_with('/') {
-                return None;
-            }
-            Value::Path(a + &b)
-        }
-        (Value::Url(a), Value::Text(b)) if b.is_empty() => Value::Url(a),
-        _ => return None,
-    };
-    let (Value::Text(t) | Value::Path(t) | Value::Url(t)) = &value;
-    (t.len() <= PATH_MAX).then_some(value)
-}
-
-/// `new URL(written, base)` for a file URL `base`.
-fn url_from(base: &str, written: &str) -> Option<Value> {
-    let path = written.split(['?', '#']).next().unwrap_or("");
-    if path.contains(['%', '\\']) {
-        return None;
-    }
-    // An absolute path or another scheme's URL names no file from here.
-    let scheme = path.split('/').next().is_some_and(|p| p.contains(':'));
-    if path.starts_with('/') || scheme {
-        return Some(Value::Text(written.to_string()));
-    }
-    if path.is_empty() {
-        return Some(Value::Url(base.to_string()));
-    }
-    let folder = base.rfind('/').map_or("", |slash| &base[..=slash]);
-    let ends_in_dots = matches!(path.rsplit('/').next(), Some("." | ".."));
-    let slash = if ends_in_dots { "/" } else { "" };
-    Some(Value::Url(format!("{folder}{path}{slash}")))
-}
-
-/// `join` of `path`.
-fn path_join(parts: Vec<Value>) -> Option<Value> {
-    let mut parts = parts
-        .into_iter()
-        .filter(|p| *p != Value::Text(String::new()));
-    let mut whole = parts.next()?;
-    for part in parts {
-        let Value::Text(part) = part else {
-            return None;
-        };
-        match &mut whole {
-            Value::Text(t) | Value::Path(t) => {
-                t.push('/');
-                t.push_str(&part);
-            }
-            Value::Url(_) => return None,
-        }
-    }
-    match whole {
-        // Joined text loses its leading `./`, as Node's does, so it names a package and no file.
-        Value::Text(t) if !t.starts_with('/') => {
-            let plain = relative(&t)?;
-            let plain = plain.strip_prefix("./").unwrap_or(&plain);
-            Some(Value::Text(plain.to_string()))
-        }
-        Value::Url(_) => None,
-        other => Some(other),
-    }
-}
-
-/// `resolve` of `path`: the last absolute part and what follows it. One with none starts at the
-/// working folder, which the file does not give.
-fn path_resolve(parts: Vec<Value>) -> Option<Value> {
-    let mut whole: Option<Value> = None;
-    for part in parts {
-        whole = match (whole, part) {
-            (_, Value::Url(_)) => return None,
-            (_, Value::Path(p)) => Some(Value::Path(p)),
-            (_, Value::Text(t)) if t.starts_with('/') => Some(Value::Text(t)),
-            (None, Value::Text(_)) => None,
-            (Some(Value::Path(p)), Value::Text(t)) => Some(Value::Path(format!("{p}/{t}"))),
-            (Some(Value::Text(p) | Value::Url(p)), Value::Text(t)) => {
-                Some(Value::Text(format!("{p}/{t}")))
-            }
-        };
-    }
-    whole
-}
-
 /// The loads of one file and the names it holds of them.
 pub struct Loads<'t, 's> {
     src: &'s Source16,
@@ -251,6 +108,8 @@ pub struct Loads<'t, 's> {
     /// The module each import statement's name comes from, and its name there.
     imported: HashMap<String, (String, String)>,
     modules: HashMap<String, String>,
+    /// The names of `modules` that hold the whole module, `m` in `import * as m from`.
+    namespaces: HashSet<String>,
     /// The value of each constant already read; none while it is being read.
     constants: RefCell<HashMap<usize, Option<Value>>>,
 }
@@ -272,6 +131,12 @@ impl<'t, 's> Loads<'t, 's> {
             written: written_names(src, root),
             imported: imported.clone(),
             modules: file.imports.clone(),
+            namespaces: descendants_of_type(root, &["namespace_import"])
+                .into_iter()
+                .flat_map(named)
+                .filter(|n| n.kind() == "identifier")
+                .map(|n| text(src, n))
+                .collect(),
             constants: RefCell::default(),
         };
         let calls: Vec<(Node<'t>, Node<'t>, bool)> =
@@ -318,19 +183,22 @@ impl<'t, 's> Loads<'t, 's> {
     }
 
     fn add(&mut self, call: Node<'t>, path: Node<'t>, import: bool, types: &ReceiverTypes<'t, 's>) {
+        let written = || clip(&one_line(&text(self.src, path)), UNKNOWN_TEXT_MAX);
         let Some(module) = self.value(path, types).and_then(|v| match v {
             Value::Text(t) => (!t.is_empty()).then_some(t),
             Value::Path(p) | Value::Url(p) => relative(&p),
+            made => Some(made.as_hint()),
         }) else {
-            let written = clip(&one_line(&text(self.src, path)), UNKNOWN_TEXT_MAX);
             let load = Load {
                 import,
-                module: Err(written),
+                module: Err(written()),
                 names: Vec::new(),
+                written: None,
             };
             self.by_call.insert(call, load);
             return;
         };
+        let written = is_made(&module).then(written);
         let names = self.take(call, import, &module, types);
         self.by_call.insert(
             call,
@@ -338,6 +206,7 @@ impl<'t, 's> Loads<'t, 's> {
                 import,
                 module: Ok(module),
                 names,
+                written,
             },
         );
     }
@@ -568,7 +437,8 @@ impl<'t, 's> Loads<'t, 's> {
         load.module.as_deref().ok()
     }
 
-    /// The value of an expression a path is made of, when the file itself gives it.
+    /// The value of an expression a path is made of, when the file itself gives it or names the
+    /// constants of other files that do.
     pub(super) fn value(&self, node: Node<'t>, types: &ReceiverTypes<'t, 's>) -> Option<Value> {
         let node = bare(node);
         let src = self.src;
@@ -581,13 +451,16 @@ impl<'t, 's> Loads<'t, 's> {
                         "template_substitution" => self.value(part.named_child(0)?, types)?,
                         _ => Value::Text(text(src, part)),
                     };
-                    whole = joined(whole, next)?;
+                    whole = make(By::Sum, vec![whole, next])?;
                 }
                 Some(whole)
             }
-            "binary_expression" if is_plus(Some(node)) => joined(
-                self.value(field(node, "left")?, types)?,
-                self.value(field(node, "right")?, types)?,
+            "binary_expression" if is_plus(Some(node)) => make(
+                By::Sum,
+                vec![
+                    self.value(field(node, "left")?, types)?,
+                    self.value(field(node, "right")?, types)?,
+                ],
             ),
             "identifier" => self.value_of_name(node, types),
             "member_expression" => {
@@ -595,16 +468,22 @@ impl<'t, 's> Loads<'t, 's> {
                 let property = text(src, field(node, "property")?);
                 if object.kind() == "meta_property" {
                     return match property.as_str() {
-                        "url" => Some(Value::Url(OWN_FILE.to_string())),
-                        "dir" | "dirname" => Some(Value::Path(".".to_string())),
-                        "filename" => Some(Value::Path(OWN_FILE.to_string())),
+                        "url" => Some(Value::own_url()),
+                        "dir" | "dirname" => Some(Value::own_folder()),
+                        "filename" => Some(Value::own_file()),
                         _ => None,
                     };
                 }
-                match (property.as_str(), self.value(object, types)?) {
-                    ("href", Value::Url(url)) => Some(Value::Url(url)),
-                    ("pathname", Value::Url(url)) => Some(Value::Path(url)),
-                    _ => None,
+                if let Some(module) = self.other_module(object, types) {
+                    let names = vec![property];
+                    return Some(Value::Named { module, names });
+                }
+                match self.value(object, types)? {
+                    Value::Named { module, mut names } => {
+                        names.push(property);
+                        Some(Value::Named { module, names })
+                    }
+                    url => make(By::member(&property)?, vec![url]),
                 }
             }
             "new_expression" => {
@@ -614,23 +493,52 @@ impl<'t, 's> Loads<'t, 's> {
                     && self.is_free(constructor, "URL", types)
                     || self.library_name(constructor, "url", types).as_deref() == Some("URL");
                 let [written, base] = arguments_of(node).try_into().ok().filter(|_| url)?;
-                match (self.value(written, types)?, self.value(base, types)?) {
-                    (Value::Text(written), Value::Url(base)) => url_from(&base, &written),
-                    _ => None,
-                }
+                make(
+                    By::Url,
+                    vec![self.value(written, types)?, self.value(base, types)?],
+                )
             }
             "call_expression" => self.value_of_call(node, types),
             _ => None,
         }
     }
 
+    /// The module of another file an expression is as a whole: a namespace import, or what a load of
+    /// a path the file itself gives makes.
+    fn other_module(&self, node: Node<'t>, types: &ReceiverTypes<'t, 's>) -> Option<String> {
+        if node.kind() == "identifier" {
+            let name = text(self.src, node);
+            if let Some(module) = self.modules.get(&name) {
+                let whole =
+                    self.namespaces.contains(&name) && types.binder(node, &name) == Binder::Free;
+                return whole.then(|| module.clone());
+            }
+        }
+        self.module_of(node, types)
+            .filter(|module| !is_made(module))
+            .map(str::to_string)
+    }
+
     fn value_of_name(&self, node: Node<'t>, types: &ReceiverTypes<'t, 's>) -> Option<Value> {
         let name = text(self.src, node);
-        match types.binder(node, &name) {
-            _ if self.modules.contains_key(&name) => None,
+        let binder = types.binder(node, &name);
+        if self.modules.contains_key(&name) {
+            let (export, module) = self.imported.get(&name)?;
+            return (binder == Binder::Free).then(|| Value::Named {
+                module: module.clone(),
+                names: vec![export.clone()],
+            });
+        }
+        if let Some(Taken::Name { module, name, .. }) = self.held_by(node, types) {
+            return (!is_made(module)).then(|| Value::Named {
+                module: module.clone(),
+                names: vec![name.clone()],
+            });
+        }
+        match binder {
             Binder::Free => match name.as_str() {
-                "__dirname" => Some(Value::Path(".".to_string())),
-                "__filename" => Some(Value::Path(OWN_FILE.to_string())),
+                "__dirname" => Some(Value::own_folder()),
+                "__filename" => Some(Value::own_file()),
                 _ => None,
             },
             Binder::Node(declarator) if is_const(self.src, declarator) => {
@@ -658,24 +566,39 @@ impl<'t, 's> Loads<'t, 's> {
                 .collect()
         };
         if let Some(name) = self.library_name(callee, "path", types) {
-            return match name.as_str() {
-                "join" => path_join(arguments()?),
-                "resolve" => path_resolve(arguments()?),
-                "dirname" => match arguments()?.into_iter().next()? {
-                    Value::Text(t) => Some(Value::Text(folder_of(&t))),
-                    Value::Path(p) => Some(Value::Path(format!("{p}/.."))),
-                    Value::Url(_) => None,
-                },
-                _ => None,
+            let by = match name.as_str() {
+                "join" => By::Join,
+                "resolve" => By::Resolve,
+                "dirname" => By::Dirname,
+                _ => return None,
             };
+            return make(by, arguments()?);
         }
         if self.library_name(callee, "url", types)? != "fileURLToPath" {
             return None;
         }
-        match arguments()?.into_iter().next()? {
-            Value::Url(url) => Some(Value::Path(url)),
-            _ => None,
-        }
+        make(By::ToPath, arguments()?)
+    }
+
+    /// The value of each `const` at the file's top level that may be, or be a part of, a path.
+    pub fn constants(&self, root: Node<'t>, types: &ReceiverTypes<'t, 's>) -> Vec<(String, Value)> {
+        let statements = named(root).into_iter().filter_map(|statement| {
+            if statement.kind() == "export_statement" {
+                field(statement, "declaration")
+            } else {
+                Some(statement)
+            }
+        });
+        statements
+            .filter(|s| s.kind() == "lexical_declaration")
+            .flat_map(named)
+            .filter(|d| is_const(self.src, *d))
+            .filter_map(|d| {
+                let name = field(d, "name").filter(|n| n.kind() == "identifier")?;
+                let value = self.value_of_name(name, types)?;
+                value.may_be_a_path().then(|| (text(self.src, name), value))
+            })
+            .collect()
     }
 
     /// The export of Node's `library` a callee names: a name imported or required from it, or a

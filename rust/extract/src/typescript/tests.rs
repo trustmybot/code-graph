@@ -336,6 +336,113 @@ fn a_path_the_file_does_not_give_is_said() {
 }
 
 #[test]
+fn a_path_from_another_file_s_constant_keeps_what_it_is_made_of() {
+    use super::paths::{By, Value};
+    let named = |names: &[&str]| Value::Named {
+        module: "./p".to_string(),
+        names: names.iter().map(|n| n.to_string()).collect(),
+    };
+    let text = |t: &str| Value::Text(t.to_string());
+    let made = |by, of: &[Value]| Value::Made {
+        by,
+        of: of.to_vec(),
+    };
+    let join = "import { join } from 'path';\n";
+    for (head, written, wanted) in [
+        ("import { ROOT } from './p';\n", "ROOT", named(&["ROOT"])),
+        ("import { ROOT as R } from './p';\n", "R", named(&["ROOT"])),
+        ("import P from './p';\n", "P", named(&["default"])),
+        (
+            "import * as p from './p';\n",
+            "p.at.ROOT",
+            named(&["at", "ROOT"]),
+        ),
+        (
+            "const { ROOT: R } = require('./p');\n",
+            "R",
+            named(&["ROOT"]),
+        ),
+        ("const p = require('./p');\n", "p.ROOT", named(&["ROOT"])),
+        (
+            "import { ROOT } from './p';\nconst A = ROOT;\n",
+            "`${A}/b.ts`",
+            made(By::Sum, &[named(&["ROOT"]), text("/b.ts")]),
+        ),
+        (
+            "import { ROOT } from './p';\n",
+            "join(ROOT, 'b.ts')",
+            made(By::Join, &[named(&["ROOT"]), text("b.ts")]),
+        ),
+        (
+            "import { HERE } from './p';\n",
+            "new URL('b.ts', HERE).href",
+            made(
+                By::Href,
+                &[made(By::Url, &[text("b.ts"), named(&["HERE"])])],
+            ),
+        ),
+    ] {
+        let src = format!("{join}{head}const m = await import({written});\n");
+        let out = extract_typescript("typescript", "src/a.ts", &src).expect("an extraction");
+        let with = |start: &str| {
+            let starts =
+                |e: &&crate::ExtractedEdge| e.hint.as_deref().is_some_and(|h| h.starts_with(start));
+            out.edges.iter().find(starts).expect("an edge of the load")
+        };
+        let (load, unknown) = (with("<path of>"), with("<unknown path>"));
+        let hint = load.hint.as_deref().expect("a hint");
+        assert_eq!(Value::of_hint(hint), Some(wanted), "{src}");
+        // What stands when no file gives the path.
+        assert_eq!(unknown.dst_name, written);
+        assert_eq!(unknown.key, Some(vec![hint.to_string()]));
+    }
+    for (head, written) in [
+        ("import { ROOT } from './p';\n", "f(ROOT)"),
+        ("import { ROOT } from './p';\n", "join(ROOT, name)"),
+        ("import * as p from './p';\n", "p"),
+        ("import * as p from './p';\n", "p[ROOT]"),
+        ("import { ROOT } from './p';\nlet A = ROOT;\n", "A"),
+        ("import { ROOT } from './p';\n", "process.env.ROOT ?? ROOT"),
+    ] {
+        let found = imports(&format!("{join}{head}const m = await import({written});\n"));
+        let wanted = format!("{written} from <unknown path> as -");
+        assert_eq!(found.last(), Some(&wanted), "{head}{written}");
+        assert!(!found.iter().any(|f| f.contains("<path of>")), "{found:?}");
+    }
+    let hidden = "import { ROOT } from './p';\nfunction f(ROOT) { return import(ROOT); }\n";
+    assert_eq!(
+        imports(hidden).last().map(String::as_str),
+        Some("ROOT from <unknown path> as -")
+    );
+}
+
+#[test]
+fn a_file_keeps_the_constants_it_exports_that_may_be_a_path() {
+    let src = "import { join } from 'path';
+import { BASE } from './base';
+export const ROOT = join(import.meta.dir, '..');
+const CLI = 'src/cli.ts';
+export { CLI as MAIN };
+export const UP = BASE + '/x';
+const inner = 'not exported';
+export let written = 'a let';
+export var older = 'a var';
+export const given = process.env.ROOT;
+export const either = process.env.ROOT ?? 'a';
+export const called = make('a');
+export const lines = `a
+b`;
+export const { taken } = { taken: 'a' };
+export function f() { const local = 'a'; return local; }
+";
+    let out = extract_typescript("typescript", "src/a.ts", src).expect("an extraction");
+    let kept: Vec<&str> = out.constants.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(kept, ["ROOT", "CLI", "UP"]);
+    let json = serde_json::to_string(&out.constants[0]).expect("json");
+    assert_eq!(json, r#"{"name":"ROOT","value":{"path":"./.."}}"#);
+}
+
+#[test]
 fn a_load_awaited_among_others_gives_its_names() {
     let load = |pattern: &str, list: &str| {
         imports(&format!("const {pattern} = await Promise.all({list});\n"))

@@ -3,6 +3,8 @@
 //! and an optional field is left out when absent, so the JSON text is the TypeScript side's.
 use serde::{Deserialize, Serialize};
 
+use crate::typescript::paths::Value;
+
 /// The node labels a language module writes (`NODE_LABELS`).
 pub mod labels {
     pub const FILE: &str = "file";
@@ -21,7 +23,9 @@ pub const LOADED: &str = "loaded";
 /// definition of the repo, the name is that variable.
 pub const LOADED_VARIABLE: &str = "loaded-variable";
 /// The hint of an `imports` edge whose module's path cannot be known from the file; its `dst_name`
-/// is the path's text. No package name or relative path is spelled so.
+/// is the path's text. No package name or relative path is spelled so. In an extraction, its `key`
+/// holds what the path is made of when another file may give the rest: the edge stands only when none
+/// does. The hint of each edge that needs that path is then the same text (`Value::as_hint`).
 pub const UNKNOWN_PATH: &str = "<unknown path>";
 /// The kind of an edge to a script something runs in a process of its own. With a `hint`, the path
 /// of the script from the file's folder, it is made only when that file is a program of the repo;
@@ -228,9 +232,17 @@ pub struct ExtractedShape {
     pub reshapes: Option<bool>,
 }
 
+/// A `const` a TypeScript or JavaScript file exports whose value may be a path or a part of one
+/// (`PathConstant`), by the name the file declares it under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathConstant {
+    pub name: String,
+    pub value: Value,
+}
+
 /// A file's symbols, the file's own row first, and its references (`Extraction`), with the names
-/// it gives other files, the statements its parser could not read and the table shapes it states,
-/// each absent when there are none.
+/// it gives other files, the statements its parser could not read, the table shapes it states and
+/// the constants other files may make a path of, each absent when there are none.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Extraction {
     pub symbols: Vec<ExtractedSymbol>,
@@ -241,6 +253,8 @@ pub struct Extraction {
     pub statements_not_read: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shapes: Vec<ExtractedShape>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub constants: Vec<PathConstant>,
 }
 
 fn is_zero(n: &u32) -> bool {

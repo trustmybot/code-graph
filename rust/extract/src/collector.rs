@@ -149,6 +149,7 @@ impl Collector {
             exports: self.exports,
             statements_not_read: self.statements_not_read,
             shapes: self.shapes,
+            constants: Vec::new(),
         }
     }
 }

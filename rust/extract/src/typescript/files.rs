@@ -1,8 +1,10 @@
 //! The files a TypeScript or JavaScript file runs in a process or a worker of their own, and those it
-//! reads as text, by a call of the runtime's own functions with a path the file itself gives.
+//! reads as text, by a call of the runtime's own functions with a path the file itself gives, or makes of the
+//! constants of other files.
 use tree_sitter::Node;
 
-use super::load::{Loads, Value, arguments_of, bare, member_name, relative};
+use super::load::{Loads, arguments_of, bare, member_name};
+use super::paths::{By, Value, make, relative};
 use super::scope::ReceiverTypes;
 use super::{field, key_text, named, text};
 use crate::contract::{READS_FILE, RUNS};
@@ -27,8 +29,8 @@ enum Uses {
     Read,
 }
 
-/// A file a call runs or reads: the kind of its edge, its path from the file's folder, and where the
-/// call names it.
+/// A file a call runs or reads: the kind of its edge, its path from the file's folder, or the text of
+/// what it is made of when another file gives a part (`Value::as_hint`), and where the call names it.
 #[derive(Debug)]
 pub struct FileUse<'t> {
     pub kind: &'static str,
@@ -37,7 +39,8 @@ pub struct FileUse<'t> {
 }
 
 impl<'t, 's> Loads<'t, 's> {
-    /// The files a call or a `new` runs or reads whose paths the file itself gives. A relative path
+    /// The files a call or a `new` runs or reads whose paths the file itself gives, or makes
+    /// of other files' constants. A relative path
     /// starts at the process's working folder, which the file does not give.
     pub fn files_used(&self, call: Node<'t>, types: &ReceiverTypes<'t, 's>) -> Vec<FileUse<'t>> {
         let Some(uses) = self.function_used(call, types) else {
@@ -70,12 +73,13 @@ impl<'t, 's> Loads<'t, 's> {
         written
             .into_iter()
             .filter_map(|(at, url)| {
-                let path = match self.value(at, types)? {
-                    Value::Path(path) => path,
-                    Value::Url(path) if url => path,
-                    _ => return None,
+                let by = if url { By::File } else { By::Argument };
+                let path = match make(by, vec![self.value(at, types)?])? {
+                    Value::Path(path) | Value::Url(path) => {
+                        relative(&path).filter(|p| !p.ends_with('/'))?
+                    }
+                    made => made.as_hint(),
                 };
-                let path = relative(&path).filter(|p| !p.ends_with('/'))?;
                 Some(FileUse { kind, path, at })
             })
             .collect()

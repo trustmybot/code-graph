@@ -4,6 +4,7 @@
 pub mod builtins;
 pub mod import_config;
 pub mod json;
+pub mod paths;
 pub mod posix;
 pub mod resolver;
 
@@ -11,6 +12,7 @@ pub use code_graph_extract::settings::keys::setting_name;
 pub use import_config::{
     ImportConfig, ImportTarget, file_candidates, is_import_config_path, parse_jsonc,
 };
+pub use paths::{Paths, has_paths_to_settle};
 pub use resolver::{
     CallState, Candidate, FIELD_EDGES, How, NAME_ONLY_EDGES, PROOF_ONLY_EDGES, Pending,
     RE_EXPORTED_IMPORT, ResolvedTarget, Resolver, VALUE_REFERENCE, call_state, proof_only,

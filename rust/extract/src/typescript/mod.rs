@@ -8,6 +8,7 @@ mod exports;
 mod files;
 pub mod globals;
 mod load;
+pub mod paths;
 mod repair;
 mod scope;
 mod strings;
@@ -20,7 +21,7 @@ use tree_sitter::{Language, Node};
 use crate::collector::Collector;
 use crate::contract::{
     ExternalLookup, ExtractedEdge, ExtractedExport, ExtractedSymbol, Extraction, LOADED,
-    LOADED_VARIABLE, labels,
+    LOADED_VARIABLE, PathConstant, UNKNOWN_PATH, labels,
 };
 use crate::js::{DOC_MAX, clip, is_space, one_line};
 use crate::kit::{member_hint, slash_file_row};
@@ -1285,8 +1286,8 @@ fn import_source(src: &Source16, specifier: Node<'_>) -> Option<String> {
 }
 
 /// Where the lookup of a loaded module's member ends when the module is no file named by its path.
-fn outside_module(module: &str) -> Option<ExternalLookup> {
-    (!module.starts_with('.')).then(|| ExternalLookup::Import {
+pub fn outside_module(module: &str) -> Option<ExternalLookup> {
+    (!module.starts_with('.') && !paths::is_made(module)).then(|| ExternalLookup::Import {
         module: module.to_string(),
         searched: None,
     })
@@ -1472,34 +1473,40 @@ impl<'t> Walk<'t, '_> {
     }
 
     /// The imports of a call that loads a module: each name it takes, or the module as a whole; and
-    /// for a path that cannot be known, one import that names none.
+    /// for a path that cannot be known, one import that names none. A path another file gives a part
+    /// of has both, and the resolver keeps the one that holds.
     fn load(&mut self, call: Node<'t>) {
         let Some(load) = self.loads.of_call(call).cloned() else {
             return;
         };
-        match &load.module {
-            Ok(module) => {
-                for taken in load.names {
-                    self.loaded_import(module, &taken.name, taken.local, call);
-                }
+        if let Ok(module) = &load.module {
+            for taken in load.names {
+                self.loaded_import(module, &taken.name, taken.local, call);
             }
-            Err(written) => self.out.push_edge(ExtractedEdge {
+        }
+        if let Some(written) = load.written.as_ref().or(load.module.as_ref().err()) {
+            self.out.push_edge(ExtractedEdge {
                 src: self.module,
                 kind: "imports".to_string(),
                 dst_name: written.clone(),
                 line: line(call),
-                hint: Some(load.hint().to_string()),
+                hint: Some(UNKNOWN_PATH.to_string()),
                 bound: Some("import".to_string()),
                 pos: Some(start(call)),
+                key: load.module.clone().ok().map(|made| vec![made]),
                 ..Default::default()
-            }),
+            });
         }
     }
 
     /// The files a call runs in a process of their own, or reads as text.
     fn files_used(&mut self, call: Node<'t>, scope: usize) {
         for used in self.loads.files_used(call, &self.types) {
-            let name = used.path.rsplit('/').next().unwrap_or(&used.path);
+            let name = if paths::is_made(&used.path) {
+                ""
+            } else {
+                used.path.rsplit('/').next().unwrap_or(&used.path)
+            };
             self.out.push_edge(ExtractedEdge {
                 src: scope,
                 kind: used.kind.to_string(),
@@ -2530,7 +2537,27 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
             }),
         }
     }
-    Ok(walk.out.finish())
+    let constants = walk.loads.constants(root, &walk.types);
+    let mut extraction = walk.out.finish();
+    // Kept only under a name another file can import.
+    let exported: HashSet<&String> = extraction
+        .exports
+        .iter()
+        .filter_map(|e| match e {
+            ExtractedExport::Name {
+                original,
+                source: None,
+                ..
+            } => Some(original),
+            _ => None,
+        })
+        .collect();
+    extraction.constants = constants
+        .into_iter()
+        .filter(|(name, _)| exported.contains(name))
+        .map(|(name, value)| PathConstant { name, value })
+        .collect();
+    Ok(extraction)
 }
 
 /// Whether `node` declares a type that hides a class of its name, or a class (`classNamed`'s test).

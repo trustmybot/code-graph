@@ -281,6 +281,11 @@ export interface Extraction {
   statementsNotRead?: number;
   // The table shapes the file's statements state, in the order they are written; absent when there are none.
   shapes?: ExtractedShape[];
+  // The `const`s a TypeScript or JavaScript file exports whose value may be a path or a part of one, by
+  // the name the file declares each under; absent when there are none. The value is what the path is
+  // made of, as rust/extract/src/typescript/paths.rs writes it: a parse is kept by the file's own text,
+  // so a part another file gives stays the name of an import until every file of the commit is read.
+  constants?: { name: string; value: unknown }[];
 }
 
 // Gathers one file's symbols and references as a language's rules find them.
