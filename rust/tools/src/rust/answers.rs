@@ -15,7 +15,6 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use code_graph_extract::rust::keywords::RUST_KEYWORDS;
-use code_graph_extract::within_max_depth;
 use tree_sitter::{Node, Parser, Tree};
 
 use super::RustAnalyzerOutput;
@@ -425,7 +424,6 @@ impl<'a> Answers<'a> {
             self.parser
                 .borrow_mut()
                 .parse_utf16_le(&text.units, None)
-                .filter(within_max_depth)
                 .map(Rc::new)
         });
         self.trees
