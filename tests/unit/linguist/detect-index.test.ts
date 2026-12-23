@@ -54,16 +54,42 @@ describe("indexing a project", () => {
     }
   }
 
-  test("a `.ts` file that holds a Qt `TS` tag is XML, as on GitHub, and a linguist-language line makes it TypeScript", async () => {
-    // Written in two parts, so this file does not hold the tag itself and stays TypeScript.
-    const qt = `const nodes: Array${"<"}TS.Node> = [];\nexport function walk() { return nodes; }\n`;
-    const { langs } = await indexed({
-      ".gitattributes": "src/typed.ts linguist-language=TypeScript\n",
-      "src/strings.ts": qt,
-      "src/typed.ts": qt,
+  // Written in two parts, so GitHub does not take this file for a Qt translation file.
+  const TS_TAG = `${"<"}TS`;
+
+  // Each text matches the rule by which Linguist takes a file with its ending for XML.
+  const TAG_INSIDE_CODE = {
+    "src/visit.ts": `const seen = new Map${TS_TAG}.Node, string>();\nexport function visit() { return seen; }\n`,
+    "web/feed.tsx": "export const head = `\n<?xml version=\"1.0\"?>\n`;\nexport function Feed() { return <p>{head}</p>; }\n",
+    "src/feed.rs": "const HEAD: &str = \"\n<?xml version='1.0'?>\n\";\n\nasync fn feed() -> &'static str {\n    HEAD\n}\n",
+  };
+
+  test("code that holds a tag inside is parsed in its ending's language, unless a linguist-language line names another", async () => {
+    const { langs, symbols } = await indexed({
+      ...TAG_INSIDE_CODE,
+      ".gitattributes": "src/named.ts linguist-language=XML\n",
+      "src/named.ts": TAG_INSIDE_CODE["src/visit.ts"],
     });
-    expect(langs["src/strings.ts"]).toBeNull();
-    expect(langs["src/typed.ts"]).toBe("typescript");
+    expect(langs).toMatchObject({ "src/visit.ts": "typescript", "web/feed.tsx": "tsx", "src/feed.rs": "rust", "src/named.ts": null });
+    for (const file of Object.keys(TAG_INSIDE_CODE)) expect(symbols[file], file).toBeGreaterThan(0);
+    expect(symbols["src/named.ts"]).toBeUndefined();
+  });
+
+  test("an XML file with a code ending is kept with no symbols, whatever stands before its first tag", async () => {
+    const xml = `<?xml version="1.0" encoding="utf-8"?>\n<!DOCTYPE TS>\n${TS_TAG} version="2.1" language="de"></TS>\n`;
+    const files: Record<string, string> = { "i18n/bare.ts": `${TS_TAG} version="2.1"></TS>\n` };
+    for (const ending of ["ts", "tsx", "rs"]) {
+      files[`i18n/plain.${ending}`] = xml;
+      files[`i18n/mark.${ending}`] = `\ufeff${xml}`;
+      files[`i18n/blank.${ending}`] = `\n\n${xml}`;
+      files[`i18n/both.${ending}`] = `\ufeff\r\n  ${xml}`;
+    }
+    const { langs, symbols, notRead } = await indexed(files);
+    for (const file of Object.keys(files)) {
+      expect(langs[file], file).toBeNull();
+      expect(symbols[file], file).toBeUndefined();
+    }
+    expect(notRead).toEqual([]);
   });
 
   test("a `.pyi` stub is Python, kept as a file with no symbols (trustmybot/tmb#390)", async () => {

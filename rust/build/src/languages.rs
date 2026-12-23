@@ -126,6 +126,8 @@ pub fn module_of_languages(rel_path: &str, languages: &[String]) -> Option<&'sta
 
 /// `fileLanguages`: a file's languages by Linguist's list and rules: the language a `.gitattributes`
 /// file names for it, else what its name, its first line and the heuristics for its extension leave.
+/// One answer differs from Linguist's: a file whose ending is a module's own is XML only when it
+/// starts with `<`, since Linguist's rules for `.ts`, `.tsx` and `.rs` match a tag anywhere in code.
 /// `text` is asked for only when the name does not decide; `None` answers by the name alone.
 pub fn file_languages(
     linguist: &Linguist,
@@ -138,7 +140,33 @@ pub fn file_languages(
     {
         return vec![name.to_string()];
     }
-    linguist.detect(rel_path, text)
+    let Some(ask) = text else {
+        return linguist.detect(rel_path, None);
+    };
+    let mut tag_first = None;
+    let mut ask_and_look = || {
+        let text = ask();
+        tag_first = Some(starts_with_tag(&text));
+        text
+    };
+    let languages = linguist.detect(rel_path, Some(&mut ask_and_look));
+    if tag_first == Some(false)
+        && languages == [XML]
+        && let Some(owner) = ending_owner(rel_path)
+    {
+        return vec![owner.linguist[0].to_string()];
+    }
+    languages
+}
+
+/// Linguist's name for XML.
+const XML: &str = "XML";
+
+/// Whether a text's first character after a byte order mark and white space is `<`, as an XML
+/// file's always is.
+fn starts_with_tag(text: &str) -> bool {
+    text.trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace())
+        .starts_with('<')
 }
 
 /// Languages Linguist types as markup that hold script, so their files count as code.
@@ -177,11 +205,84 @@ pub fn unread_language(
 
 #[cfg(test)]
 mod tests {
-    use super::{LANGUAGES, module_of_languages, unread_language};
-    use code_graph_linguist::linguist;
+    use super::{LANGUAGES, file_languages, module_of_languages, unread_language};
+    use code_graph_linguist::{AttributeValue, Attributes, linguist};
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The languages of a file at `path` that holds `text`, with no `.gitattributes`.
+    fn languages_of(path: &str, text: &str) -> Vec<String> {
+        let mut ask = || text.to_string();
+        file_languages(
+            linguist().unwrap(),
+            path,
+            Some(&mut ask),
+            &Attributes::new(),
+        )
+    }
+
+    /// For each ending with an XML rule: a path, its module's language, and code that rule matches.
+    const TAG_INSIDE_CODE: [(&str, &str, &str); 3] = [
+        (
+            "src/visit.ts",
+            "TypeScript",
+            "const seen = new Map<TS.Node, string>();\n",
+        ),
+        (
+            "web/feed.tsx",
+            "TSX",
+            "export const head = `\n<?xml version=\"1.0\"?>\n`;\n",
+        ),
+        (
+            "src/feed.rs",
+            "Rust",
+            "const HEAD: &str = \"\n<?xml version='1.0'?>\n\";\n",
+        ),
+    ];
+
+    #[test]
+    fn code_that_holds_a_tag_is_its_modules_language() {
+        for (path, language, text) in TAG_INSIDE_CODE {
+            let mut ask = || text.to_string();
+            assert_eq!(
+                linguist().unwrap().detect(path, Some(&mut ask)),
+                ["XML"],
+                "Linguist's own rule matches {path}"
+            );
+            assert_eq!(languages_of(path, text), [language]);
+            assert_eq!(languages_of(path, &format!("\u{feff}\n{text}")), [language]);
+        }
+    }
+
+    #[test]
+    fn a_file_that_starts_with_a_tag_keeps_linguists_answer() {
+        let declared = "<?xml version=\"1.0\"?>\n<!DOCTYPE TS>\n<TS version=\"2.1\"></TS>\n";
+        for path in ["i18n/app_de.ts", "i18n/app_de.tsx", "i18n/app_de.rs"] {
+            for lead in ["", "\u{feff}", "\n\n  ", "\u{feff}\r\n\t"] {
+                assert_eq!(languages_of(path, &format!("{lead}{declared}")), ["XML"]);
+            }
+        }
+        assert_eq!(languages_of("i18n/app_fr.ts", "<TS></TS>\n"), ["XML"]);
+        // No module owns this ending, so Linguist's answer stands whatever the file starts with.
+        assert_eq!(
+            languages_of("lib/part.mod", "note\n<!ENTITY % part \"\">\n"),
+            ["XML"]
+        );
+    }
+
+    #[test]
+    fn a_named_language_wins_over_the_text() {
+        let mut attributes = Attributes::new();
+        attributes.insert("linguist-language", AttributeValue::Value("XML".into()));
+        for (path, _, text) in TAG_INSIDE_CODE {
+            let mut ask = || text.to_string();
+            assert_eq!(
+                file_languages(linguist().unwrap(), path, Some(&mut ask), &attributes),
+                ["XML"]
+            );
+        }
     }
 
     #[test]

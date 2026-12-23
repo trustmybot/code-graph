@@ -122,7 +122,7 @@ describe("a commit's files are chosen as the TypeScript chooses them", () => {
     expect(files.get("web/app.js")).toMatchObject({ languages: ["TypeScript"], module: "typescript" });
     expect(files.get("web/app.min.js")).toMatchObject({ leftOut: null, vendored: false });
     expect(files.get("src/typed.ts")?.module).toBe("typescript");
-    expect(files.get("src/strings.ts")).toMatchObject({ module: null, reason: "not code" });
+    expect(files.get("src/strings.ts")).toMatchObject({ languages: ["TypeScript"], module: "typescript", reason: null });
   });
 
   test("names with no extension, shebangs, links and submodules", () => {
