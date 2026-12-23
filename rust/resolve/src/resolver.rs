@@ -605,7 +605,7 @@ impl Resolver {
     }
 
     /// Where `name`, as `path` exports it, is declared: the file itself, or the end of its
-    /// re-exports, followed step by step. None when a step cannot be proven, when a file's name comes
+    /// re-exports, followed step by step. None when a script does not export the name, when a step cannot be proven, when a file's name comes
     /// twice in one chain, or when two stars give the name from two declarations.
     fn origin_of(&self, path: &str, name: &str) -> Option<Origin> {
         self.follow(path, name, &HashSet::new()).origin
@@ -613,7 +613,9 @@ impl Resolver {
 
     /// `seen` holds each file and name the chain has passed: a file may come twice under two names.
     fn follow(&self, path: &str, name: &str, seen: &HashSet<(String, String)>) -> Followed {
-        if self.declares(path, name) {
+        // A script gives only what it exports: a name it declares may be private, or exported as
+        // another while that name is given to something else.
+        if !builtins::is_script(path) && self.declares(path, name) {
             return Followed {
                 origin: Some(Origin::Declared {
                     path: path.to_string(),
@@ -769,9 +771,13 @@ impl Resolver {
         if path == file && name == edge.dst_name {
             return None;
         }
-        // Declarations of one name in one file are one name to an import: its first stands for them,
-        // as for an import that names the file.
-        self.named(&name)
+        self.first_declared(&path, &name)
+    }
+
+    /// The symbol `path` declares as `name` at its top level, of any kind. Declarations of one name
+    /// in one file are one name to an import: the first stands for them.
+    fn first_declared(&self, path: &str, name: &str) -> Option<u64> {
+        self.named(name)
             .find(|c| {
                 c.path == path
                     && c.reach.is_none()
@@ -779,6 +785,17 @@ impl Resolver {
                     && c.kind != labels::FIELD
             })
             .map(|c| c.id)
+    }
+
+    /// The symbol an import of `name` from `file` links to in that file itself, when it is the one
+    /// the file declares and exports under that name.
+    fn exported_there(&self, file: &str, name: &str) -> Option<u64> {
+        match self.origin_of(file, name)? {
+            Origin::Declared { path, name: own } if path == file && own == name => {
+                self.first_declared(file, name)
+            }
+            _ => None,
+        }
     }
 
     /// The classes named `name` that `path` declares and a lookup written on `line` of it sees.
@@ -822,7 +839,7 @@ impl Resolver {
         }
         let file = bound.file.as_deref()?;
         let there = self.classes_at(file, &bound.name, None);
-        if !there.is_empty() {
+        if !there.is_empty() && !builtins::is_script(file) {
             // `from pkg import conf` may bind the module pkg/conf.py, never a class `conf` in it.
             let source = self.import_sources.get(from).and_then(|s| s.get(name));
             if source.is_some_and(|spec| {
@@ -1309,12 +1326,13 @@ impl Resolver {
                 .import_target(from, edge, None)
                 .file
                 .filter(|t| !t.is_empty())?;
-            // No declaration is named `default`: only an object's key or a class's member can be.
-            let hit = self
-                .named(&edge.dst_name)
-                .filter(|_| edge.dst_name != "default" || !builtins::is_script(from))
-                .find(|c| c.path == target)
-                .map(|c| c.id);
+            let hit = if builtins::is_script(&target) {
+                self.exported_there(&target, &edge.dst_name)
+            } else {
+                self.named(&edge.dst_name)
+                    .find(|c| c.path == target)
+                    .map(|c| c.id)
+            };
             return exact(hit.or_else(|| self.modules.get(&target).copied()));
         }
         if kind == "bundles" {
@@ -1375,7 +1393,7 @@ impl Resolver {
                     .copied()
                     .filter(|c| c.path == file)
                     .collect();
-                return exact(if there.is_empty() {
+                return exact(if there.is_empty() || builtins::is_script(&file) {
                     self.declaration_at(self.origin_of(&file, name), call)
                 } else {
                     sole(&ids(&there))
@@ -1603,6 +1621,7 @@ mod tests {
         }
     }
 
+    /// A resolver over files that export each name they declare.
     fn resolver(candidates: Vec<Candidate>, pending: &[(&str, ExtractedEdge)]) -> Resolver {
         let pending: Vec<Pending> = pending
             .iter()
@@ -1611,11 +1630,16 @@ mod tests {
                 edge: edge.clone(),
             })
             .collect();
+        let mut exports: HashMap<String, Vec<ExtractedExport>> = HashMap::new();
+        for c in candidates.iter().filter(|c| c.path.ends_with(".ts")) {
+            let own = exported(&c.qualified_name, &c.qualified_name, None);
+            exports.entry(c.path.clone()).or_default().push(own);
+        }
         Resolver::new(
             candidates,
             &pending,
             ImportConfig::default(),
-            HashMap::new(),
+            exports,
             &HashSet::new(),
         )
     }
@@ -1795,6 +1819,7 @@ mod tests {
                 ],
             ),
             ("e.ts", vec![exported("default", "inner", Some("./d"))]),
+            ("b.ts", vec![exported("helper", "helper", None)]),
         ];
         let more = vec![file(5, "c.ts"), file(6, "d.ts"), file(7, "e.ts")];
         assert_eq!(
@@ -2002,6 +2027,14 @@ mod tests {
                 ],
             ),
             ("stars.ts".to_string(), vec![star("./b"), star("./c")]),
+            (
+                "b.ts".to_string(),
+                vec![
+                    by_name("Shape", "Shape", None),
+                    by_name("helper", "helper", None),
+                ],
+            ),
+            ("c.ts".to_string(), vec![by_name("helper", "helper", None)]),
         ]);
         let r = Resolver::new(all, &[], ImportConfig::default(), exports, &HashSet::new());
         let through = |name, file| r.re_exported_definition("a.ts", &import(name, file));
@@ -2135,5 +2168,45 @@ mod tests {
             ..import("name", UNKNOWN_PATH)
         };
         assert_eq!(resolver(files(), &[("a.ts", load)]).unresolved_imports, 1);
+    }
+
+    #[test]
+    fn a_name_reaches_what_the_module_exports_under_it() {
+        // b.ts declares `helper` and `safe`, and c.ts gives every name of b.ts.
+        let reached = |from_b: Vec<ExtractedExport>, spec: &str| {
+            let mut candidates = files();
+            candidates.push(candidate(5, "b.ts", labels::FUNCTION, "safe"));
+            candidates.push(file(6, "c.ts"));
+            let load = loaded("helper", spec, Some("helper"), LOADED);
+            let named = import("helper", spec);
+            let star = ExtractedExport::Star {
+                source: "./b".to_string(),
+            };
+            let r = Resolver::new(
+                candidates,
+                &[Pending {
+                    from: "a.ts".to_string(),
+                    edge: named.clone(),
+                }],
+                ImportConfig::default(),
+                HashMap::from([
+                    ("b.ts".to_string(), from_b),
+                    ("c.ts".to_string(), vec![star]),
+                ]),
+                &HashSet::new(),
+            );
+            let loaded = r.resolve("a.ts", &load).map(|t| t.dst);
+            assert_eq!(r.resolve("a.ts", &call("helper", 2)).map(|t| t.dst), loaded);
+            assert_eq!(r.re_exported_definition("a.ts", &named), loaded);
+            loaded
+        };
+        for spec in ["./b", "./c"] {
+            assert_eq!(
+                reached(vec![exported("helper", "safe", None)], spec),
+                Some(5)
+            );
+            assert_eq!(reached(vec![exported("safe", "safe", None)], spec), None);
+            assert_eq!(reached(vec![], spec), None);
+        }
     }
 }

@@ -132,6 +132,41 @@ const LIMITS: Record<string, { text: string; unknown: boolean; typed?: string[] 
   "a namespace assigned again": { text: `let m = await import(${L});\nm = {} as never;\nexport function run() { m.other(); }`, unknown: false, typed: ["other"] },
 };
 
+/**
+ * Modules that hold a private `put`: what each gives a file that takes `put` from it, as
+ * `path:name`, null for no symbol. `typed` is the compiler's own answer for a call, where it knows
+ * more; with `unfollowed`, the compiler gives none for a call of a statically imported name.
+ */
+const PRIVATE = "function put() { return 1; }\nfunction safePut() { return 2; }\n";
+const EXPORTING: Record<string, { ext?: string; text: string; want: string | null; typed?: string; unfollowed?: true }> = {
+  "a renamed export": { text: `${PRIVATE}export { safePut as put };`, want: "safePut" },
+  "an export under its own name": { text: `${PRIVATE}export { put, safePut };`, want: "put" },
+  "a name that is not exported": { text: `${PRIVATE}export { safePut };`, want: null },
+  "a name exported as another": { text: `${PRIVATE}export { put as other };`, want: null },
+  "a name exported as the default": { text: "export default function put() { return 1; }", want: null },
+  "a renamed re-export": { text: 'function put() { return 1; }\nput();\nexport { starred as put } from "../../src/shop/more";', want: "src/shop/more.ts:starred" },
+  "a star beside a private name": { text: 'function put() { return 1; }\nput();\nexport * from "./a-renamed-export";', want: "exporting/a-renamed-export.ts:safePut" },
+  "a star of a private name": { text: 'export * from "./a-name-that-is-not-exported";', want: null },
+  "a default exported under a name": { text: 'function put() { return 1; }\nput();\nexport { default as put } from "../../src/shop/cart";', want: "src/shop/cart.ts:checkout" },
+  "an object of a renamed name": { ext: "cjs", text: `${PRIVATE}module.exports = { put: safePut };`, want: "safePut", unfollowed: true },
+  "an object of the name": { ext: "cjs", text: `${PRIVATE}module.exports = { put, safePut };`, want: "put" },
+  "a property of exports": { ext: "cjs", text: `${PRIVATE}exports.put = safePut;`, want: "safePut" },
+  "a property of module.exports": { ext: "cjs", text: `${PRIVATE}module.exports.put = safePut;`, want: "safePut" },
+  "an object that lacks the name": { ext: "cjs", text: `${PRIVATE}module.exports = { safePut };`, want: null },
+  "another module as the exports": { ext: "cjs", text: 'function put() { return 1; }\nput();\nmodule.exports = require("./an-object-of-a-renamed-name.cjs");', want: null, typed: "exporting/an-object-of-a-renamed-name.cjs:safePut" },
+  "a value of no name": { ext: "cjs", text: `${PRIVATE}const wrap = (f) => f;\nmodule.exports = { put: wrap(safePut) };`, want: null },
+};
+/** Each way to take `put` from the module `M`, called in `run`. */
+const TAKING: Record<string, string> = {
+  "import(), destructured": "export async function run() { const { put } = await import(M); put(); }",
+  "import(), destructured under a new name": "export async function run() { const { put: p } = await import(M); p(); }",
+  "import(), a member": "export async function run() { (await import(M)).put(); }",
+  "import(), a namespace": "export async function run() { const m = await import(M); m.put(); }",
+  "require(), destructured": "export function run() { const { put } = require(M); put(); }",
+  "require(), a member": "export function run() { require(M).put(); }",
+  "a static import": "import { put } from M;\nexport function run() { put(); }",
+};
+
 const slug = (name: string) => name.replace(/[^a-z0-9]+/gi, "-");
 const files: Record<string, string> = { ...REPO, "tests/deep/paths.ts": "export const join = (...p: string[]) => p[0]!;\n" };
 const pathFile = (name: string) => `tests/deep/path-${slug(name)}.test.ts`;
@@ -142,6 +177,12 @@ for (const [name, { head, arg }] of Object.entries(PATHS)) {
 }
 for (const [name, { top, body }] of Object.entries(FORMS)) files[formFile(name)] = `${top ?? ""}\nexport async function run() { ${body} }\n`;
 for (const [name, { text }] of Object.entries(LIMITS)) files[limitFile(name)] = `${text}\nexport {};\n`;
+const exportingFile = (name: string) => `exporting/${slug(name)}.${EXPORTING[name]!.ext ?? "ts"}`;
+const takingFile = (name: string, way: string) => `taking/${slug(name)}/${slug(way)}.ts`;
+for (const [name, { text }] of Object.entries(EXPORTING)) {
+  files[exportingFile(name)] = `${text.replaceAll("../../src", "../src")}\n`;
+  for (const [way, body] of Object.entries(TAKING)) files[takingFile(name, way)] = `${body.replaceAll("M", JSON.stringify(`../../${exportingFile(name)}`))}\n`;
+}
 files["limits/deep/paths.ts"] = files["tests/deep/paths.ts"]!;
 
 let project: string;
@@ -212,6 +253,21 @@ for (const strategy of STRATEGIES) {
         const notKnown = rows(strategy, limitFile(name), "imports").filter((r) => r.hint === "<unknown path>");
         expect(notKnown.map((r) => r.dst)).toEqual(unknown ? [null] : []);
       });
+    }
+
+    for (const [name, { want, typed, unfollowed }] of Object.entries(EXPORTING)) {
+      for (const way of Object.keys(TAKING)) {
+        test(`what the module exports: ${name}, by ${way}`, () => {
+          const at = (target: string | null | undefined) => (target == null ? [] : [target.includes(":") ? target : `${exportingFile(name)}:${target}`]);
+          const symbols = (kind: string) => rows(strategy, takingFile(name, way), kind).flatMap((r) => (r.dst?.includes(":") ? [r.dst] : []));
+          expect(symbols("imports")).toEqual(at(want));
+          const calls = symbols("calls");
+          if (strategy === "type-based" && unfollowed && way === "a static import") expect(calls).toEqual([]);
+          // The compiler may know a call this reading of the exports leaves out.
+          else if (strategy === "type-based" && typed !== undefined && calls.length > 0) expect(calls).toEqual(at(typed));
+          else expect(calls).toEqual(at(want));
+        });
+      }
     }
 
     test("the symbol's card lists the caller and the importer", () => {

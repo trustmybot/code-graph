@@ -446,3 +446,108 @@ fn a_run_or_a_read_that_is_not_proven_names_no_file() {
         assert!(found.is_empty(), "{import}{call}: {found:?}");
     }
 }
+
+/// Each name the file at `path` exports of its own, as `name=original`, sorted.
+fn exports_at(path: &str, src: &str) -> Vec<String> {
+    let language = if path.ends_with("js") {
+        "javascript"
+    } else {
+        "typescript"
+    };
+    let out = extract_typescript(language, path, src).expect("an extraction");
+    let mut names: Vec<String> = out
+        .exports
+        .iter()
+        .filter_map(|e| match e {
+            crate::contract::ExtractedExport::Name {
+                name,
+                original,
+                source: None,
+            } => Some(format!("{name}={original}")),
+            _ => None,
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn an_es_module_names_every_declaration_it_exports() {
+    for (src, wanted) in [
+        (
+            "export function a(): void;\nexport function a() {}\nfunction b() {}",
+            vec!["a=a"],
+        ),
+        (
+            "export const a = 1, { b, c: d } = f();",
+            vec!["a=a", "b=b", "d=d"],
+        ),
+        (
+            "export abstract class A {}\nexport interface B {}\nexport type C = 1;\nexport enum D {}",
+            vec!["A=A", "B=B", "C=C", "D=D"],
+        ),
+        (
+            "export declare function a(): void;\nexport declare const b: 1;",
+            vec!["a=a", "b=b"],
+        ),
+        ("export\nfunction a() {}", vec!["a=a"]),
+        ("function a() {}\nexport { a, a as b };", vec!["a=a", "b=a"]),
+        ("export default function a() {}", vec!["default=a"]),
+        ("const a = 1;\nexport = { a, b: a };", vec!["a=a", "b=a"]),
+        (
+            "export const a = 1;\nmodule.exports = { b: a };",
+            vec!["a=a"],
+        ),
+    ] {
+        assert_eq!(exports_at("a.ts", src), wanted, "{src}");
+    }
+    let ambient = "declare function a(): void;\n";
+    assert_eq!(exports_at("a.d.ts", ambient), ["a=a"]);
+    assert!(exports_at("a.d.ts", &format!("{ambient}export {{}};")).is_empty());
+}
+
+#[test]
+fn a_commonjs_module_names_what_it_is_known_to_export() {
+    let head = "function f() {}\nfunction g() {}\n";
+    for (src, wanted) in [
+        ("exports.a = f; module.exports.b = g;", vec!["a=f", "b=g"]),
+        ("exports['a'] = f;", vec!["a=f"]),
+        ("exports.a = exports.b = f;", vec!["a=f", "b=f"]),
+        ("exports.a = void 0; exports.a = f;", vec!["a=f"]),
+        (
+            "Object.defineProperty(exports, '__esModule', { value: true }); exports.a = f;",
+            vec!["a=f"],
+        ),
+        (
+            "module.exports = { f, a: g, b() {}, c: f(), d: () => 1 };",
+            vec!["a=g", "f=f"],
+        ),
+        (
+            "exports = module.exports = { f }; exports.a = g;",
+            vec!["a=g", "f=f"],
+        ),
+        (
+            "module.exports = exports = { f }; exports.a = g;",
+            vec!["a=g", "f=f"],
+        ),
+        ("module.exports = f; module.exports.a = g;", vec!["a=g"]),
+        // A later write may replace the name, or the whole object.
+        ("module.exports = { f, ...g(), a: g };", vec!["a=g"]),
+        ("exports.a = f; exports.a = g;", vec![]),
+        ("exports.a = f; module.exports = {};", vec![]),
+        ("module.exports = {}; exports.a = f;", vec![]),
+        ("exports = { f };", vec![]),
+        ("module.exports = { f }; module.exports = { f: g };", vec![]),
+        ("exports.a = f; exports[g()] = g;", vec![]),
+        ("exports.a = f; Object.assign(exports, g());", vec![]),
+        ("const api = module.exports = { f }; api.f = g;", vec![]),
+        ("const api = exports; exports.a = f; api.a = g;", vec![]),
+        ("module.exports = require('./b');", vec![]),
+        // Not this module's exports, or not the file's own name.
+        ("function h(exports) { exports.a = f; }", vec![]),
+        ("const exports = {}; exports.a = f;", vec![]),
+        ("function h(f) { exports.a = f; }", vec![]),
+    ] {
+        assert_eq!(exports_at("a.js", &format!("{head}{src}")), wanted, "{src}");
+    }
+}

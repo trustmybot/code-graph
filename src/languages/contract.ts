@@ -227,8 +227,9 @@ export type CallAt = CallMark & { pos: number; inMacro?: 1 };
 //   module gives no definition of the repo.
 export type Bound = 'function' | 'value' | 'import' | 'self' | 'loaded' | 'loaded-variable';
 
-// A name a file gives other files without declaring it under that name (trustmybot/tmb#233),
-// which the resolver follows to the declaration. `source` is a module specifier as the file
+// A name a file gives other files (trustmybot/tmb#233), which the resolver follows to the
+// declaration: in TypeScript and JavaScript every exported name, in Python those the file does not
+// declare. `source` is a module specifier as the file
 // writes it.
 // - name: `name` is `original` from `source`, or the file's own `original` when `source` is null;
 // - star: every name of `source` that the language's star rule gives;
@@ -265,7 +266,7 @@ export type ExtractedShape = { line: number } & (
 export interface Extraction {
   symbols: ExtractedSymbol[];
   edges: ExtractedEdge[];
-  // Absent when the file re-exports nothing.
+  // Absent when there are none.
   exports?: ExtractedExport[];
   // Statements the language's parser could not read, each of which gave no edge (CODE_GRAPH.md,
   // "Data sources"); absent when there are none.

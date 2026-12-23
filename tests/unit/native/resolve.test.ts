@@ -45,11 +45,11 @@ function expectParity(name: string, input: ResolveInput): ResolveAnswer {
 }
 
 /** A resolver's input from hand-built candidates and references, every reference asked. */
-const handBuilt = (candidates: Candidate[], references: Reference[], treeFiles: string[] = []): ResolveInput => ({
+const handBuilt = (candidates: Candidate[], references: Reference[], treeFiles: string[] = [], exports: ResolveInput["exports"] = []): ResolveInput => ({
   candidates,
   pending: references,
   configs: [],
-  exports: [],
+  exports,
   treeFiles,
   references,
 });
@@ -281,8 +281,9 @@ describe("the cases of tests/unit/minified.test.ts", () => {
       { src: 1, kind: "calls", dst_name: "gone", line: 7, hint: null, call: 1, pos: 0 },
     ];
     const references = edges.map((edge) => ({ from: "app/main.ts", edge }));
-    const nodesOnly = expectParity("minified.test.ts: the nodes alone", handBuilt(candidates, references));
-    const withTree = expectParity("minified.test.ts: with the commit's file list", handBuilt(candidates, references, ["app/main.ts", "app/util.ts", "app/bundle.js", "app/report.css", "vendor/x.js"]));
+    const exports: ResolveInput["exports"] = [["app/util.ts", [{ kind: "name", name: "helper", original: "helper", source: null }]]];
+    const nodesOnly = expectParity("minified.test.ts: the nodes alone", handBuilt(candidates, references, [], exports));
+    const withTree = expectParity("minified.test.ts: with the commit's file list", handBuilt(candidates, references, ["app/main.ts", "app/util.ts", "app/bundle.js", "app/report.css", "vendor/x.js"], exports));
     expect(nodesOnly.unresolvedImports).toBe(3);
     expect(withTree.unresolvedImports).toBe(1);
     expect(withTree.answers).toEqual(nodesOnly.answers);

@@ -732,7 +732,11 @@ export type Placement = {
 
 /** The areas of each symbol, in the order given, its main area first. */
 export declare function areasOfSymbols(db: Database, layer: string, symbols: readonly Placement[]): string[][];
-/** The lane of each symbol, in the order given: by its placement by name, else its language's own mark, else its file. */
+/**
+ * The lane of each symbol, in the order given: test code when it is placed in tests or in a test
+ * file; else production code when a placement by name puts it in another area; else by its
+ * language's own mark (docs/CODE_GRAPH.md, "Test code and production code").
+ */
 export declare function lanesOfSymbols(db: Database, layer: string, symbols: readonly Placement[]): Lane[];
 /**
  * A filter over symbols for search and scope: a symbol is kept when any of its areas is `area` or

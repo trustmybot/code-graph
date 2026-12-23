@@ -3,6 +3,7 @@
 //! imports and value references each makes, in one walk of the tree; the SQL in its strings; the
 //! keys it reads of a JSON file it imports. A TypeScript or TSX file is parsed through the repair
 //! of repair.ts.
+mod exports;
 mod files;
 pub mod globals;
 mod load;
@@ -2175,8 +2176,7 @@ impl<'t> Walk<'t, '_> {
         }
     }
 
-    /// Records that the file exports `original`, a name it imports or declares, as `name`; a
-    /// declaration exported under its own name needs no record.
+    /// Records that the file exports `original`, a name it imports or declares, as `name`.
     fn export_own(&mut self, name: String, original: String) {
         if let Some((from_name, from_source)) = self.imported.get(&original) {
             self.out.export(ExtractedExport::Name {
@@ -2184,7 +2184,7 @@ impl<'t> Walk<'t, '_> {
                 original: from_name.clone(),
                 source: Some(from_source.clone()),
             });
-        } else if name != original {
+        } else {
             self.out.export(ExtractedExport::Name {
                 name,
                 original,
@@ -2298,6 +2298,9 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
         owner: 0,
     };
     walk.visit(root, &top);
+    for (name, original) in exports::own_exports(&text, root, rel_path, &walk.bindings) {
+        walk.export_own(name, original);
+    }
     Ok(walk.out.finish())
 }
 

@@ -149,11 +149,12 @@ impl ExternalLookup {
     }
 }
 
-/// A name a file gives other files without declaring it under that name (`ExtractedExport`).
+/// A name a file gives other files (`ExtractedExport`). In TypeScript and JavaScript every exported
+/// name is one; in Python, those the file does not declare.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ExtractedExport {
-    /// `name` is `original` from `source`.
+    /// `name` is `original` from `source`, or the file's own `original` with none.
     Name {
         name: String,
         original: String,
