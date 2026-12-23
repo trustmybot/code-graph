@@ -106,7 +106,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/tools/src/pytest_fixtures": ["native/python-fixtures"],
   "rust/tools/src/python": PYTHON_TOOL,
   "rust/tools/src/python_types": [...PYTHON_TOOL, "native/python-tool-choice"],
-  "rust/tools/src/rust": ["rust-tool-proofs", "native/rust-tools", "rust-tool", "rust-may-edges", "rust-unresolved-reasons"],
+  "rust/tools/src/rust": ["rust-tool-proofs", "native/rust-tools", "rust-tool", "rust-may-edges", "rust-unresolved-reasons", "rust-missing-crates"],
   "rust/tools/src/ty": ["native/ty-tool"],
   "rust/tools/src/typescript": ["native/typescript-tools"],
 

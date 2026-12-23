@@ -418,6 +418,8 @@ describe("rust-analyzer's answers", () => {
     setEnv("CARGO_HOME", emptyCargoHome);
     const lacking = await expectSameRust("a registry crate in Cargo's cache and one not in it: the crate src/languages/sql/parser, then its lock with a crate the cache lacks / 2", repo);
     expect(lacking.answers.some((a) => isState(a, "unresolved"))).toBe(true);
+    expect(lacking.notes).toHaveLength(1);
+    expect(lacking.notes[0]).toContain("dependencies Cargo.lock names, for all platforms together, are not downloaded (");
     const none = addon().rustBuiltWith(lacking.readFrom, JSON.stringify(process.env));
     same("what the answers rest on, no crate held", toolchainLess(none));
     expect(none).toContain("sqlparser-0.64.0: not held");

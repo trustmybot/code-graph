@@ -7,14 +7,15 @@
 //!
 //! It runs no code of the repo and downloads nothing. The repo's `.rs` files and Cargo's manifests
 //! are written to a scratch folder; Cargo runs offline, so a dependency that is not on disk is not
-//! loaded. No build script and no proc macro runs. The environment rust-analyzer runs in is the
+//! loaded, and the layer's note says so (missing.rs). No build script and no proc macro runs. The environment rust-analyzer runs in is the
 //! process's, given whole to the opened tool, so a caller that keeps its own (the addon's tests)
 //! gives the very one the TypeScript half spawns with.
 pub mod answers;
+mod missing;
 pub mod scip;
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
 
@@ -275,33 +276,66 @@ pub fn checkout_held(home: &str, commit: &str) -> bool {
         })
 }
 
-/// The `rustc` rust-analyzer finds to discover the sysroot: `$RUSTC`, else the first `rustc` on
-/// PATH, else `<CARGO_HOME>/bin/rustc`, else the bare name.
-fn rustc_program(env: &Env) -> String {
-    if let Some(named) = set(env, "RUSTC") {
+/// The folders Cargo unpacks crates and checks git packages out in.
+struct CrateFolders {
+    home: String,
+    sources: String,
+    /// The folder of each registry in `sources`.
+    registries: Vec<String>,
+}
+
+impl CrateFolders {
+    /// Those of Cargo's home at `home`.
+    fn of(home: &str) -> CrateFolders {
+        let sources = join(&[home, "registry", "src"]);
+        let mut registries = entries_of(&sources).unwrap_or_default();
+        registries.sort();
+        CrateFolders {
+            home: home.to_string(),
+            sources,
+            registries,
+        }
+    }
+
+    /// Whether they hold a place `registry_crates` or `git_packages` names: a crate unpacked, in any
+    /// registry's folder, or a git package's commit checked out.
+    fn hold(&self, place: &str) -> bool {
+        match place.strip_prefix(GIT_PLACE) {
+            Some(_) => checkout_held(&self.home, place.rsplit_once('#').map_or("", |(_, c)| c)),
+            None => self
+                .registries
+                .iter()
+                .any(|r| Path::new(&join(&[&self.sources, r, place])).exists()),
+        }
+    }
+}
+
+/// The program of the Rust toolchain rust-analyzer finds, `rustc` or `cargo`: the one `$RUSTC` or
+/// `$CARGO` names, else the first on PATH, else the one in `<CARGO_HOME>/bin`, else the bare name.
+fn toolchain_program(env: &Env, program: &str) -> String {
+    if let Some(named) = set(env, &program.to_uppercase()) {
         return named.to_string();
     }
-    let names: &[&str] = if cfg!(windows) {
-        &["rustc.exe", "rustc"]
-    } else {
-        &["rustc"]
-    };
+    let mut names = vec![program.to_string()];
+    if cfg!(windows) {
+        names.insert(0, format!("{program}.exe"));
+    }
     let path = env.get("PATH").cloned().unwrap_or_default();
     for dir in path.split(kit::PATH_DELIMITER) {
-        for name in names {
+        for name in &names {
             let file = join(&[dir, name]);
             if !dir.is_empty() && Path::new(&file).exists() {
                 return file;
             }
         }
     }
-    for name in names {
+    for name in &names {
         let in_home = join(&[&cargo_home(env), "bin", name]);
         if Path::new(&in_home).exists() {
             return in_home;
         }
     }
-    "rustc".to_string()
+    program.to_string()
 }
 
 /// A command of the tool, run in `folder`, or in the program's own when none is given. Its
@@ -326,7 +360,7 @@ fn command(program: &str, env: &Env, more: &[(&str, &str)], folder: Option<&Path
 /// where no scratch folder can be, in its own folder. It has the tool's environment. No rustc: one
 /// line, `toolchain: none`.
 pub fn rust_toolchain(env: &Env, state_dir: &str) -> Vec<String> {
-    let program = rustc_program(env);
+    let program = toolchain_program(env, "rustc");
     let folder = folder_to_ask_in(state_dir);
     let ask = |args: &[&str]| {
         command(&program, env, &[], folder.as_deref())
@@ -590,21 +624,13 @@ fn failure_reason(output: &std::process::Output) -> String {
     }
 }
 
-/// Runs rust-analyzer on the repo's files at the commit, written to a scratch folder with Cargo's
-/// manifests: `scip` and `diagnostics` in each workspace's folder. When a run fails, `toolchain`
-/// (asked at most once) tells whether to add that no Rust toolchain was found.
-pub fn run_rust_analyzer(
-    input: &ToolInput,
-    program: &str,
-    env: &Env,
-    place: &ScratchPlace,
-    toolchain: &dyn Fn() -> Vec<String>,
-) -> Result<RustAnalyzerOutput, String> {
-    let scratch = place.make()?;
-    run_in(scratch.path(), input, program, env, toolchain)
-}
+/// The folder in a scratch folder that the repo's files are written to.
+const SCRATCH_REPO: &str = "repo";
 
-fn run_in(
+/// Runs rust-analyzer on the repo's files at the commit, written to the scratch folder `scratch`
+/// with Cargo's manifests: `scip` and `diagnostics` in each workspace's folder. When a run fails,
+/// `toolchain` (asked at most once) tells whether to add that no Rust toolchain was found.
+pub fn run_rust_analyzer(
     scratch: &Path,
     input: &ToolInput,
     program: &str,
@@ -621,7 +647,7 @@ fn run_in(
             }
         })
     };
-    let repo = scratch.join("repo");
+    let repo = scratch.join(SCRATCH_REPO);
     std::fs::create_dir(&repo).map_err(|e| e.to_string())?;
     let roots = workspace_roots(&write_repo(input, &repo)?);
     let settings = scratch.join("settings.json");
@@ -716,6 +742,7 @@ pub struct OpenedRustAnalyzer {
     env: Env,
     state_dir: String,
     scratch: ScratchPlace,
+    repo_dir: Option<PathBuf>,
 }
 
 impl OpenedRustAnalyzer {
@@ -731,6 +758,7 @@ impl OpenedRustAnalyzer {
             env,
             state_dir: places.state_dir.clone(),
             scratch: ScratchPlace::open(places, repo_dir)?,
+            repo_dir: repo_dir.map(Path::to_path_buf),
         })
     }
 }
@@ -741,11 +769,23 @@ impl OpenedTool for OpenedRustAnalyzer {
         let mut places = registry_crates(&locks);
         places.extend(git_packages(&locks));
         sink.read_from(&places);
-        let out = run_rust_analyzer(input, &self.program, &self.env, &self.scratch, &|| {
+        let scratch = self.scratch.make()?;
+        let out = run_rust_analyzer(scratch.path(), input, &self.program, &self.env, &|| {
             rust_toolchain(&self.env, &self.state_dir)
         })?;
         for failed in &out.failed {
             sink.note(failed);
+        }
+        // After the run, in which Cargo unpacks a crate it holds only packed.
+        for (root, _) in &out.workspaces {
+            let Some(lock) = config_of(input, &in_folder(root, "Cargo.lock")) else {
+                continue;
+            };
+            let copy = scratch.path().join(SCRATCH_REPO).join(root);
+            let repo_dir = self.repo_dir.as_deref();
+            if let Some(note) = missing::missing_note(&lock, root, &self.env, repo_dir, &copy) {
+                sink.note(&note);
+            }
         }
         if out.workspaces.is_empty() && out.failed.is_empty() {
             sink.note("no Cargo.toml: rust-analyzer loads no file");
@@ -758,21 +798,16 @@ impl OpenedTool for OpenedRustAnalyzer {
 /// Cargo has unpacked it, in any registry's folder; of each package from git, whether Cargo has
 /// checked its commit out; then the toolchain rust-analyzer sees in the state folder `state_dir`.
 pub fn built_with_in(env: &Env, places: &[String], state_dir: &str) -> BuiltWith {
-    let home = cargo_home(env);
-    let sources = join(&[&home, "registry", "src"]);
-    let mut registries = entries_of(&sources).unwrap_or_default();
-    registries.sort();
-    let is_held = |place: &str| match place.strip_prefix(GIT_PLACE) {
-        Some(_) => checkout_held(&home, place.rsplit_once('#').map_or("", |(_, c)| c)),
-        None => registries
-            .iter()
-            .any(|r| Path::new(&join(&[&sources, r, place])).exists()),
-    };
-    let mut lines = vec![format!("registry: {sources}")];
+    let folders = CrateFolders::of(&cargo_home(env));
+    let mut lines = vec![format!("registry: {}", folders.sources)];
     lines.extend(places.iter().map(|place| {
         format!(
             "{place}: {}",
-            if is_held(place) { "held" } else { "not held" }
+            if folders.hold(place) {
+                "held"
+            } else {
+                "not held"
+            }
         )
     }));
     lines.extend(rust_toolchain(env, state_dir));
@@ -982,8 +1017,14 @@ v=$(cat "$d/rust-toolchain" 2>/dev/null || echo default)"#;
         // Before the state folder is made, and once it is there.
         let recorded = |env: &Env| rust_toolchain(env, &own.state_dir())[0].clone();
         assert_eq!(recorded(&env), "toolchain: rustc chosen-above");
-        let out =
-            run_rust_analyzer(&input, &analyzer.program, &env, &own.place(), &|| vec![]).unwrap();
+        let out = run_rust_analyzer(
+            own.place().make().unwrap().path(),
+            &input,
+            &analyzer.program,
+            &env,
+            &|| vec![],
+        )
+        .unwrap();
         assert!(
             out.failed[0].contains("used chosen-above"),
             "{:?}",
@@ -992,8 +1033,14 @@ v=$(cat "$d/rust-toolchain" 2>/dev/null || echo default)"#;
         assert_eq!(recorded(&env), "toolchain: rustc chosen-above");
         // The user's own choice for every folder counts in both.
         std::fs::remove_file(own.0.join("rust-toolchain")).unwrap();
-        let out =
-            run_rust_analyzer(&input, &analyzer.program, &env, &own.place(), &|| vec![]).unwrap();
+        let out = run_rust_analyzer(
+            own.place().make().unwrap().path(),
+            &input,
+            &analyzer.program,
+            &env,
+            &|| vec![],
+        )
+        .unwrap();
         let used = out.failed[0]
             .split("used ")
             .nth(1)
