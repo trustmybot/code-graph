@@ -21,9 +21,10 @@ use code_graph_tools::go::GO_TYPE_CHECKER;
 use code_graph_tools::java::JAVAC_TOOL;
 use code_graph_tools::python_types::{python_tool, python_tool_in};
 use code_graph_tools::rust::RUST_ANALYZER_TOOL;
+use code_graph_tools::scratch::ScratchPlace;
 use code_graph_tools::typescript::{TYPESCRIPT_COMPILER, TypeScriptCompiler};
 use code_graph_tools::{
-    AccessAnswer, Answered, CopyPlaces, CopySearch, FoundCopy, LanguageTool, MadeNode,
+    AccessAnswer, Answered, BuiltHelper, CopyPlaces, CopySearch, FoundCopy, LanguageTool, MadeNode,
     MayEdgeGroup, Opened, ToolAnswer, ToolCall, ToolField, ToolInput, ToolNode, ToolSink,
     find_copy,
 };
@@ -182,6 +183,20 @@ fn js_sort(values: &mut [String]) {
     values.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
 }
 
+/// The helper the copy found builds; none, and nothing is started to ask, when the state folder is
+/// inside the repo, where no helper is built or run.
+fn helper_of(
+    tool: &dyn LanguageTool,
+    repo_dir: &str,
+    copy: &FoundCopy,
+    places: &CopyPlaces,
+) -> Option<BuiltHelper> {
+    match ScratchPlace::inside_repo(places, Path::new(repo_dir)) {
+        Some(_) => None,
+        None => tool.helper(copy, &places.state_dir),
+    }
+}
+
 /// `builtWithEntry`: one tool's entry, made now, with the copy the find order found, and why that
 /// copy could not be opened, None when it was.
 fn built_with_entry(
@@ -215,13 +230,11 @@ fn built_with_entry(
             let packages = tool
                 .built_with(Path::new(repo_dir), &sorted, copy, copy_places)
                 .packages;
-            let helper = tool
-                .helper(copy, &copy_places.state_dir)
-                .map(|h| HelperEntry {
-                    key: h.key,
-                    source: h.source,
-                    built_by: h.built_by,
-                });
+            let helper = helper_of(tool, repo_dir, copy, copy_places).map(|h| HelperEntry {
+                key: h.key,
+                source: h.source,
+                built_by: h.built_by,
+            });
             BuiltWithEntry {
                 whose: copy.whose.clone(),
                 path: Some(copy.path.clone()),
@@ -273,9 +286,7 @@ fn opens_now(
         ),
         Some(now) => {
             recorded_conditions != Some(now.as_str())
-                || tool
-                    .helper(copy, &places.state_dir)
-                    .is_some_and(|helper| helper.built)
+                || helper_of(tool, repo_dir, copy, places).is_some_and(|helper| helper.built)
         }
     }
 }
@@ -1322,6 +1333,105 @@ mod tests {
             std::fs::create_dir(&elsewhere).unwrap();
             std::os::unix::fs::symlink(&elsewhere, &state).unwrap();
         });
+    }
+
+    /// Go or Python code, and the stand-in for its tool, which records what each start runs.
+    #[cfg(unix)]
+    struct ToolchainCase {
+        file: &'static str,
+        tool: &'static dyn LanguageTool,
+        program: &'static str,
+        /// What its version command prints.
+        version: &'static str,
+        /// The start that finds the tool's copy, in the program's own folder.
+        finds: &'static str,
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_the_state_folder_inside_the_repo_nothing_of_a_toolchain_is_asked_after_its_copy_is_found()
+     {
+        use code_graph_tools::{pyrefly::PYREFLY_TOOL, ty::TY_TOOL};
+        let cases = [
+            ToolchainCase {
+                file: "a.go",
+                tool: &*GO_TYPE_CHECKER,
+                program: "go",
+                version: "go version go1.27.5 linux/amd64",
+                finds: "go version",
+            },
+            ToolchainCase {
+                file: "a.py",
+                tool: &*PYREFLY_TOOL,
+                program: "pyrefly",
+                version: "pyrefly 1.5.3",
+                finds: "pyrefly --version",
+            },
+            ToolchainCase {
+                file: "a.py",
+                tool: &*TY_TOOL,
+                program: "ty",
+                version: "ty 1.5.0",
+                finds: "ty --version",
+            },
+        ];
+        for case in cases {
+            let name = case.program;
+            let private = private_folder(&format!("toolchain-{name}"));
+            let repo = private.join("repo");
+            let bin = private.join("bin");
+            std::fs::create_dir_all(&repo).unwrap();
+            std::fs::create_dir(&bin).unwrap();
+            std::fs::write(repo.join(case.file), "").unwrap();
+            let log = private.join("starts");
+            let script = format!(
+                "#!/bin/sh\necho \"{name} $*\" >> '{}'\necho '{}'\n",
+                log.display(),
+                case.version
+            );
+            std::fs::write(bin.join(name), script).unwrap();
+            set_mode(&bin.join(name), 0o755);
+            let starts = || {
+                let text = std::fs::read_to_string(&log).unwrap_or_default();
+                let _ = std::fs::remove_file(&log);
+                text.lines().map(str::to_string).collect::<Vec<_>>()
+            };
+            let repo_dir = repo.to_string_lossy().into_owned();
+            let places_in = |state: &Path| CopyPlaces {
+                search_path: format!("{}:/usr/bin:/bin", bin.display()),
+                state_dir: state.to_string_lossy().into_owned(),
+                ..CopyPlaces::default()
+            };
+            let inside = places_in(&repo.join("state"));
+            let found = find_copy(case.tool.copy(), &inside);
+            assert_eq!(starts(), [case.finds]);
+            let CopySearch::Found(copy) = &found else {
+                panic!("{name} was not found");
+            };
+            let Opened::Unavailable(why) = case.tool.open(&repo, copy, &inside) else {
+                panic!("{name} was opened");
+            };
+            assert!(why.contains("is inside the repo being indexed"), "{why}");
+            let refused = built_with_entry(case.tool, &repo_dir, &[], &found, &inside, Some(&why));
+            assert_eq!(refused.why.as_deref(), Some(why.as_str()));
+            assert!(!opens_now(
+                case.tool,
+                &repo_dir,
+                copy,
+                &inside,
+                refused.open_conditions.as_deref()
+            ));
+            // A layer built before the state folder was there is compared with the same refusal.
+            let asked = case.tool.built_with(&repo, &[], copy, &inside);
+            assert_eq!(asked.packages, why);
+            built_with_entry(case.tool, &repo_dir, &[], &found, &inside, None);
+            assert_eq!(starts(), Vec::<String>::new(), "{name}");
+            // Outside the repo, the toolchain is asked.
+            let outside = places_in(&private.join("state"));
+            built_with_entry(case.tool, &repo_dir, &[], &found, &outside, None);
+            assert!(!starts().is_empty(), "{name}");
+            std::fs::remove_dir_all(&private).unwrap();
+        }
     }
 
     #[test]

@@ -35,22 +35,37 @@ impl ScratchPlace {
     /// work there. It makes a scratch folder and removes it, so a tool is not opened that could not
     /// have one.
     pub fn open(places: &CopyPlaces, repo_dir: Option<&Path>) -> Result<ScratchPlace, String> {
+        let place = ScratchPlace::of(places, repo_dir)?;
+        place.make()?;
+        Ok(place)
+    }
+
+    /// Why no tool that works in scratch folders runs on the repo at `repo_dir`, when the state
+    /// folder of `places` is inside it: then nothing of the tool's toolchain is started either. None
+    /// when it is elsewhere, or no path. It makes nothing.
+    pub fn inside_repo(places: &CopyPlaces, repo_dir: &Path) -> Option<String> {
+        let place = ScratchPlace::of(places, Some(repo_dir)).ok()?;
+        place
+            .check_outside_repo(&real_of(&place.state_dir).ok()?)
+            .err()
+    }
+
+    /// The place in the state folder of `places`, not checked yet.
+    fn of(places: &CopyPlaces, repo_dir: Option<&Path>) -> Result<ScratchPlace, String> {
         let state_dir = &places.state_dir;
         if state_dir.is_empty() {
             return Err("no state folder is set to make a scratch folder in".to_string());
         }
         let state_dir = std::path::absolute(state_dir)
             .map_err(|error| format!("the state folder {state_dir} has no path: {error}"))?;
-        let place = ScratchPlace {
+        Ok(ScratchPlace {
             state_dir,
             repo_dir: repo_dir.map(Path::to_path_buf),
             moved_with: match places.program.as_deref() {
                 None | Some(PROGRAM_NAME) => format!(" with {STATE_DIR_ENV}"),
                 Some(_) => String::new(),
             },
-        };
-        place.make()?;
-        Ok(place)
+        })
     }
 
     /// A new, empty scratch folder. Those that ended runs left behind are removed first.
@@ -92,6 +107,17 @@ impl ScratchPlace {
 
     /// Why no tool can work in the state folder whose real path is `state`.
     fn check(&self, state: &Path) -> Result<(), String> {
+        self.check_outside_repo(state)?;
+        check_users(state).map_err(|why| {
+            format!(
+                "{why}; put it where only the user can write{} for type-based resolution",
+                self.moved_with
+            )
+        })
+    }
+
+    /// Refuses a state folder, by its real path, that is inside the repo.
+    fn check_outside_repo(&self, state: &Path) -> Result<(), String> {
         if let Some(repo) = &self.repo_dir
             && let Ok(repo) = std::fs::canonicalize(repo).map(plain)
             && state.starts_with(&repo)
@@ -103,12 +129,7 @@ impl ScratchPlace {
                 self.moved_with
             ));
         }
-        check_users(state).map_err(|why| {
-            format!(
-                "{why}; put it where only the user can write{} for type-based resolution",
-                self.moved_with
-            )
-        })
+        Ok(())
     }
 }
 

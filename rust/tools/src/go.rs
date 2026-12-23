@@ -763,6 +763,9 @@ impl LanguageTool for GoTypeChecker {
         found: &FoundCopy,
         places: &CopyPlaces,
     ) -> Option<String> {
+        if let Some(why) = ScratchPlace::inside_repo(places, repo_dir) {
+            return Some(format!("scratch folders: {why}"));
+        }
         let env = match go_env(&found.path) {
             Ok(env) => env,
             Err(_) => return Some("go env: none".to_string()),
@@ -799,11 +802,14 @@ impl LanguageTool for GoTypeChecker {
     /// Go settings that select what is loaded.
     fn built_with(
         &self,
-        _repo_dir: &Path,
+        repo_dir: &Path,
         places: &[String],
         found: &FoundCopy,
-        _copy_places: &CopyPlaces,
+        copy_places: &CopyPlaces,
     ) -> BuiltWith {
+        if let Some(why) = ScratchPlace::inside_repo(copy_places, repo_dir) {
+            return BuiltWith { packages: why };
+        }
         let program = &found.path;
         let cache = module_cache(program);
         let mut lines = vec![format!(

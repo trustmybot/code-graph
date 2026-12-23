@@ -2094,6 +2094,9 @@ impl LanguageTool for TyTool {
         found: &FoundCopy,
         copy_places: &CopyPlaces,
     ) -> BuiltWith {
+        if let Some(why) = ScratchPlace::inside_repo(copy_places, repo_dir) {
+            return BuiltWith { packages: why };
+        }
         let version = command_in_own_folder(&found.path)
             .arg("--version")
             .output()

@@ -804,11 +804,14 @@ impl LanguageTool for RustAnalyzerTool {
 
     fn built_with(
         &self,
-        _: &Path,
+        repo_dir: &Path,
         places: &[String],
         _: &FoundCopy,
         copy_places: &CopyPlaces,
     ) -> BuiltWith {
+        if let Some(why) = ScratchPlace::inside_repo(copy_places, repo_dir) {
+            return BuiltWith { packages: why };
+        }
         built_with_in(&process_env(), places, &copy_places.state_dir)
     }
 }
