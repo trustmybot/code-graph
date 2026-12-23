@@ -1,5 +1,6 @@
 //! The extraction of a file through the Rust build (docs/RUST_MIGRATION.md, "Step 2: the build, by
 //! name"), for any language rust/extract ports, for the parity tests to set beside `extractFile`.
+use code_graph_extract::on_deep_stack;
 use napi::bindgen_prelude::{Error, Result, Status};
 use napi_derive::napi;
 
@@ -8,7 +9,8 @@ use napi_derive::napi;
 /// file it cannot read, throws saying so.
 #[napi(js_name = "extractFile")]
 pub fn extract_file(language: String, path: String, text: String) -> Result<String> {
-    code_graph_extract::extract_file(&language, &path, &text)
+    on_deep_stack(|| code_graph_extract::extract_file(&language, &path, &text))
+        .flatten()
         .map(|extraction| extraction.to_json())
         .map_err(|message| Error::new(Status::InvalidArg, message))
 }

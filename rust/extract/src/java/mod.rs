@@ -96,8 +96,7 @@ const VARIABLE_LISTS: &[&str] = &[
 pub fn extract_java(rel_path: &str, text: &str) -> Result<Extraction, String> {
     let src = Source16::new(text);
     let mut parser = tree16::parser(&tree_sitter_java::LANGUAGE.into(), rel_path)?;
-    let tree = tree16::parse(&mut parser, &src, &[])
-        .ok_or_else(|| format!("tree-sitter returned no tree for {rel_path}"))?;
+    let tree = tree16::parse(&mut parser, rel_path, &src, &[])?;
     let mut out = Collector::with_file(slash_file_row(rel_path, text));
     let root = tree.root_node();
     let mut java = Java {

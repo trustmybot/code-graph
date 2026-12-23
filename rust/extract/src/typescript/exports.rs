@@ -13,7 +13,7 @@ use super::{
     pattern_names, text, unwrapped,
 };
 use crate::contract::WHOLE_EXPORT;
-use crate::tree16::{Source16, children, descendants_of_type, start};
+use crate::tree16::{Source16, ancestors, children, descendants_of_type, start};
 
 /// The endings of a declaration file, where every declaration is exported unless a statement of its
 /// own says what is.
@@ -231,11 +231,7 @@ fn is_undefined(src: &Source16, value: Option<Node<'_>>) -> bool {
 
 /// Whether a node is inside a function, whose code may run at any time or never.
 fn in_function(node: Node<'_>) -> bool {
-    let mut up = node.parent();
-    while let Some(at) = up.filter(|at| !FUNCTION_NODES.contains(&at.kind())) {
-        up = at.parent();
-    }
-    up.is_some()
+    ancestors(node).any(|at| FUNCTION_NODES.contains(&at.kind()))
 }
 
 /// The argument of `Object.freeze(value)`, which gives that very value.

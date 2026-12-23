@@ -34,8 +34,7 @@ pub(crate) fn extract_dialect(
     text: &str,
 ) -> Result<Extraction, String> {
     let mut parser = tree16::parser(language, rel_path)?;
-    let parsed = parse::parse_family(&mut parser, text, cpp, find)
-        .ok_or_else(|| format!("tree-sitter returned no tree for {rel_path}"))?;
+    let parsed = parse::parse_family(&mut parser, rel_path, text, cpp, find)?;
     let mut out = Collector::with_file(slash_file_row(rel_path, text));
     family::extract_family(
         cpp,

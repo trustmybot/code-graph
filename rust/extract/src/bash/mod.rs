@@ -327,8 +327,7 @@ fn row_line(row: usize) -> u32 {
 pub fn extract_bash(rel_path: &str, src: &str) -> Result<Extraction, String> {
     let source = Source16::new(src);
     let mut parser = tree16::parser(&tree_sitter_bash::LANGUAGE.into(), rel_path)?;
-    let repaired = parse_repaired(&mut parser, &source)
-        .ok_or_else(|| format!("tree-sitter returned no tree for {rel_path}"))?;
+    let repaired = parse_repaired(&mut parser, rel_path, &source)?;
     let root = repaired.tree.root_node();
     let unparsed = unparsed_heads(root, &source, &repaired.heads);
     let head_names = unparsed.iter().map(|h| start(h.name_token)).collect();

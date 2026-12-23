@@ -2,6 +2,7 @@
 //! JSON text, or the error message JavaScriptCore throws for one that is not JSON, word for word,
 //! for an adapter that tells the user why a file it reads is not JSON. JavaScriptCore reads a token
 //! ahead, so a token it cannot read is the error before any rule of the structure.
+use code_graph_extract::MAX_DEPTH;
 use serde_json::{Map, Value};
 
 const PREFIX: &str = "JSON Parse error: ";
@@ -180,19 +181,32 @@ impl Lexer {
 
 struct Parser {
     lexer: Lexer,
+    /// How many arrays and objects are open.
+    depth: usize,
 }
 
 impl Parser {
     fn value(&mut self, token: Token) -> Result<Value, String> {
         match token {
-            Token::Mark('[') => self.array(),
-            Token::Mark('{') => self.object(),
+            Token::Mark('[') => self.nested(Self::array),
+            Token::Mark('{') => self.nested(Self::object),
             Token::Mark(c) => Err(format!("Unexpected token '{c}'")),
             Token::Str(text) => Ok(Value::String(text)),
             Token::Num(value) | Token::Literal(value) => Ok(value),
             Token::Identifier(name) => Err(format!("Unexpected identifier \"{name}\"")),
             Token::End => Err("Unexpected EOF".to_string()),
         }
+    }
+
+    /// The array or object `read` gives, or why one nested too deeply is not read by recursion.
+    fn nested(&mut self, read: fn(&mut Self) -> Result<Value, String>) -> Result<Value, String> {
+        if self.depth == MAX_DEPTH {
+            return Err(format!("nested deeper than {MAX_DEPTH} levels"));
+        }
+        self.depth += 1;
+        let value = read(self);
+        self.depth -= 1;
+        value
     }
 
     fn array(&mut self) -> Result<Value, String> {
@@ -251,6 +265,7 @@ pub fn parse(text: &str) -> Result<Value, String> {
             chars: text.chars().collect(),
             at: 0,
         },
+        depth: 0,
     };
     let read = |parser: &mut Parser| -> Result<Value, String> {
         let first = parser.lexer.next()?;
@@ -283,6 +298,7 @@ mod tests {
             ("", "Unexpected EOF"),
             ("x", "Unexpected identifier \"x\""),
             ("[1,]", "Unexpected comma at the end of array expression"),
+            (&"[".repeat(300_000), "nested deeper than 1000 levels"),
             ("[1 2]", "Expected ']'"),
             ("\"abc", "Unterminated string"),
             (

@@ -11,7 +11,7 @@ use super::{
     outermost_statement, text,
 };
 use crate::contract::{ExtractedEdge, ExtractedSymbol, TYPE_USE, TYPE_USE_OF_VALUE, labels};
-use crate::tree16::{Source16, descendants_of_type};
+use crate::tree16::{Source16, ancestors, descendants_of_type};
 
 /// The declarations, besides a class, whose name can stand in a type position.
 const OTHER_TYPES: &[&str] = &[
@@ -144,7 +144,7 @@ fn binding<'t>(
 ) -> Binding<'t> {
     let is_named = |n: Node<'_>| field(n, "name").is_some_and(|written| text(src, written) == name);
     let mut from = node;
-    while let Some(at) = from.parent() {
+    for at in ancestors(node) {
         if space == Space::Type {
             let hidden = type_parameter(at, name, src)
                 || match at.kind() {
@@ -199,12 +199,10 @@ fn binding<'t>(
 /// Whether a parameter or a declaration below the file hides the file's value `name` from the
 /// `typeof` at `node`. The parameters of a function type are no function's.
 fn parameter_hides(node: Node<'_>, name: &str, src: &Source16) -> bool {
-    let mut a = node.parent();
-    while let Some(at) = a {
+    for at in ancestors(node) {
         if binds_name(field(at, "parameters"), name, src) {
             return true;
         }
-        a = at.parent();
     }
     false
 }

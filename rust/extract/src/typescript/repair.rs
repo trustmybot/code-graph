@@ -5,7 +5,7 @@
 //! kept only when the file then parses with fewer errors.
 use tree_sitter::{Node, Parser, Point, Tree};
 
-use crate::tree16::{Source16, children};
+use crate::tree16::{self, Source16, children};
 
 /// The number of error and missing nodes of a tree (`parseErrors`).
 pub fn parse_errors(root: Node<'_>) -> usize {
@@ -73,18 +73,22 @@ fn repaired_text(src: &Source16, root: Node<'_>) -> Option<Source16> {
 
 /// The tree of a file, repaired as above when that leaves fewer errors, with the text it was
 /// parsed from (`parseRepaired`).
-pub fn parse_repaired(parser: &mut Parser, src: Source16) -> Option<(Tree, Source16)> {
-    let tree = parser.parse_utf16_le(&src.units, None)?;
+pub fn parse_repaired(
+    parser: &mut Parser,
+    rel_path: &str,
+    src: Source16,
+) -> Result<(Tree, Source16), String> {
+    let tree = tree16::parse(parser, rel_path, &src, &[])?;
     if !tree.root_node().has_error() {
-        return Some((tree, src));
+        return Ok((tree, src));
     }
     let Some(fixed) = repaired_text(&src, tree.root_node()) else {
-        return Some((tree, src));
+        return Ok((tree, src));
     };
-    match parser.parse_utf16_le(&fixed.units, None) {
-        Some(second) if parse_errors(second.root_node()) < parse_errors(tree.root_node()) => {
-            Some((second, fixed))
+    match tree16::parse(parser, rel_path, &fixed, &[]) {
+        Ok(second) if parse_errors(second.root_node()) < parse_errors(tree.root_node()) => {
+            Ok((second, fixed))
         }
-        _ => Some((tree, src)),
+        _ => Ok((tree, src)),
     }
 }

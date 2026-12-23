@@ -12,8 +12,8 @@ use crate::contract::{ExternalLookup, ExtractedSymbol, Extraction, labels};
 use crate::js::{clip, one_line};
 use crate::kit::{member_hint, slash_file_row};
 use crate::tree16::{
-    self, COMMENT_TYPES, Source16, descendants_of_type, doc_of, end, end_line, field_children,
-    named, normalized_hash, signature_of, start, start_line,
+    self, COMMENT_TYPES, Source16, ancestors, descendants_of_type, doc_of, end, end_line,
+    field_children, named, normalized_hash, signature_of, start, start_line,
 };
 use builtins::BUILTINS;
 
@@ -29,8 +29,7 @@ const BLANK: &str = "_";
 pub fn extract_go(rel_path: &str, text: &str) -> Result<Extraction, String> {
     let src = Source16::new(text);
     let mut parser = tree16::parser(&tree_sitter_go::LANGUAGE.into(), rel_path)?;
-    let tree = tree16::parse(&mut parser, &src, &[])
-        .ok_or_else(|| format!("tree-sitter returned no tree for {rel_path}"))?;
+    let tree = tree16::parse(&mut parser, rel_path, &src, &[])?;
     let mut out = Collector::with_file(slash_file_row(rel_path, text));
     Go::new(&src, &mut out).extract(tree.root_node());
     Ok(out.finish())
@@ -420,10 +419,10 @@ impl<'a> Go<'a> {
 
     /// Whether the package-level declaration around `node` binds `name` inside it.
     fn bound_around(&mut self, node: Node<'_>, name: &str) -> bool {
-        let mut top = node;
-        while let Some(parent) = top.parent().filter(|p| p.kind() != "source_file") {
-            top = parent;
-        }
+        let top = ancestors(node)
+            .take_while(|p| p.kind() != "source_file")
+            .last()
+            .unwrap_or(node);
         let src = self.src;
         self.bindings
             .entry(top.id())

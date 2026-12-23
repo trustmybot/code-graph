@@ -3,11 +3,12 @@
 //! macros around a function's head, the dialect's own (C++'s class-head macros), and the
 //! conditionals the grammar cannot place, read with their first group.
 use std::collections::HashSet;
+use std::iter;
 
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::js::{is_space_unit, is_word};
-use crate::tree16::{self, Source16, children, descendants_of_type, end, named, start};
+use crate::tree16::{self, Source16, ancestors, children, descendants_of_type, end, named, start};
 
 /// A span of the text to blank: start and end offsets, in UTF-16 code units.
 pub type Blank = (usize, usize);
@@ -59,12 +60,13 @@ pub struct Parsed {
 /// same way, reading each conditional the grammar cannot place with its first group.
 pub fn parse_family(
     parser: &mut Parser,
+    rel_path: &str,
     text: &str,
     cpp: bool,
     find: fn(Node<'_>, &Source16) -> Vec<Blank>,
-) -> Option<Parsed> {
+) -> Result<Parsed, String> {
     let mut src = Source16::new(text);
-    let mut tree = tree16::parse(parser, &src, &[])?;
+    let mut tree = tree16::parse(parser, rel_path, &src, &[])?;
     let mut reading = ConditionalReading::default();
     let mut macro_passes = 0;
     loop {
@@ -90,9 +92,9 @@ pub fn parse_family(
         for span in blanks {
             blank(&mut src.units, span);
         }
-        tree = tree16::parse(parser, &src, &[])?;
+        tree = tree16::parse(parser, rel_path, &src, &[])?;
     }
-    Some(Parsed { tree, src, reading })
+    Ok(Parsed { tree, src, reading })
 }
 
 /// Blanks a span, keeping its line breaks, so every line and column stays where it is.
@@ -308,14 +310,11 @@ fn end_of_logical_line(text: &[u16], i: usize) -> usize {
 fn read_as_written(root: Node<'_>, c: &[Directive]) -> bool {
     let first = &c[0];
     let last = &c[c.len() - 1];
-    let mut node = root.descendant_for_byte_range(first.hash * 2, first.hash * 2);
-    while let Some(n) = node {
-        if CONDITIONAL_OPENERS.contains(&n.kind()) && start(n) == first.hash {
-            break;
-        }
-        node = n.parent();
-    }
-    let Some(node) = node else {
+    let opens = |n: &Node<'_>| CONDITIONAL_OPENERS.contains(&n.kind()) && start(*n) == first.hash;
+    let Some(node) = root
+        .descendant_for_byte_range(first.hash * 2, first.hash * 2)
+        .and_then(|at| iter::once(at).chain(ancestors(at)).find(opens))
+    else {
         return false;
     };
     let mut groups: Vec<usize> = Vec::new();

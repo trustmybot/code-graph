@@ -3,6 +3,8 @@
 //! and `JSON.stringify` back. A tsconfig's `paths` and a package.json's `exports` are tried in
 //! that order, so it is part of the answer.
 
+use code_graph_extract::MAX_DEPTH;
+
 /// A parsed JSON value. A string escape naming half a surrogate pair, which no Rust string can
 /// hold, is read as U+FFFD.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,11 +36,12 @@ impl JsValue {
     }
 }
 
-/// `JSON.parse(text)`, or None where it throws.
+/// `JSON.parse(text)`, or None where it throws, and for a value nested deeper than `MAX_DEPTH`.
 pub fn parse(text: &str) -> Option<JsValue> {
     let mut parser = Parser {
         chars: text.chars().collect(),
         at: 0,
+        depth: 0,
     };
     parser.space();
     let value = parser.value()?;
@@ -49,6 +52,8 @@ pub fn parse(text: &str) -> Option<JsValue> {
 struct Parser {
     chars: Vec<char>,
     at: usize,
+    /// How many arrays and objects are open.
+    depth: usize,
 }
 
 impl Parser {
@@ -82,14 +87,25 @@ impl Parser {
 
     fn value(&mut self) -> Option<JsValue> {
         match self.peek()? {
-            '{' => self.object(),
-            '[' => self.array(),
+            '{' => self.nested(Self::object),
+            '[' => self.nested(Self::array),
             '"' => self.string().map(JsValue::String),
             't' => self.word("true", JsValue::Bool(true)),
             'f' => self.word("false", JsValue::Bool(false)),
             'n' => self.word("null", JsValue::Null),
             _ => self.number(),
         }
+    }
+
+    /// The array or object `read` gives, or None for one nested too deeply to read by recursion.
+    fn nested(&mut self, read: fn(&mut Self) -> Option<JsValue>) -> Option<JsValue> {
+        if self.depth == MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let value = read(self);
+        self.depth -= 1;
+        value
     }
 
     fn object(&mut self) -> Option<JsValue> {
@@ -324,6 +340,19 @@ fn js_number(n: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_nested_past_the_limit_is_none() {
+        let arrays = |n: usize| "[".repeat(n) + &"]".repeat(n);
+        let objects = |n: usize| "{\"a\":".repeat(n) + "1" + &"}".repeat(n);
+        assert!(parse(&arrays(MAX_DEPTH)).is_some());
+        assert!(parse(&objects(MAX_DEPTH)).is_some());
+        assert_eq!(parse(&arrays(MAX_DEPTH + 1)), None);
+        assert_eq!(parse(&objects(300_000)), None);
+        // Values side by side are not nested.
+        let wide = format!("[{}1]", "[],".repeat(MAX_DEPTH * 2));
+        assert!(parse(&wide).is_some());
+    }
 
     #[test]
     fn parses_as_javascript_does() {

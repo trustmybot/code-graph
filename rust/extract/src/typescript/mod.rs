@@ -31,8 +31,8 @@ use crate::sql::{
     sql_in_filled_code, starts_like_statement,
 };
 use crate::tree16::{
-    self, COMMENT_TYPES, Source16, children, descendants_of_type, doc_of, end, end_point,
-    normalized_hash, signature_of, start, start_point,
+    self, COMMENT_TYPES, Source16, ancestors, children, descendants_of_type, doc_of, end,
+    end_point, normalized_hash, signature_of, start, start_point,
 };
 use data_members::{DataMembers, interface_bases};
 use load::{Loads, Taken};
@@ -426,17 +426,33 @@ fn lone_export<'t>(src: &Source16, decl: Node<'t>) -> Option<Node<'t>> {
 /// or this `static` is itself the name a lone `static` above it joins: `static\nstatic\nq` is a
 /// static field named `static`, then a field `q`. Every other modifier ends at the newline.
 fn static_modifier(src: &Source16, m: Node<'_>) -> bool {
-    if !(m.kind() == "public_field_definition" || m.kind() == "field_definition")
-        || text(src, m) != "static"
-    {
+    let lone = |m: Node<'_>| {
+        (m.kind() == "public_field_definition" || m.kind() == "field_definition")
+            && text(src, m) == "static"
+    };
+    if !lone(m) {
         return false;
     }
-    let mut next = m.next_sibling();
-    while let Some(c) = next.filter(|c| c.kind() == "comment") {
-        next = c.next_sibling();
-    }
-    next.is_some_and(|n| n.is_named())
-        && !prev_past_comments(m).is_some_and(|p| static_modifier(src, p))
+    let members = m.parent().map(children).unwrap_or_default();
+    let Some(at) = members.iter().position(|c| *c == m) else {
+        return false;
+    };
+    let joins_next = |at: usize| {
+        lone(members[at])
+            && members[at + 1..]
+                .iter()
+                .find(|c| c.kind() != "comment")
+                .is_some_and(|n| n.is_named())
+    };
+    // Each one of a run of lone `static`s that joins its next member takes that one as its name.
+    let run = members[..at]
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, c)| c.is_named() && c.kind() != "comment")
+        .take_while(|(i, _)| joins_next(*i))
+        .count();
+    joins_next(at) && run % 2 == 0
 }
 
 /// The keyword alone on the line above `node` that the compiler joins to it: an `export` before a
@@ -718,10 +734,7 @@ fn fields_of(src: &Source16, cls: Node<'_>) -> Vec<String> {
         if object.kind() != "this" || this_class(object).map(|c| c.id()) != Some(cls.id()) {
             continue;
         }
-        let mut around = object.parent();
-        while let Some(m) = around.filter(|m| m.parent().map(|p| p.id()) != Some(body.id())) {
-            around = m.parent();
-        }
+        let around = ancestors(object).take_while(|m| m.id() != body.id()).last();
         let name = (name, around.is_some_and(is_static));
         if places.contains(&name) {
             continue;
@@ -819,10 +832,10 @@ fn exports_name(node: Node<'_>) -> bool {
 /// own edge records that use.
 fn is_callee(wrapper: Node<'_>) -> bool {
     let mut at = wrapper;
-    while wrapped(at).is_ok() {
-        let Some(up) = at.parent() else {
+    for up in ancestors(wrapper) {
+        if wrapped(at).is_err() {
             return false;
-        };
+        }
         if up.kind() == "call_expression" {
             return is_field(up, "function", at);
         }
@@ -834,7 +847,7 @@ fn is_callee(wrapper: Node<'_>) -> bool {
 /// Whether a wrapper of a name is written to, as in `(total as number) = 1` and `[total!] = list`.
 fn is_target(wrapper: Node<'_>) -> bool {
     let mut at = wrapper;
-    while let Some(up) = at.parent() {
+    for up in ancestors(wrapper) {
         match up.kind() {
             kind if VALUE_WRAPPERS.contains(&kind) => at = up,
             "assignment_expression"
@@ -851,11 +864,9 @@ fn is_target(wrapper: Node<'_>) -> bool {
 
 /// Whether a chain of member reads and element accesses is the operand of a `typeof` in a type.
 fn in_type_query(link: Node<'_>) -> bool {
-    let mut at = link;
-    while let Some(up) = at.parent().filter(|up| CHAIN_LINKS.contains(&up.kind())) {
-        at = up;
-    }
-    at.parent().is_some_and(|up| up.kind() == "type_query")
+    ancestors(link)
+        .find(|up| !CHAIN_LINKS.contains(&up.kind()))
+        .is_some_and(|up| up.kind() == "type_query")
 }
 
 /// What a parenthesis or a prefix operator wraps: `Err` for any other node (`treeSitterWrapped`).
@@ -1194,10 +1205,8 @@ fn static_key_path(src: &Source16, name: Node<'_>) -> Option<Vec<String>> {
         path.push(part);
         at = up;
     }
-    while let Some(up) = at.parent().filter(|u| u.kind() == "member_expression") {
-        at = up;
-    }
-    if at.parent().is_some_and(|p| p.kind() == "type_query") {
+    let around = ancestors(at).find(|u| u.kind() != "member_expression");
+    if around.is_some_and(|p| p.kind() == "type_query") {
         return None;
     }
     if written_chain(name) {
@@ -1278,10 +1287,7 @@ fn is_exported_name(name: Node<'_>) -> bool {
 
 /// The module an import specifier's statement imports, without its quotes (`importSource`).
 fn import_source(src: &Source16, specifier: Node<'_>) -> Option<String> {
-    let mut stmt = specifier.parent();
-    while let Some(s) = stmt.filter(|s| s.kind() != "import_statement") {
-        stmt = s.parent();
-    }
+    let stmt = ancestors(specifier).find(|s| s.kind() == "import_statement");
     field(stmt?, "source").map(|s| inner_text(src, s))
 }
 
@@ -2527,15 +2533,11 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
     let grammar = grammar(language).ok_or_else(|| format!("no language module for {language}"))?;
     let mut parser = tree16::parser(&grammar, rel_path)?;
     let source = Source16::new(src);
-    let parsed = if language == "javascript" {
-        parser
-            .parse_utf16_le(&source.units, None)
-            .map(|tree| (tree, source))
+    let (tree, text) = if language == "javascript" {
+        (tree16::parse(&mut parser, rel_path, &source, &[])?, source)
     } else {
-        repair::parse_repaired(&mut parser, source)
+        repair::parse_repaired(&mut parser, rel_path, source)?
     };
-    let (tree, text) =
-        parsed.ok_or_else(|| format!("tree-sitter returned no tree for {rel_path}"))?;
     let root = tree.root_node();
     let out = Collector::with_file(slash_file_row(rel_path, src));
     let names = file_names(&text, root);

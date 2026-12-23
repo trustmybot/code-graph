@@ -12,8 +12,8 @@ use crate::contract::{ExtractedSymbol, labels};
 use crate::js::{is_space, trim};
 use crate::kit::member_hint;
 use crate::tree16::{
-    COMMENT_TYPES, Source16, children, descendants_of_type, doc_of, end, end_line, field_children,
-    named, normalized_hash, signature_of, start, start_line,
+    COMMENT_TYPES, Source16, ancestors, children, descendants_of_type, doc_of, end, end_line,
+    field_children, named, normalized_hash, signature_of, start, start_line,
 };
 
 /// The nodes a declarator names its entity by (C11 6.7.6; [dcl.decl]).
@@ -214,22 +214,19 @@ fn last_part(n: Node<'_>, src: &Source16) -> String {
 
 /// `spanOf`: the node a declaration's lines and doc start at, its outermost `template <…>` head.
 fn span_of(n: Node<'_>) -> Node<'_> {
-    let mut s = n;
-    while let Some(p) = s.parent().filter(|p| p.kind() == "template_declaration") {
-        s = p;
-    }
-    s
+    ancestors(n)
+        .take_while(|p| p.kind() == "template_declaration")
+        .last()
+        .unwrap_or(n)
 }
 
 /// `groupsOf`: the conditional groups around a node, the grammar's and the kept ones, as keys.
 fn groups_of(n: Node<'_>, kept: &[Blank]) -> Vec<String> {
     let mut out = Vec::new();
-    let mut p = n.parent();
-    while let Some(at) = p {
+    for at in ancestors(n) {
         if CONDITIONAL_GROUPS.contains(&at.kind()) {
             out.push(format!("node {}", at.id()));
         }
-        p = at.parent();
     }
     for &(from, to) in kept {
         if start(n) >= from && start(n) < to {
@@ -1378,8 +1375,7 @@ impl<'t> Family<'t, '_> {
 
 /// `inMacroArguments`: whether the call is written in the arguments of one of the file's macros.
 fn in_macro_arguments(call: Node<'_>, macros: &HashSet<String>, src: &Source16) -> bool {
-    let mut a = call.parent();
-    while let Some(at) = a {
+    for at in ancestors(call) {
         if at.kind() == "argument_list" {
             let callee = at
                 .parent()
@@ -1391,7 +1387,6 @@ fn in_macro_arguments(call: Node<'_>, macros: &HashSet<String>, src: &Source16) 
                 return true;
             }
         }
-        a = at.parent();
     }
     false
 }

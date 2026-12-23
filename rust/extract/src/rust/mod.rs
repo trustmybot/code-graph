@@ -7,6 +7,7 @@ pub mod keywords;
 mod test_marks;
 
 use std::collections::{HashMap, HashSet};
+use std::iter;
 
 use tree_sitter::Node;
 
@@ -15,8 +16,8 @@ use crate::contract::{ExtractedSymbol, Extraction, labels};
 use crate::js::{DOC_MAX, clip, is_space, one_line};
 use crate::kit::{member_hint, slash_file_row};
 use crate::tree16::{
-    self, COMMENT_TYPES, Source16, children, end_line, named, normalized_hash_with, signature_of,
-    start, start_line,
+    self, COMMENT_TYPES, Source16, ancestors, children, end_line, named, normalized_hash_with,
+    signature_of, start, start_line,
 };
 use keywords::is_name_token;
 use test_marks::marks_test;
@@ -78,8 +79,7 @@ fn pattern_field(kind: &str) -> Option<Option<&'static str>> {
 pub fn extract_rust(rel_path: &str, text: &str) -> Result<Extraction, String> {
     let src = Source16::new(text);
     let mut parser = tree16::parser(&tree_sitter_rust::LANGUAGE.into(), rel_path)?;
-    let tree = tree16::parse(&mut parser, &src, &[])
-        .ok_or_else(|| format!("tree-sitter returned no tree for {rel_path}"))?;
+    let tree = tree16::parse(&mut parser, rel_path, &src, &[])?;
     let mut out = Collector::with_file(slash_file_row(rel_path, text));
     RustFile::new(&src, &mut out).extract(tree.root_node());
     Ok(out.finish())
@@ -183,12 +183,10 @@ fn doc_above(item: Node<'_>, src: &Source16) -> String {
 
 /// Whether a node is inside a block (expressions/block-expr.html): an item there is local to it.
 fn in_block_expression(node: Node<'_>) -> bool {
-    let mut a = node.parent();
-    while let Some(p) = a {
+    for p in ancestors(node) {
         if p.kind() == "block" {
             return true;
         }
-        a = p.parent();
     }
     false
 }
@@ -909,17 +907,14 @@ impl<'a, 't> RustFile<'a, 't> {
     /// Whether a local variable of the name, bound in the outermost function, closure or data item
     /// around `node`, hides every item of it (names/scopes.html#pattern-binding-scopes).
     fn bound_locally(&mut self, node: Node<'t>, name: &str) -> bool {
-        let mut top = None;
-        let mut a = Some(node);
-        while let Some(n) = a {
-            if FUNCTION_ITEMS.contains(&n.kind())
-                || n.kind() == "closure_expression"
-                || DATA_ITEMS.contains(&n.kind())
-            {
-                top = Some(n);
-            }
-            a = n.parent();
-        }
+        let top = iter::once(node)
+            .chain(ancestors(node))
+            .filter(|n| {
+                FUNCTION_ITEMS.contains(&n.kind())
+                    || n.kind() == "closure_expression"
+                    || DATA_ITEMS.contains(&n.kind())
+            })
+            .last();
         let Some(top) = top else { return false };
         let src = self.src;
         self.locals
@@ -930,23 +925,16 @@ impl<'a, 't> RustFile<'a, 't> {
 
     /// Whether a generic parameter of an item around `node` is named `name`.
     fn generic_around(&self, node: Node<'_>, name: &str) -> bool {
-        let mut a = Some(node);
-        while let Some(n) = a {
-            if generic_names(n, self.src).iter().any(|g| g == name) {
-                return true;
-            }
-            a = n.parent();
-        }
-        false
+        iter::once(node)
+            .chain(ancestors(node))
+            .any(|n| generic_names(n, self.src).iter().any(|g| g == name))
     }
 
     /// What a one-segment path names where it is written (names/name-resolution.html): the items
     /// of each block around it, innermost first, then the items of its module. `None` when no
     /// scope proves one binding.
     fn lookup(&mut self, node: Node<'t>, name: &str, space: Space) -> Option<Binding<'t>> {
-        let mut a = node.parent();
-        while let Some(n) = a {
-            a = n.parent();
+        for n in ancestors(node) {
             let module = is_module_scope(n);
             if n.kind() != "block" && !module {
                 continue;
@@ -977,8 +965,7 @@ impl<'a, 't> RustFile<'a, 't> {
     /// The type item of the file `Self` names around a node; `None` outside an implementation or
     /// when the file does not declare its type.
     fn self_item(&self, node: Node<'t>) -> Option<Node<'t>> {
-        let mut a = node.parent();
-        while let Some(n) = a {
+        for n in ancestors(node) {
             if n.kind() == TRAIT_ITEM {
                 return None;
             }
@@ -991,7 +978,6 @@ impl<'a, 't> RustFile<'a, 't> {
                     None
                 };
             }
-            a = n.parent();
         }
         None
     }

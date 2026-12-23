@@ -9,7 +9,7 @@ use crate::database::write::{
 };
 use crate::database::{
     BASE_LAYER, LayerRow, NAME_BASED, TYPE_BASED, clear_layer, host_mark, iso_time,
-    layer_note_text, layer_row, now_millis,
+    layer_note_column, layer_note_parts, layer_note_text, layer_row, now_millis,
 };
 use crate::git_source::{TreeEntry, commit_reader, list_tree, read_blobs};
 use crate::languages::{file_languages, module_of_languages, unread_language};
@@ -19,6 +19,7 @@ use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
 use code_graph_extract::contract::{
     ExtractedEdge, ExtractedExport, PathConstant, RUNS, TYPE_USE, UnfinishedPath,
 };
+use code_graph_extract::{TOO_DEEP, on_deep_stack};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
 use code_graph_read::js_text::locale_compare;
 use code_graph_read::{CallCounts, EXTRACTOR_VERSION, calls_of};
@@ -226,6 +227,20 @@ impl Counts {
 
 fn as_refs(blobs: &[String]) -> Vec<&str> {
     blobs.iter().map(String::as_str).collect()
+}
+
+/// The part of the layer's note that says how many files were nested too deeply to read, with the
+/// first of them; `None` when there is none.
+fn too_deep_note(plans: &[FilePlan]) -> Option<String> {
+    let mut deep = plans
+        .iter()
+        .filter(|p| p.error.as_deref() == Some(TOO_DEEP))
+        .map(|p| p.entry.path.as_str());
+    let first = deep.next()?;
+    Some(match deep.count() {
+        0 => format!("1 file is {TOO_DEEP}: {first}"),
+        more => format!("{} files are {TOO_DEEP}, such as {first}", more + 1),
+    })
 }
 
 /// What `planCommit` gives.
@@ -1320,8 +1335,19 @@ pub fn layer_is_current(
 /// in one transaction, unless the layer is already at `commit`, built by this extractor by name,
 /// and `force` is not set. A build of a layer the declared rows are checked against (`rechecks_after`)
 /// then re-checks every concept, then every area; so does a build of `base` that keeps the layer,
-/// when the re-check a host's first mark asks for is still due (`host_mark`).
+/// when the re-check a host's first mark asks for is still due (`host_mark`). The whole build runs on
+/// one thread with the stack an extraction needs, since its caller's may be of any size.
 pub fn build_layer(
+    db: &mut Connection,
+    repo_dir: &str,
+    commit: &str,
+    layer: &str,
+    options: &BuildOptions,
+) -> Result<BuildStats, String> {
+    on_deep_stack(|| build_on_this_stack(db, repo_dir, commit, layer, options))?
+}
+
+fn build_on_this_stack(
     db: &mut Connection,
     repo_dir: &str,
     commit: &str,
@@ -1340,7 +1366,7 @@ pub fn build_layer(
         let env: HashMap<String, String> = std::env::vars().collect();
         machine_places(&env, program)
     });
-    let by_tool = if strategy == TYPE_BASED {
+    let mut by_tool = if strategy == TYPE_BASED {
         tool_edges(
             repo_dir,
             &mut planned,
@@ -1350,6 +1376,11 @@ pub fn build_layer(
     } else {
         ToolEdges::default()
     };
+    if let Some(part) = too_deep_note(&planned.plans) {
+        let mut parts = layer_note_parts(by_tool.note.as_deref());
+        parts.push(part);
+        by_tool.note = layer_note_column(&parts);
+    }
     let sql = |e: rusqlite::Error| e.to_string();
     let transaction = db
         .transaction_with_behavior(TransactionBehavior::Immediate)

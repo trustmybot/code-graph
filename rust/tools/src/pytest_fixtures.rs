@@ -48,6 +48,7 @@
 //! - **A called fixture.** A call `p(...)` of the parameter, whose fixture returns one def every
 //!   time, resolves to that def, or to the fixture function when the def is a lambda or a def nested
 //!   in it: the edge from the test to the fixture function the deleted TypeScript module made.
+use code_graph_extract::within_max_depth;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tree_sitter::{Node, Parser, Tree};
 
@@ -96,8 +97,9 @@ pub(crate) struct Parsed {
 }
 
 impl Parsed {
+    /// `None` for a file nested too deeply for the walks over its tree, as for one that gives no tree.
     pub(crate) fn new(parser: &mut Parser, rel: &str, text: &str) -> Option<Parsed> {
-        let tree = parser.parse(text, None)?;
+        let tree = parser.parse(text, None).filter(within_max_depth)?;
         let mut to16 = Vec::with_capacity(text.len() + 1);
         let mut at = 0u32;
         for c in text.chars() {

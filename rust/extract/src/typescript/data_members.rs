@@ -7,7 +7,7 @@ use tree_sitter::Node;
 
 use super::scope::type_parameter;
 use super::{CLASS_DECLARATIONS, declaration_of, declares_type, field, key_text, named, text};
-use crate::tree16::Source16;
+use crate::tree16::{Source16, ancestors};
 
 /// The names the language gives types whose values are no function.
 const BUILT_IN_DATA: &[&str] = &[
@@ -119,9 +119,7 @@ impl DataMembers<'_> {
     /// it, else one of the language's own.
     fn is_data_type(&self, name: Node<'_>, follow: usize) -> bool {
         let written = text(self.src, name);
-        let mut around = name.parent();
-        while let Some(at) = around {
-            around = at.parent();
+        for at in ancestors(name) {
             if type_parameter(at, &written, self.src) {
                 return false;
             }

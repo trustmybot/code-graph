@@ -21,8 +21,8 @@ use crate::kit::{hash_file_row, member_hint};
 use crate::md5_hex::md5_hex;
 use crate::sql::{SQL_ARGUMENT_NAMES, language_marked_lines, names_sql, sql_in_code};
 use crate::tree16::{
-    self, COMMENT_TYPES, Source16, children, descendants_of_type, doc_of, end, field_children,
-    named, normalized_hash, signature_of, start, start_line,
+    self, COMMENT_TYPES, Source16, ancestors, children, descendants_of_type, doc_of, end,
+    field_children, named, normalized_hash, signature_of, start, start_line,
 };
 use builtins::BUILTINS;
 use reads::{dotted_pattern, is_read};
@@ -147,12 +147,10 @@ fn dotted_parts(node: Node<'_>) -> Option<Vec<Node<'_>>> {
 
 /// `insideDefinition`: whether a node sits inside a function or a class.
 fn inside_definition(node: Node<'_>) -> bool {
-    let mut a = node.parent();
-    while let Some(p) = a {
+    for p in ancestors(node) {
         if is_scope(p.kind()) || p.kind() == "class_definition" {
             return true;
         }
-        a = p.parent();
     }
     false
 }
@@ -219,14 +217,7 @@ fn attribute_targets<'t>(node: Option<Node<'t>>, into: &mut Vec<Node<'t>>) {
 }
 
 fn nearest_of<'t>(node: Node<'t>, kinds: &[&str]) -> Option<Node<'t>> {
-    let mut a = node.parent();
-    while let Some(p) = a {
-        if kinds.contains(&p.kind()) {
-            return Some(p);
-        }
-        a = p.parent();
-    }
-    None
+    ancestors(node).find(|p| kinds.contains(&p.kind()))
 }
 
 fn nearest_class(node: Node<'_>) -> Option<Node<'_>> {
@@ -659,7 +650,7 @@ fn loops_bound_name(for_loop: Node<'_>, src: &Source16, bound: &HashSet<String>)
 /// template or `.format` call around it, or the `+` or implicit concatenation it is part of.
 fn string_expression<'t>(node: Node<'t>, src: &Source16) -> Node<'t> {
     let mut at = node;
-    while let Some(parent) = at.parent() {
+    for parent in ancestors(node) {
         let left = parent.child_by_field_name("left") == Some(at);
         at = match parent.kind() {
             "parenthesized_expression" => parent,
@@ -868,8 +859,7 @@ impl<'t> Py<'t> {
         let mut crossed = false;
         let mut child = node;
         let mut grandchild: Option<Node<'n>> = None;
-        let mut a = node.parent();
-        while let Some(scope) = a {
+        for scope in ancestors(node) {
             let class_scope = scope.kind() == "class_definition";
             let own_scope = class_scope || is_scope(scope.kind());
             let outside = own_scope && evaluated_outside(scope, child, grandchild);
@@ -894,7 +884,6 @@ impl<'t> Py<'t> {
             }
             grandchild = Some(child);
             child = scope;
-            a = scope.parent();
         }
         None
     }
@@ -1013,8 +1002,7 @@ impl<'t> Py<'t> {
         name: &str,
         member: Option<&str>,
     ) -> Option<ExternalLookup> {
-        let mut a = at.parent();
-        while let Some(p) = a.filter(|p| !is_scope(p.kind())) {
+        for p in ancestors(at).take_while(|p| !is_scope(p.kind())) {
             if p.kind() == "class_definition" {
                 let known = self.class_names.borrow().get(&p.id()).cloned();
                 let names = known.or_else(|| {
@@ -1027,7 +1015,6 @@ impl<'t> Py<'t> {
                     return None;
                 }
             }
-            a = p.parent();
         }
         if let Some(module) = self.module_names.imports.get(name)
             && !self.globals.contains(name)
@@ -2028,8 +2015,7 @@ fn unique(names: Vec<String>) -> Vec<String> {
 
 fn parse(rel_path: &str, src: &Source16) -> Result<Tree, String> {
     let mut parser = tree16::parser(&tree_sitter_python::LANGUAGE.into(), rel_path)?;
-    tree16::parse(&mut parser, src, &[])
-        .ok_or_else(|| format!("tree-sitter returned no tree for {rel_path}"))
+    tree16::parse(&mut parser, rel_path, src, &[])
 }
 
 /// The extraction of the Python file at `rel_path` with text `src`, as `extractFile` gives it for

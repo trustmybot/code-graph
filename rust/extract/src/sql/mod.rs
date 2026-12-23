@@ -7,6 +7,8 @@
 //! creates such code, the node is made from the head alone. A string of code (`sql_in_code`) is read
 //! only when it starts like a statement and either goes to a database call, as its language judges,
 //! or holds a token only SQL writes; it gives only its read, complete statements.
+mod chain;
+
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -135,10 +137,12 @@ fn read_sql(text: &str, hole: &str) -> Vec<Statement> {
 }
 
 /// `readSql` with `separated`: whether the text is separated by GO or `/` lines, for a statement
-/// cut out of a text that is; `None` works it out from the text.
+/// cut out of a text that is; `None` works it out from the text. A statement whose operands make too
+/// long a chain (`chain::bounded`) is one not read.
 fn read_sql_separated(text: &str, hole: &str, separated: Option<bool>) -> Vec<Statement> {
+    let bounded = chain::bounded(text);
     let answer = catch_unwind(AssertUnwindSafe(|| {
-        sql_tables::analyze(text, hole, separated)
+        sql_tables::analyze(&bounded, hole, separated)
     }));
     let parsed = answer
         .ok()
