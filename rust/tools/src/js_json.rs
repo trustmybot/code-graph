@@ -281,6 +281,7 @@ pub fn parse(text: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::parse;
+    use code_graph_extract::{MAX_DEPTH, on_deep_stack};
     use serde_json::json;
 
     #[test]
@@ -298,7 +299,6 @@ mod tests {
             ("", "Unexpected EOF"),
             ("x", "Unexpected identifier \"x\""),
             ("[1,]", "Unexpected comma at the end of array expression"),
-            (&"[".repeat(300_000), "nested deeper than 1000 levels"),
             ("[1 2]", "Expected ']'"),
             ("\"abc", "Unterminated string"),
             (
@@ -327,5 +327,17 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    #[test]
+    fn text_nested_past_the_limit_is_an_error_on_the_stack_a_build_runs_on() {
+        let nested = |levels: usize| "[".repeat(levels) + &"]".repeat(levels);
+        let (at, past) = on_deep_stack(|| (parse(&nested(MAX_DEPTH)), parse(&nested(300_000))))
+            .expect("a thread");
+        assert!(at.is_ok());
+        assert_eq!(
+            past,
+            Err("JSON Parse error: nested deeper than 1000 levels".into())
+        );
     }
 }
