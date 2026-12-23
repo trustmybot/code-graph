@@ -26,6 +26,7 @@ import { frozenAnswers } from "../../lib/frozen.ts";
 import { gitRepo } from "../../lib/project.ts";
 import { ensureNativeAddon, lines, ROOT } from "./parity.ts";
 import { savedInput, scrubbed } from "./saved-inputs.ts";
+import { privateStateDir, stateScrubbed } from "../../lib/private-folder.ts";
 
 setDefaultTimeout(300_000);
 
@@ -42,7 +43,7 @@ type ToolsAddon = {
   toolsContract(): string;
   toolsMayCandidates(may: string): number;
   javaSupported(report: string): boolean;
-  javaAnswer(input: string, program: string): string;
+  javaAnswer(input: string, program: string, stateDir: string): string;
 };
 
 const addon = (): ToolsAddon => createRequire(import.meta.url)(nativeAddonPath()) as ToolsAddon;
@@ -69,7 +70,7 @@ let state: string;
 beforeEach(() => {
   scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-native-tools-")));
   userBin = path.join(scratch, "user-bin");
-  state = path.join(scratch, "state");
+  state = privateStateDir();
   mkdirSync(userBin, { recursive: true });
   mkdirSync(state, { recursive: true });
 });
@@ -79,7 +80,7 @@ afterEach(() => {
 });
 
 /** `value` with this run's scratch folder, the real JDK and this machine's kind written as placeholders, as the frozen answers name them. */
-const scrub = <T>(value: T): T => scrubbed(value, { scratch, java: realJava, "machine kind": machineKind() });
+const scrub = <T>(value: T): T => stateScrubbed(scrubbed(value, { scratch, java: realJava, "machine kind": machineKind() }));
 
 /** Asserts `native`, scrubbed, is the deleted TypeScript's frozen answer of case `name`, and returns `native`. */
 function same<T>(name: string, native: T): T {
@@ -485,7 +486,7 @@ function toolInput(files: Record<string, string>): { files: [string, string][]; 
 async function expectSameJava(name: string, files: Record<string, string>): Promise<{ answers: ToolAnswer[]; input: ReturnType<typeof toolInput> }> {
   const input = toolInput(files);
   expect(input.calls.length).toBeGreaterThan(0);
-  const native = JSON.parse(addon().javaAnswer(JSON.stringify(input), jdk())) as ToolAnswer[];
+  const native = JSON.parse(addon().javaAnswer(JSON.stringify(input), jdk(), process.env.CODE_GRAPH_STATE_DIR!)) as ToolAnswer[];
   same(name, native);
   return { answers: native, input };
 }
@@ -626,7 +627,7 @@ describe("javac's answers", () => {
     const input = toolInput({ [J("a", "A.java")]: lines("package a;", "class A { void f() { f(); } }") });
     let native = "";
     try {
-      addon().javaAnswer(JSON.stringify(input), failing);
+      addon().javaAnswer(JSON.stringify(input), failing, process.env.CODE_GRAPH_STATE_DIR!);
     } catch (error) {
       native = (error as Error).message;
     }

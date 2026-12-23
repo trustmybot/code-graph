@@ -2,6 +2,7 @@
 //! calls, the names a module gives other modules, and the SQL in its strings. Type-based resolution
 //! is no part of the extraction: code-graph-tools does it.
 pub mod builtins;
+mod reads;
 mod scopes;
 mod strings;
 
@@ -24,9 +25,11 @@ use crate::tree16::{
     named, normalized_hash, signature_of, start, start_line,
 };
 use builtins::BUILTINS;
+use reads::{dotted_pattern, is_read};
 use scopes::{
-    Binding, BodyNames, body_names, field_text, global_names, import_names, is_scope, param_name,
-    scope_bindings, target_names, with_targets,
+    Binding, BodyNames, body_names, field_text, global_names, has_type_parameter, import_names,
+    is_scope, module_bindings_once, param_name, rebound_globals, scope_bindings, target_names,
+    with_targets,
 };
 use strings::{joins_strings, string_value};
 
@@ -121,6 +124,25 @@ fn is_dotted_name(node: Node<'_>) -> bool {
             && node
                 .child_by_field_name("object")
                 .is_some_and(is_dotted_name))
+}
+
+/// The names of a dotted name, first to last; None for any other expression.
+fn dotted_parts(node: Node<'_>) -> Option<Vec<Node<'_>>> {
+    if !is_dotted_name(node) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut at = node;
+    while let (Some(inner), Some(name)) = (
+        at.child_by_field_name("object"),
+        at.child_by_field_name("attribute"),
+    ) {
+        parts.push(name);
+        at = inner;
+    }
+    parts.push(at);
+    parts.reverse();
+    Some(parts)
 }
 
 /// `insideDefinition`: whether a node sits inside a function or a class.
@@ -752,9 +774,14 @@ struct Edge<'a> {
     local: Option<String>,
     call: Option<(usize, Option<ExternalLookup>)>,
     at: Option<usize>,
+    /// The module the name may be reached through (`Py::module_path`).
+    key: Option<Vec<String>>,
 }
 
 type Bindings = Rc<HashMap<String, Binding>>;
+
+/// A value read: its symbol, its name, the module it is imported from and the one it is reached through.
+type ValueRead = (usize, String, Option<String>, Option<Vec<String>>);
 
 /// A scope's unfollowed `@overload` stubs, by stub: all such stubs of its name, in order.
 type StubGroups<'t> = Rc<HashMap<usize, Rc<Vec<Node<'t>>>>>;
@@ -773,6 +800,12 @@ struct Py<'t> {
     stub_groups: RefCell<HashMap<usize, StubGroups<'t>>>,
     stub_nodes: HashMap<usize, usize>,
     module_names: BodyNames,
+    /// The names the module binds once, and how; filled before the walk.
+    module_once: HashMap<String, Binding>,
+    /// The module's names a function or a class rebinds through `global`.
+    rebound: HashSet<String>,
+    /// Each value read already written.
+    read: HashSet<ValueRead>,
     globals: HashSet<String>,
     class_names: RefCell<HashMap<usize, Rc<BodyNames>>>,
     /// The names handed bare to a database call as its SQL.
@@ -802,6 +835,7 @@ impl<'t> Py<'t> {
             call,
             pos,
             external,
+            key: e.key,
             ..Default::default()
         });
     }
@@ -837,10 +871,9 @@ impl<'t> Py<'t> {
         let mut a = node.parent();
         while let Some(scope) = a {
             let class_scope = scope.kind() == "class_definition";
-            if (class_scope || is_scope(scope.kind()))
-                && !evaluated_outside(scope, child, grandchild)
-                && !(class_scope && crossed)
-            {
+            let own_scope = class_scope || is_scope(scope.kind());
+            let outside = own_scope && evaluated_outside(scope, child, grandchild);
+            if own_scope && !outside && !(class_scope && crossed) {
                 let bindings = if stubs {
                     self.bindings_of(scope)
                 } else {
@@ -854,6 +887,10 @@ impl<'t> Py<'t> {
                 if !class_scope {
                     crossed = true;
                 }
+            }
+            // A class's type parameters are seen in its bases and in its methods, unlike its names.
+            if own_scope && (class_scope || !outside) && has_type_parameter(scope, name, self.src) {
+                return Some((Binding::Value, scope));
             }
             grandchild = Some(child);
             child = scope;
@@ -1043,6 +1080,103 @@ impl<'t> Py<'t> {
                 local: None,
                 call,
                 at,
+                key: None,
+            },
+        );
+    }
+
+    /// What a name is on proof, where it is written: what the scopes around it bind it to, else what
+    /// the module binds it to once. A function, a class or an import some function rebinds through
+    /// `global` is not proven.
+    fn proven_binding(&self, node: Node<'_>, name: &str) -> Option<Binding> {
+        match self.binding_where(true, node, name) {
+            Some((local, _)) => Some(local),
+            None => self
+                .module_once
+                .get(name)
+                .filter(|b| **b == Binding::Value || !self.rebound.contains(name))
+                .cloned(),
+        }
+    }
+
+    /// The module the dotted name written as `parts` may be, when its first name is bound by an
+    /// import: that import's module as it writes it, then each name looked up from there. `conf`
+    /// under `from pkg import conf` is `["pkg", "conf"]`, `pkg.conf` under `import pkg.conf` the
+    /// same, and `c` under `import pkg.conf as c` is `["pkg.conf"]`. Only the resolver knows
+    /// whether each of those names is a module.
+    fn module_path(&self, parts: &[Node<'_>]) -> Option<Vec<String>> {
+        let (first, rest) = parts.split_first()?;
+        let mut path = match self.proven_binding(*first, &self.text(*first))? {
+            Binding::Module { module } => vec![module],
+            Binding::Import { name, module } => vec![module, name],
+            _ => return None,
+        };
+        path.extend(rest.iter().map(|part| self.text(*part)));
+        Some(path)
+    }
+
+    /// `module_path` of an expression that is a dotted name, else None.
+    fn module_path_of(&self, object: Node<'_>) -> Option<Vec<String>> {
+        self.module_path(&dotted_parts(object)?)
+    }
+
+    /// A name read as a value through what may be a module, `conf.RATE`: a `references` edge, once
+    /// per symbol and target.
+    fn member_read(&mut self, member: Node<'_>, object: String, key: Vec<String>, scope: usize) {
+        let dst = self.text(member);
+        if dst.is_empty()
+            || !self
+                .read
+                .insert((scope, dst.clone(), None, Some(key.clone())))
+        {
+            return;
+        }
+        self.edge(
+            scope,
+            Edge {
+                kind: "references",
+                dst,
+                line: start_line(member),
+                hint: Some(member_hint(&object)),
+                bound: None,
+                local: None,
+                call: None,
+                at: Some(start(member)),
+                key: Some(key),
+            },
+        );
+    }
+
+    /// A name read as a value: a `references` edge, once per symbol and target, to what the name is
+    /// on proof (`proven_binding`): a name imported from a module, or one the module itself binds.
+    fn value_read(&mut self, node: Node<'_>, scope: usize) {
+        let name = self.text(node);
+        let (dst, module) = match self.binding_where(true, node, &name) {
+            Some((Binding::Import { name, module }, _)) => (name, Some(module)),
+            Some(_) => return,
+            None => match self.proven_binding(node, &name) {
+                Some(Binding::Import { name, module }) => (name, Some(module)),
+                Some(Binding::Value | Binding::Function { .. } | Binding::Class { .. }) => {
+                    (name, None)
+                }
+                _ => return,
+            },
+        };
+        if !self.read.insert((scope, dst.clone(), module.clone(), None)) {
+            return;
+        }
+        self.edge(
+            scope,
+            Edge {
+                kind: "references",
+                dst,
+                line: start_line(node),
+                bound: module.is_some().then_some("import"),
+                hint: module,
+                local: None,
+                call: None,
+                at: Some(start(node)),
+                key: None,
             },
         );
     }
@@ -1122,7 +1256,28 @@ impl<'t> Py<'t> {
         let mut bases = Vec::new();
         for c in &list {
             let c = *c;
-            if c.kind() == "identifier" {
+            if let (Some(object), Some(attribute)) = (
+                c.child_by_field_name("object"),
+                c.child_by_field_name("attribute"),
+            ) {
+                // `class A(conf.Shop)`, whose `conf` may be a module.
+                if let Some(key) = self.module_path_of(object) {
+                    self.edge(
+                        cls,
+                        Edge {
+                            kind: "instantiates",
+                            dst: self.text(attribute),
+                            line: start_line(attribute),
+                            hint: Some(member_hint(&self.text(object))),
+                            bound: None,
+                            local: None,
+                            call: None,
+                            at: Some(start(attribute)),
+                            key: Some(key),
+                        },
+                    );
+                }
+            } else if c.kind() == "identifier" {
                 let text = self.text(c);
                 let line = start_line(c);
                 let at = Some(start(c));
@@ -1140,6 +1295,7 @@ impl<'t> Py<'t> {
                             local: None,
                             call: None,
                             at,
+                            key: None,
                         },
                     ),
                     Some(_) => self.edge(
@@ -1153,6 +1309,7 @@ impl<'t> Py<'t> {
                             local: None,
                             call: None,
                             at,
+                            key: None,
                         },
                     ),
                 }
@@ -1170,12 +1327,26 @@ impl<'t> Py<'t> {
                     bases.push(if local { String::new() } else { text });
                 }
             } else {
-                bases.push(String::new());
+                bases.push(self.module_base(c).unwrap_or_default());
             }
         }
         if !bases.is_empty() {
             self.out.symbol_mut(cls).bases = Some(bases);
         }
+    }
+
+    /// A base written through what may be a module, `conf.Shop`, as a lookup from the file's top
+    /// follows it; None for any other expression, and when a scope around the class binds its first
+    /// name, as for a base that is a plain name.
+    fn module_base(&self, base: Node<'_>) -> Option<String> {
+        let parts = dotted_parts(base)?;
+        let first = *parts.first().filter(|_| parts.len() > 1)?;
+        self.module_path(&parts[..parts.len() - 1])?;
+        if self.local_binding(first, &self.text(first)).is_some() {
+            return None;
+        }
+        let names: Vec<String> = parts.iter().map(|part| self.text(*part)).collect();
+        Some(names.join("."))
     }
 
     /// `calledName`: a call of `fn` on `line`, when `fn` is a name or an attribute.
@@ -1212,6 +1383,7 @@ impl<'t> Py<'t> {
                             local: None,
                             call: Some((pos, external)),
                             at: None,
+                            key: None,
                         },
                     );
                 }
@@ -1226,6 +1398,7 @@ impl<'t> Py<'t> {
                         local: None,
                         call: Some((pos, None)),
                         at: None,
+                        key: None,
                     },
                 ),
                 Some(Binding::Class { line: l }) => self.edge(
@@ -1239,6 +1412,7 @@ impl<'t> Py<'t> {
                         local: None,
                         call: Some((pos, None)),
                         at: None,
+                        key: None,
                     },
                 ),
                 Some(_) => self.edge(
@@ -1252,6 +1426,7 @@ impl<'t> Py<'t> {
                         local: None,
                         call: Some((pos, None)),
                         at: None,
+                        key: None,
                     },
                 ),
             }
@@ -1290,6 +1465,10 @@ impl<'t> Py<'t> {
             None
         };
         let call = Some((start(attribute), external));
+        let key = match of_class {
+            Some(_) => None,
+            None => self.module_path_of(object),
+        };
         match of_class {
             Some(cls) => self.edge(
                 scope,
@@ -1302,6 +1481,7 @@ impl<'t> Py<'t> {
                     local: None,
                     call,
                     at: None,
+                    key: None,
                 },
             ),
             None => self.edge(
@@ -1315,6 +1495,7 @@ impl<'t> Py<'t> {
                     local: None,
                     call,
                     at: None,
+                    key,
                 },
             ),
         }
@@ -1349,6 +1530,12 @@ impl<'t> Py<'t> {
                     self.bound
                         .insert(alias.clone().unwrap_or_else(|| original.clone()));
                 }
+                // `import a.b` binds `a`, and `import a.b as c` the module `a.b`.
+                let key = from.is_none().then(|| {
+                    let whole = alias.as_ref().is_some_and(|a| !a.is_empty());
+                    let first = original.split('.').next().unwrap_or(&original);
+                    vec![if whole { original.as_str() } else { first }.to_string()]
+                });
                 let hint = from.clone().unwrap_or_else(|| original.clone());
                 self.edge(
                     module,
@@ -1361,6 +1548,7 @@ impl<'t> Py<'t> {
                         local: alias,
                         call: None,
                         at: None,
+                        key,
                     },
                 );
             }
@@ -1378,6 +1566,7 @@ impl<'t> Py<'t> {
                         local: None,
                         call: None,
                         at: None,
+                        key: None,
                     },
                 );
             }
@@ -1408,6 +1597,7 @@ impl<'t> Py<'t> {
                     name,
                     original,
                     source: Some(from.clone()),
+                    target: None,
                 });
             }
             if named(stmt).iter().any(|c| c.kind() == "wildcard_import") {
@@ -1550,6 +1740,7 @@ impl<'t> Py<'t> {
                             local: None,
                             call: Some((start(node), None)),
                             at: None,
+                            key: None,
                         },
                     );
                 }
@@ -1578,9 +1769,15 @@ impl<'t> Py<'t> {
                                     local: None,
                                     call: None,
                                     at: pos,
+                                    key: None,
                                 },
                             ),
                             None => {
+                                let key = self.module_path_of(object);
+                                if let Some(key) = key.clone().filter(|_| is_read(node)) {
+                                    let object = object_text.clone();
+                                    self.member_read(attribute, object, key, at.scope);
+                                }
                                 let place = if is_name {
                                     self.binding_where(true, object, &object_text)
                                 } else {
@@ -1601,10 +1798,21 @@ impl<'t> Py<'t> {
                                         local: None,
                                         call: None,
                                         at: pos,
+                                        key,
                                     },
                                 );
                             }
                         }
+                    }
+                }
+            }
+            "identifier" if is_read(node) => self.value_read(node, at.scope),
+            "dotted_name" if dotted_pattern(node) => {
+                let parts = named(node);
+                for (i, member) in parts.iter().enumerate().skip(1) {
+                    if let Some(key) = self.module_path(&parts[..i]) {
+                        let object = parts[..i].iter().map(|p| self.text(*p)).collect::<Vec<_>>();
+                        self.member_read(*member, object.join("."), key, at.scope);
                     }
                 }
             }
@@ -1852,11 +2060,15 @@ pub fn extract_python(rel_path: &str, src: &str) -> Result<Extraction, String> {
         stub_groups: RefCell::default(),
         stub_nodes: HashMap::new(),
         module_names: body_names(root, &source),
+        module_once: HashMap::new(),
+        rebound: rebound_globals(root, &source),
+        read: HashSet::new(),
         globals: global_names(root, &source),
         class_names: RefCell::default(),
         sql_bound: sql_bound_names(root, &source),
         language_marked: language_marked_lines(src),
     };
+    py.module_once = module_bindings_once(root, &source, &|d| py.is_stub(d));
     py.imports();
     py.exports();
     let at = Around {
@@ -1896,6 +2108,26 @@ mod tests {
             (call.src, call.hint.as_deref(), call.bound.as_deref()),
             (2, Some("A"), Some("self"))
         );
+    }
+
+    #[test]
+    fn a_base_through_a_module_is_kept_as_written_when_an_import_at_the_top_binds_it() {
+        let src = "import shop.conf as c\nclass A(c.Shop): pass\nclass B(other.Shop): pass\ndef f(c):\n    class C(c.Shop): pass\n";
+        let x = extract_python("a.py", src).expect("python reads");
+        let bases = |name: &str| {
+            let class = x.symbols.iter().find(|s| s.qualified_name == name);
+            class.and_then(|s| s.bases.clone()).expect("a class")
+        };
+        assert_eq!(bases("A"), ["c.Shop"]);
+        assert_eq!(bases("B"), [""]);
+        assert_eq!(bases("C"), [""]);
+        let edges: Vec<_> = x
+            .edges
+            .iter()
+            .filter(|e| e.kind == "instantiates")
+            .map(|e| (e.dst_name.as_str(), e.key.clone()))
+            .collect();
+        assert_eq!(edges, [("Shop", Some(vec!["shop.conf".to_string()]))]);
     }
 
     #[test]

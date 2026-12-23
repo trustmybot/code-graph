@@ -3,15 +3,15 @@
 //! stays in a JS process that runs src/languages/typescript/tool.ts unchanged. This adapter starts
 //! that process (src/languages/typescript/process.ts) on Node or on Bun, writes it the repo's files
 //! and the graph's calls, answers each file of the commit it asks for, and reads its answers: the
-//! same ToolAnswers, notes and places tool.ts gives the build in its own process. A runtime that
-//! does not start, a process that ends before it answers and one that runs past its time are each
+//! same ToolAnswers, notes and places tool.ts gives the build in its own process. A Node too old for
+//! the script is passed over for Bun, and named when there is none. A runtime that does not start, a process that ends before it answers and one that runs past its time are each
 //! the adapter's failure, worded as the other adapters word theirs.
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::LazyLock;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -35,6 +35,26 @@ pub const COMPILER_HOLDS: [&str; 2] = ["lib/typescript.js", "lib/lib.es5.d.ts"];
 /// The JS runtimes that can run the process, in the order the find order tries them.
 pub const RUNTIMES: [&str; 2] = ["node", "bun"];
 
+/// What Node runs in place of the script, given the script's path: the script itself, imported, or
+/// on a Node with no `module.registerHooks`, which the script needs, an answer that names the
+/// version found and the lowest that works. It loads nothing of the script before the check and is
+/// written in JavaScript any Node reads, since an older one may not load the script at all. A Bun
+/// under Node's name needs no hooks. The names `node -e` makes global are taken away before the
+/// import, so the script sees the globals it has when Node runs it as a file.
+const NODE_START: &str = r#"
+var script = process.argv[1];
+if (process.versions.bun || typeof require("module").registerHooks === "function") {
+  var url = require("url").pathToFileURL(script).href;
+  ["require", "module", "exports", "__filename", "__dirname"].forEach(function (name) { delete globalThis[name]; });
+  import(url);
+} else {
+  require("fs").writeSync(1, JSON.stringify({
+    unavailable: "Node " + process.versions.node + " at " + process.execPath + " is too old to run it: it needs Node 22.15 or later (on Node 23, 23.5 or later), or Bun",
+    runtimeTooOld: true
+  }) + "\n");
+}
+"#;
+
 /// How long the process may run before it is stopped.
 pub const PROCESS_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -56,22 +76,30 @@ fn npm_release(name: &str, version: &str, sha512: &str) -> ToolRelease {
     }
 }
 
-/// The first JS runtime the search path holds, `node` before `bun`.
-pub fn find_runtime(search_path: &str) -> Option<String> {
+/// The JS runtimes the search path holds, `node` before `bun`.
+pub fn find_runtimes(search_path: &str) -> Vec<String> {
     let folders: Vec<String> = search_path
         .split(PATH_DELIMITER)
         .map(str::to_string)
         .collect();
     RUNTIMES
         .iter()
-        .find_map(|runtime| on_path(runtime, &folders))
+        .filter_map(|runtime| on_path(runtime, &folders))
+        .collect()
 }
 
-/// The compiler opened for one repo: the runtime that runs the process, the process's script, the
-/// compiler's folder, the repo's folder (where its installed packages are read) and how long the
+/// Whether a runtime's file is Node, by its name, as the search path is asked for it.
+fn is_node(runtime: &str) -> bool {
+    Path::new(runtime)
+        .file_stem()
+        .is_some_and(|name| name == RUNTIMES[0])
+}
+
+/// The compiler opened for one repo: the runtimes that can run the process, the first that is not
+/// too old doing so, the process's script, the compiler's folder, the repo's folder (where its installed packages are read) and how long the
 /// process may run.
 pub struct OpenedTypeScript {
-    pub runtime: String,
+    pub runtimes: Vec<String>,
     pub script: String,
     pub compiler: String,
     pub repo_dir: String,
@@ -86,6 +114,8 @@ enum Reply {
         read_from: Vec<String>,
     },
     Unavailable(String),
+    /// The runtime cannot run the script, and why; another may.
+    RuntimeTooOld(String),
     Error(String),
 }
 
@@ -144,7 +174,12 @@ fn reply_of(value: &Value) -> Result<Reply, String> {
     let unknown = || format!("it answered no reply of a known shape: {value}");
     let object = value.as_object().ok_or_else(unknown)?;
     if let Some(Value::String(why)) = object.get("unavailable") {
-        return Ok(Reply::Unavailable(why.clone()));
+        let too_old = object.get("runtimeTooOld") == Some(&Value::Bool(true));
+        return Ok(if too_old {
+            Reply::RuntimeTooOld(why.clone())
+        } else {
+            Reply::Unavailable(why.clone())
+        });
     }
     if let Some(Value::String(message)) = object.get("error") {
         return Ok(Reply::Error(message.clone()));
@@ -185,17 +220,36 @@ impl OpenedTypeScript {
         .to_string()
     }
 
-    /// Runs the process on the input, in its script's folder, and reads its last line; every file of
-    /// the commit it asks for is answered from the input's reader.
+    /// Runs the process on the first runtime that is not too old for it; when each is, the first
+    /// one's answer, the one a user expects to be used.
     fn run(&self, input: &ToolInput) -> Result<Reply, String> {
+        let mut too_old = None;
+        for runtime in &self.runtimes {
+            match self.run_on(runtime, input)? {
+                Reply::RuntimeTooOld(why) => too_old = too_old.or(Some(why)),
+                reply => return Ok(reply),
+            }
+        }
+        too_old
+            .map(Reply::RuntimeTooOld)
+            .ok_or_else(|| failed("it was given no JS runtime"))
+    }
+
+    /// Runs the process on a runtime and the input, in its script's folder, and reads its last line; every file of
+    /// the commit it asks for is answered from the input's reader.
+    fn run_on(&self, runtime: &str, input: &ToolInput) -> Result<Reply, String> {
         let script = absolute(&self.script);
-        let mut child = command_in(&self.runtime, &folder_of(&script))
+        let mut command = command_in(runtime, &folder_of(&script));
+        if is_node(runtime) {
+            command.args(["-e", NODE_START]);
+        }
+        let mut child = command
             .arg(&script)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|error| failed(&spawn_failure(&self.runtime, &error)))?;
+            .map_err(|error| failed(&spawn_failure(runtime, &error)))?;
         let deadline = Instant::now() + self.timeout;
         let mut stdin = child.stdin.take().expect("its input is piped");
         let stdout = child.stdout.take().expect("its output is piped");
@@ -285,10 +339,23 @@ impl OpenedTool for OpenedTypeScript {
                 }
                 Ok(Answered::Answers(answers))
             }
-            Reply::Unavailable(why) => Ok(Answered::Unavailable(why)),
+            Reply::Unavailable(why) | Reply::RuntimeTooOld(why) => Ok(Answered::Unavailable(why)),
             Reply::Error(message) => Err(message),
         }
     }
+}
+
+/// A file by its path, where its links lead, its size and when it was written.
+fn file_identity(file: &str) -> String {
+    let real = std::fs::canonicalize(file).unwrap_or_else(|_| file.into());
+    let (size, written) = std::fs::metadata(&real).map_or((0, 0), |held| {
+        let written = held
+            .modified()
+            .ok()
+            .and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+        (held.len(), written.map_or(0, |since| since.as_millis()))
+    });
+    format!("{file}: {} {size} {written}", real.display())
 }
 
 /// A folder's entries in the order JavaScript's default sort gives them, by UTF-16 code units, or
@@ -416,7 +483,8 @@ impl LanguageTool for TypeScriptCompiler {
         &self.copy
     }
 
-    /// The process runs on the first JS runtime the search path holds.
+    /// The process runs on a JS runtime the search path holds. Whether it is too old is learned as
+    /// it answers, so that no build starts it twice.
     fn open(&self, repo_dir: &Path, found: &FoundCopy, places: &CopyPlaces) -> Opened {
         let Some(script) = &self.script else {
             return Opened::Unavailable(
@@ -428,19 +496,38 @@ impl LanguageTool for TypeScriptCompiler {
                 "the TypeScript compiler's process script is not a file: {script}"
             ));
         }
-        let Some(runtime) = find_runtime(&places.search_path) else {
+        let runtimes = find_runtimes(&places.search_path);
+        if runtimes.is_empty() {
             return Opened::Unavailable(format!(
                 "no `{}` on PATH to run the TypeScript compiler",
                 RUNTIMES.join("` or `")
             ));
-        };
+        }
         Opened::Tool(Box::new(OpenedTypeScript {
-            runtime,
+            runtimes,
             script: script.clone(),
             compiler: found.path.clone(),
             repo_dir: repo_dir.to_string_lossy().into_owned(),
             timeout: PROCESS_TIMEOUT,
         }))
+    }
+
+    /// The copy, and each runtime's file as it is on disk: a compiler that could not run, its
+    /// runtime too old, may run once one of them is another. None where `open` itself says why.
+    fn open_conditions(
+        &self,
+        _repo_dir: &Path,
+        found: &FoundCopy,
+        places: &CopyPlaces,
+    ) -> Option<String> {
+        let script = self.script.as_ref()?;
+        let runtimes = find_runtimes(&places.search_path);
+        if runtimes.is_empty() || !Path::new(script).is_file() {
+            return None;
+        }
+        let mut lines = vec![format!("{} {}", found.path, found.version)];
+        lines.extend(runtimes.iter().map(|runtime| file_identity(runtime)));
+        Some(lines.join("\n"))
     }
 
     fn built_with(
@@ -481,7 +568,7 @@ mod tests {
         let script = dir.join("process.sh");
         std::fs::write(&script, body).unwrap();
         OpenedTypeScript {
-            runtime: "/bin/sh".to_string(),
+            runtimes: vec!["/bin/sh".to_string()],
             script: script.to_string_lossy().into_owned(),
             compiler: "/compiler".to_string(),
             repo_dir: dir.to_string_lossy().into_owned(),
@@ -587,7 +674,7 @@ mod tests {
     fn a_runtime_not_there_is_worded_by_the_spawn_helper() {
         let dir = scratch("gone");
         let mut tool = opened(&dir, "", PROCESS_TIMEOUT);
-        tool.runtime = "/nowhere/node".to_string();
+        tool.runtimes = vec!["/nowhere/node".to_string()];
         assert_eq!(
             answer(&tool, &|_| None),
             Err("the TypeScript compiler's process failed: ENOENT: no such file or directory, posix_spawn '/nowhere/node'".to_string())
@@ -672,6 +759,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A runtime that answers it is too old, and what it says.
+    #[cfg(unix)]
+    fn too_old(dir: &Path, name: &str) -> String {
+        let file = stand_in(dir, name);
+        let answer = format!(r#"{{"unavailable":"{name} is too old","runtimeTooOld":true}}"#);
+        std::fs::write(&file, format!("#!/bin/sh\necho '{answer}'\n")).unwrap();
+        file
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_runtime_that_is_too_old_is_passed_over_for_the_next() {
+        let dir = scratch("tooold");
+        let mut tool = opened(&dir, "echo '{\"answers\":[]}'\n", PROCESS_TIMEOUT);
+        tool.runtimes.insert(0, too_old(&dir, "old-one"));
+        assert_eq!(answer(&tool, &|_| None), Ok(Answered::Answers(vec![])));
+        tool.runtimes[1] = too_old(&dir, "old-two");
+        assert_eq!(
+            answer(&tool, &|_| None),
+            Ok(Answered::Unavailable("old-one is too old".to_string()))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_compiler_that_could_not_run_rested_on_changes_with_its_runtime() {
+        let dir = scratch("conditions");
+        let script = dir.join("s.js");
+        std::fs::write(&script, "").unwrap();
+        let tool = TypeScriptCompiler::with_script(&script.to_string_lossy());
+        let found = FoundCopy {
+            whose: "code-graph".into(),
+            path: "/c".into(),
+            version: "5.9.3".into(),
+            note: None,
+        };
+        let places = CopyPlaces {
+            search_path: dir.to_string_lossy().into_owned(),
+            ..CopyPlaces::default()
+        };
+        let conditions = || tool.open_conditions(&dir, &found, &places);
+        assert_eq!(conditions(), None);
+        let node = stand_in(&dir, "node");
+        let first = conditions();
+        assert!(first.is_some());
+        assert_eq!(conditions(), first);
+        std::fs::write(&node, "#!/bin/sh\n# another\n").unwrap();
+        let second = conditions();
+        assert_ne!(second, first);
+        stand_in(&dir, "bun");
+        assert_ne!(conditions(), second);
+        std::fs::remove_file(&script).unwrap();
+        assert_eq!(conditions(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn installed_packages_are_listed_by_name_and_version() {
         let dir = scratch("installed");
@@ -742,7 +886,7 @@ mod tests {
             }
             Opened::Tool(_) => panic!("opened with no runtime"),
         }
-        assert_eq!(find_runtime(&dir.to_string_lossy()), None);
+        assert!(find_runtimes(&dir.to_string_lossy()).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -757,7 +901,7 @@ mod tests {
     }
 
     /// The compiler's process runs on Node when the search path has `node`, wherever `bun` is;
-    /// on Bun only when it has no `node`.
+    /// on Bun when it has no `node`, or one that is too old.
     #[cfg(unix)]
     #[test]
     fn the_process_runs_on_node_when_found_else_on_bun() {
@@ -767,9 +911,9 @@ mod tests {
         std::fs::create_dir_all(&second).unwrap();
         let path = format!("{}{PATH_DELIMITER}{}", first.display(), second.display());
         let bun = stand_in(&first, "bun");
-        assert_eq!(find_runtime(&path), Some(bun));
+        assert_eq!(find_runtimes(&path), vec![bun.clone()]);
         let node = stand_in(&second, "node");
-        assert_eq!(find_runtime(&path), Some(node));
+        assert_eq!(find_runtimes(&path), vec![node, bun]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -27,6 +27,7 @@ import { scoreRuntime } from "../../benchmark/python.ts";
 import { readRuntime } from "../../benchmark/python_runtime.ts";
 import { ensureNativeAddon, lines } from "./parity.ts";
 import { pyrefly } from "./pyrefly-tool.ts";
+import { privateStateDir } from "../../lib/private-folder.ts";
 
 setDefaultTimeout(300_000);
 
@@ -37,7 +38,7 @@ type PyreflyAddon = {
   toolsRows(languages: string[], places: string): string;
   toolsLine(row: string): string;
   pyreflySupported(report: string): boolean;
-  pyreflyAnswer(input: string, program: string): string;
+  pyreflyAnswer(input: string, program: string, stateDir: string): string;
   pyreflyBuiltWith(repoDir: string, places: string[], program: string): string;
 };
 
@@ -81,7 +82,7 @@ function toolInput(repo: Record<string, string>): PythonInput {
 function answered(repo: Record<string, string>): Result {
   const input = toolInput(repo);
   expect(input.calls.length).toBeGreaterThan(0);
-  const out = JSON.parse(addon().pyreflyAnswer(JSON.stringify(input), pyrefly())) as Answer | { unavailable: string };
+  const out = JSON.parse(addon().pyreflyAnswer(JSON.stringify(input), pyrefly(), process.env.CODE_GRAPH_STATE_DIR!)) as Answer | { unavailable: string };
   if ("unavailable" in out) throw new Error(out.unavailable);
   expect(out.answers).toHaveLength(input.calls.length);
   return { ...out, input };
@@ -1144,7 +1145,7 @@ describe("a def that gives back the argument it is given, with no annotation", (
 describe("with no Pyrefly on the PATH", () => {
   test("the find order, the tools report and the missing tools answer name it, and offer code-graph's pinned copy", () => {
     // No Pyrefly, ty, uv or ruff on the PATH, and no home: Python's tool is code-graph's Pyrefly.
-    const empty: CopyPlaces = { searchPath: path.join(scratch, "empty"), stateDir: path.join(scratch, "state") };
+    const empty: CopyPlaces = { searchPath: path.join(scratch, "empty"), stateDir: privateStateDir() };
     const why = "the `pyrefly` command is missing: no `pyrefly` on PATH or in code-graph's tools folder; `code-graph tools install` installs it";
     expect(JSON.parse(addon().toolsFindCopy(PYREFLY_TOOL, JSON.stringify(empty)))).toEqual({ missing: why });
     const languages = ["python", "json"];
@@ -1164,7 +1165,7 @@ describe("with no Pyrefly on the PATH", () => {
     const olderBin = path.join(scratch, "older-pyrefly");
     mkdirSync(olderBin, { recursive: true });
     writeFileSync(path.join(olderBin, "pyrefly"), "#!/bin/sh\necho 'pyrefly 0.44.1'\n", { mode: 0o755 });
-    const where: CopyPlaces = { searchPath: olderBin, stateDir: path.join(scratch, "state") };
+    const where: CopyPlaces = { searchPath: olderBin, stateDir: privateStateDir() };
     const { missing } = JSON.parse(addon().toolsFindCopy(PYREFLY_TOOL, JSON.stringify(where))) as { missing: string };
     expect(missing).toBe(`the \`pyrefly\` at ${path.join(olderBin, "pyrefly")} is pyrefly 0.44.1, older than Pyrefly 1.5, the lowest code-graph supports, and code-graph's tools folder holds no copy; \`code-graph tools install\` installs it`);
   });
@@ -1172,7 +1173,7 @@ describe("with no Pyrefly on the PATH", () => {
   test("a `pyrefly` that is not there fails the answer with Bun's spawn wording", () => {
     const gone = path.join(scratch, "gone", "pyrefly");
     const input = toolInput({ "a.py": lines("def f() -> None:", "    f()") });
-    expect(() => addon().pyreflyAnswer(JSON.stringify(input), gone)).toThrow(`Pyrefly failed: ENOENT: no such file or directory, posix_spawn '${gone}'`);
+    expect(() => addon().pyreflyAnswer(JSON.stringify(input), gone, process.env.CODE_GRAPH_STATE_DIR!)).toThrow(`Pyrefly failed: ENOENT: no such file or directory, posix_spawn '${gone}'`);
   });
 });
 

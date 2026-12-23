@@ -342,36 +342,89 @@ fn placed_ids(
     Ok(found)
 }
 
-/// `areasOfSymbols`: the areas of each symbol (path, qualified name), in the order given, its main area first.
+/// A symbol whose areas are asked for: by its row's `id`, else by its file and name alone.
+#[derive(Clone, Copy)]
+pub struct SymbolAt<'a> {
+    pub id: Option<i64>,
+    pub path: &'a str,
+    pub qualified_name: &'a str,
+}
+
+/// What of a symbol decides whether it is test code, with the areas its answers show.
+#[derive(Default)]
+pub struct SymbolAreas {
+    /// Its areas, its main one first.
+    pub names: Vec<String>,
+    /// Whether it is placed by name, itself or through the nearest placed symbol around it.
+    pub(crate) placed: bool,
+    /// Whether its own language marks it as test code.
+    pub(crate) marked_test: bool,
+}
+
+impl SymbolAreas {
+    /// The one rule for whether a symbol is test code: it is when "tests" is among its areas, by name
+    /// or by path, or its file is a test file; else a placement by name in another area makes it
+    /// production code; else its language's own mark decides.
+    pub fn is_test_code(&self, in_test_file: bool) -> bool {
+        in_test_file
+            || self.names.iter().any(|name| name == TESTS_AREA)
+            || (self.marked_test && !self.placed)
+    }
+
+    /// The symbol's lane, its file judged by the areas given to its path.
+    pub fn lane(&self) -> &'static str {
+        if self.is_test_code(false) {
+            TEST_LANE
+        } else {
+            PRODUCT_LANE
+        }
+    }
+}
+
+/// Whether the symbol's own language marks it as test code. A name alone may be written twice, as
+/// `cfg(test)` and `cfg(not(test))` twins are: it is marked when each symbol of it is.
+fn is_marked_test(db: &Connection, layer: &str, symbol: SymbolAt) -> rusqlite::Result<bool> {
+    let marked: Option<i64> = match symbol.id {
+        Some(id) => db
+            .prepare_cached("SELECT marked_test FROM symbols WHERE id = ?")?
+            .query_row(params![id], |row| row.get(0))
+            .optional()?,
+        None => db
+            .prepare_cached("SELECT min(marked_test) FROM symbols WHERE layer = ? AND path = ? AND qualified_name = ?")?
+            .query_row(params![layer, symbol.path, symbol.qualified_name], |row| {
+                row.get(0)
+            })?,
+    };
+    Ok(marked == Some(1))
+}
+
+/// `areasOfSymbols`: the areas of each symbol, in the order given, its main area first, with what
+/// else decides whether it is test code.
 pub fn areas_of_symbols(
     db: &Connection,
     areas: &[Area],
     layer: &str,
-    symbols: &[(&str, &str)],
-) -> rusqlite::Result<Vec<Vec<String>>> {
+    symbols: &[SymbolAt],
+) -> rusqlite::Result<Vec<SymbolAreas>> {
     let mut by_path: HashMap<&str, Vec<String>> = HashMap::new();
-    for (path, _) in symbols {
+    for symbol in symbols {
         by_path
-            .entry(path)
-            .or_insert_with(|| areas_by_pattern(areas, path));
+            .entry(symbol.path)
+            .or_insert_with(|| areas_by_pattern(areas, symbol.path));
     }
     symbols
         .iter()
-        .map(|(path, qualified_name)| {
-            let placed = placing_areas(areas, &placed_ids(db, layer, path, qualified_name)?);
-            let by_file = by_path.get(path).cloned().unwrap_or_default();
-            Ok(distinct(placed.into_iter().chain(by_file)))
+        .map(|symbol| {
+            let ids = placed_ids(db, layer, symbol.path, symbol.qualified_name)?;
+            let placed = placing_areas(areas, &ids);
+            let by_file = by_path.get(symbol.path).cloned().unwrap_or_default();
+            Ok(SymbolAreas {
+                placed: !placed.is_empty(),
+                marked_test: is_marked_test(db, layer, *symbol)?,
+                names: distinct(placed.into_iter().chain(by_file)),
+            })
         })
         .collect()
-}
-
-/// `laneOfSymbolAreas`: test code when "tests" is among its areas.
-pub fn lane_of_symbol_areas(areas: &[String]) -> &'static str {
-    if areas.iter().any(|area| area == TESTS_AREA) {
-        TEST_LANE
-    } else {
-        PRODUCT_LANE
-    }
 }
 
 /// `layerFiles`: the paths of a layer's files, by path.
@@ -489,9 +542,15 @@ impl AreaFilter {
         path: &str,
         qualified_name: &str,
     ) -> rusqlite::Result<bool> {
-        let held = areas_of_symbols(db, &self.areas, layer, &[(path, qualified_name)])?
+        let symbol = SymbolAt {
+            id: None,
+            path,
+            qualified_name,
+        };
+        let held = areas_of_symbols(db, &self.areas, layer, &[symbol])?
             .pop()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .names;
         Ok(self
             .only_names
             .as_ref()

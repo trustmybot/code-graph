@@ -23,6 +23,7 @@ import { extractFileNative, nativeAddonPath } from "../../../src/native/index.ts
 import { frozenAnswers } from "../../lib/frozen.ts";
 import { ensureNativeAddon, lines, ROOT } from "./parity.ts";
 import { savedInput, scrubbed } from "./saved-inputs.ts";
+import { privateStateDir, stateScrubbed } from "../../lib/private-folder.ts";
 
 setDefaultTimeout(300_000);
 
@@ -72,7 +73,7 @@ function go(): string {
 let sharedState: string;
 beforeAll(async () => {
   ensureNativeAddon();
-  sharedState = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-native-go-state-")));
+  sharedState = privateStateDir();
 });
 
 let scratch: string;
@@ -93,7 +94,7 @@ const realGoRelease = realGoVersion.split(" ")[2] ?? "";
  * frozen answers name them.
  */
 const scrub = <T>(value: T): T => {
-  const text = JSON.stringify(scrubbed(value, { scratch, state: sharedState, go: realGo, "go version": realGoVersion, "go release": realGoRelease, "module cache": realModuleCache }));
+  const text = JSON.stringify(stateScrubbed(scrubbed(value, { scratch, state: sharedState, go: realGo, "go version": realGoVersion, "go release": realGoRelease, "module cache": realModuleCache })));
   return text === undefined ? value : (JSON.parse(text.replace(/gotypes\/[0-9a-f]{64}/g, "gotypes/<key>")) as T);
 };
 
@@ -200,7 +201,7 @@ describe("Go's helper", () => {
   });
 
   test("the helper's key and path are the same strings in both halves, before it is built", () => {
-    const state = path.join(scratch, "state");
+    const state = privateStateDir();
     const native = addon().goHelper(go(), state);
     const helper = JSON.parse(native!) as BuiltHelper;
     expect(helper.built).toBe(false);
@@ -215,7 +216,7 @@ describe("Go's helper", () => {
   test("a helper built once is reused without building again, and a helper of another key is removed", async () => {
     const input = toolInput({ "go.mod": GO_MOD("example.test/reuse"), "a/a.go": lines("package a", "", "func F() int { return G() }", "", "func G() int { return 1 }") });
     // The first answer builds the helper, and removes a helper of another key.
-    const state = path.join(scratch, "state");
+    const state = privateStateDir();
     const stale = path.join(state, "tools", "gotypes", "an-older-key");
     mkdirSync(stale, { recursive: true });
     writeFileSync(path.join(stale, "gotypes"), "");
@@ -422,7 +423,7 @@ describe("Go's answers", () => {
 
 describe("with no Go on the PATH", () => {
   test("the find order, the tools report and the missing tools answer alike: type-based resolution for Go cannot run", () => {
-    const empty: CopyPlaces = { searchPath: path.join(scratch, "empty"), stateDir: path.join(scratch, "state") };
+    const empty: CopyPlaces = { searchPath: path.join(scratch, "empty"), stateDir: privateStateDir() };
     const found = frozen.expect("no go: found", scrub(JSON.parse(addon().toolsFindCopy(GO_TOOL, JSON.stringify(empty)))));
     expect(found).toEqual({ missing: "the `go` command is missing: no `go` on PATH; install the language's toolchain, as code-graph installs no language" });
     const languages = ["go", "java", "json"];
@@ -436,7 +437,7 @@ describe("with no Go on the PATH", () => {
 
   test("a `go` that is not there: no helper, and the tool opens unavailable with the same reason", async () => {
     const gone = path.join(scratch, "gone", "go");
-    const state = path.join(scratch, "state");
+    const state = privateStateDir();
     expect(addon().goHelper(gone, state)).toBeNull();
     const input = toolInput({ "go.mod": GO_MOD("example.test/a"), "a/a.go": lines("package a", "", "func F() { F() }") });
     const native = addon().goAnswer(JSON.stringify(input), gone, state);
@@ -451,7 +452,7 @@ describe("with no Go on the PATH", () => {
     // A `go` that reports its version and passes every other command to the real one.
     writeFileSync(fake, ["#!/bin/sh", `if [ "$1" = "version" ]; then echo 'go version go1.22.0 darwin/arm64'; exit 0; fi`, `exec '${go()}' "$@"`, ""].join("\n"));
     chmodSync(fake, 0o755);
-    const where: CopyPlaces = { searchPath: bin, stateDir: path.join(scratch, "state") };
+    const where: CopyPlaces = { searchPath: bin, stateDir: privateStateDir() };
     const input = toolInput({ "go.mod": GO_MOD("example.test/a"), "a/a.go": lines("package a", "", "func F() { F() }") });
     for (const built of [false, true]) {
       // The Rust adapter builds the helper of the reported Go when it first answers.

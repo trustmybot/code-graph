@@ -13,13 +13,15 @@ use code_graph_read::{PROGRAM_NAME, newer_graph_refusal, open_read_only};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use code_graph_read::GRAPH_SCHEMA_VERSION;
 pub use strategies::{NAME_BASED, RESOLUTION_STRATEGIES, TYPE_BASED};
 
 /// How long an open for write waits on a lock another process holds: `BUSY_TIMEOUT_MS`.
 const BUSY_TIMEOUT_MS: u32 = 30_000;
+/// How long `switch_to_wal` sleeps before it tries again.
+const WAL_SWITCH_PAUSE: Duration = Duration::from_millis(5);
 
 /// The layer of the base branch's commit.
 pub const BASE_LAYER: &str = "base";
@@ -149,6 +151,7 @@ pub fn open_graph_db_at(
 ) -> Result<Connection, String> {
     let shown = file.display().to_string();
     let failure = |error: rusqlite::Error| format!("{shown}: {error}");
+    let give_up_at = Instant::now() + Duration::from_millis(BUSY_TIMEOUT_MS.into());
     let is_host = program != PROGRAM_NAME;
     let refuse_of = |version: i64, marked: bool| {
         if version > GRAPH_SCHEMA_VERSION {
@@ -171,8 +174,7 @@ pub fn open_graph_db_at(
     let mut db = Connection::open(file).map_err(failure)?;
     db.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)
         .map_err(failure)?;
-    db.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))
-        .map_err(failure)?;
+    switch_to_wal(&db, give_up_at).map_err(failure)?;
     db.pragma_update(None, "foreign_keys", "ON")
         .map_err(failure)?;
     let (version, marked) = version_and_mark(&db).map_err(failure)?;
@@ -203,10 +205,43 @@ pub fn open_graph_db_at(
         host_mark::mark(&marking).map_err(failure)?;
         marking.commit().map_err(failure)?;
     }
+    // `switch_to_wal` may have left the open a shorter wait than its caller's own writes get.
+    db.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS.into()))
+        .map_err(failure)?;
     if is_host {
         recheck_if_due(&mut db, program, repo_dir).map_err(failure)?;
     }
     Ok(db)
+}
+
+/// Puts the file `db` is open on in WAL mode, waiting until `give_up_at` for another connection that
+/// is writing it.
+///
+/// SQLite's busy timeout alone does not wait here: the switch reads the file's header, then asks for
+/// the write lock with that read still open, and SQLite never calls the busy handler to turn a read
+/// into a write (`sqlite3BtreeSetVersion` and `btreeBeginTrans` in its source), as two such waits
+/// could block each other. So two processes that make one graph file at once met "database is locked"
+/// at once. The failed switch has changed nothing and let its locks go, so it is safe to repeat.
+///
+/// After a retry, `db`'s busy timeout is what is left until `give_up_at`, so the open's later waits
+/// end by then too; the open sets it back.
+fn switch_to_wal(db: &Connection, give_up_at: Instant) -> rusqlite::Result<()> {
+    loop {
+        let switched = db.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()));
+        let left = give_up_at.saturating_duration_since(Instant::now());
+        let is_busy = |error: &rusqlite::Error| {
+            error
+                .sqlite_error()
+                .is_some_and(|error| error.extended_code.get() == rusqlite::ffi::SQLITE_BUSY)
+        };
+        match switched {
+            Err(error) if is_busy(&error) && !left.is_zero() => {
+                std::thread::sleep(WAL_SWITCH_PAUSE.min(left));
+                db.busy_timeout(give_up_at.saturating_duration_since(Instant::now()))?;
+            }
+            switched => return switched,
+        }
+    }
 }
 
 /// The graph's schema version and whether it is marked as a host's. The mark is read first: a host's
@@ -887,6 +922,106 @@ mod tests {
             )
             .unwrap();
         assert_eq!(columns, 1);
+    }
+
+    /// The opens of the race below: enough that one with no wait for the switch fails in some.
+    const RACES: usize = 300;
+
+    #[test]
+    fn opens_that_make_the_same_graph_at_once_all_succeed() {
+        for openers in [2, 4] {
+            let failed: Vec<String> = (0..RACES / openers)
+                .flat_map(|round| {
+                    let file = scratch(&format!("race-{openers}-{round}"));
+                    let start = std::sync::Arc::new(std::sync::Barrier::new(openers));
+                    let opens: Vec<_> = (0..openers)
+                        .map(|_| {
+                            let (file, start) = (file.clone(), start.clone());
+                            std::thread::spawn(move || {
+                                start.wait();
+                                open_graph(&file).map(drop)
+                            })
+                        })
+                        .collect();
+                    let refused: Vec<String> = opens
+                        .into_iter()
+                        .filter_map(|open| open.join().unwrap().err())
+                        .collect();
+                    std::fs::remove_dir_all(file.ancestors().nth(2).unwrap()).unwrap();
+                    refused
+                })
+                .collect();
+            assert_eq!(failed, Vec::<String>::new(), "{openers} at once");
+        }
+    }
+
+    /// A connection that holds the write lock of a new graph file not yet in WAL mode, as an open
+    /// that is switching it does for a moment.
+    fn holder_of_new_file(file: &Path) -> Connection {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let holder = Connection::open(file).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        holder
+    }
+
+    #[test]
+    fn an_open_waits_for_the_process_that_is_making_the_graph() {
+        let file = scratch("being-made");
+        let holder = holder_of_new_file(&file);
+        let opening = {
+            let file = file.clone();
+            std::thread::spawn(move || open_graph(&file))
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!opening.is_finished(), "the open did not wait");
+        holder.execute_batch("COMMIT").unwrap();
+        let db = opening.join().unwrap().unwrap();
+        let pragma = |name: &str| -> rusqlite::types::Value {
+            db.query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(pragma("journal_mode"), "wal".to_string().into());
+        assert_eq!(pragma("user_version"), GRAPH_SCHEMA_VERSION.into());
+        // The wait left to the open is not what its caller's own writes wait.
+        assert_eq!(pragma("busy_timeout"), i64::from(BUSY_TIMEOUT_MS).into());
+    }
+
+    #[test]
+    fn a_switch_to_wal_gives_up_with_sqlites_error_when_its_wait_ends() {
+        let file = scratch("kept-locked");
+        let holder = holder_of_new_file(&file);
+        let db = Connection::open(&file).unwrap();
+        for wait in [Duration::ZERO, Duration::from_millis(300)] {
+            let start = Instant::now();
+            let error = switch_to_wal(&db, start + wait).unwrap_err();
+            assert_eq!(error.to_string(), "database is locked");
+            assert!(start.elapsed() >= wait);
+            // Far below the 5 seconds rusqlite's own busy timeout would add.
+            assert!(start.elapsed() < wait + Duration::from_secs(3));
+        }
+        // A lock no read gets past is waited for by SQLite itself, within the same limit.
+        holder.execute_batch("COMMIT; BEGIN EXCLUSIVE").unwrap();
+        db.busy_timeout(Duration::from_millis(300)).unwrap();
+        let start = Instant::now();
+        let error = switch_to_wal(&db, start + Duration::from_millis(300)).unwrap_err();
+        assert_eq!(error.to_string(), "database is locked");
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_switch_to_wal_raises_any_other_error_at_once() {
+        let file = scratch("not-a-graph");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "notes on shipping\n".repeat(100)).unwrap();
+        let db = Connection::open(&file).unwrap();
+        let start = Instant::now();
+        let error = switch_to_wal(&db, start + Duration::from_secs(30)).unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(ErrorCode::NotADatabase),
+            "{error}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

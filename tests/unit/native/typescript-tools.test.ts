@@ -25,6 +25,7 @@ import { PINNED_HONO, pinnedRepo } from "../../lib/pinned-repo.ts";
 import { dependencyFolder } from "../../lib/pinned-tools.ts";
 import { ensureNativeAddon, lines, ROOT } from "./parity.ts";
 import { savedInput, scrubbed } from "./saved-inputs.ts";
+import { privateStateDir, stateScrubbed } from "../../lib/private-folder.ts";
 
 setDefaultTimeout(600_000);
 
@@ -81,7 +82,7 @@ afterEach(() => {
 });
 
 /** `value` with this run's scratch folder, the compiler's copy and the repo's folder written as placeholders, as the frozen answers name them. */
-const scrub = <T>(value: T, more: Record<string, string> = {}): T => scrubbed(value, { scratch, compiler: COMPILER, root: ROOT, ...more });
+const scrub = <T>(value: T, more: Record<string, string> = {}): T => stateScrubbed(scrubbed(value, { scratch, compiler: COMPILER, root: ROOT, ...more }));
 
 /** Asserts `native`, scrubbed, is the frozen answer of case `name`, and returns `native`. */
 function same<T>(name: string, native: T): T {
@@ -209,7 +210,7 @@ const TSCONFIG = (options: Record<string, unknown> = {}, more: Record<string, un
 
 describe("the TypeScript compiler's copy", () => {
   test("with no copy installed: the find order, the tools report and the missing tools answer alike", () => {
-    const empty: CopyPlaces = { searchPath: path.join(scratch, "empty"), stateDir: path.join(scratch, "state") };
+    const empty: CopyPlaces = { searchPath: path.join(scratch, "empty"), stateDir: privateStateDir() };
     const found = same("no copy: found", JSON.parse(addon().toolsFindCopy(JSON.stringify({ tool: "the TypeScript compiler" }), JSON.stringify(empty))));
     expect(found).toMatchObject({ missing: expect.stringContaining("the TypeScript compiler") });
     const languages = ["typescript", "tsx", "javascript", "json"];
@@ -221,7 +222,7 @@ describe("the TypeScript compiler's copy", () => {
   });
 
   test("with code-graph's copy in its tools folder: found alike", () => {
-    const state = path.join(scratch, "state");
+    const state = privateStateDir();
     const folder = path.join(state, "tools", "typescript");
     mkdirSync(path.dirname(folder), { recursive: true });
     symlinkSync(COMPILER, folder, "dir");

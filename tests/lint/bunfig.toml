@@ -1,0 +1,4 @@
+# The tests that call nothing of the Rust core run with this file (bun test --config): the root
+# bunfig.toml's preloads without tests/lib/native-addon.ts, which builds the addon.
+[test]
+preload = ["./tests/lib/isolate-state.ts"]

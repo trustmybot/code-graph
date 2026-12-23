@@ -14,6 +14,22 @@ pub mod labels {
     pub const SETTING: &str = "setting";
 }
 
+/// The `bound` of a name the code takes from a module it loads by a call, `import(p)` or
+/// `require(p)`: `hint` is the module and `dst_name` its export, looked up as an import's.
+pub const LOADED: &str = "loaded";
+/// The same, of a name a variable of the file itself holds, `local`: when the module gives no
+/// definition of the repo, the name is that variable.
+pub const LOADED_VARIABLE: &str = "loaded-variable";
+/// The hint of an `imports` edge whose module's path cannot be known from the file; its `dst_name`
+/// is the path's text. No package name or relative path is spelled so.
+pub const UNKNOWN_PATH: &str = "<unknown path>";
+/// The kind of an edge to a script something runs in a process of its own. With a `hint`, the path
+/// of the script from the file's folder, it is made only when that file is a program of the repo;
+/// with none, as a shell script writes it, `dst_name` is the script's file name.
+pub const RUNS: &str = "runs";
+/// The kind of an edge to a file the code reads as text; `hint` is its path from the file's folder.
+pub const READS_FILE: &str = "reads_file";
+
 /// One definition of a file (`ExtractedSymbol`), with the fields the languages ported so far write.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ExtractedSymbol {
@@ -54,7 +70,11 @@ pub struct ExtractedSymbol {
     /// 1 on a method a construction of its class runs, a constructor (`constructs`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub constructs: Option<u32>,
-    /// A class's bases by the names its file gives them, '' for one that is no plain name (`bases`).
+    /// 1 on a symbol its own language marks as test code (`markedTest`), never by its name.
+    #[serde(rename = "markedTest", skip_serializing_if = "Option::is_none")]
+    pub marked_test: Option<u32>,
+    /// A class's bases by the names its file gives them, '' for one no lookup follows
+    /// (`bases`). In Python, a dotted one, `conf.Shop`, starts with a name the file's imports bind.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bases: Option<Vec<String>>,
     /// The names a class's own body binds to anything but a method (`fields`).
@@ -73,7 +93,8 @@ pub struct ExtractedEdge {
     /// Where the language finds the name before the file's own names and imports (`bound`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound: Option<String>,
-    /// On an `imports` edge, the name the import binds when it is not the imported one (`local`).
+    /// On an `imports` edge, the name the import binds when it is not the imported one (`local`); on a
+    /// name bound as LOADED or LOADED_VARIABLE, the name the code writes, absent on a member's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local: Option<String>,
     /// 1 on a call written in the symbol it starts from (`call`).
@@ -96,6 +117,9 @@ pub struct ExtractedEdge {
     #[serde(rename = "inMacro", skip_serializing_if = "Option::is_none")]
     pub in_macro: Option<u32>,
     /// On a `reads_config` edge, the path of the key the code reads, outermost part first (`key`).
+    /// In Python, on an edge that names a member of a dotted name, the module that name may be: a
+    /// module as an import writes it, then each name looked up from there; on an `import`
+    /// statement's edge, the module the statement binds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<Vec<String>>,
 }
@@ -125,15 +149,32 @@ impl ExternalLookup {
     }
 }
 
-/// A name a file gives other files without declaring it under that name (`ExtractedExport`).
+/// The name of what a CommonJS module exports as a whole, `f` in `module.exports = f`, as
+/// TypeScript's own symbol for it is called. No code can import a name written so.
+pub const WHOLE_EXPORT: &str = "export=";
+
+/// A name a file gives other files (`ExtractedExport`). In TypeScript and JavaScript every exported
+/// name is one; in Python, those the file does not declare.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ExtractedExport {
-    /// `name` is `original` from `source`.
+    /// `name` is `original` from `source`, or the file's own `original` with none. `target` is the
+    /// one symbol it is, for a function written in place, which no name of the file need reach: its
+    /// row in the file, and its candidate's id once handed to the resolver.
     Name {
         name: String,
         original: String,
         source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<usize>,
+    },
+    /// `name` is what the module `source` exports as a whole, which the file's own variable
+    /// `original` holds, as `const original = require(source)` makes it; the variable itself when
+    /// that module names no such symbol.
+    Held {
+        name: String,
+        original: String,
+        source: String,
     },
     /// Every name of `source` its language's star rule gives.
     Star { source: String },

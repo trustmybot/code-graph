@@ -42,10 +42,10 @@ pub const DIFF_USAGE: &str = r#"Usage: code-graph diff [<commit> [<commit>] | <c
   snapshot; the folder, graph.db and its WAL files when missing; .gitignore when missing. For an
   index or working-folder side, a temp copy of the index, removed after the run, and the blob, tree
   and commit objects in .git/objects that no ref names, which git gc prunes; with type-based
-  resolution, language tools' scratch folders, removed after, and on a Go repo the Go helper,
-  rebuilt in code-graph's tools folder when its key (Go version, source, build flags, machine type)
-  changes, other builds removed, and go build's outputs in the user's GOCACHE. Never the index,
-  branches, tags, HEAD, stash or working files.
+  resolution, language tools' scratch folders in code-graph's own state folder, removed after, and
+  on a Go repo the Go helper, rebuilt in code-graph's tools folder when its key (Go version, source,
+  build flags, machine type) changes, other builds removed, and go build's outputs in the user's
+  GOCACHE. Never the index, branches, tags, HEAD, stash or working files.
   --strategy <name>  how calls are resolved: type-based (the default) or name-based
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output
@@ -67,9 +67,11 @@ pub const DUPLICATES_USAGE: &str = r#"Usage: code-graph duplicates [--by name|si
   --help         print this help"#;
 
 pub const EDGES_USAGE: &str = r#"Usage: code-graph edges [--from <area>] [--to <area>] [--kind call|import] [--limit <n>] [--offset <n>]
-  List the resolved calls and imports from one area into another, to check the layering.
+  List the calls and imports that cross from one area (a module, package or layer) into another,
+  to check a module boundary or dependency rule. Only resolved edges count.
   With --from and --to, the file pairs between them with sample edges; with one of them, the
   counts to or from each other area; with neither, the counts between every pair of areas.
+  It needs areas; with none declared, it says so.
   --from <area>   the area the edges leave
   --to <area>     the area the edges enter
   --kind <kind>   only calls (call) or only imports (import); both by default
@@ -93,7 +95,8 @@ pub const FIND_USAGE: &str = r#"Usage: code-graph find <query>
 pub const IMPACT_USAGE: &str = r#"Usage: code-graph impact <name or file> [--path <file>] [--depth <n>] [--may] [--limit <n>] [--offset <n>]
   List what a change to a symbol (or to each symbol of a file) may break: its callers at every depth
   over proven calls and constructions, each with its depth, then the tests that cover the symbol or
-  any caller. A cycle is walked once. With --may, callers reached only through a may edge, a possible
+  any caller. Code that runs a script in a process of its own is listed as running it, and is
+  followed as a caller is. A cycle is walked once. With --may, callers reached only through a may edge, a possible
   but unproven call, are listed apart and labelled, never counted with the proven ones.
   --path <file>  the symbol's file, when several share the name (or write path#name)
   --depth <n>    the most calls away to walk, 1 or more; no limit by default
@@ -130,10 +133,11 @@ pub const PATH_USAGE: &str = r#"Usage: code-graph path <from> <to> [--max-depth 
   --json         print machine output
   --help         print this help"#;
 
-pub const SCOPE_USAGE: &str = r#"Usage: code-graph scope --objective <text> [--anchor <symbol or file>]...
+pub const SCOPE_USAGE: &str = r#"Usage: code-graph scope --objective <text> [--anchor <symbol, file or folder>]...
   Draft a change's files and tests from the code graph; needs an objective or an anchor.
   --objective <text>  what the change should achieve
-  --anchor <name>     a symbol (name, Class.method or path#name) or a file the change is about; repeatable
+  --anchor <name>     a symbol (name, Class.method or path#name), a file, or a folder for every file
+                      under it (end it in / when a symbol has its name), the change is about; repeatable
   --ref <ref>    the commit to compare the graph to; default HEAD
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output
@@ -147,7 +151,8 @@ pub const STATS_USAGE: &str = r#"Usage: code-graph stats
   --help         print this help"#;
 
 pub const SYMBOL_USAGE: &str = r#"Usage: code-graph symbol <name or file> [--path <file>]
-  Show a symbol's (or a file's) callers, importers, callees and tests.
+  Show a symbol's (or a file's) callers, importers, callees and tests. When it has no test, the test
+  files that load a module by a path the graph could not follow are named.
   For a name the project calls but never defines, such as a library function, lists its callers.
   --path <file>  the symbol's file, when several share the name
   --ref <ref>    the commit to compare the graph to; default HEAD
@@ -158,7 +163,9 @@ pub const SYMBOL_USAGE: &str = r#"Usage: code-graph symbol <name or file> [--pat
 pub const TESTS_FOR_USAGE: &str = r#"Usage: code-graph tests-for <name or file>...
   List the tests to run for a change: those that cover each named symbol (or file) directly or
   through its callers at any depth, over proven calls, each once, with the symbol it reaches and
-  how many calls away it is. Write path#name for a name several files define.
+  how many calls away it is. A test that runs a script in a process of its own covers what the
+  script loads and calls, and one that reads a file as text covers the file; the line says so. When a symbol has no test, the test files that load a module by a path
+  the graph could not follow are named too. Write path#name for a name several files define.
   --ref <ref>    the commit to compare the graph to; default HEAD
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output

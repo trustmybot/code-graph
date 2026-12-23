@@ -43,7 +43,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bun scripts/release-rules.ts check-stable "$GITHUB_REF_NAME" "$GITHUB_SHA"
 
-  # The same suite as ci.yml's test job, on the tagged commit, before anything is released.
+  # The whole suite on the tagged commit, before anything is released. ci.yml's test job runs only the
+  # tests a pull request's change reaches.
   test:
     needs: version
     runs-on: ubuntu-latest
@@ -68,7 +69,8 @@ jobs:
           CODE_GRAPH_REQUIRE_JDK: "1"
       - run: bun tests/lint/links.ts
 
-  # The Rust core on Linux (native-tests.yml), the same job as ci.yml's.
+  # The Rust core on Linux (native-tests.yml). ci.yml has no such job: a pull request runs the cargo
+  # tests of the crates it changes.
   native:
     needs: version
     uses: ./.github/workflows/native-tests.yml

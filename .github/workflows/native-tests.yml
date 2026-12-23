@@ -1,9 +1,10 @@
 name: native tests
 
 # The Rust core (docs/RUST_MIGRATION.md): formatted, clean under clippy and tested, then built as the
-# Node-API addon Bun loads and tested through it, on the one machine the caller names. ci.yml calls it
-# for Linux. release.yml calls it once for Linux and once for macOS: a job that needs a call waits for
-# every job in it, so each machine has a call of its own.
+# Node-API addon Bun loads and tested through it, on the one machine the caller names. Only
+# release.yml calls it, on an rc or stable tag, once for Linux and once for macOS: a job that needs a
+# call waits for every job in it, so each machine has a call of its own. A pull request runs the tests
+# of the crates it changes in ci.yml (docs/RELEASE.md, "What runs when").
 
 on:
   workflow_call:

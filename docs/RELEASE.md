@@ -32,9 +32,37 @@ A person installs the main tarball's URL, `https://github.com/trustmybot/code-gr
 - **Edge case.** A commit lands on a branch other than `dev`, with no tag. Nothing is released.
 - **Edge case.** The placeholder packages already on npm under `@trustmybot` are not code-graph's builds; no workflow publishes to npm.
 
+## 1a. What runs when
+
+**A push to `dev` or `main` runs static checks and lint, a pull request adds the tests its change reaches, and an rc or stable tag runs everything.**
+
+| Event | Workflow | What runs |
+|---|---|---|
+| a push to `dev` or `main` | `ci.yml`, job `test`, on Linux | Typecheck, the import boundaries, `cargo fmt --check`, `tests/lint` and the link check. No other test, no build of the Rust core, no language tool. A push to `dev` also makes the dev build (section 2). |
+| a pull request | `ci.yml`, job `test`, the check the rulesets require, on Linux | The same, then `bun run test:changed origin/<base>`, with only what the picked tests need built or installed. |
+| a tag `vX.Y.Z-rc.N` or `vX.Y.Z` | `release.yml` (section 3) | The whole `bun test`; the Rust core's formatting, clippy and tests on Linux and macOS; `install.ps1` on Windows; the six packages, `alpine`'s in its container. |
+
+[scripts/test-changed.ts](../scripts/test-changed.ts) picks a pull request's tests from the files changed since the merge base, and prints each with why; `--list` prints and runs nothing.
+
+| Changed | Runs |
+|---|---|
+| a crate of `rust/` | Its own `cargo test -p`, not its dependents', and the bun tests its row of the script's `COVERS` table names. |
+| a folder of `src/languages`, `src/native`, a workflow, an installer | The bun tests its row names. |
+| a file of `src/`, `scripts/` or a helper under `tests/` | The tests that import it. |
+| a test file | Itself. |
+| a frozen answer or a fixture | The tests that read it. |
+| what any test can depend on, such as `package.json`, `Cargo.lock` or `tests/lib` | The script's `FIXED_SET`. |
+
+A crate or a language folder without a row fails `tests/lint`, so add the row with the folder. So does a test file of `tests/unit` that no row, import, fixture or fixed set reaches: name it in the row of the code it tests, or in the script's `LEFT_OUT` with the reason.
+
+- **Example.** A pull request changes `rust/read/src/near.rs`. It runs `cargo test -p code-graph-read` and `tests/unit/near-names.test.ts`.
+- **Edge case.** Only prose changed. No test is picked, and the link check still runs.
+- **Edge case.** A change breaks a test that its own rows, imports and fixtures do not lead to. The pull request passes, and the rc's `test` job fails. Fix it on `dev`, and add the test to the row if the change should have reached it.
+- **Edge case.** clippy, macOS and `install.ps1` on Windows run on a tag alone, so what they find shows first there.
+
 ## 2. Every push to `dev` makes a dev build
 
-**Each push to `dev` runs `dev-release.yml`, which builds the six platform packages (section 3a), names the build with `scripts/dev-version.ts` and creates a GitHub prerelease tagged `v<dev version>` on the pushed commit, never marked latest, holding the assets (section 3b).** A maintainer can also start the run by hand on `dev`; started on another branch, it releases nothing. A newer push cancels a run still in progress. The run holds no test suite: the pull request's own `test` check gated the merge. Of the six packages it runs only the two Linux glibc ones (section 3a). Its `publish` job has `contents: write` and nothing more.
+**Each push to `dev` runs `dev-release.yml`, which builds the six platform packages (section 3a), names the build with `scripts/dev-version.ts` and creates a GitHub prerelease tagged `v<dev version>` on the pushed commit, never marked latest, holding the assets (section 3b).** A maintainer can also start the run by hand on `dev`; started on another branch, it releases nothing. A newer push cancels a run still in progress. The run holds no test suite (section 1a). Of the six packages it runs only the two Linux glibc ones (section 3a). Its `publish` job has `contents: write` and nothing more.
 
 | Part | Means |
 |---|---|
@@ -54,8 +82,8 @@ A person installs the main tarball's URL, `https://github.com/trustmybot/code-gr
 | Job | What it does |
 |---|---|
 | `version` | `bun scripts/release-rules.ts channel <tag>` reads the version and the channel, and fails on any other tag. For a stable tag, `check-stable` (section 5) runs before anything else. |
-| `test` | The same suite as `ci.yml`'s `test` job on the tagged commit: typecheck, boundary lint, `bun test`, link check. A failure stops the release. |
-| `native` | The Rust core's tests on `ubuntu-latest` (`native-tests.yml`, the workflow `ci.yml` calls too). A failure stops the release. |
+| `test` | The whole suite on the tagged commit: typecheck, boundary lint, `bun test`, link check. A failure stops the release. |
+| `native` | The Rust core's tests on `ubuntu-latest` (`native-tests.yml`): formatting, clippy, every crate's tests, and the addon's. A failure stops the release. |
 | `native-macos` | The same tests on `macos-latest`. Their result shows on the run and does not hold the release: no job needs this one, because GitHub often has no Apple Silicon machine free. |
 | `install-windows` | The tests of `install.ps1` on `windows-latest` (section 3b). A failure stops the release. |
 | `build` | The six platform packages, one job per target, every one but `darwin-arm64` smoke-tested (section 3a). A failure stops the release. |
@@ -66,8 +94,6 @@ A person installs the main tarball's URL, `https://github.com/trustmybot/code-gr
 - **Example 2.** A tag is neither `vX.Y.Z` nor `vX.Y.Z-rc.N`, such as `v0.2` or `release-1`. The `version` job fails and nothing is released.
 - **Example 3.** The same tag is pushed again. Its release already exists, so the run fails at `gh release create` and the release keeps its assets.
 - **Edge case.** `native-macos` gets no machine, or fails. The release is made all the same, and a stable tag still moves `main`; the run stays open, or ends red, for the maintainer to read.
-
-**Pull requests and pushes to `dev` or `main` run `ci.yml`: the `test` job, which the rulesets require, and `native`, the Rust core's tests, both on `ubuntu-latest` itself.** Nothing runs there on macOS, on Windows or in a container; an rc or stable tag runs the tests on those machines.
 
 ## 3a. The platform packages
 

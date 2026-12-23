@@ -248,8 +248,15 @@ pub trait LanguageTool: Sync {
     }
     fn open(&self, repo_dir: &Path, found: &FoundCopy, places: &CopyPlaces) -> Opened;
     /// For a tool whose `open` is too slow to try only to learn whether it works: the conditions
-    /// `open` rests on, read cheaply, as one text. None for a tool whose `open` is itself cheap.
-    fn open_conditions(&self, _found: &FoundCopy, _places: &CopyPlaces) -> Option<String> {
+    /// `open` rests on, read cheaply, as one text. None for a tool whose `open` is itself cheap. A
+    /// tool that opens and then answers `Answered::Unavailable` gives what that rested on: with
+    /// None, every check would find it opens and build the layer again.
+    fn open_conditions(
+        &self,
+        _repo_dir: &Path,
+        _found: &FoundCopy,
+        _places: &CopyPlaces,
+    ) -> Option<String> {
         None
     }
     /// What its answers rest on beyond the commit and the copy.

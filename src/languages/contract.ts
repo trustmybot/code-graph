@@ -26,13 +26,18 @@ export type NodeLabel = (typeof NODE_LABELS)[keyof typeof NODE_LABELS];
 
 export type EdgeType =
   | 'calls'
-  // A name read as a value, not called (TypeScript and JavaScript only): an argument, a loop's
-  // iterable, an element access's object. It ends at the variable, function or class it names.
+  // A name read as a value, not called (TypeScript, TSX, JavaScript and Python so far): an
+  // argument, a loop's iterable, an element access's object. It ends at the variable, function or
+  // class it names.
   | 'references'
   | 'imports'
   | 'instantiates'
   | 'sources'
+  // From code to a script it runs in a process of its own: a shell script's, by the script's name,
+  // or TypeScript's and JavaScript's, whose hint is the script's path from the file's folder.
   | 'runs'
+  // From code to a file it reads as text; its hint is the file's path from the reading file's folder.
+  | 'reads_file'
   | 'reads_data'
   | 'writes_data'
   | 'triggers_on'
@@ -104,8 +109,9 @@ export interface ExtractedSymbol {
   constructs?: 1;
   // A class's bases by the names its file gives them (`extends B`, `class C(B)`), which the
   // resolver looks up as the file binds them, an import under a new name included; '' for a
-  // base that is no plain name, such as `extends mixin(B)`. Absent when it has none, and on
-  // every other kind.
+  // base that is no plain name, such as `extends mixin(B)`. In Python, a dotted base whose first
+  // name an import at the top of the file binds is kept as written, `conf.Shop`. Absent when it
+  // has none, and on every other kind.
   bases?: string[];
   // The names a class's own body binds to anything but a method (trustmybot/tmb#287): a field or
   // a signature with no body in TypeScript, an attribute in Python. Each hides a method of the
@@ -177,6 +183,9 @@ export interface ExtractedEdge {
   // outermost part first, in the settings file `hint` names as an import of that file writes it.
   // dst_name is the path's name as a setting is named. The build resolves it to that key of the
   // file, else the deepest key above it that is one; with neither, no edge is made.
+  // In Python, on an edge that names a member of a dotted name, the module that name may be: a
+  // module as an import writes it, then each name looked up from there, ['pkg', 'conf'] for `conf`
+  // under `from pkg import conf`; on an `import` statement's edge, the module the statement binds.
   key?: string[];
 }
 
@@ -210,19 +219,29 @@ export type CallAt = CallMark & { pos: number; inMacro?: 1 };
 //   import's module. On an 'imports' edge, the import is one made inside a
 //   function, which holds only there;
 // - self: a call on the object itself (`this`, `self`, `cls`), and `hint` is
-//   its class; only that class and its parents are looked in.
-export type Bound = 'function' | 'value' | 'import' | 'self';
+//   its class; only that class and its parents are looked in;
+// - loaded: a name the code takes from a module it loads by a call, `import(p)` or `require(p)`:
+//   `hint` is the module, dst_name its export, and `local` the name the code writes, absent on a
+//   member of the module;
+// - loaded-variable: the same, held by a variable of the file itself, which the name is when the
+//   module gives no definition of the repo.
+export type Bound = 'function' | 'value' | 'import' | 'self' | 'loaded' | 'loaded-variable';
 
-// A name a file gives other files without declaring it under that name (trustmybot/tmb#233),
-// which the resolver follows to the declaration. `source` is a module specifier as the file
+// A name a file gives other files (trustmybot/tmb#233), which the resolver follows to the
+// declaration: in TypeScript and JavaScript every exported name, in Python those the file does not
+// declare. `source` is a module specifier as the file
 // writes it.
 // - name: `name` is `original` from `source`, or the file's own `original` when `source` is null;
+//   `target`, for a function written in place, is the row of the one symbol it is;
+// - held: `name` is what the module `source` exports as a whole (its own name `export=`), which the
+//   file's variable `original` holds, or that variable when the module names no such symbol;
 // - star: every name of `source` that the language's star rule gives;
 // - namespace: `name` is the whole module `source`, as `export * as name from` makes it;
 // - all: a Python module's `__all__`, its names when it is a plain list or tuple of strings,
 //   null when code builds it.
 export type ExtractedExport =
-  | { kind: 'name'; name: string; original: string; source: string | null }
+  | { kind: 'name'; name: string; original: string; source: string | null; target?: number }
+  | { kind: 'held'; name: string; original: string; source: string }
   | { kind: 'star'; source: string }
   | { kind: 'namespace'; name: string; source: string }
   | { kind: 'all'; names: string[] | null };
@@ -251,7 +270,7 @@ export type ExtractedShape = { line: number } & (
 export interface Extraction {
   symbols: ExtractedSymbol[];
   edges: ExtractedEdge[];
-  // Absent when the file re-exports nothing.
+  // Absent when there are none.
   exports?: ExtractedExport[];
   // Statements the language's parser could not read, each of which gave no edge (CODE_GRAPH.md,
   // "Data sources"); absent when there are none.

@@ -14,6 +14,7 @@ import { git } from "../../lib/git.ts";
 import { dependencyFolder } from "../../lib/pinned-tools.ts";
 import { commitFiles, gitRepo } from "../../lib/project.ts";
 import { MAIN_LAYER } from "../../lib/values.ts";
+import { privateStateDir } from "../../lib/private-folder.ts";
 
 setDefaultTimeout(60_000);
 
@@ -309,7 +310,7 @@ describe("code-graph diff", () => {
     const after = commitFiles(repo, { "registry.ts": registry(2) }, "another value");
     // A state folder of its own, with the TypeScript compiler and with installs off: a type-based
     // build would install the tools it misses.
-    const stateDir = path.join(scratch, "state");
+    const stateDir = privateStateDir();
     mkdirSync(path.join(stateDir, "tools"), { recursive: true });
     symlinkSync(dependencyFolder("typescript5"), path.join(stateDir, "tools", "typescript"), "dir");
     writeFileSync(path.join(stateDir, "tools.json"), JSON.stringify({ install: false }));

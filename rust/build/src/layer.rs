@@ -16,14 +16,14 @@ use crate::languages::{file_languages, module_of_languages, unread_language};
 use crate::summary::{file_summary, is_readme, readme_summary};
 use crate::tool_edges::{ToolEdges, still_built_with, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
-use code_graph_extract::contract::{ExtractedEdge, ExtractedExport};
+use code_graph_extract::contract::{ExtractedEdge, ExtractedExport, RUNS};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
 use code_graph_read::js_text::locale_compare;
 use code_graph_read::{CallCounts, EXTRACTOR_VERSION, calls_of};
 use code_graph_resolve::{
-    CallState, Candidate, FIELD_EDGES, How, ImportConfig, NAME_ONLY_EDGES, PROOF_ONLY_EDGES,
-    Pending, RE_EXPORTED_IMPORT, ResolvedTarget, Resolver, call_state, is_import_config_path,
-    short_name, unresolved_reason,
+    CallState, Candidate, FIELD_EDGES, How, ImportConfig, NAME_ONLY_EDGES, Pending,
+    RE_EXPORTED_IMPORT, ResolvedTarget, Resolver, VALUE_REFERENCE, call_state,
+    is_import_config_path, proof_only, short_name, unresolved_reason, without_load,
 };
 use code_graph_tools::{CopyPlaces, ToolAnswer, machine_places, may_candidates};
 use regex::Regex;
@@ -60,6 +60,8 @@ pub(crate) struct Symbol {
     #[serde(rename = "makesObjects")]
     pub(crate) makes_objects: Option<i64>,
     pub(crate) constructs: Option<i64>,
+    #[serde(rename = "markedTest")]
+    pub(crate) marked_test: Option<i64>,
     pub(crate) bases: Option<Vec<String>>,
     pub(crate) fields: Option<Vec<String>>,
 }
@@ -567,6 +569,8 @@ fn apply_layer(
     let mut pending: Vec<(&str, usize, &ExtractedEdge)> = Vec::new();
     let mut symbol_rows: Vec<(&str, &Symbol, usize)> = Vec::new();
     let mut exports: HashMap<String, Vec<ExtractedExport>> = HashMap::new();
+    // The files in a programming language, which something can run.
+    let mut programs: HashSet<&str> = HashSet::new();
     let mut statements_not_read = 0;
     let paths: Vec<String> = plans.iter().map(|p| p.entry.path.clone()).collect();
     // A file's lane is the "tests" area's answer, so every layer agrees with the area.
@@ -592,6 +596,9 @@ fn apply_layer(
             .as_deref()
             .and_then(|name| table.language(name))
             .map(|l| l.kind.clone());
+        if language_type.as_deref() == Some("programming") {
+            programs.insert(file);
+        }
         write::write_file(
             db,
             layer,
@@ -617,11 +624,21 @@ fn apply_layer(
         let Some(extraction) = &plan.extraction else {
             continue;
         };
-        if !extraction.exports.is_empty() {
-            exports.insert(file.to_string(), extraction.exports.clone());
-        }
         statements_not_read += extraction.statements_not_read;
         let offset = symbol_rows.len();
+        if !extraction.exports.is_empty() {
+            let mut own = extraction.exports.clone();
+            for export in &mut own {
+                // A candidate's id is its place among the symbols of every file.
+                if let ExtractedExport::Name {
+                    target: Some(row), ..
+                } = export
+                {
+                    *row += offset;
+                }
+            }
+            exports.insert(file.to_string(), own);
+        }
         for s in &extraction.symbols {
             // An unnamed function is no reference's target, nor is a function no call names.
             if s.unnamed != Some(1) && s.reach.as_deref() != Some("none") {
@@ -680,6 +697,7 @@ fn apply_layer(
                 lang: s.lang.clone().unwrap_or_default(),
                 makes_objects: s.makes_objects == Some(1),
                 constructs: s.constructs == Some(1),
+                marked_test: s.marked_test == Some(1),
             },
         )
         .map_err(sql)?;
@@ -804,9 +822,27 @@ fn apply_layer(
         .map_err(sql)?;
         Ok(true)
     };
+    // Each Python value read stored, by its source and target: a symbol has one edge to what it
+    // reads, whether by `RATE` or by `conf.RATE`.
+    let mut value_reads: HashSet<(usize, u64)> = HashSet::new();
     for (index, (file, symbol_index, edge)) in pending.iter().enumerate() {
+        // A name taken from a loaded module is that module's definition, or what it is without it.
+        let loaded = resolver.loaded_definition(file, edge);
+        let plain = without_load(edge).filter(|_| loaded.is_none());
+        let edge = plain.as_ref().unwrap_or(edge);
         let kind = edge.kind.as_str();
-        let answer = by_tool.answers.get(&index);
+        // A tool that stops in the file itself, at the variable that holds a loaded name or at a type
+        // the file gives the module, or that finds nothing, says less than the module does.
+        let answer = by_tool.answers.get(&index).filter(|answer| {
+            loaded.is_none()
+                || match answer {
+                    ToolAnswer::Unresolved { .. } => false,
+                    ToolAnswer::Resolved { nodes, .. } => {
+                        nodes.iter().any(|node| symbol_rows[*node].0 != *file)
+                    }
+                    _ => true,
+                }
+        });
         // A name written as a call in a macro's input that its tool answers is no call is dropped.
         if edge.in_macro == Some(1) && answer == Some(&ToolAnswer::NotACall) {
             continue;
@@ -838,9 +874,15 @@ fn apply_layer(
             }
             continue;
         }
-        if PROOF_ONLY_EDGES.contains(&kind) {
+        if proof_only(edge) {
             // Made by the resolver alone, and only on proof.
-            if let Some(proof) = resolver.resolve(file, edge) {
+            if let Some(proof) = resolver.resolve(file, edge)
+                // A file of data given to a program, such as its settings, is not run.
+                && (kind != RUNS || programs.contains(symbol_rows[proof.dst as usize].0))
+                && (kind != VALUE_REFERENCE
+                    || !file.ends_with(".py")
+                    || value_reads.insert((*symbol_index, proof.dst)))
+            {
                 written += 1;
                 write::write_edge(
                     db,
@@ -935,6 +977,11 @@ fn apply_layer(
             db,
             layer,
             &EdgeRow {
+                kind: if answer.is_none() && target.is_some_and(|t| resolver.constructs(edge, t)) {
+                    "instantiates".to_string()
+                } else {
+                    edge.kind.clone()
+                },
                 dst_id: target.map(|t| ids[t.dst as usize]),
                 resolution: match target {
                     Some(t) => how_text(t.how),
@@ -1083,8 +1130,9 @@ pub struct BuildOptions {
 
 /// Whether the layer whose row is `held` holds `commit` as a build by `strategy` would make it: the
 /// same commit, this extractor, the same strategy, and a built-with record `same_tools` accepts.
-/// `build_layer` keeps a layer it holds; the other callers decide reuse with `layer_is_current`.
-fn layer_holds(
+/// `build_layer` keeps a layer it holds, and `code-graph diff` checks each layer it reads by it; the
+/// other callers decide reuse with `layer_is_current`.
+pub fn layer_holds(
     held: &LayerRow,
     commit: &str,
     strategy: &str,

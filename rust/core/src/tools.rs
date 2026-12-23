@@ -360,10 +360,11 @@ struct JavaInput {
     calls: Vec<ToolCall>,
 }
 
-/// javac's answers for the calls, opened with the `java` at `program` and run as the build runs it:
-/// JSON text of the answers, in order. A failure is thrown with the TypeScript error's message.
+/// javac's answers for the calls, opened with the `java` at `program` and the state folder
+/// `state_dir` and run as the build runs it: JSON text of the answers, in order, or of
+/// `{ unavailable }` when that state folder cannot hold a scratch folder. A failure is thrown with the TypeScript error's message.
 #[napi(js_name = "javaAnswer")]
-pub fn java_answer(input: String, program: String) -> Result<String> {
+pub fn java_answer(input: String, program: String, state_dir: String) -> Result<String> {
     let input: JavaInput = parse("input", &input)?;
     let found = tools::FoundCopy {
         whose: "user".to_string(),
@@ -371,9 +372,15 @@ pub fn java_answer(input: String, program: String) -> Result<String> {
         version: String::new(),
         note: None,
     };
-    let places = CopyPlaces::default();
-    let Opened::Tool(opened) = JAVAC_TOOL.open(std::path::Path::new("."), &found, &places) else {
-        return Err(Error::new(Status::GenericFailure, "javac did not open"));
+    let places = CopyPlaces {
+        state_dir,
+        ..CopyPlaces::default()
+    };
+    let opened = match JAVAC_TOOL.open(std::path::Path::new("."), &found, &places) {
+        Opened::Tool(opened) => opened,
+        Opened::Unavailable(why) => {
+            return Ok(to_json(&serde_json::json!({ "unavailable": why })));
+        }
     };
     let read = |_: &str| None;
     let tool_input = ToolInput {
@@ -647,14 +654,16 @@ fn env_of(env: &str) -> Result<rust_tool::Env> {
 }
 
 /// rust-analyzer's answers for the calls, opened with the program at `program` and run as the
-/// build runs it, in the environment `env`: JSON text of `{ answers, notes, readFrom }`, the notes
+/// build runs it, in the environment `env`, which names the state folder too: JSON text of `{ answers, notes, readFrom }`, the notes
 /// and places the tool tells the build. A failure is thrown with the TypeScript error's message.
 #[napi(js_name = "rustAnswer")]
 pub fn rust_answer(input: String, program: String, env: String) -> Result<String> {
     let input: RustInput = parse("input", &input)?;
-    let opened = rust_tool::OpenedRustAnalyzer {
-        program,
-        env: env_of(&env)?,
+    let env = env_of(&env)?;
+    let places = kit::machine_places(&env, kit::PROGRAM_NAME);
+    let opened = match rust_tool::OpenedRustAnalyzer::new(program, env, &places, None) {
+        Ok(opened) => opened,
+        Err(why) => return Ok(to_json(&serde_json::json!({ "unavailable": why }))),
     };
     let commit = input.commit;
     let read = |path: &str| {
@@ -689,7 +698,9 @@ pub fn rust_answer(input: String, program: String, env: String) -> Result<String
 /// `builtWith` answers: its packages text.
 #[napi(js_name = "rustBuiltWith")]
 pub fn rust_built_with(places: Vec<String>, env: String) -> Result<String> {
-    Ok(rust_tool::built_with_in(&env_of(&env)?, &places).packages)
+    let env = env_of(&env)?;
+    let state_dir = kit::machine_places(&env, kit::PROGRAM_NAME).state_dir;
+    Ok(rust_tool::built_with_in(&env, &places, &state_dir).packages)
 }
 
 /// Whether a `pyrefly --version` report is a Pyrefly code-graph supports.
@@ -698,8 +709,8 @@ pub fn pyrefly_supported(report: String) -> bool {
     pyrefly::supported_pyrefly(&report)
 }
 
-/// Pyrefly's answers for the calls, opened with the `pyrefly` at `program` for the repo at
-/// `repo_dir` (the current folder when absent) with `search_path` as the PATH its environment is
+/// Pyrefly's answers for the calls, opened with the `pyrefly` at `program` and the state folder
+/// `state_dir` for the repo at `repo_dir` (the current folder when absent) with `search_path` as the PATH its environment is
 /// chosen by (none when absent), and run as the build runs it: JSON text of `{ answers, readFrom }`,
 /// `readFrom` being the site-packages folders it read. The input is Go's: the repo's Python files,
 /// every other file of the commit it may read (its settings files), and the graph's nodes and
@@ -708,10 +719,18 @@ pub fn pyrefly_supported(report: String) -> bool {
 pub fn pyrefly_answer(
     input: String,
     program: String,
+    state_dir: String,
     repo_dir: Option<String>,
     search_path: Option<String>,
 ) -> Result<String> {
-    python_answer(&*PYREFLY_TOOL, input, program, repo_dir, search_path)
+    python_answer(
+        &*PYREFLY_TOOL,
+        input,
+        program,
+        state_dir,
+        repo_dir,
+        search_path,
+    )
 }
 
 /// ty's answers for a Python graph, with the modules on ty's answers, as [`pyrefly_answer`] gives
@@ -720,10 +739,11 @@ pub fn pyrefly_answer(
 pub fn ty_answer(
     input: String,
     program: String,
+    state_dir: String,
     repo_dir: Option<String>,
     search_path: Option<String>,
 ) -> Result<String> {
-    python_answer(&*TY_TOOL, input, program, repo_dir, search_path)
+    python_answer(&*TY_TOOL, input, program, state_dir, repo_dir, search_path)
 }
 
 /// A Python tool's answers for a Python graph, as the build runs it.
@@ -731,6 +751,7 @@ fn python_answer(
     tool: &dyn LanguageTool,
     input: String,
     program: String,
+    state_dir: String,
     repo_dir: Option<String>,
     search_path: Option<String>,
 ) -> Result<String> {
@@ -743,6 +764,7 @@ fn python_answer(
     };
     let places = CopyPlaces {
         search_path: search_path.unwrap_or_default(),
+        state_dir,
         ..CopyPlaces::default()
     };
     let repo_dir = repo_dir.unwrap_or_else(|| ".".to_string());
@@ -831,7 +853,7 @@ pub fn typescript_answer(
 ) -> Result<String> {
     let input: TypeScriptInput = parse("input", &input)?;
     let opened = typescript_tool::OpenedTypeScript {
-        runtime,
+        runtimes: vec![runtime],
         script,
         compiler,
         repo_dir,

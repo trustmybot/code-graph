@@ -36,6 +36,7 @@ import { statsNative } from "../../../src/native/index.ts";
 import { pyrefly } from "./pyrefly-tool.ts";
 import { scrubbed } from "./saved-inputs.ts";
 import { openSqlite } from "../../lib/graph-file.ts";
+import { privateStateDir, stateScrubbed } from "../../lib/private-folder.ts";
 
 setDefaultTimeout(600_000);
 
@@ -101,7 +102,7 @@ beforeAll(() => {
   ensureNativeAddon();
   scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-native-build-types-")));
   // One state folder for every case, so Go's helper is built once, and both builds use the same.
-  stateDir = path.join(scratch, "state");
+  stateDir = privateStateDir();
   mkdirSync(path.join(stateDir, "tools"), { recursive: true });
   symlinkSync(COMPILER, path.join(stateDir, "tools", "typescript"), "dir");
   // A `ty` older than code-graph supports comes first, so no machine's own ty is found, whatever
@@ -200,7 +201,7 @@ function placesAboveRepoFree<T>(value: T, repo: string | undefined): T {
 
 /** `value` with this machine's places and its tools' versions written as placeholders, as the frozen answers name them. */
 function machineFree<T>(value: T, more: Record<string, string> = {}): T {
-  const text = JSON.stringify(stringsBuiltWithFree(scrubbed(placesAboveRepoFree(value, more.repo), { ...machine(), ...more })));
+  const text = JSON.stringify(stringsBuiltWithFree(scrubbed(stateScrubbed(placesAboveRepoFree(value, more.repo)), { ...machine(), ...more })));
   return JSON.parse(text) as T;
 }
 

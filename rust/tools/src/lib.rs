@@ -23,6 +23,7 @@ pub mod python_types;
 pub mod python_values;
 pub mod report;
 pub mod rust;
+pub mod scratch;
 pub mod spawn;
 pub mod tar;
 pub mod ty;

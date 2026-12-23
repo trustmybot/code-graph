@@ -41,6 +41,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "bun test",
+    "test:changed": "bun scripts/test-changed.ts",
+    "test:lint": "bun test --config=tests/lint/bunfig.toml tests/lint",
     "test:benchmark": "bun tests/benchmark/run.ts",
     "test:rust": "bun scripts/test-rust.ts",
     "build:native": "bun scripts/build-native.ts",

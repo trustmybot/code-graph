@@ -1,0 +1,440 @@
+// The tests a change reaches, for a pull request and for a lane (docs/RELEASE.md, "What runs when"):
+//
+//   bun run test:changed <base ref>            runs them, each printed first with why it is picked
+//   bun run test:changed <base ref> --list     prints them and runs nothing; in a workflow step it
+//                                              also writes to $GITHUB_OUTPUT which tools they need
+//
+// Takes the files changed since the merge base with <base ref>, committed or not. A changed crate
+// runs its own `cargo test`. Its bun tests cannot be read off the imports, since a test reaches the
+// Rust core through the addon or the command: COVERS names them. Any other file runs the tests that
+// import it, and test data the tests that read it. The whole suite runs on an rc or stable tag alone.
+import { spawnSync } from "node:child_process";
+import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { cargoOrExit, runCargo } from "./build-native.ts";
+
+const PYTHON_TOOL = ["native/python-tools", "pyrefly-tool"];
+const GO_TOOL = ["go-types", "go-helper", "go-may-edges", "go-own-calls", "go-no-module", "go-unresolved-reasons"];
+const JAVA_TOOL = ["java-tool", "java-may-edges"];
+const TYPESCRIPT_EXTRACTOR = ["typescript/functions", "typescript/calls", "typescript/callee", "typescript/fields", "native/typescript"];
+
+/**
+ * The bun tests of each part of the code whose tests do not import it: a path, or the start of a
+ * file's name, to test files of tests/unit without `.test.ts`. The longest row a changed file falls
+ * under is the one that counts, so a row names the few files that test that part's behaviour. Each
+ * crate, each language folder of rust/extract/src and each folder of src/languages has a row
+ * (`missingRows`, checked by tests/lint/test-changed.test.ts).
+ */
+export const COVERS: Readonly<Record<string, readonly string[]>> = {
+  "rust/build": ["native/build", "native/graph-db", "cli/checkout-layers"],
+  "rust/build/src/database": ["native/graph-db", "standard-terms-migration", "strategy-rename-migration", "miss-lookup-migration"],
+  "rust/build/src/git_source": ["native/rest-tooling", "no-commit"],
+  "rust/build/src/languages": ["native/file-choice"],
+  "rust/build/src/lib": ["native/file-choice", "minified", "not-read"],
+  "rust/build/src/tool_edges": ["resolution-strategies", "layer-note-kinds"],
+
+  "rust/cli": ["cli/cli", "native/cli-parity"],
+  "rust/cli/src/build": ["cli/cli", "native/cli-build-parity"],
+  "rust/cli/src/diff": ["cli/diff"],
+  "rust/cli/src/mcp": ["mcp/server", "native/mcp-parity"],
+  "rust/cli/src/tools.json": ["mcp/server", "native/mcp-parity"],
+
+  "rust/core": ["package-switch", "native/graph-session", "native/layer-reads", "native/rest-tooling"],
+  "rust/core/src/handle": ["native/graph-database", "graph-read-only"],
+  "rust/core/src/knowledge": ["native/knowledge-writes", "native/rest-knowledge"],
+
+  "rust/extract": ["functions", "common-kinds", "link-position", "call-states", "doc-comments"],
+  "rust/extract/src/bash": ["bash", "native/code-languages"],
+  "rust/extract/src/c": ["c", "c-family-fields", "native/c-cpp"],
+  "rust/extract/src/c/macro_functions": ["c-macro-functions", "native/c-cpp"],
+  "rust/extract/src/cpp": ["cpp", "c-family-fields", "native/c-cpp"],
+  "rust/extract/src/go": ["go", "go-fields", "native/go-java"],
+  "rust/extract/src/java": ["java", "java-fields", "native/go-java"],
+  "rust/extract/src/perl": ["perl", "native/code-languages"],
+  "rust/extract/src/python": ["python-fields", "python-field-edges", "python-nested", "python-overload", "python-spans", "native/python"],
+  "rust/extract/src/python/reads": ["value-references", "native/python"],
+  "rust/extract/src/python/scopes": ["local-class-scope", "python-annotations", "python-nested", "native/python"],
+  "rust/extract/src/rust": ["rust", "rust-fields", "native/rust-language"],
+  "rust/extract/src/rust/test_marks": ["rust-test-marks", "native/rust-language"],
+  "rust/extract/src/settings": ["settings-keys", "settings-coverage", "settings-reads", "native/settings"],
+  "rust/extract/src/sql": ["sql", "sql-labels", "sql-shape", "sql-call-site", "native/sql"],
+  "rust/extract/src/typescript": TYPESCRIPT_EXTRACTOR,
+  "rust/extract/src/typescript/files": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports"],
+  "rust/extract/src/typescript/load": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports"],
+  "rust/extract/src/typescript/scope": [...TYPESCRIPT_EXTRACTOR, "destructured", "global-variable", "value-references"],
+
+  "rust/knowledge": ["areas", "native/knowledge", "native/knowledge-recheck", "native/knowledge-writes"],
+  "rust/knowledge/src/concepts": ["concept-design-page", "native/knowledge", "native/knowledge-writes"],
+  "rust/knowledge/src/databases": ["named-databases"],
+  "rust/knowledge/src/diagrams": ["database-diagram", "diagram-mermaid"],
+
+  "rust/linguist": ["linguist/detect-index", "native/file-choice"],
+
+  "rust/read": ["native/lookup-symbol", "native/find", "native/text-lookups"],
+  "rust/read/src/answer_cap": ["native/answer-cap"],
+  "rust/read/src/area_edges": ["area-edges", "native/area-edges"],
+  "rust/read/src/area_list": ["native/knowledge"],
+  "rust/read/src/areas": ["area-symbols", "native/rest-knowledge", "rust-test-marks", "test-code-from-areas"],
+  "rust/read/src/card": ["card-rows", "native/lookup-symbol", "setting-order", "setting-readers", "table-readers"],
+  "rust/read/src/concepts": ["native/knowledge"],
+  "rust/read/src/dead_code": ["dead-code", "native/audits"],
+  "rust/read/src/diff": ["cli/diff"],
+  "rust/read/src/duplicates": ["duplicates", "native/duplicates"],
+  "rust/read/src/find": ["find-ranking", "native/find", "signature-search"],
+  "rust/read/src/graph": ["graph-read-only", "native/layer-reads"],
+  "rust/read/src/impact": ["impact", "native/impact"],
+  "rust/read/src/language_counts": ["native/language-counts", "language-counts"],
+  "rust/read/src/layer": ["native/layer-reads"],
+  "rust/read/src/map": ["native/project-map"],
+  "rust/read/src/near": ["near-names"],
+  "rust/read/src/not_read": ["not-read"],
+  "rust/read/src/notes": ["layer-note-kinds"],
+  "rust/read/src/scope": ["native/scope", "scope-table-definitions", "scope-folder-anchor"],
+  "rust/read/src/stats": ["native/stats"],
+  "rust/read/src/symbol_reads": ["native/layer-reads"],
+  "rust/read/src/text": ["native/text-lookups", "native/text-audits"],
+  "rust/read/src/unresolved": ["unresolved-list", "native/audits"],
+
+  "rust/resolve": ["native/resolve", "native/name-based-reasons", "imports", "reexports", "scoped-lookup", "folder-imports", "dynamic-imports", "bindings", "data-calls", "receiver-scope"],
+  "rust/resolve/src/builtins": ["native/builtins-list", "native/name-based-reasons"],
+
+  "rust/tools": ["native/build-installs", "tool-start-folder", "tool-cannot-run"],
+  "rust/tools/src/clangd": ["c-tool", "native/c-cpp-tools", "cpp-may-edges"],
+  "rust/tools/src/go": [...GO_TOOL, "native/go-tools"],
+  "rust/tools/src/java": [...JAVA_TOOL, "native/java-tools"],
+  "rust/tools/src/pyrefly": PYTHON_TOOL,
+  "rust/tools/src/pytest_fixtures": ["native/python-fixtures"],
+  "rust/tools/src/python": PYTHON_TOOL,
+  "rust/tools/src/python_types": [...PYTHON_TOOL, "native/python-tool-choice"],
+  "rust/tools/src/rust": ["rust-tool-proofs", "native/rust-tools", "rust-tool", "rust-may-edges", "rust-unresolved-reasons"],
+  "rust/tools/src/ty": ["native/ty-tool"],
+  "rust/tools/src/typescript": ["native/typescript-tools"],
+
+  "src/index": ["package-root-exports", "package-switch", "tools-not-carried"],
+  "src/languages/bash": ["bash"],
+  "src/languages/c": ["c-tool"],
+  "src/languages/cpp": ["cpp-may-edges"],
+  "src/languages/go": GO_TOOL,
+  "src/languages/java": JAVA_TOOL,
+  "src/languages/perl": ["perl"],
+  "src/languages/python": ["native/python"],
+  "src/languages/rust": ["native/rust-language"],
+  "src/languages/settings": ["settings-keys"],
+  "src/languages/sql": ["sql", "sql-shape", "native/sql"],
+  "src/languages/typescript": ["typescript/edges", "native/typescript-tools"],
+  "src/languages/typescript/missing": ["typescript/missing-dependencies"],
+  "src/languages/typescript/produced": ["typescript/outside-produced", "typescript/outside-results"],
+  "src/languages/typescript/projects": ["typescript/edges", "project-configs"],
+  "src/languages/typescript/rules/local": ["typescript/edges", "typescript/local-may-edges"],
+  "src/languages/typescript/rules/member": ["typescript/edges", "typescript/member-may-edges"],
+  "src/languages/typescript/rules/parameter": ["typescript/edges", "typescript/parameter-may-edges"],
+  "src/languages/typescript/tool": ["typescript/edges", "native/typescript-tools", "several-declarations", "typescript/unresolved-reasons"],
+  "src/linguist": ["linguist/detect-data", "linguist/detect-index"],
+  "src/mcp": ["mcp/server"],
+  "src/native": ["package-switch", "native/addon-path", "native/graph-database"],
+  "src/program": ["embedding-places"],
+
+  ".github/ISSUE_TEMPLATE": ["release/labels"],
+  ".github/actions": ["release/workflows"],
+  ".github/labels.toml": ["release/labels"],
+  ".github/workflows": ["release/workflows"],
+  bin: ["release/package", "native/packaging"],
+  install: ["release/install-sh"],
+  npm: ["release/package", "release/set-version"],
+
+  "tests/lib/frozen": ["native/frozen"],
+  "tests/unit/native/frozen-commit": ["native/frozen-commit"],
+};
+
+/** The tests that no change but their own picks, each with why. They run on an rc or stable tag. */
+export const LEFT_OUT: Readonly<Record<string, string>> = {
+  "native/one-sqlite-library": "it reads every file of src/ and tests/, so its row would be every change",
+};
+
+/** What runs for a change any test can depend on: one test of each way in (library, command, MCP server), the package's shape and its pins. */
+export const FIXED_SET: readonly string[] = ["graph", "native/find", "cli/cli", "mcp/server", "package-switch", "pinned-packages", "release/package"];
+
+/** What every test can depend on, and no import says so. */
+const ANY_TEST = /^(package\.json|bun\.lock|bunfig\.toml|tsconfig[^/]*\.json|rust\/(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml)|tests\/lib\/.*)$/;
+
+/** More tests than this that import or name a file are too many to say which of them test it. */
+const MANY = 15;
+
+/** The tests of these folders need no addon, so they run under tests/lint/bunfig.toml, which builds none. */
+const NO_ADDON = /^tests\/(lint|unit\/release)\//;
+const NO_ADDON_CONFIG = "tests/lint/bunfig.toml";
+
+/**
+ * What a test can need that .github/workflows/ci.yml installs or fetches on demand, by what the test
+ * or a helper it imports says. Reading one too many costs seconds; one too few skips tests unseen.
+ */
+const NEEDS = {
+  java: /\/jdk\.ts"|"javac?"|\.java\b/,
+  go: /"go"|\.go\b|\bgo\.mod\b/,
+  python: /"python3?"|\.py\b|pyrefly/i,
+  clangd: /clangd|\.(c|cc|cpp|h|hpp)"/,
+  "rust-analyzer": /rust-analyzer|\.rs"|Cargo\.toml/,
+  hono: /pinned-repo\.ts"/,
+} as const;
+
+/** The file of a test COVERS names. */
+const unit = (name: string): string => `tests/unit/${name}.test.ts`;
+
+/**
+ * What the `cargo test` of a crate needs of NEEDS, by package name. Each other crate's tests start
+ * no language tool, or a stand-in they write themselves.
+ */
+const CRATE_NEEDS: Readonly<Record<string, readonly (keyof typeof NEEDS)[]>> = {
+  // tool_edges.rs reads which Python tool this machine has, and expects Pyrefly.
+  "code-graph-build": ["python"],
+};
+
+const TEST_FILE = /\.test\.ts$/;
+const FROZEN = /^tests\/fixtures\/expected\/(.*)\.json$/;
+
+export interface Selection {
+  /** The changed crates of rust/, by package name. */
+  crates: Set<string>;
+  /** The test files, each with why. */
+  tests: Map<string, Set<string>>;
+  /** The changed files that pick nothing. */
+  untested: string[];
+}
+
+function filesBelow(root: string, folder: string): string[] {
+  const absolute = path.join(root, folder);
+  if (!existsSync(absolute)) return [];
+  return readdirSync(absolute, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile() && !entry.parentPath.includes(`${path.sep}node_modules`))
+    .map((entry) => path.relative(root, path.join(entry.parentPath, entry.name)).split(path.sep).join("/"));
+}
+
+const foldersIn = (root: string, folder: string): string[] =>
+  existsSync(path.join(root, folder))
+    ? readdirSync(path.join(root, folder), { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => `${folder}/${entry.name}`)
+    : [];
+
+/** The crates of rust/, as their folders. The one outside it, src/languages/sql/parser, has no test of its own: its row's bun tests cover it. */
+const cratesOf = (root: string): string[] => foldersIn(root, "rust").filter((folder) => existsSync(path.join(root, folder, "Cargo.toml")));
+
+/** The crates and language folders with no row of their own in `covers`: a change to one would run no bun test of it. */
+export function missingRows(root: string, covers: Readonly<Record<string, readonly string[]>> = COVERS): string[] {
+  return [...cratesOf(root), ...foldersIn(root, "rust/extract/src"), ...foldersIn(root, "src/languages")].filter((folder) => !covers[folder]?.length);
+}
+
+/**
+ * The test files of tests/unit among `files`, all the files of the repo, that no row, import, fixture
+ * or fixed set reaches and `leftOut` does not name. An import of a helper under tests/ does not
+ * count: a change to the code a test tests would still not pick it.
+ */
+export function unreachedTests(files: readonly string[], root: string, leftOut: Readonly<Record<string, string>> = LEFT_OUT): string[] {
+  const { tests } = select(files.filter((file) => !TEST_FILE.test(file) && (!file.startsWith("tests/") || file.startsWith("tests/fixtures/") || rowOf(file) !== undefined)), root);
+  const named = new Set([...FIXED_SET, ...Object.keys(leftOut)].map(unit));
+  return files.filter((file) => file.startsWith("tests/unit/") && TEST_FILE.test(file) && !tests.has(file) && !named.has(file)).sort();
+}
+
+/** The longest key of COVERS that `file` falls under: the file, a folder above it, or the start of its name up to `.` or `_`. */
+function rowOf(file: string): string | undefined {
+  return Object.keys(COVERS)
+    .filter((key) => file === key || (file.startsWith(key) && /[/._]/.test(file[key.length]!)))
+    .sort((a, b) => b.length - a.length)[0];
+}
+
+const transpiler = new Bun.Transpiler({ loader: "ts", trimUnusedImports: true });
+const escaped = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** The code files of the repo, what each imports and what it says. */
+class Imports {
+  readonly text = new Map<string, string>();
+  private readonly importers = new Map<string, Set<string>>();
+  private readonly imported = new Map<string, Set<string>>();
+
+  constructor(root: string) {
+    for (const file of ["src", "scripts", "tests"].flatMap((folder) => filesBelow(root, folder)).filter((name) => name.endsWith(".ts") && !name.startsWith("tests/fixtures/"))) {
+      const text = readFileSync(path.join(root, file), "utf8");
+      this.text.set(file, text);
+      let found: { path: string }[] = [];
+      try {
+        // Type-only and unused imports are dropped: typecheck covers them.
+        found = transpiler.scanImports(text);
+      } catch {
+        // A file that does not parse fails typecheck, which says why.
+      }
+      for (const { path: name } of found) {
+        if (!name.startsWith(".")) continue;
+        const target = path.posix.join(path.posix.dirname(file), name);
+        this.link(this.importers, target, file);
+        this.link(this.imported, file, target);
+      }
+    }
+  }
+
+  private link(map: Map<string, Set<string>>, from: string, to: string): void {
+    map.set(from, (map.get(from) ?? new Set()).add(to));
+  }
+
+  /** `files` and all that `next` leads to from them. */
+  private reach(files: Iterable<string>, map: Map<string, Set<string>>): Set<string> {
+    // A Set is walked in the order added, the files added on the way included.
+    const reached = new Set(files);
+    for (const file of reached) for (const next of map.get(file) ?? []) reached.add(next);
+    return reached;
+  }
+
+  private static testsIn = (files: Iterable<string>): string[] => [...files].filter((file) => TEST_FILE.test(file)).sort();
+
+  /** The tests among `files` or that import one of them: at any depth, or directly when that is more than MANY; undefined when even those are. */
+  testsReaching(files: string[]): string[] | undefined {
+    const all = Imports.testsIn(this.reach(files, this.importers));
+    if (all.length <= MANY) return all;
+    const direct = Imports.testsIn(new Set(files.flatMap((file) => [file, ...(this.importers.get(file) ?? [])])));
+    return direct.length <= MANY ? direct : undefined;
+  }
+
+  /** Whether any file imports `file`. */
+  has(file: string): boolean {
+    return this.importers.has(file);
+  }
+
+  /** The files under tests/ that say `pattern`. */
+  saying(pattern: RegExp): string[] {
+    return [...this.text].filter(([file, text]) => file.startsWith("tests/") && pattern.test(text)).map(([file]) => file);
+  }
+
+  /** What `test` and the helpers it imports say, tests/lib left out: every test imports it, whatever it needs. */
+  said(test: string): string {
+    return [...this.reach([test], this.imported)]
+      .filter((file) => file.startsWith("tests/") && !file.startsWith("tests/lib/"))
+      .map((file) => this.text.get(file) ?? "")
+      .join("\n");
+  }
+}
+
+/** The files that read `file`, a file under tests/ that no file imports, by its path or its name; else those that read its folder. */
+function readersOf(file: string, imports: Imports): string[] {
+  // The walk up ends below tests/<kind>/, the folder of many.
+  for (let at = file; at.split("/").length > 2; at = path.posix.dirname(at)) {
+    // A path is written whole, or in the pieces of a path.join.
+    const written = at.split("/").slice(1).map(escaped).join(`(?:/|", ")`);
+    const readers = imports.saying(new RegExp(`${written}(?![\\w-])|["'\`]${escaped(path.posix.basename(at))}["'\`]`));
+    if (readers.length > 0) return readers;
+  }
+  return [];
+}
+
+/** The tests the changed files reach, each with why. */
+export function select(changed: readonly string[], root: string): Selection {
+  const imports = new Imports(root);
+  const selection: Selection = { crates: new Set(), tests: new Map(), untested: [] };
+  const crates = cratesOf(root);
+  const pick = (test: string, why: string): boolean => {
+    if (!existsSync(path.join(root, test))) return false;
+    selection.tests.set(test, (selection.tests.get(test) ?? new Set()).add(why));
+    return true;
+  };
+  const pickAll = (tests: readonly string[], why: string): boolean => tests.map((test) => pick(test, why)).some(Boolean);
+
+  for (const file of changed) {
+    // The link check, a step of its own, checks prose.
+    if (file.endsWith(".md") && !file.startsWith("tests/fixtures/")) {
+      selection.untested.push(file);
+      continue;
+    }
+    let picked = false;
+    const crate = crates.find((folder) => file.startsWith(`${folder}/`));
+    if (crate) {
+      const name = /^name\s*=\s*"([^"]+)"/m.exec(readFileSync(path.join(root, crate, "Cargo.toml"), "utf8"))![1]!;
+      selection.crates.add(name);
+      picked = true;
+    }
+
+    const any = ANY_TEST.test(file);
+    const frozen = FROZEN.exec(file)?.[1];
+    if (TEST_FILE.test(file)) picked = pick(file, "changed") || picked;
+    else if (frozen) picked = pick(`tests/${frozen}.test.ts`, `reads ${file}`) || picked;
+    else {
+      const inTests = file.startsWith("tests/");
+      // A test starts some helpers as programs, by path, and imports none of them.
+      const readers = inTests && !imports.has(file) ? readersOf(file, imports) : [];
+      const reached = imports.testsReaching(readers.length > 0 ? readers : [file]);
+      if (reached) picked = pickAll(reached, `${readers.length > 0 ? "reads" : "imports"} ${file}`) || picked;
+      // A helper or fixture has no row, so one that too many tests read leaves the fixed set.
+      if (any || (inTests && !reached)) picked = pickAll(FIXED_SET.map(unit), `fixed set: any test can depend on ${file}`) || picked;
+    }
+    const row = rowOf(file);
+    if (row) picked = pickAll(COVERS[row]!.map(unit), `covers ${row}`) || picked;
+    if (!picked) selection.untested.push(file);
+  }
+  return selection;
+}
+
+/** Which of NEEDS the picked tests have, the crates' own among them. */
+export function needsOf(selection: Selection, root: string): Record<keyof typeof NEEDS, boolean> {
+  const imports = new Imports(root);
+  const crates = new Set<string>([...selection.crates].flatMap((crate) => CRATE_NEEDS[crate] ?? []));
+  const said = [...selection.tests.keys()].filter((test) => !NO_ADDON.test(test)).map((test) => imports.said(test));
+  return Object.fromEntries(Object.entries(NEEDS).map(([need, pattern]) => [need, crates.has(need) || said.some((text) => pattern.test(text))])) as Record<keyof typeof NEEDS, boolean>;
+}
+
+function fail(message: string): never {
+  console.error(`test:changed: ${message}`);
+  process.exit(1);
+}
+
+function git(args: string[], cwd: string): string {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  if (result.status !== 0) fail(`git ${args.join(" ")} failed: ${result.stderr?.trim() || result.error?.message}`);
+  return result.stdout;
+}
+
+/** The files that differ from `commit` in the working folder, untracked ones included; a rename is its old path and its new one. */
+const changedSince = (commit: string, root: string): string[] =>
+  [...new Set([...git(["diff", "--name-only", "--no-renames", "-z", commit], root).split("\0"), ...git(["ls-files", "--others", "--exclude-standard", "-z"], root).split("\0")])].filter(Boolean).sort();
+
+/** The first two reasons, and how many more there are. */
+function because(reasons: Set<string>): string {
+  const [first, second, ...more] = reasons;
+  return [first, second].filter(Boolean).join("; ") + (more.length > 0 ? `; and ${more.length} more` : "");
+}
+
+function print({ crates, tests, untested }: Selection, needs: Record<string, boolean>): void {
+  for (const crate of crates) console.log(`  cargo test -p ${crate}  (the crate changed)`);
+  for (const [test, why] of tests) console.log(`  ${test}  (${because(why)})`);
+  if (untested.length > 0) console.log(`test:changed: no test picked for ${untested.join(", ")}`);
+  const builds = [...tests.keys()].some((test) => !NO_ADDON.test(test)) ? ["the Rust addon"] : [];
+  const needed = [...builds, ...Object.keys(needs).filter((need) => needs[need])];
+  console.log(`test:changed: ${tests.size} test files and ${crates.size} crates; needs ${needed.join(", ") || "nothing built or installed"}.`);
+}
+
+function bunTest(args: string[], root: string): boolean {
+  console.log(`$ bun test ${args.join(" ")}`);
+  return spawnSync(process.execPath, ["test", ...args], { cwd: root, stdio: "inherit" }).status === 0;
+}
+
+/** Runs what is picked, cheapest first; a failure stops there. */
+function run({ crates, tests }: Selection, root: string): boolean {
+  const files = [...tests.keys()].sort();
+  const light = files.filter((test) => NO_ADDON.test(test));
+  const rest = files.filter((test) => !NO_ADDON.test(test));
+  if (light.length > 0 && !bunTest([`--config=${NO_ADDON_CONFIG}`, ...light.map((test) => `./${test}`)], root)) return false;
+  if (crates.size > 0) runCargo(cargoOrExit(), ["test", "--locked", ...[...crates].flatMap((crate) => ["-p", crate])]);
+  return rest.length === 0 || bunTest(rest.map((test) => `./${test}`), root);
+}
+
+if (import.meta.main) {
+  const args = process.argv.slice(2);
+  const list = args.includes("--list");
+  const [base, ...extra] = args.filter((arg) => arg !== "--list");
+  if (!base || extra.length > 0 || base.startsWith("-")) fail("name one base ref, such as: bun run test:changed origin/dev [--list]");
+  const root = git(["rev-parse", "--show-toplevel"], process.cwd()).trim();
+  const resolved = spawnSync("git", ["rev-parse", "--verify", "--quiet", "--end-of-options", `${base}^{commit}`], { cwd: root });
+  if (resolved.status !== 0) fail(`the base ref '${base}' does not resolve to a commit; fetch it, or name one that exists`);
+  const mergeBase = git(["merge-base", base, "HEAD"], root).trim();
+  const changed = changedSince(mergeBase, root);
+  const selection = select(changed, root);
+  const needs = needsOf(selection, root);
+  console.log(`test:changed: ${changed.length} files changed since ${mergeBase.slice(0, 7)}, the merge base with ${base}`);
+  print(selection, needs);
+  if (list && process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, Object.entries(needs).map(([need, wanted]) => `${need}=${wanted}\n`).join(""));
+  if (!list) process.exit(run(selection, root) ? 0 : 1);
+}

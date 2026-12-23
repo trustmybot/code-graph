@@ -75,8 +75,10 @@ that runs that binary. The package's imports run on Node or Bun. `bun run build:
 this machine's platform package (`npm/<target>`) and the Node bundles (`dist/`) from a local build.
 
 **Known limit, every channel:** type resolution for TypeScript repos runs the TypeScript compiler in
-a JavaScript process, on Node when it is on `PATH`, else on Bun, so those repos need one of them.
-Other languages don't.
+a JavaScript process, on Node when it is on `PATH`, else on Bun, so those repos need one of them:
+Node 22.15 or later (on Node 23, 23.5 or later), or Bun, which is also used when Node is older. With
+neither, the build still ends, by name-based resolution, and its note says why. Other languages
+don't.
 
 What each release holds, the archive layout and how to cut a release are in
 [docs/RELEASE.md](docs/RELEASE.md); the issue labels are [docs/LABELS.md](docs/LABELS.md).
@@ -89,6 +91,9 @@ bun run typecheck
 bun test
 bun run lint:boundaries
 ```
+
+`bun run test:changed origin/dev` runs only the tests your change reaches, as a pull request's check
+does; [docs/RELEASE.md](docs/RELEASE.md#1a-what-runs-when) says what runs when.
 
 `bun test` uses no network. Some tests read things `bun install` does not bring: the public repos
 pinned in [tests/lib/pinned-repo.ts](tests/lib/pinned-repo.ts), tmb at the commit the code graph
@@ -198,8 +203,8 @@ same groups as the commands, listed in this order, each tool's group in its `_me
 - `planning`: `code_graph_map`, `code_graph_find`, `code_graph_scope` (the lead), `code_graph_stats`,
   `code_graph_impact`, `code_graph_tests_for`, and `code_graph_area_list` and `code_graph_concept_list`
   when the graph holds areas or concepts.
-- `coding`: `code_graph_symbol` (the lead), `code_graph_duplicates`, and `code_graph_edges` when the
-  graph holds areas.
+- `coding`: `code_graph_symbol` (the lead), `code_graph_duplicates`, and `code_graph_edges`, which
+  compares areas and says so when none are declared.
 - `debugging-review`: `code_graph_path` (the lead), `code_graph_unresolved`, `code_graph_dead`.
 
 Each tool's description points to its group's lead. Each call reads `<repo>/.code-graph/`, or a
@@ -232,8 +237,8 @@ From a checkout, use `"command": "node"` with `"args": ["/path/to/code-graph/bin
 
 A host that runs its own MCP server, such as tmb, serves the same tools without starting
 `code-graph mcp`: a `GraphSession` answers its `tools/list` with `listTools()` and its
-`tools/call` with `call(name, arguments)`. `listTools()` is the list `code-graph mcp` serves, the
-area and concept tools only when the graph holds them; `call()` returns the MCP `CallToolResult`,
+`tools/call` with `call(name, arguments)`. `listTools()` is the list `code-graph mcp` serves,
+`code_graph_area_list` and `code_graph_concept_list` only when the graph holds areas or concepts; `call()` returns the MCP `CallToolResult`,
 a fixable failure as `isError` with what to do. The tool descriptions are the tools' documentation.
 Every tool listed carries `annotations.readOnlyHint: true`; a host that must serve read tools only
 should filter `listTools()` on `annotations.readOnlyHint`, so a tool added later that writes is left

@@ -181,3 +181,647 @@ fn a_name_that_is_hidden_written_called_exported_or_in_a_type_is_not_read() {
         );
     }
 }
+
+#[test]
+fn an_import_written_in_a_type_loads_nothing() {
+    for typed in [
+        "let a: import('./m').A;",
+        "let a: import('./m').A[];",
+        "let a: import('./m').A['b'];",
+        "let a: import('./m').A['b'][];",
+        "let a: import('./m').ns.A<string>[];",
+        "let a: Promise<import('./m').A['b']>;",
+        "let a: typeof import('./m');",
+        "let a: typeof import('./m').x;",
+        "type A = { b(): import('./m').A[]; c: import('./m').A['b'] };",
+        "function f(a: import('./m').A[]): import('./m').A['b'] { return a; }",
+        "const a = b as import('./m').A[];",
+        "const a = b satisfies import('./m').A['b'];",
+        "type A = B | import('./m').A[];",
+        "type A = readonly import('./m').A[];",
+        "type A = keyof import('./m').A['b'];",
+        "interface A { b: import('./m').A[] }",
+        "class C { a: import('./m').A[]; b?: import('./m').A['b']; }",
+        "const a = f<import('./m').A[]>(1);",
+        "const f = (a: import('./m').A[]) => a;",
+    ] {
+        let found = edges("typescript", typed);
+        assert!(
+            !found.iter().any(|e| e.contains(" imports ")),
+            "{typed}: {found:?}"
+        );
+    }
+}
+
+/// The import edges a source gives, as `name from module as local`.
+fn imports(src: &str) -> Vec<String> {
+    let out = extract_typescript("typescript", "src/a.ts", src).expect("an extraction");
+    let imported = out.edges.iter().filter(|e| e.kind == "imports");
+    imported
+        .map(|e| {
+            let local = e.local.as_deref().unwrap_or("-");
+            format!(
+                "{} from {} as {local}",
+                e.dst_name,
+                e.hint.as_deref().unwrap_or("-")
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_load_imports_from_the_path_the_file_gives() {
+    let path = "import { join, resolve, dirname } from 'node:path';\n";
+    let url = "import { fileURLToPath } from 'node:url';\n";
+    for (head, written, module) in [
+        ("", "'./b'", "./b"),
+        ("", "`../b`", "../b"),
+        ("", "'pkg/b'", "pkg/b"),
+        ("const A = './b';\n", "`${A}.ts`", "./b.ts"),
+        ("", "__dirname + '/b.ts'", "./b.ts"),
+        ("", "new URL('../b.ts?x=1', import.meta.url)", "../b.ts"),
+        ("", "new URL('b.ts', import.meta.url).href", "./b.ts"),
+        (
+            path,
+            "join(import.meta.dir, '..', 'c', '.', 'b.ts')",
+            "../c/b.ts",
+        ),
+        (path, "resolve('ignored', __dirname, 'b.ts')", "./b.ts"),
+        (path, "join(dirname(__filename), 'b.ts')", "./b.ts"),
+        (
+            url,
+            "fileURLToPath(new URL('./c/../b.ts', import.meta.url))",
+            "./b.ts",
+        ),
+        (
+            "const { join } = require('path');\n",
+            "join(__dirname, 'b.ts')",
+            "./b.ts",
+        ),
+    ] {
+        let found = imports(&format!("{head}const m = await import({written});\n"));
+        let wanted = format!("* from {module} as -");
+        assert_eq!(found.last(), Some(&wanted), "{head}{written}");
+    }
+}
+
+#[test]
+fn a_path_the_file_does_not_give_is_said() {
+    let path = "import { join, resolve } from 'path';\n";
+    for (head, written) in [
+        ("", "name"),
+        ("", "`./${name}`"),
+        ("let A = './b';\n", "A"),
+        ("const A = B; const B = A;\n", "A"),
+        ("", "join(__dirname, 'b')"),
+        ("function join() {}\n", "join(__dirname, 'b')"),
+        (path, "join(process.cwd(), 'b')"),
+        (path, "resolve('b')"),
+        ("", "__filename"),
+        // The folder's own name is not known, so neither is one that begins with it.
+        ("", "__dirname + 'b'"),
+    ] {
+        let found = imports(&format!("{head}const m = await import({written});\n"));
+        let wanted = format!("{written} from <unknown path> as -");
+        assert_eq!(found.last(), Some(&wanted), "{head}{written}");
+    }
+}
+
+#[test]
+fn a_load_awaited_among_others_gives_its_names() {
+    let load = |pattern: &str, list: &str| {
+        imports(&format!("const {pattern} = await Promise.all({list});\n"))
+    };
+    let two = "[import('./b'), import('./c')]";
+    for (pattern, list, wanted) in [
+        ("[{ a }, m]", two, ["a from ./b as a", "* from ./c as -"]),
+        ("[{ a: x, d }]", two, ["a from ./b as x", "d from ./b as d"]),
+        ("[, { d }]", two, ["* from ./b as -", "d from ./c as d"]),
+        ("[...all]", two, ["* from ./b as -", "* from ./c as -"]),
+        (
+            "[one, { a }, { d }]",
+            "[f(), import('./b'), import('./c'), ...rest]",
+            ["a from ./b as a", "d from ./c as d"],
+        ),
+        (
+            "[{ a }, { d }]",
+            "[...rest, import('./b'), import('./c')]",
+            ["* from ./b as -", "* from ./c as -"],
+        ),
+    ] {
+        let found = load(pattern, list);
+        assert_eq!(found[..2], wanted, "{pattern} of {list}");
+    }
+    let own =
+        "const Promise = { all: (l) => l };\nconst [{ a }] = await Promise.all([import('./b')]);\n";
+    assert_eq!(imports(own), ["* from ./b as -"]);
+}
+
+/// The files a source runs or reads, as `kind path`.
+fn files(src: &str) -> Vec<String> {
+    let out = extract_typescript("typescript", "src/a.ts", src).expect("an extraction");
+    let used = out
+        .edges
+        .iter()
+        .filter(|e| ["runs", "reads_file"].contains(&e.kind.as_str()));
+    used.map(|e| format!("{} {}", e.kind, e.hint.as_deref().unwrap_or("-")))
+        .collect()
+}
+
+#[test]
+fn a_call_of_the_runtime_names_the_files_it_runs_and_reads() {
+    let head = "import { join } from 'node:path';\nconst S = join(import.meta.dir, 's.ts');\n";
+    let child = "import { spawn, spawnSync as start, execFile, execFileSync, fork } from 'node:child_process';\n";
+    let fs = "import { readFileSync, promises } from 'fs';\nimport { readFile } from 'node:fs/promises';\n";
+    for (import, call, wanted) in [
+        (child, "spawn(S)", "runs ./s.ts"),
+        (
+            child,
+            "start(process.execPath, ['run', S, '--dry'])",
+            "runs ./s.ts",
+        ),
+        (child, "execFile(S, () => {})", "runs ./s.ts"),
+        (
+            child,
+            "execFileSync('node', [S as string, ...more])",
+            "runs ./s.ts",
+        ),
+        (
+            child,
+            "fork(new URL('../b.ts', import.meta.url))",
+            "runs ../b.ts",
+        ),
+        (
+            "import * as cp from 'child_process';\n",
+            "cp.spawn('node', [S])",
+            "runs ./s.ts",
+        ),
+        (
+            "const cp = require('child_process');\n",
+            "cp.fork(S)",
+            "runs ./s.ts",
+        ),
+        ("", "Bun.spawn(['bun', S], { cwd: here })", "runs ./s.ts"),
+        ("", "Bun.spawnSync({ cmd: ['bun', S] })", "runs ./s.ts"),
+        (
+            "import { spawn } from 'bun';\n",
+            "spawn(['bun', S])",
+            "runs ./s.ts",
+        ),
+        (
+            "",
+            "new Worker(new URL('./w.ts', import.meta.url).href)",
+            "runs ./w.ts",
+        ),
+        (
+            "import { Worker as W } from 'node:worker_threads';\n",
+            "new W(S)",
+            "runs ./s.ts",
+        ),
+        (fs, "readFileSync(S, 'utf8')", "reads_file ./s.ts"),
+        (
+            fs,
+            "readFile(new URL('../b.md', import.meta.url))",
+            "reads_file ../b.md",
+        ),
+        (fs, "promises.readFile(S)", "reads_file ./s.ts"),
+        (
+            "import fs from 'node:fs';\n",
+            "fs.promises.readFile(S)",
+            "reads_file ./s.ts",
+        ),
+        (
+            "import fs from 'node:fs';\n",
+            "fs.readFile(S, () => {})",
+            "reads_file ./s.ts",
+        ),
+        ("", "Bun.file(S).text()", "reads_file ./s.ts"),
+    ] {
+        assert_eq!(
+            files(&format!("{import}{head}{call};\n")),
+            [wanted],
+            "{import}{call}"
+        );
+    }
+}
+
+#[test]
+fn a_run_or_a_read_that_is_not_proven_names_no_file() {
+    let head = "import { join } from 'node:path';\nconst S = join(import.meta.dir, 's.ts');\n";
+    let child = "import { spawn, exec, execSync } from 'node:child_process';\n";
+    for (import, call) in [
+        (child, "execSync(`node ${S}`)"),
+        (child, "exec('node ' + S)"),
+        (child, "spawn(`node ${S}`, { shell: true })"),
+        // The working folder is not known.
+        (child, "spawn('node', ['./s.ts'])"),
+        (child, "spawn('node', [join(process.cwd(), 's.ts')])"),
+        (child, "spawn('node', [name, `./${name}.ts`])"),
+        (child, "spawn('node', args)"),
+        (child, "spawn('node', [], { cwd: S })"),
+        (child, "function f(spawn) { spawn('node', [S]); }"),
+        ("", "spawn('node', [S])"),
+        ("import { spawn } from './own';\n", "spawn('node', [S])"),
+        (
+            "import { spawn } from 'cross-spawn';\n",
+            "spawn('node', [S])",
+        ),
+        (
+            "const Bun = { spawn() {}, file() {} };\n",
+            "Bun.spawn(['bun', S]); Bun.file(S)",
+        ),
+        ("class Worker {}\n", "new Worker(S)"),
+        ("import { Worker } from './own';\n", "new Worker(S)"),
+        ("", "readFileSync(S)"),
+        ("import fs from './own';\n", "fs.readFileSync(S)"),
+        ("import fs from 'fs';\n", "fs.writeFileSync(S, '')"),
+        ("import fs from 'fs';\n", "fs.readFileSync('s.ts')"),
+        (
+            "import fs from 'fs';\n",
+            "fs.readFileSync(import.meta.filename)",
+        ),
+        ("import fs from 'fs';\n", "store.promises.readFile(S)"),
+    ] {
+        let found = files(&format!("{import}{head}{call};\n"));
+        assert!(found.is_empty(), "{import}{call}: {found:?}");
+    }
+}
+
+/// Each name the file at `path` exports of its own, as `name=original`, sorted, less what a CommonJS
+/// module is as a whole.
+fn exports_at(path: &str, src: &str) -> Vec<String> {
+    let language = if path.ends_with("js") {
+        "javascript"
+    } else {
+        "typescript"
+    };
+    let out = extract_typescript(language, path, src).expect("an extraction");
+    let mut names: Vec<String> = out
+        .exports
+        .iter()
+        .filter_map(|e| match e {
+            crate::contract::ExtractedExport::Name {
+                name,
+                original,
+                source: None,
+                target: None,
+            } if name != crate::contract::WHOLE_EXPORT => Some(format!("{name}={original}")),
+            _ => None,
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn an_es_module_names_every_declaration_it_exports() {
+    for (src, wanted) in [
+        (
+            "export function a(): void;\nexport function a() {}\nfunction b() {}",
+            vec!["a=a"],
+        ),
+        (
+            "export const a = 1, { b, c: d } = f();",
+            vec!["a=a", "b=b", "d=d"],
+        ),
+        (
+            "export abstract class A {}\nexport interface B {}\nexport type C = 1;\nexport enum D {}",
+            vec!["A=A", "B=B", "C=C", "D=D"],
+        ),
+        (
+            "export declare function a(): void;\nexport declare const b: 1;",
+            vec!["a=a", "b=b"],
+        ),
+        ("export\nfunction a() {}", vec!["a=a"]),
+        ("function a() {}\nexport { a, a as b };", vec!["a=a", "b=a"]),
+        ("export default function a() {}", vec!["default=a"]),
+        ("const a = 1;\nexport = { a, b: a };", vec!["a=a", "b=a"]),
+        (
+            "export const a = 1;\nmodule.exports = { b: a };",
+            vec!["a=a"],
+        ),
+    ] {
+        assert_eq!(exports_at("a.ts", src), wanted, "{src}");
+    }
+    let ambient = "declare function a(): void;\n";
+    assert_eq!(exports_at("a.d.ts", ambient), ["a=a"]);
+    assert!(exports_at("a.d.ts", &format!("{ambient}export {{}};")).is_empty());
+}
+
+#[test]
+fn a_commonjs_module_names_what_it_is_known_to_export() {
+    let head = "function f() {}\nfunction g() {}\n";
+    for (src, wanted) in [
+        ("exports.a = f; module.exports.b = g;", vec!["a=f", "b=g"]),
+        ("exports['a'] = f;", vec!["a=f"]),
+        ("exports.a = exports.b = f;", vec!["a=f", "b=f"]),
+        ("exports.a = void 0; exports.a = f;", vec!["a=f"]),
+        (
+            "Object.defineProperty(exports, '__esModule', { value: true }); exports.a = f;",
+            vec!["a=f"],
+        ),
+        (
+            "module.exports = { f, a: g, b() {}, c: f(), d: () => 1 };",
+            vec!["a=g", "f=f"],
+        ),
+        (
+            "exports = module.exports = { f }; exports.a = g;",
+            vec!["a=g", "f=f"],
+        ),
+        (
+            "module.exports = exports = { f }; exports.a = g;",
+            vec!["a=g", "f=f"],
+        ),
+        ("module.exports = f; module.exports.a = g;", vec!["a=g"]),
+        // A later write may replace the name, or the whole object.
+        ("module.exports = { f, ...g(), a: g };", vec!["a=g"]),
+        ("exports.a = f; exports.a = g;", vec![]),
+        ("exports.a = f; module.exports = {};", vec![]),
+        ("module.exports = {}; exports.a = f;", vec![]),
+        ("exports = { f };", vec![]),
+        ("module.exports = { f }; module.exports = { f: g };", vec![]),
+        ("exports.a = f; exports[g()] = g;", vec![]),
+        ("exports.a = f; Object.assign(exports, g());", vec![]),
+        ("const api = module.exports = { f }; api.f = g;", vec![]),
+        ("const api = exports; exports.a = f; api.a = g;", vec![]),
+        ("module.exports = require('./b');", vec![]),
+        // Not this module's exports, or not the file's own name.
+        ("function h(exports) { exports.a = f; }", vec![]),
+        ("const exports = {}; exports.a = f;", vec![]),
+        ("function h(f) { exports.a = f; }", vec![]),
+    ] {
+        assert_eq!(exports_at("a.js", &format!("{head}{src}")), wanted, "{src}");
+    }
+}
+
+/// Each name the file exports as a function written in place, as `name=symbol:line`, sorted.
+fn in_place_at(src: &str) -> Vec<String> {
+    let out = extract_typescript("javascript", "a.js", src).expect("an extraction");
+    let mut names: Vec<String> = out
+        .exports
+        .iter()
+        .filter_map(|e| match e {
+            crate::contract::ExtractedExport::Name {
+                name,
+                target: Some(row),
+                ..
+            } if name != crate::contract::WHOLE_EXPORT => {
+                let symbol = &out.symbols[*row];
+                Some(format!(
+                    "{name}={}:{}",
+                    symbol.qualified_name, symbol.start_line
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_function_written_in_place_is_exported_by_its_place() {
+    // Another function of the name comes first, so only the place tells them apart.
+    let head = "function put() {}\n";
+    for value in [
+        "function () {}",
+        "function put() {}",
+        "function other() {}",
+        "() => 1",
+        "async () => 1",
+        "async function () {}",
+        "function* () {}",
+        "async function* put() {}",
+        "(function () {})",
+    ] {
+        for src in [
+            format!("exports.put = {value};"),
+            format!("module.exports.put = {value};"),
+            format!("module.exports = {{ put: {value} }};"),
+            format!("module.exports = Object.freeze({{ put: {value} }});"),
+            format!("const api = {{ put: {value} }}; module.exports = api;"),
+            format!("const api = Object.freeze({{ put: {value} }}); module.exports = api;"),
+        ] {
+            assert_eq!(in_place_at(&format!("{head}{src}")), ["put=put:2"], "{src}");
+        }
+        let held = format!("{}const put = exports.put = {value};", "\n");
+        assert_eq!(in_place_at(&held), ["put=put:2"], "{held}");
+        // The variable and the export are one function.
+        let out = extract_typescript("javascript", "a.js", &held).expect("an extraction");
+        assert_eq!(
+            out.symbols
+                .iter()
+                .filter(|s| s.qualified_name == "put")
+                .count(),
+            1
+        );
+    }
+    for (src, wanted) in [
+        ("module.exports = { put() {} };", vec!["put=put:2"]),
+        ("module.exports = { async put() {} };", vec!["put=put:2"]),
+        ("module.exports = { *put() {} };", vec!["put=put:2"]),
+        ("exports.a = exports.b = () => 1;", vec!["a=b:2", "b=b:2"]),
+        (
+            "const api = { put() {} }; api.put(); const { put: p } = api; Object.freeze(api); module.exports = api;",
+            vec!["put=put:2"],
+        ),
+        (
+            "const api = { put() {} }; function h(api) { api.put = 1; } exports = module.exports = api;",
+            vec!["put=put:2"],
+        ),
+    ] {
+        assert_eq!(in_place_at(&format!("{head}{src}")), wanted, "{src}");
+    }
+}
+
+#[test]
+fn what_an_in_place_export_is_not_known_to_be_names_nothing() {
+    let head = "function f() {}\nfunction g() {}\n";
+    for src in [
+        "exports.a = class {};",
+        "exports.a = class A {};",
+        "exports.a = g(() => 1);",
+        "exports['a'] = () => 1;",
+        "module.exports = { get a() { return f; } };",
+        "module.exports = { a() {}, a() {} };",
+        "exports.a = () => 1; exports.a = () => 2;",
+        "exports.a = () => 1; exports.a = g(exports.a);",
+        "exports.a ||= () => 1;",
+        "exports.a = () => 1; Object.assign(exports, g());",
+        "(function () { exports.a = () => 1; })();",
+        "(function () { exports.a = f; })();",
+        "(() => { module.exports = { a: f }; })();",
+        "(function (e) { e.a = () => 1; })(exports);",
+        "const api = { a() {}, b: f }; api.a = g; module.exports = api;",
+        "const api = { a() {}, b: f }; module.exports = api; api['a'] = g;",
+        "const api = { a() {}, b: f }; delete api.a; module.exports = api;",
+        "const api = { a() {}, b: f }; [api.a] = g(); module.exports = api;",
+        "const api = { a() {}, b: f }; for (api.a of g()) {} module.exports = api;",
+        "const api = { a() {}, b: f }; Object.assign(api, g()); module.exports = api;",
+        "const api = { a() {}, b: f }; const other = api; module.exports = api;",
+        "const api = { a() {}, b: f }; g({ api }); module.exports = api;",
+        "let api = { a() {}, b: f }; api = g(); module.exports = api;",
+        "var api = { a() {}, b: f }; var api = g(); module.exports = api;",
+        "module.exports = api; var api = { a() {}, b: f };",
+        "if (g()) { var api = { a() {}, b: f }; } module.exports = api;",
+        "const api = g({ a() {}, b: f }); module.exports = api;",
+    ] {
+        let src = format!("{head}{src}");
+        assert!(in_place_at(&src).is_empty(), "{src}");
+        assert!(exports_at("a.js", &src).is_empty(), "{src}");
+    }
+}
+
+#[test]
+fn a_name_set_on_what_a_commonjs_module_exports_is_exported() {
+    let head = "function f() {}\nfunction g() {}\nconst put = require('./put');\n";
+    for (src, wanted) in [
+        ("module.exports = f; f.a = g;", vec!["a=g"]),
+        ("f.a = g; module.exports = f;", vec!["a=g"]),
+        (
+            "module.exports = f; f.a = g; f.default = f;",
+            vec!["a=g", "default=f"],
+        ),
+        (
+            "class A { m() { return new A(); } } A.a = g; module.exports = A;",
+            vec!["a=g"],
+        ),
+        ("let v = f(); v.a = g; module.exports = v;", vec!["a=g"]),
+        (
+            "const v = { f }; v.a = g; module.exports = v;",
+            vec!["a=g", "f=f"],
+        ),
+        (
+            "const api = module.exports = { f }; api.a = g;",
+            vec!["a=g", "f=f"],
+        ),
+        (
+            "const api = (module.exports = f); api.a = g; f.b = g;",
+            vec!["a=g", "b=g"],
+        ),
+        (
+            "const api = exports = module.exports = {}; api.a = g; exports.b = g;",
+            vec!["a=g", "b=g"],
+        ),
+        (
+            "const api = module.exports = { f }; api.default = api;",
+            vec!["default=api", "f=f"],
+        ),
+        (
+            "module.exports = f; f.a = g; exports.default = module.exports;",
+            vec!["a=g"],
+        ),
+        // A call it is handed to can only add names.
+        ("module.exports = f; f.a = g; f(f); new g(f);", vec!["a=g"]),
+        ("exports.a = g; f(exports);", vec!["a=g"]),
+        (
+            "const api = { f }; g(api); module.exports = api;",
+            vec!["f=f"],
+        ),
+        (
+            "module.exports = f; f.a = g; Object.defineProperty(f, 'b', {});",
+            vec!["a=g"],
+        ),
+        (
+            "module.exports = f; f.a = g; g({}, f.a, f instanceof g, typeof f);",
+            vec!["a=g"],
+        ),
+        // A name given two values, or set in a function, is not known; the others are.
+        (
+            "module.exports = f; f.a = f; f.a = g; f.b = g;",
+            vec!["b=g"],
+        ),
+        (
+            "module.exports = f; f.a = f; function h() { f.a = g; } f.b = g;",
+            vec!["b=g"],
+        ),
+        // Not the object the module exports.
+        ("module.exports = f; function h(f) { f.a = g; }", vec![]),
+        ("f.a = g; module.exports = { f };", vec!["f=f"]),
+        ("module.exports = f; g.a = g;", vec![]),
+        // What it holds is not known.
+        (
+            "module.exports = f; f.a = g; Object.assign(f, g());",
+            vec![],
+        ),
+        (
+            "module.exports = f; f.a = g; Object.defineProperties(f, g());",
+            vec![],
+        ),
+        ("module.exports = f; f.a = g; f[g()] = f;", vec![]),
+        ("module.exports = f; f.a = g; delete f.a;", vec![]),
+        ("module.exports = f; f.a = g; [f.a] = g();", vec![]),
+        ("module.exports = f; f.a = g; (f.a)++;", vec![]),
+        (
+            "module.exports = f; f.a = g; const other = f; other.a = f;",
+            vec![],
+        ),
+        (
+            "module.exports = f; f.a = g; g.other = f; g.other.a = f;",
+            vec![],
+        ),
+        (
+            "module.exports = f; f.a = g; f.self = f; f.self.a = f;",
+            vec![],
+        ),
+        ("module.exports = f; f.a = g; g({ f });", vec![]),
+        ("let v = f; v = g; v.a = g; module.exports = v;", vec![]),
+        (
+            "let v = f; ({ v } = g()); v.a = g; module.exports = v;",
+            vec![],
+        ),
+        ("module.exports = f; f.a = g; module.exports = g;", vec![]),
+        ("let v; v = module.exports = f; v.a = g;", vec![]),
+    ] {
+        assert_eq!(exports_at("a.js", &format!("{head}{src}")), wanted, "{src}");
+    }
+    assert_eq!(
+        in_place_at("function f() {}\nf.put = () => 1;\nmodule.exports = f;"),
+        ["put=put:2"]
+    );
+}
+
+#[test]
+fn a_commonjs_module_says_what_it_is_as_a_whole_and_which_names_are_modules() {
+    let held = |src: &str| {
+        let src = format!("const put = require('./put');\nfunction f() {{}}\n{src}");
+        let out = extract_typescript("javascript", "a.js", &src).expect("an extraction");
+        let each = out.exports.iter().map(|e| match e {
+            crate::contract::ExtractedExport::Name {
+                name,
+                original,
+                source: None,
+                ..
+            } => format!("{name}={original}"),
+            crate::contract::ExtractedExport::Held {
+                name,
+                original,
+                source,
+            } => format!("{name}={original} of {source}"),
+            other => format!("{other:?}"),
+        });
+        each.collect::<Vec<String>>()
+    };
+    for (src, wanted) in [
+        ("module.exports = f;", vec!["export==f"]),
+        ("module.exports = put;", vec!["export==put of ./put"]),
+        ("const api = module.exports = {};", vec!["export==api"]),
+        (
+            "module.exports = f; Object.assign(f, put);",
+            vec!["export==f"],
+        ),
+        (
+            "module.exports = f; f.a = put;",
+            vec!["export==f", "a=put of ./put"],
+        ),
+        ("exports.a = put;", vec!["a=put of ./put"]),
+        ("module.exports = { a: put };", vec!["a=put of ./put"]),
+        ("let v = require('./v'); v = f; exports.a = v;", vec!["a=v"]),
+        ("const v = require('./v').v; exports.a = v;", vec!["a=v"]),
+        ("module.exports = f; module.exports = put;", vec![]),
+        ("function h() { module.exports = f; }", vec![]),
+        ("module.exports = require('./put');", vec![]),
+    ] {
+        assert_eq!(held(src), wanted, "{src}");
+    }
+}

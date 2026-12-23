@@ -245,6 +245,7 @@ dependencies = [
  "base64 0.22.1",
  "code-graph-extract",
  "flate2",
+ "libc",
  "regex",
  "rusqlite",
  "serde",

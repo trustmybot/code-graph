@@ -1,10 +1,14 @@
 //! The symbol, call and layer reads tmb calls one by one: a layer's unresolved calls, a symbol's
 //! card, the symbols in a file, the files that call a symbol, and what a layer does not read with
 //! its note. Each reads one layer of an open graph.
-use crate::card::{self, CALL_EDGES, NAMED_SOURCE, SETTING_READ_EDGE, SymbolCard, placeholders};
+use crate::card::{
+    self, CALL_EDGES, Judged, NAMED_SOURCE, SETTING_READ_EDGE, SymbolCard, TestCode, TestJudge,
+    placeholders,
+};
 use crate::error::LookupError;
 use crate::find::{SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row};
 use crate::graph::Graph;
+use crate::impact::test_name;
 use crate::js_text::locale_compare;
 use crate::{LeftOut, NotRead, UnreadLanguage, UnresolvedCallCount, areas, not_read, stats};
 use rusqlite::{Connection, params_from_iter, types::Value as Sql};
@@ -179,8 +183,8 @@ pub fn symbol_card(graph: &Graph, layer: &str, row: &SymbolRow) -> Result<Symbol
     })
 }
 
-/// A file that calls, imports or reads a symbol, and the test files that call or import that
-/// file's code.
+/// A file that calls, imports or reads a symbol, and the tests of that code: a test file by its
+/// path, and a test inside a production file as `path#QualifiedName`.
 #[derive(Serialize, Debug, PartialEq)]
 pub struct CallerFile {
     pub path: String,
@@ -192,6 +196,19 @@ struct EdgeInto {
     target: i64,
     id: i64,
     path: String,
+    qualified_name: String,
+    kind: String,
+}
+
+impl EdgeInto {
+    fn judged(&self) -> Judged<'_> {
+        Judged {
+            id: self.id,
+            path: &self.path,
+            qualified_name: &self.qualified_name,
+            kind: &self.kind,
+        }
+    }
 }
 
 /// `edgesInto(db, layer, ids, kinds)`: the rows of `kinds` edges into the symbols `ids`, the ids
@@ -203,7 +220,7 @@ fn edges_into(
     kinds: &[&str],
 ) -> rusqlite::Result<Vec<EdgeInto>> {
     let sql = format!(
-        "SELECT DISTINCT e.dst_id AS target, s.id, s.path FROM edges e {NAMED_SOURCE}
+        "SELECT DISTINCT e.dst_id AS target, s.id, s.path, s.qualified_name, s.kind FROM edges e {NAMED_SOURCE}
         WHERE e.layer = ? AND e.dst_id IN (SELECT value FROM json_each(?)) AND e.kind IN ({})",
         placeholders(kinds.len())
     );
@@ -221,6 +238,8 @@ fn edges_into(
                 target: row.get(0)?,
                 id: row.get(1)?,
                 path: row.get(2)?,
+                qualified_name: row.get(3)?,
+                kind: row.get(4)?,
             })
         })?
         .collect()
@@ -257,8 +276,9 @@ struct Reached {
 }
 
 /// `callerFilesOf(db, layer, ids, excluded)`: for each of the symbols `ids`, the files outside
-/// `excluded` whose code calls, imports or reads it, by path, each with the test files that call
-/// or import that file's code that reaches it. A symbol with no caller has no entry; the entries
+/// `excluded` whose code calls, imports or reads it, by path, each with the tests that call or
+/// import that file's code that reaches it, and the tests inside that file that reach the symbol
+/// themselves. A symbol with no caller has no entry; the entries
 /// come in the order the TypeScript `Map` holds them.
 pub fn caller_files_of(
     graph: &Graph,
@@ -293,38 +313,54 @@ fn caller_files(
             set.push(id);
         }
     };
-    for row in edges_into(db, layer, ids, &reach)? {
-        if excluded.contains(&row.path) {
-            continue;
+    let mut judge = TestJudge::new(db)?;
+    let rows: Vec<EdgeInto> = edges_into(db, layer, ids, &reach)?
+        .into_iter()
+        .filter(|row| !excluded.contains(&row.path))
+        .collect();
+    let sources: Vec<Judged> = rows.iter().map(EdgeInto::judged).collect();
+    let verdicts = judge.verdicts(db, layer, &sources)?;
+    // The callers that are tests inside a production file, by id: each is its own test.
+    let mut test_callers: HashMap<i64, String> = HashMap::new();
+    for (row, verdict) in rows.iter().zip(verdicts) {
+        if let Some(verdict @ TestCode::Symbol) = verdict {
+            let name = test_name(verdict, &row.path, &row.qualified_name);
+            test_callers.insert(row.id, name);
         }
+    }
+    for row in rows {
         add(by_target.entry(row.target).entry(row.path.clone()), row.id);
         add(callers_by_path.entry(row.path), row.id);
     }
-    let mut test_file: HashMap<String, bool> = HashMap::new();
-    let mut is_test = |path: &str| -> rusqlite::Result<bool> {
-        if let Some(known) = test_file.get(path) {
-            return Ok(*known);
-        }
-        let known = card::is_test_file(db, layer, path)?;
-        test_file.insert(path.to_string(), known);
-        Ok(known)
-    };
     // Per caller file: the tests reaching each of its calling symbols, and those reaching the file's own node.
     let mut tests_of: HashMap<String, Reached> = HashMap::new();
     let call_or_import: Vec<&str> = CALL_EDGES.iter().copied().chain([IMPORTS]).collect();
     for path in &callers_by_path.keys {
-        if is_test(path)? {
+        if judge.is_test_file(db, layer, path)? {
             continue;
         }
         let callers = &callers_by_path.values[path];
         let module = card::module_of(db, layer, path)?.map(|row| row.id);
-        let reached: Vec<i64> = callers.iter().copied().chain(module).collect();
+        let reached: Vec<i64> = callers
+            .iter()
+            .copied()
+            .filter(|id| !test_callers.contains_key(id))
+            .chain(module)
+            .collect();
         let mut by_symbol: HashMap<i64, BTreeSet<String>> = HashMap::new();
-        for edge in edges_into(db, layer, &reached, &call_or_import)? {
-            if edge.path == *path || !is_test(&edge.path)? {
-                continue;
+        for id in callers {
+            if let Some(test) = test_callers.get(id) {
+                by_symbol.entry(*id).or_default().insert(test.clone());
             }
-            by_symbol.entry(edge.target).or_default().insert(edge.path);
+        }
+        let edges = edges_into(db, layer, &reached, &call_or_import)?;
+        let sources: Vec<Judged> = edges.iter().map(EdgeInto::judged).collect();
+        let verdicts = judge.verdicts(db, layer, &sources)?;
+        for (edge, verdict) in edges.iter().zip(verdicts) {
+            if let Some(verdict) = verdict {
+                let test = test_name(verdict, &edge.path, &edge.qualified_name);
+                by_symbol.entry(edge.target).or_default().insert(test);
+            }
         }
         tests_of.insert(path.clone(), Reached { by_symbol, module });
     }

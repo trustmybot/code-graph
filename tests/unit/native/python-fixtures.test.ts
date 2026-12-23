@@ -17,7 +17,7 @@ import { pyrefly } from "./pyrefly-tool.ts";
 setDefaultTimeout(300_000);
 
 type Input = { files: [string, string][]; reads: Record<string, string>; nodes: ToolNode[]; calls: ToolCall[] };
-type PyreflyAddon = { pyreflyAnswer(input: string, program: string): string };
+type PyreflyAddon = { pyreflyAnswer(input: string, program: string, stateDir: string): string };
 
 /** The input the build hands Pyrefly for the repo: each Python file, its nodes and calls. */
 function toolInput(repo: Record<string, string>): Input {
@@ -149,7 +149,7 @@ describe("a call on a fixture parameter resolves by the fixture pytest's lookup 
     ensureNativeAddon();
     input = toolInput(SHOP);
     const addon = createRequire(import.meta.url)(nativeAddonPath()) as PyreflyAddon;
-    const out = JSON.parse(addon.pyreflyAnswer(JSON.stringify(input), pyrefly())) as { answers: ToolAnswer[] } | { unavailable: string };
+    const out = JSON.parse(addon.pyreflyAnswer(JSON.stringify(input), pyrefly(), process.env.CODE_GRAPH_STATE_DIR!)) as { answers: ToolAnswer[] } | { unavailable: string };
     if ("unavailable" in out) throw new Error(out.unavailable);
     answers = out.answers;
     expect(answers).toHaveLength(input.calls.length);
@@ -214,7 +214,7 @@ describe("the second run's answers in the bodies it checks again", () => {
     ensureNativeAddon();
     const input = toolInput(HELD);
     const addon = createRequire(import.meta.url)(nativeAddonPath()) as PyreflyAddon;
-    const out = JSON.parse(addon.pyreflyAnswer(JSON.stringify(input), pyrefly())) as { answers: ToolAnswer[] } | { unavailable: string };
+    const out = JSON.parse(addon.pyreflyAnswer(JSON.stringify(input), pyrefly(), process.env.CODE_GRAPH_STATE_DIR!)) as { answers: ToolAnswer[] } | { unavailable: string };
     if ("unavailable" in out) throw new Error(out.unavailable);
     const got = input.calls.flatMap((c, i) => {
       if (c.path !== "tests/test_held.py" || c.name !== "get") return [];
@@ -230,7 +230,7 @@ describe("the second run's answers in the bodies it checks again", () => {
     // `held.get` is answered only by Pyrefly's second run: the class-method fallback reads the parameter's own calls.
     const input = toolInput(repo);
     const addon = createRequire(import.meta.url)(nativeAddonPath()) as PyreflyAddon;
-    const out = JSON.parse(addon.pyreflyAnswer(JSON.stringify(input), pyrefly())) as { answers: ToolAnswer[] } | { unavailable: string };
+    const out = JSON.parse(addon.pyreflyAnswer(JSON.stringify(input), pyrefly(), process.env.CODE_GRAPH_STATE_DIR!)) as { answers: ToolAnswer[] } | { unavailable: string };
     if ("unavailable" in out) throw new Error(out.unavailable);
     const got = input.calls.flatMap((c, i) => {
       if (c.path !== "tests/test_held.py" || c.name !== "get") return [];
@@ -263,7 +263,7 @@ describe("a fixture parameter in the defs nested in a test, and a fixture only P
     ensureNativeAddon();
     const input = toolInput(NESTED);
     const addon = createRequire(import.meta.url)(nativeAddonPath()) as PyreflyAddon;
-    const out = JSON.parse(addon.pyreflyAnswer(JSON.stringify(input), pyrefly())) as { answers: ToolAnswer[] } | { unavailable: string };
+    const out = JSON.parse(addon.pyreflyAnswer(JSON.stringify(input), pyrefly(), process.env.CODE_GRAPH_STATE_DIR!)) as { answers: ToolAnswer[] } | { unavailable: string };
     if ("unavailable" in out) throw new Error(out.unavailable);
     const got = input.calls.flatMap((c, i) => {
       if (c.path !== "tests/test_nested.py") return [];
@@ -279,7 +279,7 @@ function callsOf(repo: Record<string, string>, ...names: string[]): string[] {
   ensureNativeAddon();
   const input = toolInput(repo);
   const addon = createRequire(import.meta.url)(nativeAddonPath()) as PyreflyAddon;
-  const out = JSON.parse(addon.pyreflyAnswer(JSON.stringify(input), pyrefly())) as { answers: ToolAnswer[] } | { unavailable: string };
+  const out = JSON.parse(addon.pyreflyAnswer(JSON.stringify(input), pyrefly(), process.env.CODE_GRAPH_STATE_DIR!)) as { answers: ToolAnswer[] } | { unavailable: string };
   if ("unavailable" in out) throw new Error(out.unavailable);
   return input.calls.flatMap((c, i) => {
     if (!names.includes(c.name)) return [];

@@ -145,6 +145,22 @@ test("each tool's version check, and `go env`, start in the program's folder", a
   expect(started.filter((start) => !start.endsWith(` ${bin}`))).toEqual([]);
 });
 
+test("with the state folder inside the repo, rustc is not asked for its version, by a build or by a check that the layer is current", async () => {
+  gitRepo(repo, { ".gitignore": `${RECORD_IGNORE}\nstate/\n`, "Cargo.toml": '[package]\nname = "one"\nversion = "0.1.0"\n', "src/lib.rs": "pub fn a() {\n    b();\n}\nfn b() {}\n" });
+  const starts = path.join(scratch, "starts");
+  program("rustc", `echo "rustc $1 $(pwd -P)" >> '${starts}'\necho 'rustc 1.100.1'`);
+  program("rust-analyzer", `echo "rust-analyzer $1 $(pwd -P)" >> '${starts}'\necho 'rust-analyzer 1.100.1 (20ddd0171 2026-11-25)'`);
+  const state = path.join(repo, "state");
+  mkdirSync(state);
+  const env = { CODE_GRAPH_STATE_DIR: state };
+  await run(["index"], repo, env);
+  const { strategy_note } = graph().layers[0] as { strategy_note: string };
+  expect(strategy_note).toContain(`rust-analyzer cannot run (the state folder ${state} is inside the repo being indexed, ${repo};`);
+  expect(await run(["index"], repo, env)).toContain("nothing to build");
+  // The tool's copy is found by its version, asked in the folder that holds it.
+  expect([...new Set(readFileSync(starts, "utf8").trim().split("\n"))]).toEqual([`rust-analyzer --version ${bin}`]);
+});
+
 describe("Pyrefly's settings", () => {
   let started: string;
   beforeEach(() => {

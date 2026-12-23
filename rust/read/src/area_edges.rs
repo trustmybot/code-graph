@@ -20,6 +20,10 @@ pub const AREA_EDGES_LIMIT_MAX: f64 = 100.0;
 /// How many sample edges a file pair lists before it gives a more count: `AREA_EDGE_SAMPLES`.
 const AREA_EDGE_SAMPLES: usize = 5;
 
+/// What the answer adds when no area but the built-in one is declared. It holds for every caller:
+/// the command, the MCP server and a host that serves the tools with a write tool of its own.
+const NO_AREAS_NOTE: &str = "Areas are what this compares: the modules, packages or layers of a repo, each declared with the files it holds. None are declared in this graph, and the built-in tests area alone leaves no two areas to compare. The program that hosts the graph declares an area, with its own tool or with upsertArea of the @trustmybot/code-graph package; the code-graph command only reads them.";
+
 /// The edges of a call, and a value reference, which uses what it names as a call does.
 const CALL_EDGES: [&str; 5] = ["calls", "instantiates", "runs", "sources", "references"];
 const IMPORT_EDGE: &str = "imports";
@@ -90,6 +94,8 @@ pub struct AreaEdges {
     edges: f64,
     pairs: Option<Vec<AreaFilePair>>,
     rows: Option<Either<Vec<AreaEdgeCount>, Vec<AreaPairCount>>>,
+    /// `NO_AREAS_NOTE`, only when the graph has no area of its own.
+    note: Option<&'static str>,
 }
 
 to_js_in_order!(AreaEdges {
@@ -103,6 +109,7 @@ to_js_in_order!(AreaEdges {
     edges: "edges",
     pairs: "pairs" present,
     rows: "rows" present,
+    note: "note" present,
 });
 
 /// Why the listing could not answer.
@@ -234,7 +241,8 @@ fn read_edges(db: &Connection, layer: &str, kinds: &[&str]) -> rusqlite::Result<
 }
 
 /// `areaEdges`: the resolved calls and imports of `layer` from one area into another, as `options`
-/// asks. An area the graph does not have and a limit or offset out of range are refused.
+/// asks. An area the graph does not have and a limit or offset out of range are refused; a graph with
+/// no area of its own has none to name, so it answers any area with no edges and a note instead.
 pub fn area_edges(
     db: &Connection,
     layer: &str,
@@ -246,8 +254,11 @@ pub fn area_edges(
     let offset = options.offset.unwrap_or(0.0);
     check_page(limit, offset)?;
     let all_areas: Vec<Area> = areas::list_areas(db)?;
-    for name in [from, to].into_iter().flatten() {
-        areas::named_area(&all_areas, name).map_err(AreaEdgesError::UnknownArea)?;
+    let declared = all_areas.iter().any(|area| !area.builtin());
+    if declared {
+        for name in [from, to].into_iter().flatten() {
+            areas::named_area(&all_areas, name).map_err(AreaEdgesError::UnknownArea)?;
+        }
     }
 
     let edges = read_edges(db, layer, &edge_kinds_of(options.kind.as_deref()))?;
@@ -283,6 +294,7 @@ pub fn area_edges(
         edges: 0.0,
         pairs: None,
         rows: None,
+        note: (!declared).then_some(NO_AREAS_NOTE),
     };
 
     if let (Some(from), Some(to)) = (from, to) {
@@ -437,6 +449,7 @@ pub fn area_edges(
 /// The resolved calls and imports of `layer` from one area into another, as `areaEdges(db, layer,
 /// options)` answers them; an unknown area and a limit or offset out of range are refused in the
 /// words of `UnknownAreaError` and the TypeScript `RangeError`.
+/// With no area of its own, a graph answers any area with a note instead.
 pub fn area_edges_of(
     graph: &crate::Graph,
     layer: &str,

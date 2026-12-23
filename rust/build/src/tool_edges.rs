@@ -21,9 +21,10 @@ use code_graph_tools::go::GO_TYPE_CHECKER;
 use code_graph_tools::java::JAVAC_TOOL;
 use code_graph_tools::python_types::{python_tool, python_tool_in};
 use code_graph_tools::rust::RUST_ANALYZER_TOOL;
+use code_graph_tools::scratch::ScratchPlace;
 use code_graph_tools::typescript::{TYPESCRIPT_COMPILER, TypeScriptCompiler};
 use code_graph_tools::{
-    AccessAnswer, Answered, CopyPlaces, CopySearch, FoundCopy, LanguageTool, MadeNode,
+    AccessAnswer, Answered, BuiltHelper, CopyPlaces, CopySearch, FoundCopy, LanguageTool, MadeNode,
     MayEdgeGroup, Opened, ToolAnswer, ToolCall, ToolField, ToolInput, ToolNode, ToolSink,
     find_copy,
 };
@@ -182,6 +183,20 @@ fn js_sort(values: &mut [String]) {
     values.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
 }
 
+/// The helper the copy found builds; none, and nothing is started to ask, when the state folder is
+/// inside the repo, where no helper is built or run.
+fn helper_of(
+    tool: &dyn LanguageTool,
+    repo_dir: &str,
+    copy: &FoundCopy,
+    places: &CopyPlaces,
+) -> Option<BuiltHelper> {
+    match ScratchPlace::inside_repo(places, Path::new(repo_dir)) {
+        Some(_) => None,
+        None => tool.helper(copy, &places.state_dir),
+    }
+}
+
 /// `builtWithEntry`: one tool's entry, made now, with the copy the find order found, and why that
 /// copy could not be opened, None when it was.
 fn built_with_entry(
@@ -215,13 +230,11 @@ fn built_with_entry(
             let packages = tool
                 .built_with(Path::new(repo_dir), &sorted, copy, copy_places)
                 .packages;
-            let helper = tool
-                .helper(copy, &copy_places.state_dir)
-                .map(|h| HelperEntry {
-                    key: h.key,
-                    source: h.source,
-                    built_by: h.built_by,
-                });
+            let helper = helper_of(tool, repo_dir, copy, copy_places).map(|h| HelperEntry {
+                key: h.key,
+                source: h.source,
+                built_by: h.built_by,
+            });
             BuiltWithEntry {
                 whose: copy.whose.clone(),
                 path: Some(copy.path.clone()),
@@ -231,7 +244,8 @@ fn built_with_entry(
                 helper,
                 opened: cannot_open.is_none(),
                 why: cannot_open.map(str::to_string),
-                open_conditions: cannot_open.and_then(|_| tool.open_conditions(copy, copy_places)),
+                open_conditions: cannot_open
+                    .and_then(|_| tool.open_conditions(Path::new(repo_dir), copy, copy_places)),
             }
         }
     }
@@ -265,16 +279,14 @@ fn opens_now(
     places: &CopyPlaces,
     recorded_conditions: Option<&str>,
 ) -> bool {
-    match tool.open_conditions(copy, places) {
+    match tool.open_conditions(Path::new(repo_dir), copy, places) {
         None => matches!(
             tool.open(Path::new(repo_dir), copy, places),
             Opened::Tool(_)
         ),
         Some(now) => {
             recorded_conditions != Some(now.as_str())
-                || tool
-                    .helper(copy, &places.state_dir)
-                    .is_some_and(|helper| helper.built)
+                || helper_of(tool, repo_dir, copy, places).is_some_and(|helper| helper.built)
         }
     }
 }
@@ -449,6 +461,7 @@ fn make_nodes(
             lang: None,
             makes_objects: None,
             constructs: None,
+            marked_test: None,
             bases: None,
             fields: None,
         });
@@ -699,7 +712,8 @@ pub(crate) fn tool_edges(
                 calls.push(ToolCall {
                     path: file.clone(),
                     pos: pos as u32,
-                    name: edge.dst_name.clone(),
+                    // A call of a loaded name is asked about by the name the code writes.
+                    name: edge.local.as_ref().unwrap_or(&edge.dst_name).clone(),
                     in_macro: edge.in_macro == Some(1),
                 });
                 call_rows.push(edge_offset + i);
@@ -731,9 +745,14 @@ pub(crate) fn tool_edges(
             accesses: access_answers,
             ..
         } = heard;
+        // A tool that learned it cannot run only once asked is recorded as one that did not open.
+        let cannot_open = match &run {
+            Ok(Answered::Unavailable(why)) => Some(why.as_str()),
+            _ => None,
+        };
         built_with.push((
             name.clone(),
-            built_with_entry(tool, repo_dir, &read_places, &found, places, None),
+            built_with_entry(tool, repo_dir, &read_places, &found, places, cannot_open),
         ));
         // The nodes a tool made are kept even when its answer then fails, as the build's callback keeps them.
         for node in made {
@@ -1131,6 +1150,288 @@ mod tests {
         assert!(shop.still(&record, Some(&script)));
         shop.add_script();
         assert!(!shop.still(&record, Some(&script)));
+    }
+
+    /// A folder of a test's own in which a state folder can hold scratch folders: in the system's
+    /// temporary folder when that is the user's alone, else in the user's cache folder.
+    #[cfg(unix)]
+    fn private_folder(name: &str) -> std::path::PathBuf {
+        let named = std::env::var_os("XDG_CACHE_HOME").map(Into::into);
+        let cache = std::env::home_dir().map(|home| home.join(".cache"));
+        let folder = [Some(std::env::temp_dir()), named, cache]
+            .into_iter()
+            .flatten()
+            .filter_map(|base| std::path::absolute(base).ok())
+            .map(|base| base.join(format!("code-graph-{name}-{}", std::process::id())))
+            .find(|folder| {
+                let _ = std::fs::remove_dir_all(folder);
+                let places = CopyPlaces {
+                    state_dir: folder.to_string_lossy().into_owned(),
+                    ..CopyPlaces::default()
+                };
+                code_graph_tools::scratch::ScratchPlace::open(&places, None).is_ok()
+            })
+            .expect("a folder that no other user can write to");
+        folder.canonicalize().unwrap()
+    }
+
+    /// A Java repo with one commit, and a stand-in `java` on the search path that answers no call
+    /// and records what each start of it runs.
+    #[cfg(unix)]
+    struct JavaShop {
+        top: std::path::PathBuf,
+        /// Where its state folders go.
+        private: std::path::PathBuf,
+        repo_dir: String,
+        commit: String,
+    }
+
+    #[cfg(unix)]
+    impl JavaShop {
+        fn new(name: &str) -> JavaShop {
+            let top =
+                std::env::temp_dir().join(format!("code-graph-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&top);
+            let repo = top.join("repo");
+            let bin = top.join("bin");
+            for dir in [&repo, &bin] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            let git = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                    .args(args)
+                    .current_dir(&repo)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "git {args:?}: {output:?}");
+                String::from_utf8_lossy(&output.stdout).trim().to_string()
+            };
+            let source = "class A {\n  int f() { return g(); }\n  int g() { return 1; }\n}\n";
+            std::fs::write(repo.join("A.java"), source).unwrap();
+            git(&["init", "-q", "-b", "main"]);
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "--no-gpg-sign", "-m", "first"]);
+            let java = format!(
+                "#!/bin/sh\necho \"$1\" >> '{}'\n[ \"$1\" = -version ] && {{ echo 'openjdk version \"27\"' >&2; exit 0; }}\necho '{{\"java\":\"27\",\"errors\":0,\"firstErrors\":[],\"calls\":[]}}'\n",
+                top.join("starts").display()
+            );
+            std::fs::write(bin.join("java"), java).unwrap();
+            set_mode(&bin.join("java"), 0o755);
+            JavaShop {
+                commit: git(&["rev-parse", "HEAD"]),
+                repo_dir: repo.to_string_lossy().into_owned(),
+                private: private_folder(&format!("{name}-state")),
+                top,
+            }
+        }
+
+        fn places(&self, state_dir: &Path) -> CopyPlaces {
+            CopyPlaces {
+                search_path: format!("{}:/usr/bin:/bin", self.top.join("bin").display()),
+                state_dir: state_dir.to_string_lossy().into_owned(),
+                ..CopyPlaces::default()
+            }
+        }
+
+        fn build(&self, state_dir: &Path) -> crate::layer::BuildStats {
+            let mut db = crate::database::open_graph(&self.top.join("graph.db")).unwrap();
+            let options = crate::layer::BuildOptions {
+                force: true,
+                strategy: Some("type-based".to_string()),
+                places: Some(self.places(state_dir)),
+                ..Default::default()
+            };
+            crate::layer::build_layer(&mut db, &self.repo_dir, &self.commit, "base", &options)
+                .unwrap()
+        }
+
+        /// How often javac's adapter was started, not the version question.
+        fn adapter_starts(&self) -> usize {
+            let starts = std::fs::read_to_string(self.top.join("starts")).unwrap();
+            starts.lines().filter(|line| *line != "-version").count()
+        }
+
+        /// Asserts a build with this state folder starts no javac, resolves by name and says why,
+        /// and is not current once `mend` has put the folder right.
+        fn expect_name_based(&self, state_dir: &Path, why: &str, mend: impl Fn()) {
+            let built = self.build(state_dir);
+            assert_eq!(self.adapter_starts(), 0, "javac was started");
+            let note = built.actionable_note.unwrap();
+            assert!(note.contains("javac cannot run ("), "{note}");
+            assert!(note.contains(why), "{note}");
+            assert!(note.contains(&*state_dir.to_string_lossy()), "{note}");
+            assert!(note.contains(NAME_BASED_FALLBACK), "{note}");
+            assert!(
+                built.calls.resolved > 0,
+                "the call was not resolved by name"
+            );
+            let record = built.built_with.unwrap();
+            let entry: serde_json::Value = serde_json::from_str(&record).unwrap();
+            assert_eq!(entry["javac"]["opened"], false);
+            let still =
+                || still_built_with(&self.repo_dir, Some(&record), &self.places(state_dir), None);
+            assert!(still());
+            mend();
+            assert!(!still());
+            let entry: serde_json::Value =
+                serde_json::from_str(&self.build(state_dir).built_with.unwrap()).unwrap();
+            assert_eq!(entry["javac"]["opened"], true);
+            assert_eq!(self.adapter_starts(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for JavaShop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.private);
+            let _ = std::fs::remove_dir_all(&self.top);
+        }
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_tool_starts_in_a_state_folder_another_user_can_write_to_or_in_one_below() {
+        for (name, below) in [("state-shared", ""), ("state-below", "deep/state")] {
+            let shop = JavaShop::new(name);
+            let shared = shop.private.join("shared");
+            std::fs::create_dir(&shared).unwrap();
+            set_mode(&shared, 0o1777);
+            let state = shared
+                .join(below)
+                .components()
+                .collect::<std::path::PathBuf>();
+            let why = format!("{} can be written to by every user", shared.display());
+            shop.expect_name_based(&state, &why, || set_mode(&shared, 0o700));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_tool_starts_in_a_state_folder_that_cannot_be_written() {
+        let shop = JavaShop::new("state-read-only");
+        let state = shop.private.join("file").join("state");
+        std::fs::write(shop.private.join("file"), "").unwrap();
+        shop.expect_name_based(&state, "no scratch folder can be made in", || {
+            std::fs::remove_file(shop.private.join("file")).unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_tool_starts_in_a_state_folder_inside_the_repo() {
+        let shop = JavaShop::new("state-in-repo");
+        let state = Path::new(&shop.repo_dir).join("state");
+        let elsewhere = shop.private.join("elsewhere");
+        shop.expect_name_based(&state, "is inside the repo being indexed", || {
+            std::fs::create_dir(&elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &state).unwrap();
+        });
+    }
+
+    /// Go or Python code, and the stand-in for its tool, which records what each start runs.
+    #[cfg(unix)]
+    struct ToolchainCase {
+        file: &'static str,
+        tool: &'static dyn LanguageTool,
+        program: &'static str,
+        /// What its version command prints.
+        version: &'static str,
+        /// The start that finds the tool's copy, in the program's own folder.
+        finds: &'static str,
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_the_state_folder_inside_the_repo_nothing_of_a_toolchain_is_asked_after_its_copy_is_found()
+     {
+        use code_graph_tools::{pyrefly::PYREFLY_TOOL, ty::TY_TOOL};
+        let cases = [
+            ToolchainCase {
+                file: "a.go",
+                tool: &*GO_TYPE_CHECKER,
+                program: "go",
+                version: "go version go1.27.5 linux/amd64",
+                finds: "go version",
+            },
+            ToolchainCase {
+                file: "a.py",
+                tool: &*PYREFLY_TOOL,
+                program: "pyrefly",
+                version: "pyrefly 1.5.3",
+                finds: "pyrefly --version",
+            },
+            ToolchainCase {
+                file: "a.py",
+                tool: &*TY_TOOL,
+                program: "ty",
+                version: "ty 1.5.0",
+                finds: "ty --version",
+            },
+        ];
+        for case in cases {
+            let name = case.program;
+            let private = private_folder(&format!("toolchain-{name}"));
+            let repo = private.join("repo");
+            let bin = private.join("bin");
+            std::fs::create_dir_all(&repo).unwrap();
+            std::fs::create_dir(&bin).unwrap();
+            std::fs::write(repo.join(case.file), "").unwrap();
+            let log = private.join("starts");
+            let script = format!(
+                "#!/bin/sh\necho \"{name} $*\" >> '{}'\necho '{}'\n",
+                log.display(),
+                case.version
+            );
+            std::fs::write(bin.join(name), script).unwrap();
+            set_mode(&bin.join(name), 0o755);
+            let starts = || {
+                let text = std::fs::read_to_string(&log).unwrap_or_default();
+                let _ = std::fs::remove_file(&log);
+                text.lines().map(str::to_string).collect::<Vec<_>>()
+            };
+            let repo_dir = repo.to_string_lossy().into_owned();
+            let places_in = |state: &Path| CopyPlaces {
+                search_path: format!("{}:/usr/bin:/bin", bin.display()),
+                state_dir: state.to_string_lossy().into_owned(),
+                ..CopyPlaces::default()
+            };
+            let inside = places_in(&repo.join("state"));
+            let found = find_copy(case.tool.copy(), &inside);
+            assert_eq!(starts(), [case.finds]);
+            let CopySearch::Found(copy) = &found else {
+                panic!("{name} was not found");
+            };
+            let Opened::Unavailable(why) = case.tool.open(&repo, copy, &inside) else {
+                panic!("{name} was opened");
+            };
+            assert!(why.contains("is inside the repo being indexed"), "{why}");
+            let refused = built_with_entry(case.tool, &repo_dir, &[], &found, &inside, Some(&why));
+            assert_eq!(refused.why.as_deref(), Some(why.as_str()));
+            assert!(!opens_now(
+                case.tool,
+                &repo_dir,
+                copy,
+                &inside,
+                refused.open_conditions.as_deref()
+            ));
+            // A layer built before the state folder was there is compared with the same refusal.
+            let asked = case.tool.built_with(&repo, &[], copy, &inside);
+            assert_eq!(asked.packages, why);
+            built_with_entry(case.tool, &repo_dir, &[], &found, &inside, None);
+            assert_eq!(starts(), Vec::<String>::new(), "{name}");
+            // Outside the repo, the toolchain is asked.
+            let outside = places_in(&private.join("state"));
+            built_with_entry(case.tool, &repo_dir, &[], &found, &outside, None);
+            assert!(!starts().is_empty(), "{name}");
+            std::fs::remove_dir_all(&private).unwrap();
+        }
     }
 
     #[test]

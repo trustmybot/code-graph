@@ -14,6 +14,7 @@ import type { CopyPlaces } from "../../../src/languages/tool-kit.ts";
 import { nativeAddonPath } from "../../../src/native/index.ts";
 import { gitRepo } from "../../lib/project.ts";
 import { ensureNativeAddon } from "./parity.ts";
+import { privateStateDir } from "../../lib/private-folder.ts";
 
 type ChoiceAddon = {
   languageTool(language: string, places?: string, repo?: string): string | null;
@@ -32,7 +33,7 @@ let commit: string;
 beforeAll(() => {
   ensureNativeAddon();
   scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-python-choice-")));
-  places = { searchPath: path.join(scratch, "empty"), stateDir: path.join(scratch, "state") };
+  places = { searchPath: path.join(scratch, "empty"), stateDir: privateStateDir() };
   repo = path.join(scratch, "repo");
   commit = gitRepo(repo, { "uv.lock": "version = 1\n", "pkg/a.py": "def f():\n    pass\n\n\nf()\n" });
 });

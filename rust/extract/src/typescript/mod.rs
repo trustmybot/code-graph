@@ -3,7 +3,10 @@
 //! imports and value references each makes, in one walk of the tree; the SQL in its strings; the
 //! keys it reads of a JSON file it imports. A TypeScript or TSX file is parsed through the repair
 //! of repair.ts.
+mod exports;
+mod files;
 pub mod globals;
+mod load;
 mod repair;
 mod scope;
 mod strings;
@@ -14,7 +17,8 @@ use tree_sitter::{Language, Node};
 
 use crate::collector::Collector;
 use crate::contract::{
-    ExternalLookup, ExtractedEdge, ExtractedExport, ExtractedSymbol, Extraction, labels,
+    ExternalLookup, ExtractedEdge, ExtractedExport, ExtractedSymbol, Extraction, LOADED,
+    LOADED_VARIABLE, labels,
 };
 use crate::js::{DOC_MAX, clip, is_space, one_line};
 use crate::kit::{member_hint, slash_file_row};
@@ -27,6 +31,7 @@ use crate::tree16::{
     self, COMMENT_TYPES, Source16, children, descendants_of_type, doc_of, end, end_point,
     normalized_hash, signature_of, start, start_point,
 };
+use load::{Loads, Taken};
 pub(crate) use scope::local_binding;
 use scope::{
     Local, Member, ModuleBindings, Receiver, ReceiverTypes, file_var, loop_var_of_file, member_of,
@@ -331,6 +336,11 @@ fn element_bound_to_sql(array: Node<'_>, src: &Source16, bound: &HashSet<String>
     };
     given == Some(array)
         && name.is_some_and(|n| n.kind() == "identifier" && bound.contains(&text(src, n)))
+}
+
+/// The key of the symbol of the function that starts at `at`.
+fn function_key(at: usize) -> String {
+    format!("fn\u{0}{at}")
 }
 
 /// A node's row, counted from 1.
@@ -1213,6 +1223,22 @@ fn description_text(src: &Source16, pair: Node<'_>) -> Option<String> {
     letters.then_some(joined)
 }
 
+/// The name a file exports its default under, and the name an import of it reads (`export default`).
+const DEFAULT: &str = "default";
+
+/// The name a default import binds, as `import Name from` writes it.
+fn default_import(statement: Node<'_>) -> Option<Node<'_>> {
+    named(statement)
+        .into_iter()
+        .find(|c| c.kind() == "import_clause")
+        .and_then(|clause| named(clause).into_iter().find(|c| c.kind() == "identifier"))
+}
+
+/// Whether a clause's name is one an import or an export can name: `default` is a keyword there.
+fn is_exported_name(name: Node<'_>) -> bool {
+    name.kind() == "identifier" || name.kind() == DEFAULT
+}
+
 /// The module an import specifier's statement imports, without its quotes (`importSource`).
 fn import_source(src: &Source16, specifier: Node<'_>) -> Option<String> {
     let mut stmt = specifier.parent();
@@ -1241,6 +1267,7 @@ struct Walk<'t, 's> {
     types: ReceiverTypes<'t, 's>,
     bindings: ModuleBindings,
     names: FileNames,
+    loads: Loads<'t, 's>,
     constants: Constants<'t, 's>,
     imported: HashMap<String, (String, String)>,
     referenced: HashSet<String>,
@@ -1319,8 +1346,161 @@ impl<'t> Walk<'t, '_> {
         });
     }
 
+    /// An edge to the export `name` of a module the file loads, used at `at`; `local` is the name
+    /// the code writes there, none for a member of the module, and `of_file` whether a variable of
+    /// the file holds it.
+    fn loaded_edge(
+        &self,
+        (scope, kind): (usize, &str),
+        module: &str,
+        name: &str,
+        (local, of_file): (Option<String>, bool),
+        at: Node<'_>,
+    ) -> ExtractedEdge {
+        let bound = if of_file { LOADED_VARIABLE } else { LOADED };
+        ExtractedEdge {
+            src: scope,
+            kind: kind.to_string(),
+            dst_name: name.to_string(),
+            line: line(at),
+            hint: Some(module.to_string()),
+            bound: Some(bound.to_string()),
+            local,
+            pos: Some(start(at)),
+            ..Default::default()
+        }
+    }
+
+    /// Writes an edge that is no call once for its source, kind, target and module.
+    fn push_once(&mut self, edge: ExtractedEdge) {
+        let key = format!(
+            "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
+            edge.src,
+            edge.kind,
+            edge.dst_name,
+            edge.bound.as_deref().unwrap_or(""),
+            edge.hint.as_deref().unwrap_or(""),
+            edge.local.as_deref().unwrap_or("")
+        );
+        if self.referenced.insert(key) {
+            self.out.push_edge(edge);
+        }
+    }
+
+    /// The import of one name of a loaded module, which binds nothing outside the code around it.
+    fn loaded_import(&mut self, module: &str, name: &str, local: Option<String>, at: Node<'_>) {
+        self.push_once(ExtractedEdge {
+            src: self.module,
+            kind: "imports".to_string(),
+            dst_name: name.to_string(),
+            line: line(at),
+            hint: Some(module.to_string()),
+            bound: Some("import".to_string()),
+            local,
+            ..Default::default()
+        });
+    }
+
+    /// The import of the member `m.X` of a loaded module that a name holds; a member taken from the
+    /// load itself is imported there.
+    fn import_member(&mut self, module: &str, name: &str, member: Node<'_>) {
+        if field(member, "object").is_some_and(|o| o.kind() == "identifier") {
+            self.loaded_import(module, name, None, member);
+        }
+    }
+
+    /// The imports of a call that loads a module: each name it takes, or the module as a whole; and
+    /// for a path that cannot be known, one import that names none.
+    fn load(&mut self, call: Node<'t>) {
+        let Some(load) = self.loads.of_call(call).cloned() else {
+            return;
+        };
+        match &load.module {
+            Ok(module) => {
+                for taken in load.names {
+                    self.loaded_import(module, &taken.name, taken.local, call);
+                }
+            }
+            Err(written) => self.out.push_edge(ExtractedEdge {
+                src: self.module,
+                kind: "imports".to_string(),
+                dst_name: written.clone(),
+                line: line(call),
+                hint: Some(load.hint().to_string()),
+                bound: Some("import".to_string()),
+                pos: Some(start(call)),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// The files a call runs in a process of their own, or reads as text.
+    fn files_used(&mut self, call: Node<'t>, scope: usize) {
+        for used in self.loads.files_used(call, &self.types) {
+            let name = used.path.rsplit('/').next().unwrap_or(&used.path);
+            self.out.push_edge(ExtractedEdge {
+                src: scope,
+                kind: used.kind.to_string(),
+                dst_name: name.to_string(),
+                line: line(used.at),
+                hint: Some(used.path.clone()),
+                pos: Some(start(used.at)),
+                ..Default::default()
+            });
+        }
+    }
+
+    /// A member of a loaded module used at `member`: its import, and the use as `kind`.
+    fn loaded_member(&mut self, scope: usize, kind: &str, member: Node<'t>) -> bool {
+        let Some((module, property)) = self.module_member(member) else {
+            return false;
+        };
+        let name = text(self.src, property);
+        self.import_member(&module, &name, member);
+        let edge = self.loaded_edge((scope, kind), &module, &name, (None, false), property);
+        self.push_once(edge);
+        true
+    }
+
+    /// The module and the property of `m.X` when `m` is a module the file loads.
+    fn module_member(&self, member: Node<'t>) -> Option<(String, Node<'t>)> {
+        let property = field(member, "property")
+            .filter(|p| matches!(p.kind(), "property_identifier" | "identifier"))?;
+        let module = self
+            .loads
+            .module_of(field(member, "object")?, &self.types)?
+            .to_string();
+        Some((module, property))
+    }
+
+    /// Whether the name at `node` holds an export of a module the file loads.
+    fn holds_loaded(&self, node: Node<'t>) -> bool {
+        matches!(
+            self.loads.held_by(node, &self.types),
+            Some(Taken::Name { .. })
+        )
+    }
+
     /// A bare name as the language looks it up (`reference`).
-    fn reference(&mut self, scope: usize, kind: &str, name: &str, at: Node<'_>) {
+    fn reference(&mut self, scope: usize, kind: &str, name: &str, at: Node<'t>) {
+        if let Some(Taken::Name {
+            module,
+            name: export,
+            of_file,
+        }) = self.loads.held_by(at, &self.types)
+        {
+            // A variable of the file that is only exported is not read, but what it holds is used.
+            let of_file = *of_file && !exports_name(at);
+            let edge = self.loaded_edge(
+                (scope, kind),
+                module,
+                export,
+                (Some(name.to_string()), of_file),
+                at,
+            );
+            self.push_once(edge);
+            return;
+        }
         let local = local_binding(at, name, self.src);
         let dst = if local.is_none() {
             self.target(name)
@@ -1506,10 +1686,23 @@ impl<'t> Walk<'t, '_> {
             || misread_generic_call(Some(node), self.typed).is_some()
         {
             self.call(node, at.scope);
+            self.load(node);
+            self.files_used(node, at.scope);
         } else if t == "export_statement" && node.parent().is_some_and(|p| p.kind() == "program") {
             self.reexports(node);
         } else if t == "import_statement" {
             let spec = field(node, "source").map(|s| inner_text(src, s));
+            if let Some(local) = default_import(node) {
+                self.out.push_edge(ExtractedEdge {
+                    src: self.module,
+                    kind: "imports".to_string(),
+                    dst_name: DEFAULT.to_string(),
+                    line: line(node),
+                    hint: spec.clone(),
+                    local: Some(text(src, local)),
+                    ..Default::default()
+                });
+            }
             for s in descendants_of_type(node, &["import_specifier"]) {
                 let Some(n) = field(s, "name")
                     .map(|n| text(src, n))
@@ -1545,12 +1738,16 @@ impl<'t> Walk<'t, '_> {
             }
         } else if t == "identifier" || t == "shorthand_property_identifier" {
             let name = text(src, node);
-            if in_value_position(node, self.typed) && self.bound_value(node, &name) {
+            if in_value_position(node, self.typed)
+                && (self.holds_loaded(node) || self.bound_value(node, &name))
+            {
                 self.reference(at.scope, "references", &name, node);
             }
             if t == "identifier" {
                 self.key_read(at.scope, node);
             }
+        } else if t == "member_expression" && in_value_position(node, self.typed) {
+            self.loaded_member(at.scope, "references", node);
         } else if t == "extends_clause" {
             if let Some(base) = field(node, "value").filter(|b| b.kind() == "identifier") {
                 self.reference(at.scope, "instantiates", &text(src, base), base);
@@ -1561,6 +1758,8 @@ impl<'t> Walk<'t, '_> {
                 if tag_name.starts_with(|c: char| c.is_ascii_uppercase()) {
                     self.reference(at.scope, "instantiates", &tag_name, tag);
                 }
+            } else if let Some(tag) = field(node, "name") {
+                self.loaded_member(at.scope, "instantiates", tag);
             }
         } else if (t == "string" || t == "template_string" || is_plus(Some(node)))
             && !is_plus(node.parent())
@@ -1639,9 +1838,7 @@ impl<'t> Walk<'t, '_> {
             reach,
             ..Default::default()
         };
-        let row = self
-            .out
-            .symbol(symbol, Some(format!("fn\u{0}{}", start(node))));
+        let row = self.out.symbol(symbol, Some(function_key(start(node))));
         let constructor = node.kind() == "method_definition"
             && field(node, "name").is_some_and(|o| key_text(src, o) == "constructor")
             && node.parent().is_some_and(|p| p.kind() == "class_body")
@@ -1686,6 +1883,7 @@ impl<'t> Walk<'t, '_> {
         };
         if n.kind() == "identifier" {
             let value = unwrapped(field(node, "value"));
+            let value = exports::exported_too(src, value, &text(src, n)).or(value);
             let function = value.filter(|v| FUNCTION_NODES.contains(&v.kind()));
             let body_start = value
                 .filter(|v| v.kind() == "arrow_function")
@@ -1709,7 +1907,7 @@ impl<'t> Walk<'t, '_> {
                 params_json_after_parent: function.map(|f| params_json(f, src)),
                 ..Default::default()
             };
-            let key = function.map(|f| format!("fn\u{0}{}", start(f)));
+            let key = function.map(|f| function_key(start(f)));
             let row = self.out.symbol(symbol, key);
             inner.scope = row;
             inner.owner = row;
@@ -1754,6 +1952,39 @@ impl<'t> Walk<'t, '_> {
         }
     }
 
+    /// The call of a name the file takes from a module it loads, or of a member of such a module.
+    fn loaded_callee(&mut self, callee: Node<'t>, scope: usize) -> Option<ExtractedEdge> {
+        let mut edge = if callee.kind() == "identifier" {
+            let Taken::Name {
+                module,
+                name,
+                of_file,
+            } = self.loads.held_by(callee, &self.types)?
+            else {
+                return None;
+            };
+            let local = (Some(text(self.src, callee)), *of_file);
+            self.loaded_edge((scope, "calls"), module, name, local, callee)
+        } else {
+            let (module, property) = Some(callee)
+                .filter(|c| c.kind() == "member_expression")
+                .and_then(|c| self.module_member(c))?;
+            let name = text(self.src, property);
+            self.import_member(&module, &name, callee);
+            self.loaded_edge((scope, "calls"), &module, &name, (None, false), property)
+        };
+        edge.call = Some(1);
+        edge.external = edge
+            .hint
+            .clone()
+            .filter(|module| !module.starts_with('.'))
+            .map(|module| ExternalLookup::Import {
+                module,
+                searched: None,
+            });
+        Some(edge)
+    }
+
     /// A call or a `new` (`calls` and `instantiates` edges).
     fn call(&mut self, node: Node<'t>, scope: usize) {
         let src = self.src;
@@ -1763,6 +1994,14 @@ impl<'t> Walk<'t, '_> {
         let mut bound: Option<&'static str> = None;
         let mut spec: Option<String> = None;
         let mut external: Option<ExternalLookup> = None;
+        if let Some(mut edge) = callee_node.and_then(|c| self.loaded_callee(c, scope)) {
+            if node.kind() == "new_expression" {
+                edge.kind = "instantiates".to_string();
+            }
+            edge.line = line(node);
+            self.out.push_edge(edge);
+            return;
+        }
         match callee_node.map(|c| (c, c.kind())) {
             Some((callee_id, "identifier")) => {
                 let name = text(src, callee_id);
@@ -1808,7 +2047,11 @@ impl<'t> Walk<'t, '_> {
                     }
                     Some((object, "identifier")) => {
                         let name = text(src, object);
-                        let written = self.types.type_of(object);
+                        let written = match self.types.type_of(object) {
+                            // A class a load gives is named by the file as an imported one is.
+                            Receiver::Unknown if self.holds_loaded(object) => Receiver::Unbound,
+                            written => written,
+                        };
                         if written == Receiver::Unknown {
                             bound = Some("value");
                         }
@@ -1906,11 +2149,21 @@ impl<'t> Walk<'t, '_> {
             }
             return;
         }
+        if source.is_none() && children(stmt).iter().any(|c| c.kind() == DEFAULT) {
+            // A default export names a declaration, or a value the file declares or imports. Any
+            // other value, such as an object or a call, has no name another file can reach.
+            let declared = field(stmt, "declaration").and_then(|d| field(d, "name"));
+            let value = unwrapped(field(stmt, "value")).filter(|v| v.kind() == "identifier");
+            if let Some(original) = declared.or(value).map(|n| text(src, n)) {
+                self.export_own(DEFAULT.to_string(), original);
+            }
+            return;
+        }
         for s in clause.map(|c| named(*c)).unwrap_or_default() {
             if s.kind() != "export_specifier" {
                 continue;
             }
-            let Some(original) = field(s, "name").filter(|o| o.kind() == "identifier") else {
+            let Some(original) = field(s, "name").filter(|o| is_exported_name(*o)) else {
                 continue;
             };
             let original = text(src, original);
@@ -1920,22 +2173,48 @@ impl<'t> Walk<'t, '_> {
                     name,
                     original,
                     source: Some(spec.clone()),
+                    target: None,
                 });
                 continue;
             }
-            if let Some((from_name, from_source)) = self.imported.get(&original) {
-                self.out.export(ExtractedExport::Name {
-                    name,
-                    original: from_name.clone(),
-                    source: Some(from_source.clone()),
-                });
-            } else if name != original {
-                self.out.export(ExtractedExport::Name {
-                    name,
-                    original,
-                    source: None,
-                });
-            }
+            self.export_own(name, original);
+        }
+    }
+
+    /// Records that the file exports `original`, a name it imports or declares, as `name`.
+    fn export_own(&mut self, name: String, original: String) {
+        if let Some((from_name, from_source)) = self.imported.get(&original) {
+            self.out.export(ExtractedExport::Name {
+                name,
+                original: from_name.clone(),
+                source: Some(from_source.clone()),
+                target: None,
+            });
+        } else {
+            self.out.export(ExtractedExport::Name {
+                name,
+                original,
+                source: None,
+                target: None,
+            });
+        }
+    }
+
+    /// Records that the file exports the function written at `at` as `name`, when it has a symbol a
+    /// reference may name.
+    fn export_in_place(&mut self, name: String, at: usize) {
+        let Some(row) = self.out.row_of(&function_key(at)) else {
+            return;
+        };
+        let symbol = self.out.symbol_mut(row);
+        if symbol.unnamed != Some(1) {
+            let original = symbol.qualified_name.clone();
+            self.out.export(ExtractedExport::Name {
+                name,
+                original,
+                source: None,
+                target: Some(row),
+            });
         }
     }
 
@@ -1998,19 +2277,34 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
     let string_constants = scope::file_string_constants(&text, root, &names.imports);
     let mut imported = HashMap::new();
     for s in descendants_of_type(root, &["import_specifier"]) {
-        if let Some(n) = field(s, "name").filter(|n| n.kind() == "identifier")
+        if let Some(n) = field(s, "name").filter(|n| is_exported_name(*n))
             && let Some(source) = import_source(&text, s)
         {
             let local = field(s, "alias").unwrap_or(n);
             imported.insert(text.text(local), (text.text(n), source));
         }
     }
+    for statement in descendants_of_type(root, &["import_statement"]) {
+        if let Some(local) = default_import(statement)
+            && let Some(source) = field(statement, "source")
+        {
+            imported.insert(
+                text.text(local),
+                (DEFAULT.to_string(), inner_text(&text, source)),
+            );
+        }
+    }
+    let typed = language != "javascript";
+    let mut types = ReceiverTypes::new(&text, root);
+    let loads = Loads::new(&text, root, &types, &names, &imported, typed);
+    types.loaded = loads.held_names();
     let mut walk = Walk {
         src: &text,
-        typed: language != "javascript",
+        typed,
         out,
         module: 0,
-        types: ReceiverTypes::new(&text, root),
+        types,
+        loads,
         bindings: scope::module_bindings(&text, root),
         constants: Constants::new(&text, string_constants),
         names,
@@ -2029,6 +2323,17 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
         owner: 0,
     };
     walk.visit(root, &top);
+    for (name, own) in exports::own_exports(&text, root, rel_path, &walk.bindings, &walk.loads) {
+        match own {
+            exports::Own::Name(original) => walk.export_own(name, original),
+            exports::Own::Function(at) => walk.export_in_place(name, at),
+            exports::Own::Module(original, source) => walk.out.export(ExtractedExport::Held {
+                name,
+                original,
+                source,
+            }),
+        }
+    }
     Ok(walk.out.finish())
 }
 

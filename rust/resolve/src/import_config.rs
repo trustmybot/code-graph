@@ -33,21 +33,29 @@ pub fn is_import_config_path(rel_path: &str) -> bool {
         })
 }
 
+/// The names of a folder's index file, in the order they are tried.
+const INDEX_FILES: [&str; 4] = ["index.ts", "index.tsx", "index.js", "index.jsx"];
+
 /// The files a specifier may name, in the order Node and TypeScript try them; `.js` names its `.ts` source too.
+/// A base that ends in a slash, or is the repo's root `.`, names a folder: its index file, never a file of its name.
 pub fn file_candidates(base: &str) -> Vec<String> {
+    if base == "." || base.ends_with('/') {
+        return INDEX_FILES
+            .iter()
+            .map(|index| posix::join(&[base, index]))
+            .collect();
+    }
     let stem = strip_script_ending(base);
-    vec![
+    let mut candidates = vec![
         base.to_string(),
         format!("{stem}.ts"),
         format!("{stem}.tsx"),
         format!("{stem}.js"),
         format!("{stem}.jsx"),
         format!("{stem}.mjs"),
-        format!("{stem}/index.ts"),
-        format!("{stem}/index.tsx"),
-        format!("{stem}/index.js"),
-        format!("{stem}/index.jsx"),
-    ]
+    ];
+    candidates.extend(INDEX_FILES.iter().map(|index| format!("{stem}/{index}")));
+    candidates
 }
 
 /// `base.replace(/\.(m?js|jsx|ts|tsx)$/, "")`.
@@ -612,6 +620,39 @@ mod tests {
                 local: false
             }
         );
+    }
+
+    #[test]
+    fn a_folder_names_its_index_file_only() {
+        let index_of = |folder: &str| INDEX_FILES.map(|index| format!("{folder}{index}")).to_vec();
+        assert_eq!(file_candidates("src/shop/"), index_of("src/shop/"));
+        // A folder's name is kept whole, a script ending included.
+        assert_eq!(file_candidates("src/shop.js/"), index_of("src/shop.js/"));
+        for root in [".", "./"] {
+            assert_eq!(file_candidates(root), index_of(""), "{root}");
+        }
+        assert_eq!(file_candidates("src/shop")[0], "src/shop");
+    }
+
+    #[test]
+    fn an_alias_that_ends_in_a_slash_names_a_folder() {
+        let files = set(&["src/shop.ts", "src/shop/index.ts", "src/cart/index.ts"]);
+        let config = ImportConfig::new(&[(
+            "tsconfig.json",
+            r##"{ "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["src/*"], "#cart/": ["src/cart/"] } } }"##,
+        )]);
+        for (spec, file) in [
+            ("@/shop", Some("src/shop.ts")),
+            ("@/shop/", Some("src/shop/index.ts")),
+            ("#cart/", Some("src/cart/index.ts")),
+            ("src/shop/", Some("src/shop/index.ts")),
+            ("@/gone/", None),
+            ("@/../../", None),
+        ] {
+            let target = config.resolve("app/use.ts", spec, &files);
+            assert_eq!(target.file.as_deref(), file, "{spec}");
+            assert!(target.local, "{spec}");
+        }
     }
 
     #[test]

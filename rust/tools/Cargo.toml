@@ -23,3 +23,7 @@ tree-sitter-rust = "=0.24.0"
 tree-sitter-python = "=0.25.0"
 # Pyrefly's settings files are read with the grammar the extractor reads TOML with (rust/extract).
 tree-sitter-toml-ng = "=0.7.0"
+
+[target.'cfg(unix)'.dependencies]
+# The user a scratch folder must belong to.
+libc = "0.2"

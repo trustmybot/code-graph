@@ -13,6 +13,7 @@ import { toolsFolder } from "../../src/languages/tool-kit.ts";
 import { restoreEnv, setEnv } from "../lib/env.ts";
 import { git } from "../lib/git.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
+import { privateStateDir } from "../lib/private-folder.ts";
 
 /** The names the Rust tool layer uses (rust/tools/src/go.rs, rust/tools/src/copy.rs, rust/build/src/tool_edges.rs). */
 const HELPER = "gotypes";
@@ -31,8 +32,8 @@ let embedderBin: string;
 beforeEach(() => {
   scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-embedding-")));
   project = path.join(scratch, "project");
-  machineState = path.join(scratch, "machine-state");
-  embedderState = path.join(scratch, "acme-state");
+  machineState = privateStateDir();
+  embedderState = privateStateDir();
   embedderBin = path.join(scratch, "acme-bin");
   for (const dir of [project, machineState, embedderState, embedderBin]) mkdirSync(dir, { recursive: true });
   setEnv(STATE_DIR_ENV, machineState);
@@ -171,7 +172,7 @@ test("STATE_DIR_ENV moves only the code-graph command's state folder: another pr
 test("with STATE_DIR_ENV set, a build given an embedding program's machine places keeps tool state only in that program's folder", async () => {
   expect(process.env[STATE_DIR_ENV]).toBe(machineState);
   stubGo(embedderBin);
-  const xdg = path.join(scratch, "xdg");
+  const xdg = privateStateDir();
   const places = machinePlaces({ PATH: embedderBin, HOME: scratch, XDG_STATE_HOME: xdg, [STATE_DIR_ENV]: machineState }, "acme");
   expect(places.stateDir).toBe(path.join(xdg, "acme"));
   const { built, record } = await build({ places });

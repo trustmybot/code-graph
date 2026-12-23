@@ -18,6 +18,7 @@ import { restoreEnv, setEnv } from "../../lib/env.ts";
 import { commitFiles, gitRepo, writeFiles } from "../../lib/project.ts";
 import { openSqlite } from "../../lib/graph-file.ts";
 import { MAIN_LAYER } from "../../lib/values.ts";
+import { privateStateDir } from "../../lib/private-folder.ts";
 
 setDefaultTimeout(30_000);
 
@@ -61,9 +62,8 @@ const short = (sha: string): string => sha.slice(0, 12);
  * A type-based index installs the tools its languages miss: a test's state folder of its own, whose
  * tools.json turns installs off, so no test downloads one. Answers the folder.
  */
-function noInstalls(name = "no-installs"): string {
-  const stateDir = path.join(scratch, name);
-  mkdirSync(stateDir, { recursive: true });
+function noInstalls(): string {
+  const stateDir = privateStateDir();
   writeFileSync(path.join(stateDir, "tools.json"), JSON.stringify({ install: false }));
   setEnv("CODE_GRAPH_STATE_DIR", stateDir);
   return stateDir;
@@ -229,6 +229,16 @@ describe("the reads", () => {
     expect(json.files.map((f: { path: string }) => f.path)).toContain("src/shop.ts");
   });
 
+  test("scope takes a folder as an anchor, with or without a trailing slash", async () => {
+    for (const folder of ["src", "src/"]) {
+      const run = await cg(["scope", "--anchor", folder]);
+      expect(run.code).toBe(0);
+      expect(run.out).toMatch(/^  src\/cart\.ts  \(anchor[,)]/m);
+      expect(run.out).toMatch(/^  src\/shop\.ts  \(anchor[,)]/m);
+      expect(run.out).not.toContain("Not found");
+    }
+  });
+
   test("map shows the directories and files", async () => {
     const run = await cg(["map"]);
     expect(run.code).toBe(0);
@@ -255,7 +265,7 @@ describe("the reads", () => {
   });
 
   test("with installs off, a type-based index installs nothing, still builds, and the note names `tools install`", async () => {
-    const stateDir = noInstalls("installs-off");
+    const stateDir = noInstalls();
     setEnv("PATH", path.dirname(spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim()));
     const run = await cg(["index", "--strategy", "type-based"]);
     expect(run.code).toBe(0);
@@ -273,7 +283,7 @@ describe("the reads", () => {
   test("stats lists the layer's notes, actionable apart from informational", async () => {
     // Type-based with no TypeScript compiler in an empty state folder of its own (another test file may
     // install one in the shared one): the note names the tool to install.
-    noInstalls("empty-state");
+    noInstalls();
     setEnv("PATH", path.dirname(spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim()));
     await cg(["index", "--strategy", "type-based"]);
     const json = JSON.parse((await cg(["stats", "--json"])).out);
@@ -283,7 +293,7 @@ describe("the reads", () => {
   });
 
   test("a note that holds \"; \" is one note, on a new graph and on one an older build wrote as prose", async () => {
-    noInstalls("empty-state");
+    noInstalls();
     setEnv("PATH", path.dirname(spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim()));
     await cg(["index", "--strategy", "type-based"]);
     const notesNow = async () => ({ json: JSON.parse((await cg(["stats", "--json"])).out).notes, lines: (await cg(["stats"])).out.split("\n").filter((line) => line.startsWith("Note (")) });
@@ -307,7 +317,7 @@ describe("the reads", () => {
   });
 
   test("an older graph's prose note shows its actionable part once, and the rest once as informational", async () => {
-    noInstalls("empty-state");
+    noInstalls();
     setEnv("PATH", path.dirname(spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim()));
     await cg(["index", "--strategy", "type-based"]);
     const [actionable] = JSON.parse((await cg(["stats", "--json"])).out).notes.actionable as string[];
@@ -475,6 +485,20 @@ describe("code-graph edges", () => {
     expect((await cg(["edges", "--limit", "1", "--offset", "1"])).out).toContain("showing none of 1 (--offset, --limit)");
   });
 
+  test("with no area declared, exits 0 and says that areas are what it compares", async () => {
+    expect((await cg(["index", "--strategy", "name-based"])).code).toBe(0);
+    for (const args of [[], ["--from", "cart"], ["--from", "cart", "--to", "billing"]]) {
+      const run = await cg(["edges", ...args]);
+      expect(run.err).toBe("");
+      expect(run.code).toBe(0);
+      expect(run.out).toContain("\nAreas are what this compares: ");
+      expect(run.out).toContain("None are declared in this graph");
+    }
+    expect(JSON.parse((await cg(["edges", "--json"])).out).note).toStartWith("Areas are what this compares: ");
+    await withAreas();
+    expect((await cg(["edges"])).out).not.toContain("Areas are what this compares");
+  });
+
   test("an unknown area exits 1 naming the areas the graph has", async () => {
     await withAreas();
     const run = await cg(["edges", "--from", "nowhere"]);
@@ -486,6 +510,8 @@ describe("code-graph edges", () => {
     const help = await cg(["edges", "--help"]);
     expect(help.code).toBe(0);
     expect(help.out).toStartWith("Usage: code-graph edges");
+    expect(help.out).toContain("List the calls and imports that cross from one area (a module, package or layer) into another,");
+    expect(help.out).toContain("It needs areas; with none declared, it says so.");
     expect((await cg(["--help"])).out).toMatch(/^  edges {2,}list the calls and imports from one area into another$/m);
     for (const [args, says] of [
       [["--kind", "calls"], "--kind must be call or import, got calls"],

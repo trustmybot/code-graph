@@ -79,9 +79,10 @@ export type Page = {
 /**
  * The answer: with `from` and `to`, the file pairs between them; with one of them, the counts to or
  * from each other area; with neither, the matrix. `total` counts the pairs or rows before the page,
- * `edges` the edges they hold.
+ * `edges` the edges they hold. `note` is there only when no area but the built-in one is declared, and
+ * says that areas are what the answer compares.
  */
-export type AreaEdges = (Page & {
+export type AreaEdges = { note?: string } & ((Page & {
   view: "pairs";
   from: string;
   to: string;
@@ -101,10 +102,11 @@ export type AreaEdges = (Page & {
   view: "matrix";
   edges: number;
   rows: AreaPairCount[];
-});
+}));
 /**
  * The resolved calls and imports of `layer` from one area into another, as `options` asks.
- * An area the graph does not have throws UnknownAreaError; a limit or offset out of range throws RangeError.
+ * An area the graph does not have throws UnknownAreaError, unless no area but the built-in one is
+ * declared: the answer then holds a note instead; a limit or offset out of range throws RangeError.
  */
 export declare function areaEdges(db: Database, layer: string, options?: AreaEdgesOptions): AreaEdges;
 export type DeadCodeCategory = (typeof DEAD_CODE_CATEGORIES)[number];
@@ -395,7 +397,7 @@ export declare function symbolLines(answer: {
   callsTo?: CallsTo;
 } & NotReadNote): string[];
 export declare function scopeLines(answer: ScopeResult & NotReadNote): string[];
-/** The edges between areas: the file pairs with their sample edges, or the counts by area, with the page and the totals. */
+/** The edges between areas: the file pairs with their sample edges, or the counts by area, with the page and the totals, then the note when no area is declared. */
 export declare function areaEdgesLines(answer: AreaEdges): string[];
 /** The unresolved calls of one page: a headline with the totals, then each group with its names or reasons and its call sites. */
 export declare function unresolvedLines(answer: UnresolvedCalls): string[];
@@ -606,6 +608,8 @@ export type ImpactCaller = ImpactNode & {
   callLine: number | null;
   /** On a caller that reads a variable holding the symbol before it, not a call: "held in MACHINE_CHECKS, referenced by runChecks". */
   held?: string;
+  /** On a caller that runs a script in a process of its own, not a call: "startSync runs src/sync.ts". */
+  through?: string;
 };
 /** A caller reached only through a may edge: "may, 1 of N" when its own call is the may edge, else "may". */
 export type MayImpactCaller = ImpactCaller & {
@@ -621,6 +625,12 @@ export type CoveringTest = {
   depth: number;
   /** When the way from the symbol to the test passes a variable that holds a function: that hop, as a caller's `held` names it. */
   held?: string;
+  /**
+   * When the way from the symbol to the test passes a script something runs in a process of its own,
+   * or the test reads the file asked about as text: that hop, "tests/sync.test.ts runs src/sync.ts" or
+   * "tests/page.test.ts reads src/page.ts as text". The run nearest to the test, when there are several.
+   */
+  through?: string;
 };
 /** A name that resolved to no single symbol: the candidates when several share it, else the nearest names. */
 export type NameMiss = {
@@ -646,12 +656,23 @@ export type ImpactAnswer = {
   symbol: null;
   miss: NameMiss;
 };
+/**
+ * The test files that load a module by an `import()` or a `require()` whose path cannot be known, each
+ * at its first such load, at most 20, and how many more there are: a symbol with no test may have one
+ * among them.
+ */
+export type NotFollowed = {
+  files: { path: string; line: number | null }[];
+  more: number;
+};
 export type TestsForAnswer = {
   symbols: ImpactNode[];
   tests: (CoveringTest & {
     symbol: string;
   })[];
   misses: NameMiss[];
+  /** Present when a symbol has no test. */
+  notFollowed?: NotFollowed;
 };
 export type PathStep = ImpactNode & {
   callLine?: number | null;
@@ -688,7 +709,8 @@ export declare function impact(db: Database, layer: string, name: string, option
 /**
  * The tests to run for a change to the named symbols: those covering each directly or through its
  * callers (the walk of `impact`, must edges only), once each at its least depth, with the symbol
- * asked about and the symbol the test reaches.
+ * asked about and the symbol the test reaches; when a symbol has none, the test files whose load of
+ * a module could not be followed.
  */
 export declare function testsFor(db: Database, layer: string, names: readonly string[]): TestsForAnswer;
 /**
@@ -710,7 +732,11 @@ export type Placement = {
 
 /** The areas of each symbol, in the order given, its main area first. */
 export declare function areasOfSymbols(db: Database, layer: string, symbols: readonly Placement[]): string[][];
-/** The lane of each symbol, in the order given: test code when "tests" is among its areas. */
+/**
+ * The lane of each symbol, in the order given: test code when it is placed in tests or in a test
+ * file; else production code when a placement by name puts it in another area; else by its
+ * language's own mark (docs/CODE_GRAPH.md, "Test code and production code").
+ */
 export declare function lanesOfSymbols(db: Database, layer: string, symbols: readonly Placement[]): Lane[];
 /**
  * A filter over symbols for search and scope: a symbol is kept when any of its areas is `area` or
@@ -953,7 +979,7 @@ export type AreaFilters = {
 };
 /**
  * A hit on a file names the file's areas, and one on a symbol the symbol's own, the main area first.
- * Each says whether it is test code or production code: a file by its lane, a symbol by its own areas.
+ * Each says whether it is test code or production code: a file by its lane, a symbol as lanesOfSymbols answers it.
  */
 export type Hit = {
   kind: "symbol";
@@ -990,6 +1016,8 @@ export type RefRow = {
   path: string;
   lines: number[];
   moreLines: number;
+  /** On a caller of a file that runs it in a process of its own: "startSync runs src/sync.ts". */
+  through?: string;
 };
 /** One thing a symbol refers to, listed once with the lines it is referred to on. */
 export type CalleeRow = {
@@ -1138,10 +1166,14 @@ export type SymbolCard = {
   /** One line when some of its calls are unresolved, so the reader searches its body for the rest. */
   callsNote?: string;
   /**
-   * Test files that reach it through a proven reference, directly or through one caller, by path; and a
-   * test function or class inside a production file that refers to it directly, as `path#QualifiedName`.
+   * The tests that reach it through proven references, at any depth, as `testsFor` gives them: a test file by
+   * path, and a test function or class inside a production file as `path#QualifiedName`.
    */
   tests: string[];
+  /** The tests whose way to it runs a script in a process of its own, or that read the file as text, each with that hop. */
+  testsThrough?: { test: string; through: string }[];
+  /** Present when it has no test. */
+  notFollowed?: NotFollowed;
   /** References that name it but could not be proven to mean it: possible callers, not facts. */
   unresolved: {
     count: number;
@@ -1153,7 +1185,7 @@ export type SymbolCard = {
   }[];
   /** Its areas, the main one first: a file's by pattern and placement, a symbol's own as areasOfSymbols answers them. */
   areas: string[];
-  /** Test code or production code: a file's lane, or for a function or class, "test" when "tests" is among its areas. */
+  /** Test code or production code: a file's lane, or a function's or class's own, as lanesOfSymbols answers it. */
   lane: Lane;
 };
 export type ScopeFile = {
@@ -1175,6 +1207,11 @@ export type ScopeResult = {
     anchor: string;
     nearest: NearName[];
   }[];
+  /**
+   * How many files of the anchored folders are listed but not widened to their callers, importers and
+   * tests, past the most one scope widens. Absent when every one was widened.
+   */
+  folderFilesNotWidened?: number;
   concepts: {
     name: string;
     kind: string;
@@ -1260,7 +1297,7 @@ export type NearName = {
  */
 export declare function nearestNames(db: Database, layer: string, query: string, filter?: AreaFilters | null): NearName[];
 /**
- * The files in scope for a task: seeded by the objective's search and by named anchors, widened by
+ * The files in scope for a task: seeded by the objective's search and by named anchors (symbols, files, or folders for every file under them), widened by
  * their callers, importers and tests, and by the files that define the tables they write, or read when
  * the objective names the table.
  */
@@ -1279,7 +1316,7 @@ export type SpanSymbol = {
   startLine: number | null;
   endLine: number | null;
 };
-/** A file that calls, imports or reads a symbol, and the test files that call or import that file's code. */
+/** A file that calls, imports or reads a symbol, and the tests of that code: a test file by path, a test inside a production file as `path#QualifiedName`. */
 export type CallerFile = {
   path: string;
   tests: string[];
@@ -1288,8 +1325,9 @@ export type CallerFile = {
 export declare function symbolsInFile(db: Database, layer: string, path: string): SpanSymbol[];
 /**
  * For each of the symbols `ids`, the files outside `excluded` whose code calls, instantiates, runs,
- * sources or imports it, or reads it as a settings key, by path, each with the test files that call or
- * import that file's code that reaches it. A caller that is itself a test lists no tests of its own.
+ * sources or imports it, or reads it as a settings key, by path, each with the tests that call or
+ * import that file's code that reaches it, and the tests inside that file that reach the symbol
+ * themselves. A test file lists no tests of its own.
  * One query reads the callers of every symbol, and one the tests of each caller file, so a file of many
  * symbols, such as a settings file of many keys, costs no query per symbol. A symbol with no caller
  * has no entry.

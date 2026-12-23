@@ -4,6 +4,7 @@
 //! implementations and traits, and the calls each makes; each rule names the page of the Rust
 //! Reference (https://doc.rust-lang.org/reference/) it reads, as the TypeScript module does.
 pub mod keywords;
+mod test_marks;
 
 use std::collections::{HashMap, HashSet};
 
@@ -18,6 +19,7 @@ use crate::tree16::{
     start, start_line,
 };
 use keywords::is_name_token;
+use test_marks::marks_test;
 
 /// The grammar's node types for a comment.
 const RUST_COMMENTS: &[&str] = &["line_comment", "block_comment"];
@@ -473,8 +475,8 @@ struct Member {
 
 /// Where a node is visited: `scope` is the node a call here belongs to, `container` what holds a
 /// node made here, `owner` the nearest named node, `prefix` what a module's items are named
-/// through, `in_block` set inside a function's body, and `member` the type an implementation's or
-/// a trait's items belong to.
+/// through, `in_block` set inside a function's body, `member` the type an implementation's or
+/// a trait's items belong to, and `in_test` set in an item the file marks as test code.
 #[derive(Clone)]
 struct Around {
     scope: usize,
@@ -483,6 +485,7 @@ struct Around {
     prefix: String,
     in_block: bool,
     member: Option<Member>,
+    in_test: bool,
 }
 
 /// What a call edge is: its name, position, hint and target.
@@ -530,6 +533,7 @@ impl<'a, 't> RustFile<'a, 't> {
             prefix: String::new(),
             in_block: false,
             member: None,
+            in_test: false,
         };
         self.visit(root, &at);
         for (call, scope) in std::mem::take(&mut self.pending) {
@@ -575,6 +579,7 @@ impl<'a, 't> RustFile<'a, 't> {
         exported: bool,
         nested: bool,
         signature: Option<String>,
+        in_test: bool,
     ) -> usize {
         let key = format!("{kind}\u{0}{}\u{0}{name}", start(item));
         let symbol = ExtractedSymbol {
@@ -588,6 +593,7 @@ impl<'a, 't> RustFile<'a, 't> {
             exported: exported.into(),
             parent: Some(parent),
             reach: nested.then(|| "nested".to_string()),
+            marked_test: in_test.then_some(1),
             ..Default::default()
         };
         self.out.symbol(symbol, Some(key))
@@ -618,6 +624,20 @@ impl<'a, 't> RustFile<'a, 't> {
     fn visit(&mut self, node: Node<'t>, at: &Around) {
         let mut inner: Option<Around> = None;
         let t = node.kind();
+        // What an item holds is test code when the item is, at any depth.
+        let marked;
+        let at = if !at.in_test
+            && (t.ends_with("_item") || t == "source_file")
+            && marks_test(node, self.src)
+        {
+            marked = Around {
+                in_test: true,
+                ..at.clone()
+            };
+            &marked
+        } else {
+            at
+        };
         let name = field_text(node, "name", self.src).filter(|n| !n.is_empty());
         let qualified = |own: &str| {
             if at.in_block {
@@ -643,7 +663,16 @@ impl<'a, 't> RustFile<'a, 't> {
                         };
                         let parent = member.symbol.unwrap_or(0);
                         let full = format!("{}.{name}", member.name);
-                        self.symbol_of(labels::METHOD, full, node, parent, exported, false, None)
+                        self.symbol_of(
+                            labels::METHOD,
+                            full,
+                            node,
+                            parent,
+                            exported,
+                            false,
+                            None,
+                            at.in_test,
+                        )
                     }
                     _ => self.symbol_of(
                         labels::FUNCTION,
@@ -653,6 +682,7 @@ impl<'a, 't> RustFile<'a, 't> {
                         is_pub(node, self.src),
                         at.in_block,
                         None,
+                        at.in_test,
                     ),
                 };
                 self.node_of.insert(node.id(), symbol);
@@ -680,6 +710,7 @@ impl<'a, 't> RustFile<'a, 't> {
                     exported,
                     at.in_block,
                     None,
+                    at.in_test,
                 );
                 self.node_of.insert(node.id(), symbol);
                 // A named field of a struct or a union is a field of its type; a tuple struct's
@@ -708,6 +739,7 @@ impl<'a, 't> RustFile<'a, 't> {
                             pub_field,
                             false,
                             Some(signature),
+                            at.in_test || marks_test(f, self.src),
                         );
                     }
                 }
@@ -723,6 +755,7 @@ impl<'a, 't> RustFile<'a, 't> {
                         symbol: Some(symbol),
                         exported,
                     }),
+                    in_test: at.in_test,
                 });
             }
         } else if t == IMPL_ITEM {
@@ -769,6 +802,7 @@ impl<'a, 't> RustFile<'a, 't> {
                     exported,
                     false,
                     None,
+                    at.in_test,
                 );
                 self.node_of.insert(node.id(), symbol);
                 inner = Some(Around {
@@ -799,6 +833,7 @@ impl<'a, 't> RustFile<'a, 't> {
                     exported,
                     false,
                     None,
+                    at.in_test,
                 );
             } else if let Some(member) = &at.member {
                 let exported = if grand_kind == Some(TRAIT_ITEM) {
@@ -808,7 +843,16 @@ impl<'a, 't> RustFile<'a, 't> {
                 };
                 let full = format!("{}.{name}", member.name);
                 let parent = member.symbol.unwrap_or(0);
-                self.symbol_of(labels::FIELD, full, node, parent, exported, false, None);
+                self.symbol_of(
+                    labels::FIELD,
+                    full,
+                    node,
+                    parent,
+                    exported,
+                    false,
+                    None,
+                    at.in_test,
+                );
             }
         } else if t == "closure_expression" {
             // A closure is a function with no name, owned by the nearest named node.
@@ -824,6 +868,7 @@ impl<'a, 't> RustFile<'a, 't> {
                 parent: Some(at.container),
                 unnamed: Some(1),
                 owner: Some(at.owner),
+                marked_test: at.in_test.then_some(1),
                 ..Default::default()
             };
             let symbol = self

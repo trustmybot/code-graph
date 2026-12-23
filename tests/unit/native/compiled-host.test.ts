@@ -15,6 +15,7 @@ import { TYPESCRIPT_SCRIPT_ENV } from "../../../src/native/typescript-process-pa
 import { dependencyFolder } from "../../lib/pinned-tools.ts";
 import { gitRepo } from "../../lib/project.ts";
 import { installPackage, SHOP_FILES } from "./installed-package.ts";
+import { privateStateDir } from "../../lib/private-folder.ts";
 
 // Compiling a host takes seconds, and its type-based build starts the TypeScript compiler.
 setDefaultTimeout(300_000);
@@ -83,8 +84,8 @@ function shop(name: string): string {
 }
 
 /** A state folder whose tools folder holds the pinned compiler, when it is installed. */
-function stateWithCompiler(name: string): { stateDir: string; compiler: boolean } {
-  const stateDir = path.join(scratch, name);
+function stateWithCompiler(): { stateDir: string; compiler: boolean } {
+  const stateDir = privateStateDir();
   mkdirSync(path.join(stateDir, "tools"), { recursive: true });
   const compiler = existsSync(path.join(COMPILER, "package.json"));
   if (compiler) symlinkSync(COMPILER, path.join(stateDir, "tools", "typescript"), "dir");
@@ -133,7 +134,7 @@ test("a compiled host runs the TypeScript compiler's process from typescript-pro
   const folder = path.dirname(compiled.binary);
   await bundleTypescriptProcess(folder);
   try {
-    const { stateDir, compiler } = stateWithCompiler("state-beside");
+    const { stateDir, compiler } = stateWithCompiler();
     expectRanTheProcess(runHost(compiled.binary, ["build", shop("typed-beside"), stateDir], { [TYPESCRIPT_SCRIPT_ENV]: "" }), compiler);
   } finally {
     rmSync(path.join(folder, "typescript-process.js"), { force: true });
@@ -147,7 +148,7 @@ test("a compiled host runs the TypeScript compiler's process from the script COD
   }
   const scripts = path.join(scratch, "scripts");
   const script = await bundleTypescriptProcess(scripts);
-  const { stateDir, compiler } = stateWithCompiler("state-named");
+  const { stateDir, compiler } = stateWithCompiler();
   expectRanTheProcess(runHost(compiled.binary, ["build", shop("typed-named"), stateDir], { [TYPESCRIPT_SCRIPT_ENV]: script }), compiler);
 });
 
@@ -157,7 +158,7 @@ test("a compiled host given no process script builds TypeScript by name and says
     return;
   }
   expect(existsSync(path.join(path.dirname(compiled.binary), "typescript-process.js"))).toBe(false);
-  const { stateDir } = stateWithCompiler("state-none");
+  const { stateDir } = stateWithCompiler();
   const run = runHost(compiled.binary, ["build", shop("typed-none"), stateDir], { [TYPESCRIPT_SCRIPT_ENV]: "" });
   expect(run.status).toBe(0);
   const stats = JSON.parse(run.stdout) as { strategyNote: string | null; builtWith: string | null };

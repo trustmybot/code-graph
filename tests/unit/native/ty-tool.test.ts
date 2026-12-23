@@ -22,6 +22,7 @@ import { openSqlite } from "../../lib/graph-file.ts";
 import type { BuildRun } from "./build-types-run.ts";
 import { ensureNativeAddon, lines } from "./parity.ts";
 import { pyrefly } from "./pyrefly-tool.ts";
+import { privateStateDir } from "../../lib/private-folder.ts";
 
 setDefaultTimeout(300_000);
 
@@ -31,8 +32,8 @@ const TYPESCRIPT_SCRIPT = path.join(import.meta.dir, "..", "..", "..", "src", "l
 type Addon = {
   toolsFindCopy(copy: string, places: string): string;
   toolsInstallNamed(tool: string, places: string, platform: string | null): Promise<string>;
-  tyAnswer(input: string, program: string): string;
-  pyreflyAnswer(input: string, program: string): string;
+  tyAnswer(input: string, program: string, stateDir: string): string;
+  pyreflyAnswer(input: string, program: string, stateDir: string): string;
 };
 const addon = (): Addon => createRequire(import.meta.url)(nativeAddonPath()) as Addon;
 
@@ -117,7 +118,7 @@ function ownTy(): string {
 beforeAll(async () => {
   ensureNativeAddon();
   scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-native-ty-")));
-  stateDir = path.join(scratch, "state");
+  stateDir = privateStateDir();
   mkdirSync(path.join(stateDir, "tools"), { recursive: true });
   ty = ownTy();
   if (ty === "") {
@@ -288,7 +289,7 @@ function answersOf(repo: Record<string, string>, tool: "ty" | "pyrefly"): string
     for (const e of edges) if (e.call === 1 && e.pos !== undefined) calls.push({ path: file, pos: e.pos, name: e.dst_name });
   }
   const input = JSON.stringify({ files, reads: repo, nodes, calls });
-  const out = JSON.parse(tool === "ty" ? addon().tyAnswer(input, ty) : addon().pyreflyAnswer(input, pyrefly())) as { answers: ToolAnswer[] } | { unavailable: string };
+  const out = JSON.parse(tool === "ty" ? addon().tyAnswer(input, ty, process.env.CODE_GRAPH_STATE_DIR!) : addon().pyreflyAnswer(input, pyrefly(), process.env.CODE_GRAPH_STATE_DIR!)) as { answers: ToolAnswer[] } | { unavailable: string };
   if ("unavailable" in out) throw new Error(out.unavailable);
   return calls.map((c, i) => {
     const a = out.answers[i]!;

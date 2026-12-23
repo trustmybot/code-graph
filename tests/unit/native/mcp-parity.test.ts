@@ -135,10 +135,14 @@ describe("the binary lists the tools as the TypeScript server did", () => {
     expect(listed(await same("shop", "tools/list"))).toHaveLength(Object.keys(toolsNative()).length);
   });
   test("a graph with neither lists the tools for every graph", async () => {
-    expect(listed(await same("plain", "tools/list"))).not.toContain("code_graph_area_list");
+    const tools = listed(await same("plain", "tools/list"));
+    expect(tools).not.toContain("code_graph_area_list");
+    expect(tools).toContain("code_graph_edges");
   });
   test("with no graph, the tools for every graph", async () => {
-    expect(listed(await same("bare", "tools/list"))).not.toContain("code_graph_concept_list");
+    const tools = listed(await same("bare", "tools/list"));
+    expect(tools).not.toContain("code_graph_concept_list");
+    expect(tools).toContain("code_graph_edges");
   });
 });
 
