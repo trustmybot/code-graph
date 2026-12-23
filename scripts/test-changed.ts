@@ -17,6 +17,8 @@ const PYTHON_TOOL = ["native/python-tools", "pyrefly-tool"];
 const GO_TOOL = ["go-types", "go-helper", "go-may-edges", "go-own-calls", "go-no-module", "go-unresolved-reasons"];
 const JAVA_TOOL = ["java-tool", "java-may-edges"];
 const TYPESCRIPT_EXTRACTOR = ["typescript/functions", "typescript/calls", "typescript/callee", "typescript/fields", "native/typescript"];
+/** The tests whose saved answers hold EXTRACTOR_VERSION: a new version changes each. */
+const SAVED_VERSION = ["native/build", "native/build-types", "native/cli-parity"];
 const RESOLVE = ["native/resolve", "native/name-based-reasons", "imports", "reexports", "scoped-lookup", "folder-imports", "dynamic-imports", "bindings", "data-calls", "receiver-scope"];
 
 /**
@@ -31,7 +33,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/build/src/database": ["native/graph-db", "standard-terms-migration", "strategy-rename-migration", "miss-lookup-migration"],
   "rust/build/src/git_source": ["native/rest-tooling", "no-commit"],
   "rust/build/src/languages": ["native/file-choice"],
-  "rust/build/src/layer": ["native/build", "native/graph-db", "cli/checkout-layers", "type-uses", "value-references"],
+  "rust/build/src/layer": ["native/build", "native/graph-db", "cli/checkout-layers", "type-uses", "value-references", "path-constants"],
   "rust/build/src/lib": ["native/file-choice", "minified", "not-read"],
   "rust/build/src/tool_edges": ["resolution-strategies", "layer-note-kinds"],
 
@@ -90,7 +92,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/read/src/graph": ["graph-read-only", "native/layer-reads"],
   "rust/read/src/impact": ["impact", "native/impact", "type-uses"],
   "rust/read/src/language_counts": ["native/language-counts", "language-counts"],
-  "rust/read/src/layer": ["native/layer-reads", "type-uses"],
+  "rust/read/src/layer": ["native/layer-reads", "type-uses", ...SAVED_VERSION],
   "rust/read/src/map": ["native/project-map"],
   "rust/read/src/near": ["near-names"],
   "rust/read/src/not_read": ["not-read"],
@@ -141,6 +143,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "src/languages/typescript/tool": ["typescript/edges", "native/typescript-tools", "several-declarations", "typescript/unresolved-reasons", "typescript/compiler-failures", "value-references"],
   "src/linguist": ["linguist/detect-data", "linguist/detect-index"],
   "src/mcp": ["mcp/server"],
+  "src/native/constants": ["package-switch", ...SAVED_VERSION],
   "src/native": ["package-switch", "native/addon-path", "native/graph-database"],
   "src/program": ["embedding-places"],
 
