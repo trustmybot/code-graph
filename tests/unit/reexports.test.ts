@@ -20,7 +20,21 @@ setDefaultTimeout(30_000);
 let project: string;
 let store: Store;
 
+/** Files that each `export *` from all the others: more paths between them than can be tried. */
+const RING = 12;
+const ring = (file: (i: number) => string, line: (i: number) => string, last: string): Record<string, string> =>
+  Object.fromEntries(
+    Array.from({ length: RING }, (_, i) => {
+      const others = Array.from({ length: RING }, (_, j) => j).filter((j) => j !== i);
+      return [file(i), `${others.map(line).join("\n")}\n${i === RING - 1 ? last : ""}`];
+    }),
+  );
+
 const FIXTURE: Record<string, string> = {
+  ...ring((i) => `ts/ring/r${i}.ts`, (j) => `export * from './r${j}';`, "export function around() { return 1; }\n"),
+  "ts/ring/use.ts": "import { around, nowhere } from './r0';\nexport function use() { around(); nowhere(); }\n",
+  ...ring((i) => `ring/r${i}.py`, (j) => `from .r${j} import *`, "\n\ndef around():\n    return 1\n"),
+  "ring/use.py": "from .r0 import around, nowhere\n\n\ndef use():\n    around(); nowhere()\n",
   ".gitignore": ".code-graph/\n",
   "ts/a.ts": [
     "export function plain() { return 1; }",
@@ -178,6 +192,11 @@ test("a chain of three files is followed step by step", async () => {
 
 test("a cycle of two files leaves the name unresolved", async () => {
   expect((await linksFrom("ts/use.ts", ["calls"])).loop).toBeNull();
+});
+
+test("files that each re-export all the others by a star give a name one of them declares, and no other", async () => {
+  expect(await linksFrom("ts/ring/use.ts", ["calls"])).toEqual({ around: "ts/ring/r11.ts:around", nowhere: null });
+  expect(await linksFrom("ring/use.py", ["calls"])).toEqual({ around: "ring/r11.py:around", nowhere: null });
 });
 
 test("a name two stars bring from two declarations is unresolved; one star's own name is resolved", async () => {

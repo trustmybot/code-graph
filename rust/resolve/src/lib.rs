@@ -2,6 +2,7 @@
 //! name"): given the candidates, references, import settings and exports, it gives each reference
 //! its target and each call its state, and resolves only on proof.
 pub mod builtins;
+mod follow;
 pub mod import_config;
 pub mod json;
 pub mod paths;

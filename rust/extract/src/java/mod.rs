@@ -4,7 +4,9 @@
 //! Specification, Java SE 21, it reads.
 pub mod builtins;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use tree_sitter::Node;
 
@@ -338,6 +340,7 @@ enum Found {
 
 /// The member types of a type (8.5), and the names its built-in supertype gives.
 struct Members {
+    /// Two types of one name are as many as are kept: neither is proven then.
     types: HashMap<String, Vec<usize>>,
     builtin: HashSet<String>,
 }
@@ -383,6 +386,8 @@ struct Lookup<'j, 'a, 't> {
     variables: HashSet<String>,
     hiding: HashSet<String>,
     top_types: HashMap<String, usize>,
+    /// What `members_of` found, by type.
+    members: RefCell<HashMap<usize, Option<Rc<Members>>>>,
 }
 
 impl<'a, 't> Java<'a, 't> {
@@ -688,6 +693,7 @@ impl<'a, 't> Java<'a, 't> {
             variables: variables_of(root, self.src),
             hiding,
             top_types,
+            members: RefCell::default(),
         };
         let mut edges = Vec::new();
         for &(call, scope, type_decl) in &self.pending {
@@ -723,8 +729,20 @@ impl<'t> Lookup<'_, '_, 't> {
         self.java.text(node)
     }
 
-    /// The member types of a type (8.5): its own and those it inherits; `None` when a supertype is no type of the file.
-    fn members_of(&self, t: usize, seen: &[usize]) -> Option<Members> {
+    /// The member types of a type (8.5): its own and those it inherits; `None` when a supertype is no
+    /// type of the file, and when finding them leads back to the type itself. Found once for each type,
+    /// however many inherit from it: a type whose answer a cycle cut short is in that cycle, so it has
+    /// none from anywhere.
+    fn members_of(&self, t: usize, seen: &[usize]) -> Option<Rc<Members>> {
+        if let Some(known) = self.members.borrow().get(&t) {
+            return known.clone();
+        }
+        let found = self.find_members(t, seen).map(Rc::new);
+        self.members.borrow_mut().insert(t, found.clone());
+        found
+    }
+
+    fn find_members(&self, t: usize, seen: &[usize]) -> Option<Members> {
         let decl = self.decl(t);
         let kind = decl.kind?;
         if seen.contains(&t) {
@@ -762,10 +780,12 @@ impl<'t> Lookup<'_, '_, 't> {
                 return None;
             };
             let inherited = self.members_of(found, &in_seen)?;
-            for (n, ds) in inherited.types {
-                result.types.entry(n).or_default().extend(ds);
+            for (n, ds) in &inherited.types {
+                let known = result.types.entry(n.clone()).or_default();
+                known.extend(ds);
+                known.truncate(2);
             }
-            result.builtin.extend(inherited.builtin);
+            result.builtin.extend(inherited.builtin.iter().cloned());
         }
         Some(result)
     }
@@ -961,6 +981,50 @@ impl<'t> Lookup<'_, '_, 't> {
         match found {
             Found::Decl(t) => Found::Decl(self.decl(t).symbol),
             other => other,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether `new Q()` in a class that extends `base` is proven to make an object of the file's.
+    fn makes_a_q_of_the_file(types: &str, base: &str) -> bool {
+        let text = format!(
+            "class A {{\n{types}\n  class Z implements {base} {{ void f() {{ new Q(); }} }}\n}}\nclass Q {{}}\n"
+        );
+        let found = extract_java("A.java", &text).expect("an extraction");
+        let made = found.edges.iter().find(|e| e.dst_name == "Q");
+        made.expect("an edge to Q").target.is_some()
+    }
+
+    #[test]
+    fn interfaces_that_share_their_parents_level_by_level_are_looked_in_once() {
+        // Two interfaces a level, each with the one below that joins the level above.
+        let levels: String = (1..=60)
+            .map(|i| {
+                let above = i - 1;
+                format!(
+                    "interface L{i} extends T{above} {{}} interface R{i} extends T{above} {{}} interface T{i} extends L{i}, R{i} {{}}\n"
+                )
+            })
+            .collect();
+        assert!(makes_a_q_of_the_file(
+            &format!("interface T0 {{}}\n{levels}"),
+            "T60"
+        ));
+        // A member type that comes by two ways is not proven, as when there were two of them.
+        let holds = format!("interface T0 {{ class Q {{}} }}\n{levels}");
+        assert!(!makes_a_q_of_the_file(&holds, "T60"));
+        assert!(makes_a_q_of_the_file(&holds, "T0"));
+    }
+
+    #[test]
+    fn interfaces_that_extend_one_another_prove_no_member_type() {
+        let cycle = "interface B extends C {} interface C extends B {} interface D extends B {}";
+        for base in ["B", "C", "D"] {
+            assert!(!makes_a_q_of_the_file(cycle, base), "{base}");
         }
     }
 }

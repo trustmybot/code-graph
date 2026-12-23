@@ -13,6 +13,7 @@ use code_graph_extract::settings::keys::setting_name;
 use serde::{Deserialize, Serialize};
 
 use crate::builtins;
+use crate::follow::{self, Step};
 use crate::import_config::{ImportConfig, ImportTarget, file_candidates};
 use crate::posix;
 
@@ -249,11 +250,8 @@ pub(crate) enum Origin {
     Namespace(String),
 }
 
-/// An origin, and whether a cycle was cut on the way, so the answer depends on the chain that asked.
-struct Followed {
-    origin: Option<Origin>,
-    cut: bool,
-}
+/// A name asked of a file, by the file's path and the name.
+type Asked = (String, String);
 
 /// What a name a file imports is bound to: the file the import names, None when it names none, and the name there.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,6 +332,11 @@ impl Member {
     }
 }
 
+/// Whether a class binds `name` to anything but a method.
+fn binds(cls: &Candidate, name: &str) -> bool {
+    cls.fields.iter().flatten().any(|n| n == name)
+}
+
 /// The one item of a list, else None: two that share a name prove neither.
 fn sole<T: Copy>(list: &[T]) -> Option<T> {
     if list.len() == 1 { Some(list[0]) } else { None }
@@ -373,7 +376,7 @@ pub struct Resolver {
     top_level: HashMap<String, HashSet<String>>,
     /// Each file's names bound by its own top-level imports of a package, not of the repo's code.
     package_names: HashMap<String, HashSet<String>>,
-    followed: RefCell<HashMap<(String, String), Option<Origin>>>,
+    followed: RefCell<HashMap<Asked, Option<Origin>>>,
     /// Each settings file's keys: the id of each `setting` node by its name.
     settings: HashMap<String, HashMap<String, u64>>,
     packages: RefCell<HashMap<String, bool>>,
@@ -627,134 +630,99 @@ impl Resolver {
     }
 
     /// Where `name`, as `path` exports it, is declared: the file itself, or the end of its
-    /// re-exports, followed step by step. None when a script does not export the name, when a step cannot be proven, when a file's name comes
-    /// twice in one chain, or when two stars give the name from two declarations.
+    /// re-exports, followed step by step. None when a script does not export the name, when a step
+    /// cannot be proven, when the chain comes back to a file under a name it had there, or when two
+    /// stars give the name from two declarations.
     pub(crate) fn origin_of(&self, path: &str, name: &str) -> Option<Origin> {
-        self.follow(path, name, &HashSet::new()).origin
+        let asked = (path.to_string(), name.to_string());
+        let step = |(path, name): &Asked| self.export_step(path, name);
+        follow::answer(asked, step, &mut self.followed.borrow_mut())
     }
 
-    /// `seen` holds each file and name the chain has passed: a file may come twice under two names.
-    fn follow(&self, path: &str, name: &str, seen: &HashSet<(String, String)>) -> Followed {
+    /// What the file `path` says of a name asked of it: where it is declared, or the files, each
+    /// with the name there, that it is re-exported from.
+    fn export_step(&self, path: &str, name: &str) -> Step<Asked, Origin> {
+        let declared = |name: &str| {
+            self.declares(path, name).then(|| Origin::Declared {
+                path: path.to_string(),
+                name: name.to_string(),
+            })
+        };
         // A script gives only what it exports: a name it declares may be private, or exported as
         // another while that name is given to something else.
-        if !builtins::is_script(path) && self.declares(path, name) {
-            return Followed {
-                origin: Some(Origin::Declared {
-                    path: path.to_string(),
-                    name: name.to_string(),
-                }),
-                cut: false,
-            };
+        if !builtins::is_script(path)
+            && let Some(own) = declared(name)
+        {
+            return Step::end(Some(own));
         }
-        let key = (path.to_string(), name.to_string());
-        if seen.contains(&key) {
-            return Followed {
-                origin: None,
-                cut: true,
-            };
-        }
-        if let Some(known) = self.followed.borrow().get(&key) {
-            return Followed {
-                origin: known.clone(),
-                cut: false,
-            };
-        }
-        let mut deeper = seen.clone();
-        deeper.insert(key.clone());
-        let result = self.follow_exports(path, name, &deeper);
-        // An answer cut short by a cycle holds only for the chain that asked.
-        if !result.cut {
-            self.followed
-                .borrow_mut()
-                .insert(key, result.origin.clone());
-        }
-        result
-    }
-
-    fn follow_exports(&self, path: &str, name: &str, seen: &HashSet<(String, String)>) -> Followed {
-        let none = |cut| Followed { origin: None, cut };
         let entries: &[ExtractedExport] = self.exports.get(path).map_or(&[], Vec::as_slice);
         // A name the file exports by name wins over every star.
-        let by_name: Vec<&ExtractedExport> = entries
-            .iter()
-            .filter(|e| match e {
-                ExtractedExport::Name { name: n, .. }
-                | ExtractedExport::Held { name: n, .. }
-                | ExtractedExport::Namespace { name: n, .. } => n == name,
-                _ => false,
-            })
-            .collect();
-        // The signatures of an overloaded default export each export the one name.
-        if by_name.iter().any(|e| e != &by_name[0]) {
-            return none(false);
-        }
-        match by_name.first() {
-            Some(ExtractedExport::Namespace { source, .. }) => {
-                return Followed {
-                    origin: self.module_file(path, source).map(Origin::Namespace),
-                    cut: false,
-                };
+        let mut by_name = entries.iter().filter(|e| match e {
+            ExtractedExport::Name { name: n, .. }
+            | ExtractedExport::Held { name: n, .. }
+            | ExtractedExport::Namespace { name: n, .. } => n == name,
+            _ => false,
+        });
+        if let Some(export) = by_name.next() {
+            // The signatures of an overloaded default export each export the one name.
+            if by_name.any(|other| other != export) {
+                return Step::end(None);
             }
-            Some(ExtractedExport::Held {
-                original, source, ..
-            }) => {
-                let whole = self
-                    .module_file(path, source)
-                    .map_or(none(false), |file| self.follow(&file, WHOLE_EXPORT, seen));
-                let variable = || {
-                    self.declares(path, original).then(|| Origin::Declared {
-                        path: path.to_string(),
-                        name: original.clone(),
-                    })
-                };
-                return Followed {
-                    origin: whole.origin.or_else(variable),
-                    cut: whole.cut,
-                };
-            }
-            Some(ExtractedExport::Name {
-                original,
-                source,
-                target,
-                ..
-            }) => {
-                if let Some(id) = target {
-                    let id = *id as u64;
-                    let known = self.by_id.contains_key(&id);
-                    return Followed {
-                        origin: known.then_some(Origin::Symbol(id)),
-                        cut: false,
-                    };
+            return match export {
+                ExtractedExport::Namespace { source, .. } => {
+                    Step::end(self.module_file(path, source).map(Origin::Namespace))
                 }
-                let Some(source) = source else {
-                    let origin = self.declares(path, original).then(|| Origin::Declared {
-                        path: path.to_string(),
-                        name: original.clone(),
-                    });
-                    return Followed { origin, cut: false };
-                };
-                return match self.module_file(path, source) {
-                    None => none(false),
-                    Some(file) => self.follow(&file, original, seen),
-                };
-            }
-            _ => {}
+                ExtractedExport::Held {
+                    original, source, ..
+                } => match self.module_file(path, source) {
+                    Some(file) => {
+                        Step::through((file, WHOLE_EXPORT.to_string()), declared(original))
+                    }
+                    None => Step::end(declared(original)),
+                },
+                ExtractedExport::Name {
+                    target: Some(id), ..
+                } => {
+                    let id = *id as u64;
+                    Step::end(self.by_id.contains_key(&id).then_some(Origin::Symbol(id)))
+                }
+                ExtractedExport::Name {
+                    original,
+                    source: Some(source),
+                    ..
+                } => match self.module_file(path, source) {
+                    Some(file) => Step::through((file, original.clone()), None),
+                    None => Step::end(None),
+                },
+                ExtractedExport::Name { original, .. } => Step::end(declared(original)),
+                ExtractedExport::Star { .. } | ExtractedExport::All { .. } => {
+                    unreachable!("neither exports a name by name")
+                }
+            };
         }
+        self.star_step(path, name, entries)
+    }
+
+    /// The files whose stars may give `name` to `path`, which does not export it by name.
+    fn star_step(
+        &self,
+        path: &str,
+        name: &str,
+        entries: &[ExtractedExport],
+    ) -> Step<Asked, Origin> {
         let python = path.ends_with(".py");
         // A star never gives a default export, nor a CommonJS module as a whole.
         if !python && matches!(name, "default" | WHOLE_EXPORT) {
-            return none(false);
+            return Step::end(None);
         }
-        let mut origin: Option<Origin> = None;
-        let mut cut = false;
-        let mut unproven = false;
+        let mut next = Vec::new();
         for star in entries {
             let ExtractedExport::Star { source } = star else {
                 continue;
             };
+            // A star that cannot be followed may give the name too: no star's answer is then proof.
             let Some(file) = self.module_file(path, source) else {
-                unproven = true;
-                continue;
+                return Step::end(None);
             };
             if python {
                 // Python's star gives the names of `__all__`, else every name not starting with `_`.
@@ -765,29 +733,17 @@ impl Resolver {
                     })
                 });
                 match all {
-                    Some(None) => {
-                        unproven = true;
-                        continue;
-                    }
+                    Some(None) => return Step::end(None),
                     Some(Some(names)) if !names.iter().any(|n| n == name) => continue,
                     None if name.starts_with('_') => continue,
                     _ => {}
                 }
             }
-            let step = self.follow(&file, name, seen);
-            cut = cut || step.cut;
-            let Some(found) = step.origin else {
-                continue;
-            };
-            if origin.as_ref().is_some_and(|o| *o != found) {
-                return none(cut);
-            }
-            origin = Some(found);
+            next.push((file, name.to_string()));
         }
-        // A star that cannot be followed may give the name too: no star's answer is then proof.
-        Followed {
-            origin: if unproven { None } else { origin },
-            cut,
+        Step {
+            next,
+            otherwise: None,
         }
     }
 
@@ -1066,53 +1022,62 @@ impl Resolver {
 
     /// The method `name` of a class as the language finds it on the object itself: the class's own,
     /// else its parents'. The first class that has the name decides.
-    fn method_of(&self, cls: &Candidate, name: &str, read: bool, seen: &HashSet<u64>) -> Member {
-        if seen.contains(&cls.id)
-            || cls
-                .fields
-                .as_ref()
-                .is_some_and(|f| f.iter().any(|n| n == name))
-        {
-            return Member::Unproven;
-        }
-        let own = self.own_methods(cls, name);
-        if !own.is_empty() {
-            return self
-                .one_method(&own, read)
-                .map_or(Member::Unproven, Member::Found);
-        }
-        self.through_parents(cls, seen, |parent, seen| {
-            self.method_of(parent, name, read, seen)
+    fn method_of(&self, cls: &Candidate, name: &str, read: bool) -> Member {
+        self.inherited(cls, |cls| {
+            if binds(cls, name) {
+                return Member::Unproven;
+            }
+            let own = self.own_methods(cls, name);
+            if own.is_empty() {
+                return Member::Absent;
+            }
+            self.one_method(&own, read)
+                .map_or(Member::Unproven, Member::Found)
         })
     }
 
-    /// The answer of `lookup` through each parent of `cls`, in order: one member found, none, or unproven.
-    fn through_parents(
-        &self,
-        cls: &Candidate,
-        seen: &HashSet<u64>,
-        lookup: impl Fn(&Candidate, &HashSet<u64>) -> Member,
-    ) -> Member {
-        let mut found: Vec<u64> = Vec::new();
-        let mut deeper = seen.clone();
-        deeper.insert(cls.id);
-        // Every lookup is a pure answer, so looking each parent up first answers as the TypeScript loop does.
-        for parent in self.parents_of(cls) {
-            let Some(parent) = parent else {
-                return Member::Unproven;
-            };
-            match lookup(parent, &deeper) {
-                Member::Unproven => return Member::Unproven,
-                Member::Found(id) if !found.contains(&id) => found.push(id),
-                _ => {}
+    /// The member `own` finds in the class `cls` itself, else the one its parents give, each by the
+    /// same rule. Unproven when one class on the way is, when a parent is no class of the repo or
+    /// inherits from itself, and when two parents give two members. Each class is looked in once,
+    /// however many inherit from it, and nothing recurses, so a long chain needs no stack.
+    fn inherited(&self, cls: &Candidate, own: impl Fn(&Candidate) -> Member) -> Member {
+        let mut found = Member::Absent;
+        // The classes looked in, true while their parents still are.
+        let mut open: HashMap<u64, bool> = HashMap::new();
+        let mut chain: Vec<(u64, std::vec::IntoIter<Option<&Candidate>>)> = Vec::new();
+        let mut looking = Some(cls);
+        loop {
+            if let Some(cls) = looking.take() {
+                match open.get(&cls.id) {
+                    Some(true) => return Member::Unproven,
+                    Some(false) => {}
+                    None => {
+                        let member = own(cls);
+                        open.insert(cls.id, member == Member::Absent);
+                        match member {
+                            Member::Unproven => return Member::Unproven,
+                            Member::Absent => {
+                                chain.push((cls.id, self.parents_of(cls).into_iter()));
+                            }
+                            Member::Found(_) if ![Member::Absent, member].contains(&found) => {
+                                return Member::Unproven;
+                            }
+                            Member::Found(_) => found = member,
+                        }
+                    }
+                }
             }
-        }
-        if found.len() > 1 {
-            Member::Unproven
-        } else {
-            found
-                .first()
-                .map_or(Member::Absent, |&id| Member::Found(id))
+            let Some((id, parents)) = chain.last_mut() else {
+                return found;
+            };
+            match parents.next() {
+                Some(None) => return Member::Unproven,
+                Some(parent) => looking = parent,
+                None => {
+                    open.insert(*id, false);
+                    chain.pop();
+                }
+            }
         }
     }
 
@@ -1127,7 +1092,7 @@ impl Resolver {
             return false;
         }
         let types = self.types_named(from, receiver, Some(edge.line));
-        self.declares_data(&types, &edge.dst_name, &mut HashSet::new()) == Some(true)
+        self.declares_data(types, &edge.dst_name)
     }
 
     /// The types a name written on `line` of the script `from` names: the one class, else every
@@ -1163,36 +1128,35 @@ impl Resolver {
         }
     }
 
-    /// Whether the declarations of one type declare `name` as data, themselves or through the types
-    /// they extend; None when that is not proven, as with a method of that name or an unknown base.
-    fn declares_data(
-        &self,
-        types: &[&Candidate],
-        name: &str,
-        seen: &mut HashSet<u64>,
-    ) -> Option<bool> {
+    /// Whether it is proven that the declarations of one type declare `name` as data, themselves or
+    /// through the types they extend. A method of that name, an unknown base or a type met twice on
+    /// the way leaves it unproven.
+    fn declares_data(&self, types: Vec<&Candidate>, name: &str) -> bool {
         let lists = |list: &Option<Vec<String>>| list.iter().flatten().any(|n| n == name);
-        if types.is_empty()
-            || types
-                .iter()
-                .any(|t| !seen.insert(t.id) || !self.own_methods(t, name).is_empty())
-        {
-            return None;
-        }
-        if types.iter().any(|t| lists(&t.data)) {
-            return Some(true);
-        }
-        if types.iter().any(|t| lists(&t.fields)) {
-            return None;
-        }
+        let mut seen = HashSet::new();
         let mut found = false;
-        for t in types {
-            for base in t.bases.iter().flatten() {
-                let bases = self.types_named(&t.path, base, t.line);
-                found |= self.declares_data(&bases, name, seen)?;
+        let mut ahead = vec![types];
+        while let Some(types) = ahead.pop() {
+            if types.is_empty()
+                || types
+                    .iter()
+                    .any(|t| !seen.insert(t.id) || !self.own_methods(t, name).is_empty())
+            {
+                return false;
+            }
+            if types.iter().any(|t| lists(&t.data)) {
+                found = true;
+                continue;
+            }
+            if types.iter().any(|t| lists(&t.fields)) {
+                return false;
+            }
+            for t in types {
+                let bases = t.bases.iter().flatten();
+                ahead.extend(bases.map(|base| self.types_named(&t.path, base, t.line)));
             }
         }
-        Some(found)
+        found
     }
 
     /// The field node the class `cls` itself holds under `name`, when it holds one.
@@ -1207,22 +1171,16 @@ impl Resolver {
 
     /// The field `name` of a class as an access on the object itself finds it, by the lookup
     /// method_of makes; a method or any other name the class binds stops it with no field.
-    fn field_of(&self, cls: &Candidate, name: &str, seen: &HashSet<u64>) -> Member {
-        if seen.contains(&cls.id) {
-            return Member::Unproven;
-        }
-        if let Some(id) = self.own_field(cls, name) {
-            return Member::Found(id);
-        }
-        if !self.own_methods(cls, name).is_empty()
-            || cls
-                .fields
-                .as_ref()
-                .is_some_and(|f| f.iter().any(|n| n == name))
-        {
-            return Member::Unproven;
-        }
-        self.through_parents(cls, seen, |parent, seen| self.field_of(parent, name, seen))
+    fn field_of(&self, cls: &Candidate, name: &str) -> Member {
+        self.inherited(cls, |cls| {
+            if let Some(id) = self.own_field(cls, name) {
+                Member::Found(id)
+            } else if binds(cls, name) || !self.own_methods(cls, name).is_empty() {
+                Member::Unproven
+            } else {
+                Member::Absent
+            }
+        })
     }
 
     /// The field a read or a write of an attribute reaches, on the proof a method call on the same object needs.
@@ -1239,7 +1197,7 @@ impl Resolver {
         let hint = edge.hint.as_deref()?;
         let cls = self.class_of(from, hint, Some(edge.line))?;
         match edge.bound.as_deref() {
-            Some("self") => self.field_of(cls, &edge.dst_name, &HashSet::new()).id(),
+            Some("self") => self.field_of(cls, &edge.dst_name).id(),
             None => self.own_field(cls, &edge.dst_name),
             Some(_) => None,
         }
@@ -1352,85 +1310,97 @@ impl Resolver {
         name: &str,
         seen: &mut HashSet<(String, String)>,
     ) -> Option<Held> {
-        let child = module.child(name);
-        let Some(file) = self.module_file(&module.from, &module.spec) else {
-            // A package with no `__init__.py`, or a module that is no file of the repo.
-            return Some(Held::Module(child));
-        };
-        let submodule = || {
-            (is_package_file(&file) && self.module_file(&child.from, &child.spec).is_some())
-                .then_some(Held::Module(child.clone()))
-        };
-        // `from . import conf` in a package's own file asks that file for the name again: nothing in
-        // it but the submodule can answer.
-        if !seen.insert((file.clone(), name.to_string())) {
-            return submodule();
-        }
-        let import_of = |path: &str, name: &str| {
-            self.import_bindings
-                .get(path)
-                .and_then(|names| names.get(name))
-        };
-        let declared = |path: &str, name: &str| Held::Declared {
-            path: path.to_string(),
-            name: name.to_string(),
-        };
-        match (import_of(&file, name), self.declares(&file, name)) {
-            (Some(_), true) | (Some(None), _) => None,
-            (None, true) => Some(declared(&file, name)),
-            (
-                Some(Some(ImportBinding {
-                    module: Some(m), ..
-                })),
-                false,
-            ) => Some(Held::Module(Module::new(&file, m))),
-            (Some(Some(_)), false) => {
-                let entries = self.exports.get(&file)?;
-                let (original, source) = entries.iter().find_map(|e| match e {
-                    ExtractedExport::Name {
-                        name: n,
-                        original,
-                        source: Some(source),
-                        ..
-                    } if n == name => Some((original, source)),
-                    _ => None,
-                })?;
-                self.held(&Module::new(&file, source), original, seen)
+        let (mut module, mut name) = (module.clone(), name.to_string());
+        loop {
+            let child = module.child(&name);
+            let Some(file) = self.module_file(&module.from, &module.spec) else {
+                // A package with no `__init__.py`, or a module that is no file of the repo.
+                return Some(Held::Module(child));
+            };
+            let submodule = || {
+                (is_package_file(&file) && self.module_file(&child.from, &child.spec).is_some())
+                    .then_some(Held::Module(child.clone()))
+            };
+            // `from . import conf` in a package's own file asks that file for the name again: nothing in
+            // it but the submodule can answer.
+            if !seen.insert((file.clone(), name.clone())) {
+                return submodule();
             }
-            (None, false) => match self.origin_of(&file, name) {
-                // Given by a star, whose own end has to hold no import of it.
-                Some(Origin::Declared { path, name }) => {
-                    seen.insert((path.clone(), name.clone()));
-                    import_of(&path, &name)
-                        .is_none()
-                        .then(|| declared(&path, &name))
+            let import_of = |path: &str, name: &str| {
+                self.import_bindings
+                    .get(path)
+                    .and_then(|names| names.get(name))
+            };
+            let declared = |path: &str, name: &str| Held::Declared {
+                path: path.to_string(),
+                name: name.to_string(),
+            };
+            return match (import_of(&file, &name), self.declares(&file, &name)) {
+                (Some(_), true) | (Some(None), _) => None,
+                (None, true) => Some(declared(&file, &name)),
+                (
+                    Some(Some(ImportBinding {
+                        module: Some(m), ..
+                    })),
+                    false,
+                ) => Some(Held::Module(Module::new(&file, m))),
+                (Some(Some(_)), false) => {
+                    let entries = self.exports.get(&file)?;
+                    let (original, source) = entries.iter().find_map(|e| match e {
+                        ExtractedExport::Name {
+                            name: n,
+                            original,
+                            source: Some(source),
+                            ..
+                        } if *n == name => Some((original, source)),
+                        _ => None,
+                    })?;
+                    module = Module::new(&file, source);
+                    name.clone_from(original);
+                    continue;
                 }
-                Some(Origin::Symbol(_) | Origin::Namespace(_)) => None,
-                None if self.stars_are_known(&file, &mut HashSet::new()) => submodule(),
-                None => None,
-            },
+                (None, false) => match self.origin_of(&file, &name) {
+                    // Given by a star, whose own end has to hold no import of it.
+                    Some(Origin::Declared { path, name }) => {
+                        seen.insert((path.clone(), name.clone()));
+                        import_of(&path, &name)
+                            .is_none()
+                            .then(|| declared(&path, &name))
+                    }
+                    Some(Origin::Symbol(_) | Origin::Namespace(_)) => None,
+                    None if self.stars_are_known(&file) => submodule(),
+                    None => None,
+                },
+            };
         }
     }
 
     /// Whether every name the stars of a Python file give is known: each star's module is a file of
     /// the repo whose `__all__`, when it has one, is a plain list, and so are the stars of that file.
-    fn stars_are_known(&self, file: &str, seen: &mut HashSet<String>) -> bool {
-        if !seen.insert(file.to_string()) {
-            return true;
-        }
-        let entries: &[ExtractedExport] = self.exports.get(file).map_or(&[], Vec::as_slice);
-        entries.iter().all(|e| {
-            let ExtractedExport::Star { source } = e else {
-                return true;
-            };
-            self.module_file(file, source).is_some_and(|given| {
+    fn stars_are_known(&self, file: &str) -> bool {
+        let mut seen = HashSet::from([file.to_string()]);
+        let mut ahead = vec![file.to_string()];
+        while let Some(file) = ahead.pop() {
+            for export in self.exports.get(&file).into_iter().flatten() {
+                let ExtractedExport::Star { source } = export else {
+                    continue;
+                };
+                let Some(given) = self.module_file(&file, source) else {
+                    return false;
+                };
                 let built = self.exports.get(&given).is_some_and(|list| {
                     list.iter()
                         .any(|e| matches!(e, ExtractedExport::All { names: None }))
                 });
-                !built && self.stars_are_known(&given, seen)
-            })
-        })
+                if built {
+                    return false;
+                }
+                if seen.insert(given.clone()) {
+                    ahead.push(given);
+                }
+            }
+        }
+        true
     }
 
     /// What `module.name` is, as an attribute of the module: what the module holds under that name.
@@ -1616,10 +1586,7 @@ impl Resolver {
             }
             Some("self") => {
                 let cls = self.class_of(from, edge.hint.as_deref()?, Some(edge.line))?;
-                return exact(
-                    self.method_of(cls, name, kind == VALUE_REFERENCE, &HashSet::new())
-                        .id(),
-                );
+                return exact(self.method_of(cls, name, kind == VALUE_REFERENCE).id());
             }
             Some("import") => {
                 let file = self.import_target(from, edge, None).file?;
@@ -1816,6 +1783,9 @@ pub fn unresolved_reason(
             .all(|c| c.is_alphanumeric() || c == '_' || c == '$');
     (is_name && !resolver.names(name)).then_some("no-declaration")
 }
+
+#[cfg(test)]
+mod by_every_path;
 
 #[cfg(test)]
 mod tests {
@@ -2599,5 +2569,177 @@ mod tests {
         for from_c in [vec![], vec![exported("whole", "whole", None)], vec![star]] {
             assert_eq!(reached(from_c), Some(3));
         }
+    }
+
+    /// Runs `check` on a stack far smaller than the main thread's 8 MB.
+    fn on_a_small_stack(check: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(check)
+            .expect("a thread")
+            .join()
+            .expect("the check passes");
+    }
+
+    fn star(source: String) -> ExtractedExport {
+        ExtractedExport::Star { source }
+    }
+
+    /// A resolver over `count` files that export what `exports` gives for each, where f0 declares `f`.
+    fn exporting(
+        count: usize,
+        ending: &str,
+        exports: impl Fn(usize) -> Vec<ExtractedExport>,
+    ) -> Resolver {
+        let path = |i: usize| format!("f{i}.{ending}");
+        let mut candidates: Vec<Candidate> = (0..count).map(|i| file(i as u64, &path(i))).collect();
+        candidates.push(candidate(count as u64, &path(0), labels::FUNCTION, "f"));
+        Resolver::new(
+            candidates,
+            &[],
+            ImportConfig::default(),
+            (0..count).map(|i| (path(i), exports(i))).collect(),
+            &HashSet::new(),
+        )
+    }
+
+    fn declared_in(path: &str) -> Option<Origin> {
+        Some(Origin::Declared {
+            path: path.to_string(),
+            name: "f".to_string(),
+        })
+    }
+
+    #[test]
+    fn files_that_each_export_every_other_one_are_followed_once() {
+        let r = exporting(40, "ts", |i| {
+            let others = (0..40).filter(|&j| j != i);
+            let mut list: Vec<_> = others.map(|j| star(format!("./f{j}"))).collect();
+            if i == 0 {
+                list.push(exported("f", "f", None));
+            }
+            list
+        });
+        for i in 0..40 {
+            assert_eq!(r.origin_of(&format!("f{i}.ts"), "f"), declared_in("f0.ts"));
+            assert_eq!(r.origin_of(&format!("f{i}.ts"), "nobody"), None);
+        }
+    }
+
+    #[test]
+    fn a_chain_of_re_exports_of_any_length_reaches_the_definition() {
+        on_a_small_stack(|| {
+            const LAST: usize = 10_000;
+            let by_name = |i: usize, before: String| match i {
+                0 => exported("f", "f", None),
+                _ => exported("f", "f", Some(&before)),
+            };
+            let starred = |i: usize, before: String| match i {
+                0 => exported("f", "f", None),
+                _ => star(before),
+            };
+            let before = |i: usize| format!("./f{}", i.saturating_sub(1));
+            for r in [
+                exporting(LAST + 1, "ts", |i| vec![by_name(i, before(i))]),
+                exporting(LAST + 1, "ts", |i| vec![starred(i, before(i))]),
+            ] {
+                assert_eq!(
+                    r.origin_of(&format!("f{LAST}.ts"), "f"),
+                    declared_in("f0.ts")
+                );
+            }
+            // In Python, by the lookup of what a module holds too.
+            let module = Module::new("a.py", &format!(".f{LAST}"));
+            let r = exporting(LAST + 1, "py", |i| match i {
+                0 => vec![],
+                _ => vec![star(format!(".f{}", i - 1))],
+            });
+            assert_eq!(
+                r.origin_of(&format!("f{LAST}.py"), "f"),
+                declared_in("f0.py")
+            );
+            assert_eq!(r.held(&module, "nobody", &mut HashSet::new()), None);
+            let imports: Vec<Pending> = (1..=LAST)
+                .map(|i| Pending {
+                    from: format!("f{i}.py"),
+                    edge: import("f", &format!(".f{}", i - 1)),
+                })
+                .collect();
+            let mut r = Resolver::new(
+                r.candidates,
+                &imports,
+                ImportConfig::default(),
+                HashMap::new(),
+                &HashSet::new(),
+            );
+            r.exports = (1..=LAST)
+                .map(|i| {
+                    (
+                        format!("f{i}.py"),
+                        vec![exported("f", "f", Some(&format!(".f{}", i - 1)))],
+                    )
+                })
+                .collect();
+            assert_eq!(
+                r.held(&module, "f", &mut HashSet::new()),
+                Some(Held::Declared {
+                    path: "f0.py".to_string(),
+                    name: "f".to_string()
+                })
+            );
+        });
+    }
+
+    /// Classes C0, C1 and so on of one file, each with the bases `bases` gives; C0 holds the method
+    /// `m`, the field `x` and the data `d`.
+    fn inheriting(count: usize, bases: impl Fn(usize) -> Vec<usize>) -> Resolver {
+        let mut candidates: Vec<Candidate> = (0..count)
+            .map(|i| Candidate {
+                makes_objects: Some(1),
+                bases: Some(bases(i).iter().map(|b| format!("C{b}")).collect()),
+                data: (i == 0).then(|| vec!["d".to_string()]),
+                ..candidate(i as u64, "a.ts", labels::TYPE, &format!("C{i}"))
+            })
+            .collect();
+        for (id, kind, name) in [
+            (count, labels::METHOD, "C0.m"),
+            (count + 1, labels::FIELD, "C0.x"),
+        ] {
+            candidates.push(Candidate {
+                parent: Some(0),
+                ..candidate(id as u64, "a.ts", kind, name)
+            });
+        }
+        resolver(candidates, &[])
+    }
+
+    #[test]
+    fn a_chain_of_classes_of_any_length_gives_what_the_first_holds() {
+        on_a_small_stack(|| {
+            const LAST: usize = 10_000;
+            let r = inheriting(LAST + 1, |i| i.checked_sub(1).into_iter().collect());
+            let last = &r.candidates[LAST];
+            assert_eq!(
+                r.method_of(last, "m", false),
+                Member::Found(LAST as u64 + 1)
+            );
+            assert_eq!(r.field_of(last, "x"), Member::Found(LAST as u64 + 2));
+            assert_eq!(r.method_of(last, "nobody", false), Member::Absent);
+            assert!(r.declares_data(vec![last], "d"));
+        });
+    }
+
+    #[test]
+    fn classes_that_share_their_parents_level_by_level_are_looked_in_once() {
+        // Two classes a level, each with both of the level above.
+        let r = inheriting(201, |i| match i {
+            0 => vec![],
+            1 | 2 => vec![0],
+            _ => vec![(i - 1) / 2 * 2 - 1, (i - 1) / 2 * 2],
+        });
+        let last = &r.candidates[200];
+        assert_eq!(r.method_of(last, "m", false), Member::Found(201));
+        assert_eq!(r.field_of(last, "x"), Member::Found(202));
+        assert_eq!(r.method_of(last, "nobody", false), Member::Absent);
     }
 }

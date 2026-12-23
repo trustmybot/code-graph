@@ -104,6 +104,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/read/src/unresolved": ["unresolved-list", "native/audits"],
 
   "rust/resolve": RESOLVE,
+  "rust/resolve/src/follow": [...RESOLVE, "type-uses", "path-constants"],
   "rust/resolve/src/paths": ["path-constants", "run-scripts", "dynamic-imports"],
   "rust/resolve/src/resolver": [...RESOLVE, "type-uses"],
   "rust/resolve/src/builtins": ["native/builtins-list", "native/name-based-reasons"],
