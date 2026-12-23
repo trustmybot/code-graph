@@ -30,6 +30,8 @@ As the language looks it up (trustmybot/tmb#246): the function's own names and p
 
 A name imported as `import { a as b }` is looked up by `a` in the file that import names, never through another import of an `a`. That holds for a class under its new name too: as the object of a call (`b.m()`), as a parent (`extends b`) and as a declared type (trustmybot/tmb#287). A default import, `import b from` or `import { default as b } from`, is looked up as the symbol the file's default export names ([CODE_GRAPH.md, "How a name is looked up"](../../../docs/CODE_GRAPH.md#how-a-name-is-looked-up)). A bare or imported name never resolves to a class's method of that name (trustmybot/tmb#242).
 
+A name taken from a module the code loads by a call, `const { total } = await import("./cart")` or `require("./cart")`, is looked up as an imported one, in the code its binding reaches ([load.rs](../../../rust/extract/src/typescript/load.rs)). Which paths are known and which forms take names: [CODE_GRAPH.md](../../../docs/CODE_GRAPH.md#name-based-and-type-based-resolution).
+
 A call on `this` is looked up in its class and the class's parents only, never among the file's names or imports. The first class that has the name decides: a field with no function value, a signature with no body, a constructor's parameter property, or a name the class's own methods assign on `this` and its body does not declare, stops the lookup, so the call is not resolved (trustmybot/tmb#287). Outside a named class, a call on `this` is not resolved.
 
 Each class is its own symbol, so two classes of one name in one file stay two. A name that names both, such as a call on `this` in either, is not resolved.

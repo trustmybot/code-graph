@@ -23,7 +23,7 @@ use code_graph_read::{CallCounts, EXTRACTOR_VERSION, calls_of};
 use code_graph_resolve::{
     CallState, Candidate, FIELD_EDGES, How, ImportConfig, NAME_ONLY_EDGES, PROOF_ONLY_EDGES,
     Pending, RE_EXPORTED_IMPORT, ResolvedTarget, Resolver, VALUE_REFERENCE, call_state,
-    is_import_config_path, short_name, unresolved_reason,
+    is_import_config_path, short_name, unresolved_reason, without_load,
 };
 use code_graph_tools::{CopyPlaces, ToolAnswer, machine_places, may_candidates};
 use regex::Regex;
@@ -808,8 +808,23 @@ fn apply_layer(
     // reads, whether by `RATE` or by `conf.RATE`.
     let mut value_reads: HashSet<(usize, u64)> = HashSet::new();
     for (index, (file, symbol_index, edge)) in pending.iter().enumerate() {
+        // A name taken from a loaded module is that module's definition, or what it is without it.
+        let loaded = resolver.loaded_definition(file, edge);
+        let plain = without_load(edge).filter(|_| loaded.is_none());
+        let edge = plain.as_ref().unwrap_or(edge);
         let kind = edge.kind.as_str();
-        let answer = by_tool.answers.get(&index);
+        // A tool that stops in the file itself, at the variable that holds a loaded name or at a type
+        // the file gives the module, or that finds nothing, says less than the module does.
+        let answer = by_tool.answers.get(&index).filter(|answer| {
+            loaded.is_none()
+                || match answer {
+                    ToolAnswer::Unresolved { .. } => false,
+                    ToolAnswer::Resolved { nodes, .. } => {
+                        nodes.iter().any(|node| symbol_rows[*node].0 != *file)
+                    }
+                    _ => true,
+                }
+        });
         // A name written as a call in a macro's input that its tool answers is no call is dropped.
         if edge.in_macro == Some(1) && answer == Some(&ToolAnswer::NotACall) {
             continue;

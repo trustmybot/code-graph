@@ -652,6 +652,14 @@ export type TestsForAnswer = {
     symbol: string;
   })[];
   misses: NameMiss[];
+  /**
+   * When a symbol has no test, the test files that load a module by an `import()` or a `require()`
+   * whose path cannot be known, each at its first such load, at most 20, and how many more there are.
+   */
+  notFollowed?: {
+    files: { path: string; line: number | null }[];
+    more: number;
+  };
 };
 export type PathStep = ImpactNode & {
   callLine?: number | null;
@@ -688,7 +696,8 @@ export declare function impact(db: Database, layer: string, name: string, option
 /**
  * The tests to run for a change to the named symbols: those covering each directly or through its
  * callers (the walk of `impact`, must edges only), once each at its least depth, with the symbol
- * asked about and the symbol the test reaches.
+ * asked about and the symbol the test reaches; when a symbol has none, the test files whose load of
+ * a module could not be followed.
  */
 export declare function testsFor(db: Database, layer: string, names: readonly string[]): TestsForAnswer;
 /**

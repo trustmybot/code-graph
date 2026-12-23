@@ -395,7 +395,7 @@
     "title": "List the tests for a change",
     "group": "planning",
     "listedWhen": null,
-    "description": "List the tests to run for a change: the tests that cover the named symbols directly or through their callers at any depth, over proven calls, each once, with the symbol it reaches and how many calls away. Use it when you have made a change, to pick the tests to run instead of running them all. Returns JSON: the symbols found, the tests nearest first, and the names that matched no single symbol, with candidates or nearest names. To plan a change, code_graph_scope drafts its files and tests in one call.",
+    "description": "List the tests to run for a change: the tests that cover the named symbols directly or through their callers at any depth, over proven calls, each once, with the symbol it reaches and how many calls away. Use it when you have made a change, to pick the tests to run instead of running them all. Returns JSON: the symbols found, the tests nearest first, and the names that matched no single symbol, with candidates or nearest names; when a symbol has no test, notFollowed names the test files that load a module by a path the graph could not follow, which may test it. To plan a change, code_graph_scope drafts its files and tests in one call.",
     "inputSchema": {
       "type": "object",
       "properties": {

@@ -435,6 +435,20 @@ pub struct ReceiverTypes<'t, 's> {
     src: &'s Source16,
     vars: HashMap<usize, Vec<Node<'t>>>,
     nested_classes: HashSet<String>,
+    /// Each declarator or parameter with a name it holds of a loaded module's export, which names a
+    /// class as an import does.
+    pub loaded: HashSet<(usize, String)>,
+}
+
+/// What binds a name where it is read (`ReceiverTypes::binder`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Binder<'t> {
+    /// Nothing of the file but, it may be, an import statement.
+    Free,
+    /// One declarator, or one parameter of a function.
+    Node(Node<'t>),
+    /// Two bindings of one scope, or one that is neither, such as a function's own name.
+    Other,
 }
 
 /// Whether a node declares type parameters, one of them named `name` (`typeParameter`).
@@ -494,7 +508,70 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
             src,
             vars,
             nested_classes,
+            loaded: HashSet::new(),
         }
+    }
+
+    /// What binds `name` for the code at `node`, in the nearest scope that does.
+    pub fn binder(&self, node: Node<'t>, name: &str) -> Binder<'t> {
+        let src = self.src;
+        let mut a = node.parent();
+        while let Some(at) = a {
+            a = at.parent();
+            let kind = at.kind();
+            let mut bound: Vec<Node<'t>> = Vec::new();
+            let mut other = false;
+            if FUNCTION_SCOPES.contains(&kind) {
+                let params = match (field(at, "parameters"), field(at, "parameter")) {
+                    (Some(list), _) => named(list),
+                    (None, Some(single)) => vec![single],
+                    (None, None) => Vec::new(),
+                };
+                bound.extend(
+                    params
+                        .into_iter()
+                        .filter(|p| binds_name(Some(*p), name, src)),
+                );
+            }
+            if VAR_SCOPES.contains(&kind) {
+                bound.extend(self.hoisted(at, name));
+            }
+            let blocks: Vec<Node<'t>> = match kind {
+                "switch_body" => named(at),
+                "statement_block" | "class_static_block" | "program" => vec![at],
+                _ => Vec::new(),
+            };
+            for statement in blocks.into_iter().flat_map(named) {
+                let declared = innermost_declaration(statement);
+                if declared.kind() == "lexical_declaration" {
+                    bound.extend(declarators_of(Some(declared), name, src));
+                } else if DECLARATIONS.contains(&declared.kind()) {
+                    other |= field(declared, "name").is_some_and(|n| text(src, n) == name);
+                }
+            }
+            other |= match kind {
+                "for_statement" => !declarators_of(field(at, "initializer"), name, src).is_empty(),
+                "for_in_statement" => {
+                    field(at, "kind").is_some() && binds_name(field(at, "left"), name, src)
+                }
+                "catch_clause" => binds_name(field(at, "parameter"), name, src),
+                "class" => field(at, "name").is_some_and(|n| text(src, n) == name),
+                _ => false,
+            };
+            match (bound.as_slice(), other) {
+                ([], false) => {}
+                ([one], false) => return Binder::Node(*one),
+                _ => return Binder::Other,
+            }
+            // A function expression's own name is a scope around its parameters and variables.
+            if FUNCTION_SCOPES.contains(&kind)
+                && !NAME_BINDS_OUTSIDE.contains(&kind)
+                && field(at, "name").is_some_and(|n| text(src, n) == name)
+            {
+                return Binder::Other;
+            }
+        }
+        Binder::Free
     }
 
     /// The class a written type name names, looked up from where it is written (`classNamed`).
@@ -528,7 +605,7 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
     }
 
     /// The name of the class one declaration of a receiver writes (`writtenClass`).
-    fn written_class<'n>(&self, decl: Node<'n>) -> Option<Node<'n>> {
+    fn written_class(&self, decl: Node<'t>) -> Option<Node<'t>> {
         if let Some(written) = field(decl, "type") {
             let t = written.named_child(0)?;
             let name = if t.kind() == "generic_type" {
@@ -549,11 +626,17 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
             .and_then(|v| field(v, "constructor"))
             .filter(|c| c.kind() == "identifier")?;
         let name = text(self.src, ctor);
-        (local_binding(ctor, &name, self.src) != Some(Local::Value)).then_some(ctor)
+        let loaded = || match self.binder(ctor, &name) {
+            Binder::Node(binder) => self.loaded.contains(&(binder.id(), name.clone())),
+            _ => false,
+        };
+        (local_binding(ctor, &name, self.src) != Some(Local::Value)
+            || !self.loaded.is_empty() && loaded())
+        .then_some(ctor)
     }
 
     /// The one class every declaration names, or `Unknown` (`soleType`).
-    fn sole_type(&self, decls: &[Node<'_>]) -> Receiver {
+    fn sole_type(&self, decls: &[Node<'t>]) -> Receiver {
         let mut types: Vec<Option<String>> = Vec::new();
         for d in decls {
             let t = self.written_class(*d).and_then(|n| self.class_named(n));
@@ -568,7 +651,7 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
     }
 
     /// A declaration's type when it binds `name` as a plain name (`bindingType`).
-    fn binding_type(&self, decls: &[Node<'_>], name: &str) -> Receiver {
+    fn binding_type(&self, decls: &[Node<'t>], name: &str) -> Receiver {
         let plain = decls.iter().all(|d| {
             let n = if d.kind() == "variable_declarator" {
                 field(*d, "name")
@@ -644,7 +727,7 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
                     (None, Some(single)) => vec![single],
                     (None, None) => Vec::new(),
                 };
-                let mut bound: Vec<Node<'_>> = params
+                let mut bound: Vec<Node<'t>> = params
                     .into_iter()
                     .filter(|p| binds_name(Some(*p), &name, src))
                     .collect();
@@ -658,8 +741,8 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
                     return Receiver::Unbound;
                 }
             } else if BLOCK_SCOPES.contains(&kind) || kind == "program" {
-                let statements: Vec<Node<'_>> = named(at).into_iter().map(declaration_of).collect();
-                let mut bound: Vec<Node<'_>> = statements
+                let statements: Vec<Node<'t>> = named(at).into_iter().map(declaration_of).collect();
+                let mut bound: Vec<Node<'t>> = statements
                     .iter()
                     .flat_map(|s| declarators_of(Some(*s), &name, src))
                     .collect();
@@ -701,7 +784,7 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
         Receiver::Unbound
     }
 
-    fn of_field(&self, this: Node<'_>, name: &str) -> Receiver {
+    fn of_field(&self, this: Node<'t>, name: &str) -> Receiver {
         let src = self.src;
         let Some(body) = this_class(this).and_then(|c| field(c, "body")) else {
             return Receiver::Unknown;

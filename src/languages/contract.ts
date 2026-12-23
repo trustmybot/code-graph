@@ -214,8 +214,13 @@ export type CallAt = CallMark & { pos: number; inMacro?: 1 };
 //   import's module. On an 'imports' edge, the import is one made inside a
 //   function, which holds only there;
 // - self: a call on the object itself (`this`, `self`, `cls`), and `hint` is
-//   its class; only that class and its parents are looked in.
-export type Bound = 'function' | 'value' | 'import' | 'self';
+//   its class; only that class and its parents are looked in;
+// - loaded: a name the code takes from a module it loads by a call, `import(p)` or `require(p)`:
+//   `hint` is the module, dst_name its export, and `local` the name the code writes, absent on a
+//   member of the module;
+// - loaded-variable: the same, held by a variable of the file itself, which the name is when the
+//   module gives no definition of the repo.
+export type Bound = 'function' | 'value' | 'import' | 'self' | 'loaded' | 'loaded-variable';
 
 // A name a file gives other files without declaring it under that name (trustmybot/tmb#233),
 // which the resolver follows to the declaration. `source` is a module specifier as the file

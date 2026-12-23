@@ -33,6 +33,12 @@ const PATHS_MAX: usize = 10;
 /// The most partial paths a path search extends before it stops: `PATH_SEARCH_BUDGET`.
 const PATH_SEARCH_BUDGET: usize = 100_000;
 
+/// The most test files whose load could not be followed an answer names.
+const NOT_FOLLOWED_MAX: usize = 20;
+/// The hint of an `imports` edge whose module's path cannot be known from the file: `UNKNOWN_PATH` of
+/// the extractor's contract.
+const UNKNOWN_PATH: &str = "<unknown path>";
+
 /// The edge kinds by which test code reaches a symbol it covers: `TEST_EDGES`.
 fn test_edges() -> Vec<&'static str> {
     CALL_EDGES
@@ -170,6 +176,21 @@ pub struct ImpactOptions {
     pub offset: Option<f64>,
 }
 
+/// A test file that loads a module by an `import()` or a `require()` whose path cannot be known, at
+/// its first such load: it may cover any symbol.
+#[derive(serde::Serialize)]
+pub struct NotFollowedFile {
+    pub path: String,
+    pub line: Option<i64>,
+}
+
+/// The test files whose loads could not be followed, by path, and how many more there are.
+#[derive(serde::Serialize)]
+pub struct NotFollowed {
+    pub files: Vec<NotFollowedFile>,
+    pub more: i64,
+}
+
 /// `TestsForAnswer`.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -177,6 +198,9 @@ pub struct TestsForAnswer {
     pub symbols: Vec<ImpactNode>,
     pub tests: Vec<SymbolTest>,
     pub misses: Vec<NameMiss>,
+    /// When a symbol has no test and test files load a module the graph could not follow: those files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_followed: Option<NotFollowed>,
 }
 
 /// A symbol on a call path, with the line of the call into it from the step before: `PathStep`,
@@ -953,9 +977,35 @@ pub fn impact(
     Ok(Either::A(answer))
 }
 
+/// The test files that hold a load whose path cannot be known; None when there are none.
+fn not_followed(db: &Connection, layer: &str) -> rusqlite::Result<Option<NotFollowed>> {
+    let mut files = db
+        .prepare_cached(
+            "SELECT s.path, min(e.line) FROM edges e
+              JOIN symbols s ON s.id = e.src_id
+              JOIN files f ON f.layer = e.layer AND f.path = s.path
+              WHERE e.layer = ? AND e.kind = 'imports' AND e.hint = ? AND f.lane = 'test'
+              GROUP BY s.path ORDER BY s.path",
+        )?
+        .query_map([layer, UNKNOWN_PATH], |row| {
+            Ok(NotFollowedFile {
+                path: row.get(0)?,
+                line: row.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let more = files.len().saturating_sub(NOT_FOLLOWED_MAX);
+    files.truncate(NOT_FOLLOWED_MAX);
+    Ok((!files.is_empty()).then(|| NotFollowed {
+        files,
+        more: i64::try_from(more).unwrap_or(i64::MAX),
+    }))
+}
+
 /// `testsFor(db, layer, names)`: the tests covering each named symbol directly or through its
 /// callers, once each at its least depth, with the symbol asked about; the names that resolved to
-/// no single symbol as misses.
+/// no single symbol as misses; and, when a symbol has no test, the test files whose loads could not
+/// be followed.
 pub fn tests_for(
     db: &Connection,
     layer: &str,
@@ -964,6 +1014,7 @@ pub fn tests_for(
     let mut symbols = Vec::new();
     let mut misses = Vec::new();
     let mut tests: Ordered<String, SymbolTest> = Ordered::default();
+    let mut untested = false;
     for name in names {
         let row = match resolve_name(db, layer, name, None)? {
             Resolved::Row(row) => row,
@@ -974,6 +1025,7 @@ pub fn tests_for(
         };
         let node = Node::of_row(&row).shown();
         let found = impact_of(db, layer, &seeds_of(db, layer, &row)?, None, false)?;
+        untested |= found.must.tests.values.is_empty();
         for test in sorted_tests(&found.must.tests) {
             if tests
                 .get(&test.test)
@@ -999,10 +1051,16 @@ pub fn tests_for(
             .cmp(&b.depth)
             .then_with(|| locale_compare(&a.test, &b.test))
     });
+    let not_followed = if untested {
+        not_followed(db, layer)?
+    } else {
+        None
+    };
     Ok(TestsForAnswer {
         symbols,
         tests,
         misses,
+        not_followed,
     })
 }
 

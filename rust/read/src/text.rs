@@ -1095,6 +1095,22 @@ pub fn tests_for_lines(answer: &Value) -> Vec<String> {
             .iter()
             .map(|t| format!("{}, for {}", test_line(t), text(t, "symbol"))),
     );
+    if let Some(not_followed) = answer.get("notFollowed") {
+        let files = list(not_followed, "files");
+        let more = number(not_followed, "more");
+        lines.push(
+            "These test files load a module by a path the graph could not follow, so they may test a symbol with no test above:"
+                .to_string(),
+        );
+        lines.extend(
+            files
+                .iter()
+                .map(|f| format!("  {}:{}", text(f, "path"), or_unknown(f, "line"))),
+        );
+        if more > 0.0 {
+            lines.push(format!("  …and {} more.", text(not_followed, "more")));
+        }
+    }
     lines
 }
 

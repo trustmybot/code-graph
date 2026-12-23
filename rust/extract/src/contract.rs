@@ -14,6 +14,16 @@ pub mod labels {
     pub const SETTING: &str = "setting";
 }
 
+/// The `bound` of a name the code takes from a module it loads by a call, `import(p)` or
+/// `require(p)`: `hint` is the module and `dst_name` its export, looked up as an import's.
+pub const LOADED: &str = "loaded";
+/// The same, of a name a variable of the file itself holds, `local`: when the module gives no
+/// definition of the repo, the name is that variable.
+pub const LOADED_VARIABLE: &str = "loaded-variable";
+/// The hint of an `imports` edge whose module's path cannot be known from the file; its `dst_name`
+/// is the path's text. No package name or relative path is spelled so.
+pub const UNKNOWN_PATH: &str = "<unknown path>";
+
 /// One definition of a file (`ExtractedSymbol`), with the fields the languages ported so far write.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ExtractedSymbol {
@@ -73,7 +83,8 @@ pub struct ExtractedEdge {
     /// Where the language finds the name before the file's own names and imports (`bound`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound: Option<String>,
-    /// On an `imports` edge, the name the import binds when it is not the imported one (`local`).
+    /// On an `imports` edge, the name the import binds when it is not the imported one (`local`); on a
+    /// name bound as LOADED or LOADED_VARIABLE, the name the code writes, absent on a member's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local: Option<String>,
     /// 1 on a call written in the symbol it starts from (`call`).

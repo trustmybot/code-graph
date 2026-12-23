@@ -699,7 +699,8 @@ pub(crate) fn tool_edges(
                 calls.push(ToolCall {
                     path: file.clone(),
                     pos: pos as u32,
-                    name: edge.dst_name.clone(),
+                    // A call of a loaded name is asked about by the name the code writes.
+                    name: edge.local.as_ref().unwrap_or(&edge.dst_name).clone(),
                     in_macro: edge.in_macro == Some(1),
                 });
                 call_rows.push(edge_offset + i);

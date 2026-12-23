@@ -158,7 +158,8 @@ pub const SYMBOL_USAGE: &str = r#"Usage: code-graph symbol <name or file> [--pat
 pub const TESTS_FOR_USAGE: &str = r#"Usage: code-graph tests-for <name or file>...
   List the tests to run for a change: those that cover each named symbol (or file) directly or
   through its callers at any depth, over proven calls, each once, with the symbol it reaches and
-  how many calls away it is. Write path#name for a name several files define.
+  how many calls away it is. When a symbol has no test, the test files that load a module by a path
+  the graph could not follow are named too. Write path#name for a name several files define.
   --ref <ref>    the commit to compare the graph to; default HEAD
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output

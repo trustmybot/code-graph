@@ -5,7 +5,9 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use code_graph_extract::contract::{ExternalLookup, ExtractedEdge, ExtractedExport, labels};
+use code_graph_extract::contract::{
+    ExternalLookup, ExtractedEdge, ExtractedExport, LOADED, LOADED_VARIABLE, UNKNOWN_PATH, labels,
+};
 use code_graph_extract::settings::keys::setting_name;
 use serde::{Deserialize, Serialize};
 
@@ -261,6 +263,21 @@ enum Held {
     Module(Module),
 }
 
+/// Binds `name` among a file's names; one bound to two things is bound by neither on proof.
+fn bind(names: &mut HashMap<String, Option<ImportBinding>>, name: String, binding: ImportBinding) {
+    let next = match names.get(&name) {
+        None => Some(binding),
+        Some(Some(known)) if *known == binding => Some(binding),
+        Some(_) => None,
+    };
+    names.insert(name, next);
+}
+
+/// Whether a reference is of a name its file takes from a module it loads by a call.
+fn is_loaded(edge: &ExtractedEdge) -> bool {
+    matches!(edge.bound.as_deref(), Some(LOADED | LOADED_VARIABLE))
+}
+
 /// A lookup of a member through a class and its parents: none found, found, or no answer is proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Member {
@@ -309,6 +326,9 @@ pub struct Resolver {
     /// The module each name of `import_bindings` a Python file's `from` import binds comes from, as
     /// the file first writes it.
     import_sources: HashMap<String, HashMap<String, String>>,
+    /// Each script's names a load inside it takes from a module, by the name the file uses: they hold
+    /// only in the code around the load, so only a class the extractor named by one is looked up here.
+    loaded_names: HashMap<String, HashMap<String, Option<ImportBinding>>>,
     sourced: HashMap<String, Vec<String>>,
     /// The names each file declares at its top level.
     top_level: HashMap<String, HashSet<String>>,
@@ -344,6 +364,7 @@ impl Resolver {
             import_map: HashMap::new(),
             import_bindings: HashMap::new(),
             import_sources: HashMap::new(),
+            loaded_names: HashMap::new(),
             sourced: HashMap::new(),
             top_level: HashMap::new(),
             package_names: HashMap::new(),
@@ -392,12 +413,14 @@ impl Resolver {
                     file: target,
                     local,
                 } = resolver.import_target(from, edge, None);
-                if target.is_none()
-                    && local
-                    && resolver
-                        .import_target(from, edge, Some(tree_files))
-                        .file
-                        .is_none()
+                let unknown = edge.hint.as_deref() == Some(UNKNOWN_PATH);
+                if unknown
+                    || target.is_none()
+                        && local
+                        && resolver
+                            .import_target(from, edge, Some(tree_files))
+                            .file
+                            .is_none()
                 {
                     resolver.unresolved_imports += 1;
                 }
@@ -429,7 +452,6 @@ impl Resolver {
                             .entry(bound_name.clone())
                             .or_insert_with(|| source.clone());
                     }
-                    let names = resolver.import_bindings.entry(from.clone()).or_default();
                     // `import a.b` binds `a` to the module `a`, whatever else it loads.
                     let module = edge.key.as_ref().and_then(|key| key.first()).cloned();
                     let (local, binding) = match module {
@@ -454,13 +476,18 @@ impl Resolver {
                             },
                         ),
                     };
-                    // A name two imports bind to two things is bound by neither on proof.
-                    let next = match names.get(&local) {
-                        None => Some(binding),
-                        Some(Some(known)) if *known == binding => Some(binding),
-                        Some(_) => None,
+                    let names = resolver.import_bindings.entry(from.clone()).or_default();
+                    bind(names, local, binding);
+                } else if builtins::is_script(from)
+                    && let Some(name) = &edge.local
+                {
+                    let binding = ImportBinding {
+                        file: target,
+                        name: edge.dst_name.clone(),
+                        module: None,
                     };
-                    names.insert(local, next);
+                    let names = resolver.loaded_names.entry(from.clone()).or_default();
+                    bind(names, name.clone(), binding);
                 }
             } else if edge.kind == "sources"
                 && let Some((_, path)) = resolver.script_target(&edge.dst_name)
@@ -768,7 +795,10 @@ impl Resolver {
         if !own.is_empty() {
             return sole(&own);
         }
-        let bound = self.import_bindings.get(from)?.get(name)?.as_ref()?;
+        let bound_in = |names: &HashMap<String, HashMap<String, Option<ImportBinding>>>| {
+            names.get(from).and_then(|n| n.get(name)).cloned()
+        };
+        let bound = bound_in(&self.import_bindings).or_else(|| bound_in(&self.loaded_names))??;
         // `import conf` binds a module, never a class of that name.
         if bound.module.is_some() {
             return None;
@@ -1197,6 +1227,20 @@ impl Resolver {
                 .is_some_and(|&i| self.candidates[i].is_class())
     }
 
+    /// The definition a name taken from a loaded module reaches through that module, as an import of
+    /// it does; None when the module gives none, and for any other reference.
+    pub fn loaded_definition(&self, from: &str, edge: &ExtractedEdge) -> Option<ResolvedTarget> {
+        is_loaded(edge)
+            .then(|| {
+                let imported = ExtractedEdge {
+                    bound: Some("import".to_string()),
+                    ..edge.clone()
+                };
+                self.resolve(from, &imported)
+            })
+            .flatten()
+    }
+
     /// The definition `edge`, written in `from`, names on proof, or None.
     pub fn resolve(&self, from: &str, edge: &ExtractedEdge) -> Option<ResolvedTarget> {
         let kind = edge.kind.as_str();
@@ -1253,6 +1297,11 @@ impl Resolver {
         // A name bound around the reference is looked up there first, and only there.
         match edge.bound.as_deref() {
             Some("value") => return None,
+            Some(LOADED | LOADED_VARIABLE) => {
+                return self
+                    .loaded_definition(from, edge)
+                    .or_else(|| self.resolve(from, &without_load(edge)?));
+            }
             Some("self") => {
                 let cls = self.class_of(from, edge.hint.as_deref()?, Some(edge.line))?;
                 return exact(self.method_of(cls, name, &HashSet::new()).id());
@@ -1377,6 +1426,23 @@ impl Resolver {
             .find_map(|p| declared.iter().find(|c| c.path == *p));
         exact(via_source.map(|c| c.id))
     }
+}
+
+/// A name taken from a loaded module as it is when the module gives no definition of the repo: the
+/// name the code writes, the file's own variable when one holds it, else a value nothing proves. None
+/// for any other reference.
+pub fn without_load(edge: &ExtractedEdge) -> Option<ExtractedEdge> {
+    is_loaded(edge).then(|| {
+        let of_file = edge.bound.as_deref() == Some(LOADED_VARIABLE);
+        ExtractedEdge {
+            dst_name: edge.local.clone().unwrap_or_else(|| edge.dst_name.clone()),
+            // A member keeps its module, as a member of an import does.
+            hint: edge.hint.clone().filter(|_| edge.local.is_none()),
+            bound: (!of_file).then(|| "value".to_string()),
+            local: None,
+            ..edge.clone()
+        }
+    })
 }
 
 /// Where a call goes when it is not resolved: external when the language's lookup ends at one of
@@ -1950,5 +2016,44 @@ mod tests {
             Some("pkg/__init__.py")
         );
         assert_eq!(resolve_python_import("x.py", Some("..up"), &files), None);
+    }
+
+    fn loaded(name: &str, spec: &str, local: Option<&str>, bound: &str) -> ExtractedEdge {
+        ExtractedEdge {
+            hint: Some(spec.to_string()),
+            bound: Some(bound.to_string()),
+            local: local.map(str::to_string),
+            ..call(name, 1)
+        }
+    }
+
+    #[test]
+    fn a_name_taken_from_a_loaded_module_is_that_modules() {
+        let edge = loaded("helper", "./b", Some("h"), LOADED);
+        let resolver = resolver(files(), &[("a.ts", edge.clone())]);
+        let found = resolver.resolve("a.ts", &edge).expect("a target");
+        assert_eq!(found.dst, 3);
+        // The file's other code does not see the name.
+        assert!(resolver.resolve("a.ts", &call("h", 2)).is_none());
+    }
+
+    #[test]
+    fn a_loaded_name_no_file_gives_is_what_the_file_holds() {
+        let own = loaded("other", "pkg", Some("main"), LOADED_VARIABLE);
+        let inner = loaded("other", "pkg", Some("main"), LOADED);
+        let resolver = resolver(files(), &[("a.ts", own.clone())]);
+        let found = resolver.resolve("a.ts", &own).expect("the file's own");
+        assert_eq!(found.dst, 1);
+        assert!(resolver.loaded_definition("a.ts", &own).is_none());
+        assert!(resolver.resolve("a.ts", &inner).is_none());
+    }
+
+    #[test]
+    fn a_load_of_an_unknown_path_is_an_unresolved_import() {
+        let load = ExtractedEdge {
+            bound: Some("import".to_string()),
+            ..import("name", UNKNOWN_PATH)
+        };
+        assert_eq!(resolver(files(), &[("a.ts", load)]).unresolved_imports, 1);
     }
 }

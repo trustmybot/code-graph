@@ -181,3 +181,108 @@ fn a_name_that_is_hidden_written_called_exported_or_in_a_type_is_not_read() {
         );
     }
 }
+
+#[test]
+fn an_import_written_in_a_type_loads_nothing() {
+    for typed in [
+        "let a: import('./m').A;",
+        "let a: import('./m').A[];",
+        "let a: import('./m').A['b'];",
+        "let a: import('./m').A['b'][];",
+        "let a: import('./m').ns.A<string>[];",
+        "let a: Promise<import('./m').A['b']>;",
+        "let a: typeof import('./m');",
+        "let a: typeof import('./m').x;",
+        "type A = { b(): import('./m').A[]; c: import('./m').A['b'] };",
+        "function f(a: import('./m').A[]): import('./m').A['b'] { return a; }",
+        "const a = b as import('./m').A[];",
+        "const a = b satisfies import('./m').A['b'];",
+        "type A = B | import('./m').A[];",
+        "type A = readonly import('./m').A[];",
+        "type A = keyof import('./m').A['b'];",
+        "interface A { b: import('./m').A[] }",
+        "class C { a: import('./m').A[]; b?: import('./m').A['b']; }",
+        "const a = f<import('./m').A[]>(1);",
+        "const f = (a: import('./m').A[]) => a;",
+    ] {
+        let found = edges("typescript", typed);
+        assert!(
+            !found.iter().any(|e| e.contains(" imports ")),
+            "{typed}: {found:?}"
+        );
+    }
+}
+
+/// The import edges a source gives, as `name from module as local`.
+fn imports(src: &str) -> Vec<String> {
+    let out = extract_typescript("typescript", "src/a.ts", src).expect("an extraction");
+    let imported = out.edges.iter().filter(|e| e.kind == "imports");
+    imported
+        .map(|e| {
+            let local = e.local.as_deref().unwrap_or("-");
+            format!(
+                "{} from {} as {local}",
+                e.dst_name,
+                e.hint.as_deref().unwrap_or("-")
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_load_imports_from_the_path_the_file_gives() {
+    let path = "import { join, resolve, dirname } from 'node:path';\n";
+    let url = "import { fileURLToPath } from 'node:url';\n";
+    for (head, written, module) in [
+        ("", "'./b'", "./b"),
+        ("", "`../b`", "../b"),
+        ("", "'pkg/b'", "pkg/b"),
+        ("const A = './b';\n", "`${A}.ts`", "./b.ts"),
+        ("", "__dirname + '/b.ts'", "./b.ts"),
+        ("", "new URL('../b.ts?x=1', import.meta.url)", "../b.ts"),
+        ("", "new URL('b.ts', import.meta.url).href", "./b.ts"),
+        (
+            path,
+            "join(import.meta.dir, '..', 'c', '.', 'b.ts')",
+            "../c/b.ts",
+        ),
+        (path, "resolve('ignored', __dirname, 'b.ts')", "./b.ts"),
+        (path, "join(dirname(__filename), 'b.ts')", "./b.ts"),
+        (
+            url,
+            "fileURLToPath(new URL('./c/../b.ts', import.meta.url))",
+            "./b.ts",
+        ),
+        (
+            "const { join } = require('path');\n",
+            "join(__dirname, 'b.ts')",
+            "./b.ts",
+        ),
+    ] {
+        let found = imports(&format!("{head}const m = await import({written});\n"));
+        let wanted = format!("* from {module} as -");
+        assert_eq!(found.last(), Some(&wanted), "{head}{written}");
+    }
+}
+
+#[test]
+fn a_path_the_file_does_not_give_is_said() {
+    let path = "import { join, resolve } from 'path';\n";
+    for (head, written) in [
+        ("", "name"),
+        ("", "`./${name}`"),
+        ("let A = './b';\n", "A"),
+        ("const A = B; const B = A;\n", "A"),
+        ("", "join(__dirname, 'b')"),
+        ("function join() {}\n", "join(__dirname, 'b')"),
+        (path, "join(process.cwd(), 'b')"),
+        (path, "resolve('b')"),
+        ("", "__filename"),
+        // The folder's own name is not known, so neither is one that begins with it.
+        ("", "__dirname + 'b'"),
+    ] {
+        let found = imports(&format!("{head}const m = await import({written});\n"));
+        let wanted = format!("{written} from <unknown path> as -");
+        assert_eq!(found.last(), Some(&wanted), "{head}{written}");
+    }
+}
