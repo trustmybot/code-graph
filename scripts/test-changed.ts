@@ -61,6 +61,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/typescript": TYPESCRIPT_EXTRACTOR,
   "rust/extract/src/typescript/files": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports"],
   "rust/extract/src/typescript/load": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports"],
+  "rust/extract/src/typescript/type_uses": [...TYPESCRIPT_EXTRACTOR, "type-uses"],
   "rust/extract/src/typescript/scope": [...TYPESCRIPT_EXTRACTOR, "destructured", "global-variable", "value-references"],
 
   "rust/knowledge": ["areas", "native/knowledge", "native/knowledge-recheck", "native/knowledge-writes"],
