@@ -550,7 +550,7 @@ The rest holds for patterns and placements alike.
 
 - **Defined by path patterns**, to include and to leave out, **and by placements**. A path rule cannot tell login from billing, so the planner names the areas and code-graph stores and checks them. A function with no placement, its own or one around it, takes its file's areas.
 - **Only the planner writes or removes an area.** It names them itself and asks nothing ([When the areas change](#when-the-areas-change)). Every role can list them, and so can the Human from the command line.
-- **"tests" is there from the start**, and holds every file the built-in test rule matches. The planner changes that rule on the area itself, with patterns to add and to leave out. It cannot be removed. It decides which files the graph calls test code, and a symbol's placement by name and its language's own mark can say otherwise for one symbol ([Test code and production code](#test-code-and-production-code)).
+- **"tests" is there from the start**, and holds every file the built-in test rule matches. The planner changes that rule on the area itself, with patterns to add and to leave out. It cannot be removed. It decides which files the graph calls test code; in a production file, a symbol's placement by name and its language's own mark can make that one symbol test code ([Test code and production code](#test-code-and-production-code)).
 - **One level of nesting.** An area may have a parent.
 - **A file can be in several areas, and has one main area**: its nested area, else the area with the most exact pattern, else the name that sorts first, and tests always comes last ([Areas: cases](#areas-cases)).
   - **Example.** A test file inside billing has billing as its main area and is also in tests.
@@ -1390,18 +1390,21 @@ Where an area shows:
 
 #### Test code and production code
 
-**Everything the graph holds is test code or production code.** The tests area says which files are test code. For a function or a class inside a file, a placement by name decides first, then the mark its own language gives a test, then its file.
+**Everything the graph holds is test code or production code.** The tests area says which files are test code. A function or a class in a test file is test code too. In a production file, a placement by name decides first, then the mark its own language gives a test.
 
 - **A file is test code when the tests area holds it**: the built-in test rule, plus the area's patterns to include, less its patterns to leave out. A placement never makes a file test code.
   - **Example.** The built-in rule misses `qa/`. The planner adds `qa/**` to tests, and every file in it is test code.
   - **Edge case.** The rule matches `src/fixtures/rates.ts`, which production code runs. The planner leaves it out of tests, and it is production code.
 - **For a function, a class or another symbol, the first of these that applies decides** (`test_code_of` in [card.rs](../rust/read/src/card.rs), the one function every answer asks):
-  1. **Its placement by name**: test code when it is placed in tests, production code when it is placed in another area alone. Its placement is its own when it is placed by name, else that of the nearest placed symbol around it.
-  2. **Its language's own mark**: a symbol its language marks as a test is test code, with nothing set up ([The language's own mark](#the-languages-own-mark)).
-  3. **Its file**: test code in a test file.
+  1. **It is placed in tests**, by name or by its path: test code.
+  2. **It is in a test file**: test code.
+  3. **It is placed by name in another area**: production code, whatever its language's mark says.
+  4. **Its language marks it as a test**: test code, with nothing set up ([The language's own mark](#the-languages-own-mark)).
+  - **Its placement by name** is its own when it has one, else that of the nearest placed symbol around it.
   - **Example.** `src/money.rs` holds `round` and a module `tests`. The module is under `#[cfg(test)]`, so the module and the functions in it are test code; `round` and the file stay production code.
   - **Edge case 1.** The mark gives a symbol no area, and an area given to a path does not undo it. The planner gives all of `src/` to the area core: `tests.rounds_half_up` is in core, and is test code.
-  - **Edge case 2.** The nearest placement decides, and an outer one is not added to it. A helper in the module `tests`, `tests.sample_rates`, is placed in billing by name. The helper is production code, and the other functions of the module stay test code, whether by the mark or by the module's own placement in tests. A function of a test file placed in billing alone is production code too.
+  - **Edge case 2.** The nearest placement decides, and an outer one is not added to it. A helper in the module `tests`, `tests.sample_rates`, is placed in billing by name. The helper is production code, and the other functions of the module stay test code, whether by the mark or by the module's own placement in tests.
+  - **Edge case 3.** An area says which part of the project code belongs to, so it does not take a test out of tests. `open_till`, a helper in a test file, is placed in billing by name. It is in billing, and is test code.
 - **Everything else is production code.**
 - **The stored values** are the file's `lane` and the symbol's mark, `marked_test`. The lane is "test" or "product", on each file. It is written from the tests area at each build, and for every layer when the tests area is written, so a new pattern holds without a rebuild.
 - **Answers say it.** A file's answer and a search hit on a file carry the file's lane; a function's answer and a search hit on a function carry the function's own.

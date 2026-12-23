@@ -355,21 +355,20 @@ pub struct SymbolAt<'a> {
 pub struct SymbolAreas {
     /// Its areas, its main one first.
     pub names: Vec<String>,
-    /// Whether it, or the nearest symbol around it that is, is placed by name; and in "tests".
+    /// Whether it is placed by name, itself or through the nearest placed symbol around it.
     pub(crate) placed: bool,
-    pub(crate) placed_in_tests: bool,
     /// Whether its own language marks it as test code.
     pub(crate) marked_test: bool,
 }
 
 impl SymbolAreas {
-    /// The one rule for whether a symbol is test code: a placement by name decides, then its
-    /// language's own mark, then its file, a test file by its lane or by the areas given to its path.
+    /// The one rule for whether a symbol is test code: it is when "tests" is among its areas, by name
+    /// or by path, or its file is a test file; else a placement by name in another area makes it
+    /// production code; else its language's own mark decides.
     pub fn is_test_code(&self, in_test_file: bool) -> bool {
-        if self.placed {
-            return self.placed_in_tests;
-        }
-        self.marked_test || in_test_file || self.names.iter().any(|name| name == TESTS_AREA)
+        in_test_file
+            || self.names.iter().any(|name| name == TESTS_AREA)
+            || (self.marked_test && !self.placed)
     }
 
     /// The symbol's lane, its file judged by the areas given to its path.
@@ -421,7 +420,6 @@ pub fn areas_of_symbols(
             let by_file = by_path.get(symbol.path).cloned().unwrap_or_default();
             Ok(SymbolAreas {
                 placed: !placed.is_empty(),
-                placed_in_tests: placed.iter().any(|name| name == TESTS_AREA),
                 marked_test: is_marked_test(db, layer, *symbol)?,
                 names: distinct(placed.into_iter().chain(by_file)),
             })

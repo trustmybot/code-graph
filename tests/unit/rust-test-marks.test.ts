@@ -2,7 +2,7 @@
 // language's own mark"), Rust first: on a made-up crate, the tests of a function are the marked tests
 // that call it, in tests-for, on its card, in a diff and for a caller file; a test is no production
 // caller; a function only tests call is test-only; and a placement by name overrides the mark both
-// ways, which an area given to a path does not. The calls into another file need the real
+// ways, which an area given to a path does not. In a test file, no placement does. The calls into another file need the real
 // rust-analyzer, and fail without one when CODE_GRAPH_REQUIRE_RUST_ANALYZER is set.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
@@ -203,6 +203,38 @@ describe("who decides", () => {
       expect(testsOf("only_tested")).toEqual([`${MONEY}#rounds`]);
     });
   });
+});
+
+test("a helper in a test file placed by name in another area stays test code, on its card, in tests-for, the dead-code list and diff", async () => {
+  const TILL = "tests/till.rs";
+  const till = (float: number): string =>
+    lines(`fn opening() -> u32 { ${float} }`, "fn open_till() -> u32 { opening() }", "#[test]", "fn opens() { let n = opening(); drop(n); }");
+  const shop = path.join(scratch, "till");
+  const first = gitRepo(shop, { ...FILES, [TILL]: till(1) });
+  const graph = openGraphDb(shop);
+  try {
+    await buildLayer(graph, shop, first, BASE_LAYER, { strategy: "name-based" });
+    const placements = ["open_till", "opens"].map((qualifiedName) => ({ path: TILL, qualifiedName }));
+    expect(upsertArea(graph, ACTOR, { name: "billing", purpose: "the till", include: [], exclude: [], placements }, first)).toHaveProperty("area");
+    for (const name of ["open_till", "opens"]) {
+      const placed = lookupSymbol(graph, BASE_LAYER, name, TILL).cards[0]!;
+      expect(placed.areas).toContain("billing");
+      expect(placed.lane).toBe("test");
+    }
+    expect(testsFor(graph, BASE_LAYER, [`${TILL}#opening`]).tests.map((t) => t.test)).toEqual([TILL]);
+    const dead = (["unused", "test-only"] as const).flatMap((category) => deadCode(graph, BASE_LAYER, { category }).rows);
+    expect(dead.filter((row) => row.path === TILL)).toEqual([]);
+  } finally {
+    graph.close();
+  }
+  commitFiles(shop, { [TILL]: till(2) }, "second");
+  const out: string[] = [];
+  expect(await runCli(["diff", "--strategy", "name-based", "--json", first, "HEAD"], { out: (t) => out.push(t), err: () => {}, cwd: shop })).toBe(0);
+  const { changed } = JSON.parse(out.join("\n")) as { changed: { items: { base: { qualifiedName: string }; callers: { items: unknown[] }; testCallers: { items: { qualifiedName: string }[] }; tests: { items: string[] } }[] } };
+  const opening = changed.items.find((item) => item.base.qualifiedName === "opening")!;
+  expect(opening.callers.items).toEqual([]);
+  expect(opening.testCallers.items.map((caller) => caller.qualifiedName).sort()).toEqual(["open_till", "opens"]);
+  expect(opening.tests.items).toEqual([TILL]);
 });
 
 test("a graph of schema 28 gains the column, keeps its areas and concepts, and has its layers rebuilt", async () => {

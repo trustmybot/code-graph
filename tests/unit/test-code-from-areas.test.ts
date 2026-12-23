@@ -7,13 +7,15 @@ import type { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer, EXTRACTOR_VERSION, find, lookupSymbol, scope, type SymbolCard, testFilesOf } from "../../src/index.ts";
-import { BASE_LAYER, GRAPH_SCHEMA_VERSION, lanesOfSymbols, openGraphDb, taskLayer, TESTS_AREA, upsertArea } from "../../src/index.ts";
+import { buildLayer, deadCode, EXTRACTOR_VERSION, find, lookupSymbol, scope, type SymbolCard, testFilesOf } from "../../src/index.ts";
+import { BASE_LAYER, GRAPH_SCHEMA_VERSION, lanesOfSymbols, openGraphDb, taskLayer, testsFor, TESTS_AREA, upsertArea } from "../../src/index.ts";
 import { getAreaNative } from "../../src/native/index.ts";
 import { indexProject, openView } from "../lib/workspace.ts";
 import { openProjectStore, writeSetting } from "../lib/workspace.ts";
 import type { Actor, Store } from "../lib/workspace.ts";
 import { git } from "../lib/git.ts";
+import { commitFiles } from "../lib/project.ts";
+import { runCli } from "./rust-cli.ts";
 
 /** An area by id or name, with its placements: the Rust core's getArea (getArea of the deleted src/knowledge/areas.ts). */
 const getArea = (db: Database, idOrName: string) => getAreaNative(db.filename, idOrName);
@@ -177,6 +179,32 @@ describe("a function or a class is test code when tests is among its areas", () 
       expect(card(db, "round").tests).toEqual(["src/money.ts#testRound", "src/money.ts#MoneyTests.checkTotal"]);
       expect(card(db, "total").tests).toEqual(["src/money.ts#MoneyTests.checkTotal"]);
     });
+  });
+
+  test("a function of a test file placed by name in another area stays test code, on its card, in tests-for, the dead-code list and diff", async () => {
+    const OLD = "tests/legacy/old.ts";
+    const first = await onGraph((db, sha) => {
+      const written = upsertArea(db, PLANNER, { name: "billing", purpose: "the bills", include: [], exclude: [], placements: [{ path: OLD, qualifiedName: "old" }] }, sha);
+      expect(written).toHaveProperty("area");
+      expect(card(db, "old").areas).toContain("billing");
+      expect(card(db, "old").lane).toBe("test");
+      expect(symbolHit(db, "old", OLD)).toMatchObject({ lane: "test" });
+      expect(card(db, "charge").tests).toEqual([OLD]);
+      expect(testsFor(db, BASE_LAYER, ["src/billing.ts#charge"]).tests.map((t) => t.test)).toEqual([OLD]);
+      // Nothing calls it, and it is no unused production code.
+      expect(deadCode(db, BASE_LAYER, { category: "unused" }).rows.map((row) => row.qualifiedName)).not.toContain("old");
+      return sha;
+    });
+    commitFiles(project, { "src/billing.ts": "export function charge() { return 2; }\n" }, "second");
+    const out: string[] = [];
+    expect(await runCli(["diff", "--strategy", "name-based", "--json", first, "HEAD"], { out: (t) => out.push(t), err: () => {}, cwd: project })).toBe(0);
+    type Callers = { items: { qualifiedName: string }[] };
+    const { changed } = JSON.parse(out.join("\n")) as { changed: { items: { callers: Callers; testCallers: Callers; tests: { items: string[] } }[] } };
+    const [charge] = changed.items;
+    expect(changed.items.length).toBe(1);
+    expect(charge!.callers.items.map((caller) => caller.qualifiedName)).toEqual(["smoke"]);
+    expect(charge!.testCallers.items.map((caller) => caller.qualifiedName)).toEqual(["old"]);
+    expect(charge!.tests.items).toEqual([OLD]);
   });
 
   test("a production function called only by a placed test function lists it as path#QualifiedName, and that function's callers are not followed", async () => {

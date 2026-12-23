@@ -1402,28 +1402,29 @@ mod tests {
     }
 
     #[test]
-    fn a_placement_by_name_decides_then_the_languages_mark_then_the_file() {
-        let held = |names: &[&str], placed: Option<bool>, marked_test: bool| SymbolAreas {
+    fn tests_or_a_test_file_decides_then_a_placement_by_name_then_the_languages_mark() {
+        let held = |names: &[&str], placed: bool, marked_test: bool| SymbolAreas {
             names: names.iter().map(|name| (*name).to_string()).collect(),
-            placed: placed.is_some(),
-            placed_in_tests: placed == Some(true),
+            placed,
             marked_test,
         };
         let of =
             |in_test_file: bool, held: &SymbolAreas| test_code_of(in_test_file, "function", held);
-        // Nothing placed or marked: the file, or an area given to its path.
-        assert!(of(true, &held(&["tests"], None, false)) == Some(TestCode::File));
-        assert!(of(false, &held(&["tests"], None, false)) == Some(TestCode::Symbol));
-        assert!(of(false, &held(&["core"], None, false)).is_none());
-        // The mark decides over the file, and an area given to the path does not undo it.
-        assert!(of(false, &held(&["core"], None, true)) == Some(TestCode::Symbol));
-        assert!(of(true, &held(&["tests"], None, true)) == Some(TestCode::File));
-        // A placement by name decides over the mark and the file, both ways.
-        assert!(of(false, &held(&["tests"], Some(true), false)) == Some(TestCode::Symbol));
-        assert!(of(false, &held(&["core"], Some(false), true)).is_none());
-        assert!(of(true, &held(&["core", "tests"], Some(false), true)).is_none());
+        // In tests, by name or by path, whatever else holds it.
+        assert!(of(false, &held(&["tests"], true, false)) == Some(TestCode::Symbol));
+        assert!(of(false, &held(&["core", "tests"], true, false)) == Some(TestCode::Symbol));
+        assert!(of(false, &held(&["tests"], false, false)) == Some(TestCode::Symbol));
+        // In a test file, a placement by name in another area does not undo it.
+        assert!(of(true, &held(&["tests"], false, false)) == Some(TestCode::File));
+        assert!(of(true, &held(&["core"], true, false)) == Some(TestCode::File));
+        assert!(of(true, &held(&["core"], true, true)) == Some(TestCode::File));
+        // In a production file, a placement by name in another area decides over the mark.
+        assert!(of(false, &held(&["core"], true, true)).is_none());
+        // The mark, which an area given to the path does not undo.
+        assert!(of(false, &held(&["core"], false, true)) == Some(TestCode::Symbol));
+        assert!(of(false, &held(&["core"], false, false)).is_none());
         // A file's own node goes by its file alone.
-        assert!(test_code_of(false, "file", &held(&["tests"], Some(true), true)).is_none());
-        assert!(test_code_of(true, "file", &held(&[], None, false)) == Some(TestCode::File));
+        assert!(test_code_of(false, "file", &held(&["tests"], true, true)).is_none());
+        assert!(test_code_of(true, "file", &held(&[], false, false)) == Some(TestCode::File));
     }
 }
