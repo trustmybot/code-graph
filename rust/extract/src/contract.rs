@@ -64,6 +64,9 @@ pub struct ExtractedSymbol {
     /// 1 on a method a construction of its class runs, a constructor (`constructs`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub constructs: Option<u32>,
+    /// 1 on a symbol its own language marks as test code (`markedTest`), never by its name.
+    #[serde(rename = "markedTest", skip_serializing_if = "Option::is_none")]
+    pub marked_test: Option<u32>,
     /// A class's bases by the names its file gives them, '' for one that is no plain name (`bases`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bases: Option<Vec<String>>,

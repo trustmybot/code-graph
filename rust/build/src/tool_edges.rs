@@ -449,6 +449,7 @@ fn make_nodes(
             lang: None,
             makes_objects: None,
             constructs: None,
+            marked_test: None,
             bases: None,
             fields: None,
         });

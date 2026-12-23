@@ -6,6 +6,7 @@
 use crate::handle::GraphRef;
 use code_graph_build::git_source::lazy_commit_reader;
 use code_graph_knowledge as knowledge;
+use code_graph_read::areas::{SymbolAreas, SymbolAt};
 use napi::bindgen_prelude::{Error, Result, Status};
 use napi_derive::napi;
 use rusqlite::{Connection, OpenFlags};
@@ -266,27 +267,32 @@ pub fn lane_of(path: String) -> String {
 /// One symbol as `areasOfSymbols` is given it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SymbolAt {
+struct SymbolInput {
     path: String,
     qualified_name: String,
 }
 
-fn areas_of_symbols_on(db: &GraphRef, layer: &str, symbols: &str) -> Result<Vec<Vec<String>>> {
-    let symbols: Vec<SymbolAt> = input_of(symbols, "[{ path, qualifiedName }]")?;
-    let pairs: Vec<(&str, &str)> = symbols
+fn areas_of_symbols_on(db: &GraphRef, layer: &str, symbols: &str) -> Result<Vec<SymbolAreas>> {
+    let symbols: Vec<SymbolInput> = input_of(symbols, "[{ path, qualifiedName }]")?;
+    let asked: Vec<SymbolAt> = symbols
         .iter()
-        .map(|s| (s.path.as_str(), s.qualified_name.as_str()))
+        .map(|s| SymbolAt {
+            id: None,
+            path: &s.path,
+            qualified_name: &s.qualified_name,
+        })
         .collect();
     db.on(open, |db| {
         let areas = code_graph_read::areas::list_areas(db).map_err(failure)?;
-        code_graph_read::areas::areas_of_symbols(db, &areas, layer, &pairs).map_err(failure)
+        code_graph_read::areas::areas_of_symbols(db, &areas, layer, &asked).map_err(failure)
     })
 }
 
 /// `areasOfSymbols(db, layer, symbols)` on the graph `db`, the symbols as JSON text.
 #[napi(js_name = "areasOfSymbols")]
 pub fn areas_of_symbols(db: GraphRef, layer: String, symbols: String) -> Result<Vec<Vec<String>>> {
-    areas_of_symbols_on(&db, &layer, &symbols)
+    let held = areas_of_symbols_on(&db, &layer, &symbols)?;
+    Ok(held.into_iter().map(|symbol| symbol.names).collect())
 }
 
 /// `lanesOfSymbols(db, layer, symbols)` on the graph `db`, the symbols as JSON text.
@@ -294,6 +300,6 @@ pub fn areas_of_symbols(db: GraphRef, layer: String, symbols: String) -> Result<
 pub fn lanes_of_symbols(db: GraphRef, layer: String, symbols: String) -> Result<Vec<String>> {
     Ok(areas_of_symbols_on(&db, &layer, &symbols)?
         .iter()
-        .map(|areas| code_graph_read::areas::lane_of_symbol_areas(areas).to_string())
+        .map(|held| held.lane().to_string())
         .collect())
 }

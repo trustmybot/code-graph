@@ -198,7 +198,8 @@ CREATE TABLE IF NOT EXISTS symbols (
   named_id       INTEGER,
   lang           TEXT NOT NULL DEFAULT '',
   makes_objects  INTEGER NOT NULL DEFAULT 0,
-  constructs     INTEGER NOT NULL DEFAULT 0
+  constructs     INTEGER NOT NULL DEFAULT 0,
+  marked_test    INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS symbols_name ON symbols(layer, name COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS symbols_qualified ON symbols(layer, qualified_name COLLATE NOCASE);
@@ -487,6 +488,10 @@ const SCHEMA_27_TO_28_COLUMNS: &[&str] = &[
     "ALTER TABLE symbols ADD COLUMN constructs INTEGER NOT NULL DEFAULT 0",
 ];
 
+/// Schema 29: the symbols their own language marks as test code.
+const SCHEMA_28_TO_29_COLUMN: &str =
+    "ALTER TABLE symbols ADD COLUMN marked_test INTEGER NOT NULL DEFAULT 0";
+
 fn run(db: &Connection, statements: &[&str]) -> rusqlite::Result<()> {
     statements
         .iter()
@@ -612,6 +617,12 @@ pub fn upgrade(db: &Connection, version: i64) -> rusqlite::Result<()> {
         run(db, SCHEMA_27_TO_28_COLUMNS)?;
     }
     if from(1, 27) {
+        run(db, OLDER_EXTRACTOR)?;
+    }
+    if from(1, 28) && !has_column(db, "symbols", "marked_test")? {
+        db.execute_batch(SCHEMA_28_TO_29_COLUMN)?;
+    }
+    if from(1, 28) {
         run(db, OLDER_EXTRACTOR)?;
     }
     Ok(())

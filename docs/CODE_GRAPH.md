@@ -548,7 +548,7 @@ The rest holds for patterns and placements alike.
 
 - **Defined by path patterns**, to include and to leave out, **and by placements**. A path rule cannot tell login from billing, so the planner names the areas and code-graph stores and checks them. A function with no placement, its own or one around it, takes its file's areas.
 - **Only the planner writes or removes an area.** It names them itself and asks nothing ([When the areas change](#when-the-areas-change)). Every role can list them, and so can the Human from the command line.
-- **"tests" is there from the start**, and holds every file the built-in test rule matches. The planner changes that rule on the area itself, with patterns to add and to leave out. It cannot be removed. It alone decides what the graph calls test code ([Test code and production code](#test-code-and-production-code)).
+- **"tests" is there from the start**, and holds every file the built-in test rule matches. The planner changes that rule on the area itself, with patterns to add and to leave out. It cannot be removed. It decides which files the graph calls test code, and a symbol's placement by name and its language's own mark can say otherwise for one symbol ([Test code and production code](#test-code-and-production-code)).
 - **One level of nesting.** An area may have a parent.
 - **A file can be in several areas, and has one main area**: its nested area, else the area with the most exact pattern, else the name that sorts first, and tests always comes last ([Areas: cases](#areas-cases)).
   - **Example.** A test file inside billing has billing as its main area and is also in tests.
@@ -1387,23 +1387,40 @@ Where an area shows:
 
 #### Test code and production code
 
-**The tests area is the one source of truth.** Everything the graph holds is test code or production code, and the planner marks which on the tests area.
+**Everything the graph holds is test code or production code.** The tests area says which files are test code. For a function or a class inside a file, a placement by name decides first, then the mark its own language gives a test, then its file.
 
 - **A file is test code when the tests area holds it**: the built-in test rule, plus the area's patterns to include, less its patterns to leave out. A placement never makes a file test code.
   - **Example.** The built-in rule misses `qa/`. The planner adds `qa/**` to tests, and every file in it is test code.
   - **Edge case.** The rule matches `src/fixtures/rates.ts`, which production code runs. The planner leaves it out of tests, and it is production code.
-- **A function or a class is test code when tests is among its areas**: it is in a test file, or its placement is in tests. Its placement is its own when it is placed by name, else that of the nearest placed symbol around it.
-  - **Example.** `src/money.rs` holds `round` and a module `tests`. The planner places `tests` in the tests area. The module and the functions in it are test code; `round` and the file stay production code.
-  - **Edge case 1.** code-graph does not find a test inside a production file by itself. Until the planner places it, it is production code.
-  - **Edge case 2.** The nearest placement decides, and an outer one is not added to it. The module `tests` is placed in tests, and a helper in it, `tests.sample_rates`, is placed in billing by name. The helper is production code, and the other functions of the module stay test code.
+- **For a function, a class or another symbol, the first of these that applies decides** (`test_code_of` in [card.rs](../rust/read/src/card.rs), the one function every answer asks):
+  1. **Its placement by name**: test code when it is placed in tests, production code when it is placed in another area alone. Its placement is its own when it is placed by name, else that of the nearest placed symbol around it.
+  2. **Its language's own mark**: a symbol its language marks as a test is test code, with nothing set up ([The language's own mark](#the-languages-own-mark)).
+  3. **Its file**: test code in a test file.
+  - **Example.** `src/money.rs` holds `round` and a module `tests`. The module is under `#[cfg(test)]`, so the module and the functions in it are test code; `round` and the file stay production code.
+  - **Edge case 1.** The mark gives a symbol no area, and an area given to a path does not undo it. The planner gives all of `src/` to the area core: `tests.rounds_half_up` is in core, and is test code.
+  - **Edge case 2.** The nearest placement decides, and an outer one is not added to it. A helper in the module `tests`, `tests.sample_rates`, is placed in billing by name. The helper is production code, and the other functions of the module stay test code, whether by the mark or by the module's own placement in tests. A function of a test file placed in billing alone is production code too.
 - **Everything else is production code.**
-- **The stored value is `lane`**, "test" or "product", on each file. It is written from the tests area at each build, and for every layer when the tests area is written, so a new pattern holds without a rebuild.
+- **The stored values** are the file's `lane` and the symbol's mark, `marked_test`. The lane is "test" or "product", on each file. It is written from the tests area at each build, and for every layer when the tests area is written, so a new pattern holds without a rebuild.
 - **Answers say it.** A file's answer and a search hit on a file carry the file's lane; a function's answer and a search hit on a function carry the function's own.
-- **A symbol's tests** are the test files that call or import it, or that reach it through one production caller, each by path. A direct caller that is test code inside a production file is named as `path#QualifiedName`, and its own callers are not followed.
+- **A symbol's tests** are the test code that calls or imports it, directly or through its production callers at any depth: a test file by its path, and test code inside a production file as `path#QualifiedName`. A test's own callers are not followed.
   - **Example.** `round` is called only by `tests.rounds_half_up` in the same file. Its tests are `src/money.rs#tests.rounds_half_up`.
-  - **Edge case.** A placed test that reaches a function only through a production caller is not listed: the second step counts test files alone.
-- **A scope's split** into files and tests, and a caller's tests in a close, go by the file's lane.
+- **A scope's split** into files and tests goes by the file's lane.
+- **A caller file's tests in a close** (`callerFilesOf`) are named the same way: the test code that reaches the calling code, and each test inside that file that calls the changed symbol itself.
 - **A close reads the same area** when it tells a task's test files from its other files: for the changelog reminder and for the report of existing tests a task changed. That read is read-only: it never upgrades the graph and waits at most a second on one another process has locked. With no graph for the repo, a locked graph, or one of another schema version, it uses the built-in rule.
+
+##### The language's own mark
+
+A mark is something the language or its test framework reads to build or run a test. A name, such as a module's `tests`, is never one. The extractor sets it on each symbol ([test_marks.rs](../rust/extract/src/rust/test_marks.rs)). Rust is the only language read for it.
+
+- **A Rust function with a test attribute is test code**, and so is all it holds. The attribute's path ends in `test`, with or without arguments: `#[test]`, `#[tokio::test]`, `#[async_std::test]`.
+  - **Attributes of another name that count**, by the last segment of their path, as each makes a test of the function it is on: `#[rstest]`, `#[test_case(…)]` and `#[test_matrix(…)]`, `#[quickcheck]`, `#[property_test]` and `#[wasm_bindgen_test]`. The built-in `#[bench]` counts, since only `rustc --test` builds it.
+  - **What does not count.** `#[divan::bench]`, which is built without the test harness, and `#[fixture]`, which gives tests a value and is no test. A function written in the input of `proptest!` is no node, as a macro's input is tokens to the parser.
+- **Everything an item under `#[cfg(P)]` holds is test code, at any depth, when `P` can be true only in a test build**: `test`, an `all(…)` with such a part, or an `any(…)` whose every part is one. A struct's field with such a `cfg` counts too.
+  - **Example.** `#[cfg(all(test, unix))] mod checks { … }` marks the module, its helpers, its types and their methods. `#[cfg(test)] impl Cart { … }` marks the methods it holds, not `Cart`.
+  - **What marks nothing.** `cfg(any(test, feature = "x"))`, as a build with the feature has the code too; `cfg(not(test))`, and any other `not(…)`; and `cfg_attr`.
+  - **Two functions of one name.** `now` is written under `#[cfg(test)]` and again under `#[cfg(not(test))]`. Each is judged by its own mark. A lookup that has only the file and the name takes them as test code when both are marked.
+- **`#![cfg(test)]`** marks what the file, or the module it is written in, holds.
+- **Edge case.** `#[cfg(test)] mod checks;` names a module in a file of its own, and marks nothing: a `mod name;` has no node and no edge, so the graph does not know which file it is. In that file a function with a test attribute is marked by its own attribute, and a helper is production code until it is placed, or the file is added to tests.
 
 ### Answers and the Code page
 
@@ -1658,6 +1675,10 @@ erDiagram
         INTEGER parent_id
         INTEGER unnamed "NOT NULL"
         INTEGER named_id
+        TEXT lang "NOT NULL"
+        INTEGER makes_objects "NOT NULL"
+        INTEGER constructs "NOT NULL"
+        INTEGER marked_test "NOT NULL"
     }
     edges {
         TEXT layer "NOT NULL"
@@ -1863,6 +1884,9 @@ Table constraints:
 | `unnamed` | INTEGER | NOT NULL | `0` |  |
 | `named_id` | INTEGER | nullable |  |  |
 | `lang` | TEXT | NOT NULL | `''` | The node's own language when it differs from its file's |
+| `makes_objects` | INTEGER | NOT NULL | `0` | 1 on a type whose objects are made from it, a class |
+| `constructs` | INTEGER | NOT NULL | `0` | 1 on a constructor |
+| `marked_test` | INTEGER | NOT NULL | `0` | 1 on a symbol its own language marks as test code |
 
 ##### `edges`
 

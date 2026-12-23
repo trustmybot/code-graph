@@ -60,6 +60,8 @@ pub(crate) struct Symbol {
     #[serde(rename = "makesObjects")]
     pub(crate) makes_objects: Option<i64>,
     pub(crate) constructs: Option<i64>,
+    #[serde(rename = "markedTest")]
+    pub(crate) marked_test: Option<i64>,
     pub(crate) bases: Option<Vec<String>>,
     pub(crate) fields: Option<Vec<String>>,
 }
@@ -680,6 +682,7 @@ fn apply_layer(
                 lang: s.lang.clone().unwrap_or_default(),
                 makes_objects: s.makes_objects == Some(1),
                 constructs: s.constructs == Some(1),
+                marked_test: s.marked_test == Some(1),
             },
         )
         .map_err(sql)?;

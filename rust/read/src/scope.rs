@@ -1,7 +1,9 @@
 //! A task's scope: the files a task's objective and anchors reach, with their seeds, widening, the
 //! files that define a table, the area filter, order and split into files and tests.
 use crate::areas::{self, Area, AreaFilter, TEST_LANE};
-use crate::card::{is_table_node, listed_callers_and_importers, module_of};
+use crate::card::{
+    Judged, NAMED_SOURCE, TestJudge, is_table_node, listed_callers_and_importers, module_of,
+};
 use crate::find::{
     self, FILE_KIND, Found, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row, symbol_rows_named,
 };
@@ -173,8 +175,8 @@ fn objective_names_table(objective: &str, table: &str) -> bool {
 }
 
 /// `tableDefinersOf`: for the tables the seeds write, and those they read that the objective names,
-/// the files that hold each table's creating write, by table then path. A test file's creating write
-/// counts only for a table no product file creates, so a fixture's CREATE is no product table's definer.
+/// the files that hold each table's creating write, by table then path. Test code's creating write
+/// counts only for a table no product code creates, so a fixture's CREATE is no product table's definer.
 fn table_definers_of(
     db: &Connection,
     layer: &str,
@@ -227,33 +229,56 @@ fn table_definers_of(
     if tables.is_empty() {
         return Ok(Vec::new());
     }
-    let definers: Vec<(String, String, bool)> = db
-        .prepare_cached(
-            "SELECT DISTINCT t.qualified_name AS \"table\", src.path, COALESCE(f.lane = ?, 0) FROM edges e JOIN symbols src ON src.id = e.src_id JOIN symbols t ON t.id = e.dst_id
-               LEFT JOIN files f ON f.layer = e.layer AND f.path = src.path
+    let writers: Vec<(String, i64, String, String, String)> = db
+        .prepare_cached(&format!(
+            "SELECT DISTINCT t.qualified_name AS \"table\", s.id, s.path, s.qualified_name, s.kind FROM edges e {NAMED_SOURCE} JOIN symbols t ON t.id = e.dst_id
               WHERE e.layer = ? AND e.kind = 'writes_data' AND e.hint = ? AND e.dst_id IN (SELECT value FROM json_each(?))
-              ORDER BY t.qualified_name, src.path",
-        )?
+              ORDER BY t.qualified_name, s.path, s.id"
+        ))?
         .query_map(
             params![
-                TEST_LANE,
                 layer,
                 CREATING_WRITE,
                 serde_json::json!(tables).to_string()
             ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )?
         .collect::<rusqlite::Result<_>>()?;
+    let judged: Vec<Judged> = writers
+        .iter()
+        .map(|(_, id, path, qualified_name, kind)| Judged {
+            id: *id,
+            path,
+            qualified_name,
+            kind,
+        })
+        .collect();
+    let verdicts = TestJudge::new(db)?.verdicts(db, layer, &judged)?;
+    let definers: Vec<(&str, &str, bool)> = writers
+        .iter()
+        .zip(verdicts)
+        .map(|((table, _, path, _, _), test)| (table.as_str(), path.as_str(), test.is_some()))
+        .collect();
     let product_defined: HashSet<&str> = definers
         .iter()
         .filter(|(_, _, test)| !test)
-        .map(|(table, _, _)| table.as_str())
+        .map(|(table, _, _)| *table)
         .collect();
-    Ok(definers
+    let mut kept: Vec<(String, String)> = definers
         .iter()
-        .filter(|(table, _, test)| !test || !product_defined.contains(table.as_str()))
-        .map(|(table, path, _)| (table.clone(), path.clone()))
-        .collect())
+        .filter(|(table, _, test)| !test || !product_defined.contains(table))
+        .map(|(table, path, _)| (table.to_string(), path.to_string()))
+        .collect();
+    kept.dedup();
+    Ok(kept)
 }
 
 /// `conceptsOn` for `paths`, with the columns a scope shows.

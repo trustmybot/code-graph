@@ -1,4 +1,4 @@
-// The built-in "tests" area is the one source of truth for what the code graph calls test code: a
+// The built-in "tests" area says which files the code graph calls test code: a
 // file's lane is the area's file rule (the test rule plus its patterns, never its placements), and a
 // function or a class is test code when "tests" is among its own areas, placed itself, through the
 // placed symbol around it, or by its file. Cards and find say so for symbols as well as for files.

@@ -3,10 +3,9 @@
 //! the call kinds only; may edges are walked only when asked, and their callers are kept apart.
 //! Each object is shaped as the TypeScript one, so a key TypeScript adds only when present is
 //! absent otherwise, and a key it sets to null is null.
-use crate::areas::{self, Area};
 use crate::card::{
-    CALL_EDGES, NAMED_SOURCE, TYPE_KIND, TestCode, contained_in, is_test_file, json_ids, module_of,
-    placeholders, test_code_of, text,
+    CALL_EDGES, Judged, NAMED_SOURCE, TYPE_KIND, TestCode, TestJudge, contained_in, json_ids,
+    module_of, placeholders, text,
 };
 use crate::find::{FILE_KIND, SymbolRow, symbol_rows_named};
 use crate::js_order::{Either, Null};
@@ -280,9 +279,13 @@ impl Node {
         }
     }
 
-    /// `placementText`: `path#QualifiedName`.
-    fn placement_text(&self) -> String {
-        format!("{}#{}", self.path, self.qualified_name)
+    fn judged(&self) -> Judged<'_> {
+        Judged {
+            id: self.id,
+            path: &self.path,
+            qualified_name: &self.qualified_name,
+            kind: &self.kind,
+        }
     }
 }
 
@@ -550,55 +553,11 @@ fn may_edges_into(db: &Connection, layer: &str, ids: &[i64]) -> rusqlite::Result
         .collect()
 }
 
-/// `testJudge`: tells test code from production code as the card does, by the file's lane or a
-/// symbol's own areas.
-struct TestJudge {
-    areas: Vec<Area>,
-    test_files: HashMap<String, bool>,
-}
-
-impl TestJudge {
-    fn new(db: &Connection) -> rusqlite::Result<TestJudge> {
-        Ok(TestJudge {
-            areas: areas::list_areas(db)?,
-            test_files: HashMap::new(),
-        })
-    }
-
-    /// For each node, why it is test code, or none.
-    fn verdicts<'a>(
-        &mut self,
-        db: &Connection,
-        layer: &str,
-        nodes: impl Iterator<Item = &'a Node>,
-    ) -> rusqlite::Result<Vec<Option<TestCode>>> {
-        let nodes: Vec<&Node> = nodes.collect();
-        let pairs: Vec<(&str, &str)> = nodes
-            .iter()
-            .map(|n| (n.path.as_str(), n.qualified_name.as_str()))
-            .collect();
-        let symbol_areas = areas::areas_of_symbols(db, &self.areas, layer, &pairs)?;
-        let mut verdicts = Vec::with_capacity(nodes.len());
-        for (node, node_areas) in nodes.iter().zip(&symbol_areas) {
-            let in_test_file = match self.test_files.get(&node.path) {
-                Some(&known) => known,
-                None => {
-                    let known = is_test_file(db, layer, &node.path)?;
-                    self.test_files.insert(node.path.clone(), known);
-                    known
-                }
-            };
-            verdicts.push(test_code_of(in_test_file, &node.kind, node_areas));
-        }
-        Ok(verdicts)
-    }
-}
-
-/// The name of the test a node of test code is: its file, or `path#Name` for a symbol placed as a test.
-fn test_name(verdict: &TestCode, node: &Node) -> String {
+/// The name of the test a node of test code is: its file, or `path#Name` for a symbol that is a test in a production file.
+pub(crate) fn test_name(verdict: TestCode, path: &str, qualified_name: &str) -> String {
     match verdict {
-        TestCode::File => node.path.clone(),
-        TestCode::Symbol => node.placement_text(),
+        TestCode::File => path.to_string(),
+        TestCode::Symbol => format!("{path}#{qualified_name}"),
     }
 }
 
@@ -651,7 +610,8 @@ fn walk_callers(
                 seen.insert(edge.source.id) || seeds.may_test(edge.source.id, edge.target)
             })
             .collect();
-        let verdicts = judge.verdicts(db, layer, fresh.iter().map(|edge| &edge.source))?;
+        let sources: Vec<Judged> = fresh.iter().map(|edge| edge.source.judged()).collect();
+        let verdicts = judge.verdicts(db, layer, &sources)?;
         frontier = Vec::new();
         for (edge, verdict) in fresh.into_iter().zip(verdicts) {
             match verdict {
@@ -674,7 +634,7 @@ fn walk_callers(
                     );
                 }
                 Some(verdict) => {
-                    let test = test_name(&verdict, &edge.source);
+                    let test = test_name(verdict, &edge.source.path, &edge.source.qualified_name);
                     if !tests.contains(&test) {
                         let reaches = reaches_of(db, edge.target, &reached)?;
                         let held = held_on_way(db, &edge, &reached)?;
@@ -711,10 +671,11 @@ fn add_covering_tests(
         .into_iter()
         .filter(|r| !own.contains(&r.source.id) || seeds.may_test(r.source.id, r.target))
         .collect();
-    let verdicts = judge.verdicts(db, layer, refs.iter().map(|r| &r.source))?;
+    let sources: Vec<Judged> = refs.iter().map(|r| r.source.judged()).collect();
+    let verdicts = judge.verdicts(db, layer, &sources)?;
     for (r, verdict) in refs.iter().zip(verdicts) {
         let Some(verdict) = verdict else { continue };
-        let test = test_name(&verdict, &r.source);
+        let test = test_name(verdict, &r.source.path, &r.source.qualified_name);
         let depth = depth_of(r.target) + 1;
         if walk
             .tests
@@ -1113,9 +1074,13 @@ fn test_names_of_groups(
                 fresh.push(&edge.source);
             }
         }
-        let verdicts = judge.verdicts(db, layer, fresh.iter().copied())?;
+        let sources: Vec<Judged> = fresh.iter().map(|node| node.judged()).collect();
+        let verdicts = judge.verdicts(db, layer, &sources)?;
         for (node, verdict) in fresh.iter().zip(verdicts) {
-            test_of.insert(node.id, verdict.map(|verdict| test_name(&verdict, node)));
+            test_of.insert(
+                node.id,
+                verdict.map(|verdict| test_name(verdict, &node.path, &node.qualified_name)),
+            );
         }
         frontier = Vec::new();
         for edge in &edges {

@@ -8,11 +8,10 @@
 //! still sharing a key pair by identical text first, then by order. A renamed symbol is one removed
 //! and one added. Whether a matched symbol changed is read from the text of
 //! its lines in each commit's blob of its file, so a symbol that only moved is not changed.
-use crate::areas::{self, Area};
 pub use crate::card::SymbolRef;
 use crate::card::{
-    CALL_EDGES, FIELD_READ_EDGE, FIELD_WRITE_EDGE, NAMED_SOURCE, SETTING_READ_EDGE, is_test_file,
-    test_code_of, unresolved_references,
+    CALL_EDGES, FIELD_READ_EDGE, FIELD_WRITE_EDGE, Judged, NAMED_SOURCE, SETTING_READ_EDGE,
+    TestJudge, unresolved_references,
 };
 use crate::find::{FILE_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row};
 use crate::impact;
@@ -342,28 +341,6 @@ fn lines_of(text: &str, start: Option<i64>, end: Option<i64>) -> Vec<&str> {
     text.lines().skip(skip).take(take).collect()
 }
 
-/// Whether each `(path, qualified name, kind)` source on `layer` is test code, by the rule `tests_for`
-/// uses: a file of the test lane, or a symbol whose areas are test areas.
-fn are_test_code(
-    db: &Connection,
-    all_areas: &[Area],
-    layer: &str,
-    sources: &[(&str, &str, &str)],
-) -> rusqlite::Result<Vec<bool>> {
-    let pairs: Vec<(&str, &str)> = sources
-        .iter()
-        .map(|(path, name, _)| (*path, *name))
-        .collect();
-    let symbol_areas = areas::areas_of_symbols(db, all_areas, layer, &pairs)?;
-    sources
-        .iter()
-        .zip(&symbol_areas)
-        .map(|((path, _, kind), areas)| {
-            Ok(test_code_of(is_test_file(db, layer, path)?, kind, areas).is_some())
-        })
-        .collect()
-}
-
 /// The must references into a symbol, split by who makes them: production code's calls, reads and
 /// writes, and every reference from test code.
 struct References {
@@ -377,7 +354,7 @@ struct References {
 /// nearest named symbol around its site, itself left out, split by `References`.
 fn references_of(
     db: &Connection,
-    all_areas: &[Area],
+    judge: &mut TestJudge,
     layer: &str,
     id: i64,
 ) -> rusqlite::Result<References> {
@@ -387,36 +364,42 @@ fn references_of(
         .map(|k| format!("'{k}'"))
         .collect();
     let sql = format!(
-        "SELECT DISTINCT s.path, e.line, s.qualified_name, s.kind, e.kind FROM edges e {NAMED_SOURCE}
+        "SELECT DISTINCT s.path, e.line, s.qualified_name, s.kind, e.kind, s.id FROM edges e {NAMED_SOURCE}
           WHERE e.dst_id = ?1 AND s.id <> ?1 AND e.kind IN ({})",
         kinds.join(", ")
     );
-    let mut rows: Vec<Caller> = db
+    let mut rows: Vec<(Caller, i64)> = db
         .prepare_cached(&sql)?
         .query_map(params![id], |r| {
-            Ok(Caller {
+            let caller = Caller {
                 path: r.get(0)?,
                 line: r.get(1)?,
                 qualified_name: r.get(2)?,
                 kind: r.get(3)?,
                 edge: r.get(4)?,
-            })
+            };
+            Ok((caller, r.get(5)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
     rows.sort();
-    let sources: Vec<(&str, &str, &str)> = rows
+    let sources: Vec<Judged> = rows
         .iter()
-        .map(|c| (c.path.as_str(), c.qualified_name.as_str(), c.kind.as_str()))
+        .map(|(c, id)| Judged {
+            id: *id,
+            path: &c.path,
+            qualified_name: &c.qualified_name,
+            kind: &c.kind,
+        })
         .collect();
-    let in_tests = are_test_code(db, all_areas, layer, &sources)?;
+    let in_tests = judge.verdicts(db, layer, &sources)?;
     let mut references = References {
         callers: Vec::new(),
         test_callers: Vec::new(),
         readers: Vec::new(),
         writers: Vec::new(),
     };
-    for (row, in_test) in rows.into_iter().zip(in_tests) {
-        let list = if in_test {
+    for ((row, _), in_test) in rows.into_iter().zip(in_tests) {
+        let list = if in_test.is_some() {
             &mut references.test_callers
         } else if row.edge == FIELD_WRITE_EDGE {
             &mut references.writers
@@ -434,19 +417,19 @@ fn references_of(
 /// it is one of. A may edge from test code is left out: the test is in the symbol's tests.
 fn may_callers_of(
     db: &Connection,
-    all_areas: &[Area],
+    judge: &mut TestJudge,
     layer: &str,
     id: i64,
 ) -> rusqlite::Result<Vec<MayCaller>> {
     let sql = format!(
-        "SELECT DISTINCT s.qualified_name, s.kind, s.path, e.line, e.kind, e.rule, e.candidates FROM may_edges e {NAMED_SOURCE}
+        "SELECT DISTINCT s.qualified_name, s.kind, s.path, e.line, e.kind, e.rule, e.candidates, s.id FROM may_edges e {NAMED_SOURCE}
           WHERE e.layer = ?1 AND e.dst_id = ?2 AND s.id <> ?2 ORDER BY s.path, e.line, s.qualified_name"
     );
-    let all: Vec<MayCaller> = db
+    let all: Vec<(MayCaller, i64)> = db
         .prepare_cached(&sql)?
         .query_map(params![layer, id], |r| {
             let candidates: i64 = r.get(6)?;
-            Ok(MayCaller {
+            let caller = MayCaller {
                 qualified_name: r.get(0)?,
                 kind: r.get(1)?,
                 path: r.get(2)?,
@@ -454,19 +437,25 @@ fn may_callers_of(
                 edge: r.get(4)?,
                 rule: r.get(5)?,
                 label: format!("may, 1 of {candidates}"),
-            })
+            };
+            Ok((caller, r.get(7)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let sources: Vec<(&str, &str, &str)> = all
+    let sources: Vec<Judged> = all
         .iter()
-        .map(|c| (c.path.as_str(), c.qualified_name.as_str(), c.kind.as_str()))
+        .map(|(c, id)| Judged {
+            id: *id,
+            path: &c.path,
+            qualified_name: &c.qualified_name,
+            kind: &c.kind,
+        })
         .collect();
-    let in_tests = are_test_code(db, all_areas, layer, &sources)?;
+    let in_tests = judge.verdicts(db, layer, &sources)?;
     Ok(all
         .into_iter()
         .zip(in_tests)
-        .filter(|(_, in_test)| !in_test)
-        .map(|(caller, _)| caller)
+        .filter(|(_, in_test)| in_test.is_none())
+        .map(|((caller, _), _)| caller)
         .collect())
 }
 
@@ -596,7 +585,7 @@ pub fn diff(
         .filter(|path| base_files.get(*path) != candidate_files.get(*path))
         .cloned()
         .collect();
-    let all_areas = areas::list_areas(db)?;
+    let mut judge = TestJudge::new(db)?;
     let mut edited: Vec<(&Row, &Row, Vec<&'static str>)> = Vec::new();
     for (old, new) in matched {
         let mut why = Vec::new();
@@ -638,10 +627,10 @@ pub fn diff(
     {
         let was = edges_out_of(db, old.row.id)?;
         let is = edges_out_of(db, new.row.id)?;
-        let references = references_of(db, &all_areas, base, old.row.id)?;
+        let references = references_of(db, &mut judge, base, old.row.id)?;
         changed.push(Changed {
             callers: Cut::of(references.callers, ROWS_MAX),
-            may_callers: Cut::of(may_callers_of(db, &all_areas, base, old.row.id)?, ROWS_MAX),
+            may_callers: Cut::of(may_callers_of(db, &mut judge, base, old.row.id)?, ROWS_MAX),
             test_callers: Cut::of(references.test_callers, ROWS_MAX),
             readers: Cut::of(references.readers, ROWS_MAX),
             writers: Cut::of(references.writers, ROWS_MAX),
@@ -658,10 +647,10 @@ pub fn diff(
         .into_iter()
         .zip(removed_tests)
         .map(|(row, tests)| {
-            let references = references_of(db, &all_areas, base, row.row.id)?;
+            let references = references_of(db, &mut judge, base, row.row.id)?;
             Ok(Removed {
                 callers: Cut::of(references.callers, ROWS_MAX),
-                may_callers: Cut::of(may_callers_of(db, &all_areas, base, row.row.id)?, ROWS_MAX),
+                may_callers: Cut::of(may_callers_of(db, &mut judge, base, row.row.id)?, ROWS_MAX),
                 test_callers: Cut::of(references.test_callers, ROWS_MAX),
                 readers: Cut::of(references.readers, ROWS_MAX),
                 writers: Cut::of(references.writers, ROWS_MAX),
@@ -691,7 +680,7 @@ mod tests {
     const TABLES: &str = "
 CREATE TABLE files (layer TEXT, path TEXT, blob TEXT, lane TEXT, summary TEXT DEFAULT '');
 CREATE TABLE symbols (id INTEGER PRIMARY KEY, layer TEXT, path TEXT, kind TEXT, qualified_name TEXT, name TEXT,
-  signature TEXT DEFAULT '', doc TEXT DEFAULT '', exported INTEGER DEFAULT 0, start_line INTEGER, end_line INTEGER, parent_id INTEGER, unnamed INTEGER DEFAULT 0, named_id INTEGER);
+  signature TEXT DEFAULT '', doc TEXT DEFAULT '', exported INTEGER DEFAULT 0, start_line INTEGER, end_line INTEGER, parent_id INTEGER, unnamed INTEGER DEFAULT 0, named_id INTEGER, marked_test INTEGER DEFAULT 0);
 CREATE TABLE edges (layer TEXT, src_id INTEGER, dst_id INTEGER, dst_name TEXT, kind TEXT, line INTEGER, resolution TEXT DEFAULT 'exact', call_state TEXT);
 CREATE TABLE may_edges (layer TEXT, src_id INTEGER, dst_id INTEGER, kind TEXT, line INTEGER, candidates INTEGER, rule TEXT);
 CREATE TABLE areas (id TEXT, name TEXT, parent_id TEXT, include TEXT, exclude TEXT, builtin INTEGER);

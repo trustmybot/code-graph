@@ -1,6 +1,6 @@
 //! A symbol's card and the lookups that answer with cards: a symbol by name and the calls to it.
 //! A key the answer has only when present is absent otherwise.
-use crate::areas::{self, Area};
+use crate::areas::{self, Area, SymbolAreas, SymbolAt};
 use crate::find::{
     FILE_KIND, SETTING_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row, symbol_rows_named,
 };
@@ -873,19 +873,94 @@ pub(crate) fn is_test_file(db: &Connection, layer: &str, path: &str) -> rusqlite
 }
 
 /// Why a reference is test code: `testCodeOf`.
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum TestCode {
     File,
     Symbol,
 }
 
-pub(crate) fn test_code_of(in_test_file: bool, kind: &str, areas: &[String]) -> Option<TestCode> {
-    if in_test_file {
-        Some(TestCode::File)
-    } else if kind != FILE_KIND && areas::lane_of_symbol_areas(areas) == areas::TEST_LANE {
-        Some(TestCode::Symbol)
+/// Whether a symbol of `kind` is test code, and by what a test is named: its file when that is a
+/// test file, else itself. A file's own node goes by its file alone.
+pub(crate) fn test_code_of(in_test_file: bool, kind: &str, held: &SymbolAreas) -> Option<TestCode> {
+    let test = if kind == FILE_KIND {
+        in_test_file
     } else {
-        None
+        held.is_test_code(in_test_file)
+    };
+    test.then_some(if in_test_file {
+        TestCode::File
+    } else {
+        TestCode::Symbol
+    })
+}
+
+/// `testCodeJudge`: why symbols are test code; each file's lane and each symbol's verdict are read once.
+pub(crate) struct TestJudge {
+    areas: Vec<Area>,
+    test_files: HashMap<String, bool>,
+    verdicts: HashMap<i64, Option<TestCode>>,
+}
+
+/// A symbol as the test judge reads it.
+#[derive(Clone, Copy)]
+pub(crate) struct Judged<'a> {
+    pub id: i64,
+    pub path: &'a str,
+    pub qualified_name: &'a str,
+    pub kind: &'a str,
+}
+
+impl TestJudge {
+    pub(crate) fn new(db: &Connection) -> rusqlite::Result<TestJudge> {
+        Ok(TestJudge {
+            areas: areas::list_areas(db)?,
+            test_files: HashMap::new(),
+            verdicts: HashMap::new(),
+        })
+    }
+
+    /// Whether the file at `path` is a test file.
+    pub(crate) fn is_test_file(
+        &mut self,
+        db: &Connection,
+        layer: &str,
+        path: &str,
+    ) -> rusqlite::Result<bool> {
+        if let Some(&known) = self.test_files.get(path) {
+            return Ok(known);
+        }
+        let known = is_test_file(db, layer, path)?;
+        self.test_files.insert(path.to_string(), known);
+        Ok(known)
+    }
+
+    /// For each symbol, in the order given, why it is test code, or none.
+    pub(crate) fn verdicts(
+        &mut self,
+        db: &Connection,
+        layer: &str,
+        symbols: &[Judged],
+    ) -> rusqlite::Result<Vec<Option<TestCode>>> {
+        let mut seen = HashSet::new();
+        let unseen: Vec<&Judged> = symbols
+            .iter()
+            .filter(|s| !self.verdicts.contains_key(&s.id) && seen.insert(s.id))
+            .collect();
+        let asked: Vec<SymbolAt> = unseen
+            .iter()
+            .map(|s| SymbolAt {
+                id: Some(s.id),
+                path: s.path,
+                qualified_name: s.qualified_name,
+            })
+            .collect();
+        let held = areas::areas_of_symbols(db, &self.areas, layer, &asked)?;
+        for (symbol, held) in unseen.iter().zip(&held) {
+            let in_test_file = self.is_test_file(db, layer, symbol.path)?;
+            self.verdicts
+                .insert(symbol.id, test_code_of(in_test_file, symbol.kind, held));
+        }
+        Ok(symbols.iter().map(|s| self.verdicts[&s.id]).collect())
     }
 }
 
@@ -1053,34 +1128,29 @@ pub fn symbol_card(
         Vec::new()
     };
 
-    let direct: Vec<&Ref> = callers.iter().chain(&importers).collect();
-    let mut symbols: Vec<(&str, &str)> = direct
-        .iter()
-        .map(|r| (r.path.as_str(), r.qualified_name.as_str()))
-        .collect();
-    if !is_module {
-        symbols.push((&row.path, &row.qualified_name));
-    }
-    let symbol_areas = areas::areas_of_symbols(db, all_areas, layer, &symbols)?;
     // The same walk as `tests_for`, at every depth, so the card never lists fewer tests than it.
     let tests = impact::test_names_of_rows(db, layer, &[row])?.remove(0);
 
     let unresolved = unresolved_references(db, layer, row)?;
-    let areas: Vec<String> = if is_module {
-        areas::areas_of(db, all_areas, &[&row.path])?
+    let (areas, lane) = if is_module {
+        let areas = areas::areas_of(db, all_areas, &[&row.path])?
             .remove(&row.path)
-            .unwrap_or_default()
-    } else {
-        symbol_areas.get(direct.len()).cloned().unwrap_or_default()
-    };
-    let lane = if is_module {
-        if is_test_file(db, layer, &row.path)? {
+            .unwrap_or_default();
+        let lane = if is_test_file(db, layer, &row.path)? {
             areas::TEST_LANE
         } else {
             areas::PRODUCT_LANE
-        }
+        };
+        (areas, lane)
     } else {
-        areas::lane_of_symbol_areas(&areas)
+        let symbol = SymbolAt {
+            id: Some(row.id),
+            path: &row.path,
+            qualified_name: &row.qualified_name,
+        };
+        let held = areas::areas_of_symbols(db, all_areas, layer, &[symbol])?.remove(0);
+        let lane = held.lane();
+        (held.names, lane)
     };
     let concepts = card_concepts(db, row, is_module)?;
     let calls_note = (calls.unresolved > 0).then(|| calls_note(&calls));
@@ -1289,7 +1359,7 @@ pub fn lookup_symbol(
 
 #[cfg(test)]
 mod tests {
-    use super::{TestCode, counts_of, cut_lines, grouped, json_ids, test_code_of};
+    use super::{SymbolAreas, TestCode, counts_of, cut_lines, grouped, json_ids, test_code_of};
 
     #[test]
     fn grouped_keeps_first_seen_order_with_distinct_sorted_lines() {
@@ -1332,11 +1402,28 @@ mod tests {
     }
 
     #[test]
-    fn test_code_is_a_test_file_or_a_symbol_in_the_tests_area() {
-        let tests = vec!["tests".to_string()];
-        assert!(test_code_of(true, "function", &[]) == Some(TestCode::File));
-        assert!(test_code_of(false, "function", &tests) == Some(TestCode::Symbol));
-        assert!(test_code_of(false, "file", &tests).is_none());
-        assert!(test_code_of(false, "function", &["core".to_string()]).is_none());
+    fn a_placement_by_name_decides_then_the_languages_mark_then_the_file() {
+        let held = |names: &[&str], placed: Option<bool>, marked_test: bool| SymbolAreas {
+            names: names.iter().map(|name| (*name).to_string()).collect(),
+            placed: placed.is_some(),
+            placed_in_tests: placed == Some(true),
+            marked_test,
+        };
+        let of =
+            |in_test_file: bool, held: &SymbolAreas| test_code_of(in_test_file, "function", held);
+        // Nothing placed or marked: the file, or an area given to its path.
+        assert!(of(true, &held(&["tests"], None, false)) == Some(TestCode::File));
+        assert!(of(false, &held(&["tests"], None, false)) == Some(TestCode::Symbol));
+        assert!(of(false, &held(&["core"], None, false)).is_none());
+        // The mark decides over the file, and an area given to the path does not undo it.
+        assert!(of(false, &held(&["core"], None, true)) == Some(TestCode::Symbol));
+        assert!(of(true, &held(&["tests"], None, true)) == Some(TestCode::File));
+        // A placement by name decides over the mark and the file, both ways.
+        assert!(of(false, &held(&["tests"], Some(true), false)) == Some(TestCode::Symbol));
+        assert!(of(false, &held(&["core"], Some(false), true)).is_none());
+        assert!(of(true, &held(&["core", "tests"], Some(false), true)).is_none());
+        // A file's own node goes by its file alone.
+        assert!(test_code_of(false, "file", &held(&["tests"], Some(true), true)).is_none());
+        assert!(test_code_of(true, "file", &held(&[], None, false)) == Some(TestCode::File));
     }
 }

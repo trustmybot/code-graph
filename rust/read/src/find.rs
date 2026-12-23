@@ -1,5 +1,5 @@
 //! Where X lives: the search by words over symbols and files, with its helpers.
-use crate::areas::{self, Area, AreaFilter};
+use crate::areas::{self, Area, AreaFilter, SymbolAt};
 use crate::js_text::js_trim;
 use crate::words::query_words;
 use rusqlite::{Connection, params};
@@ -19,6 +19,7 @@ pub const SETTING_KIND: &str = "setting";
 /// A symbol's columns as a search reads them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SymbolHit {
+    pub id: i64,
     pub name: String,
     pub qualified_name: String,
     pub kind: String,
@@ -79,7 +80,7 @@ impl Hit {
 }
 
 const SYMBOL_COLUMNS: &str =
-    "s.name, s.qualified_name, s.kind, s.path, s.start_line, s.signature, s.doc";
+    "s.name, s.qualified_name, s.kind, s.path, s.start_line, s.signature, s.doc, s.id";
 
 fn symbol_hit(row: &rusqlite::Row) -> rusqlite::Result<SymbolHit> {
     Ok(SymbolHit {
@@ -90,6 +91,7 @@ fn symbol_hit(row: &rusqlite::Row) -> rusqlite::Result<SymbolHit> {
         line: row.get(4)?,
         signature: row.get(5)?,
         doc: row.get(6)?,
+        id: row.get(7)?,
     })
 }
 
@@ -156,6 +158,7 @@ fn symbols_named(db: &Connection, layer: &str, name: &str) -> rusqlite::Result<V
             line: row.start_line,
             signature: row.signature,
             doc: row.doc,
+            id: row.id,
         })
         .collect())
 }
@@ -467,11 +470,15 @@ pub fn find(
 fn with_areas(db: &Connection, layer: &str, hits: Vec<Hit>) -> rusqlite::Result<Vec<Found>> {
     let all: Vec<Area> = areas::list_areas(db)?;
     let mut file_paths: Vec<&str> = Vec::new();
-    let mut symbols: Vec<(&str, &str)> = Vec::new();
+    let mut symbols: Vec<SymbolAt> = Vec::new();
     for hit in &hits {
         match hit {
             Hit::File { path, .. } if !file_paths.contains(&path.as_str()) => file_paths.push(path),
-            Hit::Symbol(symbol) => symbols.push((&symbol.path, &symbol.qualified_name)),
+            Hit::Symbol(symbol) => symbols.push(SymbolAt {
+                id: Some(symbol.id),
+                path: &symbol.path,
+                qualified_name: &symbol.qualified_name,
+            }),
             _ => {}
         }
     }
@@ -495,9 +502,13 @@ fn with_areas(db: &Connection, layer: &str, hits: Vec<Hit>) -> rusqlite::Result<
                 }
             }
             Hit::Symbol(hit) => {
-                let areas = symbol_areas.next().unwrap_or_default();
-                let lane = areas::lane_of_symbol_areas(&areas);
-                Found::Symbol { hit, areas, lane }
+                let held = symbol_areas.next().unwrap_or_default();
+                let lane = held.lane();
+                Found::Symbol {
+                    hit,
+                    areas: held.names,
+                    lane,
+                }
             }
         })
         .collect())
@@ -520,7 +531,7 @@ mod tests {
              CREATE TABLE dirs (layer TEXT, path TEXT, summary TEXT DEFAULT '');
              CREATE TABLE symbols (id INTEGER PRIMARY KEY, layer TEXT, path TEXT, kind TEXT, qualified_name TEXT,
                name TEXT, signature TEXT DEFAULT '', doc TEXT DEFAULT '', start_line INTEGER, end_line INTEGER, exported INTEGER DEFAULT 0, unnamed INTEGER DEFAULT 0,
-               parent_id INTEGER);
+               parent_id INTEGER, marked_test INTEGER DEFAULT 0);
              CREATE VIRTUAL TABLE symbols_fts USING fts5(symbol_id UNINDEXED, layer UNINDEXED, terms, doc, signature);
              CREATE VIRTUAL TABLE files_fts USING fts5(layer UNINDEXED, path UNINDEXED, terms, summary);
              CREATE VIRTUAL TABLE dirs_fts USING fts5(layer UNINDEXED, path UNINDEXED, terms, summary);
@@ -598,6 +609,7 @@ mod tests {
             line: None,
             signature: String::new(),
             doc: String::new(),
+            id: 0,
         })
     }
 

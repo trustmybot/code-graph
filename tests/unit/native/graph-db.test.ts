@@ -100,7 +100,9 @@ function newRustGraph(): string {
 
 
 /** The layers' rows the TypeScript build wrote. */
-const layerRows = (): unknown[] => JSON.parse(readFileSync(LAYER_ROWS, "utf8")) as unknown[];
+// The TypeScript build had no `marked_test`: its symbols are written with no mark.
+const layerRows = (): unknown[] =>
+  (JSON.parse(readFileSync(LAYER_ROWS, "utf8")) as { symbols: object[] }[]).map((rows) => ({ ...rows, symbols: rows.symbols.map((symbol) => ("data_source" in symbol ? symbol : { ...symbol, marked_test: false })) }));
 
 /** A new graph holding the layers' rows the TypeScript build wrote, written through the Rust writers. */
 function writtenGraph(): string {

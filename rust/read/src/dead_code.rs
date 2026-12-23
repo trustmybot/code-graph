@@ -1,10 +1,9 @@
 //! The dead-code listing, with the queries it shares with a symbol's card (the references and may
 //! edges into a symbol, the named symbols of some kinds, the tables and their references) and its
 //! rule for test code, so the listing and the card agree.
-use crate::areas::{self, Area, AreaFilter};
+use crate::areas::{self, AreaFilter};
 use crate::card::{
-    CALL_EDGES, NAMED_SOURCE, is_table_node, is_test_file, json_ids, placeholders, test_code_of,
-    text,
+    CALL_EDGES, Judged, NAMED_SOURCE, TestJudge, is_table_node, json_ids, placeholders, text,
 };
 use crate::find::{SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row};
 use crate::impact::page;
@@ -214,6 +213,7 @@ fn tables_of(db: &Connection, layer: &str) -> rusqlite::Result<Vec<SymbolRow>> {
 
 /// `TableRef`, as far as the listing reads it.
 struct TableRef {
+    id: i64,
     qualified_name: String,
     kind: String,
     path: String,
@@ -231,6 +231,7 @@ fn table_refs(db: &Connection, layer: &str, edge: &str) -> rusqlite::Result<Vec<
     .query_map(params![layer, edge], |row| {
         let hint: Option<String> = row.get(7)?;
         Ok(TableRef {
+            id: row.get(0)?,
             qualified_name: row.get(1)?,
             kind: row.get(2)?,
             path: row.get(3)?,
@@ -239,68 +240,6 @@ fn table_refs(db: &Connection, layer: &str, edge: &str) -> rusqlite::Result<Vec<
         })
     })?
     .collect()
-}
-
-/// A reference as the test judge reads it: its file, its name and its kind.
-#[derive(Clone, Copy)]
-struct Judged<'a> {
-    path: &'a str,
-    qualified_name: &'a str,
-    kind: &'a str,
-}
-
-/// `testCodeJudge`: whether references are test code, as the card judges them; each file's lane
-/// and each symbol's verdict are read once, by path and name.
-struct TestJudge {
-    areas: Vec<Area>,
-    test_files: HashMap<String, bool>,
-    lanes: HashMap<(String, String), bool>,
-}
-
-impl TestJudge {
-    fn new(db: &Connection) -> rusqlite::Result<TestJudge> {
-        Ok(TestJudge {
-            areas: areas::list_areas(db)?,
-            test_files: HashMap::new(),
-            lanes: HashMap::new(),
-        })
-    }
-
-    fn is_test(
-        &mut self,
-        db: &Connection,
-        layer: &str,
-        refs: &[Judged],
-    ) -> rusqlite::Result<Vec<bool>> {
-        let key = |r: &Judged| (r.path.to_string(), r.qualified_name.to_string());
-        // The unseen keys in first-seen order, each with the last reference of that key, as a `Map` built from entries keeps them.
-        let mut unseen: Vec<Judged> = Vec::new();
-        let mut at: HashMap<(String, String), usize> = HashMap::new();
-        for r in refs.iter().filter(|r| !self.lanes.contains_key(&key(r))) {
-            match at.get(&key(r)) {
-                Some(&i) => unseen[i] = *r,
-                None => {
-                    at.insert(key(r), unseen.len());
-                    unseen.push(*r);
-                }
-            }
-        }
-        let pairs: Vec<(&str, &str)> = unseen.iter().map(|r| (r.path, r.qualified_name)).collect();
-        let symbol_areas = areas::areas_of_symbols(db, &self.areas, layer, &pairs)?;
-        for (r, held) in unseen.iter().zip(&symbol_areas) {
-            let in_test_file = match self.test_files.get(r.path) {
-                Some(&known) => known,
-                None => {
-                    let known = is_test_file(db, layer, r.path)?;
-                    self.test_files.insert(r.path.to_string(), known);
-                    known
-                }
-            };
-            self.lanes
-                .insert(key(r), test_code_of(in_test_file, r.kind, held).is_some());
-        }
-        Ok(refs.iter().map(|r| self.lanes[&key(r)]).collect())
-    }
 }
 
 /// A row and what the area filter judges it by: `Listed`.
@@ -443,6 +382,7 @@ fn refs_of_holder(
 
 fn judged(r: &RefInto) -> Judged<'_> {
     Judged {
+        id: r.id,
         path: &r.path,
         qualified_name: &r.qualified_name,
         kind: &r.kind,
@@ -466,7 +406,10 @@ fn category_of(
     }
     if !callers.is_empty() {
         let refs: Vec<Judged> = callers.iter().map(|r| judged(r)).collect();
-        if judge.is_test(db, layer, &refs)?.into_iter().all(|t| t)
+        if judge
+            .verdicts(db, layer, &refs)?
+            .iter()
+            .all(Option::is_some)
             && may_callers.iter().all(|(_, test)| *test)
         {
             return Ok(Some(TEST_ONLY));
@@ -495,16 +438,17 @@ fn symbol_rows(
     let refs: Vec<Judged> = all
         .iter()
         .map(|s| Judged {
+            id: s.row.id,
             path: &s.row.path,
             qualified_name: &s.row.qualified_name,
             kind: &s.row.kind,
         })
         .collect();
-    let lanes = judge.is_test(db, layer, &refs)?;
+    let lanes = judge.verdicts(db, layer, &refs)?;
     let symbols: Vec<&DeclaredSymbol> = all
         .iter()
         .zip(lanes)
-        .filter(|(_, test)| !test)
+        .filter(|(_, test)| test.is_none())
         .map(|(s, _)| s)
         .collect();
     // A constructor's class is read too: a use of the class is a use of its constructor.
@@ -543,11 +487,11 @@ fn symbol_rows(
             .chain(inherited.get(&id).into_iter().flatten())
             .collect();
         let may_judged: Vec<Judged> = may_refs.iter().map(|r| judged(r)).collect();
-        let may_test = judge.is_test(db, layer, &may_judged)?;
+        let may_test = judge.verdicts(db, layer, &may_judged)?;
         let may_callers: Vec<(&str, bool)> = may_refs
             .iter()
             .zip(may_test)
-            .map(|(r, test)| (r.path.as_str(), test))
+            .map(|(r, test)| (r.path.as_str(), test.is_some()))
             .collect();
         let holder = holders.get(&id).copied();
         let of_holder = |refs| refs_of_holder(refs, holder, id);
@@ -729,16 +673,17 @@ fn table_rows(
         let judged: Vec<Judged> = refs
             .iter()
             .map(|r| Judged {
+                id: r.id,
                 path: &r.path,
                 qualified_name: &r.qualified_name,
                 kind: &r.kind,
             })
             .collect();
-        let test = judge.is_test(db, layer, &judged)?;
+        let test = judge.verdicts(db, layer, &judged)?;
         Ok(refs
             .into_iter()
             .zip(test)
-            .filter(|(_, test)| !test)
+            .filter(|(_, test)| test.is_none())
             .map(|(r, _)| r)
             .collect())
     };

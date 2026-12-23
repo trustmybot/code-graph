@@ -359,12 +359,13 @@ describe("classes, constructors and the catalog", () => {
     // The symbols table as schema 27 made it: no columns for what a declaration says.
     old.run("ALTER TABLE symbols DROP COLUMN makes_objects");
     old.run("ALTER TABLE symbols DROP COLUMN constructs");
+    old.run("ALTER TABLE symbols DROP COLUMN marked_test");
     old.run("PRAGMA user_version = 27");
     old.close();
     expect(() => openGraphDbReadOnly(langRepo).close()).toThrow(`has schema 27, not ${GRAPH_SCHEMA_VERSION}`);
     const upgraded = openGraphDb(langRepo);
     try {
-      expect(GRAPH_SCHEMA_VERSION).toBe(28);
+      expect(GRAPH_SCHEMA_VERSION).toBeGreaterThanOrEqual(28);
       expect(upgraded.query("SELECT name FROM pragma_table_info('symbols') WHERE name IN ('makes_objects', 'constructs') ORDER BY name").all()).toEqual([{ name: "constructs" }, { name: "makes_objects" }]);
       // Marked as built by an older extractor, which the listing refuses; a build at the same commit fills the columns.
       expect(layerRow(upgraded, MAIN_LAYER)).toMatchObject({ commit_sha: sha, extractor: 0 });

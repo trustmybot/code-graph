@@ -6,14 +6,14 @@ import packageJson from "../../package.json" with { type: "json" };
 /** The area every project has: the test files. Its patterns add to and take from the built-in test rule. */
 export const TESTS_AREA = "tests";
 /** Bumped whenever extraction changes what it returns, so cached parses and built layers are redone. */
-export const EXTRACTOR_VERSION = 134;
+export const EXTRACTOR_VERSION = 135;
 /** Why a minified bundle has no symbols: by design, so the doctor does not count it as a problem. */
 export const MINIFIED = "minified; not parsed";
 /** Why a file over MAX_PARSE_BYTES has no symbols: by design, so the doctor does not count it as a problem. */
 export const TOO_LARGE = "larger than 1000000 bytes; not parsed";
 export const CONCEPT_KINDS: readonly ["flow", "rule"] = ["flow", "rule"];
 export const BASE_LAYER = "base";
-export const GRAPH_SCHEMA_VERSION = 28;
+export const GRAPH_SCHEMA_VERSION = 29;
 /**
  * How long a read-only open waits on a lock another process holds: a read that only informs, such as
  * a close's reports, answers without the graph rather than wait out a long write.

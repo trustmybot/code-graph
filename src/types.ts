@@ -719,7 +719,7 @@ export type Placement = {
 
 /** The areas of each symbol, in the order given, its main area first. */
 export declare function areasOfSymbols(db: Database, layer: string, symbols: readonly Placement[]): string[][];
-/** The lane of each symbol, in the order given: test code when "tests" is among its areas. */
+/** The lane of each symbol, in the order given: by its placement by name, else its language's own mark, else its file. */
 export declare function lanesOfSymbols(db: Database, layer: string, symbols: readonly Placement[]): Lane[];
 /**
  * A filter over symbols for search and scope: a symbol is kept when any of its areas is `area` or
@@ -962,7 +962,7 @@ export type AreaFilters = {
 };
 /**
  * A hit on a file names the file's areas, and one on a symbol the symbol's own, the main area first.
- * Each says whether it is test code or production code: a file by its lane, a symbol by its own areas.
+ * Each says whether it is test code or production code: a file by its lane, a symbol as lanesOfSymbols answers it.
  */
 export type Hit = {
   kind: "symbol";
@@ -1147,8 +1147,8 @@ export type SymbolCard = {
   /** One line when some of its calls are unresolved, so the reader searches its body for the rest. */
   callsNote?: string;
   /**
-   * Test files that reach it through a proven reference, directly or through one caller, by path; and a
-   * test function or class inside a production file that refers to it directly, as `path#QualifiedName`.
+   * The tests that reach it through proven references, directly or through its callers: a test file by
+   * path, and a test function or class inside a production file as `path#QualifiedName`.
    */
   tests: string[];
   /** References that name it but could not be proven to mean it: possible callers, not facts. */
@@ -1162,7 +1162,7 @@ export type SymbolCard = {
   }[];
   /** Its areas, the main one first: a file's by pattern and placement, a symbol's own as areasOfSymbols answers them. */
   areas: string[];
-  /** Test code or production code: a file's lane, or for a function or class, "test" when "tests" is among its areas. */
+  /** Test code or production code: a file's lane, or a function's or class's own, as lanesOfSymbols answers it. */
   lane: Lane;
 };
 export type ScopeFile = {
@@ -1288,7 +1288,7 @@ export type SpanSymbol = {
   startLine: number | null;
   endLine: number | null;
 };
-/** A file that calls, imports or reads a symbol, and the test files that call or import that file's code. */
+/** A file that calls, imports or reads a symbol, and the tests of that code: a test file by path, a test inside a production file as `path#QualifiedName`. */
 export type CallerFile = {
   path: string;
   tests: string[];
@@ -1297,8 +1297,9 @@ export type CallerFile = {
 export declare function symbolsInFile(db: Database, layer: string, path: string): SpanSymbol[];
 /**
  * For each of the symbols `ids`, the files outside `excluded` whose code calls, instantiates, runs,
- * sources or imports it, or reads it as a settings key, by path, each with the test files that call or
- * import that file's code that reaches it. A caller that is itself a test lists no tests of its own.
+ * sources or imports it, or reads it as a settings key, by path, each with the tests that call or
+ * import that file's code that reaches it, and the tests inside that file that reach the symbol
+ * themselves. A test file lists no tests of its own.
  * One query reads the callers of every symbol, and one the tests of each caller file, so a file of many
  * symbols, such as a settings file of many keys, costs no query per symbol. A symbol with no caller
  * has no entry.
