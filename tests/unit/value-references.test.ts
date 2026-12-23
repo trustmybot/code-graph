@@ -399,7 +399,7 @@ describe.each(["name-based", "type-based"])("a member read as a value, %s", (str
 // kept with no target, as an unresolved call is.
 const READERS = 60;
 const SETTLED_FILES: Record<string, string> = {
-  "src/job.ts": "export class Job { status() { return 1; } }\nexport class Opener { onOpen() {} loose() {} }\n",
+  "src/job.ts": "export class Job { status() { return 1; } }\nexport class Opener { onOpen() {} loose() {} }\nexport class Tagged { tag() {} }\n",
   "src/reply.ts": "export type State = 'on' | 'off';\nexport interface Reply { status: number; loose: any; onOpen: () => void; late?: State }\nexport class Ticket { constructor(readonly note: string) {} status = 'new'; }\nexport class Pass extends Ticket {}\n",
   "src/a.ts": [
     "import { Pass, type Reply, Ticket } from './reply.ts';",
@@ -425,6 +425,17 @@ const SETTLED_FILES: Record<string, string> = {
     "export function made(a: Pick<Reply, 'status'>) { return a.status; }",
     "export function maybe(a: Reply | Job) { return a.status; }",
     "export function missing(a: string[]) { return a.loose; }",
+    "interface Handler extends Function { note: string }",
+    "interface Deep<T> extends Handler { of: T }",
+    "export function tagFunction(a: { tag: Function & { note: string } }) { return a.tag; }",
+    "export function tagHandler(a: { tag: Handler }) { return a.tag; }",
+    "export function tagDeep(a: { tag: Deep<string> }) { return a.tag; }",
+    "export function tagOpen<T>(a: { tag: T & { displayName?: string } }) { return a.tag; }",
+    // No function is one of these.
+    "export function tagData(a: { tag: { x: number } & { y: number } }) { return a.tag; }",
+    "export function tagBrand(a: { tag: string & { brand: 1 } }) { return a.tag; }",
+    "export function tagText<T>(a: { tag: T & string }) { return a.tag; }",
+    "export function tagBound<T extends { x: number }>(a: { tag: T & { y: number } }) { return a.tag; }",
     "",
   ].join("\n"),
   "src/late.ts": "export function late(job: any) { return job.status(); }\n",
@@ -489,6 +500,12 @@ describe.each(["name-based", "type-based"])("a read of a member that is known, %
     expect(unresolvedOf("Opener.onOpen")).toEqual({ count: 1, sample: ["opens"] });
     // An array declares no `loose`, so nothing proves what `missing` reads.
     expect(unresolvedOf("Opener.loose")).toEqual({ count: 2, sample: ["anything", "missing"] });
+  });
+
+  test("a type that extends Function, or meets a type parameter with no bound, may hold a function", () => {
+    const { sample } = unresolvedOf("Tagged.tag");
+    const kept = ["tagDeep", "tagFunction", "tagHandler", "tagOpen"];
+    expect([...sample].sort()).toEqual(typed ? kept : [...kept, "tagBound", "tagBrand", "tagData", "tagText"].sort());
   });
 
   test("in a sample that is cut, calls come before reads", () => {
@@ -579,6 +596,70 @@ describe.each(["name-based", "type-based"])("an accessor with a getter and a set
     // The static pair of the name is one of its own, which nothing reads.
     expect(unused.filter((name) => name === "Split.w")).toHaveLength(typed ? 2 : 4);
   });
+});
+
+// The two halves are told by their syntax, whatever holds the accessor and whatever stands before its name.
+const HELD_ACCESSOR_FILES: Record<string, string> = {
+  "src/ref.ts": [
+    "export function makeRef() { let held = 1; return { get value() { return held; }, set value(x) { held = x; } }; }",
+    "export function useRef() { const r = makeRef(); r.value = 2; return r.value; }",
+    "export function makeIdle() { return { get idle() { return 1; }, set idle(x: number) {} }; }",
+    "export function makeOwn() { return { get own() { return 1; }, set own(x: number) { if (x !== this.own) this.own = x; } }; }",
+    "export function makeNamed() {",
+    "  return {",
+    "    get 'named'() { return 1; },",
+    "    set ['named'](x: number) {},",
+    "  };",
+    "}",
+    "export function useNamed() { const r = makeNamed(); return r.named; }",
+    "",
+  ].join("\n"),
+  "src/decorated.js": [
+    "export const input = (options) => (value) => value;",
+    "export class A {",
+    "  @input() get jv() { return 1; }",
+    "  @input() set jv(x) {}",
+    "  @input({ alias: 'set (x' }) @input() get both() { return 1; }",
+    "  @input() set both(x) {}",
+    "  @input() static get both() { return 1; }",
+    "  @input() static set both(x) {}",
+    "  @input() get idle() { return 1; }",
+    "  @input() set idle(x) {}",
+    "  @input() get own() { return 1; }",
+    "  @input() set own(x) { if (x !== this.own) this.own = x; }",
+    "}",
+    "export function readA() { const a = new A(); return [a.jv, a.both]; }",
+    "",
+  ].join("\n"),
+};
+
+test("an accessor of an object literal, and a decorated one, is used or unused as a pair by type", async () => {
+  const project = path.join(scratch, "accessor-held");
+  const tsconfig = '{"compilerOptions":{"strict":true,"noEmit":true,"allowJs":true}}\n';
+  gitRepo(project, { ".gitignore": ".code-graph/\n", "package.json": '{"type":"module"}\n', "tsconfig.json": tsconfig, ...HELD_ACCESSOR_FILES });
+  const err: string[] = [];
+  const code = await runCli(["index", "--strategy", "type-based"], { out: () => {}, err: (t) => err.push(t), cwd: project });
+  expect([code, errorsOf(err)]).toEqual([0, ""]);
+  const db = openGraphDb(project);
+  try {
+    const { rows } = deadCode(db, MAIN_LAYER, { category: "unused", limit: 200 });
+    const halves = rows.filter((r) => !/^(make|use|read)/.test(r.qualifiedName) || r.qualifiedName.includes("."));
+    // Of `both`, the two listed are the static pair, which nothing reads.
+    expect(halves.map((r) => `${r.path}:${r.line} ${r.qualifiedName}`).sort()).toEqual([
+      "src/decorated.js:10 A.idle",
+      "src/decorated.js:11 A.own",
+      "src/decorated.js:12 A.own",
+      "src/decorated.js:7 A.both",
+      "src/decorated.js:8 A.both",
+      "src/decorated.js:9 A.idle",
+      "src/ref.ts:3 idle",
+      "src/ref.ts:3 idle",
+      "src/ref.ts:4 own",
+      "src/ref.ts:4 own",
+    ]);
+  } finally {
+    db.close();
+  }
 });
 
 // Python reads a name by the same rule, its scopes Python's own. Each

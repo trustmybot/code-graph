@@ -211,6 +211,15 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
   };
 
   /**
+   * Whether a type takes a member every function has from the library's `Function`: it is that type,
+   * extends it, or is an intersection with it. The compiler gives such a type no call signature.
+   */
+  const hasFunctionMembers = (checker: TS.TypeChecker, type: TS.Type): boolean =>
+    ["apply", "call", "bind"].some((name) =>
+      checker.getPropertyOfType(type, name)?.declarations?.some((d) => ts.isInterfaceDeclaration(d.parent) && FUNCTION_TYPES.has(d.parent.name.text) && !inRepo(d.getSourceFile())),
+    );
+
+  /**
    * Whether a value of a type may be a function. A type that says nothing of its values, as `any`, a
    * type parameter with no bound, `object` or `{}`, may hold one.
    */
@@ -218,8 +227,13 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
     if (untyped(type) || (type.flags & ts.TypeFlags.NonPrimitive) !== 0) return true;
     if (type.isUnion()) return type.types.some((t) => mayHoldFunction(checker, t));
     if (checker.getSignaturesOfType(type, ts.SignatureKind.Call).length > 0 || checker.getSignaturesOfType(type, ts.SignatureKind.Construct).length > 0) return true;
-    // A value of an intersection is of each of its types: one that no function is settles it.
-    if (type.isIntersection()) return type.types.every((t) => mayHoldFunction(checker, t));
+    if (hasFunctionMembers(checker, type)) return true;
+    // A value of an intersection is of each of its types: one that no function is settles it. Beside a
+    // type parameter that may be a function, an object type only names members the function has.
+    if (type.isIntersection()) {
+      const open = type.types.some((t) => (t.flags & ts.TypeFlags.Instantiable) !== 0 && mayHoldFunction(checker, t));
+      return type.types.every((t) => mayHoldFunction(checker, t) || (open && ((checker.getBaseConstraintOfType(t) ?? t).flags & ts.TypeFlags.Object) !== 0));
+    }
     if ((type.flags & ts.TypeFlags.Instantiable) !== 0) {
       const bound = checker.getBaseConstraintOfType(type);
       return bound === undefined || bound === type || mayHoldFunction(checker, bound);

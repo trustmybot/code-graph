@@ -348,16 +348,21 @@ fn holders_of(
 }
 
 /// The other half of each accessor of `symbols` that has a getter and a setter: two TypeScript or
-/// JavaScript methods of one name that one type holds, both `static` or neither. A read reaches the
-/// getter alone, and either half's use is the accessor's.
+/// JavaScript functions of one name that one class or one function's object literal holds, both
+/// `static` or neither. A read reaches the getter alone, and either half's use is the accessor's.
 fn accessor_pairs(symbols: &[&DeclaredSymbol]) -> HashMap<i64, i64> {
-    let mut halves: HashMap<(i64, &str, bool), [Vec<i64>; 2]> = HashMap::new();
-    for symbol in symbols.iter().filter(|s| s.row.kind == METHOD_KIND) {
+    let mut halves: HashMap<(i64, &str, &str, bool), [Vec<i64>; 2]> = HashMap::new();
+    for symbol in symbols {
+        let row = &symbol.row;
+        // A member of a class is a method, one of an object literal a function.
+        if row.kind != METHOD_KIND && row.kind != FUNCTION_KIND {
+            continue;
+        }
         if let (Some(parent), Some((setter, on_class))) =
-            (symbol.parent_id, accessor_half(&symbol.row.signature))
+            (symbol.parent_id, accessor_half(&row.signature))
         {
-            let key = (parent, symbol.row.name.as_str(), on_class);
-            halves.entry(key).or_default()[usize::from(setter)].push(symbol.row.id);
+            let key = (parent, &*row.kind, &*row.qualified_name, on_class);
+            halves.entry(key).or_default()[usize::from(setter)].push(row.id);
         }
     }
     halves
@@ -370,19 +375,67 @@ fn accessor_pairs(symbols: &[&DeclaredSymbol]) -> HashMap<i64, i64> {
         .collect()
 }
 
-/// Whether a signature is a setter's and not a getter's, and whether it is `static`: `get` or `set`
-/// is the word before the name. None for any other signature, as that of a method named `get`.
+/// Whether a signature is a setter's and not a getter's, and whether it is `static`: its parameters
+/// follow a name that `get` or `set` stands before. None for any other signature, as that of a
+/// method named `get`. The graph stores no mark of an accessor, so this reads the signature's
+/// tokens: a decorator, with its arguments, may come first, and a name may be quoted or computed.
 fn accessor_half(signature: &str) -> Option<(bool, bool)> {
-    let head: Vec<&str> = signature.split('(').next()?.split_whitespace().collect();
-    let [modifiers @ .., keyword, _] = head.as_slice() else {
-        return None;
+    let tokens = top_level_tokens(signature);
+    // A word after `@` or `.` is a decorator's.
+    let word = |at: usize, text: &str| {
+        tokens[at] == text && (at == 0 || !matches!(tokens[at - 1], "@" | "."))
     };
-    let setter = match *keyword {
-        "get" => false,
-        "set" => true,
-        _ => return None,
-    };
-    Some((setter, modifiers.contains(&"static")))
+    let keyword = (0..tokens.len().saturating_sub(2)).find(|&at| {
+        (word(at, "get") || word(at, "set"))
+            && !matches!(tokens[at + 1], "@" | "." | "(")
+            && tokens[at + 2] == "("
+    })?;
+    let on_class = (0..keyword).any(|at| word(at, "static"));
+    Some((tokens[keyword] == "set", on_class))
+}
+
+/// The tokens of a signature outside its brackets: each word, string and other character, and an
+/// opening bracket for a whole bracketed part. Comments are left out.
+fn top_level_tokens(signature: &str) -> Vec<&str> {
+    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '#');
+    let mut tokens = Vec::new();
+    let mut depth = 0usize;
+    let mut rest = signature;
+    while let Some(first) = rest.chars().next() {
+        let mut length = first.len_utf8();
+        let mut kept = !first.is_whitespace();
+        if let Some(comment) = rest.strip_prefix("/*") {
+            length = comment.find("*/").map_or(rest.len(), |end| end + 4);
+            kept = false;
+        } else if matches!(first, '"' | '\'' | '`') {
+            length = string_length(rest, first).unwrap_or(length);
+        } else if is_word(first) {
+            length = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
+        }
+        let (token, after) = rest.split_at(length);
+        rest = after;
+        if matches!(token, ")" | "]" | "}") {
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if kept && depth == 0 {
+            tokens.push(token);
+        }
+        depth += usize::from(matches!(token, "(" | "[" | "{"));
+    }
+    tokens
+}
+
+/// The length of the string that starts `text` with `quote`; None when nothing closes it.
+fn string_length(text: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (at, c) in text.char_indices().skip(1) {
+        if !escaped && c == quote {
+            return Some(at + quote.len_utf8());
+        }
+        escaped = !escaped && c == '\\';
+    }
+    None
 }
 
 /// `classOf`: the class a constructor held by its class constructs.
@@ -938,7 +991,7 @@ mod tests {
     }
 
     #[test]
-    fn an_accessor_is_told_by_the_word_before_its_name() {
+    fn an_accessor_is_told_by_the_keyword_before_its_name() {
         for (signature, half) in [
             ("get v()", Some((false, false))),
             ("private set v(x: number)", Some((true, false))),
@@ -948,6 +1001,30 @@ mod tests {
             ("async load(get v)", None),
             ("total()", None),
             ("", None),
+            ("@input() get v()", Some((false, false))),
+            ("@input set v(x)", Some((true, false))),
+            (
+                "@a.b({ c: 'set (x', d: [1] }) @(e) static set v(x)",
+                Some((true, true)),
+            ),
+            ("@static get v()", Some((false, false))),
+            (
+                "@input() /* a (note */ get /* b */ v()",
+                Some((false, false)),
+            ),
+            ("get 'a b'()", Some((false, false))),
+            ("set [key(1)](x)", Some((true, false))),
+            ("get #v()", Some((false, false))),
+            ("static get get()", Some((false, true))),
+            ("set static(x)", Some((true, false))),
+            ("@get v()", None),
+            ("@a.set v(x)", None),
+            ("@set() v()", None),
+            ("@input get()", None),
+            ("@input() static set(x)", None),
+            ("total(x = { get v() { return 1; } })", None),
+            ("get v", None),
+            ("@input({ cut: 'off", None),
         ] {
             assert_eq!(super::accessor_half(signature), half, "{signature}");
         }
