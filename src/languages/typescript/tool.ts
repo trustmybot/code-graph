@@ -21,11 +21,12 @@
 // asked about, which stays unresolved with the reason `tool-error`, and the checker: it writes its state
 // and the syntax trees' flow graph as it goes and restores neither when it throws, so an answer it
 // gives after may be wrong. Every program is then made anew, its files parsed again, and the next
-// question asked of it, a bounded number of times in a run. A file or a project the compiler keeps
-// failing on is asked no more, a file it cannot read is left out (failures.ts), and one note says what
-// was lost. Only when no program can be made does the tool fail as a whole. The calls and member reads
-// of every project are answered first; the reasons and the may edges, which only add to an answer, come
-// after them all, so an error there never costs an answer.
+// question asked of it, a bounded number of times in a run. A file the compiler fails at is set aside
+// until every other file has its answers, and one it keeps failing on is asked no more; a file it
+// cannot read is left out (failures.ts), and one note says what was lost. The tool fails as a whole
+// when no program can be made, or when the bound is reached with files it never failed at unanswered:
+// the repo is then resolved by name, never left mostly unresolved. The reasons and the may edges, which
+// only add to an answer, come after every call and member read, so an error there never costs an answer.
 //
 // A call whose callee is no name is answered from the compiler's facts too: `super(...)` as a
 // construction of the class's base, through the `extends` expression's name, and unresolved when
@@ -574,34 +575,50 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
     return program;
   };
 
+  /**
+   * What a file asks, to answer its calls and member reads; null when the compiler cannot read it. A
+   * file it never failed at ends the tool once the run may make no program for it again. No file is
+   * named as being answered then, or the process would be run again without that one (rust/tools/src/typescript.rs).
+   */
+  const toAnswer = (file: string): FileCalls | null => {
+    const calls = callsIn(file);
+    if (calls === null && failures.stopped && failures.errorAt(file, projects.configOf(file)) === undefined && programOf(file) === undefined) {
+      answering(null);
+      throw new Error(failures.gaveUp(file));
+    }
+    return calls;
+  };
   /** The answer for a place, asked of its file's checker; NOT_ANSWERED where the compiler throws, or failed too often around it. */
-  const askedAt = (file: string, key: string, ask: () => ToolAnswer): ToolAnswer => {
+  const askedAt = (file: string, key: string, ask: (calls: FileCalls) => ToolAnswer): ToolAnswer => {
     answering(file);
-    const project = projects.configOf(file);
-    if (failures.errorAt(file, project, key) !== undefined) return NOT_ANSWERED;
+    if (failures.errorAt(file, projects.configOf(file), key) !== undefined) return NOT_ANSWERED;
+    const calls = toAnswer(file);
+    if (calls === null) return NOT_ANSWERED;
     try {
-      return ask();
+      return ask(calls);
     } catch (error) {
-      failures.placeFailed(file, project, key, error);
+      failures.placeFailed(file, key, error);
       startOver(error);
       return NOT_ANSWERED;
     }
   };
-  const byFile = new Map<string, Map<string, ToolAnswer>>();
-  const callsOf = (file: string): Map<string, ToolAnswer> => {
-    const known = byFile.get(file);
-    if (known !== undefined) return known;
-    const out = new Map<string, ToolAnswer>();
-    byFile.set(file, out);
+  /** Each file's answers by its calls' keys, and how many of its questions were asked. */
+  const callAnswers = new Map<string, { answers: Map<string, ToolAnswer>; asked: number }>();
+  /** Asks a file's questions that were not asked yet, up to the place that sets it aside when none did before. */
+  const askCalls = (file: string): void => {
+    const here = callAnswers.get(file) ?? { answers: new Map<string, ToolAnswer>(), asked: 0 };
+    callAnswers.set(file, here);
     answering(file);
-    // The file's questions are read again when the one before made the programs anew: the same ones, in the same order.
-    for (let i = 0; i < (callsIn(file)?.questions.length ?? 0); i++) {
-      const { checker, questions, shared } = callsIn(file)!;
-      const { keys, ask } = questions[i]!;
-      const given = askedAt(file, keys[0]!, () => ask(checker));
-      for (const key of keys) out.set(key, shared.has(key) ? NOT_ANSWERED : given);
+    const before = failures.setAside(file);
+    while (failures.setAside(file) === before && failures.errorAt(file, projects.configOf(file)) === undefined) {
+      // Read again when the question before made the programs anew: the same ones, in the same order.
+      const calls = toAnswer(file);
+      const question = calls?.questions[here.asked];
+      if (calls === null || question === undefined) return;
+      here.asked++;
+      const given = askedAt(file, question.keys[0]!, ({ checker }) => question.ask(checker));
+      for (const key of question.keys) here.answers.set(key, calls.shared.has(key) ? NOT_ANSWERED : given);
     }
-    return out;
   };
 
   /** A declaration whose node a call of its name runs: a callable with a body, not an accessor, a method with only declarations, a class, or a function or class written as a value. */
@@ -692,21 +709,27 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
     return namedSymbolAround(context(), fn) !== null ? OWN : null;
   };
 
+  // The reads are answered after the calls: what the compiler infers can depend on what it was asked
+  // before, and a read must change no call's answer. Only the files set aside, whose programs were
+  // made anew, are asked their calls after the other files' reads, and then their own reads.
+  const readAnswers = new Map<ToolCall, ToolAnswer>();
+  const askRead = (call: ToolCall): void => {
+    const key = keyOf(call);
+    const given = askedAt(call.path, key, ({ checker, members }) => {
+      const member = members.get(key);
+      return member === undefined ? NOT_ANSWERED : readAnswer(checker, member);
+    });
+    readAnswers.set(call, given);
+  };
+  const filesWithCalls = new Set(input.calls.filter((call) => call.read !== true).map((call) => call.path));
+  const reads = input.calls.filter((call) => call.read === true);
+  for (const file of filesWithCalls) askCalls(file);
+  for (const call of reads) if (!failures.setAside(call.path)) askRead(call);
+  for (const file of filesWithCalls) if (failures.setAside(file)) askCalls(file);
+  for (const call of reads) if (!readAnswers.has(call)) askRead(call);
   // A call is answered by the compiler's call at its position, of its name; a call the compiler
   // has none at, as one whose file or position it does not find, has no answer.
-  const called = input.calls.map((call: ToolCall) => (call.read === true ? NOT_ANSWERED : (callsOf(call.path).get(keyOf(call)) ?? NOT_ANSWERED)));
-  // The reads are answered after every call: what the compiler infers can depend on what it was
-  // asked before, and a read must change no call's answer.
-  const answers = called.map((answer, index) => {
-    const call = input.calls[index]!;
-    if (call.read !== true) return answer;
-    const key = keyOf(call);
-    return askedAt(call.path, key, () => {
-      const calls = callsIn(call.path);
-      const member = calls?.members.get(key);
-      return calls == null || member === undefined ? NOT_ANSWERED : readAnswer(calls.checker, member);
-    });
-  });
+  const answers = input.calls.map((call): ToolAnswer => (call.read === true ? readAnswers.get(call) : callAnswers.get(call.path)?.answers.get(keyOf(call))) ?? NOT_ANSWERED);
   if (owned.size > 0 && !projects.madeAny()) throw new Error(`the compiler could make no program of the repo's files, ${failures.last}`);
   // Every answer is given. What failed so far is what they lack; what comes next only adds to them.
   const lost: LostPlace[] = [];

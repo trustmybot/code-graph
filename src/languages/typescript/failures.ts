@@ -6,9 +6,12 @@
 //
 // Most errors make the programs anew, a fresh start, and a compiler that fails everywhere would do so
 // for every place of a repo. So every fresh start of a run, whatever asked for it, counts against one
-// bound, FRESH_STARTS. Past it nothing more is asked: the answers given stand, and the calls and
-// member reads left are unresolved, `tool-error`. Below it each kind of question has a limit of its own:
-// - calls and member reads: per file and per project;
+// bound, FRESH_STARTS. A healthy file never pays for a failing one: a file is set aside at its first
+// failed place, and finished once every other file has its answers. Past the bound no program is made
+// again. When only files set aside are left, the answers given stand, and what those files lack is
+// unresolved, `tool-error`. When a file that never failed still lacks answers, the tool gives up, and
+// the whole repo is resolved by name. Below the bound each kind of question has a limit of its own:
+// - calls and member reads: per file;
 // - the reasons of unresolved calls: per file and for the run;
 // - the may edge rules: for the run.
 // An error is kept as text: the error object holds the stack's functions, and with them the checker
@@ -23,8 +26,6 @@ import { clip, oneLine } from "../kit.ts";
 const FRESH_STARTS = 30;
 /** How many places of one file may fail before the rest of the file is not asked about. */
 const FAILED_PLACES_PER_FILE = 5;
-/** How many places of one project may fail before the rest of the project is not asked about. */
-const FAILED_PLACES_PER_PROJECT = 10;
 /** How many reasons of one file's unresolved calls may fail before the rest of the file's are not asked. */
 const FAILED_REASONS_PER_FILE = 2;
 /** How many reasons may fail in the run before no more are asked. */
@@ -53,7 +54,6 @@ export class Failures {
   /** The places it failed at while a rule read them, each as the note names it, with the error. */
   private readonly rulePlaces = new Map<string, { shown: string; error: string }>();
   private readonly places = new Map<string, Map<string, string>>();
-  private readonly inProject = new Map<string | null, { failed: number; error: string }>();
   private ruleQuestions = 0;
   /** Whether the rule question that is failing has said the place it failed at. */
   private placeSaid = false;
@@ -69,7 +69,7 @@ export class Failures {
     this.lastError = errorText(error);
   }
 
-  /** Whether the run made its programs anew as often as it may: nothing more is asked. */
+  /** Whether the run made its programs anew as often as it may: no program is made again for a question. */
   get stopped(): boolean {
     return this.freshStarts >= FRESH_STARTS;
   }
@@ -80,24 +80,34 @@ export class Failures {
   }
 
   /** Records that the compiler failed at a place of a file, a key of tool.ts's `placeKey`. */
-  placeFailed(file: string, project: string | null, key: string, error: unknown): void {
-    const text = errorText(error);
+  placeFailed(file: string, key: string, error: unknown): void {
     const here = this.places.get(file) ?? new Map<string, string>();
-    this.places.set(file, here.set(key, text));
-    this.inProject.set(project, { failed: (this.inProject.get(project)?.failed ?? 0) + 1, error: text });
+    this.places.set(file, here.set(key, errorText(error)));
   }
 
-  /** The error a place got no answer for: its own, its file's or its project's; undefined when it is to be asked. */
-  errorAt(file: string, project: string | null, key: string): string | undefined {
+  /** Whether the compiler failed at a place of a file, which is finished after the files it never failed at. */
+  setAside(file: string): boolean {
+    return this.places.has(file);
+  }
+
+  /**
+   * The error a place got no answer for: its own, its file's, its project's, or, in a file set aside,
+   * the one the run stopped at; undefined when it is to be asked. With no key, the file's alone.
+   */
+  errorAt(file: string, project: string | null, key?: string): string | undefined {
     const unread = this.files.get(file) ?? this.projects.get(project);
     if (unread !== undefined) return unread;
     const here = this.places.get(file);
-    const own = here?.get(key);
+    if (here === undefined) return undefined;
+    const own = key === undefined ? undefined : here.get(key);
     if (own !== undefined) return own;
-    if (here !== undefined && here.size >= FAILED_PLACES_PER_FILE) return [...here.values()].at(-1);
-    const all = this.inProject.get(project);
-    if (all !== undefined && all.failed >= FAILED_PLACES_PER_PROJECT) return all.error;
+    if (here.size >= FAILED_PLACES_PER_FILE) return [...here.values()].at(-1);
     return this.stopped ? this.lastError : undefined;
+  }
+
+  /** Why the tool gives up, for the layer's note, at a file it never failed at and can no longer ask about. */
+  gaveUp(file: string): string {
+    return `it started over ${this.freshStarts} times, the most a run may, with files it never failed at still unanswered, such as ${file}; last error: ${this.lastError}`;
   }
 
   /** Whether the reason of an unresolved call of a file is still asked; one that is not is counted. */

@@ -94,8 +94,10 @@ function countedAnswersOf(input: Input, runtime: string): Heard & { programs: nu
   }
   writeFileSync(log, "");
   const heard = answersOf(input, runtime, SCRIPT, compiler);
-  return { ...heard, programs: readFileSync(log, "utf8").length };
+  return { ...heard, programs: programsMade() };
 }
+/** How many programs the last run of `countedAnswersOf` made, its runs of the process together. */
+const programsMade = (): number => readFileSync(path.join(scratch, "programs"), "utf8").length;
 
 const TSCONFIG = (options: Record<string, unknown> = {}): string => JSON.stringify({ compilerOptions: { strict: true, module: "esnext", moduleResolution: "bundler", ...options }, include: ["src"] });
 
@@ -138,6 +140,10 @@ const PRODUCER = lines(...chain("() => 1").map((line) => line.replace("function 
 const users = (count: number): string => lines('import { f0 } from "./deep";', ...each(count, (i) => `export function u${i}() { const g = f0(); g(); }`));
 /** A file whose last call is of a function the compiler's library hands over: of the reason `outside-produced`. */
 const OUTSIDE = lines("export const later = (): Promise<number> => new Promise<number>((resolve) => resolve(1));");
+/** A module whose `f0()` gives a value of a type the compiler runs out of stack to find. */
+const DEEP_PRICE = lines("export class Price { total(): number { return 1; } }", ...chain("new Price()").map((line) => line.replace("function f0()", "export function f0()")));
+/** A file with `count` calls the compiler fails at, `total` of what `f0()` gives. */
+const failing = (count: number, from = "./deep"): string => lines(`import { f0 } from "${from}";`, ...each(count, (i) => `export const a${i} = f0().total();`));
 const lostIn = (heard: Heard): number => heard.answers.filter((answer) => "reason" in answer && answer.reason === "tool-error").length;
 
 for (const [name, runtime] of RUNTIMES) {
@@ -247,15 +253,45 @@ for (const [name, runtime] of RUNTIMES) {
       expect(heard.programs).toBe(6);
     });
 
-    test("calls that fail in many projects end the questions at the run's bound, and the answers given stand", () => {
-      const project = (dir: string): [string, string][] => [[`${dir}/tsconfig.json`, JSON.stringify({ include: ["src"] })], ...each(2, (i): [string, string] => [`${dir}/src/lost${i}.ts`, lines('import { f0 } from "../../deep";', ...each(5, (n) => `export const a${n} = f0().total();`))])];
-      const deep = lines("export class Price { total(): number { return 1; } }", ...chain("new Price()").map((line) => line.replace("function f0()", "export function f0()")));
-      const input = inputOf({ "a/tsconfig.json": TSCONFIG(), "a/src/shop.ts": SHOP["src/price.ts"]!, "deep.ts": deep, ...Object.fromEntries(each(4, (i) => project(`p${i}`)).flat()), "z/tsconfig.json": TSCONFIG(), "z/src/use.ts": users(1).replace("./deep", "../../deep"), "z/src/shop.ts": SHOP["src/price.ts"]! });
+    test("files the compiler fails at cost the others nothing, and are finished after them", () => {
+      const read = 'import { price } from "./price";\nexport const held = price().total;\n';
+      // Four failures, then a call and a read that have answers: under the limit of a file, both are still asked.
+      const four = lines(failing(4).trimEnd(), read.trimEnd());
+      const input = inputOf({ "tsconfig.json": SHOP["tsconfig.json"]!, "src/a.ts": failing(5), "src/deep.ts": DEEP_PRICE, "src/m.ts": four, ...SHOP, "src/read.ts": read });
+      for (const [file, text] of [["src/m.ts", four], ["src/read.ts", read]] as const) input.calls.push({ path: file, pos: text.lastIndexOf("total"), name: "total", read: true });
+      const heard = countedAnswersOf(input, runtime);
+      const others = heard.answers.filter((_, i) => !["src/a.ts", "src/m.ts"].includes(input.calls[i]!.path));
+      expect(others.length).toBeGreaterThan(DEEP);
+      expect(others.every((answer) => "nodes" in answer)).toBe(true);
+      const total: ToolAnswer = { nodes: [input.nodes.findIndex((node) => node.path === "src/price.ts" && node.name === "total")] };
+      expect(heard.answers.slice(-2)).toEqual([total, total]);
+      const named = (file: string, name: string): ToolAnswer[] => heard.answers.filter((_, i) => input.calls[i]!.path === file && input.calls[i]!.name === name && input.calls[i]!.read !== true);
+      const failed: ToolAnswer = { state: "unresolved", reason: "tool-error" };
+      const f0: ToolAnswer = { nodes: [input.nodes.findIndex((node) => node.name === "f0")] };
+      // A file set aside goes on where it stopped, at the call of `f0` in the call that failed, up to its fifth failure.
+      expect(named("src/a.ts", "total")).toEqual(each(5, () => failed));
+      expect(named("src/a.ts", "f0")).toEqual([...each(4, () => f0), failed]);
+      expect(named("src/m.ts", "total")).toEqual(each(4, () => failed));
+      expect(named("src/m.ts", "f0")).toEqual(each(4, () => f0));
+      expect(named("src/m.ts", "price")).toEqual([{ nodes: [input.nodes.findIndex((node) => node.name === "price")] }]);
+      expect(heard.notes.join("\n")).toContain("10 calls and member reads in 2 files got no answer and are stored unresolved");
+      // The first program, and one after each of the nine errors: no failed place is asked twice.
+      expect(heard.programs).toBe(10);
+    });
+
+    test("files set aside in many projects end at the run's bound, and every other file keeps its answers", () => {
+      const project = (dir: string): [string, string][] => [[`${dir}/tsconfig.json`, JSON.stringify({ include: ["src"] })], ...each(2, (i): [string, string] => [`${dir}/src/lost${i}.ts`, failing(5, "../../deep")])];
+      const input = inputOf({ "a/tsconfig.json": TSCONFIG(), "a/src/shop.ts": SHOP["src/price.ts"]!, "deep.ts": DEEP_PRICE, ...Object.fromEntries(each(4, (i) => project(`p${i}`)).flat()), "z/tsconfig.json": TSCONFIG(), "z/src/use.ts": users(1).replace("./deep", "../../deep"), "z/src/shop.ts": SHOP["src/price.ts"]! });
       const heard = countedAnswersOf(input, runtime);
       const of = (dir: string): ToolAnswer[] => heard.answers.filter((_, i) => input.calls[i]!.path.startsWith(dir));
       expect(of("a/").length).toBeGreaterThan(0);
       expect(of("a/").every((answer) => "nodes" in answer)).toBe(true);
-      expect(of("z/")).toEqual(of("z/").map(() => ({ state: "unresolved", reason: "tool-error" })));
+      expect(of("z/").length).toBeGreaterThan(0);
+      expect(of("z/").filter((answer) => "reason" in answer && answer.reason === "tool-error")).toEqual([]);
+      // The files set aside are finished in order: the first has the answers between its five failures, the last none after its first.
+      const answeredIn = (file: string): number => heard.answers.filter((answer, i) => input.calls[i]!.path === file && "nodes" in answer).length;
+      expect(answeredIn("p0/src/lost0.ts")).toBe(4);
+      expect(answeredIn("p3/src/lost1.ts")).toBe(0);
       expect(heard.notes.join("\n")).toContain("got no answer and are stored unresolved");
       expect(heard.notes.join("\n")).toContain("not every call was read for may edges");
       // Each fresh start makes the one program the next question needs, and the notes need each one made.
@@ -263,27 +299,51 @@ for (const [name, runtime] of RUNTIMES) {
       expect(heard.programs).toBeLessThanOrEqual(FRESH_STARTS + 2 * 6);
     });
 
+    test("more failing files than the run's bound end the tool, once, with why", () => {
+      const lost = Object.fromEntries(each(FRESH_STARTS + 1, (i) => [`src/lost${String(i).padStart(2, "0")}.ts`, failing(1)]));
+      const input = inputOf({ "tsconfig.json": TSCONFIG(), "src/deep.ts": DEEP_PRICE, ...lost, "src/shop.ts": SHOP["src/price.ts"]! });
+      expect(() => countedAnswersOf(input, runtime)).toThrow(/^it started over 30 times, the most a run may, with files it never failed at still unanswered, such as src\/lost30\.ts; last error: RangeError: Maximum call stack size exceeded/);
+      // Run again without a file, the process would make as many programs once more.
+      expect(programsMade()).toBe(FRESH_STARTS);
+    });
+
+    test("as many failing files as the run's bound, and none after them, leave the repo its answers", () => {
+      const lost = Object.fromEntries(each(FRESH_STARTS, (i) => [`src/lost${String(i).padStart(2, "0")}.ts`, failing(1)]));
+      const input = inputOf({ "tsconfig.json": TSCONFIG(), "src/deep.ts": DEEP_PRICE, "src/shop.ts": SHOP["src/price.ts"]!, ...lost });
+      const heard = countedAnswersOf(input, runtime);
+      // In each file the call that failed, and the one after it, which the bound leaves unasked.
+      expect(lostIn(heard)).toBe(2 * FRESH_STARTS);
+      expect(heard.answers.filter((_, i) => !input.calls[i]!.path.startsWith("src/lost")).every((answer) => "nodes" in answer)).toBe(true);
+      expect(heard.notes.join("\n")).toContain(`${2 * FRESH_STARTS} calls and member reads in ${FRESH_STARTS} files got no answer`);
+    });
+
     for (const [what, file, error] of [
       ["projects the compiler can make no program of", "unmade.ts", "no program"],
       ["files the compiler can give no symbols", "unbound.ts", "no symbols"],
     ] as const) {
-      test(`${what} end the questions at the run's bound, and the answers given stand`, () => {
-        const PROJECTS = 40;
-        const repo = Object.fromEntries(
-          each(PROJECTS, (i): [string, string][] => {
-            const n = String(i).padStart(2, "0");
-            // A good project's file before each that fails, so there is a program to make anew.
-            return [[`${n}a/tsconfig.json`, TSCONFIG()], [`${n}a/src/price.ts`, SHOP["src/price.ts"]!], [`${n}b/tsconfig.json`, TSCONFIG()], [`${n}b/src/${file}`, "export const one = String(1);\n"], [`${n}b/src/z.ts`, SHOP["src/price.ts"]!]];
-          }).flat(),
+      const repoOf = (projects: number): Input =>
+        inputOf(
+          Object.fromEntries(
+            each(projects, (i): [string, string][] => {
+              const n = String(i).padStart(2, "0");
+              // A good project's file before each that fails, so there is a program to make anew.
+              return [[`${n}a/tsconfig.json`, TSCONFIG()], [`${n}a/src/price.ts`, SHOP["src/price.ts"]!], [`${n}b/tsconfig.json`, TSCONFIG()], [`${n}b/src/${file}`, "export const one = String(1);\n"], [`${n}b/src/z.ts`, SHOP["src/price.ts"]!]];
+            }).flat(),
+          ),
         );
-        const input = inputOf(repo);
+
+      test(`a few ${what} cost the others nothing`, () => {
+        const input = repoOf(3);
         const heard = countedAnswersOf(input, runtime);
         const good = heard.answers.filter((_, i) => /^\d+a/.test(input.calls[i]!.path));
-        const kept = good.filter((answer) => "nodes" in answer).length;
-        expect(kept).toBe(FRESH_STARTS);
-        expect(good.slice(kept)).toEqual(good.slice(kept).map(() => ({ state: "unresolved", reason: "tool-error" })));
+        expect(good.length).toBeGreaterThan(0);
+        expect(good.every((answer) => "nodes" in answer)).toBe(true);
         expect(heard.notes.join("\n")).toContain(error);
-        expect(heard.programs).toBeLessThanOrEqual(3 * FRESH_STARTS + 1);
+      });
+
+      test(`${what} end the tool at the run's bound while others are unanswered`, () => {
+        expect(() => countedAnswersOf(repoOf(40), runtime)).toThrow(new RegExp(`^it started over 30 times, the most a run may, .*${error}`));
+        expect(programsMade()).toBeLessThanOrEqual(3 * FRESH_STARTS + 1);
       });
     }
   });
