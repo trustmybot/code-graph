@@ -93,12 +93,7 @@ function boundValue(ctx: RuleContext, call: CallSite): BoundValue | null {
   const known = boundRead.get(ctx) ?? new Map<AnyNode, BoundValue | null>();
   boundRead.set(ctx, known);
   if (known.has(call.node)) return known.get(call.node)!;
-  let bound: BoundValue | null = null;
-  try {
-    bound = readBoundValue(ctx, call);
-  } catch {
-    bound = null;
-  }
+  const bound = readBoundValue(ctx, call);
   known.set(call.node, bound);
   return bound;
 }

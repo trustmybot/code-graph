@@ -180,10 +180,13 @@ function calledMember(ctx: RuleContext, call: CallSite): CalledMember | null {
   membersRead.set(ctx, known);
   if (known.has(call.node)) return known.get(call.node)!;
   let member: CalledMember | null = null;
-  try {
-    member = readMember(ctx, call);
-  } catch {
-    member = null;
+  if (!ctx.failedAt(call.node)) {
+    try {
+      member = readMember(ctx, call);
+    } catch (error) {
+      ctx.failed(call.node, error);
+      throw error;
+    }
   }
   known.set(call.node, member);
   return member;
@@ -266,7 +269,9 @@ function storesOf(ctx: RuleContext, answered: readonly Answered[]): Map<string, 
   for (const { file: sf, checker } of names.size === 0 ? [] : ctx.repoFiles()) {
     const visit = (n: TS.Node): void => {
       try {
-        if (ts.isObjectLiteralExpression(n)) {
+        if (ctx.failedAt(n)) {
+          // A place the compiler fails on stores nothing the rule can read.
+        } else if (ts.isObjectLiteralExpression(n)) {
           for (const p of n.properties) {
             if (!ts.isPropertyAssignment(p) && !ts.isShorthandPropertyAssignment(p) && !ts.isMethodDeclaration(p)) continue;
             const name = keyName(ts, p.name);
@@ -299,12 +304,20 @@ function storesOf(ctx: RuleContext, answered: readonly Answered[]): Map<string, 
             file(rootKeys(checker, checker.getSymbolAtLocation(key)), n, fn !== null ? { checker, fn } : { checker, value: n.right });
           }
         }
-      } catch {
-        // A place the compiler fails on stores nothing the rule can read.
+      } catch (error) {
+        ctx.failed(n, error);
+        throw error;
       }
       ts.forEachChild(n, visit);
     };
-    visit(sf);
+    if (ctx.failedAt(sf)) continue;
+    try {
+      visit(sf);
+    } catch (error) {
+      // A file nested too deep to walk, unless a place in it said so first.
+      ctx.failed(sf, error);
+      throw error;
+    }
   }
   storesRead.set(ctx, stores);
   return stores;

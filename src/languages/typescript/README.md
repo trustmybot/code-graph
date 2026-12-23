@@ -63,7 +63,7 @@ Type-based resolution gives each unresolved call the reason the compiler's own f
 | `ambiguous` | The symbol's declarations in the repo that run code are several nodes |
 | `outside-type-only` | A callee that is no name, whose resolved signature is declared outside the repo by a type alone (a function type, a call or method signature), and that is not `outside-produced` |
 | `outside-produced` | Every signature of the callee's type is declared outside the repo, and the callee is the result of a call or a `new` whose callee's declarations are all outside the repo, called in place (`gate(true)("x", fn)`) or through a name bound once to it, a `const` or a destructuring with no default (`const [n, setN] = counter(0); setN(1)`); or a parameter, never bound again and with no default, of an arrow function or a function expression written in place as an argument of such a call or `new` (`resolve` in `new Promise((resolve) => resolve(1))`). The producing call is handed no argument the compiler has no type for. Read in [produced.ts](produced.ts) from syntax and types alone. Not external: outside code can hand back a function the repo gave it at another call, as `bus.on("x", alpha); const [first] = bus.listeners("x"); first()` runs `alpha` |
-| `tool-error` | The compiler throws while it reads the callee's alias or the callee's values; or it gives the call no answer: it finds no call at the graph's place of that name, as when the file or the position is not found, or the call is one of two calls of one file that share a key |
+| `tool-error` | The compiler throws while it answers the call, or failed too often around it, or could not read its file ([When the compiler fails](#when-the-compiler-fails)); or it gives the call no answer: it finds no call at the graph's place of that name, as when the file or the position is not found, or the call is one of two calls of one file that share a key |
 
 Every unresolved call the tool answers states a reason: its type holds no unresolved answer without one, and [unresolved-reasons.test.ts](../../../tests/unit/typescript/unresolved-reasons.test.ts) fails when a call is stored with none. The caller's own symbol named only because a function with no node is written in it, as the arrow of `const clock = options.now ?? (() => new Date()); clock()`, is no may edge candidate: it is the call's caller calling its own code ([CODE_GRAPH.md, "Granularity"](../../../docs/CODE_GRAPH.md#granularity)), so it is dropped before any rule's candidates become may edges, and counts in no "1 of N"; a call with no other candidate has no may edge. The caller is the nearest function or class around the call, as the graph names its caller, so a call in a function the graph names by its use keeps the candidate. The caller named by a real reference, as `visitAll(3, visitAll)` reaching `next(…)` inside `visitAll`, stays.
 
@@ -72,6 +72,20 @@ Every unresolved call the tool answers states a reason: its type holds no unreso
 The compiler runs in a JavaScript process of its own ([process.ts](process.ts)), which [the Rust adapter](../../../rust/tools/src/typescript.rs) starts on the `node` of the search path, or on its `bun` when there is no `node`. The process needs Node 22.15 or later (on Node 23, 23.5 or later), the first versions with [`module.registerHooks`](https://nodejs.org/api/module.html#moduleregisterhooksoptions), or Bun.
 
 Node is asked for that function, not for its version, before anything of the script is loaded, in the same start that then runs the script. When it lacks the function, the process runs on Bun if the search path has it. With no Bun, the graph is built by name-based resolution, and the layer's note names the Node found, its version and the lowest that works.
+
+The process and the adapter talk over its standard input and output, one JSON value a line. Each line the process writes starts with a mark the adapter makes up for the run; any other line of standard output is skipped, and standard error is read only to say why a process died. So nothing else that is printed is taken for an answer: not the compiler's log of module resolution, which a config with `traceResolution` asks for, nor a warning of the runtime.
+
+## When the compiler fails
+
+An error of the compiler costs the place it was thrown at, not the repo ([tool.ts](tool.ts), [failures.ts](failures.ts)). A common one is a question that runs out of stack: a type that rests on thousands of others, each asked for inside the one before.
+
+- **A place.** The call or member read is stored unresolved, `tool-error`. A place a may edge rule reads gives that rule nothing.
+- **The checker is not used again.** It writes its own state and the flow graph of the syntax trees as it works, and restores neither when it throws, so a later answer could be wrong. Every program is made anew, its files parsed again, and the next question is asked of that one.
+- **A file.** After 5 failed places the rest of a file is not asked about. A file the compiler cannot parse or bind is left out of every program, so calls into it are unresolved too.
+- **A project.** After 10 failed places the rest of a project is not asked about; one whose program cannot be made has no answer. After 5 failed questions the may edge rules are asked no more.
+- **The process.** One that dies, as when it runs out of memory, is started again without the calls of the file it was answering, twice at most and within the one time limit.
+
+The layer's note counts what was lost and gives one example with its error. The whole repo is resolved by name only when the process does not start, dies before it names a file or more than twice, runs out of time, or can make no program at all.
 
 ## Installed packages the compiler could not find
 

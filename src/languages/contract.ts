@@ -437,6 +437,9 @@ export interface ToolInput {
   // OpenedTool's `accessed`.
   fields?: readonly ToolField[];
   accesses?: readonly ToolCall[];
+  // Told the file whose calls the tool goes on to answer, and null when it answers none, so that a
+  // process that dies is known to have died on that file; absent when no one asks.
+  answering?(path: string | null): void;
 }
 
 // A field node of the graph a tool may resolve an access to: its file, the qualified name of the

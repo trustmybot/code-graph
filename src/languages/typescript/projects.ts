@@ -22,9 +22,14 @@
 // References", TypeScript 3.7). The programs share the files they parse through the compiler's
 // document registry, which hands one parse to every program whose settings parse and bind a file
 // alike; each program's checker answers only for the files its config owns.
+//
+// An error the compiler throws while a file is parsed or bound costs that file, which every program is
+// made without; one it throws while a config is read or a program is made costs that config or
+// project (failures.ts).
 import path from "node:path";
 import type TS from "typescript5";
 import { type CommitFiles, commitHost, INSTALLED_DIR, type TypeScriptModule } from "./compiler.ts";
+import { errorText, type Failures } from "./failures.ts";
 
 /** The names of a folder's own config, in the order the compiler's language service looks for them. */
 const FOLDER_CONFIGS = ["tsconfig.json", "jsconfig.json"] as const;
@@ -51,6 +56,9 @@ type MatchFiles = (
   realpath: (file: string) => string,
 ) => string[];
 
+/** The compiler's binder, which gives a file its symbols; not in its typed surface, so its presence is checked. */
+type Binding = { bindSourceFile?: (file: TS.SourceFile, options: TS.CompilerOptions) => void };
+
 /** A host as the language service gives a program: referenced projects read from their source. */
 type ProjectHost = TS.CompilerHost & { useSourceOfProjectReferenceRedirect(): boolean };
 
@@ -59,8 +67,16 @@ export type ProjectProgram = { config: string | null; program: TS.Program };
 
 /** The programs of a repo at a commit: the one each file is resolved in. */
 export type Projects = {
-  /** The program of the project that owns `file`, a path from the repo's top. */
-  programOf(file: string): TS.Program;
+  /** The program of the project that owns `file`, a path from the repo's top; undefined when none could be made. */
+  programOf(file: string): TS.Program | undefined;
+  /** The config that owns `file`; null when none does. */
+  configOf(file: string): string | null;
+  /**
+   * Forgets every program and every file parsed: the next one asked for is made anew. For after a
+   * checker threw, which leaves its own state half written, and the flow graph of the syntax trees the
+   * programs share too.
+   */
+  startOver(): void;
   /** The programs made so far, in the order they were first asked for. */
   programs(): readonly TS.Program[];
   /** The programs made so far, each with its config, in the same order. */
@@ -69,9 +85,10 @@ export type Projects = {
 
 /**
  * The projects of the repo at the commit, for the files `owned`: each file's owning config found as
- * the compiler finds it, and one program per owner, made when first asked for.
+ * the compiler finds it, and one program per owner, made when first asked for. What the compiler
+ * fails at is recorded in `failures`, whose files are left out of every program.
  */
-export function projectsOf(ts: TypeScriptModule, root: string, files: CommitFiles, owned: Iterable<string>): Projects {
+export function projectsOf(ts: TypeScriptModule, root: string, files: CommitFiles, owned: Iterable<string>, failures: Failures): Projects {
   const matchFiles = (ts as unknown as { matchFiles?: MatchFiles }).matchFiles;
   if (typeof matchFiles !== "function") throw new Error("the TypeScript compiler has no matchFiles to read a config's include");
   const reader = commitHost(ts, root, files, {});
@@ -113,12 +130,36 @@ export function projectsOf(ts: TypeScriptModule, root: string, files: CommitFile
     // A config that cannot be read owns no file.
     onUnRecoverableConfigFileDiagnostic: () => {},
   };
+  /** A file's path as a note names it: from the repo's top, or whole when it is outside. */
+  const shown = (file: string): string => {
+    const rel = path.relative(root, file);
+    return rel.startsWith("..") || path.isAbsolute(rel) ? file : rel.split(path.sep).join("/");
+  };
+  // The compiler has one parser and one binder for every file, which clear their state only at a
+  // file's end: after an error, an empty file clears it before the next. Not where the error is
+  // caught, where the stack may still be nearly full.
+  const { bindSourceFile } = ts as unknown as Binding;
+  let leftHalfway = false;
+  const cleared = (): void => {
+    if (!leftHalfway) return;
+    const empty = ts.createSourceFile("empty.ts", "", ts.ScriptTarget.ESNext);
+    bindSourceFile?.(empty, {});
+    leftHalfway = false;
+  };
   const extendedConfigCache = new Map<string, TS.ExtendedConfigCacheEntry>();
   const parsed = new Map<string, TS.ParsedCommandLine | null>();
   const parsedConfig = (config: string): TS.ParsedCommandLine | null => {
     const known = parsed.get(config);
     if (known !== undefined) return known;
-    const read = configHost.fileExists(config) ? (ts.getParsedCommandLineOfConfigFile(config, undefined, configHost, extendedConfigCache) ?? null) : null;
+    let read: TS.ParsedCommandLine | null = null;
+    try {
+      cleared();
+      if (configHost.fileExists(config)) read = ts.getParsedCommandLineOfConfigFile(config, undefined, configHost, extendedConfigCache) ?? null;
+    } catch (error) {
+      // As a config that cannot be read, it owns no file.
+      leftHalfway = true;
+      failures.configs.set(shown(config), errorText(error));
+    }
     parsed.set(config, read);
     return read;
   };
@@ -204,11 +245,26 @@ export function projectsOf(ts: TypeScriptModule, root: string, files: CommitFile
     if (owner === null) unowned.push(path.join(root, rel));
   }
 
-  const registry = ts.createDocumentRegistry(true, root);
+  let registry = ts.createDocumentRegistry(true, root);
   const programs = new Map<string | null, TS.Program>();
-  const programFor = (config: string | null): TS.Program => {
+  /** Gives each file of a program its symbols, as its checker does first; false when the compiler failed at one, now left out. */
+  const bound = (program: TS.Program): boolean => {
+    if (bindSourceFile === undefined) return true;
+    const before = failures.files.size;
+    for (const file of program.getSourceFiles()) {
+      try {
+        cleared();
+        bindSourceFile(file, program.getCompilerOptions());
+      } catch (error) {
+        leftHalfway = true;
+        failures.files.set(shown(file.fileName), errorText(error));
+      }
+    }
+    return failures.files.size === before;
+  };
+  const programFor = (config: string | null): TS.Program | undefined => {
     const known = programs.get(config);
-    if (known !== undefined) return known;
+    if (known !== undefined || failures.projects.has(config)) return known;
     const project = config === null ? null : parsedConfig(config);
     const options: TS.CompilerOptions = project?.options ?? { ...ts.getDefaultCompilerOptions(), allowJs: true };
     const base = commitHost(ts, root, files, options);
@@ -217,20 +273,45 @@ export function projectsOf(ts: TypeScriptModule, root: string, files: CommitFile
       useSourceOfProjectReferenceRedirect: () => true,
       getParsedCommandLine: (file) => parsedConfig(path.resolve(file)) ?? undefined,
       getSourceFile: (file, languageVersionOrOptions) => {
+        if (failures.files.has(shown(file))) return undefined;
         const text = base.readFile(file);
-        return text === undefined ? undefined : registry.acquireDocument(file, options, ts.ScriptSnapshot.fromString(text), COMMIT_VERSION, undefined, languageVersionOrOptions);
+        if (text === undefined) return undefined;
+        try {
+          cleared();
+          return registry.acquireDocument(file, options, ts.ScriptSnapshot.fromString(text), COMMIT_VERSION, undefined, languageVersionOrOptions);
+        } catch (error) {
+          leftHalfway = true;
+          failures.files.set(shown(file), errorText(error));
+          return undefined;
+        }
       },
     };
-    const program = ts.createProgram({ rootNames: project?.fileNames ?? unowned, options, projectReferences: project?.projectReferences, host });
-    programs.set(config, program);
-    return program;
+    try {
+      // Each time round leaves out at least one more file, so it ends.
+      for (;;) {
+        const program = ts.createProgram({ rootNames: project?.fileNames ?? unowned, options, projectReferences: project?.projectReferences, host });
+        if (!bound(program)) continue;
+        program.getTypeChecker();
+        programs.set(config, program);
+        return program;
+      }
+    } catch (error) {
+      failures.projects.set(config, errorText(error));
+      return undefined;
+    }
   };
 
+  const configOf = (file: string): string | null => {
+    const owner = owners.get(file);
+    if (owner === undefined) throw new Error(`${file} was not given to the projects`);
+    return owner;
+  };
   return {
-    programOf: (file) => {
-      const owner = owners.get(file);
-      if (owner === undefined) throw new Error(`${file} was not given to the projects`);
-      return programFor(owner);
+    programOf: (file) => programFor(configOf(file)),
+    configOf,
+    startOver: () => {
+      programs.clear();
+      registry = ts.createDocumentRegistry(true, root);
     },
     programs: () => [...programs.values()],
     projectPrograms: () => [...programs].map(([config, program]) => ({ config, program })),

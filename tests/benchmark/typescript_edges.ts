@@ -14,6 +14,7 @@ import ts from "typescript5";
 import { BASE_LAYER, buildLayer, FUNCTION_KINDS, openGraphDb, resolveCommit } from "../../src/index.ts";
 import { calleeOf as calleeIn, isCallNode, originalNames as originalIn } from "../../src/languages/typescript/compiler.ts";
 import { coveredLanguage, functionStartLine, scriptKind } from "./ts_coverage.ts";
+import { Failures } from "../../src/languages/typescript/failures.ts";
 import { projectsOf } from "../../src/languages/typescript/projects.ts";
 import { isImportConfigPath } from "./addon.ts";
 import { commitReader, listTree, readBlobs } from "./git-tree.ts";
@@ -137,8 +138,12 @@ export function compilerProgram(repoDir: string, commit: string, texts = commitT
     const text = blobs.get(e.blob);
     if (text !== undefined && !withConfigs.has(e.path)) withConfigs.set(e.path, text);
   }
-  const projects = projectsOf(ts, root, { texts: withConfigs, installed: false, read: commitReader(root, tree) }, texts.keys());
-  const programOf = (file: string) => projects.programOf(file);
+  const projects = projectsOf(ts, root, { texts: withConfigs, installed: false, read: commitReader(root, tree) }, texts.keys(), new Failures());
+  const programOf = (file: string) => {
+    const program = projects.programOf(file);
+    if (program === undefined) throw new Error(`the compiler could make no program for ${file}`);
+    return program;
+  };
   const checkerOf = (file: string) => programOf(file).getTypeChecker();
   const rel = (file: string) => path.relative(root, file).split(path.sep).join("/");
   const inRepo = (sf: ts.SourceFile) => texts.has(rel(sf.fileName));

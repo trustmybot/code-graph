@@ -3,9 +3,14 @@
 //! stays in a JS process that runs src/languages/typescript/tool.ts unchanged. This adapter starts
 //! that process (src/languages/typescript/process.ts) on Node or on Bun, writes it the repo's files
 //! and the graph's calls, answers each file of the commit it asks for, and reads its answers: the
-//! same ToolAnswers, notes and places tool.ts gives the build in its own process. A Node too old for
+//! same ToolAnswers, notes and places tool.ts gives the build in its own process. Each line the
+//! process writes for the adapter starts with a mark made up for the run: any other line of its
+//! standard output is no answer and is skipped. A process that fails while it answers about one file
+//! is started again without that file's calls, MAX_RETRIES times at most. A Node too old for
 //! the script is passed over for Bun, and named when there is none. A runtime that does not start, a process that ends before it answers and one that runs past its time are each
 //! the adapter's failure, worded as the other adapters word theirs.
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::Stdio;
@@ -35,7 +40,7 @@ pub const COMPILER_HOLDS: [&str; 2] = ["lib/typescript.js", "lib/lib.es5.d.ts"];
 /// The JS runtimes that can run the process, in the order the find order tries them.
 pub const RUNTIMES: [&str; 2] = ["node", "bun"];
 
-/// What Node runs in place of the script, given the script's path: the script itself, imported, or
+/// What Node runs in place of the script, given the script's path and the mark of the run's lines: the script itself, imported, or
 /// on a Node with no `module.registerHooks`, which the script needs, an answer that names the
 /// version found and the lowest that works. It loads nothing of the script before the check and is
 /// written in JavaScript any Node reads, since an older one may not load the script at all. A Bun
@@ -48,15 +53,22 @@ if (process.versions.bun || typeof require("module").registerHooks === "function
   ["require", "module", "exports", "__filename", "__dirname"].forEach(function (name) { delete globalThis[name]; });
   import(url);
 } else {
-  require("fs").writeSync(1, JSON.stringify({
+  require("fs").writeSync(1, process.argv[2] + " " + JSON.stringify({
     unavailable: "Node " + process.versions.node + " at " + process.execPath + " is too old to run it: it needs Node 22.15 or later (on Node 23, 23.5 or later), or Bun",
     runtimeTooOld: true
   }) + "\n");
 }
 "#;
 
-/// How long the process may run before it is stopped.
+/// How long the process may run before it is stopped, every run of one answer together.
 pub const PROCESS_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How many times a process that failed on one file is started again, each time without that file's
+/// calls. A process that failed on no file it named would fail alike, and is not started again.
+pub const MAX_RETRIES: usize = 2;
+
+/// The longest error of a failed process a note keeps, in characters.
+const NOTE_ERROR_CHARS: usize = 200;
 
 /// The release of an npm package at a version, as `npmRelease` in src/languages/npm.ts makes it.
 fn npm_release(name: &str, version: &str, sha512: &str) -> ToolRelease {
@@ -200,6 +212,25 @@ enum Heard {
     Ended,
 }
 
+/// A run of the process that gave no answers: why, and the file whose calls it was answering, when it
+/// said one.
+struct Failure {
+    why: String,
+    file: Option<String>,
+}
+
+impl From<String> for Failure {
+    fn from(why: String) -> Self {
+        Failure { why, file: None }
+    }
+}
+
+/// A mark for the lines of one run, which no text of the repo can hold by design or by chance.
+fn new_mark() -> String {
+    let part = || RandomState::new().build_hasher().finish();
+    format!("code-graph-{:016x}{:016x}", part(), part())
+}
+
 /// Why the process failed, as the build words a failed tool: the adapter's name, then why.
 fn failed(why: &str) -> String {
     format!("the TypeScript compiler's process failed: {why}")
@@ -207,37 +238,55 @@ fn failed(why: &str) -> String {
 
 impl OpenedTypeScript {
     /// The request's line: the compiler's folder and the repo's, absolute as the process starts in
-    /// another folder, the repo's files and settings files, and the graph's nodes and calls.
-    fn request(&self, input: &ToolInput) -> String {
+    /// another folder, the repo's files and settings files, and the graph's nodes and calls but those
+    /// of the files left out.
+    fn request(&self, input: &ToolInput, left_out: &[(String, String)]) -> String {
+        let calls: Vec<_> = input
+            .calls
+            .iter()
+            .filter(|call| !is_left_out(left_out, &call.path))
+            .collect();
         json!({
             "compiler": absolute(&self.compiler),
             "repoDir": absolute(&self.repo_dir),
             "files": input.files,
             "configs": input.configs,
             "nodes": input.nodes,
-            "calls": input.calls,
+            "calls": calls,
         })
         .to_string()
     }
 
     /// Runs the process on the first runtime that is not too old for it; when each is, the first
     /// one's answer, the one a user expects to be used.
-    fn run(&self, input: &ToolInput) -> Result<Reply, String> {
+    fn run(
+        &self,
+        input: &ToolInput,
+        left_out: &[(String, String)],
+        deadline: Instant,
+    ) -> Result<Reply, Failure> {
         let mut too_old = None;
         for runtime in &self.runtimes {
-            match self.run_on(runtime, input)? {
+            match self.run_on(runtime, input, left_out, deadline)? {
                 Reply::RuntimeTooOld(why) => too_old = too_old.or(Some(why)),
                 reply => return Ok(reply),
             }
         }
         too_old
             .map(Reply::RuntimeTooOld)
-            .ok_or_else(|| failed("it was given no JS runtime"))
+            .ok_or_else(|| failed("it was given no JS runtime").into())
     }
 
     /// Runs the process on a runtime and the input, in its script's folder, and reads its last line; every file of
     /// the commit it asks for is answered from the input's reader.
-    fn run_on(&self, runtime: &str, input: &ToolInput) -> Result<Reply, String> {
+    fn run_on(
+        &self,
+        runtime: &str,
+        input: &ToolInput,
+        left_out: &[(String, String)],
+        deadline: Instant,
+    ) -> Result<Reply, Failure> {
+        let mark = new_mark();
         let script = absolute(&self.script);
         let mut command = command_in(runtime, &folder_of(&script));
         if is_node(runtime) {
@@ -245,26 +294,32 @@ impl OpenedTypeScript {
         }
         let mut child = command
             .arg(&script)
+            .arg(&mark)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| failed(&spawn_failure(runtime, &error)))?;
-        let deadline = Instant::now() + self.timeout;
         let mut stdin = child.stdin.take().expect("its input is piped");
         let stdout = child.stdout.take().expect("its output is piped");
         let stderr = child.stderr.take().expect("its errors are piped");
         let (lines, heard) = mpsc::channel();
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                match line {
-                    Ok(line) => {
-                        if lines.send(Heard::Line(line)).is_err() {
-                            return;
-                        }
+            // Read as bytes: what else is written there may be no UTF-8.
+            let mut stdout = BufReader::new(stdout);
+            let mut line = Vec::new();
+            // A line the process ended in the middle of is no answer either.
+            while stdout.read_until(b'\n', &mut line).is_ok() && line.ends_with(b"\n") {
+                let marked = line
+                    .strip_prefix(mark.as_bytes())
+                    .and_then(|rest| rest.strip_prefix(b" "));
+                if let Some(text) = marked {
+                    let text = String::from_utf8_lossy(text).into_owned();
+                    if lines.send(Heard::Line(text)).is_err() {
+                        return;
                     }
-                    Err(_) => break,
                 }
+                line.clear();
             }
             let _ = lines.send(Heard::Ended);
         });
@@ -274,7 +329,9 @@ impl OpenedTypeScript {
             text
         });
         // A process that ends before it reads the request is heard ending below.
-        let _ = writeln!(stdin, "{}", self.request(input)).and_then(|()| stdin.flush());
+        let _ = writeln!(stdin, "{}", self.request(input, left_out)).and_then(|()| stdin.flush());
+        // The file whose calls the process is answering, once it says one.
+        let mut file: Option<String> = None;
         let outcome = loop {
             let line = match heard.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             {
@@ -286,11 +343,23 @@ impl OpenedTypeScript {
                     return Err(failed(&format!(
                         "it ran past {} seconds and was stopped",
                         self.timeout.as_secs()
-                    )));
+                    ))
+                    .into());
                 }
             };
-            let value: Value = serde_json::from_str(&line)
-                .map_err(|error| failed(&format!("it wrote a line that is no JSON ({error})")))?;
+            let value: Value = match serde_json::from_str(&line) {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let why = failed(&format!("it wrote a line that is no JSON ({error})"));
+                    return Err(Failure { why, file });
+                }
+            };
+            if let Some(path) = value.get("answering") {
+                file = path.as_str().map(str::to_string);
+                continue;
+            }
             match value.get("read") {
                 Some(Value::String(rel)) => {
                     let text = (input.read)(rel);
@@ -307,37 +376,99 @@ impl OpenedTypeScript {
         match outcome {
             Some(value) => {
                 let _ = child.wait();
-                reply_of(&value).map_err(|why| failed(&why))
+                match reply_of(&value) {
+                    Ok(Reply::Error(why)) => Err(Failure { why, file }),
+                    Ok(reply) => Ok(reply),
+                    Err(why) => Err(Failure {
+                        why: failed(&why),
+                        file,
+                    }),
+                }
             }
             None => {
                 let status = child.wait().map_err(|error| failed(&error.to_string()))?;
                 let text = errors.join().unwrap_or_default();
                 let said = text.trim();
-                Err(failed(&if said.is_empty() {
+                let why = failed(&if said.is_empty() {
                     format!("it ended with {status} before it answered")
                 } else {
                     format!("it ended with {status} before it answered ({said})")
-                }))
+                });
+                Err(Failure { why, file })
             }
         }
     }
 }
 
+/// Whether a file's calls are left out of a run, the process having failed on them.
+fn is_left_out(left_out: &[(String, String)], path: &str) -> bool {
+    left_out.iter().any(|(file, _)| file == path)
+}
+
+/// The answers of a run for every call of the input: each of a file left out is unresolved, the tool
+/// having failed at it.
+fn with_left_out(
+    input: &ToolInput,
+    left_out: &[(String, String)],
+    answers: Vec<ToolAnswer>,
+) -> Vec<ToolAnswer> {
+    if left_out.is_empty() {
+        return answers;
+    }
+    let unanswered = || ToolAnswer::Unresolved {
+        reason: Some(UnresolvedReason::ToolError),
+        may: Vec::new(),
+    };
+    let mut answers = answers.into_iter();
+    input
+        .calls
+        .iter()
+        .map(|call| {
+            if is_left_out(left_out, &call.path) {
+                unanswered()
+            } else {
+                answers.next().unwrap_or_else(unanswered)
+            }
+        })
+        .collect()
+}
+
 impl OpenedTool for OpenedTypeScript {
     fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
-        match self.run(input)? {
+        let deadline = Instant::now() + self.timeout;
+        // The files the process failed on, each with why.
+        let mut left_out: Vec<(String, String)> = Vec::new();
+        let reply = loop {
+            match self.run(input, &left_out, deadline) {
+                Ok(reply) => break reply,
+                Err(Failure {
+                    why,
+                    file: Some(file),
+                }) if left_out.len() < MAX_RETRIES && !is_left_out(&left_out, &file) => {
+                    left_out.push((file, why));
+                }
+                Err(failure) => return Err(failure.why),
+            }
+        };
+        match reply {
             Reply::Answers {
                 answers,
                 notes,
                 read_from,
             } => {
+                for (file, why) in &left_out {
+                    let why: String = why.chars().take(NOTE_ERROR_CHARS).collect();
+                    sink.note(&format!(
+                        "it failed while it answered about {file}, so the calls and member reads of that file are stored unresolved ({why})"
+                    ));
+                }
                 for note in &notes {
                     sink.note(note);
                 }
                 if !read_from.is_empty() {
                     sink.read_from(&read_from);
                 }
-                Ok(Answered::Answers(answers))
+                Ok(Answered::Answers(with_left_out(input, &left_out, answers)))
             }
             Reply::Unavailable(why) | Reply::RuntimeTooOld(why) => Ok(Answered::Unavailable(why)),
             Reply::Error(message) => Err(message),
@@ -627,14 +758,14 @@ mod tests {
             &dir,
             concat!(
                 "read request\n",
-                "echo '{\"read\":\"tsconfig.base.json\"}'\n",
+                "echo \"$1 \"'{\"read\":\"tsconfig.base.json\"}'\n",
                 "read reply\n",
-                "echo '{\"read\":\"absent.json\"}'\n",
+                "echo \"$1 \"'{\"read\":\"absent.json\"}'\n",
                 "read none\n",
                 "if [ \"$reply\" = '{\"text\":\"{}\"}' ] && [ \"$none\" = '{}' ]; then\n",
-                "  echo '{\"answers\":[{\"state\":\"external\"}],\"notes\":[\"n\"],\"readFrom\":[\"/p\"]}'\n",
+                "  echo \"$1 \"'{\"answers\":[{\"state\":\"external\"}],\"notes\":[\"n\"],\"readFrom\":[\"/p\"]}'\n",
                 "else\n",
-                "  echo \"{\\\"error\\\":\\\"replies $reply $none\\\"}\"\n",
+                "  echo \"$1 {\\\"error\\\":\\\"replies $reply $none\\\"}\"\n",
                 "fi\n",
             ),
             PROCESS_TIMEOUT,
@@ -688,7 +819,7 @@ mod tests {
         let dir = scratch("folder");
         let mut tool = opened(
             &dir,
-            "read request\npwd -P > folder\nprintf '%s' \"$request\" > request\necho '{\"answers\":[]}'\n",
+            "read request\npwd -P > folder\nprintf '%s' \"$request\" > request\necho \"$1 \"'{\"answers\":[]}'\n",
             PROCESS_TIMEOUT,
         );
         tool.compiler = "tools/typescript".to_string();
@@ -744,13 +875,13 @@ mod tests {
         let dir = scratch("error");
         let tool = opened(
             &dir,
-            "read request\necho '{\"error\":\"boom\"}'\n",
+            "read request\necho \"$1 \"'{\"error\":\"boom\"}'\n",
             PROCESS_TIMEOUT,
         );
         assert_eq!(answer(&tool, &|_| None), Err("boom".to_string()));
         let tool = opened(
             &dir,
-            "read request\necho '{\"unavailable\":\"no copy\"}'\n",
+            "read request\necho \"$1 \"'{\"unavailable\":\"no copy\"}'\n",
             PROCESS_TIMEOUT,
         );
         assert_eq!(
@@ -760,12 +891,138 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What a run told the build, for an input of one call in each file named.
+    #[derive(Default)]
+    struct Told(Vec<String>);
+    impl ToolSink for Told {
+        fn note(&mut self, text: &str) {
+            self.0.push(text.to_string());
+        }
+    }
+
+    fn answer_files(
+        opened: &OpenedTypeScript,
+        files: &[&str],
+    ) -> (Result<Answered, String>, Vec<String>) {
+        let calls = files
+            .iter()
+            .map(|path| ToolCall {
+                path: (*path).into(),
+                pos: 0,
+                name: "a".into(),
+                in_macro: false,
+                read: false,
+            })
+            .collect();
+        let input = ToolInput {
+            files: vec![],
+            configs: vec![],
+            read: &|_| None,
+            nodes: vec![],
+            calls,
+            fields: None,
+            accesses: None,
+        };
+        let mut told = Told::default();
+        let answered = opened.answer(&input, &mut told);
+        (answered, told.0)
+    }
+
+    const TOOL_ERROR: ToolAnswer = ToolAnswer::Unresolved {
+        reason: Some(UnresolvedReason::ToolError),
+        may: Vec::new(),
+    };
+    const EXTERNAL: ToolAnswer = ToolAnswer::External { may: Vec::new() };
+
+    #[test]
+    fn what_else_is_printed_is_no_answer() {
+        let dir = scratch("printed");
+        let tool = opened(
+            &dir,
+            concat!(
+                "echo 'Resolving module x'\n",
+                "echo '{\"answers\":[]}'\n",
+                "echo '{\"error\":\"no\"}' >&2\n",
+                "printf '\\377\\376\\n'\n",
+                "read request\n",
+                "echo \"said $1 \"'{\"answers\":[]}'\n",
+                "printf 'no line end'\n",
+                "printf '\\n%s %s\\n' \"$1\" '{\"answers\":[{\"state\":\"external\"}]}'\n",
+                "echo 'done'\n",
+            ),
+            PROCESS_TIMEOUT,
+        );
+        assert_eq!(
+            answer_files(&tool, &["a.ts"]),
+            (Ok(Answered::Answers(vec![EXTERNAL])), vec![])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_process_that_dies_on_a_file_is_run_again_without_its_calls() {
+        let dir = scratch("dies");
+        // It dies on b.ts whenever it is asked about it.
+        let tool = opened(
+            &dir,
+            concat!(
+                "read request\n",
+                "echo \"$1 \"'{\"answering\":\"a.ts\"}'\n",
+                "case \"$request\" in *'\"path\":\"b.ts\"'*)\n",
+                "  echo \"$1 \"'{\"answering\":\"b.ts\"}'\n",
+                "  echo 'out of memory' >&2\n",
+                "  exit 3;;\n",
+                "esac\n",
+                "echo \"$1 \"'{\"answers\":[{\"state\":\"external\"},{\"state\":\"external\"}]}'\n",
+            ),
+            PROCESS_TIMEOUT,
+        );
+        let (answered, notes) = answer_files(&tool, &["a.ts", "b.ts", "c.ts"]);
+        assert_eq!(
+            answered,
+            Ok(Answered::Answers(vec![EXTERNAL, TOOL_ERROR, EXTERNAL]))
+        );
+        assert_eq!(
+            notes,
+            vec![
+                "it failed while it answered about b.ts, so the calls and member reads of that file are stored unresolved (the TypeScript compiler's process failed: it ended with exit status: 3 before it answered (out of memory))"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_process_that_keeps_failing_is_run_again_a_bounded_number_of_times() {
+        let dir = scratch("keeps");
+        // It dies on the first file it is asked about.
+        let tool = opened(
+            &dir,
+            concat!(
+                "read request\n",
+                "echo run >> runs\n",
+                "for file in a.ts b.ts c.ts d.ts; do\n",
+                "  case \"$request\" in *'\"path\":\"'$file'\"'*)\n",
+                "    echo \"$1 {\\\"answering\\\":\\\"$file\\\"}\"\n",
+                "    exit 3;;\n",
+                "  esac\n",
+                "done\n",
+            ),
+            PROCESS_TIMEOUT,
+        );
+        let (answered, notes) = answer_files(&tool, &["a.ts", "b.ts", "c.ts", "d.ts"]);
+        assert_eq!(answered, Err("the TypeScript compiler's process failed: it ended with exit status: 3 before it answered".to_string()));
+        assert_eq!(notes, Vec::<String>::new());
+        let runs = std::fs::read_to_string(dir.join("runs")).unwrap();
+        assert_eq!(runs.lines().count(), 1 + MAX_RETRIES);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A runtime that answers it is too old, and what it says.
     #[cfg(unix)]
     fn too_old(dir: &Path, name: &str) -> String {
         let file = stand_in(dir, name);
         let answer = format!(r#"{{"unavailable":"{name} is too old","runtimeTooOld":true}}"#);
-        std::fs::write(&file, format!("#!/bin/sh\necho '{answer}'\n")).unwrap();
+        std::fs::write(&file, format!("#!/bin/sh\necho \"$2 \"'{answer}'\n")).unwrap();
         file
     }
 
@@ -773,7 +1030,7 @@ mod tests {
     #[test]
     fn a_runtime_that_is_too_old_is_passed_over_for_the_next() {
         let dir = scratch("tooold");
-        let mut tool = opened(&dir, "echo '{\"answers\":[]}'\n", PROCESS_TIMEOUT);
+        let mut tool = opened(&dir, "echo \"$1 \"'{\"answers\":[]}'\n", PROCESS_TIMEOUT);
         tool.runtimes.insert(0, too_old(&dir, "old-one"));
         assert_eq!(answer(&tool, &|_| None), Ok(Answered::Answers(vec![])));
         tool.runtimes[1] = too_old(&dir, "old-two");
