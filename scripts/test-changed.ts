@@ -61,8 +61,9 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/settings": ["settings-keys", "settings-coverage", "settings-reads", "native/settings"],
   "rust/extract/src/sql": ["sql", "sql-labels", "sql-shape", "sql-call-site", "native/sql"],
   "rust/extract/src/typescript": TYPESCRIPT_EXTRACTOR,
-  "rust/extract/src/typescript/files": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports"],
-  "rust/extract/src/typescript/load": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports"],
+  "rust/extract/src/typescript/files": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports", "path-constants"],
+  "rust/extract/src/typescript/load": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports", "path-constants"],
+  "rust/extract/src/typescript/paths": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports", "path-constants"],
   "rust/extract/src/typescript/type_uses": [...TYPESCRIPT_EXTRACTOR, "type-uses"],
   "rust/extract/src/typescript/mod": [...TYPESCRIPT_EXTRACTOR, "value-references"],
   "rust/extract/src/typescript/data_members": [...TYPESCRIPT_EXTRACTOR, "value-references"],
@@ -101,6 +102,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/read/src/unresolved": ["unresolved-list", "native/audits"],
 
   "rust/resolve": RESOLVE,
+  "rust/resolve/src/paths": ["path-constants", "run-scripts", "dynamic-imports"],
   "rust/resolve/src/resolver": [...RESOLVE, "type-uses"],
   "rust/resolve/src/builtins": ["native/builtins-list", "native/name-based-reasons"],
 
