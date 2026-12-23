@@ -133,10 +133,11 @@ pub const PATH_USAGE: &str = r#"Usage: code-graph path <from> <to> [--max-depth 
   --json         print machine output
   --help         print this help"#;
 
-pub const SCOPE_USAGE: &str = r#"Usage: code-graph scope --objective <text> [--anchor <symbol or file>]...
+pub const SCOPE_USAGE: &str = r#"Usage: code-graph scope --objective <text> [--anchor <symbol, file or folder>]...
   Draft a change's files and tests from the code graph; needs an objective or an anchor.
   --objective <text>  what the change should achieve
-  --anchor <name>     a symbol (name, Class.method or path#name) or a file the change is about; repeatable
+  --anchor <name>     a symbol (name, Class.method or path#name), a file, or a folder for every file
+                      under it (end it in / when a symbol has its name), the change is about; repeatable
   --ref <ref>    the commit to compare the graph to; default HEAD
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output

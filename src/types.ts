@@ -1203,6 +1203,11 @@ export type ScopeResult = {
     anchor: string;
     nearest: NearName[];
   }[];
+  /**
+   * How many files of the anchored folders are listed but not widened to their callers, importers and
+   * tests, past the most one scope widens. Absent when every one was widened.
+   */
+  folderFilesNotWidened?: number;
   concepts: {
     name: string;
     kind: string;
@@ -1288,7 +1293,7 @@ export type NearName = {
  */
 export declare function nearestNames(db: Database, layer: string, query: string, filter?: AreaFilters | null): NearName[];
 /**
- * The files in scope for a task: seeded by the objective's search and by named anchors, widened by
+ * The files in scope for a task: seeded by the objective's search and by named anchors (symbols, files, or folders for every file under them), widened by
  * their callers, importers and tests, and by the files that define the tables they write, or read when
  * the objective names the table.
  */

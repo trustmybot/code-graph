@@ -401,6 +401,32 @@ describe("each tool answers from the repo's graph", () => {
     expect(none.cards).toEqual([]);
   });
 
+  test("code_graph_symbol of a missed name gives the nearest names", async () => {
+    const answer = json(await call(client, "code_graph_symbol", { name: "totl" })) as { cards: unknown[]; nearest?: unknown[] };
+    expect(answer.cards).toEqual([]);
+    expect(answer.nearest).toEqual([{ qualifiedName: "total", kind: "function", path: "src/shop.ts" }]);
+  });
+
+  test("code_graph_symbol of a file in a language code-graph does not read names the file and its language", async () => {
+    const mixed = path.join(scratch, "mixed");
+    gitRepo(mixed, { ...SHOP, "jobs/nightly.rb": "def nightly\nend\n" });
+    await index(mixed);
+    const mixedClient = await connect(mixed);
+    const answer = json(await call(mixedClient, "code_graph_symbol", { name: "jobs/nightly.rb" })) as { cards: unknown[]; unreadFile?: unknown };
+    await mixedClient.close();
+    expect(answer.cards).toEqual([]);
+    expect(answer.unreadFile).toEqual({ path: "jobs/nightly.rb", language: "Ruby" });
+  });
+
+  test("code_graph_scope takes a folder as an anchor, and its description says so", async () => {
+    const answer = json(await call(client, "code_graph_scope", { anchors: ["src/"] })) as { files: { path: string; via: string[] }[]; tests: { path: string }[]; unresolvedAnchors: string[] };
+    expect(answer.files.filter((f) => f.via.includes("anchor")).map((f) => f.path).sort()).toEqual(["src/cart.ts", "src/shop.ts"]);
+    expect(answer.tests.map((t) => t.path)).toEqual(["tests/shop.test.ts"]);
+    expect(answer.unresolvedAnchors).toEqual([]);
+    const { tools } = await client.listTools();
+    expect(tools.find((tool) => tool.name === "code_graph_scope")!.description).toContain("An anchor is a symbol, a file or a folder");
+  });
+
   test("code_graph_scope returns files with why, and their tests", async () => {
     const answer = json(await call(client, "code_graph_scope", { objective: "change how tax is charged", anchors: ["src/shop.ts#tax"] })) as { files: { path: string; via: string[] }[]; tests: { path: string }[] };
     expect(answer.files.map((f) => f.path)).toContain("src/shop.ts");

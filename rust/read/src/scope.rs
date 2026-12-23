@@ -15,6 +15,10 @@ use std::collections::{HashMap, HashSet};
 
 /// The most symbols one anchor names that the scope widens: `SYMBOL_MATCHES_MAX`.
 const SYMBOL_MATCHES_MAX: usize = 10;
+/// The most files under anchored folders one scope widens, over all its folders, the first by path;
+/// the rest are listed and counted. At 30, a folder of 316 files answers in under a tenth of a second
+/// (docs/CODE_GRAPH.md, "Consumers", has the times).
+const FOLDER_FILES_WIDENED_MAX: usize = 30;
 /// The most symbol hits of the objective's search the scope widens.
 const SEARCH_WIDENED_MAX: usize = 3;
 /// The most files one table brings into a scope: `TABLE_DEFINERS_MAX`.
@@ -84,6 +88,10 @@ pub struct ScopeResult {
     /// For each unresolved anchor with any, the nearest files or symbols; left out when none has any.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub anchor_suggestions: Vec<AnchorSuggestion>,
+    /// How many files of the anchored folders are listed but not widened, past
+    /// `FOLDER_FILES_WIDENED_MAX`; left out when none is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_files_not_widened: Option<usize>,
     pub concepts: Vec<ScopeConcept>,
     pub draft: ScopeDraft,
 }
@@ -107,6 +115,34 @@ fn named_symbols_in(db: &Connection, layer: &str, path: &str) -> rusqlite::Resul
     db.prepare_cached(&sql)?
         .query_map(params![layer, path], symbol_row)?
         .collect()
+}
+
+/// The rows the file at `path` widens through: the file itself, then its own symbols, each as an
+/// anchor naming it would. None for a file the layer holds no symbol of, such as one of a language
+/// it does not read.
+fn file_seeds(db: &Connection, layer: &str, path: &str) -> rusqlite::Result<Vec<SymbolRow>> {
+    let mut rows: Vec<SymbolRow> = module_of(db, layer, path)?.into_iter().collect();
+    rows.extend(named_symbols_in(db, layer, path)?);
+    Ok(rows)
+}
+
+/// The layer's files below the folder `text` names, at any depth, by path. The folder's path is
+/// matched exactly, with any trailing slash dropped; the repo's root, `.` or an empty path, is no
+/// folder here, since it would name every file.
+fn files_under(db: &Connection, layer: &str, text: &str) -> rusqlite::Result<Vec<String>> {
+    let folder = text.trim_end_matches('/');
+    if folder.is_empty() || folder == "." {
+        return Ok(Vec::new());
+    }
+    // `0` is the character after `/`, so the range holds the paths that start with `<folder>/`.
+    db.prepare_cached(
+        "SELECT path FROM files WHERE layer = ? AND path > ? AND path < ? ORDER BY path",
+    )?
+    .query_map(
+        params![layer, format!("{folder}/"), format!("{folder}0")],
+        |row| row.get(0),
+    )?
+    .collect()
 }
 
 /// The reasons of each path, paths in the order first added and each reason once, in the order first
@@ -286,11 +322,10 @@ fn concepts_on(db: &Connection, paths: &[&str]) -> rusqlite::Result<Vec<ScopeCon
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    let sql = format!(
-        "SELECT DISTINCT c.* FROM concepts c JOIN concept_anchors a ON a.concept_id = c.id WHERE a.path IN ({}) ORDER BY c.name",
-        vec!["?"; paths.len()].join(", ")
-    );
-    let mut statement = db.prepare(&sql)?;
+    // The paths are one parameter, since an anchored folder may hold more files than SQLite takes.
+    let mut statement = db.prepare(
+        "SELECT DISTINCT c.* FROM concepts c JOIN concept_anchors a ON a.concept_id = c.id WHERE a.path IN (SELECT value FROM json_each(?)) ORDER BY c.name",
+    )?;
     let column = |name: &str| statement.column_index(name);
     let (name, kind, status, status_reason) = (
         column("name")?,
@@ -299,7 +334,7 @@ fn concepts_on(db: &Connection, paths: &[&str]) -> rusqlite::Result<Vec<ScopeCon
         column("status_reason")?,
     );
     statement
-        .query_map(rusqlite::params_from_iter(paths), |row| {
+        .query_map([serde_json::json!(paths).to_string()], |row| {
             Ok(ScopeConcept {
                 name: row.get(name)?,
                 kind: row.get(kind)?,
@@ -325,21 +360,19 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
     let mut reasons = Reasons::default();
     // The rows to widen, in order: each brings in its callers, importers and tests, read together below.
     let mut seeds: Vec<SymbolRow> = Vec::new();
+    // The files widened whole, so a folder holding one neither widens nor counts it again.
+    let mut widened_files: HashSet<String> = HashSet::new();
+    let mut folder_files: Vec<String> = Vec::new();
 
     let mut unresolved_anchors = Vec::new();
     let mut anchor_suggestions_found = Vec::new();
     for anchor in input.anchors {
         let trimmed = js_trim(anchor);
         let text = trimmed.strip_prefix("./").unwrap_or(trimmed);
-        let module = module_of(db, layer, text)?;
-        if module.is_some() || file_row(db, layer, text)?.is_some() {
+        if module_of(db, layer, text)?.is_some() || file_row(db, layer, text)?.is_some() {
             reasons.add(text, ANCHOR.to_string());
-            if let Some(module) = module {
-                seeds.push(module);
-            }
-            // A file widens through its own symbols too, each as an anchor naming it would.
-            for row in named_symbols_in(db, layer, text)? {
-                seeds.push(row);
+            if widened_files.insert(text.to_string()) {
+                seeds.extend(file_seeds(db, layer, text)?);
             }
             continue;
         }
@@ -354,6 +387,14 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
             _ => symbol_rows_named(db, layer, text)?,
         };
         if rows.is_empty() {
+            let below = files_under(db, layer, text)?;
+            if !below.is_empty() {
+                for path in &below {
+                    reasons.add(path, ANCHOR.to_string());
+                }
+                folder_files.extend(below);
+                continue;
+            }
             unresolved_anchors.push(anchor.clone());
             let nearest = anchor_suggestions(db, layer, text)?;
             if !nearest.is_empty() {
@@ -367,6 +408,26 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
         for row in rows.into_iter().take(SYMBOL_MATCHES_MAX) {
             reasons.add(&row.path, ANCHOR.to_string());
             seeds.push(row);
+        }
+    }
+
+    // The folders' files widen after every anchor is read, so the bound never counts a file that is
+    // an anchor itself.
+    let mut folder_files_widened = 0;
+    let mut folder_files_not_widened = 0;
+    for path in folder_files {
+        if !widened_files.insert(path.clone()) {
+            continue;
+        }
+        let rows = file_seeds(db, layer, &path)?;
+        if rows.is_empty() {
+            continue;
+        }
+        if folder_files_widened < FOLDER_FILES_WIDENED_MAX {
+            folder_files_widened += 1;
+            seeds.extend(rows);
+        } else {
+            folder_files_not_widened += 1;
         }
     }
 
@@ -490,6 +551,8 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
         tests,
         unresolved_anchors,
         anchor_suggestions: anchor_suggestions_found,
+        folder_files_not_widened: (folder_files_not_widened > 0)
+            .then_some(folder_files_not_widened),
         concepts,
         draft,
     })

@@ -712,6 +712,15 @@ pub fn scope_lines(answer: &Value) -> Vec<String> {
             }));
         }
     }
+    let not_widened = number(answer, "folderFilesNotWidened");
+    if not_widened > 0.0 {
+        lines.push(format!(
+            "Not widened: {} {} of the anchored folders, listed without {} callers, importers and tests; anchor one to widen it.",
+            text(answer, "folderFilesNotWidened"),
+            plural(not_widened, "file", "files"),
+            plural(not_widened, "its", "their")
+        ));
+    }
     let concepts = list(answer, "concepts");
     if !concepts.is_empty() {
         lines.push(format!("Concepts: {}", concepts_text(concepts)));
@@ -1247,6 +1256,25 @@ mod tests {
                 "  loadRecrds, nearest:",
                 "    function  loadRecords  src/dashboard/record/queries.ts",
             ]
+        );
+    }
+
+    #[test]
+    fn a_scope_says_how_many_files_of_its_folders_were_not_widened() {
+        let lines_of = |count: usize| {
+            scope_lines(&json!({
+                "files": [{"path": "parts/a.ts", "via": ["anchor"], "areas": []}],
+                "tests": [], "unresolvedAnchors": [], "concepts": [],
+                "folderFilesNotWidened": count
+            }))
+        };
+        assert_eq!(
+            lines_of(12)[2],
+            "Not widened: 12 files of the anchored folders, listed without their callers, importers and tests; anchor one to widen it."
+        );
+        assert_eq!(
+            lines_of(1)[2],
+            "Not widened: 1 file of the anchored folders, listed without its callers, importers and tests; anchor one to widen it."
         );
     }
 

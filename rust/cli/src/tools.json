@@ -93,7 +93,7 @@
     "title": "Draft a change's scope",
     "group": "planning",
     "listedWhen": null,
-    "description": "Draft a change's scope from an objective and anchors: files and why, their tests, and concepts anchored there. It widens what it finds by callers, importers and tests, and follows table reads and writes to the file that defines the table, giving defines:<table> as the why. Use it when you plan a change, instead of reading files. Returns JSON: files and tests with why each is in scope, anchors not found, and concepts.",
+    "description": "Draft a change's scope from an objective and anchors: files and why, their tests, and concepts anchored there. It widens what it finds by callers, importers and tests, and by the file that defines a table it writes, or reads when the objective names the table, giving defines:<table> as the why. An anchor is a symbol, a file or a folder, which stands for every file under it. Use it when you plan a change, instead of reading files. Returns JSON: files and tests with why each is in scope, anchors not found, how many files of large folders were not widened, and concepts.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -103,7 +103,7 @@
         },
         "anchors": {
           "type": "array",
-          "description": "Symbols (name, Class.method or path#name) or file paths it is about.",
+          "description": "Symbols (name, Class.method or path#name), file paths or folder paths it is about; end a folder in / when a symbol has its name.",
           "items": {
             "type": "string",
             "pattern": "\\S"

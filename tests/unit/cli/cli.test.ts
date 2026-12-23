@@ -229,6 +229,16 @@ describe("the reads", () => {
     expect(json.files.map((f: { path: string }) => f.path)).toContain("src/shop.ts");
   });
 
+  test("scope takes a folder as an anchor, with or without a trailing slash", async () => {
+    for (const folder of ["src", "src/"]) {
+      const run = await cg(["scope", "--anchor", folder]);
+      expect(run.code).toBe(0);
+      expect(run.out).toMatch(/^  src\/cart\.ts  \(anchor[,)]/m);
+      expect(run.out).toMatch(/^  src\/shop\.ts  \(anchor[,)]/m);
+      expect(run.out).not.toContain("Not found");
+    }
+  });
+
   test("map shows the directories and files", async () => {
     const run = await cg(["map"]);
     expect(run.code).toBe(0);
