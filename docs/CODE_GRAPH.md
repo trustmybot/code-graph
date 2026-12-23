@@ -1580,7 +1580,7 @@ flowchart LR
 | The questions are short | Almost every question is one step or a few: who calls this, what is in this file. A graph database earns its place on long path queries, which code-graph does not ask |
 
 - **Example.** Two sessions work in one repo and a commit lands. Git's hook updates the graph while both sessions keep reading it.
-- **Edge case 1.** Two programs write at the same moment. The second waits for the first, then writes.
+- **Edge case 1.** Two programs write at the same moment. The second waits for the first, then writes. So do two that make the graph file at the same moment: each open waits up to 30 seconds, then fails with `database is locked`.
 - **Edge case 2.** A question that needs many steps over a very large repo would be slower than in a graph database. No such question is asked today.
 
 #### What the file holds
