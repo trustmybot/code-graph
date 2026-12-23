@@ -1,6 +1,6 @@
 // `bun scripts/smoke-package.ts <target>`: proves a platform package that build-package.ts built
-// in npm/<target>/ works on this machine, as each build job of build-packages.yml runs it
-// (docs/RELEASE.md, section 3a). The binary indexes a tiny git repo it makes, through the package's
+// in npm/<target>/ works on this machine, as the build jobs of build-packages.yml run it
+// (docs/RELEASE.md, section 3a, which names the packages it does not run on). The binary indexes a tiny git repo it makes, through the package's
 // own typescript-process.js; then Node loads the package's addon, not Bun, the way the published
 // package is loaded, and answers a lookup from the graph the binary built. Only this machine's target
 // can run: an addon and a binary run only on their own os and cpu.

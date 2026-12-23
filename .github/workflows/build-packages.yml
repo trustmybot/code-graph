@@ -1,16 +1,17 @@
 name: build packages
 
-# Builds and smoke-tests the six platform packages (npm/<target>, docs/RELEASE.md section 3a), one
-# job per target. Called by ci.yml on every pull request and push, so a target that does not build
-# fails a pull request rather than a release, and by dev-release.yml and release.yml, whose publish
-# job needs it. Only a release asks for `upload`: the packages then go up as artifacts, one per
-# target, for its publish job to download.
+# Builds the six platform packages (npm/<target>, docs/RELEASE.md section 3a), one job per target,
+# and uploads each as an artifact for the caller's publish job. Called by dev-release.yml and
+# release.yml. A package is run, by its `--help` and a smoke test, as its `smoke` says:
+#   always   on every channel
+#   release  only when the caller asks for `smoke-all`, as an rc or stable release does
+#   never    built for another cpu than its runner's
 
 on:
   workflow_call:
     inputs:
-      upload:
-        description: Upload each target's npm/<target> as an artifact named after the target.
+      smoke-all:
+        description: Run every package its runner can run, not only the Linux glibc ones.
         type: boolean
         default: false
 
@@ -18,9 +19,9 @@ permissions:
   contents: read
 
 jobs:
-  # Each target builds on a runner of its own os and cpu, so build:package builds the addon, the
-  # binary and typescript-process.js natively and the smoke test can run them. linux-x64-musl builds
-  # in an Alpine container on x64 Linux.
+  # Each target but darwin-arm64 builds on a runner of its own os and cpu. darwin-arm64 builds on the
+  # Intel Mac, because GitHub often has no Apple Silicon machine free. linux-x64-musl builds in an
+  # Alpine container on x64 Linux.
   build:
     name: ${{ matrix.target }}
     strategy:
@@ -28,12 +29,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: darwin-arm64, os: macos-latest, container: "", binary: code-graph }
-          - { target: darwin-x64, os: macos-15-intel, container: "", binary: code-graph }
-          - { target: linux-x64-gnu, os: ubuntu-latest, container: "", binary: code-graph }
-          - { target: linux-arm64-gnu, os: ubuntu-24.04-arm, container: "", binary: code-graph }
-          - { target: linux-x64-musl, os: ubuntu-latest, container: "alpine:3.22", binary: code-graph }
-          - { target: win32-x64-msvc, os: windows-latest, container: "", binary: code-graph.exe }
+          - { target: darwin-arm64, os: macos-15-intel, container: "", binary: code-graph, smoke: never }
+          - { target: darwin-x64, os: macos-15-intel, container: "", binary: code-graph, smoke: release }
+          - { target: linux-x64-gnu, os: ubuntu-latest, container: "", binary: code-graph, smoke: always }
+          - { target: linux-arm64-gnu, os: ubuntu-24.04-arm, container: "", binary: code-graph, smoke: always }
+          - { target: linux-x64-musl, os: ubuntu-latest, container: "alpine:3.22", binary: code-graph, smoke: release }
+          - { target: win32-x64-msvc, os: windows-latest, container: "", binary: code-graph.exe, smoke: release }
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }}
     defaults:
@@ -66,20 +67,29 @@ jobs:
       - run: bun install --frozen-lockfile
       # Refuses a target other than the runner's own, so a runner that is not the target fails here.
       - run: bun scripts/build-package.ts "$TARGET"
+        if: matrix.target != 'darwin-arm64'
         env:
           TARGET: ${{ matrix.target }}
+      # Compiles for Apple Silicon, signs ad hoc, and checks the architecture and the signature.
+      - name: Add the Apple Silicon target to the pinned Rust toolchain
+        if: matrix.target == 'darwin-arm64'
+        working-directory: rust
+        run: rustup target add aarch64-apple-darwin
+      - run: bun scripts/build-package.ts darwin-arm64 --cross-macos
+        if: matrix.target == 'darwin-arm64'
       - name: Run the binary
+        if: matrix.smoke == 'always' || (matrix.smoke == 'release' && inputs.smoke-all)
         run: "./npm/$TARGET/$BINARY --help"
         env:
           TARGET: ${{ matrix.target }}
           BINARY: ${{ matrix.binary }}
       # The binary indexes a fixture repo, then Node loads the addon and answers a lookup from it.
       - run: bun scripts/smoke-package.ts "$TARGET"
+        if: matrix.smoke == 'always' || (matrix.smoke == 'release' && inputs.smoke-all)
         env:
           TARGET: ${{ matrix.target }}
       # The artifact keeps no file mode: the publish job makes the binaries executable again.
       - uses: actions/upload-artifact@v4
-        if: inputs.upload
         with:
           name: ${{ matrix.target }}
           path: npm/${{ matrix.target }}

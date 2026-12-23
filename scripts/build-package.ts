@@ -6,12 +6,14 @@
 //   addon, the `code-graph` binary, and typescript-process.js, the TypeScript compiler's process
 //   (src/languages/typescript/process.ts) bundled with the wasm files it loads.
 // The addon and the binary are built first when missing or older than their Rust sources. Only this
-// machine's target is assembled: the others are built on their own machines. With the argument
-// `dist`, only dist/ is built; with `verify`, nothing is built and every platform package is
-// checked for its addon, binary and script.
+// machine's target is assembled: the others are built on their own machines. The one exception is
+// `<target> --cross-macos`, which builds the other macOS target on a Mac: its addon and binary are
+// compiled for the other cpu, signed ad hoc and checked, never run (docs/RELEASE.md, section 3a).
+// With the argument `dist`, only dist/ is built; with `verify`, nothing is built and every platform
+// package is checked for its addon, binary and script.
 import { copyFileSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { buildCli, buildNative, cliBinaryIsStale, cliBinaryPath, nativeAddonIsStale } from "./build-native.ts";
+import { buildCli, buildNative, builtLibrary, cargoOrExit, cliBinaryIsStale, cliBinaryPath, nativeAddonIsStale, runCargo, RUST_WORKSPACE } from "./build-native.ts";
 import { nativeAddonPath } from "../src/native/index.ts";
 import { PLATFORM_TARGETS, platformTarget, type PlatformTarget } from "../src/native/platform.ts";
 import { SHIPPED_TYPESCRIPT_SCRIPT } from "../src/native/typescript-process-path.ts";
@@ -82,19 +84,73 @@ export function missingPlatformFiles(target: PlatformTarget, folder: string = pl
   return Object.values(platformFiles(target)).filter((file) => !existsSync(path.join(folder, file)));
 }
 
-/** Assembles this machine's platform package in npm/<target>/ from the local build. */
-export async function buildPlatformPackage(target: PlatformTarget): Promise<string[]> {
+/** The flag that lets a Mac build the macOS target of the other cpu. */
+export const CROSS_MACOS_FLAG = "--cross-macos";
+
+/** Why this machine does not assemble `target`, or null when it does: its own target, or the other macOS one with the flag. */
+export function buildRefusal(target: PlatformTarget, here: PlatformTarget | null, crossMacos: boolean): string | null {
+  if (here?.target === target.target) return null;
+  const otherMac = here?.os === "darwin" && target.os === "darwin";
+  if (otherMac && crossMacos) return null;
+  const hint = otherMac ? `; ${CROSS_MACOS_FLAG} builds it here without running it` : "";
+  return `npm/${target.target} is assembled on its own machine: this one builds ${here?.target ?? "no target"}${hint}`;
+}
+
+/** What Rust and lipo call each macOS cpu. */
+const MACOS_CPUS = {
+  arm64: { triple: "aarch64-apple-darwin", arch: "arm64" },
+  x64: { triple: "x86_64-apple-darwin", arch: "x86_64" },
+} as const;
+
+/** Runs one of macOS's tools, throwing with its output when it fails; returns its stdout. */
+function runTool(command: string[]): string {
+  const done = Bun.spawnSync(command, { stdout: "pipe", stderr: "pipe" });
+  if (done.exitCode !== 0) throw new Error(`\`${command.join(" ")}\` failed with exit code ${done.exitCode}: ${done.stderr.toString().trim()}`);
+  return done.stdout.toString();
+}
+
+/** Throws unless `file` is Mach-O for `cpu` alone and its signature, ad hoc or better, is valid; never runs it. */
+export function checkMacosFile(file: string, cpu: keyof typeof MACOS_CPUS, run: (command: string[]) => string = runTool): void {
+  const archs = run(["lipo", "-archs", file]).trim();
+  if (archs !== MACOS_CPUS[cpu].arch) throw new Error(`${file} is built for ${archs}, not ${MACOS_CPUS[cpu].arch}`);
+  run(["codesign", "-v", file]);
+}
+
+/** Compiles the addon and the binary for the macOS cpu `cpu`; returns where cargo put them. */
+function buildForMacosCpu(cpu: keyof typeof MACOS_CPUS): { addon: string; binary: string } {
+  const { triple } = MACOS_CPUS[cpu];
+  runCargo(cargoOrExit(), ["build", "--release", "--locked", "--target", triple]);
+  const release = path.join(RUST_WORKSPACE, "target", triple, "release");
+  return { addon: path.join(release, builtLibrary("darwin")), binary: path.join(release, "code-graph") };
+}
+
+/** Builds the addon and the binary for this machine when missing or stale; returns where they are. */
+function buildForThisMachine(): { addon: string; binary: string } {
+  if (nativeAddonIsStale()) buildNative();
+  if (cliBinaryIsStale()) buildCli();
+  return { addon: nativeAddonPath(), binary: cliBinaryPath() };
+}
+
+/** Assembles a platform package in npm/<target>/ from a local build: this machine's, or with `cross` the other macOS cpu's. */
+export async function buildPlatformPackage(target: PlatformTarget, cross = false): Promise<string[]> {
   const folder = platformFolder(target);
   const manifest = JSON.parse(readFileSync(path.join(folder, "package.json"), "utf8")) as { name: string; version: string };
   const main = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8")) as { version: string; optionalDependencies?: Record<string, string> };
   if (manifest.version !== main.version) throw new Error(`${manifest.name} is at ${manifest.version} but @trustmybot/code-graph is at ${main.version}: a platform package's version is the package's`);
   if (main.optionalDependencies?.[manifest.name] !== main.version) throw new Error(`package.json's optionalDependencies must name ${manifest.name} at ${main.version}`);
-  if (nativeAddonIsStale()) buildNative();
-  if (cliBinaryIsStale()) buildCli();
+  const built = cross && target.os === "darwin" ? buildForMacosCpu(target.cpu) : buildForThisMachine();
   for (const entry of readdirSync(folder)) if (entry !== "package.json") rmSync(path.join(folder, entry), { recursive: true, force: true });
   const files = platformFiles(target);
-  copyFileSync(nativeAddonPath(), path.join(folder, files.addon));
-  copyFileSync(cliBinaryPath(), path.join(folder, files.binary));
+  copyFileSync(built.addon, path.join(folder, files.addon));
+  copyFileSync(built.binary, path.join(folder, files.binary));
+  if (cross && target.os === "darwin") {
+    for (const file of [files.addon, files.binary].map((name) => path.join(folder, name))) {
+      // Apple Silicon refuses to run an unsigned program, and the linker does not sign for every cpu.
+      runTool(["codesign", "--force", "--sign", "-", file]);
+      checkMacosFile(file, target.cpu);
+      console.log(`${path.relative(ROOT, file)}: ${MACOS_CPUS[target.cpu].arch}, signature valid, not run`);
+    }
+  }
   await bundleTypescriptProcess(folder);
   return readdirSync(folder).sort();
 }
@@ -114,20 +170,23 @@ if (import.meta.main && process.argv[2] === "verify") {
   const dist = await buildDist();
   console.log(`dist: ${dist.map((file) => path.relative(DIST, path.resolve(DIST, file))).join(", ")}`);
 } else if (import.meta.main) {
-  const asked = process.argv[2];
+  const args = process.argv.slice(2);
+  const crossMacos = args.includes(CROSS_MACOS_FLAG);
+  const asked = args.find((arg) => arg !== CROSS_MACOS_FLAG);
   const here = platformTarget();
   const target = asked === undefined ? here : (PLATFORM_TARGETS.find((t) => t.target === asked) ?? null);
   if (target === null) {
     console.error(asked === undefined ? `no platform package for ${process.platform}-${process.arch}` : `no platform package named ${asked}; the targets are ${PLATFORM_TARGETS.map((t) => t.target).join(", ")}`);
     process.exit(1);
   }
-  if (here === null || target.target !== here.target) {
-    console.error(`npm/${target.target} is assembled on its own machine: this one builds ${here?.target ?? "no target"}`);
+  const refusal = buildRefusal(target, here, crossMacos);
+  if (refusal !== null) {
+    console.error(refusal);
     process.exit(1);
   }
   const dist = await buildDist();
   console.log(`dist: ${dist.map((file) => path.relative(DIST, path.resolve(DIST, file))).join(", ")}`);
-  const files = await buildPlatformPackage(target);
+  const files = await buildPlatformPackage(target, target.target !== here?.target);
   console.log(`npm/${target.target}: ${files.join(", ")}`);
   if (!existsSync(path.join(platformFolder(target), platformFiles(target).binary))) process.exit(1);
 }
