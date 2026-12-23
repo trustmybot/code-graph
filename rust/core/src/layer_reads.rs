@@ -6,6 +6,7 @@
 //! read-only through the addon's shared cache; `recordMiss` alone writes.
 use crate::{Js, js_error, with_graph};
 use code_graph_build::database::{iso_time, now_millis};
+use code_graph_cli::repo::{DATA_DIR_NAME, graph_file};
 use code_graph_read::{
     NotRead, PROGRAM_NAME, SymbolCard, UnresolvedCallCount, informational_note_parts, js_json,
     note_parts, symbol_reads,
@@ -176,21 +177,20 @@ pub fn newer_graph_refusal(file: String, version: f64, program: Option<String>) 
     )
 }
 
-/// The data folder of a project: `DATA_DIR_NAME` in src/program.ts.
-const DATA_DIR_NAME: &str = ".code-graph";
-
 /// `graphDbPath(projectDir, repo, dataDir)`: the graph file of the project folder (no repo), or of
-/// one repo of a workspace, in the data folder `data_dir` (.code-graph when absent).
+/// one repo of a workspace, in the data folder `data_dir` (.code-graph when absent). With neither
+/// a repo nor a data folder it is the command's `graph_file`, so a linked worktree's is its main checkout's.
 #[napi(js_name = "graphDbPath")]
 pub fn graph_db_path(
     project_dir: String,
     repo: Option<String>,
     data_dir: Option<String>,
 ) -> String {
-    let data_dir = data_dir.unwrap_or_else(|| DATA_DIR_NAME.to_string());
-    match repo {
-        None => path_join(&[&project_dir, &data_dir, "graph.db"]),
-        Some(repo) => {
+    match (repo, data_dir) {
+        (None, None) => path_normalize(&graph_file(&path_join(&[&project_dir]))),
+        (None, Some(data_dir)) => path_join(&[&project_dir, &data_dir, "graph.db"]),
+        (Some(repo), data_dir) => {
+            let data_dir = data_dir.unwrap_or_else(|| DATA_DIR_NAME.to_string());
             let mut parts = vec![project_dir.as_str(), data_dir.as_str(), "graphs"];
             parts.extend(repo.split('/'));
             format!("{}.db", path_join(&parts))

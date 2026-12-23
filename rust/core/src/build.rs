@@ -2,7 +2,7 @@
 //! 3: the build, by type"): code-graph-build's `build_layer`, as JavaScript
 //! calls it.
 use crate::handle::GraphRef;
-use code_graph_build::database::open_graph_db;
+use code_graph_build::database::open_graph_db_at;
 use code_graph_build::layer::{BuildOptions, build_layer};
 use code_graph_cli::build_setup::{TYPE_BASED, download, install_build_tools};
 use code_graph_tools::{CopyPlaces, machine_places};
@@ -35,7 +35,8 @@ pub fn build_layer_by_name(
         .unwrap_or(code_graph_read::PROGRAM_NAME)
         .to_string();
     crate::forget_stale_graph(&db_file);
-    let mut db = open_graph_db(Path::new(&db_file), &writer).map_err(failure)?;
+    let mut db =
+        open_graph_db_at(Path::new(&db_file), &writer, Some(repo_dir.as_str())).map_err(failure)?;
     let options = BuildOptions {
         force: force.unwrap_or(false),
         program: Some(writer),
@@ -82,11 +83,11 @@ impl BuildLayer {
         }
         let build = self.build.take().unwrap_or_default();
         let writer = &self.writer;
+        let (repo_dir, commit, layer) = (&self.repo_dir, &self.commit, &self.layer);
         let open = |file: &str| {
             crate::forget_stale_graph(file);
-            open_graph_db(Path::new(file), writer).map_err(failure)
+            open_graph_db_at(Path::new(file), writer, Some(repo_dir.as_str())).map_err(failure)
         };
-        let (repo_dir, commit, layer) = (&self.repo_dir, &self.commit, &self.layer);
         let stats = self.db.on(open, |db| {
             build_layer(db, repo_dir, commit, layer, &build).map_err(failure)
         })?;

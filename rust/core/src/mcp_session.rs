@@ -23,7 +23,8 @@ pub struct GraphSource {
 /// reads the graph afresh, the file kept open across calls while it is the same file.
 pub type GraphSessionHandle = Held<Arc<Session>>;
 
-/// The tools of `repo`, from its own graph at the base layer unless `source` names another.
+/// The tools of `repo`, from its own graph at the checkout's layer or `base`, chosen on each
+/// call, unless `source` names another.
 #[napi(js_name = "openGraphSession")]
 pub fn open_graph_session(repo: String, source: Option<GraphSource>) -> External<Arc<Session>> {
     let source = source.map_or_else(Source::default, |source| Source {

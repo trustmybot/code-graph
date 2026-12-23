@@ -8,8 +8,9 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { errorsOf, runCli } from "./rust-cli.ts";
-import { BASE_LAYER, deadCode, impact, openGraphDb, testsFor } from "../../src/index.ts";
+import { deadCode, impact, openGraphDb, testsFor } from "../../src/index.ts";
 import { gitRepo } from "../lib/project.ts";
+import { MAIN_LAYER } from "../lib/values.ts";
 
 setDefaultTimeout(30_000);
 
@@ -81,7 +82,7 @@ const edgesFrom = (name: string): EdgeRow[] =>
          FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id
          WHERE e.layer = ? AND s.qualified_name = ? ORDER BY e.line, e.kind, e.dst_name`,
       )
-      .all(BASE_LAYER, name) as EdgeRow[],
+      .all(MAIN_LAYER, name) as EdgeRow[],
   );
 
 describe("the edge kind", () => {
@@ -99,7 +100,7 @@ describe("the edge kind", () => {
       ["loopedCheck", "references"],
     ]);
     expect(edgesFrom("MACHINE_CHECKS")).toEqual([{ src: "MACHINE_CHECKS", dst: "oldBuildChecks", dstName: "oldBuildChecks", kind: "references", callState: null }]);
-    const unresolvedValues = read((db) => db.query("SELECT count(*) AS n FROM edges WHERE layer = ? AND kind = 'references' AND dst_id IS NULL").get(BASE_LAYER) as { n: number });
+    const unresolvedValues = read((db) => db.query("SELECT count(*) AS n FROM edges WHERE layer = ? AND kind = 'references' AND dst_id IS NULL").get(MAIN_LAYER) as { n: number });
     expect(unresolvedValues.n).toBe(0);
   });
 
@@ -114,7 +115,7 @@ describe("the edge kind", () => {
 
 describe("the walk through a holder", () => {
   test("tests_for a function held in an array passed as an argument reaches the test, the hop labelled", () => {
-    const answer = read((db) => testsFor(db, BASE_LAYER, ["oldBuildChecks"]));
+    const answer = read((db) => testsFor(db, MAIN_LAYER, ["oldBuildChecks"]));
     expect(answer.tests).toEqual([
       {
         test: "tests/run.test.ts",
@@ -127,12 +128,12 @@ describe("the walk through a holder", () => {
   });
 
   test("tests_for a function held in an array a loop reads reaches the test", () => {
-    const answer = read((db) => testsFor(db, BASE_LAYER, ["loopedCheck"]));
+    const answer = read((db) => testsFor(db, MAIN_LAYER, ["loopedCheck"]));
     expect(answer.tests.map((t) => [t.test, t.held])).toEqual([["tests/run.test.ts", "held in LOOPED, referenced by runLooped"]]);
   });
 
   test("impact lists the reader of the holder, labelled, and the test", () => {
-    const answer = read((db) => impact(db, BASE_LAYER, "oldBuildChecks"));
+    const answer = read((db) => impact(db, MAIN_LAYER, "oldBuildChecks"));
     if (answer.symbol === null) throw new Error("oldBuildChecks was not found");
     const callers = (answer as Extract<typeof answer, { callers: unknown }>).callers;
     expect(callers.map((c) => [c.qualifiedName, c.depth, c.held ?? null])).toEqual([
@@ -145,7 +146,7 @@ describe("the walk through a holder", () => {
 
 describe("dead code", () => {
   test("a function written in an object that is read is not unused; one in an object nothing reads is", () => {
-    const rows = read((db) => deadCode(db, BASE_LAYER, {})).rows;
+    const rows = read((db) => deadCode(db, MAIN_LAYER, {})).rows;
     const unused = rows.filter((r) => r.category === "unused").map((r) => r.qualifiedName);
     const listed = rows.map((r) => r.qualifiedName);
     expect(listed).not.toContain("start");
@@ -238,7 +239,7 @@ describe.each(["name-based", "type-based"])("where a variable is read, %s", (str
           `SELECT s.qualified_name AS name FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
            WHERE e.layer = ? AND e.kind = 'references' AND s.path = ? AND d.path = ? AND d.qualified_name = ? ORDER BY 1`,
         )
-        .all(BASE_LAYER, src, dst, name) as { name: string }[];
+        .all(MAIN_LAYER, src, dst, name) as { name: string }[];
       return rows.map((r) => r.name);
     } finally {
       db.close();

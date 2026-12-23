@@ -15,6 +15,8 @@ pub const EXTRACTOR_VERSION: i64 = 129;
 /// The parts of a layer's row a read's freshness says.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayerInfo {
+    /// The layer's name, such as `checkout:main`.
+    pub name: String,
     pub commit_sha: String,
     pub built_at: String,
     pub strategy: String,
@@ -38,6 +40,7 @@ impl Graph {
                     let stored: Option<String> = row.get(4)?;
                     let parts = notes::note_parts(note.as_deref());
                     let info = LayerInfo {
+                        name: layer.to_string(),
                         commit_sha: row.get(0)?,
                         built_at: row.get(1)?,
                         strategy: row.get(2)?,

@@ -11,7 +11,6 @@ import path from "node:path";
 import type { Actor } from "../../src/index.ts";
 import { runCli } from "./rust-cli.ts";
 import {
-  BASE_LAYER,
   DUPLICATE_MEMBERS_MAX,
   type DuplicateGroup,
   duplicates,
@@ -24,6 +23,7 @@ import {
 } from "../../src/index.ts";
 import { createServer } from "../../src/mcp/index.ts";
 import { gitRepo, RECORD_IGNORE } from "../lib/project.ts";
+import { MAIN_LAYER } from "../lib/values.ts";
 
 setDefaultTimeout(30_000);
 
@@ -78,7 +78,7 @@ afterAll(() => {
 function listed(options: DuplicatesOptions = {}) {
   const db = openGraphDb(repo);
   try {
-    return duplicates(db, BASE_LAYER, options);
+    return duplicates(db, MAIN_LAYER, options);
   } finally {
     db.close();
   }
@@ -226,7 +226,7 @@ describe("duplicates in a graph built from Go source", () => {
   function goGroups() {
     const db = openGraphDb(goRepo);
     try {
-      return duplicates(db, BASE_LAYER, { by: "signature", limit: 100 }).groups;
+      return duplicates(db, MAIN_LAYER, { by: "signature", limit: 100 }).groups;
     } finally {
       db.close();
     }

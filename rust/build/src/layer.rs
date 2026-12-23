@@ -8,8 +8,8 @@ use crate::database::write::{
     dir_of,
 };
 use crate::database::{
-    BASE_LAYER, LayerRow, NAME_BASED, TYPE_BASED, clear_layer, iso_time, layer_note_text,
-    layer_row, now_millis,
+    BASE_LAYER, LayerRow, NAME_BASED, TYPE_BASED, clear_layer, host_mark, iso_time,
+    layer_note_text, layer_row, now_millis,
 };
 use crate::git_source::{TreeEntry, commit_reader, list_tree, read_blobs};
 use crate::languages::{file_languages, module_of_languages, unread_language};
@@ -1120,7 +1120,9 @@ pub fn layer_is_current(
 
 /// `buildLayer` with name-based resolution: indexes the repo at `commit` into `layer`, replacing it
 /// in one transaction, unless the layer is already at `commit`, built by this extractor by name,
-/// and `force` is not set. A base layer then re-checks every concept, then every area.
+/// and `force` is not set. A build of a layer the declared rows are checked against (`rechecks_after`)
+/// then re-checks every concept, then every area; so does a build of `base` that keeps the layer,
+/// when the re-check a host's first mark asks for is still due (`host_mark`).
 pub fn build_layer(
     db: &mut Connection,
     repo_dir: &str,
@@ -1159,6 +1161,17 @@ pub fn build_layer(
             calls_of(db, layer).map_err(sql)?,
         ))
     };
+    let recheck = |db: &Connection| -> Result<(), String> {
+        let mut read = commit_reader(repo_dir, &planned.tree);
+        code_graph_knowledge::recheck_concepts(db, layer, commit, &mut read)
+            .map_err(|e| e.to_string())?;
+        code_graph_knowledge::recheck_areas(db, layer, commit, places.program.as_deref())
+            .map_err(sql)?;
+        if layer == BASE_LAYER {
+            host_mark::recheck_done(db).map_err(sql)?;
+        }
+        Ok(())
+    };
     // Another process may have applied this very commit while this one parsed: keep its layer.
     let current = layer_row(&transaction, layer).map_err(sql)?;
     if let Some(current) = current.filter(|c| {
@@ -1167,6 +1180,9 @@ pub fn build_layer(
                 built_with == by_tool.built_with.as_deref()
             })
     }) {
+        if layer == BASE_LAYER && host_mark::recheck_is_due(&transaction).map_err(sql)? {
+            recheck(&transaction)?;
+        }
         let (unresolved_calls, calls) = calls_and_reasons(&transaction)?;
         transaction.commit().map_err(sql)?;
         return Ok(BuildStats {
@@ -1191,12 +1207,8 @@ pub fn build_layer(
         });
     }
     let applied = apply_layer(&transaction, layer, commit, &planned, strategy, &by_tool)?;
-    if layer == BASE_LAYER {
-        let mut read = commit_reader(repo_dir, &planned.tree);
-        code_graph_knowledge::recheck_concepts(&transaction, commit, &mut read)
-            .map_err(|e| e.to_string())?;
-        code_graph_knowledge::recheck_areas(&transaction, commit, places.program.as_deref())
-            .map_err(sql)?;
+    if code_graph_knowledge::rechecks_after(&transaction, layer).map_err(sql)? {
+        recheck(&transaction)?;
     }
     let (unresolved_calls, calls) = calls_and_reasons(&transaction)?;
     transaction.commit().map_err(sql)?;

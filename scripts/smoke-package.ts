@@ -28,14 +28,14 @@ export const LOOKUP_NAME = "tax";
 
 /**
  * What Node runs: it requires the package folder (its package.json's `main` names the addon) and
- * prints the hits of `find` for the name in the graph's base layer as JSON. Paths come in as
+ * prints the hits of `find` for the name in the graph's main checkout layer as JSON. Paths come in as
  * arguments, never inside the code, so a Windows path needs no escaping.
  */
 export const NODE_LOOKUP = [
   "const [folder, dbFile, name] = process.argv.slice(1);",
   "const addon = require(folder);",
   'if (typeof addon.find !== "function") throw new Error(`the addon at ${folder} has no find: its exports are ${Object.keys(addon).join(", ")}`);',
-  'process.stdout.write(JSON.stringify(addon.find(dbFile, "base", name, 5)));',
+  'process.stdout.write(JSON.stringify(addon.find(dbFile, "checkout:main", name, 5)));',
 ].join("\n");
 
 /** The reason a lookup's answer does not show the fixture's `tax`, or null when it does. */

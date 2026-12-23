@@ -406,19 +406,32 @@ export declare function deadLines(answer: DeadCodeAnswer): string[];
 export declare function impactLines(answer: ImpactAnswer): string[];
 export declare function testsForLines(answer: TestsForAnswer): string[];
 export declare function pathLines(answer: PathAnswer): string[];
+/**
+ * The layer of an open task, `task:<id>`. It and featureLayer are ready-made for two common kinds: a host may
+ * give a layer any name but one starting `checkout:` or `diff:`, which are the code-graph command's.
+ */
 export declare const taskLayer: (taskId: string) => string;
 /** One layer per feature branch that is neither merged nor closed, at the branch's tip (trustmybot/tmb#182). */
 export declare const featureLayer: (featureId: string) => string;
 /**
  * Where a program that embeds the package keeps its graph files, and the name it writes and
  * speaks as: the data folder inside the project folder (DATA_DIR_NAME unless given), and the
- * program's name (PROGRAM_NAME unless given).
+ * program's name (PROGRAM_NAME unless given). A host names itself: opening a graph for write with a
+ * name of its own marks the file as a host's, which keeps the code-graph command from upgrading its
+ * schema and keeps the declared areas, concepts and databases checked against the host's `base`.
+ *
+ * A graph file is for one host: a second needs a `dataDir` of its own, as two on one file replace each
+ * other's `base`, and the mark says that a host uses the file, not which (docs/CODE_GRAPH.md, "A host's mark").
  */
 export type GraphFiles = {
   dataDir?: string;
   program?: string;
 };
-/** The graph file of the project folder (repo null), or of one repo of a workspace, in the data folder `dataDir`. */
+/**
+ * The graph file of the project folder (repo null), or of one repo of a workspace, in the data folder `dataDir`.
+ * With no repo and no `dataDir` given, the top folder of a linked git worktree gives its main checkout's file;
+ * a worktree of a bare repo, or one whose main checkout is missing or cannot be told, and a submodule give their own.
+ */
 export declare function graphDbPath(projectDir: string, repo?: string | null, dataDir?: string): string;
 /** Why the program does not read the graph file `file` of schema `version`, one a newer program made: what to say, whoever finds it. */
 export declare function newerGraphRefusal(file: string, version: number, program?: string): string;
@@ -434,7 +447,15 @@ export declare function newerGraphRefusal(file: string, version: number, program
  * typed arrays and null bind, and rows hold numbers, strings, Uint8Arrays and null.
  */
 export type GraphDatabase = import("./native/graph-database.ts").GraphDatabase;
-/** Opens a graph file, the project's or a repo's, making it and its tables when missing. Refuses one a newer program made. */
+/**
+ * Opens a graph file, the project's or a repo's, making it and its tables when missing and upgrading
+ * an older schema. Refuses one a newer program made, and, opened as code-graph, an older one a host
+ * marked. In a data folder named .code-graph it writes a .gitignore holding `*` when there is none.
+ * For a linked worktree both are its main checkout's, as graphDbPath says.
+ *
+ * A host's first open marks the file. When it already holds `base`, that open also checks the areas and
+ * concepts against `base` again; when git cannot read base's commit, its next open or build of `base` does.
+ */
 export declare function openGraphDb(projectDir: string, repo?: string | null, files?: GraphFiles): GraphDatabase;
 /**
  * Opens an existing graph file, the project's or a repo's, for reading only: it never makes the file,
@@ -717,7 +738,7 @@ export type Area = {
   builtin: boolean;
   status: AreaStatus;
   statusReason: string | null;
-  /** How many files of the base branch it holds now. */
+  /** How many files of the layer it was last checked against it holds: `base`, or in a graph with none the checkout layer built last. */
   files: number;
   /** How many it held when it was last written; a move of more than a quarter marks it for review. */
   filesWhenWritten: number;
@@ -737,8 +758,8 @@ export type AreaRefusal = {
 };
 /**
  * Writes an area, replacing the one of the same name and its placements. Each include pattern must
- * match a file of the base branch and each placement name a symbol of it; an area needs a pattern
- * or a placement. The parent must exist and be top-level, and "tests" keeps its built-in rule.
+ * match a file of the base branch and each placement name a symbol of it (in a graph with no `base`
+ * layer, of the checkout layer built last); an area needs a pattern or a placement. The parent must exist and be top-level, and "tests" keeps its built-in rule.
  */
 export declare function upsertArea(db: Database, actor: Actor, input: {
   name: string;
@@ -763,7 +784,7 @@ export declare function removeArea(db: Database, name: string): {
  */
 export declare function areasOf(db: Database, paths: readonly string[]): Map<string, string[]>;
 /**
- * The main area of each file of the base branch that a path names, as the file itself or as a
+ * The main area of each file of the base branch (in a graph with no `base` layer, of the checkout layer built last) that a path names, as the file itself or as a
  * folder with files under it, each area once, in the order of the files' paths. A path the graph does not hold,
  * or one whose files are in no area, adds none.
  */
@@ -814,7 +835,7 @@ export type Concept = {
 export declare function parseAnchor(text: string): Anchor;
 /**
  * Writes a concept, replacing the one of the same name. Every anchor must be in the current
- * base graph, and its design page, when it names one, in the base branch's commit: a concept is
+ * base graph (in a graph with no `base` layer, the checkout layer built last), and its design page, when it names one, in the base branch's commit: a concept is
  * anchored only on proof. Returns the concept, or the anchors not found and what of the page is not.
  */
 export declare function upsertConcept(db: Database, actor: Actor, input: {
@@ -852,7 +873,7 @@ export declare function getDatabase(db: Database, idOrName: string): NamedDataba
 /**
  * Writes a database, replacing the one of the same name. Its name is not blank, its purpose is one
  * line, and it includes at least one pattern, none blank. A write whose patterns hold a file of the
- * base branch that another database holds is refused, naming both and the file.
+ * base branch (in a graph with no `base` layer, of the checkout layer built last) that another database holds is refused, naming both and the file.
  */
 export declare function upsertDatabase(db: Database, actor: Actor, input: {
   name: string;
@@ -1305,7 +1326,8 @@ export type InputSchema = {
 /**
  * Answers the tools of one repo; each call opens the graph afresh, so an index run between calls is seen.
  * A host serving the tools in its own process passes MCP `tools/list` to listTools() and `tools/call` to
- * call(). By default it reads the repo's .code-graph/graph.db at its base layer; `source` names another
+ * call(). By default it reads the repo's graph file (graphDbPath) at the checkout's layer or `base`, whichever is
+ * at HEAD, else the checkout's own, else `base`; `source` names another
  * graph database, open or by path (an open one is never closed here), and the layer to answer from.
  */
 export declare class GraphSession {
@@ -1325,7 +1347,7 @@ export declare class GraphSession {
 /** How `GraphSession.call` answers. */
 export type CallOptions = {
   /**
-   * `false` leaves out the freshness lines: in a text answer, the lines in front of it (what the graph was read from,
+   * `false` leaves out the freshness lines: in a text answer, the lines in front of it (the commit and layer the graph was read from,
    * whether it is behind, whether another reader built it); in a JSON answer, the "behind" and "built by another
    * version" lines after it. A JSON answer keeps its `freshness` and `untrusted` fields. Left out, or `true`, the lines
    * stay, as `code-graph mcp` serves them. For a host that reports freshness its own way, without matching code-graph's
@@ -1430,9 +1452,11 @@ export declare function notReadSummary(notRead: NotRead): string;
 
 // ---- from the deleted src/read/repo.ts
 
-/** What a read was answered from: the commit the graph was built from, and how it stands against HEAD or --ref. */
+/** What a read was answered from: the layer and the commit it was built from, and how it stands against HEAD or --ref. */
 export type Freshness = {
   repo: string;
+  /** The layer the answer was read from: `checkout:main`, `checkout:<name>`, or one a host built, such as `base`. */
+  layer: string;
   /** The commit the graph was built from. */
   commit: string;
   builtAt: string;
@@ -1459,8 +1483,8 @@ export type GraphRead = {
 };
 /**
  * The graph a read answers from, when not the repo's own: `db`, a graph database the host opened or
- * the path of one, read in place of the repo's .code-graph/graph.db, and `layer`, the layer to answer
- * from in place of the base layer, such as a task's or a feature's.
+ * the path of one, read in place of the repo's own (graphDbPath), and `layer`, the layer to answer
+ * from in place of the one the session chooses, such as a task's or a feature's.
  */
 export type GraphSource = {
   db?: Database | string;

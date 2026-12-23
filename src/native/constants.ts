@@ -55,6 +55,7 @@ export const NODE_LABELS: typeof import("../languages/contract.ts").NODE_LABELS 
 /** The node labels that are functions. */
 export const FUNCTION_KINDS: ReadonlySet<string> = new Set<string>([NODE_LABELS.function, NODE_LABELS.method]);
 export const PROGRAM_NAME: typeof import("../program.ts").PROGRAM_NAME = "code-graph";
+export const DATA_DIR_NAME: typeof import("../program.ts").DATA_DIR_NAME = ".code-graph";
 export const STATE_DIR_ENV: typeof import("../program.ts").STATE_DIR_ENV = "CODE_GRAPH_STATE_DIR";
 /**
  * The environment variable that names the native addon's file, read when the addon is first loaded
