@@ -92,6 +92,9 @@ bun test
 bun run lint:boundaries
 ```
 
+`bun run test:changed origin/dev` runs only the tests your change reaches, as a pull request's check
+does; [docs/RELEASE.md](docs/RELEASE.md#1a-what-runs-when) says what runs when.
+
 `bun test` uses no network. Some tests read things `bun install` does not bring: the public repos
 pinned in [tests/lib/pinned-repo.ts](tests/lib/pinned-repo.ts), tmb at the commit the code graph
 was copied from, the Python packages the benchmark's judges run (Jedi and sqlglot), and the

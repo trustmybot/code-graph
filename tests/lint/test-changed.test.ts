@@ -1,0 +1,177 @@
+// What scripts/test-changed.ts picks for a change, on small made-up repos, and that its table has a
+// row for each crate and language folder of this one, so a new one is not silently untested.
+import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { COVERS, FIXED_SET, missingRows } from "../../scripts/test-changed.ts";
+
+// Every test file sets this: bun's 5s fails slow tests on a busy machine.
+setDefaultTimeout(30_000);
+
+const ROOT = path.resolve(import.meta.dir, "..", "..");
+const SCRIPT = path.join(ROOT, "scripts", "test-changed.ts");
+const unit = (name: string): string => `tests/unit/${name}.test.ts`;
+
+describe("the table", () => {
+  test("has a row for each crate, each language of the extractor and each folder of src/languages", () => {
+    expect(missingRows(ROOT)).toEqual([]);
+  });
+
+  test("names only paths and test files that exist", () => {
+    const paths = Object.keys(COVERS).filter((key) => ![key, `${key}.rs`, `${key}.ts`].some((file) => existsSync(path.join(ROOT, file))));
+    // One row covers the files whose names start with it.
+    expect(paths).toEqual(["rust/cli/src/build", "rust/tools/src/python"]);
+    const tests = [...new Set([...Object.values(COVERS).flat(), ...FIXED_SET])].map(unit);
+    expect(tests.filter((file) => !existsSync(path.join(ROOT, file)))).toEqual([]);
+  });
+});
+
+describe("in a made-up repo", () => {
+  let repo: string;
+
+  const git = (...args: string[]): void => {
+    const done = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { cwd: repo, encoding: "utf8" });
+    if (done.status !== 0) throw new Error(done.stderr);
+  };
+  function write(files: Record<string, string>): void {
+    for (const [file, text] of Object.entries(files)) {
+      mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+      writeFileSync(path.join(repo, file), text);
+    }
+  }
+  /** Runs the script with --list on what is changed since the first commit. */
+  function list(base = "base", env: Record<string, string> = {}): { status: number | null; out: string; err: string; picked: Record<string, string> } {
+    const { GITHUB_OUTPUT: _, ...inherited } = process.env;
+    const run = spawnSync(process.execPath, [SCRIPT, base, "--list"], { cwd: repo, encoding: "utf8", env: { ...inherited, ...env } });
+    return { status: run.status, out: run.stdout, err: run.stderr, picked: Object.fromEntries([...run.stdout.matchAll(/^ {2}(\S.*?) {2}\((.*)\)$/gm)].map((match) => [match[1]!, match[2]!])) };
+  }
+  /** The files of the made-up repo, by what each is for. */
+  const FILES: Record<string, string> = {
+    "package.json": "{}",
+    "README.md": "# Shop\n",
+    "rust/read/Cargo.toml": '[package]\nname = "code-graph-read"\n',
+    "rust/read/src/near.rs": "",
+    "rust/read/src/error.rs": "",
+    "rust/extract/Cargo.toml": '[package]\nname = "code-graph-extract"\n',
+    "rust/extract/src/python/mod.rs": "",
+    "src/shop.ts": "export const price = 1;\n",
+    "src/cart.ts": 'import { price } from "./shop.ts";\nexport const total = price;\n',
+    "src/types.ts": "export type Price = number;\n",
+    "tests/lib/git.ts": "export const git = 1;\n",
+    "tests/unit/helper.ts": "export const help = 1;\n",
+    "tests/fixtures/orders/one.json": "{}",
+    "tests/fixtures/expected/unit/orders.json": "{}",
+    ...Object.fromEntries([...FIXED_SET, "near-names", "native/lookup-symbol", "native/python"].map((name) => [unit(name), ""])),
+    [unit("cart")]: 'import { total } from "../../src/cart.ts";\nimport type { Price } from "../../src/types.ts";\nconsole.log(total as Price);\n',
+    [unit("orders")]: 'import { help } from "./helper.ts";\nconsole.log(help, ["fixtures", "orders"], "go.mod");\n',
+  };
+
+  beforeEach(() => {
+    repo = mkdtempSync(path.join(tmpdir(), "code-graph-test-changed-"));
+    write(FILES);
+    git("init", "-q");
+    git("add", "-A");
+    git("commit", "-qm", "base");
+    git("tag", "base");
+  });
+  afterEach(() => rmSync(repo, { recursive: true, force: true }));
+
+  test("a changed crate runs its own cargo tests and the bun tests of its longest row", () => {
+    write({ "rust/read/src/near.rs": "// new" });
+    expect(list().picked).toEqual({ "cargo test -p code-graph-read": "the crate changed", [unit("near-names")]: "covers rust/read/src/near" });
+  });
+
+  test("a file of a crate with no row of its own runs the crate's row", () => {
+    write({ "rust/read/src/error.rs": "// new" });
+    expect(list().picked[unit("native/lookup-symbol")]).toBe("covers rust/read");
+  });
+
+  test("a changed language of the extractor runs that language's tests", () => {
+    write({ "rust/extract/src/python/mod.rs": "// new" });
+    expect(list().picked).toEqual({ "cargo test -p code-graph-extract": "the crate changed", [unit("native/python")]: "covers rust/extract/src/python" });
+  });
+
+  test("a changed src/ file runs the tests that import it, through another file too; a type alone runs none", () => {
+    write({ "src/shop.ts": "export const price = 2;\n" });
+    expect(list().picked).toEqual({ [unit("cart")]: "imports src/shop.ts" });
+    git("commit", "-qam", "shop");
+    git("tag", "shop");
+    write({ "src/types.ts": "export type Price = bigint;\n" });
+    expect(list("shop").picked).toEqual({});
+  });
+
+  test("a changed test file, committed or not, runs", () => {
+    write({ [unit("cart")]: `${FILES[unit("cart")]}// new\n` });
+    git("commit", "-qam", "cart");
+    write({ [unit("new")]: "" });
+    expect(list().picked).toEqual({ [unit("cart")]: "changed", [unit("new")]: "changed" });
+  });
+
+  test("a frozen answer, a fixture and a helper run the tests that read them", () => {
+    for (const [file, why] of [
+      ["tests/fixtures/expected/unit/orders.json", "reads tests/fixtures/expected/unit/orders.json"],
+      ["tests/fixtures/orders/one.json", "reads tests/fixtures/orders/one.json"],
+      ["tests/unit/helper.ts", "imports tests/unit/helper.ts"],
+    ] as const) {
+      write({ [file]: `${FILES[file]}\n` });
+      expect(list().picked).toEqual({ [unit("orders")]: why });
+      write({ [file]: FILES[file]! });
+    }
+  });
+
+  test("what any test can depend on runs the fixed set, never the whole suite", () => {
+    for (const file of ["package.json", "tests/lib/git.ts"]) {
+      write({ [file]: `${FILES[file]}\n` });
+      expect(Object.keys(list().picked).sort()).toEqual(FIXED_SET.map(unit).sort());
+      write({ [file]: FILES[file]! });
+    }
+  });
+
+  test("a helper that too many tests import runs the fixed set", () => {
+    write(Object.fromEntries(Array.from({ length: 20 }, (_, i) => [unit(`many-${i}`), 'import { help } from "./helper.ts";\nconsole.log(help);\n'])));
+    git("add", "-A");
+    git("commit", "-qm", "many");
+    git("tag", "many");
+    write({ "tests/unit/helper.ts": "export const help = 2;\n" });
+    expect(Object.keys(list("many").picked).sort()).toEqual(FIXED_SET.map(unit).sort());
+  });
+
+  test("prose alone picks nothing, and says so", () => {
+    write({ "README.md": "# Shops\n" });
+    const run = list();
+    expect(run.status).toBe(0);
+    expect(run.picked).toEqual({});
+    expect(run.out).toContain("no test picked for README.md");
+    expect(run.out).toContain("0 test files and 0 crates; needs nothing built or installed");
+  });
+
+  test("a deleted file is no error", () => {
+    git("rm", "-q", unit("cart"), "src/cart.ts");
+    expect(list()).toMatchObject({ status: 0, picked: {} });
+  });
+
+  test("a workflow step gets the tools the picked tests need", () => {
+    const output = path.join(repo, "..", `${path.basename(repo)}-output`);
+    writeFileSync(output, "");
+    try {
+      write({ "tests/unit/helper.ts": "export const help = 2;\n" });
+      list("base", { GITHUB_OUTPUT: output });
+      expect(readFileSync(output, "utf8")).toBe("java=false\ngo=true\npython=false\nclangd=false\nrust-analyzer=false\nhono=false\n");
+    } finally {
+      rmSync(output, { force: true });
+    }
+  });
+
+  test("a base that is no commit fails, naming it", () => {
+    const run = list("origin/gone");
+    expect(run.status).toBe(1);
+    expect(run.err).toContain("the base ref 'origin/gone' does not resolve to a commit");
+  });
+
+  test("a new crate or language folder has no row", () => {
+    write({ "rust/billing/Cargo.toml": '[package]\nname = "billing"\n', "src/languages/ruby/README.md": "", "rust/extract/src/ruby/mod.rs": "" });
+    expect(missingRows(repo)).toEqual(["rust/billing", "rust/extract/src/ruby", "src/languages/ruby"]);
+  });
+});

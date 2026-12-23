@@ -4,6 +4,7 @@ import path from "node:path";
 import { PINNED_HONO } from "../../lib/pinned-repo.ts";
 import { REPO_ROOT } from "../../lib/paths.ts";
 import { platformFiles } from "../../../scripts/build-package.ts";
+import { needsOf } from "../../../scripts/test-changed.ts";
 import { archiveName, INSTALL_POWERSHELL_SCRIPT, INSTALL_SCRIPT } from "../../../scripts/release-assets.ts";
 import { PLATFORM_TARGETS } from "../../../src/native/platform.ts";
 
@@ -76,12 +77,11 @@ describe("ci.yml", () => {
     expect(ci.on.push).toEqual({ branches: ["dev", "main"] });
   });
 
-  test("has the job named test, the check the rulesets require, and the native job of the Rust core on Linux", () => {
-    expect(Object.keys(ci.jobs)).toEqual(["test", "native"]);
+  test("has one job, named test, the check the rulesets require, on Linux", () => {
+    expect(Object.keys(ci.jobs)).toEqual(["test"]);
     expect((ci.jobs.test as Job & { "runs-on"?: string; name?: string })["runs-on"]).toBe("ubuntu-latest");
     expect((ci.jobs.test as Job & { name?: string }).name).toBeUndefined();
     expect(ci.jobs.test!.if).toBeUndefined();
-    expect(ci.jobs.native).toMatchObject({ uses: NATIVE_TESTS, with: { os: "ubuntu-latest" } });
   });
 
   test("uses only GitHub-owned actions, oven-sh/setup-bun and the repo's own reusable workflow, the ones the repo's Actions policy allows", () => {
@@ -98,13 +98,24 @@ describe("ci.yml", () => {
     expect(pin.toolchain.components).toEqual(expect.arrayContaining(["clippy", "rustfmt"]));
   });
 
-  test("the test job installs from the lockfile, typechecks, lints the boundaries, runs the tests and checks the links, in that order", () => {
-    const commands = runs(ci.jobs.test!);
-    const order = ["bun install --frozen-lockfile", "bun run typecheck", "bun run lint:boundaries", "bun test", "bun tests/lint/links.ts"].map((command) =>
-      commands.indexOf(command),
-    );
+  /** The step index of the first step that uses `action`. */
+  const stepUsing = (action: string): number => ci.jobs.test!.steps.findIndex((step) => step.uses?.startsWith(action));
+
+  test("a pull request picks its tests, installs what they need, then runs them", () => {
+    const job = ci.jobs.test!;
+    const order = [stepRunning(job, 'bun run test:changed "$BASE" --list'), stepUsing(TEST_TOOLS), stepUsing("actions/cache@"), stepRunning(job, 'bun run test:changed "$BASE"')];
     expect(order.every((index) => index >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
+    for (const index of [order[0]!, order[3]!]) expect(job.steps[index]!.env!.BASE).toBe("origin/${{ github.base_ref }}");
+    // The base branch is fetched, or the merge base is not found.
+    expect(job.steps[stepUsing("actions/checkout@")]!.with).toEqual({ "fetch-depth": 0 });
+  });
+
+  test("the job passes the test tools action each tool the picked tests can need, and no other", () => {
+    const outputs = ci.jobs.test!.steps[stepUsing(TEST_TOOLS)]!.with!;
+    const inputs = Object.keys((Bun.YAML.parse(readFileSync(path.join(REPO_ROOT, TEST_TOOLS, "action.yml"), "utf8")) as { inputs: Record<string, unknown> }).inputs);
+    expect(outputs).toEqual(Object.fromEntries(inputs.map((tool) => [tool, `\${{ steps.pick.outputs.${tool} }}`])));
+    expect(Object.keys(needsOf({ crates: new Set(), tests: new Map(), untested: [] }, REPO_ROOT)).sort()).toEqual([...inputs, "hono"].sort());
   });
 
   test("caches hono at the commit the tests pin", () => {
@@ -192,6 +203,16 @@ describe("the test tools action", () => {
     expect(stepRunning(job, "python -m pip install pyrefly==1.5.3")).toBeGreaterThan(steps.indexOf(setup("setup-python")!));
   });
 
+  test("installs every tool unless the caller turns it off, as release.yml never does", () => {
+    const { inputs } = action as unknown as { inputs: Record<string, { default: string }> };
+    expect(Object.values(inputs).map((input) => input.default)).toEqual(["true", "true", "true", "true", "true"]);
+    const conditions = steps.map((step) => (step as { if?: string }).if);
+    expect(new Set(conditions)).toEqual(new Set([undefined, ...Object.keys(inputs).map((tool) => `inputs.${tool} == 'true'`)]));
+    expect(conditions[rustInstall(job)]).toBeUndefined();
+    const used = Object.values(parse("release.yml").jobs).flatMap((job) => job.steps.filter((step) => step.uses === TEST_TOOLS));
+    expect(used.map((step) => step.with)).toEqual([undefined]);
+  });
+
   test("installs clangd through apt", () => {
     expect(stepRunning(job, "sudo apt-get update && sudo apt-get install -y clangd")).toBeGreaterThanOrEqual(0);
   });
@@ -214,8 +235,8 @@ describe("every test job", () => {
     .filter((name) => name.endsWith(".yml"))
     .flatMap((name) => Object.entries(parse(name).jobs).filter(([, job]) => runs(job).includes("bun test")).map(([id, job]) => ({ name, id, job })));
 
-  test("ci.yml's and release.yml's test jobs are the ones that run the whole suite; dev-release.yml runs no tests", () => {
-    expect(testJobs.map(({ name, id }) => `${name}:${id}`).sort()).toEqual(["ci.yml:test", "release.yml:test"]);
+  test("release.yml's test job is the one that runs the whole suite", () => {
+    expect(testJobs.map(({ name, id }) => `${name}:${id}`)).toEqual(["release.yml:test"]);
   });
 
   for (const { name, id, job } of testJobs) {
@@ -307,7 +328,7 @@ type StartedJob = { workflow: string; job: string; machine: string; container: s
 
 /** A condition's or a placeholder's value; throws on a name the test gives no value, so no condition is passed over. */
 function evaluate(expression: string, values: Values): unknown {
-  const literal = expression.replace(/\b(?:matrix|inputs|github|runner|needs)(?:\.[\w-]+)+/g, (name) => {
+  const literal = expression.replace(/\b(?:matrix|inputs|github|runner|needs|steps)(?:\.[\w-]+)+/g, (name) => {
     if (!(name in values)) throw new Error(`no value for ${name} in \`${expression}\``);
     return JSON.stringify(values[name]);
   });
@@ -359,8 +380,8 @@ const jobsOf = (starts: (workflow: Workflow) => boolean, values: Values): Starte
     .flatMap((name) => startedJobs(name, values));
 
 const EVENTS = {
-  "a pull request": jobsOf((workflow) => "pull_request" in workflow.on || "pull_request_target" in workflow.on, { "github.ref": "refs/pull/1/merge" }),
-  "a push to dev": jobsOf((workflow) => startsOnPush(workflow, "branches", "dev"), { "github.ref": "refs/heads/dev" }),
+  "a pull request": jobsOf((workflow) => "pull_request" in workflow.on || "pull_request_target" in workflow.on, { "github.ref": "refs/pull/1/merge", "github.event_name": "pull_request", "steps.pick.outputs.hono": "true" }),
+  "a push to dev": jobsOf((workflow) => startsOnPush(workflow, "branches", "dev"), { "github.ref": "refs/heads/dev", "github.event_name": "push", "steps.pick.outputs.hono": "" }),
   "an rc tag": jobsOf((workflow) => startsOnPush(workflow, "tags", "v1.0.0-rc.1"), { "github.ref": "refs/tags/v1.0.0-rc.1", "needs.version.outputs.channel": "rc" }),
 };
 
@@ -380,7 +401,7 @@ describe("what each event runs, and where", () => {
   const buildsOnly = (command: string): boolean => BUILD_COMMANDS.includes(command) || command.startsWith("apk add ");
 
   test("a pull request starts Linux jobs only, none in a container", () => {
-    expect(EVENTS["a pull request"].map(({ workflow, job, machine }) => `${workflow}:${job} on ${machine}`)).toEqual(["ci.yml:test on ubuntu-latest", "ci.yml:native on ubuntu-latest"]);
+    expect(EVENTS["a pull request"].map(({ workflow, job, machine }) => `${workflow}:${job} on ${machine}`)).toEqual(["ci.yml:test on ubuntu-latest"]);
     expect(EVENTS["a pull request"].every(onPlainLinux)).toBe(true);
   });
 
@@ -393,6 +414,32 @@ describe("what each event runs, and where", () => {
       expect(jobs.flatMap((job) => job.commands).filter((command) => /\b(docker|podman)\b/.test(command))).toEqual([]);
     });
   }
+
+  /** ci.yml's static checks and lint: none builds the Rust core. */
+  const STATIC = [
+    "bun install --frozen-lockfile",
+    "bun run typecheck",
+    "bun run lint:boundaries",
+    INSTALL_RUST,
+    "cargo fmt --all --check",
+    "bun run test:lint",
+    "bun tests/lint/links.ts",
+  ];
+
+  test("a push to dev runs static checks and lint only: no test of the code, no build of the Rust core, no language tool", () => {
+    expect(EVENTS["a push to dev"].filter((job) => job.workflow === "ci.yml").map((job) => job.commands)).toEqual([STATIC]);
+    const { scripts } = JSON.parse(readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as { scripts: Record<string, string> };
+    expect(scripts["test:lint"]).toBe("bun test --config=tests/lint/bunfig.toml tests/lint");
+    expect(readFileSync(path.join(REPO_ROOT, "tests", "lint", "bunfig.toml"), "utf8")).toContain('preload = ["./tests/lib/isolate-state.ts"]');
+    // The steps a push skips: each that uses an action after the checks.
+    const conditions = parse("ci.yml").jobs.test!.steps.filter((step) => step.uses === TEST_TOOLS || step.uses?.startsWith("actions/cache@")).map((step) => (step as { if?: string }).if);
+    expect(conditions).toEqual(["github.event_name == 'pull_request'", "steps.pick.outputs.hono == 'true'"]);
+  });
+
+  test("a pull request runs the same, then the tests its change reaches and never the whole suite", () => {
+    const [job] = EVENTS["a pull request"];
+    expect(job!.commands).toEqual([...STATIC, 'bun run test:changed "$BASE" --list', 'bun tests/lib/pinned-repo.ts "$RUNNER_TEMP/pinned/hono"', 'bun run test:changed "$BASE"']);
+  });
 
   test("a push to dev builds all six packages and runs only the Linux glibc ones", () => {
     const packages = EVENTS["a push to dev"].filter((job) => job.target !== undefined);
@@ -414,9 +461,11 @@ describe("what each event runs, and where", () => {
     );
   });
 
-  test("an rc tag runs every command a pull request runs", () => {
+  test("an rc tag runs every command a pull request runs, or the wider one that holds it", () => {
     const tagged = new Set(EVENTS["an rc tag"].flatMap((job) => job.commands));
-    expect(EVENTS["a pull request"].flatMap((job) => job.commands).filter((command) => !tagged.has(command))).toEqual([]);
+    // The formatter runs in test:rust (scripts/test-rust.ts), tests/lint in `bun test`, and what test:changed picks is part of both.
+    const wider: Record<string, string> = { "cargo fmt --all --check": "bun run test:rust", "bun run test:lint": "bun test", 'bun run test:changed "$BASE" --list': "bun test", 'bun run test:changed "$BASE"': "bun test" };
+    expect(EVENTS["a pull request"].flatMap((job) => job.commands).filter((command) => !tagged.has(wider[command] ?? command))).toEqual([]);
   });
 
   test("an rc tag builds all six packages, and runs and smoke-tests every one but darwin-arm64", () => {
