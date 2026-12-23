@@ -2,9 +2,11 @@
 //! them: the scopes around a reference (`localBinding`), the file's own names and string
 //! constants, a class's members, and the type of the object a method is called on (`receiverTypes`).
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use tree_sitter::Node;
 
+use super::load::Unfinished;
 use super::{
     CLASS_DECLARATIONS, DECLARATIONS, FUNCTION_NODES, FUNCTION_VALUES, METHOD_SIGNATURES,
     declaration_of, declares_type, field, innermost_declaration, is_constructor, key_text,
@@ -439,7 +441,29 @@ pub struct ReceiverTypes<'t, 's> {
     nested_classes: HashSet<String>,
     /// Each declarator or parameter with a name it holds of a loaded module's export, which names a
     /// class as an import does.
-    pub loaded: HashSet<(usize, String)>,
+    pub loaded: LoadedNames,
+}
+
+/// The module each name of a load comes from, by the declarator or the parameter that binds it.
+#[derive(Default)]
+pub struct LoadedNames {
+    modules: HashMap<(usize, String), String>,
+    unfinished: Rc<Unfinished>,
+}
+
+impl LoadedNames {
+    pub fn new(modules: HashMap<(usize, String), String>, unfinished: Rc<Unfinished>) -> Self {
+        Self {
+            modules,
+            unfinished,
+        }
+    }
+
+    fn holds(&self, binder: Node<'_>, name: &str) -> bool {
+        self.modules
+            .get(&(binder.id(), name.to_string()))
+            .is_some_and(|module| !self.unfinished.is_unknown(module))
+    }
 }
 
 /// What binds a name where it is read (`ReceiverTypes::binder`).
@@ -510,7 +534,7 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
             src,
             vars,
             nested_classes,
-            loaded: HashSet::new(),
+            loaded: LoadedNames::default(),
         }
     }
 
@@ -636,11 +660,11 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
             .filter(|c| c.kind() == "identifier")?;
         let name = text(self.src, ctor);
         let loaded = || match self.binder(ctor, &name) {
-            Binder::Node(binder) => self.loaded.contains(&(binder.id(), name.clone())),
+            Binder::Node(binder) => self.loaded.holds(binder, &name),
             _ => false,
         };
         (local_binding(ctor, &name, self.src) != Some(Local::Value)
-            || !self.loaded.is_empty() && loaded())
+            || !self.loaded.modules.is_empty() && loaded())
         .then_some(ctor)
     }
 

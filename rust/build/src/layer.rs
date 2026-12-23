@@ -16,7 +16,9 @@ use crate::languages::{file_languages, module_of_languages, unread_language};
 use crate::summary::{file_summary, is_readme, readme_summary};
 use crate::tool_edges::{ToolEdges, still_built_with, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
-use code_graph_extract::contract::{ExtractedEdge, ExtractedExport, PathConstant, RUNS, TYPE_USE};
+use code_graph_extract::contract::{
+    ExtractedEdge, ExtractedExport, PathConstant, RUNS, TYPE_USE, UnfinishedPath,
+};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
 use code_graph_read::js_text::locale_compare;
 use code_graph_read::{CallCounts, EXTRACTOR_VERSION, calls_of};
@@ -108,6 +110,8 @@ pub(crate) struct Extraction {
     pub(crate) shapes: Vec<Shape>,
     #[serde(default)]
     pub(crate) constants: Vec<PathConstant>,
+    #[serde(default)]
+    pub(crate) unfinished: Vec<UnfinishedPath>,
 }
 
 /// One file of the commit as the build plans it: `FilePlan`.
@@ -296,7 +300,7 @@ fn settle_paths(planned: &mut Planned) {
             .iter()
             .filter_map(|p| Some((p.entry.path.as_str(), p.extraction.as_ref()?)))
     };
-    if !extractions().any(|(_, e)| has_paths_to_settle(&e.edges, &e.exports)) {
+    if !extractions().any(|(_, e)| has_paths_to_settle(&e.edges, &e.unfinished, &e.exports)) {
         return;
     }
     let mut candidates = Vec::new();
@@ -325,10 +329,16 @@ fn settle_paths(planned: &mut Planned) {
     );
     for plan in &mut planned.plans {
         if let Some(extraction) = &mut plan.extraction
-            && has_paths_to_settle(&extraction.edges, &extraction.exports)
+            && has_paths_to_settle(
+                &extraction.edges,
+                &extraction.unfinished,
+                &extraction.exports,
+            )
         {
             let edges = std::mem::take(&mut extraction.edges);
-            extraction.edges = paths.settle(&plan.entry.path, edges, &mut extraction.exports);
+            let unfinished = std::mem::take(&mut extraction.unfinished);
+            let exports = &mut extraction.exports;
+            extraction.edges = paths.settle(&plan.entry.path, edges, unfinished, exports);
         }
     }
 }

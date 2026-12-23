@@ -4,11 +4,12 @@
 //! files it runs and reads (files.rs).
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use tree_sitter::Node;
 
 use super::paths::{By, Value, is_made, make, relative};
-use super::scope::{Binder, ReceiverTypes, pattern_names};
+use super::scope::{Binder, LoadedNames, ReceiverTypes, pattern_names};
 use super::strings::unescaped;
 use super::{FileNames, VALUE_WRAPPERS, field, import_type, is_plus, key_text, named, text};
 use crate::js::{clip, one_line};
@@ -40,16 +41,61 @@ pub struct LoadedName {
 }
 
 /// One load: its module as an import statement would write it, or as the text of what the path is
-/// made of when another file gives a part (`Value::as_hint`), or `Err` with the text of a path that
-/// cannot be known; and the names it takes.
+/// made of when another file gives a part (`Value::as_hint`), or none when the path cannot be known;
+/// the path as the code writes it; and the names the load takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Load {
     /// Whether it is an `import()`, which gives a promise of its module.
     import: bool,
-    pub module: Result<String, String>,
+    pub module: Option<String>,
+    pub written: String,
     pub names: Vec<LoadedName>,
-    /// The path as the code writes it, when another file may still not give it.
-    pub written: Option<String>,
+}
+
+/// How the walk reads the code around loads whose paths other files give a part of: as if each path
+/// were known, and once more as if one were not.
+#[derive(Debug, Default)]
+pub struct Unfinished {
+    /// The path read as unknown.
+    unknown: RefCell<Option<String>>,
+    /// The paths something asked about, each once.
+    asked: RefCell<Vec<String>>,
+}
+
+impl Unfinished {
+    /// Whether the load of `module` is read as one of an unknown path.
+    pub fn is_unknown(&self, module: &str) -> bool {
+        if !is_made(module) {
+            return false;
+        }
+        if self.unknown.borrow().as_deref() == Some(module) {
+            return true;
+        }
+        self.ask(module);
+        false
+    }
+
+    /// Notes that what is written now rests on `path`.
+    pub fn ask(&self, path: &str) {
+        let mut asked = self.asked.borrow_mut();
+        if !asked.iter().any(|a| a == path) {
+            asked.push(path.to_string());
+        }
+    }
+
+    /// The paths asked about since the last call.
+    pub fn take_asked(&self) -> Vec<String> {
+        self.asked.take()
+    }
+
+    /// The path read as unknown now.
+    pub fn unknown(&self) -> Option<String> {
+        self.unknown.borrow().clone()
+    }
+
+    pub fn set_unknown(&self, path: Option<String>) {
+        *self.unknown.borrow_mut() = path;
+    }
 }
 
 /// A node through the parentheses and type assertions around it.
@@ -110,6 +156,7 @@ pub struct Loads<'t, 's> {
     modules: HashMap<String, String>,
     /// The names of `modules` that hold the whole module, `m` in `import * as m from`.
     namespaces: HashSet<String>,
+    pub unfinished: Rc<Unfinished>,
     /// The value of each constant already read; none while it is being read.
     constants: RefCell<HashMap<usize, Option<Value>>>,
 }
@@ -137,6 +184,7 @@ impl<'t, 's> Loads<'t, 's> {
                 .filter(|n| n.kind() == "identifier")
                 .map(|n| text(src, n))
                 .collect(),
+            unfinished: Rc::default(),
             constants: RefCell::default(),
         };
         let calls: Vec<(Node<'t>, Node<'t>, bool)> =
@@ -179,36 +227,26 @@ impl<'t, 's> Loads<'t, 's> {
     /// The module `value` is as a whole, when it is a `require(p)` of a path that is known.
     pub(super) fn required(&self, value: Node<'_>) -> Option<String> {
         let load = self.by_call.get(&value)?;
-        load.module.clone().ok().filter(|_| !load.import)
+        load.module.clone().filter(|_| !load.import)
     }
 
     fn add(&mut self, call: Node<'t>, path: Node<'t>, import: bool, types: &ReceiverTypes<'t, 's>) {
-        let written = || clip(&one_line(&text(self.src, path)), UNKNOWN_TEXT_MAX);
-        let Some(module) = self.value(path, types).and_then(|v| match v {
+        let written = clip(&one_line(&text(self.src, path)), UNKNOWN_TEXT_MAX);
+        let module = self.value(path, types).and_then(|v| match v {
             Value::Text(t) => (!t.is_empty()).then_some(t),
             Value::Path(p) | Value::Url(p) => relative(&p),
             made => Some(made.as_hint()),
-        }) else {
-            let load = Load {
-                import,
-                module: Err(written()),
-                names: Vec::new(),
-                written: None,
-            };
-            self.by_call.insert(call, load);
-            return;
+        });
+        let names = module
+            .as_deref()
+            .map_or_else(Vec::new, |m| self.take(call, import, m, types));
+        let load = Load {
+            import,
+            module,
+            written,
+            names,
         };
-        let written = is_made(&module).then(written);
-        let names = self.take(call, import, &module, types);
-        self.by_call.insert(
-            call,
-            Load {
-                import,
-                module: Ok(module),
-                names,
-                written,
-            },
-        );
+        self.by_call.insert(call, load);
     }
 
     /// Records what the code around a load holds of its module, and gives the names it imports: the
@@ -391,12 +429,12 @@ impl<'t, 's> Loads<'t, 's> {
     }
 
     /// Each declarator or parameter with the name it holds of a module's export.
-    pub fn held_names(&self) -> HashSet<(usize, String)> {
-        self.held
-            .iter()
-            .filter(|(_, taken)| matches!(taken, Taken::Name { .. }))
-            .map(|(key, _)| key.clone())
-            .collect()
+    pub fn held_names(&self) -> LoadedNames {
+        let names = self.held.iter().filter_map(|(key, taken)| match taken {
+            Taken::Name { module, .. } => Some((key.clone(), module.clone())),
+            Taken::Module { .. } => None,
+        });
+        LoadedNames::new(names.collect(), Rc::clone(&self.unfinished))
     }
 
     /// What the name `node` reads holds of a loaded module, by the one binding its scope proves.
@@ -414,7 +452,10 @@ impl<'t, 's> Loads<'t, 's> {
         if !is_const(self.src, binder) && self.written.contains(&name) {
             return None;
         }
-        self.held.get(&(binder.id(), name))
+        self.held.get(&(binder.id(), name)).filter(|taken| {
+            let (Taken::Name { module, .. } | Taken::Module { module }) = taken;
+            !self.unfinished.is_unknown(module)
+        })
     }
 
     /// The module an expression is: a name that holds one, or a load itself, an `import()` awaited.
@@ -434,7 +475,9 @@ impl<'t, 's> Loads<'t, 's> {
         if load.import && !awaited {
             return None;
         }
-        load.module.as_deref().ok()
+        load.module
+            .as_deref()
+            .filter(|module| !self.unfinished.is_unknown(module))
     }
 
     /// The value of an expression a path is made of, when the file itself gives it or names the

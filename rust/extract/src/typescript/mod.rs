@@ -20,8 +20,8 @@ use tree_sitter::{Language, Node};
 
 use crate::collector::Collector;
 use crate::contract::{
-    ExternalLookup, ExtractedEdge, ExtractedExport, ExtractedSymbol, Extraction, LOADED,
-    LOADED_VARIABLE, PathConstant, UNKNOWN_PATH, labels,
+    EdgeChange, ExternalLookup, ExtractedEdge, ExtractedExport, ExtractedSymbol, Extraction,
+    LOADED, LOADED_VARIABLE, PathConstant, UNKNOWN_PATH, UnfinishedPath, labels,
 };
 use crate::js::{DOC_MAX, clip, is_space, one_line};
 use crate::kit::{member_hint, slash_file_row};
@@ -1328,6 +1328,11 @@ struct Walk<'t, 's> {
     constants: Constants<'t, 's>,
     imported: HashMap<String, (String, String)>,
     referenced: HashSet<String>,
+    /// The keys `referenced` got since `either_way` last began.
+    new_keys: Vec<String>,
+    /// For each path read as unknown, the keys of the edges written so.
+    referenced_unknown: HashMap<String, HashSet<String>>,
+    unfinished: Vec<UnfinishedPath>,
     settings_data: HashMap<String, String>,
     made: HashMap<usize, usize>,
     around: HashMap<usize, Around>,
@@ -1394,7 +1399,7 @@ impl<'t> Walk<'t, '_> {
         };
         let setting = setting_name(&path);
         let key = format!("{scope}\u{0}reads_config\u{0}{file}\u{0}{setting}");
-        if !self.referenced.insert(key) {
+        if !self.first_use(key) {
             return;
         }
         self.out.push_edge(ExtractedEdge {
@@ -1407,6 +1412,61 @@ impl<'t> Walk<'t, '_> {
             key: Some(path),
             ..Default::default()
         });
+    }
+
+    /// Whether no edge of this key is written yet; it now is.
+    fn first_use(&mut self, key: String) -> bool {
+        if self.referenced.contains(&key) {
+            return false;
+        }
+        if let Some(path) = self.loads.unfinished.unknown() {
+            return self.referenced_unknown.entry(path).or_default().insert(key);
+        }
+        // Where that path is unknown, an edge before this one has the key.
+        for (path, keys) in &self.referenced_unknown {
+            if keys.contains(&key) {
+                self.loads.unfinished.ask(path);
+            }
+        }
+        self.new_keys.push(key.clone());
+        self.referenced.insert(key)
+    }
+
+    /// Writes the edges of one node by `write`. When they rest on a load whose path other files give a
+    /// part of, it is written again as if that path were unknown, and what differs is kept beside.
+    fn either_way(&mut self, write: impl Fn(&mut Self)) {
+        let at = self.out.edge_count();
+        self.new_keys.clear();
+        self.loads.unfinished.take_asked();
+        write(self);
+        for path in self.loads.unfinished.take_asked() {
+            let known = self.out.take_edges(at);
+            for key in &self.new_keys {
+                self.referenced.remove(key);
+            }
+            self.loads.unfinished.set_unknown(Some(path.clone()));
+            write(self);
+            self.loads.unfinished.set_unknown(None);
+            self.referenced.extend(self.new_keys.iter().cloned());
+            let edges = self.out.take_edges(at);
+            if edges != known {
+                let change = EdgeChange {
+                    at,
+                    count: known.len(),
+                    edges,
+                };
+                match self.unfinished.iter_mut().find(|u| u.path == path) {
+                    Some(unfinished) => unfinished.changes.push(change),
+                    None => self.unfinished.push(UnfinishedPath {
+                        path,
+                        changes: vec![change],
+                    }),
+                }
+            }
+            for edge in known {
+                self.out.push_edge(edge);
+            }
+        }
     }
 
     /// An edge to the export `name` of a module the file loads, used at `at`; `local` is the name
@@ -1445,7 +1505,7 @@ impl<'t> Walk<'t, '_> {
             edge.hint.as_deref().unwrap_or(""),
             edge.local.as_deref().unwrap_or("")
         );
-        if self.referenced.insert(key) {
+        if self.first_use(key) {
             self.out.push_edge(edge);
         }
     }
@@ -1473,27 +1533,25 @@ impl<'t> Walk<'t, '_> {
     }
 
     /// The imports of a call that loads a module: each name it takes, or the module as a whole; and
-    /// for a path that cannot be known, one import that names none. A path another file gives a part
-    /// of has both, and the resolver keeps the one that holds.
+    /// for a path that cannot be known, one import that names none.
     fn load(&mut self, call: Node<'t>) {
         let Some(load) = self.loads.of_call(call).cloned() else {
             return;
         };
-        if let Ok(module) = &load.module {
+        let unknown = |module: &String| self.loads.unfinished.is_unknown(module);
+        if let Some(module) = load.module.filter(|m| !unknown(m)) {
             for taken in load.names {
-                self.loaded_import(module, &taken.name, taken.local, call);
+                self.loaded_import(&module, &taken.name, taken.local, call);
             }
-        }
-        if let Some(written) = load.written.as_ref().or(load.module.as_ref().err()) {
+        } else {
             self.out.push_edge(ExtractedEdge {
                 src: self.module,
                 kind: "imports".to_string(),
-                dst_name: written.clone(),
+                dst_name: load.written,
                 line: line(call),
                 hint: Some(UNKNOWN_PATH.to_string()),
                 bound: Some("import".to_string()),
                 pos: Some(start(call)),
-                key: load.module.clone().ok().map(|made| vec![made]),
                 ..Default::default()
             });
         }
@@ -1598,7 +1656,7 @@ impl<'t> Walk<'t, '_> {
             bound.unwrap_or(""),
             hint.as_deref().unwrap_or("")
         );
-        if !self.referenced.insert(key) {
+        if !self.first_use(key) {
             return;
         }
         self.out.push_edge(ExtractedEdge {
@@ -1803,9 +1861,11 @@ impl<'t> Walk<'t, '_> {
             && !import_type(node, self.typed))
             || misread_generic_call(Some(node), self.typed).is_some()
         {
-            self.call(node, at.scope);
-            self.load(node);
-            self.files_used(node, at.scope);
+            self.either_way(|walk| {
+                walk.call(node, at.scope);
+                walk.load(node);
+                walk.files_used(node, at.scope);
+            });
         } else if t == "export_statement" && node.parent().is_some_and(|p| p.kind() == "program") {
             self.reexports(node);
         } else if t == "import_statement" {
@@ -1856,28 +1916,35 @@ impl<'t> Walk<'t, '_> {
             }
         } else if t == "identifier" || t == "shorthand_property_identifier" {
             let name = text(src, node);
-            if in_value_position(node, self.typed)
-                && (self.holds_loaded(node) || self.bound_value(node, &name))
-            {
-                self.reference(at.scope, VALUE_REFERENCE, &name, node);
+            if in_value_position(node, self.typed) {
+                self.either_way(|walk| {
+                    if walk.holds_loaded(node) || walk.bound_value(node, &name) {
+                        walk.reference(at.scope, VALUE_REFERENCE, &name, node);
+                    }
+                });
             }
             if t == "identifier" {
                 self.key_read(at.scope, node);
             }
         } else if CHAIN_LINKS.contains(&t) && in_value_position(node, self.typed) {
-            self.member_read(node, at.scope);
+            self.either_way(|walk| walk.member_read(node, at.scope));
         } else if t == "extends_clause" {
             if let Some(base) = field(node, "value").filter(|b| b.kind() == "identifier") {
-                self.reference(at.scope, "instantiates", &text(src, base), base);
+                let name = text(src, base);
+                self.either_way(|walk| walk.reference(at.scope, "instantiates", &name, base));
             }
         } else if t == "jsx_opening_element" || t == "jsx_self_closing_element" {
             if let Some(tag) = field(node, "name").filter(|n| n.kind() == "identifier") {
                 let tag_name = text(src, tag);
                 if tag_name.starts_with(|c: char| c.is_ascii_uppercase()) {
-                    self.reference(at.scope, "instantiates", &tag_name, tag);
+                    self.either_way(|walk| {
+                        walk.reference(at.scope, "instantiates", &tag_name, tag);
+                    });
                 }
             } else if let Some(tag) = field(node, "name") {
-                self.loaded_member(at.scope, "instantiates", tag);
+                self.either_way(|walk| {
+                    walk.loaded_member(at.scope, "instantiates", tag);
+                });
             }
         } else if (t == "string" || t == "template_string" || is_plus(Some(node)))
             && !is_plus(node.parent())
@@ -2508,6 +2575,9 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
         names,
         imported,
         referenced: HashSet::new(),
+        new_keys: Vec::new(),
+        referenced_unknown: HashMap::new(),
+        unfinished: Vec::new(),
         settings_data: json_imports(&text, root),
         made: HashMap::new(),
         around: HashMap::new(),
@@ -2538,7 +2608,9 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
         }
     }
     let constants = walk.loads.constants(root, &walk.types);
+    let unfinished = walk.unfinished;
     let mut extraction = walk.out.finish();
+    extraction.unfinished = unfinished;
     // Kept only under a name another file can import.
     let exported: HashSet<&String> = extraction
         .exports

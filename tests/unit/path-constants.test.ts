@@ -10,7 +10,7 @@ import path from "node:path";
 import { git } from "../lib/git.ts";
 import { installPinnedTools } from "../lib/pinned-tools.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
-import { buildLayer, openGraphDb, testsFor } from "../../src/index.ts";
+import { buildLayer, openGraphDb, testsFor, unresolvedCalls } from "../../src/index.ts";
 
 setDefaultTimeout(120_000);
 
@@ -86,6 +86,39 @@ const FILES: Record<string, string> = {
   "tests/chain9.test.ts": lines(CHILD, 'import { P } from "./chain9/c1";', 'spawnSync("bun", [P]);'),
 };
 
+/**
+ * Code around a load whose path stays unknown, by what it shows. Each is indexed twice, with the path
+ * from another file's constant and from the file's own, and must read alike.
+ */
+const UNKNOWN: Record<string, string[]> = {
+  "a typed require": ["const plugin: Plugin = require(PLUGIN);", "plugin.start();"],
+  "a typed import": ["const plugin: Plugin = await import(PLUGIN);", "plugin.start();"],
+  "a typed then": ["import(PLUGIN).then((m: Plugin) => m.stop());"],
+  "a getter read": ["const c: Config = require(PLUGIN);", "export function host() { return c.host; }"],
+  "an untyped require": ["const plugin = require(PLUGIN);", "plugin.start();", "export function again() { return plugin.host + plugin.start(); }"],
+  "an untyped import": ["const plugin = await import(PLUGIN);", "plugin.start();"],
+  "an untyped then": ["import(PLUGIN).then((m) => m.stop());"],
+  "a member of the load": ["require(PLUGIN).start();", "(await import(PLUGIN)).stop();"],
+  "names taken": ["const { start, Shop: Own } = await import(PLUGIN);", "start(start);", "export class Mine extends Own {}", "export function sell() { const own = new Own(); own.start(); Own.stop(); }"],
+  "a class of the load's": ["const Own = require(PLUGIN);", "Own.start();", "export const sell = () => new Own.Shop().start();"],
+  "beside a load that is known": ["const { open: opened } = await import(STORE);", "const plugin: Plugin = await import(PLUGIN);", "opened();", "plugin.start();"],
+  "beside another unknown": ["const plugin: Plugin = require(PLUGIN);", "const c: Config = require(PLUGIN + '/config');", "plugin.start(c.host);", "plugin.stop();"],
+};
+const unknownFile = (form: string, given: "another" | "own") => `src/plugins/${form.replaceAll(/\W/g, "-")}.${given}.ts`;
+for (const [form, code] of Object.entries(UNKNOWN)) {
+  const types = 'import { Plugin, Config } from "./plugin";';
+  FILES[unknownFile(form, "another")] = lines('import { PLUGIN, STORE } from "./config";', types, ...code);
+  FILES[unknownFile(form, "own")] = lines('import { STORE } from "./config"; const PLUGIN = process.env.PLUGIN!;', types, ...code);
+}
+Object.assign(FILES, {
+  "src/plugins/config.ts": lines('export const PLUGIN = process.env.PLUGIN ?? "./default";', 'export const STORE = import.meta.dir + "/../store.ts";'),
+  "src/plugins/plugin.ts": lines(
+    "export class Plugin { start(from?: unknown) { return from; } stop() { return 2; } }",
+    "export class Config { get host() { return name(); } set host(to: string) { name(); } }",
+    "function name() { return ''; }",
+  ),
+});
+
 const RUN = ["tests/chain8.test.ts", "tests/direct.test.ts", "tests/old.test.cjs", "tests/renamed.test.ts", "tests/space.test.ts", "tests/star.test.ts", "tests/whole.test.ts"];
 const READ = ["tests/default.test.ts", "tests/star.test.ts", "tests/through.test.ts"];
 
@@ -122,6 +155,20 @@ const edges = (layer: string, ...kinds: string[]) =>
       )
       .all(layer, JSON.stringify(kinds)) as { edge: string }[]
   ).map((r) => r.edge);
+/** All a layer says of a file's references but those to the constants themselves, with the file's own name left out. */
+const edgeRows = (layer: string, file: string) =>
+  db
+    .query<Record<"kind" | "dst_name" | "hint" | "dst", string>, [string, string]>(
+      `SELECT s.qualified_name AS src, e.kind, e.dst_name, e.line, e.hint, e.resolution, e.call_state, e.reason, e.strategy,
+              iif(d.path = s.path, 'own', d.path) || ' ' || iif(d.kind = 'file', '', d.qualified_name) AS dst
+       FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id
+       WHERE e.layer = ? AND s.path = ? AND NOT (e.kind = 'references' AND e.dst_name = 'PLUGIN')
+         AND NOT (e.kind = 'imports' AND e.dst_name = 'PLUGIN' AND e.hint = './config') AND s.qualified_name <> 'PLUGIN'
+       ORDER BY e.line, e.pos, e.kind, e.dst_name, e.hint, dst`,
+    )
+    .all(layer, file)
+    // The file's own row is named by its path.
+    .map((row) => JSON.parse(JSON.stringify(row).replaceAll(file, "own")) as typeof row);
 const testsOf = (layer: string, name: string) =>
   testsFor(db, layer, [name])
     .tests.map((t) => t.test)
@@ -146,10 +193,32 @@ describe.each([...STRATEGIES])("%s", (strategy) => {
   });
 
   test("a load no constant settles is an unresolved import, and nothing keeps what a path is made of", () => {
-    const unknown = edges(layer, "imports").filter((e) => e.includes("<"));
+    const unknown = edges(layer, "imports").filter((e) => e.startsWith("tests/") && e.includes("<"));
     expect(unknown).toEqual(["tests/none/load.test.ts imports given + '/src/store.ts' <unknown path>"]);
     const kept = db.query("SELECT count(*) AS n FROM edges WHERE layer = ? AND (hint LIKE '<path of>%' OR dst_name LIKE '%<path of>%')").get(layer);
     expect(kept).toEqual({ n: 0 });
+  });
+
+  test.each(Object.keys(UNKNOWN))("%s of a path no file gives is read as if the file itself showed the path unknown", (form) => {
+    const another = edgeRows(layer, unknownFile(form, "another"));
+    expect(another).toEqual(edgeRows(layer, unknownFile(form, "own")));
+    expect(another).toContainEqual(expect.objectContaining({ kind: "imports", hint: "<unknown path>" }));
+    expect(another.filter((e) => e.kind !== "imports" && String(e.hint).includes("<"))).toEqual([]);
+  });
+
+  test("a receiver's written type gives the call when the path of its load is unknown", () => {
+    const ends = (form: string) => edgeRows(layer, unknownFile(form, "another")).filter((e) => ["calls", "references"].includes(e.kind)).map((e) => e.dst);
+    expect(ends("a typed require")).toContain("src/plugins/plugin.ts Plugin.start");
+    expect(ends("a typed import")).toContain("src/plugins/plugin.ts Plugin.start");
+    expect(ends("a typed then")).toContain("src/plugins/plugin.ts Plugin.stop");
+    expect(ends("a getter read")).toContain("src/plugins/plugin.ts Config.host");
+    expect(ends("beside a load that is known")).toEqual(expect.arrayContaining(["src/plugins/plugin.ts Plugin.start", "src/store.ts open"]));
+  });
+
+  test("an unresolved call on a load of an unknown path is listed by the name the code writes", () => {
+    const { groups } = unresolvedCalls(db, layer, { by: "name", name: "plugin.start", sites: 20 });
+    const files = groups.flatMap((group) => group.sites.map((site) => site.path));
+    for (const given of ["another", "own"] as const) expect(files).toContain(unknownFile("an untyped require", given));
   });
 
   test("a commit that changes only the file with the constant moves the links", async () => {

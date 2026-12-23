@@ -5,14 +5,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use code_graph_extract::contract::{
-    ExtractedEdge, ExtractedExport, LOADED, LOADED_VARIABLE, PathConstant, READS_FILE, RUNS,
-    UNKNOWN_PATH,
+    EdgeChange, ExtractedEdge, ExtractedExport, LOADED, LOADED_VARIABLE, PathConstant, READS_FILE,
+    RUNS, UNKNOWN_PATH, UnfinishedPath,
 };
 use code_graph_extract::typescript::outside_module;
 use code_graph_extract::typescript::paths::{By, Value, is_made, make, relative};
 
 use crate::posix;
-use crate::resolver::{Origin, Resolver, VALUE_REFERENCE, without_load};
+use crate::resolver::{Origin, Resolver, VALUE_REFERENCE};
 
 /// The most constants a path is followed through, each in another file and one the value of the last.
 /// The re-exports on the way to each are not counted.
@@ -20,14 +20,7 @@ const STEPS_MAX: usize = 8;
 
 /// Whether another file may give a part of a path an edge needs.
 fn needs_a_file(edge: &ExtractedEdge) -> bool {
-    edge.hint.as_deref().is_some_and(is_made) || made_of(edge).is_some()
-}
-
-/// What the path of a load that is unknown until other files are read is made of.
-fn made_of(edge: &ExtractedEdge) -> Option<&str> {
-    let unknown = edge.hint.as_deref() == Some(UNKNOWN_PATH);
-    let made = edge.key.as_ref().filter(|_| unknown)?.first()?;
-    is_made(made).then_some(made)
+    edge.hint.as_deref().is_some_and(is_made)
 }
 
 fn holds_a_made_path(export: &ExtractedExport) -> bool {
@@ -35,8 +28,14 @@ fn holds_a_made_path(export: &ExtractedExport) -> bool {
 }
 
 /// Whether a file's extraction has a path to settle.
-pub fn has_paths_to_settle(edges: &[ExtractedEdge], exports: &[ExtractedExport]) -> bool {
-    edges.iter().any(needs_a_file) || exports.iter().any(holds_a_made_path)
+pub fn has_paths_to_settle(
+    edges: &[ExtractedEdge],
+    unfinished: &[UnfinishedPath],
+    exports: &[ExtractedExport],
+) -> bool {
+    !unfinished.is_empty()
+        || edges.iter().any(needs_a_file)
+        || exports.iter().any(holds_a_made_path)
 }
 
 /// A constant of a file and how many more may be followed from it, with its value.
@@ -69,12 +68,13 @@ impl<'a> Paths<'a> {
     }
 
     /// The edges and the exports of the file `from`, each path that needed another file now as the
-    /// file itself would write it. One that stays unknown leaves what an unknown path does: an
-    /// import of it that names none, and uses of names nothing gives.
+    /// file itself would write it. For one that stays unknown, the edges are those the extractor kept
+    /// beside it: what they are when the file itself shows that the path is unknown.
     pub fn settle(
         &self,
         from: &str,
         edges: Vec<ExtractedEdge>,
+        unfinished: Vec<UnfinishedPath>,
         exports: &mut [ExtractedExport],
     ) -> Vec<ExtractedEdge> {
         for export in exports {
@@ -86,30 +86,23 @@ impl<'a> Paths<'a> {
                     .unwrap_or_else(|| UNKNOWN_PATH.to_string());
             }
         }
-        edges
+        let unknown = unfinished
+            .into_iter()
+            .filter(|u| self.specifier(from, &u.path).is_none())
+            .flat_map(|u| u.changes)
+            .collect();
+        changed(edges, unknown)
             .into_iter()
             .filter_map(|edge| self.settled(from, edge))
             .collect()
     }
 
     fn settled(&self, from: &str, mut edge: ExtractedEdge) -> Option<ExtractedEdge> {
-        if let Some(made) = made_of(&edge) {
-            if self.specifier(from, made).is_some() {
-                return None;
-            }
-            edge.key = None;
-            return Some(edge);
-        }
         let Some(made) = edge.hint.as_deref().filter(|hint| is_made(hint)) else {
             return Some(edge);
         };
-        let Some(path) = self.specifier(from, made) else {
-            // Another edge says that the path of the load is unknown.
-            return without_load(&edge).map(|edge| ExtractedEdge {
-                hint: edge.hint.map(|_| UNKNOWN_PATH.to_string()),
-                ..edge
-            });
-        };
+        // A file run or read by an unknown path has no edge; what a load's leave is in `changed`.
+        let path = self.specifier(from, made)?;
         if [RUNS, READS_FILE].contains(&edge.kind.as_str()) {
             edge.dst_name = posix::basename(&path);
         }
@@ -173,6 +166,27 @@ impl<'a> Paths<'a> {
     }
 }
 
+/// The edges of a file with those of each change in place of the ones it replaces. Where one use rests
+/// on two unknown paths, the change of the first stands.
+fn changed(edges: Vec<ExtractedEdge>, mut changes: Vec<EdgeChange>) -> Vec<ExtractedEdge> {
+    // A use that wrote no edge starts where the next one does.
+    changes.sort_by_key(|change| (change.at, change.count));
+    let mut out = Vec::with_capacity(edges.len());
+    let mut edges = edges.into_iter();
+    let mut next = 0;
+    for change in changes {
+        if change.at < next {
+            continue;
+        }
+        out.extend(edges.by_ref().take(change.at - next));
+        out.extend(change.edges);
+        next = change.at + change.count;
+        edges.by_ref().take(change.count).for_each(drop);
+    }
+    out.extend(edges);
+    out
+}
+
 /// A path from the repo's root as an import statement of the file `from` writes it.
 fn from_folder_of(from: &str, path: &str) -> Option<String> {
     let path = relative(path)?;
@@ -198,6 +212,34 @@ fn from_folder_of(from: &str, path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_gives_way_to_the_edges_it_replaces_alone() {
+        let named = |names: &str| -> Vec<ExtractedEdge> {
+            let edge = |name: char| ExtractedEdge {
+                dst_name: name.to_string(),
+                ..Default::default()
+            };
+            names.chars().map(edge).collect()
+        };
+        let change = |at, count, names| EdgeChange {
+            at,
+            count,
+            edges: named(names),
+        };
+        for (changes, left) in [
+            (vec![], "abcd"),
+            (vec![change(1, 2, "x")], "axd"),
+            (vec![change(3, 1, ""), change(0, 0, "x")], "xabc"),
+            // Nothing written, then a use at the same place.
+            (vec![change(1, 1, "y"), change(1, 0, "x")], "axycd"),
+            // One use of two unknown paths.
+            (vec![change(1, 1, ""), change(1, 1, "")], "acd"),
+            (vec![change(4, 0, "x")], "abcdx"),
+        ] {
+            assert_eq!(changed(named("abcd"), changes), named(left));
+        }
+    }
 
     #[test]
     fn a_path_from_the_root_is_written_from_a_file_s_folder() {

@@ -286,6 +286,9 @@ export interface Extraction {
   // made of, as rust/extract/src/typescript/paths.rs writes it: a parse is kept by the file's own text,
   // so a part another file gives stays the name of an import until every file of the commit is read.
   constants?: { name: string; value: unknown }[];
+  // For each path of a load that other files give a part of, what the references are when it stays
+  // unknown: the `count` edges from the `at`th on give way to `edges`. Absent when there are none.
+  unfinished?: { path: string; changes: { at: number; count: number; edges: ExtractedEdge[] }[] }[];
 }
 
 // Gathers one file's symbols and references as a language's rules find them.

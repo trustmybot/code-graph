@@ -23,9 +23,7 @@ pub const LOADED: &str = "loaded";
 /// definition of the repo, the name is that variable.
 pub const LOADED_VARIABLE: &str = "loaded-variable";
 /// The hint of an `imports` edge whose module's path cannot be known from the file; its `dst_name`
-/// is the path's text. No package name or relative path is spelled so. In an extraction, its `key`
-/// holds what the path is made of when another file may give the rest: the edge stands only when none
-/// does. The hint of each edge that needs that path is then the same text (`Value::as_hint`).
+/// is the path's text. No package name or relative path is spelled so.
 pub const UNKNOWN_PATH: &str = "<unknown path>";
 /// The kind of an edge to a script something runs in a process of its own. With a `hint`, the path
 /// of the script from the file's folder, it is made only when that file is a program of the repo;
@@ -240,9 +238,27 @@ pub struct PathConstant {
     pub value: Value,
 }
 
+/// What a TypeScript or JavaScript file's references are when a path that other files give a part of
+/// stays unknown (`UnfinishedPath`): just what they would be had the file itself shown it unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnfinishedPath {
+    /// What the path is made of, as the hints of the edges that need it hold it (`Value::as_hint`).
+    pub path: String,
+    pub changes: Vec<EdgeChange>,
+}
+
+/// The `count` edges from the `at`th on give way to `edges`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeChange {
+    pub at: usize,
+    pub count: usize,
+    pub edges: Vec<ExtractedEdge>,
+}
+
 /// A file's symbols, the file's own row first, and its references (`Extraction`), with the names
-/// it gives other files, the statements its parser could not read, the table shapes it states and
-/// the constants other files may make a path of, each absent when there are none.
+/// it gives other files, the statements its parser could not read, the table shapes it states,
+/// the constants other files may make a path of and the paths other files may leave unknown, each
+/// absent when there are none.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Extraction {
     pub symbols: Vec<ExtractedSymbol>,
@@ -255,6 +271,8 @@ pub struct Extraction {
     pub shapes: Vec<ExtractedShape>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub constants: Vec<PathConstant>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unfinished: Vec<UnfinishedPath>,
 }
 
 fn is_zero(n: &u32) -> bool {

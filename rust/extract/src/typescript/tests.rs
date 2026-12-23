@@ -384,17 +384,20 @@ fn a_path_from_another_file_s_constant_keeps_what_it_is_made_of() {
     ] {
         let src = format!("{join}{head}const m = await import({written});\n");
         let out = extract_typescript("typescript", "src/a.ts", &src).expect("an extraction");
-        let with = |start: &str| {
+        let load = |edges: &[crate::ExtractedEdge], start: &str| {
             let starts =
                 |e: &&crate::ExtractedEdge| e.hint.as_deref().is_some_and(|h| h.starts_with(start));
-            out.edges.iter().find(starts).expect("an edge of the load")
+            edges.iter().find(starts).cloned().expect("a load's edge")
         };
-        let (load, unknown) = (with("<path of>"), with("<unknown path>"));
-        let hint = load.hint.as_deref().expect("a hint");
-        assert_eq!(Value::of_hint(hint), Some(wanted), "{src}");
+        let hint = load(&out.edges, "<path of>").hint.expect("a hint");
+        assert_eq!(Value::of_hint(&hint), Some(wanted), "{src}");
         // What stands when no file gives the path.
+        let [unfinished] = &out.unfinished[..] else {
+            panic!("one path: {:?}", out.unfinished);
+        };
+        assert_eq!(unfinished.path, hint);
+        let unknown = load(&unfinished.changes[0].edges, "<unknown path>");
         assert_eq!(unknown.dst_name, written);
-        assert_eq!(unknown.key, Some(vec![hint.to_string()]));
     }
     for (head, written) in [
         ("import { ROOT } from './p';\n", "f(ROOT)"),
@@ -413,6 +416,52 @@ fn a_path_from_another_file_s_constant_keeps_what_it_is_made_of() {
     assert_eq!(
         imports(hidden).last().map(String::as_str),
         Some("ROOT from <unknown path> as -")
+    );
+}
+
+#[test]
+fn an_unfinished_path_keeps_the_edges_of_one_the_file_shows_unknown() {
+    let code = "import { Plugin } from './plugin';
+const plugin: Plugin = require(PATH);
+plugin.start(); plugin.start(); plugin.host; plugin.host;
+const { Shop, open: go } = await import(PATH);
+class Own extends Shop {}
+class Mine extends Shop {}
+function f() { const s = new Shop(); s.sell(); Shop.make(); return go(go); }
+import(PATH).then((m: Plugin) => m.stop());
+const Tool = (await import(PATH)).Tool;
+Tool.run(Tool.size, Shop);
+const view = <Shop a={plugin.host}><plugin.View /></Shop>;
+import(OTHER).then(({ last }) => last());
+function twice(Page: any) {
+  { const { Page } = require(PATH); <Page />; }
+  return <Page />;
+}
+";
+    let of = |head: &str| {
+        let src = format!("{head}\n{code}");
+        extract_typescript("tsx", "src/a.tsx", &src).expect("an extraction")
+    };
+    // Of one length, so each position is the same; neither line has an edge but its import.
+    let mut made = of("import { PATH, OTHER } from './p';");
+    let known = of("import { PXTH, OTXER } from './p';");
+    assert_eq!(made.unfinished.len(), 2);
+    assert!(known.unfinished.is_empty());
+    let mut changes: Vec<_> = made.unfinished.drain(..).flat_map(|u| u.changes).collect();
+    changes.sort_by_key(|c| std::cmp::Reverse(c.at));
+    for c in changes {
+        made.edges.splice(c.at..c.at + c.count, c.edges);
+    }
+    let but_the_constants = |edges: Vec<crate::ExtractedEdge>| -> Vec<_> {
+        let constant = |e: &crate::ExtractedEdge| {
+            e.hint.as_deref() == Some("./p")
+                || e.kind == "references" && ["PATH", "OTHER"].contains(&e.dst_name.as_str())
+        };
+        edges.into_iter().filter(|e| !constant(e)).collect()
+    };
+    assert_eq!(
+        but_the_constants(made.edges),
+        but_the_constants(known.edges)
     );
 }
 

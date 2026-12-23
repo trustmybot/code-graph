@@ -72,6 +72,16 @@ impl Collector {
         self.edges.push(edge);
     }
 
+    /// How many edges there are.
+    pub fn edge_count(&self) -> usize {
+        self.edges.len()
+    }
+
+    /// The edges from the `at`th on, taken out.
+    pub fn take_edges(&mut self, at: usize) -> Vec<ExtractedEdge> {
+        self.edges.split_off(at)
+    }
+
     /// An edge to a data source of kind `data` and name `name` ('' when the code does not state
     /// it), with `hint` as its detail (`dataLink`).
     pub fn data_link(
@@ -150,6 +160,7 @@ impl Collector {
             statements_not_read: self.statements_not_read,
             shapes: self.shapes,
             constants: Vec::new(),
+            unfinished: Vec::new(),
         }
     }
 }
