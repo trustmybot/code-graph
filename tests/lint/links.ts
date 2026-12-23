@@ -12,9 +12,13 @@ const HEADING = /^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/;
 
 /** GitHub's heading anchor: lowercase, punctuation dropped except hyphens and underscores, spaces to hyphens. */
 export function slugify(heading: string): string {
-  const text = heading
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1") // a link in a heading keeps only its text
-    .replace(/<[^>]+>/g, "");
+  let text = heading.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1"); // a link in a heading keeps only its text
+  let previous: string;
+  // Repeated until nothing changes, so no tag is left by the removal of another.
+  do {
+    previous = text;
+    text = text.replace(/<[^>]+>/g, "");
+  } while (text !== previous);
   return text
     .trim()
     .toLowerCase()
