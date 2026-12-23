@@ -53,11 +53,11 @@ A person installs the main tarball's URL, `https://github.com/trustmybot/code-gr
 | a frozen answer or a fixture | The tests that read it. |
 | what any test can depend on, such as `package.json`, `Cargo.lock` or `tests/lib` | The script's `FIXED_SET`. |
 
-A crate or a language folder without a row fails `tests/lint`, so add the row with the folder.
+A crate or a language folder without a row fails `tests/lint`, so add the row with the folder. So does a test file of `tests/unit` that no row, import, fixture or fixed set reaches: name it in the row of the code it tests, or in the script's `LEFT_OUT` with the reason.
 
 - **Example.** A pull request changes `rust/read/src/near.rs`. It runs `cargo test -p code-graph-read` and `tests/unit/near-names.test.ts`.
 - **Edge case.** Only prose changed. No test is picked, and the link check still runs.
-- **Edge case.** A change breaks a test that no row, import or fixture leads to. The pull request passes, and the rc's `test` job fails. Fix it on `dev`, and add the test to the row if the change should have reached it.
+- **Edge case.** A change breaks a test that its own rows, imports and fixtures do not lead to. The pull request passes, and the rc's `test` job fails. Fix it on `dev`, and add the test to the row if the change should have reached it.
 - **Edge case.** clippy, macOS and `install.ps1` on Windows run on a tag alone, so what they find shows first there.
 
 ## 2. Every push to `dev` makes a dev build

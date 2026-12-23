@@ -1,11 +1,12 @@
 // What scripts/test-changed.ts picks for a change, on small made-up repos, and that its table has a
-// row for each crate and language folder of this one, so a new one is not silently untested.
+// row for each crate and language folder of this one, and a way to each test file, so a new one is
+// not silently untested.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { COVERS, FIXED_SET, missingRows } from "../../scripts/test-changed.ts";
+import { COVERS, FIXED_SET, LEFT_OUT, missingRows, needsOf, select, unreachedTests } from "../../scripts/test-changed.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine.
 setDefaultTimeout(30_000);
@@ -25,6 +26,35 @@ describe("the table", () => {
     expect(paths).toEqual(["rust/cli/src/build", "rust/tools/src/python"]);
     const tests = [...new Set([...Object.values(COVERS).flat(), ...FIXED_SET])].map(unit);
     expect(tests.filter((file) => !existsSync(path.join(ROOT, file)))).toEqual([]);
+  });
+
+  test("leads to each test file of tests/unit, or LEFT_OUT says why not", () => {
+    const listed = spawnSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], { cwd: ROOT, encoding: "utf8" });
+    expect(listed.status).toBe(0);
+    const files = listed.stdout.split("\0").filter((file) => file && existsSync(path.join(ROOT, file)));
+    // A file here: add it to the row of the code it tests, or to LEFT_OUT with its reason.
+    expect(unreachedTests(files, ROOT)).toEqual([]);
+    // Each file left out is one that nothing reaches.
+    expect(unreachedTests(files, ROOT, {})).toEqual(Object.keys(LEFT_OUT).map(unit).sort());
+    expect(Object.values(LEFT_OUT).filter((why) => !why.trim())).toEqual([]);
+  });
+
+  test.each([
+    ["rust/extract/src/rust/test_marks.rs", ["rust-test-marks"]],
+    ["rust/extract/src/typescript/load.rs", ["dynamic-imports", "run-scripts"]],
+    ["rust/extract/src/typescript/files.rs", ["dynamic-imports", "run-scripts"]],
+    ["rust/extract/src/python/reads.rs", ["value-references"]],
+    ["rust/resolve/src/resolver.rs", ["folder-imports", "dynamic-imports"]],
+    ["rust/read/src/areas.rs", ["test-code-from-areas", "rust-test-marks"]],
+    ["rust/read/src/scope.rs", ["scope-folder-anchor"]],
+  ])("a change to %s picks %j", (file, names) => {
+    expect([...select([file], ROOT).tests.keys()]).toEqual(expect.arrayContaining(names.map(unit)));
+  });
+
+  test("a crate whose cargo tests need a language tool gets it, with no bun test picked", () => {
+    const needs = (crate: string) => Object.entries(needsOf({ crates: new Set([crate]), tests: new Map(), untested: [] }, ROOT)).filter(([, wanted]) => wanted).map(([need]) => need);
+    expect(needs("code-graph-build")).toEqual(["python"]);
+    expect(needs("code-graph-read")).toEqual([]);
   });
 });
 
@@ -168,6 +198,15 @@ describe("in a made-up repo", () => {
     const run = list("origin/gone");
     expect(run.status).toBe(1);
     expect(run.err).toContain("the base ref 'origin/gone' does not resolve to a commit");
+  });
+
+  test("a new test file is unreached until a row, an import, a fixture or LEFT_OUT has it; a test helper is no way to it", () => {
+    write({ [unit("lonely")]: 'import { help } from "./helper.ts";\nconsole.log(help);\n' });
+    const files = [...Object.keys(FILES), unit("lonely")];
+    expect(unreachedTests(files, repo)).toEqual([unit("lonely")]);
+    expect(unreachedTests(files, repo, { lonely: "a reason" })).toEqual([]);
+    write({ [unit("lonely")]: 'import { price } from "../../src/shop.ts";\nconsole.log(price);\n' });
+    expect(unreachedTests(files, repo)).toEqual([]);
   });
 
   test("a new crate or language folder has no row", () => {

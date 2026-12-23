@@ -14,6 +14,8 @@ import path from "node:path";
 import { cargoOrExit, runCargo } from "./build-native.ts";
 
 const PYTHON_TOOL = ["native/python-tools", "pyrefly-tool"];
+const GO_TOOL = ["go-types", "go-helper", "go-may-edges", "go-own-calls", "go-no-module", "go-unresolved-reasons"];
+const JAVA_TOOL = ["java-tool", "java-may-edges"];
 const TYPESCRIPT_EXTRACTOR = ["typescript/functions", "typescript/calls", "typescript/callee", "typescript/fields", "native/typescript"];
 
 /**
@@ -41,18 +43,25 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/core/src/handle": ["native/graph-database", "graph-read-only"],
   "rust/core/src/knowledge": ["native/knowledge-writes", "native/rest-knowledge"],
 
-  "rust/extract": ["functions", "common-kinds", "link-position", "call-states"],
+  "rust/extract": ["functions", "common-kinds", "link-position", "call-states", "doc-comments"],
   "rust/extract/src/bash": ["bash", "native/code-languages"],
   "rust/extract/src/c": ["c", "c-family-fields", "native/c-cpp"],
+  "rust/extract/src/c/macro_functions": ["c-macro-functions", "native/c-cpp"],
   "rust/extract/src/cpp": ["cpp", "c-family-fields", "native/c-cpp"],
   "rust/extract/src/go": ["go", "go-fields", "native/go-java"],
   "rust/extract/src/java": ["java", "java-fields", "native/go-java"],
   "rust/extract/src/perl": ["perl", "native/code-languages"],
-  "rust/extract/src/python": ["python-fields", "python-nested", "python-spans", "native/python"],
+  "rust/extract/src/python": ["python-fields", "python-field-edges", "python-nested", "python-overload", "python-spans", "native/python"],
+  "rust/extract/src/python/reads": ["value-references", "native/python"],
+  "rust/extract/src/python/scopes": ["local-class-scope", "python-annotations", "python-nested", "native/python"],
   "rust/extract/src/rust": ["rust", "rust-fields", "native/rust-language"],
+  "rust/extract/src/rust/test_marks": ["rust-test-marks", "native/rust-language"],
   "rust/extract/src/settings": ["settings-keys", "settings-coverage", "settings-reads", "native/settings"],
   "rust/extract/src/sql": ["sql", "sql-labels", "sql-shape", "sql-call-site", "native/sql"],
   "rust/extract/src/typescript": TYPESCRIPT_EXTRACTOR,
+  "rust/extract/src/typescript/files": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports"],
+  "rust/extract/src/typescript/load": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports"],
+  "rust/extract/src/typescript/scope": [...TYPESCRIPT_EXTRACTOR, "destructured", "global-variable", "value-references"],
 
   "rust/knowledge": ["areas", "native/knowledge", "native/knowledge-recheck", "native/knowledge-writes"],
   "rust/knowledge/src/concepts": ["concept-design-page", "native/knowledge", "native/knowledge-writes"],
@@ -65,53 +74,61 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/read/src/answer_cap": ["native/answer-cap"],
   "rust/read/src/area_edges": ["area-edges", "native/area-edges"],
   "rust/read/src/area_list": ["native/knowledge"],
-  "rust/read/src/areas": ["area-symbols", "native/rest-knowledge"],
-  "rust/read/src/card": ["card-rows", "native/lookup-symbol"],
+  "rust/read/src/areas": ["area-symbols", "native/rest-knowledge", "rust-test-marks", "test-code-from-areas"],
+  "rust/read/src/card": ["card-rows", "native/lookup-symbol", "setting-order", "setting-readers", "table-readers"],
   "rust/read/src/concepts": ["native/knowledge"],
   "rust/read/src/dead_code": ["dead-code", "native/audits"],
   "rust/read/src/diff": ["cli/diff"],
   "rust/read/src/duplicates": ["duplicates", "native/duplicates"],
-  "rust/read/src/find": ["find-ranking", "native/find"],
+  "rust/read/src/find": ["find-ranking", "native/find", "signature-search"],
   "rust/read/src/graph": ["graph-read-only", "native/layer-reads"],
   "rust/read/src/impact": ["impact", "native/impact"],
-  "rust/read/src/language_counts": ["native/language-counts"],
+  "rust/read/src/language_counts": ["native/language-counts", "language-counts"],
   "rust/read/src/layer": ["native/layer-reads"],
   "rust/read/src/map": ["native/project-map"],
   "rust/read/src/near": ["near-names"],
   "rust/read/src/not_read": ["not-read"],
   "rust/read/src/notes": ["layer-note-kinds"],
-  "rust/read/src/scope": ["native/scope", "scope-table-definitions"],
+  "rust/read/src/scope": ["native/scope", "scope-table-definitions", "scope-folder-anchor"],
   "rust/read/src/stats": ["native/stats"],
   "rust/read/src/symbol_reads": ["native/layer-reads"],
   "rust/read/src/text": ["native/text-lookups", "native/text-audits"],
   "rust/read/src/unresolved": ["unresolved-list", "native/audits"],
 
-  "rust/resolve": ["native/resolve", "native/name-based-reasons", "imports", "reexports", "scoped-lookup"],
+  "rust/resolve": ["native/resolve", "native/name-based-reasons", "imports", "reexports", "scoped-lookup", "folder-imports", "dynamic-imports", "bindings", "data-calls", "receiver-scope"],
   "rust/resolve/src/builtins": ["native/builtins-list", "native/name-based-reasons"],
 
   "rust/tools": ["native/build-installs", "tool-start-folder", "tool-cannot-run"],
-  "rust/tools/src/clangd": ["c-tool", "native/c-cpp-tools"],
-  "rust/tools/src/go": ["go-types", "go-helper", "native/go-tools"],
-  "rust/tools/src/java": ["java-tool", "native/java-tools"],
+  "rust/tools/src/clangd": ["c-tool", "native/c-cpp-tools", "cpp-may-edges"],
+  "rust/tools/src/go": [...GO_TOOL, "native/go-tools"],
+  "rust/tools/src/java": [...JAVA_TOOL, "native/java-tools"],
   "rust/tools/src/pyrefly": PYTHON_TOOL,
   "rust/tools/src/pytest_fixtures": ["native/python-fixtures"],
   "rust/tools/src/python": PYTHON_TOOL,
-  "rust/tools/src/rust": ["rust-tool-proofs", "native/rust-tools"],
+  "rust/tools/src/python_types": [...PYTHON_TOOL, "native/python-tool-choice"],
+  "rust/tools/src/rust": ["rust-tool-proofs", "native/rust-tools", "rust-tool", "rust-may-edges", "rust-unresolved-reasons"],
   "rust/tools/src/ty": ["native/ty-tool"],
   "rust/tools/src/typescript": ["native/typescript-tools"],
 
-  "src/index": ["package-root-exports", "package-switch"],
+  "src/index": ["package-root-exports", "package-switch", "tools-not-carried"],
   "src/languages/bash": ["bash"],
   "src/languages/c": ["c-tool"],
   "src/languages/cpp": ["cpp-may-edges"],
-  "src/languages/go": ["go-types", "go-helper"],
-  "src/languages/java": ["java-tool"],
+  "src/languages/go": GO_TOOL,
+  "src/languages/java": JAVA_TOOL,
   "src/languages/perl": ["perl"],
   "src/languages/python": ["native/python"],
   "src/languages/rust": ["native/rust-language"],
   "src/languages/settings": ["settings-keys"],
   "src/languages/sql": ["sql", "sql-shape", "native/sql"],
   "src/languages/typescript": ["typescript/edges", "native/typescript-tools"],
+  "src/languages/typescript/missing": ["typescript/missing-dependencies"],
+  "src/languages/typescript/produced": ["typescript/outside-produced", "typescript/outside-results"],
+  "src/languages/typescript/projects": ["typescript/edges", "project-configs"],
+  "src/languages/typescript/rules/local": ["typescript/edges", "typescript/local-may-edges"],
+  "src/languages/typescript/rules/member": ["typescript/edges", "typescript/member-may-edges"],
+  "src/languages/typescript/rules/parameter": ["typescript/edges", "typescript/parameter-may-edges"],
+  "src/languages/typescript/tool": ["typescript/edges", "native/typescript-tools", "several-declarations", "typescript/unresolved-reasons"],
   "src/linguist": ["linguist/detect-data", "linguist/detect-index"],
   "src/mcp": ["mcp/server"],
   "src/native": ["package-switch", "native/addon-path", "native/graph-database"],
@@ -124,6 +141,14 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   bin: ["release/package", "native/packaging"],
   install: ["release/install-sh"],
   npm: ["release/package", "release/set-version"],
+
+  "tests/lib/frozen": ["native/frozen"],
+  "tests/unit/native/frozen-commit": ["native/frozen-commit"],
+};
+
+/** The tests that no change but their own picks, each with why. They run on an rc or stable tag. */
+export const LEFT_OUT: Readonly<Record<string, string>> = {
+  "native/one-sqlite-library": "it reads every file of src/ and tests/, so its row would be every change",
 };
 
 /** What runs for a change any test can depend on: one test of each way in (library, command, MCP server), the package's shape and its pins. */
@@ -151,6 +176,18 @@ const NEEDS = {
   "rust-analyzer": /rust-analyzer|\.rs"|Cargo\.toml/,
   hono: /pinned-repo\.ts"/,
 } as const;
+
+/** The file of a test COVERS names. */
+const unit = (name: string): string => `tests/unit/${name}.test.ts`;
+
+/**
+ * What the `cargo test` of a crate needs of NEEDS, by package name. Each other crate's tests start
+ * no language tool, or a stand-in they write themselves.
+ */
+const CRATE_NEEDS: Readonly<Record<string, readonly (keyof typeof NEEDS)[]>> = {
+  // tool_edges.rs reads which Python tool this machine has, and expects Pyrefly.
+  "code-graph-build": ["python"],
+};
 
 const TEST_FILE = /\.test\.ts$/;
 const FROZEN = /^tests\/fixtures\/expected\/(.*)\.json$/;
@@ -183,6 +220,17 @@ const cratesOf = (root: string): string[] => foldersIn(root, "rust").filter((fol
 /** The crates and language folders with no row of their own in `covers`: a change to one would run no bun test of it. */
 export function missingRows(root: string, covers: Readonly<Record<string, readonly string[]>> = COVERS): string[] {
   return [...cratesOf(root), ...foldersIn(root, "rust/extract/src"), ...foldersIn(root, "src/languages")].filter((folder) => !covers[folder]?.length);
+}
+
+/**
+ * The test files of tests/unit among `files`, all the files of the repo, that no row, import, fixture
+ * or fixed set reaches and `leftOut` does not name. An import of a helper under tests/ does not
+ * count: a change to the code a test tests would still not pick it.
+ */
+export function unreachedTests(files: readonly string[], root: string, leftOut: Readonly<Record<string, string>> = LEFT_OUT): string[] {
+  const { tests } = select(files.filter((file) => !TEST_FILE.test(file) && (!file.startsWith("tests/") || file.startsWith("tests/fixtures/") || rowOf(file) !== undefined)), root);
+  const named = new Set([...FIXED_SET, ...Object.keys(leftOut)].map(unit));
+  return files.filter((file) => file.startsWith("tests/unit/") && TEST_FILE.test(file) && !tests.has(file) && !named.has(file)).sort();
 }
 
 /** The longest key of COVERS that `file` falls under: the file, a folder above it, or the start of its name up to `.` or `_`. */
@@ -285,7 +333,6 @@ export function select(changed: readonly string[], root: string): Selection {
     return true;
   };
   const pickAll = (tests: readonly string[], why: string): boolean => tests.map((test) => pick(test, why)).some(Boolean);
-  const unit = (names: readonly string[]): string[] => names.map((name) => `tests/unit/${name}.test.ts`);
 
   for (const file of changed) {
     // The link check, a step of its own, checks prose.
@@ -312,20 +359,21 @@ export function select(changed: readonly string[], root: string): Selection {
       const reached = imports.testsReaching(readers.length > 0 ? readers : [file]);
       if (reached) picked = pickAll(reached, `${readers.length > 0 ? "reads" : "imports"} ${file}`) || picked;
       // A helper or fixture has no row, so one that too many tests read leaves the fixed set.
-      if (any || (inTests && !reached)) picked = pickAll(unit(FIXED_SET), `fixed set: any test can depend on ${file}`) || picked;
+      if (any || (inTests && !reached)) picked = pickAll(FIXED_SET.map(unit), `fixed set: any test can depend on ${file}`) || picked;
     }
     const row = rowOf(file);
-    if (row) picked = pickAll(unit(COVERS[row]!), `covers ${row}`) || picked;
+    if (row) picked = pickAll(COVERS[row]!.map(unit), `covers ${row}`) || picked;
     if (!picked) selection.untested.push(file);
   }
   return selection;
 }
 
-/** Which of NEEDS the picked tests have. */
+/** Which of NEEDS the picked tests have, the crates' own among them. */
 export function needsOf(selection: Selection, root: string): Record<keyof typeof NEEDS, boolean> {
   const imports = new Imports(root);
+  const crates = new Set<string>([...selection.crates].flatMap((crate) => CRATE_NEEDS[crate] ?? []));
   const said = [...selection.tests.keys()].filter((test) => !NO_ADDON.test(test)).map((test) => imports.said(test));
-  return Object.fromEntries(Object.entries(NEEDS).map(([need, pattern]) => [need, said.some((text) => pattern.test(text))])) as Record<keyof typeof NEEDS, boolean>;
+  return Object.fromEntries(Object.entries(NEEDS).map(([need, pattern]) => [need, crates.has(need) || said.some((text) => pattern.test(text))])) as Record<keyof typeof NEEDS, boolean>;
 }
 
 function fail(message: string): never {
