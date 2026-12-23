@@ -900,10 +900,11 @@ flowchart LR
   - **Example 2.** A call to a merged declaration gets an edge to the declaration that runs. When none runs, it gets an edge to each declaration. An interface `Store` declared twice in one file, each declaration listing `get` with no body, is one interface: `s.get("a")` gets edges to both `Store.get` nodes. Name-based resolution takes the two declarations for two types of one name and leaves the call unresolved.
 - **A call is identified by its position in the file**, so two calls of one name on one line each get their own answer. The position is where the name it calls is written, else where the call starts.
   - **Example.** In `await get<string>(key)` and `a && b!.f()` the position is where `get` and `f` are written, which every parser agrees on.
-- **Every edge has a position, a use that is no call too.** The position is where the used name is written, in every language.
+- **A use that is no call has a position too.** The position is where the used name is written, in every language. Type-based resolution asks the language tool by it, and the benchmark matches the compiler's answer to it.
   - **Example 1.** In `items.map(format)` the edge to `format` is at the word `format`.
   - **Example 2.** In `class B extends A` the edge to `A` is at `A`; in `<Card />` it is at `Card`.
   - **Edge case 1.** In a shell script, `deploy --dry-run` has an edge to the function `deploy` at the word `deploy`.
+  - **Edge case 2.** A `uses_type` edge and an import statement's `imports` edge have a line and no position: nothing asks a tool about them.
 - **Type-based resolution reads the working tree and the installed packages.** The packages installed on disk, in the working tree or in the environment type-based resolution found ([Type-based resolution per language](#type-based-resolution-per-language)), are how it knows a call is external. Without them a package call is unresolved. It is never guessed to be external.
   - **An import of a module that is not installed is unresolved.** Nothing static proves whose code it is, since the repo may build the module itself, as a compiled extension, a generated module or a workspace member whose own name the repo lists among its dependencies.
 - **Type-based resolution follows the project's own configs.** A file is resolved under the config that owns it.

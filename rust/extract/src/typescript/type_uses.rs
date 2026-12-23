@@ -11,7 +11,7 @@ use super::{
     outermost_statement, text,
 };
 use crate::contract::{ExtractedEdge, ExtractedSymbol, TYPE_USE, TYPE_USE_OF_VALUE, labels};
-use crate::tree16::{Source16, descendants_of_type, start};
+use crate::tree16::{Source16, descendants_of_type};
 
 /// The declarations, besides a class, whose name can stand in a type position.
 const OTHER_TYPES: &[&str] = &[
@@ -284,7 +284,6 @@ impl<'t> Walk<'t, '_> {
                 dst_name: text(self.src, name),
                 line: line(name),
                 bound,
-                pos: Some(start(name)),
                 ..Default::default()
             };
             match target {

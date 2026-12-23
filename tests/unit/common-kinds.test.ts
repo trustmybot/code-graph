@@ -282,21 +282,21 @@ const LINKS: Record<string, string> = {
   ),
 };
 
-type Link = { src: string; dst_name: string; dst: string | null; dst_kind: string | null };
+type Link = { src: string; kind: string; dst_name: string; dst: string | null; dst_kind: string | null };
 
 function linksOf(db: Database): Link[] {
   return db
     .query(
-      `SELECT s.qualified_name AS src, e.dst_name, d.path || '#' || d.qualified_name AS dst, d.kind AS dst_kind
+      `SELECT s.qualified_name AS src, e.kind, e.dst_name, d.path || '#' || d.qualified_name AS dst, d.kind AS dst_kind
          FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id
         WHERE e.layer = ? AND e.kind <> 'imports'`,
     )
     .all(LAYER) as Link[];
 }
 
-function one(links: Link[], src: string, name: string): Link {
-  const found = links.filter((l) => l.src === src && l.dst_name === name);
-  if (found.length !== 1) throw new Error(`${found.length} links of ${name} from ${src}`);
+function one(links: Link[], src: string, kind: string, name: string): Link {
+  const found = links.filter((l) => l.src === src && l.kind === kind && l.dst_name === name);
+  if (found.length !== 1) throw new Error(`${found.length} ${kind} links of ${name} from ${src}`);
   return found[0]!;
 }
 
@@ -306,11 +306,11 @@ describe("edges and lookups in the common kinds", () => {
     const db = openGraphDb(project, null);
     await buildLayer(db, project, sha, LAYER, { force: true, strategy: "name-based" });
     const links = linksOf(db);
-    expect(one(links, "close", "Register")).toMatchObject({ dst: "src/till.ts#Register", dst_kind: TYPE });
-    expect(one(links, "close", "open")).toMatchObject({ dst: "src/till.ts#Register.open", dst_kind: METHOD });
-    expect(one(links, "close", "count")).toMatchObject({ dst: null });
-    expect(one(links, "close", "Receipt")).toMatchObject({ dst: "src/till.ts#Receipt", dst_kind: FUNCTION });
-    expect(one(links, "book", "Ledger")).toMatchObject({ dst: "src/till.py#Ledger", dst_kind: TYPE });
+    expect(one(links, "close", "instantiates", "Register")).toMatchObject({ dst: "src/till.ts#Register", dst_kind: TYPE });
+    expect(one(links, "close", "calls", "open")).toMatchObject({ dst: "src/till.ts#Register.open", dst_kind: METHOD });
+    expect(one(links, "close", "calls", "count")).toMatchObject({ dst: null });
+    expect(one(links, "close", "calls", "Receipt")).toMatchObject({ dst: "src/till.ts#Receipt", dst_kind: FUNCTION });
+    expect(one(links, "book", "instantiates", "Ledger")).toMatchObject({ dst: "src/till.py#Ledger", dst_kind: TYPE });
     db.close();
   });
 

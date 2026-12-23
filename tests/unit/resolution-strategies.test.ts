@@ -258,7 +258,8 @@ describe("type-based resolution, the TypeScript compiler", () => {
     // `await f<T>()` and `a && b!.f()`: the language binds the call tighter than the operator around
     // it, and the built-in parser does not, so the two parsers start the call at other places.
     const { db, b } = await bothStrategies(APPLIANCES);
-    const calls = b.filter((r) => r.src === "src/morning.ts:brew").map((r) => ({ name: r.dst_name, dst: r.dst, call_state: r.call_state }));
+    // A call has a state; the use of the type `Kettle` in the signature is no call and has none.
+    const calls = b.filter((r) => r.src === "src/morning.ts:brew" && r.call_state !== null).map((r) => ({ name: r.dst_name, dst: r.dst, call_state: r.call_state }));
     expect(calls.sort((x, y) => x.name.localeCompare(y.name))).toEqual([
       { name: "pour", dst: "src/appliances.ts:pour", call_state: "resolved" },
       { name: "switchOn", dst: "src/appliances.ts:Kettle.switchOn", call_state: "resolved" },
@@ -266,8 +267,16 @@ describe("type-based resolution, the TypeScript compiler", () => {
     db.close();
   });
 
-  test("each call records its position, the offset where the name it calls is written; a reference that is no call records none", async () => {
-    const { db } = await bothStrategies(APPLIANCES);
+  test("each call records its position, the offset where the name it calls is written; a use that is no call records its own only where something reads it", async () => {
+    const evening = [
+      'import { Kettle, lamp } from "./appliances";',
+      "export class Urn extends Kettle {}",
+      "export function tools(k: Kettle) {",
+      "  return [lamp, k.switchOn];",
+      "}",
+      "",
+    ].join("\n");
+    const { db } = await bothStrategies({ ...APPLIANCES, "src/evening.ts": evening });
     const text = APPLIANCES["src/morning.ts"];
     const wake = text.indexOf("function wake");
     const first = text.indexOf("switchOn", wake);
@@ -281,8 +290,22 @@ describe("type-based resolution, the TypeScript compiler", () => {
         { line, pos: first },
         { line, pos: second },
       ]);
-      const notCalls = db.query("SELECT count(*) AS n FROM edges WHERE layer = ? AND call_state IS NULL AND pos IS NOT NULL").get(layer);
-      expect(notCalls).toEqual({ n: 0 });
+      // The compiler is asked about a member read as a value by its position, and the benchmark's
+      // edge check matches `references` and `instantiates` edges to the compiler's answer by theirs.
+      // Nothing asks about an `imports` or a `uses_type` edge, so neither records one.
+      const notCalls = db
+        .query("SELECT e.kind AS kind, e.dst_name AS name, e.pos AS pos FROM edges e JOIN symbols s ON s.id = e.src_id WHERE e.layer = ? AND s.path = 'src/evening.ts' AND e.call_state IS NULL ORDER BY e.kind, e.dst_name")
+        .all(layer);
+      expect(notCalls).toEqual([
+        { kind: "imports", name: "Kettle", pos: null },
+        { kind: "imports", name: "lamp", pos: null },
+        { kind: "instantiates", name: "Kettle", pos: evening.indexOf("Kettle {}") },
+        { kind: "references", name: "lamp", pos: evening.indexOf("lamp, k.") },
+        { kind: "references", name: "switchOn", pos: evening.indexOf("switchOn") },
+        { kind: "uses_type", name: "Kettle", pos: null },
+      ]);
+      const placed = db.query("SELECT DISTINCT kind FROM edges WHERE layer = ? AND call_state IS NULL AND pos IS NOT NULL ORDER BY kind").all(layer);
+      expect(placed).toEqual([{ kind: "instantiates" }, { kind: "references" }]);
     }
     db.close();
   });
