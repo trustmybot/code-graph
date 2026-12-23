@@ -75,8 +75,10 @@ that runs that binary. The package's imports run on Node or Bun. `bun run build:
 this machine's platform package (`npm/<target>`) and the Node bundles (`dist/`) from a local build.
 
 **Known limit, every channel:** type resolution for TypeScript repos runs the TypeScript compiler in
-a JavaScript process, on Node when it is on `PATH`, else on Bun, so those repos need one of them.
-Other languages don't.
+a JavaScript process, on Node when it is on `PATH`, else on Bun, so those repos need one of them:
+Node 22.15 or later (on Node 23, 23.5 or later), or Bun, which is also used when Node is older. With
+neither, the build still ends, by name-based resolution, and its note says why. Other languages
+don't.
 
 What each release holds, the archive layout and how to cut a release are in
 [docs/RELEASE.md](docs/RELEASE.md); the issue labels are [docs/LABELS.md](docs/LABELS.md).

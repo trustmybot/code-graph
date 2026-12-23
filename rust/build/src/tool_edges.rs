@@ -731,9 +731,14 @@ pub(crate) fn tool_edges(
             accesses: access_answers,
             ..
         } = heard;
+        // A tool that learned it cannot run only once asked is recorded as one that did not open.
+        let cannot_open = match &run {
+            Ok(Answered::Unavailable(why)) => Some(why.as_str()),
+            _ => None,
+        };
         built_with.push((
             name.clone(),
-            built_with_entry(tool, repo_dir, &read_places, &found, places, None),
+            built_with_entry(tool, repo_dir, &read_places, &found, places, cannot_open),
         ));
         // The nodes a tool made are kept even when its answer then fails, as the build's callback keeps them.
         for node in made {

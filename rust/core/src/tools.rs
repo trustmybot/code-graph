@@ -831,7 +831,7 @@ pub fn typescript_answer(
 ) -> Result<String> {
     let input: TypeScriptInput = parse("input", &input)?;
     let opened = typescript_tool::OpenedTypeScript {
-        runtime,
+        runtimes: vec![runtime],
         script,
         compiler,
         repo_dir,

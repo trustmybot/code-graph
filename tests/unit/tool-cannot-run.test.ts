@@ -135,6 +135,65 @@ describe("the package", () => {
   });
 });
 
+describe("a Node too old for the compiler's process", () => {
+  const NODE = Bun.which("node") ?? "";
+  const VERSION = Bun.spawnSync([NODE, "-p", "process.versions.node + ' at ' + process.execPath"]).stdout.toString().trim();
+  const LOWEST = "Node 22.15 or later (on Node 23, 23.5 or later), or Bun";
+  const NOTE = `typescript, tsx, javascript: ${COMPILER} cannot run (Node ${VERSION} is too old to run it: it needs ${LOWEST}), so name-based resolution`;
+
+  /** Puts Node on the search path as `node`, each start adding a line to a file; returns how many there were. `old` takes from it the function an old Node lacks. */
+  function addNode(old: boolean): () => number {
+    const starts = path.join(scratch, "starts");
+    const preload = path.join(scratch, "old.cjs");
+    writeFileSync(preload, 'delete require("module").registerHooks;\n');
+    writeFileSync(path.join(bin, "node"), `#!/bin/sh\necho start >> '${starts}'\nexec '${NODE}' ${old ? `--require '${preload}'` : ""} "$@"\n`);
+    chmodSync(path.join(bin, "node"), 0o755);
+    return () => (existsSync(starts) ? readFileSync(starts, "utf8").trim().split("\n").length : 0);
+  }
+
+  test("alone, the build ends by name with a note naming it, and is built by type once a runtime that works is there", async () => {
+    const commit = gitRepo(repo, TILL);
+    const starts = addNode(true);
+    const stats = await build(commit);
+    expect(stats.actionableNote).toBe(NOTE);
+    expect(typeBasedEdges()[BASE_LAYER]).toBe(0);
+    expect(entryOf(stats.builtWith!, COMPILER).opened).toBe(false);
+    expect(checks(stats.builtWith!)).toEqual([true, true, true]);
+    expect(starts()).toBe(1);
+    addNode(false);
+    expect(stillBuiltWith(repo, stats.builtWith!, places())).toBe(false);
+    const second = (await build(commit)).builtWith!;
+    expect(typeBasedEdges()[BASE_LAYER]).toBeGreaterThan(0);
+    expect(checks(second)).toEqual([true, true, true]);
+  });
+
+  test("with Bun on the search path, the compiler runs on Bun and no note is made", async () => {
+    const commit = gitRepo(repo, TILL);
+    const starts = addNode(true);
+    symlinkSync(process.execPath, path.join(bin, "bun"));
+    const stats = await build(commit);
+    expect(starts()).toBe(1);
+    expect(stats.actionableNote ?? null).toBeNull();
+    expect(typeBasedEdges()[BASE_LAYER]).toBeGreaterThan(0);
+    expect(checks(stats.builtWith!)).toEqual([true, true, true]);
+  });
+
+  test("a Node that works is started once", async () => {
+    const commit = gitRepo(repo, TILL);
+    const starts = addNode(false);
+    await build(commit);
+    expect(typeBasedEdges()[BASE_LAYER]).toBeGreaterThan(0);
+    expect(starts()).toBe(1);
+  });
+
+  test("the lowest version is documented as the note words it", () => {
+    for (const doc of ["README.md", "src/languages/typescript/README.md"]) {
+      const text = readFileSync(path.join(REPO_ROOT, doc), "utf8").replace(/\s+/g, " ");
+      expect(text).toContain("Node 22.15 or later (on Node 23, 23.5 or later)");
+    }
+  });
+});
+
 describe("Go, whose helper is built to open the tool", () => {
   /** A stub `go` whose build of the helper fails, each build adding a line to `builds`. */
   function failingGo(goroot: string): { builds: () => number; at: CopyPlaces } {

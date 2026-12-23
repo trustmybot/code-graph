@@ -855,7 +855,7 @@ The Cargo workspace in `rust/` holds these crates. `bun run build:native` builds
   - it holds the package's constants, which are data the Rust core holds too;
   - it holds the MCP glue that serves a `GraphSession` through the MCP SDK.
 - **`src/types.ts`**: the exported types the package's d.ts needs, in one place.
-- **The TypeScript compiler's process** (`src/languages/typescript/process.ts` and what it imports). The TypeScript compiler has no Rust equivalent, so the type-based TypeScript tool runs the real compiler in this process. It ships bundled as `typescript-process.js` beside the binary in each platform package. The Rust build runs it on Node when `node` is on `PATH`, and on Bun otherwise.
+- **The TypeScript compiler's process** (`src/languages/typescript/process.ts` and what it imports). The TypeScript compiler has no Rust equivalent, so the type-based TypeScript tool runs the real compiler in this process. It ships bundled as `typescript-process.js` beside the binary in each platform package. The Rust build runs it on Node when `node` is on `PATH`, and on Bun otherwise or when that Node is too old ([the TypeScript rules](../src/languages/typescript/README.md#the-runtime-the-compiler-runs-on)).
 - **The data files the Rust crates compile in**:
   - Linguist's data (`src/linguist/data`);
   - the lists of built-in names (`src/languages/{go,java,python}/builtins.ts`, `src/languages/rust/keywords.ts`, `src/languages/typescript/globals.ts`);
@@ -885,6 +885,6 @@ What the host must do for a type-based TypeScript layer:
 
 - ship `typescript-process.js` and the `*.wasm` files beside it, from the platform package (or from `bundleTypescriptProcess` in `scripts/build-package.ts`), in one folder;
 - put that folder's script beside its binary, or set `CODE_GRAPH_TYPESCRIPT_SCRIPT` to its path before it builds;
-- have `node` or `bun` on `PATH`, which runs the script.
+- have `node` or `bun` on `PATH`, which runs the script, at [a version that can](../src/languages/typescript/README.md#the-runtime-the-compiler-runs-on).
 
 A host that supplies no script still builds: TypeScript and JavaScript keep their name-based edges, and the layer's note says the process script is not set. `tests/unit/native/compiled-host.test.ts` compiles such a host and runs it from a folder with no `node_modules`.

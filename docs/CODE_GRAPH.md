@@ -865,6 +865,7 @@ flowchart LR
   - **Example.** `npm install` moves a package to a new version. The next read rebuilds the snapshot's TypeScript part.
   - **Edge case 3.** The tool could not run when the snapshot was built. That is recorded too, with why, so the snapshot is rebuilt once the tool can run, and not before: while it still cannot, a read answers from the snapshot (trustmybot/code-graph#90).
     - **Example.** The TypeScript compiler was there and no JS runtime was on the search path. Each check tries to open the compiler again; once `node` is installed, the next read rebuilds the snapshot.
+    - **A runtime that is too old.** The TypeScript compiler learns that Node is too old only as its process answers ([the TypeScript rules](../src/languages/typescript/README.md#the-runtime-the-compiler-runs-on)). A check starts no process: the snapshot is rebuilt once the `node` or `bun` file on the search path, or the compiler's copy, is another than the record's.
     - **Go.** Opening Go's type checker compiles its helper, so a check does not. It looks for the helper another build made, and for a change in what the compile needs: the `go`, go/types' source, and a build cache and tools folder it can write.
     - **Edge case.** Go's compile failed for a cause outside those conditions, such as a full disk. It is not retried until one of them changes or the helper is built.
     - **Edge case.** A tool that opened and failed while answering is not tried again until something else it was built with changes, so a read never rebuilds in a loop.

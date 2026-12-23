@@ -65,6 +65,12 @@ Type-based resolution gives each unresolved call the reason the compiler's own f
 
 Every unresolved call the tool answers states a reason: its type holds no unresolved answer without one, and [unresolved-reasons.test.ts](../../../tests/unit/typescript/unresolved-reasons.test.ts) fails when a call is stored with none. The caller's own symbol named only because a function with no node is written in it, as the arrow of `const clock = options.now ?? (() => new Date()); clock()`, is no may edge candidate: it is the call's caller calling its own code ([CODE_GRAPH.md, "Granularity"](../../../docs/CODE_GRAPH.md#granularity)), so it is dropped before any rule's candidates become may edges, and counts in no "1 of N"; a call with no other candidate has no may edge. The caller is the nearest function or class around the call, as the graph names its caller, so a call in a function the graph names by its use keeps the candidate. The caller named by a real reference, as `visitAll(3, visitAll)` reaching `next(…)` inside `visitAll`, stays.
 
+## The runtime the compiler runs on
+
+The compiler runs in a JavaScript process of its own ([process.ts](process.ts)), which [the Rust adapter](../../../rust/tools/src/typescript.rs) starts on the `node` of the search path, or on its `bun` when there is no `node`. The process needs Node 22.15 or later (on Node 23, 23.5 or later), the first versions with [`module.registerHooks`](https://nodejs.org/api/module.html#moduleregisterhooksoptions), or Bun.
+
+Node is asked for that function, not for its version, before anything of the script is loaded, in the same start that then runs the script. When it lacks the function, the process runs on Bun if the search path has it. With no Bun, the graph is built by name-based resolution, and the layer's note names the Node found, its version and the lowest that works.
+
 ## Installed packages the compiler could not find
 
 The repo's files are read from the commit, its installed packages from `node_modules` on disk ([tool.ts](tool.ts)). Without them the compiler finds no declaration for a call into a package, and the call is stored unresolved, mostly as `no-declaration` or `untyped-receiver`. [missing.ts](missing.ts) names what is missing in the layer's note, one note per project, read from the compiler's own module resolution results after every answer is made, so no call's state or reason changes:

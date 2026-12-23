@@ -78,7 +78,8 @@ function readOfCommit(rel: string): string | undefined {
 // so on Node the import is answered alike: a module whose default export is the file's path.
 const FILE_MARK = "code-graph-file";
 if (process.versions.bun === undefined) {
-  // Bun has no registerHooks, and needs none.
+  // Bun has no registerHooks, and needs none. A Node without it never gets here: Rust's adapter asks
+  // Node for it before this script is loaded, and answers `{ unavailable }` in its place.
   nodeModule.registerHooks({
     resolve(specifier, context, next) {
       if (context.importAttributes?.type !== "file") return next(specifier, context);
