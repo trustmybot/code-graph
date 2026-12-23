@@ -22,8 +22,8 @@ use code_graph_read::js_text::locale_compare;
 use code_graph_read::{CallCounts, EXTRACTOR_VERSION, calls_of};
 use code_graph_resolve::{
     CallState, Candidate, FIELD_EDGES, How, ImportConfig, NAME_ONLY_EDGES, PROOF_ONLY_EDGES,
-    Pending, RE_EXPORTED_IMPORT, ResolvedTarget, Resolver, call_state, is_import_config_path,
-    short_name, unresolved_reason,
+    Pending, RE_EXPORTED_IMPORT, ResolvedTarget, Resolver, VALUE_REFERENCE, call_state,
+    is_import_config_path, short_name, unresolved_reason,
 };
 use code_graph_tools::{CopyPlaces, ToolAnswer, machine_places, may_candidates};
 use regex::Regex;
@@ -804,6 +804,9 @@ fn apply_layer(
         .map_err(sql)?;
         Ok(true)
     };
+    // Each Python value read stored, by its source and target: a symbol has one edge to what it
+    // reads, whether by `RATE` or by `conf.RATE`.
+    let mut value_reads: HashSet<(usize, u64)> = HashSet::new();
     for (index, (file, symbol_index, edge)) in pending.iter().enumerate() {
         let kind = edge.kind.as_str();
         let answer = by_tool.answers.get(&index);
@@ -840,7 +843,11 @@ fn apply_layer(
         }
         if PROOF_ONLY_EDGES.contains(&kind) {
             // Made by the resolver alone, and only on proof.
-            if let Some(proof) = resolver.resolve(file, edge) {
+            if let Some(proof) = resolver.resolve(file, edge)
+                && (kind != VALUE_REFERENCE
+                    || !file.ends_with(".py")
+                    || value_reads.insert((*symbol_index, proof.dst)))
+            {
                 written += 1;
                 write::write_edge(
                     db,
@@ -935,6 +942,11 @@ fn apply_layer(
             db,
             layer,
             &EdgeRow {
+                kind: if answer.is_none() && target.is_some_and(|t| resolver.constructs(edge, t)) {
+                    "instantiates".to_string()
+                } else {
+                    edge.kind.clone()
+                },
                 dst_id: target.map(|t| ids[t.dst as usize]),
                 resolution: match target {
                     Some(t) => how_text(t.how),

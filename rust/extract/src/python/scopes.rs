@@ -233,6 +233,7 @@ impl Found {
 
     /// The names the scope binds once, each with that binding: `@overload` stubs are no
     /// binding beside the definition they describe, and one function when nothing follows them.
+    /// `import pkg.a` and `import pkg.b` both bind `pkg` to the one module, which counts as once.
     fn once(self) -> HashMap<String, Binding> {
         let is_stub = |b: &Binding| matches!(b, Binding::Stub { .. });
         self.names
@@ -245,7 +246,8 @@ impl Found {
                 }
                 let mut own = all.into_iter().filter(|b| !is_stub(b));
                 let first = own.next()?;
-                own.next().is_none().then_some((name, first))
+                own.all(|b| b == first && matches!(b, Binding::Module { .. }))
+                    .then_some((name, first))
             })
             .collect()
     }

@@ -646,15 +646,14 @@ describe("Python: what uses X on a fixture package", () => {
     // text-word's answer for deco at `@deco` (app.py:9), a bare decorator, is a call of deco, judged right.
     expect(s.symbols.pooled.arms["text-word"]).toEqual({ precision: { n: 8, of: 12 }, recall: { n: 7, of: 9 }, unjudged: 6 });
     expect(s.symbols.pooled.arms["text-call"]).toEqual({ precision: { n: 7, of: 11 }, recall: { n: 7, of: 9 }, unjudged: 4 });
-    // The graph records `@deco` (app.py:9) as a call of deco now, judged right.
-    expect(s.symbols.pooled.arms.graph).toEqual({ precision: { n: 4, of: 5 }, recall: { n: 3, of: 9 }, unjudged: 1 });
+    // The graph records `@deco` (app.py:9) as a call of deco, and `b.relay(...)` in `greet` and `caller_b` as calls of b's relay, each judged right.
+    expect(s.symbols.pooled.arms.graph).toEqual({ precision: { n: 6, of: 7 }, recall: { n: 5, of: 9 }, unjudged: 1 });
     expect(s.symbols.bySharing["2 to 4"].questions).toBe(2);
     expect(s.files.arms["text-word"]).toEqual({ precision: { n: 2, of: 3 }, recall: { n: 2, of: 3 }, unjudged: 1 });
-    expect(s.files.arms.graph).toEqual({ precision: { n: 1, of: 1 }, recall: { n: 1, of: 3 }, unjudged: 0 });
-    // b's relay is missed at `greet`, `caller_b` and `shadow`, each unresolved there, and at `patched`,
-    // whose `relay` the tests rebound to b's while the graph links a's: silent. Runner.go is missed at
-    // two unresolved calls.
-    expect(s.missed).toEqual({ n: 6, reported: 5, silent: 1 });
+    expect(s.files.arms.graph).toEqual({ precision: { n: 2, of: 2 }, recall: { n: 2, of: 3 }, unjudged: 0 });
+    // b's relay is missed at `shadow`, unresolved there, and at `patched`, whose `relay` the tests
+    // rebound to b's while the graph links a's: silent. Runner.go is missed at two unresolved calls.
+    expect(s.missed).toEqual({ n: 4, reported: 3, silent: 1 });
   });
 });
 

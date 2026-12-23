@@ -96,6 +96,9 @@ pub struct ExtractedEdge {
     #[serde(rename = "inMacro", skip_serializing_if = "Option::is_none")]
     pub in_macro: Option<u32>,
     /// On a `reads_config` edge, the path of the key the code reads, outermost part first (`key`).
+    /// In Python, on an edge that names a member of a dotted name, the module that name may be: a
+    /// module as an import writes it, then each name looked up from there; on an `import`
+    /// statement's edge, the module the statement binds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<Vec<String>>,
 }

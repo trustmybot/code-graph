@@ -219,6 +219,46 @@ struct Followed {
 struct ImportBinding {
     file: Option<String>,
     name: String,
+    /// The module a Python `import` statement binds the name to, as the file writes it.
+    module: Option<String>,
+}
+
+/// A Python module, as an import written in the file `from` names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Module {
+    from: String,
+    spec: String,
+}
+
+impl Module {
+    fn new(from: &str, spec: &str) -> Self {
+        Self {
+            from: from.to_string(),
+            spec: spec.to_string(),
+        }
+    }
+
+    /// The module `name` inside this one.
+    fn child(&self, name: &str) -> Self {
+        Self::new(&self.from, &submodule(&self.spec, name))
+    }
+}
+
+/// The specifier of the module `name` inside the module `spec`, which may be dots alone.
+fn submodule(spec: &str, name: &str) -> String {
+    let dot = if spec.ends_with('.') { "" } else { "." };
+    format!("{spec}{dot}{name}")
+}
+
+/// What a Python module holds under a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Held {
+    /// A name some file declares at its top level.
+    Declared {
+        path: String,
+        name: String,
+    },
+    Module(Module),
 }
 
 /// A lookup of a member through a class and its parents: none found, found, or no answer is proof.
@@ -243,6 +283,11 @@ fn sole<T: Copy>(list: &[T]) -> Option<T> {
     if list.len() == 1 { Some(list[0]) } else { None }
 }
 
+/// Whether a Python file is a package's own, whose folder holds its submodules.
+fn is_package_file(path: &str) -> bool {
+    posix::basename(path) == "__init__.py"
+}
+
 /// One reference as the build hands it to the resolver: the file it is written in and its edge.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Pending {
@@ -261,6 +306,9 @@ pub struct Resolver {
     import_map: HashMap<String, HashMap<String, String>>,
     /// Each file's names bound by its own top-level imports, by the name the file uses.
     import_bindings: HashMap<String, HashMap<String, Option<ImportBinding>>>,
+    /// The module each name of `import_bindings` a Python file's `from` import binds comes from, as
+    /// the file first writes it.
+    import_sources: HashMap<String, HashMap<String, String>>,
     sourced: HashMap<String, Vec<String>>,
     /// The names each file declares at its top level.
     top_level: HashMap<String, HashSet<String>>,
@@ -295,6 +343,7 @@ impl Resolver {
             file_set: HashSet::new(),
             import_map: HashMap::new(),
             import_bindings: HashMap::new(),
+            import_sources: HashMap::new(),
             sourced: HashMap::new(),
             top_level: HashMap::new(),
             package_names: HashMap::new(),
@@ -369,11 +418,41 @@ impl Resolver {
                             .or_default()
                             .insert(bound_name.clone());
                     }
+                    if from.ends_with(".py")
+                        && edge.key.is_none()
+                        && let Some(source) = &edge.hint
+                    {
+                        resolver
+                            .import_sources
+                            .entry(from.clone())
+                            .or_default()
+                            .entry(bound_name.clone())
+                            .or_insert_with(|| source.clone());
+                    }
                     let names = resolver.import_bindings.entry(from.clone()).or_default();
-                    let local = bound_name;
-                    let binding = ImportBinding {
-                        file: target,
-                        name: edge.dst_name.clone(),
+                    // `import a.b` binds `a` to the module `a`, whatever else it loads.
+                    let module = edge.key.as_ref().and_then(|key| key.first()).cloned();
+                    let (local, binding) = match module {
+                        Some(module) => (
+                            edge.local.clone().unwrap_or_else(|| module.clone()),
+                            ImportBinding {
+                                file: resolve_python_import(
+                                    from,
+                                    Some(&module),
+                                    &resolver.file_set,
+                                ),
+                                name: module.clone(),
+                                module: Some(module),
+                            },
+                        ),
+                        None => (
+                            bound_name,
+                            ImportBinding {
+                                file: target,
+                                name: edge.dst_name.clone(),
+                                module: None,
+                            },
+                        ),
                     };
                     // A name two imports bind to two things is bound by neither on proof.
                     let next = match names.get(&local) {
@@ -457,8 +536,7 @@ impl Resolver {
                 local,
             };
         };
-        let dot = if hint.ends_with('.') { "" } else { "." };
-        let submodule = format!("{hint}{dot}{}", edge.dst_name);
+        let submodule = submodule(hint, &edge.dst_name);
         ImportTarget {
             file: resolve_python_import(from, Some(&submodule), files).or(module),
             local,
@@ -691,9 +769,24 @@ impl Resolver {
             return sole(&own);
         }
         let bound = self.import_bindings.get(from)?.get(name)?.as_ref()?;
+        // `import conf` binds a module, never a class of that name.
+        if bound.module.is_some() {
+            return None;
+        }
         let file = bound.file.as_deref()?;
         let there = self.classes_at(file, &bound.name, None);
         if !there.is_empty() {
+            // `from pkg import conf` may bind the module pkg/conf.py, never a class `conf` in it.
+            let source = self.import_sources.get(from).and_then(|s| s.get(name));
+            if source.is_some_and(|spec| {
+                let module = Module::new(from, spec);
+                matches!(
+                    self.held(&module, &bound.name, &mut HashSet::new()),
+                    Some(Held::Module(_))
+                )
+            }) {
+                return None;
+            }
             return sole(&there);
         }
         match self.origin_of(file, &bound.name) {
@@ -819,6 +912,15 @@ impl Resolver {
         if edge.bound.as_deref() == Some("value") {
             return None;
         }
+        match self.receiver(from, edge) {
+            // What a module holds under a name is no field, whatever class shares the module's name.
+            Some(Held::Module(_)) => return None,
+            Some(Held::Declared { path, name }) => {
+                let cls = sole(&self.classes_at(&path, &name, None))?;
+                return self.own_field(cls, &edge.dst_name);
+            }
+            None => {}
+        }
         let hint = edge.hint.as_deref()?;
         let cls = self.class_of(from, hint, Some(edge.line))?;
         match edge.bound.as_deref() {
@@ -919,52 +1021,180 @@ impl Resolver {
             .find_map(|depth| keys.get(&setting_name(&key[..depth])).copied())
     }
 
-    /// The variable, function or class a Python value reference names: one the file declares, or, with
-    /// a module in its hint, one that module gives, through its own imports to where it is declared.
-    /// A name some file on the way binds by an import and by a declaration too, or by two imports, is
-    /// not proven, and neither is a submodule: `from pkg import part` may name pkg/part.py itself.
-    fn python_value(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
-        let mut name = edge.dst_name.clone();
-        let Some(module) = edge.hint.as_deref() else {
-            let path = from.to_string();
-            return self.declaration_at(Some(Origin::Declared { path, name }), true);
+    /// What the Python module `module` holds under `name` at its top level: what its file declares,
+    /// else what its own imports bind it to, followed through each module on the way, else what a
+    /// star gives, else the submodule of that name. A name some file on the way binds by an import
+    /// and by a declaration too, or by two imports, is not proven. `seen` gets each file and name
+    /// passed.
+    fn held(
+        &self,
+        module: &Module,
+        name: &str,
+        seen: &mut HashSet<(String, String)>,
+    ) -> Option<Held> {
+        let child = module.child(name);
+        let Some(file) = self.module_file(&module.from, &module.spec) else {
+            // A package with no `__init__.py`, or a module that is no file of the repo.
+            return Some(Held::Module(child));
         };
+        let submodule = || {
+            (is_package_file(&file) && self.module_file(&child.from, &child.spec).is_some())
+                .then_some(Held::Module(child.clone()))
+        };
+        // `from . import conf` in a package's own file asks that file for the name again: nothing in
+        // it but the submodule can answer.
+        if !seen.insert((file.clone(), name.to_string())) {
+            return submodule();
+        }
         let import_of = |path: &str, name: &str| {
             self.import_bindings
                 .get(path)
                 .and_then(|names| names.get(name))
         };
-        let mut path = self.module_file(from, module)?;
+        let declared = |path: &str, name: &str| Held::Declared {
+            path: path.to_string(),
+            name: name.to_string(),
+        };
+        match (import_of(&file, name), self.declares(&file, name)) {
+            (Some(_), true) | (Some(None), _) => None,
+            (None, true) => Some(declared(&file, name)),
+            (
+                Some(Some(ImportBinding {
+                    module: Some(m), ..
+                })),
+                false,
+            ) => Some(Held::Module(Module::new(&file, m))),
+            (Some(Some(_)), false) => {
+                let entries = self.exports.get(&file)?;
+                let (original, source) = entries.iter().find_map(|e| match e {
+                    ExtractedExport::Name {
+                        name: n,
+                        original,
+                        source: Some(source),
+                    } if n == name => Some((original, source)),
+                    _ => None,
+                })?;
+                self.held(&Module::new(&file, source), original, seen)
+            }
+            (None, false) => match self.origin_of(&file, name) {
+                // Given by a star, whose own end has to hold no import of it.
+                Some(Origin::Declared { path, name }) => {
+                    seen.insert((path.clone(), name.clone()));
+                    import_of(&path, &name)
+                        .is_none()
+                        .then(|| declared(&path, &name))
+                }
+                Some(Origin::Namespace(_)) => None,
+                None if self.stars_are_known(&file, &mut HashSet::new()) => submodule(),
+                None => None,
+            },
+        }
+    }
+
+    /// Whether every name the stars of a Python file give is known: each star's module is a file of
+    /// the repo whose `__all__`, when it has one, is a plain list, and so are the stars of that file.
+    fn stars_are_known(&self, file: &str, seen: &mut HashSet<String>) -> bool {
+        if !seen.insert(file.to_string()) {
+            return true;
+        }
+        let entries: &[ExtractedExport] = self.exports.get(file).map_or(&[], Vec::as_slice);
+        entries.iter().all(|e| {
+            let ExtractedExport::Star { source } = e else {
+                return true;
+            };
+            self.module_file(file, source).is_some_and(|given| {
+                let built = self.exports.get(&given).is_some_and(|list| {
+                    list.iter()
+                        .any(|e| matches!(e, ExtractedExport::All { names: None }))
+                });
+                !built && self.stars_are_known(&given, seen)
+            })
+        })
+    }
+
+    /// What `module.name` is, as an attribute of the module: what the module holds under that name.
+    /// Loading a submodule of that name sets the attribute too, at a time no file says, so a name
+    /// that is both is not proven; unless the module got it through that submodule, which was then
+    /// loaded before the name was bound.
+    fn attribute_of(&self, module: &Module, name: &str) -> Option<Held> {
         let mut seen = HashSet::new();
-        while seen.insert((path.clone(), name.clone())) {
-            match import_of(&path, &name) {
-                None => {
-                    // Declared there, or given by a star, whose own end has to hold no import of it.
-                    let origin = self.origin_of(&path, &name)?;
-                    if let Origin::Declared { path, name } = &origin
-                        && import_of(path, name).is_some()
-                    {
-                        return None;
-                    }
-                    return self.declaration_at(Some(origin), true);
-                }
-                Some(Some(_)) if !self.declares(&path, &name) => {
-                    let entries = self.exports.get(&path)?;
-                    let (original, source) = entries.iter().find_map(|e| match e {
-                        ExtractedExport::Name {
-                            name: n,
-                            original,
-                            source: Some(source),
-                        } if *n == name => Some((original, source)),
-                        _ => None,
-                    })?;
-                    path = self.module_file(&path, source)?;
-                    name.clone_from(original);
-                }
-                Some(_) => return None,
+        let held = self.held(module, name, &mut seen)?;
+        let child = module.child(name);
+        let submodule = self
+            .module_file(&module.from, &module.spec)
+            .filter(|file| is_package_file(file))
+            .and_then(|_| self.module_file(&child.from, &child.spec));
+        let Some(submodule) = submodule else {
+            return Some(held);
+        };
+        let is_it = match &held {
+            Held::Module(m) => self.module_file(&m.from, &m.spec).as_ref() == Some(&submodule),
+            Held::Declared { .. } => seen.iter().any(|(path, _)| *path == submodule),
+        };
+        is_it.then_some(held)
+    }
+
+    /// What the dotted name a Python member is reached through is: a module, or a name a module
+    /// declares. None when the edge names no import for it, or its lookup is not proven.
+    fn receiver(&self, from: &str, edge: &ExtractedEdge) -> Option<Held> {
+        if !from.ends_with(".py") {
+            return None;
+        }
+        let (spec, names) = edge.key.as_ref()?.split_first()?;
+        let mut at = Module::new(from, spec);
+        for (i, name) in names.iter().enumerate() {
+            match self.attribute_of(&at, name)? {
+                Held::Module(module) => at = module,
+                held if i + 1 == names.len() => return Some(held),
+                Held::Declared { .. } => return None,
             }
         }
-        None
+        Some(Held::Module(at))
+    }
+
+    /// The variable, function or class a Python value reference names: one the file declares; with
+    /// a module in its hint, one that module gives, through its own imports to where it is declared;
+    /// or one reached through a module's name, `conf.RATE`. A submodule is none of these:
+    /// `from pkg import part` may name pkg/part.py itself.
+    fn python_value(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
+        let held = if edge.key.is_some() {
+            let Held::Module(module) = self.receiver(from, edge)? else {
+                return None;
+            };
+            self.attribute_of(&module, &edge.dst_name)?
+        } else if let Some(spec) = edge.hint.as_deref() {
+            self.held(
+                &Module::new(from, spec),
+                &edge.dst_name,
+                &mut HashSet::new(),
+            )?
+        } else {
+            Held::Declared {
+                path: from.to_string(),
+                name: edge.dst_name.clone(),
+            }
+        };
+        self.declared_symbol(held, true)
+    }
+
+    /// The symbol a name a module holds is, when it is one: a function or a class, or with `data`
+    /// a global variable too.
+    fn declared_symbol(&self, held: Held, data: bool) -> Option<u64> {
+        let Held::Declared { path, name } = held else {
+            return None;
+        };
+        self.declaration_at(Some(Origin::Declared { path, name }), data)
+    }
+
+    /// Whether a call resolved to `target` makes an object of a class reached through its module,
+    /// `conf.Shop()`, which the file that calls it cannot tell from a function.
+    pub fn constructs(&self, edge: &ExtractedEdge, target: ResolvedTarget) -> bool {
+        edge.call == Some(1)
+            && edge.key.is_some()
+            && self
+                .by_id
+                .get(&target.dst)
+                .is_some_and(|&i| self.candidates[i].is_class())
     }
 
     /// The definition `edge`, written in `from`, names on proof, or None.
@@ -1013,6 +1243,13 @@ impl Resolver {
             .filter(|c| c.namable(call) && c.reach.is_none() && c.kind != labels::METHOD)
             .collect();
         let ids = |list: &[&Candidate]| list.iter().map(|c| c.id).collect::<Vec<u64>>();
+        // A name called on a module is what the module holds, and nothing else.
+        if edge.call == Some(1)
+            && let Some(Held::Module(module)) = self.receiver(from, edge)
+        {
+            let held = self.attribute_of(&module, name)?;
+            return exact(self.declared_symbol(held, false));
+        }
         // A name bound around the reference is looked up there first, and only there.
         match edge.bound.as_deref() {
             Some("value") => return None,
@@ -1525,6 +1762,57 @@ mod tests {
         };
         assert_eq!(r.resolve("a.ts", &named), None);
         assert!(PROOF_ONLY_EDGES.contains(&VALUE_REFERENCE));
+    }
+
+    #[test]
+    fn a_member_of_a_python_module_is_what_the_module_holds() {
+        let import = |module: &str| ExtractedEdge {
+            key: Some(vec![module.to_string()]),
+            ..import(module, module)
+        };
+        let member = |name: &str, key: &[&str], call: bool| ExtractedEdge {
+            kind: if call { "calls" } else { VALUE_REFERENCE }.to_string(),
+            dst_name: name.to_string(),
+            hint: Some("m".to_string()),
+            call: call.then_some(1),
+            key: Some(key.iter().map(|k| k.to_string()).collect()),
+            ..Default::default()
+        };
+        let class = |id, path: &str, name: &str| Candidate {
+            makes_objects: Some(1),
+            ..candidate(id, path, labels::TYPE, name)
+        };
+        let resolver = resolver(
+            vec![
+                file(1, "a.py"),
+                file(2, "shop/__init__.py"),
+                file(3, "shop/conf.py"),
+                candidate(4, "shop/conf.py", labels::GLOBAL_VARIABLE, "RATE"),
+                candidate(5, "shop/conf.py", labels::FUNCTION, "total"),
+                class(6, "shop/conf.py", "Shop"),
+                class(7, "shop/conf.py", "conf"),
+                candidate(8, "shop/conf.py", labels::METHOD, "conf.flag"),
+                file(9, "shop/part.py"),
+                candidate(10, "shop/__init__.py", labels::FUNCTION, "part"),
+            ],
+            &[("a.py", import("shop.conf"))],
+        );
+        let to = |edge: &ExtractedEdge| resolver.resolve("a.py", edge).map(|t| t.dst);
+        for key in [&["shop.conf"][..], &["shop", "conf"]] {
+            assert_eq!(to(&member("RATE", key, false)), Some(4));
+            assert_eq!(to(&member("total", key, true)), Some(5));
+            let shop = member("Shop", key, true);
+            assert_eq!(to(&shop), Some(6));
+            assert!(resolver.constructs(&shop, resolver.resolve("a.py", &shop).unwrap()));
+            // A variable is read and not called, and the class `conf` is not the module.
+            assert_eq!(to(&member("RATE", key, true)), None);
+            assert_eq!(to(&member("flag", key, true)), None);
+            assert_eq!(to(&member("missing", key, false)), None);
+        }
+        // A submodule is no value, nor is a name that may be one.
+        assert_eq!(to(&member("conf", &["shop"], false)), None);
+        assert_eq!(to(&member("part", &["shop"], false)), None);
+        assert_eq!(to(&member("part", &["shop"], true)), None);
     }
 
     #[test]

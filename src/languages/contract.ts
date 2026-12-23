@@ -178,6 +178,9 @@ export interface ExtractedEdge {
   // outermost part first, in the settings file `hint` names as an import of that file writes it.
   // dst_name is the path's name as a setting is named. The build resolves it to that key of the
   // file, else the deepest key above it that is one; with neither, no edge is made.
+  // In Python, on an edge that names a member of a dotted name, the module that name may be: a
+  // module as an import writes it, then each name looked up from there, ['pkg', 'conf'] for `conf`
+  // under `from pkg import conf`; on an `import` statement's edge, the module the statement binds.
   key?: string[];
 }
 

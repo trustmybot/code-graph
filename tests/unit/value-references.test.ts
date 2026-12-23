@@ -542,6 +542,8 @@ describe.each(["name-based", "type-based"])("where Python reads a name, %s", (st
       ["reads_package", "pkg/shapes.py", "Square"],
       ["reads_package", "pkg/shapes.py", "make"],
       ["reads_package", "pkg/stars.py", "SKY"],
+      // `palette.palette` is the name the submodule holds.
+      ["reads_unproven", "pkg/palette.py", "palette"],
     ]);
   });
 
@@ -574,5 +576,190 @@ describe("a call of a name Python binds nearer than the module", () => {
     } finally {
       db.close();
     }
+  });
+});
+
+// A name reached through an imported module, `conf.RATE`: a read, a call and a call of a class, for
+// each form of import. The reader of each case is named by its form.
+const MODULE_FORMS: Record<string, readonly [statement: string, module: string]> = {
+  plain: ["import shop.conf", "shop.conf"],
+  alias: ["import shop.conf as c", "c"],
+  top: ["import rates", "rates"],
+  top_alias: ["import rates as r", "r"],
+  from_package: ["from shop import conf", "conf"],
+  from_package_alias: ["from shop import conf as c", "c"],
+  no_init: ["import tools.conf", "tools.conf"],
+  no_init_from: ["from tools import conf", "conf"],
+  whole_package: ["import shop", "shop.conf"],
+  two_submodules: ["import shop.conf\nimport shop.other", "shop.conf"],
+  given_by_a_module: ["import shop.other", "shop.other.conf"],
+  imported_by_a_module: ["from shop import other", "other.loaded"],
+};
+const MODULE_USES = (m: string): string => `def reads(): return [${m}.RATE, ${m}.RATE]\ndef calls(): return ${m}.total(1)\ndef makes(): return ${m}.Shop()\n`;
+const CONF = "RATE = 1\ndef total(x): return x\nclass Shop:\n    LIMIT = 5\n    def make(self): return 1\nclass conf:\n    RATE = 2\n    FLAG = 3\n    def total(self): return 1\n    def flag(self): return 1\n";
+
+const MODULE_FILES: Record<string, string> = {
+  "shop/__init__.py": "from .conf import RATE as GIVEN\nfrom .stars import *\nfrom .run import run\ntry:\n    from .conf import RATE as EITHER\nexcept ImportError:\n    EITHER = 1\ndef both(): return 1\ndef named(): return GIVEN\n",
+  "shop/conf.py": CONF,
+  "shop/stars.py": "SKY = 1\ndef glow(): return 1\n",
+  "shop/run.py": "def run(): return 1\n",
+  "shop/both.py": "def go(): return 1\n",
+  "shop/other.py": "from . import conf\nimport shop.conf as loaded\n",
+  "rates.py": CONF,
+  "tools/conf.py": CONF,
+  ...Object.fromEntries(Object.entries(MODULE_FORMS).map(([form, [statement, module]]) => [`form_${form}.py`, `${statement}\n${MODULE_USES(module)}`])),
+  "shop/form_relative.py": `from . import conf\n${MODULE_USES("conf")}`,
+  "shop/form_relative_alias.py": `from . import conf as c\n${MODULE_USES("c")}`,
+  "form_local.py": "def reads():\n    import shop.conf\n    return shop.conf.RATE\ndef calls():\n    from shop import conf\n    return conf.total(1)\ndef makes():\n    import shop.conf as c\n    return c.Shop()\n",
+  "deeper.py": [
+    "import rates, shop",
+    "from rates import RATE",
+    "def attribute(): return rates.RATE.real",
+    "def method(): return rates.RATE.bit_length()",
+    "def item(): rates.RATE[0] = 1",
+    "def class_field(): return rates.Shop.LIMIT",
+    "def class_method(): return rates.Shop.make(1)",
+    "def writes_class_field(): rates.Shop.LIMIT = 1",
+    "def held(x): return isinstance(x, rates.Shop)",
+    "def callback(): return [rates.total]",
+    "def matched(x):\n    match x:\n        case rates.RATE: return 1",
+    "def matched_either(x):\n    match x:\n        case rates.RATE | None: return 1",
+    "def matched_class(x):\n    match x:\n        case rates.Shop(): return 1",
+    "def both_ways(): return RATE + rates.RATE",
+    "def given(): return [shop.GIVEN, shop.SKY, shop.run]",
+    "def given_calls(): return shop.glow(), shop.run()",
+    "@rates.total\ndef decorated(): return 1",
+    "def default(x=rates.RATE): return x",
+    "",
+  ].join("\n"),
+  // Each of these makes no edge through the module.
+  "none.py": [
+    "import rates, shop, missing",
+    "import rates as swapped",
+    "try:\n    import rates as twice\nexcept ImportError:\n    twice = None",
+    "try:\n    import rates as either\nexcept ImportError:\n    import shop as either",
+    "def install(x):\n    global swapped\n    swapped = x",
+    "def parameter(rates): return rates.RATE, rates.total(1), rates.Shop()",
+    "def local(x):\n    rates = x\n    return rates.RATE, rates.total(1)",
+    "def looped(xs): return [rates.RATE for rates in xs]",
+    "def around(rates):\n    def inner(): return rates.RATE\n    return inner",
+    "def bound_twice(): return twice.RATE, twice.total(1), either.RATE, either.total(1)",
+    "def rebound(): return swapped.RATE, swapped.total(1)",
+    "def writes():\n    rates.RATE = 1\n    rates.RATE += 1\n    rates.RATE, x = 1, 2\n    del rates.RATE\n    with x as rates.RATE: pass\n    for rates.RATE in x: pass",
+    "def annotated(x: rates.Shop) -> rates.Shop:\n    y: rates.Shop = x\n    return y",
+    "def of_package(): return missing.RATE, missing.total(1)",
+    "def unknown(): return rates.nothing, rates.nothing(1)",
+    "def called(): return (rates.total)(1)",
+    "def variable(): return rates.RATE()",
+    "class Based(rates.Shop): pass",
+    "def submodules(): return shop.conf, shop.both, shop.both(), shop.EITHER",
+    "",
+  ].join("\n"),
+  // A class that shares the module's name is never what the module's name is.
+  "shop/same_name.py": "from . import conf\nimport shop.conf as c\ndef from_import(): return conf.FLAG, conf.flag()\ndef aliased(): return c.FLAG, c.flag()\ndef writes(): conf.FLAG = 1\n",
+  "conf.py": "class conf:\n    FLAG = 1\n    def flag(self): return 1\n",
+  "shop/same_name_twice.py": "try:\n    from shop import conf\nexcept ImportError:\n    conf = None\ntry:\n    import shop.conf as c\nexcept ImportError:\n    c = None\ndef twice(): return conf.FLAG, conf.flag(), c.FLAG, c.flag()\n",
+  "same_name.py": "import conf\ndef plain(): return conf.FLAG, conf.flag()\ndef writes(): conf.FLAG = 1\ndef of_class(): return conf.conf.FLAG\n",
+};
+
+describe.each(["name-based", "type-based"])("a name reached through an imported Python module, %s", (strategy) => {
+  let project: string;
+  const named = strategy === "name-based";
+
+  beforeAll(async () => {
+    project = path.join(scratch, `python-modules-${strategy}`);
+    gitRepo(project, { ".gitignore": ".code-graph/\n", ...MODULE_FILES });
+    const err: string[] = [];
+    const code = await runCli(["index", "--strategy", strategy], { out: () => {}, err: (t) => err.push(t), cwd: project });
+    expect([code, errorsOf(err)]).toEqual([0, ""]);
+  });
+
+  type Row = { reader: string; kind: string; target: string | null; name: string; state: string | null; reason: string | null };
+  /** Each edge out of the file `src` but its imports, by its reader, its kind and its target. */
+  const rowsOf = (src: string): Row[] => {
+    const db = openGraphDb(project);
+    try {
+      return db
+        .query(
+          `SELECT s.qualified_name AS reader, e.kind, d.path || ':' || d.qualified_name AS target, e.dst_name AS name, e.call_state AS state, e.reason
+           FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id
+           WHERE e.layer = ? AND s.path = ? AND e.kind != 'imports' ORDER BY 1, 2, 3`,
+        )
+        .all(MAIN_LAYER, src) as Row[];
+    } finally {
+      db.close();
+    }
+  };
+  const edgesOf = (src: string, kinds: readonly string[]): string[][] =>
+    rowsOf(src).filter((r) => r.target !== null && kinds.includes(r.kind)).map((r) => [r.reader, r.kind, r.target!]);
+
+  const forms: [string, string][] = [
+    ...Object.entries(MODULE_FORMS).map(([form]): [string, string] => [`form_${form}.py`, form.startsWith("top") ? "rates.py" : form.startsWith("no_init") ? "tools/conf.py" : "shop/conf.py"]),
+    ["shop/form_relative.py", "shop/conf.py"],
+    ["shop/form_relative_alias.py", "shop/conf.py"],
+    ["form_local.py", "shop/conf.py"],
+  ];
+
+  test.each(forms)("%s reads, calls and makes the names of its module", (src, dst) => {
+    expect(edgesOf(src, ["references"])).toEqual([["reads", "references", `${dst}:RATE`]]);
+    if (!named) return;
+    expect(edgesOf(src, ["calls", "instantiates"])).toEqual([
+      ["calls", "calls", `${dst}:total`],
+      ["makes", "instantiates", `${dst}:Shop`],
+    ]);
+  });
+
+  test("a longer name reads what the module holds, and a class's field as the class's own name does", () => {
+    const reads = (name: string): string[][] => edgesOf("deeper.py", ["references"]).filter((r) => r[0] === name).map((r) => [r[2]!]);
+    for (const name of ["attribute", "method", "item", "matched", "matched_either", "both_ways"]) expect([name, reads(name)]).toEqual([name, [["rates.py:RATE"]]]);
+    for (const name of ["class_field", "class_method", "writes_class_field", "held", "matched_class"]) expect([name, reads(name)]).toEqual([name, [["rates.py:Shop"]]]);
+    expect(reads("callback")).toEqual([["rates.py:total"]]);
+    expect(reads("deeper.py")).toEqual([["rates.py:RATE"]]);
+    expect(reads("given")).toEqual([["shop/conf.py:RATE"], ["shop/run.py:run"], ["shop/stars.py:SKY"]]);
+    expect(edgesOf("deeper.py", ["reads_field", "writes_field"])).toEqual([
+      ["class_field", "reads_field", "rates.py:Shop.LIMIT"],
+      ["writes_class_field", "writes_field", "rates.py:Shop.LIMIT"],
+    ]);
+  });
+
+  test("a call through a module is a call and no read, a decorator among them", () => {
+    if (named) {
+      expect(edgesOf("deeper.py", ["calls"])).toEqual([
+        ["deeper.py", "calls", "rates.py:total"],
+        ["given_calls", "calls", "shop/run.py:run"],
+        ["given_calls", "calls", "shop/stars.py:glow"],
+      ]);
+    }
+    expect(edgesOf("deeper.py", ["references"]).filter((r) => r[0] === "given_calls")).toEqual([]);
+  });
+
+  test("a hidden name, a second binding, a submodule, a target, `del` and an annotation make no edge", () => {
+    expect(edgesOf("none.py", ["references", "reads_field", "writes_field"])).toEqual([]);
+    if (named) expect(edgesOf("none.py", ["calls", "instantiates"])).toEqual([]);
+  });
+
+  test("a module is no class of its name", () => {
+    for (const src of ["shop/same_name.py", "shop/same_name_twice.py", "same_name.py"]) {
+      const edges = edgesOf(src, ["reads_field", "writes_field", "calls", "references"]).filter((r) => r[0] !== "of_class");
+      expect([src, edges]).toEqual([src, []]);
+    }
+    expect(edgesOf("same_name.py", ["reads_field", "references"])).toEqual([
+      ["of_class", "reads_field", "conf.py:conf.FLAG"],
+      ["of_class", "references", "conf.py:conf"],
+    ]);
+  });
+
+  test("an unproven read is dropped, and an unproven call is counted with its reason", () => {
+    const rows = rowsOf("none.py");
+    expect(rows.filter((r) => r.target === null && r.state === null)).toEqual([]);
+    const state = (reader: string): (string | null)[][] => rows.filter((r) => r.reader === reader).map((r) => [r.name, r.state, r.reason]);
+    if (!named) return;
+    expect(state("unknown")).toEqual([["nothing", "unresolved", "no-declaration"]]);
+    expect(state("of_package")).toEqual([["total", "external", null]]);
+    expect(state("variable")).toEqual([["RATE", "unresolved", null]]);
+    expect(state("bound_twice")).toEqual([
+      ["total", "unresolved", null],
+      ["total", "unresolved", null],
+    ]);
   });
 });

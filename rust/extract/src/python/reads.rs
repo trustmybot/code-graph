@@ -4,7 +4,7 @@ use tree_sitter::Node;
 use super::{TARGET_GROUPS, is_dotted_name};
 use crate::tree16::named;
 
-/// Whether an identifier is read as a value: any use of a name but the callee of a call, a bare or
+/// Whether an identifier, or an attribute, is read as a value: any use of a name but the callee of a call, a bare or
 /// dotted decorator, a base class, a name in an annotation, a target of an assignment, a loop, an
 /// `as` or a `del`, a keyword's name, a parameter, a definition's name, the names of `global` and
 /// `nonlocal`, and a pattern's captures. An attribute or a subscript that is a target reads its
@@ -30,16 +30,18 @@ pub fn is_read(node: Node<'_>) -> bool {
         | "keyword_pattern"
         | "splat_pattern"
         | "ERROR" => false,
-        "dotted_name" => {
-            let parts = named(parent);
-            parts.first() == Some(&node)
-                && (parts.len() > 1 || parent.parent().is_some_and(|p| p.kind() == "class_pattern"))
-        }
+        "dotted_name" => named(parent).first() == Some(&node) && dotted_pattern(parent),
         // In a `case`, the name after `as` is the pattern's; elsewhere it is an `as_pattern_target`.
         "as_pattern" => parent.parent().is_none_or(|p| p.kind() != "case_pattern"),
         _ => !is_callee(node) && !is_target(node),
     };
     read && !in_annotation(node)
+}
+
+/// Whether a dotted name is one a `case` reads, `conf.RATE` or the class of `Point()`, and no
+/// capture.
+pub fn dotted_pattern(name: Node<'_>) -> bool {
+    named(name).len() > 1 || name.parent().is_some_and(|p| p.kind() == "class_pattern")
 }
 
 /// Whether an expression is what a call calls or a decorator names, in parentheses or not.
