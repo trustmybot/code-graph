@@ -6,9 +6,11 @@ use std::borrow::Cow;
 
 use crate::depth::MAX_DEPTH;
 
-/// Written over the first operator past the limit: no dialect reads a statement with it there, so
-/// that statement alone is one the parser cannot read, and every other stays where it was.
-const UNREADABLE: u8 = b'}';
+/// Written over the first operator past the limit: a control character, part of no dialect's names
+/// or operators, so that statement alone is one the parser cannot read.
+const UNREADABLE: u8 = 1;
+/// The words the splitter finds the end of a statement by: they stay when its rest is blanked.
+const BLOCKS: [&str; 3] = ["BEGIN", "CASE", "END"];
 
 /// The operators written as words that take what stands before them as their left operand.
 const WORD_OPERATORS: [&str; 17] = [
@@ -143,14 +145,27 @@ fn next(bytes: &[u8], from: usize, end: &[u8]) -> usize {
         .map_or(bytes.len(), |at| from + at)
 }
 
+/// Whether the byte at `at` is alone on its line: Oracle's scripts end a statement with such a `/`.
+fn alone_on_line(bytes: &[u8], at: usize) -> bool {
+    let blank = |b: &&u8| **b != b'\n' && b.is_ascii_whitespace();
+    let before = bytes[..at].iter().rev().find(|b| !blank(b));
+    let after = bytes[at + 1..].iter().find(|b| !blank(b));
+    [before, after]
+        .iter()
+        .all(|b| b.is_none_or(|b| *b == b'\n'))
+}
+
 /// `text` as the parser may read it: a statement whose operands make a tree deeper than `MAX_DEPTH`
-/// is made unreadable, nothing else changed, and every offset kept.
+/// is made unreadable from there and its rest blanked, as the parser takes time in the square of the
+/// tokens on a line. Nothing else changes, and every offset is kept.
 pub fn bounded(text: &str) -> Cow<'_, str> {
     if text.len() <= MAX_DEPTH {
         return Cow::Borrowed(text);
     }
     let bytes = text.as_bytes();
-    let mut broken: Vec<usize> = Vec::new();
+    let mut out: Option<Vec<u8>> = None;
+    // Whether the rest of the statement is being blanked.
+    let mut blanking = false;
     let mut levels = Levels::new();
     // A function's body may be a string, `AS '...'`: its text is read as SQL of its own.
     let mut after_as = false;
@@ -160,10 +175,15 @@ pub fn bounded(text: &str) -> Cow<'_, str> {
         let at = i;
         let was_after_as = std::mem::take(&mut after_as);
         i += 1;
+        let mut blank = blanking;
         let height = match bytes[at] {
-            _ if body_end == Some(at) => 0,
+            _ if body_end == Some(at) => {
+                blanking = false;
+                0
+            }
             b if b.is_ascii_whitespace() => {
                 after_as = was_after_as;
+                blank = false;
                 0
             }
             b'-' if bytes.get(i) == Some(&b'-') => {
@@ -176,6 +196,7 @@ pub fn bounded(text: &str) -> Cow<'_, str> {
             }
             b'\'' if was_after_as && body_end.is_none_or(|end| end < at) => {
                 body_end = Some(closing_quote(bytes, at));
+                blank = false;
                 0
             }
             b'\'' | b'"' | b'`' => {
@@ -184,9 +205,11 @@ pub fn bounded(text: &str) -> Cow<'_, str> {
             }
             b'(' => {
                 levels.0.push(Level::default());
+                blank = false;
                 0
             }
             b')' => {
+                blank = false;
                 while levels.innermost().case {
                     levels.close();
                 }
@@ -198,6 +221,12 @@ pub fn bounded(text: &str) -> Cow<'_, str> {
             }
             b';' => {
                 levels = Levels::new();
+                blanking = false;
+                0
+            }
+            b'/' if alone_on_line(bytes, at) => {
+                levels = Levels::new();
+                blanking = false;
                 0
             }
             b if b"+-*/%|&^<>=!~:".contains(&b) => {
@@ -216,6 +245,7 @@ pub fn bounded(text: &str) -> Cow<'_, str> {
                         .any(|w| w.as_bytes().eq_ignore_ascii_case(&bytes[at..i]))
                 };
                 after_as = is(&["AS"]);
+                blank &= bytes[at] != b'$' && !is(&BLOCKS);
                 if is(&["AND"]) {
                     levels.innermost().and()
                 } else if is(&["OR"]) {
@@ -238,26 +268,29 @@ pub fn bounded(text: &str) -> Cow<'_, str> {
                 } else {
                     if is(&STATEMENTS) && levels.0.len() == 1 {
                         levels = Levels::new();
+                        blanking = false;
                     }
                     0
                 }
             }
             _ => 0,
         };
-        if height > MAX_DEPTH {
-            broken.push(at);
-            levels = Levels::new();
+        if blank && blanking {
+            let rest = out.get_or_insert_with(|| bytes.to_vec());
+            let end = i.min(bytes.len());
+            for b in rest[at..end].iter_mut().filter(|b| b.is_ascii_graphic()) {
+                *b = b' ';
+            }
+        } else if height > MAX_DEPTH && !blanking {
+            out.get_or_insert_with(|| bytes.to_vec())[at] = UNREADABLE;
+            blanking = true;
         }
     }
-    if broken.is_empty() {
-        return Cow::Borrowed(text);
+    match out {
+        None => Cow::Borrowed(text),
+        // Only a byte that is a character of its own is written over.
+        Some(out) => Cow::Owned(String::from_utf8(out).unwrap_or_default()),
     }
-    let mut out = bytes.to_vec();
-    for at in broken {
-        out[at] = UNREADABLE;
-    }
-    // Only a byte that is a character of its own is written over.
-    Cow::Owned(String::from_utf8(out).unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -310,6 +343,7 @@ mod tests {
         for text in [
             format!("INSERT INTO t VALUES {}(1)", "(1 + 1, 'a+b'),".repeat(n)),
             format!("INSERT INTO t VALUES ('{}')", "a+b/".repeat(n)),
+            "SELECT a\nFROM t\n/\n".repeat(n),
             format!("SELECT CASE {} END", "WHEN a = 1 THEN 2 + 3 ".repeat(n)),
             "SELECT a - 1 FROM t;\n".repeat(n),
             "SELECT 1 UNION SELECT 2\nGO\n".repeat(n),
@@ -337,12 +371,21 @@ mod tests {
 
     #[test]
     fn only_the_statement_with_the_chain_is_left_out() {
-        for chain in ["\n+ 1", "\nAND a", "\nOR a", "\nUNION SELECT 1"] {
+        for chain in [
+            "\n+ 1",
+            "+1",
+            "\nAND a",
+            "\nOR a",
+            "\nUNION SELECT 1",
+            "\n+ CASE WHEN (a = 1) THEN 'x;' END",
+            "\n|| 'é' -- é;",
+        ] {
             let text = |n: usize| {
                 let long = chain.repeat(n);
-                format!("SELECT * FROM a;\nSELECT 1 FROM b WHERE a{long};\nSELECT * FROM c;\n")
+                format!("SELECT * FROM a;\nSELECT 1 FROM b WHERE a{long}\n;\nSELECT * FROM c;\n")
             };
-            assert_eq!(tables(text(MAX_DEPTH - 1)).0, ["a", "b", "c"], "{chain}");
+            // An operand adds the levels of its own.
+            assert_eq!(tables(text(MAX_DEPTH - 5)).0, ["a", "b", "c"], "{chain}");
             let (names, not_read) = tables(text(9 * MAX_DEPTH));
             assert_eq!(
                 (names, not_read),
@@ -350,5 +393,21 @@ mod tests {
                 "{chain}"
             );
         }
+    }
+
+    #[test]
+    fn the_rest_of_a_statement_past_the_limit_is_blanked_and_its_blocks_and_offsets_are_kept() {
+        let ends = "THEN 'a;b' é END); SELECT 1 + 1";
+        let text = format!("SELECT (CASE WHEN 1{} {ends}", "+1".repeat(MAX_DEPTH + 1));
+        let read = bounded(&text);
+        assert_eq!(read.len(), text.len());
+        assert!(
+            read.ends_with(&format!(
+                "+1+1\u{1}  {}é END); SELECT 1 + 1",
+                " ".repeat("THEN 'a;b' ".len())
+            )),
+            "{}",
+            &read[read.len() - 60..]
+        );
     }
 }
