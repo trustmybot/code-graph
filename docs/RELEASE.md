@@ -34,7 +34,7 @@ A person installs the main tarball's URL, `https://github.com/trustmybot/code-gr
 
 ## 2. Every push to `dev` makes a dev build
 
-**Each push to `dev` runs `dev-release.yml`, which builds the six platform packages (section 3a), names the build with `scripts/dev-version.ts` and creates a GitHub prerelease tagged `v<dev version>` on the pushed commit, never marked latest, holding the assets (section 3b).** A maintainer can also start the run by hand on `dev`; started on another branch, it releases nothing. A newer push cancels a run still in progress. The run tests nothing itself: the pull request's own `test` check gated the merge. Its `publish` job has `contents: write` and nothing more.
+**Each push to `dev` runs `dev-release.yml`, which builds the six platform packages (section 3a), names the build with `scripts/dev-version.ts` and creates a GitHub prerelease tagged `v<dev version>` on the pushed commit, never marked latest, holding the assets (section 3b).** A maintainer can also start the run by hand on `dev`; started on another branch, it releases nothing. A newer push cancels a run still in progress. The run holds no test suite: the pull request's own `test` check gated the merge. Of the six packages it runs only the two Linux glibc ones (section 3a). Its `publish` job has `contents: write` and nothing more.
 
 | Part | Means |
 |---|---|
@@ -55,24 +55,43 @@ A person installs the main tarball's URL, `https://github.com/trustmybot/code-gr
 |---|---|
 | `version` | `bun scripts/release-rules.ts channel <tag>` reads the version and the channel, and fails on any other tag. For a stable tag, `check-stable` (section 5) runs before anything else. |
 | `test` | The same suite as `ci.yml`'s `test` job on the tagged commit: typecheck, boundary lint, `bun test`, link check. A failure stops the release. |
-| `build` | The six platform packages, one job per target (section 3a), beside `test`. A failure stops the release. |
-| `publish` | Sets the tag's version on all seven packages and packs the assets (section 3b), then creates the tag's GitHub release on this repo holding them, with notes made by `release-rules.ts notes` (section 5): a prerelease for an rc. |
+| `native` | The Rust core's tests on `ubuntu-latest` (`native-tests.yml`, the workflow `ci.yml` calls too). A failure stops the release. |
+| `native-macos` | The same tests on `macos-latest`. Their result shows on the run and does not hold the release: no job needs this one, because GitHub often has no Apple Silicon machine free. |
+| `install-windows` | The tests of `install.ps1` on `windows-latest` (section 3b). A failure stops the release. |
+| `build` | The six platform packages, one job per target, every one but `darwin-arm64` smoke-tested (section 3a). A failure stops the release. |
+| `publish` | Waits for every job above but `native-macos`. Sets the tag's version on all seven packages and packs the assets (section 3b), then creates the tag's GitHub release on this repo holding them, with notes made by `release-rules.ts notes` (section 5): a prerelease for an rc. |
 | `move-main` | Stable only: fast-forwards `main` to the tag's commit. |
 
 - **Example 1.** The tag `v0.2.0-rc.1` is pushed. GitHub gets the prerelease `v0.2.0-rc.1`, holding `trustmybot-code-graph-0.2.0-rc.1.tgz`, the six platform tarballs, the six archives, `install.sh`, `install.ps1` and `SHA256SUMS`.
 - **Example 2.** A tag is neither `vX.Y.Z` nor `vX.Y.Z-rc.N`, such as `v0.2` or `release-1`. The `version` job fails and nothing is released.
 - **Example 3.** The same tag is pushed again. Its release already exists, so the run fails at `gh release create` and the release keeps its assets.
+- **Edge case.** `native-macos` gets no machine, or fails. The release is made all the same, and a stable tag still moves `main`; the run stays open, or ends red, for the maintainer to read.
+
+**Pull requests and pushes to `dev` or `main` run `ci.yml`: the `test` job, which the rulesets require, and `native`, the Rust core's tests, both on `ubuntu-latest` itself.** Nothing runs there on macOS, on Windows or in a container; an rc or stable tag runs the tests on those machines.
 
 ## 3a. The platform packages
 
-**The main package holds no native code: each platform's addon (`code-graph.<target>.node`), `code-graph` binary and `typescript-process.js` with its wasm files ship in a platform package, `@trustmybot/code-graph-<target>`, which the main package names as an optional dependency.** The package manager installs only the one whose `os`, `cpu` and `libc` match the machine. **Every pull request and every push to `dev` or `main` builds and smoke-tests all six in `ci.yml`'s `packages` job, so a target that does not build fails the pull request, not a release.** The six builds live in one reusable workflow, `build-packages.yml`, which `ci.yml`, `dev-release.yml` and `release.yml` all call; only the two release workflows ask it to upload the packages, and they release all six with the same `publish` steps.
+**The main package holds no native code: each platform's addon (`code-graph.<target>.node`), `code-graph` binary and `typescript-process.js` with its wasm files ship in a platform package, `@trustmybot/code-graph-<target>`, which the main package names as an optional dependency.** The package manager installs only the one whose `os`, `cpu` and `libc` match the machine. The six builds live in one reusable workflow, `build-packages.yml`, which `dev-release.yml` and `release.yml` call, and they release all six with the same `publish` steps. A pull request builds no package, so a target that does not build shows first on the dev release after the merge.
+
+**Every channel builds all six packages, and runs only some of them.** To run a package is to run its binary's `--help`, then `bun scripts/smoke-package.ts <target>`.
+
+| Package | Built on | Run on a dev release | Run on an rc or stable tag |
+|---|---|---|---|
+| `darwin-arm64` | `macos-15-intel`, compiled for `aarch64-apple-darwin` | no | no |
+| `darwin-x64` | `macos-15-intel` | no | yes |
+| `linux-x64-gnu` | `ubuntu-latest` | yes | yes |
+| `linux-arm64-gnu` | `ubuntu-24.04-arm` | yes | yes |
+| `linux-x64-musl` | an `alpine` container on `ubuntu-latest` | no | yes |
+| `win32-x64-msvc` | `windows-latest` | no | yes |
+
+`darwin-arm64` is built with `bun scripts/build-package.ts darwin-arm64 --cross-macos`, so no release waits for an Apple Silicon machine. The flag lets a Mac build the macOS target of the other cpu; any other foreign target is refused with it too. An Intel Mac cannot run the result, so the script signs the addon and the binary ad hoc, then checks that each is Mach-O for the one architecture (`lipo -archs`) and that its signature is valid (`codesign -v`): Apple Silicon refuses an unsigned program. The Rust core's tests in `native-macos` are the only ones that run on Apple Silicon.
 
 | Job | What it does |
 |---|---|
-| `build` | `build-packages.yml`: one job per target, each on a GitHub-hosted runner of that target, so the build is native: `darwin-arm64` on `macos-latest`, `darwin-x64` on `macos-15-intel`, `linux-x64-gnu` on `ubuntu-latest`, `linux-arm64-gnu` on `ubuntu-24.04-arm`, `linux-x64-musl` in an `alpine` container on `ubuntu-latest`, `win32-x64-msvc` on `windows-latest`. It installs the Rust toolchain `rust/rust-toolchain.toml` pins, runs `bun scripts/build-package.ts <target>` (the addon, the binary and the script into `npm/<target>`), runs the binary's `--help`, then `bun scripts/smoke-package.ts <target>`: the binary indexes a one-file git repo it makes, and Node loads the package's addon and finds a function in that graph. Called by a release, it then uploads `npm/<target>` as an artifact. |
+| `build` | `build-packages.yml`: one job per target, on the machine the table above names. It installs the Rust toolchain `rust/rust-toolchain.toml` pins and runs `bun scripts/build-package.ts <target>` (the addon, the binary and the script into `npm/<target>`). Where the package is run, it runs the binary's `--help`, then `bun scripts/smoke-package.ts <target>`: the binary indexes a one-file git repo it makes, and Node loads the package's addon and finds a function in that graph. It then uploads `npm/<target>` as an artifact. |
 | `publish` | Needs every `build`. Downloads the six folders into `npm/`, runs `bun scripts/set-version.ts <version>` (the version of the main package, of each `npm/<target>/package.json` and of each optional dependency), checks with `bun scripts/build-package.ts verify` that each folder holds its addon, binary and script, builds `dist/` with `bun scripts/build-package.ts dist`, then makes the assets and the GitHub release (section 3b). |
 
-The workflows use only GitHub-owned actions (`actions/*`), `oven-sh/setup-bun` and the repo's own reusable workflow (`./.github/workflows/build-packages.yml`), which the repo's Actions policy allows; Rust is installed with the runner's own `rustup`, and in the Alpine container with Alpine's.
+The workflows use only GitHub-owned actions (`actions/*`), `oven-sh/setup-bun` and the repo's own reusable workflows (`build-packages.yml`, `native-tests.yml`) and composite action (`test-tools`), which the repo's Actions policy allows; Rust is installed with the runner's own `rustup`, and in the Alpine container with Alpine's.
 
 - **Example.** A push to `dev` builds `0.2.0-dev.7.gh41`. The prerelease `v0.2.0-dev.7.gh41` gets `trustmybot-code-graph-darwin-arm64-0.2.0-dev.7.gh41.tgz` and the five other platform tarballs, and `trustmybot-code-graph-0.2.0-dev.7.gh41.tgz`, whose optional dependencies are those six tarballs' URLs in the same release.
 - **Edge case.** One target fails to build. No release is made, so no main tarball names a platform tarball that is missing.
@@ -140,7 +159,7 @@ irm https://github.com/trustmybot/code-graph/releases/latest/download/install.ps
 | Install | Unpacks into `<InstallDir>\<version>\`, replacing that folder whole, points the directory junction `<InstallDir>\current` at it and writes `<InstallDir>\bin\code-graph.cmd`, which runs `current\code-graph.exe` with all its arguments. A junction and a cmd shim need no administrator or symbolic-link right. |
 | PATH | Adds `<InstallDir>\bin` to the user's `PATH` (HKCU) when it is not there, and says so; with `-NoModifyPath` it prints the folder to add instead. |
 
-Its options: `-InstallDir DIR` (default `$env:LOCALAPPDATA\code-graph`), `-BaseUrl URL` and `-ApiUrl URL` as `install.sh`'s `--base-url` and `--api-url`, `-NoModifyPath` and `-Help`. A failure prints one line and, run as a file, exits 1; run with `irm | iex`, it leaves the PowerShell session open. `tests/install/install-ps1.tests.ps1` installs fixture releases from disk with it, and `ci.yml`'s `install-windows` job runs that test on `windows-latest` in PowerShell 7 and Windows PowerShell 5.1, after PSScriptAnalyzer when the runner image has it.
+Its options: `-InstallDir DIR` (default `$env:LOCALAPPDATA\code-graph`), `-BaseUrl URL` and `-ApiUrl URL` as `install.sh`'s `--base-url` and `--api-url`, `-NoModifyPath` and `-Help`. A failure prints one line and, run as a file, exits 1; run with `irm | iex`, it leaves the PowerShell session open. `tests/install/install-ps1.tests.ps1` installs fixture releases from disk with it, and `release.yml`'s `install-windows` job runs that test on `windows-latest` in PowerShell 7 and Windows PowerShell 5.1, after PSScriptAnalyzer when the runner image has it.
 
 ## 4. Cut an rc, then stable
 

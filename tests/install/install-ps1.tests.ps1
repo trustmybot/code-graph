@@ -1,4 +1,4 @@
-# install/install.ps1 run against fixture releases on disk, on Windows (ci.yml's install-windows
+# install/install.ps1 run against fixture releases on disk, on Windows (release.yml's install-windows
 # job runs it in PowerShell 7 and in Windows PowerShell 5.1). A plain script, no test module: each
 # case runs install.ps1 in a child process of the PowerShell running this file, with -BaseUrl a
 # file:/// folder holding <tag>/code-graph-win32-x64-msvc.zip and <tag>/SHA256SUMS, and -ApiUrl a
