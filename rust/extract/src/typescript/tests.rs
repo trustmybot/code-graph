@@ -447,7 +447,8 @@ fn a_run_or_a_read_that_is_not_proven_names_no_file() {
     }
 }
 
-/// Each name the file at `path` exports of its own, as `name=original`, sorted.
+/// Each name the file at `path` exports of its own, as `name=original`, sorted, less what a CommonJS
+/// module is as a whole.
 fn exports_at(path: &str, src: &str) -> Vec<String> {
     let language = if path.ends_with("js") {
         "javascript"
@@ -464,7 +465,7 @@ fn exports_at(path: &str, src: &str) -> Vec<String> {
                 original,
                 source: None,
                 target: None,
-            } => Some(format!("{name}={original}")),
+            } if name != crate::contract::WHOLE_EXPORT => Some(format!("{name}={original}")),
             _ => None,
         })
         .collect();
@@ -564,7 +565,7 @@ fn in_place_at(src: &str) -> Vec<String> {
                 name,
                 target: Some(row),
                 ..
-            } => {
+            } if name != crate::contract::WHOLE_EXPORT => {
                 let symbol = &out.symbols[*row];
                 Some(format!(
                     "{name}={}:{}",
@@ -668,5 +669,159 @@ fn what_an_in_place_export_is_not_known_to_be_names_nothing() {
         let src = format!("{head}{src}");
         assert!(in_place_at(&src).is_empty(), "{src}");
         assert!(exports_at("a.js", &src).is_empty(), "{src}");
+    }
+}
+
+#[test]
+fn a_name_set_on_what_a_commonjs_module_exports_is_exported() {
+    let head = "function f() {}\nfunction g() {}\nconst put = require('./put');\n";
+    for (src, wanted) in [
+        ("module.exports = f; f.a = g;", vec!["a=g"]),
+        ("f.a = g; module.exports = f;", vec!["a=g"]),
+        (
+            "module.exports = f; f.a = g; f.default = f;",
+            vec!["a=g", "default=f"],
+        ),
+        (
+            "class A { m() { return new A(); } } A.a = g; module.exports = A;",
+            vec!["a=g"],
+        ),
+        ("let v = f(); v.a = g; module.exports = v;", vec!["a=g"]),
+        (
+            "const v = { f }; v.a = g; module.exports = v;",
+            vec!["a=g", "f=f"],
+        ),
+        (
+            "const api = module.exports = { f }; api.a = g;",
+            vec!["a=g", "f=f"],
+        ),
+        (
+            "const api = (module.exports = f); api.a = g; f.b = g;",
+            vec!["a=g", "b=g"],
+        ),
+        (
+            "const api = exports = module.exports = {}; api.a = g; exports.b = g;",
+            vec!["a=g", "b=g"],
+        ),
+        (
+            "const api = module.exports = { f }; api.default = api;",
+            vec!["default=api", "f=f"],
+        ),
+        (
+            "module.exports = f; f.a = g; exports.default = module.exports;",
+            vec!["a=g"],
+        ),
+        // A call it is handed to can only add names.
+        ("module.exports = f; f.a = g; f(f); new g(f);", vec!["a=g"]),
+        ("exports.a = g; f(exports);", vec!["a=g"]),
+        (
+            "const api = { f }; g(api); module.exports = api;",
+            vec!["f=f"],
+        ),
+        (
+            "module.exports = f; f.a = g; Object.defineProperty(f, 'b', {});",
+            vec!["a=g"],
+        ),
+        (
+            "module.exports = f; f.a = g; g({}, f.a, f instanceof g, typeof f);",
+            vec!["a=g"],
+        ),
+        // A name given two values, or set in a function, is not known; the others are.
+        (
+            "module.exports = f; f.a = f; f.a = g; f.b = g;",
+            vec!["b=g"],
+        ),
+        (
+            "module.exports = f; f.a = f; function h() { f.a = g; } f.b = g;",
+            vec!["b=g"],
+        ),
+        // Not the object the module exports.
+        ("module.exports = f; function h(f) { f.a = g; }", vec![]),
+        ("f.a = g; module.exports = { f };", vec!["f=f"]),
+        ("module.exports = f; g.a = g;", vec![]),
+        // What it holds is not known.
+        (
+            "module.exports = f; f.a = g; Object.assign(f, g());",
+            vec![],
+        ),
+        (
+            "module.exports = f; f.a = g; Object.defineProperties(f, g());",
+            vec![],
+        ),
+        ("module.exports = f; f.a = g; f[g()] = f;", vec![]),
+        ("module.exports = f; f.a = g; delete f.a;", vec![]),
+        ("module.exports = f; f.a = g; [f.a] = g();", vec![]),
+        ("module.exports = f; f.a = g; (f.a)++;", vec![]),
+        (
+            "module.exports = f; f.a = g; const other = f; other.a = f;",
+            vec![],
+        ),
+        (
+            "module.exports = f; f.a = g; g.other = f; g.other.a = f;",
+            vec![],
+        ),
+        (
+            "module.exports = f; f.a = g; f.self = f; f.self.a = f;",
+            vec![],
+        ),
+        ("module.exports = f; f.a = g; g({ f });", vec![]),
+        ("let v = f; v = g; v.a = g; module.exports = v;", vec![]),
+        (
+            "let v = f; ({ v } = g()); v.a = g; module.exports = v;",
+            vec![],
+        ),
+        ("module.exports = f; f.a = g; module.exports = g;", vec![]),
+        ("let v; v = module.exports = f; v.a = g;", vec![]),
+    ] {
+        assert_eq!(exports_at("a.js", &format!("{head}{src}")), wanted, "{src}");
+    }
+    assert_eq!(
+        in_place_at("function f() {}\nf.put = () => 1;\nmodule.exports = f;"),
+        ["put=put:2"]
+    );
+}
+
+#[test]
+fn a_commonjs_module_says_what_it_is_as_a_whole_and_which_names_are_modules() {
+    let held = |src: &str| {
+        let src = format!("const put = require('./put');\nfunction f() {{}}\n{src}");
+        let out = extract_typescript("javascript", "a.js", &src).expect("an extraction");
+        let each = out.exports.iter().map(|e| match e {
+            crate::contract::ExtractedExport::Name {
+                name,
+                original,
+                source: None,
+                ..
+            } => format!("{name}={original}"),
+            crate::contract::ExtractedExport::Held {
+                name,
+                original,
+                source,
+            } => format!("{name}={original} of {source}"),
+            other => format!("{other:?}"),
+        });
+        each.collect::<Vec<String>>()
+    };
+    for (src, wanted) in [
+        ("module.exports = f;", vec!["export==f"]),
+        ("module.exports = put;", vec!["export==put of ./put"]),
+        ("const api = module.exports = {};", vec!["export==api"]),
+        (
+            "module.exports = f; Object.assign(f, put);",
+            vec!["export==f"],
+        ),
+        (
+            "module.exports = f; f.a = put;",
+            vec!["export==f", "a=put of ./put"],
+        ),
+        ("exports.a = put;", vec!["a=put of ./put"]),
+        ("module.exports = { a: put };", vec!["a=put of ./put"]),
+        ("let v = require('./v'); v = f; exports.a = v;", vec!["a=v"]),
+        ("const v = require('./v').v; exports.a = v;", vec!["a=v"]),
+        ("module.exports = f; module.exports = put;", vec![]),
+        ("function h() { module.exports = f; }", vec![]),
+        ("module.exports = require('./put');", vec![]),
+    ] {
+        assert_eq!(held(src), wanted, "{src}");
     }
 }

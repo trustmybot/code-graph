@@ -89,7 +89,7 @@ pub(super) fn bare(node: Node<'_>) -> Node<'_> {
 }
 
 /// The outermost of the parentheses and type assertions around a node, else the node.
-fn wrapped_whole(node: Node<'_>) -> Node<'_> {
+pub(super) fn wrapped_whole(node: Node<'_>) -> Node<'_> {
     let mut at = node;
     while let Some(up) = at
         .parent()
@@ -309,6 +309,12 @@ impl<'t, 's> Loads<'t, 's> {
         types: &ReceiverTypes<'t, 's>,
     ) -> bool {
         !self.modules.contains_key(name) && types.binder(node, name) == Binder::Free
+    }
+
+    /// The module `value` is as a whole, when it is a `require(p)` of a path that is known.
+    pub(super) fn required(&self, value: Node<'_>) -> Option<String> {
+        let load = self.by_call.get(&value)?;
+        load.module.clone().ok().filter(|_| !load.import)
     }
 
     fn add(&mut self, call: Node<'t>, path: Node<'t>, import: bool, types: &ReceiverTypes<'t, 's>) {

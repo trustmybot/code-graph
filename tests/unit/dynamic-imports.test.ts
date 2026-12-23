@@ -155,6 +155,9 @@ const EXPORTING: Record<string, { ext?: string; text: string; want: string | nul
   "an object that lacks the name": { ext: "cjs", text: `${PRIVATE}module.exports = { safePut };`, want: null },
   "another module as the exports": { ext: "cjs", text: 'function put() { return 1; }\nput();\nmodule.exports = require("./an-object-of-a-renamed-name.cjs");', want: null, typed: "exporting/an-object-of-a-renamed-name.cjs:safePut" },
   "a value of no name": { ext: "cjs", text: `${PRIVATE}const wrap = (f) => f;\nmodule.exports = { put: wrap(safePut) };`, want: null },
+  "a module that is one function": { ext: "cjs", text: `${PRIVATE}module.exports = safePut;`, want: null },
+  "a name set to a module": { ext: "cjs", text: 'const put = require("./a-module-that-is-one-function.cjs");\nfunction api() { return put(); }\napi.put = put;\nmodule.exports = api;', want: "exporting/a-module-that-is-one-function.cjs:safePut", unfollowed: true },
+  "a name set to a module of no one symbol": { ext: "cjs", text: 'const put = require("./an-object-of-a-renamed-name.cjs");\nfunction api() { return put; }\nmodule.exports = api;\napi.put = put;', want: "put", unfollowed: true },
 };
 /** Each way to take `put` from the module `M`, called in `run`. */
 const TAKING: Record<string, string> = {
@@ -188,16 +191,28 @@ const IN_PLACE: Record<string, string> = {
   "a frozen object a variable holds": `${DECOY}const api = Object.freeze({\n  put: () => 2, // here\n});\nmodule.exports = api;`,
   "a variable and exports, a function": "const put = exports.put = function () { return 2; }; // here",
   "a variable and exports, a name": "function safePut() { return 2; } // here\nconst put = exports.put = safePut;",
+  "a function set on a function": `${DECOY}function api() { return 1; }\nmodule.exports = api;\napi.put = () => 2; // here\napi.default = api;`,
+  "a function set on a function before": `${DECOY}function api() { return 1; }\napi.put = function () { return 2; }; // here\nmodule.exports = api;`,
+  "a function set on a class": `${DECOY}class Api { }\nmodule.exports = Api;\nApi.put = () => 2; // here`,
+  "a function set on a variable": `${DECOY}const api = () => 1;\napi.put = () => 2; // here\nmodule.exports = api;`,
+  "a function set on a named object": `${DECOY}const api = module.exports = { other: 1 };\napi.put = () => 2; // here`,
+  "a function set on a named function": `${DECOY}function f() { return 1; }\nconst api = (module.exports = f);\napi.put = () => 2; // here`,
+  "a function set and handed to a call": `${DECOY}const register = (e) => e;\nfunction api() { return 1; }\napi.put = () => 2; // here\nregister(api);\nmodule.exports = api;`,
+  "a function set on a function, a name": "function safePut() { return 2; } // here\nfunction api() { return 1; }\nmodule.exports = api;\napi.put = safePut;",
+  "exports given to a call": `${DECOY}const fill = (e) => { e.other = () => 2; };\nexports.put = () => 3; // here\nfill(exports);`,
 };
 /** What a CommonJS module may give as `put` that no file shows for certain. */
 const NOT_SHOWN: Record<string, string> = {
   "a class with no symbol": `${DECOY}exports.put = class { };`,
   "a getter": `${DECOY}module.exports = { get put() { return () => 2; } };`,
-  "exports given to a call": `${DECOY}const fill = (e) => { e.put = () => 2; };\nexports.put = () => 3;\nfill(exports);`,
+  "exports a call fills": `${DECOY}const fill = (e) => { e.put = () => 2; };\nfill(exports);`,
   "Object.assign": `${DECOY}Object.assign(exports, { put: () => 2 });`,
   "a function called at once": `${DECOY}(function () { exports.put = () => 2; })();`,
   "a name given two values": `${DECOY}exports.put = () => 2;\nexports.put = () => 3;`,
   "an object changed after": `${DECOY}const api = { put() { return 2; } };\nmodule.exports = api;\napi.put = () => 3;`,
+  "Object.assign onto a function": `${DECOY}function api() { return 1; }\napi.put = () => 2;\nmodule.exports = api;\nObject.assign(api, { put: () => 3 });`,
+  "two values set on a function": `${DECOY}function api() { return 1; }\napi.put = () => 2;\nmodule.exports = api;\napi.put = () => 3;`,
+  "a name set on another function": `${DECOY}function api() { return 1; }\nfunction other() { return 1; }\nother.put = () => 2;\nmodule.exports = api;`,
 };
 
 const slug = (name: string) => name.replace(/[^a-z0-9]+/gi, "-");
@@ -315,7 +330,7 @@ for (const strategy of STRATEGIES) {
     for (const [name, text] of Object.entries(IN_PLACE)) {
       const file = inPlaceFile(name);
       const line = text.split("\n").findIndex((l) => l.includes("// here")) + 1;
-      const symbol = name === "a variable and exports, a name" ? "safePut" : "put";
+      const symbol = name.endsWith(", a name") ? "safePut" : "put";
       const ways = Object.keys(TAKING).map((way) => inPlaceTest(name, way)).sort();
       test(`the function written in place has its importers and tests: ${name}`, () => {
         const linked = graph

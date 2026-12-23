@@ -2323,10 +2323,15 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
         owner: 0,
     };
     walk.visit(root, &top);
-    for (name, own) in exports::own_exports(&text, root, rel_path, &walk.bindings) {
+    for (name, own) in exports::own_exports(&text, root, rel_path, &walk.bindings, &walk.loads) {
         match own {
             exports::Own::Name(original) => walk.export_own(name, original),
             exports::Own::Function(at) => walk.export_in_place(name, at),
+            exports::Own::Module(original, source) => walk.out.export(ExtractedExport::Held {
+                name,
+                original,
+                source,
+            }),
         }
     }
     Ok(walk.out.finish())

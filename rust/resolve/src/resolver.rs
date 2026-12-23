@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use code_graph_extract::contract::{
     ExternalLookup, ExtractedEdge, ExtractedExport, LOADED, LOADED_VARIABLE, READS_FILE, RUNS,
-    UNKNOWN_PATH, labels,
+    UNKNOWN_PATH, WHOLE_EXPORT, labels,
 };
 use code_graph_extract::settings::keys::setting_name;
 use serde::{Deserialize, Serialize};
@@ -659,6 +659,7 @@ impl Resolver {
             .iter()
             .filter(|e| match e {
                 ExtractedExport::Name { name: n, .. }
+                | ExtractedExport::Held { name: n, .. }
                 | ExtractedExport::Namespace { name: n, .. } => n == name,
                 _ => false,
             })
@@ -672,6 +673,23 @@ impl Resolver {
                 return Followed {
                     origin: self.module_file(path, source).map(Origin::Namespace),
                     cut: false,
+                };
+            }
+            Some(ExtractedExport::Held {
+                original, source, ..
+            }) => {
+                let whole = self
+                    .module_file(path, source)
+                    .map_or(none(false), |file| self.follow(&file, WHOLE_EXPORT, seen));
+                let variable = || {
+                    self.declares(path, original).then(|| Origin::Declared {
+                        path: path.to_string(),
+                        name: original.clone(),
+                    })
+                };
+                return Followed {
+                    origin: whole.origin.or_else(variable),
+                    cut: whole.cut,
                 };
             }
             Some(ExtractedExport::Name {
@@ -703,8 +721,8 @@ impl Resolver {
             _ => {}
         }
         let python = path.ends_with(".py");
-        // A star never gives a default export.
-        if !python && name == "default" {
+        // A star never gives a default export, nor a CommonJS module as a whole.
+        if !python && matches!(name, "default" | WHOLE_EXPORT) {
             return none(false);
         }
         let mut origin: Option<Origin> = None;
@@ -2279,5 +2297,46 @@ mod tests {
                     .any(|c| c.id == id && c.kind == labels::FILE)
         }));
         assert_eq!(call, None);
+    }
+
+    #[test]
+    fn a_name_that_holds_a_module_is_what_the_module_is_as_a_whole() {
+        // b.ts gives `helper`, its variable that holds c.ts, whose own `whole` is private to it.
+        let mut candidates = files();
+        candidates.push(file(5, "c.ts"));
+        candidates.push(candidate(6, "c.ts", labels::FUNCTION, "whole"));
+        let named = import("helper", "./b");
+        let reached = |from_c: Vec<ExtractedExport>| {
+            let held = ExtractedExport::Held {
+                name: "helper".to_string(),
+                original: "helper".to_string(),
+                source: "./c".to_string(),
+            };
+            let r = Resolver::new(
+                candidates.clone(),
+                &[Pending {
+                    from: "a.ts".to_string(),
+                    edge: named.clone(),
+                }],
+                ImportConfig::default(),
+                HashMap::from([
+                    ("b.ts".to_string(), vec![held]),
+                    ("c.ts".to_string(), from_c),
+                ]),
+                &HashSet::new(),
+            );
+            r.resolve("a.ts", &call("helper", 2)).map(|t| t.dst)
+        };
+        assert_eq!(
+            reached(vec![exported(WHOLE_EXPORT, "whole", None)]),
+            Some(6)
+        );
+        // The variable itself, when the module names no one symbol, or gives it by a star.
+        let star = ExtractedExport::Star {
+            source: "./b".to_string(),
+        };
+        for from_c in [vec![], vec![exported("whole", "whole", None)], vec![star]] {
+            assert_eq!(reached(from_c), Some(3));
+        }
     }
 }

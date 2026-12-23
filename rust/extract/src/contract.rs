@@ -149,6 +149,10 @@ impl ExternalLookup {
     }
 }
 
+/// The name of what a CommonJS module exports as a whole, `f` in `module.exports = f`, as
+/// TypeScript's own symbol for it is called. No code can import a name written so.
+pub const WHOLE_EXPORT: &str = "export=";
+
 /// A name a file gives other files (`ExtractedExport`). In TypeScript and JavaScript every exported
 /// name is one; in Python, those the file does not declare.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +167,14 @@ pub enum ExtractedExport {
         source: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<usize>,
+    },
+    /// `name` is what the module `source` exports as a whole, which the file's own variable
+    /// `original` holds, as `const original = require(source)` makes it; the variable itself when
+    /// that module names no such symbol.
+    Held {
+        name: String,
+        original: String,
+        source: String,
     },
     /// Every name of `source` its language's star rule gives.
     Star { source: String },
