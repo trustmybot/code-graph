@@ -8,7 +8,7 @@ export { TESTS_AREA } from "./native/constants.ts";
 export { UnknownAreaError } from "./native/errors.ts";
 export type { BuildOptions, BuildStats, UnresolvedCallCount } from "./types.ts";
 export { buildLayer, callsOf, stillBuiltWith, unresolvedCallsOf } from "./native/package.ts";
-export { EXTRACTOR_VERSION, FUNCTION_KINDS, MINIFIED, TOO_LARGE } from "./native/constants.ts";
+export { EXTRACTOR_VERSION, FUNCTION_KINDS, MINIFIED, TOO_DEEP, TOO_LARGE } from "./native/constants.ts";
 export type { Lane, LanguageCount } from "./types.ts";
 export { languageCounts, laneOf } from "./native/package.ts";
 export { anchorsOf, proseLines, slugify } from "./native/package.ts";
