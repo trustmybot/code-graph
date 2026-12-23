@@ -49,6 +49,11 @@ impl Collector {
         self.symbols.len() - 1
     }
 
+    /// The row of the symbol a language made under `key`.
+    pub fn row_of(&self, key: &str) -> Option<usize> {
+        self.by_key.get(key).copied()
+    }
+
     /// A reference from row `src`; `pos` is where a use writes its name.
     pub fn edge(&mut self, src: usize, kind: &str, dst_name: &str, line: u32, pos: Option<usize>) {
         self.edges.push(ExtractedEdge {

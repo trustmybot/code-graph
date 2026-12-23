@@ -624,11 +624,21 @@ fn apply_layer(
         let Some(extraction) = &plan.extraction else {
             continue;
         };
-        if !extraction.exports.is_empty() {
-            exports.insert(file.to_string(), extraction.exports.clone());
-        }
         statements_not_read += extraction.statements_not_read;
         let offset = symbol_rows.len();
+        if !extraction.exports.is_empty() {
+            let mut own = extraction.exports.clone();
+            for export in &mut own {
+                // A candidate's id is its place among the symbols of every file.
+                if let ExtractedExport::Name {
+                    target: Some(row), ..
+                } = export
+                {
+                    *row += offset;
+                }
+            }
+            exports.insert(file.to_string(), own);
+        }
         for s in &extraction.symbols {
             // An unnamed function is no reference's target, nor is a function no call names.
             if s.unnamed != Some(1) && s.reach.as_deref() != Some("none") {

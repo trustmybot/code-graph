@@ -220,10 +220,12 @@ pub fn resolve_python_import(
     None
 }
 
-/// Where a name a file exports comes from: a declaration, or a whole module (`export * as ns from`).
+/// Where a name a file exports comes from: a declaration, the one symbol of a function written in
+/// place, or a whole module (`export * as ns from`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Origin {
     Declared { path: String, name: String },
+    Symbol(u64),
     Namespace(String),
 }
 
@@ -673,8 +675,19 @@ impl Resolver {
                 };
             }
             Some(ExtractedExport::Name {
-                original, source, ..
+                original,
+                source,
+                target,
+                ..
             }) => {
+                if let Some(id) = target {
+                    let id = *id as u64;
+                    let known = self.by_id.contains_key(&id);
+                    return Followed {
+                        origin: known.then_some(Origin::Symbol(id)),
+                        cut: false,
+                    };
+                }
                 let Some(source) = source else {
                     let origin = self.declares(path, original).then(|| Origin::Declared {
                         path: path.to_string(),
@@ -743,8 +756,12 @@ impl Resolver {
     /// The top-level symbol `name` declared in `origin` that a reference may name, when it is a
     /// declaration: a callable, or a global variable for a call. Never a class's method of that name.
     fn declaration_at(&self, origin: Option<Origin>, call: bool) -> Option<u64> {
-        let Some(Origin::Declared { path, name }) = origin else {
-            return None;
+        let (path, name) = match origin? {
+            Origin::Declared { path, name } => (path, name),
+            Origin::Symbol(id) => {
+                return self.candidate(id).filter(|c| c.namable(call)).map(|c| c.id);
+            }
+            Origin::Namespace(_) => return None,
         };
         let ids: Vec<u64> = self
             .named(&name)
@@ -764,14 +781,28 @@ impl Resolver {
             return None;
         }
         let file = self.import_target(from, edge, None).file?;
-        let Origin::Declared { path, name } = self.origin_of(&file, &edge.dst_name)? else {
-            return None;
-        };
+        let definition = self.exported_symbol(&file, &edge.dst_name)?;
         // The file the import names declares the name itself.
-        if path == file && name == edge.dst_name {
-            return None;
+        (!self.is_named(definition, &file, &edge.dst_name)).then_some(definition)
+    }
+
+    /// The symbol `file` exports as `name`, of any kind a file declares.
+    fn exported_symbol(&self, file: &str, name: &str) -> Option<u64> {
+        match self.origin_of(file, name)? {
+            Origin::Declared { path, name } => self.first_declared(&path, &name),
+            Origin::Symbol(id) => Some(id),
+            Origin::Namespace(_) => None,
         }
-        self.first_declared(&path, &name)
+    }
+
+    fn candidate(&self, id: u64) -> Option<&Candidate> {
+        self.by_id.get(&id).map(|&i| &self.candidates[i])
+    }
+
+    /// Whether a symbol is one of `file` that the file calls `name`.
+    fn is_named(&self, id: u64, file: &str, name: &str) -> bool {
+        self.candidate(id)
+            .is_some_and(|c| c.path == file && c.qualified_name == name)
     }
 
     /// The symbol `path` declares as `name` at its top level, of any kind. Declarations of one name
@@ -790,12 +821,8 @@ impl Resolver {
     /// The symbol an import of `name` from `file` links to in that file itself, when it is the one
     /// the file declares and exports under that name.
     fn exported_there(&self, file: &str, name: &str) -> Option<u64> {
-        match self.origin_of(file, name)? {
-            Origin::Declared { path, name: own } if path == file && own == name => {
-                self.first_declared(file, name)
-            }
-            _ => None,
-        }
+        self.exported_symbol(file, name)
+            .filter(|id| self.is_named(*id, file, name))
     }
 
     /// The classes named `name` that `path` declares and a lookup written on `line` of it sees.
@@ -1163,6 +1190,7 @@ impl Resolver {
                         name: n,
                         original,
                         source: Some(source),
+                        ..
                     } if n == name => Some((original, source)),
                     _ => None,
                 })?;
@@ -1176,7 +1204,7 @@ impl Resolver {
                         .is_none()
                         .then(|| declared(&path, &name))
                 }
-                Some(Origin::Namespace(_)) => None,
+                Some(Origin::Symbol(_) | Origin::Namespace(_)) => None,
                 None if self.stars_are_known(&file, &mut HashSet::new()) => submodule(),
                 None => None,
             },
@@ -1761,6 +1789,7 @@ mod tests {
             name: name.to_string(),
             original: original.to_string(),
             source: source.map(str::to_string),
+            target: None,
         }
     }
 
@@ -2004,6 +2033,7 @@ mod tests {
             name: name.to_string(),
             original: original.to_string(),
             source: source.map(str::to_string),
+            target: None,
         };
         let star = |source: &str| ExtractedExport::Star {
             source: source.to_string(),
@@ -2208,5 +2238,46 @@ mod tests {
             assert_eq!(reached(vec![exported("safe", "safe", None)], spec), None);
             assert_eq!(reached(vec![], spec), None);
         }
+    }
+
+    #[test]
+    fn a_function_written_in_place_is_the_one_an_import_reaches() {
+        // b.ts declares `helper`, and exports another `helper` that no name of the file reaches.
+        let mut candidates = files();
+        let mut member = candidate(5, "b.ts", labels::FUNCTION, "helper");
+        member.reach = Some("member".to_string());
+        candidates.push(member);
+        let named = import("helper", "./b");
+        let reached = |target: usize| {
+            let in_place = ExtractedExport::Name {
+                name: "helper".to_string(),
+                original: "helper".to_string(),
+                source: None,
+                target: Some(target),
+            };
+            let r = Resolver::new(
+                candidates.clone(),
+                &[Pending {
+                    from: "a.ts".to_string(),
+                    edge: named.clone(),
+                }],
+                ImportConfig::default(),
+                HashMap::from([("b.ts".to_string(), vec![in_place])]),
+                &HashSet::new(),
+            );
+            assert_eq!(r.re_exported_definition("a.ts", &named), None);
+            let call = r.resolve("a.ts", &call("helper", 2)).map(|t| t.dst);
+            (r.resolve("a.ts", &named).map(|t| t.dst), call)
+        };
+        assert_eq!(reached(5), (Some(5), Some(5)));
+        // One that is no candidate leaves the import at the file.
+        let (import, call) = reached(99);
+        assert!(import.is_some_and(|id| {
+            id != 5
+                && candidates
+                    .iter()
+                    .any(|c| c.id == id && c.kind == labels::FILE)
+        }));
+        assert_eq!(call, None);
     }
 }

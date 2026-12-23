@@ -463,6 +463,7 @@ fn exports_at(path: &str, src: &str) -> Vec<String> {
                 name,
                 original,
                 source: None,
+                target: None,
             } => Some(format!("{name}={original}")),
             _ => None,
         })
@@ -549,5 +550,123 @@ fn a_commonjs_module_names_what_it_is_known_to_export() {
         ("function h(f) { exports.a = f; }", vec![]),
     ] {
         assert_eq!(exports_at("a.js", &format!("{head}{src}")), wanted, "{src}");
+    }
+}
+
+/// Each name the file exports as a function written in place, as `name=symbol:line`, sorted.
+fn in_place_at(src: &str) -> Vec<String> {
+    let out = extract_typescript("javascript", "a.js", src).expect("an extraction");
+    let mut names: Vec<String> = out
+        .exports
+        .iter()
+        .filter_map(|e| match e {
+            crate::contract::ExtractedExport::Name {
+                name,
+                target: Some(row),
+                ..
+            } => {
+                let symbol = &out.symbols[*row];
+                Some(format!(
+                    "{name}={}:{}",
+                    symbol.qualified_name, symbol.start_line
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_function_written_in_place_is_exported_by_its_place() {
+    // Another function of the name comes first, so only the place tells them apart.
+    let head = "function put() {}\n";
+    for value in [
+        "function () {}",
+        "function put() {}",
+        "function other() {}",
+        "() => 1",
+        "async () => 1",
+        "async function () {}",
+        "function* () {}",
+        "async function* put() {}",
+        "(function () {})",
+    ] {
+        for src in [
+            format!("exports.put = {value};"),
+            format!("module.exports.put = {value};"),
+            format!("module.exports = {{ put: {value} }};"),
+            format!("module.exports = Object.freeze({{ put: {value} }});"),
+            format!("const api = {{ put: {value} }}; module.exports = api;"),
+            format!("const api = Object.freeze({{ put: {value} }}); module.exports = api;"),
+        ] {
+            assert_eq!(in_place_at(&format!("{head}{src}")), ["put=put:2"], "{src}");
+        }
+        let held = format!("{}const put = exports.put = {value};", "\n");
+        assert_eq!(in_place_at(&held), ["put=put:2"], "{held}");
+        // The variable and the export are one function.
+        let out = extract_typescript("javascript", "a.js", &held).expect("an extraction");
+        assert_eq!(
+            out.symbols
+                .iter()
+                .filter(|s| s.qualified_name == "put")
+                .count(),
+            1
+        );
+    }
+    for (src, wanted) in [
+        ("module.exports = { put() {} };", vec!["put=put:2"]),
+        ("module.exports = { async put() {} };", vec!["put=put:2"]),
+        ("module.exports = { *put() {} };", vec!["put=put:2"]),
+        ("exports.a = exports.b = () => 1;", vec!["a=b:2", "b=b:2"]),
+        (
+            "const api = { put() {} }; api.put(); const { put: p } = api; Object.freeze(api); module.exports = api;",
+            vec!["put=put:2"],
+        ),
+        (
+            "const api = { put() {} }; function h(api) { api.put = 1; } exports = module.exports = api;",
+            vec!["put=put:2"],
+        ),
+    ] {
+        assert_eq!(in_place_at(&format!("{head}{src}")), wanted, "{src}");
+    }
+}
+
+#[test]
+fn what_an_in_place_export_is_not_known_to_be_names_nothing() {
+    let head = "function f() {}\nfunction g() {}\n";
+    for src in [
+        "exports.a = class {};",
+        "exports.a = class A {};",
+        "exports.a = g(() => 1);",
+        "exports['a'] = () => 1;",
+        "module.exports = { get a() { return f; } };",
+        "module.exports = { a() {}, a() {} };",
+        "exports.a = () => 1; exports.a = () => 2;",
+        "exports.a = () => 1; exports.a = g(exports.a);",
+        "exports.a ||= () => 1;",
+        "exports.a = () => 1; Object.assign(exports, g());",
+        "(function () { exports.a = () => 1; })();",
+        "(function () { exports.a = f; })();",
+        "(() => { module.exports = { a: f }; })();",
+        "(function (e) { e.a = () => 1; })(exports);",
+        "const api = { a() {}, b: f }; api.a = g; module.exports = api;",
+        "const api = { a() {}, b: f }; module.exports = api; api['a'] = g;",
+        "const api = { a() {}, b: f }; delete api.a; module.exports = api;",
+        "const api = { a() {}, b: f }; [api.a] = g(); module.exports = api;",
+        "const api = { a() {}, b: f }; for (api.a of g()) {} module.exports = api;",
+        "const api = { a() {}, b: f }; Object.assign(api, g()); module.exports = api;",
+        "const api = { a() {}, b: f }; const other = api; module.exports = api;",
+        "const api = { a() {}, b: f }; g({ api }); module.exports = api;",
+        "let api = { a() {}, b: f }; api = g(); module.exports = api;",
+        "var api = { a() {}, b: f }; var api = g(); module.exports = api;",
+        "module.exports = api; var api = { a() {}, b: f };",
+        "if (g()) { var api = { a() {}, b: f }; } module.exports = api;",
+        "const api = g({ a() {}, b: f }); module.exports = api;",
+    ] {
+        let src = format!("{head}{src}");
+        assert!(in_place_at(&src).is_empty(), "{src}");
+        assert!(exports_at("a.js", &src).is_empty(), "{src}");
     }
 }

@@ -338,6 +338,11 @@ fn element_bound_to_sql(array: Node<'_>, src: &Source16, bound: &HashSet<String>
         && name.is_some_and(|n| n.kind() == "identifier" && bound.contains(&text(src, n)))
 }
 
+/// The key of the symbol of the function that starts at `at`.
+fn function_key(at: usize) -> String {
+    format!("fn\u{0}{at}")
+}
+
 /// A node's row, counted from 1.
 fn line(node: Node<'_>) -> u32 {
     tree16::start_line(node)
@@ -1833,9 +1838,7 @@ impl<'t> Walk<'t, '_> {
             reach,
             ..Default::default()
         };
-        let row = self
-            .out
-            .symbol(symbol, Some(format!("fn\u{0}{}", start(node))));
+        let row = self.out.symbol(symbol, Some(function_key(start(node))));
         let constructor = node.kind() == "method_definition"
             && field(node, "name").is_some_and(|o| key_text(src, o) == "constructor")
             && node.parent().is_some_and(|p| p.kind() == "class_body")
@@ -1880,6 +1883,7 @@ impl<'t> Walk<'t, '_> {
         };
         if n.kind() == "identifier" {
             let value = unwrapped(field(node, "value"));
+            let value = exports::exported_too(src, value, &text(src, n)).or(value);
             let function = value.filter(|v| FUNCTION_NODES.contains(&v.kind()));
             let body_start = value
                 .filter(|v| v.kind() == "arrow_function")
@@ -1903,7 +1907,7 @@ impl<'t> Walk<'t, '_> {
                 params_json_after_parent: function.map(|f| params_json(f, src)),
                 ..Default::default()
             };
-            let key = function.map(|f| format!("fn\u{0}{}", start(f)));
+            let key = function.map(|f| function_key(start(f)));
             let row = self.out.symbol(symbol, key);
             inner.scope = row;
             inner.owner = row;
@@ -2169,6 +2173,7 @@ impl<'t> Walk<'t, '_> {
                     name,
                     original,
                     source: Some(spec.clone()),
+                    target: None,
                 });
                 continue;
             }
@@ -2183,12 +2188,32 @@ impl<'t> Walk<'t, '_> {
                 name,
                 original: from_name.clone(),
                 source: Some(from_source.clone()),
+                target: None,
             });
         } else {
             self.out.export(ExtractedExport::Name {
                 name,
                 original,
                 source: None,
+                target: None,
+            });
+        }
+    }
+
+    /// Records that the file exports the function written at `at` as `name`, when it has a symbol a
+    /// reference may name.
+    fn export_in_place(&mut self, name: String, at: usize) {
+        let Some(row) = self.out.row_of(&function_key(at)) else {
+            return;
+        };
+        let symbol = self.out.symbol_mut(row);
+        if symbol.unnamed != Some(1) {
+            let original = symbol.qualified_name.clone();
+            self.out.export(ExtractedExport::Name {
+                name,
+                original,
+                source: None,
+                target: Some(row),
             });
         }
     }
@@ -2298,8 +2323,11 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
         owner: 0,
     };
     walk.visit(root, &top);
-    for (name, original) in exports::own_exports(&text, root, rel_path, &walk.bindings) {
-        walk.export_own(name, original);
+    for (name, own) in exports::own_exports(&text, root, rel_path, &walk.bindings) {
+        match own {
+            exports::Own::Name(original) => walk.export_own(name, original),
+            exports::Own::Function(at) => walk.export_in_place(name, at),
+        }
     }
     Ok(walk.out.finish())
 }

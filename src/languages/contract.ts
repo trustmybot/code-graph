@@ -232,12 +232,13 @@ export type Bound = 'function' | 'value' | 'import' | 'self' | 'loaded' | 'loade
 // declare. `source` is a module specifier as the file
 // writes it.
 // - name: `name` is `original` from `source`, or the file's own `original` when `source` is null;
+//   `target`, for a function written in place, is the row of the one symbol it is;
 // - star: every name of `source` that the language's star rule gives;
 // - namespace: `name` is the whole module `source`, as `export * as name from` makes it;
 // - all: a Python module's `__all__`, its names when it is a plain list or tuple of strings,
 //   null when code builds it.
 export type ExtractedExport =
-  | { kind: 'name'; name: string; original: string; source: string | null }
+  | { kind: 'name'; name: string; original: string; source: string | null; target?: number }
   | { kind: 'star'; source: string }
   | { kind: 'namespace'; name: string; source: string }
   | { kind: 'all'; names: string[] | null };

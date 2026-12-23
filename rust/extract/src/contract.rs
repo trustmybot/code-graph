@@ -154,11 +154,15 @@ impl ExternalLookup {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ExtractedExport {
-    /// `name` is `original` from `source`, or the file's own `original` with none.
+    /// `name` is `original` from `source`, or the file's own `original` with none. `target` is the
+    /// one symbol it is, for a function written in place, which no name of the file need reach: its
+    /// row in the file, and its candidate's id once handed to the resolver.
     Name {
         name: String,
         original: String,
         source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<usize>,
     },
     /// Every name of `source` its language's star rule gives.
     Star { source: String },

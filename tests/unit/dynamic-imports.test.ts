@@ -167,6 +167,39 @@ const TAKING: Record<string, string> = {
   "a static import": "import { put } from M;\nexport function run() { put(); }",
 };
 
+/**
+ * CommonJS modules that export a function written in place as `put`, on the line that holds IN_PLACE;
+ * each holds another symbol of that name where it can.
+ */
+const DECOY = "function put() { return 1; }\n";
+const IN_PLACE: Record<string, string> = {
+  "a function on exports": `${DECOY}exports.put = function () { return 2; }; // here`,
+  "a function of the same name on exports": `${DECOY}exports.put = function put() { return 2; }; // here`,
+  "an arrow function on exports": `${DECOY}exports.put = () => 2; // here`,
+  "an async function on exports": `${DECOY}exports.put = async function () { return 2; }; // here`,
+  "a generator on exports": `${DECOY}exports.put = function* () { yield 2; }; // here`,
+  "a function on module.exports": `${DECOY}module.exports.put = function () { return 2; }; // here`,
+  "an arrow function on module.exports": `${DECOY}module.exports.put = async () => 2; // here`,
+  "a method of the object": `${DECOY}module.exports = {\n  put() { return 2; }, // here\n};`,
+  "a function of the object": `${DECOY}module.exports = {\n  put: function () { return 2; }, // here\n};`,
+  "an arrow function of the object": `${DECOY}module.exports = {\n  put: () => 2, // here\n};`,
+  "a frozen object": `${DECOY}module.exports = Object.freeze({\n  put() { return 2; }, // here\n});`,
+  "an object a variable holds": `${DECOY}const api = {\n  put() { return 2; }, // here\n};\nmodule.exports = api;`,
+  "a frozen object a variable holds": `${DECOY}const api = Object.freeze({\n  put: () => 2, // here\n});\nmodule.exports = api;`,
+  "a variable and exports, a function": "const put = exports.put = function () { return 2; }; // here",
+  "a variable and exports, a name": "function safePut() { return 2; } // here\nconst put = exports.put = safePut;",
+};
+/** What a CommonJS module may give as `put` that no file shows for certain. */
+const NOT_SHOWN: Record<string, string> = {
+  "a class with no symbol": `${DECOY}exports.put = class { };`,
+  "a getter": `${DECOY}module.exports = { get put() { return () => 2; } };`,
+  "exports given to a call": `${DECOY}const fill = (e) => { e.put = () => 2; };\nexports.put = () => 3;\nfill(exports);`,
+  "Object.assign": `${DECOY}Object.assign(exports, { put: () => 2 });`,
+  "a function called at once": `${DECOY}(function () { exports.put = () => 2; })();`,
+  "a name given two values": `${DECOY}exports.put = () => 2;\nexports.put = () => 3;`,
+  "an object changed after": `${DECOY}const api = { put() { return 2; } };\nmodule.exports = api;\napi.put = () => 3;`,
+};
+
 const slug = (name: string) => name.replace(/[^a-z0-9]+/gi, "-");
 const files: Record<string, string> = { ...REPO, "tests/deep/paths.ts": "export const join = (...p: string[]) => p[0]!;\n" };
 const pathFile = (name: string) => `tests/deep/path-${slug(name)}.test.ts`;
@@ -182,6 +215,15 @@ const takingFile = (name: string, way: string) => `taking/${slug(name)}/${slug(w
 for (const [name, { text }] of Object.entries(EXPORTING)) {
   files[exportingFile(name)] = `${text.replaceAll("../../src", "../src")}\n`;
   for (const [way, body] of Object.entries(TAKING)) files[takingFile(name, way)] = `${body.replaceAll("M", JSON.stringify(`../../${exportingFile(name)}`))}\n`;
+}
+const inPlaceFile = (name: string) => `in-place/${slug(name)}.cjs`;
+/** The same module without the other symbol of the name, which `testsFor` asks to choose from. */
+const aloneName = (name: string) => `${name}, alone`;
+const inPlaceTest = (name: string, way: string) => `tests/in-place/${slug(name)}/${slug(way)}.test.ts`;
+const alone = Object.fromEntries(Object.entries(IN_PLACE).map(([name, text]) => [aloneName(name), text.replace(DECOY, "")]));
+for (const [name, text] of Object.entries({ ...IN_PLACE, ...alone, ...NOT_SHOWN })) {
+  files[inPlaceFile(name)] = `${text}\n`;
+  for (const [way, body] of Object.entries(TAKING)) files[inPlaceTest(name, way)] = `${body.replaceAll("M", JSON.stringify(`../../../${inPlaceFile(name)}`))}\n`;
 }
 files["limits/deep/paths.ts"] = files["tests/deep/paths.ts"]!;
 
@@ -268,6 +310,38 @@ for (const strategy of STRATEGIES) {
           else expect(calls).toEqual(at(want));
         });
       }
+    }
+
+    for (const [name, text] of Object.entries(IN_PLACE)) {
+      const file = inPlaceFile(name);
+      const line = text.split("\n").findIndex((l) => l.includes("// here")) + 1;
+      const symbol = name === "a variable and exports, a name" ? "safePut" : "put";
+      const ways = Object.keys(TAKING).map((way) => inPlaceTest(name, way)).sort();
+      test(`the function written in place has its importers and tests: ${name}`, () => {
+        const linked = graph
+          .query(
+            `SELECT s.path, d.qualified_name AS name, d.start_line AS line FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
+             WHERE e.layer = ? AND e.kind = 'imports' AND d.path = ? AND d.kind != 'file' ORDER BY s.path`,
+          )
+          .all(strategy, file);
+        expect(linked).toEqual(ways.map((path) => ({ path, name: symbol, line })));
+        for (const card of lookupSymbol(graph, strategy, symbol, file).cards) {
+          const here = card.symbol.startLine === line && card.symbol.kind === "function";
+          expect(card.importers.map((i) => i.path).sort()).toEqual(here ? ways : []);
+          expect([...card.tests].sort()).toEqual(here ? ways : []);
+        }
+        const covering = testsFor(graph, strategy, [`${inPlaceFile(aloneName(name))}#${symbol}`]).tests.map((t) => t.test);
+        expect(covering.sort()).toEqual(Object.keys(TAKING).map((way) => inPlaceTest(aloneName(name), way)).sort());
+      });
+    }
+
+    for (const name of Object.keys(NOT_SHOWN)) {
+      test(`what a file does not show for certain is no import: ${name}`, () => {
+        for (const way of Object.keys(TAKING)) {
+          const links = rows(strategy, inPlaceTest(name, way), "imports").map((r) => r.dst);
+          expect(new Set(links)).toEqual(new Set([inPlaceFile(name)]));
+        }
+      });
     }
 
     test("the symbol's card lists the caller and the importer", () => {

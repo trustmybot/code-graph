@@ -1597,6 +1597,7 @@ impl<'t> Py<'t> {
                     name,
                     original,
                     source: Some(from.clone()),
+                    target: None,
                 });
             }
             if named(stmt).iter().any(|c| c.kind() == "wildcard_import") {
