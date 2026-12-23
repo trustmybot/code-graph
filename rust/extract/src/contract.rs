@@ -86,6 +86,12 @@ pub struct ExtractedSymbol {
     /// The names a class's own body binds to anything but a method (`fields`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<String>>,
+    /// The members a TypeScript or JavaScript type declares that hold no function (`data`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Vec<String>>,
+    /// 1 on the getter of an accessor that has a setter too (`getter`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub getter: Option<u32>,
 }
 
 /// One reference of a file (`ExtractedEdge`), with the fields the languages ported so far write.

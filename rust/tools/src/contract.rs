@@ -32,7 +32,8 @@ pub struct ToolCall {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub in_macro: bool,
-    /// Set on a member read as a value and not called, which is answered as a call of it is.
+    /// Set on a member read as a value and not called, which is answered as a call of it is, but an
+    /// accessor's getter alone, and `NotACall` for a member that holds no function.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read: bool,
 }

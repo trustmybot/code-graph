@@ -64,6 +64,8 @@ pub(crate) struct Symbol {
     pub(crate) marked_test: Option<i64>,
     pub(crate) bases: Option<Vec<String>>,
     pub(crate) fields: Option<Vec<String>>,
+    pub(crate) data: Option<Vec<String>>,
+    pub(crate) getter: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -659,6 +661,8 @@ fn apply_layer(
                     makes_objects: (s.makes_objects == Some(1)).then_some(1),
                     bases: s.bases.clone(),
                     fields: s.fields.clone(),
+                    data: s.data.clone(),
+                    getter: s.getter,
                 });
             }
             symbol_rows.push((file, s, offset));
@@ -899,6 +903,7 @@ fn apply_layer(
                     };
                     call_state(&resolver, file, &called, targets.first().copied())
                         == CallState::Unresolved
+                        && !resolver.reads_data(file, edge)
                 }
             };
             let row = EdgeRow {

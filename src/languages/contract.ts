@@ -414,7 +414,9 @@ export interface ToolCall {
   name: string;
   inMacro?: true;
   // Set on a member read as a value and not called, `x.f`, which the TypeScript compiler alone is
-  // asked about: the answer is the one a call of that member written there gets, with no may edges.
+  // asked about: the answer is the one a call of that member written there gets, with no may edges,
+  // but that of an accessor with a getter and a setter is its getter, and that of a member proven to
+  // hold no function is `{ call: false }`.
   read?: true;
 }
 
@@ -454,7 +456,8 @@ export type AccessAnswer = { fields: readonly number[]; accessors: readonly numb
 // The tool's answer for one call (CODE_GRAPH.md, "Name-based and type-based resolution"): resolved to each node, by
 // its index in ToolInput.nodes, of the declarations the language proves the call can go to, one or
 // more (trustmybot/tmb#344); else external, or unresolved. For a name in a macro's input
-// (ToolCall.inMacro), `{ call: false }` says the tool does not answer it as a call: it is dropped.
+// (ToolCall.inMacro), `{ call: false }` says the tool does not answer it as a call: it is dropped. So
+// is a member read as a value (ToolCall.read) with that answer: what it reads holds no function.
 // `may` lists the call's may edges (CODE_GRAPH.md, "Edges on proof"): each node, by its index in
 // ToolInput.nodes, that the code allows as a target and no proof picks, grouped by the rule that
 // made them, one group per rule. Beside must edges, on a call that stays unresolved, or on an

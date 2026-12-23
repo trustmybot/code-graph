@@ -3,6 +3,7 @@
 //! imports and value references each makes, in one walk of the tree; the SQL in its strings; the
 //! keys it reads of a JSON file it imports. A TypeScript or TSX file is parsed through the repair
 //! of repair.ts.
+mod data_members;
 mod exports;
 mod files;
 pub mod globals;
@@ -32,6 +33,7 @@ use crate::tree16::{
     self, COMMENT_TYPES, Source16, children, descendants_of_type, doc_of, end, end_point,
     normalized_hash, signature_of, start, start_point,
 };
+use data_members::{DataMembers, interface_bases};
 use load::{Loads, Taken};
 pub(crate) use scope::local_binding;
 use scope::{
@@ -512,6 +514,22 @@ fn accessor_of(m: Node<'_>) -> &'static str {
             _ => None,
         })
         .unwrap_or("")
+}
+
+/// Whether a method is a getter whose body of members lists its setter too, both `static` or neither.
+fn is_paired_getter(src: &Source16, m: Node<'_>) -> bool {
+    if accessor_of(m) != "get" {
+        return false;
+    }
+    let (Some(body), Some(key)) = (m.parent(), field(m, "name")) else {
+        return false;
+    };
+    let name = key_text(src, key);
+    named(body).into_iter().any(|other| {
+        accessor_of(other) == "set"
+            && is_static(other) == is_static(m)
+            && field(other, "name").is_some_and(|k| key_text(src, k) == name)
+    })
 }
 
 /// The name of the type that holds a body of members, when that type has a name and lists its
@@ -1286,9 +1304,11 @@ struct Around {
 }
 
 /// What a member is called on or read from: the class its object is typed as, else the object as
-/// written; how that name is bound; and where a lookup of the member ends outside the repo.
+/// written; the type of the file it is typed as when that is no class; how the name is bound; and
+/// where a lookup of the member ends outside the repo.
 struct WrittenReceiver {
     name: String,
+    declared: Option<String>,
     bound: Option<&'static str>,
     external: Option<ExternalLookup>,
 }
@@ -1631,6 +1651,21 @@ impl<'t> Walk<'t, '_> {
         self.out.symbol(symbol, key)
     }
 
+    /// What the types the file declares say of their members.
+    fn data_members(&self) -> DataMembers<'_> {
+        DataMembers {
+            src: self.src,
+            imports: &self.names.imports,
+        }
+    }
+
+    /// Keeps the members of the type at `row` that hold no function.
+    fn keep_data(&mut self, row: usize, members: Vec<String>) {
+        if !members.is_empty() {
+            self.out.symbol_mut(row).data = Some(members);
+        }
+    }
+
     fn global_variable(
         &mut self,
         name: String,
@@ -1685,6 +1720,15 @@ impl<'t> Walk<'t, '_> {
                 if !fields.is_empty() {
                     symbol.fields = Some(fields);
                 }
+                let data = self.data_members();
+                let held: Vec<String> = field(node, "body")
+                    .map(|body| class_fields(src, body))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(f, _)| data.declared(*f))
+                    .map(|(_, name)| name)
+                    .collect();
+                self.keep_data(row, held);
                 inner = Around {
                     scope: row,
                     cls: Some(n),
@@ -1711,6 +1755,11 @@ impl<'t> Walk<'t, '_> {
             if let Some(n) = name().filter(|n| !n.is_empty()) {
                 let row = self.definition(node, labels::TYPE, n, at.container, None);
                 self.keep_type_row(node, row);
+                self.keep_data(row, self.data_members().of_type(node));
+                let bases = interface_bases(src, node);
+                if !bases.is_empty() {
+                    self.out.symbol_mut(row).bases = Some(bases);
+                }
                 inner.container = row;
                 inner.written_type = Some(row);
             }
@@ -1723,13 +1772,16 @@ impl<'t> Walk<'t, '_> {
                     at.container,
                     Some(key),
                 );
-                self.out.symbol_mut(row).end_line = end_line(node);
+                let symbol = self.out.symbol_mut(row);
+                symbol.end_line = end_line(node);
+                symbol.getter = is_paired_getter(src, node).then_some(1);
                 inner.written_type = Some(row);
             }
         } else if t == "type_alias_declaration" || t == "enum_declaration" {
             if let Some(n) = name().filter(|n| !n.is_empty()) {
                 let row = self.definition(node, labels::TYPE, n, at.container, None);
                 self.keep_type_row(node, row);
+                self.keep_data(row, self.data_members().of_type(node));
                 if t == "type_alias_declaration" {
                     inner.container = row;
                     inner.written_type = Some(row);
@@ -1895,6 +1947,8 @@ impl<'t> Walk<'t, '_> {
             unnamed: f.unnamed.then_some(1),
             owner: f.unnamed.then_some(at.owner),
             reach,
+            getter: (node.kind() == "method_definition" && is_paired_getter(src, node))
+                .then_some(1),
             ..Default::default()
         };
         let row = self.out.symbol(symbol, Some(function_key(start(node))));
@@ -2043,6 +2097,15 @@ impl<'t> Walk<'t, '_> {
         let written = text(src, object);
         let mut bound = None;
         let mut external = None;
+        let mut declared = None;
+        // A type that is no class proves no method, so a call on it stays a value's.
+        let mut typed = |object| match self.types.type_of(object) {
+            Receiver::Type(t) => {
+                declared = Some(t);
+                Receiver::Unknown
+            }
+            of => of,
+        };
         let name = match object.kind() {
             "this" => {
                 let of = this_class(object);
@@ -2057,7 +2120,7 @@ impl<'t> Walk<'t, '_> {
                 own.unwrap_or(written)
             }
             "identifier" => {
-                let of = match self.types.type_of(object) {
+                let of = match typed(object) {
                     // A class a load gives is named by the file as an imported one is.
                     Receiver::Unknown if self.holds_loaded(object) => Receiver::Unbound,
                     of => of,
@@ -2073,13 +2136,14 @@ impl<'t> Walk<'t, '_> {
                     _ => written,
                 }
             }
-            _ => match self.types.type_of(object) {
+            _ => match typed(object) {
                 Receiver::Class(c) => c,
                 _ => written,
             },
         };
         WrittenReceiver {
             name,
+            declared,
             bound,
             external,
         }
@@ -2110,10 +2174,16 @@ impl<'t> Walk<'t, '_> {
             };
             let written = WrittenReceiver {
                 name: text(src, object),
+                declared: None,
                 bound: Some("value"),
                 external: None,
             };
             (inner_text(src, key), key, written)
+        };
+        // A read of a member the type declares as data is settled by that type.
+        let (receiver, bound) = match written.declared {
+            Some(declared) => (declared, None),
+            None => (written.name, written.bound),
         };
         // `x.constructor` is the class of the object, never the method that constructs it.
         if name == "constructor" {
@@ -2132,8 +2202,8 @@ impl<'t> Walk<'t, '_> {
             kind: VALUE_REFERENCE.to_string(),
             dst_name: name,
             line: line(at),
-            hint: Some(member_hint(&written.name)),
-            bound: written.bound.map(str::to_string),
+            hint: Some(member_hint(&receiver)),
+            bound: bound.map(str::to_string),
             pos: Some(start(at)),
             external: written.external,
             ..Default::default()

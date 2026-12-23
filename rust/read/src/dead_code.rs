@@ -347,6 +347,44 @@ fn holders_of(
     Ok(holders)
 }
 
+/// The other half of each accessor of `symbols` that has a getter and a setter: two TypeScript or
+/// JavaScript methods of one name that one type holds, both `static` or neither. A read reaches the
+/// getter alone, and either half's use is the accessor's.
+fn accessor_pairs(symbols: &[&DeclaredSymbol]) -> HashMap<i64, i64> {
+    let mut halves: HashMap<(i64, &str, bool), [Vec<i64>; 2]> = HashMap::new();
+    for symbol in symbols.iter().filter(|s| s.row.kind == METHOD_KIND) {
+        if let (Some(parent), Some((setter, on_class))) =
+            (symbol.parent_id, accessor_half(&symbol.row.signature))
+        {
+            let key = (parent, symbol.row.name.as_str(), on_class);
+            halves.entry(key).or_default()[usize::from(setter)].push(symbol.row.id);
+        }
+    }
+    halves
+        .into_values()
+        .filter_map(|halves| match halves.each_ref().map(Vec::as_slice) {
+            [[getter], [setter]] => Some([(*getter, *setter), (*setter, *getter)]),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// Whether a signature is a setter's and not a getter's, and whether it is `static`: `get` or `set`
+/// is the word before the name. None for any other signature, as that of a method named `get`.
+fn accessor_half(signature: &str) -> Option<(bool, bool)> {
+    let head: Vec<&str> = signature.split('(').next()?.split_whitespace().collect();
+    let [modifiers @ .., keyword, _] = head.as_slice() else {
+        return None;
+    };
+    let setter = match *keyword {
+        "get" => false,
+        "set" => true,
+        _ => return None,
+    };
+    Some((setter, modifiers.contains(&"static")))
+}
+
 /// `classOf`: the class a constructor held by its class constructs.
 fn class_of(symbol: &DeclaredSymbol) -> Option<i64> {
     if symbol.constructs == 1 {
@@ -499,12 +537,22 @@ fn symbol_rows(
     let holder_importers = by_target(refs_into(db, &holder_ids, &["imports"])?);
     let mays = by_target(not_self(may_edges_into(db, layer, &ids)?));
     let inherited = inherited_callers(db, layer, &symbols)?;
+    let pairs = accessor_pairs(&symbols);
     let mut listed = Vec::new();
     for symbol in symbols {
         let cls = class_of(symbol);
-        // Its own references and, for a constructor, its class's, but none from the constructor itself.
+        // Its own references and, for a constructor, its class's, but none from the constructor
+        // itself; for an accessor's half, the other's too, but none from either.
         let id = symbol.row.id;
-        let into = |refs| refs_of(refs, id, cls);
+        let half = pairs.get(&id).copied();
+        let into = |refs| {
+            let mut found = refs_of(refs, id, cls);
+            if let Some(half) = half {
+                found.extend(refs_of(refs, half, None));
+                found.retain(|r| r.id != id && r.id != half);
+            }
+            found
+        };
         let may_refs: Vec<&RefInto> = into(&mays)
             .into_iter()
             .chain(inherited.get(&id).into_iter().flatten())

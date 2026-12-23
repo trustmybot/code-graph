@@ -464,6 +464,8 @@ fn make_nodes(
             marked_test: None,
             bases: None,
             fields: None,
+            data: None,
+            getter: None,
         });
     }
 }

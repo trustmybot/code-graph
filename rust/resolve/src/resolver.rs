@@ -99,6 +99,12 @@ pub struct Candidate {
     /// The names a class binds to anything but a method.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<String>>,
+    /// The members a TypeScript or JavaScript type declares that hold no function.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Vec<String>>,
+    /// 1 on the getter of an accessor that has a setter too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub getter: Option<u32>,
 }
 
 impl Candidate {
@@ -999,6 +1005,18 @@ impl Resolver {
             .collect()
     }
 
+    /// The one method of a class's `own` of a name; of an accessor's getter and setter, the getter
+    /// for a `read`.
+    fn one_method(&self, own: &[u64], read: bool) -> Option<u64> {
+        match own {
+            [_, _] if read => own
+                .iter()
+                .copied()
+                .find(|id| self.candidate(*id).is_some_and(|c| c.getter == Some(1))),
+            _ => sole(own),
+        }
+    }
+
     /// The parents of `cls` as the lookups through them see them; None when one is not a class of the repo.
     fn parents_of(&self, cls: &Candidate) -> Vec<Option<&Candidate>> {
         cls.bases
@@ -1048,7 +1066,7 @@ impl Resolver {
 
     /// The method `name` of a class as the language finds it on the object itself: the class's own,
     /// else its parents'. The first class that has the name decides.
-    fn method_of(&self, cls: &Candidate, name: &str, seen: &HashSet<u64>) -> Member {
+    fn method_of(&self, cls: &Candidate, name: &str, read: bool, seen: &HashSet<u64>) -> Member {
         if seen.contains(&cls.id)
             || cls
                 .fields
@@ -1059,9 +1077,13 @@ impl Resolver {
         }
         let own = self.own_methods(cls, name);
         if !own.is_empty() {
-            return sole(&own).map_or(Member::Unproven, Member::Found);
+            return self
+                .one_method(&own, read)
+                .map_or(Member::Unproven, Member::Found);
         }
-        self.through_parents(cls, seen, |parent, seen| self.method_of(parent, name, seen))
+        self.through_parents(cls, seen, |parent, seen| {
+            self.method_of(parent, name, read, seen)
+        })
     }
 
     /// The answer of `lookup` through each parent of `cls`, in order: one member found, none, or unproven.
@@ -1092,6 +1114,85 @@ impl Resolver {
                 .first()
                 .map_or(Member::Absent, |&id| Member::Found(id))
         }
+    }
+
+    /// Whether a member read written in `from` is settled by its receiver's type: the class, interface,
+    /// type alias or enum the receiver is typed as, or names, declares the member as data, itself or
+    /// through what it extends.
+    pub fn reads_data(&self, from: &str, edge: &ExtractedEdge) -> bool {
+        let Some(receiver) = edge.hint.as_deref() else {
+            return false;
+        };
+        if !matches!(edge.bound.as_deref(), None | Some("self")) {
+            return false;
+        }
+        let types = self.types_named(from, receiver, Some(edge.line));
+        self.declares_data(&types, &edge.dst_name, &mut HashSet::new()) == Some(true)
+    }
+
+    /// The types a name written on `line` of the script `from` names: the one class, else every
+    /// declaration of one other type, of the file or of the one its import leads to.
+    fn types_named(&self, from: &str, name: &str, line: Option<u32>) -> Vec<&Candidate> {
+        if let Some(cls) = self.class_of(from, name, line) {
+            return vec![cls];
+        }
+        let own = self.types_at(from, name);
+        if !own.is_empty() {
+            return own;
+        }
+        let origin = self
+            .import_bindings
+            .get(from)
+            .and_then(|names| names.get(name)?.as_ref())
+            .and_then(|bound| self.origin_of(bound.file.as_deref()?, &bound.name));
+        match origin {
+            Some(Origin::Declared { path, name }) => self.types_at(&path, &name),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The types `path` declares as `name` at its top; none when a value has that name too, which a
+    /// receiver written so would be.
+    fn types_at(&self, path: &str, name: &str) -> Vec<&Candidate> {
+        let ids: Vec<u64> = self.at_top(path, name).map(|c| c.id).collect();
+        let all: Vec<&Candidate> = ids.iter().filter_map(|id| self.candidate(*id)).collect();
+        if all.iter().all(|c| c.kind == labels::TYPE) {
+            all
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Whether the declarations of one type declare `name` as data, themselves or through the types
+    /// they extend; None when that is not proven, as with a method of that name or an unknown base.
+    fn declares_data(
+        &self,
+        types: &[&Candidate],
+        name: &str,
+        seen: &mut HashSet<u64>,
+    ) -> Option<bool> {
+        let lists = |list: &Option<Vec<String>>| list.iter().flatten().any(|n| n == name);
+        if types.is_empty()
+            || types
+                .iter()
+                .any(|t| !seen.insert(t.id) || !self.own_methods(t, name).is_empty())
+        {
+            return None;
+        }
+        if types.iter().any(|t| lists(&t.data)) {
+            return Some(true);
+        }
+        if types.iter().any(|t| lists(&t.fields)) {
+            return None;
+        }
+        let mut found = false;
+        for t in types {
+            for base in t.bases.iter().flatten() {
+                let bases = self.types_named(&t.path, base, t.line);
+                found |= self.declares_data(&bases, name, seen)?;
+            }
+        }
+        Some(found)
     }
 
     /// The field node the class `cls` itself holds under `name`, when it holds one.
@@ -1515,7 +1616,10 @@ impl Resolver {
             }
             Some("self") => {
                 let cls = self.class_of(from, edge.hint.as_deref()?, Some(edge.line))?;
-                return exact(self.method_of(cls, name, &HashSet::new()).id());
+                return exact(
+                    self.method_of(cls, name, kind == VALUE_REFERENCE, &HashSet::new())
+                        .id(),
+                );
             }
             Some("import") => {
                 let file = self.import_target(from, edge, None).file?;
@@ -1575,7 +1679,7 @@ impl Resolver {
             // A receiver's type is only a name: the call resolves only when that name is proven to be
             // a class of this repo, defined in this file or imported from a file of it.
             let cls = self.class_of(from, hint, Some(edge.line))?;
-            return exact(sole(&self.own_methods(cls, name)));
+            return exact(self.one_method(&self.own_methods(cls, name), kind == VALUE_REFERENCE));
         }
         // A name the file declares twice names neither on proof.
         let same: Vec<&Candidate> = declared
@@ -1730,6 +1834,8 @@ mod tests {
             makes_objects: None,
             bases: None,
             fields: None,
+            data: None,
+            getter: None,
         }
     }
 
