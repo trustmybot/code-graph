@@ -26,7 +26,7 @@ import { frozenAnswers } from "../../lib/frozen.ts";
 import { gitRepo } from "../../lib/project.ts";
 import { ensureNativeAddon, lines, ROOT } from "./parity.ts";
 import { savedInput, scrubbed } from "./saved-inputs.ts";
-import { privateStateDir } from "../../lib/private-folder.ts";
+import { privateStateDir, stateScrubbed } from "../../lib/private-folder.ts";
 
 setDefaultTimeout(300_000);
 
@@ -80,7 +80,7 @@ afterEach(() => {
 });
 
 /** `value` with this run's scratch folder, the real JDK and this machine's kind written as placeholders, as the frozen answers name them. */
-const scrub = <T>(value: T): T => scrubbed(value, { scratch, java: realJava, "machine kind": machineKind() });
+const scrub = <T>(value: T): T => stateScrubbed(scrubbed(value, { scratch, java: realJava, "machine kind": machineKind() }));
 
 /** Asserts `native`, scrubbed, is the deleted TypeScript's frozen answer of case `name`, and returns `native`. */
 function same<T>(name: string, native: T): T {

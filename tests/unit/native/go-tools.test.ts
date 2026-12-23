@@ -23,7 +23,7 @@ import { extractFileNative, nativeAddonPath } from "../../../src/native/index.ts
 import { frozenAnswers } from "../../lib/frozen.ts";
 import { ensureNativeAddon, lines, ROOT } from "./parity.ts";
 import { savedInput, scrubbed } from "./saved-inputs.ts";
-import { privateStateDir } from "../../lib/private-folder.ts";
+import { privateStateDir, stateScrubbed } from "../../lib/private-folder.ts";
 
 setDefaultTimeout(300_000);
 
@@ -94,7 +94,7 @@ const realGoRelease = realGoVersion.split(" ")[2] ?? "";
  * frozen answers name them.
  */
 const scrub = <T>(value: T): T => {
-  const text = JSON.stringify(scrubbed(value, { scratch, state: sharedState, go: realGo, "go version": realGoVersion, "go release": realGoRelease, "module cache": realModuleCache }));
+  const text = JSON.stringify(stateScrubbed(scrubbed(value, { scratch, state: sharedState, go: realGo, "go version": realGoVersion, "go release": realGoRelease, "module cache": realModuleCache })));
   return text === undefined ? value : (JSON.parse(text.replace(/gotypes\/[0-9a-f]{64}/g, "gotypes/<key>")) as T);
 };
 

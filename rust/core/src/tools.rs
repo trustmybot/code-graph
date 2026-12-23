@@ -660,8 +660,8 @@ fn env_of(env: &str) -> Result<rust_tool::Env> {
 pub fn rust_answer(input: String, program: String, env: String) -> Result<String> {
     let input: RustInput = parse("input", &input)?;
     let env = env_of(&env)?;
-    let state_dir = kit::machine_places(&env, kit::PROGRAM_NAME).state_dir;
-    let opened = match rust_tool::OpenedRustAnalyzer::new(program, env, &state_dir, None) {
+    let places = kit::machine_places(&env, kit::PROGRAM_NAME);
+    let opened = match rust_tool::OpenedRustAnalyzer::new(program, env, &places, None) {
         Ok(opened) => opened,
         Err(why) => return Ok(to_json(&serde_json::json!({ "unavailable": why }))),
     };

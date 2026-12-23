@@ -231,7 +231,8 @@ fn built_with_entry(
                 helper,
                 opened: cannot_open.is_none(),
                 why: cannot_open.map(str::to_string),
-                open_conditions: cannot_open.and_then(|_| tool.open_conditions(copy, copy_places)),
+                open_conditions: cannot_open
+                    .and_then(|_| tool.open_conditions(Path::new(repo_dir), copy, copy_places)),
             }
         }
     }
@@ -265,7 +266,7 @@ fn opens_now(
     places: &CopyPlaces,
     recorded_conditions: Option<&str>,
 ) -> bool {
-    match tool.open_conditions(copy, places) {
+    match tool.open_conditions(Path::new(repo_dir), copy, places) {
         None => matches!(
             tool.open(Path::new(repo_dir), copy, places),
             Opened::Tool(_)
@@ -1141,21 +1142,23 @@ mod tests {
     }
 
     /// A folder of a test's own in which a state folder can hold scratch folders: in the system's
-    /// temporary folder when that is the user's alone, else in the state folder the tests are given
-    /// or the user's cache folder.
+    /// temporary folder when that is the user's alone, else in the user's cache folder.
     #[cfg(unix)]
     fn private_folder(name: &str) -> std::path::PathBuf {
-        let given = std::env::var_os(code_graph_tools::kit::STATE_DIR_ENV).map(Into::into);
+        let named = std::env::var_os("XDG_CACHE_HOME").map(Into::into);
         let cache = std::env::home_dir().map(|home| home.join(".cache"));
-        let folder = [Some(std::env::temp_dir()), given, cache]
+        let folder = [Some(std::env::temp_dir()), named, cache]
             .into_iter()
             .flatten()
             .filter_map(|base| std::path::absolute(base).ok())
             .map(|base| base.join(format!("code-graph-{name}-{}", std::process::id())))
             .find(|folder| {
                 let _ = std::fs::remove_dir_all(folder);
-                let state = folder.to_string_lossy();
-                code_graph_tools::scratch::ScratchPlace::open(&state, None).is_ok()
+                let places = CopyPlaces {
+                    state_dir: folder.to_string_lossy().into_owned(),
+                    ..CopyPlaces::default()
+                };
+                code_graph_tools::scratch::ScratchPlace::open(&places, None).is_ok()
             })
             .expect("a folder that no other user can write to");
         folder.canonicalize().unwrap()

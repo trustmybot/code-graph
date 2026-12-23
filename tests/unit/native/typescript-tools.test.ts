@@ -25,7 +25,7 @@ import { PINNED_HONO, pinnedRepo } from "../../lib/pinned-repo.ts";
 import { dependencyFolder } from "../../lib/pinned-tools.ts";
 import { ensureNativeAddon, lines, ROOT } from "./parity.ts";
 import { savedInput, scrubbed } from "./saved-inputs.ts";
-import { privateStateDir } from "../../lib/private-folder.ts";
+import { privateStateDir, stateScrubbed } from "../../lib/private-folder.ts";
 
 setDefaultTimeout(600_000);
 
@@ -82,7 +82,7 @@ afterEach(() => {
 });
 
 /** `value` with this run's scratch folder, the compiler's copy and the repo's folder written as placeholders, as the frozen answers name them. */
-const scrub = <T>(value: T, more: Record<string, string> = {}): T => scrubbed(value, { scratch, compiler: COMPILER, root: ROOT, ...more });
+const scrub = <T>(value: T, more: Record<string, string> = {}): T => stateScrubbed(scrubbed(value, { scratch, compiler: COMPILER, root: ROOT, ...more }));
 
 /** Asserts `native`, scrubbed, is the frozen answer of case `name`, and returns `native`. */
 function same<T>(name: string, native: T): T {

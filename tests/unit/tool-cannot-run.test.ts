@@ -223,6 +223,19 @@ describe("Go, whose helper is built to open the tool", () => {
     expect(stillBuiltWith(repo, record, at)).toBe(false);
   });
 
+  test.skipIf(process.platform === "win32")("a state folder other users can write to builds no helper, and the layer is stale once it is the user's alone", async () => {
+    const commit = gitRepo(repo, LOOM);
+    const { builds, at } = failingGo(path.join(scratch, "goroot"));
+    chmodSync(at.stateDir, 0o1777);
+    const record = (await build(commit, at)).builtWith!;
+    expect(entryOf(record, GO)).toMatchObject({ whose: "user", opened: false });
+    expect(entryOf(record, GO).why).toContain(`${at.stateDir} can be written to by every user`);
+    expect(checks(record, at)).toEqual([true, true, true]);
+    expect(builds()).toBe(0);
+    chmodSync(at.stateDir, 0o700);
+    expect(stillBuiltWith(repo, record, at)).toBe(false);
+  });
+
   test("a change of what the helper's build needs makes the layer stale: a cache it can write, go/types' source", async () => {
     const commit = gitRepo(repo, LOOM);
     const goroot = path.join(scratch, "goroot");

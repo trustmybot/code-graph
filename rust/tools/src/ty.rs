@@ -2074,7 +2074,7 @@ impl LanguageTool for TyTool {
     }
 
     fn open(&self, repo_dir: &Path, found: &FoundCopy, places: &CopyPlaces) -> Opened {
-        let scratch = match ScratchPlace::open(&places.state_dir, Some(repo_dir)) {
+        let scratch = match ScratchPlace::open(places, Some(repo_dir)) {
             Ok(scratch) => scratch,
             Err(why) => return Opened::Unavailable(why),
         };

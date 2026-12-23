@@ -739,7 +739,7 @@ impl LanguageTool for GoTypeChecker {
     /// The first index of a Go repo builds the helper; a failed build means name-based resolution.
     /// The state folder is checked before the helper, which is kept there, is built or run.
     fn open(&self, repo_dir: &Path, found: &FoundCopy, places: &CopyPlaces) -> Opened {
-        let scratch = match ScratchPlace::open(&places.state_dir, Some(repo_dir)) {
+        let scratch = match ScratchPlace::open(places, Some(repo_dir)) {
             Ok(scratch) => scratch,
             Err(why) => return Opened::Unavailable(why),
         };
@@ -754,10 +754,15 @@ impl LanguageTool for GoTypeChecker {
     }
 
     /// Opening builds the helper, a compile of go/types, so a check reads what that build needs
-    /// instead: a `go` that reports its settings, its root with go/types' source, and a build cache
-    /// and a tools folder it can write. With the helper built, opening is cheap and is itself the
+    /// instead: a `go` that reports its settings, its root with go/types' source, a build cache and a
+    /// tools folder it can write, and a state folder that can hold scratch folders. With the helper built, opening is cheap and is itself the
     /// check: what lacks then is a place for scratch folders.
-    fn open_conditions(&self, found: &FoundCopy, places: &CopyPlaces) -> Option<String> {
+    fn open_conditions(
+        &self,
+        repo_dir: &Path,
+        found: &FoundCopy,
+        places: &CopyPlaces,
+    ) -> Option<String> {
         let env = match go_env(&found.path) {
             Ok(env) => env,
             Err(_) => return Some("go env: none".to_string()),
@@ -782,6 +787,11 @@ impl LanguageTool for GoTypeChecker {
                 says(takes_a_folder(folder), "writable", "not writable")
             ));
         }
+        let scratch = ScratchPlace::open(places, Some(repo_dir));
+        lines.push(format!(
+            "scratch folders: {}",
+            scratch.err().as_deref().unwrap_or("can be made")
+        ));
         Some(lines.join("\n"))
     }
 

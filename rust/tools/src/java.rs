@@ -323,7 +323,7 @@ impl LanguageTool for JavacTool {
     }
 
     fn open(&self, repo_dir: &Path, found: &FoundCopy, places: &CopyPlaces) -> Opened {
-        match ScratchPlace::open(&places.state_dir, Some(repo_dir)) {
+        match ScratchPlace::open(places, Some(repo_dir)) {
             Ok(scratch) => Opened::Tool(Box::new(OpenedJavac {
                 program: found.path.clone(),
                 scratch,

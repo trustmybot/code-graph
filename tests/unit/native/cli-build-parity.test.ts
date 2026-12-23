@@ -11,7 +11,7 @@ import path from "node:path";
 import { frozenAnswers } from "../../lib/frozen.ts";
 import { gitRepo, RECORD_IGNORE } from "../../lib/project.ts";
 import { ensureCliBinary } from "./cli-binary.ts";
-import { privateStateDir } from "../../lib/private-folder.ts";
+import { privateStateDir, stateScrubbed } from "../../lib/private-folder.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(120_000);
@@ -60,7 +60,7 @@ function gitHead(repo: string): string | null {
 
 /** The text with the repo's path, its commit and the scratch folder set to placeholders. */
 function neutral(text: string, repo: string): string {
-  let out = text.split(repo).join("<repo>").split(scratch).join("<scratch>");
+  let out = stateScrubbed(text).split(repo).join("<repo>").split(scratch).join("<scratch>");
   const commit = gitHead(repo);
   if (commit !== null) out = out.split(commit).join("<commit>").split(commit.slice(0, 12)).join("<commit>");
   return out;

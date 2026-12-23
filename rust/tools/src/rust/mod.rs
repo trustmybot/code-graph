@@ -723,14 +723,14 @@ impl OpenedRustAnalyzer {
     pub fn new(
         program: String,
         env: Env,
-        state_dir: &str,
+        places: &CopyPlaces,
         repo_dir: Option<&Path>,
     ) -> Result<OpenedRustAnalyzer, String> {
         Ok(OpenedRustAnalyzer {
             program,
             env,
-            state_dir: state_dir.to_string(),
-            scratch: ScratchPlace::open(state_dir, repo_dir)?,
+            state_dir: places.state_dir.clone(),
+            scratch: ScratchPlace::open(places, repo_dir)?,
         })
     }
 }
@@ -796,7 +796,7 @@ impl LanguageTool for RustAnalyzerTool {
 
     fn open(&self, repo_dir: &Path, found: &FoundCopy, places: &CopyPlaces) -> Opened {
         let program = found.path.clone();
-        match OpenedRustAnalyzer::new(program, process_env(), &places.state_dir, Some(repo_dir)) {
+        match OpenedRustAnalyzer::new(program, process_env(), places, Some(repo_dir)) {
             Ok(opened) => Opened::Tool(Box::new(opened)),
             Err(why) => Opened::Unavailable(why),
         }
@@ -969,7 +969,8 @@ v=$(cat "$d/rust-toolchain" 2>/dev/null || echo default)"#;
         let input = ToolInput {
             files: vec![("src/lib.rs".to_string(), String::new())],
             configs: vec![("Cargo.toml".to_string(), "[package]\n".to_string())],
-            read: &|_| None,
+            // The commit's own file reaches neither the run nor the record.
+            read: &|path| (path == "rust-toolchain").then(|| "the-repos\n".to_string()),
             nodes: vec![],
             calls: vec![],
             fields: None,
@@ -986,5 +987,17 @@ v=$(cat "$d/rust-toolchain" 2>/dev/null || echo default)"#;
             out.failed
         );
         assert_eq!(recorded(&env), "toolchain: rustc chosen-above");
+        // The user's own choice for every folder counts in both.
+        std::fs::remove_file(own.0.join("rust-toolchain")).unwrap();
+        let out =
+            run_rust_analyzer(&input, &analyzer.program, &env, &own.place(), &|| vec![]).unwrap();
+        let used = out.failed[0]
+            .split("used ")
+            .nth(1)
+            .unwrap()
+            .split(')')
+            .next()
+            .unwrap();
+        assert_eq!(recorded(&env), format!("toolchain: rustc {used}"));
     }
 }

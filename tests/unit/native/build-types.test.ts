@@ -36,7 +36,7 @@ import { statsNative } from "../../../src/native/index.ts";
 import { pyrefly } from "./pyrefly-tool.ts";
 import { scrubbed } from "./saved-inputs.ts";
 import { openSqlite } from "../../lib/graph-file.ts";
-import { privateStateDir } from "../../lib/private-folder.ts";
+import { privateStateDir, stateScrubbed } from "../../lib/private-folder.ts";
 
 setDefaultTimeout(600_000);
 
@@ -201,7 +201,7 @@ function placesAboveRepoFree<T>(value: T, repo: string | undefined): T {
 
 /** `value` with this machine's places and its tools' versions written as placeholders, as the frozen answers name them. */
 function machineFree<T>(value: T, more: Record<string, string> = {}): T {
-  const text = JSON.stringify(stringsBuiltWithFree(scrubbed(placesAboveRepoFree(value, more.repo), { ...machine(), ...more })));
+  const text = JSON.stringify(stringsBuiltWithFree(scrubbed(stateScrubbed(placesAboveRepoFree(value, more.repo)), { ...machine(), ...more })));
   return JSON.parse(text) as T;
 }
 

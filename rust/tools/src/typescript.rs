@@ -514,7 +514,12 @@ impl LanguageTool for TypeScriptCompiler {
 
     /// The copy, and each runtime's file as it is on disk: a compiler that could not run, its
     /// runtime too old, may run once one of them is another. None where `open` itself says why.
-    fn open_conditions(&self, found: &FoundCopy, places: &CopyPlaces) -> Option<String> {
+    fn open_conditions(
+        &self,
+        _repo_dir: &Path,
+        found: &FoundCopy,
+        places: &CopyPlaces,
+    ) -> Option<String> {
         let script = self.script.as_ref()?;
         let runtimes = find_runtimes(&places.search_path);
         if runtimes.is_empty() || !Path::new(script).is_file() {
@@ -795,7 +800,7 @@ mod tests {
             search_path: dir.to_string_lossy().into_owned(),
             ..CopyPlaces::default()
         };
-        let conditions = || tool.open_conditions(&found, &places);
+        let conditions = || tool.open_conditions(&dir, &found, &places);
         assert_eq!(conditions(), None);
         let node = stand_in(&dir, "node");
         let first = conditions();

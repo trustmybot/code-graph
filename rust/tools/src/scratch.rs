@@ -9,6 +9,7 @@
 //!
 //! No language tool works in a state folder that is inside the repo being indexed, or that another
 //! user can write to; `ScratchPlace::open` says why, and the build uses name-based resolution.
+use crate::kit::{CopyPlaces, PROGRAM_NAME, STATE_DIR_ENV};
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -25,13 +26,16 @@ const LOCK_END: &str = ".lock";
 pub struct ScratchPlace {
     state_dir: PathBuf,
     repo_dir: Option<PathBuf>,
+    /// What a note calls the way to move the state folder; empty for a host, which sets its own.
+    moved_with: String,
 }
 
 impl ScratchPlace {
-    /// The place in `state_dir` for tools that work on the repo at `repo_dir`, or why no tool can
+    /// The place in the state folder of `places` for tools that work on the repo at `repo_dir`, or why no tool can
     /// work there. It makes a scratch folder and removes it, so a tool is not opened that could not
     /// have one.
-    pub fn open(state_dir: &str, repo_dir: Option<&Path>) -> Result<ScratchPlace, String> {
+    pub fn open(places: &CopyPlaces, repo_dir: Option<&Path>) -> Result<ScratchPlace, String> {
+        let state_dir = &places.state_dir;
         if state_dir.is_empty() {
             return Err("no state folder is set to make a scratch folder in".to_string());
         }
@@ -40,6 +44,10 @@ impl ScratchPlace {
         let place = ScratchPlace {
             state_dir,
             repo_dir: repo_dir.map(Path::to_path_buf),
+            moved_with: match places.program.as_deref() {
+                None | Some(PROGRAM_NAME) => format!(" with {STATE_DIR_ENV}"),
+                Some(_) => String::new(),
+            },
         };
         place.make()?;
         Ok(place)
@@ -89,12 +97,18 @@ impl ScratchPlace {
             && state.starts_with(&repo)
         {
             return Err(format!(
-                "the state folder {} is inside the repo being indexed, {}",
+                "the state folder {} is inside the repo being indexed, {}; put it outside the repo{} for type-based resolution",
                 state.display(),
-                repo.display()
+                repo.display(),
+                self.moved_with
             ));
         }
-        check_users(state)
+        check_users(state).map_err(|why| {
+            format!(
+                "{why}; put it where only the user can write{} for type-based resolution",
+                self.moved_with
+            )
+        })
     }
 }
 
@@ -363,7 +377,7 @@ struct Access {
 /// sticky bit does not count: it keeps others from removing files, not from adding them. A folder
 /// its group can write to is the user's too in two cases: when the group is the user's private one,
 /// whose number is the user's, as many Linux systems set up; and when a folder above it lets nobody
-/// else through. An access control list beside the mode is not read.
+/// else through. The rule reads owner and mode, not access lists.
 #[cfg(unix)]
 fn open_to_others(folders: &[Access], user: u32) -> Option<(usize, &'static str)> {
     let mut closed = false;
@@ -394,12 +408,12 @@ pub(crate) mod testing {
     pub(crate) struct PrivateFolder(pub(crate) PathBuf);
 
     impl PrivateFolder {
-        /// In the system's temporary folder when that is the user's alone, else in the state folder
-        /// the tests are given or the user's cache folder: Linux's temporary folder is every user's.
+        /// In the system's temporary folder when that is the user's alone, else in the user's cache
+        /// folder: Linux's temporary folder is every user's.
         pub(crate) fn new(name: &str) -> PrivateFolder {
-            let given = std::env::var_os(crate::kit::STATE_DIR_ENV).map(PathBuf::from);
+            let named = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
             let cache = std::env::home_dir().map(|home| home.join(".cache"));
-            let base = [Some(std::env::temp_dir()), given, cache]
+            let base = [Some(std::env::temp_dir()), named, cache]
                 .into_iter()
                 .flatten()
                 .find(|base| real_of(base).is_ok_and(|real| check_users(&real).is_ok()))
@@ -414,9 +428,22 @@ pub(crate) mod testing {
             self.0.join("state").to_string_lossy().into_owned()
         }
 
+        /// The places of code-graph with that state folder, and nothing on the PATH.
+        pub(crate) fn places(&self) -> CopyPlaces {
+            places_in(&self.0.join("state"))
+        }
+
         /// The place for scratch folders in that state folder.
         pub(crate) fn place(&self) -> ScratchPlace {
-            ScratchPlace::open(&self.state_dir(), None).unwrap()
+            ScratchPlace::open(&self.places(), None).unwrap()
+        }
+    }
+
+    /// The places of code-graph with the state folder `state_dir`, and nothing on the PATH.
+    pub(crate) fn places_in(state_dir: &Path) -> CopyPlaces {
+        CopyPlaces {
+            state_dir: state_dir.to_string_lossy().into_owned(),
+            ..CopyPlaces::default()
         }
     }
 
@@ -429,7 +456,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::PrivateFolder;
+    use super::testing::{PrivateFolder, places_in};
     use super::*;
 
     /// The names in a state folder's scratch folder, sorted.
@@ -513,7 +540,7 @@ mod tests {
         let Ok(state_dir) = std::env::var(HOLDS_IN) else {
             return;
         };
-        let scratch = ScratchPlace::open(&state_dir, None)
+        let scratch = ScratchPlace::open(&places_in(Path::new(&state_dir)), None)
             .unwrap()
             .make()
             .unwrap();
@@ -579,9 +606,9 @@ mod tests {
         let file = own.0.join("file");
         std::fs::write(&file, "").unwrap();
         let state = file.join("state");
-        let why = ScratchPlace::open(&state.to_string_lossy(), None).unwrap_err();
+        let why = ScratchPlace::open(&places_in(&state), None).unwrap_err();
         assert!(why.contains(&*state.to_string_lossy()), "{why}");
-        assert!(ScratchPlace::open("", None).is_err());
+        assert!(ScratchPlace::open(&CopyPlaces::default(), None).is_err());
     }
 
     #[test]
@@ -590,13 +617,17 @@ mod tests {
         let repo = own.0.join("repo");
         std::fs::create_dir(&repo).unwrap();
         let state = repo.join("deep").join("state");
-        let why = ScratchPlace::open(&state.to_string_lossy(), Some(&repo)).unwrap_err();
+        let why = ScratchPlace::open(&places_in(&state), Some(&repo)).unwrap_err();
         assert!(why.contains("is inside the repo being indexed"), "{why}");
+        assert!(
+            why.contains("put it outside the repo with CODE_GRAPH_STATE_DIR"),
+            "{why}"
+        );
         assert!(why.contains(&*state.to_string_lossy()), "{why}");
         assert!(!repo.join("deep").exists());
         // A folder beside the repo whose name starts with the repo's is not inside it.
         let beside = own.0.join("repo-state");
-        assert!(ScratchPlace::open(&beside.to_string_lossy(), Some(&repo)).is_ok());
+        assert!(ScratchPlace::open(&places_in(&beside), Some(&repo)).is_ok());
     }
 
     #[cfg(unix)]
@@ -689,16 +720,30 @@ mod tests {
             std::fs::create_dir(&shared).unwrap();
             set_mode(&shared, 0o1777);
             for state in [shared.clone(), shared.join("deep").join("state")] {
-                let why = ScratchPlace::open(&state.to_string_lossy(), None).unwrap_err();
+                let why = ScratchPlace::open(&places_in(&state), None).unwrap_err();
                 assert!(why.contains(&*state.to_string_lossy()), "{why}");
                 let says = format!("{} can be written to by every user", shared.display());
-                assert!(why.ends_with(&says), "{why}");
+                assert!(why.contains(&says), "{why}");
+                assert!(
+                    why.contains("only the user can write with CODE_GRAPH_STATE_DIR"),
+                    "{why}"
+                );
+                // A host names no variable of code-graph's: it sets its own state folder.
+                let host = CopyPlaces {
+                    program: Some("acme".to_string()),
+                    ..places_in(&state)
+                };
+                let why = ScratchPlace::open(&host, None).unwrap_err();
+                assert!(
+                    why.contains("only the user can write for type-based"),
+                    "{why}"
+                );
             }
             assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 0);
             // By its real path: a link elsewhere does not hide it.
             let link = own.0.join("link");
             symlink(&shared, &link).unwrap();
-            assert!(ScratchPlace::open(&link.to_string_lossy(), None).is_err());
+            assert!(ScratchPlace::open(&places_in(&link), None).is_err());
             assert_eq!(folder_to_ask_in(&shared.to_string_lossy()), None);
         }
 
@@ -710,7 +755,7 @@ mod tests {
             std::fs::create_dir(&state).unwrap();
             std::fs::create_dir(&elsewhere).unwrap();
             symlink(&elsewhere, state.join(SCRATCH_FOLDER)).unwrap();
-            let why = ScratchPlace::open(&own.state_dir(), None).unwrap_err();
+            let why = ScratchPlace::open(&own.places(), None).unwrap_err();
             assert!(why.contains("it is a link or a file"), "{why}");
         }
 
@@ -724,10 +769,10 @@ mod tests {
             let state = own.0.join("state");
             std::fs::create_dir(&state).unwrap();
             set_mode(&state, 0o500);
-            let why = ScratchPlace::open(&own.state_dir(), None).unwrap_err();
+            let why = ScratchPlace::open(&own.places(), None).unwrap_err();
             set_mode(&state, 0o700);
             assert!(why.contains(&own.state_dir()), "{why}");
-            assert!(ScratchPlace::open(&own.state_dir(), None).is_ok());
+            assert!(ScratchPlace::open(&own.places(), None).is_ok());
         }
     }
 }
