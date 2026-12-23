@@ -67,7 +67,8 @@ pub struct ExtractedSymbol {
     /// 1 on a symbol its own language marks as test code (`markedTest`), never by its name.
     #[serde(rename = "markedTest", skip_serializing_if = "Option::is_none")]
     pub marked_test: Option<u32>,
-    /// A class's bases by the names its file gives them, '' for one that is no plain name (`bases`).
+    /// A class's bases by the names its file gives them, '' for one no lookup follows
+    /// (`bases`). In Python, a dotted one, `conf.Shop`, starts with a name the file's imports bind.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bases: Option<Vec<String>>,
     /// The names a class's own body binds to anything but a method (`fields`).

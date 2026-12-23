@@ -126,6 +126,25 @@ fn is_dotted_name(node: Node<'_>) -> bool {
                 .is_some_and(is_dotted_name))
 }
 
+/// The names of a dotted name, first to last; None for any other expression.
+fn dotted_parts(node: Node<'_>) -> Option<Vec<Node<'_>>> {
+    if !is_dotted_name(node) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut at = node;
+    while let (Some(inner), Some(name)) = (
+        at.child_by_field_name("object"),
+        at.child_by_field_name("attribute"),
+    ) {
+        parts.push(name);
+        at = inner;
+    }
+    parts.push(at);
+    parts.reverse();
+    Some(parts)
+}
+
 /// `insideDefinition`: whether a node sits inside a function or a class.
 fn inside_definition(node: Node<'_>) -> bool {
     let mut a = node.parent();
@@ -1098,21 +1117,7 @@ impl<'t> Py<'t> {
 
     /// `module_path` of an expression that is a dotted name, else None.
     fn module_path_of(&self, object: Node<'_>) -> Option<Vec<String>> {
-        if !is_dotted_name(object) {
-            return None;
-        }
-        let mut parts = Vec::new();
-        let mut at = object;
-        while let (Some(inner), Some(name)) = (
-            at.child_by_field_name("object"),
-            at.child_by_field_name("attribute"),
-        ) {
-            parts.push(name);
-            at = inner;
-        }
-        parts.push(at);
-        parts.reverse();
-        self.module_path(&parts)
+        self.module_path(&dotted_parts(object)?)
     }
 
     /// A name read as a value through what may be a module, `conf.RATE`: a `references` edge, once
@@ -1251,7 +1256,28 @@ impl<'t> Py<'t> {
         let mut bases = Vec::new();
         for c in &list {
             let c = *c;
-            if c.kind() == "identifier" {
+            if let (Some(object), Some(attribute)) = (
+                c.child_by_field_name("object"),
+                c.child_by_field_name("attribute"),
+            ) {
+                // `class A(conf.Shop)`, whose `conf` may be a module.
+                if let Some(key) = self.module_path_of(object) {
+                    self.edge(
+                        cls,
+                        Edge {
+                            kind: "instantiates",
+                            dst: self.text(attribute),
+                            line: start_line(attribute),
+                            hint: Some(member_hint(&self.text(object))),
+                            bound: None,
+                            local: None,
+                            call: None,
+                            at: Some(start(attribute)),
+                            key: Some(key),
+                        },
+                    );
+                }
+            } else if c.kind() == "identifier" {
                 let text = self.text(c);
                 let line = start_line(c);
                 let at = Some(start(c));
@@ -1301,12 +1327,26 @@ impl<'t> Py<'t> {
                     bases.push(if local { String::new() } else { text });
                 }
             } else {
-                bases.push(String::new());
+                bases.push(self.module_base(c).unwrap_or_default());
             }
         }
         if !bases.is_empty() {
             self.out.symbol_mut(cls).bases = Some(bases);
         }
+    }
+
+    /// A base written through what may be a module, `conf.Shop`, as a lookup from the file's top
+    /// follows it; None for any other expression, and when a scope around the class binds its first
+    /// name, as for a base that is a plain name.
+    fn module_base(&self, base: Node<'_>) -> Option<String> {
+        let parts = dotted_parts(base)?;
+        let first = *parts.first().filter(|_| parts.len() > 1)?;
+        self.module_path(&parts[..parts.len() - 1])?;
+        if self.local_binding(first, &self.text(first)).is_some() {
+            return None;
+        }
+        let names: Vec<String> = parts.iter().map(|part| self.text(*part)).collect();
+        Some(names.join("."))
     }
 
     /// `calledName`: a call of `fn` on `line`, when `fn` is a name or an attribute.
@@ -2067,6 +2107,26 @@ mod tests {
             (call.src, call.hint.as_deref(), call.bound.as_deref()),
             (2, Some("A"), Some("self"))
         );
+    }
+
+    #[test]
+    fn a_base_through_a_module_is_kept_as_written_when_an_import_at_the_top_binds_it() {
+        let src = "import shop.conf as c\nclass A(c.Shop): pass\nclass B(other.Shop): pass\ndef f(c):\n    class C(c.Shop): pass\n";
+        let x = extract_python("a.py", src).expect("python reads");
+        let bases = |name: &str| {
+            let class = x.symbols.iter().find(|s| s.qualified_name == name);
+            class.and_then(|s| s.bases.clone()).expect("a class")
+        };
+        assert_eq!(bases("A"), ["c.Shop"]);
+        assert_eq!(bases("B"), [""]);
+        assert_eq!(bases("C"), [""]);
+        let edges: Vec<_> = x
+            .edges
+            .iter()
+            .filter(|e| e.kind == "instantiates")
+            .map(|e| (e.dst_name.as_str(), e.key.clone()))
+            .collect();
+        assert_eq!(edges, [("Shop", Some(vec!["shop.conf".to_string()]))]);
     }
 
     #[test]

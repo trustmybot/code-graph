@@ -31,6 +31,18 @@ pub const PROOF_ONLY_EDGES: [&str; 4] = [
     VALUE_REFERENCE,
 ];
 
+/// Whether an edge is kept only on proof: one of `PROOF_ONLY_EDGES`, or a base class written
+/// through a Python module's name, `class A(conf.Shop)`.
+pub fn proof_only(edge: &ExtractedEdge) -> bool {
+    PROOF_ONLY_EDGES.contains(&edge.kind.as_str()) || is_module_base(edge)
+}
+
+/// Whether an edge is a class's base named through what may be a module: no other `instantiates`
+/// edge that is no call has a key.
+fn is_module_base(edge: &ExtractedEdge) -> bool {
+    edge.kind == "instantiates" && edge.call != Some(1) && edge.key.is_some()
+}
+
 /// The hint of the edge an import has to the definition a re-exporting file leads it to, beside its
 /// edge to the file its statement names, whose hint is the specifier as written. No package name or
 /// relative path is spelled so.
@@ -62,7 +74,8 @@ pub struct Candidate {
         skip_serializing_if = "Option::is_none"
     )]
     pub makes_objects: Option<u32>,
-    /// A class's bases as its file names them; '' for one that is no plain name.
+    /// A class's bases as its file names them; '' for one no lookup follows. In Python, a dotted
+    /// one (`conf.Shop`) starts with a name the file binds once, by an import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bases: Option<Vec<String>>,
     /// The names a class binds to anything but a method.
@@ -852,11 +865,42 @@ impl Resolver {
                 // A class's bases are looked up where the class is written.
                 if base.is_empty() {
                     None
+                } else if cls.path.ends_with(".py") && base.contains('.') {
+                    self.class_through_module(&cls.path, base)
                 } else {
                     self.class_of(&cls.path, base, cls.line)
                 }
             })
             .collect()
+    }
+
+    /// The class a dotted name at the top of the Python file `from` is, `conf.Shop`: one the module
+    /// before its last dot holds. None when no one class is proven.
+    fn class_through_module(&self, from: &str, dotted: &str) -> Option<&Candidate> {
+        let mut names = dotted.split('.').map(str::to_string);
+        let first = names.next()?;
+        let bound = self.import_bindings.get(from)?.get(&first)?.as_ref()?;
+        let mut path = match &bound.module {
+            Some(module) => vec![module.clone()],
+            None => vec![
+                self.import_sources.get(from)?.get(&first)?.clone(),
+                bound.name.clone(),
+            ],
+        };
+        path.extend(names);
+        let name = path.pop()?;
+        let Held::Module(module) = self.reached(from, &path)? else {
+            return None;
+        };
+        self.held_class(&self.attribute_of(&module, &name)?)
+    }
+
+    /// The one class a name a Python module holds is, when it is one.
+    fn held_class(&self, held: &Held) -> Option<&Candidate> {
+        let Held::Declared { path, name } = held else {
+            return None;
+        };
+        sole(&self.classes_at(path, name, None))
     }
 
     /// The method `name` of a class as the language finds it on the object itself: the class's own,
@@ -945,10 +989,7 @@ impl Resolver {
         match self.receiver(from, edge) {
             // What a module holds under a name is no field, whatever class shares the module's name.
             Some(Held::Module(_)) => return None,
-            Some(Held::Declared { path, name }) => {
-                let cls = sole(&self.classes_at(&path, &name, None))?;
-                return self.own_field(cls, &edge.dst_name);
-            }
+            Some(held) => return self.own_field(self.held_class(&held)?, &edge.dst_name),
             None => {}
         }
         let hint = edge.hint.as_deref()?;
@@ -1170,7 +1211,13 @@ impl Resolver {
         if !from.ends_with(".py") {
             return None;
         }
-        let (spec, names) = edge.key.as_ref()?.split_first()?;
+        self.reached(from, edge.key.as_ref()?)
+    }
+
+    /// What a path is, written in `from` as the module an import names, then each name looked up
+    /// from there.
+    fn reached(&self, from: &str, path: &[String]) -> Option<Held> {
+        let (spec, names) = path.split_first()?;
         let mut at = Module::new(from, spec);
         for (i, name) in names.iter().enumerate() {
             match self.attribute_of(&at, name)? {
@@ -1287,12 +1334,15 @@ impl Resolver {
             .filter(|c| c.namable(call) && c.reach.is_none() && c.kind != labels::METHOD)
             .collect();
         let ids = |list: &[&Candidate]| list.iter().map(|c| c.id).collect::<Vec<u64>>();
-        // A name called on a module is what the module holds, and nothing else.
-        if edge.call == Some(1)
-            && let Some(Held::Module(module)) = self.receiver(from, edge)
-        {
-            let held = self.attribute_of(&module, name)?;
+        // A name called on a module, or a base named through one, is what the module holds, and
+        // nothing else.
+        let receiver = self.receiver(from, edge);
+        if let Some(Held::Module(module)) = &receiver {
+            let held = self.attribute_of(module, name)?;
             return exact(self.declared_symbol(held, false));
+        }
+        if is_module_base(edge) {
+            return None;
         }
         // A name bound around the reference is looked up there first, and only there.
         match edge.bound.as_deref() {
@@ -1340,6 +1390,10 @@ impl Resolver {
         // A call on `this` outside a class it can name has nothing to look in.
         if edge.hint.as_deref() == Some("this") {
             return None;
+        }
+        // A method called on a class through its module, `conf.Shop.make()`.
+        if let Some(held) = &receiver {
+            return exact(sole(&self.own_methods(self.held_class(held)?, name)));
         }
         if let Some(hint) = edge.hint.as_deref() {
             // `ns.f()` on a name imported from a file that exports it as `export * as ns from`.
@@ -1875,6 +1929,20 @@ mod tests {
             assert_eq!(to(&member("flag", key, true)), None);
             assert_eq!(to(&member("missing", key, false)), None);
         }
+        // A base is the class the module holds, and one that is none is kept nowhere.
+        let base = |name: &str, key: &[&str]| ExtractedEdge {
+            kind: "instantiates".to_string(),
+            ..member(name, key, false)
+        };
+        assert_eq!(to(&base("Shop", &["shop.conf"])), Some(6));
+        assert_eq!(to(&base("RATE", &["shop.conf"])), None);
+        assert_eq!(to(&base("flag", &["shop.conf", "conf"])), None);
+        assert!(proof_only(&base("Shop", &["shop.conf"])));
+        assert!(!proof_only(&member("Shop", &["shop.conf"], true)));
+        // A method called on a class the module holds is the class's own.
+        assert_eq!(to(&member("flag", &["shop.conf", "conf"], true)), Some(8));
+        assert_eq!(to(&member("flag", &["shop.conf", "Shop"], true)), None);
+        assert_eq!(to(&member("flag", &["shop.conf", "RATE"], true)), None);
         // A submodule is no value, nor is a name that may be one.
         assert_eq!(to(&member("conf", &["shop"], false)), None);
         assert_eq!(to(&member("part", &["shop"], false)), None);

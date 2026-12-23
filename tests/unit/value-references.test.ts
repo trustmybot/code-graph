@@ -651,7 +651,6 @@ const MODULE_FILES: Record<string, string> = {
     "def unknown(): return rates.nothing, rates.nothing(1)",
     "def called(): return (rates.total)(1)",
     "def variable(): return rates.RATE()",
-    "class Based(rates.Shop): pass",
     "def submodules(): return shop.conf, shop.both, shop.both(), shop.EITHER",
     "",
   ].join("\n"),
@@ -725,6 +724,7 @@ describe.each(["name-based", "type-based"])("a name reached through an imported 
   test("a call through a module is a call and no read, a decorator among them", () => {
     if (named) {
       expect(edgesOf("deeper.py", ["calls"])).toEqual([
+        ["class_method", "calls", "rates.py:Shop.make"],
         ["deeper.py", "calls", "rates.py:total"],
         ["given_calls", "calls", "shop/run.py:run"],
         ["given_calls", "calls", "shop/stars.py:glow"],
@@ -761,5 +761,168 @@ describe.each(["name-based", "type-based"])("a name reached through an imported 
       ["total", "unresolved", null],
       ["total", "unresolved", null],
     ]);
+  });
+});
+
+// A class reached through an imported module, as a base (`class A(conf.Shop)`) and as the holder of
+// a method or a class attribute (`conf.Shop.make()`): each gives the edges `Shop` gives after
+// `from conf import Shop`.
+const CLASS_USES = (shop: string): string =>
+  [
+    `class Sub(${shop}):`,
+    "    def own(self): return self.make(), self.LIMIT, self.grand(), self.nothing()",
+    `class Again(${shop}, metaclass=${shop}): pass`,
+    `def method(): return ${shop}.make(1), ${shop}.grand(1), ${shop}.nothing(1)`,
+    `def attribute(): return ${shop}.LIMIT, ${shop}.nothing`,
+    `def writes(): ${shop}.LIMIT = 1`,
+    `@${shop}.make\ndef decorated(x: ${shop}) -> ${shop}: return x`,
+    "",
+  ].join("\n");
+const SHOPS = "class Root:\n    def grand(self): return 1\nclass Shop(Root):\n    LIMIT = 5\n    def make(self): return 1\n";
+const CLASS_FORMS: Record<string, readonly [through: string, module: string, direct: string]> = {
+  plain: ["import shop.conf", "shop.conf", "shop.conf"],
+  alias: ["import shop.conf as c", "c", "shop.conf"],
+  top: ["import rates", "rates", "rates"],
+  top_alias: ["import rates as r", "r", "rates"],
+  from_package: ["from shop import conf", "conf", "shop.conf"],
+  from_package_alias: ["from shop import conf as c", "c", "shop.conf"],
+  no_init: ["import tools.conf", "tools.conf", "tools.conf"],
+  no_init_from: ["from tools import conf", "conf", "tools.conf"],
+  whole_package: ["import shop", "shop.conf", "shop.conf"],
+  two_submodules: ["import shop.conf\nimport shop.other", "shop.conf", "shop.conf"],
+  given_by_a_module: ["import shop.other", "shop.other.conf", "shop.conf"],
+  imported_by_a_module: ["from shop import other", "other.loaded", "shop.conf"],
+  re_exported: ["import shop.given", "shop.given", "shop.conf"],
+  given_by_a_star: ["import shop.starred as s", "s", "shop.conf"],
+};
+const CLASS_FILES: Record<string, string> = {
+  "shop/__init__.py": "from . import conf\n",
+  "shop/conf.py": SHOPS,
+  "shop/other.py": "from . import conf\nimport shop.conf as loaded\n",
+  "shop/given.py": "from .conf import Shop\n",
+  "shop/starred.py": "from .conf import *\n",
+  "rates.py": SHOPS,
+  "tools/conf.py": SHOPS,
+  ...Object.fromEntries(
+    Object.entries(CLASS_FORMS).flatMap(([form, [statement, module, direct]]) => [
+      [`through_${form}.py`, `${statement}\n${CLASS_USES(`${module}.Shop`)}`],
+      [`direct_${form}.py`, `from ${direct} import Shop\n${CLASS_USES("Shop")}`],
+    ]),
+  ),
+  "shop/through_relative.py": `from . import conf\n${CLASS_USES("conf.Shop")}`,
+  "shop/direct_relative.py": `from .conf import Shop\n${CLASS_USES("Shop")}`,
+  "shop/through_relative_alias.py": `from . import conf as c\n${CLASS_USES("c.Shop")}`,
+  "shop/direct_relative_alias.py": `from .conf import Shop\n${CLASS_USES("Shop")}`,
+  "local.py": "def base():\n    import shop.conf\n    class Sub(shop.conf.Shop): pass\n    return Sub\ndef method():\n    from shop import conf\n    return conf.Shop.make(1)\ndef attribute():\n    import shop.conf as c\n    return c.Shop.LIMIT\n",
+  // A second level: a base reached through a module whose own base is, and an override of its method.
+  "middle.py": "import rates\nclass Middle(rates.Shop):\n    def grand(self): return 2\n",
+  "last.py": "import middle\nclass Last(middle.Middle):\n    def go(self): return self.make(), self.grand(), self.LIMIT\n",
+  "split.py": "import rates, tools.conf\nclass Split(rates.Shop, tools.conf.Shop):\n    def go(self): return self.make()\n",
+  "outside.py": "import missing, rates\nclass Outside(rates.Shop, missing.Other):\n    def go(self): return self.make()\n",
+  // What each case names is not proven, or is no class.
+  "twice.py": "class Pair:\n    def make(self): return 1\nclass Pair:\n    def make(self): return 2\ntry:\n    from rates import Shop\nexcept ImportError:\n    class Shop:\n        def make(self): return 3\nclass Outer:\n    class Inner: pass\n    def Named(self): return 1\nTOTAL = 1\ndef run(): return 1\n",
+  "built.py": "from rates import *\nfrom unknown import *\n",
+  "package/__init__.py": "class Part:\n    def make(self): return 1\n",
+  "package/Part.py": "def make(): return 1\n",
+  "none.py": [
+    "import rates, twice, built, package, missing",
+    "from twice import Outer",
+    "import rates as swapped",
+    "try:\n    import rates as maybe\nexcept ImportError:\n    maybe = None",
+    "try:\n    import rates as either\nexcept ImportError:\n    import tools.conf as either",
+    "def install(x):\n    global swapped\n    swapped = x",
+    ...["maybe.Shop", "either.Shop", "swapped.Shop", "twice.Pair", "twice.Shop", "built.Shop", "package.Part", "missing.Shop", "rates.Nothing", "twice.Outer.Inner", "twice.Outer.Named", "Outer.Named", "twice.TOTAL"].map(
+      (name, i) => `class Based${i}(${name}):\n    def go(self): return self.make(), self.LIMIT\ndef method${i}(): return ${name}.make(1)\ndef attribute${i}(): return ${name}.LIMIT`,
+    ),
+    "def parameter(rates):\n    class Based(rates.Shop): pass\n    return rates.Shop.make(1), rates.Shop.LIMIT",
+    "def looped(xs): return [(rates.Shop.make(1), rates.Shop.LIMIT) for rates in xs]",
+    "class Holder:\n    rates = None\n    class Based(rates.Shop): pass\n    x = rates.Shop.LIMIT\n    y = rates.Shop.make(1)",
+    "class Typed[rates](rates.Shop):\n    def go(self): return self.make()",
+    "",
+  ].join("\n"),
+};
+
+describe.each(["name-based", "type-based"])("a class reached through an imported Python module, %s", (strategy) => {
+  let project: string;
+  const named = strategy === "name-based";
+
+  beforeAll(async () => {
+    project = path.join(scratch, `python-module-classes-${strategy}`);
+    gitRepo(project, { ".gitignore": ".code-graph/\n", ...CLASS_FILES });
+    const err: string[] = [];
+    const code = await runCli(["index", "--strategy", strategy], { out: () => {}, err: (t) => err.push(t), cwd: project });
+    expect([code, errorsOf(err)]).toEqual([0, ""]);
+  });
+
+  /** Each reference of the file `src` but its imports: its reader, kind, target, name, state and reason. */
+  const rowsOf = (src: string): (string | null)[][] => {
+    const db = openGraphDb(project);
+    try {
+      return db
+        .query(
+          `SELECT s.qualified_name, e.kind, d.path || ':' || d.qualified_name, e.dst_name, e.call_state, e.reason
+           FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id
+           WHERE e.layer = ? AND s.path = ? AND e.kind != 'imports' ORDER BY 1, 2, 3, 4`,
+        )
+        .values(MAIN_LAYER, src) as (string | null)[][];
+    } finally {
+      db.close();
+    }
+  };
+  const edgesOf = (src: string): (string | null)[][] => rowsOf(src).filter((r) => r[2] !== null).map((r) => r.slice(0, 3));
+
+  const forms: [string, string, string][] = [
+    ...Object.entries(CLASS_FORMS).map(([form, [, , direct]]): [string, string, string] => [`through_${form}.py`, `direct_${form}.py`, `${direct.replace(".", "/")}.py`]),
+    ["shop/through_relative.py", "shop/direct_relative.py", "shop/conf.py"],
+    ["shop/through_relative_alias.py", "shop/direct_relative_alias.py", "shop/conf.py"],
+  ];
+
+  test.each(forms)("%s gives the edges of %s", (through, direct, dst) => {
+    // The file itself is a reader too, by its own name.
+    const listed = (src: string): string[] => rowsOf(src).map((r) => JSON.stringify(r.map((v) => (v === src ? "" : v)))).sort();
+    expect(listed(through)).toEqual(listed(direct));
+    const edges = edgesOf(through);
+    for (const edge of [
+      ["Sub", "instantiates", `${dst}:Shop`],
+      ["Again", "instantiates", `${dst}:Shop`],
+      ["Sub.own", "calls", `${dst}:Shop.make`],
+      ["Sub.own", "calls", `${dst}:Root.grand`],
+      ["Sub.own", "reads_field", `${dst}:Shop.LIMIT`],
+      ["method", "calls", `${dst}:Shop.make`],
+      ["attribute", "reads_field", `${dst}:Shop.LIMIT`],
+      ["writes", "writes_field", `${dst}:Shop.LIMIT`],
+      [through, "calls", `${dst}:Shop.make`],
+      // The metaclass, read where the class is written.
+      [through, "references", `${dst}:Shop`],
+    ]) expect(edges).toContainEqual(edge);
+  });
+
+  test("an import made inside a function gives them there", () => {
+    const edges = edgesOf("local.py");
+    expect(edges).toContainEqual(["Sub", "instantiates", "shop/conf.py:Shop"]);
+    expect(edges).toContainEqual(["method", "calls", "shop/conf.py:Shop.make"]);
+    expect(edges).toContainEqual(["attribute", "reads_field", "shop/conf.py:Shop.LIMIT"]);
+  });
+
+  test("a member is looked up through each base in turn, an override first", () => {
+    expect(edgesOf("last.py")).toEqual([
+      ["Last", "instantiates", "middle.py:Middle"],
+      ["Last.go", "calls", "middle.py:Middle.grand"],
+      ["Last.go", "calls", "rates.py:Shop.make"],
+      ["Last.go", "reads_field", "rates.py:Shop.LIMIT"],
+    ]);
+    if (!named) return;
+    // Two bases that each give the name, and a base outside the repo, prove no member.
+    for (const [src, reader] of [["split.py", "Split.go"], ["outside.py", "Outside.go"]] as const) {
+      expect([src, edgesOf(src).filter((r) => r[0] === reader)]).toEqual([src, []]);
+      expect(edgesOf(src).filter((r) => r[1] === "instantiates")).not.toEqual([]);
+    }
+  });
+
+  test("a name not proven, hidden or no class makes no edge, and an unproven base leaves no reference", () => {
+    const rows = rowsOf("none.py");
+    const kinds = named ? ["instantiates", "calls", "reads_field"] : ["instantiates", "reads_field"];
+    expect(rows.filter((r) => r[2] !== null && kinds.includes(r[1]!))).toEqual([]);
+    expect(rows.filter((r) => r[1] === "instantiates")).toEqual([]);
   });
 });

@@ -21,9 +21,9 @@ use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_pr
 use code_graph_read::js_text::locale_compare;
 use code_graph_read::{CallCounts, EXTRACTOR_VERSION, calls_of};
 use code_graph_resolve::{
-    CallState, Candidate, FIELD_EDGES, How, ImportConfig, NAME_ONLY_EDGES, PROOF_ONLY_EDGES,
-    Pending, RE_EXPORTED_IMPORT, ResolvedTarget, Resolver, VALUE_REFERENCE, call_state,
-    is_import_config_path, short_name, unresolved_reason, without_load,
+    CallState, Candidate, FIELD_EDGES, How, ImportConfig, NAME_ONLY_EDGES, Pending,
+    RE_EXPORTED_IMPORT, ResolvedTarget, Resolver, VALUE_REFERENCE, call_state,
+    is_import_config_path, proof_only, short_name, unresolved_reason, without_load,
 };
 use code_graph_tools::{CopyPlaces, ToolAnswer, machine_places, may_candidates};
 use regex::Regex;
@@ -859,7 +859,7 @@ fn apply_layer(
             }
             continue;
         }
-        if PROOF_ONLY_EDGES.contains(&kind) {
+        if proof_only(edge) {
             // Made by the resolver alone, and only on proof.
             if let Some(proof) = resolver.resolve(file, edge)
                 && (kind != VALUE_REFERENCE

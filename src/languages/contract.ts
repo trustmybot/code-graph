@@ -105,8 +105,9 @@ export interface ExtractedSymbol {
   constructs?: 1;
   // A class's bases by the names its file gives them (`extends B`, `class C(B)`), which the
   // resolver looks up as the file binds them, an import under a new name included; '' for a
-  // base that is no plain name, such as `extends mixin(B)`. Absent when it has none, and on
-  // every other kind.
+  // base that is no plain name, such as `extends mixin(B)`. In Python, a dotted base whose first
+  // name an import at the top of the file binds is kept as written, `conf.Shop`. Absent when it
+  // has none, and on every other kind.
   bases?: string[];
   // The names a class's own body binds to anything but a method (trustmybot/tmb#287): a field or
   // a signature with no body in TypeScript, an attribute in Python. Each hides a method of the
