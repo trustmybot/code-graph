@@ -169,4 +169,18 @@ describe("a reader without a syntax tree", () => {
       db.close();
     }
   });
+
+  test("the data of a COPY in a SQL dump is no chain, and a long chain beside it leaves out its own statement alone", () => {
+    const rows = Array.from({ length: 1500 }, (_, i) => `${i}\t2020-01-${String((i % 28) + 1).padStart(2, "0")}\t-${i}\tit's\n`).join("");
+    const copy = (table: string) => `COPY ${table} (a, b, c, d) FROM stdin;\n${rows}\\.\n\n`;
+    const after = "CREATE TABLE last (a int);\nCREATE VIEW v AS SELECT * FROM last;\n";
+    const read = (text: string) => {
+      const { edges, statementsNotRead } = extractFileNative("sql", "db/dump.sql", text);
+      return { tables: edges.map((e) => e.dst_name), statementsNotRead };
+    };
+    const dumped = (between: string) => read(`${copy("first")}${between}${copy("second")}${after}`);
+    const tables = ["first", "second", "last", "last", "v"];
+    expect(dumped("")).toEqual({ tables, statementsNotRead: 0 });
+    expect(dumped(`SELECT 1 FROM long WHERE a = 1${" OR a = 'it''s;'".repeat(DEEP)};\n`)).toEqual({ tables, statementsNotRead: 1 });
+  });
 });
