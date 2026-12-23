@@ -22,14 +22,14 @@ release is tagged `vX.Y.Z`, a release candidate `vX.Y.Z-rc.N` and a build of the
 
 There is no stable release yet, and `releases/latest` skips prereleases, so the commands below name
 a release by its tag: replace `<version>` with one from the releases page, such as
-`0.1.0-dev.18.gh52`. Releases made before the install scripts were added hold no `install.sh` or
+`0.1.0-rc.1`. Releases made before the install scripts were added hold no `install.sh` or
 `install.ps1`. Once a stable release exists, `releases/latest/download/install.sh` works too.
 
 **macOS and Linux**, with no Node or npm:
 
 ```sh
 curl -fsSL https://github.com/trustmybot/code-graph/releases/download/v<version>/install.sh | sh -s -- --version <version>
-# or the newest dev build
+# or the newest prerelease, a release candidate or a dev build
 curl -fsSL https://github.com/trustmybot/code-graph/releases/download/v<version>/install.sh | sh -s -- --dev
 ```
 
@@ -42,7 +42,7 @@ prints the line to add. `install.sh --help` lists every option.
 
 ```powershell
 & ([scriptblock]::Create((irm https://github.com/trustmybot/code-graph/releases/download/v<version>/install.ps1))) -Version <version>
-# or the newest dev build
+# or the newest prerelease, a release candidate or a dev build
 & ([scriptblock]::Create((irm https://github.com/trustmybot/code-graph/releases/download/v<version>/install.ps1))) -Dev
 ```
 
