@@ -30,7 +30,7 @@ const RESOLVE = ["native/resolve", "native/name-based-reasons", "imports", "reex
  */
 export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/build": ["native/build", "native/graph-db", "cli/checkout-layers"],
-  "rust/build/src/database": ["native/graph-db", "standard-terms-migration", "strategy-rename-migration", "miss-lookup-migration"],
+  "rust/build/src/database": ["native/graph-db", "layer-note-kinds", "standard-terms-migration", "strategy-rename-migration", "miss-lookup-migration"],
   "rust/build/src/git_source": ["native/rest-tooling", "no-commit"],
   "rust/build/src/languages": ["native/file-choice"],
   "rust/build/src/layer": ["native/build", "native/graph-db", "cli/checkout-layers", "type-uses", "value-references", "path-constants"],
