@@ -452,7 +452,7 @@
     "title": "List the repo's areas",
     "group": "planning",
     "listedWhen": "areas",
-    "description": "List the repo's areas, the named parts files belong to, with patterns, placements, file counts and whether each still matches, a placement whose symbol is gone marked gone, and the files in no area. Use it when you need the repo's parts, or the names the area fields of find and scope take. Returns JSON: the areas, and the unplaced files' count and first files. To plan a change, code_graph_scope drafts its files and tests in one call.",
+    "description": "List the repo's areas, the named parts files belong to, with patterns, placements, file counts and whether each still matches, a placement whose symbol is gone marked gone, and the files in no area. Use it when you need the repo's parts, or the names the area fields of find and scope take. Returns JSON: the areas, and the unplaced files' count and first files. code_graph_edges shows the calls and imports between areas. To plan a change, code_graph_scope drafts its files and tests in one call.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -469,10 +469,10 @@
   },
   {
     "name": "code_graph_edges",
-    "title": "List calls between areas",
+    "title": "List calls and imports between areas",
     "group": "coding",
-    "listedWhen": "areas",
-    "description": "List the resolved calls and imports from one area into another, to check the project's layering against its design. With from and to: the file pairs between them, each with its count and sample edges. With only from or only to: the edge counts to or from each other area, files in no area as null. With neither: the counts between every pair of areas. Edges inside one area are left out of counts. Use it when you check which parts depend on which, instead of a linter run. Returns JSON: the pairs or rows, most first, paged by limit and offset, with their totals. While coding, code_graph_symbol shows one symbol's callers, calls and tests before you change it.",
+    "listedWhen": null,
+    "description": "List the calls and imports that cross from one area (a module, package or layer) into another. Use it when you check a module boundary or dependency rule, look for cross-module imports, or need to know which parts depend on which. With from and to: the file pairs, each with its count and sample edges. With one of them: the counts to or from each other area, files in no area as null. With neither: the counts between every pair. Only resolved edges count, and those inside one area are left out. Returns JSON: the pairs or rows, most first, paged by limit and offset, with their totals. It needs areas; with none declared, it says so. While coding, code_graph_symbol shows one symbol's callers, calls and tests before you change it.",
     "inputSchema": {
       "type": "object",
       "properties": {

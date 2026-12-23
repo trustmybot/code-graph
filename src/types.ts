@@ -79,9 +79,10 @@ export type Page = {
 /**
  * The answer: with `from` and `to`, the file pairs between them; with one of them, the counts to or
  * from each other area; with neither, the matrix. `total` counts the pairs or rows before the page,
- * `edges` the edges they hold.
+ * `edges` the edges they hold. `note` is there only when no area but the built-in one is declared, and
+ * says that areas are what the answer compares.
  */
-export type AreaEdges = (Page & {
+export type AreaEdges = { note?: string } & ((Page & {
   view: "pairs";
   from: string;
   to: string;
@@ -101,10 +102,11 @@ export type AreaEdges = (Page & {
   view: "matrix";
   edges: number;
   rows: AreaPairCount[];
-});
+}));
 /**
  * The resolved calls and imports of `layer` from one area into another, as `options` asks.
- * An area the graph does not have throws UnknownAreaError; a limit or offset out of range throws RangeError.
+ * An area the graph does not have throws UnknownAreaError, unless no area but the built-in one is
+ * declared: the answer then holds a note instead; a limit or offset out of range throws RangeError.
  */
 export declare function areaEdges(db: Database, layer: string, options?: AreaEdgesOptions): AreaEdges;
 export type DeadCodeCategory = (typeof DEAD_CODE_CATEGORIES)[number];
@@ -395,7 +397,7 @@ export declare function symbolLines(answer: {
   callsTo?: CallsTo;
 } & NotReadNote): string[];
 export declare function scopeLines(answer: ScopeResult & NotReadNote): string[];
-/** The edges between areas: the file pairs with their sample edges, or the counts by area, with the page and the totals. */
+/** The edges between areas: the file pairs with their sample edges, or the counts by area, with the page and the totals, then the note when no area is declared. */
 export declare function areaEdgesLines(answer: AreaEdges): string[];
 /** The unresolved calls of one page: a headline with the totals, then each group with its names or reasons and its call sites. */
 export declare function unresolvedLines(answer: UnresolvedCalls): string[];

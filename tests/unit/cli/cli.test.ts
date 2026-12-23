@@ -475,6 +475,20 @@ describe("code-graph edges", () => {
     expect((await cg(["edges", "--limit", "1", "--offset", "1"])).out).toContain("showing none of 1 (--offset, --limit)");
   });
 
+  test("with no area declared, exits 0 and says that areas are what it compares", async () => {
+    expect((await cg(["index", "--strategy", "name-based"])).code).toBe(0);
+    for (const args of [[], ["--from", "cart"], ["--from", "cart", "--to", "billing"]]) {
+      const run = await cg(["edges", ...args]);
+      expect(run.err).toBe("");
+      expect(run.code).toBe(0);
+      expect(run.out).toContain("\nAreas are what this compares: ");
+      expect(run.out).toContain("None are declared in this graph");
+    }
+    expect(JSON.parse((await cg(["edges", "--json"])).out).note).toStartWith("Areas are what this compares: ");
+    await withAreas();
+    expect((await cg(["edges"])).out).not.toContain("Areas are what this compares");
+  });
+
   test("an unknown area exits 1 naming the areas the graph has", async () => {
     await withAreas();
     const run = await cg(["edges", "--from", "nowhere"]);
@@ -486,6 +500,8 @@ describe("code-graph edges", () => {
     const help = await cg(["edges", "--help"]);
     expect(help.code).toBe(0);
     expect(help.out).toStartWith("Usage: code-graph edges");
+    expect(help.out).toContain("List the calls and imports that cross from one area (a module, package or layer) into another,");
+    expect(help.out).toContain("It needs areas; with none declared, it says so.");
     expect((await cg(["--help"])).out).toMatch(/^  edges {2,}list the calls and imports from one area into another$/m);
     for (const [args, says] of [
       [["--kind", "calls"], "--kind must be call or import, got calls"],

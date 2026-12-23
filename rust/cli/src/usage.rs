@@ -67,9 +67,11 @@ pub const DUPLICATES_USAGE: &str = r#"Usage: code-graph duplicates [--by name|si
   --help         print this help"#;
 
 pub const EDGES_USAGE: &str = r#"Usage: code-graph edges [--from <area>] [--to <area>] [--kind call|import] [--limit <n>] [--offset <n>]
-  List the resolved calls and imports from one area into another, to check the layering.
+  List the calls and imports that cross from one area (a module, package or layer) into another,
+  to check a module boundary or dependency rule. Only resolved edges count.
   With --from and --to, the file pairs between them with sample edges; with one of them, the
   counts to or from each other area; with neither, the counts between every pair of areas.
+  It needs areas; with none declared, it says so.
   --from <area>   the area the edges leave
   --to <area>     the area the edges enter
   --kind <kind>   only calls (call) or only imports (import); both by default

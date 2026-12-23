@@ -666,8 +666,17 @@ pub fn scope_lines(answer: &Value) -> Vec<String> {
     lines
 }
 
-/// The edges between areas: the file pairs with their sample edges, or the counts by area, with the page and the totals.
+/// The edges between areas: the file pairs with their sample edges, or the counts by area, with the page and the totals,
+/// then the answer's note when no area is declared.
 pub fn area_edges_lines(answer: &Value) -> Vec<String> {
+    let mut lines = area_edge_counts_lines(answer);
+    if let Some(note) = answer.get("note") {
+        lines.push(display(Some(note)));
+    }
+    lines
+}
+
+fn area_edge_counts_lines(answer: &Value) -> Vec<String> {
     let kinds = match answer.get("kind") {
         Some(Value::Null) => "calls and imports".to_string(),
         kind => format!("{}s", display(kind)),

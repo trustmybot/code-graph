@@ -372,6 +372,7 @@ pub struct AreaEdgesOptions {
 /// The resolved calls and imports of `layer` of the graph `db` from one area into another,
 /// as `areaEdges(db, layer, options)` answers them; an unknown area and a limit or offset out of
 /// range are refused in the words of `UnknownAreaError` and the TypeScript `RangeError`.
+/// With no area of its own, a graph answers any area with a note instead.
 #[napi(js_name = "areaEdges")]
 pub fn area_edges_of(
     db: crate::handle::GraphRef,

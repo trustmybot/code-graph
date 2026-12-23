@@ -15,7 +15,7 @@ import path from "node:path";
 import type { Actor } from "../../../src/index.ts";
 import { ensureCliBinary } from "../native/cli-binary.ts";
 import { runCli } from "../rust-cli.ts";
-import { buildLayer, graphDbPath, layerNoteText, layerRow, openGraphDb, parseAnchor, upsertArea, upsertConcept } from "../../../src/index.ts";
+import { buildLayer, graphDbPath, layerNoteText, layerRow, listAreas, openGraphDb, parseAnchor, upsertArea, upsertConcept } from "../../../src/index.ts";
 import { createServer, GraphSession, SERVER_NAME, SERVER_VERSION, TOOL_GROUP_KEY, TOOL_GROUPS, TOOLS } from "../../../src/mcp/index.ts";
 import { restoreEnv, setEnv } from "../../lib/env.ts";
 import { commitFiles, gitRepo } from "../../lib/project.ts";
@@ -39,7 +39,7 @@ const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: 
 const WRITES_DIFF_LAYERS = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const annotationsOf = (name: string) => (name === "code_graph_diff" ? WRITES_DIFF_LAYERS : READ_ONLY);
 
-const BASE_TOOLS = ["code_graph_map", "code_graph_find", "code_graph_scope", "code_graph_stats", "code_graph_impact", "code_graph_tests_for", "code_graph_symbol", "code_graph_duplicates", "code_graph_unresolved", "code_graph_dead", "code_graph_path", "code_graph_diff"];
+const BASE_TOOLS = ["code_graph_map", "code_graph_find", "code_graph_scope", "code_graph_stats", "code_graph_impact", "code_graph_tests_for", "code_graph_symbol", "code_graph_duplicates", "code_graph_edges", "code_graph_unresolved", "code_graph_dead", "code_graph_path", "code_graph_diff"];
 const ALL_TOOLS = [
   "code_graph_map",
   "code_graph_find",
@@ -75,7 +75,7 @@ const TITLES: Record<string, string> = {
   code_graph_impact: "List a change's impact",
   code_graph_tests_for: "List the tests for a change",
   code_graph_path: "List call paths",
-  code_graph_edges: "List calls between areas",
+  code_graph_edges: "List calls and imports between areas",
   code_graph_area_list: "List the repo's areas",
   code_graph_concept_list: "List the code graph's concepts",
   code_graph_diff: "Diff two versions by symbol",
@@ -163,7 +163,7 @@ describe("the tool list", () => {
     await client.close();
   });
 
-  test("lists the area and concept tools once the graph holds an area and a concept", async () => {
+  test("lists code_graph_area_list and code_graph_concept_list once the graph holds an area and a concept", async () => {
     const repo = path.join(scratch, "shop");
     const commit = gitRepo(repo, SHOP);
     await index(repo);
@@ -314,7 +314,46 @@ describe("code_graph_edges", () => {
       expect(refused.isError).toBe(true);
       expect(texts(refused)[0]).toBe(message);
     }
+    // With areas to compare, the answer has no note, with edges or with none.
+    expect(answer).not.toHaveProperty("note");
+    expect(json(await call(client, "code_graph_edges", { from: "billing", to: "cart" }))).not.toHaveProperty("note");
     await client.close();
+  });
+
+  test("is listed and answers, saying that areas are what it compares, with only the tests area and with no area at all", async () => {
+    const repo = path.join(scratch, "shop");
+    gitRepo(repo, SHOP);
+    await index(repo);
+    for (const held of [["tests"], []]) {
+      const db = openGraphDb(repo);
+      try {
+        if (held.length === 0) db.run("DELETE FROM areas");
+        expect(listAreas(db).map((area) => area.name)).toEqual(held);
+      } finally {
+        db.close();
+      }
+      const client = await connect(repo);
+      expect((await client.listTools()).tools.map((t) => t.name)).toContain("code_graph_edges");
+      for (const args of [{}, { from: "cart" }, { to: "tests" }, { from: "cart", to: "billing", kind: "import" }]) {
+        const result = await call(client, "code_graph_edges", args);
+        expect(result.isError).toBeUndefined();
+        const answer = json(result) as { total: number; edges: number; note: string };
+        expect(answer).toMatchObject({ total: 0, edges: 0 });
+        expect(answer.note).toStartWith("Areas are what this compares: ");
+        expect(answer.note).toContain("None are declared in this graph");
+        expect(answer.note).toContain("upsertArea");
+      }
+      // A malformed call is refused as on any graph.
+      expect((await call(client, "code_graph_edges", { limit: 101 })).isError).toBe(true);
+      await client.close();
+    }
+  });
+
+  test("its description leads with the question it answers, and code_graph_area_list names it", () => {
+    const { description } = TOOLS.code_graph_edges;
+    expect(description).toStartWith("List the calls and imports that cross from one area (a module, package or layer) into another. Use it when ");
+    for (const words of ["module boundary", "dependency rule", "cross-module imports", "with none declared, it says so"]) expect(description).toContain(words);
+    expect(TOOLS.code_graph_area_list.description).toContain("code_graph_edges shows the calls and imports between areas.");
   });
 });
 
