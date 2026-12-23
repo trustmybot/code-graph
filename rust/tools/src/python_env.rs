@@ -23,8 +23,8 @@ use code_graph_extract::settings::quoted::unquoted;
 use regex::{Captures, Regex};
 use tree_sitter::{Node, Parser};
 
-use crate::go::new_folder;
 use crate::kit::{PATH_DELIMITER, on_path};
+use crate::scratch::ScratchPlace;
 use crate::spawn::command_in;
 
 /// The file that marks a folder as a virtual environment (PEP 405).
@@ -504,11 +504,9 @@ import json\n\
 json.dump(dict(path=sys.path, prefix=sys.prefix), sys.stdout)";
 
 /// The folders the interpreter imports from, as it reports them, or why it gave none.
-pub fn ask_package_paths(program: &str) -> Result<Vec<String>, String> {
-    let empty = new_folder(&std::env::temp_dir(), "code-graph-python-ask-")?;
-    let asked = run_for(program, &empty);
-    let _ = std::fs::remove_dir_all(&empty);
-    let stdout = asked?;
+pub fn ask_package_paths(program: &str, place: &ScratchPlace) -> Result<Vec<String>, String> {
+    let empty = place.make()?;
+    let stdout = run_for(program, empty.path())?;
     let value: serde_json::Value =
         serde_json::from_str(stdout.trim()).map_err(|e| format!("its answer is not JSON ({e})"))?;
     let paths = value

@@ -18,6 +18,7 @@ import { restoreEnv, setEnv } from "../../lib/env.ts";
 import { commitFiles, gitRepo, writeFiles } from "../../lib/project.ts";
 import { openSqlite } from "../../lib/graph-file.ts";
 import { MAIN_LAYER } from "../../lib/values.ts";
+import { privateStateDir } from "../../lib/private-folder.ts";
 
 setDefaultTimeout(30_000);
 
@@ -61,9 +62,8 @@ const short = (sha: string): string => sha.slice(0, 12);
  * A type-based index installs the tools its languages miss: a test's state folder of its own, whose
  * tools.json turns installs off, so no test downloads one. Answers the folder.
  */
-function noInstalls(name = "no-installs"): string {
-  const stateDir = path.join(scratch, name);
-  mkdirSync(stateDir, { recursive: true });
+function noInstalls(): string {
+  const stateDir = privateStateDir();
   writeFileSync(path.join(stateDir, "tools.json"), JSON.stringify({ install: false }));
   setEnv("CODE_GRAPH_STATE_DIR", stateDir);
   return stateDir;
@@ -255,7 +255,7 @@ describe("the reads", () => {
   });
 
   test("with installs off, a type-based index installs nothing, still builds, and the note names `tools install`", async () => {
-    const stateDir = noInstalls("installs-off");
+    const stateDir = noInstalls();
     setEnv("PATH", path.dirname(spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim()));
     const run = await cg(["index", "--strategy", "type-based"]);
     expect(run.code).toBe(0);
@@ -273,7 +273,7 @@ describe("the reads", () => {
   test("stats lists the layer's notes, actionable apart from informational", async () => {
     // Type-based with no TypeScript compiler in an empty state folder of its own (another test file may
     // install one in the shared one): the note names the tool to install.
-    noInstalls("empty-state");
+    noInstalls();
     setEnv("PATH", path.dirname(spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim()));
     await cg(["index", "--strategy", "type-based"]);
     const json = JSON.parse((await cg(["stats", "--json"])).out);
@@ -283,7 +283,7 @@ describe("the reads", () => {
   });
 
   test("a note that holds \"; \" is one note, on a new graph and on one an older build wrote as prose", async () => {
-    noInstalls("empty-state");
+    noInstalls();
     setEnv("PATH", path.dirname(spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim()));
     await cg(["index", "--strategy", "type-based"]);
     const notesNow = async () => ({ json: JSON.parse((await cg(["stats", "--json"])).out).notes, lines: (await cg(["stats"])).out.split("\n").filter((line) => line.startsWith("Note (")) });
@@ -307,7 +307,7 @@ describe("the reads", () => {
   });
 
   test("an older graph's prose note shows its actionable part once, and the rest once as informational", async () => {
-    noInstalls("empty-state");
+    noInstalls();
     setEnv("PATH", path.dirname(spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim()));
     await cg(["index", "--strategy", "type-based"]);
     const [actionable] = JSON.parse((await cg(["stats", "--json"])).out).notes.actionable as string[];

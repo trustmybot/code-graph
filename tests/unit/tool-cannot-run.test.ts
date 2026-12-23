@@ -3,7 +3,7 @@
 // stale when the tool or the installed packages change", edge case 3). The package's stillBuiltWith
 // and buildLayer, and the `code-graph` command's index and diff, each decide reuse by that rule.
 import { afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { BASE_LAYER, buildLayer, type BuildStats, type CopyPlaces, machinePlaces, openGraphDb, stillBuiltWith } from "../../src/index.ts";
@@ -15,6 +15,8 @@ import { commitFiles, gitRepo, RECORD_IGNORE } from "../lib/project.ts";
 import { REPO_ROOT } from "../lib/paths.ts";
 import { MAIN_LAYER } from "../lib/values.ts";
 import { ensureCliBinary } from "./native/cli-binary.ts";
+import { pyrefly } from "./native/pyrefly-tool.ts";
+import { privateStateDir } from "../lib/private-folder.ts";
 
 setDefaultTimeout(120_000);
 beforeAll(installPinnedTools);
@@ -89,7 +91,7 @@ describe("the package", () => {
 
   test("the record names each tool that could not be opened and why, a missing copy too", async () => {
     const commit = gitRepo(repo, { ...TILL, "pick.py": "def pick():\n    return 1\n" });
-    const noPython = { ...places(), stateDir: path.join(scratch, "state"), home: scratch };
+    const noPython = { ...places(), stateDir: privateStateDir(), home: scratch };
     mkdirSync(path.join(noPython.stateDir, "tools"), { recursive: true });
     const missing = (await build(commit, noPython)).builtWith!;
     for (const tool of [COMPILER, "Pyrefly"]) {
@@ -202,7 +204,7 @@ describe("Go, whose helper is built to open the tool", () => {
     const script = ["#!/bin/sh", 'case "$1" in', '  version) echo "go version go1.22.0 stubos/stubarch" ;;', `  env) if [ "$2" = "-json" ]; then echo '${env}'; else echo ""; fi ;;`, `  *) echo build >> '${log}'; echo "no go/types" >&2; exit 1 ;;`, "esac", ""].join("\n");
     writeFileSync(path.join(bin, "go"), script);
     chmodSync(path.join(bin, "go"), 0o755);
-    return { builds: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").length : 0), at: { searchPath: bin, stateDir: path.join(scratch, "state"), program: "code-graph" } };
+    return { builds: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").length : 0), at: { searchPath: bin, stateDir: privateStateDir(), program: "code-graph" } };
   }
   const LOOM = { ".gitignore": RECORD_IGNORE, "go.mod": "module example.test/loom\n\ngo 1.22\n", "loom.go": "package loom\n\nfunc Weave() int { return knot() }\n\nfunc knot() int { return 1 }\n" };
 
@@ -290,5 +292,48 @@ describe("the code-graph command, run from a folder that ships no process script
     const candidate = (script: string | undefined): string => JSON.parse(run(["diff", "HEAD~1", "HEAD", "--json"], script)).candidate.layer;
     expect(candidate(undefined)).toBe(MAIN_LAYER);
     expect(candidate(PROCESS_SCRIPT)).toStartWith("diff:");
+  });
+});
+
+describe("a settings file of the user's own above the state folder that makes a tool fail", () => {
+  /** Builds the repo twice with a state folder in a folder of its own, the second time with `file` in that folder, and answers the second build's note and its calls. */
+  async function buildBelow(file: string, text: string): Promise<{ note: string | null; calls: unknown[] }> {
+    const commit = gitRepo(repo, {
+      ".gitignore": RECORD_IGNORE,
+      "Cargo.toml": '[package]\nname = "one"\nversion = "0.1.0"\nedition = "2021"\n',
+      "src/lib.rs": "pub fn a() {\n    b();\n}\nfn b() {}\n",
+      "till.py": "def sell():\n    return ring()\n\n\ndef ring():\n    return 1\n",
+    });
+    const above = privateStateDir();
+    const at = { ...machinePlaces(), stateDir: path.join(above, "state") };
+    mkdirSync(at.stateDir);
+    writeFileSync(path.join(at.stateDir, "tools.json"), JSON.stringify({ paths: { pyrefly: pyrefly() } }));
+    await build(commit, at);
+    expect(typeBasedEdges()[BASE_LAYER]).toBe(2);
+    writeFileSync(path.join(above, file), text);
+    const db = openGraphDb(repo, null);
+    try {
+      const { actionableNote } = await buildLayer(db, repo, commit, BASE_LAYER, { strategy: "type-based", places: at, force: true });
+      // Nothing is left of the run that failed.
+      expect(readdirSync(path.join(at.stateDir, "scratch"))).toEqual([]);
+      const calls = db.query("SELECT dst_name, call_state, strategy, reason FROM edges WHERE layer = ? AND call_state IS NOT NULL ORDER BY dst_name").all(BASE_LAYER);
+      return { note: actionableNote, calls };
+    } finally {
+      db.close();
+    }
+  }
+  const B = { dst_name: "b", call_state: "resolved", strategy: "type-based", reason: null };
+  const RING = { dst_name: "ring", call_state: "resolved", strategy: "type-based", reason: null };
+
+  test("Pyrefly's: a note, and name-based resolution for Python", async () => {
+    const { note, calls } = await buildBelow("pyrefly.toml", "not toml [\n");
+    expect(note).toContain("failed (Pyrefly failed: ERROR ");
+    expect(calls).toEqual([B, { ...RING, strategy: "name-based" }]);
+  });
+
+  test("Cargo's, a workspace that does not name the crate: a note, and the crate's calls are tool errors", async () => {
+    const { note, calls } = await buildBelow("Cargo.toml", '[workspace]\nmembers = ["other"]\n');
+    expect(note).toContain("`rust-analyzer scip` failed (");
+    expect(calls).toEqual([{ ...B, call_state: "unresolved", reason: "tool-error" }, RING]);
   });
 });

@@ -22,6 +22,7 @@ import { setEnv, restoreEnv } from "../lib/env.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
 import { buildLayer, layerRow, openGraphDb, toolLine, toolRows } from "../../src/index.ts";
 import { toolsFolder } from "../../src/languages/tool-kit.ts";
+import { privateStateDir } from "../lib/private-folder.ts";
 
 /** The names the Rust tool layer uses (rust/tools/src/go.rs, rust/tools/src/copy.rs, rust/build/src/tool_edges.rs). */
 const HELPER = "gotypes";
@@ -48,7 +49,7 @@ function commit(files: Record<string, string>): string {
 
 beforeEach(() => {
   project = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-gohelper-")));
-  state = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-gohelper-state-")));
+  state = privateStateDir();
   scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-gohelper-scratch-")));
   git(project, "init", "-q", "-b", "main");
   setEnv("CODE_GRAPH_STATE_DIR", state);

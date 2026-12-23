@@ -27,6 +27,7 @@ use crate::contract::{
     ProgramCopy, ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode, ToolSink, UnresolvedReason,
 };
 use crate::kit::{CopyPlaces, at_least, file_name, join, tools_folder, version_numbers};
+use crate::scratch::ScratchPlace;
 use crate::spawn::{
     absolute, command_in, command_in_own_folder, program_path, set_search_path, spawn_failure,
 };
@@ -503,11 +504,10 @@ pub fn run_helper(
     read: &dyn Fn(&str) -> Option<String>,
     program: &str,
     helper: &str,
+    place: &ScratchPlace,
 ) -> Result<HelperOutput, String> {
-    let scratch = new_folder(&std::env::temp_dir(), "code-graph-gotypes-")?;
-    let answer = run_in(&scratch, files, read, program, helper);
-    let _ = std::fs::remove_dir_all(&scratch);
-    answer
+    let scratch = place.make()?;
+    run_in(scratch.path(), files, read, program, helper)
 }
 
 /// A node of one file, by its index among all the input's nodes.
@@ -704,6 +704,7 @@ pub struct GoTypeChecker {
 struct OpenedGo {
     program: String,
     helper: String,
+    scratch: ScratchPlace,
 }
 
 impl OpenedTool for OpenedGo {
@@ -711,7 +712,13 @@ impl OpenedTool for OpenedGo {
         sink.read_from(&cache_folders(
             sums_of(&input.files, input.read).iter().map(String::as_str),
         ));
-        let out = run_helper(&input.files, input.read, &self.program, &self.helper)?;
+        let out = run_helper(
+            &input.files,
+            input.read,
+            &self.program,
+            &self.helper,
+            &self.scratch,
+        )?;
         Ok(Answered::Answers(answer_calls(
             &input.nodes,
             &input.calls,
@@ -730,11 +737,17 @@ impl LanguageTool for GoTypeChecker {
     }
 
     /// The first index of a Go repo builds the helper; a failed build means name-based resolution.
-    fn open(&self, _repo_dir: &Path, found: &FoundCopy, places: &CopyPlaces) -> Opened {
+    /// The state folder is checked before the helper, which is kept there, is built or run.
+    fn open(&self, repo_dir: &Path, found: &FoundCopy, places: &CopyPlaces) -> Opened {
+        let scratch = match ScratchPlace::open(&places.state_dir, Some(repo_dir)) {
+            Ok(scratch) => scratch,
+            Err(why) => return Opened::Unavailable(why),
+        };
         match built_helper(&found.path, &places.state_dir) {
             Ok(helper) => Opened::Tool(Box::new(OpenedGo {
                 program: found.path.clone(),
                 helper,
+                scratch,
             })),
             Err(why) => Opened::Unavailable(why),
         }
@@ -742,17 +755,22 @@ impl LanguageTool for GoTypeChecker {
 
     /// Opening builds the helper, a compile of go/types, so a check reads what that build needs
     /// instead: a `go` that reports its settings, its root with go/types' source, and a build cache
-    /// and a tools folder it can write.
+    /// and a tools folder it can write. With the helper built, opening is cheap and is itself the
+    /// check: what lacks then is a place for scratch folders.
     fn open_conditions(&self, found: &FoundCopy, places: &CopyPlaces) -> Option<String> {
         let env = match go_env(&found.path) {
             Ok(env) => env,
             Err(_) => return Some("go env: none".to_string()),
         };
+        let helper = helper_of(&env, &places.state_dir);
+        if helper.built {
+            return None;
+        }
         let get = |name: &str| env.get(name).map(String::as_str).unwrap_or_default();
         let says = |held: bool, yes: &str, no: &str| (if held { yes } else { no }).to_string();
         let source = join(&[get("GOROOT"), "src", "go", "types"]);
         let mut lines = vec![
-            format!("helper: {}", helper_of(&env, &places.state_dir).key),
+            format!("helper: {}", helper.key),
             format!(
                 "{source}: {}",
                 says(Path::new(&source).exists(), "held", "not held")
@@ -1045,9 +1063,12 @@ mod tests {
             version: String::new(),
             note: None,
         };
-        let Opened::Unavailable(why) =
-            GO_TYPE_CHECKER.open(Path::new("."), &found, &CopyPlaces::default())
-        else {
+        let own = crate::scratch::testing::PrivateFolder::new("no-go");
+        let places = CopyPlaces {
+            state_dir: own.state_dir(),
+            ..CopyPlaces::default()
+        };
+        let Opened::Unavailable(why) = GO_TYPE_CHECKER.open(Path::new("."), &found, &places) else {
             panic!("no go opens nothing");
         };
         assert_eq!(

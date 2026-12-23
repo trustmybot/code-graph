@@ -11,6 +11,7 @@ import { BASE_LAYER, buildLayer, type CopyPlaces, installTool, languageNamed, la
 import { nativeAddonPath } from "../../../src/native/index.ts";
 import { gitRepo } from "../../lib/project.ts";
 import { ensureNativeAddon } from "./parity.ts";
+import { privateStateDir } from "../../lib/private-folder.ts";
 
 ensureNativeAddon();
 
@@ -23,7 +24,7 @@ beforeEach(() => {
   scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-build-installs-")));
   repo = path.join(scratch, "shop");
   commit = gitRepo(repo, { "src/shop.ts": "export function total(): number {\n  return 1;\n}\n" });
-  places = { searchPath: path.join(scratch, "no-programs"), stateDir: path.join(scratch, "state") };
+  places = { searchPath: path.join(scratch, "no-programs"), stateDir: privateStateDir() };
 });
 
 afterEach(() => rmSync(scratch, { recursive: true, force: true }));

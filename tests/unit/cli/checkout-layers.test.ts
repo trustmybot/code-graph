@@ -16,6 +16,7 @@ import { git } from "../../lib/git.ts";
 import { openSqlite } from "../../lib/graph-file.ts";
 import { commitFiles, gitRepo, RECORD_IGNORE } from "../../lib/project.ts";
 import { MAIN_LAYER } from "../../lib/values.ts";
+import { privateStateDir } from "../../lib/private-folder.ts";
 
 setDefaultTimeout(30_000);
 
@@ -229,8 +230,7 @@ describe("the layer a read answers from when none is named", () => {
 
 /** A state folder whose tools.json turns installs off, so nothing is downloaded. */
 function noInstalls(): string {
-  const dir = path.join(scratch, "state");
-  mkdirSync(dir, { recursive: true });
+  const dir = privateStateDir();
   writeFileSync(path.join(dir, "tools.json"), JSON.stringify({ install: false }));
   return dir;
 }

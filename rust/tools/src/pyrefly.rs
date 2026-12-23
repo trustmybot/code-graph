@@ -31,13 +31,14 @@ use crate::contract::{
     ReleaseArchive, ReleaseAsset, ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode, ToolRelease,
     ToolSink, UnresolvedReason,
 };
-use crate::go::{folders_of, new_folder};
+use crate::go::folders_of;
 use crate::kit::{CopyPlaces, at_least, join, version_numbers};
 use crate::python_env::{
     Environment, NO_ENVIRONMENT, PyreflySettings, ask_package_paths, environment_of,
 };
 use crate::python_init::Constructions;
 use crate::python_types::{PythonModules, PythonTool, PythonTypes, RunAgain};
+use crate::scratch::ScratchPlace;
 use crate::spawn::{absolute, command_in, command_in_own_folder, spawn_failure};
 
 /// The program: the user's own `pyrefly`, else code-graph's copy.
@@ -1257,12 +1258,15 @@ pub struct Checked {
 }
 
 /// The site-packages folders the environment gives a type checker, or why it gives none.
-pub(crate) fn packages_of(environment: &Environment) -> Result<Vec<String>, String> {
+pub(crate) fn packages_of(
+    environment: &Environment,
+    place: &ScratchPlace,
+) -> Result<Vec<String>, String> {
     match environment {
         Environment::Folder(dir) => Ok(crate::python_env::site_packages_of(Path::new(&absolute(
             &dir.to_string_lossy(),
         )))),
-        Environment::Interpreter(program) => ask_package_paths(program).map_err(|why| {
+        Environment::Interpreter(program) => ask_package_paths(program, place).map_err(|why| {
             format!("the Python on the PATH ({program}) did not say where its packages are ({why})")
         }),
         Environment::None(why) => Err(why.clone()),
@@ -1491,6 +1495,7 @@ fn run_in(
     read: &dyn Fn(&str) -> Option<String>,
     program: &str,
     environment: &Environment,
+    place: &ScratchPlace,
 ) -> Result<Checked, String> {
     let repo = scratch.join("repo");
     let out = scratch.join("pysa");
@@ -1508,7 +1513,7 @@ fn run_in(
         .map(|settings| (settings, own_packages(&own, settings)))
         .collect();
     let named = projects.iter().any(|(_, folders)| !folders.is_empty());
-    let packages = packages_of(environment);
+    let packages = packages_of(environment, place);
     let installed = packages.iter().flatten();
     // A file under no settings file reads the arguments alone, and an argument replaces the folders
     // of every settings file. Were it left without the environment's packages, its import of one
@@ -1587,11 +1592,10 @@ pub fn run_pyrefly(
     read: &dyn Fn(&str) -> Option<String>,
     program: &str,
     environment: &Environment,
+    place: &ScratchPlace,
 ) -> Result<Checked, String> {
-    let scratch = new_folder(&std::env::temp_dir(), "code-graph-pyrefly-")?;
-    let checked = run_in(&scratch, files, read, program, environment);
-    let _ = std::fs::remove_dir_all(&scratch);
-    checked
+    let scratch = place.make()?;
+    run_in(scratch.path(), files, read, program, environment, place)
 }
 
 /// The settings file Pyrefly reads at the repo's root, as it chooses: `pyrefly.toml`, else a
@@ -1629,12 +1633,23 @@ pub struct PyreflyTool {
 struct OpenedPyrefly {
     program: String,
     environment: Environment,
+    scratch: ScratchPlace,
+}
+
+impl OpenedPyrefly {
+    fn run(
+        &self,
+        files: &[(String, String)],
+        read: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Checked, String> {
+        run_pyrefly(files, read, &self.program, &self.environment, &self.scratch)
+    }
 }
 
 impl OpenedTool for OpenedPyrefly {
     fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
         let modules = PythonModules::chosen(PythonTool::Pyrefly)?;
-        let mut checked = run_pyrefly(&input.files, input.read, &self.program, &self.environment)?;
+        let mut checked = self.run(&input.files, input.read)?;
         checked.report.aliases = modules.aliases;
         if let Some(why) = &checked.no_environment {
             let read = if checked.settings_name_packages {
@@ -1663,7 +1678,7 @@ impl OpenedTool for OpenedPyrefly {
             &constructions,
         );
         let again = |files: &[(String, String)]| {
-            run_pyrefly(files, input.read, &self.program, &self.environment).map(|c| {
+            self.run(files, input.read).map(|c| {
                 let mut report = c.report;
                 report.aliases = modules.aliases;
                 Box::new(report) as Box<dyn PythonTypes>
@@ -1717,9 +1732,14 @@ impl LanguageTool for PyreflyTool {
     }
 
     fn open(&self, repo_dir: &Path, found: &FoundCopy, places: &CopyPlaces) -> Opened {
+        let scratch = match ScratchPlace::open(&places.state_dir, Some(repo_dir)) {
+            Ok(scratch) => scratch,
+            Err(why) => return Opened::Unavailable(why),
+        };
         Opened::Tool(Box::new(OpenedPyrefly {
             program: found.path.clone(),
             environment: environment_of(repo_dir, &places.search_path),
+            scratch,
         }))
     }
 
@@ -1858,6 +1878,7 @@ pub static PYREFLY_TOOL: LazyLock<PyreflyTool> = LazyLock::new(|| PyreflyTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::go::new_folder;
 
     #[test]
     fn supported_pyreflys_start_at_1_5() {

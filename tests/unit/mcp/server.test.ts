@@ -21,6 +21,7 @@ import { restoreEnv, setEnv } from "../../lib/env.ts";
 import { commitFiles, gitRepo } from "../../lib/project.ts";
 import { openSqlite } from "../../lib/graph-file.ts";
 import { MAIN_LAYER } from "../../lib/values.ts";
+import { privateStateDir } from "../../lib/private-folder.ts";
 
 setDefaultTimeout(30_000);
 
@@ -544,9 +545,9 @@ describe("code_graph_stats and a note that holds \"; \"", () => {
     gitRepo(repo, SHOP);
     // Type-based with no TypeScript compiler, in an empty state folder: the note says, after a "; ", what installs it.
     // Installs off, so the type-based index downloads no tool.
-    mkdirSync(path.join(scratch, "empty-state"), { recursive: true });
-    writeFileSync(path.join(scratch, "empty-state", "tools.json"), JSON.stringify({ install: false }));
-    setEnv("CODE_GRAPH_STATE_DIR", path.join(scratch, "empty-state"));
+    const emptyState = privateStateDir();
+    writeFileSync(path.join(emptyState, "tools.json"), JSON.stringify({ install: false }));
+    setEnv("CODE_GRAPH_STATE_DIR", emptyState);
     setEnv("PATH", path.dirname(Bun.which("git")!));
     expect(await runCli(["index", "--strategy", "type-based"], { out: () => {}, err: () => {}, cwd: repo })).toBe(0);
     const client = await connect(repo);
@@ -572,9 +573,9 @@ describe("code_graph_stats and a note that holds \"; \"", () => {
     const repo = path.join(scratch, "shop");
     gitRepo(repo, SHOP);
     // Installs off, so the type-based index downloads no tool.
-    mkdirSync(path.join(scratch, "empty-state"), { recursive: true });
-    writeFileSync(path.join(scratch, "empty-state", "tools.json"), JSON.stringify({ install: false }));
-    setEnv("CODE_GRAPH_STATE_DIR", path.join(scratch, "empty-state"));
+    const emptyState = privateStateDir();
+    writeFileSync(path.join(emptyState, "tools.json"), JSON.stringify({ install: false }));
+    setEnv("CODE_GRAPH_STATE_DIR", emptyState);
     setEnv("PATH", path.dirname(Bun.which("git")!));
     expect(await runCli(["index", "--strategy", "type-based"], { out: () => {}, err: () => {}, cwd: repo })).toBe(0);
     // An older build wrote the informational parts first, then the actionable ones, all as one prose line.

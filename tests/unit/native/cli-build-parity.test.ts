@@ -11,6 +11,7 @@ import path from "node:path";
 import { frozenAnswers } from "../../lib/frozen.ts";
 import { gitRepo, RECORD_IGNORE } from "../../lib/project.ts";
 import { ensureCliBinary } from "./cli-binary.ts";
+import { privateStateDir } from "../../lib/private-folder.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(120_000);
@@ -35,7 +36,7 @@ let stateDir: string;
 beforeAll(() => {
   binary = ensureCliBinary();
   scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-cli-build-parity-")));
-  stateDir = path.join(scratch, "state");
+  stateDir = privateStateDir();
   mkdirSync(stateDir, { recursive: true });
   writeFileSync(path.join(stateDir, "tools.json"), JSON.stringify({ install: false }));
 }, 600_000);

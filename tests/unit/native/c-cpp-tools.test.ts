@@ -26,6 +26,7 @@ import { frozenAnswers } from "../../lib/frozen.ts";
 import { PINNED_LEVELDB, PINNED_LIBUV, type PinnedRepo, pinnedRepo } from "../../lib/pinned-repo.ts";
 import { ensureNativeAddon, lines } from "./parity.ts";
 import { savedInput, scrubbed } from "./saved-inputs.ts";
+import { privateStateDir } from "../../lib/private-folder.ts";
 
 setDefaultTimeout(300_000);
 
@@ -38,7 +39,7 @@ type ClangdAddon = {
   clangdSupported(report: string): boolean;
   clangdAnswer(input: string, program: string, repoDir: string): string;
   clangdBuiltWith(repoDir: string, places: string[]): string;
-  javaAnswer(input: string, program: string): string;
+  javaAnswer(input: string, program: string, stateDir: string): string;
   fileLanguages(files: [string, string | null][], gitattributes: [string, string][]): string;
 };
 
@@ -216,7 +217,7 @@ describe("clangd's support and record", () => {
 
   test("the real clangd is found alike, and is supported", () => {
     const folder = path.dirname(clangd());
-    const places: CopyPlaces = { searchPath: folder, stateDir: path.join(scratch, "state") };
+    const places: CopyPlaces = { searchPath: folder, stateDir: privateStateDir() };
     const found = JSON.parse(addon().toolsFindCopy(CLANGD_TOOL, JSON.stringify(places))) as { whose: string; path: string; version: string };
     // clangd's version differs by machine, so the frozen answer names it as a placeholder.
     const version = (f: { version?: string }) => ({ ...f, version: "<version>" });
@@ -525,7 +526,7 @@ for (const repo of [PINNED_LIBUV, PINNED_LEVELDB] as PinnedRepo[]) {
 
 describe("with no clangd on the PATH", () => {
   test("the find order, the tools report and the missing tools answer alike: type-based resolution for C and C++ cannot run", () => {
-    const empty: CopyPlaces = { searchPath: path.join(scratch, "empty"), stateDir: path.join(scratch, "state") };
+    const empty: CopyPlaces = { searchPath: path.join(scratch, "empty"), stateDir: privateStateDir() };
     const found = same("no clangd: found", JSON.parse(addon().toolsFindCopy(CLANGD_TOOL, JSON.stringify(empty))));
     expect(found).toEqual({ missing: "clangd is missing: no `clangd` on PATH or in code-graph's tools folder; `code-graph tools install` installs it" });
     const languages = ["c", "cpp", "go", "json"];
@@ -560,7 +561,7 @@ describe("a program that does not start, worded alike by every adapter", () => {
       calls: edges.filter((e) => e.call === 1 && e.pos !== undefined).map((e) => ({ path: file, pos: e.pos!, name: e.dst_name })),
     };
     expect(input.calls.length).toBe(1);
-    const native = same("a java that is not there", await failureOf(async () => addon().javaAnswer(JSON.stringify(input), gone)));
+    const native = same("a java that is not there", await failureOf(async () => addon().javaAnswer(JSON.stringify(input), gone, process.env.CODE_GRAPH_STATE_DIR!)));
     expect(native).toBe(`the javac adapter failed: ENOENT: no such file or directory, posix_spawn '${gone}'`);
   });
 

@@ -23,6 +23,7 @@ import { restoreEnv, setEnv } from "../../lib/env.ts";
 import { frozenAnswers } from "../../lib/frozen.ts";
 import { ensureNativeAddon, lines, ROOT } from "./parity.ts";
 import { savedInput, scrubbed } from "./saved-inputs.ts";
+import { privateStateDir } from "../../lib/private-folder.ts";
 
 setDefaultTimeout(300_000);
 
@@ -181,7 +182,7 @@ describe("rust-analyzer's reports", () => {
   });
 
   test("the real rust-analyzer is found alike, and is supported", () => {
-    const where = { searchPath: path.dirname(ra()), stateDir: path.join(scratch, "state") };
+    const where = { searchPath: path.dirname(ra()), stateDir: privateStateDir() };
     const found = JSON.parse(addon().toolsFindCopy(JSON.stringify({ tool: "rust-analyzer" }), JSON.stringify(where))) as { whose: string; path: string; version: string };
     // rust-analyzer's version differs by machine, so the frozen answer names it as a placeholder.
     const version = (f: { version?: string }) => ({ ...f, version: "<version>" });
@@ -458,7 +459,7 @@ describe("with no rust-analyzer found", () => {
   test("the find order, the tools report and the missing tools answer alike: type-based resolution for Rust cannot run", () => {
     const empty = path.join(scratch, "empty");
     mkdirSync(empty);
-    const where = { searchPath: empty, stateDir: path.join(scratch, "state") };
+    const where = { searchPath: empty, stateDir: privateStateDir() };
     const run = spawnSync(process.execPath, [path.join(import.meta.dir, "rust-tools-no-tool.ts"), JSON.stringify(where)], {
       encoding: "utf8",
       env: { PATH: empty, HOME: scratch, CARGO_HOME: emptyCargoHome, TMPDIR: scratch },

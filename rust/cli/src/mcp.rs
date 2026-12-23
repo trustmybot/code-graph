@@ -6,7 +6,7 @@
 //! files when missing, an older schema upgraded unless a host uses the file; `.gitignore` when
 //! missing. For an index or working-folder side, a temp copy of the index removed after the run, and objects in `.git/objects`
 //! that no ref names and `git gc` prunes; with type-based resolution, language tools' scratch folders
-//! removed after, and on a Go repo the Go helper, rebuilt in code-graph's tools folder when its key
+//! in code-graph's own state folder, removed after, and on a Go repo the Go helper, rebuilt in code-graph's tools folder when its key
 //! changes (Go version, its source, build flags, machine type), other builds of it removed, with
 //! `go build` writing the user's GOCACHE. It never writes the index, branches, tags, HEAD, stash or
 //! working files (docs/CODE_GRAPH.md, Consumers).

@@ -50,7 +50,6 @@ use crate::contract::{
     ReleaseAsset, ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode, ToolRelease, ToolSink,
     UnresolvedReason,
 };
-use crate::go::new_folder;
 use crate::kit::{CopyPlaces, at_least, version_numbers};
 use crate::lsp::{LanguageServer, file_uri, uri_path};
 use crate::pyrefly::{distributions, packages_of, reads_file, write_repo};
@@ -59,6 +58,7 @@ use crate::python_env::{Environment, NO_ENVIRONMENT, environment_of};
 use crate::python_init::Constructions;
 use crate::python_types::{ClassId, PythonModules, PythonTool, PythonTypes, RunAgain};
 use crate::python_values::{Infer, answer_values};
+use crate::scratch::ScratchPlace;
 use crate::spawn::{absolute, command_in_own_folder};
 
 /// The program: the user's own `ty`, else code-graph's copy.
@@ -1915,15 +1915,11 @@ pub fn answer_with_ty(
     input: &ToolInput,
     program: &str,
     environment: &Environment,
+    place: &ScratchPlace,
 ) -> Result<Vec<ToolAnswer>, String> {
     let modules = PythonModules::chosen(PythonTool::Ty)?;
-    let scratch = new_folder(&std::env::temp_dir(), "code-graph-ty-")?;
-    let answers = scratch
-        .canonicalize()
-        .map_err(|e| e.to_string())
-        .and_then(|folder| run_in(&folder, input, program, environment, modules));
-    let _ = std::fs::remove_dir_all(&scratch);
-    answers
+    let scratch = place.make()?;
+    run_in(scratch.path(), input, program, environment, modules)
 }
 
 fn run_in(
@@ -2048,17 +2044,19 @@ pub struct TyTool {
 struct OpenedTy {
     program: String,
     environment: Environment,
+    scratch: ScratchPlace,
 }
 
 impl OpenedTool for OpenedTy {
     fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
-        match packages_of(&self.environment) {
+        match packages_of(&self.environment, &self.scratch) {
             Ok(places) => sink.read_from(&places),
             Err(why) => sink.note(&format!(
                 "{NO_ENVIRONMENT}: {why}; calls into installed packages are left unresolved"
             )),
         }
-        answer_with_ty(input, &self.program, &self.environment).map(Answered::Answers)
+        answer_with_ty(input, &self.program, &self.environment, &self.scratch)
+            .map(Answered::Answers)
     }
 }
 
@@ -2076,9 +2074,14 @@ impl LanguageTool for TyTool {
     }
 
     fn open(&self, repo_dir: &Path, found: &FoundCopy, places: &CopyPlaces) -> Opened {
+        let scratch = match ScratchPlace::open(&places.state_dir, Some(repo_dir)) {
+            Ok(scratch) => scratch,
+            Err(why) => return Opened::Unavailable(why),
+        };
         Opened::Tool(Box::new(OpenedTy {
             program: found.path.clone(),
             environment: environment_of(repo_dir, &places.search_path),
+            scratch,
         }))
     }
 
@@ -2915,7 +2918,8 @@ class Other:
             accesses: None,
         };
         let none = Environment::None(String::new());
-        assert!(answer_with_ty(&input, &ty.program, &none).is_err());
+        let own = crate::scratch::testing::PrivateFolder::new("ty-server");
+        assert!(answer_with_ty(&input, &ty.program, &none, &own.place()).is_err());
         let told = std::fs::read_to_string(format!("{}.uv", ty.program)).unwrap();
         assert_eq!(told, "off\n");
     }

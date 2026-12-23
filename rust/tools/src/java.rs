@@ -21,6 +21,7 @@ use crate::contract::{
     ToolAnswer, ToolCopy, ToolInput, ToolNode, ToolSink,
 };
 use crate::kit::{CopyPlaces, at_least, join, version_numbers};
+use crate::scratch::ScratchPlace;
 use crate::spawn::{command_in, spawn_failure};
 
 /// The adapter javac runs, the very file the TypeScript adapter runs.
@@ -126,27 +127,6 @@ fn version_in(report: &str) -> Option<String> {
     None
 }
 
-/// A new, empty scratch folder in the system's temporary folder.
-fn scratch_folder() -> Result<std::path::PathBuf, String> {
-    let base = std::env::temp_dir();
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    for attempt in 0..100u32 {
-        let folder = base.join(format!(
-            "code-graph-javac-{}-{stamp:x}-{attempt}",
-            std::process::id()
-        ));
-        match std::fs::create_dir(&folder) {
-            Ok(()) => return Ok(folder),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    Err("no scratch folder could be made".to_string())
-}
-
 /// Writes the repo's Java files, but a module declaration, and the adapter under `scratch`, runs it
 /// and reads its answer.
 fn run_in(
@@ -198,11 +178,13 @@ fn run_in(
 }
 
 /// Runs the adapter on the repo's Java files, written to a scratch folder, and returns its answer.
-pub fn run_adapter(files: &[(String, String)], program: &str) -> Result<AdapterOutput, String> {
-    let scratch = scratch_folder()?;
-    let answer = run_in(&scratch, files, program);
-    let _ = std::fs::remove_dir_all(&scratch);
-    answer
+pub fn run_adapter(
+    files: &[(String, String)],
+    program: &str,
+    place: &ScratchPlace,
+) -> Result<AdapterOutput, String> {
+    let scratch = place.make()?;
+    run_in(scratch.path(), files, program)
 }
 
 /// A node of one file, by its index among all the input's nodes.
@@ -317,11 +299,12 @@ pub struct JavacTool {
 /// javac opened with the `java` the find order found.
 struct OpenedJavac {
     program: String,
+    scratch: ScratchPlace,
 }
 
 impl OpenedTool for OpenedJavac {
     fn answer(&self, input: &ToolInput, _sink: &mut dyn ToolSink) -> Result<Answered, String> {
-        let out = run_adapter(&input.files, &self.program)?;
+        let out = run_adapter(&input.files, &self.program, &self.scratch)?;
         Ok(Answered::Answers(answer_calls(
             &input.nodes,
             &input.calls,
@@ -339,10 +322,14 @@ impl LanguageTool for JavacTool {
         &self.copy
     }
 
-    fn open(&self, _repo_dir: &Path, found: &FoundCopy, _places: &CopyPlaces) -> Opened {
-        Opened::Tool(Box::new(OpenedJavac {
-            program: found.path.clone(),
-        }))
+    fn open(&self, repo_dir: &Path, found: &FoundCopy, places: &CopyPlaces) -> Opened {
+        match ScratchPlace::open(&places.state_dir, Some(repo_dir)) {
+            Ok(scratch) => Opened::Tool(Box::new(OpenedJavac {
+                program: found.path.clone(),
+                scratch,
+            })),
+            Err(why) => Opened::Unavailable(why),
+        }
     }
 
     /// javac reads no class path, so its answers rest on no installed package.

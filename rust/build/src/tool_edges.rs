@@ -1140,6 +1140,187 @@ mod tests {
         assert!(!shop.still(&record, Some(&script)));
     }
 
+    /// A folder of a test's own in which a state folder can hold scratch folders: in the system's
+    /// temporary folder when that is the user's alone, else in the state folder the tests are given
+    /// or the user's cache folder.
+    #[cfg(unix)]
+    fn private_folder(name: &str) -> std::path::PathBuf {
+        let given = std::env::var_os(code_graph_tools::kit::STATE_DIR_ENV).map(Into::into);
+        let cache = std::env::home_dir().map(|home| home.join(".cache"));
+        let folder = [Some(std::env::temp_dir()), given, cache]
+            .into_iter()
+            .flatten()
+            .filter_map(|base| std::path::absolute(base).ok())
+            .map(|base| base.join(format!("code-graph-{name}-{}", std::process::id())))
+            .find(|folder| {
+                let _ = std::fs::remove_dir_all(folder);
+                let state = folder.to_string_lossy();
+                code_graph_tools::scratch::ScratchPlace::open(&state, None).is_ok()
+            })
+            .expect("a folder that no other user can write to");
+        folder.canonicalize().unwrap()
+    }
+
+    /// A Java repo with one commit, and a stand-in `java` on the search path that answers no call
+    /// and records what each start of it runs.
+    #[cfg(unix)]
+    struct JavaShop {
+        top: std::path::PathBuf,
+        /// Where its state folders go.
+        private: std::path::PathBuf,
+        repo_dir: String,
+        commit: String,
+    }
+
+    #[cfg(unix)]
+    impl JavaShop {
+        fn new(name: &str) -> JavaShop {
+            let top =
+                std::env::temp_dir().join(format!("code-graph-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&top);
+            let repo = top.join("repo");
+            let bin = top.join("bin");
+            for dir in [&repo, &bin] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            let git = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                    .args(args)
+                    .current_dir(&repo)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "git {args:?}: {output:?}");
+                String::from_utf8_lossy(&output.stdout).trim().to_string()
+            };
+            let source = "class A {\n  int f() { return g(); }\n  int g() { return 1; }\n}\n";
+            std::fs::write(repo.join("A.java"), source).unwrap();
+            git(&["init", "-q", "-b", "main"]);
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "--no-gpg-sign", "-m", "first"]);
+            let java = format!(
+                "#!/bin/sh\necho \"$1\" >> '{}'\n[ \"$1\" = -version ] && {{ echo 'openjdk version \"27\"' >&2; exit 0; }}\necho '{{\"java\":\"27\",\"errors\":0,\"firstErrors\":[],\"calls\":[]}}'\n",
+                top.join("starts").display()
+            );
+            std::fs::write(bin.join("java"), java).unwrap();
+            set_mode(&bin.join("java"), 0o755);
+            JavaShop {
+                commit: git(&["rev-parse", "HEAD"]),
+                repo_dir: repo.to_string_lossy().into_owned(),
+                private: private_folder(&format!("{name}-state")),
+                top,
+            }
+        }
+
+        fn places(&self, state_dir: &Path) -> CopyPlaces {
+            CopyPlaces {
+                search_path: format!("{}:/usr/bin:/bin", self.top.join("bin").display()),
+                state_dir: state_dir.to_string_lossy().into_owned(),
+                ..CopyPlaces::default()
+            }
+        }
+
+        fn build(&self, state_dir: &Path) -> crate::layer::BuildStats {
+            let mut db = crate::database::open_graph(&self.top.join("graph.db")).unwrap();
+            let options = crate::layer::BuildOptions {
+                force: true,
+                strategy: Some("type-based".to_string()),
+                places: Some(self.places(state_dir)),
+                ..Default::default()
+            };
+            crate::layer::build_layer(&mut db, &self.repo_dir, &self.commit, "base", &options)
+                .unwrap()
+        }
+
+        /// How often javac's adapter was started, not the version question.
+        fn adapter_starts(&self) -> usize {
+            let starts = std::fs::read_to_string(self.top.join("starts")).unwrap();
+            starts.lines().filter(|line| *line != "-version").count()
+        }
+
+        /// Asserts a build with this state folder starts no javac, resolves by name and says why,
+        /// and is not current once `mend` has put the folder right.
+        fn expect_name_based(&self, state_dir: &Path, why: &str, mend: impl Fn()) {
+            let built = self.build(state_dir);
+            assert_eq!(self.adapter_starts(), 0, "javac was started");
+            let note = built.actionable_note.unwrap();
+            assert!(note.contains("javac cannot run ("), "{note}");
+            assert!(note.contains(why), "{note}");
+            assert!(note.contains(&*state_dir.to_string_lossy()), "{note}");
+            assert!(note.contains(NAME_BASED_FALLBACK), "{note}");
+            assert!(
+                built.calls.resolved > 0,
+                "the call was not resolved by name"
+            );
+            let record = built.built_with.unwrap();
+            let entry: serde_json::Value = serde_json::from_str(&record).unwrap();
+            assert_eq!(entry["javac"]["opened"], false);
+            let still =
+                || still_built_with(&self.repo_dir, Some(&record), &self.places(state_dir), None);
+            assert!(still());
+            mend();
+            assert!(!still());
+            let entry: serde_json::Value =
+                serde_json::from_str(&self.build(state_dir).built_with.unwrap()).unwrap();
+            assert_eq!(entry["javac"]["opened"], true);
+            assert_eq!(self.adapter_starts(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for JavaShop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.private);
+            let _ = std::fs::remove_dir_all(&self.top);
+        }
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_tool_starts_in_a_state_folder_another_user_can_write_to_or_in_one_below() {
+        for (name, below) in [("state-shared", ""), ("state-below", "deep/state")] {
+            let shop = JavaShop::new(name);
+            let shared = shop.private.join("shared");
+            std::fs::create_dir(&shared).unwrap();
+            set_mode(&shared, 0o1777);
+            let state = shared
+                .join(below)
+                .components()
+                .collect::<std::path::PathBuf>();
+            let why = format!("{} can be written to by every user", shared.display());
+            shop.expect_name_based(&state, &why, || set_mode(&shared, 0o700));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_tool_starts_in_a_state_folder_that_cannot_be_written() {
+        let shop = JavaShop::new("state-read-only");
+        let state = shop.private.join("file").join("state");
+        std::fs::write(shop.private.join("file"), "").unwrap();
+        shop.expect_name_based(&state, "no scratch folder can be made in", || {
+            std::fs::remove_file(shop.private.join("file")).unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_tool_starts_in_a_state_folder_inside_the_repo() {
+        let shop = JavaShop::new("state-in-repo");
+        let state = Path::new(&shop.repo_dir).join("state");
+        let elsewhere = shop.private.join("elsewhere");
+        shop.expect_name_based(&state, "is inside the repo being indexed", || {
+            std::fs::create_dir(&elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &state).unwrap();
+        });
+    }
+
     #[test]
     fn a_node_s_own_name_is_the_last_part() {
         assert_eq!(own_name("a.B.run"), "run");
