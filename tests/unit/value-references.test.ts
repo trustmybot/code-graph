@@ -272,6 +272,128 @@ describe.each(["name-based", "type-based"])("where a variable is read, %s", (str
   });
 });
 
+// A member read and not called is proven as a call of it written there is. Each function is named by
+// what it reads; `typed` marks what only the TypeScript compiler proves, as it does for the call.
+const MEMBER_FILES: Record<string, string> = {
+  "src/shop.ts": [
+    "export class Shelf { restock() {} }",
+    "export class Shop {",
+    "  private shelf = new Shelf();",
+    "  closed = false;",
+    "  onArgument() {}",
+    "  onBound() {}",
+    "  onHeld() {}",
+    "  onArrow = () => {};",
+    "  onCalled() {}",
+    "  onAssigned() {}",
+    "  onLoose() {}",
+    "  onKeyed() {}",
+    "  get total() { return 1; }",
+    "  static make() {}",
+    "  argument(el: { on(n: string, f: () => void): void }) { el.on('x', this.onArgument); el.on('y', this.onArgument); }",
+    "  bound() { return this.onBound.bind(this); }",
+    "  held() { return { open: this.onHeld }; }",
+    "  arrow() { return [this.onArrow]; }",
+    "  getter() { return `${this.total}`; }",
+    "  ofField() { return this.shelf.restock; }",
+    "  called() { this.onCalled(); (this.onCalled)(); }",
+    "  assigned(f: () => void) { this.onAssigned = f; }",
+    "  plainField() { return this.closed; }",
+    "  classOf() { return this.constructor; }",
+    "}",
+    "export function parameter(shop: Shop) { return shop.onArgument; }",
+    "export function made() { const shop = new Shop(); return shop.onArgument; }",
+    "export function ofClass() { return Shop.make; }",
+    "export function loose(shop: any) { return shop.onLoose; }",
+    "export function keyed(shop: Shop) { return shop['onKeyed']; }",
+    "export const closed = () => 1;",
+    "",
+  ].join("\n"),
+  "src/result.js": "export class Result { constructor(done) { this.done = done; } isDone() { return !!this.done; } static done() { return new Result(true); } }\n",
+  "src/consts.ts": "export const COLUMNS = ['id'];\nexport const SQL = 'SELECT id FROM runs';\n",
+  "src/index.ts": "export { COLUMNS, SQL } from './consts.ts';\n",
+  "src/view.tsx": [
+    "import { COLUMNS, SQL } from './index.ts';",
+    "import * as consts from './consts.ts';",
+    "function Table(p: { columns: string[] }) { return <i>{p.columns.length}</i>; }",
+    "export function attribute() { return <Table columns={COLUMNS} />; }",
+    "export function template() { return `${SQL} WHERE id = 1`; }",
+    "export function namespaced() { return `${consts.SQL} WHERE id = 1`; }",
+    "",
+  ].join("\n"),
+};
+
+describe.each(["name-based", "type-based"])("a member read as a value, %s", (strategy) => {
+  let project: string;
+
+  beforeAll(async () => {
+    project = path.join(scratch, `members-${strategy}`);
+    gitRepo(project, { ".gitignore": ".code-graph/\n", "package.json": '{"type":"module"}\n', "tsconfig.json": '{"compilerOptions":{"jsx":"preserve","allowJs":true,"allowImportingTsExtensions":true,"noEmit":true}}\n', ...MEMBER_FILES });
+    const err: string[] = [];
+    const code = await runCli(["index", "--strategy", strategy], { out: () => {}, err: (t) => err.push(t), cwd: project });
+    expect([code, errorsOf(err)]).toEqual([0, ""]);
+  });
+
+  const ask = <T>(answer: (db: ReturnType<typeof openGraphDb>) => T): T => {
+    const db = openGraphDb(project);
+    try {
+      return answer(db);
+    } finally {
+      db.close();
+    }
+  };
+  /** Each edge of `kind` out of a symbol of `file`, as "reader > target", one line per edge, sorted. */
+  const edgesOf = (kind: string, file: string): string[] =>
+    ask((db) =>
+      (
+        db
+          .query(
+            `SELECT s.qualified_name || ' > ' || d.qualified_name AS edge FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
+             WHERE e.layer = ? AND e.kind = ? AND s.path = ? ORDER BY 1`,
+          )
+          .all(MAIN_LAYER, kind, file) as { edge: string }[]
+      ).map((r) => r.edge),
+    );
+  const typed = strategy === "type-based";
+
+  test("a method, an accessor and a function in a field are read through this, a typed receiver and their class", () => {
+    expect(edgesOf("references", "src/shop.ts")).toEqual(
+      [
+        "Shop.argument > Shop.onArgument",
+        "Shop.arrow > Shop.onArrow",
+        "Shop.bound > Shop.onBound",
+        "Shop.getter > Shop.total",
+        "Shop.held > Shop.onHeld",
+        "Shop.ofField > Shelf.restock",
+        "made > Shop.onArgument",
+        "ofClass > Shop",
+        "ofClass > Shop.make",
+        "parameter > Shop.onArgument",
+        ...(typed ? ["keyed > Shop.onKeyed"] : []),
+      ].sort(),
+    );
+  });
+
+  test("a call keeps its own edge alone, and a static method is no field of its name", () => {
+    expect(edgesOf("calls", "src/shop.ts")).toEqual(["Shop.called > Shop.onCalled", "Shop.called > Shop.onCalled"]);
+    expect(edgesOf("references", "src/result.js")).toEqual([]);
+  });
+
+  test("a constant is read as a JSX attribute's value and in a template string through a file that re-exports it", () => {
+    expect(edgesOf("references", "src/view.tsx")).toEqual(["attribute > COLUMNS", ...(typed ? ["namespaced > SQL"] : []), "template > SQL"]);
+  });
+
+  test("a method read is not unused; one read on no proof is listed with that use counted, and the class's own data counts for none", () => {
+    const unused = new Map(ask((db) => deadCode(db, MAIN_LAYER, { category: "unused", limit: 200 })).rows.map((r) => [r.qualifiedName, r.unresolvedSameName]));
+    for (const read of ["onArgument", "onBound", "onHeld", "onArrow", "total", "make"]) expect(unused.has(`Shop.${read}`), read).toBe(false);
+    expect(unused.has("Shelf.restock")).toBe(false);
+    expect(unused.get("Shop.onLoose")).toBe(1);
+    expect(unused.get("Shop.onAssigned")).toBe(0);
+    expect(unused.get("closed")).toBe(0);
+    expect(unused.get("Shop.onKeyed")).toBe(typed ? undefined : 1);
+  });
+});
+
 // Python reads a name by the same rule, its scopes Python's own. Each
 // position is read in the file that binds the name, through `from conf import V`, and through
 // `from conf import V as R`; the function of each case is named by its key.

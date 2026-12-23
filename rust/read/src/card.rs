@@ -1262,7 +1262,7 @@ fn calls_to(db: &Connection, layer: &str, name: &str) -> rusqlite::Result<Option
         .map(|dot| (&name[..dot], &name[dot + 1..]));
     let sql = format!(
         "SELECT s.id, s.qualified_name, s.kind, s.path, e.line, e.call_state FROM edges e {NAMED_SOURCE}
-          WHERE e.layer = ? AND e.dst_id IS NULL AND e.kind IN ({})
+          WHERE e.layer = ? AND e.dst_id IS NULL AND e.kind IN ({}) AND e.kind <> 'references'
             AND (e.dst_name = ?{})
           ORDER BY s.path, e.line",
         placeholders(CALL_EDGES.len()),

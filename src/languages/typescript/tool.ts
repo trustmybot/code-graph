@@ -143,7 +143,7 @@ const lineOf = (sf: TS.SourceFile, pos: number) => sf.getLineAndCharacterOfPosit
 /** A call's place in its file: its position (ToolCall) and the name it calls. */
 const placeKey = (pos: number, name: string): string => `${pos}\u0000${name}`;
 
-/** The compiler's answers for the graph's calls, one per call, in order. */
+/** The compiler's answers for the graph's calls and members read as a value, one each, in order. */
 function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInput, note: (text: string) => void, readFrom: (places: readonly string[]) => void): ToolAnswer[] {
   const root = path.resolve(repoDir);
   // The programs read the source files and the settings files of the commit, the default library of
@@ -383,6 +383,9 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
   const byFile = new Map<string, Map<string, ToolAnswer>>();
   // Each file's call sites, by the same keys: the call the may edge rules read (rules/), none for a shared key.
   const sitesByFile = new Map<string, Map<string, CallSite | null>>();
+  // Each file's members read by name, `r.x` or `r["x"]`, by the same keys: a member read as a value
+  // is answered as its name is in a call, and is no site of a call.
+  const membersByFile = new Map<string, Map<string, () => ToolAnswer>>();
   const callsOf = (file: string): Map<string, ToolAnswer> => {
     const known = byFile.get(file);
     if (known !== undefined) return known;
@@ -395,6 +398,8 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
     const sf = program.getSourceFile(path.join(root, file));
     if (sf === undefined) return out;
     const original = originalNames(ts, sf);
+    const members = new Map<string, () => ToolAnswer>();
+    membersByFile.set(file, members);
     // A key already taken is shared: it ends unresolved, whatever either call's answer is.
     const answer = (keys: ReadonlySet<string>, answerOfCall: () => ToolAnswer, site: CallSite): void => {
       const fresh = [...keys].filter((key) => !out.has(key));
@@ -426,6 +431,8 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
           answer(new Set([placeKey(node.getStart(sf), clip(oneLine(named.getText(sf)), CALLEE_TEXT_MAX))]), () => unnamedAnswer(checker, node, unwrapped(expr)), site);
         }
       }
+      const member = ts.isPropertyAccessExpression(node) ? node.name : ts.isElementAccessExpression(node) ? stringKeyOf(node) : null;
+      if (member !== null) members.set(placeKey(member.getStart(sf), member.text), () => answerOf(checker, member));
       ts.forEachChild(node, visit);
     };
     visit(sf);
@@ -434,6 +441,7 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
 
   // A call is answered by the compiler's call at its position, of its name; a call the compiler
   // has none at, as one whose file or position it does not find, has no answer.
+  // A read has none until every call has its own.
   const answers = input.calls.map((call: ToolCall) => callsOf(call.path).get(placeKey(call.pos, call.name)) ?? NOT_ANSWERED);
 
   /** A declaration whose node a call of its name runs: a callable with a body, not an accessor, a method with only declarations, a class, or a function or class written as a value. */
@@ -528,7 +536,12 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
     if (site === null || site === undefined || !("state" in answer) || answer.state !== "unresolved") return answer;
     return calledOnTheSpot(site) ?? withProducedReason(site, answer);
   });
-  const answered = withMayEdgeRules(mayEdgeRules(), ruleContext, settled, sites);
+  // The reads are answered after every call: what the compiler infers can depend on what it was
+  // asked before, and a read must change no call's answer.
+  const answered = withMayEdgeRules(mayEdgeRules(), ruleContext, settled, sites).map((answer, index) => {
+    const { path: file, pos, name, read } = input.calls[index]!;
+    return read === true ? (membersByFile.get(file)?.get(placeKey(pos, name))?.() ?? NOT_ANSWERED) : answer;
+  });
   // The installed packages the programs could not find, read after every answer, which they leave as they are.
   try {
     for (const text of missingDependencyNotes(ts, root, texts, projects.projectPrograms())) note(text);

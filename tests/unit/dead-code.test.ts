@@ -195,7 +195,7 @@ describe("the command line and the MCP tool", () => {
     expect(run.code).toBe(0);
     expect(run.out).toContain("Totals: unused 9, test-only 1, file-local 1, unwritten-table 1");
     expect(run.out).toContain("test-only:\n  function    onlyTest  src/a.ts:2");
-    expect(run.out).toContain("Box.open  src/a.ts:8  (1 unresolved call shares its name)");
+    expect(run.out).toContain("Box.open  src/a.ts:8  (1 unresolved use shares its name)");
     expect(run.out).toContain("unwritten-table:\n  data_source outcomes");
   });
 

@@ -23,7 +23,7 @@ use code_graph_read::{CallCounts, EXTRACTOR_VERSION, calls_of};
 use code_graph_resolve::{
     CallState, Candidate, FIELD_EDGES, How, ImportConfig, NAME_ONLY_EDGES, Pending,
     RE_EXPORTED_IMPORT, ResolvedTarget, Resolver, VALUE_REFERENCE, call_state,
-    is_import_config_path, proof_only, short_name, unresolved_reason, without_load,
+    is_import_config_path, proof_only, reads_member, short_name, unresolved_reason, without_load,
 };
 use code_graph_tools::{CopyPlaces, ToolAnswer, machine_places, may_candidates};
 use regex::Regex;
@@ -822,9 +822,11 @@ fn apply_layer(
         .map_err(sql)?;
         Ok(true)
     };
-    // Each Python value read stored, by its source and target: a symbol has one edge to what it
-    // reads, whether by `RATE` or by `conf.RATE`.
+    // Each value read stored, by its source and target: a symbol has one edge to what it reads,
+    // whether by `RATE` or by `conf.RATE`.
     let mut value_reads: HashSet<(usize, u64)> = HashSet::new();
+    // Each member read as a value on no proof, by its source and name.
+    let mut unproven_reads: HashSet<(usize, &str)> = HashSet::new();
     for (index, (file, symbol_index, edge)) in pending.iter().enumerate() {
         // A name taken from a loaded module is that module's definition, or what it is without it.
         let loaded = resolver.loaded_definition(file, edge);
@@ -874,14 +876,73 @@ fn apply_layer(
             }
             continue;
         }
+        if reads_member(file, edge) {
+            let targets: Vec<ResolvedTarget> = match answer {
+                Some(ToolAnswer::Resolved { nodes, .. }) => nodes
+                    .iter()
+                    .map(|dst| ResolvedTarget {
+                        dst: *dst as u64,
+                        how: How::Exact,
+                    })
+                    .collect(),
+                Some(_) => Vec::new(),
+                None => resolver.resolve(file, edge).into_iter().collect(),
+            };
+            let unproven = match answer {
+                Some(answer) => matches!(answer, ToolAnswer::Unresolved { .. }),
+                None => {
+                    let called = ExtractedEdge {
+                        kind: "calls".to_string(),
+                        ..edge.clone()
+                    };
+                    call_state(&resolver, file, &called, targets.first().copied())
+                        == CallState::Unresolved
+                }
+            };
+            let row = EdgeRow {
+                strategy: Some(
+                    if answer.is_none() {
+                        NAME_BASED
+                    } else {
+                        TYPE_BASED
+                    }
+                    .to_string(),
+                ),
+                ..edge_row(*symbol_index, edge)
+            };
+            for target in targets {
+                if !value_reads.insert((*symbol_index, target.dst)) {
+                    continue;
+                }
+                written += 1;
+                write::write_edge(
+                    db,
+                    layer,
+                    &EdgeRow {
+                        dst_id: Some(ids[target.dst as usize]),
+                        resolution: how_text(target.how).to_string(),
+                        ..row.clone()
+                    },
+                )
+                .map_err(sql)?;
+            }
+            // Like an unresolved call, one that may mean a function of the repo is told with its name
+            // alone; it counts among no calls.
+            if unproven
+                && resolver.names_callable(&edge.dst_name)
+                && unproven_reads.insert((*symbol_index, &pending[index].2.dst_name))
+            {
+                written += 1;
+                write::write_edge(db, layer, &row).map_err(sql)?;
+            }
+            continue;
+        }
         if proof_only(edge) {
             // Made by the resolver alone, and only on proof.
             if let Some(proof) = resolver.resolve(file, edge)
                 // A file of data given to a program, such as its settings, is not run.
                 && (kind != RUNS || programs.contains(symbol_rows[proof.dst as usize].0))
-                && (kind != VALUE_REFERENCE
-                    || !file.ends_with(".py")
-                    || value_reads.insert((*symbol_index, proof.dst)))
+                && (kind != VALUE_REFERENCE || value_reads.insert((*symbol_index, proof.dst)))
             {
                 written += 1;
                 write::write_edge(

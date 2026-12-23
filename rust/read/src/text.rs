@@ -997,7 +997,7 @@ pub fn dead_lines(answer: &Value) -> Vec<String> {
             format!(
                 "  ({} unresolved {} its name)",
                 text(row, "unresolvedSameName"),
-                plural(same_name, "call shares", "calls share")
+                plural(same_name, "use shares", "uses share")
             )
         };
         lines.push(format!(
@@ -1321,7 +1321,7 @@ mod tests {
             vec![
                 "Totals: unused 1, test-only 0, file-local 1, unwritten-table 0",
                 "unused:",
-                "  function    a  a.ts:2  (1 unresolved call shares its name)",
+                "  function    a  a.ts:2  (1 unresolved use shares its name)",
                 "file-local:",
                 "  function    b",
             ]

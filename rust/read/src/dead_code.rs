@@ -335,9 +335,9 @@ fn class_of(symbol: &DeclaredSymbol) -> Option<i64> {
     }
 }
 
-/// `unresolvedByName`: how many unresolved calls name each short name.
+/// `unresolvedByName`: how many unresolved calls, and unproven reads of a member, name each short name.
 fn unresolved_by_name(db: &Connection, layer: &str) -> rusqlite::Result<HashMap<String, i64>> {
-    db.prepare_cached("SELECT dst_name AS name, count(*) AS n FROM edges WHERE layer = ? AND call_state = 'unresolved' GROUP BY dst_name")?
+    db.prepare_cached("SELECT dst_name AS name, count(*) AS n FROM edges WHERE layer = ? AND (call_state = 'unresolved' OR (kind = 'references' AND dst_id IS NULL)) GROUP BY dst_name")?
         .query_map(params![layer], |row| {
             Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?))
         })?
@@ -722,7 +722,7 @@ fn table_rows(
     Ok(listed)
 }
 
-/// `surestFirst`: the fewest unresolved calls of its name, then by path, line (none last) and name.
+/// `surestFirst`: the fewest unresolved uses of its name, then by path, line (none last) and name.
 fn surest_first(a: &DeadCodeRow, b: &DeadCodeRow) -> Ordering {
     a.unresolved_same_name
         .cmp(&b.unresolved_same_name)

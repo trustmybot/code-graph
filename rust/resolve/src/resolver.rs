@@ -41,6 +41,19 @@ pub fn proof_only(edge: &ExtractedEdge) -> bool {
         || is_module_base(edge)
 }
 
+/// Whether an edge written in `from` reads a member as a value, `x.f` with no call, in TypeScript or
+/// JavaScript: it is proven as a call of that member written there is, by either strategy.
+pub fn reads_member(from: &str, edge: &ExtractedEdge) -> bool {
+    edge.kind == VALUE_REFERENCE
+        && builtins::is_script(from)
+        && edge.hint.is_some()
+        && match edge.bound.as_deref() {
+            None | Some("self" | "value") => true,
+            Some(LOADED) => edge.local.is_none(),
+            Some(_) => false,
+        }
+}
+
 /// Whether an edge is a class's base named through what may be a module: no other `instantiates`
 /// edge that is no call has a key.
 fn is_module_base(edge: &ExtractedEdge) -> bool {
@@ -1070,6 +1083,11 @@ impl Resolver {
     /// Whether a symbol of the repo, a member or not, is named `name`.
     pub fn names(&self, name: &str) -> bool {
         self.by_name.contains_key(name)
+    }
+
+    /// Whether a function, a method or a class of the repo is named `name`.
+    pub fn names_callable(&self, name: &str) -> bool {
+        self.named(name).any(Candidate::callable)
     }
 
     /// Whether `receiver`, a call's receiver as written or typed, starts with a name `from` binds by

@@ -2792,12 +2792,14 @@ class Other:
                 pos: 60,
                 name: "App".to_string(),
                 in_macro: false,
+                read: false,
             },
             ToolCall {
                 path: "app.py".to_string(),
                 pos: 74,
                 name: "run".to_string(),
                 in_macro: false,
+                read: false,
             },
         ];
         let files = [("app.py".to_string(), text.to_string())];

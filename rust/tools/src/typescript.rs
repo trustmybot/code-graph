@@ -595,6 +595,7 @@ mod tests {
                 pos: 0,
                 name: "a".into(),
                 in_macro: false,
+                read: false,
             }],
             fields: None,
             accesses: None,

@@ -70,12 +70,22 @@ fn jsx_names_a_component_it_instantiates() {
     );
 }
 
-/// The names the file's functions reference by value, as `reader name`, in order.
+/// The names of the file its functions reference by value, as `reader name`, in order.
 fn value_reads(language: &str, src: &str) -> Vec<String> {
+    references(language, src, false)
+}
+
+/// The members the file's functions read by value, as `reader member`, in order.
+fn member_reads(language: &str, src: &str) -> Vec<String> {
+    references(language, src, true)
+}
+
+/// The value references of a file, of members alone or of its own names alone.
+fn references(language: &str, src: &str, of_members: bool) -> Vec<String> {
     let out = extract_typescript(language, "src/a.ts", src).expect("an extraction");
     out.edges
         .iter()
-        .filter(|e| e.kind == "references")
+        .filter(|e| e.kind == "references" && e.hint.is_some() == of_members)
         .map(|e| {
             let reader = &out.symbols[e.src].qualified_name;
             format!("{reader} {}", e.dst_name)
@@ -124,6 +134,44 @@ fn a_variable_of_the_file_is_read_in_each_value_position() {
         let src = format!("const V = 'v';\nfunction f() {{ {read}; }}\n");
         assert_eq!(value_reads("typescript", &src), vec!["f V"], "{read}");
     }
+}
+
+#[test]
+fn a_member_is_read_where_a_name_is_and_nowhere_else() {
+    for (read, expected) in [
+        ("return x.m", "m"),
+        ("return x?.m", "m"),
+        ("return x['m']", "m"),
+        ("return `${x.m}`", "m"),
+        ("x.m.bind(x)", "m"),
+        ("x.m[0] = 1", "m"),
+        ("y = x.m", "m"),
+        ("return typeof x.m", "m"),
+        ("x.m()", ""),
+        ("x.m?.()", ""),
+        ("(x.m)()", ""),
+        ("new x.m()", ""),
+        ("x.m = y", ""),
+        ("x.m += y", ""),
+        ("x.m++", ""),
+        ("delete x.m", ""),
+        ("[x.m] = y", ""),
+        ("({ a: x.m } = y)", ""),
+        ("for (x.m of y) {}", ""),
+        ("return x[y]", ""),
+        ("return x.constructor", ""),
+    ] {
+        for language in ["typescript", "javascript"] {
+            let src = format!("function f(x, y) {{ {read}; }}\n");
+            let expected: Vec<String> = Some(expected)
+                .filter(|m| !m.is_empty())
+                .map(|m| format!("f {m}"))
+                .into_iter()
+                .collect();
+            assert_eq!(member_reads(language, &src), expected, "{language} {read}");
+        }
+    }
+    assert!(member_reads("typescript", "function f(x) { let y: typeof x.m.n; }\n").is_empty());
 }
 
 #[test]

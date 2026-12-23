@@ -428,24 +428,28 @@ mod tests {
                 pos: 10,
                 name: "run".into(),
                 in_macro: false,
+                read: false,
             },
             ToolCall {
                 path: "M.java".into(),
                 pos: 20,
                 name: "step".into(),
                 in_macro: false,
+                read: false,
             },
             ToolCall {
                 path: "M.java".into(),
                 pos: 30,
                 name: "println".into(),
                 in_macro: false,
+                read: false,
             },
             ToolCall {
                 path: "M.java".into(),
                 pos: 40,
                 name: "gone".into(),
                 in_macro: false,
+                read: false,
             },
         ];
         let out = AdapterOutput {

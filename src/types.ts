@@ -112,9 +112,9 @@ export declare function areaEdges(db: Database, layer: string, options?: AreaEdg
 export type DeadCodeCategory = (typeof DEAD_CODE_CATEGORIES)[number];
 export type DeadCodeKind = (typeof DEAD_CODE_KINDS)[number];
 /**
- * One listed symbol or table. `unresolvedSameName` counts the unresolved calls whose name is its short
- * name: a call the graph could not prove may still reach it, so the higher the count, the likelier
- * the row is a false positive.
+ * One listed symbol or table. `unresolvedSameName` counts the unresolved calls, and the reads of
+ * a member as a value on no proof, whose name is its short name: each may still reach it, so the
+ * higher the count, the likelier the row is a false positive.
  */
 export type DeadCodeRow = {
   category: DeadCodeCategory;

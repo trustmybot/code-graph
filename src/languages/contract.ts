@@ -409,6 +409,9 @@ export interface ToolCall {
   pos: number;
   name: string;
   inMacro?: true;
+  // Set on a member read as a value and not called, `x.f`, which the TypeScript compiler alone is
+  // asked about: the answer is the one a call of that member written there gets, with no may edges.
+  read?: true;
 }
 
 // What a repo gives its tool: the text of every file of the tool's languages at the commit, the

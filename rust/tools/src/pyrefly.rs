@@ -1949,6 +1949,7 @@ mod tests {
             pos: start as u32,
             name: "json".to_string(),
             in_macro: false,
+            read: false,
         }];
         let mut report = Report {
             modules: HashMap::from([(0, "x.py".to_string()), (1, "use.py".to_string())]),

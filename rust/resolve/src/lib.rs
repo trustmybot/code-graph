@@ -14,5 +14,6 @@ pub use import_config::{
 pub use resolver::{
     CallState, Candidate, FIELD_EDGES, How, NAME_ONLY_EDGES, PROOF_ONLY_EDGES, Pending,
     RE_EXPORTED_IMPORT, ResolvedTarget, Resolver, VALUE_REFERENCE, call_state, proof_only,
-    resolve_import, resolve_python_import, short_name, unresolved_reason, without_load,
+    reads_member, resolve_import, resolve_python_import, short_name, unresolved_reason,
+    without_load,
 };

@@ -91,6 +91,8 @@ const PREFIX_OPERATORS: &[&str] = &["await_expression", "unary_expression"];
 const TYPE_AFTER: &[&str] = &["as_expression", "satisfies_expression"];
 /// The expressions that go one link down a chain (`CHAIN_LINKS`).
 const CHAIN_LINKS: &[&str] = &["member_expression", "subscript_expression"];
+/// The edge of a name or a member read as a value, not called.
+const VALUE_REFERENCE: &str = "references";
 const UNNAMED_LABEL_MAX: usize = 80;
 const DATA_SIGNATURE_TEXT: usize = 140;
 const SIGNATURE_MAX: usize = 200;
@@ -646,12 +648,19 @@ fn sort_utf16(names: &mut [String]) {
     names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
 }
 
+/// Whether a class member is declared `static`, on the class and not on its objects.
+fn is_static(member: Node<'_>) -> bool {
+    member.kind() == "class_static_block" || children(member).iter().any(|c| c.kind() == "static")
+}
+
 /// The names a class binds on its objects to anything but a method (`fieldsOf`).
 fn fields_of(src: &Source16, cls: Node<'_>) -> Vec<String> {
     let Some(body) = field(cls, "body") else {
         return Vec::new();
     };
     let mut declared: Vec<String> = Vec::new();
+    // Each declared name, and whether on the class: `static open()` declares no `this.open` of an object.
+    let mut places: HashSet<(String, bool)> = HashSet::new();
     let mut fields: HashSet<String> = HashSet::new();
     for m in named(body)
         .into_iter()
@@ -660,6 +669,7 @@ fn fields_of(src: &Source16, cls: Node<'_>) -> Vec<String> {
         let key = member_key(m);
         if let Some(k) = key {
             let name = key_text(src, k);
+            places.insert((name.clone(), is_static(m)));
             if !declared.contains(&name) {
                 declared.push(name);
             }
@@ -684,12 +694,18 @@ fn fields_of(src: &Source16, cls: Node<'_>) -> Vec<String> {
             continue;
         };
         let name = text(src, property);
-        if object.kind() != "this"
-            || declared.contains(&name)
-            || this_class(object).map(|c| c.id()) != Some(cls.id())
-        {
+        if object.kind() != "this" || this_class(object).map(|c| c.id()) != Some(cls.id()) {
             continue;
         }
+        let mut around = object.parent();
+        while let Some(m) = around.filter(|m| m.parent().map(|p| p.id()) != Some(body.id())) {
+            around = m.parent();
+        }
+        let name = (name, around.is_some_and(is_static));
+        if places.contains(&name) {
+            continue;
+        }
+        let (name, _) = name;
         fields.insert(name);
     }
     let mut out: Vec<String> = fields.into_iter().collect();
@@ -1248,6 +1264,14 @@ fn import_source(src: &Source16, specifier: Node<'_>) -> Option<String> {
     field(stmt?, "source").map(|s| inner_text(src, s))
 }
 
+/// Where the lookup of a loaded module's member ends when the module is no file named by its path.
+fn outside_module(module: &str) -> Option<ExternalLookup> {
+    (!module.starts_with('.')).then(|| ExternalLookup::Import {
+        module: module.to_string(),
+        searched: None,
+    })
+}
+
 /// The scope, class, container and owner a walk passes down (`visit`'s arguments).
 #[derive(Clone)]
 struct Around {
@@ -1255,6 +1279,14 @@ struct Around {
     cls: Option<String>,
     container: usize,
     owner: usize,
+}
+
+/// What a member is called on or read from: the class its object is typed as, else the object as
+/// written; how that name is bound; and where a lookup of the member ends outside the repo.
+struct WrittenReceiver {
+    name: String,
+    bound: Option<&'static str>,
+    external: Option<ExternalLookup>,
 }
 
 /// The walk of one file (`extractTs`).
@@ -1457,7 +1489,10 @@ impl<'t> Walk<'t, '_> {
         };
         let name = text(self.src, property);
         self.import_member(&module, &name, member);
-        let edge = self.loaded_edge((scope, kind), &module, &name, (None, false), property);
+        let mut edge = self.loaded_edge((scope, kind), &module, &name, (None, false), property);
+        if kind == VALUE_REFERENCE {
+            edge.external = outside_module(&module);
+        }
         self.push_once(edge);
         true
     }
@@ -1741,13 +1776,13 @@ impl<'t> Walk<'t, '_> {
             if in_value_position(node, self.typed)
                 && (self.holds_loaded(node) || self.bound_value(node, &name))
             {
-                self.reference(at.scope, "references", &name, node);
+                self.reference(at.scope, VALUE_REFERENCE, &name, node);
             }
             if t == "identifier" {
                 self.key_read(at.scope, node);
             }
-        } else if t == "member_expression" && in_value_position(node, self.typed) {
-            self.loaded_member(at.scope, "references", node);
+        } else if CHAIN_LINKS.contains(&t) && in_value_position(node, self.typed) {
+            self.member_read(node, at.scope);
         } else if t == "extends_clause" {
             if let Some(base) = field(node, "value").filter(|b| b.kind() == "identifier") {
                 self.reference(at.scope, "instantiates", &text(src, base), base);
@@ -1974,15 +2009,111 @@ impl<'t> Walk<'t, '_> {
             self.loaded_edge((scope, "calls"), &module, &name, (None, false), property)
         };
         edge.call = Some(1);
-        edge.external = edge
-            .hint
-            .clone()
-            .filter(|module| !module.starts_with('.'))
-            .map(|module| ExternalLookup::Import {
-                module,
-                searched: None,
-            });
+        edge.external = edge.hint.as_deref().and_then(outside_module);
         Some(edge)
+    }
+
+    /// What the member `member` is looked up in when it is called on or read from `object`.
+    fn receiver(&self, object: Node<'t>, member: &str) -> WrittenReceiver {
+        let src = self.src;
+        let written = text(src, object);
+        let mut bound = None;
+        let mut external = None;
+        let name = match object.kind() {
+            "this" => {
+                let of = this_class(object);
+                let own = of.and_then(|c| field(c, "name")).map(|n| text(src, n));
+                if let (Some(of), Some(_)) = (of, &own) {
+                    bound = Some(if member_of(src, of, member) == Some(Member::Value) {
+                        "value"
+                    } else {
+                        "self"
+                    });
+                }
+                own.unwrap_or(written)
+            }
+            "identifier" => {
+                let of = match self.types.type_of(object) {
+                    // A class a load gives is named by the file as an imported one is.
+                    Receiver::Unknown if self.holds_loaded(object) => Receiver::Unbound,
+                    of => of,
+                };
+                if of == Receiver::Unknown {
+                    bound = Some("value");
+                }
+                if local_binding(object, &written, src).is_none() {
+                    external = self.external_mark(&written, Some(member));
+                }
+                match of {
+                    Receiver::Class(c) => c,
+                    _ => written,
+                }
+            }
+            _ => match self.types.type_of(object) {
+                Receiver::Class(c) => c,
+                _ => written,
+            },
+        };
+        WrittenReceiver {
+            name,
+            bound,
+            external,
+        }
+    }
+
+    /// A member read as a value and not called, `x.f` or `x["f"]`: a `references` edge with the
+    /// receiver a call of the member written there has, so that the build proves both alike.
+    fn member_read(&mut self, node: Node<'t>, scope: usize) {
+        let src = self.src;
+        let deleted = node.parent().is_some_and(|p| {
+            p.kind() == "unary_expression"
+                && field(p, "operator").is_some_and(|o| o.kind() == "delete")
+        });
+        if deleted || self.loaded_member(scope, VALUE_REFERENCE, node) {
+            return;
+        }
+        let Some(object) = field(node, "object") else {
+            return;
+        };
+        let (name, at, written) = if let Some(property) = field(node, "property") {
+            let name = text(src, property);
+            let written = self.receiver(object, &name);
+            (name, property, written)
+        } else {
+            // Only the type-based tool looks a string key up, as it alone does for a call.
+            let Some(key) = field(node, "index").filter(|i| i.kind() == "string") else {
+                return;
+            };
+            let written = WrittenReceiver {
+                name: text(src, object),
+                bound: Some("value"),
+                external: None,
+            };
+            (inner_text(src, key), key, written)
+        };
+        // `x.constructor` is the class of the object, never the method that constructs it.
+        if name == "constructor" {
+            return;
+        }
+        // A field the class itself declares with no function in it holds data.
+        let own_field = object.kind() == "this"
+            && this_class(object)
+                .and_then(|c| field(c, "body"))
+                .is_some_and(|body| class_fields(src, body).iter().any(|(_, n)| *n == name));
+        if own_field {
+            return;
+        }
+        self.out.push_edge(ExtractedEdge {
+            src: scope,
+            kind: VALUE_REFERENCE.to_string(),
+            dst_name: name,
+            line: line(at),
+            hint: Some(member_hint(&written.name)),
+            bound: written.bound.map(str::to_string),
+            pos: Some(start(at)),
+            external: written.external,
+            ..Default::default()
+        });
     }
 
     /// A call or a `new` (`calls` and `instantiates` edges).
@@ -2030,53 +2161,19 @@ impl<'t> Walk<'t, '_> {
             }
             Some((member, "member_expression")) => {
                 callee = field(member, "property").map(|p| text(src, p));
-                let object_node = field(member, "object");
-                match object_node.map(|o| (o, o.kind())) {
-                    Some((this, "this")) if callee.is_some() => {
-                        let of = this_class(this);
-                        let own = of.and_then(|c| field(c, "name")).map(|n| text(src, n));
-                        receiver = Some(own.clone().unwrap_or_else(|| "this".to_string()));
-                        if let (Some(of), Some(_)) = (of, own) {
-                            let member = callee.as_deref().unwrap_or("");
-                            bound = Some(if member_of(src, of, member) == Some(Member::Value) {
-                                "value"
-                            } else {
-                                "self"
-                            });
-                        }
+                if let Some(object) = field(member, "object") {
+                    let name = callee.as_deref().unwrap_or("");
+                    let written = self.receiver(object, name);
+                    receiver = Some(written.name);
+                    bound = written.bound;
+                    external = written.external;
+                    let name = text(src, object);
+                    if object.kind() == "identifier"
+                        && name.starts_with(|c: char| c.is_ascii_uppercase())
+                        && self.bound_value(object, &name)
+                    {
+                        self.reference(scope, VALUE_REFERENCE, &name, object);
                     }
-                    Some((object, "identifier")) => {
-                        let name = text(src, object);
-                        let written = match self.types.type_of(object) {
-                            // A class a load gives is named by the file as an imported one is.
-                            Receiver::Unknown if self.holds_loaded(object) => Receiver::Unbound,
-                            written => written,
-                        };
-                        if written == Receiver::Unknown {
-                            bound = Some("value");
-                        }
-                        receiver = Some(match written {
-                            Receiver::Class(c) => c,
-                            _ => name.clone(),
-                        });
-                        if name.starts_with(|c: char| c.is_ascii_uppercase())
-                            && self.bound_value(object, &name)
-                        {
-                            self.reference(scope, "references", &name, object);
-                        }
-                        if let Some(member) = &callee
-                            && local_binding(object, &name, src).is_none()
-                        {
-                            external = self.external_mark(&name, Some(member));
-                        }
-                    }
-                    Some((object, _)) => {
-                        receiver = Some(match self.types.type_of(object) {
-                            Receiver::Class(c) => c,
-                            _ => text(src, object),
-                        });
-                    }
-                    None => {}
                 }
             }
             _ => {}
