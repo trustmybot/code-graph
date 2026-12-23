@@ -32,6 +32,9 @@ const NO_CALL_STATE: &str = "none";
 pub(crate) const SETTING_READ_EDGE: &str = "reads_config";
 pub(crate) const FIELD_READ_EDGE: &str = "reads_field";
 pub(crate) const FIELD_WRITE_EDGE: &str = "writes_field";
+/// From the symbol that writes a type to a type it names, or to the value of a `typeof`. It runs
+/// nothing, so it is no call.
+pub(crate) const TYPE_USE_EDGE: &str = "uses_type";
 /// `NODE_LABELS.type`: a class, or any other type.
 pub(crate) const TYPE_KIND: &str = "type";
 /// `NODE_LABELS.field`, `NODE_LABELS.dataSource` and `SQL_DATA.table`.
@@ -188,6 +191,9 @@ pub struct CardMore {
     /// Only on a card with `memberCallers`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub member_callers: Option<i64>,
+    /// Only on a card with `typeUsers`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_users: Option<i64>,
     pub importers: i64,
     pub callees: i64,
     pub may_callers: i64,
@@ -228,13 +234,14 @@ pub struct CardConcept {
 }
 
 /// What the graph knows of one symbol: `SymbolCard`; `memberCallers` only on a class whose members
-/// are called from outside it; `callsNote` only when a call is unresolved, right after `calls`;
+/// are called from outside it; `typeUsers` only when some code uses it as a type; `callsNote` only when a call is unresolved, right after `calls`;
 /// `testsThrough` only when the way to a test runs a script or reads the file as text; `notFollowed`
 /// only when it has no test and a test file loads a module by a path the graph cannot know.
 pub struct SymbolCard {
     pub symbol: CardSymbol,
     pub callers: Vec<RefRow>,
     pub member_callers: Option<Vec<MemberCallerRow>>,
+    pub type_users: Option<Vec<RefRow>>,
     pub importers: Vec<RefRow>,
     pub callees: Vec<CalleeRow>,
     pub may_callers: Vec<MayEdgeRow>,
@@ -262,6 +269,7 @@ to_js_in_order!(SymbolCard {
     symbol: "symbol",
     callers: "callers",
     member_callers: "memberCallers" present,
+    type_users: "typeUsers" present,
     importers: "importers",
     callees: "callees",
     may_callers: "mayCallers",
@@ -781,12 +789,12 @@ struct CalleeEdge {
 }
 
 /// The callees of `row`: what it and the unnamed functions it owns reference, one row each, reads
-/// of keys and fields left out.
+/// of keys and fields, and the types it names, left out.
 fn callee_rows(db: &Connection, row: &SymbolRow) -> rusqlite::Result<Vec<CalleeRow>> {
     let sql = format!(
         "SELECT e.dst_name, e.kind, e.line, e.resolution, e.call_state, e.reason, e.dst_id, d.qualified_name AS target_name, d.path AS target_path
            FROM edges e LEFT JOIN symbols d ON d.id = e.dst_id
-          WHERE (e.src_id = ? OR e.src_id IN (SELECT id FROM symbols WHERE named_id = ?)) AND e.kind NOT IN ('{SETTING_READ_EDGE}', '{FIELD_READ_EDGE}', '{FIELD_WRITE_EDGE}') ORDER BY e.line"
+          WHERE (e.src_id = ? OR e.src_id IN (SELECT id FROM symbols WHERE named_id = ?)) AND e.kind NOT IN ('{SETTING_READ_EDGE}', '{FIELD_READ_EDGE}', '{FIELD_WRITE_EDGE}', '{TYPE_USE_EDGE}') ORDER BY e.line"
     );
     let edges: Vec<CalleeEdge> = db
         .prepare_cached(&sql)?
@@ -1077,7 +1085,7 @@ pub(crate) fn listed_callers_and_importers(
 }
 
 /// The unresolved references on `layer` to the short name of `row`, each from the nearest named
-/// symbol around it, by path and line; an unresolved import is not one, and neither is a call whose
+/// symbol around it, calls before reads, by path and line; an unresolved import is not one, and neither is a call whose
 /// target is known: one proven external, or resolved to code that has no node. A file has none, and
 /// neither has a settings key: a key is never a reference's target, so no unresolved name may mean it.
 pub(crate) fn unresolved_references(
@@ -1091,7 +1099,7 @@ pub(crate) fn unresolved_references(
     let sql = format!(
         "SELECT s.qualified_name, s.kind, s.path, e.line FROM edges e {NAMED_SOURCE}
           WHERE e.layer = ? AND e.dst_name = ? AND e.resolution = 'unresolved' AND e.kind <> 'imports'
-            AND (e.call_state IS NULL OR e.call_state = 'unresolved') ORDER BY s.path, e.line"
+            AND (e.call_state IS NULL OR e.call_state = 'unresolved') ORDER BY e.kind = 'references', s.path, e.line"
     );
     db.prepare_cached(&sql)?
         .query_map(params![layer, row.name], |r| {
@@ -1122,6 +1130,9 @@ pub fn symbol_card(
     let importer_rows = ref_rows(&importers);
     let member_caller_rows = member_caller_rows(db, row)?;
     let has_member_callers = !member_caller_rows.is_empty();
+    // A file is no type: who names one of its types is on that type's card.
+    let type_user_rows = ref_rows(&refs_into(db, &[row.id], &[TYPE_USE_EDGE])?);
+    let has_type_users = !type_user_rows.is_empty();
     // May edges are read apart and feed none of the must edge lists, counts or tests.
     let may_caller_rows = may_edge_rows(
         may_edges_into(db, layer, &target_ids)?
@@ -1213,6 +1224,7 @@ pub fn symbol_card(
             callers: past(caller_rows.len(), CARD_LIST_MAX),
             member_callers: has_member_callers
                 .then(|| past(member_caller_rows.len(), CARD_LIST_MAX)),
+            type_users: has_type_users.then(|| past(type_user_rows.len(), CARD_LIST_MAX)),
             importers: past(importer_rows.len(), CARD_LIST_MAX),
             callees: past(callees.len(), CARD_LIST_MAX),
             may_callers: past(may_caller_rows.len(), CARD_LIST_MAX),
@@ -1227,6 +1239,7 @@ pub fn symbol_card(
         },
         callers: cut(caller_rows, CARD_LIST_MAX),
         member_callers: has_member_callers.then(|| cut(member_caller_rows, CARD_LIST_MAX)),
+        type_users: has_type_users.then(|| cut(type_user_rows, CARD_LIST_MAX)),
         importers: cut(importer_rows, CARD_LIST_MAX),
         callees: cut(callees, CARD_LIST_MAX),
         may_callers: cut(may_caller_rows, CARD_LIST_MAX),
@@ -1262,7 +1275,7 @@ fn calls_to(db: &Connection, layer: &str, name: &str) -> rusqlite::Result<Option
         .map(|dot| (&name[..dot], &name[dot + 1..]));
     let sql = format!(
         "SELECT s.id, s.qualified_name, s.kind, s.path, e.line, e.call_state FROM edges e {NAMED_SOURCE}
-          WHERE e.layer = ? AND e.dst_id IS NULL AND e.kind IN ({})
+          WHERE e.layer = ? AND e.dst_id IS NULL AND e.kind IN ({}) AND e.kind <> 'references'
             AND (e.dst_name = ?{})
           ORDER BY s.path, e.line",
         placeholders(CALL_EDGES.len()),

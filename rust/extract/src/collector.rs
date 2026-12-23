@@ -109,6 +109,11 @@ impl Collector {
         self.statements_not_read += 1;
     }
 
+    /// The symbols made so far, by row.
+    pub fn symbols(&self) -> &[ExtractedSymbol] {
+        &self.symbols
+    }
+
     /// The symbol at row `index`, to mark after it is made, as a class's `makesObjects`.
     pub fn symbol_mut(&mut self, index: usize) -> &mut ExtractedSymbol {
         &mut self.symbols[index]

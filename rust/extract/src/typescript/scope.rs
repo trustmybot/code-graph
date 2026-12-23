@@ -420,11 +420,13 @@ pub fn file_string_constants<'t>(
     values
 }
 
-/// The type of the object a method is called on (`receiverTypes`): a class by its name, a value
-/// whose type is unknown (`null`), or a name no variable binds (`undefined`).
+/// The type of the object a method is called on (`receiverTypes`): a class by its name, a type the
+/// file declares at its top that is no class, a value whose type is unknown (`null`), or a name no
+/// variable binds (`undefined`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Receiver {
     Class(String),
+    Type(String),
     Unknown,
     Unbound,
 }
@@ -452,7 +454,7 @@ pub enum Binder<'t> {
 }
 
 /// Whether a node declares type parameters, one of them named `name` (`typeParameter`).
-fn type_parameter(node: Node<'_>, name: &str, src: &Source16) -> bool {
+pub fn type_parameter(node: Node<'_>, name: &str, src: &Source16) -> bool {
     field(node, "type_parameters").is_some_and(|params| {
         named(params)
             .into_iter()
@@ -575,14 +577,14 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
     }
 
     /// The class a written type name names, looked up from where it is written (`classNamed`).
-    fn class_named(&self, name: Node<'_>) -> Option<String> {
+    fn type_named(&self, name: Node<'_>) -> Receiver {
         let src = self.src;
         let written = text(src, name);
         let mut a = name.parent();
         while let Some(at) = a {
             a = at.parent();
             if type_parameter(at, &written, src) {
-                return None;
+                return Receiver::Unknown;
             }
             if !BLOCK_SCOPES.contains(&at.kind()) && at.kind() != "program" {
                 continue;
@@ -595,13 +597,20 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
                 })
                 .collect();
             if !here.is_empty() {
-                return here
-                    .iter()
-                    .all(|d| CLASS_DECLARATIONS.contains(&d.kind()))
-                    .then_some(written);
+                return if here.iter().all(|d| CLASS_DECLARATIONS.contains(&d.kind())) {
+                    Receiver::Class(written)
+                } else if at.kind() == "program" {
+                    Receiver::Type(written)
+                } else {
+                    Receiver::Unknown
+                };
             }
         }
-        (!self.nested_classes.contains(&written)).then_some(written)
+        if self.nested_classes.contains(&written) {
+            Receiver::Unknown
+        } else {
+            Receiver::Class(written)
+        }
     }
 
     /// The name of the class one declaration of a receiver writes (`writtenClass`).
@@ -635,17 +644,19 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
         .then_some(ctor)
     }
 
-    /// The one class every declaration names, or `Unknown` (`soleType`).
+    /// The one type every declaration names, or `Unknown` (`soleType`).
     fn sole_type(&self, decls: &[Node<'t>]) -> Receiver {
-        let mut types: Vec<Option<String>> = Vec::new();
+        let mut types: Vec<Receiver> = Vec::new();
         for d in decls {
-            let t = self.written_class(*d).and_then(|n| self.class_named(n));
+            let t = self
+                .written_class(*d)
+                .map_or(Receiver::Unknown, |n| self.type_named(n));
             if !types.contains(&t) {
                 types.push(t);
             }
         }
         match types.as_slice() {
-            [Some(only)] => Receiver::Class(only.clone()),
+            [only] => only.clone(),
             _ => Receiver::Unknown,
         }
     }

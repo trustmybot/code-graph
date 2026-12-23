@@ -45,7 +45,10 @@ export type EdgeType =
   | 'reads_config'
   | 'covers'
   | 'reads_field'
-  | 'writes_field';
+  | 'writes_field'
+  // From the symbol that writes a type to a type it names, or to the value of a `typeof` (TypeScript
+  // and TSX so far). It runs nothing.
+  | 'uses_type';
 
 /**
  * The edges from code to a field it reads or writes (CODE_GRAPH.md, "Edges on proof"): from the
@@ -224,8 +227,9 @@ export type CallAt = CallMark & { pos: number; inMacro?: 1 };
 //   `hint` is the module, dst_name its export, and `local` the name the code writes, absent on a
 //   member of the module;
 // - loaded-variable: the same, held by a variable of the file itself, which the name is when the
-//   module gives no definition of the repo.
-export type Bound = 'function' | 'value' | 'import' | 'self' | 'loaded' | 'loaded-variable';
+//   module gives no definition of the repo;
+// - typeof: a 'uses_type' edge whose name is a value's, as in `typeof CONFIG`.
+export type Bound = 'function' | 'value' | 'import' | 'self' | 'loaded' | 'loaded-variable' | 'typeof';
 
 // A name a file gives other files (trustmybot/tmb#233), which the resolver follows to the
 // declaration: in TypeScript and JavaScript every exported name, in Python those the file does not
@@ -409,6 +413,11 @@ export interface ToolCall {
   pos: number;
   name: string;
   inMacro?: true;
+  // Set on a member read as a value and not called, `x.f`, which the TypeScript compiler alone is
+  // asked about: the answer is the one a call of that member written there gets, with no may edges,
+  // but that of an accessor with a getter and a setter is its getter, and that of a member proven to
+  // hold no function is `{ call: false }`.
+  read?: true;
 }
 
 // What a repo gives its tool: the text of every file of the tool's languages at the commit, the
@@ -447,7 +456,8 @@ export type AccessAnswer = { fields: readonly number[]; accessors: readonly numb
 // The tool's answer for one call (CODE_GRAPH.md, "Name-based and type-based resolution"): resolved to each node, by
 // its index in ToolInput.nodes, of the declarations the language proves the call can go to, one or
 // more (trustmybot/tmb#344); else external, or unresolved. For a name in a macro's input
-// (ToolCall.inMacro), `{ call: false }` says the tool does not answer it as a call: it is dropped.
+// (ToolCall.inMacro), `{ call: false }` says the tool does not answer it as a call: it is dropped. So
+// is a member read as a value (ToolCall.read) with that answer: what it reads holds no function.
 // `may` lists the call's may edges (CODE_GRAPH.md, "Edges on proof"): each node, by its index in
 // ToolInput.nodes, that the code allows as a target and no proof picks, grouped by the rule that
 // made them, one group per rule. Beside must edges, on a call that stays unresolved, or on an

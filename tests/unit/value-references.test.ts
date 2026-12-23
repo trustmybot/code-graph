@@ -8,8 +8,8 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { errorsOf, runCli } from "./rust-cli.ts";
-import { deadCode, impact, openGraphDb, testsFor } from "../../src/index.ts";
-import { gitRepo } from "../lib/project.ts";
+import { deadCode, impact, lookupSymbol, openGraphDb, testsFor } from "../../src/index.ts";
+import { commitFiles, gitRepo } from "../lib/project.ts";
 import { MAIN_LAYER } from "../lib/values.ts";
 
 setDefaultTimeout(30_000);
@@ -270,6 +270,396 @@ describe.each(["name-based", "type-based"])("where a variable is read, %s", (str
     expect(readers("src/none-cross.ts", "src/v.ts", "V")).toEqual([]);
     expect(readers("src/none-same.ts", "src/none-same.ts", "V")).toEqual([]);
   });
+});
+
+// A member read and not called is proven as a call of it written there is. Each function is named by
+// what it reads; `typed` marks what only the TypeScript compiler proves, as it does for the call.
+const MEMBER_FILES: Record<string, string> = {
+  "src/shop.ts": [
+    "export class Shelf { restock() {} }",
+    "export class Shop {",
+    "  private shelf = new Shelf();",
+    "  closed = false;",
+    "  onArgument() {}",
+    "  onBound() {}",
+    "  onHeld() {}",
+    "  onArrow = () => {};",
+    "  onCalled() {}",
+    "  onAssigned() {}",
+    "  onLoose() {}",
+    "  onKeyed() {}",
+    "  get total() { return 1; }",
+    "  static make() {}",
+    "  argument(el: { on(n: string, f: () => void): void }) { el.on('x', this.onArgument); el.on('y', this.onArgument); }",
+    "  bound() { return this.onBound.bind(this); }",
+    "  held() { return { open: this.onHeld }; }",
+    "  arrow() { return [this.onArrow]; }",
+    "  getter() { return `${this.total}`; }",
+    "  ofField() { return this.shelf.restock; }",
+    "  called() { this.onCalled(); (this.onCalled)(); }",
+    "  assigned(f: () => void) { this.onAssigned = f; }",
+    "  plainField() { return this.closed; }",
+    "  classOf() { return this.constructor; }",
+    "}",
+    "export function parameter(shop: Shop) { return shop.onArgument; }",
+    "export function made() { const shop = new Shop(); return shop.onArgument; }",
+    "export function ofClass() { return Shop.make; }",
+    "export function loose(shop: any) { return shop.onLoose; }",
+    "export function keyed(shop: Shop) { return shop['onKeyed']; }",
+    "export const closed = () => 1;",
+    "",
+  ].join("\n"),
+  "src/result.js": "export class Result { constructor(done) { this.done = done; } isDone() { return !!this.done; } static done() { return new Result(true); } }\n",
+  "src/consts.ts": "export const COLUMNS = ['id'];\nexport const SQL = 'SELECT id FROM runs';\n",
+  "src/index.ts": "export { COLUMNS, SQL } from './consts.ts';\n",
+  "src/view.tsx": [
+    "import { COLUMNS, SQL } from './index.ts';",
+    "import * as consts from './consts.ts';",
+    "function Table(p: { columns: string[] }) { return <i>{p.columns.length}</i>; }",
+    "export function attribute() { return <Table columns={COLUMNS} />; }",
+    "export function template() { return `${SQL} WHERE id = 1`; }",
+    "export function namespaced() { return `${consts.SQL} WHERE id = 1`; }",
+    "",
+  ].join("\n"),
+};
+
+describe.each(["name-based", "type-based"])("a member read as a value, %s", (strategy) => {
+  let project: string;
+
+  beforeAll(async () => {
+    project = path.join(scratch, `members-${strategy}`);
+    gitRepo(project, { ".gitignore": ".code-graph/\n", "package.json": '{"type":"module"}\n', "tsconfig.json": '{"compilerOptions":{"jsx":"preserve","allowJs":true,"allowImportingTsExtensions":true,"noEmit":true}}\n', ...MEMBER_FILES });
+    const err: string[] = [];
+    const code = await runCli(["index", "--strategy", strategy], { out: () => {}, err: (t) => err.push(t), cwd: project });
+    expect([code, errorsOf(err)]).toEqual([0, ""]);
+  });
+
+  const ask = <T>(answer: (db: ReturnType<typeof openGraphDb>) => T): T => {
+    const db = openGraphDb(project);
+    try {
+      return answer(db);
+    } finally {
+      db.close();
+    }
+  };
+  /** Each edge of `kind` out of a symbol of `file`, as "reader > target", one line per edge, sorted. */
+  const edgesOf = (kind: string, file: string): string[] =>
+    ask((db) =>
+      (
+        db
+          .query(
+            `SELECT s.qualified_name || ' > ' || d.qualified_name AS edge FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
+             WHERE e.layer = ? AND e.kind = ? AND s.path = ? ORDER BY 1`,
+          )
+          .all(MAIN_LAYER, kind, file) as { edge: string }[]
+      ).map((r) => r.edge),
+    );
+  const typed = strategy === "type-based";
+
+  test("a method, an accessor and a function in a field are read through this, a typed receiver and their class", () => {
+    expect(edgesOf("references", "src/shop.ts")).toEqual(
+      [
+        "Shop.argument > Shop.onArgument",
+        "Shop.arrow > Shop.onArrow",
+        "Shop.bound > Shop.onBound",
+        "Shop.getter > Shop.total",
+        "Shop.held > Shop.onHeld",
+        "Shop.ofField > Shelf.restock",
+        "made > Shop.onArgument",
+        "ofClass > Shop",
+        "ofClass > Shop.make",
+        "parameter > Shop.onArgument",
+        ...(typed ? ["keyed > Shop.onKeyed"] : []),
+      ].sort(),
+    );
+  });
+
+  test("a call keeps its own edge alone, and a static method is no field of its name", () => {
+    expect(edgesOf("calls", "src/shop.ts")).toEqual(["Shop.called > Shop.onCalled", "Shop.called > Shop.onCalled"]);
+    expect(edgesOf("references", "src/result.js")).toEqual([]);
+  });
+
+  test("a constant is read as a JSX attribute's value and in a template string through a file that re-exports it", () => {
+    expect(edgesOf("references", "src/view.tsx")).toEqual(["attribute > COLUMNS", ...(typed ? ["namespaced > SQL"] : []), "template > SQL"]);
+  });
+
+  test("a method read is not unused; one read on no proof is listed with that use counted, and the class's own data counts for none", () => {
+    const unused = new Map(ask((db) => deadCode(db, MAIN_LAYER, { category: "unused", limit: 200 })).rows.map((r) => [r.qualifiedName, r.unresolvedSameName]));
+    for (const read of ["onArgument", "onBound", "onHeld", "onArrow", "total", "make"]) expect(unused.has(`Shop.${read}`), read).toBe(false);
+    expect(unused.has("Shelf.restock")).toBe(false);
+    expect(unused.get("Shop.onLoose")).toBe(1);
+    expect(unused.get("Shop.onAssigned")).toBe(0);
+    expect(unused.get("closed")).toBe(0);
+    expect(unused.get("Shop.onKeyed")).toBe(typed ? undefined : 1);
+  });
+});
+
+// A read whose receiver is known is settled when the member holds no function: it is no use of a method
+// that shares its name. One whose receiver nothing proves, or whose member may hold a function, is
+// kept with no target, as an unresolved call is.
+const READERS = 60;
+const SETTLED_FILES: Record<string, string> = {
+  "src/job.ts": "export class Job { status() { return 1; } }\nexport class Opener { onOpen() {} loose() {} }\nexport class Tagged { tag() {} }\n",
+  "src/reply.ts": "export type State = 'on' | 'off';\nexport interface Reply { status: number; loose: any; onOpen: () => void; late?: State }\nexport class Ticket { constructor(readonly note: string) {} status = 'new'; }\nexport class Pass extends Ticket {}\n",
+  "src/a.ts": [
+    "import { Pass, type Reply, Ticket } from './reply.ts';",
+    "interface Own { status: string[] | null }",
+    "enum Phase { status }",
+    ...Array.from({ length: 30 }, (_, i) => `export function read${i}(a: Reply) { return a.status; }`),
+    "export function own(a: Own) { return a.status; }",
+    "export function ticket(a: Ticket) { return a.status; }",
+    "export function pass(a: Pass) { return a.status; }",
+    "export function phase() { return Phase.status; }",
+    "export function opens(a: Reply) { return a.onOpen; }",
+    "export function anything(a: Reply) { return a.loose; }",
+    "",
+  ].join("\n"),
+  // Only the compiler knows the type of these receivers.
+  "src/typed.ts": [
+    "import type { Reply, Ticket } from './reply.ts';",
+    "import type { Job } from './job.ts';",
+    "export function either(a: Reply | Ticket) { return a.status; }",
+    "export function outside(a: Response) { return a.status; }",
+    "export function counted(a: Record<string, number>) { return a.status; }",
+    "export function literal() { const a = { status: 1 }; return a.status; }",
+    "export function made(a: Pick<Reply, 'status'>) { return a.status; }",
+    "export function maybe(a: Reply | Job) { return a.status; }",
+    "export function missing(a: string[]) { return a.loose; }",
+    "interface Handler extends Function { note: string }",
+    "interface Deep<T> extends Handler { of: T }",
+    "export function tagFunction(a: { tag: Function & { note: string } }) { return a.tag; }",
+    "export function tagHandler(a: { tag: Handler }) { return a.tag; }",
+    "export function tagDeep(a: { tag: Deep<string> }) { return a.tag; }",
+    "export function tagOpen<T>(a: { tag: T & { displayName?: string } }) { return a.tag; }",
+    // No function is one of these.
+    "export function tagData(a: { tag: { x: number } & { y: number } }) { return a.tag; }",
+    "export function tagBrand(a: { tag: string & { brand: 1 } }) { return a.tag; }",
+    "export function tagText<T>(a: { tag: T & string }) { return a.tag; }",
+    "export function tagBound<T extends { x: number }>(a: { tag: T & { y: number } }) { return a.tag; }",
+    "",
+  ].join("\n"),
+  "src/late.ts": "export function late(job: any) { return job.status(); }\n",
+  // A name many functions read on no proof, and one calls, in the file that comes last.
+  "src/many.ts": ["export class Sheet { close() {} }", ...Array.from({ length: READERS }, (_, i) => `export function many${i}(a: any) { return a.close; }`), ""].join("\n"),
+  "src/zlast.ts": "export function zlast(a: any) { a.close(); }\n",
+};
+
+describe.each(["name-based", "type-based"])("a read of a member that is known, %s", (strategy) => {
+  const typed = strategy === "type-based";
+  const TYPED_ONLY = ["either", "outside", "counted", "literal", "made"];
+  let project: string;
+  let first: string;
+  let second: string;
+
+  beforeAll(async () => {
+    project = path.join(scratch, `settled-${strategy}`);
+    first = gitRepo(project, { ".gitignore": ".code-graph/\n", "package.json": '{"type":"module"}\n', "tsconfig.json": '{"compilerOptions":{"strict":true,"allowImportingTsExtensions":true,"noEmit":true}}\n', ...SETTLED_FILES });
+    const err: string[] = [];
+    const code = await runCli(["index", "--strategy", strategy], { out: () => {}, err: (t) => err.push(t), cwd: project });
+    expect([code, errorsOf(err)]).toEqual([0, ""]);
+    second = commitFiles(project, { "src/job.ts": "export class Job {}\nexport class Opener {}\n", "src/many.ts": SETTLED_FILES["src/many.ts"]!.replace("close() {}", "") }, "second");
+  });
+
+  const ask = <T>(answer: (db: ReturnType<typeof openGraphDb>) => T): T => {
+    const db = openGraphDb(project);
+    try {
+      return answer(db);
+    } finally {
+      db.close();
+    }
+  };
+  const unresolvedOf = (name: string): { count: number; sample: string[] } => {
+    const { unresolved } = ask((db) => lookupSymbol(db, MAIN_LAYER, name)).cards[0]!;
+    return { count: unresolved.count, sample: unresolved.sample.map((r) => r.qualifiedName) };
+  };
+
+  test("the card of a method counts the one unproven call of its name, and no read of data", () => {
+    const { count, sample } = unresolvedOf("Job.status");
+    // By name the types only the compiler knows stay unproven.
+    expect([...sample].sort()).toEqual(typed ? ["late"] : ["late", "maybe", ...TYPED_ONLY].sort());
+    expect(count).toBe(sample.length);
+    expect(sample[0]).toBe("late");
+  });
+
+  test("the dead-code listing and diff count that call alone", async () => {
+    const rows = ask((db) => deadCode(db, MAIN_LAYER, { limit: 200 })).rows;
+    const expected = typed ? 1 : 2 + TYPED_ONLY.length;
+    // `maybe` reads Job.status, which the compiler proves.
+    expect(rows.find((r) => r.qualifiedName === "Job.status")?.unresolvedSameName).toBe(typed ? undefined : expected);
+    const out: string[] = [];
+    expect(await runCli(["diff", first, second, "--json", "--strategy", strategy], { out: (t) => out.push(t), err: () => {}, cwd: project })).toBe(0);
+    const removed = (JSON.parse(out.join("\n")) as { removed: { items: { symbol: { qualifiedName: string }; unresolved: { total: number; items: { qualifiedName: string }[] } }[] } }).removed.items;
+    const status = removed.find((r) => r.symbol.qualifiedName === "Job.status")!;
+    expect(status.unresolved.total).toBe(expected);
+    expect(status.unresolved.items[0]!.qualifiedName).toBe("late");
+    const close = removed.find((r) => r.symbol.qualifiedName === "Sheet.close")!;
+    expect([close.unresolved.total, close.unresolved.items[0]!.qualifiedName]).toEqual([READERS + 1, "zlast"]);
+  });
+
+  test("a member that holds a function, or anything, may be the method, so its read is kept", () => {
+    expect(unresolvedOf("Opener.onOpen")).toEqual({ count: 1, sample: ["opens"] });
+    // An array declares no `loose`, so nothing proves what `missing` reads.
+    expect(unresolvedOf("Opener.loose")).toEqual({ count: 2, sample: ["anything", "missing"] });
+  });
+
+  test("a type that extends Function, or meets a type parameter with no bound, may hold a function", () => {
+    const { sample } = unresolvedOf("Tagged.tag");
+    const kept = ["tagDeep", "tagFunction", "tagHandler", "tagOpen"];
+    expect([...sample].sort()).toEqual(typed ? kept : [...kept, "tagBound", "tagBrand", "tagData", "tagText"].sort());
+  });
+
+  test("in a sample that is cut, calls come before reads", () => {
+    const { count, sample } = unresolvedOf("Sheet.close");
+    expect(count).toBe(READERS + 1);
+    expect(sample.length).toBeLessThan(count);
+    expect(sample.slice(0, 2)).toEqual(["zlast", "many0"]);
+  });
+});
+
+// An accessor with a getter and a setter is two methods of one name: a read runs the getter, and the
+// two are used or unused as one.
+const ACCESSOR_FILES: Record<string, string> = {
+  "src/pair.ts": [
+    "export class Pair { get v() { return 1; } set v(x) {} useV() { return this.v; } }",
+    "export class Split {",
+    "  set w(x: number) {}",
+    "  get w() { return 1; }",
+    "  static get w() { return 2; }",
+    "  static set w(x: number) {}",
+    "}",
+    "export class Spread {",
+    "  get u() { return 1; }",
+    "  set u(x: number) { if (x !== this.u) this.u = x; }",
+    "  static u() {}",
+    "}",
+    "export class Below extends Pair { useBase() { return this.v; } }",
+    "export class Alone {",
+    "  get only() { return 1; }",
+    "  set only(x: number) { if (x !== this.only) this.write(x); }",
+    "  write(x: number) { this.only = x; }",
+    "}",
+    "export class Twice { get t() { return 1; } set t(x: number) {} plain() {} }",
+    "export function readV(p: Pair) { return p.v; }",
+    "export function writeT(p: Twice) { p.t = 1; }",
+    "export function splitW(p: Split) { return p.w; }",
+    "",
+  ].join("\n"),
+};
+
+describe.each(["name-based", "type-based"])("an accessor with a getter and a setter, %s", (strategy) => {
+  const typed = strategy === "type-based";
+  let project: string;
+
+  beforeAll(async () => {
+    project = path.join(scratch, `accessor-${strategy}`);
+    gitRepo(project, { ".gitignore": ".code-graph/\n", "package.json": '{"type":"module"}\n', "tsconfig.json": '{"compilerOptions":{"strict":true,"noEmit":true}}\n', ...ACCESSOR_FILES });
+    const err: string[] = [];
+    const code = await runCli(["index", "--strategy", strategy], { out: () => {}, err: (t) => err.push(t), cwd: project });
+    expect([code, errorsOf(err)]).toEqual([0, ""]);
+  });
+
+  const ask = <T>(answer: (db: ReturnType<typeof openGraphDb>) => T): T => {
+    const db = openGraphDb(project);
+    try {
+      return answer(db);
+    } finally {
+      db.close();
+    }
+  };
+
+  test("a read has an edge to the getter, and an assignment has none", () => {
+    const edges = ask((db) =>
+      db
+        .query(
+          `SELECT s.qualified_name AS reader, d.signature AS target FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
+           WHERE e.layer = ? AND e.kind = 'references' AND d.kind = 'method' ORDER BY 1, 2`,
+        )
+        .all(MAIN_LAYER) as { reader: string; target: string }[],
+    ).map((e) => `${e.reader} > ${e.target}`);
+    expect(edges).toEqual(
+      [
+        "Alone.only > get only()",
+        "Below.useBase > get v()",
+        "Pair.useV > get v()",
+        "readV > get v()",
+        // By name a static accessor and an object's of one name are not told apart.
+        ...(typed ? ["Spread.u > get u()", "splitW > get w()"] : []),
+      ].sort(),
+    );
+  });
+
+  test("the pair is unused when neither half is used from outside it, and used when one is", () => {
+    const unused = ask((db) => deadCode(db, MAIN_LAYER, { category: "unused", limit: 200 })).rows.map((r) => r.qualifiedName);
+    expect(unused).not.toContain("Pair.v");
+    expect(unused.filter((name) => name === "Alone.only")).toHaveLength(2);
+    expect(unused.filter((name) => name === "Twice.t")).toHaveLength(2);
+    // The static pair of the name is one of its own, which nothing reads.
+    expect(unused.filter((name) => name === "Split.w")).toHaveLength(typed ? 2 : 4);
+  });
+});
+
+// The two halves are told by their syntax, whatever holds the accessor and whatever stands before its name.
+const HELD_ACCESSOR_FILES: Record<string, string> = {
+  "src/ref.ts": [
+    "export function makeRef() { let held = 1; return { get value() { return held; }, set value(x) { held = x; } }; }",
+    "export function useRef() { const r = makeRef(); r.value = 2; return r.value; }",
+    "export function makeIdle() { return { get idle() { return 1; }, set idle(x: number) {} }; }",
+    "export function makeOwn() { return { get own() { return 1; }, set own(x: number) { if (x !== this.own) this.own = x; } }; }",
+    "export function makeNamed() {",
+    "  return {",
+    "    get 'named'() { return 1; },",
+    "    set ['named'](x: number) {},",
+    "  };",
+    "}",
+    "export function useNamed() { const r = makeNamed(); return r.named; }",
+    "",
+  ].join("\n"),
+  "src/decorated.js": [
+    "export const input = (options) => (value) => value;",
+    "export class A {",
+    "  @input() get jv() { return 1; }",
+    "  @input() set jv(x) {}",
+    "  @input({ alias: 'set (x' }) @input() get both() { return 1; }",
+    "  @input() set both(x) {}",
+    "  @input() static get both() { return 1; }",
+    "  @input() static set both(x) {}",
+    "  @input() get idle() { return 1; }",
+    "  @input() set idle(x) {}",
+    "  @input() get own() { return 1; }",
+    "  @input() set own(x) { if (x !== this.own) this.own = x; }",
+    "}",
+    "export function readA() { const a = new A(); return [a.jv, a.both]; }",
+    "",
+  ].join("\n"),
+};
+
+test("an accessor of an object literal, and a decorated one, is used or unused as a pair by type", async () => {
+  const project = path.join(scratch, "accessor-held");
+  const tsconfig = '{"compilerOptions":{"strict":true,"noEmit":true,"allowJs":true}}\n';
+  gitRepo(project, { ".gitignore": ".code-graph/\n", "package.json": '{"type":"module"}\n', "tsconfig.json": tsconfig, ...HELD_ACCESSOR_FILES });
+  const err: string[] = [];
+  const code = await runCli(["index", "--strategy", "type-based"], { out: () => {}, err: (t) => err.push(t), cwd: project });
+  expect([code, errorsOf(err)]).toEqual([0, ""]);
+  const db = openGraphDb(project);
+  try {
+    const { rows } = deadCode(db, MAIN_LAYER, { category: "unused", limit: 200 });
+    const halves = rows.filter((r) => !/^(make|use|read)/.test(r.qualifiedName) || r.qualifiedName.includes("."));
+    // Of `both`, the two listed are the static pair, which nothing reads.
+    expect(halves.map((r) => `${r.path}:${r.line} ${r.qualifiedName}`).sort()).toEqual([
+      "src/decorated.js:10 A.idle",
+      "src/decorated.js:11 A.own",
+      "src/decorated.js:12 A.own",
+      "src/decorated.js:7 A.both",
+      "src/decorated.js:8 A.both",
+      "src/decorated.js:9 A.idle",
+      "src/ref.ts:3 idle",
+      "src/ref.ts:3 idle",
+      "src/ref.ts:4 own",
+      "src/ref.ts:4 own",
+    ]);
+  } finally {
+    db.close();
+  }
 });
 
 // Python reads a name by the same rule, its scopes Python's own. Each

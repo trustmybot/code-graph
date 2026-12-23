@@ -535,6 +535,7 @@ mod tests {
             pos,
             name: "f".to_string(),
             in_macro: false,
+            read: false,
         }
     }
 

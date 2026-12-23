@@ -3,6 +3,7 @@
 //! imports and value references each makes, in one walk of the tree; the SQL in its strings; the
 //! keys it reads of a JSON file it imports. A TypeScript or TSX file is parsed through the repair
 //! of repair.ts.
+mod data_members;
 mod exports;
 mod files;
 pub mod globals;
@@ -10,6 +11,7 @@ mod load;
 mod repair;
 mod scope;
 mod strings;
+mod type_uses;
 
 use std::collections::{HashMap, HashSet};
 
@@ -31,6 +33,7 @@ use crate::tree16::{
     self, COMMENT_TYPES, Source16, children, descendants_of_type, doc_of, end, end_point,
     normalized_hash, signature_of, start, start_point,
 };
+use data_members::{DataMembers, interface_bases};
 use load::{Loads, Taken};
 pub(crate) use scope::local_binding;
 use scope::{
@@ -38,6 +41,7 @@ use scope::{
     pattern_names, this_class,
 };
 use strings::{Constants, holes, params_json, string_pieces, string_value};
+use type_uses::{TypeUse, is_type_use};
 
 /// The languages this module reads, as their TypeScript modules name them.
 pub const LANGUAGES: [&str; 3] = ["typescript", "tsx", "javascript"];
@@ -91,6 +95,8 @@ const PREFIX_OPERATORS: &[&str] = &["await_expression", "unary_expression"];
 const TYPE_AFTER: &[&str] = &["as_expression", "satisfies_expression"];
 /// The expressions that go one link down a chain (`CHAIN_LINKS`).
 const CHAIN_LINKS: &[&str] = &["member_expression", "subscript_expression"];
+/// The edge of a name or a member read as a value, not called.
+const VALUE_REFERENCE: &str = "references";
 const UNNAMED_LABEL_MAX: usize = 80;
 const DATA_SIGNATURE_TEXT: usize = 140;
 const SIGNATURE_MAX: usize = 200;
@@ -510,6 +516,22 @@ fn accessor_of(m: Node<'_>) -> &'static str {
         .unwrap_or("")
 }
 
+/// Whether a method is a getter whose body of members lists its setter too, both `static` or neither.
+fn is_paired_getter(src: &Source16, m: Node<'_>) -> bool {
+    if accessor_of(m) != "get" {
+        return false;
+    }
+    let (Some(body), Some(key)) = (m.parent(), field(m, "name")) else {
+        return false;
+    };
+    let name = key_text(src, key);
+    named(body).into_iter().any(|other| {
+        accessor_of(other) == "set"
+            && is_static(other) == is_static(m)
+            && field(other, "name").is_some_and(|k| key_text(src, k) == name)
+    })
+}
+
 /// The name of the type that holds a body of members, when that type has a name and lists its
 /// methods (`namedTypeOf`).
 fn named_type_of(src: &Source16, body: Node<'_>) -> Option<String> {
@@ -646,12 +668,19 @@ fn sort_utf16(names: &mut [String]) {
     names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
 }
 
+/// Whether a class member is declared `static`, on the class and not on its objects.
+fn is_static(member: Node<'_>) -> bool {
+    member.kind() == "class_static_block" || children(member).iter().any(|c| c.kind() == "static")
+}
+
 /// The names a class binds on its objects to anything but a method (`fieldsOf`).
 fn fields_of(src: &Source16, cls: Node<'_>) -> Vec<String> {
     let Some(body) = field(cls, "body") else {
         return Vec::new();
     };
     let mut declared: Vec<String> = Vec::new();
+    // Each declared name, and whether on the class: `static open()` declares no `this.open` of an object.
+    let mut places: HashSet<(String, bool)> = HashSet::new();
     let mut fields: HashSet<String> = HashSet::new();
     for m in named(body)
         .into_iter()
@@ -660,6 +689,7 @@ fn fields_of(src: &Source16, cls: Node<'_>) -> Vec<String> {
         let key = member_key(m);
         if let Some(k) = key {
             let name = key_text(src, k);
+            places.insert((name.clone(), is_static(m)));
             if !declared.contains(&name) {
                 declared.push(name);
             }
@@ -684,12 +714,18 @@ fn fields_of(src: &Source16, cls: Node<'_>) -> Vec<String> {
             continue;
         };
         let name = text(src, property);
-        if object.kind() != "this"
-            || declared.contains(&name)
-            || this_class(object).map(|c| c.id()) != Some(cls.id())
-        {
+        if object.kind() != "this" || this_class(object).map(|c| c.id()) != Some(cls.id()) {
             continue;
         }
+        let mut around = object.parent();
+        while let Some(m) = around.filter(|m| m.parent().map(|p| p.id()) != Some(body.id())) {
+            around = m.parent();
+        }
+        let name = (name, around.is_some_and(is_static));
+        if places.contains(&name) {
+            continue;
+        }
+        let (name, _) = name;
         fields.insert(name);
     }
     let mut out: Vec<String> = fields.into_iter().collect();
@@ -1248,6 +1284,14 @@ fn import_source(src: &Source16, specifier: Node<'_>) -> Option<String> {
     field(stmt?, "source").map(|s| inner_text(src, s))
 }
 
+/// Where the lookup of a loaded module's member ends when the module is no file named by its path.
+fn outside_module(module: &str) -> Option<ExternalLookup> {
+    (!module.starts_with('.')).then(|| ExternalLookup::Import {
+        module: module.to_string(),
+        searched: None,
+    })
+}
+
 /// The scope, class, container and owner a walk passes down (`visit`'s arguments).
 #[derive(Clone)]
 struct Around {
@@ -1255,6 +1299,18 @@ struct Around {
     cls: Option<String>,
     container: usize,
     owner: usize,
+    /// The interface, the type alias or the method with no body whose types these are.
+    written_type: Option<usize>,
+}
+
+/// What a member is called on or read from: the class its object is typed as, else the object as
+/// written; the type of the file it is typed as when that is no class; how the name is bound; and
+/// where a lookup of the member ends outside the repo.
+struct WrittenReceiver {
+    name: String,
+    declared: Option<String>,
+    bound: Option<&'static str>,
+    external: Option<ExternalLookup>,
 }
 
 /// The walk of one file (`extractTs`).
@@ -1278,6 +1334,12 @@ struct Walk<'t, 's> {
     sql_bound: HashSet<String>,
     /// The lines a `language=` comment marks, each with whether it marks SQL.
     language_marked: HashMap<u32, bool>,
+    /// The uses of a type met so far, looked up once every symbol is made (`write_type_uses`).
+    type_uses: Vec<TypeUse<'t>>,
+    /// The row of each declaration of a type, by its node.
+    type_rows: HashMap<usize, usize>,
+    /// The node of the scope each such row's type is declared in.
+    type_scopes: HashMap<usize, Option<usize>>,
 }
 
 impl<'t> Walk<'t, '_> {
@@ -1457,7 +1519,10 @@ impl<'t> Walk<'t, '_> {
         };
         let name = text(self.src, property);
         self.import_member(&module, &name, member);
-        let edge = self.loaded_edge((scope, kind), &module, &name, (None, false), property);
+        let mut edge = self.loaded_edge((scope, kind), &module, &name, (None, false), property);
+        if kind == VALUE_REFERENCE {
+            edge.external = outside_module(&module);
+        }
         self.push_once(edge);
         true
     }
@@ -1586,6 +1651,21 @@ impl<'t> Walk<'t, '_> {
         self.out.symbol(symbol, key)
     }
 
+    /// What the types the file declares say of their members.
+    fn data_members(&self) -> DataMembers<'_> {
+        DataMembers {
+            src: self.src,
+            imports: &self.names.imports,
+        }
+    }
+
+    /// Keeps the members of the type at `row` that hold no function.
+    fn keep_data(&mut self, row: usize, members: Vec<String>) {
+        if !members.is_empty() {
+            self.out.symbol_mut(row).data = Some(members);
+        }
+    }
+
     fn global_variable(
         &mut self,
         name: String,
@@ -1617,12 +1697,19 @@ impl<'t> Walk<'t, '_> {
         let t = node.kind();
         let src = self.src;
         let name = || field(node, "name").map(|n| text(src, n));
+        if self.typed && is_type_use(node) {
+            self.type_uses.push(TypeUse {
+                owner: at.written_type.unwrap_or(at.scope),
+                at: node,
+            });
+        }
         if FUNCTION_NODES.contains(&t) {
             self.function(node, at, &mut inner);
         } else if CLASS_DECLARATIONS.contains(&t) {
             if let Some(n) = name().filter(|n| !n.is_empty()) {
                 let key = format!("class\u{0}{}", start(node));
                 let row = self.definition(node, labels::TYPE, n.clone(), at.container, Some(key));
+                self.keep_type_row(node, row);
                 let bases = bases_of(src, node);
                 let fields = fields_of(src, node);
                 let symbol = self.out.symbol_mut(row);
@@ -1633,11 +1720,21 @@ impl<'t> Walk<'t, '_> {
                 if !fields.is_empty() {
                     symbol.fields = Some(fields);
                 }
+                let data = self.data_members();
+                let held: Vec<String> = field(node, "body")
+                    .map(|body| class_fields(src, body))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(f, _)| data.declared(*f))
+                    .map(|(_, name)| name)
+                    .collect();
+                self.keep_data(row, held);
                 inner = Around {
                     scope: row,
                     cls: Some(n),
                     container: row,
                     owner: row,
+                    written_type: None,
                 };
             }
         } else if t == "class" {
@@ -1656,7 +1753,15 @@ impl<'t> Walk<'t, '_> {
             }
         } else if t == "interface_declaration" {
             if let Some(n) = name().filter(|n| !n.is_empty()) {
-                inner.container = self.definition(node, labels::TYPE, n, at.container, None);
+                let row = self.definition(node, labels::TYPE, n, at.container, None);
+                self.keep_type_row(node, row);
+                self.keep_data(row, self.data_members().of_type(node));
+                let bases = interface_bases(src, node);
+                if !bases.is_empty() {
+                    self.out.symbol_mut(row).bases = Some(bases);
+                }
+                inner.container = row;
+                inner.written_type = Some(row);
             }
         } else if METHOD_SIGNATURES.contains(&t) {
             if let Some((owner, method, key)) = bodiless_method(src, node) {
@@ -1667,13 +1772,19 @@ impl<'t> Walk<'t, '_> {
                     at.container,
                     Some(key),
                 );
-                self.out.symbol_mut(row).end_line = end_line(node);
+                let symbol = self.out.symbol_mut(row);
+                symbol.end_line = end_line(node);
+                symbol.getter = is_paired_getter(src, node).then_some(1);
+                inner.written_type = Some(row);
             }
         } else if t == "type_alias_declaration" || t == "enum_declaration" {
             if let Some(n) = name().filter(|n| !n.is_empty()) {
                 let row = self.definition(node, labels::TYPE, n, at.container, None);
+                self.keep_type_row(node, row);
+                self.keep_data(row, self.data_members().of_type(node));
                 if t == "type_alias_declaration" {
                     inner.container = row;
+                    inner.written_type = Some(row);
                 }
             }
         } else if t == "variable_declarator" && at.scope == self.module {
@@ -1741,13 +1852,13 @@ impl<'t> Walk<'t, '_> {
             if in_value_position(node, self.typed)
                 && (self.holds_loaded(node) || self.bound_value(node, &name))
             {
-                self.reference(at.scope, "references", &name, node);
+                self.reference(at.scope, VALUE_REFERENCE, &name, node);
             }
             if t == "identifier" {
                 self.key_read(at.scope, node);
             }
-        } else if t == "member_expression" && in_value_position(node, self.typed) {
-            self.loaded_member(at.scope, "references", node);
+        } else if CHAIN_LINKS.contains(&t) && in_value_position(node, self.typed) {
+            self.member_read(node, at.scope);
         } else if t == "extends_clause" {
             if let Some(base) = field(node, "value").filter(|b| b.kind() == "identifier") {
                 self.reference(at.scope, "instantiates", &text(src, base), base);
@@ -1836,6 +1947,8 @@ impl<'t> Walk<'t, '_> {
             unnamed: f.unnamed.then_some(1),
             owner: f.unnamed.then_some(at.owner),
             reach,
+            getter: (node.kind() == "method_definition" && is_paired_getter(src, node))
+                .then_some(1),
             ..Default::default()
         };
         let row = self.out.symbol(symbol, Some(function_key(start(node))));
@@ -1974,15 +2087,127 @@ impl<'t> Walk<'t, '_> {
             self.loaded_edge((scope, "calls"), &module, &name, (None, false), property)
         };
         edge.call = Some(1);
-        edge.external = edge
-            .hint
-            .clone()
-            .filter(|module| !module.starts_with('.'))
-            .map(|module| ExternalLookup::Import {
-                module,
-                searched: None,
-            });
+        edge.external = edge.hint.as_deref().and_then(outside_module);
         Some(edge)
+    }
+
+    /// What the member `member` is looked up in when it is called on or read from `object`.
+    fn receiver(&self, object: Node<'t>, member: &str) -> WrittenReceiver {
+        let src = self.src;
+        let written = text(src, object);
+        let mut bound = None;
+        let mut external = None;
+        let mut declared = None;
+        // A type that is no class proves no method, so a call on it stays a value's.
+        let mut typed = |object| match self.types.type_of(object) {
+            Receiver::Type(t) => {
+                declared = Some(t);
+                Receiver::Unknown
+            }
+            of => of,
+        };
+        let name = match object.kind() {
+            "this" => {
+                let of = this_class(object);
+                let own = of.and_then(|c| field(c, "name")).map(|n| text(src, n));
+                if let (Some(of), Some(_)) = (of, &own) {
+                    bound = Some(if member_of(src, of, member) == Some(Member::Value) {
+                        "value"
+                    } else {
+                        "self"
+                    });
+                }
+                own.unwrap_or(written)
+            }
+            "identifier" => {
+                let of = match typed(object) {
+                    // A class a load gives is named by the file as an imported one is.
+                    Receiver::Unknown if self.holds_loaded(object) => Receiver::Unbound,
+                    of => of,
+                };
+                if of == Receiver::Unknown {
+                    bound = Some("value");
+                }
+                if local_binding(object, &written, src).is_none() {
+                    external = self.external_mark(&written, Some(member));
+                }
+                match of {
+                    Receiver::Class(c) => c,
+                    _ => written,
+                }
+            }
+            _ => match typed(object) {
+                Receiver::Class(c) => c,
+                _ => written,
+            },
+        };
+        WrittenReceiver {
+            name,
+            declared,
+            bound,
+            external,
+        }
+    }
+
+    /// A member read as a value and not called, `x.f` or `x["f"]`: a `references` edge with the
+    /// receiver a call of the member written there has, so that the build proves both alike.
+    fn member_read(&mut self, node: Node<'t>, scope: usize) {
+        let src = self.src;
+        let deleted = node.parent().is_some_and(|p| {
+            p.kind() == "unary_expression"
+                && field(p, "operator").is_some_and(|o| o.kind() == "delete")
+        });
+        if deleted || self.loaded_member(scope, VALUE_REFERENCE, node) {
+            return;
+        }
+        let Some(object) = field(node, "object") else {
+            return;
+        };
+        let (name, at, written) = if let Some(property) = field(node, "property") {
+            let name = text(src, property);
+            let written = self.receiver(object, &name);
+            (name, property, written)
+        } else {
+            // Only the type-based tool looks a string key up, as it alone does for a call.
+            let Some(key) = field(node, "index").filter(|i| i.kind() == "string") else {
+                return;
+            };
+            let written = WrittenReceiver {
+                name: text(src, object),
+                declared: None,
+                bound: Some("value"),
+                external: None,
+            };
+            (inner_text(src, key), key, written)
+        };
+        // A read of a member the type declares as data is settled by that type.
+        let (receiver, bound) = match written.declared {
+            Some(declared) => (declared, None),
+            None => (written.name, written.bound),
+        };
+        // `x.constructor` is the class of the object, never the method that constructs it.
+        if name == "constructor" {
+            return;
+        }
+        // A field the class itself declares with no function in it holds data.
+        let own_field = object.kind() == "this"
+            && this_class(object)
+                .and_then(|c| field(c, "body"))
+                .is_some_and(|body| class_fields(src, body).iter().any(|(_, n)| *n == name));
+        if own_field {
+            return;
+        }
+        self.out.push_edge(ExtractedEdge {
+            src: scope,
+            kind: VALUE_REFERENCE.to_string(),
+            dst_name: name,
+            line: line(at),
+            hint: Some(member_hint(&receiver)),
+            bound: bound.map(str::to_string),
+            pos: Some(start(at)),
+            external: written.external,
+            ..Default::default()
+        });
     }
 
     /// A call or a `new` (`calls` and `instantiates` edges).
@@ -2030,53 +2255,19 @@ impl<'t> Walk<'t, '_> {
             }
             Some((member, "member_expression")) => {
                 callee = field(member, "property").map(|p| text(src, p));
-                let object_node = field(member, "object");
-                match object_node.map(|o| (o, o.kind())) {
-                    Some((this, "this")) if callee.is_some() => {
-                        let of = this_class(this);
-                        let own = of.and_then(|c| field(c, "name")).map(|n| text(src, n));
-                        receiver = Some(own.clone().unwrap_or_else(|| "this".to_string()));
-                        if let (Some(of), Some(_)) = (of, own) {
-                            let member = callee.as_deref().unwrap_or("");
-                            bound = Some(if member_of(src, of, member) == Some(Member::Value) {
-                                "value"
-                            } else {
-                                "self"
-                            });
-                        }
+                if let Some(object) = field(member, "object") {
+                    let name = callee.as_deref().unwrap_or("");
+                    let written = self.receiver(object, name);
+                    receiver = Some(written.name);
+                    bound = written.bound;
+                    external = written.external;
+                    let name = text(src, object);
+                    if object.kind() == "identifier"
+                        && name.starts_with(|c: char| c.is_ascii_uppercase())
+                        && self.bound_value(object, &name)
+                    {
+                        self.reference(scope, VALUE_REFERENCE, &name, object);
                     }
-                    Some((object, "identifier")) => {
-                        let name = text(src, object);
-                        let written = match self.types.type_of(object) {
-                            // A class a load gives is named by the file as an imported one is.
-                            Receiver::Unknown if self.holds_loaded(object) => Receiver::Unbound,
-                            written => written,
-                        };
-                        if written == Receiver::Unknown {
-                            bound = Some("value");
-                        }
-                        receiver = Some(match written {
-                            Receiver::Class(c) => c,
-                            _ => name.clone(),
-                        });
-                        if name.starts_with(|c: char| c.is_ascii_uppercase())
-                            && self.bound_value(object, &name)
-                        {
-                            self.reference(scope, "references", &name, object);
-                        }
-                        if let Some(member) = &callee
-                            && local_binding(object, &name, src).is_none()
-                        {
-                            external = self.external_mark(&name, Some(member));
-                        }
-                    }
-                    Some((object, _)) => {
-                        receiver = Some(match self.types.type_of(object) {
-                            Receiver::Class(c) => c,
-                            _ => text(src, object),
-                        });
-                    }
-                    None => {}
                 }
             }
             _ => {}
@@ -2315,14 +2506,19 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
         around: HashMap::new(),
         sql_bound: sql_bound_names(root, &text),
         language_marked: language_marked_lines(src),
+        type_uses: Vec::new(),
+        type_rows: HashMap::new(),
+        type_scopes: HashMap::new(),
     };
     let top = Around {
         scope: 0,
         cls: None,
         container: 0,
         owner: 0,
+        written_type: None,
     };
     walk.visit(root, &top);
+    walk.write_type_uses(root);
     for (name, own) in exports::own_exports(&text, root, rel_path, &walk.bindings, &walk.loads) {
         match own {
             exports::Own::Name(original) => walk.export_own(name, original),

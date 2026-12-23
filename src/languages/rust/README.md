@@ -43,6 +43,10 @@ The code graph's rules for the files GitHub Linguist's list and rules call Rust 
   - No proc macro is expanded.
   - No build script is compiled or run. `scip` asks Cargo for the build scripts' output even when they are turned off, so the command it runs for that output is replaced by `rust-analyzer --version`.
   - A crate is read from Cargo's home on disk, if it is there. A call into a crate that is not there is unresolved.
+  - When a crate this platform needs is not on disk, `cargo metadata` fails, and rust-analyzer goes on with no dependency at all. The layer's note then counts the packages of the workspace's `Cargo.lock` that are not on disk ([missing.rs](../../../rust/tools/src/rust/missing.rs)).
+    - `Cargo.lock` holds every platform's packages and not which platform needs which, so code-graph asks `cargo metadata --offline --filter-platform <this platform>` in the scratch folder, only when a package is not on disk. When Cargo has all it needs there is no note, as after a `cargo build`, which downloads no crate that only another platform needs. Otherwise the count is of all platforms together, as the note says.
+    - A package in a folder that `[source]` replaces a source with is on disk (The Cargo Book, "Source Replacement"). The settings are read on disk: `.cargo/config.toml` in the workspace's folder and each above it, and Cargo's home. rust-analyzer's scratch copy holds neither them nor the vendored folder, so calls into a vendored crate can be unresolved with no note.
+    - A workspace with no `Cargo.lock` in the commit gives no note.
 - A call is resolved when the symbol at its name is defined in the repo, at one place, and that place is one node: in the same file, of the same name, its lines holding the definition; when two hold it, the one that starts on its line.
   - A variant is its enum's, so `E::V(…)` resolves to the enum (items/enumerations.html).
   - A tuple struct's name is its symbol, so `S(…)` resolves to the struct.

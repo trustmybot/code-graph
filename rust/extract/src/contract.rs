@@ -29,6 +29,12 @@ pub const UNKNOWN_PATH: &str = "<unknown path>";
 pub const RUNS: &str = "runs";
 /// The kind of an edge to a file the code reads as text; `hint` is its path from the file's folder.
 pub const READS_FILE: &str = "reads_file";
+/// The kind of an edge from the symbol that writes a type to a type it names. It has a `target` when
+/// the file declares the type; else `hint` is the module it is imported from and `key` the names that
+/// lead to it from there, as an import's.
+pub const TYPE_USE: &str = "uses_type";
+/// The `bound` of a use of a type that names a value, `typeof CONFIG`: its target is the value.
+pub const TYPE_USE_OF_VALUE: &str = "typeof";
 
 /// One definition of a file (`ExtractedSymbol`), with the fields the languages ported so far write.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -80,6 +86,12 @@ pub struct ExtractedSymbol {
     /// The names a class's own body binds to anything but a method (`fields`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<String>>,
+    /// The members a TypeScript or JavaScript type declares that hold no function (`data`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Vec<String>>,
+    /// 1 on the getter of an accessor that has a setter too (`getter`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub getter: Option<u32>,
 }
 
 /// One reference of a file (`ExtractedEdge`), with the fields the languages ported so far write.
@@ -110,7 +122,8 @@ pub struct ExtractedEdge {
     /// On a call: where the language's lookup ends outside the file's definitions (`external`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external: Option<ExternalLookup>,
-    /// On a call: the one symbol of the file the language's rules prove it goes to (`target`).
+    /// On a call or a use of a type: the one symbol of the file the language's rules prove it goes to
+    /// (`target`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<usize>,
     /// 1 on a name written as a call inside a macro's input, which the parser cannot see as code (`inMacro`).
@@ -119,7 +132,7 @@ pub struct ExtractedEdge {
     /// On a `reads_config` edge, the path of the key the code reads, outermost part first (`key`).
     /// In Python, on an edge that names a member of a dotted name, the module that name may be: a
     /// module as an import writes it, then each name looked up from there; on an `import`
-    /// statement's edge, the module the statement binds.
+    /// statement's edge, the module the statement binds. On a use of a type, see `TYPE_USE`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<Vec<String>>,
 }

@@ -15,7 +15,7 @@ use crate::{MAX_PARSE_BYTES, left_out_rule};
 use code_graph_extract::settings::FORMATS;
 use code_graph_linguist::{Attributes, linguist, utf16_prefix};
 use code_graph_read::js_text::locale_compare;
-use code_graph_resolve::FIELD_EDGES;
+use code_graph_resolve::{FIELD_EDGES, reads_member};
 use code_graph_tools::clangd::CLANGD_TOOL;
 use code_graph_tools::go::GO_TYPE_CHECKER;
 use code_graph_tools::java::JAVAC_TOOL;
@@ -464,6 +464,8 @@ fn make_nodes(
             marked_test: None,
             bases: None,
             fields: None,
+            data: None,
+            getter: None,
         });
     }
 }
@@ -703,10 +705,12 @@ pub(crate) fn tool_edges(
                         pos: pos as u32,
                         name: edge.dst_name.clone(),
                         in_macro: false,
+                        read: false,
                     });
                     access_rows.push(edge_offset + i);
                 }
-                if edge.call != Some(1) {
+                let read = reads_member(file, edge);
+                if edge.call != Some(1) && !read {
                     continue;
                 }
                 calls.push(ToolCall {
@@ -715,6 +719,7 @@ pub(crate) fn tool_edges(
                     // A call of a loaded name is asked about by the name the code writes.
                     name: edge.local.as_ref().unwrap_or(&edge.dst_name).clone(),
                     in_macro: edge.in_macro == Some(1),
+                    read,
                 });
                 call_rows.push(edge_offset + i);
             }

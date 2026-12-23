@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use code_graph_extract::contract::{
     ExternalLookup, ExtractedEdge, ExtractedExport, LOADED, LOADED_VARIABLE, READS_FILE, RUNS,
-    UNKNOWN_PATH, WHOLE_EXPORT, labels,
+    TYPE_USE, TYPE_USE_OF_VALUE, UNKNOWN_PATH, WHOLE_EXPORT, labels,
 };
 use code_graph_extract::settings::keys::setting_name;
 use serde::{Deserialize, Serialize};
@@ -25,12 +25,13 @@ pub const NAME_ONLY_EDGES: [&str; 1] = ["covers"];
 pub const VALUE_REFERENCE: &str = "references";
 /// Edges kept only on proof (`PROOF_ONLY_EDGES`): one the resolver cannot tie to a node is neither
 /// stored nor counted as unresolved.
-pub const PROOF_ONLY_EDGES: [&str; 5] = [
+pub const PROOF_ONLY_EDGES: [&str; 6] = [
     "reads_config",
     FIELD_EDGES[0],
     FIELD_EDGES[1],
     VALUE_REFERENCE,
     READS_FILE,
+    TYPE_USE,
 ];
 
 /// Whether an edge is kept only on proof: one of `PROOF_ONLY_EDGES`, a run of a script by its path,
@@ -39,6 +40,19 @@ pub fn proof_only(edge: &ExtractedEdge) -> bool {
     PROOF_ONLY_EDGES.contains(&edge.kind.as_str())
         || edge.kind == RUNS && edge.hint.is_some()
         || is_module_base(edge)
+}
+
+/// Whether an edge written in `from` reads a member as a value, `x.f` with no call, in TypeScript or
+/// JavaScript: it is proven as a call of that member written there is, by either strategy.
+pub fn reads_member(from: &str, edge: &ExtractedEdge) -> bool {
+    edge.kind == VALUE_REFERENCE
+        && builtins::is_script(from)
+        && edge.hint.is_some()
+        && match edge.bound.as_deref() {
+            None | Some("self" | "value") => true,
+            Some(LOADED) => edge.local.is_none(),
+            Some(_) => false,
+        }
 }
 
 /// Whether an edge is a class's base named through what may be a module: no other `instantiates`
@@ -85,6 +99,12 @@ pub struct Candidate {
     /// The names a class binds to anything but a method.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<String>>,
+    /// The members a TypeScript or JavaScript type declares that hold no function.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Vec<String>>,
+    /// 1 on the getter of an accessor that has a setter too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub getter: Option<u32>,
 }
 
 impl Candidate {
@@ -813,6 +833,69 @@ impl Resolver {
         }
     }
 
+    /// What a use of a type written in `from` names through an import: its `key`, followed from the
+    /// module it is imported from, through each whole module a name on the way is.
+    fn type_target(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
+        let of_value = edge.bound.as_deref() == Some(TYPE_USE_OF_VALUE);
+        let mut module = self.module_file(from, edge.hint.as_deref()?)?;
+        let path = edge.key.as_deref()?;
+        for (at, name) in path.iter().enumerate() {
+            match self.origin_of(&module, name)? {
+                Origin::Namespace(next) => module = next,
+                Origin::Symbol(id) => return of_value.then_some(id),
+                Origin::Declared { path: file, name } => {
+                    return if of_value {
+                        self.value_at(&file, &name)
+                    } else {
+                        self.type_at(&file, &name, &path[at + 1..])
+                    };
+                }
+            }
+        }
+        None
+    }
+
+    /// The symbols named `name` at the top level of `path`, one inside a function left out.
+    fn at_top<'a>(&'a self, path: &'a str, name: &str) -> impl Iterator<Item = &'a Candidate> {
+        self.named(name).filter(move |c| {
+            c.path == path
+                && c.reach.is_none()
+                && c.parent
+                    .and_then(|p| self.candidate(p))
+                    .is_none_or(|p| p.kind == labels::FILE)
+        })
+    }
+
+    /// The type `path` declares as `name`, of whose members a use names `members`: only an enum's
+    /// member is a type, and its use is the enum's. Declarations of one name are one type to an
+    /// import: the first stands for them.
+    fn type_at(&self, path: &str, name: &str, members: &[String]) -> Option<u64> {
+        let of_enum = |c: &Candidate| match members {
+            [] => true,
+            // A type of the file with the member's name may be one of a namespace merged with `name`.
+            [member] => !c.is_class() && !self.declares(path, member),
+            _ => false,
+        };
+        self.at_top(path, name)
+            .find(|c| c.kind == labels::TYPE)
+            .filter(|c| of_enum(c))
+            .map(|c| c.id)
+    }
+
+    /// The value `path` declares as `name`: its one function or variable, else its class or enum.
+    fn value_at(&self, path: &str, name: &str) -> Option<u64> {
+        let values: Vec<u64> = self
+            .at_top(path, name)
+            .filter(|c| [labels::FUNCTION, labels::GLOBAL_VARIABLE].contains(&c.kind.as_str()))
+            .map(|c| c.id)
+            .collect();
+        if values.is_empty() {
+            self.type_at(path, name, &[])
+        } else {
+            sole(&values)
+        }
+    }
+
     fn candidate(&self, id: u64) -> Option<&Candidate> {
         self.by_id.get(&id).map(|&i| &self.candidates[i])
     }
@@ -922,6 +1005,18 @@ impl Resolver {
             .collect()
     }
 
+    /// The one method of a class's `own` of a name; of an accessor's getter and setter, the getter
+    /// for a `read`.
+    fn one_method(&self, own: &[u64], read: bool) -> Option<u64> {
+        match own {
+            [_, _] if read => own
+                .iter()
+                .copied()
+                .find(|id| self.candidate(*id).is_some_and(|c| c.getter == Some(1))),
+            _ => sole(own),
+        }
+    }
+
     /// The parents of `cls` as the lookups through them see them; None when one is not a class of the repo.
     fn parents_of(&self, cls: &Candidate) -> Vec<Option<&Candidate>> {
         cls.bases
@@ -971,7 +1066,7 @@ impl Resolver {
 
     /// The method `name` of a class as the language finds it on the object itself: the class's own,
     /// else its parents'. The first class that has the name decides.
-    fn method_of(&self, cls: &Candidate, name: &str, seen: &HashSet<u64>) -> Member {
+    fn method_of(&self, cls: &Candidate, name: &str, read: bool, seen: &HashSet<u64>) -> Member {
         if seen.contains(&cls.id)
             || cls
                 .fields
@@ -982,9 +1077,13 @@ impl Resolver {
         }
         let own = self.own_methods(cls, name);
         if !own.is_empty() {
-            return sole(&own).map_or(Member::Unproven, Member::Found);
+            return self
+                .one_method(&own, read)
+                .map_or(Member::Unproven, Member::Found);
         }
-        self.through_parents(cls, seen, |parent, seen| self.method_of(parent, name, seen))
+        self.through_parents(cls, seen, |parent, seen| {
+            self.method_of(parent, name, read, seen)
+        })
     }
 
     /// The answer of `lookup` through each parent of `cls`, in order: one member found, none, or unproven.
@@ -1015,6 +1114,85 @@ impl Resolver {
                 .first()
                 .map_or(Member::Absent, |&id| Member::Found(id))
         }
+    }
+
+    /// Whether a member read written in `from` is settled by its receiver's type: the class, interface,
+    /// type alias or enum the receiver is typed as, or names, declares the member as data, itself or
+    /// through what it extends.
+    pub fn reads_data(&self, from: &str, edge: &ExtractedEdge) -> bool {
+        let Some(receiver) = edge.hint.as_deref() else {
+            return false;
+        };
+        if !matches!(edge.bound.as_deref(), None | Some("self")) {
+            return false;
+        }
+        let types = self.types_named(from, receiver, Some(edge.line));
+        self.declares_data(&types, &edge.dst_name, &mut HashSet::new()) == Some(true)
+    }
+
+    /// The types a name written on `line` of the script `from` names: the one class, else every
+    /// declaration of one other type, of the file or of the one its import leads to.
+    fn types_named(&self, from: &str, name: &str, line: Option<u32>) -> Vec<&Candidate> {
+        if let Some(cls) = self.class_of(from, name, line) {
+            return vec![cls];
+        }
+        let own = self.types_at(from, name);
+        if !own.is_empty() {
+            return own;
+        }
+        let origin = self
+            .import_bindings
+            .get(from)
+            .and_then(|names| names.get(name)?.as_ref())
+            .and_then(|bound| self.origin_of(bound.file.as_deref()?, &bound.name));
+        match origin {
+            Some(Origin::Declared { path, name }) => self.types_at(&path, &name),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The types `path` declares as `name` at its top; none when a value has that name too, which a
+    /// receiver written so would be.
+    fn types_at(&self, path: &str, name: &str) -> Vec<&Candidate> {
+        let ids: Vec<u64> = self.at_top(path, name).map(|c| c.id).collect();
+        let all: Vec<&Candidate> = ids.iter().filter_map(|id| self.candidate(*id)).collect();
+        if all.iter().all(|c| c.kind == labels::TYPE) {
+            all
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Whether the declarations of one type declare `name` as data, themselves or through the types
+    /// they extend; None when that is not proven, as with a method of that name or an unknown base.
+    fn declares_data(
+        &self,
+        types: &[&Candidate],
+        name: &str,
+        seen: &mut HashSet<u64>,
+    ) -> Option<bool> {
+        let lists = |list: &Option<Vec<String>>| list.iter().flatten().any(|n| n == name);
+        if types.is_empty()
+            || types
+                .iter()
+                .any(|t| !seen.insert(t.id) || !self.own_methods(t, name).is_empty())
+        {
+            return None;
+        }
+        if types.iter().any(|t| lists(&t.data)) {
+            return Some(true);
+        }
+        if types.iter().any(|t| lists(&t.fields)) {
+            return None;
+        }
+        let mut found = false;
+        for t in types {
+            for base in t.bases.iter().flatten() {
+                let bases = self.types_named(&t.path, base, t.line);
+                found |= self.declares_data(&bases, name, seen)?;
+            }
+        }
+        Some(found)
     }
 
     /// The field node the class `cls` itself holds under `name`, when it holds one.
@@ -1070,6 +1248,11 @@ impl Resolver {
     /// Whether a symbol of the repo, a member or not, is named `name`.
     pub fn names(&self, name: &str) -> bool {
         self.by_name.contains_key(name)
+    }
+
+    /// Whether a function, a method or a class of the repo is named `name`.
+    pub fn names_callable(&self, name: &str) -> bool {
+        self.named(name).any(Candidate::callable)
     }
 
     /// Whether `receiver`, a call's receiver as written or typed, starts with a name `from` binds by
@@ -1367,6 +1550,9 @@ impl Resolver {
         if FIELD_EDGES.contains(&kind) {
             return exact(self.field_target(from, edge));
         }
+        if kind == TYPE_USE {
+            return exact(self.type_target(from, edge));
+        }
         if kind == "imports" {
             let target = self
                 .import_target(from, edge, None)
@@ -1430,7 +1616,10 @@ impl Resolver {
             }
             Some("self") => {
                 let cls = self.class_of(from, edge.hint.as_deref()?, Some(edge.line))?;
-                return exact(self.method_of(cls, name, &HashSet::new()).id());
+                return exact(
+                    self.method_of(cls, name, kind == VALUE_REFERENCE, &HashSet::new())
+                        .id(),
+                );
             }
             Some("import") => {
                 let file = self.import_target(from, edge, None).file?;
@@ -1490,7 +1679,7 @@ impl Resolver {
             // A receiver's type is only a name: the call resolves only when that name is proven to be
             // a class of this repo, defined in this file or imported from a file of it.
             let cls = self.class_of(from, hint, Some(edge.line))?;
-            return exact(sole(&self.own_methods(cls, name)));
+            return exact(self.one_method(&self.own_methods(cls, name), kind == VALUE_REFERENCE));
         }
         // A name the file declares twice names neither on proof.
         let same: Vec<&Candidate> = declared
@@ -1645,6 +1834,8 @@ mod tests {
             makes_objects: None,
             bases: None,
             fields: None,
+            data: None,
+            getter: None,
         }
     }
 
@@ -2297,6 +2488,76 @@ mod tests {
                     .any(|c| c.id == id && c.kind == labels::FILE)
         }));
         assert_eq!(call, None);
+    }
+
+    #[test]
+    fn a_read_is_settled_by_a_type_that_declares_the_member_as_data() {
+        let names = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect());
+        let typed = |id, path: &str, name: &str, data: &[&str], bases: &[&str]| Candidate {
+            data: names(data),
+            bases: names(bases),
+            ..candidate(id, path, labels::TYPE, name)
+        };
+        let resolver = resolver(
+            vec![
+                file(1, "a.ts"),
+                file(2, "b.ts"),
+                typed(3, "a.ts", "Own", &["status"], &["Below"]),
+                typed(4, "b.ts", "Below", &["code"], &[]),
+                typed(5, "b.ts", "Package", &["size"], &["Missing"]),
+                typed(6, "a.ts", "Circle", &[], &["Circle"]),
+                typed(7, "a.ts", "Twice", &["one"], &[]),
+                typed(8, "a.ts", "Twice", &["two"], &[]),
+                typed(9, "a.ts", "Held", &["status"], &[]),
+                candidate(10, "a.ts", labels::GLOBAL_VARIABLE, "Held"),
+                Candidate {
+                    makes_objects: Some(1),
+                    fields: names(&["late"]),
+                    ..typed(11, "a.ts", "Shop", &["open"], &["Own"])
+                },
+                Candidate {
+                    parent: Some(11),
+                    ..candidate(12, "a.ts", labels::METHOD, "Shop.status")
+                },
+            ],
+            &[
+                ("a.ts", import("Below", "./b")),
+                ("a.ts", import("Package", "./b")),
+            ],
+        );
+        for (receiver, member, settled) in [
+            ("Own", "status", true),
+            ("Own", "code", true),
+            ("Own", "other", false),
+            ("Below", "code", true),
+            ("Package", "size", true),
+            // A base outside the repo may declare it as a method.
+            ("Package", "other", false),
+            ("Circle", "status", false),
+            ("Twice", "two", true),
+            ("Shop", "open", true),
+            ("Shop", "code", true),
+            ("Shop", "status", false),
+            ("Shop", "late", false),
+            // A value of the type's name is what a receiver written so is.
+            ("Held", "status", false),
+            ("Unknown", "status", false),
+        ] {
+            let read = ExtractedEdge {
+                hint: Some(receiver.to_string()),
+                ..value_reference(member, 1)
+            };
+            assert_eq!(
+                resolver.reads_data("a.ts", &read),
+                settled,
+                "{receiver}.{member}"
+            );
+            let untyped = ExtractedEdge {
+                bound: Some("value".to_string()),
+                ..read
+            };
+            assert!(!resolver.reads_data("a.ts", &untyped));
+        }
     }
 
     #[test]

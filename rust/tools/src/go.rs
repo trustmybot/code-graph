@@ -956,6 +956,7 @@ mod tests {
             pos,
             name: name.into(),
             in_macro: false,
+            read: false,
         }
     }
 

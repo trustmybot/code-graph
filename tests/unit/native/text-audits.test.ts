@@ -224,7 +224,7 @@ describe("deadLines from the Rust addon", () => {
   test("every dead-code category, with a row whose name an unresolved call uses", () => {
     const written = text("deadLines all", answer((db) => deadCode(db, BASE_LAYER, { limit: DEAD_CODE_LIMIT_MAX })), deadLinesNative);
     for (const category of ["unused:", "test-only:", "file-local:", "unwritten-table:"]) expect(written).toContain(category);
-    expect(written.some((l) => / \(\d+ unresolved calls? shares? its name\)$/.test(l))).toBe(true);
+    expect(written.some((l) => / \(\d+ unresolved uses? shares? its name\)$/.test(l))).toBe(true);
   });
 
   test("more rows than a page holds, and a page past the rows", () => {

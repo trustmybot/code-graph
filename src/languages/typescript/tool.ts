@@ -59,6 +59,10 @@ const unresolvedFor = (reason: UnresolvedReason): NotLinked => ({ state: "unreso
  */
 const NOT_ANSWERED: NotLinked = unresolvedFor("tool-error");
 const OWN: ToolAnswer = { call: "own" };
+/** The answer for a member read as a value that is proven to hold no function. */
+const HOLDS_NO_FUNCTION: ToolAnswer = { call: false };
+/** The types of the compiler's library that any function has. */
+const FUNCTION_TYPES = new Set(["Function", "CallableFunction", "NewableFunction", "Object"]);
 const isExternal = (answer: ToolAnswer): boolean => "state" in answer && answer.state === "external";
 
 /**
@@ -143,7 +147,7 @@ const lineOf = (sf: TS.SourceFile, pos: number) => sf.getLineAndCharacterOfPosit
 /** A call's place in its file: its position (ToolCall) and the name it calls. */
 const placeKey = (pos: number, name: string): string => `${pos}\u0000${name}`;
 
-/** The compiler's answers for the graph's calls, one per call, in order. */
+/** The compiler's answers for the graph's calls and members read as a value, one each, in order. */
 function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInput, note: (text: string) => void, readFrom: (places: readonly string[]) => void): ToolAnswer[] {
   const root = path.resolve(repoDir);
   // The programs read the source files and the settings files of the commit, the default library of
@@ -206,7 +210,74 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
     return checker.getIndexInfosOfType(type).length > 0 ? "indirect" : "no-declaration";
   };
 
-  const answerOf = (checker: TS.TypeChecker, callee: TS.Identifier | TS.PrivateIdentifier | TS.StringLiteralLike): ToolAnswer => {
+  /**
+   * Whether a type takes a member every function has from the library's `Function`: it is that type,
+   * extends it, or is an intersection with it. The compiler gives such a type no call signature.
+   */
+  const hasFunctionMembers = (checker: TS.TypeChecker, type: TS.Type): boolean =>
+    ["apply", "call", "bind"].some((name) =>
+      checker.getPropertyOfType(type, name)?.declarations?.some((d) => ts.isInterfaceDeclaration(d.parent) && FUNCTION_TYPES.has(d.parent.name.text) && !inRepo(d.getSourceFile())),
+    );
+
+  /**
+   * Whether a value of a type may be a function. A type that says nothing of its values, as `any`, a
+   * type parameter with no bound, `object` or `{}`, may hold one.
+   */
+  const mayHoldFunction = (checker: TS.TypeChecker, type: TS.Type): boolean => {
+    if (untyped(type) || (type.flags & ts.TypeFlags.NonPrimitive) !== 0) return true;
+    if (type.isUnion()) return type.types.some((t) => mayHoldFunction(checker, t));
+    if (checker.getSignaturesOfType(type, ts.SignatureKind.Call).length > 0 || checker.getSignaturesOfType(type, ts.SignatureKind.Construct).length > 0) return true;
+    if (hasFunctionMembers(checker, type)) return true;
+    // A value of an intersection is of each of its types: one that no function is settles it. Beside a
+    // type parameter that may be a function, an object type only names members the function has.
+    if (type.isIntersection()) {
+      const open = type.types.some((t) => (t.flags & ts.TypeFlags.Instantiable) !== 0 && mayHoldFunction(checker, t));
+      return type.types.every((t) => mayHoldFunction(checker, t) || (open && ((checker.getBaseConstraintOfType(t) ?? t).flags & ts.TypeFlags.Object) !== 0));
+    }
+    if ((type.flags & ts.TypeFlags.Instantiable) !== 0) {
+      const bound = checker.getBaseConstraintOfType(type);
+      return bound === undefined || bound === type || mayHoldFunction(checker, bound);
+    }
+    if ((type.flags & ts.TypeFlags.Object) === 0) return false;
+    if (FUNCTION_TYPES.has(type.symbol?.name) && (type.symbol.declarations ?? []).every((d) => !inRepo(d.getSourceFile()))) return true;
+    return checker.getPropertiesOfType(type).length === 0 && checker.getIndexInfosOfType(type).length === 0;
+  };
+
+  /**
+   * Whether a member read as a value is proven to hold no function: by the type its declaration
+   * gives it, or, for a key of a map, by the type of the map's values. A member the compiler finds
+   * no declaration of, on a receiver of any other type, is not proven.
+   */
+  const holdsNoFunction = (checker: TS.TypeChecker, member: TS.Identifier | TS.PrivateIdentifier | TS.StringLiteralLike): boolean => {
+    const sym = checker.getSymbolAtLocation(member);
+    if (sym !== undefined) return !mayHoldFunction(checker, checker.getTypeOfSymbolAtLocation(sym, member));
+    const receiver = receiverOf(member);
+    if (receiver === undefined) return false;
+    // An array's index signature says nothing of a key that is no number.
+    const values = checker.getIndexInfosOfType(checker.getTypeAtLocation(receiver)).filter((info) => (info.keyType.flags & ts.TypeFlags.Number) === 0 || /^\d+$/.test(member.text));
+    return values.length > 0 && values.every((info) => !mayHoldFunction(checker, info.type));
+  };
+
+  /**
+   * The answer for a member read as a value: a call's of that name, but an accessor's getter for one
+   * that has a setter too, and, where a call would be unresolved, that the member holds no function
+   * when its type proves it.
+   */
+  const readAnswer = (checker: TS.TypeChecker, member: TS.Identifier | TS.PrivateIdentifier | TS.StringLiteralLike): ToolAnswer => {
+    const answer = answerOf(checker, member, getterAnswer);
+    if (!("state" in answer) || answer.state !== "unresolved" || answer.reason === "tool-error") return answer;
+    try {
+      return holdsNoFunction(checker, member) ? HOLDS_NO_FUNCTION : answer;
+    } catch {
+      return answer;
+    }
+  };
+
+  const answerOf = (
+    checker: TS.TypeChecker,
+    callee: TS.Identifier | TS.PrivateIdentifier | TS.StringLiteralLike,
+    answerOfSymbol: (sym: TS.Symbol) => { nodes: number[] } | NotLinked = (sym) => symbolAnswer(sym),
+  ): ToolAnswer => {
     let sym = checker.getSymbolAtLocation(callee);
     if (sym === undefined) return unresolvedFor(noSymbolReason(checker, callee));
     if (sym.flags & ts.SymbolFlags.Alias) {
@@ -223,7 +294,7 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
     const reasons = new Set<UnresolvedReason>();
     const roots = checker.getRootSymbols(sym);
     for (const root of roots) {
-      const answer = symbolAnswer(root);
+      const answer = answerOfSymbol(root);
       if ("nodes" in answer) for (const node of answer.nodes) targets.add(node);
       else if (answer.state === "external") external++;
       else reasons.add(answer.reason);
@@ -260,6 +331,21 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
     // No declaration of the repo is a node: when each holds a value, the call is of that value;
     // else they are signatures with no body, as a `declare function`, which declare no code of the repo.
     return unresolvedFor(own.every(holdsValue) ? "indirect" : "no-declaration");
+  };
+
+  /**
+   * One symbol's answer for a read: of an accessor with a getter and a setter, the getter's node
+   * alone. Two halves on one line overlap each other's nodes, which come in the order written.
+   */
+  const getterAnswer = (sym: TS.Symbol): { nodes: number[] } | NotLinked => {
+    const halves = (sym.declarations ?? []).filter((d) => ts.isAccessor(d));
+    const getters = halves.filter((d) => ts.isGetAccessor(d));
+    const getter = getters[0];
+    if (getter === undefined || getters.length > 1 || halves.length === 1 || !inRepo(getter.getSourceFile())) return symbolAnswer(sym);
+    const nodes = nodesOf(getter);
+    const here = halves.filter((d) => d.getSourceFile() === getter.getSourceFile() && nodesOf(d).some((node) => nodes.includes(node))).sort((a, b) => a.pos - b.pos);
+    const own = nodes.length === 1 ? nodes[0] : nodes.length === here.length ? [...nodes].sort((a, b) => a - b)[here.indexOf(getter)] : undefined;
+    return own === undefined ? symbolAnswer(sym) : { nodes: [own] };
   };
 
   /**
@@ -383,6 +469,9 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
   const byFile = new Map<string, Map<string, ToolAnswer>>();
   // Each file's call sites, by the same keys: the call the may edge rules read (rules/), none for a shared key.
   const sitesByFile = new Map<string, Map<string, CallSite | null>>();
+  // Each file's members read by name, `r.x` or `r["x"]`, by the same keys: a member read as a value
+  // is answered by readAnswer, and is no site of a call.
+  const membersByFile = new Map<string, Map<string, () => ToolAnswer>>();
   const callsOf = (file: string): Map<string, ToolAnswer> => {
     const known = byFile.get(file);
     if (known !== undefined) return known;
@@ -395,6 +484,8 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
     const sf = program.getSourceFile(path.join(root, file));
     if (sf === undefined) return out;
     const original = originalNames(ts, sf);
+    const members = new Map<string, () => ToolAnswer>();
+    membersByFile.set(file, members);
     // A key already taken is shared: it ends unresolved, whatever either call's answer is.
     const answer = (keys: ReadonlySet<string>, answerOfCall: () => ToolAnswer, site: CallSite): void => {
       const fresh = [...keys].filter((key) => !out.has(key));
@@ -426,6 +517,8 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
           answer(new Set([placeKey(node.getStart(sf), clip(oneLine(named.getText(sf)), CALLEE_TEXT_MAX))]), () => unnamedAnswer(checker, node, unwrapped(expr)), site);
         }
       }
+      const member = ts.isPropertyAccessExpression(node) ? node.name : ts.isElementAccessExpression(node) ? stringKeyOf(node) : null;
+      if (member !== null) members.set(placeKey(member.getStart(sf), member.text), () => readAnswer(checker, member));
       ts.forEachChild(node, visit);
     };
     visit(sf);
@@ -434,6 +527,7 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
 
   // A call is answered by the compiler's call at its position, of its name; a call the compiler
   // has none at, as one whose file or position it does not find, has no answer.
+  // A read has none until every call has its own.
   const answers = input.calls.map((call: ToolCall) => callsOf(call.path).get(placeKey(call.pos, call.name)) ?? NOT_ANSWERED);
 
   /** A declaration whose node a call of its name runs: a callable with a body, not an accessor, a method with only declarations, a class, or a function or class written as a value. */
@@ -528,7 +622,12 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
     if (site === null || site === undefined || !("state" in answer) || answer.state !== "unresolved") return answer;
     return calledOnTheSpot(site) ?? withProducedReason(site, answer);
   });
-  const answered = withMayEdgeRules(mayEdgeRules(), ruleContext, settled, sites);
+  // The reads are answered after every call: what the compiler infers can depend on what it was
+  // asked before, and a read must change no call's answer.
+  const answered = withMayEdgeRules(mayEdgeRules(), ruleContext, settled, sites).map((answer, index) => {
+    const { path: file, pos, name, read } = input.calls[index]!;
+    return read === true ? (membersByFile.get(file)?.get(placeKey(pos, name))?.() ?? NOT_ANSWERED) : answer;
+  });
   // The installed packages the programs could not find, read after every answer, which they leave as they are.
   try {
     for (const text of missingDependencyNotes(ts, root, texts, projects.projectPrograms())) note(text);

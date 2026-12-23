@@ -3,7 +3,8 @@
 //! rule for test code, so the listing and the card agree.
 use crate::areas::{self, AreaFilter};
 use crate::card::{
-    CALL_EDGES, Judged, NAMED_SOURCE, TestJudge, is_table_node, json_ids, placeholders, text,
+    CALL_EDGES, Judged, NAMED_SOURCE, TYPE_USE_EDGE, TestJudge, is_table_node, json_ids,
+    placeholders, text,
 };
 use crate::find::{SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row};
 use crate::impact::page;
@@ -144,6 +145,26 @@ fn refs_into(db: &Connection, ids: &[i64], kinds: &[&str]) -> rusqlite::Result<V
                 kind: row.get(2)?,
                 path: row.get(3)?,
                 target: row.get(5)?,
+            })
+        })?
+        .collect()
+}
+
+/// The code that names a class of `ids` in a type, the class itself and its own members left out.
+fn type_users(db: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<RefInto>> {
+    let sql = format!(
+        "SELECT DISTINCT s.id, s.qualified_name, s.kind, s.path, e.dst_id AS target FROM edges e {NAMED_SOURCE} JOIN symbols d ON d.id = e.dst_id
+        WHERE e.dst_id IN (SELECT value FROM json_each(?)) AND e.kind = '{TYPE_USE_EDGE}' AND d.kind = '{TYPE_KIND}' AND s.id <> d.id AND s.parent_id IS NOT d.id
+        ORDER BY s.path, s.id"
+    );
+    db.prepare_cached(&sql)?
+        .query_map([json_ids(ids)], |row| {
+            Ok(RefInto {
+                id: row.get(0)?,
+                qualified_name: row.get(1)?,
+                kind: row.get(2)?,
+                path: row.get(3)?,
+                target: row.get(4)?,
             })
         })?
         .collect()
@@ -326,6 +347,97 @@ fn holders_of(
     Ok(holders)
 }
 
+/// The other half of each accessor of `symbols` that has a getter and a setter: two TypeScript or
+/// JavaScript functions of one name that one class or one function's object literal holds, both
+/// `static` or neither. A read reaches the getter alone, and either half's use is the accessor's.
+fn accessor_pairs(symbols: &[&DeclaredSymbol]) -> HashMap<i64, i64> {
+    let mut halves: HashMap<(i64, &str, &str, bool), [Vec<i64>; 2]> = HashMap::new();
+    for symbol in symbols {
+        let row = &symbol.row;
+        // A member of a class is a method, one of an object literal a function.
+        if row.kind != METHOD_KIND && row.kind != FUNCTION_KIND {
+            continue;
+        }
+        if let (Some(parent), Some((setter, on_class))) =
+            (symbol.parent_id, accessor_half(&row.signature))
+        {
+            let key = (parent, &*row.kind, &*row.qualified_name, on_class);
+            halves.entry(key).or_default()[usize::from(setter)].push(row.id);
+        }
+    }
+    halves
+        .into_values()
+        .filter_map(|halves| match halves.each_ref().map(Vec::as_slice) {
+            [[getter], [setter]] => Some([(*getter, *setter), (*setter, *getter)]),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// Whether a signature is a setter's and not a getter's, and whether it is `static`: its parameters
+/// follow a name that `get` or `set` stands before. None for any other signature, as that of a
+/// method named `get`. The graph stores no mark of an accessor, so this reads the signature's
+/// tokens: a decorator, with its arguments, may come first, and a name may be quoted or computed.
+fn accessor_half(signature: &str) -> Option<(bool, bool)> {
+    let tokens = top_level_tokens(signature);
+    // A word after `@` or `.` is a decorator's.
+    let word = |at: usize, text: &str| {
+        tokens[at] == text && (at == 0 || !matches!(tokens[at - 1], "@" | "."))
+    };
+    let keyword = (0..tokens.len().saturating_sub(2)).find(|&at| {
+        (word(at, "get") || word(at, "set"))
+            && !matches!(tokens[at + 1], "@" | "." | "(")
+            && tokens[at + 2] == "("
+    })?;
+    let on_class = (0..keyword).any(|at| word(at, "static"));
+    Some((tokens[keyword] == "set", on_class))
+}
+
+/// The tokens of a signature outside its brackets: each word, string and other character, and an
+/// opening bracket for a whole bracketed part. Comments are left out.
+fn top_level_tokens(signature: &str) -> Vec<&str> {
+    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '#');
+    let mut tokens = Vec::new();
+    let mut depth = 0usize;
+    let mut rest = signature;
+    while let Some(first) = rest.chars().next() {
+        let mut length = first.len_utf8();
+        let mut kept = !first.is_whitespace();
+        if let Some(comment) = rest.strip_prefix("/*") {
+            length = comment.find("*/").map_or(rest.len(), |end| end + 4);
+            kept = false;
+        } else if matches!(first, '"' | '\'' | '`') {
+            length = string_length(rest, first).unwrap_or(length);
+        } else if is_word(first) {
+            length = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
+        }
+        let (token, after) = rest.split_at(length);
+        rest = after;
+        if matches!(token, ")" | "]" | "}") {
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if kept && depth == 0 {
+            tokens.push(token);
+        }
+        depth += usize::from(matches!(token, "(" | "[" | "{"));
+    }
+    tokens
+}
+
+/// The length of the string that starts `text` with `quote`; None when nothing closes it.
+fn string_length(text: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (at, c) in text.char_indices().skip(1) {
+        if !escaped && c == quote {
+            return Some(at + quote.len_utf8());
+        }
+        escaped = !escaped && c == '\\';
+    }
+    None
+}
+
 /// `classOf`: the class a constructor held by its class constructs.
 fn class_of(symbol: &DeclaredSymbol) -> Option<i64> {
     if symbol.constructs == 1 {
@@ -335,9 +447,9 @@ fn class_of(symbol: &DeclaredSymbol) -> Option<i64> {
     }
 }
 
-/// `unresolvedByName`: how many unresolved calls name each short name.
+/// `unresolvedByName`: how many unresolved calls, and unproven reads of a member, name each short name.
 fn unresolved_by_name(db: &Connection, layer: &str) -> rusqlite::Result<HashMap<String, i64>> {
-    db.prepare_cached("SELECT dst_name AS name, count(*) AS n FROM edges WHERE layer = ? AND call_state = 'unresolved' GROUP BY dst_name")?
+    db.prepare_cached("SELECT dst_name AS name, count(*) AS n FROM edges WHERE layer = ? AND (call_state = 'unresolved' OR (kind = 'references' AND dst_id IS NULL)) GROUP BY dst_name")?
         .query_map(params![layer], |row| {
             Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?))
         })?
@@ -461,7 +573,9 @@ fn symbol_rows(
         .collect();
     // A call or a may edge from the symbol itself, as in a recursion, is no use of it.
     let not_self = |refs: Vec<RefInto>| refs.into_iter().filter(|r| r.id != r.target).collect();
-    let callers = by_target(not_self(refs_into(db, &ids, &CALL_EDGES)?));
+    let mut using: Vec<RefInto> = not_self(refs_into(db, &ids, &CALL_EDGES)?);
+    using.extend(type_users(db, &ids)?);
+    let callers = by_target(using);
     let importers = by_target(refs_into(db, &ids, &["imports"])?);
     // A function written in the value of a variable or a field is used where that holder is read
     // (trustmybot/code-graph#58): the holder's readers and importers count as its own.
@@ -476,12 +590,22 @@ fn symbol_rows(
     let holder_importers = by_target(refs_into(db, &holder_ids, &["imports"])?);
     let mays = by_target(not_self(may_edges_into(db, layer, &ids)?));
     let inherited = inherited_callers(db, layer, &symbols)?;
+    let pairs = accessor_pairs(&symbols);
     let mut listed = Vec::new();
     for symbol in symbols {
         let cls = class_of(symbol);
-        // Its own references and, for a constructor, its class's, but none from the constructor itself.
+        // Its own references and, for a constructor, its class's, but none from the constructor
+        // itself; for an accessor's half, the other's too, but none from either.
         let id = symbol.row.id;
-        let into = |refs| refs_of(refs, id, cls);
+        let half = pairs.get(&id).copied();
+        let into = |refs| {
+            let mut found = refs_of(refs, id, cls);
+            if let Some(half) = half {
+                found.extend(refs_of(refs, half, None));
+                found.retain(|r| r.id != id && r.id != half);
+            }
+            found
+        };
         let may_refs: Vec<&RefInto> = into(&mays)
             .into_iter()
             .chain(inherited.get(&id).into_iter().flatten())
@@ -722,7 +846,7 @@ fn table_rows(
     Ok(listed)
 }
 
-/// `surestFirst`: the fewest unresolved calls of its name, then by path, line (none last) and name.
+/// `surestFirst`: the fewest unresolved uses of its name, then by path, line (none last) and name.
 fn surest_first(a: &DeadCodeRow, b: &DeadCodeRow) -> Ordering {
     a.unresolved_same_name
         .cmp(&b.unresolved_same_name)
@@ -863,6 +987,46 @@ mod tests {
             path: path.into(),
             line,
             unresolved_same_name: unresolved,
+        }
+    }
+
+    #[test]
+    fn an_accessor_is_told_by_the_keyword_before_its_name() {
+        for (signature, half) in [
+            ("get v()", Some((false, false))),
+            ("private set v(x: number)", Some((true, false))),
+            ("static override get v(): number", Some((false, true))),
+            ("get()", None),
+            ("static set(x: number)", None),
+            ("async load(get v)", None),
+            ("total()", None),
+            ("", None),
+            ("@input() get v()", Some((false, false))),
+            ("@input set v(x)", Some((true, false))),
+            (
+                "@a.b({ c: 'set (x', d: [1] }) @(e) static set v(x)",
+                Some((true, true)),
+            ),
+            ("@static get v()", Some((false, false))),
+            (
+                "@input() /* a (note */ get /* b */ v()",
+                Some((false, false)),
+            ),
+            ("get 'a b'()", Some((false, false))),
+            ("set [key(1)](x)", Some((true, false))),
+            ("get #v()", Some((false, false))),
+            ("static get get()", Some((false, true))),
+            ("set static(x)", Some((true, false))),
+            ("@get v()", None),
+            ("@a.set v(x)", None),
+            ("@set() v()", None),
+            ("@input get()", None),
+            ("@input() static set(x)", None),
+            ("total(x = { get v() { return 1; } })", None),
+            ("get v", None),
+            ("@input({ cut: 'off", None),
+        ] {
+            assert_eq!(super::accessor_half(signature), half, "{signature}");
         }
     }
 

@@ -4,8 +4,8 @@
 //! Each object is shaped as the TypeScript one, so a key TypeScript adds only when present is
 //! absent otherwise, and a key it sets to null is null.
 use crate::card::{
-    CALL_EDGES, Judged, NAMED_SOURCE, TYPE_KIND, TestCode, TestJudge, contained_in, json_ids,
-    module_of, placeholders, text,
+    CALL_EDGES, Judged, NAMED_SOURCE, TYPE_KIND, TYPE_USE_EDGE, TestCode, TestJudge, contained_in,
+    json_ids, module_of, placeholders, text,
 };
 use crate::find::{FILE_KIND, SymbolRow, symbol_rows_named};
 use crate::js_order::{Either, Null};
@@ -93,6 +93,10 @@ pub struct ImpactCaller {
     /// "startSync runs src/sync.ts".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub through: Option<String>,
+    /// On code that names what is asked about in a type, not a call: the hop, as "open uses Row as a
+    /// type".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_use: Option<String>,
 }
 
 /// A caller reached only through a may edge, with its label: `MayImpactCaller`.
@@ -948,17 +952,64 @@ fn caller_row(
     reached: &ReachedMap,
 ) -> rusqlite::Result<ImpactCaller> {
     let source = &node.edge.source;
+    let calls = reaches_of(db, node.via, reached)?.qualified_name;
+    let type_use = (node.edge.kind == TYPE_USE_EDGE)
+        .then(|| format!("{} uses {calls} as a type", source.qualified_name));
     Ok(ImpactCaller {
         qualified_name: source.qualified_name.clone(),
         kind: source.kind.clone(),
         path: source.path.clone(),
         line: source.line,
         depth: node.depth,
-        calls: reaches_of(db, node.via, reached)?.qualified_name,
+        calls,
         call_line: node.edge.call_line,
         held: node.hop.clone(),
         through: node.run.clone(),
+        type_use,
     })
+}
+
+/// Adds to `callers` the production code that names a seed in a type, one step from it, unless it
+/// calls a seed as well. The walk does not go on from there and no test comes by it: a use of a type
+/// runs nothing.
+fn add_type_users(
+    db: &Connection,
+    layer: &str,
+    seeds: &Seeds,
+    callers: &mut Vec<Reached>,
+) -> rusqlite::Result<()> {
+    let mut seen: HashSet<i64> = seeds.set.clone();
+    seen.extend(
+        callers
+            .iter()
+            .filter(|c| c.depth == 1)
+            .map(|c| c.edge.source.id),
+    );
+    let users: Vec<Edge> = must_edges_into(db, &seeds.ids, &[TYPE_USE_EDGE])?
+        .into_iter()
+        .filter(|edge| seen.insert(edge.source.id))
+        .collect();
+    let sources: Vec<Judged> = users.iter().map(|edge| edge.source.judged()).collect();
+    let verdicts = TestJudge::new(db)?.verdicts(db, layer, &sources)?;
+    let users: Vec<Reached> = users
+        .into_iter()
+        .zip(verdicts)
+        .filter(|(_, test)| test.is_none())
+        .map(|(edge, _)| Reached {
+            depth: 1,
+            via: edge.target,
+            edge,
+            hop: None,
+            held: None,
+            run: None,
+            through: None,
+        })
+        .collect();
+    let ids: HashSet<i64> = users.iter().map(|user| user.edge.source.id).collect();
+    callers.retain(|c| !ids.contains(&c.edge.source.id));
+    callers.extend(users);
+    callers.sort_by(by_depth);
+    Ok(())
 }
 
 /// The may half of `impactOf`: the walk over must and may edges, the callers it reached only
@@ -1067,8 +1118,8 @@ pub(crate) fn page<T>(rows: &[T], offset: f64, limit: f64) -> (&[T], f64) {
 }
 
 /// `impact(db, layer, name, options)`: the callers of a symbol (of each symbol of a file, of a class
-/// and each symbol it contains) at every depth over must edges, a page of them, and the tests that
-/// cover the symbol or a caller; with `may`, the callers reached only through may edges apart,
+/// and each symbol it contains) at every depth over must edges, with the code that names it in a type,
+/// a page of them, and the tests that cover the symbol or a caller; with `may`, the callers reached only through may edges apart,
 /// labelled, with their own tests.
 pub fn impact(
     db: &Connection,
@@ -1082,13 +1133,16 @@ pub fn impact(
     };
     let limit = options.limit.unwrap_or(IMPACT_LIMIT);
     let offset = options.offset.unwrap_or(0.0);
-    let found = impact_of(
-        db,
-        layer,
-        &seeds_of(db, layer, &row)?,
-        options.max_depth,
-        options.may.unwrap_or(false),
-    )?;
+    let seeds = seeds_of(db, layer, &row)?;
+    let may = options.may.unwrap_or(false);
+    let mut found = impact_of(db, layer, &seeds, options.max_depth, may)?;
+    if options.max_depth.is_none_or(|max| max >= 1.0) {
+        add_type_users(db, layer, &seeds, &mut found.callers)?;
+    }
+    if let Some(may) = &mut found.may {
+        let proven: HashSet<i64> = found.callers.iter().map(|c| c.edge.source.id).collect();
+        may.may_only.retain(|c| !proven.contains(&c.edge.source.id));
+    }
     let (callers, more) = page(&found.callers, offset, limit);
     let mut answer = ImpactFound {
         symbol: Node::of_row(&row).shown(),

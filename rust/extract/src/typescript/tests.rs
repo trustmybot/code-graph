@@ -70,12 +70,22 @@ fn jsx_names_a_component_it_instantiates() {
     );
 }
 
-/// The names the file's functions reference by value, as `reader name`, in order.
+/// The names of the file its functions reference by value, as `reader name`, in order.
 fn value_reads(language: &str, src: &str) -> Vec<String> {
+    references(language, src, false)
+}
+
+/// The members the file's functions read by value, as `reader member`, in order.
+fn member_reads(language: &str, src: &str) -> Vec<String> {
+    references(language, src, true)
+}
+
+/// The value references of a file, of members alone or of its own names alone.
+fn references(language: &str, src: &str, of_members: bool) -> Vec<String> {
     let out = extract_typescript(language, "src/a.ts", src).expect("an extraction");
     out.edges
         .iter()
-        .filter(|e| e.kind == "references")
+        .filter(|e| e.kind == "references" && e.hint.is_some() == of_members)
         .map(|e| {
             let reader = &out.symbols[e.src].qualified_name;
             format!("{reader} {}", e.dst_name)
@@ -124,6 +134,44 @@ fn a_variable_of_the_file_is_read_in_each_value_position() {
         let src = format!("const V = 'v';\nfunction f() {{ {read}; }}\n");
         assert_eq!(value_reads("typescript", &src), vec!["f V"], "{read}");
     }
+}
+
+#[test]
+fn a_member_is_read_where_a_name_is_and_nowhere_else() {
+    for (read, expected) in [
+        ("return x.m", "m"),
+        ("return x?.m", "m"),
+        ("return x['m']", "m"),
+        ("return `${x.m}`", "m"),
+        ("x.m.bind(x)", "m"),
+        ("x.m[0] = 1", "m"),
+        ("y = x.m", "m"),
+        ("return typeof x.m", "m"),
+        ("x.m()", ""),
+        ("x.m?.()", ""),
+        ("(x.m)()", ""),
+        ("new x.m()", ""),
+        ("x.m = y", ""),
+        ("x.m += y", ""),
+        ("x.m++", ""),
+        ("delete x.m", ""),
+        ("[x.m] = y", ""),
+        ("({ a: x.m } = y)", ""),
+        ("for (x.m of y) {}", ""),
+        ("return x[y]", ""),
+        ("return x.constructor", ""),
+    ] {
+        for language in ["typescript", "javascript"] {
+            let src = format!("function f(x, y) {{ {read}; }}\n");
+            let expected: Vec<String> = Some(expected)
+                .filter(|m| !m.is_empty())
+                .map(|m| format!("f {m}"))
+                .into_iter()
+                .collect();
+            assert_eq!(member_reads(language, &src), expected, "{language} {read}");
+        }
+    }
+    assert!(member_reads("typescript", "function f(x) { let y: typeof x.m.n; }\n").is_empty());
 }
 
 #[test]
@@ -823,5 +871,281 @@ fn a_commonjs_module_says_what_it_is_as_a_whole_and_which_names_are_modules() {
         ("module.exports = require('./put');", vec![]),
     ] {
         assert_eq!(held(src), wanted, "{src}");
+    }
+}
+
+/// The uses of a type a file writes, as `owner line name`, or `owner line name from module#path` for
+/// an imported one, in order.
+fn type_uses(src: &str) -> Vec<String> {
+    let out = extract_typescript("tsx", "src/a.tsx", src).expect("an extraction");
+    out.edges
+        .iter()
+        .filter(|e| e.kind == "uses_type")
+        .map(|e| {
+            let owner = &out.symbols[e.src].qualified_name;
+            let target = match (&e.hint, &e.key, e.target) {
+                (Some(module), Some(path), None) => {
+                    format!("{} from {module}#{}", e.dst_name, path.join("."))
+                }
+                (None, None, Some(row)) => format!(
+                    "{}@{}",
+                    out.symbols[row].qualified_name, out.symbols[row].start_line
+                ),
+                other => panic!("no such use: {other:?}"),
+            };
+            format!("{owner} {} {target}", e.line)
+        })
+        .collect()
+}
+
+#[test]
+fn a_type_is_used_in_each_type_position() {
+    for (written, owner) in [
+        ("function f(r: Row) {}", "f"),
+        ("function f(): Row[] { return []; }", "f"),
+        ("function f() { const r: Row | null = null; }", "f"),
+        ("function f(x: unknown): x is Row { return true; }", "f"),
+        ("function f(x: unknown): asserts x is Row {}", "f"),
+        ("function f(x: any) { return x as Row; }", "f"),
+        ("function f(x: any) { return x satisfies Row; }", "f"),
+        ("function f() { return g<Row>(); }", "f"),
+        ("function f() { return new Map<string, Row>(); }", "f"),
+        ("function f<T extends Row>() {}", "f"),
+        ("const f = (r: Row) => r;", "f"),
+        ("const all: Map<string, Row> = make();", "all"),
+        ("class C { row!: Row; }", "C"),
+        ("class C { m(r: Row) {} }", "C.m"),
+        ("abstract class C { abstract m(r: Row): void; }", "C.m"),
+        (
+            "class C { constructor(private r: Row) {} }",
+            "C.constructor",
+        ),
+        ("class C implements Row {}", "C"),
+        ("class C extends Base<Row> {}", "C"),
+        ("interface I extends Row {}", "I"),
+        ("interface I { row: Row }", "I"),
+        ("interface I { m(r: Row): void }", "I.m"),
+        ("interface I { new (r: Row): I2 }", "I"),
+        ("type A = Row | string;", "A"),
+        ("type A = { [K in Row]: K };", "A"),
+        ("type A = (r: Row) => void;", "A"),
+        ("type A = `x${Row}`;", "A"),
+        ("type A<T> = T extends Row ? 1 : 2;", "A"),
+        ("type A<T> = T extends (infer Row)[] ? 1 : Row;", "A"),
+        ("function f(Row: string, r: Row) {}", "f"),
+        ("let r: Row; r = 1;", "r"),
+        ("if (x) { const r = x as Row; }", "src/a.tsx"),
+    ] {
+        let src = format!("interface Row {{}}\n{written}\n");
+        assert_eq!(
+            type_uses(&src),
+            vec![format!("{owner} 2 Row@1")],
+            "{written}"
+        );
+    }
+}
+
+#[test]
+fn a_type_is_used_through_the_import_that_brings_it() {
+    for (import, written, target) in [
+        ("import { Row } from './m'", "Row", "Row from ./m#Row"),
+        ("import type { Row } from './m'", "Row", "Row from ./m#Row"),
+        ("import { type Row as R } from './m'", "R", "R from ./m#Row"),
+        ("import type R from './m'", "R", "R from ./m#default"),
+        ("import * as ns from './m'", "ns.Row", "Row from ./m#Row"),
+        (
+            "import type * as ns from './m'",
+            "ns.sub.Row<1>",
+            "Row from ./m#sub.Row",
+        ),
+        ("import { ns } from './m'", "ns.Row", "Row from ./m#ns.Row"),
+        ("import { V } from './m'", "typeof V", "V from ./m#V"),
+        (
+            "import { V } from './m'",
+            "keyof typeof V.a.b",
+            "V from ./m#V.a.b",
+        ),
+        (
+            "import { V } from './m'",
+            "(typeof V)[number]",
+            "V from ./m#V",
+        ),
+        ("import * as ns from './m'", "typeof ns.V", "V from ./m#V"),
+    ] {
+        let src = format!("{import};\nfunction f(r: {written}) {{}}\n");
+        assert_eq!(type_uses(&src), vec![format!("f 2 {target}")], "{src}");
+    }
+}
+
+#[test]
+fn a_typeof_and_an_enum_member_name_what_the_file_declares() {
+    for (declared, written, target) in [
+        ("const V = { a: 1 };", "typeof V.a", "V@1"),
+        ("function V() {}", "ReturnType<typeof V>", "V@1"),
+        ("class V {}", "typeof V", "V@1"),
+        ("enum V { A }", "keyof typeof V", "V@1"),
+        ("enum V { A }", "V.A", "V@1"),
+        ("const V = 1; type V = string;", "V", "V@1"),
+    ] {
+        let src = format!("{declared}\nfunction f(r: {written}) {{}}\n");
+        assert_eq!(type_uses(&src), vec![format!("f 2 {target}")], "{src}");
+    }
+}
+
+#[test]
+fn a_name_the_file_does_not_bind_or_binds_nearer_is_no_use() {
+    for written in [
+        "function f<Row>(r: Row): Row { return r; }",
+        "class C<Row> { row!: Row; m(r: Row) {} }",
+        "interface I<Row> { row: Row }",
+        "type A<Row> = Row[];",
+        "type A = <Row>(r: Row) => Row;",
+        "type A<T> = T extends (infer Row)[] ? Row : never;",
+        "type A<T> = { [Row in keyof T]: Row };",
+        "function f(r: Promise<string>, p: Package.Row, g: globalThis.Row) {}",
+        "function f(V: number, r: typeof V) {}",
+        "function f() { const V = 2; let r: typeof V; }",
+        "type A = (V: number) => typeof V;",
+        "const C = class Row { next?: Row };",
+        "class C { V = 1; r: typeof this.V }",
+        "function f(r: Row.Member) {}",
+        "function f(r: { Row: string }) {}",
+    ] {
+        let src = format!("interface Row {{}}\nconst V = 1;\n{written}\n");
+        assert_eq!(type_uses(&src), Vec::<String>::new(), "{written}");
+    }
+    // A type of the function or the namespace hides the file's: it is one symbol with it.
+    for written in [
+        "function f() { type Row = 1; let r: Row; }",
+        "namespace N { interface Row {} let r: Row; }",
+    ] {
+        let src = format!("interface Row {{}}\n{written}\n");
+        assert_eq!(type_uses(&src), Vec::<String>::new(), "{written}");
+    }
+    // A type of a namespace is no name of the file around it.
+    let src = "namespace N { export interface Row {} }\nfunction f(r: Row) {}\n";
+    assert_eq!(type_uses(src), Vec::<String>::new());
+    assert!(
+        extract_typescript(
+            "javascript",
+            "src/a.js",
+            "class Row {}\nclass C extends Row {}\n"
+        )
+        .expect("an extraction")
+        .edges
+        .iter()
+        .all(|e| e.kind != "uses_type")
+    );
+}
+
+#[test]
+fn a_class_does_not_use_its_base_and_an_owner_has_one_edge_to_a_type() {
+    assert_eq!(
+        type_uses("class Base {}\nclass C extends Base {}\n"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        type_uses("interface Row {}\nfunction f(a: Row, b: Row): Row { return a as Row; }\n"),
+        vec!["f 2 Row@1"]
+    );
+    assert_eq!(
+        type_uses("interface Row { a: 1 }\ninterface Row { b: 2 }\ntype A = Row;\n"),
+        vec!["A 3 Row@1"]
+    );
+}
+
+/// The members the type `name` of a file declares as data, and the types it extends.
+fn data_of(src: &str, name: &str) -> (Vec<String>, Vec<String>) {
+    let out = extract_typescript("typescript", "src/a.ts", src).expect("an extraction");
+    let symbol = out
+        .symbols
+        .into_iter()
+        .find(|s| s.qualified_name == name)
+        .expect("a type");
+    (
+        symbol.data.unwrap_or_default(),
+        symbol.bases.unwrap_or_default(),
+    )
+}
+
+#[test]
+fn a_type_lists_the_members_that_hold_no_function() {
+    let types = "type Run = () => void;\ntype Id = string | number;\ntype Loop = Loop[] | Id;\n\
+        interface Called { (): void }\ninterface Both extends Called { a: 1 }\nenum Color { Red }\nclass Shop {}\n";
+    for (written, held) in [
+        ("number", true),
+        ("'on' | 'off' | null", true),
+        ("string[]", true),
+        ("readonly [Run, Run]", true),
+        ("{ a: Run }", true),
+        ("Id", true),
+        ("Loop", true),
+        ("Color", true),
+        ("Shop", true),
+        ("Map<string, Run>", true),
+        ("any", false),
+        ("unknown", false),
+        ("object", false),
+        ("{}", false),
+        ("{ (): void }", false),
+        ("() => void", false),
+        ("Run", false),
+        ("string | Run", false),
+        ("Called", false),
+        ("Both", false),
+        ("Imported", false),
+        ("Set<string>", false),
+        ("Shop['run']", false),
+        ("T", false),
+    ] {
+        let expected: Vec<&str> = if held { vec!["m"] } else { vec![] };
+        for declared in [
+            format!("interface Row<T> {{ m: {written}; run(): void }}"),
+            format!("type Row<T> = {{ m?: {written} }}"),
+            format!("class Row<T> {{ m: {written}; run() {{}} }}"),
+            format!("class Row<T> {{ constructor(readonly m: {written}, other: number) {{}} }}"),
+        ] {
+            let src = format!("import {{ Imported, Set }} from './b';\n{types}{declared}\n");
+            assert_eq!(data_of(&src, "Row").0, expected, "{declared}");
+        }
+    }
+    let values = "class Row { a = 1; b = 'x'; c = []; d = new Map(); e = null; f = make(); g = () => {}; h = new Function(); }";
+    assert_eq!(data_of(values, "Row").0, ["a", "b", "c", "d"]);
+    assert_eq!(
+        data_of("enum Color { Red, Blue = 2 }", "Color").0,
+        ["Red", "Blue"]
+    );
+    assert_eq!(
+        data_of("interface Row extends A, B<string>, ns.C { a: 1 }", "Row"),
+        (
+            vec!["a".to_string()],
+            vec!["A".to_string(), "B".to_string(), String::new()]
+        )
+    );
+}
+
+#[test]
+fn a_getter_is_marked_when_its_body_lists_its_setter() {
+    for (body, expected) in [
+        ("get v() { return 1; } set v(x) {}", vec!["get v()"]),
+        ("set v(x) {} get v() { return 1; }", vec!["get v()"]),
+        ("get v() { return 1; }", vec![]),
+        ("get v() { return 1; } static set v(x) {}", vec![]),
+        (
+            "static get v() { return 1; } static set v(x) {}",
+            vec!["static get v()"],
+        ),
+        ("get v() { return 1; } set w(x) {}", vec![]),
+        ("get() {} set() {}", vec![]),
+    ] {
+        let src = format!("class Row {{ {body} }}\n");
+        let out = extract_typescript("typescript", "src/a.ts", &src).expect("an extraction");
+        let marked: Vec<&str> = out
+            .symbols
+            .iter()
+            .filter(|s| s.getter == Some(1))
+            .map(|s| s.signature.as_str())
+            .collect();
+        assert_eq!(marked, expected, "{body}");
     }
 }
