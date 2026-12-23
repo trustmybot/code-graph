@@ -2491,6 +2491,76 @@ mod tests {
     }
 
     #[test]
+    fn a_read_is_settled_by_a_type_that_declares_the_member_as_data() {
+        let names = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect());
+        let typed = |id, path: &str, name: &str, data: &[&str], bases: &[&str]| Candidate {
+            data: names(data),
+            bases: names(bases),
+            ..candidate(id, path, labels::TYPE, name)
+        };
+        let resolver = resolver(
+            vec![
+                file(1, "a.ts"),
+                file(2, "b.ts"),
+                typed(3, "a.ts", "Own", &["status"], &["Below"]),
+                typed(4, "b.ts", "Below", &["code"], &[]),
+                typed(5, "b.ts", "Package", &["size"], &["Missing"]),
+                typed(6, "a.ts", "Circle", &[], &["Circle"]),
+                typed(7, "a.ts", "Twice", &["one"], &[]),
+                typed(8, "a.ts", "Twice", &["two"], &[]),
+                typed(9, "a.ts", "Held", &["status"], &[]),
+                candidate(10, "a.ts", labels::GLOBAL_VARIABLE, "Held"),
+                Candidate {
+                    makes_objects: Some(1),
+                    fields: names(&["late"]),
+                    ..typed(11, "a.ts", "Shop", &["open"], &["Own"])
+                },
+                Candidate {
+                    parent: Some(11),
+                    ..candidate(12, "a.ts", labels::METHOD, "Shop.status")
+                },
+            ],
+            &[
+                ("a.ts", import("Below", "./b")),
+                ("a.ts", import("Package", "./b")),
+            ],
+        );
+        for (receiver, member, settled) in [
+            ("Own", "status", true),
+            ("Own", "code", true),
+            ("Own", "other", false),
+            ("Below", "code", true),
+            ("Package", "size", true),
+            // A base outside the repo may declare it as a method.
+            ("Package", "other", false),
+            ("Circle", "status", false),
+            ("Twice", "two", true),
+            ("Shop", "open", true),
+            ("Shop", "code", true),
+            ("Shop", "status", false),
+            ("Shop", "late", false),
+            // A value of the type's name is what a receiver written so is.
+            ("Held", "status", false),
+            ("Unknown", "status", false),
+        ] {
+            let read = ExtractedEdge {
+                hint: Some(receiver.to_string()),
+                ..value_reference(member, 1)
+            };
+            assert_eq!(
+                resolver.reads_data("a.ts", &read),
+                settled,
+                "{receiver}.{member}"
+            );
+            let untyped = ExtractedEdge {
+                bound: Some("value".to_string()),
+                ..read
+            };
+            assert!(!resolver.reads_data("a.ts", &untyped));
+        }
+    }
+
+    #[test]
     fn a_name_that_holds_a_module_is_what_the_module_is_as_a_whole() {
         // b.ts gives `helper`, its variable that holds c.ts, whose own `whole` is private to it.
         let mut candidates = files();

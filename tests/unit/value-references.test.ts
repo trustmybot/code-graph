@@ -424,6 +424,7 @@ const SETTLED_FILES: Record<string, string> = {
     "export function literal() { const a = { status: 1 }; return a.status; }",
     "export function made(a: Pick<Reply, 'status'>) { return a.status; }",
     "export function maybe(a: Reply | Job) { return a.status; }",
+    "export function missing(a: string[]) { return a.loose; }",
     "",
   ].join("\n"),
   "src/late.ts": "export function late(job: any) { return job.status(); }\n",
@@ -486,7 +487,8 @@ describe.each(["name-based", "type-based"])("a read of a member that is known, %
 
   test("a member that holds a function, or anything, may be the method, so its read is kept", () => {
     expect(unresolvedOf("Opener.onOpen")).toEqual({ count: 1, sample: ["opens"] });
-    expect(unresolvedOf("Opener.loose")).toEqual({ count: 1, sample: ["anything"] });
+    // An array declares no `loose`, so nothing proves what `missing` reads.
+    expect(unresolvedOf("Opener.loose")).toEqual({ count: 2, sample: ["anything", "missing"] });
   });
 
   test("in a sample that is cut, calls come before reads", () => {

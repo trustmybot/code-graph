@@ -1053,3 +1053,99 @@ fn a_class_does_not_use_its_base_and_an_owner_has_one_edge_to_a_type() {
         vec!["A 3 Row@1"]
     );
 }
+
+/// The members the type `name` of a file declares as data, and the types it extends.
+fn data_of(src: &str, name: &str) -> (Vec<String>, Vec<String>) {
+    let out = extract_typescript("typescript", "src/a.ts", src).expect("an extraction");
+    let symbol = out
+        .symbols
+        .into_iter()
+        .find(|s| s.qualified_name == name)
+        .expect("a type");
+    (
+        symbol.data.unwrap_or_default(),
+        symbol.bases.unwrap_or_default(),
+    )
+}
+
+#[test]
+fn a_type_lists_the_members_that_hold_no_function() {
+    let types = "type Run = () => void;\ntype Id = string | number;\ntype Loop = Loop[] | Id;\n\
+        interface Called { (): void }\ninterface Both extends Called { a: 1 }\nenum Color { Red }\nclass Shop {}\n";
+    for (written, held) in [
+        ("number", true),
+        ("'on' | 'off' | null", true),
+        ("string[]", true),
+        ("readonly [Run, Run]", true),
+        ("{ a: Run }", true),
+        ("Id", true),
+        ("Loop", true),
+        ("Color", true),
+        ("Shop", true),
+        ("Map<string, Run>", true),
+        ("any", false),
+        ("unknown", false),
+        ("object", false),
+        ("{}", false),
+        ("{ (): void }", false),
+        ("() => void", false),
+        ("Run", false),
+        ("string | Run", false),
+        ("Called", false),
+        ("Both", false),
+        ("Imported", false),
+        ("Set<string>", false),
+        ("Shop['run']", false),
+        ("T", false),
+    ] {
+        let expected: Vec<&str> = if held { vec!["m"] } else { vec![] };
+        for declared in [
+            format!("interface Row<T> {{ m: {written}; run(): void }}"),
+            format!("type Row<T> = {{ m?: {written} }}"),
+            format!("class Row<T> {{ m: {written}; run() {{}} }}"),
+            format!("class Row<T> {{ constructor(readonly m: {written}, other: number) {{}} }}"),
+        ] {
+            let src = format!("import {{ Imported, Set }} from './b';\n{types}{declared}\n");
+            assert_eq!(data_of(&src, "Row").0, expected, "{declared}");
+        }
+    }
+    let values = "class Row { a = 1; b = 'x'; c = []; d = new Map(); e = null; f = make(); g = () => {}; h = new Function(); }";
+    assert_eq!(data_of(values, "Row").0, ["a", "b", "c", "d"]);
+    assert_eq!(
+        data_of("enum Color { Red, Blue = 2 }", "Color").0,
+        ["Red", "Blue"]
+    );
+    assert_eq!(
+        data_of("interface Row extends A, B<string>, ns.C { a: 1 }", "Row"),
+        (
+            vec!["a".to_string()],
+            vec!["A".to_string(), "B".to_string(), String::new()]
+        )
+    );
+}
+
+#[test]
+fn a_getter_is_marked_when_its_body_lists_its_setter() {
+    for (body, expected) in [
+        ("get v() { return 1; } set v(x) {}", vec!["get v()"]),
+        ("set v(x) {} get v() { return 1; }", vec!["get v()"]),
+        ("get v() { return 1; }", vec![]),
+        ("get v() { return 1; } static set v(x) {}", vec![]),
+        (
+            "static get v() { return 1; } static set v(x) {}",
+            vec!["static get v()"],
+        ),
+        ("get v() { return 1; } set w(x) {}", vec![]),
+        ("get() {} set() {}", vec![]),
+    ] {
+        let src = format!("class Row {{ {body} }}\n");
+        let out = extract_typescript("typescript", "src/a.ts", &src).expect("an extraction");
+        let marked: Vec<&str> = out
+            .symbols
+            .iter()
+            .filter(|s| s.getter == Some(1))
+            .map(|s| s.signature.as_str())
+            .collect();
+        assert_eq!(marked, expected, "{body}");
+    }
+}

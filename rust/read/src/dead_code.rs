@@ -938,6 +938,22 @@ mod tests {
     }
 
     #[test]
+    fn an_accessor_is_told_by_the_word_before_its_name() {
+        for (signature, half) in [
+            ("get v()", Some((false, false))),
+            ("private set v(x: number)", Some((true, false))),
+            ("static override get v(): number", Some((false, true))),
+            ("get()", None),
+            ("static set(x: number)", None),
+            ("async load(get v)", None),
+            ("total()", None),
+            ("", None),
+        ] {
+            assert_eq!(super::accessor_half(signature), half, "{signature}");
+        }
+    }
+
+    #[test]
     fn surest_first_orders_by_unresolved_then_path_line_and_name() {
         assert_eq!(
             surest_first(&row(0, "b", Some(9), "z"), &row(1, "a", Some(1), "a")),

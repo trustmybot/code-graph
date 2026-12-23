@@ -234,12 +234,13 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
    * gives it, or, for a key of a map, by the type of the map's values. A member the compiler finds
    * no declaration of, on a receiver of any other type, is not proven.
    */
-  const holdsNoFunction = (checker: TS.TypeChecker, member: TS.Node): boolean => {
+  const holdsNoFunction = (checker: TS.TypeChecker, member: TS.Identifier | TS.PrivateIdentifier | TS.StringLiteralLike): boolean => {
     const sym = checker.getSymbolAtLocation(member);
     if (sym !== undefined) return !mayHoldFunction(checker, checker.getTypeOfSymbolAtLocation(sym, member));
     const receiver = receiverOf(member);
     if (receiver === undefined) return false;
-    const values = checker.getIndexInfosOfType(checker.getTypeAtLocation(receiver));
+    // An array's index signature says nothing of a key that is no number.
+    const values = checker.getIndexInfosOfType(checker.getTypeAtLocation(receiver)).filter((info) => (info.keyType.flags & ts.TypeFlags.Number) === 0 || /^\d+$/.test(member.text));
     return values.length > 0 && values.every((info) => !mayHoldFunction(checker, info.type));
   };
 
