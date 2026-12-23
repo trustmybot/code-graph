@@ -10,6 +10,7 @@ pub mod posix;
 pub mod resolver;
 
 pub use code_graph_extract::settings::keys::setting_name;
+pub use follow::{Answer, NotKnown};
 pub use import_config::{
     ImportConfig, ImportTarget, file_candidates, is_import_config_path, parse_jsonc,
 };

@@ -926,15 +926,16 @@ fn apply_layer(
     // Each member read as a value on no proof, by its source and name.
     let mut unproven_reads: HashSet<(usize, &str)> = HashSet::new();
     for (index, (file, symbol_index, edge)) in pending.iter().enumerate() {
-        // A name taken from a loaded module is that module's definition, or what it is without it.
-        let loaded = resolver.loaded_definition(file, edge);
-        let plain = without_load(edge).filter(|_| loaded.is_none());
+        // A name taken from a loaded module is that module's definition, or what it is without it when
+        // the module is known to give none.
+        let module_gives_none = resolver.loaded_definition(file, edge) == Ok(None);
+        let plain = without_load(edge).filter(|_| module_gives_none);
         let edge = plain.as_ref().unwrap_or(edge);
         let kind = edge.kind.as_str();
         // A tool that stops in the file itself, at the variable that holds a loaded name or at a type
         // the file gives the module, or that finds nothing, says less than the module does.
         let answer = by_tool.answers.get(&index).filter(|answer| {
-            loaded.is_none()
+            module_gives_none
                 || match answer {
                     ToolAnswer::Unresolved { .. } => false,
                     ToolAnswer::Resolved { nodes, .. } => {

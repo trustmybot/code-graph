@@ -13,7 +13,7 @@ use code_graph_extract::settings::keys::setting_name;
 use serde::{Deserialize, Serialize};
 
 use crate::builtins;
-use crate::follow::{self, Step};
+use crate::follow::{self, Answer, CYCLE_STEPS_MAX, NotKnown, Step};
 use crate::import_config::{ImportConfig, ImportTarget, file_candidates};
 use crate::posix;
 
@@ -376,7 +376,9 @@ pub struct Resolver {
     top_level: HashMap<String, HashSet<String>>,
     /// Each file's names bound by its own top-level imports of a package, not of the repo's code.
     package_names: HashMap<String, HashSet<String>>,
-    followed: RefCell<HashMap<Asked, Option<Origin>>>,
+    followed: RefCell<HashMap<Asked, Answer<Origin>>>,
+    /// The step limit of `follow::answer`, which a test may lower.
+    cycle_steps_max: usize,
     /// Each settings file's keys: the id of each `setting` node by its name.
     settings: HashMap<String, HashMap<String, u64>>,
     packages: RefCell<HashMap<String, bool>>,
@@ -411,6 +413,7 @@ impl Resolver {
             top_level: HashMap::new(),
             package_names: HashMap::new(),
             followed: RefCell::new(HashMap::new()),
+            cycle_steps_max: CYCLE_STEPS_MAX,
             settings: HashMap::new(),
             packages: RefCell::new(HashMap::new()),
             config,
@@ -632,11 +635,13 @@ impl Resolver {
     /// Where `name`, as `path` exports it, is declared: the file itself, or the end of its
     /// re-exports, followed step by step. None when a script does not export the name, when a step
     /// cannot be proven, when the chain comes back to a file under a name it had there, or when two
-    /// stars give the name from two declarations.
-    pub(crate) fn origin_of(&self, path: &str, name: &str) -> Option<Origin> {
+    /// stars give the name from two declarations. A caller leaves its own question not known when this
+    /// one is, and takes nothing it would take only because no file gives the name.
+    pub(crate) fn origin_of(&self, path: &str, name: &str) -> Answer<Origin> {
         let asked = (path.to_string(), name.to_string());
         let step = |(path, name): &Asked| self.export_step(path, name);
-        follow::answer(asked, step, &mut self.followed.borrow_mut())
+        let mut followed = self.followed.borrow_mut();
+        follow::answer(asked, step, &mut followed, self.cycle_steps_max)
     }
 
     /// What the file `path` says of a name asked of it: where it is declared, or the files, each
@@ -775,40 +780,46 @@ impl Resolver {
             return None;
         }
         let file = self.import_target(from, edge, None).file?;
-        let definition = self.exported_symbol(&file, &edge.dst_name)?;
+        let definition = self.exported_symbol(&file, &edge.dst_name).ok()??;
         // The file the import names declares the name itself.
         (!self.is_named(definition, &file, &edge.dst_name)).then_some(definition)
     }
 
     /// The symbol `file` exports as `name`, of any kind a file declares.
-    fn exported_symbol(&self, file: &str, name: &str) -> Option<u64> {
-        match self.origin_of(file, name)? {
-            Origin::Declared { path, name } => self.first_declared(&path, &name),
-            Origin::Symbol(id) => Some(id),
-            Origin::Namespace(_) => None,
-        }
+    fn exported_symbol(&self, file: &str, name: &str) -> Answer<u64> {
+        Ok(match self.origin_of(file, name)? {
+            Some(Origin::Declared { path, name }) => self.first_declared(&path, &name),
+            Some(Origin::Symbol(id)) => Some(id),
+            Some(Origin::Namespace(_)) | None => None,
+        })
     }
 
     /// What a use of a type written in `from` names through an import: its `key`, followed from the
     /// module it is imported from, through each whole module a name on the way is.
-    fn type_target(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
+    fn type_target(&self, from: &str, edge: &ExtractedEdge) -> Answer<u64> {
         let of_value = edge.bound.as_deref() == Some(TYPE_USE_OF_VALUE);
-        let mut module = self.module_file(from, edge.hint.as_deref()?)?;
-        let path = edge.key.as_deref()?;
+        let spec = edge.hint.as_deref();
+        let (Some(mut module), Some(path)) = (
+            spec.and_then(|spec| self.module_file(from, spec)),
+            edge.key.as_deref(),
+        ) else {
+            return Ok(None);
+        };
         for (at, name) in path.iter().enumerate() {
             match self.origin_of(&module, name)? {
-                Origin::Namespace(next) => module = next,
-                Origin::Symbol(id) => return of_value.then_some(id),
-                Origin::Declared { path: file, name } => {
-                    return if of_value {
+                Some(Origin::Namespace(next)) => module = next,
+                Some(Origin::Symbol(id)) => return Ok(of_value.then_some(id)),
+                Some(Origin::Declared { path: file, name }) => {
+                    return Ok(if of_value {
                         self.value_at(&file, &name)
                     } else {
                         self.type_at(&file, &name, &path[at + 1..])
-                    };
+                    });
                 }
+                None => return Ok(None),
             }
         }
-        None
+        Ok(None)
     }
 
     /// The symbols named `name` at the top level of `path`, one inside a function left out.
@@ -879,6 +890,7 @@ impl Resolver {
     /// the file declares and exports under that name.
     fn exported_there(&self, file: &str, name: &str) -> Option<u64> {
         self.exported_symbol(file, name)
+            .ok()?
             .filter(|id| self.is_named(*id, file, name))
     }
 
@@ -908,39 +920,40 @@ impl Resolver {
 
     /// The class named `name` as a lookup on `line` of `from` sees it: its own, or the one its
     /// import binding that name leads to. None when no one class is proven.
-    fn class_of(&self, from: &str, name: &str, line: Option<u32>) -> Option<&Candidate> {
+    fn class_of(&self, from: &str, name: &str, line: Option<u32>) -> Answer<&Candidate> {
         let own = self.classes_at(from, name, line);
         if !own.is_empty() {
-            return sole(&own);
+            return Ok(sole(&own));
         }
         let bound_in = |names: &HashMap<String, HashMap<String, Option<ImportBinding>>>| {
             names.get(from).and_then(|n| n.get(name)).cloned()
         };
-        let bound = bound_in(&self.import_bindings).or_else(|| bound_in(&self.loaded_names))??;
+        let bound = bound_in(&self.import_bindings).or_else(|| bound_in(&self.loaded_names));
         // `import conf` binds a module, never a class of that name.
-        if bound.module.is_some() {
-            return None;
-        }
-        let file = bound.file.as_deref()?;
-        let there = self.classes_at(file, &bound.name, None);
-        if !there.is_empty() && !builtins::is_script(file) {
+        let Some(Some(ImportBinding {
+            file: Some(file),
+            name: original,
+            module: None,
+        })) = bound
+        else {
+            return Ok(None);
+        };
+        let there = self.classes_at(&file, &original, None);
+        if !there.is_empty() && !builtins::is_script(&file) {
             // `from pkg import conf` may bind the module pkg/conf.py, never a class `conf` in it.
-            let source = self.import_sources.get(from).and_then(|s| s.get(name));
-            if source.is_some_and(|spec| {
+            if let Some(spec) = self.import_sources.get(from).and_then(|s| s.get(name)) {
                 let module = Module::new(from, spec);
-                matches!(
-                    self.held(&module, &bound.name, &mut HashSet::new()),
-                    Some(Held::Module(_))
-                )
-            }) {
-                return None;
+                let held = self.held(&module, &original, &mut HashSet::new())?;
+                if matches!(held, Some(Held::Module(_))) {
+                    return Ok(None);
+                }
             }
-            return sole(&there);
+            return Ok(sole(&there));
         }
-        match self.origin_of(file, &bound.name) {
+        Ok(match self.origin_of(&file, &original)? {
             Some(Origin::Declared { path, name }) => sole(&self.classes_at(&path, &name, None)),
             _ => None,
-        }
+        })
     }
 
     /// The methods the class `cls` declares under `name`, less those another type of that name holds.
@@ -973,7 +986,8 @@ impl Resolver {
         }
     }
 
-    /// The parents of `cls` as the lookups through them see them; None when one is not a class of the repo.
+    /// The parents of `cls` as the lookups through them see them; None when one is not a class of the
+    /// repo, or not known: either leaves a lookup through it unproven.
     fn parents_of(&self, cls: &Candidate) -> Vec<Option<&Candidate>> {
         cls.bases
             .iter()
@@ -983,9 +997,9 @@ impl Resolver {
                 if base.is_empty() {
                     None
                 } else if cls.path.ends_with(".py") && base.contains('.') {
-                    self.class_through_module(&cls.path, base)
+                    self.class_through_module(&cls.path, base).ok()?
                 } else {
-                    self.class_of(&cls.path, base, cls.line)
+                    self.class_of(&cls.path, base, cls.line).ok()?
                 }
             })
             .collect()
@@ -993,7 +1007,20 @@ impl Resolver {
 
     /// The class a dotted name at the top of the Python file `from` is, `conf.Shop`: one the module
     /// before its last dot holds. None when no one class is proven.
-    fn class_through_module(&self, from: &str, dotted: &str) -> Option<&Candidate> {
+    fn class_through_module(&self, from: &str, dotted: &str) -> Answer<&Candidate> {
+        let Some((path, name)) = self.path_through_module(from, dotted) else {
+            return Ok(None);
+        };
+        let Some(Held::Module(module)) = self.reached(from, &path)? else {
+            return Ok(None);
+        };
+        let held = self.attribute_of(&module, &name)?;
+        Ok(held.and_then(|held| self.held_class(&held)))
+    }
+
+    /// The path of the module before the last dot of a dotted name at the top of the Python file
+    /// `from`, starting with the module its import names, and the name after that dot.
+    fn path_through_module(&self, from: &str, dotted: &str) -> Option<(Vec<String>, String)> {
         let mut names = dotted.split('.').map(str::to_string);
         let first = names.next()?;
         let bound = self.import_bindings.get(from)?.get(&first)?.as_ref()?;
@@ -1006,10 +1033,7 @@ impl Resolver {
         };
         path.extend(names);
         let name = path.pop()?;
-        let Held::Module(module) = self.reached(from, &path)? else {
-            return None;
-        };
-        self.held_class(&self.attribute_of(&module, &name)?)
+        Some((path, name))
     }
 
     /// The one class a name a Python module holds is, when it is one.
@@ -1098,8 +1122,11 @@ impl Resolver {
     /// The types a name written on `line` of the script `from` names: the one class, else every
     /// declaration of one other type, of the file or of the one its import leads to.
     fn types_named(&self, from: &str, name: &str, line: Option<u32>) -> Vec<&Candidate> {
-        if let Some(cls) = self.class_of(from, name, line) {
-            return vec![cls];
+        match self.class_of(from, name, line) {
+            Ok(Some(cls)) => return vec![cls],
+            Ok(None) => {}
+            // The import may lead to a class, which would come before any other type.
+            Err(NotKnown) => return Vec::new(),
         }
         let own = self.types_at(from, name);
         if !own.is_empty() {
@@ -1109,7 +1136,7 @@ impl Resolver {
             .import_bindings
             .get(from)
             .and_then(|names| names.get(name)?.as_ref())
-            .and_then(|bound| self.origin_of(bound.file.as_deref()?, &bound.name));
+            .and_then(|bound| self.origin_of(bound.file.as_deref()?, &bound.name).ok()?);
         match origin {
             Some(Origin::Declared { path, name }) => self.types_at(&path, &name),
             _ => Vec::new(),
@@ -1184,23 +1211,27 @@ impl Resolver {
     }
 
     /// The field a read or a write of an attribute reaches, on the proof a method call on the same object needs.
-    fn field_target(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
+    fn field_target(&self, from: &str, edge: &ExtractedEdge) -> Answer<u64> {
         if edge.bound.as_deref() == Some("value") {
-            return None;
+            return Ok(None);
         }
-        match self.receiver(from, edge) {
+        let name = edge.dst_name.as_str();
+        if let Some(held) = self.receiver(from, edge)? {
             // What a module holds under a name is no field, whatever class shares the module's name.
-            Some(Held::Module(_)) => return None,
-            Some(held) => return self.own_field(self.held_class(&held)?, &edge.dst_name),
-            None => {}
+            let cls = self.held_class(&held);
+            return Ok(cls.and_then(|cls| self.own_field(cls, name)));
         }
-        let hint = edge.hint.as_deref()?;
-        let cls = self.class_of(from, hint, Some(edge.line))?;
-        match edge.bound.as_deref() {
-            Some("self") => self.field_of(cls, &edge.dst_name).id(),
-            None => self.own_field(cls, &edge.dst_name),
+        let Some(hint) = edge.hint.as_deref() else {
+            return Ok(None);
+        };
+        let Some(cls) = self.class_of(from, hint, Some(edge.line))? else {
+            return Ok(None);
+        };
+        Ok(match edge.bound.as_deref() {
+            Some("self") => self.field_of(cls, name).id(),
+            None => self.own_field(cls, name),
             Some(_) => None,
-        }
+        })
     }
 
     /// Whether a symbol of the repo, a member or not, is named `name`.
@@ -1309,13 +1340,13 @@ impl Resolver {
         module: &Module,
         name: &str,
         seen: &mut HashSet<(String, String)>,
-    ) -> Option<Held> {
+    ) -> Answer<Held> {
         let (mut module, mut name) = (module.clone(), name.to_string());
         loop {
             let child = module.child(&name);
             let Some(file) = self.module_file(&module.from, &module.spec) else {
                 // A package with no `__init__.py`, or a module that is no file of the repo.
-                return Some(Held::Module(child));
+                return Ok(Some(Held::Module(child)));
             };
             let submodule = || {
                 (is_package_file(&file) && self.module_file(&child.from, &child.spec).is_some())
@@ -1324,7 +1355,7 @@ impl Resolver {
             // `from . import conf` in a package's own file asks that file for the name again: nothing in
             // it but the submodule can answer.
             if !seen.insert((file.clone(), name.clone())) {
-                return submodule();
+                return Ok(submodule());
             }
             let import_of = |path: &str, name: &str| {
                 self.import_bindings
@@ -1335,7 +1366,7 @@ impl Resolver {
                 path: path.to_string(),
                 name: name.to_string(),
             };
-            return match (import_of(&file, &name), self.declares(&file, &name)) {
+            let held = match (import_of(&file, &name), self.declares(&file, &name)) {
                 (Some(_), true) | (Some(None), _) => None,
                 (None, true) => Some(declared(&file, &name)),
                 (
@@ -1345,8 +1376,8 @@ impl Resolver {
                     false,
                 ) => Some(Held::Module(Module::new(&file, m))),
                 (Some(Some(_)), false) => {
-                    let entries = self.exports.get(&file)?;
-                    let (original, source) = entries.iter().find_map(|e| match e {
+                    let mut entries = self.exports.get(&file).into_iter().flatten();
+                    let from_import = entries.find_map(|e| match e {
                         ExtractedExport::Name {
                             name: n,
                             original,
@@ -1354,12 +1385,15 @@ impl Resolver {
                             ..
                         } if *n == name => Some((original, source)),
                         _ => None,
-                    })?;
+                    });
+                    let Some((original, source)) = from_import else {
+                        return Ok(None);
+                    };
                     module = Module::new(&file, source);
                     name.clone_from(original);
                     continue;
                 }
-                (None, false) => match self.origin_of(&file, &name) {
+                (None, false) => match self.origin_of(&file, &name)? {
                     // Given by a star, whose own end has to hold no import of it.
                     Some(Origin::Declared { path, name }) => {
                         seen.insert((path.clone(), name.clone()));
@@ -1372,6 +1406,7 @@ impl Resolver {
                     None => None,
                 },
             };
+            return Ok(held);
         }
     }
 
@@ -1407,71 +1442,72 @@ impl Resolver {
     /// Loading a submodule of that name sets the attribute too, at a time no file says, so a name
     /// that is both is not proven; unless the module got it through that submodule, which was then
     /// loaded before the name was bound.
-    fn attribute_of(&self, module: &Module, name: &str) -> Option<Held> {
+    fn attribute_of(&self, module: &Module, name: &str) -> Answer<Held> {
         let mut seen = HashSet::new();
-        let held = self.held(module, name, &mut seen)?;
+        let Some(held) = self.held(module, name, &mut seen)? else {
+            return Ok(None);
+        };
         let child = module.child(name);
         let submodule = self
             .module_file(&module.from, &module.spec)
             .filter(|file| is_package_file(file))
             .and_then(|_| self.module_file(&child.from, &child.spec));
         let Some(submodule) = submodule else {
-            return Some(held);
+            return Ok(Some(held));
         };
         let is_it = match &held {
             Held::Module(m) => self.module_file(&m.from, &m.spec).as_ref() == Some(&submodule),
             Held::Declared { .. } => seen.iter().any(|(path, _)| *path == submodule),
         };
-        is_it.then_some(held)
+        Ok(is_it.then_some(held))
     }
 
     /// What the dotted name a Python member is reached through is: a module, or a name a module
     /// declares. None when the edge names no import for it, or its lookup is not proven.
-    fn receiver(&self, from: &str, edge: &ExtractedEdge) -> Option<Held> {
-        if !from.ends_with(".py") {
-            return None;
+    fn receiver(&self, from: &str, edge: &ExtractedEdge) -> Answer<Held> {
+        match &edge.key {
+            Some(path) if from.ends_with(".py") => self.reached(from, path),
+            _ => Ok(None),
         }
-        self.reached(from, edge.key.as_ref()?)
     }
 
     /// What a path is, written in `from` as the module an import names, then each name looked up
     /// from there.
-    fn reached(&self, from: &str, path: &[String]) -> Option<Held> {
-        let (spec, names) = path.split_first()?;
+    fn reached(&self, from: &str, path: &[String]) -> Answer<Held> {
+        let Some((spec, names)) = path.split_first() else {
+            return Ok(None);
+        };
         let mut at = Module::new(from, spec);
         for (i, name) in names.iter().enumerate() {
             match self.attribute_of(&at, name)? {
-                Held::Module(module) => at = module,
-                held if i + 1 == names.len() => return Some(held),
-                Held::Declared { .. } => return None,
+                Some(Held::Module(module)) => at = module,
+                held if i + 1 == names.len() => return Ok(held),
+                Some(Held::Declared { .. }) | None => return Ok(None),
             }
         }
-        Some(Held::Module(at))
+        Ok(Some(Held::Module(at)))
     }
 
     /// The variable, function or class a Python value reference names: one the file declares; with
     /// a module in its hint, one that module gives, through its own imports to where it is declared;
     /// or one reached through a module's name, `conf.RATE`. A submodule is none of these:
     /// `from pkg import part` may name pkg/part.py itself.
-    fn python_value(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
+    fn python_value(&self, from: &str, edge: &ExtractedEdge) -> Answer<u64> {
+        let name = edge.dst_name.as_str();
         let held = if edge.key.is_some() {
-            let Held::Module(module) = self.receiver(from, edge)? else {
-                return None;
+            let Some(Held::Module(module)) = self.receiver(from, edge)? else {
+                return Ok(None);
             };
-            self.attribute_of(&module, &edge.dst_name)?
+            self.attribute_of(&module, name)?
         } else if let Some(spec) = edge.hint.as_deref() {
-            self.held(
-                &Module::new(from, spec),
-                &edge.dst_name,
-                &mut HashSet::new(),
-            )?
+            self.held(&Module::new(from, spec), name, &mut HashSet::new())?
         } else {
-            Held::Declared {
+            Some(Held::Declared {
                 path: from.to_string(),
-                name: edge.dst_name.clone(),
-            }
+                name: name.to_string(),
+            })
         };
-        self.declared_symbol(held, true)
+        Ok(held.and_then(|held| self.declared_symbol(held, true)))
     }
 
     /// The symbol a name a module holds is, when it is one: a function or a class, or with `data`
@@ -1495,39 +1531,44 @@ impl Resolver {
     }
 
     /// The definition a name taken from a loaded module reaches through that module, as an import of
-    /// it does; None when the module gives none, and for any other reference.
-    pub fn loaded_definition(&self, from: &str, edge: &ExtractedEdge) -> Option<ResolvedTarget> {
-        is_loaded(edge)
-            .then(|| {
-                let imported = ExtractedEdge {
-                    bound: Some("import".to_string()),
-                    ..edge.clone()
-                };
-                self.resolve(from, &imported)
-            })
-            .flatten()
+    /// it does; None when the module gives none, and for any other reference. While it is not known,
+    /// the name is not to be read as it is without the module (`without_load`).
+    pub fn loaded_definition(&self, from: &str, edge: &ExtractedEdge) -> Answer<ResolvedTarget> {
+        if !is_loaded(edge) {
+            return Ok(None);
+        }
+        let imported = ExtractedEdge {
+            bound: Some("import".to_string()),
+            ..edge.clone()
+        };
+        self.definition(from, &imported)
     }
 
-    /// The definition `edge`, written in `from`, names on proof, or None.
+    /// The definition `edge`, written in `from`, names on proof, or None, which a name not known is too.
     pub fn resolve(&self, from: &str, edge: &ExtractedEdge) -> Option<ResolvedTarget> {
+        self.definition(from, edge).unwrap_or(None)
+    }
+
+    /// What `resolve` gives, told apart from a name that is not known.
+    fn definition(&self, from: &str, edge: &ExtractedEdge) -> Answer<ResolvedTarget> {
         let kind = edge.kind.as_str();
         if NAME_ONLY_EDGES.contains(&kind) {
-            return None;
+            return Ok(None);
         }
         if kind == "reads_config" {
-            return exact(self.setting_target(from, edge));
+            return Ok(exact(self.setting_target(from, edge)));
         }
         if FIELD_EDGES.contains(&kind) {
-            return exact(self.field_target(from, edge));
+            return Ok(exact(self.field_target(from, edge)?));
         }
         if kind == TYPE_USE {
-            return exact(self.type_target(from, edge));
+            return Ok(exact(self.type_target(from, edge)?));
         }
         if kind == "imports" {
-            let target = self
-                .import_target(from, edge, None)
-                .file
-                .filter(|t| !t.is_empty())?;
+            let file = self.import_target(from, edge, None).file;
+            let Some(target) = file.filter(|t| !t.is_empty()) else {
+                return Ok(None);
+            };
             let hit = if builtins::is_script(&target) {
                 self.exported_there(&target, &edge.dst_name)
             } else {
@@ -1535,10 +1576,10 @@ impl Resolver {
                     .find(|c| c.path == target)
                     .map(|c| c.id)
             };
-            return exact(hit.or_else(|| self.modules.get(&target).copied()));
+            return Ok(exact(hit.or_else(|| self.modules.get(&target).copied())));
         }
         if kind == "bundles" {
-            return exact(self.modules.get(&edge.dst_name).copied());
+            return Ok(exact(self.modules.get(&edge.dst_name).copied()));
         }
         if let Some(path) = &edge.hint
             && [RUNS, READS_FILE].contains(&kind)
@@ -1546,13 +1587,15 @@ impl Resolver {
             // The one file at that path: a runtime adds no ending to it. A file's use of itself says
             // nothing of another.
             let file = posix::join(&[posix::dirname(from).as_str(), path]);
-            return exact(self.modules.get(&file).copied().filter(|_| file != from));
+            return Ok(exact(
+                self.modules.get(&file).copied().filter(|_| file != from),
+            ));
         }
         if kind == RUNS || kind == "sources" {
-            return exact(self.script_target(&edge.dst_name).map(|(id, _)| id));
+            return Ok(exact(self.script_target(&edge.dst_name).map(|(id, _)| id)));
         }
         if kind == VALUE_REFERENCE && from.ends_with(".py") {
-            return exact(self.python_value(from, edge));
+            return Ok(exact(self.python_value(from, edge)?));
         }
         // A JSX element names its component, which a const may hold (`const Card = memo(...)`): an
         // `instantiates` edge that is no call. A class's `extends` clause makes the same edge.
@@ -1568,38 +1611,46 @@ impl Resolver {
         let ids = |list: &[&Candidate]| list.iter().map(|c| c.id).collect::<Vec<u64>>();
         // A name called on a module, or a base named through one, is what the module holds, and
         // nothing else.
-        let receiver = self.receiver(from, edge);
+        let receiver = self.receiver(from, edge)?;
         if let Some(Held::Module(module)) = &receiver {
             let held = self.attribute_of(module, name)?;
-            return exact(self.declared_symbol(held, false));
+            return Ok(exact(held.and_then(|h| self.declared_symbol(h, false))));
         }
         if is_module_base(edge) {
-            return None;
+            return Ok(None);
         }
         // A name bound around the reference is looked up there first, and only there.
         match edge.bound.as_deref() {
-            Some("value") => return None,
+            Some("value") => return Ok(None),
             Some(LOADED | LOADED_VARIABLE) => {
-                return self
-                    .loaded_definition(from, edge)
-                    .or_else(|| self.resolve(from, &without_load(edge)?));
+                let loaded = self.loaded_definition(from, edge)?;
+                return match without_load(edge).filter(|_| loaded.is_none()) {
+                    Some(plain) => self.definition(from, &plain),
+                    None => Ok(loaded),
+                };
             }
             Some("self") => {
-                let cls = self.class_of(from, edge.hint.as_deref()?, Some(edge.line))?;
-                return exact(self.method_of(cls, name, kind == VALUE_REFERENCE).id());
+                let Some(hint) = edge.hint.as_deref() else {
+                    return Ok(None);
+                };
+                let cls = self.class_of(from, hint, Some(edge.line))?;
+                let method = |cls| self.method_of(cls, name, kind == VALUE_REFERENCE).id();
+                return Ok(exact(cls.and_then(method)));
             }
             Some("import") => {
-                let file = self.import_target(from, edge, None).file?;
+                let Some(file) = self.import_target(from, edge, None).file else {
+                    return Ok(None);
+                };
                 let there: Vec<&Candidate> = declared
                     .iter()
                     .copied()
                     .filter(|c| c.path == file)
                     .collect();
-                return exact(if there.is_empty() || builtins::is_script(&file) {
-                    self.declaration_at(self.origin_of(&file, name), call)
+                return Ok(exact(if there.is_empty() || builtins::is_script(&file) {
+                    self.declaration_at(self.origin_of(&file, name)?, call)
                 } else {
                     sole(&ids(&there))
-                });
+                }));
             }
             Some("function") => {
                 let at: Vec<u64> = self
@@ -1615,17 +1666,20 @@ impl Resolver {
                     })
                     .map(|c| c.id)
                     .collect();
-                return exact(sole(&at));
+                return Ok(exact(sole(&at)));
             }
             _ => {}
         }
         // A call on `this` outside a class it can name has nothing to look in.
         if edge.hint.as_deref() == Some("this") {
-            return None;
+            return Ok(None);
         }
         // A method called on a class through its module, `conf.Shop.make()`.
         if let Some(held) = &receiver {
-            return exact(sole(&self.own_methods(self.held_class(held)?, name)));
+            let cls = self.held_class(held);
+            return Ok(exact(
+                cls.and_then(|cls| sole(&self.own_methods(cls, name))),
+            ));
         }
         if let Some(hint) = edge.hint.as_deref() {
             // `ns.f()` on a name imported from a file that exports it as `export * as ns from`.
@@ -1634,19 +1688,20 @@ impl Resolver {
                 .get(from)
                 .and_then(|names| names.get(hint))
                 .and_then(Option::as_ref);
-            let namespace = imported.and_then(|b| {
-                b.file
-                    .as_deref()
-                    .filter(|f| !f.is_empty())
-                    .and_then(|file| self.origin_of(file, &b.name))
-            });
-            if let Some(Origin::Namespace(module)) = namespace {
-                return exact(self.declaration_at(self.origin_of(&module, name), call));
+            if let Some(bound) = imported
+                && let Some(file) = bound.file.as_deref().filter(|f| !f.is_empty())
+                && let Some(Origin::Namespace(module)) = self.origin_of(file, &bound.name)?
+            {
+                return Ok(exact(
+                    self.declaration_at(self.origin_of(&module, name)?, call),
+                ));
             }
             // A receiver's type is only a name: the call resolves only when that name is proven to be
             // a class of this repo, defined in this file or imported from a file of it.
             let cls = self.class_of(from, hint, Some(edge.line))?;
-            return exact(self.one_method(&self.own_methods(cls, name), kind == VALUE_REFERENCE));
+            let method =
+                |cls| self.one_method(&self.own_methods(cls, name), kind == VALUE_REFERENCE);
+            return Ok(exact(cls.and_then(method)));
         }
         // A name the file declares twice names neither on proof.
         let same: Vec<&Candidate> = declared
@@ -1661,10 +1716,10 @@ impl Resolver {
                 .get(from)
                 .is_some_and(|names| names.contains_key(name))
         {
-            return None;
+            return Ok(None);
         }
         if !same.is_empty() {
-            return exact(sole(&ids(&same)));
+            return Ok(exact(sole(&ids(&same))));
         }
         // A function nested in another is resolved by its bare name from inside its parent, and only
         // when no other nested function of that name is in reach there.
@@ -1676,7 +1731,7 @@ impl Resolver {
             .map(|c| c.id)
             .collect();
         if nested.len() == 1 {
-            return exact(Some(nested[0]));
+            return Ok(exact(Some(nested[0])));
         }
         // A name a TypeScript or JavaScript file imports is the one its import binds there, whatever
         // the imported file calls it.
@@ -1686,9 +1741,15 @@ impl Resolver {
                 .get(from)
                 .and_then(|names| names.get(name));
             if let Some(bound) = bound {
-                let bound = bound.as_ref()?;
-                let file = bound.file.as_deref()?;
-                return exact(self.declaration_at(self.origin_of(file, &bound.name), call));
+                let Some((file, original)) = bound
+                    .as_ref()
+                    .and_then(|b| Some((b.file.as_deref()?, &b.name)))
+                else {
+                    return Ok(None);
+                };
+                return Ok(exact(
+                    self.declaration_at(self.origin_of(file, original)?, call),
+                ));
             }
         } else if let Some(via_import) = self.import_map.get(from).and_then(|names| names.get(name))
         {
@@ -1698,11 +1759,11 @@ impl Resolver {
                 .filter(|c| c.path == *via_import)
                 .collect();
             // A name the imported file re-exports resolves to where it is declared.
-            return exact(if direct.is_empty() {
-                self.declaration_at(self.origin_of(via_import, name), call)
+            return Ok(exact(if direct.is_empty() {
+                self.declaration_at(self.origin_of(via_import, name)?, call)
             } else {
                 sole(&ids(&direct))
-            });
+            }));
         }
         let via_source = self
             .sourced
@@ -1710,7 +1771,7 @@ impl Resolver {
             .into_iter()
             .flatten()
             .find_map(|p| declared.iter().find(|c| c.path == *p));
-        exact(via_source.map(|c| c.id))
+        Ok(exact(via_source.map(|c| c.id)))
     }
 }
 
@@ -2366,7 +2427,7 @@ mod tests {
         let resolver = resolver(files(), &[("a.ts", own.clone())]);
         let found = resolver.resolve("a.ts", &own).expect("the file's own");
         assert_eq!(found.dst, 1);
-        assert!(resolver.loaded_definition("a.ts", &own).is_none());
+        assert_eq!(resolver.loaded_definition("a.ts", &own), Ok(None));
         assert!(resolver.resolve("a.ts", &inner).is_none());
     }
 
@@ -2603,11 +2664,11 @@ mod tests {
         )
     }
 
-    fn declared_in(path: &str) -> Option<Origin> {
-        Some(Origin::Declared {
+    fn declared_in(path: &str) -> Answer<Origin> {
+        Ok(Some(Origin::Declared {
             path: path.to_string(),
             name: "f".to_string(),
-        })
+        }))
     }
 
     #[test]
@@ -2622,8 +2683,221 @@ mod tests {
         });
         for i in 0..40 {
             assert_eq!(r.origin_of(&format!("f{i}.ts"), "f"), declared_in("f0.ts"));
-            assert_eq!(r.origin_of(&format!("f{i}.ts"), "nobody"), None);
+            assert_eq!(r.origin_of(&format!("f{i}.ts"), "nobody"), Ok(None));
         }
+    }
+
+    /// A resolver over files that each have stars of the files listed; one with no star declares `a`.
+    fn starring(files: &[(String, Vec<String>)], pending: &[Pending]) -> Resolver {
+        let ending = |path: &str| path.rsplit_once('.').expect("an ending").1.to_string();
+        let mut candidates = Vec::new();
+        let mut exports = HashMap::new();
+        for (path, stars) in files {
+            candidates.push(file(candidates.len() as u64, path));
+            if stars.is_empty() {
+                let id = candidates.len() as u64;
+                candidates.push(candidate(id, path, labels::FUNCTION, "a"));
+                exports.insert(path.clone(), vec![exported("a", "a", None)]);
+            } else {
+                let dots = if ending(path) == "py" { "." } else { "./" };
+                let of = |to: &String| star(format!("{dots}{to}"));
+                exports.insert(path.clone(), stars.iter().map(of).collect());
+            }
+        }
+        let config = ImportConfig::default();
+        Resolver::new(candidates, pending, config, exports, &HashSet::new())
+    }
+
+    #[test]
+    fn a_star_beside_a_cycle_too_large_to_settle_gives_no_answer() {
+        // f0 to f9 each have a star of all the others, f1 one of x too, and f0 of y and z.
+        let mut files: Vec<(String, Vec<String>)> = (0..10)
+            .map(|i| {
+                let others = (0..10).filter(|&j| j != i).map(|j| format!("f{j}"));
+                let own: &[&str] = match i {
+                    0 => &["y", "z"],
+                    1 => &["x"],
+                    _ => &[],
+                };
+                let own = own.iter().map(|name| name.to_string());
+                (format!("f{i}.ts"), others.chain(own).collect())
+            })
+            .collect();
+        files.push((
+            "top.ts".to_string(),
+            vec!["f1".to_string(), "w".to_string()],
+        ));
+        for end in ["w", "x", "y", "z"] {
+            files.push((format!("{end}.ts"), vec![]));
+        }
+        let imported = Pending {
+            from: "use.ts".to_string(),
+            edge: import("a", "./top"),
+        };
+        let r = starring(&files, &[imported]);
+        assert_eq!(r.resolve("use.ts", &call("a", 2)), None);
+        // Two stars of f0 settle it with no path walked.
+        assert_eq!(r.origin_of("f0.ts", "a"), Ok(None));
+        for file in ["f1.ts", "f2.ts", "top.ts"] {
+            assert_eq!(r.origin_of(file, "a"), Err(NotKnown), "{file}");
+        }
+    }
+
+    /// `starring` over two files that have stars of each other, in which c1 gives `a` from x and c0
+    /// gives none, with the files `more`; no step is left to follow them unless `steps` says so.
+    fn cut(
+        ending: &str,
+        more: &[(&str, &[&str])],
+        steps: usize,
+        pending: &[(&str, ExtractedEdge)],
+    ) -> Resolver {
+        let cycle: [(&str, &[&str]); 5] = [
+            ("c0", &["c1", "y", "z"]),
+            ("c1", &["c0", "x"]),
+            ("x", &[]),
+            ("y", &[]),
+            ("z", &[]),
+        ];
+        let files: Vec<(String, Vec<String>)> = cycle
+            .iter()
+            .chain(more)
+            .map(|(name, stars)| {
+                let stars = stars.iter().map(|star| star.to_string()).collect();
+                (format!("{name}.{ending}"), stars)
+            })
+            .collect();
+        let pending: Vec<Pending> = pending
+            .iter()
+            .map(|(from, edge)| Pending {
+                from: from.to_string(),
+                edge: edge.clone(),
+            })
+            .collect();
+        let mut r = starring(&files, &pending);
+        r.cycle_steps_max = steps;
+        r
+    }
+
+    /// The path of what `edge` in `from` resolves to.
+    fn path_of<'a>(r: &'a Resolver, from: &str, edge: &ExtractedEdge) -> Option<&'a str> {
+        let target = r.resolve(from, edge)?;
+        r.candidate(target.dst).map(|c| c.path.as_str())
+    }
+
+    #[test]
+    fn a_script_s_name_that_is_not_known_takes_no_other_definition() {
+        let top: &[(&str, &[&str])] = &[("top", &["c1", "w"]), ("w", &[]), ("use", &[])];
+        let named = |name: &str, spec: &str| ("use.ts", import(name, spec));
+        let load = |spec: &str| loaded("a", spec, Some("a"), LOADED_VARIABLE);
+        for (steps, of_c1) in [(0, None), (CYCLE_STEPS_MAX, Some("x.ts"))] {
+            // An import of the name, straight from the cycle and through a file with another star.
+            for (spec, expected) in [("./c1", of_c1), ("./top", None)] {
+                let imported = import("a", spec);
+                let direct = cut("ts", top, steps, &[("other.ts", imported.clone())]);
+                assert_eq!(path_of(&direct, "other.ts", &call("a", 2)), expected);
+                let again = direct.re_exported_definition("other.ts", &imported);
+                assert_eq!(again.is_some(), expected.is_some());
+            }
+            // use.ts has an `a` of its own, which a name loaded from a module that gives none is.
+            let r = cut("ts", top, steps, &[named("a", "./c1")]);
+            assert_eq!(path_of(&r, "use.ts", &load("./c1")), of_c1);
+            let known = r.loaded_definition("use.ts", &load("./c1"));
+            assert_eq!(known.is_ok(), of_c1.is_some());
+        }
+        let r = cut("ts", top, CYCLE_STEPS_MAX, &[]);
+        assert_eq!(path_of(&r, "use.ts", &load("./c0")), Some("use.ts"));
+    }
+
+    #[test]
+    fn a_python_name_that_is_not_known_takes_no_star_and_no_submodule() {
+        // The package's stars give `a`, and it has a submodule pkg/a.py too.
+        let more: &[(&str, &[&str])] = &[
+            ("top", &["c1", "w"]),
+            ("w", &[]),
+            ("pkg/__init__", &[".c1"]),
+            ("pkg/a", &[".w"]),
+        ];
+        let at = |steps| cut("py", more, steps, &[("use.py", import("a", ".top"))]);
+        let held = |r: &Resolver, spec: &str| {
+            r.held(&Module::new("use.py", spec), "a", &mut HashSet::new())
+        };
+        let value = |spec: &str| ExtractedEdge {
+            hint: Some(spec.to_string()),
+            ..value_reference("a", 2)
+        };
+        let r = at(0);
+        assert_eq!(path_of(&r, "use.py", &call("a", 2)), None);
+        for spec in [".c1", ".top", ".pkg"] {
+            assert_eq!(held(&r, spec), Err(NotKnown), "{spec}");
+            assert_eq!(path_of(&r, "use.py", &value(spec)), None, "{spec}");
+        }
+        let r = at(CYCLE_STEPS_MAX);
+        assert_eq!(path_of(&r, "use.py", &value(".c1")), Some("x.py"));
+        assert_eq!(path_of(&r, "use.py", &value(".pkg")), Some("x.py"));
+        assert_eq!(held(&r, ".top"), Ok(None));
+    }
+
+    #[test]
+    fn a_parent_class_that_is_not_known_leaves_the_member_unproven() {
+        let names = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect());
+        let class = |id, path: &str, name: &str, bases: &[&str]| Candidate {
+            makes_objects: Some(1),
+            bases: names(bases),
+            ..candidate(id, path, labels::TYPE, name)
+        };
+        let method = |id, parent, path: &str, name: &str| Candidate {
+            parent: Some(parent),
+            ..candidate(id, path, labels::METHOD, name)
+        };
+        // use.ts has `class Child extends a, Other`; x, y and z each declare a class `a`, and
+        // use.ts an interface `a` of its own too.
+        let at = |steps| {
+            let base = cut("ts", &[], steps, &[("use.ts", import("a", "./c1"))]);
+            let mut candidates = base.candidates.clone();
+            for c in &mut candidates {
+                if c.kind == labels::FUNCTION {
+                    c.kind = labels::TYPE.to_string();
+                    c.makes_objects = Some(1);
+                }
+            }
+            candidates.extend([
+                file(100, "use.ts"),
+                class(101, "use.ts", "Child", &["a", "Other"]),
+                class(102, "use.ts", "Other", &[]),
+                method(103, 102, "use.ts", "Other.m"),
+                Candidate {
+                    data: names(&["d"]),
+                    ..candidate(104, "use.ts", labels::TYPE, "a")
+                },
+            ]);
+            let imported = Pending {
+                from: "use.ts".to_string(),
+                edge: import("a", "./c1"),
+            };
+            let config = ImportConfig::default();
+            let exports = base.exports.clone();
+            let mut r = Resolver::new(candidates, &[imported], config, exports, &HashSet::new());
+            r.cycle_steps_max = steps;
+            r
+        };
+        let on_this = ExtractedEdge {
+            bound: Some("self".to_string()),
+            ..member_call("m", "Child")
+        };
+        let read = ExtractedEdge {
+            hint: Some("a".to_string()),
+            ..value_reference("d", 2)
+        };
+        let r = at(0);
+        assert_eq!(r.class_of("use.ts", "a", None), Err(NotKnown));
+        assert_eq!(r.resolve("use.ts", &on_this), None);
+        assert!(!r.reads_data("use.ts", &read));
+        let r = at(CYCLE_STEPS_MAX);
+        assert_eq!(path_of(&r, "use.ts", &on_this), Some("use.ts"));
+        let parent = r.class_of("use.ts", "a", None);
+        assert_eq!(parent.map(|c| c.map(|c| c.path.as_str())), Ok(Some("x.ts")));
+        // The class of x is what the receiver is typed as, and it declares no such data.
+        assert!(!r.reads_data("use.ts", &read));
     }
 
     #[test]
@@ -2658,7 +2932,7 @@ mod tests {
                 r.origin_of(&format!("f{LAST}.py"), "f"),
                 declared_in("f0.py")
             );
-            assert_eq!(r.held(&module, "nobody", &mut HashSet::new()), None);
+            assert_eq!(r.held(&module, "nobody", &mut HashSet::new()), Ok(None));
             let imports: Vec<Pending> = (1..=LAST)
                 .map(|i| Pending {
                     from: format!("f{i}.py"),
@@ -2682,10 +2956,10 @@ mod tests {
                 .collect();
             assert_eq!(
                 r.held(&module, "f", &mut HashSet::new()),
-                Some(Held::Declared {
+                Ok(Some(Held::Declared {
                     path: "f0.py".to_string(),
                     name: "f".to_string()
-                })
+                }))
             );
         });
     }

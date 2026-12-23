@@ -368,54 +368,64 @@ fn random_export(random: &mut Random, python: bool, files: usize) -> ExtractedEx
     }
 }
 
+/// A resolver over a few random files, and every name to ask of each. A file has `stars` stars
+/// besides its other exports, which make cycles common.
+fn random_repo(random: &mut Random, python: bool, stars: usize) -> (Resolver, Vec<Asked>) {
+    let ending = if python { "py" } else { "ts" };
+    let files = 2 + random.below(5);
+    let mut candidates = Vec::new();
+    let mut exports: HashMap<String, Vec<ExtractedExport>> = HashMap::new();
+    let mut asked: Vec<Asked> = Vec::new();
+    for f in 0..files {
+        let path = format!("f{f}.{ending}");
+        candidates.push(candidate(
+            candidates.len() as u64,
+            &path,
+            labels::FILE,
+            &path,
+        ));
+        for name in NAMES {
+            if random.below(5) == 0 {
+                candidates.push(candidate(
+                    candidates.len() as u64,
+                    &path,
+                    labels::FUNCTION,
+                    name,
+                ));
+                if !python && random.below(3) > 0 {
+                    exports
+                        .entry(path.clone())
+                        .or_default()
+                        .push(ExtractedExport::Name {
+                            name: name.to_string(),
+                            original: name.to_string(),
+                            source: None,
+                            target: None,
+                        });
+                }
+            }
+            asked.push((path.clone(), name.to_string()));
+        }
+        asked.push((path.clone(), WHOLE_EXPORT.to_string()));
+        let list = exports.entry(path).or_default();
+        for _ in 0..random.below(4) {
+            list.push(random_export(random, python, files));
+        }
+        for _ in 0..stars {
+            let dots = if python { "." } else { "./" };
+            let source = format!("{dots}f{}", random.below(files));
+            list.push(ExtractedExport::Star { source });
+        }
+    }
+    (resolver(&candidates, &[], &exports), asked)
+}
+
 #[test]
 fn names_followed_through_random_exports_end_where_every_path_does() {
     let mut random = Random(1);
     let (mut found, mut unproven) = (0, 0);
     for round in 0..30_000 {
-        let python = round % 3 == 0;
-        let ending = if python { "py" } else { "ts" };
-        let files = 2 + random.below(5);
-        let mut candidates = Vec::new();
-        let mut exports: HashMap<String, Vec<ExtractedExport>> = HashMap::new();
-        let mut asked: Vec<Asked> = Vec::new();
-        for f in 0..files {
-            let path = format!("f{f}.{ending}");
-            candidates.push(candidate(
-                candidates.len() as u64,
-                &path,
-                labels::FILE,
-                &path,
-            ));
-            for name in NAMES {
-                if random.below(5) == 0 {
-                    candidates.push(candidate(
-                        candidates.len() as u64,
-                        &path,
-                        labels::FUNCTION,
-                        name,
-                    ));
-                    if !python && random.below(3) > 0 {
-                        exports
-                            .entry(path.clone())
-                            .or_default()
-                            .push(ExtractedExport::Name {
-                                name: name.to_string(),
-                                original: name.to_string(),
-                                source: None,
-                                target: None,
-                            });
-                    }
-                }
-                asked.push((path.clone(), name.to_string()));
-            }
-            asked.push((path.clone(), WHOLE_EXPORT.to_string()));
-            for _ in 0..random.below(4) {
-                let export = random_export(&mut random, python, files);
-                exports.entry(path.clone()).or_default().push(export);
-            }
-        }
-        let resolver = resolver(&candidates, &[], &exports);
+        let (resolver, mut asked) = random_repo(&mut random, round % 3 == 0, 0);
         let defined = ByEveryPath(&resolver, RefCell::default());
         // In a random order, each answer kept for the next.
         while !asked.is_empty() {
@@ -428,14 +438,74 @@ fn names_followed_through_random_exports_end_where_every_path_does() {
             }
             assert_eq!(
                 resolver.origin_of(&path, &name),
-                expected,
-                "round {round}: {name} of {path} in {exports:#?}"
+                Ok(expected),
+                "round {round}: {name} of {path} in {:#?}",
+                resolver.exports
             );
         }
     }
     assert!(
         found > 50_000 && unproven > 50_000,
         "{found} found, {unproven} not"
+    );
+}
+
+/// Whether a question leads back to itself.
+fn in_a_cycle(resolver: &Resolver, question: &Asked) -> bool {
+    let mut seen = HashSet::new();
+    let mut ahead = vec![question.clone()];
+    while let Some((path, name)) = ahead.pop() {
+        for next in resolver.export_step(&path, &name).next {
+            if next == *question {
+                return true;
+            }
+            if seen.insert(next.clone()) {
+                ahead.push(next);
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn an_answer_whose_search_is_cut_is_the_one_every_path_gives_or_not_known() {
+    let mut random = Random(3);
+    // The questions left not known outside every cycle, then those in one: all, and those of them
+    // that every path gives an answer.
+    let mut cut = [[0; 2]; 2];
+    let (mut found, mut none) = (0, 0);
+    for round in 0..15_000 {
+        let stars = 1 + round % 2;
+        let (mut resolver, mut asked) = random_repo(&mut random, round % 3 == 0, stars);
+        resolver.cycle_steps_max = random.below(12);
+        let defined = ByEveryPath(&resolver, RefCell::default());
+        while !asked.is_empty() {
+            let question = asked.swap_remove(random.below(asked.len()));
+            let (path, name) = &question;
+            let expected = defined.follow(path, name, &HashSet::new()).origin;
+            let Ok(answer) = resolver.origin_of(path, name) else {
+                let [all, answered] = &mut cut[usize::from(in_a_cycle(&resolver, &question))];
+                *all += 1;
+                *answered += usize::from(expected.is_some());
+                continue;
+            };
+            if answer.is_some() {
+                found += 1
+            } else {
+                none += 1
+            }
+            assert_eq!(
+                answer, expected,
+                "round {round}: {name} of {path} in {:#?}",
+                resolver.exports
+            );
+        }
+    }
+    println!("not known outside a cycle and in one, [all, answered by every path]: {cut:?}");
+    println!("{found} found, {none} not");
+    assert!(
+        cut.into_iter().flatten().all(|count| count > 100) && found > 50_000 && none > 50_000,
+        "{cut:?} not known, {found} found, {none} not"
     );
 }
 

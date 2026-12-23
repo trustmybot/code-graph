@@ -11,13 +11,21 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 /// The most steps from node to node taken in one component that can reach two different answers, shared
-/// evenly among its questions; one that needs more has no answer. Only there does an answer depend on
-/// the paths, whose number can grow with the factorial of the component's size.
-const CYCLE_STEPS_MAX: usize = 1_000_000;
+/// evenly among its questions; the answer of one that needs more is not known. Only there does an
+/// answer depend on the paths, whose number can grow with the factorial of the component's size.
+pub(crate) const CYCLE_STEPS_MAX: usize = 1_000_000;
+
+/// The state of a question whose search was cut before it ended: it may have an answer, so nothing
+/// that holds only when there is none may be concluded from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotKnown;
+
+/// What a question has: an answer, none, or a search that was cut.
+pub type Answer<T> = Result<Option<T>, NotKnown>;
 
 /// What one question says by itself: it is answered as the questions of `next` are when all that
 /// have an answer have the same one, and by `otherwise` when none has one. Two different answers are
-/// none.
+/// none; short of those, one question of `next` that is not known leaves this one not known.
 pub(crate) struct Step<K, V> {
     pub next: Vec<K>,
     pub otherwise: Option<V>,
@@ -50,16 +58,18 @@ struct Node<K, V> {
     /// The first node of its component seen so far (Tarjan's low link).
     low: usize,
     /// None until its component is answered.
-    answer: Option<Option<V>>,
+    answer: Option<Answer<V>>,
 }
 
 /// The answer to `question`, where `step` says what each question leads to. `known` holds the final
-/// answers of earlier questions, and gets those of every question on the way.
+/// answers of earlier questions, and gets those of every question on the way, a not-known one too.
+/// `steps_max` is [`CYCLE_STEPS_MAX`], or less in a test.
 pub(crate) fn answer<K: Clone + Eq + Hash, V: Clone + Eq>(
     question: K,
     step: impl Fn(&K) -> Step<K, V>,
-    known: &mut HashMap<K, Option<V>>,
-) -> Option<V> {
+    known: &mut HashMap<K, Answer<V>>,
+    steps_max: usize,
+) -> Answer<V> {
     if let Some(answer) = known.get(&question) {
         return answer.clone();
     }
@@ -114,42 +124,49 @@ pub(crate) fn answer<K: Clone + Eq + Hash, V: Clone + Eq>(
         }
         if low == at {
             let first = unanswered.partition_point(|&node| node < at);
-            answer_component(&mut nodes, &unanswered.split_off(first));
+            answer_component(&mut nodes, &unanswered.split_off(first), steps_max);
         }
     }
     for (key, at) in places {
-        known.insert(key, nodes[at].answer.take().flatten());
+        let answer = nodes[at].answer.take();
+        known.insert(key, answer.expect("every component is answered"));
     }
     known[&question].clone()
 }
 
 /// Answers the nodes of one component, the only ones without an answer that they lead to.
-fn answer_component<K, V: Clone + Eq>(nodes: &mut [Node<K, V>], component: &[usize]) {
-    let mut given = component.iter().flat_map(|&at| {
-        let Node {
-            next, otherwise, ..
-        } = &nodes[at];
-        let outside = next
-            .iter()
-            .filter_map(|&to| nodes[to].answer.as_ref()?.as_ref());
-        outside.chain(otherwise)
-    });
-    let one = given.next();
-    let answers: Vec<Option<V>> = if component.len() > 1 && given.all(|other| Some(other) == one) {
-        // Each reaches the one answer there is, and nothing on the way says another.
-        vec![one.cloned(); component.len()]
-    } else {
+fn answer_component<K, V: Clone + Eq>(
+    nodes: &mut [Node<K, V>],
+    component: &[usize],
+    steps_max: usize,
+) {
+    let mut one = None;
+    let mut two = false;
+    let mut cut = false;
+    for &at in component {
+        let node = &nodes[at];
+        let outside = || node.next.iter().filter_map(|&to| nodes[to].answer.as_ref());
+        cut |= outside().any(Result::is_err);
+        for given in outside().flatten().flatten().chain(&node.otherwise) {
+            two |= *one.get_or_insert(given) != given;
+        }
+    }
+    let answers: Vec<Answer<V>> = if two {
         // The answers there are come first: two that differ settle a node before any path is walked.
         for &at in component {
             let mut next = std::mem::take(&mut nodes[at].next);
             next.sort_by_key(|&to| nodes[to].answer.is_none());
             nodes[at].next = next;
         }
-        let steps = CYCLE_STEPS_MAX / component.len();
+        let steps = steps_max / component.len();
         component
             .iter()
-            .map(|&at| by_every_path(nodes, at, steps).cloned())
+            .map(|&at| by_every_path(nodes, at, steps).map(Option::<&V>::cloned))
             .collect()
+    } else {
+        // Each reaches all that is given, so the one answer there is, and a question that is not known.
+        let answer = if cut { Err(NotKnown) } else { Ok(one.cloned()) };
+        vec![answer; component.len()]
     };
     for (&at, answer) in component.iter().zip(answers) {
         nodes[at].answer = Some(answer);
@@ -162,15 +179,18 @@ struct Visit<'a, V> {
     /// How many of its `next` are behind.
     behind: usize,
     found: Option<&'a V>,
+    /// Whether one of them is not known.
+    cut: bool,
 }
 
 /// The answer of one node of a component by its definition: every path from it that passes no node
-/// twice. None when that takes more than `steps`.
-fn by_every_path<K, V: Eq>(nodes: &[Node<K, V>], start: usize, mut steps: usize) -> Option<&V> {
+/// twice. Not known when that takes more than `steps`.
+fn by_every_path<K, V: Eq>(nodes: &[Node<K, V>], start: usize, mut steps: usize) -> Answer<&V> {
     let visit = |at| Visit {
         at,
         behind: 0,
         found: None,
+        cut: false,
     };
     let mut path = vec![visit(start)];
     let mut passed = HashSet::from([start]);
@@ -179,10 +199,10 @@ fn by_every_path<K, V: Eq>(nodes: &[Node<K, V>], start: usize, mut steps: usize)
         let answer = match node.next.get(last.behind) {
             Some(&to) => {
                 last.behind += 1;
-                steps = steps.checked_sub(1)?;
+                steps = steps.checked_sub(1).ok_or(NotKnown)?;
                 match &nodes[to].answer {
-                    Some(answer) => answer.as_ref(),
-                    None if passed.contains(&to) => None,
+                    Some(answer) => answer.as_ref().map(Option::as_ref).map_err(|&cut| cut),
+                    None if passed.contains(&to) => Ok(None),
                     None => {
                         passed.insert(to);
                         path.push(visit(to));
@@ -191,7 +211,11 @@ fn by_every_path<K, V: Eq>(nodes: &[Node<K, V>], start: usize, mut steps: usize)
                 }
             }
             None => {
-                let answer = last.found.or(node.otherwise.as_ref());
+                let answer = if last.cut {
+                    Err(NotKnown)
+                } else {
+                    Ok(last.found.or(node.otherwise.as_ref()))
+                };
                 passed.remove(&last.at);
                 path.pop();
                 answer
@@ -202,16 +226,17 @@ fn by_every_path<K, V: Eq>(nodes: &[Node<K, V>], start: usize, mut steps: usize)
             return answer;
         };
         match (last.found, answer) {
-            (Some(found), Some(other)) if found != other => {
+            (Some(found), Ok(Some(other))) if found != other => {
                 // Two answers are none: it is left at once.
                 passed.remove(&last.at);
                 path.pop();
             }
-            (None, Some(_)) => last.found = answer,
+            (None, Ok(given @ Some(_))) => last.found = given,
+            (_, Err(NotKnown)) => last.cut = true,
             _ => {}
         }
     }
-    None
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -234,7 +259,7 @@ mod tests {
         };
         asked
             .iter()
-            .map(|&question| answer(question, step, &mut known))
+            .map(|&question| answer(question, step, &mut known, CYCLE_STEPS_MAX).expect("no cut"))
             .collect()
     }
 
@@ -269,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn a_large_cycle_that_reaches_two_answers_ends_with_none() {
+    fn a_large_cycle_that_reaches_two_answers_ends_with_no_answer() {
         // 60 questions in a ring, each leading to the next six, and two of them to an answer each.
         let mut known = HashMap::new();
         let step = |&at: &usize| match at {
@@ -284,7 +309,51 @@ mod tests {
             },
         };
         for at in 0..60 {
-            assert_eq!(answer(at, step, &mut known), None);
+            let answer = answer(at, step, &mut known, CYCLE_STEPS_MAX);
+            assert!(
+                matches!(answer, Ok(None) | Err(NotKnown)),
+                "{at}: {answer:?}"
+            );
         }
+    }
+
+    #[test]
+    fn a_question_that_leads_to_a_cut_one_is_not_known_unless_two_answers_settle_it() {
+        // 0 and 1 lead to each other and to an answer each, and no step is left to follow them.
+        let step = |&at: &usize| {
+            let (next, otherwise): (&[usize], _) = match at {
+                0 => (&[1, 10], None),
+                1 => (&[0, 11], None),
+                2 => (&[0], Some('x')),
+                3 => (&[2, 10], None),
+                4 => (&[10, 0, 11], None),
+                5 => (&[6, 3], None),
+                6 => (&[5], None),
+                7 => (&[10], None),
+                _ => (&[], char::from_digit(at as u32, 36)),
+            };
+            Step {
+                next: next.to_vec(),
+                otherwise,
+            }
+        };
+        let cut = Err(NotKnown);
+        let answers = [cut, cut, cut, cut, Ok(None), cut, cut, Ok(Some('a'))];
+        // Question 4 takes three steps to read its two answers, too few for the cycle to end.
+        for (at, expected) in answers.into_iter().enumerate() {
+            let steps_max = if at == 4 { 3 } else { 0 };
+            assert_eq!(
+                answer(at, step, &mut HashMap::new(), steps_max),
+                expected,
+                "{at}"
+            );
+        }
+        // One kept for later questions is not known to them either.
+        let mut known = HashMap::new();
+        assert_eq!(answer(0, step, &mut known, 0), cut);
+        for at in [1, 2, 3, 5, 6] {
+            assert_eq!(answer(at, step, &mut known, CYCLE_STEPS_MAX), cut, "{at}");
+        }
+        assert_eq!(answer(4, step, &mut known, CYCLE_STEPS_MAX), Ok(None));
     }
 }
