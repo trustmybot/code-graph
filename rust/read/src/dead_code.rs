@@ -3,7 +3,8 @@
 //! rule for test code, so the listing and the card agree.
 use crate::areas::{self, AreaFilter};
 use crate::card::{
-    CALL_EDGES, Judged, NAMED_SOURCE, TestJudge, is_table_node, json_ids, placeholders, text,
+    CALL_EDGES, Judged, NAMED_SOURCE, TYPE_USE_EDGE, TestJudge, is_table_node, json_ids,
+    placeholders, text,
 };
 use crate::find::{SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row};
 use crate::impact::page;
@@ -144,6 +145,26 @@ fn refs_into(db: &Connection, ids: &[i64], kinds: &[&str]) -> rusqlite::Result<V
                 kind: row.get(2)?,
                 path: row.get(3)?,
                 target: row.get(5)?,
+            })
+        })?
+        .collect()
+}
+
+/// The code that names a class of `ids` in a type, the class itself and its own members left out.
+fn type_users(db: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<RefInto>> {
+    let sql = format!(
+        "SELECT DISTINCT s.id, s.qualified_name, s.kind, s.path, e.dst_id AS target FROM edges e {NAMED_SOURCE} JOIN symbols d ON d.id = e.dst_id
+        WHERE e.dst_id IN (SELECT value FROM json_each(?)) AND e.kind = '{TYPE_USE_EDGE}' AND d.kind = '{TYPE_KIND}' AND s.id <> d.id AND s.parent_id IS NOT d.id
+        ORDER BY s.path, s.id"
+    );
+    db.prepare_cached(&sql)?
+        .query_map([json_ids(ids)], |row| {
+            Ok(RefInto {
+                id: row.get(0)?,
+                qualified_name: row.get(1)?,
+                kind: row.get(2)?,
+                path: row.get(3)?,
+                target: row.get(4)?,
             })
         })?
         .collect()
@@ -461,7 +482,9 @@ fn symbol_rows(
         .collect();
     // A call or a may edge from the symbol itself, as in a recursion, is no use of it.
     let not_self = |refs: Vec<RefInto>| refs.into_iter().filter(|r| r.id != r.target).collect();
-    let callers = by_target(not_self(refs_into(db, &ids, &CALL_EDGES)?));
+    let mut using: Vec<RefInto> = not_self(refs_into(db, &ids, &CALL_EDGES)?);
+    using.extend(type_users(db, &ids)?);
+    let callers = by_target(using);
     let importers = by_target(refs_into(db, &ids, &["imports"])?);
     // A function written in the value of a variable or a field is used where that holder is read
     // (trustmybot/code-graph#58): the holder's readers and importers count as its own.

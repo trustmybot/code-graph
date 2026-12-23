@@ -16,7 +16,7 @@ use crate::languages::{file_languages, module_of_languages, unread_language};
 use crate::summary::{file_summary, is_readme, readme_summary};
 use crate::tool_edges::{ToolEdges, still_built_with, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
-use code_graph_extract::contract::{ExtractedEdge, ExtractedExport, RUNS};
+use code_graph_extract::contract::{ExtractedEdge, ExtractedExport, RUNS, TYPE_USE};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
 use code_graph_read::js_text::locale_compare;
 use code_graph_read::{CallCounts, EXTRACTOR_VERSION, calls_of};
@@ -825,6 +825,8 @@ fn apply_layer(
     // Each value read stored, by its source and target: a symbol has one edge to what it reads,
     // whether by `RATE` or by `conf.RATE`.
     let mut value_reads: HashSet<(usize, u64)> = HashSet::new();
+    // Each use of a type stored, by its source and target: a symbol has one edge to a type it names.
+    let mut type_uses: HashSet<(usize, u64)> = HashSet::new();
     // Each member read as a value on no proof, by its source and name.
     let mut unproven_reads: HashSet<(usize, &str)> = HashSet::new();
     for (index, (file, symbol_index, edge)) in pending.iter().enumerate() {
@@ -938,11 +940,16 @@ fn apply_layer(
             continue;
         }
         if proof_only(edge) {
-            // Made by the resolver alone, and only on proof.
-            if let Some(proof) = resolver.resolve(file, edge)
+            // Made by the file's own rules or the resolver alone, and only on proof.
+            let own = edge.target.map(|t| ResolvedTarget {
+                dst: (symbol_index - edge.src + t) as u64,
+                how: How::Exact,
+            });
+            if let Some(proof) = own.or_else(|| resolver.resolve(file, edge))
                 // A file of data given to a program, such as its settings, is not run.
                 && (kind != RUNS || programs.contains(symbol_rows[proof.dst as usize].0))
                 && (kind != VALUE_REFERENCE || value_reads.insert((*symbol_index, proof.dst)))
+                && (kind != TYPE_USE || type_uses.insert((*symbol_index, proof.dst)))
             {
                 written += 1;
                 write::write_edge(

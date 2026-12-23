@@ -873,3 +873,183 @@ fn a_commonjs_module_says_what_it_is_as_a_whole_and_which_names_are_modules() {
         assert_eq!(held(src), wanted, "{src}");
     }
 }
+
+/// The uses of a type a file writes, as `owner line name`, or `owner line name from module#path` for
+/// an imported one, in order.
+fn type_uses(src: &str) -> Vec<String> {
+    let out = extract_typescript("tsx", "src/a.tsx", src).expect("an extraction");
+    out.edges
+        .iter()
+        .filter(|e| e.kind == "uses_type")
+        .map(|e| {
+            let owner = &out.symbols[e.src].qualified_name;
+            let target = match (&e.hint, &e.key, e.target) {
+                (Some(module), Some(path), None) => {
+                    format!("{} from {module}#{}", e.dst_name, path.join("."))
+                }
+                (None, None, Some(row)) => format!(
+                    "{}@{}",
+                    out.symbols[row].qualified_name, out.symbols[row].start_line
+                ),
+                other => panic!("no such use: {other:?}"),
+            };
+            format!("{owner} {} {target}", e.line)
+        })
+        .collect()
+}
+
+#[test]
+fn a_type_is_used_in_each_type_position() {
+    for (written, owner) in [
+        ("function f(r: Row) {}", "f"),
+        ("function f(): Row[] { return []; }", "f"),
+        ("function f() { const r: Row | null = null; }", "f"),
+        ("function f(x: unknown): x is Row { return true; }", "f"),
+        ("function f(x: unknown): asserts x is Row {}", "f"),
+        ("function f(x: any) { return x as Row; }", "f"),
+        ("function f(x: any) { return x satisfies Row; }", "f"),
+        ("function f() { return g<Row>(); }", "f"),
+        ("function f() { return new Map<string, Row>(); }", "f"),
+        ("function f<T extends Row>() {}", "f"),
+        ("const f = (r: Row) => r;", "f"),
+        ("const all: Map<string, Row> = make();", "all"),
+        ("class C { row!: Row; }", "C"),
+        ("class C { m(r: Row) {} }", "C.m"),
+        ("abstract class C { abstract m(r: Row): void; }", "C.m"),
+        (
+            "class C { constructor(private r: Row) {} }",
+            "C.constructor",
+        ),
+        ("class C implements Row {}", "C"),
+        ("class C extends Base<Row> {}", "C"),
+        ("interface I extends Row {}", "I"),
+        ("interface I { row: Row }", "I"),
+        ("interface I { m(r: Row): void }", "I.m"),
+        ("interface I { new (r: Row): I2 }", "I"),
+        ("type A = Row | string;", "A"),
+        ("type A = { [K in Row]: K };", "A"),
+        ("type A = (r: Row) => void;", "A"),
+        ("type A = `x${Row}`;", "A"),
+        ("type A<T> = T extends Row ? 1 : 2;", "A"),
+        ("type A<T> = T extends (infer Row)[] ? 1 : Row;", "A"),
+        ("function f(Row: string, r: Row) {}", "f"),
+        ("let r: Row; r = 1;", "r"),
+        ("if (x) { const r = x as Row; }", "src/a.tsx"),
+    ] {
+        let src = format!("interface Row {{}}\n{written}\n");
+        assert_eq!(
+            type_uses(&src),
+            vec![format!("{owner} 2 Row@1")],
+            "{written}"
+        );
+    }
+}
+
+#[test]
+fn a_type_is_used_through_the_import_that_brings_it() {
+    for (import, written, target) in [
+        ("import { Row } from './m'", "Row", "Row from ./m#Row"),
+        ("import type { Row } from './m'", "Row", "Row from ./m#Row"),
+        ("import { type Row as R } from './m'", "R", "R from ./m#Row"),
+        ("import type R from './m'", "R", "R from ./m#default"),
+        ("import * as ns from './m'", "ns.Row", "Row from ./m#Row"),
+        (
+            "import type * as ns from './m'",
+            "ns.sub.Row<1>",
+            "Row from ./m#sub.Row",
+        ),
+        ("import { ns } from './m'", "ns.Row", "Row from ./m#ns.Row"),
+        ("import { V } from './m'", "typeof V", "V from ./m#V"),
+        (
+            "import { V } from './m'",
+            "keyof typeof V.a.b",
+            "V from ./m#V.a.b",
+        ),
+        (
+            "import { V } from './m'",
+            "(typeof V)[number]",
+            "V from ./m#V",
+        ),
+        ("import * as ns from './m'", "typeof ns.V", "V from ./m#V"),
+    ] {
+        let src = format!("{import};\nfunction f(r: {written}) {{}}\n");
+        assert_eq!(type_uses(&src), vec![format!("f 2 {target}")], "{src}");
+    }
+}
+
+#[test]
+fn a_typeof_and_an_enum_member_name_what_the_file_declares() {
+    for (declared, written, target) in [
+        ("const V = { a: 1 };", "typeof V.a", "V@1"),
+        ("function V() {}", "ReturnType<typeof V>", "V@1"),
+        ("class V {}", "typeof V", "V@1"),
+        ("enum V { A }", "keyof typeof V", "V@1"),
+        ("enum V { A }", "V.A", "V@1"),
+        ("const V = 1; type V = string;", "V", "V@1"),
+    ] {
+        let src = format!("{declared}\nfunction f(r: {written}) {{}}\n");
+        assert_eq!(type_uses(&src), vec![format!("f 2 {target}")], "{src}");
+    }
+}
+
+#[test]
+fn a_name_the_file_does_not_bind_or_binds_nearer_is_no_use() {
+    for written in [
+        "function f<Row>(r: Row): Row { return r; }",
+        "class C<Row> { row!: Row; m(r: Row) {} }",
+        "interface I<Row> { row: Row }",
+        "type A<Row> = Row[];",
+        "type A = <Row>(r: Row) => Row;",
+        "type A<T> = T extends (infer Row)[] ? Row : never;",
+        "type A<T> = { [Row in keyof T]: Row };",
+        "function f(r: Promise<string>, p: Package.Row, g: globalThis.Row) {}",
+        "function f(V: number, r: typeof V) {}",
+        "function f() { const V = 2; let r: typeof V; }",
+        "type A = (V: number) => typeof V;",
+        "const C = class Row { next?: Row };",
+        "class C { V = 1; r: typeof this.V }",
+        "function f(r: Row.Member) {}",
+        "function f(r: { Row: string }) {}",
+    ] {
+        let src = format!("interface Row {{}}\nconst V = 1;\n{written}\n");
+        assert_eq!(type_uses(&src), Vec::<String>::new(), "{written}");
+    }
+    // A type of the function or the namespace hides the file's: it is one symbol with it.
+    for written in [
+        "function f() { type Row = 1; let r: Row; }",
+        "namespace N { interface Row {} let r: Row; }",
+    ] {
+        let src = format!("interface Row {{}}\n{written}\n");
+        assert_eq!(type_uses(&src), Vec::<String>::new(), "{written}");
+    }
+    // A type of a namespace is no name of the file around it.
+    let src = "namespace N { export interface Row {} }\nfunction f(r: Row) {}\n";
+    assert_eq!(type_uses(src), Vec::<String>::new());
+    assert!(
+        extract_typescript(
+            "javascript",
+            "src/a.js",
+            "class Row {}\nclass C extends Row {}\n"
+        )
+        .expect("an extraction")
+        .edges
+        .iter()
+        .all(|e| e.kind != "uses_type")
+    );
+}
+
+#[test]
+fn a_class_does_not_use_its_base_and_an_owner_has_one_edge_to_a_type() {
+    assert_eq!(
+        type_uses("class Base {}\nclass C extends Base {}\n"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        type_uses("interface Row {}\nfunction f(a: Row, b: Row): Row { return a as Row; }\n"),
+        vec!["f 2 Row@1"]
+    );
+    assert_eq!(
+        type_uses("interface Row { a: 1 }\ninterface Row { b: 2 }\ntype A = Row;\n"),
+        vec!["A 3 Row@1"]
+    );
+}

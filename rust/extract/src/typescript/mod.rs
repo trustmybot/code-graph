@@ -10,6 +10,7 @@ mod load;
 mod repair;
 mod scope;
 mod strings;
+mod type_uses;
 
 use std::collections::{HashMap, HashSet};
 
@@ -38,6 +39,7 @@ use scope::{
     pattern_names, this_class,
 };
 use strings::{Constants, holes, params_json, string_pieces, string_value};
+use type_uses::{TypeUse, is_type_use};
 
 /// The languages this module reads, as their TypeScript modules name them.
 pub const LANGUAGES: [&str; 3] = ["typescript", "tsx", "javascript"];
@@ -1279,6 +1281,8 @@ struct Around {
     cls: Option<String>,
     container: usize,
     owner: usize,
+    /// The interface, the type alias or the method with no body whose types these are.
+    written_type: Option<usize>,
 }
 
 /// What a member is called on or read from: the class its object is typed as, else the object as
@@ -1310,6 +1314,12 @@ struct Walk<'t, 's> {
     sql_bound: HashSet<String>,
     /// The lines a `language=` comment marks, each with whether it marks SQL.
     language_marked: HashMap<u32, bool>,
+    /// The uses of a type met so far, looked up once every symbol is made (`write_type_uses`).
+    type_uses: Vec<TypeUse<'t>>,
+    /// The row of each declaration of a type, by its node.
+    type_rows: HashMap<usize, usize>,
+    /// The node of the scope each such row's type is declared in.
+    type_scopes: HashMap<usize, Option<usize>>,
 }
 
 impl<'t> Walk<'t, '_> {
@@ -1652,12 +1662,19 @@ impl<'t> Walk<'t, '_> {
         let t = node.kind();
         let src = self.src;
         let name = || field(node, "name").map(|n| text(src, n));
+        if self.typed && is_type_use(node) {
+            self.type_uses.push(TypeUse {
+                owner: at.written_type.unwrap_or(at.scope),
+                at: node,
+            });
+        }
         if FUNCTION_NODES.contains(&t) {
             self.function(node, at, &mut inner);
         } else if CLASS_DECLARATIONS.contains(&t) {
             if let Some(n) = name().filter(|n| !n.is_empty()) {
                 let key = format!("class\u{0}{}", start(node));
                 let row = self.definition(node, labels::TYPE, n.clone(), at.container, Some(key));
+                self.keep_type_row(node, row);
                 let bases = bases_of(src, node);
                 let fields = fields_of(src, node);
                 let symbol = self.out.symbol_mut(row);
@@ -1673,6 +1690,7 @@ impl<'t> Walk<'t, '_> {
                     cls: Some(n),
                     container: row,
                     owner: row,
+                    written_type: None,
                 };
             }
         } else if t == "class" {
@@ -1691,7 +1709,10 @@ impl<'t> Walk<'t, '_> {
             }
         } else if t == "interface_declaration" {
             if let Some(n) = name().filter(|n| !n.is_empty()) {
-                inner.container = self.definition(node, labels::TYPE, n, at.container, None);
+                let row = self.definition(node, labels::TYPE, n, at.container, None);
+                self.keep_type_row(node, row);
+                inner.container = row;
+                inner.written_type = Some(row);
             }
         } else if METHOD_SIGNATURES.contains(&t) {
             if let Some((owner, method, key)) = bodiless_method(src, node) {
@@ -1703,12 +1724,15 @@ impl<'t> Walk<'t, '_> {
                     Some(key),
                 );
                 self.out.symbol_mut(row).end_line = end_line(node);
+                inner.written_type = Some(row);
             }
         } else if t == "type_alias_declaration" || t == "enum_declaration" {
             if let Some(n) = name().filter(|n| !n.is_empty()) {
                 let row = self.definition(node, labels::TYPE, n, at.container, None);
+                self.keep_type_row(node, row);
                 if t == "type_alias_declaration" {
                     inner.container = row;
+                    inner.written_type = Some(row);
                 }
             }
         } else if t == "variable_declarator" && at.scope == self.module {
@@ -2412,14 +2436,19 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
         around: HashMap::new(),
         sql_bound: sql_bound_names(root, &text),
         language_marked: language_marked_lines(src),
+        type_uses: Vec::new(),
+        type_rows: HashMap::new(),
+        type_scopes: HashMap::new(),
     };
     let top = Around {
         scope: 0,
         cls: None,
         container: 0,
         owner: 0,
+        written_type: None,
     };
     walk.visit(root, &top);
+    walk.write_type_uses(root);
     for (name, own) in exports::own_exports(&text, root, rel_path, &walk.bindings, &walk.loads) {
         match own {
             exports::Own::Name(original) => walk.export_own(name, original),

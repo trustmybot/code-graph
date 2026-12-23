@@ -11,7 +11,7 @@
 pub use crate::card::SymbolRef;
 use crate::card::{
     CALL_EDGES, FIELD_READ_EDGE, FIELD_WRITE_EDGE, Judged, NAMED_SOURCE, SETTING_READ_EDGE,
-    TestJudge, unresolved_references,
+    TYPE_USE_EDGE, TestJudge, unresolved_references,
 };
 use crate::find::{FILE_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row};
 use crate::impact;
@@ -87,6 +87,7 @@ pub struct EdgeTarget {
 }
 
 /// A removed symbol, with its callers, test callers, readers, writers and tests on the base layer.
+/// `callers` holds the code that uses it as a type too, its edge `uses_type`.
 /// `callers`, `mayCallers`, `readers` and `writers` are production code; every must reference from
 /// test code is in `testCallers`. `unresolved` is the references on the base layer to the symbol's
 /// short name that the graph could not prove to mean it or any other symbol, from production and test
@@ -350,8 +351,9 @@ struct References {
     writers: Vec<Caller>,
 }
 
-/// The must calls, field reads, settings reads and field writes into `id` on `layer`, each from the
-/// nearest named symbol around its site, itself left out, split by `References`.
+/// The must calls, uses as a type, field reads, settings reads and field writes into `id` on `layer`, each from the
+/// nearest named symbol around its site, itself left out, split by `References`. A use as a type comes
+/// after every call.
 fn references_of(
     db: &Connection,
     judge: &mut TestJudge,
@@ -360,7 +362,12 @@ fn references_of(
 ) -> rusqlite::Result<References> {
     let kinds: Vec<String> = CALL_EDGES
         .iter()
-        .chain(&[FIELD_READ_EDGE, SETTING_READ_EDGE, FIELD_WRITE_EDGE])
+        .chain(&[
+            FIELD_READ_EDGE,
+            SETTING_READ_EDGE,
+            FIELD_WRITE_EDGE,
+            TYPE_USE_EDGE,
+        ])
         .map(|k| format!("'{k}'"))
         .collect();
     let sql = format!(
@@ -382,6 +389,7 @@ fn references_of(
         })?
         .collect::<rusqlite::Result<_>>()?;
     rows.sort();
+    rows.sort_by_key(|(row, _)| row.edge == TYPE_USE_EDGE);
     let sources: Vec<Judged> = rows
         .iter()
         .map(|(c, id)| Judged {

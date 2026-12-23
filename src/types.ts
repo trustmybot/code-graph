@@ -610,6 +610,8 @@ export type ImpactCaller = ImpactNode & {
   held?: string;
   /** On a caller that runs a script in a process of its own, not a call: "startSync runs src/sync.ts". */
   through?: string;
+  /** On code that names the symbol asked about in a type, one step from it, not a call: "open uses Row as a type". */
+  typeUse?: string;
 };
 /** A caller reached only through a may edge: "may, 1 of N" when its own call is the may edge, else "may". */
 export type MayImpactCaller = ImpactCaller & {
@@ -695,8 +697,8 @@ export type PathAnswer = {
 };
 /**
  * The callers of a symbol (of each symbol of a file, of a class and each of its members) at every
- * depth over must edges, each with its depth, a page of them by `offset` and `limit`, and the tests
- * that cover the symbol or a caller.
+ * depth over must edges, each with its depth, and the code that names it in a type at depth 1, a
+ * page of them by `offset` and `limit`, and the tests that cover the symbol or a caller.
  * With `may`, the callers reached only through may edges come apart, labelled, with their own tests.
  */
 export declare function impact(db: Database, layer: string, name: string, options?: {
@@ -1108,6 +1110,12 @@ export type SymbolCard = {
    * apart from `callers` and never counted in them; absent when there is none.
    */
   memberCallers?: MemberCallerRow[];
+  /**
+   * The code that uses it as a type, one row per symbol, by proven `uses_type` edges: a type named in
+   * an annotation, a type argument or another type's body, or a value named by a `typeof` there.
+   * Apart from `callers` and never counted in them; absent when there is none.
+   */
+  typeUsers?: RefRow[];
   /** Proven imports of it, or of its file when it is a file, one row per importer. */
   importers: RefRow[];
   /** What it references, one row each, resolved to its definition only on proof; a read of a settings key is in `settingsRead` instead. */
@@ -1146,6 +1154,8 @@ export type SymbolCard = {
     callers: number;
     /** Present with `memberCallers` only. */
     memberCallers?: number;
+    /** Present with `typeUsers` only. */
+    typeUsers?: number;
     importers: number;
     callees: number;
     mayCallers: number;

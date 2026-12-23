@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use code_graph_extract::contract::{
     ExternalLookup, ExtractedEdge, ExtractedExport, LOADED, LOADED_VARIABLE, READS_FILE, RUNS,
-    UNKNOWN_PATH, WHOLE_EXPORT, labels,
+    TYPE_USE, TYPE_USE_OF_VALUE, UNKNOWN_PATH, WHOLE_EXPORT, labels,
 };
 use code_graph_extract::settings::keys::setting_name;
 use serde::{Deserialize, Serialize};
@@ -25,12 +25,13 @@ pub const NAME_ONLY_EDGES: [&str; 1] = ["covers"];
 pub const VALUE_REFERENCE: &str = "references";
 /// Edges kept only on proof (`PROOF_ONLY_EDGES`): one the resolver cannot tie to a node is neither
 /// stored nor counted as unresolved.
-pub const PROOF_ONLY_EDGES: [&str; 5] = [
+pub const PROOF_ONLY_EDGES: [&str; 6] = [
     "reads_config",
     FIELD_EDGES[0],
     FIELD_EDGES[1],
     VALUE_REFERENCE,
     READS_FILE,
+    TYPE_USE,
 ];
 
 /// Whether an edge is kept only on proof: one of `PROOF_ONLY_EDGES`, a run of a script by its path,
@@ -826,6 +827,69 @@ impl Resolver {
         }
     }
 
+    /// What a use of a type written in `from` names through an import: its `key`, followed from the
+    /// module it is imported from, through each whole module a name on the way is.
+    fn type_target(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
+        let of_value = edge.bound.as_deref() == Some(TYPE_USE_OF_VALUE);
+        let mut module = self.module_file(from, edge.hint.as_deref()?)?;
+        let path = edge.key.as_deref()?;
+        for (at, name) in path.iter().enumerate() {
+            match self.origin_of(&module, name)? {
+                Origin::Namespace(next) => module = next,
+                Origin::Symbol(id) => return of_value.then_some(id),
+                Origin::Declared { path: file, name } => {
+                    return if of_value {
+                        self.value_at(&file, &name)
+                    } else {
+                        self.type_at(&file, &name, &path[at + 1..])
+                    };
+                }
+            }
+        }
+        None
+    }
+
+    /// The symbols named `name` at the top level of `path`, one inside a function left out.
+    fn at_top<'a>(&'a self, path: &'a str, name: &str) -> impl Iterator<Item = &'a Candidate> {
+        self.named(name).filter(move |c| {
+            c.path == path
+                && c.reach.is_none()
+                && c.parent
+                    .and_then(|p| self.candidate(p))
+                    .is_none_or(|p| p.kind == labels::FILE)
+        })
+    }
+
+    /// The type `path` declares as `name`, of whose members a use names `members`: only an enum's
+    /// member is a type, and its use is the enum's. Declarations of one name are one type to an
+    /// import: the first stands for them.
+    fn type_at(&self, path: &str, name: &str, members: &[String]) -> Option<u64> {
+        let of_enum = |c: &Candidate| match members {
+            [] => true,
+            // A type of the file with the member's name may be one of a namespace merged with `name`.
+            [member] => !c.is_class() && !self.declares(path, member),
+            _ => false,
+        };
+        self.at_top(path, name)
+            .find(|c| c.kind == labels::TYPE)
+            .filter(|c| of_enum(c))
+            .map(|c| c.id)
+    }
+
+    /// The value `path` declares as `name`: its one function or variable, else its class or enum.
+    fn value_at(&self, path: &str, name: &str) -> Option<u64> {
+        let values: Vec<u64> = self
+            .at_top(path, name)
+            .filter(|c| [labels::FUNCTION, labels::GLOBAL_VARIABLE].contains(&c.kind.as_str()))
+            .map(|c| c.id)
+            .collect();
+        if values.is_empty() {
+            self.type_at(path, name, &[])
+        } else {
+            sole(&values)
+        }
+    }
+
     fn candidate(&self, id: u64) -> Option<&Candidate> {
         self.by_id.get(&id).map(|&i| &self.candidates[i])
     }
@@ -1384,6 +1448,9 @@ impl Resolver {
         }
         if FIELD_EDGES.contains(&kind) {
             return exact(self.field_target(from, edge));
+        }
+        if kind == TYPE_USE {
+            return exact(self.type_target(from, edge));
         }
         if kind == "imports" {
             let target = self

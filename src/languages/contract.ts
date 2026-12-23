@@ -45,7 +45,10 @@ export type EdgeType =
   | 'reads_config'
   | 'covers'
   | 'reads_field'
-  | 'writes_field';
+  | 'writes_field'
+  // From the symbol that writes a type to a type it names, or to the value of a `typeof` (TypeScript
+  // and TSX so far). It runs nothing.
+  | 'uses_type';
 
 /**
  * The edges from code to a field it reads or writes (CODE_GRAPH.md, "Edges on proof"): from the
@@ -224,8 +227,9 @@ export type CallAt = CallMark & { pos: number; inMacro?: 1 };
 //   `hint` is the module, dst_name its export, and `local` the name the code writes, absent on a
 //   member of the module;
 // - loaded-variable: the same, held by a variable of the file itself, which the name is when the
-//   module gives no definition of the repo.
-export type Bound = 'function' | 'value' | 'import' | 'self' | 'loaded' | 'loaded-variable';
+//   module gives no definition of the repo;
+// - typeof: a 'uses_type' edge whose name is a value's, as in `typeof CONFIG`.
+export type Bound = 'function' | 'value' | 'import' | 'self' | 'loaded' | 'loaded-variable' | 'typeof';
 
 // A name a file gives other files (trustmybot/tmb#233), which the resolver follows to the
 // declaration: in TypeScript and JavaScript every exported name, in Python those the file does not

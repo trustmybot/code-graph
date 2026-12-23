@@ -498,6 +498,12 @@ pub fn card_lines(card: &Value) -> Vec<String> {
             },
         ));
         lines.extend(list_lines(
+            "used as a type by",
+            list(card, "typeUsers"),
+            number(more, "typeUsers"),
+            reference,
+        ));
+        lines.extend(list_lines(
             "imported by",
             list(card, "importers"),
             number(more, "importers"),
@@ -1079,14 +1085,16 @@ pub fn impact_lines(answer: &Value) -> Vec<String> {
         Some(symbol) => symbol,
     };
     let caller_line = |c: &Value| {
-        // A run of a script is no call.
-        let verb = if c.get("through").is_some() {
-            "runs"
+        // A run of a script is no call, nor is a use of a type.
+        let (verb, rest) = if c.get("through").is_some() {
+            ("runs", "")
+        } else if c.get("typeUse").is_some() {
+            ("uses", " as a type")
         } else {
-            "calls"
+            ("calls", "")
         };
         format!(
-            "  {}  {}  {}:{}  {verb} {}",
+            "  {}  {}  {}:{}  {verb} {}{rest}",
             pad_start(text(c, "depth"), 2),
             text(c, "qualifiedName"),
             text(c, "path"),

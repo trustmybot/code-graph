@@ -452,7 +452,7 @@ pub enum Binder<'t> {
 }
 
 /// Whether a node declares type parameters, one of them named `name` (`typeParameter`).
-fn type_parameter(node: Node<'_>, name: &str, src: &Source16) -> bool {
+pub fn type_parameter(node: Node<'_>, name: &str, src: &Source16) -> bool {
     field(node, "type_parameters").is_some_and(|params| {
         named(params)
             .into_iter()
