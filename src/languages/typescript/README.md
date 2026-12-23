@@ -79,13 +79,16 @@ The process and the adapter talk over its standard input and output, one JSON va
 
 An error of the compiler costs the place it was thrown at, not the repo ([tool.ts](tool.ts), [failures.ts](failures.ts)). A common one is a question that runs out of stack: a type that rests on thousands of others, each asked for inside the one before.
 
-- **A place.** The call or member read is stored unresolved, `tool-error`. A place a may edge rule reads gives that rule nothing.
-- **The checker is not used again.** It writes its own state and the flow graph of the syntax trees as it works, and restores neither when it throws, so a later answer could be wrong. Every program is made anew, its files parsed again, and the next question is asked of that one.
+- **The order.** The calls of every project are answered first, then the member reads, then the two passes that only add to an answer: the reason `outside-produced` and the may edges. So an error in those never costs an answer.
+- **A place.** The call or member read is stored unresolved, `tool-error`. A call whose reason cannot be read keeps the reason it had. A place a may edge rule reads gives that rule nothing.
+- **The checker is not used again.** It writes its own state and the flow graph of the syntax trees as it works, and restores neither when it throws, so a later answer could be wrong. Every program is made anew, its files parsed again, and the next question is asked of that one. That is a fresh start. The programs of the other projects go with it, since the projects share their syntax trees.
+- **The run.** Every fresh start counts against one bound, 30 in a run, whatever asked for it: a failed place, reason or may edge question, a project whose program cannot be made while others are held, or a program made again without a file it could not bind. Past it nothing more is asked. The answers given stand, and the calls and member reads left are stored unresolved, `tool-error`. The programs are then made at most once more, for the notes on missing packages. On a repo of 330 files a fresh start took 1 to 4 seconds of the 600 the process has.
 - **A file.** After 5 failed places the rest of a file is not asked about. A file the compiler cannot parse or bind is left out of every program, so calls into it are unresolved too.
-- **A project.** After 10 failed places the rest of a project is not asked about; one whose program cannot be made has no answer. After 5 failed questions the may edge rules are asked no more.
+- **A project.** After 10 failed places the rest of a project is not asked about; one whose program cannot be made has no answer.
+- **What only adds.** After 2 failed reasons the rest of a file's calls keep the reason they had, and after 10 the rest of the run's. After 5 failed questions the may edge rules are asked no more.
 - **The process.** One that dies, as when it runs out of memory, is started again without the calls of the file it was answering, twice at most and within the one time limit.
 
-The layer's note counts what was lost and gives one example with its error. The whole repo is resolved by name only when the process does not start, dies before it names a file or more than twice, runs out of time, or can make no program at all.
+The layer's note counts what was lost and gives one example with its error: the calls and member reads with no answer, the files not read, the reasons not read or not asked, and the places not read for may edges, each apart. The whole repo is resolved by name only when the process does not start, dies before it names a file or more than twice, runs out of time, or can make no program at all.
 
 ## Installed packages the compiler could not find
 

@@ -2,10 +2,11 @@
 // costs (src/languages/typescript/process.ts, failures.ts; docs/CODE_GRAPH.md, "Name-based and
 // type-based resolution"): an error thrown at one place costs that place, a file the compiler cannot
 // read costs that file, and a note says what was lost. The errors are the compiler's own, a stack that
-// runs out on made-up code nested deep enough. Each case runs its process on Bun and on Node.
+// runs out on made-up code nested deep enough, but for a project with no program and a file with no
+// symbols, which a copy of the compiler that counts the programs it makes is told to fail at. Each case runs its process on Bun and on Node.
 import { afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -53,9 +54,47 @@ function inputOf(repo: Record<string, string>, unread: readonly string[] = []): 
   return input;
 }
 
-function answersOf(input: Input, runtime: string, script = SCRIPT): Heard {
+function answersOf(input: Input, runtime: string, script = SCRIPT, compiler = COMPILER): Heard {
   const addon = createRequire(import.meta.url)(nativeAddonPath()) as { typescriptAnswer(input: string, runtime: string, script: string, compiler: string, repoDir: string): string };
-  return JSON.parse(addon.typescriptAnswer(JSON.stringify(input), runtime, script, COMPILER, scratch)) as Heard;
+  return JSON.parse(addon.typescriptAnswer(JSON.stringify(input), runtime, script, compiler, scratch)) as Heard;
+}
+
+/** How many times a run may make its programs anew (failures.ts). */
+const FRESH_STARTS = 30;
+/**
+ * The answers, and how many programs the run made. The compiler is a copy that counts each one it is
+ * asked for, and fails at one whose files hold `unmade` in their path and at giving a file of
+ * such a path with `unbound` its symbols.
+ */
+function countedAnswersOf(input: Input, runtime: string): Heard & { programs: number } {
+  const compiler = path.join(scratch, "compiler");
+  const log = path.join(scratch, "programs");
+  if (!existsSync(compiler)) {
+    mkdirSync(path.join(compiler, "lib"), { recursive: true });
+    for (const name of readdirSync(path.join(COMPILER, "lib"))) if (name.endsWith(".d.ts")) symlinkSync(path.join(COMPILER, "lib", name), path.join(compiler, "lib", name));
+    writeFileSync(
+      path.join(compiler, "lib", "typescript.js"),
+      lines(
+        readFileSync(path.join(COMPILER, "lib", "typescript.js"), "utf8"),
+        "const real = module.exports;",
+        "module.exports = {",
+        "  ...real,",
+        "  createProgram(made) {",
+        `    require("node:fs").appendFileSync(${JSON.stringify(log)}, "1");`,
+        '    if (made.rootNames.some((file) => file.includes("unmade"))) throw new Error("no program");',
+        "    return real.createProgram(made);",
+        "  },",
+        "  bindSourceFile(file, options) {",
+        '    if (file.fileName.includes("unbound")) throw new Error("no symbols");',
+        "    return real.bindSourceFile(file, options);",
+        "  },",
+        "};",
+      ),
+    );
+  }
+  writeFileSync(log, "");
+  const heard = answersOf(input, runtime, SCRIPT, compiler);
+  return { ...heard, programs: readFileSync(log, "utf8").length };
 }
 
 const TSCONFIG = (options: Record<string, unknown> = {}): string => JSON.stringify({ compilerOptions: { strict: true, module: "esnext", moduleResolution: "bundler", ...options }, include: ["src"] });
@@ -91,6 +130,14 @@ const alone = (repo: Record<string, string>, runtime: string): unknown[] => {
   const input = inputOf(repo);
   return besides(input, answersOf(input, runtime));
 };
+/** `count` things made each from its number. */
+const each = <T>(count: number, make: (i: number) => T): T[] => Array.from({ length: count }, (_, i) => make(i));
+/** A module whose `f0()` gives a function the compiler runs out of stack to find the type of. */
+const PRODUCER = lines(...chain("() => 1").map((line) => line.replace("function f0()", "export function f0()")));
+/** A file of `count` functions that each call what `f0()` gave. */
+const users = (count: number): string => lines('import { f0 } from "./deep";', ...each(count, (i) => `export function u${i}() { const g = f0(); g(); }`));
+/** A file whose last call is of a function the compiler's library hands over: of the reason `outside-produced`. */
+const OUTSIDE = lines("export const later = (): Promise<number> => new Promise<number>((resolve) => resolve(1));");
 const lostIn = (heard: Heard): number => heard.answers.filter((answer) => "reason" in answer && answer.reason === "tool-error").length;
 
 for (const [name, runtime] of RUNTIMES) {
@@ -163,6 +210,82 @@ for (const [name, runtime] of RUNTIMES) {
       expect(besides(input, heard, deep)).toEqual(alone(repo, runtime));
       expect(heard.notes.join("\n")).toContain(`1 place could not be read for may edges, such as ${deep}:${DEEP + 3} (`);
     });
+
+    test("300 calls whose reason cannot be read keep their answers, and the rest of the repo its reasons", () => {
+      const input = inputOf({ ...SHOP, "tsconfig.json": TSCONFIG({ target: "esnext" }), "src/deep.ts": PRODUCER, "src/use.ts": users(300), "src/z.ts": OUTSIDE });
+      const heard = countedAnswersOf(input, runtime);
+      const inUse = heard.answers.filter((_, i) => input.calls[i]!.path === "src/use.ts");
+      const f0 = input.nodes.findIndex((node) => node.name === "f0");
+      expect(inUse).toEqual(each(300, () => [{ nodes: [f0] }, { state: "unresolved", reason: "indirect" }]).flat() as ToolAnswer[]);
+      expect(heard.answers.at(-1)).toEqual({ state: "unresolved", reason: "outside-produced" });
+      expect(lostIn(heard)).toBe(0);
+      expect(heard.notes).toHaveLength(1);
+      expect(heard.notes[0]).toStartWith("the compiler failed at some places, and the rest keep their type-based answers: the reason of 2 unresolved calls could not be read, such as `g` at src/use.ts:2 (");
+      expect(heard.notes[0]).toEndWith("; 298 unresolved calls were not asked whether outside code produced what they call");
+      expect(heard.notes[0]).toMatch(OVERFLOW);
+      expect(heard.notes[0]).not.toContain("may edges");
+      // The first program, and one after each of the two errors.
+      expect(heard.programs).toBe(3);
+    });
+
+    test("reasons that fail in many files are asked no more after ten, and no answer is lost", () => {
+      const input = inputOf({ "tsconfig.json": TSCONFIG(), "src/deep.ts": PRODUCER, ...Object.fromEntries(each(8, (i) => [`src/use${i}.ts`, users(3)])) });
+      const heard = countedAnswersOf(input, runtime);
+      expect(lostIn(heard)).toBe(0);
+      expect(heard.notes.join("\n")).toContain("the reason of 10 unresolved calls could not be read");
+      expect(heard.notes.join("\n")).toContain("14 unresolved calls were not asked");
+      expect(heard.programs).toBe(11);
+    });
+
+    test("may edge rules that fail at many places are asked no more after five, and no answer is lost", () => {
+      const deps = lines("export type Deps = { run: () => void };", "export function alpha(): void {}", "export function go(d: Deps): void {", "  d.run();", "}");
+      const input = inputOf({ "tsconfig.json": TSCONFIG(), "src/deps.ts": deps, "src/deep.ts": lines('import { type Deps, alpha } from "./deps";', ...chain("{} as Deps"), ...each(8, () => "f0().run = alpha;")) });
+      const heard = countedAnswersOf(input, runtime);
+      expect(lostIn(heard)).toBe(0);
+      expect(heard.notes.join("\n")).toContain("not every call was read for may edges; 5 places could not be read for may edges, such as src/deep.ts:");
+      expect(heard.notes.join("\n")).not.toContain("the reason of");
+      expect(heard.programs).toBe(6);
+    });
+
+    test("calls that fail in many projects end the questions at the run's bound, and the answers given stand", () => {
+      const project = (dir: string): [string, string][] => [[`${dir}/tsconfig.json`, JSON.stringify({ include: ["src"] })], ...each(2, (i): [string, string] => [`${dir}/src/lost${i}.ts`, lines('import { f0 } from "../../deep";', ...each(5, (n) => `export const a${n} = f0().total();`))])];
+      const deep = lines("export class Price { total(): number { return 1; } }", ...chain("new Price()").map((line) => line.replace("function f0()", "export function f0()")));
+      const input = inputOf({ "a/tsconfig.json": TSCONFIG(), "a/src/shop.ts": SHOP["src/price.ts"]!, "deep.ts": deep, ...Object.fromEntries(each(4, (i) => project(`p${i}`)).flat()), "z/tsconfig.json": TSCONFIG(), "z/src/use.ts": users(1).replace("./deep", "../../deep"), "z/src/shop.ts": SHOP["src/price.ts"]! });
+      const heard = countedAnswersOf(input, runtime);
+      const of = (dir: string): ToolAnswer[] => heard.answers.filter((_, i) => input.calls[i]!.path.startsWith(dir));
+      expect(of("a/").length).toBeGreaterThan(0);
+      expect(of("a/").every((answer) => "nodes" in answer)).toBe(true);
+      expect(of("z/")).toEqual(of("z/").map(() => ({ state: "unresolved", reason: "tool-error" })));
+      expect(heard.notes.join("\n")).toContain("got no answer and are stored unresolved");
+      expect(heard.notes.join("\n")).toContain("not every call was read for may edges");
+      // Each fresh start makes the one program the next question needs, and the notes need each one made.
+      expect(heard.programs).toBeGreaterThanOrEqual(FRESH_STARTS);
+      expect(heard.programs).toBeLessThanOrEqual(FRESH_STARTS + 2 * 6);
+    });
+
+    for (const [what, file, error] of [
+      ["projects the compiler can make no program of", "unmade.ts", "no program"],
+      ["files the compiler can give no symbols", "unbound.ts", "no symbols"],
+    ] as const) {
+      test(`${what} end the questions at the run's bound, and the answers given stand`, () => {
+        const PROJECTS = 40;
+        const repo = Object.fromEntries(
+          each(PROJECTS, (i): [string, string][] => {
+            const n = String(i).padStart(2, "0");
+            // A good project's file before each that fails, so there is a program to make anew.
+            return [[`${n}a/tsconfig.json`, TSCONFIG()], [`${n}a/src/price.ts`, SHOP["src/price.ts"]!], [`${n}b/tsconfig.json`, TSCONFIG()], [`${n}b/src/${file}`, "export const one = String(1);\n"], [`${n}b/src/z.ts`, SHOP["src/price.ts"]!]];
+          }).flat(),
+        );
+        const input = inputOf(repo);
+        const heard = countedAnswersOf(input, runtime);
+        const good = heard.answers.filter((_, i) => /^\d+a/.test(input.calls[i]!.path));
+        const kept = good.filter((answer) => "nodes" in answer).length;
+        expect(kept).toBe(FRESH_STARTS);
+        expect(good.slice(kept)).toEqual(good.slice(kept).map(() => ({ state: "unresolved", reason: "tool-error" })));
+        expect(heard.notes.join("\n")).toContain(error);
+        expect(heard.programs).toBeLessThanOrEqual(3 * FRESH_STARTS + 1);
+      });
+    }
   });
 }
 

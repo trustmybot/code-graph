@@ -67,20 +67,25 @@ export type ProjectProgram = { config: string | null; program: TS.Program };
 
 /** The programs of a repo at a commit: the one each file is resolved in. */
 export type Projects = {
-  /** The program of the project that owns `file`, a path from the repo's top; undefined when none could be made. */
+  /**
+   * The program of the project that owns `file`, a path from the repo's top; undefined when none could
+   * be made, and for one not there once the run has made its programs anew as often as it may.
+   */
   programOf(file: string): TS.Program | undefined;
   /** The config that owns `file`; null when none does. */
   configOf(file: string): string | null;
   /**
    * Forgets every program and every file parsed: the next one asked for is made anew. For after a
    * checker threw, which leaves its own state half written, and the flow graph of the syntax trees the
-   * programs share too.
+   * programs share too: so the programs of the other projects go with it. False when there was none.
    */
-  startOver(): void;
+  startOver(): boolean;
   /** The programs made so far, in the order they were first asked for. */
   programs(): readonly TS.Program[];
-  /** The programs made so far, each with its config, in the same order. */
-  projectPrograms(): readonly ProjectProgram[];
+  /** Whether a program was made in the run. */
+  madeAny(): boolean;
+  /** Each program made in the run, one forgotten made once more: for the notes, when no more is asked. */
+  everMade(): readonly ProjectProgram[];
 };
 
 /**
@@ -247,6 +252,8 @@ export function projectsOf(ts: TypeScriptModule, root: string, files: CommitFile
 
   let registry = ts.createDocumentRegistry(true, root);
   const programs = new Map<string | null, TS.Program>();
+  /** The configs a program was made for in the run. */
+  const made = new Set<string | null>();
   /** Gives each file of a program its symbols, as its checker does first; false when the compiler failed at one, now left out. */
   const bound = (program: TS.Program): boolean => {
     if (bindSourceFile === undefined) return true;
@@ -264,7 +271,9 @@ export function projectsOf(ts: TypeScriptModule, root: string, files: CommitFile
   };
   const programFor = (config: string | null): TS.Program | undefined => {
     const known = programs.get(config);
-    if (known !== undefined || failures.projects.has(config)) return known;
+    return known !== undefined || failures.projects.has(config) || failures.stopped ? known : make(config);
+  };
+  const make = (config: string | null): TS.Program | undefined => {
     const project = config === null ? null : parsedConfig(config);
     const options: TS.CompilerOptions = project?.options ?? { ...ts.getDefaultCompilerOptions(), allowJs: true };
     const base = commitHost(ts, root, files, options);
@@ -287,12 +296,17 @@ export function projectsOf(ts: TypeScriptModule, root: string, files: CommitFile
       },
     };
     try {
-      // Each time round leaves out at least one more file, so it ends.
+      // Each time round leaves out at least one more file, and is a fresh start of this program.
       for (;;) {
         const program = ts.createProgram({ rootNames: project?.fileNames ?? unowned, options, projectReferences: project?.projectReferences, host });
-        if (!bound(program)) continue;
+        if (!bound(program)) {
+          if (failures.stopped) return undefined;
+          failures.startedOver([...failures.files.values()].at(-1));
+          continue;
+        }
         program.getTypeChecker();
         programs.set(config, program);
+        made.add(config);
         return program;
       }
     } catch (error) {
@@ -310,10 +324,17 @@ export function projectsOf(ts: TypeScriptModule, root: string, files: CommitFile
     programOf: (file) => programFor(configOf(file)),
     configOf,
     startOver: () => {
+      const held = programs.size > 0;
       programs.clear();
       registry = ts.createDocumentRegistry(true, root);
+      return held;
     },
     programs: () => [...programs.values()],
-    projectPrograms: () => [...programs].map(([config, program]) => ({ config, program })),
+    madeAny: () => made.size > 0,
+    everMade: () =>
+      [...made].flatMap((config) => {
+        const program = programs.get(config) ?? make(config);
+        return program === undefined ? [] : [{ config, program }];
+      }),
   };
 }
