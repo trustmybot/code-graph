@@ -175,7 +175,7 @@ describe("a reader without a syntax tree", () => {
     const copy = (table: string) => `COPY ${table} (a, b, c, d) FROM stdin;\n${rows}\\.\n\n`;
     const after = "CREATE TABLE last (a int);\nCREATE VIEW v AS SELECT * FROM last;\n";
     const read = (text: string) => {
-      const { edges, statementsNotRead } = extractFileNative("sql", "db/dump.sql", text);
+      const { edges, statementsNotRead = 0 } = extractFileNative("sql", "db/dump.sql", text);
       return { tables: edges.map((e) => e.dst_name), statementsNotRead };
     };
     const dumped = (between: string) => read(`${copy("first")}${between}${copy("second")}${after}`);
