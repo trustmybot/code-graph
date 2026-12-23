@@ -17,6 +17,17 @@
 // every symbol is; else unresolved, as is a call with no answer. No answer is ever replaced by a
 // guess.
 //
+// The compiler can throw while it answers, as when a question runs out of stack. That costs the place
+// asked about, which stays unresolved with the reason `tool-error`, and the checker: it writes its state
+// and the syntax trees' flow graph as it goes and restores neither when it throws, so an answer it
+// gives after may be wrong. Every program is then made anew, its files parsed again, and the next
+// question asked of it, a bounded number of times in a run. A file the compiler fails at is set aside
+// until every other file has its answers, and one it keeps failing on is asked no more; a file it
+// cannot read is left out (failures.ts), and one note says what was lost. The tool fails as a whole
+// when no program can be made, or when the bound is reached with files it never failed at unanswered:
+// the repo is then resolved by name, never left mostly unresolved. The reasons and the may edges, which
+// only add to an answer, come after every call and member read, so an error there never costs an answer.
+//
 // A call whose callee is no name is answered from the compiler's facts too: `super(...)` as a
 // construction of the class's base, through the `extends` expression's name, and unresolved when
 // that is no name, such as a mixin call; a dynamic `import(...)` is external, a call of the
@@ -41,6 +52,7 @@ import type { BuiltWith, FoundCopy, LanguageTool, ToolAnswer, ToolCall, ToolInpu
 import { clip, oneLine } from "../kit.ts";
 import { npmRelease } from "../npm.ts";
 import { calleeOf, type CommitFiles, isBodilessMethod, isCallNode, originalNames, type TypeScriptModule } from "./compiler.ts";
+import { errorText, Failures, type LostPlace } from "./failures.ts";
 import { missingDependencyNotes } from "./missing.ts";
 import { outsideProduced } from "./produced.ts";
 import { projectsOf } from "./projects.ts";
@@ -147,6 +159,22 @@ const lineOf = (sf: TS.SourceFile, pos: number) => sf.getLineAndCharacterOfPosit
 /** A call's place in its file: its position (ToolCall) and the name it calls. */
 const placeKey = (pos: number, name: string): string => `${pos}\u0000${name}`;
 
+/** A question to the checker about one call, for the keys no call before it took. */
+type Question = { keys: string[]; ask: (checker: TS.TypeChecker) => ToolAnswer };
+/**
+ * What a file asks of the checker of its program: a question per call, in the order they are
+ * written; its call sites by the same keys, the calls the may edge rules read (rules/), none for a
+ * shared key; and its members read by name, `r.x` or `r["x"]`, by the same keys, which are no sites
+ * of a call.
+ */
+type FileCalls = {
+  checker: TS.TypeChecker;
+  questions: Question[];
+  shared: Set<string>;
+  sites: Map<string, CallSite["node"]>;
+  members: Map<string, TS.Identifier | TS.PrivateIdentifier | TS.StringLiteralLike>;
+};
+
 /** The compiler's answers for the graph's calls and members read as a value, one each, in order. */
 function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInput, note: (text: string) => void, readFrom: (places: readonly string[]) => void): ToolAnswer[] {
   const root = path.resolve(repoDir);
@@ -155,7 +183,32 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
   // in the program of the project that owns it (projects.ts).
   const texts = new Map<string, string>([...input.configs, ...input.files]);
   const files: CommitFiles = { texts, installed: true, library, read: input.read, lookedIn: (dir) => readFrom([dir]) };
-  const projects = projectsOf(ts, root, files, new Set(input.calls.map((call) => call.path)));
+  const owned = new Set(input.calls.map((call) => call.path));
+  const failures = new Failures();
+  const projects = projectsOf(ts, root, files, owned, failures);
+  // What is read of the programs there are now, and forgotten with them (startOver).
+  const read = new Map<string, FileCalls | null>();
+  let ruleContext: RuleContext | null = null;
+  let repoFiles: { file: TS.SourceFile; checker: TS.TypeChecker }[] | null = null;
+  // The site of each call that has an answer the may edge rules can read, once every call has its answer.
+  let sites: (Site | null)[] = [];
+  /**
+   * Forgets every program, which is made anew when next asked for. For after the compiler threw:
+   * what its checker answers next may be wrong. It counts as a fresh start of the run when there was a program to forget.
+   */
+  const startOver = (error: unknown): void => {
+    if (projects.startOver()) failures.startedOver(error);
+    read.clear();
+    ruleContext = null;
+    repoFiles = null;
+    for (const site of sites) site?.forget();
+  };
+  /** The file being answered, told on once per change of it (ToolInput.answering). */
+  let current: string | null = null;
+  const answering = (file: string | null): void => {
+    if (file !== current) input.answering?.(file);
+    current = file;
+  };
   const rel = (file: string) => path.relative(root, file).split(path.sep).join("/");
   const inRepo = (sf: TS.SourceFile) => input.files.has(rel(sf.fileName));
 
@@ -265,12 +318,8 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
    */
   const readAnswer = (checker: TS.TypeChecker, member: TS.Identifier | TS.PrivateIdentifier | TS.StringLiteralLike): ToolAnswer => {
     const answer = answerOf(checker, member, getterAnswer);
-    if (!("state" in answer) || answer.state !== "unresolved" || answer.reason === "tool-error") return answer;
-    try {
-      return holdsNoFunction(checker, member) ? HOLDS_NO_FUNCTION : answer;
-    } catch {
-      return answer;
-    }
+    if (!("state" in answer) || answer.state !== "unresolved") return answer;
+    return holdsNoFunction(checker, member) ? HOLDS_NO_FUNCTION : answer;
   };
 
   const answerOf = (
@@ -280,13 +329,7 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
   ): ToolAnswer => {
     let sym = checker.getSymbolAtLocation(callee);
     if (sym === undefined) return unresolvedFor(noSymbolReason(checker, callee));
-    if (sym.flags & ts.SymbolFlags.Alias) {
-      try {
-        sym = checker.getAliasedSymbol(sym);
-      } catch {
-        return unresolvedFor("tool-error");
-      }
-    }
+    if (sym.flags & ts.SymbolFlags.Alias) sym = checker.getAliasedSymbol(sym);
     // A member of a union or an intersection type is each member type's own member: the compiler
     // gives one symbol for each, its root symbols, and the call can go to any of them.
     const targets = new Set<number>();
@@ -426,28 +469,24 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
       return unresolvedFor(base === undefined ? "no-declaration" : "indirect");
     }
     if (callee.kind === ts.SyntaxKind.ImportKeyword) return EXTERNAL;
-    try {
-      const values = valuesOf(callee);
-      const key = values.length === 1 ? stringKeyOf(values[0]!) : null;
-      if (key !== null) return answerOf(checker, key);
-      if (values.length === 1) {
-        const declaration = checker.getResolvedSignature(call)?.declaration;
-        return runsOutside(declaration) ? EXTERNAL : unresolvedFor(oneValueReason(checker, values[0]!, declaration));
-      }
-      const kind = ts.isNewExpression(call) ? ts.SignatureKind.Construct : ts.SignatureKind.Call;
-      const proven = (v: TS.Expression): boolean => {
-        if (ts.isIdentifier(v)) return isExternal(answerOf(checker, v));
-        if (ts.isPropertyAccessExpression(v)) return isExternal(answerOf(checker, v.name));
-        const key = stringKeyOf(v);
-        if (key !== null) return isExternal(answerOf(checker, key));
-        const signatures = checker.getSignaturesOfType(checker.getTypeAtLocation(v), kind);
-        return signatures.length > 0 && signatures.every((s) => runsOutside(s.declaration));
-      };
-      // One of several values, picked at run time.
-      return values.every(proven) ? EXTERNAL : unresolvedFor("indirect");
-    } catch {
-      return unresolvedFor("tool-error");
+    const values = valuesOf(callee);
+    const key = values.length === 1 ? stringKeyOf(values[0]!) : null;
+    if (key !== null) return answerOf(checker, key);
+    if (values.length === 1) {
+      const declaration = checker.getResolvedSignature(call)?.declaration;
+      return runsOutside(declaration) ? EXTERNAL : unresolvedFor(oneValueReason(checker, values[0]!, declaration));
     }
+    const kind = ts.isNewExpression(call) ? ts.SignatureKind.Construct : ts.SignatureKind.Call;
+    const proven = (v: TS.Expression): boolean => {
+      if (ts.isIdentifier(v)) return isExternal(answerOf(checker, v));
+      if (ts.isPropertyAccessExpression(v)) return isExternal(answerOf(checker, v.name));
+      const key = stringKeyOf(v);
+      if (key !== null) return isExternal(answerOf(checker, key));
+      const signatures = checker.getSignaturesOfType(checker.getTypeAtLocation(v), kind);
+      return signatures.length > 0 && signatures.every((s) => runsOutside(s.declaration));
+    };
+    // One of several values, picked at run time.
+    return values.every(proven) ? EXTERNAL : unresolvedFor("indirect");
   };
 
   /**
@@ -466,69 +505,121 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
   // the call starts and the callee's text, cut to CALLEE_TEXT_MAX. Two calls can share that key, as
   // the middle and the outer call of `a(LONG)(b)()` once their texts pass the cut: a key two calls
   // share is answered for neither (NOT_ANSWERED), since which call the graph's edge is cannot be told.
-  const byFile = new Map<string, Map<string, ToolAnswer>>();
-  // Each file's call sites, by the same keys: the call the may edge rules read (rules/), none for a shared key.
-  const sitesByFile = new Map<string, Map<string, CallSite | null>>();
-  // Each file's members read by name, `r.x` or `r["x"]`, by the same keys: a member read as a value
-  // is answered by readAnswer, and is no site of a call.
-  const membersByFile = new Map<string, Map<string, () => ToolAnswer>>();
-  const callsOf = (file: string): Map<string, ToolAnswer> => {
-    const known = byFile.get(file);
-    if (known !== undefined) return known;
-    const out = new Map<string, ToolAnswer>();
-    byFile.set(file, out);
-    const sites = new Map<string, CallSite | null>();
-    sitesByFile.set(file, sites);
-    const program = projects.programOf(file);
-    const checker = program.getTypeChecker();
-    const sf = program.getSourceFile(path.join(root, file));
-    if (sf === undefined) return out;
+  const readCalls = (file: string): FileCalls | null => {
+    const program = programOf(file);
+    const sf = program?.getSourceFile(path.join(root, file));
+    if (program === undefined || sf === undefined) return null;
     const original = originalNames(ts, sf);
-    const members = new Map<string, () => ToolAnswer>();
-    membersByFile.set(file, members);
-    // A key already taken is shared: it ends unresolved, whatever either call's answer is.
-    const answer = (keys: ReadonlySet<string>, answerOfCall: () => ToolAnswer, site: CallSite): void => {
-      const fresh = [...keys].filter((key) => !out.has(key));
-      for (const key of keys) {
-        if (!out.has(key)) continue;
-        out.set(key, NOT_ANSWERED);
-        sites.set(key, null);
-      }
-      if (fresh.length === 0) return;
-      const given = answerOfCall();
-      for (const key of fresh) {
-        out.set(key, given);
-        sites.set(key, site);
-      }
+    const out: FileCalls = { checker: program.getTypeChecker(), questions: [], shared: new Set(), sites: new Map(), members: new Map() };
+    const take = (keys: ReadonlySet<string>, node: CallSite["node"], ask: Question["ask"]): void => {
+      const fresh = [...keys].filter((key) => !out.sites.has(key));
+      for (const key of keys) if (out.sites.has(key)) out.shared.add(key);
+      for (const key of fresh) out.sites.set(key, node);
+      if (fresh.length > 0)
+        out.questions.push({
+          keys: fresh,
+          ask: (checker) => {
+            const answer = ask(checker);
+            return "state" in answer && answer.state === "unresolved" ? (calledOnTheSpot(node) ?? answer) : answer;
+          },
+        });
     };
-    const visit = (node: TS.Node): void => {
+    // A node before its children, the children in order; a list and no recursion, so a file nested
+    // however deep is read, and each question is asked with the stack empty.
+    const left: TS.Node[] = [sf];
+    for (let node = left.pop(); node !== undefined; node = left.pop()) {
       if (isCallNode(ts, node)) {
-        const callee = calleeOf(ts, node);
-        const site: CallSite = { node, checker };
+        const call = node;
+        const callee = calleeOf(ts, call);
         if (callee !== null) {
           const pos = callee.getStart(sf);
-          answer(new Set([callee.text, original.get(callee.text) ?? callee.text].map((name) => placeKey(pos, name))), () => answerOf(checker, callee), site);
+          take(new Set([callee.text, original.get(callee.text) ?? callee.text].map((name) => placeKey(pos, name))), call, (checker) => answerOf(checker, callee));
         } else {
           // A callee that is no name: the graph names the call by the callee's text read through
           // its wrappers as the rules read it (rules.ts, unwrapCallee), `super` and `import`
           // included, and places it where the call starts.
-          const expr = ts.isTaggedTemplateExpression(node) ? node.tag : node.expression;
+          const expr = ts.isTaggedTemplateExpression(call) ? call.tag : call.expression;
           const named = unwrapCallee(expr, compilerWrapped) ?? expr;
-          answer(new Set([placeKey(node.getStart(sf), clip(oneLine(named.getText(sf)), CALLEE_TEXT_MAX))]), () => unnamedAnswer(checker, node, unwrapped(expr)), site);
+          take(new Set([placeKey(call.getStart(sf), clip(oneLine(named.getText(sf)), CALLEE_TEXT_MAX))]), call, (checker) => unnamedAnswer(checker, call, unwrapped(expr)));
         }
       }
       const member = ts.isPropertyAccessExpression(node) ? node.name : ts.isElementAccessExpression(node) ? stringKeyOf(node) : null;
-      if (member !== null) members.set(placeKey(member.getStart(sf), member.text), () => readAnswer(checker, member));
-      ts.forEachChild(node, visit);
-    };
-    visit(sf);
+      if (member !== null) out.members.set(placeKey(member.getStart(sf), member.text), member);
+      const children: TS.Node[] = [];
+      ts.forEachChild(node, (child) => {
+        children.push(child);
+      });
+      while (children.length > 0) left.push(children.pop()!);
+    }
+    for (const key of out.shared) out.sites.delete(key);
     return out;
   };
+  const callsIn = (file: string): FileCalls | null => {
+    let known = read.get(file);
+    if (known === undefined) {
+      try {
+        known = readCalls(file);
+      } catch (error) {
+        failures.files.set(file, errorText(error));
+        known = null;
+      }
+      read.set(file, known);
+    }
+    return known;
+  };
+  /** The program of a file, or undefined; a project whose program could not be made leaves the others to be made anew. */
+  const programOf = (file: string): TS.Program | undefined => {
+    const before = failures.projects.size;
+    const program = projects.programOf(file);
+    if (failures.projects.size > before) startOver(failures.last);
+    return program;
+  };
 
-  // A call is answered by the compiler's call at its position, of its name; a call the compiler
-  // has none at, as one whose file or position it does not find, has no answer.
-  // A read has none until every call has its own.
-  const answers = input.calls.map((call: ToolCall) => callsOf(call.path).get(placeKey(call.pos, call.name)) ?? NOT_ANSWERED);
+  /**
+   * What a file asks, to answer its calls and member reads; null when the compiler cannot read it. A
+   * file it never failed at ends the tool once the run may make no program for it again. No file is
+   * named as being answered then, or the process would be run again without that one (rust/tools/src/typescript.rs).
+   */
+  const toAnswer = (file: string): FileCalls | null => {
+    const calls = callsIn(file);
+    if (calls === null && failures.stopped && failures.errorAt(file, projects.configOf(file)) === undefined && programOf(file) === undefined) {
+      answering(null);
+      throw new Error(failures.gaveUp(file));
+    }
+    return calls;
+  };
+  /** The answer for a place, asked of its file's checker; NOT_ANSWERED where the compiler throws, or failed too often around it. */
+  const askedAt = (file: string, key: string, ask: (calls: FileCalls) => ToolAnswer): ToolAnswer => {
+    answering(file);
+    if (failures.errorAt(file, projects.configOf(file), key) !== undefined) return NOT_ANSWERED;
+    const calls = toAnswer(file);
+    if (calls === null) return NOT_ANSWERED;
+    try {
+      return ask(calls);
+    } catch (error) {
+      failures.placeFailed(file, key, error);
+      startOver(error);
+      return NOT_ANSWERED;
+    }
+  };
+  /** Each file's answers by its calls' keys, and how many of its questions were asked. */
+  const callAnswers = new Map<string, { answers: Map<string, ToolAnswer>; asked: number }>();
+  /** Asks a file's questions that were not asked yet, up to the place that sets it aside when none did before. */
+  const askCalls = (file: string): void => {
+    const here = callAnswers.get(file) ?? { answers: new Map<string, ToolAnswer>(), asked: 0 };
+    callAnswers.set(file, here);
+    answering(file);
+    const before = failures.setAside(file);
+    while (failures.setAside(file) === before && failures.errorAt(file, projects.configOf(file)) === undefined) {
+      // Read again when the question before made the programs anew: the same ones, in the same order.
+      const calls = toAnswer(file);
+      const question = calls?.questions[here.asked];
+      if (calls === null || question === undefined) return;
+      here.asked++;
+      const given = askedAt(file, question.keys[0]!, ({ checker }) => question.ask(checker));
+      for (const key of question.keys) here.answers.set(key, calls.shared.has(key) ? NOT_ANSWERED : given);
+    }
+  };
 
   /** A declaration whose node a call of its name runs: a callable with a body, not an accessor, a method with only declarations, a class, or a function or class written as a value. */
   const isCallableDeclaration = (d: TS.Declaration): boolean => {
@@ -538,8 +629,7 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
     if (ts.isVariableDeclaration(d) || ts.isPropertyDeclaration(d) || ts.isPropertyAssignment(d)) return isFunctionValue(ts, d.initializer);
     return false;
   };
-  let repoFiles: { file: TS.SourceFile; checker: TS.TypeChecker }[] | null = null;
-  const ruleContext: RuleContext = {
+  const contextOfRules = (): RuleContext => ({
     ts,
     input,
     callableAt: (checker, name) => {
@@ -574,16 +664,30 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
         seen.add(file.fileName);
         found.push({ file, checker });
       };
-      for (const owned of new Set(input.calls.map((call) => call.path))) {
-        const program = projects.programOf(owned);
-        take(program.getSourceFile(path.join(root, owned)), program.getTypeChecker());
+      for (const file of owned) {
+        const program = programOf(file);
+        if (program !== undefined) take(program.getSourceFile(path.join(root, file)), program.getTypeChecker());
       }
       for (const program of projects.programs()) for (const file of program.getSourceFiles()) take(file, program.getTypeChecker());
       repoFiles = found;
       return found;
     },
+    failedAt: (place) => failures.leavesOut(() => placeOfNode(place)),
+    failed: (place, error) => {
+      const sf = place.getSourceFile();
+      failures.rulePlaceFailed(placeOfNode(place), ts.isSourceFile(place) ? rel(sf.fileName) : `${rel(sf.fileName)}:${lineOf(sf, place.getStart(sf))}`, error);
+    },
+  });
+  /** A node's place, the same in every program. */
+  const placeOfNode = (node: TS.Node): string => `${rel(node.getSourceFile().fileName)} ${node.kind} ${node.pos} ${node.end}`;
+  /** A call's line, from its position. */
+  const lineAt = (call: ToolCall): number => (input.files.get(call.path) ?? "").slice(0, call.pos).split("\n").length;
+  const placeOfCall = (index: number): [key: string, shown: string] => {
+    const call = input.calls[index]!;
+    return [`call ${index}`, `${call.path}:${lineAt(call)}`];
   };
-  const sites = input.calls.map((call: ToolCall) => sitesByFile.get(call.path)?.get(placeKey(call.pos, call.name)) ?? null);
+  const context = (): RuleContext => (ruleContext ??= contextOfRules());
+  const keyOf = (call: ToolCall): string => placeKey(call.pos, call.name);
   /**
    * The answer for an immediately invoked function expression, `(() => {…})()` or `(function () {…})()`
    * with only wrappers that pass the function on unchanged between it and the call (rules/value.ts,
@@ -594,48 +698,131 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
    * with no edge"). A generator's call runs none of its body, and one whose node cannot be told, or
    * that is outside every named symbol, or in a decorator or an `extends` list, keeps its answer.
    */
-  const calledOnTheSpot = (site: CallSite): ToolAnswer | null => {
-    if (!ts.isCallExpression(site.node)) return null;
-    const fn = passedOn(ts, site.node.expression);
+  const calledOnTheSpot = (call: CallSite["node"]): ToolAnswer | null => {
+    if (!ts.isCallExpression(call)) return null;
+    const fn = passedOn(ts, call.expression);
     if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) return null;
     if (ts.isFunctionExpression(fn) && fn.asteriskToken !== undefined) return null;
-    const own = ownNode(ruleContext, fn);
+    const own = ownNode(context(), fn);
     if (typeof own === "number") return { nodes: [own] };
     if (own === null) return null;
-    return namedSymbolAround(ruleContext, fn) !== null ? OWN : null;
+    return namedSymbolAround(context(), fn) !== null ? OWN : null;
   };
+
+  // The reads are answered after the calls: what the compiler infers can depend on what it was asked
+  // before, and a read must change no call's answer. Only the files set aside, whose programs were
+  // made anew, are asked their calls after the other files' reads, and then their own reads.
+  const readAnswers = new Map<ToolCall, ToolAnswer>();
+  const askRead = (call: ToolCall): void => {
+    const key = keyOf(call);
+    const given = askedAt(call.path, key, ({ checker, members }) => {
+      const member = members.get(key);
+      return member === undefined ? NOT_ANSWERED : readAnswer(checker, member);
+    });
+    readAnswers.set(call, given);
+  };
+  const filesWithCalls = new Set(input.calls.filter((call) => call.read !== true).map((call) => call.path));
+  const reads = input.calls.filter((call) => call.read === true);
+  for (const file of filesWithCalls) askCalls(file);
+  for (const call of reads) if (!failures.setAside(call.path)) askRead(call);
+  for (const file of filesWithCalls) if (failures.setAside(file)) askCalls(file);
+  for (const call of reads) if (!readAnswers.has(call)) askRead(call);
+  // A call is answered by the compiler's call at its position, of its name; a call the compiler
+  // has none at, as one whose file or position it does not find, has no answer.
+  const answers = input.calls.map((call): ToolAnswer => (call.read === true ? readAnswers.get(call) : callAnswers.get(call.path)?.answers.get(keyOf(call))) ?? NOT_ANSWERED);
+  if (owned.size > 0 && !projects.madeAny()) throw new Error(`the compiler could make no program of the repo's files, ${failures.last}`);
+  // Every answer is given. What failed so far is what they lack; what comes next only adds to them.
+  const lost: LostPlace[] = [];
+  answers.forEach((answer, index) => {
+    const call = input.calls[index]!;
+    // One the compiler finds no call or member at has no answer, and no error.
+    const error = answer === NOT_ANSWERED ? failures.errorAt(call.path, projects.configOf(call.path), keyOf(call)) : undefined;
+    if (error !== undefined) lost.push({ call, error });
+  });
+
+  const unanswered = new Set(lost.map(({ call }) => call));
+  sites = input.calls.map((call: ToolCall) => {
+    const key = keyOf(call);
+    if (call.read === true || unanswered.has(call) || callsIn(call.path)?.sites.has(key) !== true) return null;
+    return new Site(() => {
+      const calls = callsIn(call.path);
+      const node = calls?.sites.get(key);
+      if (calls == null || node === undefined) throw new Error(`${call.path} could not be read again`);
+      return { node, checker: calls.checker };
+    });
+  });
   /**
-   * An unresolved answer with the reason `outside-produced` when the call calls a value outside code
-   * produced (produced.ts), else as it was; a compiler that failed at the call keeps `tool-error`,
-   * and so does one that fails while this is read. Only the reason changes: no state, no edge.
+   * The answers, an unresolved one with the reason `outside-produced` when the call calls a value
+   * outside code produced (produced.ts); a call the compiler failed at keeps `tool-error`. Only the
+   * reason changes: no state, no edge. One the compiler fails at while it is read for this keeps the reason it had.
    */
-  const withProducedReason = (site: CallSite, answer: ToolAnswer): ToolAnswer => {
-    if (!("state" in answer) || answer.state !== "unresolved" || answer.reason === "tool-error") return answer;
+  const reasoned = answers.map((answer, index): ToolAnswer => {
+    const call = input.calls[index]!;
+    if (call.read === true || !("state" in answer) || answer.state !== "unresolved" || answer.reason === "tool-error") return answer;
+    if (!failures.asksReason(call.path)) return answer;
+    const site = sites[index];
+    if (site === null || site === undefined) return answer;
+    answering(call.path);
     try {
-      return outsideProduced(ruleContext, site) ? { ...answer, reason: "outside-produced" } : answer;
-    } catch {
+      return outsideProduced(context(), site) ? { ...answer, reason: "outside-produced" } : answer;
+    } catch (error) {
+      const [, shown] = placeOfCall(index);
+      failures.reasonFailed(call.path, `\`${call.name}\` at ${shown}`, error);
+      startOver(error);
       return answer;
     }
+  });
+  const rules: RuleQuestions = {
+    context,
+    asking: (index) => {
+      answering(input.calls[index]!.path);
+      return failures.asksRules();
+    },
+    failed: (index, error) => {
+      const again = failures.ruleQuestionFailed(...placeOfCall(index), error);
+      startOver(error);
+      return again;
+    },
   };
-  const settled = answers.map((answer, index) => {
-    const site = sites[index];
-    if (site === null || site === undefined || !("state" in answer) || answer.state !== "unresolved") return answer;
-    return calledOnTheSpot(site) ?? withProducedReason(site, answer);
-  });
-  // The reads are answered after every call: what the compiler infers can depend on what it was
-  // asked before, and a read must change no call's answer.
-  const answered = withMayEdgeRules(mayEdgeRules(), ruleContext, settled, sites).map((answer, index) => {
-    const { path: file, pos, name, read } = input.calls[index]!;
-    return read === true ? (membersByFile.get(file)?.get(placeKey(pos, name))?.() ?? NOT_ANSWERED) : answer;
-  });
+  const answered = withMayEdgeRules(mayEdgeRules(), rules, reasoned, sites);
+  answering(null);
+  const failed = failures.note(lost, lineAt);
+  if (failed !== null) note(failed);
   // The installed packages the programs could not find, read after every answer, which they leave as they are.
   try {
-    for (const text of missingDependencyNotes(ts, root, texts, projects.projectPrograms())) note(text);
+    for (const text of missingDependencyNotes(ts, root, texts, projects.everMade())) note(text);
   } catch {
     // A compiler that fails while this is read names nothing: no note is written that it cannot back.
   }
   return answered;
 }
+
+/** A call's place among the programs there are now: read when first asked for, and again once forgotten. */
+class Site implements CallSite {
+  private held: CallSite | null = null;
+  private readonly find: () => CallSite;
+  constructor(find: () => CallSite) {
+    this.find = find;
+  }
+  get node(): CallSite["node"] {
+    return (this.held ??= this.find()).node;
+  }
+  get checker(): CallSite["checker"] {
+    return (this.held ??= this.find()).checker;
+  }
+  forget(): void {
+    this.held = null;
+  }
+}
+
+/** How the may edge rules are asked: with the context there is now, and what to do when the compiler throws. */
+type RuleQuestions = {
+  context(): RuleContext;
+  /** Told the call, by its index, a rule is asked about next; false when no more are asked, the compiler having failed too often. */
+  asking(index: number): boolean;
+  /** The compiler threw while a rule read a call: true when the question is to be asked again. */
+  failed(index: number, error: unknown): boolean;
+};
 
 /**
  * How many rounds the "every call" pass runs at most (rules/contract.ts, MayEdgeRule). A round may
@@ -644,6 +831,8 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
  * rules license, so the cap bounds the work, not correctness.
  */
 const MAX_EVERY_CALL_ROUNDS = 8;
+/** What the "each call" rules are given: no call's answer. */
+const NONE_ANSWERED: readonly Answered[] = [];
 
 /** An answer with a may edge rule's candidates added to its may edges, in the group labelled with the rule's name; none leaves it as it was. */
 const withMayEdges = (answer: ToolAnswer, rule: MayEdgeRule, candidates: readonly MayCandidate[]): ToolAnswer => {
@@ -663,32 +852,44 @@ const mayEdgeCount = (answer: ToolAnswer): number => ("may" in answer ? (answer.
  * rules on each call's answer, then the "every call" rules in rounds to their least fixed point, each
  * round reading only what the round before left, so the order of the calls does not change it. A
  * call with no site, as one whose key two calls share, is asked nothing and read by no rule. A rule
- * the compiler fails under names nothing for that call. The fixed point is the Python tool's own,
+ * the compiler fails under at a call names nothing for it. The fixed point is the Python tool's own,
  * kept here apart: its loop reads Python's call sites, and sharing it would change that code.
  */
-function withMayEdgeRules(rules: readonly MayEdgeRule[], ctx: RuleContext, must: readonly ToolAnswer[], sites: readonly (CallSite | null)[]): ToolAnswer[] {
+function withMayEdgeRules(rules: readonly MayEdgeRule[], questions: RuleQuestions, must: readonly ToolAnswer[], sites: readonly (CallSite | null)[]): ToolAnswer[] {
   // The node each call is written in, its caller in the graph, read once per call.
   const owners = new Map<CallSite, number | null>();
   const ownerOf = (site: CallSite): number | null => {
-    if (!owners.has(site)) owners.set(site, callerAround(ctx, site.node));
+    if (!owners.has(site)) owners.set(site, callerAround(questions.context(), site.node));
     return owners.get(site)!;
   };
   // A candidate that names the call's own caller only because a function with no node is written in
   // it (`runs` false: the named symbol around that function) is that symbol calling its own code,
   // which adds no edge (CODE_GRAPH.md, "Granularity", edge case 1): it is dropped, and counts in no
   // "1 of N". The caller named by a real reference, as recursion through a parameter, runs: it stays.
-  const asked = (rule: MayEdgeRule, site: CallSite, soFar: ToolAnswer, answered: readonly Answered[]): readonly MayCandidate[] => {
-    try {
-      return rule.candidates(site, soFar, ctx, answered).filter((c) => c.runs || c.node !== ownerOf(site));
-    } catch {
-      return [];
+  // The rules keep what they read of the answers by the list of them, syntax trees included: with a
+  // new context, whose programs are new, they are given a new list.
+  let given: { of: readonly Answered[]; ctx: RuleContext; list: readonly Answered[] } | null = null;
+  const listOf = (answered: readonly Answered[], ctx: RuleContext): readonly Answered[] => {
+    if (given === null || given.of !== answered || given.ctx !== ctx) given = { of: answered, ctx, list: [...answered] };
+    return given.list;
+  };
+  const failedQuestions = new Map<MayEdgeRule, Set<number>>();
+  const asked = (rule: MayEdgeRule, index: number, site: CallSite, soFar: ToolAnswer, answered: readonly Answered[]): readonly MayCandidate[] => {
+    while (questions.asking(index) && failedQuestions.get(rule)?.has(index) !== true) {
+      const ctx = questions.context();
+      try {
+        return rule.candidates(site, soFar, ctx, listOf(answered, ctx)).filter((c) => c.runs || c.node !== ownerOf(site));
+      } catch (error) {
+        if (!questions.failed(index, error)) failedQuestions.set(rule, (failedQuestions.get(rule) ?? new Set()).add(index));
+      }
     }
+    return [];
   };
   const beforePass = must.map((answer, index) => {
     const site = sites[index];
     if (site === null || site === undefined) return answer;
     let soFar = answer;
-    for (const rule of rules) if (rule.pass === "each call") soFar = withMayEdges(soFar, rule, asked(rule, site, soFar, []));
+    for (const rule of rules) if (rule.pass === "each call") soFar = withMayEdges(soFar, rule, asked(rule, index, site, soFar, NONE_ANSWERED));
     return soFar;
   });
   const everyCall = rules.filter((rule) => rule.pass === "every call");
@@ -708,7 +909,7 @@ function withMayEdgeRules(rules: readonly MayEdgeRule[], ctx: RuleContext, must:
       let soFar = beforePass[index]!;
       let grown = answer;
       for (const rule of everyCall) {
-        const candidates = asked(rule, site, soFar, answered);
+        const candidates = asked(rule, index, site, soFar, answered);
         soFar = withMayEdges(soFar, rule, candidates);
         const more = withMayEdges(grown, rule, candidates);
         if (mayEdgeCount(more) > mayEdgeCount(grown)) added = true;

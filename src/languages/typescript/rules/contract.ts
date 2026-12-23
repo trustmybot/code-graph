@@ -69,4 +69,12 @@ export type RuleContext = {
    * of the first program that reads it; read on first ask.
    */
   repoFiles(): readonly { file: TS.SourceFile; checker: TS.TypeChecker }[];
+  /** Whether the compiler failed before at a place a rule reads beside its own call: the rule leaves the place out. */
+  failedAt(place: TS.Node): boolean;
+  /**
+   * Records that the compiler threw `error` at such a place. The rule then throws the error on, since
+   * the checker cannot be trusted after it, and the tool asks the rule's question again of new
+   * programs, with a new context, the place left out.
+   */
+  failed(place: TS.Node, error: unknown): void;
 };

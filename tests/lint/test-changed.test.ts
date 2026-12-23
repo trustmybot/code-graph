@@ -3,9 +3,10 @@
 // not silently untested.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { EXTRACTOR_VERSION } from "../../src/native/constants.ts";
 import { COVERS, FIXED_SET, LEFT_OUT, missingRows, needsOf, select, unreachedTests } from "../../scripts/test-changed.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine.
@@ -50,13 +51,27 @@ describe("the table", () => {
     ["rust/read/src/dead_code.rs", ["type-uses"]],
     ["rust/read/src/diff.rs", ["type-uses"]],
     ["rust/read/src/layer.rs", ["type-uses"]],
-    ["rust/build/src/layer.rs", ["type-uses", "value-references"]],
+    ["rust/build/src/layer.rs", ["type-uses", "value-references", "path-constants"]],
+    ["rust/resolve/src/paths.rs", ["path-constants"]],
     ["rust/extract/src/typescript/mod.rs", ["value-references"]],
     ["src/languages/typescript/tool.ts", ["value-references"]],
     ["rust/read/src/areas.rs", ["test-code-from-areas", "rust-test-marks"]],
     ["rust/read/src/scope.rs", ["scope-folder-anchor"]],
   ])("a change to %s picks %j", (file, names) => {
     expect([...select([file], ROOT).tests.keys()]).toEqual(expect.arrayContaining(names.map(unit)));
+  });
+
+  test("a new extractor version picks each test whose saved answers hold it", () => {
+    // Held under the version's own name, or as the column of a stored row.
+    const holds = new RegExp(`"EXTRACTOR_VERSION": |\\|${EXTRACTOR_VERSION}\\|`);
+    const folder = path.join(ROOT, "tests", "fixtures", "expected", "unit", "native");
+    const saved = readdirSync(folder).filter((file) => holds.test(readFileSync(path.join(folder, file), "utf8")));
+    const holders = saved.map((file) => unit(`native/${path.basename(file, ".json")}`));
+    expect(holders).toContain(unit("native/cli-parity"));
+    for (const file of ["rust/read/src/layer.rs", "src/native/constants.ts"]) {
+      expect(readFileSync(path.join(ROOT, file), "utf8")).toMatch(new RegExp(`const EXTRACTOR_VERSION.* = ${EXTRACTOR_VERSION};`));
+      expect([...select([file], ROOT).tests.keys()], file).toEqual(expect.arrayContaining(holders));
+    }
   });
 
   test("a crate whose cargo tests need a language tool gets it, with no bun test picked", () => {

@@ -17,6 +17,8 @@ const PYTHON_TOOL = ["native/python-tools", "pyrefly-tool"];
 const GO_TOOL = ["go-types", "go-helper", "go-may-edges", "go-own-calls", "go-no-module", "go-unresolved-reasons"];
 const JAVA_TOOL = ["java-tool", "java-may-edges"];
 const TYPESCRIPT_EXTRACTOR = ["typescript/functions", "typescript/calls", "typescript/callee", "typescript/fields", "native/typescript"];
+/** The tests whose saved answers hold EXTRACTOR_VERSION: a new version changes each. */
+const SAVED_VERSION = ["native/build", "native/build-types", "native/cli-parity"];
 const RESOLVE = ["native/resolve", "native/name-based-reasons", "imports", "reexports", "scoped-lookup", "folder-imports", "dynamic-imports", "bindings", "data-calls", "receiver-scope"];
 
 /**
@@ -31,7 +33,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/build/src/database": ["native/graph-db", "standard-terms-migration", "strategy-rename-migration", "miss-lookup-migration"],
   "rust/build/src/git_source": ["native/rest-tooling", "no-commit"],
   "rust/build/src/languages": ["native/file-choice"],
-  "rust/build/src/layer": ["native/build", "native/graph-db", "cli/checkout-layers", "type-uses", "value-references"],
+  "rust/build/src/layer": ["native/build", "native/graph-db", "cli/checkout-layers", "type-uses", "value-references", "path-constants"],
   "rust/build/src/lib": ["native/file-choice", "minified", "not-read"],
   "rust/build/src/tool_edges": ["resolution-strategies", "layer-note-kinds"],
 
@@ -61,8 +63,9 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/settings": ["settings-keys", "settings-coverage", "settings-reads", "native/settings"],
   "rust/extract/src/sql": ["sql", "sql-labels", "sql-shape", "sql-call-site", "native/sql"],
   "rust/extract/src/typescript": TYPESCRIPT_EXTRACTOR,
-  "rust/extract/src/typescript/files": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports"],
-  "rust/extract/src/typescript/load": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports"],
+  "rust/extract/src/typescript/files": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports", "path-constants"],
+  "rust/extract/src/typescript/load": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports", "path-constants"],
+  "rust/extract/src/typescript/paths": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports", "path-constants"],
   "rust/extract/src/typescript/type_uses": [...TYPESCRIPT_EXTRACTOR, "type-uses"],
   "rust/extract/src/typescript/mod": [...TYPESCRIPT_EXTRACTOR, "value-references"],
   "rust/extract/src/typescript/data_members": [...TYPESCRIPT_EXTRACTOR, "value-references"],
@@ -89,7 +92,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/read/src/graph": ["graph-read-only", "native/layer-reads"],
   "rust/read/src/impact": ["impact", "native/impact", "type-uses"],
   "rust/read/src/language_counts": ["native/language-counts", "language-counts"],
-  "rust/read/src/layer": ["native/layer-reads", "type-uses"],
+  "rust/read/src/layer": ["native/layer-reads", "type-uses", ...SAVED_VERSION],
   "rust/read/src/map": ["native/project-map"],
   "rust/read/src/near": ["near-names"],
   "rust/read/src/not_read": ["not-read"],
@@ -101,6 +104,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/read/src/unresolved": ["unresolved-list", "native/audits"],
 
   "rust/resolve": RESOLVE,
+  "rust/resolve/src/paths": ["path-constants", "run-scripts", "dynamic-imports"],
   "rust/resolve/src/resolver": [...RESOLVE, "type-uses"],
   "rust/resolve/src/builtins": ["native/builtins-list", "native/name-based-reasons"],
 
@@ -114,7 +118,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/tools/src/python_types": [...PYTHON_TOOL, "native/python-tool-choice"],
   "rust/tools/src/rust": ["rust-tool-proofs", "native/rust-tools", "rust-tool", "rust-may-edges", "rust-unresolved-reasons", "rust-missing-crates"],
   "rust/tools/src/ty": ["native/ty-tool"],
-  "rust/tools/src/typescript": ["native/typescript-tools"],
+  "rust/tools/src/typescript": ["native/typescript-tools", "typescript/compiler-failures"],
 
   "src/index": ["package-root-exports", "package-switch", "tools-not-carried"],
   "src/languages/bash": ["bash"],
@@ -128,15 +132,18 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "src/languages/settings": ["settings-keys"],
   "src/languages/sql": ["sql", "sql-shape", "native/sql"],
   "src/languages/typescript": ["typescript/edges", "native/typescript-tools"],
+  "src/languages/typescript/failures": ["typescript/compiler-failures"],
   "src/languages/typescript/missing": ["typescript/missing-dependencies"],
   "src/languages/typescript/produced": ["typescript/outside-produced", "typescript/outside-results"],
-  "src/languages/typescript/projects": ["typescript/edges", "project-configs"],
+  "src/languages/typescript/process": ["native/typescript-tools", "typescript/compiler-failures", "tool-cannot-run"],
+  "src/languages/typescript/projects": ["typescript/edges", "typescript/compiler-failures", "project-configs"],
   "src/languages/typescript/rules/local": ["typescript/edges", "typescript/local-may-edges"],
   "src/languages/typescript/rules/member": ["typescript/edges", "typescript/member-may-edges"],
   "src/languages/typescript/rules/parameter": ["typescript/edges", "typescript/parameter-may-edges"],
-  "src/languages/typescript/tool": ["typescript/edges", "native/typescript-tools", "several-declarations", "typescript/unresolved-reasons", "value-references"],
+  "src/languages/typescript/tool": ["typescript/edges", "native/typescript-tools", "several-declarations", "typescript/unresolved-reasons", "typescript/compiler-failures", "value-references"],
   "src/linguist": ["linguist/detect-data", "linguist/detect-index"],
   "src/mcp": ["mcp/server"],
+  "src/native/constants": ["package-switch", ...SAVED_VERSION],
   "src/native": ["package-switch", "native/addon-path", "native/graph-database"],
   "src/program": ["embedding-places"],
 

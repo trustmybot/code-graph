@@ -3,6 +3,8 @@
 //! and an optional field is left out when absent, so the JSON text is the TypeScript side's.
 use serde::{Deserialize, Serialize};
 
+use crate::typescript::paths::Value;
+
 /// The node labels a language module writes (`NODE_LABELS`).
 pub mod labels {
     pub const FILE: &str = "file";
@@ -228,9 +230,35 @@ pub struct ExtractedShape {
     pub reshapes: Option<bool>,
 }
 
+/// A `const` a TypeScript or JavaScript file exports whose value may be a path or a part of one
+/// (`PathConstant`), by the name the file declares it under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathConstant {
+    pub name: String,
+    pub value: Value,
+}
+
+/// What a TypeScript or JavaScript file's references are when a path that other files give a part of
+/// stays unknown (`UnfinishedPath`): just what they would be had the file itself shown it unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnfinishedPath {
+    /// What the path is made of, as the hints of the edges that need it hold it (`Value::as_hint`).
+    pub path: String,
+    pub changes: Vec<EdgeChange>,
+}
+
+/// The `count` edges from the `at`th on give way to `edges`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeChange {
+    pub at: usize,
+    pub count: usize,
+    pub edges: Vec<ExtractedEdge>,
+}
+
 /// A file's symbols, the file's own row first, and its references (`Extraction`), with the names
-/// it gives other files, the statements its parser could not read and the table shapes it states,
-/// each absent when there are none.
+/// it gives other files, the statements its parser could not read, the table shapes it states,
+/// the constants other files may make a path of and the paths other files may leave unknown, each
+/// absent when there are none.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Extraction {
     pub symbols: Vec<ExtractedSymbol>,
@@ -241,6 +269,10 @@ pub struct Extraction {
     pub statements_not_read: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shapes: Vec<ExtractedShape>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub constants: Vec<PathConstant>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unfinished: Vec<UnfinishedPath>,
 }
 
 fn is_zero(n: &u32) -> bool {

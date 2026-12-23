@@ -16,13 +16,15 @@ use crate::languages::{file_languages, module_of_languages, unread_language};
 use crate::summary::{file_summary, is_readme, readme_summary};
 use crate::tool_edges::{ToolEdges, still_built_with, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
-use code_graph_extract::contract::{ExtractedEdge, ExtractedExport, RUNS, TYPE_USE};
+use code_graph_extract::contract::{
+    ExtractedEdge, ExtractedExport, PathConstant, RUNS, TYPE_USE, UnfinishedPath,
+};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
 use code_graph_read::js_text::locale_compare;
 use code_graph_read::{CallCounts, EXTRACTOR_VERSION, calls_of};
 use code_graph_resolve::{
-    CallState, Candidate, FIELD_EDGES, How, ImportConfig, NAME_ONLY_EDGES, Pending,
-    RE_EXPORTED_IMPORT, ResolvedTarget, Resolver, VALUE_REFERENCE, call_state,
+    CallState, Candidate, FIELD_EDGES, How, ImportConfig, NAME_ONLY_EDGES, Paths, Pending,
+    RE_EXPORTED_IMPORT, ResolvedTarget, Resolver, VALUE_REFERENCE, call_state, has_paths_to_settle,
     is_import_config_path, proof_only, reads_member, short_name, unresolved_reason, without_load,
 };
 use code_graph_tools::{CopyPlaces, ToolAnswer, machine_places, may_candidates};
@@ -106,6 +108,10 @@ pub(crate) struct Extraction {
     pub(crate) statements_not_read: i64,
     #[serde(default)]
     pub(crate) shapes: Vec<Shape>,
+    #[serde(default)]
+    pub(crate) constants: Vec<PathConstant>,
+    #[serde(default)]
+    pub(crate) unfinished: Vec<UnfinishedPath>,
 }
 
 /// One file of the commit as the build plans it: `FilePlan`.
@@ -232,6 +238,109 @@ pub(crate) struct Planned {
     pub(crate) left_out: Counts,
     pub(crate) tree: Vec<TreeEntry>,
     pub(crate) attributes: GitAttributes,
+}
+
+/// The exports of a file whose first symbol is the `offset`th of the layer: a candidate's id is its
+/// place among the symbols of every file.
+fn exports_from(extraction: &Extraction, offset: usize) -> Vec<ExtractedExport> {
+    let mut own = extraction.exports.clone();
+    for export in &mut own {
+        if let ExtractedExport::Name {
+            target: Some(row), ..
+        } = export
+        {
+            *row += offset;
+        }
+    }
+    own
+}
+
+/// The candidate the symbol `s` of a file is, when a reference may end at it: `id` is its place among
+/// the symbols of every file, and `offset` that of the file's first.
+fn candidate_of(
+    file: &str,
+    extraction: &Extraction,
+    s: &Symbol,
+    offset: usize,
+    id: usize,
+) -> Option<Candidate> {
+    // An unnamed function is no reference's target, nor is a function no call names.
+    if s.unnamed == Some(1) || s.reach.as_deref() == Some("none") {
+        return None;
+    }
+    let parent = if s.reach.as_deref() == Some("nested") {
+        s.parent.and_then(|p| extraction.symbols.get(p))
+    } else {
+        None
+    };
+    Some(Candidate {
+        id: id as u64,
+        path: file.to_string(),
+        kind: s.kind.clone(),
+        qualified_name: s.qualified_name.clone(),
+        reach: s.reach.clone().filter(|r| !r.is_empty()),
+        within: parent.map(|p| [p.start_line as u32, p.end_line as u32]),
+        parent: s.parent.map(|p| (offset + p) as u64),
+        line: Some(s.start_line as u32),
+        makes_objects: (s.makes_objects == Some(1)).then_some(1),
+        bases: s.bases.clone(),
+        fields: s.fields.clone(),
+        data: s.data.clone(),
+        getter: s.getter,
+    })
+}
+
+/// Puts together each path of the commit that constants of other files give a part of, before
+/// anything reads the edges that need it. A stored parse keeps only what the path is made of, so a
+/// change of the file that gives a part changes the path of every file that uses it.
+fn settle_paths(planned: &mut Planned) {
+    let extractions = || {
+        planned
+            .plans
+            .iter()
+            .filter_map(|p| Some((p.entry.path.as_str(), p.extraction.as_ref()?)))
+    };
+    if !extractions().any(|(_, e)| has_paths_to_settle(&e.edges, &e.unfinished, &e.exports)) {
+        return;
+    }
+    let mut candidates = Vec::new();
+    let mut exports = HashMap::new();
+    let mut offset = 0;
+    for (file, extraction) in extractions() {
+        for (i, s) in extraction.symbols.iter().enumerate() {
+            candidates.extend(candidate_of(file, extraction, s, offset, offset + i));
+        }
+        if !extraction.exports.is_empty() {
+            exports.insert(file.to_string(), exports_from(extraction, offset));
+        }
+        offset += extraction.symbols.len();
+    }
+    let config = ImportConfig::new(&planned.configs);
+    let resolver = Resolver::new(candidates, &[], config, exports, &HashSet::new());
+    let constants: Vec<(String, Vec<PathConstant>)> = extractions()
+        .filter(|(_, e)| !e.constants.is_empty())
+        .map(|(file, e)| (file.to_string(), e.constants.clone()))
+        .collect();
+    let paths = Paths::new(
+        &resolver,
+        constants
+            .iter()
+            .map(|(f, list)| (f.as_str(), list.as_slice())),
+    );
+    for plan in &mut planned.plans {
+        if let Some(extraction) = &mut plan.extraction
+            && has_paths_to_settle(
+                &extraction.edges,
+                &extraction.unfinished,
+                &extraction.exports,
+            )
+        {
+            let edges = std::mem::take(&mut extraction.edges);
+            let unfinished = std::mem::take(&mut extraction.unfinished);
+            let exports = &mut extraction.exports;
+            extraction.edges = paths.settle(&plan.entry.path, edges, unfinished, exports);
+        }
+    }
 }
 
 /// `planCommit`: reads and parses every file of `commit`, reusing the parse of each blob seen
@@ -629,42 +738,10 @@ fn apply_layer(
         statements_not_read += extraction.statements_not_read;
         let offset = symbol_rows.len();
         if !extraction.exports.is_empty() {
-            let mut own = extraction.exports.clone();
-            for export in &mut own {
-                // A candidate's id is its place among the symbols of every file.
-                if let ExtractedExport::Name {
-                    target: Some(row), ..
-                } = export
-                {
-                    *row += offset;
-                }
-            }
-            exports.insert(file.to_string(), own);
+            exports.insert(file.to_string(), exports_from(extraction, offset));
         }
         for s in &extraction.symbols {
-            // An unnamed function is no reference's target, nor is a function no call names.
-            if s.unnamed != Some(1) && s.reach.as_deref() != Some("none") {
-                let parent = if s.reach.as_deref() == Some("nested") {
-                    s.parent.and_then(|p| extraction.symbols.get(p))
-                } else {
-                    None
-                };
-                candidates.push(Candidate {
-                    id: symbol_rows.len() as u64,
-                    path: file.to_string(),
-                    kind: s.kind.clone(),
-                    qualified_name: s.qualified_name.clone(),
-                    reach: s.reach.clone().filter(|r| !r.is_empty()),
-                    within: parent.map(|p| [p.start_line as u32, p.end_line as u32]),
-                    parent: s.parent.map(|p| (offset + p) as u64),
-                    line: Some(s.start_line as u32),
-                    makes_objects: (s.makes_objects == Some(1)).then_some(1),
-                    bases: s.bases.clone(),
-                    fields: s.fields.clone(),
-                    data: s.data.clone(),
-                    getter: s.getter,
-                });
-            }
+            candidates.extend(candidate_of(file, extraction, s, offset, symbol_rows.len()));
             symbol_rows.push((file, s, offset));
         }
         for edge in &extraction.edges {
@@ -1252,6 +1329,7 @@ pub fn build_layer(
     options: &BuildOptions,
 ) -> Result<BuildStats, String> {
     let mut planned = plan_commit(db, repo_dir, commit)?;
+    settle_paths(&mut planned);
     // Name-based when not named: the callers that read settings apply graph_resolution.
     let strategy = options.strategy.as_deref().unwrap_or(NAME_BASED);
     let program = options

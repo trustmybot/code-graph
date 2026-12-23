@@ -281,6 +281,14 @@ export interface Extraction {
   statementsNotRead?: number;
   // The table shapes the file's statements state, in the order they are written; absent when there are none.
   shapes?: ExtractedShape[];
+  // The `const`s a TypeScript or JavaScript file exports whose value may be a path or a part of one, by
+  // the name the file declares each under; absent when there are none. The value is what the path is
+  // made of, as rust/extract/src/typescript/paths.rs writes it: a parse is kept by the file's own text,
+  // so a part another file gives stays the name of an import until every file of the commit is read.
+  constants?: { name: string; value: unknown }[];
+  // For each path of a load that other files give a part of, what the references are when it stays
+  // unknown: the `count` edges from the `at`th on give way to `edges`. Absent when there are none.
+  unfinished?: { path: string; changes: { at: number; count: number; edges: ExtractedEdge[] }[] }[];
 }
 
 // Gathers one file's symbols and references as a language's rules find them.
@@ -437,6 +445,9 @@ export interface ToolInput {
   // OpenedTool's `accessed`.
   fields?: readonly ToolField[];
   accesses?: readonly ToolCall[];
+  // Told the file whose calls the tool goes on to answer, and null when it answers none, so that a
+  // process that dies is known to have died on that file; absent when no one asks.
+  answering?(path: string | null): void;
 }
 
 // A field node of the graph a tool may resolve an access to: its file, the qualified name of the

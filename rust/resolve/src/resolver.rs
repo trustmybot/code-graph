@@ -243,7 +243,7 @@ pub fn resolve_python_import(
 /// Where a name a file exports comes from: a declaration, the one symbol of a function written in
 /// place, or a whole module (`export * as ns from`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Origin {
+pub(crate) enum Origin {
     Declared { path: String, name: String },
     Symbol(u64),
     Namespace(String),
@@ -610,7 +610,7 @@ impl Resolver {
     }
 
     /// The repo file a module specifier written in `from` names, or None when it names none.
-    fn module_file(&self, from: &str, spec: &str) -> Option<String> {
+    pub(crate) fn module_file(&self, from: &str, spec: &str) -> Option<String> {
         if from.ends_with(".py") {
             return resolve_python_import(from, Some(spec), &self.file_set);
         }
@@ -629,7 +629,7 @@ impl Resolver {
     /// Where `name`, as `path` exports it, is declared: the file itself, or the end of its
     /// re-exports, followed step by step. None when a script does not export the name, when a step cannot be proven, when a file's name comes
     /// twice in one chain, or when two stars give the name from two declarations.
-    fn origin_of(&self, path: &str, name: &str) -> Option<Origin> {
+    pub(crate) fn origin_of(&self, path: &str, name: &str) -> Option<Origin> {
         self.follow(path, name, &HashSet::new()).origin
     }
 

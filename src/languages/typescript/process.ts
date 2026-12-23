@@ -7,11 +7,17 @@
 //   path and text, and the graph's nodes and calls;
 // - each file of the commit the compiler asks for besides them, the script asks for by `{"read": path}`
 //   and is answered `{"text": text}`, or `{}` when the commit has no such file;
+// - the script says which file's calls it goes on to answer by `{"answering": path}`, null for none, so
+//   that a process that dies is known to have died on that file;
 // - the script's last line is its answer: `{ answers, notes, readFrom }` as tool.ts answers in the
 //   build, `{ unavailable }` when the compiler cannot run, or `{ error }`, the message tool.ts throws.
+// Every line the script writes starts with a mark the adapter makes up for the run and gives as the
+// script's argument. Anything else that reaches standard output, from the compiler, a setting of
+// the repo's config that makes it print, or the runtime, has no mark and is no answer.
 // tool.ts answers here exactly as it does in the build's own process: nothing of it changes.
 import { readSync, writeSync } from "node:fs";
 import * as nodeModule from "node:module";
+import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import type { ToolAnswer, ToolCall, ToolNode } from "../contract.ts";
 
@@ -31,9 +37,14 @@ type Reply = { answers: ToolAnswer[]; notes: string[]; readFrom: string[] } | { 
 const STDIN = 0;
 const STDOUT = 1;
 
-// The protocol's lines are this process's standard output alone: anything the code run here logs goes to its standard error.
-console.log = console.error;
-console.info = console.error;
+/** The mark of this run's lines. */
+const MARK = process.argv[2];
+if (MARK === undefined) throw new Error("the TypeScript compiler's process is started by code-graph, with the mark of its lines");
+
+// What the code run here prints is wanted by no one: it is dropped, not written for the adapter to
+// skip. The compiler prints through `process.stdout`, as it does each step of a module's resolution
+// for a config that sets `traceResolution`.
+Object.defineProperty(process, "stdout", { value: new Writable({ write: (_chunk, _encoding, done) => done() }), configurable: true });
 
 /** The input not yet split into lines. */
 let pending = Buffer.alloc(0);
@@ -61,14 +72,27 @@ function readLine(): string {
   }
 }
 
-/** Writes one value as a line of standard output. */
+/** Writes one value as a marked line of standard output, on a line of its own whatever was written before it. */
 function writeLine(value: unknown): void {
-  const bytes = Buffer.from(`${JSON.stringify(value)}\n`, "utf8");
-  for (let at = 0; at < bytes.length; ) at += writeSync(STDOUT, bytes, at, bytes.length - at);
+  const bytes = Buffer.from(`\n${MARK} ${JSON.stringify(value)}\n`, "utf8");
+  for (let at = 0; at < bytes.length; ) {
+    try {
+      at += writeSync(STDOUT, bytes, at, bytes.length - at);
+    } catch (error) {
+      // A runtime may have set the pipe to not wait, as Bun does once `process.stdout` is touched: a full one is tried again.
+      if ((error as NodeJS.ErrnoException).code !== "EAGAIN") throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+    }
+  }
 }
+
+/** Whether a text is Unicode, with no half of a surrogate pair alone, as a config can write in a path. */
+const wellFormed = (text: string): boolean => Buffer.from(text, "utf8").toString("utf8") === text;
 
 /** A file of the commit, asked of Rust's adapter. */
 function readOfCommit(rel: string): string | undefined {
+  // No file of a commit has such a name, and Rust reads no JSON that holds one.
+  if (!wellFormed(rel)) return undefined;
   writeLine({ read: rel });
   const { text } = JSON.parse(readLine()) as { text?: string };
   return text;
@@ -108,8 +132,15 @@ async function answer(request: Request): Promise<Reply> {
   const readFrom: string[] = [];
   try {
     const answered = await opened.answer(
-      { files: new Map(request.files), configs: new Map(request.configs), read: readOfCommit, nodes: request.nodes, calls: request.calls },
-      (text) => notes.push(text),
+      {
+        files: new Map(request.files),
+        configs: new Map(request.configs),
+        read: readOfCommit,
+        nodes: request.nodes,
+        calls: request.calls,
+        answering: (path) => writeLine({ answering: path }),
+      },
+      (text) => notes.push(Buffer.from(text, "utf8").toString("utf8")),
       (places) => readFrom.push(...places),
     );
     if ("unavailable" in answered) return { unavailable: answered.unavailable };
