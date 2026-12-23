@@ -42,8 +42,11 @@ const ALLOWED_ACTION = /^((actions\/[\w.-]+|oven-sh\/setup-bun)@|\.\/\.github\/w
 /** The composite action that installs every language tool `bun test` runs. */
 const TEST_TOOLS = "./.github/actions/test-tools";
 
-/** The reusable workflow that builds and smoke-tests the six platform packages. */
+/** The reusable workflow that builds the six platform packages. */
 const BUILD_PACKAGES = "./.github/workflows/build-packages.yml";
+
+/** The reusable workflow that tests the Rust core on the machine its caller names. */
+const NATIVE_TESTS = "./.github/workflows/native-tests.yml";
 
 /** Every `uses` of a workflow: each step's action and each job's reusable workflow. */
 const usesOf = (workflow: Workflow): string[] =>
@@ -73,34 +76,12 @@ describe("ci.yml", () => {
     expect(ci.on.push).toEqual({ branches: ["dev", "main"] });
   });
 
-  test("has the job named test, the check the rulesets require, the native job of the Rust core, the packages job and the Windows installer's job", () => {
-    expect(Object.keys(ci.jobs)).toEqual(["test", "native", "packages", "install-windows"]);
-  });
-
-  test("the install-windows job runs the install.ps1 test on windows-latest in PowerShell 7 and in Windows PowerShell 5.1", () => {
-    const job = ci.jobs["install-windows"] as Job & { "runs-on"?: string };
-    expect(job["runs-on"]).toBe("windows-latest");
-    expect(job.if).toBeUndefined();
-    const test7 = stepRunning(job, "pwsh -NoProfile -File tests/install/install-ps1.tests.ps1");
-    const test51 = stepRunning(job, "powershell -NoProfile -ExecutionPolicy Bypass -File tests/install/install-ps1.tests.ps1");
-    expect(test7).toBeGreaterThan(job.steps.findIndex((step) => step.uses?.startsWith("actions/checkout@")));
-    expect(test51).toBeGreaterThan(test7);
-    for (const file of [path.join("install", INSTALL_POWERSHELL_SCRIPT), path.join("tests", "install", "install-ps1.tests.ps1")]) expect(existsSync(path.join(REPO_ROOT, file))).toBe(true);
-  });
-
-  test("the install-windows job lints install.ps1 with PSScriptAnalyzer only when the runner image has it, before the tests", () => {
-    const job = ci.jobs["install-windows"]!;
-    const lint = stepContaining(job, "Invoke-ScriptAnalyzer -Path install/install.ps1");
-    expect(lint).toBeGreaterThanOrEqual(0);
-    expect(job.steps[lint]!.run).toContain("if (Get-Module -ListAvailable -Name PSScriptAnalyzer)");
-    expect(lint).toBeLessThan(stepContaining(job, "install-ps1.tests.ps1"));
-  });
-
-  test("builds and smoke-tests all six platform packages on every pull request and push, uploading nothing", () => {
-    const packages = ci.jobs.packages!;
-    expect(packages.uses).toBe(BUILD_PACKAGES);
-    expect(packages.with?.upload).toBeUndefined();
-    expect(packages.if).toBeUndefined();
+  test("has the job named test, the check the rulesets require, and the native job of the Rust core on Linux", () => {
+    expect(Object.keys(ci.jobs)).toEqual(["test", "native"]);
+    expect((ci.jobs.test as Job & { "runs-on"?: string; name?: string })["runs-on"]).toBe("ubuntu-latest");
+    expect((ci.jobs.test as Job & { name?: string }).name).toBeUndefined();
+    expect(ci.jobs.test!.if).toBeUndefined();
+    expect(ci.jobs.native).toMatchObject({ uses: NATIVE_TESTS, with: { os: "ubuntu-latest" } });
   });
 
   test("uses only GitHub-owned actions, oven-sh/setup-bun and the repo's own reusable workflow, the ones the repo's Actions policy allows", () => {
@@ -115,14 +96,6 @@ describe("ci.yml", () => {
     };
     expect(pin.toolchain.channel).toBe("1.100.1");
     expect(pin.toolchain.components).toEqual(expect.arrayContaining(["clippy", "rustfmt"]));
-  });
-
-  test("the native job installs the pinned toolchain, then checks, builds and tests the Rust addon on Linux and macOS", () => {
-    const native = ci.jobs.native as Job & { strategy?: { matrix?: { os?: string[] } } };
-    expect(native.strategy?.matrix?.os).toEqual(["ubuntu-latest", "macos-latest"]);
-    const order = [rustInstall(native), ...["bun run test:rust", "bun run build:native", "bun test tests/unit/native"].map((command) => stepRunning(native, command))];
-    expect(order.every((index) => index >= 0)).toBe(true);
-    expect([...order].sort((a, b) => a - b)).toEqual(order);
   });
 
   test("the test job installs from the lockfile, typechecks, lints the boundaries, runs the tests and checks the links, in that order", () => {
@@ -140,11 +113,29 @@ describe("ci.yml", () => {
   });
 });
 
+describe("native-tests.yml", () => {
+  const workflow = parse("native-tests.yml");
+
+  test("runs one job on the machine its caller names", () => {
+    expect(workflow.on).toMatchObject({ workflow_call: { inputs: { os: { type: "string", required: true } } } });
+    expect(Object.keys(workflow.jobs)).toEqual(["native"]);
+    expect((workflow.jobs.native as Job & { "runs-on"?: string })["runs-on"]).toBe("${{ inputs.os }}");
+    expect(workflow.permissions).toEqual({ contents: "read" });
+  });
+
+  test("installs the pinned toolchain, then checks, builds and tests the Rust addon", () => {
+    const native = workflow.jobs.native!;
+    const order = [rustInstall(native), ...["bun run test:rust", "bun run build:native", "bun test tests/unit/native"].map((command) => stepRunning(native, command))];
+    expect(order.every((index) => index >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+});
+
 describe("every workflow", () => {
   const names = readdirSync(WORKFLOWS).filter((name) => name.endsWith(".yml"));
 
-  test("the four workflows are there", () => {
-    expect(names.sort()).toEqual(["build-packages.yml", "ci.yml", "dev-release.yml", "release.yml"]);
+  test("the five workflows are there", () => {
+    expect(names.sort()).toEqual(["build-packages.yml", "ci.yml", "dev-release.yml", "native-tests.yml", "release.yml"]);
   });
 
   test("only build-packages.yml builds a platform package: the six-target matrix lives in one file", () => {
@@ -239,12 +230,12 @@ describe("every test job", () => {
   }
 });
 
-type MatrixEntry = { target: string; os: string; container: string; binary: string };
+type MatrixEntry = { target: string; os: string; container: string; binary: string; smoke: string };
 type BuildJob = Job & { "runs-on": string; container?: string; strategy: { matrix: { include: MatrixEntry[] } } };
 
-/** The runner each target builds on: its own os and cpu, so the build is native and the binary runs. */
+/** The runner each target builds on: its own os and cpu, but for darwin-arm64, built on the Intel Mac and not run. */
 const RUNNERS: Record<string, string> = {
-  "darwin-arm64": "macos-latest",
+  "darwin-arm64": "macos-15-intel",
   "darwin-x64": "macos-15-intel",
   "linux-x64-gnu": "ubuntu-latest",
   "linux-arm64-gnu": "ubuntu-24.04-arm",
@@ -259,14 +250,14 @@ describe("build-packages.yml", () => {
   const workflow = parse("build-packages.yml");
   const build = workflow.jobs.build as BuildJob;
 
-  test("is a reusable workflow whose caller chooses whether the packages are uploaded, by default not", () => {
+  test("is a reusable workflow whose caller chooses whether every package is smoke-tested, by default not", () => {
     expect(Object.keys(workflow.on)).toEqual(["workflow_call"]);
-    expect(workflow.on.workflow_call).toMatchObject({ inputs: { upload: { type: "boolean", default: false } } });
+    expect(workflow.on.workflow_call).toMatchObject({ inputs: { "smoke-all": { type: "boolean", default: false } } });
     expect(Object.keys(workflow.jobs)).toEqual(["build"]);
     expect(workflow.permissions).toEqual({ contents: "read" });
   });
 
-  test("builds each of the six platform packages in npm/ on a runner of its own target", () => {
+  test("builds each of the six platform packages in npm/ on its runner", () => {
     const targets = build.strategy.matrix.include.map((entry) => entry.target);
     expect(targets.sort()).toEqual(PLATFORM_TARGETS.map((t) => t.target).sort());
     expect(targets.sort()).toEqual(readdirSync(path.join(REPO_ROOT, "npm")).sort());
@@ -279,21 +270,22 @@ describe("build-packages.yml", () => {
     for (const entry of build.strategy.matrix.include) expect({ target: entry.target, alpine: entry.container.startsWith("alpine:") }).toEqual({ target: entry.target, alpine: entry.target === "linux-x64-musl" });
   });
 
-  test("each target installs the pinned Rust, builds its package with the repo's script, runs the binary's --help, smoke-tests the package and then uploads it", () => {
+  test("each target installs the pinned Rust, builds its package with the repo's script, runs and smoke-tests it when its turn comes, and then uploads it", () => {
     const order = [
       rustInstall(build),
       stepRunning(build, "bun install --frozen-lockfile"),
       stepRunning(build, 'bun scripts/build-package.ts "$TARGET"'),
+      stepRunning(build, "rustup target add aarch64-apple-darwin"),
+      stepRunning(build, "bun scripts/build-package.ts darwin-arm64 --cross-macos"),
       stepRunning(build, "./npm/$TARGET/$BINARY --help"),
       stepRunning(build, 'bun scripts/smoke-package.ts "$TARGET"'),
       build.steps.findIndex((step) => step.uses?.startsWith("actions/upload-artifact@")),
     ];
     expect(order.every((index) => index >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
-    expect(build.steps[order[2]!]!.env).toEqual({ TARGET: "${{ matrix.target }}" });
-    expect(build.steps[order[4]!]!.env).toEqual({ TARGET: "${{ matrix.target }}" });
-    // The smoke step runs for every target: neither it nor its job is conditional.
-    expect((build.steps[order[4]!] as Step & { if?: string }).if).toBeUndefined();
+    for (const index of [order[2]!, order[6]!]) expect(build.steps[index]!.env).toEqual({ TARGET: "${{ matrix.target }}" });
+    // The target is added to the toolchain rust/rust-toolchain.toml pins, not to the runner's default.
+    expect(build.steps[order[3]!]!["working-directory"]).toBe("rust");
     expect(build.if).toBeUndefined();
     for (const entry of build.strategy.matrix.include) {
       const target = PLATFORM_TARGETS.find((t) => t.target === entry.target)!;
@@ -301,10 +293,168 @@ describe("build-packages.yml", () => {
     }
   });
 
-  test("uploads each package only when the caller asks", () => {
+  test("uploads every package", () => {
     const upload = build.steps.find((step) => step.uses?.startsWith("actions/upload-artifact@")) as Step & { if?: string };
-    expect(upload.if).toBe("inputs.upload");
+    expect(upload.if).toBeUndefined();
     expect(upload.with).toMatchObject({ name: "${{ matrix.target }}", path: "npm/${{ matrix.target }}", "if-no-files-found": "error" });
+  });
+});
+
+type Values = Record<string, unknown>;
+type RawJob = Job & { "runs-on"?: string; container?: string; strategy?: { matrix?: Record<string, unknown[]> } };
+/** One job as an event starts it: on one machine, with the commands whose conditions hold. */
+type StartedJob = { workflow: string; job: string; machine: string; container: string; target?: string; commands: string[] };
+
+/** A condition's or a placeholder's value; throws on a name the test gives no value, so no condition is passed over. */
+function evaluate(expression: string, values: Values): unknown {
+  const literal = expression.replace(/\b(?:matrix|inputs|github|runner|needs)(?:\.[\w-]+)+/g, (name) => {
+    if (!(name in values)) throw new Error(`no value for ${name} in \`${expression}\``);
+    return JSON.stringify(values[name]);
+  });
+  return new Function(`return (${literal});`)();
+}
+const fill = (text: string, values: Values): string => text.replace(/\$\{\{\s*(.+?)\s*\}\}/g, (_, expression: string) => String(evaluate(expression, values)));
+const named = (scope: string, entries: Values): Values => Object.fromEntries(Object.entries(entries).map(([key, value]) => [`${scope}.${key}`, value]));
+
+/** A job's matrix as one set of values per job it makes: its `include` list, or every combination of its lists. */
+function combinations(matrix: Record<string, unknown[]> | undefined): Values[] {
+  if (matrix === undefined) return [{}];
+  if (matrix.include) return matrix.include as Values[];
+  return Object.entries(matrix).reduce<Values[]>((all, [key, list]) => all.flatMap((entry) => list.map((value) => ({ ...entry, [key]: value }))), [{}]);
+}
+
+/** Every job of a workflow that starts with these values, the jobs of the workflows it calls included, each under the calling job's name. */
+function startedJobs(workflow: string, values: Values, caller?: string): StartedJob[] {
+  return Object.entries(parse(workflow).jobs as Record<string, RawJob>).flatMap(([id, job]) => {
+    if (job.if !== undefined && !evaluate(job.if, values)) return [];
+    const name = caller ?? id;
+    if (job.uses) {
+      const called = path.basename(job.uses);
+      const inputs = (parse(called).on.workflow_call as { inputs?: Record<string, { default?: unknown }> }).inputs ?? {};
+      const given = Object.fromEntries(Object.entries(inputs).map(([key, input]) => [key, job.with?.[key] ?? input.default]));
+      return startedJobs(called, { ...values, ...named("inputs", given) }, name).map((started) => ({ ...started, workflow }));
+    }
+    return combinations(job.strategy?.matrix).map((entry) => {
+      const local: Values = { ...values, ...named("matrix", entry) };
+      const machine = fill(job["runs-on"]!, local);
+      local["runner.os"] = machine.startsWith("macos") ? "macOS" : machine.startsWith("windows") ? "Windows" : "Linux";
+      const steps = job.steps.filter((step) => step.run !== undefined && ((step as { if?: string }).if === undefined || evaluate((step as { if?: string }).if!, local)));
+      return { workflow, job: name, machine, container: fill(job.container ?? "", local), target: entry.target as string | undefined, commands: steps.map((step) => step.run!) };
+    });
+  });
+}
+
+/** Whether a push of the branch or tag `name` starts a workflow. */
+function startsOnPush(workflow: Workflow, kind: "branches" | "tags", name: string): boolean {
+  if (!("push" in workflow.on)) return false;
+  const filter = (workflow.on.push ?? {}) as { branches?: string[]; tags?: string[] };
+  if (!filter.branches && !filter.tags) return true;
+  return (filter[kind] ?? []).some((pattern) => new Bun.Glob(pattern).match(name));
+}
+
+/** Every job an event starts, over all the workflows. */
+const jobsOf = (starts: (workflow: Workflow) => boolean, values: Values): StartedJob[] =>
+  readdirSync(WORKFLOWS)
+    .filter((name) => name.endsWith(".yml") && starts(parse(name)))
+    .flatMap((name) => startedJobs(name, values));
+
+const EVENTS = {
+  "a pull request": jobsOf((workflow) => "pull_request" in workflow.on || "pull_request_target" in workflow.on, { "github.ref": "refs/pull/1/merge" }),
+  "a push to dev": jobsOf((workflow) => startsOnPush(workflow, "branches", "dev"), { "github.ref": "refs/heads/dev" }),
+  "an rc tag": jobsOf((workflow) => startsOnPush(workflow, "tags", "v1.0.0-rc.1"), { "github.ref": "refs/tags/v1.0.0-rc.1", "needs.version.outputs.channel": "rc" }),
+};
+
+const onPlainLinux = (job: StartedJob): boolean => job.machine.startsWith("ubuntu-") && job.container === "";
+const RUN_BINARY = "./npm/$TARGET/$BINARY --help";
+const SMOKE_TEST = 'bun scripts/smoke-package.ts "$TARGET"';
+
+describe("what each event runs, and where", () => {
+  /** Every command that builds a package without running it: all that dev may do off plain Linux. */
+  const BUILD_COMMANDS = [
+    INSTALL_RUST,
+    "bun install --frozen-lockfile",
+    'bun scripts/build-package.ts "$TARGET"',
+    "rustup target add aarch64-apple-darwin",
+    "bun scripts/build-package.ts darwin-arm64 --cross-macos",
+  ];
+  const buildsOnly = (command: string): boolean => BUILD_COMMANDS.includes(command) || command.startsWith("apk add ");
+
+  test("a pull request starts Linux jobs only, none in a container", () => {
+    expect(EVENTS["a pull request"].map(({ workflow, job, machine }) => `${workflow}:${job} on ${machine}`)).toEqual(["ci.yml:test on ubuntu-latest", "ci.yml:native on ubuntu-latest"]);
+    expect(EVENTS["a pull request"].every(onPlainLinux)).toBe(true);
+  });
+
+  for (const event of ["a pull request", "a push to dev"] as const) {
+    test(`${event} runs no test on macOS, on Windows or in a container: a job there only builds a package`, () => {
+      const jobs = EVENTS[event];
+      expect(jobs.length).toBeGreaterThan(0);
+      const tests = jobs.filter((job) => !onPlainLinux(job)).flatMap((job) => job.commands.filter((command) => !buildsOnly(command)).map((command) => `${job.workflow}:${job.job} on ${job.machine}: ${command}`));
+      expect(tests).toEqual([]);
+      expect(jobs.flatMap((job) => job.commands).filter((command) => /\b(docker|podman)\b/.test(command))).toEqual([]);
+    });
+  }
+
+  test("a push to dev builds all six packages and runs only the Linux glibc ones", () => {
+    const packages = EVENTS["a push to dev"].filter((job) => job.target !== undefined);
+    expect(packages.map((job) => job.target!).sort()).toEqual(PLATFORM_TARGETS.map((t) => t.target).sort());
+    for (const command of [RUN_BINARY, SMOKE_TEST]) expect(packages.filter((job) => job.commands.includes(command)).map((job) => job.target!).sort()).toEqual(["linux-arm64-gnu", "linux-x64-gnu"]);
+  });
+
+  test("an rc tag runs every test on every machine: the suite, the Rust core on Linux and macOS, and the Windows installer", () => {
+    const ran = (machine: string): string[] => EVENTS["an rc tag"].filter((job) => job.machine === machine && job.container === "").flatMap((job) => job.commands);
+    const native = ["bun run test:rust", "bun run build:native", "bun test tests/unit/native"];
+    expect(ran("ubuntu-latest")).toEqual(expect.arrayContaining(["bun run typecheck", "bun run lint:boundaries", "bun test", "bun tests/lint/links.ts", ...native]));
+    expect(ran("macos-latest")).toEqual(expect.arrayContaining(native));
+    expect(ran("windows-latest")).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("Invoke-ScriptAnalyzer -Path install/install.ps1"),
+        "pwsh -NoProfile -File tests/install/install-ps1.tests.ps1",
+        "powershell -NoProfile -ExecutionPolicy Bypass -File tests/install/install-ps1.tests.ps1",
+      ]),
+    );
+  });
+
+  test("an rc tag runs every command a pull request runs", () => {
+    const tagged = new Set(EVENTS["an rc tag"].flatMap((job) => job.commands));
+    expect(EVENTS["a pull request"].flatMap((job) => job.commands).filter((command) => !tagged.has(command))).toEqual([]);
+  });
+
+  test("an rc tag builds all six packages, and runs and smoke-tests every one but darwin-arm64", () => {
+    const packages = EVENTS["an rc tag"].filter((job) => job.target !== undefined);
+    const all = PLATFORM_TARGETS.map((t) => t.target as string).sort();
+    expect(packages.map((job) => job.target!).sort()).toEqual(all);
+    for (const command of [RUN_BINARY, SMOKE_TEST]) expect(packages.filter((job) => job.commands.includes(command)).map((job) => job.target!).sort()).toEqual(all.filter((target) => target !== "darwin-arm64"));
+  });
+
+  /** The jobs of a workflow that `id` waits for, directly or through another job. */
+  function waitsFor(workflow: Workflow, id: string): string[] {
+    const found = new Set<string>();
+    const pending = [id];
+    for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
+      for (const need of [workflow.jobs[next]!.needs ?? []].flat()) if (!found.has(need)) pending.push((found.add(need), need));
+    }
+    return [...found].sort();
+  }
+
+  test("a tag's publish waits for every job of the run but the native tests on macOS", () => {
+    const others = [...new Set(EVENTS["an rc tag"].map((job) => job.job))].filter((job) => !["publish", "native-macos"].includes(job));
+    expect(waitsFor(parse("release.yml"), "publish")).toEqual(others.sort());
+    expect(EVENTS["an rc tag"].filter((job) => job.job === "native-macos").map((job) => job.machine)).toEqual(["macos-latest"]);
+  });
+
+  test("nothing a release waits for, on any channel, asks for an Apple Silicon machine", () => {
+    const channels = [
+      { workflow: "dev-release.yml", last: "publish", jobs: EVENTS["a push to dev"] },
+      { workflow: "release.yml", last: "publish", jobs: EVENTS["an rc tag"] },
+      { workflow: "release.yml", last: "move-main", jobs: startedJobs("release.yml", { "github.ref": "refs/tags/v1.0.0", "needs.version.outputs.channel": "stable" }) },
+    ];
+    for (const { workflow, last, jobs } of channels) {
+      const needed = [last, ...waitsFor(parse(workflow), last)];
+      const macs = jobs.filter((job) => job.workflow === workflow && needed.includes(job.job) && job.machine.startsWith("macos")).map((job) => job.machine);
+      expect(macs.length).toBeGreaterThan(0);
+      // GitHub's Intel Mac runners end in -intel; its other macOS runners are Apple Silicon.
+      expect(macs.filter((machine) => !machine.endsWith("-intel"))).toEqual([]);
+    }
   });
 });
 
@@ -320,9 +470,8 @@ function describeBuildAndPublish(name: string): void {
   const build = workflow.jobs.build!;
   const publish = workflow.jobs.publish!;
 
-  test("the build job calls build-packages.yml, asking it to upload the six packages, and runs no step of its own", () => {
+  test("the build job calls build-packages.yml, which uploads the six packages, and runs no step of its own", () => {
     expect(build.uses).toBe(BUILD_PACKAGES);
-    expect(build.with).toEqual({ upload: true });
     expect(build.steps).toEqual([]);
   });
 
@@ -421,9 +570,9 @@ describe("dev-release.yml", () => {
 });
 
 describe("both release workflows", () => {
-  test("build the platform packages with the same call of build-packages.yml", () => {
-    const strip = ({ needs: _needs, if: _if, ...job }: Job): Omit<Job, "needs" | "if"> => job;
-    expect(strip(parse("release.yml").jobs.build!)).toEqual(strip(parse("dev-release.yml").jobs.build!));
+  test("build the platform packages with build-packages.yml, where only a tag asks to smoke-test every one", () => {
+    expect(parse("release.yml").jobs.build!.with).toEqual({ "smoke-all": true });
+    expect(parse("dev-release.yml").jobs.build!.with).toBeUndefined();
   });
 });
 
@@ -439,8 +588,27 @@ describe("release.yml", () => {
   test("the version job checks a stable tag before anything is tested or published", () => {
     expect(runs(release.jobs.version!)).toContain('bun scripts/release-rules.ts check-stable "$GITHUB_REF_NAME" "$GITHUB_SHA"');
     expect(release.jobs.test!.needs).toBe("version");
-    expect(release.jobs.publish!.needs).toEqual(["version", "test", "build"]);
+    expect(release.jobs.publish!.needs).toEqual(["version", "test", "native", "install-windows", "build"]);
     expect(release.jobs.build!.needs).toBe("version");
+  });
+
+  test("the install-windows job runs the install.ps1 test on windows-latest in PowerShell 7 and in Windows PowerShell 5.1", () => {
+    const job = release.jobs["install-windows"] as Job & { "runs-on"?: string };
+    expect(job["runs-on"]).toBe("windows-latest");
+    expect(job.if).toBeUndefined();
+    const test7 = stepRunning(job, "pwsh -NoProfile -File tests/install/install-ps1.tests.ps1");
+    const test51 = stepRunning(job, "powershell -NoProfile -ExecutionPolicy Bypass -File tests/install/install-ps1.tests.ps1");
+    expect(test7).toBeGreaterThan(job.steps.findIndex((step) => step.uses?.startsWith("actions/checkout@")));
+    expect(test51).toBeGreaterThan(test7);
+    for (const file of [path.join("install", INSTALL_POWERSHELL_SCRIPT), path.join("tests", "install", "install-ps1.tests.ps1")]) expect(existsSync(path.join(REPO_ROOT, file))).toBe(true);
+  });
+
+  test("the install-windows job lints install.ps1 with PSScriptAnalyzer only when the runner image has it, before the tests", () => {
+    const job = release.jobs["install-windows"]!;
+    const lint = stepContaining(job, "Invoke-ScriptAnalyzer -Path install/install.ps1");
+    expect(lint).toBeGreaterThanOrEqual(0);
+    expect(job.steps[lint]!.run).toContain("if (Get-Module -ListAvailable -Name PSScriptAnalyzer)");
+    expect(lint).toBeLessThan(stepContaining(job, "install-ps1.tests.ps1"));
   });
 
   test("the tests run on the tag before the publish", () => {

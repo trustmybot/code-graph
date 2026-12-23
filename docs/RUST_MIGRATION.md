@@ -34,7 +34,7 @@ So only one SQLite library ever touches graph.db in a process: the one the addon
 
 ### Step 1: the read side
 
-- **First, prove the boundary:** a napi-rs addon that opens `graph.db` and answers one lookup, loaded by Bun from the package's own exports. It must build on macOS and Linux in CI.
+- **First, prove the boundary:** a napi-rs addon that opens `graph.db` and answers one lookup, loaded by Bun from the package's own exports. It must build on macOS and Linux in CI: on Linux for every pull request, on macOS for an rc or stable tag ([RELEASE.md](RELEASE.md), section 3).
 - **Moves to Rust:** a Cargo workspace in `rust/`, holding:
   - the store, which opens `graph.db` with the same schema;
   - the lookups behind the CLI's read commands and the MCP tools (`src/read`, `src/lookups.ts`, `src/impact.ts`, `src/mcp`, `src/cli`).

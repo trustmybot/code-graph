@@ -23,13 +23,12 @@ permissions:
   contents: read
 
 jobs:
-  # The six platform packages, built and smoke-tested by build-packages.yml, uploaded for publish.
+  # The six platform packages, built by build-packages.yml, which uploads them for publish. Only the
+  # Linux glibc ones are run: the macOS, Windows and Alpine ones are run on an rc or stable tag.
   build:
     # A run started by hand from another branch builds and releases nothing.
     if: github.ref == 'refs/heads/dev'
     uses: ./.github/workflows/build-packages.yml
-    with:
-      upload: true
 
   publish:
     needs: build
