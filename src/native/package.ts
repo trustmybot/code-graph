@@ -185,6 +185,8 @@ export const getDatabase: Knowledge["getDatabase"] = (db, idOrName) => native.ge
 export const listDatabases: Knowledge["listDatabases"] = (db) => native.listDatabasesNative(on(db));
 export const removeDatabase: Knowledge["removeDatabase"] = (db, name) => native.removeDatabaseNative(on(db), name);
 export const upsertDatabase: Knowledge["upsertDatabase"] = (db, actor, input) => classifying(() => native.upsertDatabaseNative(on(db), actor, input));
+export const exportKnowledge: Knowledge["exportKnowledge"] = (db) => native.exportKnowledgeNative(on(db));
+export const importKnowledge: Knowledge["importKnowledge"] = (db, actor, text, repoDir) => native.importKnowledgeNative(on(db), actor, text, repoDir);
 export const databaseDiagram: Diagrams["databaseDiagram"] = (db, layer, database) => classifying(() => native.databaseDiagramNative(on(db), layer, database));
 export const databaseOverview: Diagrams["databaseOverview"] = (db, layer) => native.databaseOverviewNative(on(db), layer);
 export const diagramMermaid: Diagrams["diagramMermaid"] = (diagram) => native.diagramMermaidNative(diagram);

@@ -10,6 +10,7 @@ pub mod databases;
 pub mod diagrams;
 pub mod host_mark;
 pub mod markdown;
+pub mod transfer;
 pub mod writes;
 
 use rusqlite::{Connection, OptionalExtension};

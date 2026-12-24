@@ -505,19 +505,7 @@ pub fn open_source(
                 "the code graph at {file} was made by a newer {PROGRAM} (schema {version}); update {PROGRAM}"
             ));
         }
-        // `index` would refuse it too, so it is not named as the way out.
-        if version < GRAPH_SCHEMA_VERSION
-            && host_mark::is_marked(graph.connection())
-                .map_err(|error| format!("{file}: {error}"))?
-        {
-            return Err(host_graph_refusal(&file, version));
-        }
-        if version != GRAPH_SCHEMA_VERSION {
-            return Err(format!(
-                "the code graph at {file} has schema {version}, not {GRAPH_SCHEMA_VERSION}; an ordinary open upgrades an older one, and a newer one needs a newer {PROGRAM}; run {} to upgrade an older one",
-                index_command_text(repo, &target, name_repo)
-            ));
-        }
+        refuse_other_schema(&mut graph, &file, repo, &target, name_repo)?;
     }
     graph.begin_reading().map_err(|error| error.message)?;
     let layer_name = match &source.layer {
@@ -568,6 +556,31 @@ pub fn open_source(
             target_commit,
         },
     })
+}
+
+/// Refuses the repo's own graph at `file` when its schema is not this build's, saying what upgrades
+/// an older one: a read never does.
+pub fn refuse_other_schema(
+    graph: &mut Graph,
+    file: &str,
+    repo: &str,
+    target: &str,
+    name_repo: bool,
+) -> Result<(), String> {
+    let version = graph.schema_version();
+    // `index` would refuse it too, so it is not named as the way out.
+    if version < GRAPH_SCHEMA_VERSION
+        && host_mark::is_marked(graph.connection()).map_err(|error| format!("{file}: {error}"))?
+    {
+        return Err(host_graph_refusal(file, version));
+    }
+    if version != GRAPH_SCHEMA_VERSION {
+        return Err(format!(
+            "the code graph at {file} has schema {version}, not {GRAPH_SCHEMA_VERSION}; an ordinary open upgrades an older one, and a newer one needs a newer {PROGRAM}; run {} to upgrade an older one",
+            index_command_text(repo, target, name_repo)
+        ));
+    }
+    Ok(())
 }
 
 /// The layers `read_layer` chooses between, as a refusal names them after "neither".

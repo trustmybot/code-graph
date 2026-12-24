@@ -680,6 +680,23 @@ export function removeConceptNative(db: GraphArg, name: string): ReturnType<Know
   return JSON.parse(knowledgeWritesAddon().removeConcept(db, name));
 }
 
+type KnowledgeTransferAddon = {
+  exportKnowledge(db: GraphArg): string;
+  importKnowledge(db: GraphArg, actor: string, text: string, repoDir: string): string;
+};
+
+const knowledgeTransferAddon = (): KnowledgeTransferAddon => loadAddon() as unknown as KnowledgeTransferAddon;
+
+/** The text of everything declared in the graph `db`: exportKnowledge. */
+export function exportKnowledgeNative(db: GraphArg): string {
+  return knowledgeTransferAddon().exportKnowledge(db);
+}
+
+/** Reads an export's text into the graph `db`: importKnowledge. */
+export function importKnowledgeNative(db: GraphArg, actor: import("../types.ts").Actor, text: string, repoDir: string): ReturnType<Knowledge["importKnowledge"]> {
+  return JSON.parse(knowledgeTransferAddon().importKnowledge(db, JSON.stringify(actor), text, repoDir));
+}
+
 type LanesAddon = {
   laneOf(path: string): import("../types.ts").Lane;
   areasOfSymbols(db: GraphArg, layer: string, symbols: string): string[][];

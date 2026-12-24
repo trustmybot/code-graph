@@ -7,6 +7,7 @@ pub mod commands;
 mod concept_list;
 pub mod declare;
 pub mod diff;
+pub mod knowledge;
 pub mod mcp;
 pub mod repo;
 pub mod usage;

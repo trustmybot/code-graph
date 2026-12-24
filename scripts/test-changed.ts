@@ -43,12 +43,13 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/cli/src/concept_list": ["concept-queries", "native/cli-parity"],
   "rust/cli/src/declare": ["cli/declare"],
   "rust/cli/src/diff": ["cli/diff"],
+  "rust/cli/src/knowledge": ["knowledge-transfer"],
   "rust/cli/src/mcp": ["mcp/server", "native/mcp-parity"],
   "rust/cli/src/tools.json": ["mcp/server", "native/mcp-parity"],
 
   "rust/core": ["package-switch", "native/graph-session", "native/layer-reads", "native/rest-tooling"],
   "rust/core/src/handle": ["native/graph-database", "graph-read-only"],
-  "rust/core/src/knowledge": ["native/knowledge-writes", "native/rest-knowledge"],
+  "rust/core/src/knowledge": ["native/knowledge-writes", "native/rest-knowledge", "knowledge-transfer"],
 
   "rust/extract": ["functions", "common-kinds", "link-position", "call-states", "doc-comments"],
   "rust/extract/src/bash": ["bash", "native/code-languages"],
@@ -86,6 +87,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/knowledge/src/concepts": ["concept-design-page", "cli/declare", "native/knowledge", "native/knowledge-writes"],
   "rust/knowledge/src/databases": ["named-databases"],
   "rust/knowledge/src/diagrams": ["database-diagram", "diagram-mermaid"],
+  "rust/knowledge/src/transfer": ["knowledge-transfer"],
 
   "rust/linguist": ["linguist/detect-index", "native/file-choice"],
 

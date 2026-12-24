@@ -159,6 +159,8 @@ code-graph concept remove checkout
 code-graph database set shop --purpose "The shop's tables" --include 'db/shop/**'   # tell several SQL databases apart
 code-graph database list               # each named database with its purpose and patterns
 code-graph database remove shop
+code-graph knowledge export --out declared.json   # the declared areas, concepts and databases, as one file
+code-graph knowledge import declared.json         # read them back, such as after graph.db was deleted
 code-graph mcp                         # serve the graph to an agent host as MCP tools over stdio
 ```
 
@@ -212,6 +214,37 @@ One graph file can hold the layers of one host program beside the command's own:
   data folder.
 
 [docs/CODE_GRAPH.md](docs/CODE_GRAPH.md#what-the-file-holds) has the full rules.
+
+### Keeping what you declared
+
+The areas, concepts and named databases are the one part of the graph no build can make again: they
+are written by people and agents, and live only in `.code-graph/graph.db`.
+
+| What happens to `graph.db` | The areas, concepts and databases |
+|---|---|
+| A newer `code-graph` upgrades it | Kept, each as it was |
+| `code-graph index`, with or without `--force`, rebuilds the code's part | Kept. The areas and concepts are checked against the new code, and one whose code is gone is marked broken, never dropped |
+| It is deleted, or damaged so that it no longer opens | Lost, unless you exported them |
+
+`code-graph knowledge export` writes them all as one JSON file, wherever you say, and
+`code-graph knowledge import` reads it back:
+
+```sh
+code-graph knowledge export --out declared.json   # without --out, to standard output
+rm -r .code-graph && code-graph index             # the graph is made again, with nothing declared
+code-graph knowledge import declared.json         # every area, concept and database is back
+```
+
+- **The file keeps** each area with its patterns, parent and placements, each concept with its anchors
+  and design page, and each database with its patterns. The built-in `tests` area is in it too, as you
+  can change its patterns. The same content always gives the same file, so git shows what changed.
+- **The file leaves out** ids, authors, times, statuses, commits and absolute paths.
+- **An import** replaces an entry of the same name and leaves alone those the file does not name. An
+  entry whose code or design page is gone is kept, marked broken and listed with the reason. A file
+  with anything wrong in it changes nothing.
+
+A host calls the same as `exportKnowledge(db)` and `importKnowledge(db, actor, text, repoDir)`.
+[docs/CODE_GRAPH.md](docs/CODE_GRAPH.md#exporting-and-importing-what-is-declared) has the format and the cases.
 
 ### As an MCP server
 

@@ -247,7 +247,7 @@ fn write(
 }
 
 /// Who wrote a row, as JSON text: this program, as it is not told who runs it.
-fn actor() -> String {
+pub(crate) fn actor() -> String {
     json!({ "kind": "program", "source": PROGRAM }).to_string()
 }
 

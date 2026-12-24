@@ -25,6 +25,8 @@ export { databaseDiagram, databaseOverview, diagramMermaid } from "./native/pack
 export { DIAGRAM_MARKS } from "./native/constants.ts";
 export type { DatabaseRefusal, NamedDatabase } from "./types.ts";
 export { getDatabase, listDatabases, removeDatabase, upsertDatabase } from "./native/package.ts";
+export type { KnowledgeImported, KnowledgeRefusal } from "./types.ts";
+export { exportKnowledge, importKnowledge } from "./native/package.ts";
 export { UnknownDatabaseError } from "./native/errors.ts";
 export { baseCommit, hasNoCommit, resolveCommit } from "./native/package.ts";
 export type { Actor } from "./types.ts";

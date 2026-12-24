@@ -61,13 +61,13 @@ pub fn get_database(db: &Connection, id_or_name: &str) -> rusqlite::Result<Optio
 }
 
 /// `databaseHolds`: one include pattern matches the path and no exclude pattern does.
-struct Holds {
+pub(crate) struct Holds {
     include: Vec<Regex>,
     exclude: Vec<Regex>,
 }
 
 impl Holds {
-    fn new(include: &[String], exclude: &[String]) -> Holds {
+    pub(crate) fn new(include: &[String], exclude: &[String]) -> Holds {
         let matchers = |all: &[String]| all.iter().map(|p| glob_matcher(p)).collect();
         Holds {
             include: matchers(include),
@@ -75,7 +75,7 @@ impl Holds {
         }
     }
 
-    fn path(&self, path: &str) -> bool {
+    pub(crate) fn path(&self, path: &str) -> bool {
         self.include.iter().any(|m| m.is_match(path))
             && !self.exclude.iter().any(|m| m.is_match(path))
     }

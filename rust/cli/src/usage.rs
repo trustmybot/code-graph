@@ -159,6 +159,23 @@ pub const IMPACT_USAGE: &str = r#"Usage: code-graph impact <name or file> [--pat
   --json         print machine output
   --help         print this help"#;
 
+pub const KNOWLEDGE_USAGE: &str = r#"Usage: code-graph knowledge export [--out <file>]
+       code-graph knowledge import <file>
+  Keep what people and agents declared in the graph, which no build can make again: the areas with
+  their placements, the concepts with their anchors and design page, and the named databases.
+  export         write them all as indented JSON, sorted by name, to --out or else to standard output;
+                 the same content always gives the same text. It holds what was declared, the built-in
+                 tests area included, and no id, author, time, status, commit or absolute path
+  import         read such a file into the graph, making the graph when there is none. An entry
+                 replaces the one of its name; those the file does not name stay. An entry naming code
+                 or a design page that is gone is kept, marked broken and listed with the reason. A
+                 file with anything wrong in it changes nothing. With no layer built yet, the next
+                 index checks the entries
+  --out <file>   the file export writes, replacing it when it is there
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
 pub const MAP_USAGE: &str = r#"Usage: code-graph map [<dir>] [--depth <n>]
   Show the repo's directories and files with their summaries.
   --depth <n>    directory levels to show, the start included (1 to 20)
@@ -271,6 +288,7 @@ Setup:
   tools       list or install the language tools
   area        list, add, replace or remove an area, a named part of the project
   database    list, add, replace or remove a named SQL database
+  knowledge   export the declared areas, concepts and databases to a file, or import them
   mcp         serve the graph as read-only MCP tools over stdio
 
 Every command takes --repo <dir> and --help, and every one but mcp --json. Run `code-graph <command> --help` for its options."#;

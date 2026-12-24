@@ -103,7 +103,7 @@ The code graph is not part of the record. It lives in its own file beside it, on
 - **The commit is on the snapshot, not on each node.** A snapshot records the one commit it was built at. A node records its file and its lines. The graph links no commit to another and keeps no node's past.
   - **Example.** "Who calls `total` now?" is a graph question, answered at the snapshot's commit. "When did `total` change, and why?" is a git question.
 - **The graph file is not committed with the code.** It is a cache built from a commit, and the commit names it. Checking out an older commit and indexing gives that commit's graph again.
-- **It can always be rebuilt.** Everything except concepts and areas is derived from git. A rebuild throws the rest away, builds it again, keeps the concepts and areas and re-checks each against the new graph. One whose code is gone is marked broken, never dropped.
+- **It can always be rebuilt.** Everything except concepts, areas and named databases is derived from git. A rebuild throws the rest away, builds it again, keeps the three and re-checks the concepts and areas against the new graph. One whose code is gone is marked broken, never dropped. A deleted file loses the three, unless they were exported ([Exporting and importing what is declared](#exporting-and-importing-what-is-declared)).
 - **One step per write.** An index reads and parses first, then applies the whole snapshot at once. A reader sees the old graph or the new one, never a mix.
 - **The commit and the graph are written together.** The commit a repo is indexed at, and the indexer version it was built with, are stored with the graph in one step. So an absent or emptied file always reads as never indexed.
 - **Issues and decisions are not in the graph.** The record already ties a commit to its task and its issue. A concept may name the design page it carries out, by the doc's path ([Concepts](#concepts)).
@@ -696,13 +696,77 @@ What happens when a pattern matches no file, a file is in no area or an area bre
 | `database list` | `code-graph database list` |
 | `database remove` | `code-graph database remove shop` |
 
-- **Where they are kept.** In `graph.db` alone ([What the file holds](#what-the-file-holds)), never in a file of the repo, so nothing is committed and another clone does not get them. An index keeps them; deleting `.code-graph/` deletes them.
+- **Where they are kept.** In `graph.db` alone ([What the file holds](#what-the-file-holds)), never in a file of the repo, so nothing is committed and another clone does not get them. An index keeps them; deleting `.code-graph/` deletes them, unless they were exported ([Exporting and importing what is declared](#exporting-and-importing-what-is-declared)).
 - **`list` reads them back**, opening the graph read-only as every read does. `area list` answers as the tool `code_graph_area_list`: each area with its purpose, parent, patterns, placements, file count and status with its reason, then the files in no area. `database list` answers each named database with its purpose and patterns. With none declared, each names its `set` command. The concepts' list is `concept list` ([Concepts](#concepts)).
 - **`set` adds the entry or replaces the whole of it.** An option left out is empty in the new entry. The one exception: an area written without `--place` keeps the symbols it places by name. To drop them all, remove the area and write it again.
 - **What a write is checked against** is what an index re-checks against: a host's `base` in a graph a host marked, else the layer built last. The answer names the layer and its commit. A file added since that commit is not found until `code-graph index` runs again.
 - **Exit codes.** A refused write exits 1, says why and changes nothing. A wrong or missing option exits 2. Removing a name the graph does not hold exits 1 and lists the names it does. With no graph built, each command says to run `code-graph index` first.
 - **A host's graph.** The commands write in it too, and the host sees the entries. One with an older schema is refused and left as it is, as `index` refuses it.
 - **No MCP tool writes them**: `code-graph mcp` stays read-only.
+
+## Exporting and importing what is declared
+
+Areas, concepts and named databases are written by people and agents, so no build can make them again. `graph.db` holds the only copy until someone exports it.
+
+| What happens to `graph.db` | Areas, concepts and named databases |
+|---|---|
+| An upgrade to a newer schema | Each is kept unchanged, from schema 1 on; placements exist since schema 20 and named databases since schema 22 |
+| A rebuild, `code-graph index --force` included | Each is kept. Areas and concepts are re-checked: their status may change, what was declared does not |
+| The file is deleted or damaged | All are lost. An import of an earlier export brings them back |
+
+**`code-graph knowledge export [--out <file>]`** writes them as one JSON text to the file, or to standard output, and then writes no file ([transfer.rs](../rust/knowledge/src/transfer.rs)). It only reads the graph.
+
+```json
+{
+  "formatVersion": 1,
+  "areas": [
+    {
+      "name": "billing",
+      "purpose": "Invoices and payments.",
+      "include": ["src/billing/**"],
+      "exclude": [],
+      "placements": [{ "path": "src/utils.ts", "qualifiedName": "formatInvoice" }]
+    }
+  ],
+  "concepts": [
+    {
+      "name": "Checkout",
+      "kind": "flow",
+      "body": "An order is charged before it is saved.",
+      "designPage": "docs/design/checkout.md#order-of-steps",
+      "anchors": [
+        { "path": "src/pay/charge.ts", "qualifiedName": "chargeCard" },
+        { "path": "src/orders.ts" }
+      ]
+    }
+  ],
+  "databases": [
+    { "name": "shop", "purpose": "Orders.", "include": ["db/shop/**"], "exclude": [] }
+  ]
+}
+```
+
+- **It keeps** every field a person declares. A nested area also has its `parent`, by name. An anchor with no `qualifiedName` is a whole file.
+- **It leaves out** what the graph works out or records: ids, authors, times, statuses, commits. No absolute path is in it.
+- **The built-in "tests" area is in it**, as the planner may change its patterns ([Areas](#areas)).
+- **The same content gives the same bytes.** Each group is sorted by name, and each list stays in its stored order, since the order of a concept's anchors has a meaning.
+
+**`code-graph knowledge import <file>`** checks the whole file, then writes it in one transaction.
+
+| Case | What happens |
+|---|---|
+| The graph has an entry of the same name | The file's replaces it, whole |
+| The graph has an entry the file does not name | It stays |
+| An area comes before its parent in the file | They are linked all the same |
+| An anchor, a placement, a design page or every file of an area is gone | The entry is kept, marked broken as a rebuild marks it, and listed with the reason. Writing one by hand is refused instead |
+| A database matches no file, or two databases hold one file | It is kept and listed. A database has no status to mark |
+| The file is not JSON, has another `formatVersion`, or holds an invalid entry or an unknown field | Nothing changes, and the error names the entry and the field |
+| No layer is built yet | The entries are stored, and the next index checks them |
+
+- **What it is checked against** is the layer a write by hand is checked against ([Concepts](#concepts)).
+- **Example.** `graph.db` was deleted. `code-graph index` builds the code's part again, `code-graph knowledge import declared.json` brings the rest back, and an export then gives the same file.
+- **Edge case.** `formatInvoice` was renamed since the export. The import keeps billing with its placement, marks it broken and says `places symbols gone: src/utils.ts#formatInvoice`.
+- **In a host's process**, `exportKnowledge(db)` answers the text, and `importKnowledge(db, actor, text, repoDir)` answers what it wrote, or the reason it wrote nothing.
 
 ## Consumers
 
@@ -1784,7 +1848,7 @@ flowchart LR
 | Map | `dirs`, `files`, `symbols`, `edges`, `may_edges` | a commit in git, one copy per layer |
 | Table shapes | `table_shapes`, `shape_columns`, `shape_foreign_keys` | a commit in git, one copy per layer |
 | Parse cache | `parsed` | file contents, keyed by blob, language and extractor version |
-| Concepts, areas and databases | `concepts`, `concept_anchors`, `areas`, `area_placements`, `databases` | nothing: agents write them, or a person from the command line, and a rebuild keeps them and re-checks the concepts and areas |
+| Concepts, areas and databases | `concepts`, `concept_anchors`, `areas`, `area_placements`, `databases` | nothing: agents write them, or a person from the command line, a rebuild keeps them and re-checks the concepts and areas, and [an export](#exporting-and-importing-what-is-declared) is their only copy outside the file |
 | Misses | `misses` | nothing: lookups that found nothing, or that an agent reported wrong |
 | Search | `symbols_fts`, `files_fts`, `dirs_fts` | the rows they index |
 

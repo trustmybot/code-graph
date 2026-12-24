@@ -38,7 +38,7 @@ pub struct Command {
 }
 
 /// The read commands, and those that declare areas, concepts and databases, by name.
-pub const COMMANDS: [Command; 16] = [
+pub const COMMANDS: [Command; 17] = [
     Command {
         name: "map",
         usage: usage::MAP_USAGE,
@@ -118,6 +118,11 @@ pub const COMMANDS: [Command; 16] = [
         name: "database",
         usage: usage::DATABASE_USAGE,
         run: crate::declare::database,
+    },
+    Command {
+        name: "knowledge",
+        usage: usage::KNOWLEDGE_USAGE,
+        run: crate::knowledge::knowledge,
     },
 ];
 

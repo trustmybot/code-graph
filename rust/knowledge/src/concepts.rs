@@ -51,6 +51,12 @@ fn anchor_present(
     Ok(found.is_some())
 }
 
+/// `designPageText` of the parsed page, as a concept stores it: the heading lowercased.
+pub(crate) fn design_page_text(text: &str) -> String {
+    let (path, heading) = parse_anchor(text);
+    anchor_text(&path, &heading.to_lowercase())
+}
+
 /// `designPageGone`: what of the design page `text` (`path` or `path#heading`) the commit lacks,
 /// said for the reader; none when its file and heading are there.
 fn design_page_gone(
@@ -182,12 +188,7 @@ pub fn upsert_concept(
             page_gone,
         });
     }
-    // `designPageText` of the parsed page: the heading lowercased.
-    let page = input.design_page.as_deref().map(|text| {
-        let (path, heading) = parse_anchor(text);
-        let heading = heading.to_lowercase();
-        anchor_text(&path, &heading)
-    });
+    let page = input.design_page.as_deref().map(design_page_text);
     let now = now_iso();
     let existing: Option<String> = db
         .query_row(

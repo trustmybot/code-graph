@@ -1018,6 +1018,44 @@ export declare function removeDatabase(db: Database, name: string): {
   removed: string;
 } | DatabaseRefusal;
 
+// ---- what is declared in a graph, exported and imported (rust/knowledge/src/transfer.rs)
+
+/** What an import wrote. */
+export type KnowledgeImported = {
+  /** How many entries of each group the text held. */
+  areas: number;
+  concepts: number;
+  databases: number;
+  /** The layer the entries were checked against and its commit; null when none is built yet, and the next build checks them. */
+  checked: {
+    layer: string;
+    commit: string;
+  } | null;
+  /** The entries kept although code or a page they name is gone, or, for a database, a file is in two of them. */
+  problems: {
+    kind: "area" | "concept" | "database";
+    name: string;
+    reason: string;
+  }[];
+};
+/** Why an import changed nothing, naming the entry and the field. */
+export type KnowledgeRefusal = {
+  reason: string;
+};
+/**
+ * The areas with their placements, the concepts with their anchors and design page and the named
+ * databases, as indented JSON sorted by name. It holds what was declared, the built-in "tests" area
+ * included, and no id, author, time, status or commit; the same content always gives the same text.
+ */
+export declare function exportKnowledge(db: Database): string;
+/**
+ * Reads the text of an export into the graph in one transaction. An entry replaces the one of its
+ * name, and those the text does not name stay. One whose anchor, placement, file or design page is
+ * gone is kept, marked broken as a rebuild marks it, and named in `problems`. A text with anything
+ * wrong in it changes nothing. `repoDir` is the git repo the design pages are read from.
+ */
+export declare function importKnowledge(db: Database, actor: Actor, text: string, repoDir: string): KnowledgeImported | KnowledgeRefusal;
+
 // ---- from the deleted src/knowledge/language-counts.ts
 
 /** How many files of a layer are in one language; `language` is null for the files with none. */

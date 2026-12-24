@@ -259,6 +259,35 @@ pub fn remove_concept(db: GraphRef, name: String) -> Result<String> {
     json_in_transaction(&db, |db| knowledge::concepts::remove_concept(db, &name))
 }
 
+/// `exportKnowledge(db)` on the graph `db`: its text.
+#[napi(js_name = "exportKnowledge")]
+pub fn export_knowledge(db: GraphRef) -> Result<String> {
+    db.on(open, |db| {
+        knowledge::transfer::export_knowledge(db).map_err(failure)
+    })
+}
+
+/// `importKnowledge(db, actor, text, repoDir)` on the graph `db`, as JSON text.
+#[napi(js_name = "importKnowledge")]
+pub fn import_knowledge(
+    db: GraphRef,
+    actor: String,
+    text: String,
+    repo_dir: String,
+) -> Result<String> {
+    use knowledge::transfer::{ImportAnswer, import_knowledge, parse_knowledge};
+    let answer = match parse_knowledge(&text) {
+        Ok(declared) => db.write(open, |db| {
+            import_knowledge(db, &actor, &declared, |commit: &str| {
+                lazy_commit_reader(&repo_dir, commit)
+            })
+            .map_err(failure)
+        })?,
+        Err(reason) => ImportAnswer::Refused { reason },
+    };
+    serde_json::to_string(&answer).map_err(failure)
+}
+
 /// A path's lane: "test" or "product" by the test rule alone.
 #[napi(js_name = "laneOf")]
 pub fn lane_of(path: String) -> String {
