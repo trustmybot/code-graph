@@ -15,14 +15,15 @@
 //! here must be the TypeScript server's text, `{"result":…,"jsonrpc":"2.0","id":…}`, key for key.
 use crate::build_setup::strategy_of;
 use crate::commands::{self, Fail};
+use crate::concept_list;
 use crate::diff::{DIFF_FORMS, DiffForm, Revision, diff_form, diff_json};
 use crate::repo::{self, GraphRead, Source};
 use code_graph_build::git_source::resolve_commit;
 use code_graph_read::GraphCache;
 use code_graph_read::{
-    self as read, AreaEdgesOptions, DeadCodeOptions, DuplicatesOptions, ImpactOptions,
-    UnresolvedOptions, answer_cap, area_edges, area_list, concepts, dead_code, duplicates, js_json,
-    text as lines, unresolved,
+    self as read, AreaEdgesOptions, ConceptPageOptions, DeadCodeOptions, DuplicatesOptions,
+    ImpactOptions, UnresolvedOptions, answer_cap, area_edges, area_list, concepts, dead_code,
+    duplicates, js_json, text as lines, unresolved,
 };
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
@@ -479,18 +480,37 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
         }
         "code_graph_concept_list" => match text_of(input, "name") {
             None => {
-                let query = text_of(input, "query");
-                json!({ "concepts": to_value(concepts::list_concepts(graph, query.as_deref()).map_err(|e| e.message)?)? })
+                let options = ConceptPageOptions {
+                    query: text_of(input, "query"),
+                    path: text_of(input, "path"),
+                    area: text_of(input, "area"),
+                    names_only: input
+                        .get("names_only")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    gaps: text_of(input, "gaps"),
+                    limit: number_of(input, "limit"),
+                    offset: number_of(input, "offset"),
+                };
+                concept_list::list_answer(read, &options).map_err(fail_text)?
             }
-            Some(name) => match concepts::get_concept(graph, &name).map_err(|e| e.message)? {
-                Some(concept) => json!({ "concepts": [to_value(concept)?] }),
-                None => {
+            Some(name) => {
+                // A query beside a name has always been left out; the other fields would be too, unsaid.
+                if let Some(field) = input
+                    .keys()
+                    .find(|field| !["name", "query"].contains(&field.as_str()))
+                {
                     return Err(format!(
-                        "no concept {} in the code graph; call code_graph_concept_list without name to see the concepts it has",
-                        js_json::stringify(&Value::String(name))
+                        "code_graph_concept_list reads one concept by name and takes no {field} with it; leave out name to list concepts"
                     ));
                 }
-            },
+                concept_list::named_answer(
+                    read,
+                    &name,
+                    "call code_graph_concept_list without name to see the concepts it has",
+                )
+                .map_err(fail_text)?
+            }
         },
         other => return Err(format!("no answer for {other}")),
     };

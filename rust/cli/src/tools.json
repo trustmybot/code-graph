@@ -529,7 +529,7 @@
     "title": "List the code graph's concepts",
     "group": "planning",
     "listedWhen": "concepts",
-    "description": "List the code graph's concepts, the flows and rules that span files, or read one by name. Use it when you need to learn how something moves through the code, or what must always hold, before changing it. Returns JSON: each concept with its body, anchors, design page and whether they still exist. To plan a change, code_graph_scope drafts its files and tests in one call.",
+    "description": "List the code graph's concepts, the flows and rules that span files, or read one by name. Use it when you need to learn how something moves through the code, or what must always hold, before changing it. Returns JSON: each concept with its body, anchors, design page and whether they still exist, and total, more and nextOffset to page. Survey them with names_only, or find those anchored in a path or area. With gaps, list the files no concept anchors, or the anchors no product code calls, each a lead to check. To plan a change, code_graph_scope drafts its files and tests in one call.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -540,6 +540,40 @@
         "query": {
           "type": "string",
           "description": "Only concepts with each word in name or body."
+        },
+        "path": {
+          "type": "string",
+          "description": "Only concepts anchored in this file, or under this folder.",
+          "pattern": "\\S"
+        },
+        "area": {
+          "type": "string",
+          "description": "Only concepts anchored in this area and those nested in it.",
+          "pattern": "\\S"
+        },
+        "names_only": {
+          "type": "boolean",
+          "description": "Each concept as name, kind, status and anchorCount."
+        },
+        "gaps": {
+          "type": "string",
+          "description": "In the path or area, or the whole repo: files no concept anchors, or anchors with no product caller, as code_graph_dead judges them.",
+          "enum": [
+            "files",
+            "anchors"
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Rows per page.",
+          "minimum": 1,
+          "maximum": 200
+        },
+        "offset": {
+          "type": "integer",
+          "description": "Rows to skip, to read the next page.",
+          "minimum": 0,
+          "maximum": 1000000
         }
       },
       "required": [],

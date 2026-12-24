@@ -4,6 +4,7 @@
 pub mod args;
 pub mod build_setup;
 pub mod commands;
+mod concept_list;
 pub mod diff;
 pub mod mcp;
 pub mod repo;

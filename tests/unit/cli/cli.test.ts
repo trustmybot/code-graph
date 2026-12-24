@@ -432,11 +432,11 @@ describe("usage errors exit 2", () => {
     expect(sections.map((s) => s.heading)).toEqual(["Planning", "Coding", "Debugging and review", "Setup"]);
     const rows = sections.flatMap((s) => s.lines.map((line) => ({ heading: s.heading, row: /^  (\S+)( +)(\S.*)$/.exec(line)! })));
     const names = rows.map(({ row }) => row[1]);
-    expect(names.sort()).toEqual(["dead", "diff", "duplicates", "edges", "find", "impact", "index", "map", "mcp", "path", "scope", "stats", "symbol", "tests-for", "tools", "unresolved"]);
+    expect(names.sort()).toEqual(["concept", "dead", "diff", "duplicates", "edges", "find", "impact", "index", "map", "mcp", "path", "scope", "stats", "symbol", "tests-for", "tools", "unresolved"]);
     expect(new Set(names).size).toBe(names.length);
     const byHeading = Object.fromEntries(sections.map((s) => [s.heading, s.lines.map((line) => line.trim().split(/ +/)[0])]));
     expect(byHeading).toEqual({
-      Planning: ["map", "find", "scope", "stats", "impact", "tests-for"],
+      Planning: ["map", "find", "scope", "stats", "impact", "tests-for", "concept"],
       Coding: ["symbol", "edges", "duplicates"],
       "Debugging and review": ["path", "unresolved", "dead", "diff"],
       Setup: ["index", "tools", "mcp"],

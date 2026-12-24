@@ -131,6 +131,7 @@ code-graph scope --objective "install a tool" --anchor installTool   # a change'
 code-graph stats                       # the commit it was built from, languages, calls by state, notes
 code-graph impact buildLayer --may     # callers at every depth, may-edge callers apart, then the covering tests
 code-graph tests-for lookupSymbol scope   # the tests to run for a change to these symbols
+code-graph concept list --names-only   # the concepts; by --path or --area, and what none covers by --gaps
 
 # Coding: look up what you are about to change
 code-graph symbol buildLayer           # a symbol's or a file's callers, callees and tests

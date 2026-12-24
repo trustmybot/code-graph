@@ -1,5 +1,26 @@
 //! The usage text of each command, as its --help writes it.
 
+pub const CONCEPT_USAGE: &str = r#"Usage: code-graph concept list [--name <name>] [--query <words>] [--path <path>] [--area <area>] [--names-only] [--gaps files|anchors] [--limit <n>] [--offset <n>]
+  List the concepts, the flows and rules agents wrote over the code, broken ones first. With --path
+  or --area, those with an anchor there; with both, those with an anchor in both. With --gaps, what
+  the concepts leave out there, or in the whole repo:
+    files     the files no concept has an anchor in
+    anchors   the anchored functions, methods and classes no product code calls, as `code-graph dead`
+              judges them: unused, re-export-only, test-only or test-only-chain. A row is a lead to
+              check, not proof. The anchors not judged are counted.
+  --name <name>      one concept, by its name or id; takes no other filter
+  --query <words>    only concepts with each word in name or body
+  --path <path>      a file, or a folder and all under it, from the repo's top
+  --area <area>      only this area and those nested in it
+  --names-only       each concept as its name, kind, status and anchor count
+  --gaps <what>      files or anchors
+  --limit <n>        rows per page, 1 to 200; default 200
+  --offset <n>       rows to skip, to read the next page; default 0
+  --ref <ref>    the commit to compare the graph to; default HEAD
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
 pub const DEAD_USAGE: &str = r#"Usage: code-graph dead [--category <list>] [--kind <kind>] [--area <area>] [--skip-area <area>]... [--limit <n>] [--offset <n>]
   List dead code: production functions, methods and classes nothing references (unused), those only
   test code reaches, by a call or through production code only tests reach (test-only, the latter
@@ -218,6 +239,7 @@ Planning:
   stats       show what the graph holds
   impact      list a symbol's callers at every depth and the tests that cover them
   tests-for   list the tests to run for a change to the named symbols
+  concept     list the concepts, by place too, and what no concept covers
 
 Coding:
   symbol      show a symbol's or a file's callers, callees and tests

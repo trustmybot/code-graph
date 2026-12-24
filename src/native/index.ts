@@ -356,12 +356,16 @@ export function callPathsNative(db: GraphArg, layer: string, from: string, to: s
 /** What `unplacedFiles` answers: how many files of a layer are in no area, and the first of them. */
 export type UnplacedFiles = { count: number; files: string[] };
 
+/** What a page of concepts is asked, in any of its shapes. */
+export type ConceptPageNativeOptions = import("../types.ts").ConceptPageOptions & { namesOnly?: boolean; gaps?: "files" | "anchors" };
+
 /** The addon's lookups of code_graph_area_list and code_graph_concept_list. */
 type KnowledgeAddon = {
   listAreas(db: GraphArg): Area[];
   unplacedFiles(db: GraphArg, layer: string, limit?: number): UnplacedFiles;
   listConcepts(db: GraphArg, query?: string): Concept[];
   getConcept(db: GraphArg, idOrName: string): Concept | null;
+  conceptPage(db: GraphArg, layer: string, options?: ConceptPageNativeOptions): unknown;
 };
 
 function knowledgeAddon(): KnowledgeAddon {
@@ -384,6 +388,11 @@ export function unplacedFilesNative(db: GraphArg, layer: string, limit?: number)
 /** Every concept of the graph `db`, opened read-only, or those holding each word of `query`, broken ones first: the Rust twin of listConcepts. */
 export function listConceptsNative(db: GraphArg, query?: string): Concept[] {
   return knowledgeAddon().listConcepts(db, query);
+}
+
+/** A page of the concepts of the graph `db`, opened read-only, or what they leave out in a place of `layer`: `conceptPage`. */
+export function conceptPageNative(db: GraphArg, layer: string, options: ConceptPageNativeOptions = {}): unknown {
+  return knowledgeAddon().conceptPage(db, layer, options);
 }
 
 /** The concept of the graph `db`, opened read-only, whose id or name is `idOrName`, or null: the Rust twin of getConcept. */

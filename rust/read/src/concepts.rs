@@ -109,7 +109,10 @@ fn query_words(query: &str) -> Vec<String> {
 }
 
 /// `listConcepts`: every concept, or those whose name or body holds each word of `query`; broken ones first.
-fn concepts(db: &Connection, query: Option<&str>) -> rusqlite::Result<Vec<ConceptAnswer>> {
+pub(crate) fn concepts(
+    db: &Connection,
+    query: Option<&str>,
+) -> rusqlite::Result<Vec<ConceptAnswer>> {
     let words = query_words(query.unwrap_or(""));
     let mut statement = db.prepare(&format!(
         "SELECT {CONCEPT_COLUMNS} FROM concepts ORDER BY status = 'verified', name"

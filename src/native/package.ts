@@ -177,6 +177,7 @@ export const areasOfSymbols: Knowledge["areasOfSymbols"] = (db, layer, symbols) 
 export const lanesOfSymbols: Knowledge["lanesOfSymbols"] = (db, layer, symbols) => native.lanesOfSymbolsNative(on(db), layer, symbols);
 export const getConcept: Knowledge["getConcept"] = (db, idOrName) => native.getConceptNative(on(db), idOrName);
 export const listConcepts: Knowledge["listConcepts"] = (db, query) => native.listConceptsNative(on(db), query);
+export const conceptPage = ((db, layer, options) => classifying(() => native.conceptPageNative(on(db), layer, options))) as Knowledge["conceptPage"];
 export const parseAnchor: Knowledge["parseAnchor"] = (text) => native.parseAnchorNative(text);
 export const upsertConcept: Knowledge["upsertConcept"] = (db, actor, input, at) => classifying(() => native.upsertConceptNative(on(db), actor, input, at));
 export const getDatabase: Knowledge["getDatabase"] = (db, idOrName) => native.getDatabaseNative(on(db), idOrName);

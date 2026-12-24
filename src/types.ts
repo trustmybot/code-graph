@@ -934,6 +934,48 @@ export declare function upsertConcept(db: Database, actor: Actor, input: {
 export declare function getConcept(db: Database, idOrName: string): Concept | null;
 /** Every concept, or those whose name or body holds each word of `query`; broken ones first. */
 export declare function listConcepts(db: Database, query?: string): Concept[];
+/** A page of a list: `total` counts every row, and `more` those after this page, whose first is at `nextOffset`. */
+export type ConceptPaging = {
+  total: number;
+  offset: number;
+  limit: number;
+  more: number;
+  /** Left out on the last page. */
+  nextOffset?: number;
+};
+/** What a page of concepts is asked: those anchored in both `path` and `area`, when given. */
+export type ConceptPageOptions = {
+  /** Only the concepts whose name or body holds each word; not with `gaps`. */
+  query?: string;
+  /** A file, or a folder and all under it, from the repo's top. */
+  path?: string;
+  /** An area and those nested in it. */
+  area?: string;
+  /** Rows per page: 200, the most, when absent. */
+  limit?: number;
+  offset?: number;
+};
+/** A concept without its body and anchors. */
+export type ConceptName = Pick<Concept, "name" | "kind" | "status"> & { anchorCount: number };
+/** An anchored symbol no product code calls: its row of the dead-code listing, and the concepts it is in. */
+export type UncalledAnchor = DeadCodeRow & { concepts: string[] };
+export type UncalledAnchors = ConceptPaging & {
+  /** In the dead-code listing's order: `unused`, then `test-only`, each surest first. */
+  anchors: UncalledAnchor[];
+  /** The anchors not judged: on a file, gone from the graph, test code or of a kind the dead-code listing never has, or counted there since an unproven use may reach them. */
+  notJudged: { files: number; gone: number; otherKinds: number; unproven: number };
+  /** That a row is a lead to check, not proof. */
+  note: string;
+};
+/**
+ * A page of the concepts, broken ones first, whole or with `namesOnly` by name; with `gaps`, the
+ * files of `layer` no concept is anchored in, or the anchors no product code calls. An unknown area
+ * throws UnknownAreaError; a path the graph does not hold throws too.
+ */
+export declare function conceptPage(db: Database, layer: string, options: ConceptPageOptions & { gaps: "files" }): ConceptPaging & { files: string[] };
+export declare function conceptPage(db: Database, layer: string, options: ConceptPageOptions & { gaps: "anchors" }): UncalledAnchors;
+export declare function conceptPage(db: Database, layer: string, options: ConceptPageOptions & { namesOnly: true }): ConceptPaging & { concepts: ConceptName[] };
+export declare function conceptPage(db: Database, layer: string, options?: ConceptPageOptions): ConceptPaging & { concepts: Concept[] };
 
 // ---- from the deleted src/knowledge/databases.ts
 

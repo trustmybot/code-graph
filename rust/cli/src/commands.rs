@@ -37,7 +37,7 @@ pub struct Command {
 }
 
 /// The read commands, by name.
-pub const COMMANDS: [Command; 13] = [
+pub const COMMANDS: [Command; 14] = [
     Command {
         name: "map",
         usage: usage::MAP_USAGE,
@@ -67,6 +67,11 @@ pub const COMMANDS: [Command; 13] = [
         name: "tests-for",
         usage: usage::TESTS_FOR_USAGE,
         run: tests_for,
+    },
+    Command {
+        name: "concept",
+        usage: usage::CONCEPT_USAGE,
+        run: concept,
     },
     Command {
         name: "symbol",
@@ -105,19 +110,19 @@ pub const COMMANDS: [Command; 13] = [
     },
 ];
 
-const REF: Opt = text("ref");
+pub(crate) const REF: Opt = text("ref");
 
 /// `parseCommand(args, options)`: a malformed command line is a usage error.
-fn parse(args: &[String], options: &[Opt]) -> Result<Parsed, Fail> {
+pub(crate) fn parse(args: &[String], options: &[Opt]) -> Result<Parsed, Fail> {
     args::parse(args, options).map_err(Fail::Usage)
 }
 
-fn usage_error(message: impl Into<String>) -> Fail {
+pub(crate) fn usage_error(message: impl Into<String>) -> Fail {
     Fail::Usage(message.into())
 }
 
 /// A lookup's answer as the JSON object its text is.
-fn value<T: Serialize>(answer: T) -> Result<Value, Fail> {
+pub(crate) fn value<T: Serialize>(answer: T) -> Result<Value, Fail> {
     serde_json::to_value(answer)
         .map_err(|error| Fail::Failure(format!("could not write the answer as JSON: {error}")))
 }
@@ -136,7 +141,7 @@ pub fn with_note(answer: Value, note: Map<String, Value>) -> Value {
 
 /// `read(io, values, answer, lines)`: opens the graph of the repo the options name and answers,
 /// as JSON with --json, else as the freshness lines and the answer's lines.
-fn answer_read(
+pub(crate) fn answer_read(
     values: &Parsed,
     cwd: &Path,
     answer: impl FnOnce(&GraphRead) -> Result<Value, Fail>,
@@ -217,7 +222,7 @@ fn is_safe_integer(n: f64) -> bool {
 }
 
 /// `wholeNumber(name, value, min, max)`: a whole number option, or `None` when not given.
-fn whole_number(
+pub(crate) fn whole_number(
     name: &str,
     value: Option<&str>,
     min: f64,
@@ -243,7 +248,7 @@ fn whole_number(
     Ok(Some(n))
 }
 
-fn help(usage: &str) -> Result<Out, Fail> {
+pub(crate) fn help(usage: &str) -> Result<Out, Fail> {
     Ok(vec![usage.to_string()])
 }
 
@@ -739,6 +744,18 @@ fn impact(args: &[String], cwd: &Path) -> Result<Out, Fail> {
         |read| impact_answer(read, &name, &options),
         lines::impact_lines,
     )
+}
+
+/// `concept <subcommand>`: what the graph's concepts are asked.
+fn concept(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+    match args.split_first() {
+        Some((subcommand, rest)) => match subcommand.as_str() {
+            "list" => crate::concept_list::list(rest, cwd),
+            "--help" | "-h" => help(usage::CONCEPT_USAGE),
+            other => Err(usage_error(format!("concept has no subcommand {other}"))),
+        },
+        None => Err(usage_error("concept needs a subcommand: list")),
+    }
 }
 
 fn tests_for(args: &[String], cwd: &Path) -> Result<Out, Fail> {
