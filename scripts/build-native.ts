@@ -34,13 +34,16 @@ const INCLUDE = /\binclude_(?:str|bytes)!\s*\(\s*"([^"]+)"\s*\)/g;
 /** A `path = "…"` entry of a Cargo.toml: a path dependency, or a target's own file, told apart by whether it names a crate folder. */
 const CARGO_PATH = /^\s*(?:[\w-]+\s*=\s*\{[^}\n]*?\b)?path\s*=\s*"([^"]+)"/gm;
 
-/** The files of the crate at `crate` its build reads: its src folder, Cargo.toml and build.rs, and every file a Rust file of it includes. */
+/** The files of the crate at `crate` its build reads: its src folder, the vendored sources its build.rs compiles, Cargo.toml and build.rs, and every file a Rust file of it includes. */
 function crateSources(crate: string): string[] {
-  const rust = readdirSync(path.join(crate, "src"), { recursive: true, withFileTypes: true })
+  const own = ["src", "vendor"]
+    .map((folder) => path.join(crate, folder))
+    .filter((folder) => existsSync(folder))
+    .flatMap((folder) => readdirSync(folder, { recursive: true, withFileTypes: true }))
     .filter((entry) => entry.isFile())
     .map((entry) => path.join(entry.parentPath, entry.name));
   const buildScript = path.join(crate, "build.rs");
-  const files = existsSync(buildScript) ? [...rust, buildScript] : rust;
+  const files = existsSync(buildScript) ? [...own, buildScript] : own;
   const included = files
     .filter((file) => file.endsWith(".rs"))
     .flatMap((file) => [...readFileSync(file, "utf8").matchAll(INCLUDE)].map((match) => path.resolve(path.dirname(file), match[1]!)));
@@ -57,7 +60,7 @@ function pathDependencies(crate: string): string[] {
 
 /**
  * The files the addon is built from: each crate of the workspace, and each crate outside it that one names as a path
- * dependency (src/languages/sql/parser), with its src folder, Cargo.toml, build.rs and the files its Rust includes with
+ * dependency (src/languages/sql/parser), with its src and vendor folders, Cargo.toml, build.rs and the files its Rust includes with
  * include_str! or include_bytes! (src/linguist/data, the lists under src/languages); and the workspace's Cargo.toml and Cargo.lock.
  */
 export function addonSources(workspace: string): string[] {

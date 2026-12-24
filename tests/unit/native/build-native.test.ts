@@ -112,6 +112,9 @@ describe("the addon's inputs in this project", () => {
     "src/languages/python/builtins.ts",
     "src/languages/rust/keywords.ts",
     "src/languages/typescript/globals.ts",
+    "rust/extract/build.rs",
+    "rust/extract/vendor/tree-sitter-scss/src/parser.c",
+    "rust/extract/vendor/tree-sitter-scss/src/scanner.c",
   ]) {
     test(`${file} is an input of the addon`, () => {
       expect(sources.has(path.join(project, file))).toBe(true);

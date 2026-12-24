@@ -16,6 +16,7 @@ use crate::md5_hex::md5_hex;
 use crate::tree::{named, parse, start_line, text};
 
 mod markup;
+mod scss_grammar;
 
 pub use markup::extract_style_blocks;
 
@@ -31,7 +32,7 @@ impl Dialect {
     fn grammar(self) -> Language {
         match self {
             Dialect::Css => tree_sitter_css::LANGUAGE.into(),
-            Dialect::Scss => tree_sitter_scss::language(),
+            Dialect::Scss => scss_grammar::language(),
             Dialect::Less => tree_sitter_less::language(),
         }
     }
