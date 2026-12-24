@@ -725,6 +725,7 @@ On a damaged file `index`, `knowledge import` and `knowledge export` stop, leave
 **`code-graph knowledge export [--out <file>]`** writes them as one JSON text to the file, or to standard output, and then writes no file ([transfer.rs](../rust/knowledge/src/transfer.rs)). It only reads the graph. code-graph puts nothing in a repo's history, so keep the file outside the repo.
 
 - **`--out` replaces a file whole or not at all.** The text goes to a new file beside it, which then takes its name, so a full disk leaves the old export as it was. A symlink is followed to its target.
+- **`--out` never replaces the graph.** The export is refused, with nothing written, when the file is `graph.db` or one SQLite keeps beside it (`-wal`, `-shm`, `-journal`), also through a relative path, a symlink, a hard link or another letter case where the file system ignores case. Edge case: on Windows a hard link to the graph is not refused; only that name gets the new file, and the graph stays.
 - **A graph with nothing declared replaces no file.** The export is refused, since after a lost graph it would put an empty file in the place of a good one. The built-in "tests" area counts only once someone changed it. A file that is not there yet is written.
 
 ```json

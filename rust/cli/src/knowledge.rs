@@ -54,13 +54,20 @@ fn export(values: &Parsed, cwd: &Path) -> Result<Out, Fail> {
             repo::index_command_text(&top, "HEAD", name_repo)
         )));
     }
+    let out = values.text("out").map(|out| repo::resolve(cwd, out));
+    if let Some(out) = &out
+        && is_graph_file(Path::new(out), Path::new(&file))
+    {
+        return Err(Fail::Failure(format!(
+            "{out} was left as it is: it is the code graph of {top}, or a file SQLite keeps beside it, and an export would replace what it holds; name another file"
+        )));
+    }
     let (text, is_empty) = exported(&file, &top, name_repo)
         .map_err(|fail| fail.with_damage_advice(&file, &top, name_repo))?;
-    let Some(out) = values.text("out") else {
+    let Some(out) = out else {
         // The line end is written by the caller, so the output is the file `--out` writes.
         return Ok(vec![text.trim_end_matches('\n').to_string()]);
     };
-    let out = repo::resolve(cwd, out);
     if is_empty && Path::new(&out).is_file() {
         return Err(Fail::Failure(format!(
             "{out} was left as it is: the graph of {top} declares no area, concept or database, so an export would replace that file with one that holds nothing; name another file, or remove that one first"
@@ -102,6 +109,57 @@ fn link_target(path: &Path) -> PathBuf {
         target = target.parent().unwrap_or(Path::new("/")).join(next);
     }
     target
+}
+
+/// Whether a write to `out` reaches the graph file `graph`, which is there, or one of the files
+/// SQLite keeps beside it, there or not yet.
+fn is_graph_file(out: &Path, graph: &Path) -> bool {
+    // SQLite names them after the file a symlink leads to.
+    let Ok(graph) = fs::canonicalize(graph) else {
+        return false;
+    };
+    let (Some(folder), Some(name)) = (graph.parent(), graph.file_name()) else {
+        return false;
+    };
+    let name = name.to_string_lossy();
+    let beside = ["-wal", "-shm", "-journal"].map(|suffix| format!("{name}{suffix}"));
+    if same_file(out, &graph) || beside.iter().any(|side| same_file(out, &folder.join(side))) {
+        return true;
+    }
+    // A file that is not there yet has only its folder and its name to compare.
+    let target = link_target(out);
+    let (Some(target_folder), Some(target_name)) = (target.parent(), target.file_name()) else {
+        return false;
+    };
+    if !same_file(target_folder, folder) {
+        return false;
+    }
+    let target_name = target_name.to_string_lossy();
+    let ignores_case = same_file(&folder.join(name.to_ascii_uppercase()), &graph);
+    beside.iter().any(|side| {
+        *side == target_name || (ignores_case && side.eq_ignore_ascii_case(&target_name))
+    })
+}
+
+/// Whether both paths lead to one file or folder that is there, by its device and inode.
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+/// Whether both paths lead to one file or folder that is there, by its resolved path, which has the
+/// letter case on the disk: stable Rust reads no file id here. A hard link counts as another file,
+/// which costs the graph nothing, as `replace_file` gives that name a new file and leaves the old.
+#[cfg(not(unix))]
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// Writes `text` to `path` whole or not at all: to a new file beside it, which then takes its name,

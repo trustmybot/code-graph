@@ -2,7 +2,7 @@
 // writes the areas, concepts and named databases as one text and `knowledge import` reads it back
 // (rust/knowledge/src/transfer.rs), and a schema upgrade and a forced rebuild keep each as it was.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { type Actor, exportKnowledge, getConcept, getDatabase, GRAPH_SCHEMA_VERSION, importKnowledge, listAreas, listConcepts, listDatabases, openGraphDb, TESTS_AREA, upsertArea, upsertConcept, upsertDatabase } from "../../src/index.ts";
@@ -288,6 +288,70 @@ describe("an export that is not written leaves the file there as it was", () => 
     onGraph((db) => expect(upsertArea(db, PLANNER, { name: TESTS_AREA, purpose: "Every test.", include: ["qa/**"], exclude: [] }, commit)).toHaveProperty("area"));
     await ok("knowledge", "export", "--out", "kept.json");
     expect(readFileSync(inRepo("kept.json"), "utf8")).toContain("qa/**");
+  });
+
+  const SIDES = ["-wal", "-shm", "-journal"];
+  /** Exports to `out` are refused as the graph; `kept` are the files whose bytes must stay. */
+  async function refusedAsGraph(outs: string[], kept: string[]): Promise<void> {
+    const bytes = () => kept.map((file) => readFileSync(file).toString("base64"));
+    const names = () => readdirSync(inRepo(".code-graph")).sort();
+    const before = { bytes: bytes(), names: names() };
+    for (const out of outs) {
+      const run = await cg("knowledge", "export", "--out", out);
+      expect({ out, code: run.code, stdout: run.out }).toEqual({ out, code: 1, stdout: "" });
+      expect(run.err).toContain("it is the code graph of");
+      expect(run.err).toContain("name another file");
+      expect({ bytes: bytes(), names: names() }).toEqual(before);
+    }
+  }
+
+  test("the graph, however it is named, and the files SQLite keeps beside it are refused", async () => {
+    await index();
+    declare();
+    const graph = inRepo(".code-graph/graph.db");
+    const text = await ok("knowledge", "export");
+    const outs = [graph, ".code-graph/graph.db", "src/../.code-graph/graph.db", ...SIDES.map((side) => `${graph}${side}`), ...SIDES.map((side) => `.code-graph/graph.db${side}`)];
+    if (process.platform !== "win32") {
+      symlinkSync(".code-graph/graph.db", inRepo("link"));
+      symlinkSync("link", inRepo("link-to-link"));
+      symlinkSync(".code-graph", inRepo("folder"));
+      symlinkSync(".code-graph/graph.db-wal", inRepo("dangling"));
+      linkSync(graph, inRepo("hard"));
+      outs.push("link", "link-to-link", "folder/graph.db", "folder/graph.db-journal", "dangling", "hard");
+    }
+    const ignoresCase = existsSync(inRepo(".code-graph/GRAPH.DB"));
+    if (ignoresCase) outs.push(".code-graph/GRAPH.DB", ".Code-Graph/Graph.db", ".code-graph/GRAPH.DB-WAL");
+    // The files beside the graph are named while none is there: macOS's SQLite leaves them after a close.
+    onGraph((db) => db.query("PRAGMA wal_checkpoint(TRUNCATE)").all());
+    for (const side of SIDES) rmSync(`${graph}${side}`, { force: true });
+    await refusedAsGraph(outs, [graph]);
+    expect(await ok("knowledge", "export")).toBe(text);
+
+    // Only the graph's own files: another name in its folder, or its name in another folder, is written.
+    mkdirSync(inRepo("out"));
+    for (const other of [".code-graph/graph.db-kept", "out/graph.db", "out/graph.db-wal"]) {
+      await ok("knowledge", "export", "--out", other);
+      expect(readFileSync(inRepo(other), "utf8")).toBe(`${text}\n`);
+    }
+  });
+
+  test("the files SQLite keeps beside an open graph are refused, and what they hold stays", async () => {
+    await index();
+    const graph = inRepo(".code-graph/graph.db");
+    const open = openGraphDb(repo);
+    try {
+      declare();
+      expect(statSync(`${graph}-wal`).size).toBeGreaterThan(0);
+      const outs = ["-wal", "-shm"].map((side) => `${graph}${side}`);
+      if (process.platform !== "win32") {
+        linkSync(`${graph}-wal`, inRepo("hard-wal"));
+        outs.push("hard-wal");
+      }
+      await refusedAsGraph(outs, [graph, `${graph}-wal`]);
+    } finally {
+      open.close();
+    }
+    expect(JSON.parse(await ok("knowledge", "export"))).toEqual(EXPORTED);
   });
 
   test("one concept or one named database alone is something declared", async () => {
