@@ -49,11 +49,13 @@ const SHARED: Record<string, string> = {
     "export function port() { return 3; }",
     "export function Modal() { return 4; }",
     "export class Server { Port() { return 5; } }",
-    "export function screen() { return toolbar() + Panel() + port() + Modal(); }",
+    "export class Drawer { #side() { return 6; } open() { return this.#side(); } }",
+    "export class cache { static size() { return 7; } }",
+    "export function screen() { return toolbar() + Panel() + port() + Modal() + new Drawer().open() + cache.size(); }",
   ),
   "tests/ui.test.ts": lines('import { screen } from "../src/ui.ts";', "export function checksScreen() { return screen(); }"),
-  "src/ui.css": lines(".badge { top: 0 }", ".panel { top: 0 }", "#masthead { top: 0 }", ".Footer { top: 0 }", ".footer { top: 0 }"),
-  "config/ui.json": '{ "port": 1, "modal": 2, "server": { "port": 3, "host": "h" }, "theme": "x" }\n',
+  "src/ui.css": lines(".badge { top: 0 }", ".panel { top: 0 }", "#masthead { top: 0 }", ".Footer { top: 0 }", ".footer { top: 0 }", "#side { top: 0 }"),
+  "config/ui.json": '{ "port": 1, "modal": 2, "server": { "port": 3, "host": "h" }, "theme": "x", "cache": { "size": 4 } }\n',
 };
 
 let scratch: string;
@@ -183,6 +185,26 @@ describe("a name code shares with a selector or a settings key", () => {
     ["server.port", "setting server.port"],
   ])("a selector written with its mark and a key written with its path are reached: %s", (name, symbol) => {
     expect(taken(name)).toEqual(only(symbol));
+  });
+
+  test.each([
+    ["a selector with its mark", "#side", "method Drawer.#side", "src/ui.css", "selector #side"],
+    ["a nested key with its path", "cache.size", "method cache.size", "config/ui.json", "setting cache.size"],
+  ])("code that has exactly the full name answers, and the file reaches the other: %s", (_shape, name, code, file, other) => {
+    expect(taken(name)).toEqual(only(code));
+    const anchored = (anchor: string) => scope(shared, LAYER, { objective: "", anchors: [anchor] }).files.filter((hit) => hit.via.includes("anchor")).map((hit) => hit.path);
+    expect(anchored(name)).toEqual(["src/ui.ts"]);
+
+    const [kind, qualifiedName] = other.split(" ");
+    expect(lookupSymbol(shared, LAYER, name, file).cards.map((card) => card.symbol)).toMatchObject([{ kind, qualifiedName, path: file }]);
+    expect(impact(shared, LAYER, `${file}#${name}`).symbol).toMatchObject({ kind, qualifiedName, path: file });
+    expect(testsFor(shared, LAYER, [`${file}#${name}`]).symbols).toMatchObject([{ kind, qualifiedName, path: file }]);
+    expect(anchored(`${file}#${name}`)).toEqual([file]);
+  });
+
+  test("symbol takes the file apart from the name, not as path#name", () => {
+    expect(lookupSymbol(shared, LAYER, "config/ui.json#modal").cards).toEqual([]);
+    expect(lookupSymbol(shared, LAYER, "modal", "config/ui.json").cards.map((card) => card.symbol)).toMatchObject([{ kind: "setting", qualifiedName: "modal" }]);
   });
 
   test("the file reaches a selector or a key whose name the code has", () => {
