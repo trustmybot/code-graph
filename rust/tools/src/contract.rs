@@ -101,7 +101,8 @@ pub fn may_candidates(may: &[MayEdgeGroup]) -> usize {
 
 /// The tool's answer for one call (CODE_GRAPH.md, "Name-based and type-based resolution"):
 /// resolved to one node or more, external, unresolved with the reason it states, each with its may
-/// edges; or, for a name in a macro's input, not a call, or a call of its own named symbol.
+/// edges; or, for a name in a macro's input, not a call, or no answer, when the tool cannot read the
+/// macro; or a call of its own named symbol.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToolAnswer {
     Resolved {
@@ -116,6 +117,7 @@ pub enum ToolAnswer {
         may: Vec<MayEdgeGroup>,
     },
     NotACall,
+    Unanswered,
     Own,
 }
 
@@ -141,6 +143,10 @@ impl Serialize for ToolAnswer {
             }
             ToolAnswer::NotACall => {
                 map.serialize_entry("call", &false)?;
+                return map.end();
+            }
+            ToolAnswer::Unanswered => {
+                map.serialize_entry("call", "unanswered")?;
                 return map.end();
             }
             ToolAnswer::Own => {
@@ -431,6 +437,7 @@ mod tests {
             r#"{"state":"unresolved","reason":"untyped-receiver"}"#
         );
         assert_eq!(json(&ToolAnswer::NotACall), r#"{"call":false}"#);
+        assert_eq!(json(&ToolAnswer::Unanswered), r#"{"call":"unanswered"}"#);
         assert_eq!(json(&ToolAnswer::Own), r#"{"call":"own"}"#);
     }
 

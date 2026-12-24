@@ -181,8 +181,8 @@ export interface ExtractedEdge {
   target?: number;
   // 1 on a name written as a call inside a macro's input, which the parser cannot see as code
   // (CODE_GRAPH.md, "Inside a macro, the tool says what is a call"). The language's tool says
-  // whether it is a call, and one it does not answer as a call is dropped; with no tool to ask, it
-  // is a call that is unresolved, and no edge is made from it.
+  // whether it is a call, and one it answers as another symbol is dropped; with no answer, it is a
+  // call that is unresolved, with a may edge to `target`, here a candidate and no proof.
   inMacro?: 1;
   // On a 'reads_config' edge (CODE_GRAPH.md, "Settings keys"): the path of the key the code reads,
   // outermost part first, in the settings file `hint` names as an import of that file writes it.
@@ -485,13 +485,15 @@ export type AccessAnswer = { fields: readonly number[]; accessors: readonly numb
 // a local closure (CODE_GRAPH.md, "A call proven to run code of its own named symbol is resolved, with
 // no edge"): it is resolved, its target is that symbol, and no edge is drawn. Like `{ call: false }`,
 // it has no may edges.
+// `{ call: 'unanswered' }`, for a name in a macro's input, says the tool has no answer, as when it
+// cannot expand the macro: the name is answered as name-based resolution answers it.
 // An unresolved answer may say why it has no target (UnresolvedReason, CODE_GRAPH.md, "The three states
 // of a call site"); absent when the tool does not state one. A reason is never a target.
 export type ToolAnswer =
   | ({ nodes: readonly [number, ...number[]] } & MayEdges)
   | ({ state: 'external' } & MayEdges)
   | ({ state: 'unresolved'; reason?: UnresolvedReason } & MayEdges)
-  | { call: false | 'own' };
+  | { call: false | 'own' | 'unanswered' };
 
 /**
  * Why an unresolved call has no target, from the tool's own facts at the call (CODE_GRAPH.md, "The

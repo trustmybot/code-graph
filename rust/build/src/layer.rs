@@ -39,6 +39,9 @@ use std::sync::LazyLock;
 pub const MINIFIED: &str = "minified; not parsed";
 /// The longest parse error kept, in UTF-16 code units: `MAX_ERROR_CHARS`.
 const MAX_ERROR_CHARS: usize = 200;
+/// The may edge rule of a name written as a call in a macro's input that no tool answers: the
+/// file's scopes give the candidate, and nothing proves the macro makes a call of it.
+const MACRO_INPUT_RULE: &str = "macro-input";
 /// How an unresolved call with no reason is counted: `REASON_NOT_STATED`.
 const REASON_NOT_STATED: &str = "not-stated";
 
@@ -1091,6 +1094,9 @@ fn apply_layer(
             dst: (symbol_index - edge.src + t) as u64,
             how: How::Exact,
         });
+        // A name in a macro's input with no answer from a tool is a call by its shape alone: no
+        // rule proves the macro makes a call of it, so it is unresolved, and what the file's scopes
+        // give for the name is its may edge.
         let unasked = edge.in_macro == Some(1) && answer.is_none();
         let target = if unasked {
             None
@@ -1200,6 +1206,13 @@ fn apply_layer(
                 | ToolAnswer::External { may }
                 | ToolAnswer::Unresolved { may, .. },
             ) => may.as_slice(),
+            None if unasked => {
+                held = proven.map(|candidate| MayEdgeGroup {
+                    rule: MACRO_INPUT_RULE.to_string(),
+                    nodes: vec![candidate.dst as usize],
+                });
+                held.as_slice()
+            }
             None if state == Some(CallState::Unresolved) => {
                 held = resolver
                     .held_default(file, edge)

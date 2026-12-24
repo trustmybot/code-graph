@@ -2,12 +2,12 @@
 //! A key the answer has only when present is absent otherwise.
 use crate::areas::{self, Area, SymbolAreas, SymbolAt};
 use crate::find::{
-    FILE_KIND, SETTING_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row, symbol_rows_named,
+    self, FILE_KIND, NamedRows, SETTING_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row,
 };
 use crate::impact::{self, NotFollowed, RUN_EDGE, TestThrough};
 use crate::js_order::{Either, Null};
 use crate::js_order::{JsRecord, to_js_in_order};
-use crate::js_text::{js_trim, locale_compare};
+use crate::js_text::locale_compare;
 use crate::near;
 use crate::{CallCounts, counts_of};
 use rusqlite::types::Value;
@@ -313,12 +313,15 @@ pub struct CallsTo {
     pub states: Vec<CallsToState>,
 }
 
-/// What `lookupSymbol` answers; `callsTo` and `nearest` only when found.
+/// What `lookupSymbol` answers; `leftOut`, `callsTo` and `nearest` only when found.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LookupAnswer {
     pub cards: Vec<SymbolCard>,
     pub more: i64,
+    /// How many selectors and settings keys of the name the code that has it left out, when any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub calls_to: Option<CallsTo>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1364,18 +1367,20 @@ pub(crate) fn module_of(
 }
 
 /// `lookupSymbol(db, layer, name, path)`: cards for every symbol named `name` (or the file at that
-/// path), at most ten; else the calls to that name as `callsTo`; else the nearest names.
+/// path), at most ten, with a count of the selectors and settings keys left out; else the calls to that name as `callsTo`; else the nearest names.
 pub fn lookup_symbol(
     db: &Connection,
     layer: &str,
     name: &str,
     path: Option<&str>,
 ) -> rusqlite::Result<LookupAnswer> {
-    let trimmed = js_trim(name);
-    let trimmed = trimmed.strip_prefix("./").unwrap_or(trimmed);
-    let rows: Vec<SymbolRow> = match module_of(db, layer, trimmed)? {
-        Some(module) => vec![module],
-        None => symbol_rows_named(db, layer, trimmed, path)?,
+    let asked = find::asked(db, layer, name, path)?;
+    let NamedRows { rows, left_out } = match module_of(db, layer, asked.name)? {
+        Some(module) => NamedRows {
+            rows: vec![module],
+            left_out: 0,
+        },
+        None => find::named_rows(db, layer, asked.name, asked.file)?,
     };
     let all_areas = areas::list_areas(db)?;
     let cards = rows
@@ -1386,20 +1391,21 @@ pub fn lookup_symbol(
     let mut answer = LookupAnswer {
         cards,
         more: past(rows.len(), SYMBOL_MATCHES_MAX),
+        left_out: (left_out > 0).then_some(count(left_out)),
         calls_to: None,
         nearest: None,
     };
     if !rows.is_empty() {
         return Ok(answer);
     }
-    // With a path, a symbol of that name elsewhere still defines it: its calls are not to an undefined name.
-    if path.is_none() || symbol_rows_named(db, layer, trimmed, None)?.is_empty() {
-        answer.calls_to = calls_to(db, layer, trimmed)?;
+    // With a file, a symbol of that name elsewhere still defines it: its calls are not to an undefined name.
+    if asked.file.is_none() || find::symbol_rows_named(db, layer, asked.name, None)?.is_empty() {
+        answer.calls_to = calls_to(db, layer, asked.name)?;
         if answer.calls_to.is_some() {
             return Ok(answer);
         }
     }
-    let nearest = near::nearest_names(db, layer, trimmed, None)?;
+    let nearest = near::nearest_names(db, layer, asked.name, None)?;
     if !nearest.is_empty() {
         answer.nearest = Some(
             nearest

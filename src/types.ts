@@ -405,6 +405,7 @@ export declare function cardLines(card: SymbolCard): string[];
 export declare function symbolLines(answer: {
   cards: SymbolCard[];
   more: number;
+  leftOut?: number;
   callsTo?: CallsTo;
 } & NotReadNote): string[];
 export declare function scopeLines(answer: ScopeResult & NotReadNote): string[];
@@ -725,13 +726,13 @@ export declare function impact(db: Database, layer: string, name: string, option
  * asked about and the symbol the test reaches; when a symbol has none, the test files whose load of
  * a module could not be followed.
  */
-export declare function testsFor(db: Database, layer: string, names: readonly string[]): TestsForAnswer;
+export declare function testsFor(db: Database, layer: string, names: readonly string[], path?: string): TestsForAnswer;
 /**
  * The call paths over must edges from one symbol to another, shortest first, at most `maxDepth` calls
  * long, each as its symbols with the line of each call; at most PATHS_MAX of them. With none, a note
  * says so and gives the cap.
  */
-export declare function callPaths(db: Database, layer: string, fromName: string, toName: string, maxDepth?: number): PathAnswer;
+export declare function callPaths(db: Database, layer: string, fromName: string, toName: string, maxDepth?: number, path?: string): PathAnswer;
 
 // ---- from the deleted src/knowledge/area-placements.ts
 
@@ -1294,13 +1295,15 @@ export type CallsTo = {
   states: CallsToState[];
 };
 /**
- * Cards for every symbol named `name` (or the file at that path), at most ten. When there is
+ * Cards for every symbol named `name`, or `path#name` (or the file at that path), at most ten; `leftOut`
+ * counts the selectors and settings keys of that name left out when code has it. When there is
  * none but the project calls that name, the calls to it as `callsTo`; when there is neither,
  * the nearest names the layer holds, so a guessed name points at the real one.
  */
 export declare function lookupSymbol(db: Database, layer: string, name: string, path?: string): {
   cards: SymbolCard[];
   more: number;
+  leftOut?: number;
   callsTo?: CallsTo;
   nearest?: NearName[];
 };
@@ -1325,6 +1328,8 @@ export declare function nearestNames(db: Database, layer: string, query: string,
 export declare function scope(db: Database, layer: string, input: {
   objective: string;
   anchors: string[];
+  /** The file of the symbols among the anchors. */
+  path?: string;
   k?: number;
   filter?: AreaFilters | null;
 }): ScopeResult;

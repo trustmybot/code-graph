@@ -389,14 +389,14 @@ describe.skipIf(!HAS_RUST_ANALYZER)("type-based resolution for Rust: a call in a
     }
   });
 
-  test("a name the tool does not answer as a call is dropped: a tuple struct or a variant, a name not written as a call, a name the macro does not make code of", async () => {
+  test("a name the tool answers as no function is dropped: a tuple struct or a variant, a name not written as a call; a name the macro does not make code of has no symbol, and is unresolved", async () => {
     const { db } = await built();
     try {
       const rows = calls(db, "b");
       expect(onLine(rows, 26)).toEqual([]);
       expect(onLine(rows, 27)).toEqual([]);
       expect(onLine(rows, 28)).toEqual([]);
-      expect(onLine(rows, 29)).toEqual([]);
+      expect(onLine(rows, 29)).toEqual(["weigh unresolved"]);
     } finally {
       db.close();
     }

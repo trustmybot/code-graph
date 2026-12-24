@@ -355,6 +355,7 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
             let options = read::ScopeOptions {
                 objective,
                 anchors,
+                path: text_of(input, "path"),
                 k: number_of(input, "k"),
                 area: text_of(input, "area"),
                 skip: texts_of(input, "skip_areas"),
@@ -424,14 +425,24 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
             if names.is_empty() {
                 return Err("code_graph_tests_for needs at least one name in names, got []".into());
             }
-            to_value(read::tests_for(graph, layer, &names).map_err(|e| e.message)?)?
+            to_value(
+                read::tests_for(graph, layer, &names, text_of(input, "path").as_deref())
+                    .map_err(|e| e.message)?,
+            )?
         }
         "code_graph_path" => {
             let from = text_of(input, "from").unwrap_or_default();
             let to = text_of(input, "to").unwrap_or_default();
             to_value(
-                read::call_paths(graph, layer, &from, &to, number_of(input, "max_depth"))
-                    .map_err(|e| e.message)?,
+                read::call_paths(
+                    graph,
+                    layer,
+                    &from,
+                    &to,
+                    number_of(input, "max_depth"),
+                    text_of(input, "path").as_deref(),
+                )
+                .map_err(|e| e.message)?,
             )?
         }
         "code_graph_area_list" => {

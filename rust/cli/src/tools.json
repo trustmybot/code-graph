@@ -68,13 +68,13 @@
     "title": "Look up a symbol",
     "group": "coding",
     "listedWhen": null,
-    "description": "Look up a symbol, or a file by path, in the code graph: definition, callers or importers, calls and tests; references link only on proof. May edges, possible but unproven calls such as to an override, are listed apart as mayCallers and mayCallees, labelled \"may, 1 of N\". tableReaders lists the symbols that read a table it writes, with the table's name. settingsRead lists the keys it reads, with file and line. settingReaders lists the readers of a setting or a key below it. A name with no definition that the project calls, such as a library function, returns its callers as callsTo, grouped by call state. testsThrough lists the tests that reach it by running a script in its own process, or that read the file as text; with no test, notFollowed names the test files that load a module by a path the graph could not follow. Use it when you are about to change a symbol, to see what may break. Returns JSON: one card per symbol of that name, and how many more share it.",
+    "description": "Look up a symbol, or a file by path, in the code graph: definition, callers or importers, calls and tests; references link only on proof. May edges, possible but unproven calls such as to an override, are listed apart as mayCallers and mayCallees, labelled \"may, 1 of N\". tableReaders lists the symbols that read a table it writes, with the table's name. settingsRead lists the keys it reads, with file and line. settingReaders lists the readers of a setting or a key below it. A name with no definition that the project calls, such as a library function, returns its callers as callsTo, grouped by call state. testsThrough lists the tests that reach it by running a script in its own process, or that read the file as text; with no test, notFollowed names the test files that load a module by a path the graph could not follow. Use it when you are about to change a symbol, to see what may break. Returns JSON: one card per symbol of that name, and how many more share it; leftOut counts the selectors and settings keys of that name left out when code has it, which their file as path reaches.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "name": {
           "type": "string",
-          "description": "A symbol's name or Class.method, or a file's path.",
+          "description": "A symbol's name, Class.method or path#name, or a file's path.",
           "pattern": "\\S"
         },
         "path": {
@@ -108,6 +108,10 @@
             "type": "string",
             "pattern": "\\S"
           }
+        },
+        "path": {
+          "type": "string",
+          "description": "The file of the symbols among the anchors, when several share a name."
         },
         "k": {
           "type": "integer",
@@ -407,6 +411,10 @@
             "type": "string",
             "pattern": "\\S"
           }
+        },
+        "path": {
+          "type": "string",
+          "description": "The file of every symbol named, when several share a name."
         }
       },
       "required": [
@@ -433,6 +441,10 @@
           "type": "string",
           "description": "The symbol the paths end at: a name, Class.method or path#name.",
           "pattern": "\\S"
+        },
+        "path": {
+          "type": "string",
+          "description": "The file of both symbols, when several share a name."
         },
         "max_depth": {
           "type": "integer",

@@ -273,6 +273,24 @@ pub fn module_bindings_once(
     found.once()
 }
 
+/// The names a scope binds once and nothing gives another value: no `del` of the scope's own and no
+/// `nonlocal` of a function inside it names them.
+pub fn names_bound_once(scope: Node<'_>, src: &Source16) -> HashSet<String> {
+    let found = scope_found(scope, src, &|_| false);
+    let rebound: HashSet<String> = descendants_of_type(scope, &["nonlocal_statement"])
+        .into_iter()
+        .flat_map(named)
+        .map(|n| src.text(n))
+        .collect();
+    let given_again = |name: &String| found.deleted.contains(name) || rebound.contains(name);
+    found
+        .names
+        .iter()
+        .filter(|(name, all)| all.len() == 1 && !given_again(name))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
 /// `pyScopeBindings`: every name a scope binds, and how: its parameters, and in its body each
 /// assignment, loop, `with … as`, `except … as`, `:=`, `case` capture, `type` statement, `del`,
 /// import, and function or class defined there. Scopes inside it are not entered, except a

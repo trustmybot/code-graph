@@ -3,14 +3,14 @@
 use crate::error::LookupError;
 use crate::graph::Graph;
 use crate::js_json;
-use crate::{linguist, not_read, notes};
+use crate::{find, linguist, not_read, notes};
 use rusqlite::OptionalExtension;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 
 /// The version of code-graph's reader of the code. A layer built by another is built again by an
 /// index.
-pub const EXTRACTOR_VERSION: i64 = 150;
+pub const EXTRACTOR_VERSION: i64 = 151;
 
 /// The parts of a layer's row a read's freshness says.
 #[derive(Debug, Clone, PartialEq)]
@@ -71,8 +71,9 @@ impl Graph {
     }
 
     /// `notReadNote(db, layer, asked)`: `unreadLanguages`, the languages the layer does not read as
-    /// its build stored them, when there are any; and `unreadFile`, the file asked for, when the
-    /// graph has it and does not read its language. An empty object when neither holds.
+    /// its build stored them, when there are any; and `unreadFile`, the file asked for, as a
+    /// path or as `path#name`, when the graph has it and does not read its language. An empty object
+    /// when neither holds.
     pub fn not_read_note(
         &self,
         layer: &str,
@@ -95,6 +96,11 @@ impl Graph {
                 .filter_map(|item| item.get("name").and_then(Value::as_str))
                 .map(str::to_string)
                 .collect();
+            let asked = asked
+                .map(|text| find::asked(db, layer, text, None))
+                .transpose()
+                .map_err(|error| LookupError::read(self.file(), error))?
+                .map(|asked| asked.file.unwrap_or(asked.name));
             let file = match asked {
                 None => None,
                 Some(path) => match linguist::unread_language_of(path, &counted)

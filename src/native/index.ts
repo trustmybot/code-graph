@@ -111,8 +111,8 @@ export type AreaOptions = { area?: string; skip?: string[] };
 /** What a map is asked: the dir it starts at (the root when absent) and how many levels it shows (2 when absent). */
 export type MapOptions = { path?: string; depth?: number };
 
-/** What a scope is asked: the objective, the anchors, the search's `k` (8 when absent), and the areas to look in and leave out. */
-export type ScopeOptions = { objective: string; anchors: string[]; k?: number } & AreaOptions;
+/** What a scope is asked: the objective, the anchors, the file of the symbols among them (`path`), the search's `k` (8 when absent), and the areas to look in and leave out. */
+export type ScopeOptions = { objective: string; anchors: string[]; path?: string; k?: number } & AreaOptions;
 
 /** What an impact is asked besides the name, as `impact` takes it. */
 export type ImpactOptions = { path?: string; maxDepth?: number; may?: boolean; limit?: number; offset?: number };
@@ -135,8 +135,8 @@ type NativeAddon = {
   projectMap(db: GraphArg, layer: string, options: MapOptions): MapResult;
   scope(db: GraphArg, layer: string, options: ScopeOptions): ScopeResult;
   impact(db: GraphArg, layer: string, name: string, options?: ImpactOptions): ImpactAnswer;
-  testsFor(db: GraphArg, layer: string, names: string[]): TestsForAnswer;
-  callPaths(db: GraphArg, layer: string, from: string, to: string, maxDepth?: number): PathAnswer;
+  testsFor(db: GraphArg, layer: string, names: string[], path?: string): TestsForAnswer;
+  callPaths(db: GraphArg, layer: string, from: string, to: string, maxDepth?: number, path?: string): PathAnswer;
   unresolvedCalls(db: GraphArg, layer: string, options?: UnresolvedOptions): UnresolvedCalls;
   deadCode(db: GraphArg, layer: string, options?: DeadCodeNativeOptions): DeadCodeAnswer;
 };
@@ -341,16 +341,16 @@ export function impactNative(db: GraphArg, layer: string, name: string, options:
  * The tests to run for a change to the symbols `names` in `layer` of the graph `db`, opened
  * read-only: the Rust twin of `testsFor`, the names that resolve to no single symbol as misses.
  */
-export function testsForNative(db: GraphArg, layer: string, names: readonly string[]): TestsForAnswer {
-  return loadAddon().testsFor(db, layer, [...names]);
+export function testsForNative(db: GraphArg, layer: string, names: readonly string[], path?: string): TestsForAnswer {
+  return loadAddon().testsFor(db, layer, [...names], path);
 }
 
 /**
  * The call paths in `layer` of the graph `db`, opened read-only, from `from` to `to`, shortest
  * first, at most `maxDepth` calls long (PATH_MAX_DEPTH when absent): the Rust twin of `callPaths`.
  */
-export function callPathsNative(db: GraphArg, layer: string, from: string, to: string, maxDepth?: number): PathAnswer {
-  return loadAddon().callPaths(db, layer, from, to, maxDepth);
+export function callPathsNative(db: GraphArg, layer: string, from: string, to: string, maxDepth?: number, path?: string): PathAnswer {
+  return loadAddon().callPaths(db, layer, from, to, maxDepth, path);
 }
 
 /** What `unplacedFiles` answers: how many files of a layer are in no area, and the first of them. */

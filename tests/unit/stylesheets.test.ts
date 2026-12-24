@@ -7,7 +7,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildLayer, callPaths, duplicates, find, impact, lookupSymbol, NODE_LABELS, openGraphDb, scope, testsFor } from "../../src/index.ts";
-import { cardLinesNative } from "../../src/native/index.ts";
+import { cardLinesNative, symbolLinesNative } from "../../src/native/index.ts";
 import { gitRepo } from "../lib/project.ts";
 
 setDefaultTimeout(30_000);
@@ -197,14 +197,30 @@ describe("a name code shares with a selector or a settings key", () => {
 
     const [kind, qualifiedName] = other.split(" ");
     expect(lookupSymbol(shared, LAYER, name, file).cards.map((card) => card.symbol)).toMatchObject([{ kind, qualifiedName, path: file }]);
+    expect(lookupSymbol(shared, LAYER, `${file}#${name}`).cards.map((card) => card.symbol)).toMatchObject([{ kind, qualifiedName, path: file }]);
     expect(impact(shared, LAYER, `${file}#${name}`).symbol).toMatchObject({ kind, qualifiedName, path: file });
     expect(testsFor(shared, LAYER, [`${file}#${name}`]).symbols).toMatchObject([{ kind, qualifiedName, path: file }]);
     expect(anchored(`${file}#${name}`)).toEqual([file]);
   });
 
-  test("symbol takes the file apart from the name, not as path#name", () => {
-    expect(lookupSymbol(shared, LAYER, "config/ui.json#modal").cards).toEqual([]);
-    expect(lookupSymbol(shared, LAYER, "modal", "config/ui.json").cards.map((card) => card.symbol)).toMatchObject([{ kind: "setting", qualifiedName: "modal" }]);
+  test("a private method's # is no file's end", () => {
+    expect(taken("Drawer.#side")).toEqual(only("method Drawer.#side"));
+    expect(taken("src/ui.ts#Drawer.#side")).toEqual(only("method Drawer.#side"));
+  });
+
+  test.each([
+    ["badge", 1],
+    ["panel", 1],
+    ["Panel", undefined],
+    ["PORT", 1],
+    ["cache.size", 1],
+    ["screen", undefined],
+    ["theme", undefined],
+  ])("symbol counts the selectors and settings keys of the name that code left out: %s", (name, leftOut) => {
+    const answer = lookupSymbol(shared, LAYER, name);
+    expect(answer.leftOut).toBe(leftOut);
+    const line = "Left out 1 selector or settings key of that name; pass --path <file> or write path#name to see one, and code-graph find to list them.";
+    expect(symbolLinesNative(answer).includes(line)).toBe(leftOut !== undefined);
   });
 
   test("the file reaches a selector or a key whose name the code has", () => {

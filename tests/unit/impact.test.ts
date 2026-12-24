@@ -456,6 +456,50 @@ describe("the command line and the MCP tools", () => {
     expect((await cg(["path", "top", "leaf", "--max-depth", "21"])).code).toBe(2);
   });
 
+  // Each tool with a name two files define: its command, its MCP tool and arguments, and the file of the symbol it answers for.
+  type Nodes = { path: string }[];
+  const FILE_FORMS: [string, (name: string) => string[], (name: string) => Record<string, unknown>, (answer: never) => Nodes][] = [
+    ["symbol", (name) => ["symbol", name], (name) => ({ name }), (answer: { cards: { symbol: { path: string } }[] }) => answer.cards.map((card) => card.symbol)],
+    ["impact", (name) => ["impact", name], (name) => ({ name }), (answer: { symbol: { path: string } }) => [answer.symbol]],
+    ["tests_for", (name) => ["tests-for", name], (name) => ({ names: [name] }), (answer: { symbols: Nodes }) => answer.symbols],
+    ["path", (name) => ["path", name, name], (name) => ({ from: name, to: name }), (answer: { from: { path: string }; to: { path: string } }) => [answer.from, answer.to]],
+    ["scope", (name) => ["scope", "--anchor", name], (name) => ({ anchors: [name] }), (answer: { files: (Nodes[number] & { via: string[] })[] }) => answer.files.filter((file) => file.via.includes("anchor"))],
+  ];
+
+  test.each(FILE_FORMS)("%s takes a name's file as path#name and apart, and refuses two files", async (tool, command, input, nodes) => {
+    const client = await connect();
+    try {
+      const call = async (args: Record<string, unknown>) => (await client.callTool({ name: `code_graph_${tool}`, arguments: args })) as CallToolResult;
+      for (const file of ["src/core.ts", "src/dup.ts"]) {
+        const joined = await cg([...command(`${file}#twin`), "--json"]);
+        const apart = await cg([...command("twin"), "--path", file, "--json"]);
+        const both = await cg([...command(`${file}#twin`), "--path", `./${file}`, "--json"]);
+        const answer = JSON.parse(joined.out) as never;
+        expect([...new Set(nodes(answer).map((node) => node.path))]).toEqual([file]);
+        expect(JSON.parse(apart.out)).toEqual(answer);
+        expect(JSON.parse(both.out)).toEqual(answer);
+        for (const args of [input(`${file}#twin`), { ...input("twin"), path: file }]) {
+          expect([...new Set(nodes(JSON.parse(text(await call(args))) as never).map((node) => node.path))]).toEqual([file]);
+        }
+      }
+      const refusal = "src/dup.ts#twin names the file src/dup.ts, but the path given is src/core.ts";
+      const run = await cg([...command("src/dup.ts#twin"), "--path", "src/core.ts"]);
+      expect(run.code).toBe(1);
+      expect(run.err).toContain(refusal);
+      const refused = await call({ ...input("src/dup.ts#twin"), path: "src/core.ts" });
+      expect(refused.isError).toBe(true);
+      expect(text(refused)).toContain(refusal);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("a name several files define offers forms the command takes", async () => {
+    for (const args of [["impact", "twin"], ["tests-for", "twin"], ["path", "twin", "top"]]) {
+      expect((await cg(args)).out).toContain("twin names 2 symbols; pick one with --path <file> or path#name:");
+    }
+  });
+
   test("the commands never build: with no graph they say to index, and make none", async () => {
     const bare = path.join(scratch, "bare");
     gitRepo(bare, { "a.ts": "export function a() { return 1; }\n" });
