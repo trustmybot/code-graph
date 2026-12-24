@@ -122,6 +122,48 @@ function Clear-CurrentLink([string]$Path) {
   }
 }
 
+# Appends Folder to the user's PATH in the registry. The value is read raw, so its %VAR% entries stay as
+# they are, and written with the kind it had; [Environment]::GetEnvironmentVariable would expand them.
+function Add-UserPathEntry([string]$Folder) {
+  $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+  try {
+    $raw = ''
+    $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+    if ($key.GetValueNames() -contains 'Path') {
+      $raw = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+      $kind = $key.GetValueKind('Path')
+    }
+    $value = if ($raw.Trim() -eq '') { $Folder } else { $raw.TrimEnd(';') + ";$Folder" }
+    $key.SetValue('Path', $value, $kind)
+  } finally {
+    $key.Dispose()
+  }
+  # Removing a user variable that does not exist changes nothing, and tells running programs that the
+  # environment changed (WM_SETTINGCHANGE). [NullString]::Value is a real null; $null would arrive as "".
+  [Environment]::SetEnvironmentVariable('CODE_GRAPH_INSTALL_' + [System.Guid]::NewGuid().ToString('N'), [NullString]::Value, 'User')
+}
+
+# Puts the folder Unpacked at VersionDir, replacing an old one whole or not at all: the old folder is
+# renamed to Aside first, and renamed back when the new one cannot take its place. Directory.Move is
+# one rename, so a refusal leaves every file where it was.
+function Move-IntoPlace([string]$Unpacked, [string]$VersionDir, [string]$Aside) {
+  $replaces = Test-Path -LiteralPath $VersionDir
+  if ($replaces) {
+    try { [System.IO.Directory]::Move($VersionDir, $Aside) } catch {
+      Exit-Install "$VersionDir is in use; close what runs code-graph from it, then run install.ps1 again; nothing was changed ($($_.Exception.Message))"
+    }
+  }
+  try { [System.IO.Directory]::Move($Unpacked, $VersionDir) } catch {
+    $reason = $_.Exception.Message
+    if ($replaces) {
+      try { [System.IO.Directory]::Move($Aside, $VersionDir) } catch {
+        Exit-Install "could not write $VersionDir ($reason), nor put the old install back; rename $Aside to $VersionDir to restore it"
+      }
+    }
+    Exit-Install "could not write $VersionDir ($reason); nothing was changed"
+  }
+}
+
 function Install-CodeGraph {
   param(
     [string]$Version,
@@ -201,8 +243,7 @@ function Install-CodeGraph {
     }
 
     $versionDir = Join-Path $InstallDir $releaseVersion
-    if (Test-Path -LiteralPath $versionDir) { Remove-Item -LiteralPath $versionDir -Recurse -Force }
-    Move-Item -LiteralPath $unpacked -Destination $versionDir
+    Move-IntoPlace $unpacked $versionDir (Join-Path $InstallDir (".old." + [System.Guid]::NewGuid().ToString('N')))
     $current = Join-Path $InstallDir 'current'
     Clear-CurrentLink $current
     New-Item -ItemType Junction -Path $current -Target $versionDir | Out-Null
@@ -210,6 +251,11 @@ function Install-CodeGraph {
     # A cmd shim, not a symbolic link, which would need the right to create one.
     $shim = Join-Path $bin 'code-graph.cmd'
     Set-Content -LiteralPath $shim -Encoding Ascii -Value "@echo off`r`n`"%~dp0..\current\code-graph.exe`" %*`r`nexit /b %ERRORLEVEL%"
+
+    # The folder moved aside, and any an earlier run left. What a running code-graph still holds stays
+    # until a later install.
+    Get-ChildItem -LiteralPath $InstallDir -Directory -Force -Filter '.old.*' |
+      Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
     Write-Host "Installed code-graph $releaseVersion ($CodeGraphTarget) into $versionDir"
     Write-Host "Wrote $shim"
@@ -220,8 +266,7 @@ function Install-CodeGraph {
     } elseif ($NoModifyPath) {
       Write-Host "$bin is not on your user PATH; add it to use code-graph from any terminal"
     } else {
-      $newPath = if ($userPath.Trim() -eq '') { $bin } else { $userPath.TrimEnd(';') + ";$bin" }
-      [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+      Add-UserPathEntry $bin
       if (-not (Test-PathEntry $env:Path $bin)) { $env:Path = "$env:Path;$bin" }
       Write-Host "Added $bin to your user PATH; open a new terminal to use code-graph there"
     }
