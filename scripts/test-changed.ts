@@ -33,7 +33,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/build/src/database": ["native/graph-db", "layer-note-kinds", "standard-terms-migration", "strategy-rename-migration", "miss-lookup-migration"],
   "rust/build/src/git_source": ["native/rest-tooling", "no-commit"],
   "rust/build/src/languages": ["native/file-choice", "stylesheet-selectors"],
-  "rust/build/src/layer": ["native/build", "native/graph-db", "cli/checkout-layers", "type-uses", "value-references", "path-constants", "deep-files", "typescript/holder-defaults", "typescript/field-instantiation", "python-holder-defaults", "rust-macro-calls", "rust-value-reads", "java-value-reads", "dead-interfaces"],
+  "rust/build/src/layer": ["native/build", "native/graph-db", "cli/checkout-layers", "type-uses", "value-references", "path-constants", "deep-files", "typescript/holder-defaults", "typescript/field-instantiation", "python-holder-defaults", "rust-macro-calls", "rust-value-reads", "java-value-reads", "dead-interfaces", "typescript/namespace-reexports"],
   "rust/build/src/lib": ["native/file-choice", "minified", "not-read"],
   "rust/build/src/selector_links": ["selector-links"],
   "rust/build/src/tool_edges": ["resolution-strategies", "layer-note-kinds", "deep-files", "python-holder-defaults", "rust-macro-calls"],

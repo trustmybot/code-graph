@@ -134,6 +134,8 @@ to_js_in_order!(Totals {
 pub struct DeadCodeAnswer {
     totals: Totals,
     test_only_left_out: i64,
+    /// The methods left out of `unused` since an unresolved use has the name they implement.
+    unused_left_out: i64,
     /// The methods left out of `unused` and `test-only` since a base class outside the repo may call them.
     outside_base_left_out: i64,
     unwritten_tables_held_back: i64,
@@ -147,6 +149,7 @@ pub struct DeadCodeAnswer {
 to_js_in_order!(DeadCodeAnswer {
     totals: "totals",
     test_only_left_out: "testOnlyLeftOut",
+    unused_left_out: "unusedLeftOut",
     outside_base_left_out: "outsideBaseLeftOut",
     unwritten_tables_held_back: "unwrittenTablesHeldBack",
     total_line_count: "totalLineCount",
@@ -391,6 +394,9 @@ struct Listed {
 enum LeftOut {
     /// An unresolved use in production code has the name of a symbol only tests call.
     UnresolvedUse,
+    /// An unresolved use has the name of a method an interface or an abstract class declares, and
+    /// nothing else uses the method that implements it.
+    UnresolvedImplementerUse,
     /// A base class outside the repo may call the method.
     OutsideBase,
     /// A production write to a name made at run time may fill the table.
@@ -551,6 +557,12 @@ fn is_abstract(signature: &str) -> bool {
 /// use to it. The graph names a member with `["load"]` by its string, `load`.
 fn has_computed_name(qualified_name: &str, signature: &str) -> bool {
     qualified_name.ends_with(']') && top_level_tokens(signature).contains(&"[")
+}
+
+/// Whether a member is `#private`, which only its own class can name. A member written `"#load"` has
+/// the same name in the graph and is an ordinary one.
+fn is_hash_private(name: &str, signature: &str) -> bool {
+    name.starts_with('#') && top_level_tokens(signature).contains(&name)
 }
 
 /// The tokens of a signature outside its brackets: each word, string and other character, and an
@@ -919,11 +931,14 @@ fn symbol_rows(
     let holder_readers = by_target(refs_into(db, &holder_ids, &HOLDER_READ_EDGES)?);
     let holder_importers = by_target(refs_into(db, &holder_ids, &["imports"])?);
     let mays = by_target(not_self(may_edges_into(db, layer, &ids)?));
-    let inherited = inherited_callers(db, layer, &symbols, &declared)?;
+    let Inherited {
+        proven: inherited,
+        by_name,
+    } = inherited_callers(db, layer, &symbols, &declared)?;
     let from_outside = called_from_outside(db, &symbols)?;
     let pairs = accessor_pairs(&symbols);
     // Every user is judged in one read; the loop asks for the same verdicts.
-    let every_user: Vec<Judged> = [&callers, &holder_readers, &mays, &inherited]
+    let every_user: Vec<Judged> = [&callers, &holder_readers, &mays, &inherited, &by_name]
         .into_iter()
         .flat_map(HashMap::values)
         .flatten()
@@ -931,6 +946,7 @@ fn symbol_rows(
         .collect();
     judge.verdicts(db, layer, &every_user)?;
     let mut found = Vec::new();
+    let mut used_by_name: HashSet<i64> = HashSet::new();
     let mut users: HashMap<i64, Vec<User>> = HashMap::new();
     for symbol in symbols {
         let cls = class_of(symbol);
@@ -946,10 +962,12 @@ fn symbol_rows(
             }
             found
         };
-        let may_refs: Vec<&RefInto> = into(&mays)
+        let mut may_refs: Vec<&RefInto> = into(&mays)
             .into_iter()
             .chain(inherited.get(&id).into_iter().flatten())
             .collect();
+        let proven_mays = may_refs.len();
+        may_refs.extend(by_name.get(&id).into_iter().flatten());
         let may_judged: Vec<Judged> = may_refs.iter().map(|r| judged(r)).collect();
         let may_test = judge.verdicts(db, layer, &may_judged)?;
         let may_callers: Vec<(&str, bool)> = may_refs
@@ -966,9 +984,18 @@ fn symbol_rows(
             .collect();
         let mut calling = into(&callers);
         calling.extend(of_holder(&holder_readers));
+        let only_re_exports = |r: &RefInto| only_re_exporters.contains(&(r.target, r.path.clone()));
         // An import a file only exports again is no use when nothing else uses the symbol.
         if calling.is_empty() && may_callers.is_empty() {
-            importing.retain(|r| !only_re_exporters.contains(&(r.target, r.path.clone())));
+            importing.retain(|r| !only_re_exports(r));
+        }
+        // Only an unresolved use of its name keeps it out of `unused`.
+        if calling.is_empty()
+            && proven_mays == 0
+            && !may_refs.is_empty()
+            && importing.iter().all(|r| only_re_exports(r))
+        {
+            used_by_name.insert(id);
         }
         let category = category_of(
             db,
@@ -1019,11 +1046,14 @@ fn symbol_rows(
             Reachability::TestOnlyChain => TEST_ONLY,
             _ => match category {
                 Some(category) => category,
+                None if used_by_name.contains(&id) => UNUSED,
                 None => continue,
             },
         };
         let left_out = if [UNUSED, TEST_ONLY].contains(&category) && from_outside.contains(&id) {
             Some(LeftOut::OutsideBase)
+        } else if category != FILE_LOCAL && used_by_name.contains(&id) {
+            Some(LeftOut::UnresolvedImplementerUse)
         } else if category == TEST_ONLY && maybe_used.contains(&id) {
             Some(LeftOut::UnresolvedUse)
         } else {
@@ -1126,7 +1156,8 @@ fn classes_of(symbols: &[&DeclaredSymbol]) -> Vec<i64> {
 
 /// Those of `symbols` a base class outside the repo may call: the methods of a TypeScript or
 /// JavaScript class that extends, itself or through its base classes, what the graph links to no class
-/// of the repo. No base class calls the constructor of a class below it.
+/// of the repo. No base class calls the constructor of a class below it, nor can it name its `#private`
+/// methods.
 fn called_from_outside(
     db: &Connection,
     symbols: &[&DeclaredSymbol],
@@ -1148,6 +1179,7 @@ fn called_from_outside(
     Ok(symbols
         .iter()
         .filter(|s| s.row.kind == METHOD_KIND && s.constructs == 0)
+        .filter(|s| !is_hash_private(&s.row.name, &s.row.signature))
         .filter(|s| {
             s.parent_id.is_some_and(|class| {
                 outside.contains(&class)
@@ -1217,6 +1249,15 @@ fn implementers(db: &Connection, layer: &str) -> rusqlite::Result<Vec<i64>> {
     .collect()
 }
 
+/// The callers `inherited_callers` gives each method, by its id.
+#[derive(Default)]
+struct Inherited {
+    /// Those by an edge.
+    proven: HashMap<i64, Vec<RefInto>>,
+    /// The unresolved uses of its name (`unresolved_uses_of`).
+    by_name: HashMap<i64, Vec<RefInto>>,
+}
+
 /// The callers each method of `symbols` has through a type above its class
 /// (trustmybot/code-graph#58): the calls and may edges into a method of the same name of a base class
 /// or of an interface (`ancestors_of`), as a may edge to an override would be, where the language's
@@ -1228,7 +1269,7 @@ fn inherited_callers(
     layer: &str,
     symbols: &[&DeclaredSymbol],
     declared_only: &HashSet<i64>,
-) -> rusqlite::Result<HashMap<i64, Vec<RefInto>>> {
+) -> rusqlite::Result<Inherited> {
     let methods: Vec<&DeclaredSymbol> = symbols
         .iter()
         .copied()
@@ -1247,7 +1288,7 @@ fn inherited_callers(
         .into_iter()
         .collect();
     if held.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(Inherited::default());
     }
     // The methods of each type by name, and the names each declares with no body.
     let mut by_type_name: HashMap<(i64, String), Vec<i64>> = HashMap::new();
@@ -1270,13 +1311,10 @@ fn inherited_callers(
     }
     let above_methods: Vec<i64> = by_type_name.values().flatten().copied().collect();
     let mut into_above = by_target(refs_into(db, &above_methods, &CALL_EDGES)?);
-    let mays = may_edges_into(db, layer, &above_methods)?;
-    for r in mays
-        .into_iter()
-        .chain(unresolved_uses_of(db, layer, &bodiless)?)
-    {
+    for r in may_edges_into(db, layer, &above_methods)? {
         into_above.entry(r.target).or_default().push(r);
     }
+    let named_above = by_target(unresolved_uses_of(db, layer, &bodiless)?);
     let of_type = |holder: i64, name: &str| by_type_name.get(&(holder, name.to_string()));
     // For each method a class inherits, the methods of the interfaces the class names it implements.
     let bases = ancestors_of(db, &implementers, EXTENDS)?;
@@ -1295,25 +1333,33 @@ fn inherited_callers(
             }
         }
     }
-    let mut inherited: HashMap<i64, Vec<RefInto>> = HashMap::new();
+    let mut inherited = Inherited::default();
     for method in methods {
         let Some(class) = method.parent_id else {
             continue;
         };
-        let above = ancestors
+        let above: Vec<i64> = ancestors
             .get(&class)
             .into_iter()
             .flatten()
             .filter_map(|above| of_type(*above, &method.row.name))
-            .flatten();
-        let callers: Vec<RefInto> = above
+            .flatten()
             .chain(implemented.get(&method.row.id).into_iter().flatten())
-            .flat_map(|above| into_above.get(above).into_iter().flatten())
-            .filter(|r| r.id != method.row.id && r.id != r.target)
-            .map(|r| r.to(r.target))
+            .copied()
             .collect();
-        if !callers.is_empty() {
-            inherited.insert(method.row.id, callers);
+        for (refs, callers) in [
+            (&into_above, &mut inherited.proven),
+            (&named_above, &mut inherited.by_name),
+        ] {
+            let of_method: Vec<RefInto> = above
+                .iter()
+                .flat_map(|above| refs.get(above).into_iter().flatten())
+                .filter(|r| r.id != method.row.id && r.id != r.target)
+                .map(|r| r.to(r.target))
+                .collect();
+            if !of_method.is_empty() {
+                callers.insert(method.row.id, of_method);
+            }
         }
     }
     Ok(inherited)
@@ -1490,6 +1536,7 @@ pub fn dead_code(
     listed.retain(|l| kind.is_none_or(|kind| l.row.kind == kind));
     let mut kept: Vec<DeadCodeRow> = Vec::new();
     let mut test_only_left_out = 0;
+    let mut unused_left_out = 0;
     let mut outside_base_left_out = 0;
     let mut unwritten_tables_held_back = 0;
     for l in listed {
@@ -1511,6 +1558,7 @@ pub fn dead_code(
         }
         match l.left_out {
             Some(LeftOut::UnresolvedUse) => test_only_left_out += 1,
+            Some(LeftOut::UnresolvedImplementerUse) => unused_left_out += 1,
             Some(LeftOut::OutsideBase) => outside_base_left_out += 1,
             Some(LeftOut::UnnamedWrite) => unwritten_tables_held_back += 1,
             None => kept.push(l.row),
@@ -1542,6 +1590,7 @@ pub fn dead_code(
     Ok(DeadCodeAnswer {
         totals,
         test_only_left_out,
+        unused_left_out,
         outside_base_left_out,
         unwritten_tables_held_back,
         total_line_count,
@@ -1651,6 +1700,19 @@ mod tests {
             ("", false),
         ] {
             assert_eq!(super::is_abstract(signature), is, "{signature}");
+        }
+    }
+
+    #[test]
+    fn a_hash_private_member_is_told_from_a_quoted_name() {
+        for (name, signature, is) in [
+            ("#load", "async #load<T>(a: T)", true),
+            ("#size", "get #size(): number", true),
+            ("#load", "'#load'()", false),
+            ("#load", "['#load']()", false),
+            ("load", "private load()", false),
+        ] {
+            assert_eq!(super::is_hash_private(name, signature), is, "{signature}");
         }
     }
 

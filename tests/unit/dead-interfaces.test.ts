@@ -2,7 +2,8 @@
 // JavaScript: a method is judged with the types above its class"): an interface's own members are
 // never listed, nor is an abstract method, a use of an interface's or an abstract method is a use of
 // each method that implements it, and a
-// method a base class outside the repo may call is counted and not listed. By name and by type alike.
+// method a base class outside the repo may call, and one only an unresolved use of its name may reach,
+// is counted and not listed. By name and by type alike.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -72,6 +73,35 @@ const FILES: Record<string, string> = {
     "export class Plain { alone() {} }",
     "export class Child extends Plain { apart() {} }",
     "export function wrap() { return class extends Transform { _final() {} }; }",
+    "export class Sealed extends Transform {",
+    "  #unasked() {}",
+    "  get #size() { return 1; }",
+    "  #asked() {}",
+    '  "#quoted"() {}',
+    "  private hidden() {}",
+    "  static make() {}",
+    "  _flush() { this.#asked(); }",
+    "}",
+  ),
+  "src/named.ts": lines(
+    "export interface Source { fetch(): void; send(): void; shut(): void }",
+    "export abstract class Sink { abstract drain(): void }",
+    "export class Remote implements Source {",
+    "  fetch() {}",
+    "  send() {}",
+    "  shut() {}",
+    "}",
+    "export class Local { fetch() {} }",
+    "export class Basin extends Sink { drain() {} }",
+  ),
+  "src/loose.ts": lines(
+    'import type { Remote } from "./named";',
+    "export function loose(cfg: any, remote: Remote) {",
+    "  cfg.fetch();",
+    "  cfg.drain();",
+    "  cfg.send();",
+    "  remote.send();",
+    "}",
   ),
   "src/script.js": lines(
     'import { Transform } from "node:stream";',
@@ -127,6 +157,8 @@ const FILES: Record<string, string> = {
 };
 
 const strategies = ["name-based", "type-based"] as const;
+// Remote.fetch and Basin.drain; by name the calls on a `Store` are unresolved too, so also three methods of Disk and two of Kept.
+const UNUSED_LEFT_OUT = { "name-based": 7, "type-based": 2 };
 let project: string;
 let db: Database;
 
@@ -177,8 +209,23 @@ describe.each(strategies)("%s", (layer) => {
 
   test("a method of a class with a base outside the repo, itself or through a base of the repo, is counted and not listed", () => {
     for (const method of ["Upper._transform", "Louder.shout", "Lower._flush", "Failure.explain", "Script._write", "Tested.poke"]) expect(anywhere()).not.toContain(method);
-    expect(deadCode(db, layer).outsideBaseLeftOut).toBe(6);
+    // The six, and Sealed's quoted, private and static methods and its _flush.
+    expect(deadCode(db, layer).outsideBaseLeftOut).toBe(10);
     expect(deadCode(db, layer, { kind: "function" }).outsideBaseLeftOut).toBe(0);
+  });
+
+  test("a `#private` method, which no base class can name, is judged as any other; a quoted name, `private` and static are held back", () => {
+    expect(unused()).toEqual(expect.arrayContaining(["Sealed.#unasked", "Sealed.#size"]));
+    for (const method of ["Sealed.#asked", "Sealed.#quoted", "Sealed.hidden", "Sealed.make"]) expect(anywhere()).not.toContain(method);
+  });
+
+  test("a method that only an unresolved use of the name it implements may reach is counted, not listed; one that implements nothing is listed", () => {
+    for (const method of ["Remote.fetch", "Basin.drain"]) expect(anywhere()).not.toContain(method);
+    expect(unused()).toEqual(expect.arrayContaining(["Local.fetch", "Remote.shut"]));
+    const counted = deadCode(db, layer, { category: "file-local", limit: 1 }).unusedLeftOut;
+    expect(counted).toBe(UNUSED_LEFT_OUT[layer]);
+    expect(deadCode(db, layer, { kind: "method" }).unusedLeftOut).toBe(counted);
+    expect(deadCode(db, layer, { kind: "function" }).unusedLeftOut).toBe(0);
   });
 
   test("a constructor is judged by its class, whatever its base", () => {
@@ -209,6 +256,6 @@ describe.each(strategies)("%s", (layer) => {
     const above = db
       .query("SELECT s.name || ' ' || d.name AS pair FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND e.kind = 'uses_type' AND e.hint = '<heritage>' ORDER BY pair")
       .all(layer) as { pair: string }[];
-    expect(above.map((row) => row.pair)).toEqual(["Cache Store", "Disk Store", "Real Probe", "Store Root"]);
+    expect(above.map((row) => row.pair)).toEqual(["Cache Store", "Disk Store", "Real Probe", "Remote Source", "Store Root"]);
   });
 });

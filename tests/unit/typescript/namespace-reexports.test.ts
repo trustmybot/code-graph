@@ -2,13 +2,14 @@
 // name to what that file exports, re-exports followed; and each `export ... from` has a `re_exports`
 // edge under both strategies, which is no use of what it gives (CODE_GRAPH.md, "How a name is
 // looked up").
-import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildLayer, deadCode, impact, lookupSymbol, openGraphDb, resolveCommit, type ResolutionStrategy } from "../../../src/index.ts";
+import { runCli } from "../rust-cli.ts";
 import { installPinnedTools } from "../../lib/pinned-tools.ts";
-import { gitRepo } from "../../lib/project.ts";
+import { commitFiles, gitRepo, RECORD_IGNORE } from "../../lib/project.ts";
 import { MAIN_LAYER } from "../../lib/values.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
@@ -255,6 +256,44 @@ describe("the reachability of a re-exported symbol", () => {
         alone: "unused unused",
         tested: "test-only test-only",
       });
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("the count of references", () => {
+  const COUNTED: Record<string, string> = {
+    ".gitignore": RECORD_IGNORE,
+    "src/lib.ts": "export function a() { return 1; }\nexport function b() { return a(); }\n",
+    "src/main.ts": 'import { b } from "./lib";\nexport function main() { return b(); }\n',
+    "src/index.ts": "export const here = 1;\n",
+  };
+  let counted: string;
+  beforeEach(() => {
+    counted = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-counted-")));
+    gitRepo(counted, COUNTED);
+  });
+  afterEach(() => rmSync(counted, { recursive: true, force: true }));
+
+  test.each(STRATEGIES)("is the same in `index` and `stats` after each form of re-export is added, %s", async (strategy) => {
+    const run = async (...args: string[]) => {
+      const out: string[] = [];
+      expect(await runCli(args, { out: (t) => out.push(t), err: () => {}, cwd: counted })).toBe(0);
+      return out.join("\n");
+    };
+    const counts = async () => {
+      const indexed = / (\d+) references/.exec(await run("index", "--strategy", strategy))?.[1];
+      return { index: Number(indexed), stats: JSON.parse(await run("stats", "--json")).references };
+    };
+    const before = await counts();
+    expect(before.stats).toBeGreaterThan(0);
+    expect(before.index).toBe(before.stats);
+    commitFiles(counted, { "src/index.ts": `${COUNTED["src/index.ts"]}export { a, b as c } from "./lib";\nexport * from "./lib";\nexport * as space from "./lib";\n` }, "re-exports");
+    expect(await counts()).toEqual(before);
+    const db = openGraphDb(counted);
+    try {
+      expect(db.query("SELECT count(*) AS n FROM edges WHERE kind = 're_exports'").get()).toEqual({ n: 4 });
     } finally {
       db.close();
     }

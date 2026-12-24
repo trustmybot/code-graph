@@ -152,8 +152,15 @@ export type DeadCodeAnswer = {
    */
   testOnlyLeftOut: number;
   /**
+   * The methods `unused` leaves out only since an unresolved use, in production or test code, has the
+   * name of the method they implement, of an interface or an abstract class, and may reach them. None
+   * that `file-local` lists or `outsideBaseLeftOut` counts. Filtered as the totals are; 0 when none.
+   */
+  unusedLeftOut: number;
+  /**
    * The methods `unused` and `test-only` leave out, since their class has a base class outside the
-   * repo, which may call them. TypeScript and JavaScript only. Filtered as the totals are; 0 when none.
+   * repo, which may call them; a `#private` one is never among them. TypeScript and JavaScript only.
+   * Filtered as the totals are; 0 when none.
    */
   outsideBaseLeftOut: number;
   /**
@@ -174,7 +181,9 @@ export type DeadCodeAnswer = {
  * The layer's dead code in four lists: production functions and classes nothing references
  * (`unused`), those only test code reaches (`test-only`), exported ones only their own file uses
  * (`file-local`), and tables the repo creates and production code reads but no
- * production code writes (`unwritten-table`). Each row counts the unresolved calls of its name, shown and never filtered.
+ * production code writes (`unwritten-table`). Each row counts the unresolved uses of its name; such a use
+ * leaves a symbol out of `test-only` (`testOnlyLeftOut`) and a method that implements an interface's or
+ * an abstract one out of `unused` (`unusedLeftOut`), and filters nothing else.
  * A layer built by an older extractor throws OlderExtractorError.
  */
 export declare function deadCode(db: Database, layer: string, options?: DeadCodeOptions): DeadCodeAnswer;

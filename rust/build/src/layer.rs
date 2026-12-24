@@ -18,7 +18,8 @@ use crate::summary::{file_summary, is_readme, readme_summary};
 use crate::tool_edges::{ToolEdges, still_built_with, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
 use code_graph_extract::contract::{
-    ExtractedEdge, ExtractedExport, HERITAGE, PathConstant, RUNS, TYPE_USE, UnfinishedPath, labels,
+    ExtractedEdge, ExtractedExport, HERITAGE, PathConstant, RE_EXPORT, RUNS, TYPE_USE,
+    UnfinishedPath, labels,
 };
 use code_graph_extract::{STYLED_MARKUP, STYLESHEETS, TOO_DEEP, on_deep_stack};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
@@ -1102,7 +1103,8 @@ fn apply_layer(
                 && (kind != VALUE_REFERENCE || value_reads.insert((*symbol_index, proof.dst)))
                 && (kind != TYPE_USE || type_uses.insert((*symbol_index, proof.dst)))
             {
-                written += 1;
+                // A re-export uses nothing, so it is no reference of the layer's count.
+                written += i64::from(kind != RE_EXPORT);
                 write::write_edge(
                     db,
                     layer,

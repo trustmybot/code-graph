@@ -11,7 +11,9 @@ pub const DEAD_USAGE: &str = r#"Usage: code-graph dead [--category <list>] [--ki
   likely false positive. "Lines of code" (totalLineCount) are those of every matching row, a line two rows
   share, as a nested function's, counted once.
   "Left out of test-only" (testOnlyLeftOut) counts the symbols left out of test-only because an
-  unresolved use in production code has their name. "Left out for a base outside the repo"
+  unresolved use in production code has their name. "Left out of unused" (unusedLeftOut) counts the
+  methods left out of unused because an unresolved use has the name of the method they implement, of an
+  interface or an abstract class. "Left out for a base outside the repo"
   (outsideBaseLeftOut) counts the methods a base class outside the repo may call (TypeScript, JavaScript).
   When production code writes a table whose name it makes at run time, the unwritten tables are counted
   (unwrittenTablesHeldBack), not listed.

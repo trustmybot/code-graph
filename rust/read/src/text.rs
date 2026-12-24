@@ -1049,6 +1049,12 @@ pub fn dead_lines(answer: &Value) -> Vec<String> {
             text(answer, "totalLineCount")
         ),
     ];
+    if number(answer, "unusedLeftOut") > 0.0 {
+        lines.push(format!(
+            "Left out of unused: {} (methods an unresolved use may call through an interface or an abstract class)",
+            text(answer, "unusedLeftOut")
+        ));
+    }
     if number(answer, "outsideBaseLeftOut") > 0.0 {
         lines.push(format!(
             "Left out for a base outside the repo: {} (methods the base class may call)",
@@ -1427,6 +1433,7 @@ mod tests {
         let answer = json!({
             "totals": {"unused": 2, "test-only": 0, "file-local": 1, "unwritten-table": 0},
             "testOnlyLeftOut": 2,
+            "unusedLeftOut": 4,
             "unwrittenTablesHeldBack": 3,
             "totalLineCount": 5,
             "rows": [
@@ -1442,6 +1449,7 @@ mod tests {
                 "Totals: unused 2, test-only 0, file-local 1, unwritten-table 0",
                 "Left out of test-only: 2 (an unresolved use in production code may name them)",
                 "Lines of code: 5 (every page)",
+                "Left out of unused: 4 (methods an unresolved use may call through an interface or an abstract class)",
                 "Held back from unwritten-table: 3 (production code writes a table whose name it makes at run time)",
                 "unused:",
                 "  function    a  a.ts:2  (1 unresolved use shares its name)  1 line",
