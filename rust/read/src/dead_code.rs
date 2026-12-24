@@ -85,6 +85,7 @@ to_js_in_order!(Totals {
 /// What the listing answers: `DeadCodeAnswer`.
 pub struct DeadCodeAnswer {
     totals: Totals,
+    test_only_left_out: i64,
     rows: Vec<DeadCodeRow>,
     offset: f64,
     limit: f64,
@@ -93,6 +94,7 @@ pub struct DeadCodeAnswer {
 
 to_js_in_order!(DeadCodeAnswer {
     totals: "totals",
+    test_only_left_out: "testOnlyLeftOut",
     rows: "rows",
     offset: "offset",
     limit: "limit",
@@ -267,6 +269,8 @@ fn table_refs(db: &Connection, layer: &str, edge: &str) -> rusqlite::Result<Vec<
 struct Listed {
     row: DeadCodeRow,
     kept_by: Vec<(String, String)>,
+    /// Whether the row is only counted: a symbol only tests call, which production code may use.
+    left_out: bool,
 }
 
 /// `judgedSymbols`: the functions, methods and classes the graph can judge.
@@ -719,6 +723,7 @@ fn symbol_rows(
                     unresolved_same_name: unresolved.get(&symbol.row.name).copied().unwrap_or(0),
                 },
                 kept_by: vec![(symbol.row.path.clone(), symbol.row.qualified_name.clone())],
+                left_out: false,
             },
         ));
     }
@@ -726,8 +731,10 @@ fn symbol_rows(
     let maybe_used = maybe_used_in_production(db, layer, &only_tested, judge)?;
     Ok(listed
         .into_iter()
-        .filter(|(id, _)| !maybe_used.contains(id))
-        .map(|(_, row)| row)
+        .map(|(id, listed)| Listed {
+            left_out: maybe_used.contains(&id),
+            ..listed
+        })
         .collect())
 }
 
@@ -919,6 +926,7 @@ fn table_rows(
                 .iter()
                 .map(|r| (r.path.clone(), r.qualified_name.clone()))
                 .collect(),
+            left_out: false,
         });
     }
     Ok(listed)
@@ -980,6 +988,7 @@ pub fn dead_code(
         listed.extend(table_rows(db, layer, &unresolved, &mut judge)?);
     }
     let mut kept: Vec<DeadCodeRow> = Vec::new();
+    let mut test_only_left_out = 0;
     for l in listed {
         let keep = match &filter {
             None => true,
@@ -994,7 +1003,9 @@ pub fn dead_code(
                 any
             }
         };
-        if keep {
+        if keep && l.left_out {
+            test_only_left_out += 1;
+        } else if keep {
             kept.push(l.row);
         }
     }
@@ -1022,6 +1033,7 @@ pub fn dead_code(
     let (shown, more) = page(&rows, offset, limit);
     Ok(DeadCodeAnswer {
         totals,
+        test_only_left_out,
         rows: shown.to_vec(),
         offset,
         limit,

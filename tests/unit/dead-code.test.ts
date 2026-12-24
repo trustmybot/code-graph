@@ -144,6 +144,7 @@ describe("the four lists", () => {
   test("the totals count each list, and the lists come in order", () => {
     const answer = dead();
     expect(answer.totals).toEqual({ unused: 9, "test-only": 1, "file-local": 1, "unwritten-table": 1 });
+    expect(answer.testOnlyLeftOut).toBe(0);
     expect([...new Set(answer.rows.map((row) => row.category))]).toEqual(["unused", "test-only", "file-local", "unwritten-table"]);
     expect(answer).toMatchObject({ offset: 0, limit: 50, more: 0 });
   });
@@ -542,16 +543,22 @@ describe("a function tests call, whose name an unresolved call uses too", () => 
 
   beforeAll(async () => {
     sameNameRepo = path.join(scratch, "same-name");
-    gitRepo(sameNameRepo, SAME_NAME_FILES);
+    const commit = gitRepo(sameNameRepo, SAME_NAME_FILES);
     const err: string[] = [];
     expect(await runCli(["index", "--strategy", "name-based"], { out: () => {}, err: (t) => err.push(t), cwd: sameNameRepo })).toBe(0);
     expect(err.join("\n")).toBe("");
-  });
-
-  function sameNameDead(): DeadCodeAnswer {
     const db = openGraphDb(sameNameRepo);
     try {
-      return deadCode(db, MAIN_LAYER);
+      expect("area" in upsertArea(db, ACTOR, { name: "till", purpose: "The till.", include: ["src/till.ts"], exclude: [] }, commit)).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  function sameNameDead(options: Parameters<typeof deadCode>[2] = {}): DeadCodeAnswer {
+    const db = openGraphDb(sameNameRepo);
+    try {
+      return deadCode(db, MAIN_LAYER, options);
     } finally {
       db.close();
     }
@@ -573,6 +580,25 @@ describe("a function tests call, whose name an unresolved call uses too", () => 
     const listed = names(sameNameDead().rows);
     expect(listed).not.toContain("Drawer");
     expect(listed).not.toContain("Drawer.__init__");
+  });
+
+  test("is counted as left out of test-only, by the kind asked and whatever the category or the page", () => {
+    // charged, own, Drawer and Drawer.__init__
+    expect(sameNameDead().testOnlyLeftOut).toBe(4);
+    expect(sameNameDead({ category: "unused", limit: 1 }).testOnlyLeftOut).toBe(4);
+    expect(sameNameDead({ kind: "function" }).testOnlyLeftOut).toBe(2);
+    expect(sameNameDead({ kind: "data_source" }).testOnlyLeftOut).toBe(0);
+  });
+
+  test("is counted by `code-graph dead` in the areas asked, in its text and its JSON", async () => {
+    const run = async (...args: string[]): Promise<string> => {
+      const out: string[] = [];
+      expect(await runCli(["dead", ...args], { out: (t) => out.push(t), err: () => {}, cwd: sameNameRepo })).toBe(0);
+      return out.join("\n");
+    };
+    expect(await run()).toContain("\nLeft out of test-only: 4 (an unresolved use in production code may name them)\n");
+    expect((JSON.parse(await run("--area", "till", "--json")) as DeadCodeAnswer).testOnlyLeftOut).toBe(2);
+    expect(await run("--area", "tests")).toContain("\nLeft out of test-only: 0 ");
   });
 
   test("leaves a function nothing calls in the unused list, with the count", () => {
