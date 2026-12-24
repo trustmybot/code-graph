@@ -240,6 +240,34 @@ fn type_users(db: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<RefInto>> {
         .collect()
 }
 
+/// A use of each member under a computed name of a class expression, which has no symbol of its own:
+/// the class is a value, used where it is written, so the symbol that writes it uses the member. One
+/// a variable of the file holds is left to `holders_of`, as a function in a literal there is.
+fn class_expression_writers(db: &Connection, layer: &str) -> rusqlite::Result<Vec<RefInto>> {
+    let members: Vec<(RefInto, String, String)> = db
+        .prepare_cached(&format!(
+            "SELECT p.id, p.qualified_name, p.kind, p.path, s.id, s.qualified_name, s.signature FROM symbols s JOIN symbols p ON p.id = s.parent_id
+            WHERE s.layer = ? AND s.kind = '{METHOD_KIND}' AND p.kind <> '{TYPE_KIND}' AND {IN_SCRIPT}
+            ORDER BY s.id"
+        ))?
+        .query_map(params![layer], |row| {
+            let writer = RefInto {
+                id: row.get(0)?,
+                qualified_name: row.get(1)?,
+                kind: row.get(2)?,
+                path: row.get(3)?,
+                target: row.get(4)?,
+            };
+            Ok((writer, row.get(5)?, row.get(6)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(members
+        .into_iter()
+        .filter(|(_, name, signature)| has_computed_name(name, signature))
+        .map(|(writer, ..)| writer)
+        .collect())
+}
+
 /// `mayEdgesInto`: the may edges into the symbols `ids`.
 fn may_edges_into(db: &Connection, layer: &str, ids: &[i64]) -> rusqlite::Result<Vec<RefInto>> {
     if ids.is_empty() {
@@ -269,6 +297,8 @@ struct DeclaredSymbol {
     constructs: i64,
     parent_id: Option<i64>,
     default_export: i64,
+    /// Whether it is a member of a class under a computed name (`has_computed_name`).
+    computed_member: bool,
 }
 
 /// `namedSymbolsOfKinds`: the named symbols of the layer of one of `kinds`, by path and line.
@@ -280,11 +310,17 @@ fn named_symbols_of_kinds(
     let kinds = serde_json::to_string(kinds)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     db.prepare_cached(&format!(
-        "SELECT {SYMBOL_ROW_COLUMNS}, s.makes_objects, s.constructs, s.parent_id, s.default_export FROM symbols s WHERE s.layer = ? AND s.unnamed = 0 AND s.kind IN (SELECT value FROM json_each(?)) ORDER BY s.path, s.start_line, s.qualified_name"
+        "SELECT {SYMBOL_ROW_COLUMNS}, s.makes_objects, s.constructs, s.parent_id, s.default_export,
+            s.kind = '{METHOD_KIND}' AND {IN_SCRIPT} AND EXISTS (SELECT 1 FROM symbols p WHERE p.id = s.parent_id AND p.kind = '{TYPE_KIND}')
+        FROM symbols s WHERE s.layer = ? AND s.unnamed = 0 AND s.kind IN (SELECT value FROM json_each(?)) ORDER BY s.path, s.start_line, s.qualified_name"
     ))?
     .query_map(params![layer, kinds], |row| {
+        let symbol = symbol_row(row)?;
+        let of_class: bool = row.get(14)?;
         Ok(DeclaredSymbol {
-            row: symbol_row(row)?,
+            computed_member: of_class
+                && has_computed_name(&symbol.qualified_name, &symbol.signature),
+            row: symbol,
             makes_objects: row.get(10)?,
             constructs: row.get(11)?,
             parent_id: row.get(12)?,
@@ -361,20 +397,29 @@ enum LeftOut {
     UnnamedWrite,
 }
 
-/// The methods an interface or an object type of TypeScript declares: no code to remove.
+/// The methods TypeScript declares with no body, so with no code to remove: those of an interface or
+/// an object type, and the abstract ones of a class.
 fn declared_only(db: &Connection, layer: &str) -> rusqlite::Result<HashSet<i64>> {
     db.prepare_cached(&format!(
-        "SELECT s.id FROM symbols s JOIN symbols p ON p.id = s.parent_id
-        WHERE s.layer = ? AND s.kind = '{METHOD_KIND}' AND p.kind = '{TYPE_KIND}' AND p.makes_objects = 0 AND {IN_SCRIPT}"
+        "SELECT s.id, p.makes_objects = 0, s.signature FROM symbols s JOIN symbols p ON p.id = s.parent_id
+        WHERE s.layer = ? AND s.kind = '{METHOD_KIND}' AND p.kind = '{TYPE_KIND}' AND {IN_SCRIPT}"
     ))?
-    .query_map(params![layer], |row| row.get(0))?
+    .query_map(params![layer], |row| {
+        let signature: String = row.get(2)?;
+        let declared = row.get(1)? || is_abstract(&signature);
+        Ok(declared.then_some(row.get(0)?))
+    })?
+    .filter_map(Result::transpose)
     .collect()
 }
 
-/// `judgedSymbols`: the functions, methods and classes the graph can judge.
-fn judged_symbols(db: &Connection, layer: &str) -> rusqlite::Result<Vec<DeclaredSymbol>> {
+/// `judgedSymbols`: the functions, methods and classes the graph can judge, none of `declared`.
+fn judged_symbols(
+    db: &Connection,
+    layer: &str,
+    declared: &HashSet<i64>,
+) -> rusqlite::Result<Vec<DeclaredSymbol>> {
     let kinds = [FUNCTION_KIND, METHOD_KIND, TYPE_KIND];
-    let declared = declared_only(db, layer)?;
     Ok(named_symbols_of_kinds(db, layer, &kinds)?
         .into_iter()
         .filter(|s| s.row.kind != TYPE_KIND || s.makes_objects == 1)
@@ -490,6 +535,24 @@ fn accessor_half(signature: &str) -> Option<(bool, bool)> {
     Some((tokens[keyword] == "set", on_class))
 }
 
+/// Whether a method's signature has the modifier `abstract`: the word before its name, so before its
+/// parameters. A method named `abstract` and an `abstract new () => T` in a return type have none.
+fn is_abstract(signature: &str) -> bool {
+    let tokens = top_level_tokens(signature);
+    let name_end = tokens.iter().position(|t| *t == "(").unwrap_or(0);
+    (0..name_end).any(|at| {
+        tokens[at] == "abstract"
+            && (at == 0 || !matches!(tokens[at - 1], "@" | "."))
+            && !matches!(tokens[at + 1], "(" | "<" | "?")
+    })
+}
+
+/// Whether a member's name is an expression in brackets, as `[Symbol.iterator]` is: no name links a
+/// use to it. The graph names a member with `["load"]` by its string, `load`.
+fn has_computed_name(qualified_name: &str, signature: &str) -> bool {
+    qualified_name.ends_with(']') && top_level_tokens(signature).contains(&"[")
+}
+
 /// The tokens of a signature outside its brackets: each word, string and other character, and an
 /// opening bracket for a whole bracketed part. Comments are left out.
 fn top_level_tokens(signature: &str) -> Vec<&str> {
@@ -534,9 +597,10 @@ fn string_length(text: &str, quote: char) -> Option<usize> {
     None
 }
 
-/// `classOf`: the class a constructor held by its class constructs.
+/// `classOf`: the class whose uses are the symbol's too: that of a constructor held by its class, or
+/// of a member under a computed name.
 fn class_of(symbol: &DeclaredSymbol) -> Option<i64> {
-    if symbol.constructs == 1 {
+    if symbol.constructs == 1 || symbol.computed_member {
         symbol.parent_id
     } else {
         None
@@ -559,7 +623,7 @@ fn unresolved_by_name(db: &Connection, layer: &str) -> rusqlite::Result<HashMap<
 }
 
 /// Those of `symbols` whose short name an unresolved use in production code has, so production code
-/// may use them. A use of a class is one of its constructor, so a constructor has its class's name too.
+/// may use them. A use of a class is one of the members `class_of` gives it for, so these have its name too.
 fn maybe_used_in_production(
     db: &Connection,
     layer: &str,
@@ -627,8 +691,8 @@ fn by_target(refs: Vec<RefInto>) -> HashMap<i64, Vec<RefInto>> {
     map
 }
 
-/// The references into the symbol `id` and, for a constructor, into its class `cls`, but none from
-/// the constructor itself.
+/// The references into the symbol `id` and into the class `cls` it is used with (`class_of`), but none
+/// from the symbol itself.
 fn refs_of(refs: &HashMap<i64, Vec<RefInto>>, id: i64, cls: Option<i64>) -> Vec<&RefInto> {
     let own = refs.get(&id).into_iter().flatten();
     let of_class = cls
@@ -748,7 +812,7 @@ fn reached_from_tests_alone(
 }
 
 /// Those of `symbols` some file re-exports: by name, or by a star that names the symbol's file, which
-/// gives what the file exports but its default export. A constructor goes with its class.
+/// gives what the file exports but its default export. A member goes with its class (`class_of`).
 fn re_exported(
     db: &Connection,
     layer: &str,
@@ -775,12 +839,12 @@ fn re_exported(
         })
         .map(|s| s.row.id)
         .collect();
-    let constructors: Vec<i64> = symbols
+    let members: Vec<i64> = symbols
         .iter()
         .filter(|s| class_of(s).is_some_and(|class| given.contains(&class)))
         .map(|s| s.row.id)
         .collect();
-    given.extend(constructors);
+    given.extend(members);
     Ok(given)
 }
 
@@ -802,7 +866,8 @@ fn symbol_rows(
     unresolved: &HashMap<String, i64>,
     judge: &mut TestJudge,
 ) -> rusqlite::Result<(Vec<Listed>, HashSet<i64>)> {
-    let all = judged_symbols(db, layer)?;
+    let declared = declared_only(db, layer)?;
+    let all = judged_symbols(db, layer, &declared)?;
     // Symbols in test code are never listed: the graph cannot judge what a test needs.
     let refs: Vec<Judged> = all
         .iter()
@@ -820,7 +885,7 @@ fn symbol_rows(
         .filter(|(_, test)| test.is_none())
         .map(|(s, _)| s)
         .collect();
-    // A constructor's class is read too: a use of the class is a use of its constructor.
+    // The class of a constructor or of a member under a computed name is read too (`class_of`).
     let mut seen = HashSet::new();
     let ids: Vec<i64> = symbols
         .iter()
@@ -832,13 +897,19 @@ fn symbol_rows(
     let not_self = |refs: Vec<RefInto>| refs.into_iter().filter(|r| r.id != r.target).collect();
     let mut using: Vec<RefInto> = not_self(refs_into(db, &ids, &CALL_EDGES)?);
     using.extend(type_users(db, &ids)?);
+    let holders = holders_of(db, layer, &symbols)?;
+    let writers = class_expression_writers(db, layer)?;
+    using.extend(
+        writers
+            .into_iter()
+            .filter(|r| !holders.contains_key(&r.target)),
+    );
     let callers = by_target(using);
     let importers = by_target(refs_into(db, &ids, &["imports"])?);
     let re_exported = re_exported(db, layer, &symbols)?;
     let only_re_exporters = only_re_exporters(db, &ids)?;
     // A function written in the value of a variable or a field is used where that holder is read
     // (trustmybot/code-graph#58): the holder's readers and importers count as its own.
-    let holders = holders_of(db, layer, &symbols)?;
     let holder_ids: Vec<i64> = holders
         .values()
         .copied()
@@ -848,7 +919,7 @@ fn symbol_rows(
     let holder_readers = by_target(refs_into(db, &holder_ids, &HOLDER_READ_EDGES)?);
     let holder_importers = by_target(refs_into(db, &holder_ids, &["imports"])?);
     let mays = by_target(not_self(may_edges_into(db, layer, &ids)?));
-    let inherited = inherited_callers(db, layer, &symbols)?;
+    let inherited = inherited_callers(db, layer, &symbols, &declared)?;
     let from_outside = called_from_outside(db, &symbols)?;
     let pairs = accessor_pairs(&symbols);
     // Every user is judged in one read; the loop asks for the same verdicts.
@@ -863,7 +934,7 @@ fn symbol_rows(
     let mut users: HashMap<i64, Vec<User>> = HashMap::new();
     for symbol in symbols {
         let cls = class_of(symbol);
-        // Its own references and, for a constructor, its class's, but none from the constructor
+        // Its own references and those of the class it is used with, but none from the symbol
         // itself; for an accessor's half, the other's too, but none from either.
         let id = symbol.row.id;
         let half = pairs.get(&id).copied();
@@ -1089,8 +1160,9 @@ fn called_from_outside(
         .collect())
 }
 
-/// The unresolved uses of each name of `named`, a method an interface declares: such a use may be one
-/// of the interface's method, since name-based resolution proves no call on a value an interface types.
+/// The unresolved uses of each name of `named`, a method an interface or an abstract class declares
+/// with no body: such a use may be one of that method, since name-based resolution proves no call on a
+/// value typed by the interface or the class.
 fn unresolved_uses_of(
     db: &Connection,
     layer: &str,
@@ -1148,12 +1220,14 @@ fn implementers(db: &Connection, layer: &str) -> rusqlite::Result<Vec<i64>> {
 /// The callers each method of `symbols` has through a type above its class
 /// (trustmybot/code-graph#58): the calls and may edges into a method of the same name of a base class
 /// or of an interface (`ancestors_of`), as a may edge to an override would be, where the language's
-/// resolution makes none. A method a class inherits implements the interfaces the class names too. A
+/// resolution makes none. An abstract method, one of `declared_only`, counts as an interface's does. A
+/// method a class inherits implements the interfaces the class names too. A
 /// call from the override itself, as through `super`, is no use of it.
 fn inherited_callers(
     db: &Connection,
     layer: &str,
     symbols: &[&DeclaredSymbol],
+    declared_only: &HashSet<i64>,
 ) -> rusqlite::Result<HashMap<i64, Vec<RefInto>>> {
     let methods: Vec<&DeclaredSymbol> = symbols
         .iter()
@@ -1175,10 +1249,10 @@ fn inherited_callers(
     if held.is_empty() {
         return Ok(HashMap::new());
     }
-    // The methods of each type by name, and the names each interface declares.
+    // The methods of each type by name, and the names each declares with no body.
     let mut by_type_name: HashMap<(i64, String), Vec<i64>> = HashMap::new();
     let mut declared: HashMap<i64, Vec<String>> = HashMap::new();
-    let mut of_interfaces: Vec<(i64, String)> = Vec::new();
+    let mut bodiless: Vec<(i64, String)> = Vec::new();
     let rows: Vec<(i64, i64, String, bool)> = db
         .prepare_cached(&format!(
             "SELECT m.id, m.parent_id, m.name, p.makes_objects = 0 FROM symbols m JOIN symbols p ON p.id = m.parent_id WHERE m.parent_id IN (SELECT value FROM json_each(?)) AND m.kind = '{METHOD_KIND}' ORDER BY m.id"
@@ -1188,9 +1262,9 @@ fn inherited_callers(
         })?
         .collect::<rusqlite::Result<_>>()?;
     for (id, holder, name, interface) in rows {
-        if interface {
+        if interface || declared_only.contains(&id) {
             declared.entry(holder).or_default().push(name.clone());
-            of_interfaces.push((id, name.clone()));
+            bodiless.push((id, name.clone()));
         }
         by_type_name.entry((holder, name)).or_default().push(id);
     }
@@ -1199,7 +1273,7 @@ fn inherited_callers(
     let mays = may_edges_into(db, layer, &above_methods)?;
     for r in mays
         .into_iter()
-        .chain(unresolved_uses_of(db, layer, &of_interfaces)?)
+        .chain(unresolved_uses_of(db, layer, &bodiless)?)
     {
         into_above.entry(r.target).or_default().push(r);
     }
@@ -1556,6 +1630,40 @@ mod tests {
             ("@input({ cut: 'off", None),
         ] {
             assert_eq!(super::accessor_half(signature), half, "{signature}");
+        }
+    }
+
+    #[test]
+    fn an_abstract_method_is_told_by_the_modifier_before_its_name() {
+        for (signature, is) in [
+            ("abstract load(): void", true),
+            ("protected abstract override load<T>(a: T): void", true),
+            ("abstract get size(): number", true),
+            ("abstract [KEY](): void", true),
+            ("abstract abstract(): void", true),
+            ("abstract()", false),
+            ("abstract<T>(a: T)", false),
+            ("abstract?(): void", false),
+            ("get abstract()", false),
+            ("@abstract load()", false),
+            ("base(): abstract new () => T", false),
+            ("load(a: abstract new () => T)", false),
+            ("", false),
+        ] {
+            assert_eq!(super::is_abstract(signature), is, "{signature}");
+        }
+    }
+
+    #[test]
+    fn a_computed_name_is_an_expression_in_brackets() {
+        for (name, signature, is) in [
+            ("Bag.[Symbol.iterator]", "[Symbol.iterator]()", true),
+            ("[KEY]", "static async *[KEY](a: string[])", true),
+            ("Bag.load", "['load']()", false),
+            ("Bag.a[]", "'a[]'()", false),
+            ("Bag.load", "load(): [number]", false),
+        ] {
+            assert_eq!(super::has_computed_name(name, signature), is, "{signature}");
         }
     }
 

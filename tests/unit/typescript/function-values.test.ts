@@ -1,6 +1,7 @@
 // A function written or read as a value is used where it is written (docs/CODE_GRAPH.md, "Edges on
 // proof"): a `references` edge goes to it from the symbol that owns the position, or, for one a local
-// name holds, from each symbol that reads the name, so dead code does not list it as unused.
+// name holds, from each symbol that reads the name, so dead code does not list it as unused. A member
+// under a computed name is used where the literal or the class that holds it is.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -67,6 +68,20 @@ const FILES: Record<string, string> = {
   "tsconfig.json": '{ "compilerOptions": { "allowJs": true, "target": "es2022", "module": "esnext", "moduleResolution": "bundler", "noEmit": true }, "include": ["src"] }\n',
   "src/typed.ts": SOURCE,
   "src/plain.js": SOURCE,
+  "src/computed.ts": lines(
+    'export const KEY: unique symbol = Symbol("key");',
+    'export class Used { [Symbol.iterator]() {} get [KEY]() { return 1; } static [`${1}`] = () => 1; ["literal"]() {} plain() {} }',
+    "export class Unused { [KEY]() {} }",
+    "export function make() { return class { [KEY]() {} named() {} }; }",
+    "const Read = class { [KEY]() {} };",
+    "const Unread = class { [KEY]() {} };",
+    "export function literal(o: any) { o.x = { [KEY]: () => 1 }; o[KEY] = function assigned() {}; }",
+    "export function lost() { const table = { [KEY]: () => 1, plainLost: () => 1 }; return 1; }",
+    "const table = { [KEY]: () => 1 };",
+    "const unread = { [KEY]: () => 1, plainUnread: () => 1 };",
+    "export const start = () => [new Used(), make(), Read, literal({}), lost(), table];",
+  ),
+  "src/computed-use.ts": lines('import { start } from "./computed";', "start();"),
   "src/common.js": "exports.unasked = () => 1;\nmodule.exports.kept = function kept() {};\n",
 };
 
@@ -132,6 +147,13 @@ for (const strategy of strategies) {
       });
     });
   }
+
+  test(`${strategy} resolution: a member under a computed name is unused only when the class or the literal that holds it is`, () => {
+    const rows = deadCode(db, strategy, { category: "unused", limit: 200 }).rows.filter((r) => r.path === "src/computed.ts");
+    expect(rows.map((r) => `${r.line} ${r.qualifiedName}`).sort()).toEqual(
+      ["2 Used.literal", "2 Used.plain", "3 Unused", "3 Unused.[KEY]", "4 named", "6 [KEY]", "8 [KEY]", "8 plainLost", "10 [KEY]", "10 plainUnread"].sort(),
+    );
+  });
 
   test(`${strategy} resolution: a function a CommonJS file exports in place is an export, not a use`, () => {
     expect(targets(strategy, "src/common.js", "references")).toEqual({});

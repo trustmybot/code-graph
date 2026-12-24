@@ -1,6 +1,7 @@
 // The unused and test-only lists and the types above a class (docs/CODE_GRAPH.md, "TypeScript and
 // JavaScript: a method is judged with the types above its class"): an interface's own members are
-// never listed, a use of an interface's method is a use of each method that implements it, and a
+// never listed, nor is an abstract method, a use of an interface's or an abstract method is a use of
+// each method that implements it, and a
 // method a base class outside the repo may call is counted and not listed. By name and by type alike.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
@@ -84,6 +85,37 @@ const FILES: Record<string, string> = {
     'import { Transform } from "node:stream";',
     "export class Tested extends Transform { poke() {} }",
   ),
+  "src/bases.ts": lines(
+    "export abstract class Reader {",
+    "  protected abstract open(): void;",
+    "  abstract close(): void;",
+    "  abstract get size(): number;",
+    "  abstract seek(to: number): void;",
+    "  abstract seek(to: string): void;",
+    "  abstract skip(): void;",
+    "  start() { this.open(); }",
+    "  unasked() {}",
+    "}",
+    "export class Tape extends Reader {",
+    "  open() {}",
+    "  close() {}",
+    "  get size() { return 1; }",
+    "  seek() {}",
+    "  skip() {}",
+    "}",
+    "export class Reel extends Tape { close() {} }",
+    "export class Overloaded {",
+    "  pick(a: string): void;",
+    "  pick(a: number): void;",
+    "  pick(a: unknown) {}",
+    "}",
+    "export function play(reader: Reader) {",
+    "  reader.start();",
+    "  reader.seek(1);",
+    "  reader.close();",
+    "  return reader.size;",
+    "}",
+  ),
   "tests/a.test.ts": lines(
     'import { Net } from "../src/stores";',
     'import { Real, Tested } from "../src/testers";',
@@ -155,6 +187,22 @@ describe.each(strategies)("%s", (layer) => {
 
   test("a method of a class whose bases are all the repo's stays unused", () => {
     expect(unused()).toEqual(expect.arrayContaining(["Plain.alone", "Child.apart", "Bare.quiet", "Below.still"]));
+  });
+
+  test("an abstract method is in no list, used or not", () => {
+    for (const member of ["Reader.open", "Reader.close", "Reader.size", "Reader.seek", "Reader.skip"]) expect(anywhere()).not.toContain(member);
+  });
+
+  test("a use of an abstract method is a use of each method that overrides it, at any depth", () => {
+    for (const member of ["Tape.open", "Tape.close", "Tape.size", "Tape.seek", "Reel.close"]) expect(anywhere()).not.toContain(member);
+  });
+
+  test("an override nothing calls through the base and a method with a body nothing calls stay unused", () => {
+    expect(unused()).toEqual(expect.arrayContaining(["Tape.skip", "Reader.unasked"]));
+  });
+
+  test("a method with overload signatures is one row, its implementation's", () => {
+    expect(deadCode(db, layer, { category: "unused", limit: 200 }).rows.filter((row) => row.qualifiedName === "Overloaded.pick").map((row) => row.line)).toEqual([22]);
   });
 
   test("a reader finds what a class implements by the edge's hint", () => {
