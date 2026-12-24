@@ -10,11 +10,11 @@ use crate::kit::CopyPlaces;
 /// The layer of the indexed base branch.
 const BASE_LAYER: &str = "base";
 
-/// What a language has for a tool: a settings format, which holds keys and no code and waits on no
-/// tool; no tool, so name-based resolution makes its edges; or its tool.
+/// What a language has for a tool: a settings format or a stylesheet, which holds names and no code
+/// and waits on no tool; no tool, so name-based resolution makes its edges; or its tool.
 #[derive(Clone, Copy)]
 pub enum ToolOf {
-    KeysOnly,
+    NoCode,
     NoTool,
     Tool(&'static dyn LanguageTool),
 }
@@ -77,7 +77,7 @@ pub fn tool_rows(
     languages
         .iter()
         .filter_map(|language| match tool_of(language) {
-            ToolOf::KeysOnly => None,
+            ToolOf::NoCode => None,
             ToolOf::NoTool => Some(row(language, None, None)),
             ToolOf::Tool(tool) => Some(match find_copy(tool.copy(), places) {
                 CopySearch::Missing { missing } => ToolRow {

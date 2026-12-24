@@ -21,7 +21,7 @@ use tree_sitter::{Language, Node};
 use crate::collector::Collector;
 use crate::contract::{
     EdgeChange, ExternalLookup, ExtractedEdge, ExtractedExport, ExtractedSymbol, Extraction,
-    LOADED, LOADED_VARIABLE, PathConstant, UNKNOWN_PATH, UnfinishedPath, labels,
+    HeldDefault, LOADED, LOADED_VARIABLE, PathConstant, UNKNOWN_PATH, UnfinishedPath, labels,
 };
 use crate::js::{DOC_MAX, clip, is_space, one_line};
 use crate::kit::{member_hint, slash_file_row};
@@ -98,6 +98,9 @@ const TYPE_AFTER: &[&str] = &["as_expression", "satisfies_expression"];
 const CHAIN_LINKS: &[&str] = &["member_expression", "subscript_expression"];
 /// The edge of a name or a member read as a value, not called.
 const VALUE_REFERENCE: &str = "references";
+/// The may edge rules a holder's default is read by, named as src/languages/typescript/rules names them.
+const PARAMETER_RULE: &str = "parameter";
+const MEMBER_RULE: &str = "member";
 const UNNAMED_LABEL_MAX: usize = 80;
 const DATA_SIGNATURE_TEXT: usize = 140;
 const SIGNATURE_MAX: usize = 200;
@@ -678,6 +681,30 @@ fn class_fields<'t>(src: &Source16, body: Node<'t>) -> Vec<(Node<'t>, String)> {
         }
     }
     out
+}
+
+/// The initial value of the field `this.x` reads: the one the class around `this` declares under
+/// that name, on its objects or on the class itself as `this` is there, a constructor's parameter
+/// property and its default included. None when the class has a method or an accessor of the name.
+fn own_field_default<'t>(src: &Source16, member: Node<'t>) -> Option<Node<'t>> {
+    let this = field(member, "object").filter(|o| o.kind() == "this")?;
+    let name = text(src, field(member, "property")?);
+    let cls = this_class(this)?;
+    if member_of(src, cls, &name) == Some(Member::Function) {
+        return None;
+    }
+    let body = field(cls, "body")?;
+    let of_class = ancestors(this)
+        .take_while(|m| m.id() != body.id())
+        .last()
+        .is_some_and(is_static);
+    let mut fields = class_fields(src, body)
+        .into_iter()
+        .filter(|(f, n)| *n == name && is_static(*f) == of_class);
+    match (fields.next(), fields.next()) {
+        (Some((declared, _)), None) => field(declared, "value"),
+        _ => None,
+    }
 }
 
 /// `[...strings].sort()`: by UTF-16 code units.
@@ -1619,6 +1646,12 @@ impl<'t> Walk<'t, '_> {
 
     /// A bare name as the language looks it up (`reference`).
     fn reference(&mut self, scope: usize, kind: &str, name: &str, at: Node<'t>) {
+        let edge = self.name_edge(scope, kind, name, at);
+        self.push_once(edge);
+    }
+
+    /// The edge to what a bare name written at `at` is, as the language looks it up.
+    fn name_edge(&self, scope: usize, kind: &str, name: &str, at: Node<'t>) -> ExtractedEdge {
         if let Some(Taken::Name {
             module,
             name: export,
@@ -1627,15 +1660,13 @@ impl<'t> Walk<'t, '_> {
         {
             // A variable of the file that is only exported is not read, but what it holds is used.
             let of_file = *of_file && !exports_name(at);
-            let edge = self.loaded_edge(
+            return self.loaded_edge(
                 (scope, kind),
                 module,
                 export,
                 (Some(name.to_string()), of_file),
                 at,
             );
-            self.push_once(edge);
-            return;
         }
         let local = local_binding(at, name, self.src);
         let dst = if local.is_none() {
@@ -1657,15 +1688,7 @@ impl<'t> Walk<'t, '_> {
             Some(Local::Function(line)) => Some(line.to_string()),
             _ => None,
         });
-        let key = format!(
-            "{scope}\u{0}{kind}\u{0}{dst}\u{0}{}\u{0}{}",
-            bound.unwrap_or(""),
-            hint.as_deref().unwrap_or("")
-        );
-        if !self.first_use(key) {
-            return;
-        }
-        self.out.push_edge(ExtractedEdge {
+        ExtractedEdge {
             src: scope,
             kind: kind.to_string(),
             dst_name: dst,
@@ -1674,7 +1697,7 @@ impl<'t> Walk<'t, '_> {
             bound: bound.map(str::to_string),
             pos: Some(start(at)),
             ..Default::default()
-        });
+        }
     }
 
     /// A file-level declaration's signature (`dataSignature`).
@@ -2232,7 +2255,6 @@ impl<'t> Walk<'t, '_> {
     /// A member read as a value and not called, `x.f` or `x["f"]`: a `references` edge with the
     /// receiver a call of the member written there has, so that the build proves both alike.
     fn member_read(&mut self, node: Node<'t>, scope: usize) {
-        let src = self.src;
         let deleted = node.parent().is_some_and(|p| {
             p.kind() == "unary_expression"
                 && field(p, "operator").is_some_and(|o| o.kind() == "delete")
@@ -2240,18 +2262,23 @@ impl<'t> Walk<'t, '_> {
         if deleted || self.loaded_member(scope, VALUE_REFERENCE, node) {
             return;
         }
-        let Some(object) = field(node, "object") else {
-            return;
-        };
+        if let Some(edge) = self.member_edge(node, scope) {
+            self.out.push_edge(edge);
+        }
+    }
+
+    /// The edge of a member read as a value of anything but a module the file loads; None for a
+    /// member no lookup names.
+    fn member_edge(&self, node: Node<'t>, scope: usize) -> Option<ExtractedEdge> {
+        let src = self.src;
+        let object = field(node, "object")?;
         let (name, at, written) = if let Some(property) = field(node, "property") {
             let name = text(src, property);
             let written = self.receiver(object, &name);
             (name, property, written)
         } else {
             // Only the type-based tool looks a string key up, as it alone does for a call.
-            let Some(key) = field(node, "index").filter(|i| i.kind() == "string") else {
-                return;
-            };
+            let key = field(node, "index").filter(|i| i.kind() == "string")?;
             let written = WrittenReceiver {
                 name: text(src, object),
                 declared: None,
@@ -2267,7 +2294,7 @@ impl<'t> Walk<'t, '_> {
         };
         // `x.constructor` is the class of the object, never the method that constructs it.
         if name == "constructor" {
-            return;
+            return None;
         }
         // A field the class itself declares with no function in it holds data.
         let own_field = object.kind() == "this"
@@ -2275,9 +2302,9 @@ impl<'t> Walk<'t, '_> {
                 .and_then(|c| field(c, "body"))
                 .is_some_and(|body| class_fields(src, body).iter().any(|(_, n)| *n == name));
         if own_field {
-            return;
+            return None;
         }
-        self.out.push_edge(ExtractedEdge {
+        Some(ExtractedEdge {
             src: scope,
             kind: VALUE_REFERENCE.to_string(),
             dst_name: name,
@@ -2287,7 +2314,43 @@ impl<'t> Walk<'t, '_> {
             pos: Some(start(at)),
             external: written.external,
             ..Default::default()
-        });
+        })
+    }
+
+    /// The default value of the parameter or the class's field a callee names, when the file writes
+    /// one that is a name or a member: what a call nothing resolves may run.
+    fn held_default(&self, callee: Node<'t>, scope: usize) -> Option<HeldDefault> {
+        if kind_in(callee.parent(), PREFIX_OPERATORS) {
+            return None;
+        }
+        let (rule, value) = match callee.kind() {
+            "identifier" => (PARAMETER_RULE, self.types.parameter_default(callee)?),
+            "member_expression" => (MEMBER_RULE, own_field_default(self.src, callee)?),
+            _ => return None,
+        };
+        let value = unwrapped(Some(value))?;
+        let value = match value.kind() {
+            "identifier" => {
+                let name = text(self.src, value);
+                let hidden = local_binding(value, &name, self.src).is_none()
+                    && self.types.hides(value, &name)
+                    && !self.holds_loaded(value);
+                (!hidden).then(|| self.name_edge(scope, VALUE_REFERENCE, &name, value))?
+            }
+            "member_expression" => match self.module_member(value) {
+                Some((module, property)) => {
+                    let name = text(self.src, property);
+                    let of = (scope, VALUE_REFERENCE);
+                    self.loaded_edge(of, &module, &name, (None, false), property)
+                }
+                None => self.member_edge(value, scope)?,
+            },
+            _ => return None,
+        };
+        Some(HeldDefault {
+            rule: rule.to_string(),
+            value,
+        })
     }
 
     /// A call or a `new` (`calls` and `instantiates` edges).
@@ -2361,6 +2424,7 @@ impl<'t> Walk<'t, '_> {
             (Some(_), Some(r)) => Some(member_hint(r)),
             _ => None,
         });
+        let held = callee_node.and_then(|c| self.held_default(c, scope));
         let has_callee = callee.is_some();
         let dst_name = callee.unwrap_or_else(|| {
             clip(
@@ -2383,6 +2447,7 @@ impl<'t> Walk<'t, '_> {
             call: Some(1),
             pos: Some(start(name_node.unwrap_or(node))),
             external,
+            held: held.map(Box::new),
             ..Default::default()
         });
     }

@@ -5,6 +5,8 @@ pub const DEAD_USAGE: &str = r#"Usage: code-graph dead [--category <list>] [--ki
   test code calls (test-only), exported ones used only in their own file (file-local), and tables
   production code reads but never writes (unwritten-table). Types, interfaces and test code are never
   listed; entry points are. Each row counts the unresolved calls sharing its name: a likely false positive.
+  "Left out of test-only" (testOnlyLeftOut) counts the symbols left out of test-only because an
+  unresolved use in production code has their name.
   --category <list>  only this list: unused, test-only, file-local, unwritten-table
   --kind <kind>      only this kind: function, method, type, data_source
   --area <area>      only this area and those nested in it
@@ -55,7 +57,7 @@ pub const DUPLICATES_USAGE: &str = r#"Usage: code-graph duplicates [--by name|si
   List named symbols that look like copies: the same short name defined in two or more files,
   or the same signature once parameter names are set aside. Name groups come first, each by count.
   --by <way>         name or signature; both when left out
-  --kind <kind>      only symbols of this kind: type, function, method, field, global_variable, data_source, setting
+  --kind <kind>      only symbols of this kind: type, function, method, field, global_variable, data_source, setting, selector
   --min <n>          the smallest group to list (2 to 1000); default 2
   --area <area>      only members in this area and those nested in it
   --skip-area <area> leave out members in this area; repeatable
@@ -176,7 +178,8 @@ pub const UNRESOLVED_USAGE: &str = r#"Usage: code-graph unresolved [--by reason|
   each with its first call sites.
   --by <how>         group by reason (default) or by name
   --reason <reason>  only the calls of this reason: indirect, untyped-receiver, no-declaration, tool-error, ambiguous, outside-type-only, outside-produced, not-stated
-  --name <name>      only the calls of this name; obj.method for the member on that receiver
+  --name <name>      only the calls and value reads of this name; obj.method for the member on that receiver,
+                     a symbol's qualified name for every one of its short name
   --area <area>      only calls whose caller's file is in this area or one nested in it
   --skip-area <area> leave out calls whose caller's file is in this area; repeatable
   --limit <n>        groups per page, 1 to 100; default 20

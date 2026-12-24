@@ -13,7 +13,7 @@ use crate::languages::{LANGUAGES, file_languages, module_of_languages};
 use crate::layer::{Extraction, FilePlan, Planned, Symbol};
 use crate::{MAX_PARSE_BYTES, left_out_rule};
 use code_graph_extract::TOO_DEEP;
-use code_graph_extract::settings::FORMATS;
+use code_graph_extract::holds_no_code;
 use code_graph_linguist::{Attributes, linguist, utf16_prefix};
 use code_graph_read::js_text::locale_compare;
 use code_graph_resolve::{FIELD_EDGES, reads_member};
@@ -46,7 +46,7 @@ const FILE: &str = "file";
 const FIELD: &str = "field";
 
 /// The tool that answers for a language's calls in the Rust build, for
-/// the machine's places and the working folder's repo; a settings format holds no code.
+/// the machine's places and the working folder's repo; a settings format and a stylesheet hold no code.
 pub fn tool_of(language: &str) -> Option<&'static dyn LanguageTool> {
     match language {
         "python" => Some(python_tool()),
@@ -510,10 +510,10 @@ pub(crate) fn tool_edges(
         }
     }
     let mut notes: Vec<(NoteKind, String)> = Vec::new();
-    // A settings format holds no code: no call of it waits on a tool.
+    // A settings format or a stylesheet holds no code: no call of it waits on a tool.
     let mut toolless: Vec<String> = present
         .iter()
-        .filter(|lang| tool_of(lang).is_none() && !FORMATS.contains(lang))
+        .filter(|lang| tool_of(lang).is_none() && !holds_no_code(lang))
         .map(|lang| lang.to_string())
         .collect();
     js_sort(&mut toolless);

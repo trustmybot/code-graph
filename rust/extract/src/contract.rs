@@ -14,6 +14,7 @@ pub mod labels {
     pub const FIELD: &str = "field";
     pub const GLOBAL_VARIABLE: &str = "global_variable";
     pub const SETTING: &str = "setting";
+    pub const SELECTOR: &str = "selector";
 }
 
 /// The `bound` of a name the code takes from a module it loads by a call, `import(p)` or
@@ -137,6 +138,20 @@ pub struct ExtractedEdge {
     /// statement's edge, the module the statement binds. On a use of a type, see `TYPE_USE`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<Vec<String>>,
+    /// On a call of a holder, a parameter or a class's field, the default value the file gives it
+    /// (`held`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<Box<HeldDefault>>,
+}
+
+/// The default value of what a call calls (`HeldDefault`): a call that nothing resolves may run it,
+/// since the holder can be given another value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldDefault {
+    /// The may edge rule that reads such a holder, as type-based resolution names it.
+    pub rule: String,
+    /// The default, as a name read as a value where it is written.
+    pub value: ExtractedEdge,
 }
 
 /// Where a call's lookup ends outside the file's own definitions (`ExternalLookup`): a built-in by

@@ -1084,22 +1084,24 @@ pub(crate) fn listed_callers_and_importers(
     ))
 }
 
+/// Whether an edge `e` is an unresolved reference to its name, as SQL: an unresolved import is not one,
+/// and neither is a call whose target is known, one proven external or resolved to code that has no node.
+pub(crate) const UNRESOLVED_REFERENCE: &str = "e.resolution = 'unresolved' AND e.kind <> 'imports' AND (e.call_state IS NULL OR e.call_state = 'unresolved')";
+
 /// The unresolved references on `layer` to the short name of `row`, each from the nearest named
-/// symbol around it, calls before reads, by path and line; an unresolved import is not one, and neither is a call whose
-/// target is known: one proven external, or resolved to code that has no node. A file has none, and
-/// neither has a settings key: a key is never a reference's target, so no unresolved name may mean it.
+/// symbol around it, calls before reads, by path and line (`UNRESOLVED_REFERENCE`). A file has none, and
+/// neither has a settings key or a selector (`SymbolRow::is_code`).
 pub(crate) fn unresolved_references(
     db: &Connection,
     layer: &str,
     row: &SymbolRow,
 ) -> rusqlite::Result<Vec<SymbolRef>> {
-    if row.kind == FILE_KIND || row.kind == SETTING_KIND {
+    if !row.is_code() {
         return Ok(Vec::new());
     }
     let sql = format!(
         "SELECT s.qualified_name, s.kind, s.path, e.line FROM edges e {NAMED_SOURCE}
-          WHERE e.layer = ? AND e.dst_name = ? AND e.resolution = 'unresolved' AND e.kind <> 'imports'
-            AND (e.call_state IS NULL OR e.call_state = 'unresolved') ORDER BY e.kind = 'references', s.path, e.line"
+          WHERE e.layer = ? AND e.dst_name = ? AND {UNRESOLVED_REFERENCE} ORDER BY e.kind = 'references', s.path, e.line"
     );
     db.prepare_cached(&sql)?
         .query_map(params![layer, row.name], |r| {
@@ -1373,10 +1375,7 @@ pub fn lookup_symbol(
     let trimmed = trimmed.strip_prefix("./").unwrap_or(trimmed);
     let rows: Vec<SymbolRow> = match module_of(db, layer, trimmed)? {
         Some(module) => vec![module],
-        None => symbol_rows_named(db, layer, trimmed)?
-            .into_iter()
-            .filter(|row| path.is_none_or(|path| row.path == path))
-            .collect(),
+        None => symbol_rows_named(db, layer, trimmed, path)?,
     };
     let all_areas = areas::list_areas(db)?;
     let cards = rows
@@ -1394,7 +1393,7 @@ pub fn lookup_symbol(
         return Ok(answer);
     }
     // With a path, a symbol of that name elsewhere still defines it: its calls are not to an undefined name.
-    if path.is_none() || symbol_rows_named(db, layer, trimmed)?.is_empty() {
+    if path.is_none() || symbol_rows_named(db, layer, trimmed, None)?.is_empty() {
         answer.calls_to = calls_to(db, layer, trimmed)?;
         if answer.calls_to.is_some() {
             return Ok(answer);

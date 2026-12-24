@@ -135,6 +135,11 @@ export type DeadCodeOptions = {
 export type DeadCodeAnswer = {
   /** The rows of each list the kind and area filters keep, whatever the category asked. */
   totals: Record<DeadCodeCategory, number>;
+  /**
+   * The symbols only test code calls that `test-only` leaves out, since an unresolved use in
+   * production code has their name and may reach them. Filtered as the totals are; 0 when none.
+   */
+  testOnlyLeftOut: number;
   /** This page: the lists in order, each surest first (fewest unresolved calls of its name), then by path and line. */
   rows: DeadCodeRow[];
   offset: number;
@@ -213,6 +218,8 @@ export type UnresolvedCallSite = {
   caller: string;
   path: string;
   line: number | null;
+  /** `references` when it is a read of a value, not a call; only a listing for a name holds such. */
+  kind?: string;
 };
 export type UnresolvedNameCount = {
   name: string;
@@ -243,7 +250,11 @@ export type UnresolvedOptions = {
   by?: UnresolvedGrouping;
   /** Only the calls of this reason. */
   reason?: string;
-  /** Only the calls of this name: `obj.method` matches the member written on that receiver, `method` every call of that name. */
+  /**
+   * Only the unresolved references to this name, reads of a value included: `obj.method` matches the
+   * member written on that receiver, `method` every reference to that name, and a symbol's qualified
+   * name every reference to its short name.
+   */
   name?: string;
   /** Only the calls whose caller's file is in this area or one nested in it. */
   area?: string;
@@ -403,7 +414,7 @@ export declare function areaEdgesLines(answer: AreaEdges): string[];
 export declare function unresolvedLines(answer: UnresolvedCalls): string[];
 /** Each group under its key and count, its members by qualified name, kind and place, and how many groups are past this page. */
 export declare function duplicatesLines(answer: DuplicatesResult): string[];
-/** The dead-code listing: the totals per list, then this page's rows under their list, each with the unresolved calls of its name. */
+/** The dead-code listing: the totals per list, how many symbols test-only leaves out, then this page's rows under their list, each with the unresolved calls of its name. */
 export declare function deadLines(answer: DeadCodeAnswer): string[];
 export declare function impactLines(answer: ImpactAnswer): string[];
 export declare function testsForLines(answer: TestsForAnswer): string[];

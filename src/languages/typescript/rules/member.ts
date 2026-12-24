@@ -1,7 +1,7 @@
 /**
  * The member rule, a may edge rule: a call of a member `M` that is declared with no body in the repo,
- * a property or method signature of an interface or a type literal, a property of a class, or a
- * property of an object literal, may run each function, method or class the repo stores in `M`. It
+ * a property or method signature of an interface or a type literal, a property of a class, a
+ * constructor's parameter property included, or a property of an object literal, may run each function, method or class the repo stores in `M`. It
  * runs once every call has its must edges, since a stored parameter is followed to its function's
  * callers; the call stays unresolved.
  *
@@ -15,7 +15,7 @@
  */
 import type TS from "typescript5";
 import type { Answered, CallSite, MayCandidate, MayEdgeRule, RuleContext } from "./contract.ts";
-import { bindingsOf, keyName, unwrapped, writtenFunctionCandidates, writtenValueCandidates } from "./value.ts";
+import { bindingsOf, keyName, parameterPropertyCandidates, unwrapped, writtenFunctionCandidates, writtenValueCandidates } from "./value.ts";
 
 // GitHub Linguist reads a .ts file holding a "<" right before "TS" as a Qt translation file (XML), so a type
 // argument never starts with the compiler's namespace here: this name stands in for it.
@@ -32,11 +32,11 @@ type CalledMember = { key: string; name: string; fallback: { checker: TS.TypeChe
 
 /**
  * A place the repo stores in a member: a value written there (`x: V`, shorthand `x`, a field's
- * `x = V`, an assignment `a.x = V`), or a function written as the member itself (a method `x() {}`,
+ * `x = V`, an assignment `a.x = V`), a constructor's parameter property, or a function written as the member itself (a method `x() {}`,
  * or an arrow function or a function expression as `x: () => {}`, `x = () => {}` or
  * `a.x = () => {}`), which the graph names by the member.
  */
-type Store = { checker: TS.TypeChecker } & ({ value: TS.Expression } | { fn: TS.Node });
+type Store = { checker: TS.TypeChecker } & ({ value: TS.Expression } | { fn: TS.Node } | { property: TS.ParameterDeclaration });
 
 export const memberRule: MayEdgeRule = {
   name: MEMBER_RULE,
@@ -93,12 +93,13 @@ function unreadableType(ts: RuleContext["ts"], checker: TS.TypeChecker, type: TS
 
 /**
  * Whether a declaration is of a kind the rule reads a member by: a property signature or a method
- * signature of an interface or a type literal, a property declaration of a class, or a property
- * assignment, a shorthand property or a method of an object literal.
+ * signature of an interface or a type literal, a property declaration of a class or a constructor's
+ * parameter property, or a property assignment, a shorthand property or a method of an object literal.
  */
 function isMemberDeclaration(ts: RuleContext["ts"], d: TS.Declaration): boolean {
   if (ts.isPropertySignature(d) || ts.isMethodSignature(d)) return ts.isInterfaceDeclaration(d.parent) || ts.isTypeLiteralNode(d.parent);
   if (ts.isPropertyDeclaration(d)) return ts.isClassLike(d.parent);
+  if (ts.isParameter(d)) return ts.isParameterPropertyDeclaration(d, d.parent);
   if (ts.isPropertyAssignment(d) || ts.isShorthandPropertyAssignment(d)) return true;
   return ts.isMethodDeclaration(d) && ts.isObjectLiteralExpression(d.parent);
 }
@@ -240,6 +241,7 @@ function writtenFunction(ts: RuleContext["ts"], value: TS.Expression | undefined
  *   symbol and the property of the literal's contextual type (contextualKeys);
  * - a class's field `x = V` or method `x() {}`, under its own symbol and, when not static, the
  *   property of each type the class extends or implements (heritageKeys);
+ * - a constructor's parameter property, under the same as a field;
  * - an assignment `a.x = V` or `a["x"] = V`, by `=`, `??=`, `||=` or `&&=`, under the symbol the
  *   compiler gives the target.
  */
@@ -295,6 +297,9 @@ function storesOf(ctx: RuleContext, answered: readonly Answered[]): Map<string, 
             const fn = value === undefined ? m : writtenFunction(ts, value);
             file(keys, m, fn !== null ? { checker, fn } : { checker, value: value! });
           }
+        } else if (ts.isParameter(n) && ts.isParameterPropertyDeclaration(n, n.parent)) {
+          const name = keyName(ts, n.name);
+          if (name !== null && names.has(name)) file(new Set([...own(checker, n.name), ...heritageKeys(ctx, checker, n.parent.parent, name)]), n, { checker, property: n });
         } else if (ts.isBinaryExpression(n) && storingAssignment(ts, n.operatorToken.kind)) {
           let target = n.left;
           while (ts.isParenthesizedExpression(target)) target = target.expression;
@@ -326,9 +331,11 @@ function storesOf(ctx: RuleContext, answered: readonly Answered[]): Map<string, 
 /**
  * What one store gives: a function written as the member, its own node, which the call runs, or,
  * when the graph names it by its use, the named symbol around it, which the call does not run; a
- * value written there, read as an argument is read (writtenValueCandidates).
+ * value written there, read as an argument is read (writtenValueCandidates); a parameter property,
+ * its default and what the class's constructions pass (parameterPropertyCandidates).
  */
 function storeCandidates(ctx: RuleContext, store: Store, answered: readonly Answered[]): readonly MayCandidate[] {
+  if ("property" in store) return parameterPropertyCandidates(ctx, store.checker, store.property, answered);
   if ("value" in store) return writtenValueCandidates(ctx, store.checker, store.value, answered);
   return writtenFunctionCandidates(ctx, store.fn);
 }

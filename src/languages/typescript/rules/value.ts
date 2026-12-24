@@ -253,6 +253,12 @@ export function parameterAt(ctx: RuleContext, checker: TS.TypeChecker, id: TS.Id
   if (sym === undefined || decls.length !== 1 || decl === undefined || !ts.isParameter(decl) || !ts.isIdentifier(decl.name) || decl.name.text === "this" || decl.dotDotDotToken !== undefined) return null;
   const fn = decl.parent;
   if (!isCallable(ts, fn) || readsArguments(ts, fn) || !holdsCalledValue(ts, checker, decl, sym, fn, use)) return null;
+  return calledParameter(ctx, checker, decl, fn);
+}
+
+/** The parameter `decl` of `fn` as its function is called with it (parameterAt); null when `fn` is no named symbol of the graph and is nested in none. */
+function calledParameter(ctx: RuleContext, checker: TS.TypeChecker, decl: TS.ParameterDeclaration, fn: Callable): Parameter | null {
+  const { ts } = ctx;
   const bound = fn.parameters.filter((q) => !(ts.isIdentifier(q.name) && q.name.text === "this"));
   const base = { checker, decl, key: `${decl.getSourceFile().fileName}\u0000${decl.pos}`, position: bound.indexOf(decl) };
   const own = ownNode(ctx, fn);
@@ -521,6 +527,16 @@ function followedCandidates(
  */
 export function parameterCandidates(ctx: RuleContext, p: Parameter, answered: readonly Answered[]): MayCandidate[] {
   return followedCandidates(ctx, answered, (walk) => walk(p, 0));
+}
+
+/**
+ * The candidates a constructor's parameter property is stored with: what the parameter is called
+ * with, whatever the constructor's body binds to the parameter later, since the property is stored
+ * before the body runs.
+ */
+export function parameterPropertyCandidates(ctx: RuleContext, checker: TS.TypeChecker, decl: TS.ParameterDeclaration, answered: readonly Answered[]): MayCandidate[] {
+  const p = isCallable(ctx.ts, decl.parent) ? calledParameter(ctx, checker, decl, decl.parent) : null;
+  return p === null ? [] : parameterCandidates(ctx, p, answered);
 }
 
 /**

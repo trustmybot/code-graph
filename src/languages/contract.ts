@@ -9,7 +9,8 @@ import type { CopyPlaces } from './tool-kit.ts';
  * module maps its own syntax to them, so no kind is one language's word. A constructor and an
  * accessor are methods; an unnamed function is a function or a method marked `unnamed`. A data
  * source is the engine's own, made from the edges that reach one. A setting is a key of a settings
- * file, named by its path in the file, with no value (CODE_GRAPH.md, "Settings keys").
+ * file, named by its path in the file, with no value (CODE_GRAPH.md, "Settings keys"). A selector is
+ * a class or an id a stylesheet's rule selects by (CODE_GRAPH.md, "Stylesheet selectors").
  */
 export const NODE_LABELS = {
   file: 'file',
@@ -20,6 +21,7 @@ export const NODE_LABELS = {
   globalVariable: 'global_variable',
   dataSource: 'data_source',
   setting: 'setting',
+  selector: 'selector',
 } as const;
 
 export type NodeLabel = (typeof NODE_LABELS)[keyof typeof NODE_LABELS];
@@ -190,6 +192,11 @@ export interface ExtractedEdge {
   // module as an import writes it, then each name looked up from there, ['pkg', 'conf'] for `conf`
   // under `from pkg import conf`; on an `import` statement's edge, the module the statement binds.
   key?: string[];
+  // On a call of a holder, a parameter or a class's field, the default value the file gives it: a
+  // call that nothing resolves may run it, since the holder can be given another value. `value` is
+  // the default as a name read as a value where it is written; `rule` is the may edge rule that
+  // reads such a holder in type-based resolution.
+  held?: { rule: MayEdgeRule; value: ExtractedEdge };
 }
 
 // Where a call's lookup ends outside the file's own definitions (trustmybot/tmb#252):

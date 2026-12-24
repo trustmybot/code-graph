@@ -14,7 +14,7 @@ pub const DUPLICATE_BY: [&str; 2] = [BY_NAME, BY_SIGNATURE];
 const BY_NAME: &str = "name";
 const BY_SIGNATURE: &str = "signature";
 /// The symbol kinds the `kind` option takes, every kind but a file: `DUPLICATE_KINDS`.
-pub const DUPLICATE_KINDS: [&str; 7] = [
+pub const DUPLICATE_KINDS: [&str; 8] = [
     "type",
     "function",
     "method",
@@ -22,6 +22,7 @@ pub const DUPLICATE_KINDS: [&str; 7] = [
     "global_variable",
     "data_source",
     "setting",
+    "selector",
 ];
 /// The groups a page lists when not asked: `DUPLICATES_LIMIT`.
 const DUPLICATES_LIMIT: f64 = 20.0;
@@ -651,7 +652,7 @@ mod tests {
         let super::DuplicatesError::UnknownKind(message) = check_kind(Some("file")).unwrap_err();
         assert_eq!(
             message,
-            "no symbol kind file; pass one of type, function, method, field, global_variable, data_source, setting"
+            "no symbol kind file; pass one of type, function, method, field, global_variable, data_source, setting, selector"
         );
     }
 }

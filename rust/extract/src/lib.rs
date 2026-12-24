@@ -6,6 +6,7 @@ pub mod c;
 mod collector;
 pub mod contract;
 pub mod cpp;
+pub mod css;
 mod depth;
 pub mod go;
 pub mod java;
@@ -26,11 +27,12 @@ pub mod typescript;
 pub use contract::{ExtractedEdge, ExtractedSymbol, Extraction};
 pub use depth::{MAX_DEPTH, STACK_BYTES, TOO_DEEP, on_deep_stack, within_max_depth};
 
-/// The code languages ported so far, as their TypeScript modules name them.
-pub const CODE_LANGUAGES: [&str; 12] = [
+/// The languages ported so far but the settings formats, as their TypeScript modules name them.
+pub const CODE_LANGUAGES: [&str; 13] = [
     "bash",
     "c",
     "cpp",
+    "css",
     "go",
     "java",
     "javascript",
@@ -42,6 +44,12 @@ pub const CODE_LANGUAGES: [&str; 12] = [
     "typescript",
 ];
 
+/// Whether a language's files can hold no code, so no call in them waits on a tool: a settings
+/// format's keys and a stylesheet's selectors.
+pub fn holds_no_code(language: &str) -> bool {
+    language == "css" || settings::FORMATS.contains(&language)
+}
+
 /// The extraction of the file at `rel_path` with text `src`, read as the language named `language`:
 /// the symbols and references that language's module finds. A language with no module is an error
 /// that names those that have one, and a file nested deeper than `MAX_DEPTH` is `TOO_DEEP`. Its walks
@@ -51,6 +59,7 @@ pub fn extract_file(language: &str, rel_path: &str, src: &str) -> Result<Extract
         "bash" => bash::extract_bash(rel_path, src),
         "c" => c::extract_c(rel_path, src),
         "cpp" => cpp::extract_cpp(rel_path, src),
+        "css" => css::extract_css(rel_path, src),
         "go" => go::extract_go(rel_path, src),
         "java" => java::extract_java(rel_path, src),
         "perl" => Ok(perl::extract_perl(rel_path, src)),

@@ -16,7 +16,7 @@ use code_graph_cli::build_setup::{
 use code_graph_cli::commands::Fail;
 use code_graph_cli::repo::{self, PROGRAM};
 use code_graph_cli::usage;
-use code_graph_extract::settings::FORMATS;
+use code_graph_extract::holds_no_code;
 use code_graph_read::{Graph, js_json, text as lines};
 use code_graph_tools::{
     CopyPlaces, InstallResult, LanguageTool, ToolCopy, ToolOf, install_tool, machine_places,
@@ -205,7 +205,7 @@ fn stringify(value: &Value) -> String {
 fn report_tool_of(language: &str, places: &CopyPlaces, repo: &Path) -> ToolOf {
     match tool_in(language, places, Some(repo)) {
         Some(tool) => ToolOf::Tool(tool),
-        None if FORMATS.contains(&language) => ToolOf::KeysOnly,
+        None if holds_no_code(language) => ToolOf::NoCode,
         None => ToolOf::NoTool,
     }
 }

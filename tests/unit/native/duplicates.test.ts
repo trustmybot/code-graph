@@ -208,7 +208,7 @@ describe("duplicates from the Rust addon: limit and offset", () => {
 
 describe("duplicates from the Rust addon: refusals", () => {
   test("an unknown kind names the kinds it takes", () => {
-    expect(refusalParity({ kind: "file" })).toBe("no symbol kind file; pass one of type, function, method, field, global_variable, data_source, setting");
+    expect(refusalParity({ kind: "file" })).toBe("no symbol kind file; pass one of type, function, method, field, global_variable, data_source, setting, selector");
   });
 
   test("an unknown area or skipped area names the areas the graph has", () => {

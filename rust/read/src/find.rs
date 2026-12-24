@@ -12,9 +12,10 @@ const MIN_AND_HITS: usize = 3;
 /// The constant of reciprocal rank fusion: `RRF_K`.
 const RRF_K: f64 = 60.0;
 
-/// `NODE_LABELS.file` and `NODE_LABELS.setting` in src/languages/contract.ts.
+/// `NODE_LABELS.file`, `NODE_LABELS.setting` and `NODE_LABELS.selector` in src/languages/contract.ts.
 pub const FILE_KIND: &str = "file";
 pub const SETTING_KIND: &str = "setting";
+pub const SELECTOR_KIND: &str = "selector";
 
 /// A symbol's columns as a search reads them.
 #[derive(Debug, Clone, PartialEq)]
@@ -74,8 +75,18 @@ impl Hit {
         }
     }
 
-    fn is_setting(&self) -> bool {
-        matches!(self, Hit::Symbol(symbol) if symbol.kind == SETTING_KIND)
+    /// Where a search for `query` lists a symbol: code and a selector `query` names first, then the
+    /// selectors only its words match, then the settings keys.
+    fn order(&self, query: &str) -> u8 {
+        match self {
+            Hit::Symbol(symbol) if symbol.kind == SETTING_KIND => 2,
+            Hit::Symbol(symbol) if symbol.kind == SELECTOR_KIND => {
+                let named = symbol.name.eq_ignore_ascii_case(query)
+                    || symbol.qualified_name.eq_ignore_ascii_case(query);
+                u8::from(!named)
+            }
+            _ => 0,
+        }
     }
 }
 
@@ -129,9 +140,46 @@ pub fn symbol_row(row: &rusqlite::Row) -> rusqlite::Result<SymbolRow> {
     })
 }
 
-/// `symbolsNamed` with no path: symbols by qualified or short name, case ignored, files and unnamed
-/// functions left out; settings last.
+impl SymbolRow {
+    /// Whether the row is code, which references name: not a file, nor a node of a file that holds
+    /// names and no code, a settings key or a selector.
+    pub fn is_code(&self) -> bool {
+        ![FILE_KIND, SETTING_KIND, SELECTOR_KIND].contains(&self.kind.as_str())
+    }
+}
+
+/// The symbols a name given to a lookup stands for, in the file `path` when given: the code whose
+/// qualified or short name it is exactly, since the languages the graph reads tell names apart by
+/// case; else the code whose name differs from it by case. A settings key or a selector answers only
+/// for a name no code has in any case, the exact names first, or when written in full, a selector
+/// with its mark or a key below another with its path, and no code has exactly that name: such code
+/// answers first, alone.
 pub fn symbol_rows_named(
+    db: &Connection,
+    layer: &str,
+    name: &str,
+    path: Option<&str>,
+) -> rusqlite::Result<Vec<SymbolRow>> {
+    let mut rows = symbol_rows_in_any_case(db, layer, name)?;
+    if let Some(path) = path {
+        rows.retain(|row| row.path == path);
+    }
+    let exact = |row: &SymbolRow| row.qualified_name == name || row.name == name;
+    // A selector's mark or a key's path holds one of these; a key with nothing above it has a bare name.
+    let in_full = |row: &SymbolRow| row.qualified_name == name && name.contains(['.', '#']);
+    let exact_code = rows.iter().any(|row| row.is_code() && exact(row));
+    if exact_code || (rows.iter().any(SymbolRow::is_code) && !rows.iter().any(in_full)) {
+        rows.retain(SymbolRow::is_code);
+    }
+    if rows.iter().any(exact) {
+        rows.retain(exact);
+    }
+    Ok(rows)
+}
+
+/// Symbols by qualified or short name, case ignored, files and unnamed functions left out; code
+/// first, then selectors, then settings, in each exact names first.
+fn symbol_rows_in_any_case(
     db: &Connection,
     layer: &str,
     name: &str,
@@ -139,16 +187,16 @@ pub fn symbol_rows_named(
     let sql = format!(
         "SELECT {SYMBOL_ROW_COLUMNS} FROM symbols s WHERE s.layer = ? AND s.kind <> '{FILE_KIND}' AND s.unnamed = 0
            AND (s.qualified_name = ? COLLATE NOCASE OR s.name = ? COLLATE NOCASE)
-         ORDER BY s.kind = '{SETTING_KIND}', s.qualified_name = ? DESC, s.name = ? DESC, s.exported DESC, s.path"
+         ORDER BY CASE s.kind WHEN '{SETTING_KIND}' THEN 2 WHEN '{SELECTOR_KIND}' THEN 1 ELSE 0 END, s.qualified_name = ? DESC, s.name = ? DESC, s.exported DESC, s.path"
     );
     db.prepare(&sql)?
         .query_map(params![layer, name, name, name, name], symbol_row)?
         .collect()
 }
 
-/// `symbolsNamed` as a search's hits.
+/// `symbolsNamed` as a search's hits: a search ignores case, so every such symbol is one.
 fn symbols_named(db: &Connection, layer: &str, name: &str) -> rusqlite::Result<Vec<SymbolHit>> {
-    Ok(symbol_rows_named(db, layer, name)?
+    Ok(symbol_rows_in_any_case(db, layer, name)?
         .into_iter()
         .map(|row| SymbolHit {
             name: row.name,
@@ -370,14 +418,15 @@ fn fuse_ranks(lists: Vec<RankedHits>) -> Vec<Hit> {
     scored.into_iter().map(|(_, hit)| hit).collect()
 }
 
-/// `settingsAfterCode`: each settings key moved after every other symbol hit, files and directories
-/// kept in place, each group in its order.
-fn settings_after_code(hits: Vec<Hit>) -> Vec<Hit> {
-    let (settings, code): (Vec<&Hit>, Vec<&Hit>) = hits
+/// The symbol hits put in the order `Hit::order` gives them for `query`, files and directories kept
+/// in place, each group in its order.
+fn code_first(hits: Vec<Hit>, query: &str) -> Vec<Hit> {
+    let mut symbols: Vec<&Hit> = hits
         .iter()
         .filter(|hit| matches!(hit, Hit::Symbol(_)))
-        .partition(|hit| hit.is_setting());
-    let mut reordered = code.into_iter().chain(settings).cloned();
+        .collect();
+    symbols.sort_by_key(|hit| hit.order(query));
+    let mut reordered = symbols.into_iter().cloned();
     hits.iter()
         .map(|hit| match hit {
             Hit::Symbol(_) => reordered
@@ -461,7 +510,7 @@ pub fn find(
             add(hit)?;
         }
     }
-    let mut hits = settings_after_code(candidates);
+    let mut hits = code_first(candidates, trimmed);
     hits.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
     with_areas(db, layer, hits)
 }
@@ -517,7 +566,8 @@ fn with_areas(db: &Connection, layer: &str, hits: Vec<Hit>) -> rusqlite::Result<
 #[cfg(test)]
 mod tests {
     use super::{
-        Found, Hit, SymbolHit, clamped_limit, find, fuse_ranks, like_escaped, settings_after_code,
+        Found, Hit, SymbolHit, clamped_limit, code_first, find, fuse_ranks, like_escaped,
+        symbol_rows_named,
     };
     use crate::areas::AreaFilter;
     use rusqlite::{Connection, params};
@@ -580,6 +630,136 @@ mod tests {
                 other => format!("{other:?}"),
             })
             .collect()
+    }
+
+    /// A graph of one function at each path, of the qualified name beside it.
+    fn graph_of(symbols: &[(&str, &str)]) -> Connection {
+        let db = graph_with_one_test_widget_below(0);
+        for (path, qualified_name) in symbols {
+            let name = qualified_name.rsplit('.').next().unwrap();
+            db.execute(
+                "INSERT INTO symbols (layer, path, kind, qualified_name, name) VALUES ('base', ?1, 'function', ?2, ?3)",
+                [path, qualified_name, name],
+            )
+            .unwrap();
+        }
+        db
+    }
+
+    fn named(db: &Connection, name: &str, path: Option<&str>) -> Vec<(String, String)> {
+        symbol_rows_named(db, "base", name, path)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.path, row.qualified_name))
+            .collect()
+    }
+
+    fn rows(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(path, name)| ((*path).to_string(), (*name).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_name_stands_for_the_symbols_of_exactly_that_name() {
+        let db = graph_of(&[
+            ("a.ts", "total"),
+            ("b.ts", "Total"),
+            ("a.ts", "Cart.open"),
+            ("b.ts", "cart.Open"),
+            ("c.ts", "same"),
+            ("d.ts", "same"),
+            ("e.ts", "Same"),
+        ]);
+        assert_eq!(named(&db, "total", None), rows(&[("a.ts", "total")]));
+        assert_eq!(named(&db, "Total", None), rows(&[("b.ts", "Total")]));
+        assert_eq!(
+            named(&db, "Cart.open", None),
+            rows(&[("a.ts", "Cart.open")])
+        );
+        assert_eq!(named(&db, "Open", None), rows(&[("b.ts", "cart.Open")]));
+        // Several of exactly that name are all of them, and no other.
+        assert_eq!(
+            named(&db, "same", None),
+            rows(&[("c.ts", "same"), ("d.ts", "same")])
+        );
+    }
+
+    #[test]
+    fn a_name_no_symbol_has_exactly_stands_for_those_that_differ_by_case() {
+        let db = graph_of(&[("a.ts", "total"), ("b.ts", "Total")]);
+        assert_eq!(
+            named(&db, "TOTAL", None),
+            rows(&[("a.ts", "total"), ("b.ts", "Total")])
+        );
+        // The file narrows first: the exact name in another file leaves this file's symbol found.
+        assert_eq!(
+            named(&db, "total", Some("b.ts")),
+            rows(&[("b.ts", "Total")])
+        );
+        assert_eq!(named(&db, "total", Some("c.ts")), rows(&[]));
+        assert_eq!(named(&db, "tota", None), rows(&[]));
+    }
+
+    /// Adds a node of `kind`: a selector's short name leaves out its mark, a key's is its whole path.
+    fn add_node(db: &Connection, path: &str, kind: &str, qualified_name: &str, name: &str) {
+        db.execute(
+            "INSERT INTO symbols (layer, path, kind, qualified_name, name) VALUES ('base', ?1, ?2, ?3, ?4)",
+            [path, kind, qualified_name, name],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_selector_or_a_settings_key_never_takes_the_name_of_code() {
+        let db = graph_of(&[
+            ("a.ts", "badge"),
+            ("a.ts", "Panel"),
+            ("a.ts", "Server.Port"),
+        ]);
+        add_node(&db, "a.css", "selector", ".badge", "badge");
+        add_node(&db, "a.css", "selector", ".panel", "panel");
+        add_node(&db, "a.json", "setting", "badge", "badge");
+        add_node(&db, "a.json", "setting", "panel", "panel");
+        add_node(&db, "a.json", "setting", "server.port", "server.port");
+        assert_eq!(named(&db, "badge", None), rows(&[("a.ts", "badge")]));
+        assert_eq!(named(&db, "BADGE", None), rows(&[("a.ts", "badge")]));
+        assert_eq!(named(&db, "panel", None), rows(&[("a.ts", "Panel")]));
+        assert_eq!(named(&db, "port", None), rows(&[("a.ts", "Server.Port")]));
+        // Written with its mark or its whole path, or in its file, the node itself is meant.
+        assert_eq!(named(&db, ".panel", None), rows(&[("a.css", ".panel")]));
+        assert_eq!(
+            named(&db, "server.port", None),
+            rows(&[("a.json", "server.port")])
+        );
+        assert_eq!(
+            named(&db, "panel", Some("a.css")),
+            rows(&[("a.css", ".panel")])
+        );
+    }
+
+    #[test]
+    fn a_name_no_code_has_stands_for_the_selectors_and_keys_the_exact_case_first() {
+        let db = graph_of(&[]);
+        add_node(&db, "a.css", "selector", ".card", "card");
+        add_node(&db, "a.css", "selector", ".Card", "Card");
+        add_node(&db, "a.json", "setting", "card", "card");
+        assert_eq!(
+            named(&db, "card", None),
+            rows(&[("a.css", ".card"), ("a.json", "card")])
+        );
+        assert_eq!(named(&db, "Card", None), rows(&[("a.css", ".Card")]));
+        assert_eq!(named(&db, "CARD", None).len(), 3);
+    }
+
+    #[test]
+    fn a_search_lists_the_symbols_that_differ_by_case_too() {
+        let db = graph_of(&[("a.ts", "total"), ("b.ts", "Total")]);
+        assert_eq!(
+            names(&find(&db, "base", "Total", 5, None).unwrap()),
+            ["Total", "total"]
+        );
     }
 
     #[test]
@@ -658,12 +838,35 @@ mod tests {
             symbol("code", "function"),
         ];
         assert_eq!(
-            settings_after_code(hits),
+            code_first(hits, "key"),
             [
                 symbol("code", "function"),
                 dir("d"),
                 symbol("key", "setting")
             ]
+        );
+    }
+
+    #[test]
+    fn a_selector_comes_after_code_unless_the_query_names_it() {
+        let hits = vec![
+            symbol("key", "setting"),
+            symbol("card", "selector"),
+            symbol("code", "function"),
+        ];
+        let order = |query: &str| -> Vec<String> {
+            code_first(hits.clone(), query)
+                .iter()
+                .map(Hit::key)
+                .collect()
+        };
+        assert_eq!(
+            order("card"),
+            ["s:a.ts#card", "s:a.ts#code", "s:a.ts#key"].map(String::from)
+        );
+        assert_eq!(
+            order("card code"),
+            ["s:a.ts#code", "s:a.ts#card", "s:a.ts#key"].map(String::from)
         );
     }
 }

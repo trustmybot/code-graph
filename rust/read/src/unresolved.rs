@@ -1,12 +1,15 @@
 //! The project's unresolved calls, listed and paged, grouped by the reason the language's tool gave
-//! or by the called name.
+//! or by the called name. Asked for a name, the listing holds every unresolved reference to it, a read
+//! of a value too, as a symbol's card and the diff count them.
 use crate::areas::AreaFilter;
-use crate::impact::page;
+use crate::card::{NAMED_SOURCE, UNRESOLVED_REFERENCE};
+use crate::find::{SymbolRow, symbol_rows_named};
+use crate::impact::{VALUE_REFERENCE, page};
 use crate::js_number::{js_clamp, js_max};
 use crate::js_order::{Either, to_js_in_order};
 use crate::js_text::{js_trim, locale_compare};
 use rusqlite::{Connection, params_from_iter};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// The reasons a language's tool gives for an unresolved call: `UNRESOLVED_REASONS` in
 /// src/languages/contract.ts.
@@ -38,6 +41,7 @@ const TOP_NAMES_MAX: usize = 10;
 pub struct UnresolvedOptions {
     pub by: Option<String>,
     pub reason: Option<String>,
+    /// Only the references to this name, or to the symbols of this name.
     pub name: Option<String>,
     pub area: Option<String>,
     pub skip_areas: Option<Vec<String>>,
@@ -52,12 +56,15 @@ pub struct CallSite {
     caller: String,
     path: String,
     line: Option<i64>,
+    /// `references` when the reference is a read of a value, not a call.
+    kind: Option<String>,
 }
 
 to_js_in_order!(CallSite {
     caller: "caller",
     path: "path",
     line: "line",
+    kind: "kind" present,
 });
 
 /// A called name and its count: `UnresolvedNameCount`.
@@ -154,13 +161,15 @@ impl From<rusqlite::Error> for UnresolvedError {
     }
 }
 
-/// `CallRow`: a call, the reason it is listed under and its caller.
+/// `CallRow`: a call or, for a name filter, another reference, the reason it is listed under and its caller.
 struct CallRow {
     reason: String,
     name: String,
     caller: String,
     path: String,
     line: Option<i64>,
+    /// As `CallSite` has it.
+    kind: Option<String>,
 }
 
 fn count(n: usize) -> i64 {
@@ -212,6 +221,7 @@ fn sites_of(rows: &[CallRow], cap: usize) -> (Vec<CallSite>, i64) {
             caller: r.caller.clone(),
             path: r.path.clone(),
             line: r.line,
+            kind: r.kind.clone(),
         })
         .collect();
     (sites, count(rows.len().saturating_sub(cap)))
@@ -228,6 +238,51 @@ fn sites_cap(asked: Option<f64>) -> usize {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let cap = cap as usize;
     cap
+}
+
+/// The SQL condition, with its values, that keeps the references to `name`: those written as the whole
+/// name, those of the member `name` ends in on the receiver written before it, and those a symbol
+/// of that name may be meant by, which are all to its short name (`unresolved_references`). The
+/// symbols are looked up as every lookup by name does; one that differs by case is taken only when
+/// no unresolved reference is written as asked.
+fn name_condition(
+    db: &Connection,
+    layer: &str,
+    name: &str,
+) -> rusqlite::Result<(String, Vec<String>)> {
+    let mut condition = "e.dst_name = ?".to_string();
+    let mut values = vec![name.to_string()];
+    // A dot neither first nor last: `receiver.member`, or the whole name.
+    if let Some(dot) = name.rfind('.')
+        && dot > 0
+        && dot + 1 < name.len()
+    {
+        condition.push_str(" OR (e.dst_name = ? AND e.hint = ?)");
+        values.extend([name[dot + 1..].to_string(), name[..dot].to_string()]);
+    }
+    let symbols = symbol_rows_named(db, layer, name, None)?;
+    let exact = symbols
+        .iter()
+        .any(|row| row.qualified_name == name || row.name == name);
+    let written = || {
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM edges e WHERE e.layer = ? AND ({condition}) AND {UNRESOLVED_REFERENCE})"
+        );
+        let values = std::iter::once(layer).chain(values.iter().map(String::as_str));
+        db.query_row(&sql, params_from_iter(values), |r| r.get::<_, bool>(0))
+    };
+    if exact || !written()? {
+        let short: BTreeSet<String> = symbols
+            .into_iter()
+            .filter(SymbolRow::is_code)
+            .map(|row| row.name)
+            .collect();
+        for name in short {
+            condition.push_str(" OR e.dst_name = ?");
+            values.push(name);
+        }
+    }
+    Ok((format!("({condition})"), values))
 }
 
 /// `unresolvedCalls(db, layer, options)`: the layer's unresolved calls grouped by reason or called
@@ -266,12 +321,12 @@ pub fn unresolved_calls(
     let offset = js_max(options.offset.unwrap_or(0.0).trunc(), 0.0);
     let sites_cap = sites_cap(options.sites);
 
-    let mut clauses = vec!["e.layer = ?", "e.call_state = 'unresolved'"];
+    let mut clauses = vec!["e.layer = ?".to_string(), UNRESOLVED_REFERENCE.to_string()];
     let mut values: Vec<String> = vec![layer.to_string()];
     match options.reason.as_deref() {
-        Some(REASON_NOT_STATED) => clauses.push("e.reason IS NULL"),
+        Some(REASON_NOT_STATED) => clauses.push("e.reason IS NULL".to_string()),
         Some(reason) => {
-            clauses.push("e.reason = ?");
+            clauses.push("e.reason = ?".to_string());
             values.push(reason.to_string());
         }
         None => {}
@@ -279,26 +334,16 @@ pub fn unresolved_calls(
     if let Some(name) = options.name.as_deref().map(js_trim)
         && !name.is_empty()
     {
-        match name.rfind('.') {
-            // A dot neither first nor last: `receiver.member`, or the whole name.
-            Some(dot) if dot > 0 && dot + 1 < name.len() => {
-                clauses.push("(e.dst_name = ? OR (e.dst_name = ? AND e.hint = ?))");
-                values.extend([
-                    name.to_string(),
-                    name[dot + 1..].to_string(),
-                    name[..dot].to_string(),
-                ]);
-            }
-            _ => {
-                clauses.push("e.dst_name = ?");
-                values.push(name.to_string());
-            }
-        }
+        let (condition, names) = name_condition(db, layer, name)?;
+        clauses.push(condition);
+        values.extend(names);
+    } else {
+        // With no name to start from, the listing is of calls alone.
+        clauses.push("e.call_state = 'unresolved'".to_string());
     }
     // A call in an unnamed function is listed under the named symbol that owns it.
     let sql = format!(
-        "SELECT e.reason, e.dst_name, e.hint, s.qualified_name, s.path, e.line FROM edges e
-          JOIN symbols src ON src.id = e.src_id JOIN symbols s ON s.id = COALESCE(src.named_id, src.id)
+        "SELECT e.reason, e.dst_name, e.hint, s.qualified_name, s.path, e.line, e.kind FROM edges e {NAMED_SOURCE}
           WHERE {} ORDER BY s.path, e.line, e.pos",
         clauses.join(" AND ")
     );
@@ -326,6 +371,7 @@ pub fn unresolved_calls(
             caller: row.get(3)?,
             path,
             line: row.get(5)?,
+            kind: Some(row.get::<_, String>(6)?).filter(|k| k == VALUE_REFERENCE),
         });
     }
 

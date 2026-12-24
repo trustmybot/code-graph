@@ -585,6 +585,31 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
         Binder::Free
     }
 
+    /// The default value of the function's parameter the name at `node` is, a plain one that the
+    /// function gives no other value anywhere in its body.
+    pub fn parameter_default(&self, node: Node<'t>) -> Option<Node<'t>> {
+        let src = self.src;
+        let name = text(src, node);
+        let Binder::Node(parameter) = self.binder(node, &name) else {
+            return None;
+        };
+        let (pattern, value) = match parameter.kind() {
+            "required_parameter" | "optional_parameter" => ("pattern", "value"),
+            "assignment_pattern" => ("left", "right"),
+            _ => return None,
+        };
+        field(parameter, pattern).filter(|p| p.kind() == "identifier")?;
+        let value = field(parameter, value)?;
+        let function = ancestors(parameter).find(|a| FUNCTION_SCOPES.contains(&a.kind()))?;
+        let written = ["identifier", "shorthand_property_identifier_pattern"];
+        let given_again = field(function, "body").is_some_and(|body| {
+            descendants_of_type(body, &written)
+                .into_iter()
+                .any(|n| text(src, n) == name && (n.kind() != "identifier" || super::is_target(n)))
+        });
+        (!given_again).then_some(value)
+    }
+
     /// The class a written type name names, looked up from where it is written (`classNamed`).
     fn type_named(&self, name: Node<'_>) -> Receiver {
         let src = self.src;

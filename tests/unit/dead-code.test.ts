@@ -144,6 +144,7 @@ describe("the four lists", () => {
   test("the totals count each list, and the lists come in order", () => {
     const answer = dead();
     expect(answer.totals).toEqual({ unused: 9, "test-only": 1, "file-local": 1, "unwritten-table": 1 });
+    expect(answer.testOnlyLeftOut).toBe(0);
     expect([...new Set(answer.rows.map((row) => row.category))]).toEqual(["unused", "test-only", "file-local", "unwritten-table"]);
     expect(answer).toMatchObject({ offset: 0, limit: 50, more: 0 });
   });
@@ -517,4 +518,90 @@ describe("overrides called through their base", () => {
       expect(unused).not.toContain("Helper.run");
     });
   }
+});
+
+// A call the graph could not prove may be production's, so tests are not known to be the only callers.
+describe("a function tests call, whose name an unresolved call uses too", () => {
+  const LOAD = "declare function load(name: string): { [member: string]: () => number };\n";
+  const SAME_NAME_FILES: Record<string, string> = {
+    "src/till.ts": [
+      "export function charged() { return 1; }",
+      "export function refunded() { return 2; }",
+      "export function voided() { return 3; }",
+      "export function own() { return 4; }",
+      "export function nobody() { return 5; }",
+      "",
+    ].join("\n"),
+    "src/pay.ts": `${LOAD}export function pay() { return load("x").charged() + load("x").nobody(); }\n`,
+    "src/start.ts": `${LOAD}load("x").own();\n`,
+    "tests/till.test.ts": `import { charged, own, refunded, voided } from "../src/till.ts";\n${LOAD}charged();\nown();\nrefunded();\nvoided();\nload("x").voided();\n`,
+    "store.py": "class Drawer:\n    def __init__(self):\n        self.n = 1\n\nclass Purse:\n    def __init__(self):\n        self.n = 1\n",
+    "shop.py": "def fill(kinds):\n    return kinds.Drawer()\n",
+    "tests/test_store.py": "from store import Drawer, Purse\n\ndef test_store():\n    assert Drawer() and Purse()\n",
+  };
+  let sameNameRepo: string;
+
+  beforeAll(async () => {
+    sameNameRepo = path.join(scratch, "same-name");
+    const commit = gitRepo(sameNameRepo, SAME_NAME_FILES);
+    const err: string[] = [];
+    expect(await runCli(["index", "--strategy", "name-based"], { out: () => {}, err: (t) => err.push(t), cwd: sameNameRepo })).toBe(0);
+    expect(err.join("\n")).toBe("");
+    const db = openGraphDb(sameNameRepo);
+    try {
+      expect("area" in upsertArea(db, ACTOR, { name: "till", purpose: "The till.", include: ["src/till.ts"], exclude: [] }, commit)).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  function sameNameDead(options: Parameters<typeof deadCode>[2] = {}): DeadCodeAnswer {
+    const db = openGraphDb(sameNameRepo);
+    try {
+      return deadCode(db, MAIN_LAYER, options);
+    } finally {
+      db.close();
+    }
+  }
+
+  test("is in no list when production code makes that call, in a function or at the top of a file", () => {
+    const listed = names(sameNameDead().rows);
+    expect(listed).not.toContain("charged");
+    expect(listed).not.toContain("own");
+  });
+
+  test("is test-only still when only tests make that call, or nothing does, and the total counts the listed rows", () => {
+    const { rows, totals } = sameNameDead();
+    expect(names(rows, "test-only").sort()).toEqual(["Purse", "Purse.__init__", "refunded", "voided"]);
+    expect(totals["test-only"]).toBe(4);
+  });
+
+  test("takes a constructor with its class: a call by the class's name may construct it", () => {
+    const listed = names(sameNameDead().rows);
+    expect(listed).not.toContain("Drawer");
+    expect(listed).not.toContain("Drawer.__init__");
+  });
+
+  test("is counted as left out of test-only, by the kind asked and whatever the category or the page", () => {
+    // charged, own, Drawer and Drawer.__init__
+    expect(sameNameDead().testOnlyLeftOut).toBe(4);
+    expect(sameNameDead({ category: "unused", limit: 1 }).testOnlyLeftOut).toBe(4);
+    expect(sameNameDead({ kind: "function" }).testOnlyLeftOut).toBe(2);
+    expect(sameNameDead({ kind: "data_source" }).testOnlyLeftOut).toBe(0);
+  });
+
+  test("is counted by `code-graph dead` in the areas asked, in its text and its JSON", async () => {
+    const run = async (...args: string[]): Promise<string> => {
+      const out: string[] = [];
+      expect(await runCli(["dead", ...args], { out: (t) => out.push(t), err: () => {}, cwd: sameNameRepo })).toBe(0);
+      return out.join("\n");
+    };
+    expect(await run()).toContain("\nLeft out of test-only: 4 (an unresolved use in production code may name them)\n");
+    expect((JSON.parse(await run("--area", "till", "--json")) as DeadCodeAnswer).testOnlyLeftOut).toBe(2);
+    expect(await run("--area", "tests")).toContain("\nLeft out of test-only: 0 ");
+  });
+
+  test("leaves a function nothing calls in the unused list, with the count", () => {
+    expect(sameNameDead().rows.find((row) => row.qualifiedName === "nobody")).toMatchObject({ category: "unused", unresolvedSameName: 1 });
+  });
 });

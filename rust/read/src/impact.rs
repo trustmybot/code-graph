@@ -17,7 +17,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 /// A name read as a value, not called: an argument, a loop's iterable, an element access's object.
-const VALUE_REFERENCE: &str = "references";
+pub(crate) const VALUE_REFERENCE: &str = "references";
 /// The edge kinds the walks follow from a symbol to its callers: `IMPACT_EDGES`. A value reference
 /// carries the walk from a variable that holds a function on to the code that reads the variable.
 const IMPACT_EDGES: [&str; 3] = ["calls", "instantiates", VALUE_REFERENCE];
@@ -415,10 +415,7 @@ fn resolve_name(
     {
         return Ok(Resolved::Row(module));
     }
-    let mut rows: Vec<SymbolRow> = symbol_rows_named(db, layer, trimmed)?
-        .into_iter()
-        .filter(|row| file.is_none_or(|file| row.path == file))
-        .collect();
+    let mut rows = symbol_rows_named(db, layer, trimmed, file)?;
     if rows.len() == 1 {
         return Ok(Resolved::Row(rows.remove(0)));
     }

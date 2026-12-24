@@ -1,6 +1,6 @@
-// Settings keys after code symbols in name lookups (CODE_GRAPH.md, "Settings keys"): a top-level key
-// such as `name` has a qualified name equal to its name, yet a lookup of that name lists every code
-// symbol of the name before any setting, so the card lookup's cap does not crowd the code out.
+// Settings keys and code symbols of one name (CODE_GRAPH.md, "Settings keys"): a top-level key such as
+// `name` has a qualified name equal to its name, yet a lookup of that name answers for the code
+// symbols of the name alone, and a search lists them before any setting.
 import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -68,12 +68,10 @@ function settingsLast(hits: Hit[]): boolean {
   return firstSetting === -1 || symbols.slice(firstSetting).every(isSetting);
 }
 
-test("the card lookup lists the method named `name` first, and the settings of that name after it", async () => {
+test("the card lookup of `name` gives the method of that name, and none of the settings", async () => {
   const answer = await withView((db, layer) => lookupSymbol(db, layer, "name"));
-  expect(answer.cards[0]!.symbol).toMatchObject({ qualifiedName: "Person.name", path: "src/person.ts" });
-  expect(answer.cards.slice(1).every((card) => card.symbol.kind === NODE_LABELS.setting)).toBe(true);
-  // Settings are still returned, after the code: the rest are counted.
-  expect(answer.cards.length + answer.more).toBe(SETTINGS + 1);
+  expect(answer.cards.map((card) => card.symbol)).toMatchObject([{ qualifiedName: "Person.name", path: "src/person.ts" }]);
+  expect(answer.more).toBe(0);
 });
 
 test("a scope anchor of `name` reaches the method's file although more settings share the name than the cap", async () => {

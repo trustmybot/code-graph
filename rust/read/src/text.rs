@@ -9,6 +9,7 @@ use serde_json::Value;
 /// them.
 const FILE_LABEL: &str = "file";
 const SETTING_LABEL: &str = "setting";
+const SELECTOR_LABEL: &str = "selector";
 
 /// The dead-code lists in the order their totals are written.
 const DEAD_CODE_CATEGORIES: [&str; 4] = ["unused", "test-only", "file-local", "unwritten-table"];
@@ -473,6 +474,8 @@ pub fn card_lines(card: &Value) -> Vec<String> {
     if is(symbol, "kind", SETTING_LABEL) {
         // A key is no call's or import's target and calls nothing: its readers stand in those sections' place.
         lines.extend(setting_reader_lines(card, more));
+    } else if is(symbol, "kind", SELECTOR_LABEL) {
+        lines.push("  used by: the graph links no markup or code to a selector; search the files for its name.".to_string());
     } else {
         lines.extend(list_lines(
             "called by",
@@ -877,10 +880,15 @@ pub fn unresolved_lines(answer: &Value) -> Vec<String> {
     )];
     let site = |s: &Value| {
         format!(
-            "{}  {}:{}",
+            "{}  {}:{}{}",
             text(s, "caller"),
             text(s, "path"),
-            or_unknown(s, "line")
+            or_unknown(s, "line"),
+            if s.get("kind").is_some() {
+                " (read, not a call)"
+            } else {
+                ""
+            }
         )
     };
     let by_reason = is(answer, "by", "reason");
@@ -972,14 +980,20 @@ pub fn duplicates_lines(answer: &Value) -> Vec<String> {
     lines
 }
 
-/// The dead-code listing: the totals per list, then this page's rows under their list, each with the unresolved calls of its name.
+/// The dead-code listing: the totals per list, how many symbols test-only leaves out, then this page's rows under their list, each with the unresolved calls of its name.
 pub fn dead_lines(answer: &Value) -> Vec<String> {
     let totals = answer.get("totals").unwrap_or(&Value::Null);
     let counts: Vec<String> = DEAD_CODE_CATEGORIES
         .iter()
         .map(|category| format!("{category} {}", text(totals, category)))
         .collect();
-    let mut lines = vec![format!("Totals: {}", counts.join(", "))];
+    let mut lines = vec![
+        format!("Totals: {}", counts.join(", ")),
+        format!(
+            "Left out of test-only: {} (an unresolved use in production code may name them)",
+            text(answer, "testOnlyLeftOut")
+        ),
+    ];
     let rows = list(answer, "rows");
     if rows.is_empty() {
         lines.push("No rows.".to_string());
@@ -1318,6 +1332,7 @@ mod tests {
     fn dead_rows_come_under_their_list() {
         let answer = json!({
             "totals": {"unused": 1, "test-only": 0, "file-local": 1, "unwritten-table": 0},
+            "testOnlyLeftOut": 2,
             "rows": [
                 {"category": "unused", "kind": "function", "qualifiedName": "a", "path": "a.ts", "line": 2, "unresolvedSameName": 1},
                 {"category": "file-local", "kind": "function", "qualifiedName": "b", "path": "", "line": null, "unresolvedSameName": 0}
@@ -1328,6 +1343,7 @@ mod tests {
             dead_lines(&answer),
             vec![
                 "Totals: unused 1, test-only 0, file-local 1, unwritten-table 0",
+                "Left out of test-only: 2 (an unresolved use in production code may name them)",
                 "unused:",
                 "  function    a  a.ts:2  (1 unresolved use shares its name)",
                 "file-local:",

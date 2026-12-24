@@ -171,7 +171,14 @@ pub enum CallState {
 }
 
 /// A symbol's name as references use it: a method's own name, else its qualified name.
+/// A selector's is its class or id without the mark, `card` of `.card`.
 pub fn short_name(kind: &str, qualified_name: &str) -> String {
+    if kind == labels::SELECTOR {
+        return qualified_name
+            .strip_prefix(['.', '#'])
+            .unwrap_or(qualified_name)
+            .to_string();
+    }
     if kind == labels::METHOD {
         qualified_name
             .rsplit('.')
@@ -436,6 +443,9 @@ impl Resolver {
                     .entry(posix::basename(&c.path))
                     .or_default()
                     .push(index);
+            } else if c.kind == labels::SELECTOR {
+                // No code names a stylesheet's class or id by a reference of its own.
+                continue;
             } else {
                 resolver
                     .by_name
@@ -1549,6 +1559,16 @@ impl Resolver {
         self.definition(from, edge).unwrap_or(None)
     }
 
+    /// The function, method or class of the repo that the holder a call calls holds by default, as
+    /// the file `from` gives it: what the call may run when nothing says what it runs.
+    pub fn held_default(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
+        let value = &edge.held.as_ref()?.value;
+        let default = self.resolve(from, value)?.dst;
+        self.candidate(default)
+            .is_some_and(Candidate::callable)
+            .then_some(default)
+    }
+
     /// What `resolve` gives, told apart from a name that is not known.
     fn definition(&self, from: &str, edge: &ExtractedEdge) -> Answer<ResolvedTarget> {
         let kind = edge.kind.as_str();
@@ -1851,6 +1871,7 @@ mod by_every_path;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use code_graph_extract::contract::HeldDefault;
 
     fn candidate(id: u64, path: &str, kind: &str, name: &str) -> Candidate {
         Candidate {
@@ -1987,6 +2008,31 @@ mod tests {
             unresolved_reason(&r, "a.ts", &member_call("helper", "helper")),
             None
         );
+    }
+
+    #[test]
+    fn a_holder_s_default_is_the_function_method_or_class_it_names() {
+        let mut candidates = files();
+        candidates.push(candidate(7, "a.ts", labels::FUNCTION, "send"));
+        candidates.push(candidate(8, "a.ts", labels::GLOBAL_VARIABLE, "limit"));
+        let r = resolver(candidates, &[]);
+        let holding = |value: Option<&str>| ExtractedEdge {
+            bound: Some("value".to_string()),
+            held: value.map(|name| {
+                Box::new(HeldDefault {
+                    rule: "parameter".to_string(),
+                    value: value_reference(name, 2),
+                })
+            }),
+            ..call("run", 3)
+        };
+        assert_eq!(r.held_default("a.ts", &holding(Some("send"))), Some(7));
+        // Data, a name of nothing, and no default.
+        assert_eq!(r.held_default("a.ts", &holding(Some("limit"))), None);
+        assert_eq!(r.held_default("a.ts", &holding(Some("gone"))), None);
+        assert_eq!(r.held_default("a.ts", &holding(None)), None);
+        // The call itself stays unresolved.
+        assert_eq!(r.resolve("a.ts", &holding(Some("send"))), None);
     }
 
     #[test]
@@ -2386,6 +2432,8 @@ mod tests {
     fn short_names_and_python_imports() {
         assert_eq!(short_name(labels::METHOD, "a.Box.open"), "open");
         assert_eq!(short_name(labels::FUNCTION, "a.b"), "a.b");
+        assert_eq!(short_name(labels::SELECTOR, ".w-1.5"), "w-1.5");
+        assert_eq!(short_name(labels::SELECTOR, "#main"), "main");
         let files: HashSet<String> = ["pkg/__init__.py", "pkg/util.py"]
             .iter()
             .map(|f| f.to_string())
