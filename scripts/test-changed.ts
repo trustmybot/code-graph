@@ -33,9 +33,9 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/build/src/database": ["native/graph-db", "layer-note-kinds", "standard-terms-migration", "strategy-rename-migration", "miss-lookup-migration"],
   "rust/build/src/git_source": ["native/rest-tooling", "no-commit"],
   "rust/build/src/languages": ["native/file-choice"],
-  "rust/build/src/layer": ["native/build", "native/graph-db", "cli/checkout-layers", "type-uses", "value-references", "path-constants", "deep-files", "typescript/holder-defaults"],
+  "rust/build/src/layer": ["native/build", "native/graph-db", "cli/checkout-layers", "type-uses", "value-references", "path-constants", "deep-files", "typescript/holder-defaults", "python-holder-defaults", "rust-macro-calls"],
   "rust/build/src/lib": ["native/file-choice", "minified", "not-read"],
-  "rust/build/src/tool_edges": ["resolution-strategies", "layer-note-kinds", "deep-files"],
+  "rust/build/src/tool_edges": ["resolution-strategies", "layer-note-kinds", "deep-files", "python-holder-defaults", "rust-macro-calls"],
 
   "rust/cli": ["cli/cli", "native/cli-parity"],
   "rust/cli/src/build": ["cli/cli", "native/cli-build-parity"],
