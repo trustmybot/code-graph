@@ -253,6 +253,12 @@ pub fn upsert_concept(
     serde_json::to_string(&answer).map_err(failure)
 }
 
+/// `removeConcept(db, name)` on the graph `db`, as JSON text.
+#[napi(js_name = "removeConcept")]
+pub fn remove_concept(db: GraphRef, name: String) -> Result<String> {
+    json_in_transaction(&db, |db| knowledge::concepts::remove_concept(db, &name))
+}
+
 /// A path's lane: "test" or "product" by the test rule alone.
 #[napi(js_name = "laneOf")]
 pub fn lane_of(path: String) -> String {

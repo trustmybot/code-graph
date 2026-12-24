@@ -931,6 +931,12 @@ export declare function upsertConcept(db: Database, actor: Actor, input: {
   missing: string[];
   pageGone: string | null;
 };
+/** Removes a concept by name or id, with its anchors. */
+export declare function removeConcept(db: Database, name: string): {
+  removed: string;
+} | {
+  reason: string;
+};
 export declare function getConcept(db: Database, idOrName: string): Concept | null;
 /** Every concept, or those whose name or body holds each word of `query`; broken ones first. */
 export declare function listConcepts(db: Database, query?: string): Concept[];

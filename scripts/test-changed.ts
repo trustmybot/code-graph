@@ -41,6 +41,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/cli": ["cli/cli", "native/cli-parity"],
   "rust/cli/src/build": ["cli/cli", "native/cli-build-parity"],
   "rust/cli/src/concept_list": ["concept-queries", "native/cli-parity"],
+  "rust/cli/src/declare": ["cli/declare"],
   "rust/cli/src/diff": ["cli/diff"],
   "rust/cli/src/mcp": ["mcp/server", "native/mcp-parity"],
   "rust/cli/src/tools.json": ["mcp/server", "native/mcp-parity"],
@@ -82,7 +83,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/typescript/scope": [...TYPESCRIPT_EXTRACTOR, "destructured", "global-variable", "value-references", "typescript/holder-defaults", "typescript/same-file-holders", "typescript/function-values"],
 
   "rust/knowledge": ["areas", "native/knowledge", "native/knowledge-recheck", "native/knowledge-writes"],
-  "rust/knowledge/src/concepts": ["concept-design-page", "native/knowledge", "native/knowledge-writes"],
+  "rust/knowledge/src/concepts": ["concept-design-page", "cli/declare", "native/knowledge", "native/knowledge-writes"],
   "rust/knowledge/src/databases": ["named-databases"],
   "rust/knowledge/src/diagrams": ["database-diagram", "diagram-mermaid"],
 

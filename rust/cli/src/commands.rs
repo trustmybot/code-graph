@@ -1,6 +1,7 @@
 //! The read commands: find, symbol, scope, map, stats, edges,
 //! unresolved, duplicates, dead, impact, tests-for and path, and diff, which builds the two layers it
-//! compares. Each answers from the layer `repo::read_layer` chooses as it was built,
+//! compares; the commands that declare areas, concepts and databases (declare.rs) are listed with them.
+//! Each read answers from the layer `repo::read_layer` chooses as it was built,
 //! says what it was read from, and says when the graph is behind HEAD (or --ref).
 use crate::args::{self, Opt, Parsed, flag, text, texts};
 use crate::repo::{self, GraphRead, js_trim};
@@ -29,15 +30,15 @@ impl From<LookupError> for Fail {
 /// What a command writes: its stdout lines, each written with a line end.
 pub type Out = Vec<String>;
 
-/// A read command: its name, usage and how it runs.
+/// A command: its name, usage and how it runs.
 pub struct Command {
     pub name: &'static str,
     pub usage: &'static str,
     pub run: fn(&[String], &Path) -> Result<Out, Fail>,
 }
 
-/// The read commands, by name.
-pub const COMMANDS: [Command; 14] = [
+/// The read commands, and those that declare areas, concepts and databases, by name.
+pub const COMMANDS: [Command; 16] = [
     Command {
         name: "map",
         usage: usage::MAP_USAGE,
@@ -107,6 +108,16 @@ pub const COMMANDS: [Command; 14] = [
         name: "diff",
         usage: usage::DIFF_USAGE,
         run: crate::diff::diff,
+    },
+    Command {
+        name: "area",
+        usage: usage::AREA_USAGE,
+        run: crate::declare::area,
+    },
+    Command {
+        name: "database",
+        usage: usage::DATABASE_USAGE,
+        run: crate::declare::database,
     },
 ];
 
@@ -746,15 +757,19 @@ fn impact(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     )
 }
 
-/// `concept <subcommand>`: what the graph's concepts are asked.
+/// `concept <subcommand>`: what the graph's concepts are asked, and the writes of one.
 fn concept(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     match args.split_first() {
         Some((subcommand, rest)) => match subcommand.as_str() {
             "list" => crate::concept_list::list(rest, cwd),
+            "set" => crate::declare::concept_set(rest, cwd),
+            "remove" => crate::declare::concept_remove(rest, cwd),
             "--help" | "-h" => help(usage::CONCEPT_USAGE),
             other => Err(usage_error(format!("concept has no subcommand {other}"))),
         },
-        None => Err(usage_error("concept needs a subcommand: list")),
+        None => Err(usage_error(
+            "concept needs a subcommand: list, set or remove",
+        )),
     }
 }
 

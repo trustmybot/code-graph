@@ -180,6 +180,7 @@ export const listConcepts: Knowledge["listConcepts"] = (db, query) => native.lis
 export const conceptPage = ((db, layer, options) => classifying(() => native.conceptPageNative(on(db), layer, options))) as Knowledge["conceptPage"];
 export const parseAnchor: Knowledge["parseAnchor"] = (text) => native.parseAnchorNative(text);
 export const upsertConcept: Knowledge["upsertConcept"] = (db, actor, input, at) => classifying(() => native.upsertConceptNative(on(db), actor, input, at));
+export const removeConcept: Knowledge["removeConcept"] = (db, name) => native.removeConceptNative(on(db), name);
 export const getDatabase: Knowledge["getDatabase"] = (db, idOrName) => native.getDatabaseNative(on(db), idOrName);
 export const listDatabases: Knowledge["listDatabases"] = (db) => native.listDatabasesNative(on(db));
 export const removeDatabase: Knowledge["removeDatabase"] = (db, name) => native.removeDatabaseNative(on(db), name);

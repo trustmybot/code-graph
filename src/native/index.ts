@@ -604,6 +604,7 @@ type KnowledgeWritesAddon = {
   getDatabase(db: GraphArg, idOrName: string): string;
   upsertDatabase(db: GraphArg, actor: string, input: string): string;
   removeDatabase(db: GraphArg, name: string): string;
+  removeConcept(db: GraphArg, name: string): string;
   parseAnchor(text: string): string;
   proseLines(markdown: string): string;
 };
@@ -672,6 +673,11 @@ export function proseLinesNative(markdown: string): ReturnType<Knowledge["proseL
 /** Writes a concept on the graph `db` when its anchors and design page are found at `at`: the Rust twin of upsertConcept. */
 export function upsertConceptNative(db: GraphArg, actor: import("../types.ts").Actor, input: Parameters<Knowledge["upsertConcept"]>[2], at: { repoDir: string; commit: string }): ReturnType<Knowledge["upsertConcept"]> {
   return JSON.parse((loadAddon() as unknown as { upsertConcept(db: GraphArg, actor: string, input: string, repoDir: string, commit: string): string }).upsertConcept(db, JSON.stringify(actor), JSON.stringify(input), at.repoDir, at.commit));
+}
+
+/** Removes a concept of the graph `db` by name or id, with its anchors. */
+export function removeConceptNative(db: GraphArg, name: string): ReturnType<Knowledge["removeConcept"]> {
+  return JSON.parse(knowledgeWritesAddon().removeConcept(db, name));
 }
 
 type LanesAddon = {

@@ -3,6 +3,7 @@
 //! marked broken, never dropped.
 use crate::clock::{new_id, now_iso};
 use crate::markdown::anchors_of;
+use crate::writes::Written;
 use crate::{RecheckError, checked_layer, short_commit};
 use code_graph_read::js_text::js_trim;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -226,6 +227,27 @@ pub fn upsert_concept(
         concept: code_graph_read::concepts::concept(db, &id)?,
         missing: Vec::new(),
         page_gone: None,
+    })
+}
+
+/// `removeConcept`: removes a concept by name or id, with its anchors.
+pub fn remove_concept(
+    db: &Connection,
+    name: &str,
+) -> rusqlite::Result<Written<code_graph_read::ConceptAnswer>> {
+    let Some(concept) = code_graph_read::concepts::concept(db, name)? else {
+        return Ok(Written::Refused {
+            reason: format!("no concept {name} in the code graph"),
+        });
+    };
+    // Deleted here too, as a caller's connection may not have foreign keys on.
+    db.execute(
+        "DELETE FROM concept_anchors WHERE concept_id = ?",
+        params![concept.id],
+    )?;
+    db.execute("DELETE FROM concepts WHERE id = ?", params![concept.id])?;
+    Ok(Written::Removed {
+        removed: concept.name,
     })
 }
 

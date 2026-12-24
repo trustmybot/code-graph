@@ -602,7 +602,7 @@ A concept is a flow or a rule, written by an agent. It is the bridge from a desi
 - **Example 1.** The design says "an order is charged before it is saved". The planner asks for the concept "Checkout" and gets the four functions in that order, without searching.
 - **Example 2.** A worker changes `chargeCard`. The concept shows it is step two of "Checkout", so the reviewer knows which flow to probe.
 - **Area or concept.** An area answers "which part of the project is this code in". A concept answers "which code carries out this flow or rule, and in what order". One concept may cross several areas.
-- **Only the planner writes a concept**, through one tool, with at least one anchor. Every anchor must be in the base branch's graph. Writing a name that exists replaces that concept. Every role can read them.
+- **In a host's workflow only the planner writes a concept**, through one tool; from the command line anyone can ([Writing them from the command line](#writing-them-from-the-command-line)). A concept is written with at least one anchor. Every anchor must be in the base branch's graph. Writing a name that exists replaces that concept. Every role can read them.
   - **Example.** A worker finds that `refundOrder` must run after `cancelShipment`. It says so in its report, and the planner writes the concept.
 - **A repo's concepts can be surveyed** ([concept_list.rs](../rust/read/src/concept_list.rs)): `code_graph_concept_list`, `code-graph concept list` and `conceptPage` answer alike.
   - **By name alone** (`names_only`): each concept's name, kind, status and anchor count. Example: `code-graph concept list --names-only` lists 100 concepts in one answer, where their bodies take many.
@@ -652,7 +652,7 @@ How a write is checked, what the re-check does and what counts as not placed yet
 The rest holds for patterns and placements alike.
 
 - **Defined by path patterns**, to include and to leave out, **and by placements**. A path rule cannot tell login from billing, so the planner names the areas and code-graph stores and checks them. A function with no placement, its own or one around it, takes its file's areas.
-- **Only the planner writes or removes an area.** It names them itself and asks nothing ([When the areas change](#when-the-areas-change)). Every role can list them, and so can the Human from the command line.
+- **In a host's workflow only the planner writes or removes an area**; from the command line anyone can ([Writing them from the command line](#writing-them-from-the-command-line)). The planner names them itself and asks nothing ([When the areas change](#when-the-areas-change)). Every role can list them, and so can the Human from the command line.
 - **"tests" is there from the start**, and holds every file the built-in test rule matches. The planner changes that rule on the area itself, with patterns to add and to leave out. It cannot be removed. It decides which files the graph calls test code; in a production file, a symbol's placement by name and its language's own mark can make that one symbol test code ([Test code and production code](#test-code-and-production-code)).
 - **One level of nesting.** An area may have a parent.
 - **A file can be in several areas, and has one main area**: its nested area, else the area with the most exact pattern, else the name that sorts first, and tests always comes last ([Areas: cases](#areas-cases)).
@@ -680,6 +680,26 @@ What happens when a pattern matches no file, a file is in no area or an area bre
 
 - **Example.** A refactor moves billing into two folders. The next index marks the area broken, the session start names it in one line, and the planner redraws it.
 - **Edge case.** A project is too small to split. The planner leaves it with tests alone.
+
+### Writing them from the command line
+
+**Areas, concepts and named databases can be written by hand, with or without a host program.** The commands run the same Rust functions as the package's `upsertArea`, `upsertConcept`, `upsertDatabase` and their removals ([declare.rs](../rust/cli/src/declare.rs)), so both refuse the same things.
+
+| Command | Example |
+|---|---|
+| `area set` | `code-graph area set billing --purpose "Prices and invoices" --include 'src/billing/**' --place src/utils.ts#formatInvoice` |
+| `area remove` | `code-graph area remove billing` |
+| `concept set` | `code-graph concept set checkout --kind flow --body "Charge, then save" --anchor src/pay.ts#chargeCard --anchor src/orders.ts#saveOrder --design-page docs/checkout.md#steps` |
+| `concept remove` | `code-graph concept remove checkout` |
+| `database set` | `code-graph database set shop --purpose "The shop's tables" --include 'db/shop/**' --exclude 'db/shop/old/**'` |
+| `database remove` | `code-graph database remove shop` |
+
+- **Where they are kept.** In `graph.db` alone ([What the file holds](#what-the-file-holds)), never in a file of the repo, so nothing is committed and another clone does not get them. An index keeps them; deleting `.code-graph/` deletes them.
+- **`set` adds the entry or replaces the whole of it.** An option left out is empty in the new entry. The one exception: an area written without `--place` keeps the symbols it places by name. To drop them all, remove the area and write it again.
+- **What a write is checked against** is what an index re-checks against: a host's `base` in a graph a host marked, else the layer built last. The answer names the layer and its commit. A file added since that commit is not found until `code-graph index` runs again.
+- **Exit codes.** A refused write exits 1, says why and changes nothing. A wrong or missing option exits 2. Removing a name the graph does not hold exits 1 and lists the names it does. With no graph built, each command says to run `code-graph index` first.
+- **A host's graph.** The commands write in it too, and the host sees the entries. One with an older schema is refused and left as it is, as `index` refuses it.
+- **No MCP tool writes them**: `code-graph mcp` stays read-only.
 
 ## Consumers
 
@@ -1761,7 +1781,7 @@ flowchart LR
 | Map | `dirs`, `files`, `symbols`, `edges`, `may_edges` | a commit in git, one copy per layer |
 | Table shapes | `table_shapes`, `shape_columns`, `shape_foreign_keys` | a commit in git, one copy per layer |
 | Parse cache | `parsed` | file contents, keyed by blob, language and extractor version |
-| Concepts, areas and databases | `concepts`, `concept_anchors`, `areas`, `area_placements`, `databases` | nothing: agents write them, and a rebuild keeps them and re-checks the concepts and areas |
+| Concepts, areas and databases | `concepts`, `concept_anchors`, `areas`, `area_placements`, `databases` | nothing: agents write them, or a person from the command line, and a rebuild keeps them and re-checks the concepts and areas |
 | Misses | `misses` | nothing: lookups that found nothing, or that an agent reported wrong |
 | Search | `symbols_fts`, `files_fts`, `dirs_fts` | the rows they index |
 

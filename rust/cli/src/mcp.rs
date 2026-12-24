@@ -269,7 +269,7 @@ fn fail_text(fail: Fail) -> String {
 
 /// An area's answer: each placement by path and name, marked gone when its
 /// symbol was not found, and how many it places.
-fn area_answer(area: Value) -> Value {
+pub fn area_answer(area: Value) -> Value {
     let Value::Object(mut area) = area else {
         return area;
     };

@@ -150,6 +150,13 @@ code-graph index                       # build the graph from HEAD into .code-gr
 code-graph index --ref main --force    # build from another commit, even when the graph is current
 code-graph tools                       # each language tool, and whose copy is used or that it is missing
 code-graph tools install rust          # install a tool into the code-graph state folder
+code-graph area set billing --purpose "Prices and invoices" --include 'src/billing/**'   # name a part of the project
+code-graph area remove billing
+code-graph concept set checkout --kind flow --body "Total the cart, charge the card, save the order" \
+  --anchor src/cart.ts#Cart.total --anchor src/pay.ts#chargeCard --anchor src/orders.ts   # a flow or a rule, with its code in order
+code-graph concept remove checkout
+code-graph database set shop --purpose "The shop's tables" --include 'db/shop/**'   # tell several SQL databases apart
+code-graph database remove shop
 code-graph mcp                         # serve the graph to an agent host as MCP tools over stdio
 ```
 
@@ -161,6 +168,14 @@ command it names carries the read's `--repo` and `--ref`, so it builds the same 
 folder. When `code-graph index`, or a host through the package, makes `.code-graph/`, it writes a
 `.gitignore` in it holding `*`, so git ignores the graph without a change to the repo's own
 `.gitignore`.
+
+Areas, concepts and named databases are kept in `.code-graph/graph.db` and nowhere else: `area`,
+`concept` and `database` write no file of the repo, so there is nothing to commit, and another clone
+does not get them. `code-graph index` keeps them and checks the areas and concepts again; deleting
+`.code-graph/` deletes them. `set` replaces the whole entry of that name, except that an area written
+without `--place` keeps the symbols it places by name. What a write names must be in the graph, so
+after a commit that adds a file, run `code-graph index` before you name it. `find` and `symbol` show a
+file's areas, `scope` and `symbol` the concepts on it. No MCP tool writes them.
 
 A linked git worktree reads and writes its main checkout's `.code-graph/graph.db` and gets no
 `.code-graph/` of its own. The commit asked about is still the worktree's HEAD (or `--ref`). These keep
