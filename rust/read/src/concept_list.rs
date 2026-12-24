@@ -9,7 +9,7 @@ use crate::js_number::{js_clamp, js_max};
 use crate::js_text::js_trim;
 use rusqlite::{Connection, params};
 use serde::Serialize;
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
 
 /// How many rows a page holds, at most and when no limit is given.
@@ -196,9 +196,20 @@ fn files_without_concept(place: &Place, files: Vec<String>, all: &[ConceptAnswer
         .collect()
 }
 
+/// The dead-code listing's own order: `unused`, then `test-only`, each surest first.
+fn listing_order(a: &DeadCodeRow, b: &DeadCodeRow) -> Ordering {
+    Reverse(a.category)
+        .cmp(&Reverse(b.category))
+        .then_with(|| surest_first(a, b))
+}
+
 /// The anchors of the place no product code calls, in the order of the dead-code listing, and how
-/// many it does not judge. An anchor several concepts have is one anchor. A name several symbols of
-/// a file share is without a product caller when each of them is.
+/// many it does not judge. An anchor several concepts have is one anchor.
+///
+/// One anchor may name several symbols of its file, as a function and the function of its own name
+/// that it returns, a pair of accessors or a type and a function do. It is a row when the listing has
+/// any of them, the first in its order: a row is a lead to check. Else it is not judged when an
+/// unproven use may reach any, and in use when product code uses those the listing judges.
 fn anchors_without_caller(
     place: &Place,
     all: &[ConceptAnswer],
@@ -235,34 +246,30 @@ fn anchors_without_caller(
             continue;
         }
         let judged: Vec<&ProductCallers> = ids.iter().filter_map(|id| callers.get(id)).collect();
-        let Some(first) = judged.first() else {
+        let listed = judged
+            .iter()
+            .filter_map(|of| match of {
+                ProductCallers::None(row) => Some(row),
+                _ => None,
+            })
+            .min_by(|a, b| listing_order(a, b));
+        if let Some(row) = listed {
+            concepts.sort();
+            found.push(UncalledAnchor {
+                row: row.clone(),
+                concepts,
+            });
+        } else if judged
+            .iter()
+            .any(|of| matches!(of, ProductCallers::Unproven))
+        {
+            not_judged.unproven += 1;
+        } else if judged.is_empty() {
             not_judged.other_kinds += 1;
-            continue;
-        };
-        if judged.iter().any(|of| matches!(of, ProductCallers::Some)) {
-            continue;
         }
-        match first {
-            ProductCallers::None(row)
-                if !judged
-                    .iter()
-                    .any(|of| matches!(of, ProductCallers::Unproven)) =>
-            {
-                concepts.sort();
-                found.push(UncalledAnchor {
-                    row: row.clone(),
-                    concepts,
-                });
-            }
-            _ => not_judged.unproven += 1,
-        }
+        // Any other is in use: product code uses each symbol of the name the listing judges.
     }
-    // The listing's own order: `unused`, then `test-only`, each surest first.
-    found.sort_by(|a, b| {
-        Reverse(a.row.category)
-            .cmp(&Reverse(b.row.category))
-            .then_with(|| surest_first(&a.row, &b.row))
-    });
+    found.sort_by(|a, b| listing_order(&a.row, &b.row));
     Ok((found, not_judged))
 }
 

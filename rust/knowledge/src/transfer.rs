@@ -4,7 +4,7 @@
 //! the graph worked out (ids, authors, times, statuses, commits), so one content always gives the
 //! same bytes. An import checks the whole text first (`parse_knowledge`), then writes it, replacing
 //! by name, and keeps an entry whose code or page is gone, marked as a rebuild's re-check marks it.
-use crate::areas::{ensure_tests_area, recheck_areas};
+use crate::areas::{TESTS_PURPOSE, ensure_tests_area, recheck_areas};
 use crate::clock::{new_id, now_iso};
 use crate::concepts::{design_page_text, recheck_concepts};
 use crate::databases::{Holds, list_databases};
@@ -14,8 +14,10 @@ use code_graph_read::areas::{TESTS_AREA, layer_files, patterns};
 use code_graph_read::js_text::js_trim;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
+use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 
 /// The version of the text's format. A change that this version's import would refuse or misread
 /// takes the next number.
@@ -85,6 +87,21 @@ pub fn export_knowledge(db: &Connection) -> rusqlite::Result<String> {
     let text = serde_json::to_string_pretty(&knowledge)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     Ok(text + "\n")
+}
+
+/// Whether nobody declared anything in the graph: it has no concept, no named database and no area
+/// but the built-in "tests" one as `ensure_tests_area` writes it.
+pub fn declares_nothing(db: &Connection) -> rusqlite::Result<bool> {
+    let is_as_built = |area: &DeclaredArea| {
+        area.name == TESTS_AREA
+            && area.purpose == TESTS_PURPOSE
+            && area.include.is_empty()
+            && area.exclude.is_empty()
+            && area.placements.is_empty()
+    };
+    Ok(declared_areas(db)?.iter().all(is_as_built)
+        && declared_concepts(db)?.is_empty()
+        && declared_databases(db)?.is_empty())
 }
 
 /// The rows of `table` under one owner, in their stored order, each as its path and qualified name.
@@ -461,11 +478,92 @@ fn read_database(entry: &Entry) -> Result<(String, DeclaredDatabase), String> {
     Ok((name, database))
 }
 
+/// Reads one JSON value, refusing an object that gives a key twice: `serde_json` alone keeps the last
+/// and drops the others without a word.
+struct NoRepeatedKey;
+
+impl<'de> DeserializeSeed<'de> for NoRepeatedKey {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NoRepeatedKey {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(item) = items.next_element_seed(NoRepeatedKey)? {
+            out.push(item);
+        }
+        Ok(Value::Array(out))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Value, A::Error> {
+        let mut out = Map::new();
+        while let Some(key) = fields.next_key::<String>()? {
+            if out.contains_key(&key) {
+                return Err(A::Error::custom(format!(
+                    "the key {} is given twice in one object",
+                    quoted(&key)
+                )));
+            }
+            let value = fields.next_value_seed(NoRepeatedKey)?;
+            out.insert(key, value);
+        }
+        Ok(Value::Object(out))
+    }
+}
+
+/// The JSON value `text` holds, or why it holds none that can be read as written.
+fn json_value(text: &str) -> Result<Value, String> {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    NoRepeatedKey
+        .deserialize(&mut deserializer)
+        .and_then(|value| deserializer.end().map(|()| value))
+        .map_err(|error| {
+            if error.is_data() {
+                error.to_string()
+            } else {
+                format!("the file is not JSON: {error}")
+            }
+        })
+}
+
 /// Reads an export's text and checks all of it that needs no graph, or says what is wrong with it,
 /// naming the entry and the field. A group left out is an empty one.
 pub fn parse_knowledge(text: &str) -> Result<Knowledge, String> {
-    let value: Value =
-        serde_json::from_str(text).map_err(|error| format!("the file is not JSON: {error}"))?;
+    let value = json_value(text)?;
     let Value::Object(top) = &value else {
         return Err(format!(
             "the file must hold one JSON object, got {}",
@@ -598,15 +696,28 @@ fn write_places<'a>(
     Ok(())
 }
 
-/// Why the areas could not nest as asked once written beside those the graph keeps; none when they
-/// can: a parent is an area of the text or the graph, and is nested in none itself.
-fn nesting_refusal(db: &Connection, areas: &[DeclaredArea]) -> rusqlite::Result<Option<String>> {
-    let mut parents: HashMap<String, Option<String>> = db
-        .prepare(
-            "SELECT a.name, p.name FROM areas a LEFT JOIN areas p ON p.id = a.parent_id ORDER BY a.name",
-        )?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+/// Why a graph with nothing declared would refuse `knowledge`; none when it would take it. For a
+/// caller that has no graph yet, so a refused import need not make one.
+pub fn refusal_in_new_graph(knowledge: &Knowledge) -> Option<String> {
+    nesting_refusal(HashMap::new(), &knowledge.areas)
+}
+
+/// Each area of the graph with the name of the one it is nested in.
+fn parents_in(db: &Connection) -> rusqlite::Result<HashMap<String, Option<String>>> {
+    db.prepare(
+        "SELECT a.name, p.name FROM areas a LEFT JOIN areas p ON p.id = a.parent_id ORDER BY a.name",
+    )?
+    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .collect()
+}
+
+/// Why the areas could not nest as asked once written beside those the graph keeps, given as
+/// `parents`; none when they can: a parent is an area of the text or the graph, and is nested in none
+/// itself.
+fn nesting_refusal(
+    mut parents: HashMap<String, Option<String>>,
+    areas: &[DeclaredArea],
+) -> Option<String> {
     // Made by the import when the graph lacks it.
     parents.entry(TESTS_AREA.to_string()).or_default();
     for area in areas {
@@ -616,12 +727,8 @@ fn nesting_refusal(db: &Connection, areas: &[DeclaredArea]) -> rusqlite::Result<
         let Some(parent) = &area.parent else {
             continue;
         };
-        let wrong = |problem: String| {
-            Ok(Some(format!(
-                "area {}: parent {problem}",
-                quoted(&area.name)
-            )))
-        };
+        let wrong =
+            |problem: String| Some(format!("area {}: parent {problem}", quoted(&area.name)));
         if parent == &area.name {
             return wrong("must not be the area itself".to_string());
         }
@@ -655,7 +762,7 @@ fn nesting_refusal(db: &Connection, areas: &[DeclaredArea]) -> rusqlite::Result<
             ));
         }
     }
-    Ok(None)
+    None
 }
 
 fn write_areas(
@@ -831,7 +938,7 @@ pub fn import_knowledge<R>(
 where
     R: FnMut(&str) -> Result<Option<String>, String>,
 {
-    if let Some(reason) = nesting_refusal(db, &knowledge.areas)? {
+    if let Some(reason) = nesting_refusal(parents_in(db)?, &knowledge.areas) {
         return Ok(ImportAnswer::Refused { reason });
     }
     let now = now_iso();
@@ -915,10 +1022,34 @@ mod tests {
                 r#"{"formatVersion":1,"areas":{}}"#,
                 "areas must be a list, got an object",
             ),
+            ("{} {}", "the file is not JSON"),
         ];
         for (text, says) in cases {
             let reason = parse_knowledge(text).err().unwrap_or_default();
             assert!(reason.contains(says), "{text}: {reason}");
+        }
+    }
+
+    #[test]
+    fn a_key_given_twice_is_refused_at_any_depth() {
+        let cases = [
+            (r#"{"formatVersion":1,"areas":[],"areas":[]}"#, "areas"),
+            (r#"{"formatVersion":1,"formatVersion":1}"#, "formatVersion"),
+            // The same key, one of them escaped.
+            (r#"{"formatVersion":1,"areas":[],"\u0061reas":[]}"#, "areas"),
+            (
+                r#"{"formatVersion":1,"databases":[{"name":"a","purpose":"p","include":["a"],"include":["b"]}]}"#,
+                "include",
+            ),
+            (
+                r#"{"formatVersion":1,"concepts":[{"name":"c","kind":"rule","body":"","anchors":[{"path":"a","path":"b"}]}]}"#,
+                "path",
+            ),
+        ];
+        for (text, key) in cases {
+            let reason = parse_knowledge(text).err().unwrap_or_default();
+            let says = format!(r#"the key "{key}" is given twice in one object at line 1"#);
+            assert!(reason.starts_with(&says), "{text}: {reason}");
         }
     }
 

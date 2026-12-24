@@ -72,10 +72,9 @@ pub fn index(args: &[String], cwd: &Path) -> Result<Done, Fail> {
     let name_repo = values.text("repo").is_some();
     let repo = repo::repo_top(cwd, values.text("repo")).map_err(Fail::Failure)?;
     let reference = values.text("ref").unwrap_or("HEAD");
-    let json = values.flag("json");
     if values.text("ref").is_none() && has_no_commit(&repo) {
         // The graph is built from a commit, and there is none yet.
-        return Ok(Done::out(vec![if json {
+        return Ok(Done::out(vec![if values.flag("json") {
             stringify(&json!({ "repo": repo, "skipped": "no commit yet" }))
         } else {
             format!(
@@ -91,10 +90,44 @@ pub fn index(args: &[String], cwd: &Path) -> Result<Done, Fail> {
             "git does not say which checkout {repo} is, so there is no layer to build; run `git -C {repo} rev-parse --git-dir --git-common-dir` to see why"
         ))
     })?;
-    let sql_failure = |e: rusqlite::Error| Fail::Failure(e.to_string());
     let file = repo::graph_file(&repo);
-    let mut db = open_graph_db(Path::new(&file), PROGRAM).map_err(Fail::Failure)?;
-    ignore_graph_folder(&file).map_err(Fail::Failure)?;
+    let asked = Asked {
+        repo: repo.clone(),
+        reference,
+        commit,
+        own_layer,
+        strategy,
+        force: values.flag("force"),
+        json: values.flag("json"),
+    };
+    index_into(&file, asked).map_err(|fail| fail.with_damage_advice(&file, &repo, name_repo))
+}
+
+/// What an `index` was asked to build.
+struct Asked<'a> {
+    repo: String,
+    reference: &'a str,
+    commit: String,
+    own_layer: String,
+    strategy: String,
+    force: bool,
+    json: bool,
+}
+
+/// Builds what was asked in the graph file `file`, unless it holds that already.
+fn index_into(file: &str, asked: Asked) -> Result<Done, Fail> {
+    let Asked {
+        repo,
+        reference,
+        commit,
+        own_layer,
+        strategy,
+        force,
+        json,
+    } = asked;
+    let sql_failure = |e: rusqlite::Error| Fail::Failure(e.to_string());
+    let mut db = open_graph_db(Path::new(file), PROGRAM).map_err(Fail::Failure)?;
+    ignore_graph_folder(file).map_err(Fail::Failure)?;
     let env = environment();
     let places = machine_places(&env, PROGRAM);
     // Before the layer is judged current, so a tool installed now makes a layer built without it stale.
@@ -107,7 +140,7 @@ pub fn index(args: &[String], cwd: &Path) -> Result<Done, Fail> {
     err.extend(failed.iter().map(|line| format!("{PROGRAM}: {line}")));
     let typescript_script = typescript_script(&env);
     // The checkout's own layer, or a host's `base` a read would answer from just as well.
-    let current = if values.flag("force") {
+    let current = if force {
         None
     } else {
         let script = typescript_script.as_deref();
@@ -148,7 +181,7 @@ pub fn index(args: &[String], cwd: &Path) -> Result<Done, Fail> {
     // After the build, which reuses the parses the dropped layers held.
     repo::drop_gone_checkouts(&mut db, &repo).map_err(sql_failure)?;
     drop(db);
-    let graph = Graph::open(&file).map_err(Fail::from)?;
+    let graph = Graph::open(file).map_err(Fail::from)?;
     let languages = code_graph_read::language_counts(&graph, &own_layer).map_err(Fail::from)?;
     let stats = serde_json::to_value(&stats).map_err(|e| Fail::Failure(e.to_string()))?;
     let languages = serde_json::to_value(&languages).map_err(|e| Fail::Failure(e.to_string()))?;

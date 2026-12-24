@@ -253,6 +253,73 @@ describe("what the concepts leave out", () => {
   });
 });
 
+/**
+ * A file for each way one name of a file is several symbols, each name beside whether its anchor is
+ * a row, in use or not judged. What `src/uses.ts` and the test use of them is what tells them apart.
+ */
+const SAME_NAMES: Record<string, { text: string; anchors: Record<string, "row" | "in use" | "not judged"> }> = {
+  // A function that returns a function of its own name: the inner one is used by the outer.
+  "src/made.ts": { text: "export const made = () => {\n  return function made(): number { return 1; };\n};\n", anchors: { made: "row" } },
+  "src/tested.ts": { text: "export const tested = () => {\n  return function tested(): number { return 2; };\n};\n", anchors: { tested: "row" } },
+  "src/called.ts": { text: "export const called = () => {\n  return function called(): number { return 3; };\n};\n", anchors: { called: "in use" } },
+  // The outer one is used and the inner one is not.
+  "src/inner.ts": { text: "export function inner(): number {\n  function inner(): number { return 4; }\n  return 5;\n}\n", anchors: { inner: "row" } },
+  // A production use the graph cannot prove may reach the outer one.
+  "src/maybe.ts": { text: "export const maybe = () => {\n  return function maybe(): number { return 6; };\n};\n", anchors: { maybe: "not judged" } },
+  "src/overloads.ts": { text: "export function idle(a: string): void;\nexport function idle(a: number): void;\nexport function idle(a: unknown): void {}\nexport function busy(a: string): void;\nexport function busy(a: number): void;\nexport function busy(a: unknown): void {}\n", anchors: { idle: "row", busy: "in use" } },
+  "src/types.ts": { text: "export interface Idle { a: number }\nexport function Idle(): void {}\nexport interface Busy { a: number }\nexport function Busy(): void {}\nexport interface Alone { a: number }\n", anchors: { Idle: "row", Busy: "in use", Alone: "not judged" } },
+  "src/accessors.ts": { text: "export class Box {\n  get idle(): number { return 7; }\n  set idle(n: number) {}\n  get busy(): number { return 8; }\n  set busy(n: number) {}\n}\n", anchors: { Box: "in use", "Box.idle": "row", "Box.busy": "in use" } },
+};
+
+describe("an anchor whose name several symbols of its file have", () => {
+  test.each(["name-based", "type-based"])("is a row when the dead-code listing has any of them, else not judged or in use (%s)", async (strategy) => {
+    const repo = path.join(scratch, `same-names-${strategy}`);
+    const files = Object.fromEntries(Object.entries(SAME_NAMES).map(([file, { text }]) => [file, text]));
+    const commit = gitRepo(repo, {
+      ...files,
+      "src/uses.ts": lines(
+        'import { called } from "./called.ts";',
+        'import { inner } from "./inner.ts";',
+        'import { busy } from "./overloads.ts";',
+        'import { Busy } from "./types.ts";',
+        'import { Box } from "./accessors.ts";',
+        "declare function load(): any;",
+        "export function use(box: Box): number { busy(1); Busy(); called(); load().maybe(); return inner() + new Box().busy + box.busy; }",
+        "use(new Box());",
+      ),
+      "tests/uses.test.ts": lines('import { tested } from "../src/tested.ts";', 'import { maybe } from "../src/maybe.ts";', "tested();", "maybe();"),
+    });
+    await index(repo, strategy);
+    const db = openGraphDb(repo);
+    try {
+      for (const [file, { anchors }] of Object.entries(SAME_NAMES)) {
+        const written = upsertConcept(db, ACTOR, { name: file, kind: "rule", body: "", anchors: Object.keys(anchors).map((name) => parseAnchor(`${file}#${name}`)) }, { repoDir: repo, commit });
+        expect(written.missing).toEqual([]);
+      }
+      const listed = (["unused", "test-only"] as const).flatMap((category) => deadCode(db, MAIN_LAYER, { category, limit: 200 }).rows);
+      const several: string[] = [];
+      for (const [file, { anchors }] of Object.entries(SAME_NAMES)) {
+        const page = conceptPage(db, MAIN_LAYER, { gaps: "anchors", path: file });
+        const said = (state: string) => Object.keys(anchors).filter((name) => anchors[name] === state).sort();
+        const dead = listed.filter((row) => row.path === file && row.qualifiedName in anchors);
+        // One row for each name the listing has, the first of its rows.
+        expect(page.anchors.map(({ concepts, ...row }) => row)).toEqual(dead.filter((row, i) => dead.findIndex((other) => other.qualifiedName === row.qualifiedName) === i));
+        expect([file, page.anchors.map((row) => row.qualifiedName).sort()]).toEqual([file, said("row")]);
+        const { files: onFile, gone, otherKinds, unproven } = page.notJudged;
+        expect([file, onFile + gone + otherKinds + unproven]).toEqual([file, said("not judged").length]);
+        for (const name of Object.keys(anchors)) {
+          const count = db.query("SELECT count(*) AS n FROM symbols WHERE layer = ? AND path = ? AND qualified_name = ?").get(MAIN_LAYER, file, name) as { n: number };
+          if (count.n > 1) several.push(name);
+        }
+      }
+      // The fixture does hold the pairs it is for.
+      expect(several).toEqual(expect.arrayContaining(["made", "tested", "called", "inner", "maybe", "Idle", "Busy", "Box.idle", "Box.busy"]));
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe("the tool and the command", () => {
   const repo = (): string => repos["name-based"]!;
 

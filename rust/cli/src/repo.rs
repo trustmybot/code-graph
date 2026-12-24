@@ -292,14 +292,41 @@ fn shell_word(word: &str) -> String {
     }
 }
 
-/// `indexCommandText(repo, ref, asked)`: the index command, in backticks, that builds the graph
-/// from `reference`, naming the repo when the reader named it.
-pub fn index_command_text(repo: &str, reference: &str, name_repo: bool) -> String {
-    let repo_arg = if name_repo {
+/// The option that names the repo in a command to run, with a space before it, when the reader named it.
+fn repo_option(repo: &str, name_repo: bool) -> String {
+    if name_repo {
         format!(" --repo {}", shell_word(repo))
     } else {
         String::new()
-    };
+    }
+}
+
+/// How SQLite words the failures only a damaged graph file gives: no SQLite file at all, one whose
+/// pages or schema cannot be read, and one of this schema that lacks a table.
+const DAMAGE_WORDS: [&str; 4] = [
+    "file is not a database",
+    "database disk image is malformed",
+    "malformed database schema",
+    "no such table",
+];
+
+/// `message`, why a command on the graph of `repo` at `file` failed, with what to do when it says that
+/// the file is damaged: no command deletes it, as it holds the only copy of what was declared.
+pub fn with_damage_advice(message: String, file: &str, repo: &str, name_repo: bool) -> String {
+    if !DAMAGE_WORDS.iter().any(|words| message.contains(words)) {
+        return message;
+    }
+    format!(
+        "{message}\nThe code graph file {file} is damaged. Delete it, then run {} to build it again. The areas, concepts and databases declared in it come back only from a file `{PROGRAM} knowledge export` wrote before: with one, then run `{PROGRAM} knowledge import{} <file>`.",
+        index_command_text(repo, "HEAD", name_repo),
+        repo_option(repo, name_repo)
+    )
+}
+
+/// `indexCommandText(repo, ref, asked)`: the index command, in backticks, that builds the graph
+/// from `reference`, naming the repo when the reader named it.
+pub fn index_command_text(repo: &str, reference: &str, name_repo: bool) -> String {
+    let repo_arg = repo_option(repo, name_repo);
     let ref_arg = if reference == "HEAD" {
         String::new()
     } else {

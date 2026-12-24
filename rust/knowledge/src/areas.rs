@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 
 /// What the built-in "tests" area is for.
-const TESTS_PURPOSE: &str =
+pub(crate) const TESTS_PURPOSE: &str =
     "Test code: every file the test rule matches, by the common conventions of each language.";
 
 /// `ensureTestsArea`: writes the built-in "tests" area, as `program` wrote it, unless the graph has it.

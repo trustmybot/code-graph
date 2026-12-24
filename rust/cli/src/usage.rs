@@ -171,7 +171,8 @@ pub const KNOWLEDGE_USAGE: &str = r#"Usage: code-graph knowledge export [--out <
                  or a design page that is gone is kept, marked broken and listed with the reason. A
                  file with anything wrong in it changes nothing. With no layer built yet, the next
                  index checks the entries
-  --out <file>   the file export writes, replacing it when it is there
+  --out <file>   the file export writes, replacing it when it is there; a graph with nothing declared
+                 replaces no file
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output
   --help         print this help"#;

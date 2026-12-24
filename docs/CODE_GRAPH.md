@@ -609,7 +609,7 @@ A concept is a flow or a rule, written by an agent. It is the bridge from a desi
   - **In pages** (`limit`, 200 by default and at most, and `offset`): each answer says how many rows there are (`total`), how many follow (`more`) and where the next page starts (`nextOffset`, left out on the last). Example: with 100 concepts, `--limit 40` says 60 more and `--offset 40`. An answer the tool cuts to fit its size gives the offset it stopped at.
   - **By place** (`path`, `area`): the concepts with an anchor in a file, in a folder and all under it, or in an area and those nested in it. A symbol is in the areas it is placed in and its file's, as in a search. With both, one anchor must be in both. Example: `--path src/checkout` lists "Checkout" when `src/checkout/pay.ts` holds `chargeCard`. An anchor whose file is gone is still found by its path and by the area whose patterns hold it.
   - **Files with no concept** (`gaps` `files`): the files of the place, or of the repo, no concept has an anchor in. An anchor on a function covers its file. Example: `--gaps files --area billing` lists `src/billing/tax.ts` when no concept names it or anything in it.
-  - **Anchors with no product caller** (`gaps` `anchors`): the anchored functions, methods and classes that the dead-code listing has as `unused` or `test-only`, each with its row there, `reachability` included, and the concepts it is in. Example: "Checkout" still names `oldCharge`, which nothing calls now: it is listed as `unused`. A row is a lead to check, not proof, for the reasons that listing's false positives have. `notJudged` counts the other anchors that cannot be told: on a file, gone, in test code or of another kind such as an interface, and those an unproven use may reach, which the dead-code listing counts and does not list.
+  - **Anchors with no product caller** (`gaps` `anchors`): the anchored functions, methods and classes that the dead-code listing has as `unused` or `test-only`, each with its row there, `reachability` included, and the concepts it is in. Example: "Checkout" still names `oldCharge`, which nothing calls now: it is listed as `unused`. A row is a lead to check, not proof, for the reasons that listing's false positives have. `notJudged` counts the other anchors that cannot be told: on a file, gone, in test code or of another kind such as an interface, and those an unproven use may reach, which the dead-code listing counts and does not list. An anchor in neither is in use by product code, `file-local` code included. One anchor can name several symbols of its file, such as a function and the function of the same name that it returns: it is a row when the listing has any of them as `unused` or `test-only`, then not judged when an unproven use may reach any.
 - **A concept may name its design page** (trustmybot/tmb#471). The page is a doc in the repo: its path from the repo's top, with an optional `#heading`, such as `docs/design/checkout.md#order-of-steps`. The heading is matched as GitHub links to a Markdown heading.
   - **Example.** "Checkout" names `docs/design/checkout.md#order-of-steps`. The planner reads the concept and opens the design it carries out.
   - **Read from git.** The page and its headings are read at the base branch's commit, as the code is, never from the working folder. Writing a concept whose page or heading is not there is refused, and the refusal names which.
@@ -712,9 +712,20 @@ Areas, concepts and named databases are written by people and agents, so no buil
 |---|---|
 | An upgrade to a newer schema | Each is kept unchanged, from schema 1 on; placements exist since schema 20 and named databases since schema 22 |
 | A rebuild, `code-graph index --force` included | Each is kept. Areas and concepts are re-checked: their status may change, what was declared does not |
-| The file is deleted or damaged | All are lost. An import of an earlier export brings them back |
+| The file is deleted or damaged | All are lost. An earlier export brings them back, by the steps below |
 
-**`code-graph knowledge export [--out <file>]`** writes them as one JSON text to the file, or to standard output, and then writes no file ([transfer.rs](../rust/knowledge/src/transfer.rs)). It only reads the graph.
+**To recover from a deleted or damaged graph:**
+
+1. Delete the damaged `.code-graph/graph.db`, when there is one.
+2. Run `code-graph index`, which builds the code's part again.
+3. Run `code-graph knowledge import <file>` with the last export.
+
+On a damaged file `index`, `knowledge import` and `knowledge export` stop, leave it as it is and name it with these steps. No command deletes it, since it holds the only copy of what was declared after the last export.
+
+**`code-graph knowledge export [--out <file>]`** writes them as one JSON text to the file, or to standard output, and then writes no file ([transfer.rs](../rust/knowledge/src/transfer.rs)). It only reads the graph. code-graph puts nothing in a repo's history, so keep the file outside the repo.
+
+- **`--out` replaces a file whole or not at all.** The text goes to a new file beside it, which then takes its name, so a full disk leaves the old export as it was. A symlink is followed to its target.
+- **A graph with nothing declared replaces no file.** The export is refused, since after a lost graph it would put an empty file in the place of a good one. The built-in "tests" area counts only once someone changed it. A file that is not there yet is written.
 
 ```json
 {
@@ -749,7 +760,7 @@ Areas, concepts and named databases are written by people and agents, so no buil
 - **It keeps** every field a person declares. A nested area also has its `parent`, by name. An anchor with no `qualifiedName` is a whole file.
 - **It leaves out** what the graph works out or records: ids, authors, times, statuses, commits. No absolute path is in it.
 - **The built-in "tests" area is in it**, as the planner may change its patterns ([Areas](#areas)).
-- **The same content gives the same bytes.** Each group is sorted by name, and each list stays in its stored order, since the order of a concept's anchors has a meaning.
+- **The same content gives the same bytes.** Each group is sorted by name, and each list stays in its stored order, since the order of a concept's anchors has a meaning. So `diff` of two exports shows what changed between them.
 
 **`code-graph knowledge import <file>`** checks the whole file, then writes it in one transaction.
 
@@ -760,7 +771,8 @@ Areas, concepts and named databases are written by people and agents, so no buil
 | An area comes before its parent in the file | They are linked all the same |
 | An anchor, a placement, a design page or every file of an area is gone | The entry is kept, marked broken as a rebuild marks it, and listed with the reason. Writing one by hand is refused instead |
 | A database matches no file, or two databases hold one file | It is kept and listed. A database has no status to mark |
-| The file is not JSON, has another `formatVersion`, or holds an invalid entry or an unknown field | Nothing changes, and the error names the entry and the field |
+| The file is not JSON, has another `formatVersion`, or holds an invalid entry or an unknown field | Nothing changes, and the error names the entry and the field. With no graph yet, none is made |
+| An object in the file gives a key twice, such as two `areas` | Nothing changes, and the error names the key and its line |
 | No layer is built yet | The entries are stored, and the next index checks them |
 
 - **What it is checked against** is the layer a write by hand is checked against ([Concepts](#concepts)).

@@ -224,21 +224,34 @@ are written by people and agents, and live only in `.code-graph/graph.db`.
 |---|---|
 | A newer `code-graph` upgrades it | Kept, each as it was |
 | `code-graph index`, with or without `--force`, rebuilds the code's part | Kept. The areas and concepts are checked against the new code, and one whose code is gone is marked broken, never dropped |
-| It is deleted, or damaged so that it no longer opens | Lost, unless you exported them |
+| It is deleted, or damaged so that it no longer opens | Lost, unless you exported them. See the steps below |
 
 `code-graph knowledge export` writes them all as one JSON file, wherever you say, and
 `code-graph knowledge import` reads it back:
 
 ```sh
-code-graph knowledge export --out declared.json   # without --out, to standard output
-rm -r .code-graph && code-graph index             # the graph is made again, with nothing declared
-code-graph knowledge import declared.json         # every area, concept and database is back
+code-graph knowledge export --out ~/backups/shop.json   # without --out, to standard output
+```
+
+Keep the file outside the repo, as code-graph itself puts nothing in a repo's history.
+
+**When the graph is deleted or damaged**, build it again and import the last export. On a damaged
+`graph.db`, `index` and `knowledge import` stop with an error that names the file, and no command
+deletes it:
+
+```sh
+rm .code-graph/graph.db                             # the damaged file, when there is one
+code-graph index                                    # the graph is made again, with nothing declared
+code-graph knowledge import ~/backups/shop.json     # every area, concept and database is back
 ```
 
 - **The file keeps** each area with its patterns, parent and placements, each concept with its anchors
   and design page, and each database with its patterns. The built-in `tests` area is in it too, as you
-  can change its patterns. The same content always gives the same file, so git shows what changed.
+  can change its patterns. The same content always gives the same file, so `diff` of two exports shows
+  what changed between them.
 - **The file leaves out** ids, authors, times, statuses, commits and absolute paths.
+- **An export** replaces the file whole or, when it fails, leaves it as it was. From a graph with nothing
+  declared it does not replace a file.
 - **An import** replaces an entry of the same name and leaves alone those the file does not name. An
   entry whose code or design page is gone is kept, marked broken and listed with the reason. A file
   with anything wrong in it changes nothing.

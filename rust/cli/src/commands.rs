@@ -21,6 +21,19 @@ pub enum Fail {
     Failure(String),
 }
 
+impl Fail {
+    /// The same failure of a command on the graph of `repo` at `file`, with what to do when it says
+    /// that the file is damaged (`repo::with_damage_advice`).
+    pub fn with_damage_advice(self, file: &str, repo: &str, name_repo: bool) -> Self {
+        match self {
+            Fail::Failure(message) => {
+                Fail::Failure(repo::with_damage_advice(message, file, repo, name_repo))
+            }
+            Fail::Usage(message) => Fail::Usage(message),
+        }
+    }
+}
+
 impl From<LookupError> for Fail {
     fn from(error: LookupError) -> Self {
         Fail::Failure(error.message)

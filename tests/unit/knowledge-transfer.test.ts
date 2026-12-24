@@ -2,7 +2,7 @@
 // writes the areas, concepts and named databases as one text and `knowledge import` reads it back
 // (rust/knowledge/src/transfer.rs), and a schema upgrade and a forced rebuild keep each as it was.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { type Actor, exportKnowledge, getConcept, getDatabase, GRAPH_SCHEMA_VERSION, importKnowledge, listAreas, listConcepts, listDatabases, openGraphDb, TESTS_AREA, upsertArea, upsertConcept, upsertDatabase } from "../../src/index.ts";
@@ -10,6 +10,7 @@ import { git } from "../lib/git.ts";
 import { openSqlite } from "../lib/graph-file.ts";
 import { commitFiles, gitRepo, RECORD_IGNORE } from "../lib/project.ts";
 import { makeOldGraph } from "./native/graph-db.ts";
+import { ensureCliBinary } from "./native/cli-binary.ts";
 import { runCli } from "./rust-cli.ts";
 
 setDefaultTimeout(60_000);
@@ -222,6 +223,8 @@ describe("a file with anything wrong in it changes nothing", () => {
     ["an unknown format version", { ...EXPORTED, formatVersion: 99 }, "formatVersion 99"],
     ["no format version", {}, "no formatVersion"],
     ["an invalid entry after valid ones", { ...EXPORTED, databases: [{ name: "late", purpose: "x", include: [] }] }, 'database "late": include needs at least one pattern'],
+    ["a group given twice", `{"formatVersion": 1, "areas": [], "areas": ${JSON.stringify(EXPORTED.areas)}}`, 'the key "areas" is given twice in one object'],
+    ["a field given twice in an entry", '{"formatVersion": 1, "areas": [{"name": "new", "purpose": "", "include": ["src/**"], "include": ["qa/**"]}]}', 'the key "include" is given twice in one object'],
     ["a parent nobody declares", { formatVersion: 1, areas: [area("new"), area("child", "nobody")] }, 'area "child": parent names "nobody"'],
     ["a parent that is nested", { formatVersion: 1, areas: [area("new", "cards")] }, 'area "new": parent names "cards", which is nested in "payments" itself'],
     ["a parent for an area with nested ones", { formatVersion: 1, areas: [area("new"), area("payments", "new")] }, 'area "payments": parent cannot be set: the area "cards" is nested in this one'],
@@ -244,9 +247,12 @@ describe("a file with anything wrong in it changes nothing", () => {
   }
 
   test("a refused file makes no graph, and an export with none says so", async () => {
-    write("[]");
-    expect((await cg("knowledge", "import", "in.json")).code).toBe(1);
-    expect(existsSync(path.join(repo, ".code-graph"))).toBe(false);
+    // The nested areas are refused by what the graph holds, the others by the file alone.
+    for (const file of ["[]", { formatVersion: 1, areas: [area("child", "nobody")] }, { formatVersion: 1, areas: [area("a", "b"), area("b", "c"), area("c")] }, { formatVersion: 1, areas: [area("self", "self")] }]) {
+      write(file);
+      expect(await cg("knowledge", "import", "in.json")).toMatchObject({ code: 1, out: "", err: expect.stringContaining("nothing was imported from") });
+      expect(existsSync(path.join(repo, ".code-graph"))).toBe(false);
+    }
     const run = await cg("knowledge", "export");
     expect(run).toMatchObject({ code: 1, out: "" });
     expect(run.err).toContain("no code graph of");
@@ -254,6 +260,140 @@ describe("a file with anything wrong in it changes nothing", () => {
 
   test("a malformed command line exits 2", async () => {
     for (const args of [[], ["keep"], ["export", "x"], ["import"], ["import", "a", "b"], ["import", "a", "--out", "b"]]) expect((await cg("knowledge", ...args)).code).toBe(2);
+  });
+});
+
+describe("an export that is not written leaves the file there as it was", () => {
+  const OLD = "an older export\n";
+  const inRepo = (name: string) => path.join(repo, name);
+  const leftovers = (dir: string) => readdirSync(dir).filter((name) => name.includes("code-graph-export"));
+
+  test("a graph with nothing declared replaces no file, and writes a new one", async () => {
+    await index();
+    writeFileSync(inRepo("kept.json"), OLD);
+    symlinkSync("kept.json", inRepo("link.json"));
+    for (const out of ["kept.json", "link.json"]) {
+      const run = await cg("knowledge", "export", "--out", out);
+      expect(run).toMatchObject({ code: 1, out: "" });
+      expect(run.err).toContain(`${inRepo(out)} was left as it is`);
+      expect(run.err).toContain("declares no area, concept or database");
+      expect(readFileSync(inRepo("kept.json"), "utf8")).toBe(OLD);
+    }
+    await ok("knowledge", "export", "--out", "new.json");
+    expect(JSON.parse(readFileSync(inRepo("new.json"), "utf8")).areas.map((a: { name: string }) => a.name)).toEqual(["tests"]);
+    // An import of the tests area as it is built in declares nothing either.
+    await ok("knowledge", "import", "new.json");
+    expect((await cg("knowledge", "export", "--out", "kept.json")).code).toBe(1);
+    // Its patterns are a person's.
+    onGraph((db) => expect(upsertArea(db, PLANNER, { name: TESTS_AREA, purpose: "Every test.", include: ["qa/**"], exclude: [] }, commit)).toHaveProperty("area"));
+    await ok("knowledge", "export", "--out", "kept.json");
+    expect(readFileSync(inRepo("kept.json"), "utf8")).toContain("qa/**");
+  });
+
+  test("one concept or one named database alone is something declared", async () => {
+    await index();
+    writeFileSync(inRepo("kept.json"), OLD);
+    onGraph((db) => expect(upsertDatabase(db, PLANNER, { name: "shop", purpose: "Orders.", include: ["db/shop.sql"], exclude: [] })).toHaveProperty("database"));
+    await ok("knowledge", "export", "--out", "kept.json");
+    expect(readFileSync(inRepo("kept.json"), "utf8")).toContain("db/shop.sql");
+  });
+
+  // Windows has neither these permissions nor a limit on a file's size, and root ignores the permissions.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("a folder or a file that cannot be written, and a disk that takes only part of it", async () => {
+    await index();
+    declare();
+    mkdirSync(inRepo("out"));
+    const kept = inRepo("out/kept.json");
+    writeFileSync(kept, OLD);
+    chmodSync(inRepo("out"), 0o555);
+    try {
+      expect(await cg("knowledge", "export", "--out", kept)).toMatchObject({ code: 1, out: "", err: expect.stringContaining(`could not write ${kept}`) });
+    } finally {
+      chmodSync(inRepo("out"), 0o755);
+    }
+    chmodSync(kept, 0o444);
+    expect(await cg("knowledge", "export", "--out", kept)).toMatchObject({ code: 1, out: "", err: expect.stringContaining(`could not write ${kept}`) });
+    chmodSync(kept, 0o644);
+    expect(readFileSync(kept, "utf8")).toBe(OLD);
+
+    // A limit on a file's size stops the write part way, as a full disk does.
+    onGraph((db) => upsertConcept(db, PLANNER, { name: "Long", kind: "rule", body: "x".repeat(2_000_000), anchors: [{ path: "src/utils.ts", qualifiedName: "" }] }, { repoDir: repo, commit }));
+    const limited = Bun.spawnSync(["sh", "-c", 'trap "" XFSZ; ulimit -f 1000; exec "$0" knowledge export --out "$1"', ensureCliBinary(), kept], { cwd: repo });
+    expect(limited.stderr.toString()).toContain(`could not write ${kept}`);
+    expect(limited.exitCode).toBe(1);
+    expect(readFileSync(kept, "utf8")).toBe(OLD);
+    expect(leftovers(inRepo("out"))).toEqual([]);
+  });
+
+  test.skipIf(process.platform === "win32")("a symlink is followed to its target, there or not yet, and a file keeps its permissions", async () => {
+    await index();
+    declare();
+    mkdirSync(inRepo("out"));
+    writeFileSync(inRepo("out/kept.json"), OLD, { mode: 0o600 });
+    symlinkSync("out/kept.json", inRepo("first"));
+    symlinkSync("first", inRepo("second"));
+    symlinkSync("out/new.json", inRepo("dangling"));
+    const text = `${await ok("knowledge", "export")}\n`;
+    for (const [link, target] of [["second", "out/kept.json"], ["dangling", "out/new.json"]] as const) {
+      await ok("knowledge", "export", "--out", link);
+      expect(lstatSync(inRepo(link)).isSymbolicLink()).toBe(true);
+      expect(readFileSync(inRepo(target), "utf8")).toBe(text);
+    }
+    expect(lstatSync(inRepo("first")).isSymbolicLink()).toBe(true);
+    expect(statSync(inRepo("out/kept.json")).mode & 0o777).toBe(0o600);
+    expect([...leftovers(repo), ...leftovers(inRepo("out"))]).toEqual([]);
+    // A device takes the text and stays a device.
+    await ok("knowledge", "export", "--out", "/dev/null");
+    expect(statSync("/dev/null").isFile()).toBe(false);
+  });
+});
+
+describe("a damaged graph file", () => {
+  const damages: Record<string, (file: string) => void> = {
+    "holds other bytes": (file) => writeFileSync(file, "no graph at all, but long enough to have a header\n".repeat(200)),
+    "is cut short": (file) => truncateSync(file, 4096 * 3),
+    "has its pages overwritten": (file) => {
+      const bytes = readFileSync(file);
+      bytes.fill(0xa5, 4096);
+      writeFileSync(file, bytes);
+    },
+    "has lost its tables": (file) => {
+      // The first page's header stays, and its list of tables is made empty.
+      const bytes = readFileSync(file);
+      bytes.fill(0, 100, 4096);
+      bytes[100] = 0x0d;
+      bytes[105] = 0x10;
+      writeFileSync(file, bytes);
+    },
+  };
+  for (const [what, damage] of Object.entries(damages)) {
+    test(`one that ${what} is refused with the steps, and following them brings every entry back`, async () => {
+      await index();
+      declare();
+      await ok("knowledge", "export", "--out", "kept.json");
+      const kept = readFileSync(path.join(repo, "kept.json"), "utf8");
+      const file = path.join(repo, ".code-graph", "graph.db");
+      damage(file);
+      const damaged = readFileSync(file);
+      for (const args of [["knowledge", "import", "kept.json"], ["knowledge", "export", "--out", "kept.json"], ["knowledge", "export"], ["index", "--strategy", "name-based"], ["index", "--strategy", "name-based", "--force"]]) {
+        const run = await cg(...args);
+        expect(run).toMatchObject({ code: 1, out: "" });
+        expect(run.err).toContain(`The code graph file ${file} is damaged. Delete it, then run \`code-graph index\` to build it again.`);
+        expect(run.err).toContain("come back only from a file `code-graph knowledge export` wrote before: with one, then run `code-graph knowledge import <file>`.");
+        expect(readFileSync(file).equals(damaged)).toBe(true);
+        expect(readFileSync(path.join(repo, "kept.json"), "utf8")).toBe(kept);
+      }
+      rmSync(file);
+      await index();
+      await ok("knowledge", "import", "kept.json");
+      expect(await ok("knowledge", "export")).toBe(kept.trimEnd());
+    });
+  }
+
+  test("a failure that is no damage names no file to delete", async () => {
+    write("[]");
+    expect((await cg("knowledge", "import", "in.json")).err).not.toContain("damaged");
+    expect((await cg("index", "--ref", "nowhere")).err).not.toContain("damaged");
   });
 });
 
