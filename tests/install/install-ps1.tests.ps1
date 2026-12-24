@@ -112,6 +112,41 @@ function Test-Case([string]$Name, [scriptblock]$Body) {
 
 function Assert([bool]$Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
 
+# The installed exe runs through current\.
+function Assert-CurrentRuns([string]$Dir) {
+  $ran = (& (Join-Path $Dir 'current\code-graph.exe') /c echo fixture-ran-ok) -join "`n"
+  Assert ($ran.Trim() -eq 'fixture-ran-ok') "current\code-graph.exe printed '$ran'"
+}
+
+# The names of the staging and moved-aside folders in Dir.
+function Get-Leftover([string]$Dir) {
+  return (@(Get-ChildItem -LiteralPath $Dir -Force | Where-Object { $_.Name -like '.*' } | ForEach-Object { $_.Name }) -join ', ')
+}
+
+# The user PATH as the registry holds it: its unexpanded text and its kind; both null when there is none.
+function Get-RawUserPath {
+  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+  try {
+    if ($key.GetValueNames() -notcontains 'Path') { return [pscustomobject]@{ Value = $null; Kind = $null } }
+    return [pscustomobject]@{
+      Value = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+      Kind = $key.GetValueKind('Path')
+    }
+  } finally {
+    $key.Dispose()
+  }
+}
+
+# Makes the user PATH exactly Path, an object as Get-RawUserPath returns.
+function Set-RawUserPath($Path) {
+  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+  try {
+    if ($null -eq $Path.Kind) { $key.DeleteValue('Path', $false) } else { $key.SetValue('Path', $Path.Value, $Path.Kind) }
+  } finally {
+    $key.Dispose()
+  }
+}
+
 # Nothing installed: no version folder, no current, no shim.
 function Assert-NothingInstalled([string]$Dir, [string]$Version) {
   Assert (-not (Test-Path -LiteralPath (Join-Path $Dir $Version))) "a version folder $Version was left in $Dir"
@@ -127,7 +162,7 @@ New-Release 'v6.6.6' -Tamper
 New-Release 'v7.7.7' -NoLine
 $BaseUrl = Get-FileUrl $Base
 $NoApi = Get-FileUrl (New-Item -ItemType Directory -Path (Join-Path $Root 'api-none') -Force).FullName
-$UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+$UserPath = Get-RawUserPath
 $StartEnvironment = Get-ProcessEnvironment
 
 try {
@@ -155,6 +190,61 @@ try {
     Assert ($run.Code -eq 0) "exit code $($run.Code): $($run.Output)"
     Assert (-not (Test-Path -LiteralPath (Join-Path $dir '1.2.3\stray.txt'))) 'a file of the old folder stayed'
     Assert (Test-Path -LiteralPath (Join-Path $dir 'current\code-graph.exe') -PathType Leaf) 'current\code-graph.exe does not resolve'
+  }
+
+  # Windows may allow or refuse the rename of a folder whose exe runs, so either outcome passes when it is whole.
+  Test-Case 'installing a version again while its exe runs succeeds whole or changes nothing' {
+    $dir = New-InstallDir
+    $arguments = @('-Version', '1.2.3', '-InstallDir', $dir, '-BaseUrl', $BaseUrl, '-ApiUrl', $NoApi, '-NoModifyPath')
+    Assert ((Invoke-Installer $arguments).Code -eq 0) 'the first install failed'
+    $stray = Join-Path $dir '1.2.3\stray.txt'
+    Set-Content -LiteralPath $stray -Value 'stray'
+    # The fixture is cmd.exe: /k keeps it running until it is stopped.
+    $running = Start-Process -FilePath (Join-Path $dir 'current\code-graph.exe') -ArgumentList '/k' -WindowStyle Hidden -PassThru
+    try {
+      Start-Sleep -Seconds 1
+      Assert (-not $running.HasExited) 'the fixture exe did not stay running'
+      $run = Invoke-Installer $arguments
+      Assert (-not $running.HasExited) 'the fixture exe stopped during the install'
+      if ($run.Code -eq 0) {
+        Assert (-not (Test-Path -LiteralPath $stray)) 'exit code 0, but a file of the old folder stayed'
+      } else {
+        Assert ($run.Output -match '1\.2\.3 is in use; close what runs code-graph') "no in-use message: $($run.Output)"
+        Assert (Test-Path -LiteralPath $stray) 'the refused install deleted a file of the old folder'
+        Assert ((Get-Leftover $dir) -eq '') "the refused install left $(Get-Leftover $dir)"
+      }
+      Assert-CurrentRuns $dir
+    } finally {
+      if (-not $running.HasExited) { $running.Kill() }
+      $running.WaitForExit()
+    }
+    $run = Invoke-Installer $arguments
+    Assert ($run.Code -eq 0) "exit code $($run.Code) once the exe stopped: $($run.Output)"
+    Assert ((Get-Leftover $dir) -eq '') "left once the exe stopped: $(Get-Leftover $dir)"
+    Assert-CurrentRuns $dir
+  }
+
+  Test-Case 'installing a version again while a file of it is held open changes nothing; the next install removes leftovers' {
+    $dir = New-InstallDir
+    $arguments = @('-Version', '1.2.3', '-InstallDir', $dir, '-BaseUrl', $BaseUrl, '-ApiUrl', $NoApi, '-NoModifyPath')
+    Assert ((Invoke-Installer $arguments).Code -eq 0) 'the first install failed'
+    $held = Join-Path $dir '1.2.3\held.node'
+    Set-Content -LiteralPath $held -Value 'held'
+    $handle = [System.IO.File]::Open($held, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+    try { $run = Invoke-Installer $arguments } finally { $handle.Dispose() }
+    Assert ($run.Code -ne 0) "exit code 0: $($run.Output)"
+    Assert ($run.Output -match '1\.2\.3 is in use; close what runs code-graph') "no in-use message: $($run.Output)"
+    Assert (Test-Path -LiteralPath $held) 'the held file is gone'
+    Assert ((Get-Leftover $dir) -eq '') "the refused install left $(Get-Leftover $dir)"
+    Assert-CurrentRuns $dir
+
+    New-Item -ItemType Directory -Path (Join-Path $dir '.old.earlier') | Out-Null
+    Set-Content -LiteralPath (Join-Path $dir '.old.earlier\code-graph.exe') -Value 'old'
+    $run = Invoke-Installer $arguments
+    Assert ($run.Code -eq 0) "exit code $($run.Code): $($run.Output)"
+    Assert (-not (Test-Path -LiteralPath $held)) 'a file of the old folder stayed'
+    Assert ((Get-Leftover $dir) -eq '') "the install left $(Get-Leftover $dir)"
+    Assert-CurrentRuns $dir
   }
 
   Test-Case 'a zip that does not match SHA256SUMS exits non-zero and installs nothing' {
@@ -244,13 +334,32 @@ try {
     Assert ($entries.Count -eq 1) "the user PATH holds $bin $($entries.Count) times"
   }
 
+  Test-Case 'adding to the user PATH keeps its %VAR% entries unexpanded and its registry kind' {
+    $entries = '%USERPROFILE%\code-graph-test;C:\code-graph-test'
+    $expandString = [Microsoft.Win32.RegistryValueKind]::ExpandString
+    $string = [Microsoft.Win32.RegistryValueKind]::String
+    foreach ($case in @(
+        @{ Name = 'a REG_EXPAND_SZ PATH'; Value = $entries; Kind = $expandString; Want = "$entries;"; WantKind = $expandString },
+        @{ Name = 'a REG_SZ PATH'; Value = $entries; Kind = $string; Want = "$entries;"; WantKind = $string },
+        @{ Name = 'no PATH'; Value = $null; Kind = $null; Want = ''; WantKind = $expandString })) {
+      Set-RawUserPath $case
+      $dir = New-InstallDir
+      $run = Invoke-Installer @('-Version', '1.2.3', '-InstallDir', $dir, '-BaseUrl', $BaseUrl, '-ApiUrl', $NoApi)
+      Assert ($run.Code -eq 0) "$($case.Name): exit code $($run.Code): $($run.Output)"
+      $want = $case.Want + (Join-Path $dir 'bin')
+      $after = Get-RawUserPath
+      Assert ($after.Value -ceq $want) "$($case.Name): the user PATH became '$($after.Value)', not '$want'"
+      Assert ($after.Kind -eq $case.WantKind) "$($case.Name): the kind became $($after.Kind), not $($case.WantKind)"
+    }
+  }
+
   Test-Case '-Help prints the usage and exits zero' {
     $run = Invoke-Installer @('-Help')
     Assert ($run.Code -eq 0) "exit code $($run.Code)"
     Assert ($run.Output -match 'usage: install.ps1') "no usage: $($run.Output)"
   }
 } finally {
-  [Environment]::SetEnvironmentVariable('Path', $UserPath, 'User')
+  Set-RawUserPath $UserPath
   Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue
 }
 
