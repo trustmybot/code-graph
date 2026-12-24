@@ -167,7 +167,9 @@ describe("a `var` in a top-level block or loop is seen by the whole file", () =>
     const texts = commitTexts(project, sha);
     const { edges, calls } = checkLayer(db, compilerProgram(project, sha, texts), texts, "a");
     expect(edges.wrong).toEqual([]);
-    expect(edges.right).toBe(edges.edges);
+    // The compiler has no reference to the function `kit` writes in the object it returns, which `kit` uses there.
+    expect(edges.notJudged).toEqual({ unknown: 0, noGroundTruth: 1 });
+    expect(edges.right).toBe(edges.edges - 1);
     expect(calls.differ).toEqual([]);
     db.close();
   });

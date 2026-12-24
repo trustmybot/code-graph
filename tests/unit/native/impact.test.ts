@@ -250,6 +250,9 @@ describe("impact from the Rust addon: may edges", () => {
     const answer = foundParity("FastRunner.run", { may: true, limit: 1, offset: 1 });
     expect(answer.mayCallers).toHaveLength(1);
     expect(answer.mayMore).toBe(answer.mayTotal! - 2);
+    const tests = foundParity("FastRunner.run", { may: true, limit: 1 });
+    expect(tests.mayTests).toHaveLength(1);
+    expect(tests.mayTestMore).toBe(tests.mayTestTotal! - 1);
   });
 });
 

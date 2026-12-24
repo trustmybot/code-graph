@@ -11,12 +11,18 @@ import path from "node:path";
 import type { Actor } from "../../src/index.ts";
 import { runCli } from "./rust-cli.ts";
 import {
+  BASE_LAYER,
+  buildLayer,
   DUPLICATE_MEMBERS_MAX,
   type DuplicateGroup,
   duplicates,
   type DuplicatesOptions,
+  EXTRACTOR_VERSION,
+  GRAPH_SCHEMA_VERSION,
+  layerRow,
   normalizeSignature,
   openGraphDb,
+  openGraphDbReadOnly,
   UnknownAreaError,
   UnknownKindError,
   upsertArea,
@@ -136,16 +142,18 @@ describe("duplicates", () => {
     expect(groups.some((g) => g.key === "index.ts" || g.key === "(bigint): bigint")).toBe(false);
   });
 
-  test("lists name groups then signature groups, each by count, most first", () => {
+  test("lists name groups then signature groups, each with shared bodies first and the rest by count, most first", () => {
     const groups = everyGroup();
     const firstSignature = groups.findIndex((g) => g.by === "signature");
     expect(firstSignature).toBeGreaterThan(0);
     expect(groups.slice(firstSignature).every((g) => g.by === "signature")).toBe(true);
     for (const part of [groups.slice(0, firstSignature), groups.slice(firstSignature)]) {
-      const counts = part.map((g) => g.count);
+      const copies = part.findIndex((g) => g.bodyLines < 3);
+      expect(part.slice(copies).every((g) => g.bodyLines < 3)).toBe(true);
+      const counts = part.slice(copies).map((g) => g.count);
       expect(counts).toEqual([...counts].sort((a, b) => b - a));
     }
-    expect(groups[0]).toMatchObject({ by: "name", key: "copied", count: COPIES });
+    expect(groups[0]).toMatchObject({ by: "name", key: "copied", count: COPIES, sameBody: COPIES, bodyLines: 3 });
   });
 
   test("caps a group's members and counts the rest", () => {
@@ -194,6 +202,105 @@ describe("signature groups hold functions and methods only", () => {
     const groups = everyGroup();
     expect(groups.filter((g) => g.by === "signature").flatMap((g) => g.members.map((m) => m.kind)).filter((kind) => kind !== "function" && kind !== "method")).toEqual([]);
     expect(groups.flatMap((g) => g.members).map((m) => m.qualifiedName)).not.toContain("OneKind");
+  });
+});
+
+// One guard copied into three files, laid out and commented differently, beside larger groups that
+// only share a name: constructors, the keys of an object, and a method two classes implement.
+describe("identical bodies", () => {
+  const guard = (body: string) => `export function isRecord(v: unknown): v is ${GUARD} {\n${body}\n}\n`;
+  const CHECK = 'return typeof v === "object" && v !== null;';
+  const others = (n: number) =>
+    [
+      `export class Holder${n} {`,
+      "  constructor(readonly n: number) {",
+      `    if (n > ${n}) {`,
+      `      throw new Error("over ${n}");`,
+      "    }",
+      "  }",
+      "}",
+      "export const options = {",
+      "  run: (s: string): string => {",
+      `    return s + ${n};`,
+      "  },",
+      "  cell: (s: string): string => {",
+      `    return s + "${n}";`,
+      "  },",
+      "};",
+      `export function short(s: string): string { return s; }`,
+      "",
+    ].join("\n");
+  const COPY_FILES: Record<string, string> = {
+    ".gitignore": RECORD_IGNORE,
+    "src/guard1.ts": guard(`  ${CHECK}`),
+    "src/guard2.ts": guard(`    ${CHECK}`),
+    "src/guard3.ts": guard(`  // Null is an object too.\n  ${CHECK}`),
+    ...Object.fromEntries([1, 2, 3, 4, 5].map((n) => [`src/other${n}.ts`, others(n)])),
+    "db/one.sql": "CREATE TRIGGER touched AFTER INSERT ON orders\nBEGIN\n  UPDATE totals SET n = n + 1;\nEND;\n",
+    "db/two.sql": "CREATE TRIGGER touched AFTER INSERT ON orders\nBEGIN\n  UPDATE totals SET n = n + 1;\nEND;\n",
+    "css/one.css": ".card {\n  color: red;\n  top: 0;\n}\n",
+    "css/two.css": ".card {\n  color: blue;\n  left: 0;\n}\n",
+  };
+  let copyRepo: string;
+  let sha: string;
+
+  beforeAll(async () => {
+    copyRepo = path.join(scratch, "copies");
+    sha = gitRepo(copyRepo, COPY_FILES);
+    const db = openGraphDb(copyRepo);
+    try {
+      await buildLayer(db, copyRepo, sha, BASE_LAYER, { strategy: "name-based" });
+    } finally {
+      db.close();
+    }
+  });
+
+  function groupsBy(by: "name" | "signature"): DuplicateGroup[] {
+    const db = openGraphDb(copyRepo);
+    try {
+      return duplicates(db, BASE_LAYER, { by, limit: 100 }).groups;
+    } finally {
+      db.close();
+    }
+  }
+
+  test("rank first by name, with how many members share the body and its lines; larger groups of one name follow", () => {
+    const groups = groupsBy("name");
+    expect(groups[0]).toMatchObject({ key: "isRecord", count: 3, sameBody: 3, bodyLines: 3 });
+    for (const key of ["constructor", "run", "cell"]) expect(groupNamed(groups, key)).toMatchObject({ count: 5, sameBody: 0, bodyLines: 0 });
+    // One line copied five times is told, and ranks by count.
+    expect(groupNamed(groups, "short")).toMatchObject({ count: 5, sameBody: 5, bodyLines: 1 });
+    expect(groups.findIndex((g) => g.key === "short")).toBeGreaterThan(0);
+  });
+
+  test("rank first by signature too, before a larger group of one type shape", () => {
+    const groups = groupsBy("signature");
+    expect(groups[0]).toMatchObject({ key: `(unknown): _ is ${GUARD}`, count: 3, sameBody: 3, bodyLines: 3 });
+    expect(groups[1]!.count).toBeGreaterThan(3);
+  });
+
+  test("are not claimed of a selector or an SQL routine, whose code has no hash", () => {
+    const groups = groupsBy("name");
+    for (const key of ["card", "touched"]) expect(groupNamed(groups, key)).toMatchObject({ count: 2, sameBody: 0, bodyLines: 0 });
+  });
+
+  test("a graph of schema 29 is refused by a read-only open, and an ordinary open adds the column and has its layers rebuilt", async () => {
+    const before = groupsBy("name");
+    const old = openGraphDb(copyRepo);
+    old.run("ALTER TABLE symbols DROP COLUMN body_hash");
+    old.run("ALTER TABLE symbols DROP COLUMN default_export");
+    old.run("PRAGMA user_version = 29");
+    old.close();
+    expect(() => openGraphDbReadOnly(copyRepo).close()).toThrow(`has schema 29, not ${GRAPH_SCHEMA_VERSION}`);
+    const upgraded = openGraphDb(copyRepo);
+    try {
+      expect(layerRow(upgraded, BASE_LAYER)).toMatchObject({ commit_sha: sha, extractor: 0 });
+      await buildLayer(upgraded, copyRepo, sha, BASE_LAYER, { strategy: "name-based" });
+      expect(layerRow(upgraded, BASE_LAYER)).toMatchObject({ extractor: EXTRACTOR_VERSION });
+    } finally {
+      upgraded.close();
+    }
+    expect(groupsBy("name")).toEqual(before);
   });
 });
 
@@ -255,7 +362,7 @@ describe("the command line and the MCP tool", () => {
     expect(text.out).toContain(`signature (unknown): _ is ${GUARD}: 2`);
     expect(text.out).toMatch(/function +isRecord {2}src\/guards\/record\.ts:1-3/u);
     const paged = await cli(["duplicates", "--limit", "1", "--min", "2", "--skip-area", "guards"]);
-    expect(paged.out).toContain("name copied (function): 23");
+    expect(paged.out).toContain("name copied (function): 23, 23 sharing a body of 3 lines");
     expect(paged.out).toContain("…and 3 more");
     expect(paged.out).toMatch(/more groups; pass --offset 1\./u);
     const json = await cli(["duplicates", "--json", "--offset", "1", "--limit", "2"]);

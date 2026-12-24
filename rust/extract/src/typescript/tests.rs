@@ -110,6 +110,57 @@ fn an_object_a_class_body_makes_outside_a_method_is_no_base_of_the_class() {
     );
 }
 
+/// The types each heritage clause names, as `below above`, in order.
+fn heritage(src: &str) -> Vec<String> {
+    let out = extract_typescript("tsx", "src/a.tsx", src).expect("an extraction");
+    out.edges
+        .iter()
+        .filter(|e| e.heritage == Some(1))
+        .map(|e| {
+            assert_eq!(e.kind, "uses_type");
+            format!("{} {}", out.symbols[e.src].qualified_name, e.dst_name)
+        })
+        .collect()
+}
+
+#[test]
+fn a_heritage_clause_marks_the_types_it_names_and_no_other_use() {
+    let types = "interface A {}\ninterface B<T> { t: T }\ninterface Row {}\n";
+    for (written, above) in [
+        ("class C implements A, B<Row> {}", vec!["C A", "C B"]),
+        ("interface I extends B<Row> { a: A }", vec!["I B"]),
+        ("class C { a: A }", vec![]),
+        // One edge stands for both uses.
+        ("class C<T extends A> implements A {}", vec!["C A"]),
+        // A class expression has no symbol: the class around it implements nothing.
+        ("class C { static D = class implements A {}; }", vec![]),
+        ("function f(a: A) {}", vec![]),
+    ] {
+        assert_eq!(heritage(&format!("{types}{written}\n")), above, "{written}");
+    }
+}
+
+#[test]
+fn a_class_names_its_base_through_a_module_and_in_javascript() {
+    assert_eq!(
+        instantiations("import * as ns from 'kit';\nclass Q extends ns.Base {}\n"),
+        vec!["Q Base plain"]
+    );
+    let out = extract_typescript(
+        "javascript",
+        "src/a.js",
+        "class Base {}\nclass Q extends Base {}\n",
+    )
+    .expect("an extraction");
+    let bases: Vec<&str> = out
+        .edges
+        .iter()
+        .filter(|e| e.kind == "instantiates")
+        .map(|e| e.dst_name.as_str())
+        .collect();
+    assert_eq!(bases, vec!["Base"]);
+}
+
 #[test]
 fn an_element_of_an_imported_component_in_a_class_body_ends_its_lookup_at_the_import() {
     let src = "import { Card } from 'kit';\nclass Q {\n  el = <Card />;\n}\n";
@@ -333,6 +384,116 @@ fn imports(src: &str) -> Vec<String> {
             )
         })
         .collect()
+}
+
+#[test]
+fn a_namespace_import_imports_its_module_as_a_whole() {
+    assert_eq!(
+        imports("import * as api from './api';\nimport one, * as all from './b';\n"),
+        vec![
+            "* from ./api as api",
+            "default from ./b as one",
+            "* from ./b as all"
+        ]
+    );
+}
+
+#[test]
+fn what_hides_a_namespace_import_is_no_module() {
+    let call = |around: &str| {
+        let src = format!("import * as api from './api';\nclass Box {{ get() {{}} }}\n{around}\n");
+        let out = extract_typescript("typescript", "src/a.ts", &src).expect("an extraction");
+        let edge = out.edges.iter().find(|e| e.dst_name == "get").cloned();
+        let edge = edge.expect("the call's edge");
+        (edge.hint.unwrap_or_default(), edge.bound)
+    };
+    let value = Some("value".to_string());
+    for (around, hint, bound) in [
+        ("function f() { api.get(); }", "api", None),
+        ("function f(api) { api.get(); }", "api", value.clone()),
+        (
+            "function f() { function api() {} api.get(); }",
+            "api",
+            value.clone(),
+        ),
+        (
+            "function f() { enum api { A } api.get(); }",
+            "api",
+            value.clone(),
+        ),
+        ("function f(api: Box) { api.get(); }", "Box", None),
+    ] {
+        assert_eq!(call(around), (hint.to_string(), bound), "{around}");
+    }
+}
+
+#[test]
+fn an_import_exported_again_is_no_read_of_it_and_any_other_use_is() {
+    let of = |src: &str| value_reads("typescript", src);
+    let import = "import { V, type T } from './v';\n";
+    assert!(of(&format!("{import}export {{ V, V as W, T }};\n")).is_empty());
+    for body in [
+        "export default V;",
+        "export { V }; g(V);",
+        "g(V); export { V };",
+    ] {
+        assert_eq!(of(&format!("{import}{body}\n")).len(), 1, "{body}");
+    }
+    // The file's own function is read where the file exports it.
+    assert_eq!(of("function f() {}\nexport { f };\n").len(), 1);
+}
+
+#[test]
+fn a_declaration_written_as_the_default_export_is_marked() {
+    let src = "export default function a() {}
+export default
+  class B { m() {} }
+export default async function* c() {}
+export function named(x = 1) { function inner() {} }
+export const held = () => 1;
+function late() {}
+export default late;
+";
+    let out = extract_typescript("typescript", "src/a.ts", src).expect("an extraction");
+    let marked: Vec<&str> = out
+        .symbols
+        .iter()
+        .filter(|s| s.default_export == Some(1))
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    assert_eq!(marked, vec!["a", "B", "c"]);
+}
+
+#[test]
+fn each_re_export_is_an_edge_from_the_file() {
+    let src = "import { d as e, f } from './b';
+export { a, b as c } from './a';
+export * from './a';
+export * as ns from './a';
+export { e, f as g, own };
+export const own = 1;
+";
+    let out = extract_typescript("typescript", "src/a.ts", src).expect("an extraction");
+    let found: Vec<String> = out
+        .edges
+        .iter()
+        .filter(|e| e.kind == crate::contract::RE_EXPORT)
+        .map(|e| {
+            let hint = e.hint.as_deref().unwrap_or("-");
+            format!("{} {} from {hint} line {}", e.src, e.dst_name, e.line)
+        })
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            "0 a from ./a line 2",
+            "0 b from ./a line 2",
+            "0 * from ./a line 3",
+            "0 * from ./a line 4",
+            "0 d from ./b line 5",
+            "0 f from ./b line 5",
+        ]
+    );
 }
 
 #[test]
@@ -1440,4 +1601,65 @@ fn a_call_of_a_holder_keeps_the_default_the_file_gives_it() {
     ] {
         assert_eq!(held(src), expected, "{src}");
     }
+}
+
+/// Each `references` edge whose target the file's own rules prove, as `source target`.
+fn function_values(src: &str) -> Vec<String> {
+    let out = extract_typescript("tsx", "src/a.tsx", src).expect("an extraction");
+    out.edges
+        .iter()
+        .filter(|e| e.kind == "references")
+        .filter_map(|e| Some((e.src, e.target?)))
+        .map(|(from, to)| {
+            let name = |row: usize| out.symbols[row].qualified_name.as_str();
+            format!("{} {}", name(from), name(to))
+        })
+        .collect()
+}
+
+#[test]
+fn a_nested_function_is_used_where_its_name_is_read_not_where_it_is_hidden_or_called() {
+    let src = "function f() { function g() {} use(g); use(g); return () => g; }
+function called() { function g() {} return g(); }
+function hidden() { function g(g) { return g; } return (g) => g; }
+function again() { const tick = () => { setTimeout(tick); }; }
+";
+    assert_eq!(
+        function_values(src),
+        vec!["f g", "function at line 1 g"],
+        "one edge from each reader, none for a call, a parameter or the function itself"
+    );
+}
+
+#[test]
+fn a_function_in_a_value_position_is_used_by_the_symbol_that_owns_it() {
+    let src = "function f(on = { start() {} }) {
+  x.stop = () => 1;
+  (function run() {})();
+  return <A items={[function item() {}]} go={() => ({ deep() {} })} />;
+}
+class C { table = { cell: () => 1 }; go = () => 1; }
+export default { fetch() {} };
+const file = { row: () => 1 };
+";
+    assert_eq!(
+        function_values(src),
+        vec![
+            "f start",
+            "f stop",
+            "f item",
+            "callback of `go` deep",
+            "src/a.tsx fetch"
+        ],
+        "a callee, a class's field and a file's variable are other rules'"
+    );
+}
+
+#[test]
+fn a_member_of_a_literal_a_local_holds_is_used_where_the_local_is_read() {
+    let src = "function f(k) { const h = { a: () => 1, ...{ b() {} } }; h[k](); }
+function g() { const h = { a: () => 1 }; { const h = 1; use(h); } }
+function k(c) { const pick = c || function late() {}; pick(); }
+";
+    assert_eq!(function_values(src), vec!["f a", "f b", "k late"]);
 }

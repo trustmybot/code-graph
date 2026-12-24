@@ -992,7 +992,21 @@ pub fn duplicates_lines(answer: &Value) -> Vec<String> {
         } else {
             format!("signature {}", text(group, "key"))
         };
-        lines.push(format!("{what}: {}", text(group, "count")));
+        let same = if number(group, "sameBody") > 0.0 {
+            format!(
+                ", {} sharing a body of {} line{}",
+                text(group, "sameBody"),
+                text(group, "bodyLines"),
+                if number(group, "bodyLines") == 1.0 {
+                    ""
+                } else {
+                    "s"
+                }
+            )
+        } else {
+            String::new()
+        };
+        lines.push(format!("{what}: {}{same}", text(group, "count")));
         for m in list(group, "members") {
             lines.push(format!(
                 "  {} {}  {}:{}-{}",
@@ -1030,7 +1044,29 @@ pub fn dead_lines(answer: &Value) -> Vec<String> {
             "Left out of test-only: {} (an unresolved use in production code may name them)",
             text(answer, "testOnlyLeftOut")
         ),
+        format!(
+            "Lines of code: {} (every page)",
+            text(answer, "totalLineCount")
+        ),
     ];
+    if number(answer, "unusedLeftOut") > 0.0 {
+        lines.push(format!(
+            "Left out of unused: {} (methods an unresolved use may call through an interface or an abstract class)",
+            text(answer, "unusedLeftOut")
+        ));
+    }
+    if number(answer, "outsideBaseLeftOut") > 0.0 {
+        lines.push(format!(
+            "Left out for a base outside the repo: {} (methods the base class may call)",
+            text(answer, "outsideBaseLeftOut")
+        ));
+    }
+    if number(answer, "unwrittenTablesHeldBack") > 0.0 {
+        lines.push(format!(
+            "Held back from unwritten-table: {} (production code writes a table whose name it makes at run time)",
+            text(answer, "unwrittenTablesHeldBack")
+        ));
+    }
     let rows = list(answer, "rows");
     if rows.is_empty() {
         lines.push("No rows.".to_string());
@@ -1042,11 +1078,7 @@ pub fn dead_lines(answer: &Value) -> Vec<String> {
             lines.push(format!("{category}:"));
             heading = category;
         }
-        let place = if is(row, "path", "") {
-            String::new()
-        } else {
-            format!("  {}:{}", text(row, "path"), or_unknown(row, "line"))
-        };
+        let place = format!("  {}:{}", text(row, "path"), or_unknown(row, "line"));
         let same_name = number(row, "unresolvedSameName");
         let unresolved = if same_name == 0.0 {
             String::new()
@@ -1057,8 +1089,26 @@ pub fn dead_lines(answer: &Value) -> Vec<String> {
                 plural(same_name, "use shares", "uses share")
             )
         };
+        let line_count = number(row, "lineCount");
+        let size = if line_count > 0.0 {
+            format!(
+                "  {} {}",
+                text(row, "lineCount"),
+                plural(line_count, "line", "lines")
+            )
+        } else {
+            String::new()
+        };
+        // The list says every other class but production's, which is no news.
+        let class = if is(row, "reachability", "test-only-chain") {
+            "  test-only chain"
+        } else if is(row, "reachability", "re-export-only") {
+            "  re-export only"
+        } else {
+            ""
+        };
         lines.push(format!(
-            "  {} {}{place}{unresolved}",
+            "  {} {}{place}{unresolved}{size}{class}",
             pad_end(text(row, "kind"), 11),
             text(row, "qualifiedName")
         ));
@@ -1202,15 +1252,28 @@ pub fn impact_lines(answer: &Value) -> Vec<String> {
         }
     }
     let tests = list(answer, "tests");
-    lines.push(format!("Tests ({}):", tests.len()));
-    if tests.is_empty() {
+    let more_tests = |field: &str, shown: usize| {
+        let more = answer.get(field).and_then(Value::as_f64).unwrap_or(0.0);
+        (more > 0.0).then(|| {
+            format!(
+                "  …and {} more; pass --offset {}.",
+                number_text(more),
+                number_text(offset + shown as f64)
+            )
+        })
+    };
+    lines.push(format!("Tests ({}):", text(answer, "testTotal")));
+    if number(answer, "testTotal") == 0.0 {
         lines.push("  none found".to_string());
     }
     lines.extend(tests.iter().map(test_line));
-    let may_tests = list(answer, "mayTests");
-    if !may_tests.is_empty() {
-        lines.push(format!("May tests ({}):", may_tests.len()));
+    lines.extend(more_tests("testMore", tests.len()));
+    let may_test_total = answer.get("mayTestTotal").and_then(Value::as_f64);
+    if may_test_total.is_some_and(|total| total > 0.0) {
+        let may_tests = list(answer, "mayTests");
+        lines.push(format!("May tests ({}):", text(answer, "mayTestTotal")));
         lines.extend(may_tests.iter().map(test_line));
+        lines.extend(more_tests("mayTestMore", may_tests.len()));
     }
     lines
 }
@@ -1368,23 +1431,31 @@ mod tests {
     #[test]
     fn dead_rows_come_under_their_list() {
         let answer = json!({
-            "totals": {"unused": 1, "test-only": 0, "file-local": 1, "unwritten-table": 0},
+            "totals": {"unused": 2, "test-only": 0, "file-local": 1, "unwritten-table": 0},
             "testOnlyLeftOut": 2,
+            "unusedLeftOut": 4,
+            "unwrittenTablesHeldBack": 3,
+            "totalLineCount": 5,
             "rows": [
-                {"category": "unused", "kind": "function", "qualifiedName": "a", "path": "a.ts", "line": 2, "unresolvedSameName": 1},
-                {"category": "file-local", "kind": "function", "qualifiedName": "b", "path": "", "line": null, "unresolvedSameName": 0}
+                {"category": "unused", "kind": "function", "qualifiedName": "a", "path": "a.ts", "line": 2, "unresolvedSameName": 1, "reachability": "unused", "lineCount": 1},
+                {"category": "unused", "kind": "function", "qualifiedName": "c", "path": "c.ts", "line": 1, "unresolvedSameName": 0, "reachability": "re-export-only", "lineCount": 2},
+                {"category": "file-local", "kind": "function", "qualifiedName": "b", "path": "b.ts", "line": 3, "unresolvedSameName": 0, "reachability": "production", "lineCount": 4}
             ],
             "more": 0, "offset": 0
         });
         assert_eq!(
             dead_lines(&answer),
             vec![
-                "Totals: unused 1, test-only 0, file-local 1, unwritten-table 0",
+                "Totals: unused 2, test-only 0, file-local 1, unwritten-table 0",
                 "Left out of test-only: 2 (an unresolved use in production code may name them)",
+                "Lines of code: 5 (every page)",
+                "Left out of unused: 4 (methods an unresolved use may call through an interface or an abstract class)",
+                "Held back from unwritten-table: 3 (production code writes a table whose name it makes at run time)",
                 "unused:",
-                "  function    a  a.ts:2  (1 unresolved use shares its name)",
+                "  function    a  a.ts:2  (1 unresolved use shares its name)  1 line",
+                "  function    c  c.ts:1  2 lines  re-export only",
                 "file-local:",
-                "  function    b",
+                "  function    b  b.ts:3  4 lines",
             ]
         );
     }

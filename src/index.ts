@@ -70,7 +70,7 @@ export type { DuplicateBy, DuplicateGroup, DuplicateMember, DuplicatesOptions, D
 export { duplicates, normalizeSignature } from "./native/package.ts";
 export { DUPLICATE_BY, DUPLICATE_KINDS, DUPLICATE_MEMBERS_MAX, DUPLICATES_LIMIT, DUPLICATES_LIMIT_MAX } from "./native/constants.ts";
 export { UnknownKindError } from "./native/errors.ts";
-export type { DeadCodeAnswer, DeadCodeCategory, DeadCodeKind, DeadCodeOptions, DeadCodeRow } from "./types.ts";
+export type { DeadCodeAnswer, DeadCodeCategory, DeadCodeKind, DeadCodeOptions, DeadCodeReachability, DeadCodeRow } from "./types.ts";
 export { deadCode } from "./native/package.ts";
 export { DEAD_CODE_CATEGORIES, DEAD_CODE_KINDS, DEAD_CODE_LIMIT, DEAD_CODE_LIMIT_MAX } from "./native/constants.ts";
 export { OlderExtractorError } from "./native/errors.ts";

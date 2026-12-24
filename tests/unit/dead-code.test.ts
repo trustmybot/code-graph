@@ -97,7 +97,7 @@ describe("the four lists", () => {
     expect(names(rows, "test-only")).toEqual(["onlyTest"]);
     expect(names(rows, "file-local")).toEqual(["local"]);
     expect(names(rows)).not.toContain("used");
-    expect(rows.find((row) => row.qualifiedName === "unused")).toEqual({ category: "unused", kind: "function", qualifiedName: "unused", path: "src/a.ts", line: 1, unresolvedSameName: 0 });
+    expect(rows.find((row) => row.qualifiedName === "unused")).toEqual({ category: "unused", kind: "function", qualifiedName: "unused", path: "src/a.ts", line: 1, unresolvedSameName: 0, reachability: "unused", lineCount: 1 });
   });
 
   test("a call of a function from itself is no use of it", () => {
@@ -117,7 +117,7 @@ describe("the four lists", () => {
 
   test("a table product code reads and only a test writes is an unwritten table; one product code writes is not, and a CREATE is no write", () => {
     const { rows } = dead();
-    expect(rows.filter((row) => row.category === "unwritten-table")).toEqual([{ category: "unwritten-table", kind: "data_source", qualifiedName: "outcomes", path: "", line: null, unresolvedSameName: 0 }]);
+    expect(rows.filter((row) => row.category === "unwritten-table")).toEqual([{ category: "unwritten-table", kind: "data_source", qualifiedName: "outcomes", path: "db/schema.sql", line: 1, unresolvedSameName: 0, reachability: "production", lineCount: null }]);
     expect(names(rows)).not.toContain("orders");
   });
 
@@ -197,7 +197,7 @@ describe("the command line and the MCP tool", () => {
     expect(run.out).toContain("Totals: unused 9, test-only 1, file-local 1, unwritten-table 1");
     expect(run.out).toContain("test-only:\n  function    onlyTest  src/a.ts:2");
     expect(run.out).toContain("Box.open  src/a.ts:8  (1 unresolved use shares its name)");
-    expect(run.out).toContain("unwritten-table:\n  data_source outcomes");
+    expect(run.out).toContain("unwritten-table:\n  data_source outcomes  db/schema.sql:1");
   });
 
   test("`code-graph dead` filters, pages and answers JSON", async () => {
@@ -361,6 +361,8 @@ describe("classes, constructors and the catalog", () => {
     old.run("ALTER TABLE symbols DROP COLUMN makes_objects");
     old.run("ALTER TABLE symbols DROP COLUMN constructs");
     old.run("ALTER TABLE symbols DROP COLUMN marked_test");
+    old.run("ALTER TABLE symbols DROP COLUMN body_hash");
+    old.run("ALTER TABLE symbols DROP COLUMN default_export");
     old.run("PRAGMA user_version = 27");
     old.close();
     expect(() => openGraphDbReadOnly(langRepo).close()).toThrow(`has schema 27, not ${GRAPH_SCHEMA_VERSION}`);
@@ -603,5 +605,117 @@ describe("a function tests call, whose name an unresolved call uses too", () => 
 
   test("leaves a function nothing calls in the unused list, with the count", () => {
     expect(sameNameDead().rows.find((row) => row.qualifiedName === "nobody")).toMatchObject({ category: "unused", unresolvedSameName: 1 });
+  });
+});
+
+// What each row carries besides its list: the class of its uses, its lines and, for a table, its place.
+describe("what a row carries", () => {
+  const DB = "declare const db: { run(s: string): unknown; query(s: string): unknown };\n";
+  const CHAIN_FILES: Record<string, string> = {
+    "src/leaf.ts": "export function leaf() {\n  return 1;\n}\nexport function shared() { return 2; }\nexport function maybe() { return 3; }\n",
+    "src/chain.ts": [
+      'import { leaf, maybe, shared } from "./leaf.ts";',
+      "export function mid(): number { return leaf(); }",
+      "export function top() { return mid() + shared() + ping(1) + guarded(); }",
+      "export function ping(n: number): number { return n > 0 ? pong(n - 1) : 0; }",
+      "export function pong(n: number): number { return ping(n); }",
+      "export function guarded() { return maybe(); }",
+      // A cycle nothing outside it reaches.
+      "export function tick(n: number): number { return n > 0 ? tock(n - 1) : 0; }",
+      "export function tock(n: number): number { return tick(n); }",
+      "",
+    ].join("\n"),
+    "src/run.ts": 'import { shared } from "./leaf.ts";\ndeclare function load(name: string): any;\nshared();\nload("x").guarded();\n',
+    "src/up.ts": 'import { Transform } from "node:stream";\nexport class Up extends Transform { go() { return held(); } }\nexport function held() { return 4; }\n',
+    "tests/chain.test.ts": 'import { top } from "../src/chain.ts";\nimport { Up } from "../src/up.ts";\ntop();\nnew Up().go();\n',
+  };
+  const TABLE_FILES: Record<string, string> = {
+    "db/schema.sql": "CREATE TABLE stock (id INTEGER);\nCREATE TABLE orders (id INTEGER);\n",
+    "src/read.ts": `${DB}db.run("CREATE TABLE logs (id INTEGER)");\nexport const read = () => [db.query("SELECT id FROM stock"), db.query("SELECT id FROM logs"), db.query("SELECT id FROM nowhere"), db.query("SELECT id FROM kit")];\nread();\n`,
+    "tests/read.test.ts": `${DB}db.run("CREATE TABLE kit (id INTEGER)");\ndeclare const t: string;\ndb.run(\`INSERT INTO \${t} VALUES (1)\`);\n`,
+  };
+  const UNNAMED_WRITE = { "src/write.ts": `${DB}export const add = (t: string) => db.run(\`INSERT INTO \${t} VALUES (1)\`);\nadd("stock");\n` };
+
+  async function listing(name: string, files: Record<string, string>): Promise<{ dir: string; list: (options?: Parameters<typeof deadCode>[2]) => DeadCodeAnswer }> {
+    const dir = path.join(scratch, name);
+    gitRepo(dir, files);
+    expect(await runCli(["index", "--strategy", "name-based"], { out: () => {}, err: () => {}, cwd: dir })).toBe(0);
+    return {
+      dir,
+      list: (options = {}) => {
+        const db = openGraphDb(dir);
+        try {
+          return deadCode(db, MAIN_LAYER, options);
+        } finally {
+          db.close();
+        }
+      },
+    };
+  }
+
+  test("a symbol that only a chain from a test reaches is a test-only chain, across files and through a cycle", async () => {
+    const { dir, list } = await listing("chain", CHAIN_FILES);
+    const of = Object.fromEntries(list().rows.map((row) => [row.qualifiedName, [row.category, row.reachability]]));
+    expect(of).toEqual({
+      top: ["test-only", "test-only"],
+      mid: ["test-only", "test-only-chain"],
+      leaf: ["test-only", "test-only-chain"],
+      ping: ["test-only", "test-only-chain"],
+      pong: ["test-only", "test-only-chain"],
+      // An unresolved call in production code may reach guarded, so neither it nor what it calls is such a chain.
+      guarded: ["file-local", "production"],
+      // A base class outside the repo may call Up.go, so what it calls is no such chain.
+      Up: ["test-only", "test-only"],
+      held: ["file-local", "production"],
+      tick: ["file-local", "production"],
+      tock: ["file-local", "production"],
+    });
+    // The users of other kinds are read whatever the kind asked.
+    expect(list({ kind: "function" }).rows).toEqual(list().rows.filter((row) => row.kind === "function"));
+    expect(list({ kind: "method" }).rows).toEqual([]);
+    const out: string[] = [];
+    expect(await runCli(["dead"], { out: (t) => out.push(t), err: () => {}, cwd: dir })).toBe(0);
+    expect(out.join("\n")).toContain("leaf  src/leaf.ts:1  3 lines  test-only chain");
+  });
+
+  test("the lines are the declaration's, and the total is over every matching row, not the page", async () => {
+    const { list } = await listing("lines", CHAIN_FILES);
+    expect(list().rows.find((row) => row.qualifiedName === "leaf")!.lineCount).toBe(3);
+    expect(list({ category: "test-only", limit: 1 }).totalLineCount).toBe(8);
+    expect(list({ limit: 1, offset: 5 }).totalLineCount).toBe(12);
+    expect(list({ kind: "method" }).totalLineCount).toBe(0);
+  });
+
+  test("a line of a listed function nested in another, or of a method listed with its class, is counted once in the total", async () => {
+    const { list } = await listing("nested-lines", {
+      "src/a.ts": "export function outer() {\n  function inner() {\n    return 1;\n  }\n  return 2;\n}\nexport class Box {\n  open() {\n    return 1;\n  }\n}\n",
+    });
+    const { rows, totalLineCount } = list();
+    expect(rows.map((row) => [row.qualifiedName, row.lineCount])).toEqual([["outer", 6], ["inner", 3], ["Box", 5], ["Box.open", 3]]);
+    expect(totalLineCount).toBe(11);
+    expect(list({ kind: "method" }).totalLineCount).toBe(3);
+  });
+
+  test("a table is listed where the repo creates it, else where production code reads it, and one nothing creates is left out", async () => {
+    const { list } = await listing("tables", TABLE_FILES);
+    const answer = list({ category: "unwritten-table" });
+    expect(answer.rows.map((row) => [row.qualifiedName, `${row.path}:${row.line}`])).toEqual([
+      ["stock", "db/schema.sql:1"],
+      ["logs", "src/read.ts:2"],
+      ["kit", "src/read.ts:3"],
+    ]);
+    expect(answer.unwrittenTablesHeldBack).toBe(0);
+  });
+
+  test("a production write to a table named at run time holds the tables back, with their count", async () => {
+    const { dir, list } = await listing("held-back", { ...TABLE_FILES, ...UNNAMED_WRITE });
+    const answer = list();
+    expect(names(answer.rows, "unwritten-table")).toEqual([]);
+    expect(answer.totals["unwritten-table"]).toBe(0);
+    expect(answer.unwrittenTablesHeldBack).toBe(3);
+    expect(list({ kind: "function" }).unwrittenTablesHeldBack).toBe(0);
+    const out: string[] = [];
+    expect(await runCli(["dead"], { out: (t) => out.push(t), err: () => {}, cwd: dir })).toBe(0);
+    expect(out.join("\n")).toContain("\nHeld back from unwritten-table: 3 ");
   });
 });

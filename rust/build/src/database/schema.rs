@@ -199,7 +199,9 @@ CREATE TABLE IF NOT EXISTS symbols (
   lang           TEXT NOT NULL DEFAULT '',
   makes_objects  INTEGER NOT NULL DEFAULT 0,
   constructs     INTEGER NOT NULL DEFAULT 0,
-  marked_test    INTEGER NOT NULL DEFAULT 0
+  marked_test    INTEGER NOT NULL DEFAULT 0,
+  body_hash      TEXT,
+  default_export INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS symbols_name ON symbols(layer, name COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS symbols_qualified ON symbols(layer, qualified_name COLLATE NOCASE);
@@ -450,7 +452,7 @@ const SCHEMA_17_TO_18_COLUMNS: &[&str] = &[
 ];
 
 /// Every layer marked as built by an older extractor, so the next read rebuilds it: schemas 18, 19,
-/// 21, 26, 27 and 28.
+/// 21, 26, 27, 28, 29 and 30.
 const OLDER_EXTRACTOR: &[&str] = &["UPDATE layers SET extractor = 0"];
 
 /// Schema 23: each file's lane from the "tests" area, its patterns included.
@@ -491,6 +493,13 @@ const SCHEMA_27_TO_28_COLUMNS: &[&str] = &[
 /// Schema 29: the symbols their own language marks as test code.
 const SCHEMA_28_TO_29_COLUMN: &str =
     "ALTER TABLE symbols ADD COLUMN marked_test INTEGER NOT NULL DEFAULT 0";
+
+/// Schema 30: the hash of each symbol's code, which equal copies share, and whether its declaration
+/// is its file's default export.
+const SCHEMA_29_TO_30_COLUMNS: &[&str] = &[
+    "ALTER TABLE symbols ADD COLUMN body_hash TEXT",
+    "ALTER TABLE symbols ADD COLUMN default_export INTEGER NOT NULL DEFAULT 0",
+];
 
 fn run(db: &Connection, statements: &[&str]) -> rusqlite::Result<()> {
     statements
@@ -623,6 +632,12 @@ pub fn upgrade(db: &Connection, version: i64) -> rusqlite::Result<()> {
         db.execute_batch(SCHEMA_28_TO_29_COLUMN)?;
     }
     if from(1, 28) {
+        run(db, OLDER_EXTRACTOR)?;
+    }
+    if from(1, 29) && !has_column(db, "symbols", "body_hash")? {
+        run(db, SCHEMA_29_TO_30_COLUMNS)?;
+    }
+    if from(1, 29) {
         run(db, OLDER_EXTRACTOR)?;
     }
     Ok(())

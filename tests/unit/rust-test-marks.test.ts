@@ -249,6 +249,8 @@ test("a graph of schema 28 gains the column, keeps its areas and concepts, and h
   const kept = declared(before);
   expect(kept.concept).toMatchObject({ name: "rounding" });
   before.run("ALTER TABLE symbols DROP COLUMN marked_test");
+  before.run("ALTER TABLE symbols DROP COLUMN body_hash");
+  before.run("ALTER TABLE symbols DROP COLUMN default_export");
   before.run("PRAGMA user_version = 28");
   before.close();
   const upgraded = openGraphDb(old);

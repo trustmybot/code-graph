@@ -148,9 +148,9 @@ describe("dead code", () => {
   test("a function written in an object that is read is not unused; one in an object nothing reads is", () => {
     const rows = read((db) => deadCode(db, MAIN_LAYER, {})).rows;
     const unused = rows.filter((r) => r.category === "unused").map((r) => r.qualifiedName);
-    const listed = rows.map((r) => r.qualifiedName);
-    expect(listed).not.toContain("start");
-    expect(listed).not.toContain("stop");
+    // `fire` reads the object that holds them, and only a test calls `fire`.
+    const chain = rows.filter((r) => r.reachability === "test-only-chain").map((r) => r.qualifiedName);
+    expect(chain).toEqual(expect.arrayContaining(["start", "stop"]));
     expect(unused).not.toContain("oldBuildChecks");
     expect(unused).toContain("lost");
   });
@@ -380,7 +380,7 @@ describe.each(["name-based", "type-based"])("a member read as a value, %s", (str
   });
 
   test("a constant is read as a JSX attribute's value and in a template string through a file that re-exports it", () => {
-    expect(edgesOf("references", "src/view.tsx")).toEqual(["attribute > COLUMNS", ...(typed ? ["namespaced > SQL"] : []), "template > SQL"]);
+    expect(edgesOf("references", "src/view.tsx")).toEqual(["attribute > COLUMNS", "namespaced > SQL", "template > SQL"]);
   });
 
   test("a method read is not unused; one read on no proof is listed with that use counted, and the class's own data counts for none", () => {
@@ -603,8 +603,8 @@ const HELD_ACCESSOR_FILES: Record<string, string> = {
   "src/ref.ts": [
     "export function makeRef() { let held = 1; return { get value() { return held; }, set value(x) { held = x; } }; }",
     "export function useRef() { const r = makeRef(); r.value = 2; return r.value; }",
-    "export function makeIdle() { return { get idle() { return 1; }, set idle(x: number) {} }; }",
-    "export function makeOwn() { return { get own() { return 1; }, set own(x: number) { if (x !== this.own) this.own = x; } }; }",
+    "export function makeIdle() { const held = { get idle() { return 1; }, set idle(x: number) {} }; return 1; }",
+    "export function makeOwn() { const held = { get own() { return 1; }, set own(x: number) { if (x !== this.own) this.own = x; } }; return 1; }",
     "export function makeNamed() {",
     "  return {",
     "    get 'named'() { return 1; },",

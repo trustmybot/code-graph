@@ -6,6 +6,7 @@
 mod data_members;
 mod exports;
 mod files;
+mod function_values;
 pub mod globals;
 mod load;
 pub mod paths;
@@ -22,8 +23,8 @@ use tree_sitter::{Language, Node};
 use crate::collector::Collector;
 use crate::contract::{
     EdgeChange, ExternalLookup, ExtractedEdge, ExtractedExport, ExtractedSymbol, Extraction,
-    HeldDefault, LOADED, LOADED_VARIABLE, PathConstant, SELECTOR_USE, UNBOUND_IMPORT, UNKNOWN_PATH,
-    UnfinishedPath, labels,
+    HeldDefault, LOADED, LOADED_VARIABLE, PathConstant, RE_EXPORT, SELECTOR_USE, UNBOUND_IMPORT,
+    UNKNOWN_PATH, UnfinishedPath, WHOLE_MODULE, labels,
 };
 use crate::js::{DOC_MAX, clip, is_space, one_line};
 use crate::kit::{member_hint, slash_file_row};
@@ -37,6 +38,7 @@ use crate::tree16::{
     end_point, normalized_hash, signature_of, start, start_point,
 };
 use data_members::{DataMembers, interface_bases};
+use function_values::FunctionValues;
 use load::{Loads, Taken};
 pub(crate) use scope::local_binding;
 use scope::{
@@ -44,7 +46,7 @@ use scope::{
     pattern_names, this_class,
 };
 use strings::{Constants, holes, params_json, string_pieces, string_value};
-use type_uses::{TypeUse, is_type_use};
+use type_uses::{TypeUse, in_heritage, is_type_use};
 
 /// The languages this module reads, as their TypeScript modules name them.
 pub const LANGUAGES: [&str; 3] = ["typescript", "tsx", "javascript"];
@@ -425,6 +427,13 @@ fn lone_export<'t>(src: &Source16, decl: Node<'t>) -> Option<Node<'t>> {
         .filter(|p| p.kind() == "expression_statement" && text(src, *p) == "export")
 }
 
+/// Whether the declaration `node` is written as its file's default export.
+fn is_default_export(node: Node<'_>) -> bool {
+    node.parent().is_some_and(|p| {
+        p.kind() == "export_statement" && children(p).iter().any(|c| c.kind() == DEFAULT)
+    })
+}
+
 /// Whether the class member `m` is `static` alone on its line, a modifier of the member below it
 /// that tree-sitter reads as a field named `static` (trustmybot/code-graph#9). The TypeScript
 /// compiler joins a lone `static` to the next member, unless a `;` or the class's `}` comes first,
@@ -712,6 +721,17 @@ fn own_field_default<'t>(src: &Source16, member: Node<'t>) -> Option<Node<'t>> {
 /// `[...strings].sort()`: by UTF-16 code units.
 fn sort_utf16(names: &mut [String]) {
     names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+}
+
+/// What the `extends` clause `node` names. The JavaScript grammar writes it in the heritage itself.
+fn extended(node: Node<'_>) -> Option<Node<'_>> {
+    match node.kind() {
+        "extends_clause" => field(node, "value"),
+        "class_heritage" => node
+            .named_child(0)
+            .filter(|c| !matches!(c.kind(), "extends_clause" | "implements_clause")),
+        _ => None,
+    }
 }
 
 /// Whether a class member is declared `static`, on the class and not on its objects.
@@ -1381,6 +1401,8 @@ struct Walk<'t, 's> {
     type_rows: HashMap<usize, usize>,
     /// The node of the scope each such row's type is declared in.
     type_scopes: HashMap<usize, Option<usize>>,
+    /// The functions and classes met as values so far, joined at the end (`write_function_values`).
+    function_values: FunctionValues<'t>,
 }
 
 impl<'t> Walk<'t, '_> {
@@ -1670,6 +1692,20 @@ impl<'t> Walk<'t, '_> {
         }
     }
 
+    /// The `instantiates` edge of a class whose `extends` clause names a member, `ns.Base`.
+    fn member_base(&mut self, scope: usize, base: Node<'t>) {
+        if self.loaded_member(scope, "instantiates", base) {
+            return;
+        }
+        if let Some(edge) = self.member_edge(base, scope) {
+            self.push_once(ExtractedEdge {
+                kind: "instantiates".to_string(),
+                external: None,
+                ..edge
+            });
+        }
+    }
+
     /// A bare name as the language looks it up (`reference`).
     fn reference(&mut self, scope: usize, kind: &str, name: &str, at: Node<'t>) {
         let edge = self.name_edge(scope, kind, name, at);
@@ -1734,11 +1770,19 @@ impl<'t> Walk<'t, '_> {
     }
 
     /// Whether a name read as a value is the file's own or an import, which no binding around it
-    /// hides. A variable of the file that is only exported is not read.
+    /// hides. A variable of the file that is only exported is not read, nor is an import that the file
+    /// exports again, `export { x }`, which has its own edge (`re_export`).
     fn bound_value(&self, node: Node<'_>, name: &str) -> bool {
         let of_file = self.bindings.names.contains(name)
             || (self.bindings.variables.contains(name) && !exports_name(node));
-        of_file && local_binding(node, name, self.src).is_none() && !self.types.hides(node, name)
+        let passed_on = self.imported.contains_key(name)
+            && node
+                .parent()
+                .is_some_and(|p| p.kind() == "export_specifier");
+        of_file
+            && !passed_on
+            && local_binding(node, name, self.src).is_none()
+            && !self.types.hides(node, name)
     }
 
     /// `definition`: a type, field or declared method's symbol.
@@ -1764,6 +1808,7 @@ impl<'t> Walk<'t, '_> {
                     .is_some_and(|p| p.kind() == "export_statement")
                     || lone_export(self.src, node).is_some(),
             ),
+            default_export: is_default_export(node).then_some(1),
             parent: Some(parent),
             params_json_after_parent: function.then(|| params_json(node, self.src)),
             ..Default::default()
@@ -1821,6 +1866,8 @@ impl<'t> Walk<'t, '_> {
             self.type_uses.push(TypeUse {
                 owner: at.written_type.unwrap_or(at.scope),
                 at: node,
+                // A class expression has no symbol of its own to implement anything.
+                heritage: in_heritage(node) && (at.written_type.is_some() || at.cls.is_some()),
             });
         }
         if t == "jsx_attribute" {
@@ -1842,6 +1889,7 @@ impl<'t> Walk<'t, '_> {
                 let key = format!("class\u{0}{}", start(node));
                 let row = self.definition(node, labels::TYPE, n.clone(), at.container, Some(key));
                 self.keep_type_row(node, row);
+                self.keep_declared(node, row);
                 let bases = bases_of(src, node);
                 let fields = fields_of(src, node);
                 let symbol = self.out.symbol_mut(row);
@@ -1960,6 +2008,20 @@ impl<'t> Walk<'t, '_> {
                     ..Default::default()
                 });
             }
+            for local in descendants_of_type(node, &["namespace_import"])
+                .into_iter()
+                .filter_map(|n| n.named_child(0))
+            {
+                self.out.push_edge(ExtractedEdge {
+                    src: self.module,
+                    kind: "imports".to_string(),
+                    dst_name: WHOLE_MODULE.to_string(),
+                    line: line(node),
+                    hint: spec.clone(),
+                    local: Some(text(src, local)),
+                    ..Default::default()
+                });
+            }
             for s in descendants_of_type(node, &["import_specifier"]) {
                 let Some(n) = field(s, "name")
                     .map(|n| text(src, n))
@@ -2002,13 +2064,14 @@ impl<'t> Walk<'t, '_> {
                     }
                 });
             }
+            self.keep_read(node, at.scope);
             if t == "identifier" {
                 self.key_read(at.scope, node);
             }
         } else if CHAIN_LINKS.contains(&t) && in_value_position(node, self.typed) {
             self.either_way(|walk| walk.member_read(node, at.scope));
-        } else if t == "extends_clause" {
-            if let Some(base) = field(node, "value").filter(|b| b.kind() == "identifier") {
+        } else if let Some(base) = extended(node) {
+            if base.kind() == "identifier" {
                 let name = text(src, base);
                 // A class expression has no symbol of its own: its base is no base of the class
                 // whose body writes it.
@@ -2022,6 +2085,8 @@ impl<'t> Walk<'t, '_> {
                         });
                     }
                 });
+            } else if base.kind() == "member_expression" && at.cls.is_some() {
+                self.either_way(|walk| walk.member_base(at.scope, base));
             }
         } else if t == "jsx_opening_element" || t == "jsx_self_closing_element" {
             if let Some(tag) = field(node, "name").filter(|n| n.kind() == "identifier") {
@@ -2110,6 +2175,7 @@ impl<'t> Walk<'t, '_> {
             end_line: end_line(node),
             body_hash: normalized_hash(node, src),
             exported: u32::from(exported),
+            default_export: (is_default_export(anchor) || is_default_export(node)).then_some(1),
             params_json: Some(params_json(node, src)),
             parent: Some(at.container),
             unnamed: f.unnamed.then_some(1),
@@ -2131,6 +2197,7 @@ impl<'t> Walk<'t, '_> {
         inner.container = row;
         if !f.unnamed {
             inner.owner = row;
+            self.keep_function(node, row, at.scope);
         }
     }
 
@@ -2293,10 +2360,15 @@ impl<'t> Walk<'t, '_> {
                     Receiver::Unknown if self.holds_loaded(object) => Receiver::Unbound,
                     of => of,
                 };
-                if of == Receiver::Unknown {
+                let local = local_binding(object, &written, src);
+                // What a declaration around the member hides is no member of the import.
+                let hidden = of == Receiver::Unbound
+                    && self.loads.is_namespace(&written)
+                    && (local.is_some() || self.types.hides(object, &written));
+                if of == Receiver::Unknown || hidden {
                     bound = Some("value");
                 }
-                if local_binding(object, &written, src).is_none() {
+                if local.is_none() {
                     external = self.external_mark(&written, Some(member));
                 }
                 match of {
@@ -2533,6 +2605,7 @@ impl<'t> Walk<'t, '_> {
                 .find(|c| c.kind() == "identifier")
                 .map(|n| text(src, n))
                 .filter(|n| !n.is_empty());
+            self.re_export(stmt, WHOLE_MODULE, spec);
             if let Some(name) = name {
                 self.out.export(ExtractedExport::Namespace {
                     name,
@@ -2544,6 +2617,7 @@ impl<'t> Walk<'t, '_> {
         let clause = parts.iter().find(|c| c.kind() == "export_clause");
         if let (Some(spec), None) = (&spec, clause) {
             if children(stmt).iter().any(|c| c.kind() == "*") {
+                self.re_export(stmt, WHOLE_MODULE, spec);
                 self.out.export(ExtractedExport::Star {
                     source: spec.clone(),
                 });
@@ -2570,6 +2644,7 @@ impl<'t> Walk<'t, '_> {
             let original = text(src, original);
             let name = field(s, "alias").map_or_else(|| original.clone(), |a| text(src, a));
             if let Some(spec) = &spec {
+                self.re_export(stmt, &original, spec);
                 self.out.export(ExtractedExport::Name {
                     name,
                     original,
@@ -2578,8 +2653,23 @@ impl<'t> Walk<'t, '_> {
                 });
                 continue;
             }
+            if let Some((imported, module)) = self.imported.get(&original).cloned() {
+                self.re_export(stmt, &imported, &module);
+            }
             self.export_own(name, original);
         }
+    }
+
+    /// The edge of an export statement to what it gives from `module` under the name `name` there.
+    fn re_export(&mut self, stmt: Node<'_>, name: &str, module: &str) {
+        self.out.push_edge(ExtractedEdge {
+            src: self.module,
+            kind: RE_EXPORT.to_string(),
+            dst_name: name.to_string(),
+            line: line(stmt),
+            hint: Some(module.to_string()),
+            ..Default::default()
+        });
     }
 
     /// Records that the file exports `original`, a name it imports or declares, as `name`.
@@ -2718,6 +2808,7 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
         type_uses: Vec::new(),
         type_rows: HashMap::new(),
         type_scopes: HashMap::new(),
+        function_values: FunctionValues::default(),
     };
     let top = Around {
         scope: 0,
@@ -2728,7 +2819,13 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
     };
     walk.visit(root, &top);
     walk.write_type_uses(root);
-    for (name, own) in exports::own_exports(&text, root, rel_path, &walk.bindings, &walk.loads) {
+    let own_exports = exports::own_exports(&text, root, rel_path, &walk.bindings, &walk.loads);
+    let in_place = own_exports.iter().filter_map(|(_, own)| match own {
+        exports::Own::Function(at) => Some(*at),
+        _ => None,
+    });
+    walk.write_function_values(&in_place.collect());
+    for (name, own) in own_exports {
         match own {
             exports::Own::Name(original) => walk.export_own(name, original),
             exports::Own::Function(at) => walk.export_in_place(name, at),

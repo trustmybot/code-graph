@@ -12,12 +12,10 @@ use super::paths::{By, Value, is_made, make, relative};
 use super::scope::{Binder, LoadedNames, ReceiverTypes, pattern_names};
 use super::strings::unescaped;
 use super::{FileNames, VALUE_WRAPPERS, field, import_type, is_plus, key_text, named, text};
+use crate::contract::WHOLE_MODULE;
 use crate::js::{clip, one_line};
 use crate::tree16::{Source16, children, descendants_of_type};
 
-/// The name an import edge to a module as a whole carries: no declaration has it, so the edge ends
-/// at the module's file.
-pub const WHOLE_MODULE: &str = "*";
 /// The longest the text of a path that cannot be known is kept.
 const UNKNOWN_TEXT_MAX: usize = 80;
 /// What a name of the file holds of a module it loads.
@@ -212,6 +210,11 @@ impl<'t, 's> Loads<'t, 's> {
             loads.add(call, path, import, types);
         }
         loads
+    }
+
+    /// Whether an import statement binds `name` to a whole module.
+    pub(super) fn is_namespace(&self, name: &str) -> bool {
+        self.namespaces.contains(name)
     }
 
     /// Whether nothing in the file binds `name` where `node` reads it.

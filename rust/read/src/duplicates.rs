@@ -30,6 +30,9 @@ const DUPLICATES_LIMIT: f64 = 20.0;
 pub const DUPLICATES_LIMIT_MAX: f64 = 100.0;
 /// The most members a group lists; the rest are counted in `more`: `DUPLICATE_MEMBERS_MAX`.
 const DUPLICATE_MEMBERS_MAX: usize = 20;
+/// The fewest lines of a shared body that rank its group first: a shorter one is as often a
+/// one-line accessor as a copy.
+const COPY_LINES_MIN: i64 = 3;
 
 const FUNCTION_KIND: &str = "function";
 const METHOD_KIND: &str = "method";
@@ -57,12 +60,16 @@ pub struct DuplicateMember {
     pub end_line: Option<i64>,
 }
 
-/// One group of copies: `DuplicateGroup`; `family` only on a name group.
+/// One group of copies: `DuplicateGroup`; `family` only on a name group. `same_body` counts the
+/// members that share one body across files, listed first when the group ranks by them, and
+/// `body_lines` is that body's length; both 0 with none.
 pub struct DuplicateGroup {
     by: &'static str,
     key: String,
     family: Option<String>,
     count: f64,
+    same_body: i64,
+    body_lines: i64,
     members: Vec<DuplicateMember>,
     more: f64,
 }
@@ -72,6 +79,8 @@ to_js_in_order!(DuplicateGroup {
     key: "key",
     family: "family" present,
     count: "count",
+    same_body: "sameBody",
+    body_lines: "bodyLines",
     members: "members",
     more: "more",
 });
@@ -108,6 +117,7 @@ struct SymbolRow {
     name: String,
     signature: String,
     lang: String,
+    body_hash: Option<String>,
 }
 
 /// The refusal of a kind the listing does not know, or none.
@@ -373,7 +383,8 @@ fn named_symbols(
     };
     let sql = format!(
         "SELECT s.qualified_name, s.kind, s.path, s.start_line, s.end_line, s.name, s.signature,
-                CASE WHEN s.lang <> '' THEN s.lang ELSE coalesce(f.lang, '') END
+                CASE WHEN s.lang <> '' THEN s.lang ELSE coalesce(f.lang, '') END,
+                s.body_hash
            FROM symbols s LEFT JOIN files f ON f.layer = s.layer AND f.path = s.path
           WHERE s.layer = ? AND s.kind <> '{FILE_KIND}' AND s.unnamed = 0{by_kind}
           ORDER BY s.path, s.start_line, s.qualified_name"
@@ -389,6 +400,7 @@ fn named_symbols(
             name: row.get(5)?,
             signature: row.get(6)?,
             lang: row.get(7)?,
+            body_hash: row.get(8)?,
         })
     };
     match kind {
@@ -400,7 +412,7 @@ fn named_symbols(
 /// `bucket`: the rows by key in the order first seen, a row with no key left out.
 fn bucket<'a, K: Eq + std::hash::Hash + Clone>(
     rows: impl IntoIterator<Item = &'a SymbolRow>,
-    key_of: impl Fn(&SymbolRow) -> Option<K>,
+    key_of: impl Fn(&'a SymbolRow) -> Option<K>,
 ) -> Vec<(K, Vec<&'a SymbolRow>)> {
     let mut buckets: Vec<(K, Vec<&SymbolRow>)> = Vec::new();
     let mut index: HashMap<K, usize> = HashMap::new();
@@ -425,18 +437,65 @@ fn in_files(members: &[&SymbolRow]) -> usize {
         .len()
 }
 
+/// The members of a group that share one body, and the body's length.
+struct SharedBody<'a> {
+    hash: &'a str,
+    members: i64,
+    lines: i64,
+}
+
+impl SharedBody<'_> {
+    fn is_long(&self) -> bool {
+        self.lines >= COPY_LINES_MIN
+    }
+}
+
+/// The body most of a group's lines repeat, among those two files or more hold: a long one before a
+/// short one, then the most duplicated lines, then the first seen. Copies laid out on different
+/// numbers of lines count as the shortest.
+fn shared_body<'a>(members: &[&'a SymbolRow]) -> Option<SharedBody<'a>> {
+    let mut best: Option<SharedBody> = None;
+    for (hash, copies) in bucket(members.iter().copied(), |row| row.body_hash.as_deref()) {
+        if in_files(&copies) < 2 {
+            continue;
+        }
+        let lines = copies
+            .iter()
+            .filter_map(|row| Some(row.end_line? - row.start_line? + 1))
+            .min()
+            .unwrap_or(0);
+        let shared = SharedBody {
+            hash,
+            members: copies.len() as i64,
+            lines,
+        };
+        let rank = |body: &SharedBody| (body.is_long(), body.lines * body.members);
+        if best.as_ref().is_none_or(|held| rank(&shared) > rank(held)) {
+            best = Some(shared);
+        }
+    }
+    best
+}
+
 fn group(
     by: &'static str,
     key: String,
     members: &[&SymbolRow],
     family: Option<String>,
 ) -> DuplicateGroup {
+    let shared = shared_body(members);
+    let mut listed = members.to_vec();
+    if let Some(body) = shared.as_ref().filter(|body| body.is_long()) {
+        listed.sort_by_key(|row| row.body_hash.as_deref() != Some(body.hash));
+    }
     DuplicateGroup {
         by,
         key,
         family,
         count: members.len() as f64,
-        members: members
+        same_body: shared.as_ref().map_or(0, |body| body.members),
+        body_lines: shared.as_ref().map_or(0, |body| body.lines),
+        members: listed
             .iter()
             .take(DUPLICATE_MEMBERS_MAX)
             .map(|row| DuplicateMember {
@@ -451,11 +510,20 @@ fn group(
     }
 }
 
-/// `byCountThenKey`: most first, then by key, then by family.
-fn sort_by_count_then_key(groups: &mut [DuplicateGroup]) {
+/// Groups that share a long body first, the most duplicated lines first; the rest, and equals among
+/// the first, by count, most first, then by key, then by family.
+fn sort_copies_first(groups: &mut [DuplicateGroup]) {
+    let copied_lines = |group: &DuplicateGroup| {
+        if group.body_lines >= COPY_LINES_MIN {
+            group.body_lines * group.same_body
+        } else {
+            0
+        }
+    };
     groups.sort_by(|a, b| {
-        b.count
-            .total_cmp(&a.count)
+        copied_lines(b)
+            .cmp(&copied_lines(a))
+            .then_with(|| b.count.total_cmp(&a.count))
             .then_with(|| locale_compare(&a.key, &b.key))
             .then_with(|| {
                 locale_compare(
@@ -495,8 +563,8 @@ fn slice_index(at: f64, len: usize) -> usize {
     }
 }
 
-/// `duplicates`: groups of named symbols that look like copies, name groups first, each sorted by
-/// count, most first, a page of them by `offset` and `limit`. The kind is checked by the caller with
+/// `duplicates`: groups of named symbols that look like copies, name groups first, each way's
+/// identical bodies first and the rest by count, most first, a page of them by `offset` and `limit`. The kind is checked by the caller with
 /// `check_kind`, and the area filter built from `area` and `skipAreas` before this runs.
 pub fn duplicates(
     db: &Connection,
@@ -529,7 +597,7 @@ pub fn duplicates(
             }
             named.push(group(BY_NAME, name, &members, Some(family)));
         }
-        sort_by_count_then_key(&mut named);
+        sort_copies_first(&mut named);
         groups.extend(named);
     }
     if by != Some(BY_NAME) {
@@ -549,7 +617,7 @@ pub fn duplicates(
                 signed.push(group(BY_SIGNATURE, key, &members, None));
             }
         }
-        sort_by_count_then_key(&mut signed);
+        sort_copies_first(&mut signed);
         groups.extend(signed);
     }
     let total = groups.len();
@@ -588,7 +656,92 @@ pub fn duplicates_of(
 
 #[cfg(test)]
 mod tests {
-    use super::{check_kind, normalize_signature};
+    use super::{DuplicateGroup, DuplicatesOptions, check_kind, duplicates, normalize_signature};
+    use rusqlite::{Connection, params};
+
+    /// The groups, by one way, of functions given as name, file, lines and body hash.
+    fn groups_of(by: &str, rows: &[(&str, &str, i64, Option<&str>)]) -> Vec<DuplicateGroup> {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE files (layer TEXT, path TEXT, lang TEXT);
+             CREATE TABLE symbols (layer TEXT, path TEXT, kind TEXT, qualified_name TEXT, name TEXT, signature TEXT,
+               start_line INTEGER, end_line INTEGER, unnamed INTEGER DEFAULT 0, lang TEXT DEFAULT '', body_hash TEXT);",
+        )
+        .unwrap();
+        for (name, path, lines, hash) in rows {
+            db.execute(
+                "INSERT INTO symbols (layer, path, kind, qualified_name, name, signature, start_line, end_line, body_hash)
+                 VALUES ('main', ?, 'function', ?, ?, 'f(n: number): number', 1, ?, ?)",
+                params![path, name, name, lines, hash],
+            )
+            .unwrap();
+        }
+        let options = DuplicatesOptions {
+            by: Some(by.to_string()),
+            ..Default::default()
+        };
+        duplicates(&db, "main", &options, None).unwrap().groups
+    }
+
+    fn ranked(groups: &[DuplicateGroup]) -> Vec<(&str, i64, i64)> {
+        groups
+            .iter()
+            .map(|g| (g.key.as_str(), g.same_body, g.body_lines))
+            .collect()
+    }
+
+    #[test]
+    fn long_shared_bodies_rank_by_duplicated_lines_and_the_rest_by_count() {
+        let rows = [
+            ("many", "a", 9, Some("m1")),
+            ("many", "b", 9, Some("m2")),
+            ("many", "c", 9, None),
+            ("many", "d", 9, None),
+            ("short", "a", 2, Some("s")),
+            ("short", "b", 2, Some("s")),
+            ("short", "c", 2, Some("s")),
+            ("three", "a", 3, Some("t")),
+            ("three", "b", 3, Some("t")),
+            ("long", "a", 30, Some("l")),
+            ("long", "b", 30, Some("l")),
+        ];
+        assert_eq!(
+            ranked(&groups_of("name", &rows)),
+            [
+                ("long", 2, 30),
+                ("three", 2, 3),
+                ("many", 0, 0),
+                ("short", 3, 2)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_body_repeated_in_one_file_alone_is_not_shared() {
+        let rows = [
+            ("f", "a", 5, Some("x")),
+            ("f", "a", 5, Some("x")),
+            ("f", "b", 5, Some("y")),
+        ];
+        assert_eq!(ranked(&groups_of("name", &rows)), [("f", 0, 0)]);
+    }
+
+    #[test]
+    fn the_members_of_the_ranked_body_are_listed_first() {
+        let rows = [
+            ("f", "a", 50, Some("other")),
+            ("f", "b", 4, Some("small")),
+            ("f", "c", 4, Some("small")),
+            ("f", "d", 9, Some("big")),
+            ("f", "e", 7, Some("big")),
+        ];
+        for by in ["name", "signature"] {
+            let groups = groups_of(by, &rows);
+            assert_eq!((groups[0].same_body, groups[0].body_lines), (2, 7));
+            let paths: Vec<&str> = groups[0].members.iter().map(|m| m.path.as_str()).collect();
+            assert_eq!(paths, ["d", "e", "a", "b", "c"]);
+        }
+    }
 
     fn normal(signature: &str) -> Option<String> {
         normalize_signature(signature, "")

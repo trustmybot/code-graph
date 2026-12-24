@@ -457,7 +457,7 @@ function header(top = repo): { mark: number; schema: number } {
 function makeOlder(): void {
   const db = openSqlite(graphDbPath(repo));
   try {
-    for (const column of ["makes_objects", "constructs", "marked_test"]) db.run(`ALTER TABLE symbols DROP COLUMN ${column}`);
+    for (const column of ["makes_objects", "constructs", "marked_test", "body_hash", "default_export"]) db.run(`ALTER TABLE symbols DROP COLUMN ${column}`);
     db.run("PRAGMA user_version = 27");
   } finally {
     db.close();

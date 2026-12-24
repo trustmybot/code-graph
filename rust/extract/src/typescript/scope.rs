@@ -138,8 +138,9 @@ pub fn loop_var_of_file(node: Node<'_>, src: &Source16) -> bool {
     field(node, "kind").is_some_and(|k| text(src, k) == "var") && var_of_file(node)
 }
 
-/// How a statement of a block binds `name`, or `None` when it does not (`declaredAs`).
-fn declared_as(stmt: Node<'_>, name: &str, src: &Source16) -> Option<Local> {
+/// How a statement of a block binds `name` and the declarator or declaration that does, or `None`
+/// when it does not (`declaredAs`).
+fn declared_as<'t>(stmt: Node<'t>, name: &str, src: &Source16) -> Option<(Local, Node<'t>)> {
     if stmt.kind() == "lexical_declaration" || stmt.kind() == "variable_declaration" {
         for d in named(stmt) {
             if d.kind() != "variable_declarator" || !binds_name(field(d, "name"), name, src) {
@@ -147,34 +148,41 @@ fn declared_as(stmt: Node<'_>, name: &str, src: &Source16) -> Option<Local> {
             }
             let value = unwrapped(field(d, "value"));
             let plain = field(d, "name").is_some_and(|n| n.kind() == "identifier");
-            return Some(match value {
+            let local = match value {
                 Some(v) if plain && FUNCTION_NODES.contains(&v.kind()) => {
                     Local::Function(symbol_start(src, v))
                 }
                 _ => Local::Value,
-            });
+            };
+            return Some((local, d));
         }
         return None;
     }
     let declared = MODULE_CALLABLES.contains(&stmt.kind())
         && field(stmt, "name").is_some_and(|n| text(src, n) == name);
-    declared.then(|| Local::Function(symbol_start(src, stmt)))
+    declared.then(|| (Local::Function(symbol_start(src, stmt)), stmt))
 }
 
 /// How a parameter or a declaration of an enclosing function or block, below the module, binds
 /// the name `node` reads (`localBinding`); `None` when none does.
 pub fn local_binding(node: Node<'_>, name: &str, src: &Source16) -> Option<Local> {
+    binding(node, name, src).map(|(local, _)| local)
+}
+
+/// `local_binding`, with the node that binds the name: a declarator, a declaration, a function
+/// expression for its own name or a parameter, or the statement whose head binds it.
+pub fn binding<'t>(node: Node<'t>, name: &str, src: &Source16) -> Option<(Local, Node<'t>)> {
     for at in ancestors(node).take_while(|a| a.kind() != "program") {
         let kind = at.kind();
         if FUNCTION_SCOPES.contains(&kind) {
             let params = field(at, "parameters").or_else(|| field(at, "parameter"));
-            if binds_name(params, name, src) {
-                return Some(Local::Value);
+            if let Some(params) = params.filter(|p| binds_name(Some(*p), name, src)) {
+                return Some((Local::Value, params));
             }
             if !NAME_BINDS_OUTSIDE.contains(&kind)
                 && field(at, "name").is_some_and(|n| text(src, n) == name)
             {
-                return Some(Local::Function(symbol_start(src, at)));
+                return Some((Local::Function(symbol_start(src, at)), at));
             }
         } else if BLOCK_SCOPES.contains(&kind) {
             for s in named(at) {
@@ -187,19 +195,19 @@ pub fn local_binding(node: Node<'_>, name: &str, src: &Source16) -> Option<Local
         } else if kind == "for_statement" {
             if let Some(init) = field(at, "initializer")
                 && !file_var(init, src)
-                && declared_as(init, name, src).is_some()
+                && let Some((_, by)) = declared_as(init, name, src)
             {
-                return Some(Local::Value);
+                return Some((Local::Value, by));
             }
         } else if kind == "for_in_statement" {
             if field(at, "kind").is_some()
                 && !loop_var_of_file(at, src)
                 && binds_name(field(at, "left"), name, src)
             {
-                return Some(Local::Value);
+                return Some((Local::Value, at));
             }
         } else if kind == "catch_clause" && binds_name(field(at, "parameter"), name, src) {
-            return Some(Local::Value);
+            return Some((Local::Value, at));
         }
     }
     None

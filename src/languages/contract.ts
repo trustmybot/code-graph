@@ -50,7 +50,10 @@ export type EdgeType =
   | 'writes_field'
   // From the symbol that writes a type to a type it names, or to the value of a `typeof` (TypeScript
   // and TSX so far). It runs nothing.
-  | 'uses_type';
+  | 'uses_type'
+  // From a file to what it re-exports: a symbol, or for a star the file it names (TypeScript, TSX
+  // and JavaScript so far). It uses nothing.
+  | 're_exports';
 
 /**
  * The edges from code to a field it reads or writes (CODE_GRAPH.md, "Edges on proof"): from the
@@ -112,6 +115,9 @@ export interface ExtractedSymbol {
   // graph links it to the class; the dead-code listing counts a use of the class as one of its
   // constructor. Absent on every other node.
   constructs?: 1;
+  // 1 on a declaration written as its file's default export, `export default function f`, which no
+  // `export * from` gives (TypeScript, TSX and JavaScript). Absent on every other node.
+  defaultExport?: 1;
   // A class's bases by the names its file gives them (`extends B`, `class C(B)`), which the
   // resolver looks up as the file binds them, an import under a new name included; '' for a
   // base that is no plain name, such as `extends mixin(B)`. In Python, a dotted base whose first
@@ -202,6 +208,10 @@ export interface ExtractedEdge {
   // does, and no tool is asked about it. So a class's `extends` clause is its one 'instantiates' edge
   // with no state.
   made?: 1;
+  // 1 on a 'uses_type' edge a heritage clause writes: a class's `implements`, or the `extends` of an
+  // interface. The graph stores it with the hint `<heritage>`, so a reader tells the types a class
+  // implements from those it only names.
+  heritage?: 1;
 }
 
 // Where a call's lookup ends outside the file's own definitions (trustmybot/tmb#252):

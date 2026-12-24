@@ -6,8 +6,8 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use code_graph_extract::contract::{
-    ExternalLookup, ExtractedEdge, ExtractedExport, LOADED, LOADED_VARIABLE, READS_FILE, RUNS,
-    TYPE_USE, TYPE_USE_OF_VALUE, UNKNOWN_PATH, WHOLE_EXPORT, labels,
+    ExternalLookup, ExtractedEdge, ExtractedExport, LOADED, LOADED_VARIABLE, RE_EXPORT, READS_FILE,
+    RUNS, TYPE_USE, TYPE_USE_OF_VALUE, UNKNOWN_PATH, WHOLE_EXPORT, WHOLE_MODULE, labels,
 };
 use code_graph_extract::settings::keys::setting_name;
 use serde::{Deserialize, Serialize};
@@ -26,13 +26,14 @@ pub const NAME_ONLY_EDGES: [&str; 1] = ["covers"];
 pub const VALUE_REFERENCE: &str = "references";
 /// Edges kept only on proof (`PROOF_ONLY_EDGES`): one the resolver cannot tie to a node is neither
 /// stored nor counted as unresolved.
-pub const PROOF_ONLY_EDGES: [&str; 6] = [
+pub const PROOF_ONLY_EDGES: [&str; 7] = [
     "reads_config",
     FIELD_EDGES[0],
     FIELD_EDGES[1],
     VALUE_REFERENCE,
     READS_FILE,
     TYPE_USE,
+    RE_EXPORT,
 ];
 
 /// Whether an edge is kept only on proof: one of `PROOF_ONLY_EDGES`, a run of a script by its path,
@@ -801,6 +802,17 @@ impl Resolver {
             Some(Origin::Declared { path, name }) => self.first_declared(&path, &name),
             Some(Origin::Symbol(id)) => Some(id),
             Some(Origin::Namespace(_)) | None => None,
+        })
+    }
+
+    /// The file an import of `name` from `file` binds as a whole, when it binds a module.
+    fn whole_module(&self, file: &str, name: &str) -> Answer<String> {
+        if name == WHOLE_MODULE {
+            return Ok(Some(file.to_string()));
+        }
+        Ok(match self.origin_of(file, name)? {
+            Some(Origin::Namespace(module)) => Some(module),
+            _ => None,
         })
     }
 
@@ -1598,6 +1610,17 @@ impl Resolver {
             };
             return Ok(exact(hit.or_else(|| self.modules.get(&target).copied())));
         }
+        if kind == RE_EXPORT {
+            let module = edge.hint.as_deref().and_then(|m| self.module_file(from, m));
+            let Some(file) = module else {
+                return Ok(None);
+            };
+            return Ok(exact(if edge.dst_name == WHOLE_MODULE {
+                self.modules.get(&file).copied()
+            } else {
+                self.exported_symbol(&file, &edge.dst_name)?
+            }));
+        }
         if kind == "bundles" {
             return Ok(exact(self.modules.get(&edge.dst_name).copied()));
         }
@@ -1702,7 +1725,8 @@ impl Resolver {
             ));
         }
         if let Some(hint) = edge.hint.as_deref() {
-            // `ns.f()` on a name imported from a file that exports it as `export * as ns from`.
+            // `ns.f()` on a whole module: `import * as ns from`, or a name imported from a file that
+            // exports it as `export * as ns from`.
             let imported = self
                 .import_bindings
                 .get(from)
@@ -1710,7 +1734,7 @@ impl Resolver {
                 .and_then(Option::as_ref);
             if let Some(bound) = imported
                 && let Some(file) = bound.file.as_deref().filter(|f| !f.is_empty())
-                && let Some(Origin::Namespace(module)) = self.origin_of(file, &bound.name)?
+                && let Some(module) = self.whole_module(file, &bound.name)?
             {
                 return Ok(exact(
                     self.declaration_at(self.origin_of(&module, name)?, call),
@@ -2366,6 +2390,65 @@ mod tests {
             r.resolve("a.ts", &import("Shape", "./index")),
             exact(Some(6))
         );
+    }
+
+    #[test]
+    fn a_member_of_a_namespace_import_is_the_module_s_export_and_a_re_export_ends_where_it_is_declared()
+     {
+        let mut all = files();
+        for (id, path, kind, name) in [
+            (5, "index.ts", labels::FILE, "index.ts"),
+            (6, "b.ts", labels::FUNCTION, "own"),
+        ] {
+            all.push(candidate(id, path, kind, name));
+        }
+        let export = |name: &str, original: &str, source: Option<&str>| ExtractedExport::Name {
+            name: name.to_string(),
+            original: original.to_string(),
+            source: source.map(str::to_string),
+            target: None,
+        };
+        let star = ExtractedExport::Star {
+            source: "./b".to_string(),
+        };
+        let exports = HashMap::from([
+            (
+                "index.ts".to_string(),
+                vec![export("renamed", "helper", Some("./b")), star],
+            ),
+            ("b.ts".to_string(), vec![export("helper", "helper", None)]),
+        ]);
+        let whole = ExtractedEdge {
+            local: Some("ns".to_string()),
+            ..import(WHOLE_MODULE, "./index")
+        };
+        let pending = [Pending {
+            from: "a.ts".to_string(),
+            edge: whole.clone(),
+        }];
+        let config = ImportConfig::default();
+        let r = Resolver::new(all, &pending, config, exports, &HashSet::new());
+        let member = |name: &str| ExtractedEdge {
+            hint: Some("ns".to_string()),
+            ..call(name, 2)
+        };
+        assert_eq!(r.resolve("a.ts", &whole), exact(Some(5)));
+        assert_eq!(r.resolve("a.ts", &member("helper")), exact(Some(3)));
+        assert_eq!(r.resolve("a.ts", &member("renamed")), exact(Some(3)));
+        // A name the module declares and does not export is no member of it.
+        assert_eq!(r.resolve("a.ts", &member("own")), None);
+        let given = |name: &str, module: &str| {
+            let edge = ExtractedEdge {
+                kind: RE_EXPORT.to_string(),
+                ..import(name, module)
+            };
+            assert!(proof_only(&edge));
+            r.resolve("a.ts", &edge)
+        };
+        assert_eq!(given(WHOLE_MODULE, "./index"), exact(Some(5)));
+        assert_eq!(given("renamed", "./index"), exact(Some(3)));
+        assert_eq!(given("gone", "./index"), None);
+        assert_eq!(given("helper", "pkg"), None);
     }
 
     #[test]

@@ -112,7 +112,15 @@ export declare function areaEdges(db: Database, layer: string, options?: AreaEdg
 export type DeadCodeCategory = (typeof DEAD_CODE_CATEGORIES)[number];
 export type DeadCodeKind = (typeof DEAD_CODE_KINDS)[number];
 /**
- * One listed symbol or table. `unresolvedSameName` counts the unresolved calls, and the reads of
+ * Where the uses of a row come from: nothing uses it (`unused`), nothing uses it but some file
+ * re-exports it (`re-export-only`, TypeScript and JavaScript), test code alone (`test-only`),
+ * production code that tests alone reach, at any depth (`test-only-chain`), or a production user not
+ * known to be so (`production`). A table's are its readers.
+ */
+export type DeadCodeReachability = "unused" | "re-export-only" | "test-only" | "test-only-chain" | "production";
+/**
+ * One listed symbol or table, a table at the statement that creates it, or at a production reader
+ * when only test code creates it. `unresolvedSameName` counts the unresolved calls, and the reads of
  * a member as a value on no proof, whose name is its short name: each may still reach it, so the
  * higher the count, the likelier the row is a false positive.
  */
@@ -123,6 +131,9 @@ export type DeadCodeRow = {
   path: string;
   line: number | null;
   unresolvedSameName: number;
+  reachability: DeadCodeReachability;
+  /** The lines its declaration takes; null for a table. */
+  lineCount: number | null;
 };
 export type DeadCodeOptions = {
   category?: DeadCodeCategory;
@@ -136,10 +147,29 @@ export type DeadCodeAnswer = {
   /** The rows of each list the kind and area filters keep, whatever the category asked. */
   totals: Record<DeadCodeCategory, number>;
   /**
-   * The symbols only test code calls that `test-only` leaves out, since an unresolved use in
-   * production code has their name and may reach them. Filtered as the totals are; 0 when none.
+   * The symbols `test-only` would list, chain rows included, if unresolved same-name uses were
+   * ignored, and that no list has with them. Filtered as the totals are; 0 when none.
    */
   testOnlyLeftOut: number;
+  /**
+   * The symbols `unused` would list if unresolved same-name uses were ignored, and that no list
+   * has with them: methods that implement an interface's or an abstract one. Filtered as the totals
+   * are; 0 when none.
+   */
+  unusedLeftOut: number;
+  /**
+   * The methods `unused` and `test-only` leave out, since their class has a base class outside the
+   * repo, which may call them; a `#private` one is never among them. TypeScript and JavaScript only.
+   * Filtered as the totals are; 0 when none.
+   */
+  outsideBaseLeftOut: number;
+  /**
+   * The tables `unwritten-table` holds back, all of its rows, since production code writes a table
+   * whose name it makes at run time. Filtered as the totals are; 0 when it writes none.
+   */
+  unwrittenTablesHeldBack: number;
+  /** The lines the rows of the asked lists take, on every page; a line that two rows share counts once. */
+  totalLineCount: number;
   /** This page: the lists in order, each surest first (fewest unresolved calls of its name), then by path and line. */
   rows: DeadCodeRow[];
   offset: number;
@@ -149,9 +179,11 @@ export type DeadCodeAnswer = {
 };
 /**
  * The layer's dead code in four lists: production functions and classes nothing references
- * (`unused`), those only test code calls (`test-only`), exported ones only their own file uses
- * (`file-local`), and tables production code reads but no production code writes
- * (`unwritten-table`). Each row counts the unresolved calls of its name, shown and never filtered.
+ * (`unused`), those only test code reaches (`test-only`), exported ones only their own file uses
+ * (`file-local`), and tables the repo creates and production code reads but no
+ * production code writes (`unwritten-table`). Each row counts the unresolved uses of its name; such a use
+ * leaves a symbol out of `test-only` (`testOnlyLeftOut`) and a method that implements an interface's or
+ * an abstract one out of `unused` (`unusedLeftOut`), and filters nothing else.
  * A layer built by an older extractor throws OlderExtractorError.
  */
 export declare function deadCode(db: Database, layer: string, options?: DeadCodeOptions): DeadCodeAnswer;
@@ -172,6 +204,10 @@ export type DuplicateGroup = {
   key: string;
   family?: string;
   count: number;
+  /** How many members share one body across files, the first listed when bodyLines is 3 or more; 0 with none. */
+  sameBody: number;
+  /** The lines of that body, its declaration included; 0 with none. */
+  bodyLines: number;
   members: DuplicateMember[];
   more: number;
 };
@@ -208,7 +244,8 @@ export declare function normalizeSignature(signature: string, lang?: string): st
  * Groups of named symbols that look like copies: by `name`, the same short name in one kind family
  * defined in two or more files; by `signature`, functions and methods with the same normalized
  * signature (normalizeSignature).
- * Name groups come before signature groups, each sorted by count, most first; each lists at most
+ * Name groups come before signature groups. In each, groups whose members share an identical body of 3
+ * lines or more across files come first, by duplicated lines, then the rest by count; each lists at most
  * DUPLICATE_MEMBERS_MAX members and counts the rest. Throws UnknownKindError or UnknownAreaError.
  */
 export declare function duplicates(db: Database, layer: string, options?: DuplicatesOptions): DuplicatesResult;
@@ -661,11 +698,16 @@ export type ImpactAnswer = {
   offset: number;
   limit: number;
   more: number;
+  /** The tests that cover the symbol or any caller, paged by the same `offset` and `limit`. */
   tests: CoveringTest[];
+  testTotal: number;
+  testMore: number;
   mayCallers?: MayImpactCaller[];
   mayTotal?: number;
   mayMore?: number;
   mayTests?: CoveringTest[];
+  mayTestTotal?: number;
+  mayTestMore?: number;
 } | {
   symbol: null;
   miss: NameMiss;

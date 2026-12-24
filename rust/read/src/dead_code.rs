@@ -23,6 +23,40 @@ const TEST_ONLY: &str = "test-only";
 const FILE_LOCAL: &str = "file-local";
 const UNWRITTEN_TABLE: &str = "unwritten-table";
 const DEAD_CODE_CATEGORIES: [&str; 4] = [UNUSED, TEST_ONLY, FILE_LOCAL, UNWRITTEN_TABLE];
+
+/// Where the uses of a listed row come from: `DeadCodeReachability`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reachability {
+    /// Nothing uses it.
+    Unused,
+    /// Nothing uses it, and some file re-exports it.
+    ReExportOnly,
+    /// Only test code uses it.
+    TestOnly,
+    /// Production code uses it, and tests alone reach every such user, at any depth.
+    TestOnlyChain,
+    /// A production user is not known to be reached from tests alone.
+    Production,
+}
+
+impl Reachability {
+    fn name(self) -> &'static str {
+        match self {
+            Reachability::Unused => "unused",
+            Reachability::ReExportOnly => "re-export-only",
+            Reachability::TestOnly => "test-only",
+            Reachability::TestOnlyChain => "test-only-chain",
+            Reachability::Production => "production",
+        }
+    }
+}
+
+impl serde::Serialize for Reachability {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
 /// `NODE_LABELS.function`, `.method`, `.type` and `.dataSource`.
 const FUNCTION_KIND: &str = "function";
 const METHOD_KIND: &str = "method";
@@ -33,6 +67,15 @@ const DEAD_CODE_LIMIT: f64 = 50.0;
 const DEAD_CODE_LIMIT_MAX: f64 = 200.0;
 /// The hint of a write that creates its table: `CREATING_WRITE` in src/languages/contract.ts.
 const CREATING_WRITE: &str = "creates";
+/// The hint of a use of a type a heritage clause writes: `HERITAGE` in rust/extract/src/contract.rs.
+const HERITAGE: &str = "<heritage>";
+/// The kind of an edge from a file to what it re-exports: `RE_EXPORT` in rust/extract/src/contract.rs.
+const RE_EXPORT: &str = "re_exports";
+/// Whether the symbol `s` is written in TypeScript or JavaScript.
+const IN_SCRIPT: &str = "EXISTS (SELECT 1 FROM files f WHERE f.layer = s.layer AND f.path = s.path AND f.lang IN ('typescript', 'tsx', 'javascript'))";
+/// The SQL test that the data source `t` is the store alone, which a statement whose table name is
+/// made at run time reaches.
+const STORE_NODE: &str = "t.kind = 'data_source' AND t.signature = 'database'";
 /// The prefixes of SQLite's own catalog: `CATALOG_PREFIXES`.
 const CATALOG_PREFIXES: [&str; 2] = ["sqlite_", "pragma_"];
 
@@ -56,6 +99,9 @@ pub struct DeadCodeRow {
     path: String,
     line: Option<i64>,
     unresolved_same_name: i64,
+    reachability: Reachability,
+    /// The lines its declaration takes; none for a table.
+    line_count: Option<i64>,
 }
 
 to_js_in_order!(DeadCodeRow {
@@ -65,6 +111,8 @@ to_js_in_order!(DeadCodeRow {
     path: "path",
     line: "line",
     unresolved_same_name: "unresolvedSameName",
+    reachability: "reachability",
+    line_count: "lineCount",
 });
 
 /// The rows of each list: `Record<DeadCodeCategory, number>`, in the order of the categories.
@@ -85,7 +133,14 @@ to_js_in_order!(Totals {
 /// What the listing answers: `DeadCodeAnswer`.
 pub struct DeadCodeAnswer {
     totals: Totals,
+    /// The symbols `test-only` would list if unresolved same-name uses were ignored, and no list has.
     test_only_left_out: i64,
+    /// The same for `unused`.
+    unused_left_out: i64,
+    /// The methods left out of `unused` and `test-only` since a base class outside the repo may call them.
+    outside_base_left_out: i64,
+    unwritten_tables_held_back: i64,
+    total_line_count: i64,
     rows: Vec<DeadCodeRow>,
     offset: f64,
     limit: f64,
@@ -95,6 +150,10 @@ pub struct DeadCodeAnswer {
 to_js_in_order!(DeadCodeAnswer {
     totals: "totals",
     test_only_left_out: "testOnlyLeftOut",
+    unused_left_out: "unusedLeftOut",
+    outside_base_left_out: "outsideBaseLeftOut",
+    unwritten_tables_held_back: "unwrittenTablesHeldBack",
+    total_line_count: "totalLineCount",
     rows: "rows",
     offset: "offset",
     limit: "limit",
@@ -124,6 +183,19 @@ struct RefInto {
     kind: String,
     path: String,
     target: i64,
+}
+
+impl RefInto {
+    /// The same reference, into `target`.
+    fn to(&self, target: i64) -> RefInto {
+        RefInto {
+            id: self.id,
+            qualified_name: self.qualified_name.clone(),
+            kind: self.kind.clone(),
+            path: self.path.clone(),
+            target,
+        }
+    }
 }
 
 /// `refsInto`: the `kinds` references into the symbols `ids`.
@@ -172,6 +244,34 @@ fn type_users(db: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<RefInto>> {
         .collect()
 }
 
+/// A use of each member under a computed name of a class expression, which has no symbol of its own:
+/// the class is a value, used where it is written, so the symbol that writes it uses the member. One
+/// a variable of the file holds is left to `holders_of`, as a function in a literal there is.
+fn class_expression_writers(db: &Connection, layer: &str) -> rusqlite::Result<Vec<RefInto>> {
+    let members: Vec<(RefInto, String, String)> = db
+        .prepare_cached(&format!(
+            "SELECT p.id, p.qualified_name, p.kind, p.path, s.id, s.qualified_name, s.signature FROM symbols s JOIN symbols p ON p.id = s.parent_id
+            WHERE s.layer = ? AND s.kind = '{METHOD_KIND}' AND p.kind <> '{TYPE_KIND}' AND {IN_SCRIPT}
+            ORDER BY s.id"
+        ))?
+        .query_map(params![layer], |row| {
+            let writer = RefInto {
+                id: row.get(0)?,
+                qualified_name: row.get(1)?,
+                kind: row.get(2)?,
+                path: row.get(3)?,
+                target: row.get(4)?,
+            };
+            Ok((writer, row.get(5)?, row.get(6)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(members
+        .into_iter()
+        .filter(|(_, name, signature)| has_computed_name(name, signature))
+        .map(|(writer, ..)| writer)
+        .collect())
+}
+
 /// `mayEdgesInto`: the may edges into the symbols `ids`.
 fn may_edges_into(db: &Connection, layer: &str, ids: &[i64]) -> rusqlite::Result<Vec<RefInto>> {
     if ids.is_empty() {
@@ -200,6 +300,9 @@ struct DeclaredSymbol {
     makes_objects: i64,
     constructs: i64,
     parent_id: Option<i64>,
+    default_export: i64,
+    /// Whether it is a member of a class under a computed name (`has_computed_name`).
+    computed_member: bool,
 }
 
 /// `namedSymbolsOfKinds`: the named symbols of the layer of one of `kinds`, by path and line.
@@ -211,14 +314,21 @@ fn named_symbols_of_kinds(
     let kinds = serde_json::to_string(kinds)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     db.prepare_cached(&format!(
-        "SELECT {SYMBOL_ROW_COLUMNS}, s.makes_objects, s.constructs, s.parent_id FROM symbols s WHERE s.layer = ? AND s.unnamed = 0 AND s.kind IN (SELECT value FROM json_each(?)) ORDER BY s.path, s.start_line, s.qualified_name"
+        "SELECT {SYMBOL_ROW_COLUMNS}, s.makes_objects, s.constructs, s.parent_id, s.default_export,
+            s.kind = '{METHOD_KIND}' AND {IN_SCRIPT} AND EXISTS (SELECT 1 FROM symbols p WHERE p.id = s.parent_id AND p.kind = '{TYPE_KIND}')
+        FROM symbols s WHERE s.layer = ? AND s.unnamed = 0 AND s.kind IN (SELECT value FROM json_each(?)) ORDER BY s.path, s.start_line, s.qualified_name"
     ))?
     .query_map(params![layer, kinds], |row| {
+        let symbol = symbol_row(row)?;
+        let of_class: bool = row.get(14)?;
         Ok(DeclaredSymbol {
-            row: symbol_row(row)?,
+            computed_member: of_class
+                && has_computed_name(&symbol.qualified_name, &symbol.signature),
+            row: symbol,
             makes_objects: row.get(10)?,
             constructs: row.get(11)?,
             parent_id: row.get(12)?,
+            default_export: row.get(13)?,
         })
     })?
     .collect()
@@ -240,16 +350,22 @@ struct TableRef {
     qualified_name: String,
     kind: String,
     path: String,
+    line: Option<i64>,
     table_id: i64,
     creating: bool,
 }
 
-/// `tableRefs`: every `edge` (a read or a write) of a table in the layer.
-fn table_refs(db: &Connection, layer: &str, edge: &str) -> rusqlite::Result<Vec<TableRef>> {
+/// `tableRefs`: every `edge` (a read or a write) in the layer of a data source `t` that `target`, an
+/// SQL test, holds for: a table (`is_table_node`) or the store alone (`STORE_NODE`).
+fn table_refs(
+    db: &Connection,
+    layer: &str,
+    edge: &str,
+    target: &str,
+) -> rusqlite::Result<Vec<TableRef>> {
     db.prepare_cached(&format!(
         "SELECT s.id, s.qualified_name, s.kind, s.path, e.line, t.id AS table_id, t.qualified_name AS table_name, e.hint FROM edges e {NAMED_SOURCE} JOIN symbols t ON t.id = e.dst_id
-        WHERE e.layer = ? AND e.kind = ? AND {} ORDER BY t.qualified_name, s.path, e.line",
-        is_table_node("t")
+        WHERE e.layer = ? AND e.kind = ? AND {target} ORDER BY t.qualified_name, s.path, e.line"
     ))?
     .query_map(params![layer, edge], |row| {
         let hint: Option<String> = row.get(7)?;
@@ -258,6 +374,7 @@ fn table_refs(db: &Connection, layer: &str, edge: &str) -> rusqlite::Result<Vec<
             qualified_name: row.get(1)?,
             kind: row.get(2)?,
             path: row.get(3)?,
+            line: row.get(4)?,
             table_id: row.get(5)?,
             creating: hint.as_deref() == Some(CREATING_WRITE),
         })
@@ -269,24 +386,50 @@ fn table_refs(db: &Connection, layer: &str, edge: &str) -> rusqlite::Result<Vec<
 struct Listed {
     row: DeadCodeRow,
     kept_by: Vec<(String, String)>,
-    /// Whether the row is only counted: a symbol only tests call, which production code may use.
-    left_out: bool,
+    /// Why the row is only counted, when it is.
+    left_out: Option<LeftOut>,
 }
 
-/// `judgedSymbols`: the functions, methods and classes the graph can judge.
+/// What may use a symbol that nothing is proven to use, or nothing but tests, or write a table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeftOut {
+    /// `test-only` would list it if unresolved same-name uses were ignored.
+    UnresolvedTestOnly,
+    /// `unused` would list it if they were.
+    UnresolvedUnused,
+    /// A base class outside the repo may call the method.
+    OutsideBase,
+    /// A production write to a name made at run time may fill the table.
+    UnnamedWrite,
+}
+
+/// The methods TypeScript declares with no body, so with no code to remove: those of an interface or
+/// an object type, and the abstract ones of a class.
+fn declared_only(db: &Connection, layer: &str) -> rusqlite::Result<HashSet<i64>> {
+    db.prepare_cached(&format!(
+        "SELECT s.id, p.makes_objects = 0, s.signature FROM symbols s JOIN symbols p ON p.id = s.parent_id
+        WHERE s.layer = ? AND s.kind = '{METHOD_KIND}' AND p.kind = '{TYPE_KIND}' AND {IN_SCRIPT}"
+    ))?
+    .query_map(params![layer], |row| {
+        let signature: String = row.get(2)?;
+        let declared = row.get(1)? || is_abstract(&signature);
+        Ok(declared.then_some(row.get(0)?))
+    })?
+    .filter_map(Result::transpose)
+    .collect()
+}
+
+/// `judgedSymbols`: the functions, methods and classes the graph can judge, none of `declared`.
 fn judged_symbols(
     db: &Connection,
     layer: &str,
-    kind: Option<&str>,
+    declared: &HashSet<i64>,
 ) -> rusqlite::Result<Vec<DeclaredSymbol>> {
-    let kinds: Vec<&str> = match kind {
-        None => vec![FUNCTION_KIND, METHOD_KIND, TYPE_KIND],
-        Some(DATA_SOURCE_KIND) => Vec::new(),
-        Some(kind) => vec![kind],
-    };
+    let kinds = [FUNCTION_KIND, METHOD_KIND, TYPE_KIND];
     Ok(named_symbols_of_kinds(db, layer, &kinds)?
         .into_iter()
         .filter(|s| s.row.kind != TYPE_KIND || s.makes_objects == 1)
+        .filter(|s| !declared.contains(&s.row.id))
         .collect())
 }
 
@@ -398,6 +541,30 @@ fn accessor_half(signature: &str) -> Option<(bool, bool)> {
     Some((tokens[keyword] == "set", on_class))
 }
 
+/// Whether a method's signature has the modifier `abstract`: the word before its name, so before its
+/// parameters. A method named `abstract` and an `abstract new () => T` in a return type have none.
+fn is_abstract(signature: &str) -> bool {
+    let tokens = top_level_tokens(signature);
+    let name_end = tokens.iter().position(|t| *t == "(").unwrap_or(0);
+    (0..name_end).any(|at| {
+        tokens[at] == "abstract"
+            && (at == 0 || !matches!(tokens[at - 1], "@" | "."))
+            && !matches!(tokens[at + 1], "(" | "<" | "?")
+    })
+}
+
+/// Whether a member's name is an expression in brackets, as `[Symbol.iterator]` is: no name links a
+/// use to it. The graph names a member with `["load"]` by its string, `load`.
+fn has_computed_name(qualified_name: &str, signature: &str) -> bool {
+    qualified_name.ends_with(']') && top_level_tokens(signature).contains(&"[")
+}
+
+/// Whether a member is `#private`, which only its own class can name. A member written `"#load"` has
+/// the same name in the graph and is an ordinary one.
+fn is_hash_private(name: &str, signature: &str) -> bool {
+    name.starts_with('#') && top_level_tokens(signature).contains(&name)
+}
+
 /// The tokens of a signature outside its brackets: each word, string and other character, and an
 /// opening bracket for a whole bracketed part. Comments are left out.
 fn top_level_tokens(signature: &str) -> Vec<&str> {
@@ -442,9 +609,10 @@ fn string_length(text: &str, quote: char) -> Option<usize> {
     None
 }
 
-/// `classOf`: the class a constructor held by its class constructs.
+/// `classOf`: the class whose uses are the symbol's too: that of a constructor held by its class, or
+/// of a member under a computed name.
 fn class_of(symbol: &DeclaredSymbol) -> Option<i64> {
-    if symbol.constructs == 1 {
+    if symbol.constructs == 1 || symbol.computed_member {
         symbol.parent_id
     } else {
         None
@@ -467,7 +635,7 @@ fn unresolved_by_name(db: &Connection, layer: &str) -> rusqlite::Result<HashMap<
 }
 
 /// Those of `symbols` whose short name an unresolved use in production code has, so production code
-/// may use them. A use of a class is one of its constructor, so a constructor has its class's name too.
+/// may use them. A use of a class is one of the members `class_of` gives it for, so these have its name too.
 fn maybe_used_in_production(
     db: &Connection,
     layer: &str,
@@ -535,8 +703,8 @@ fn by_target(refs: Vec<RefInto>) -> HashMap<i64, Vec<RefInto>> {
     map
 }
 
-/// The references into the symbol `id` and, for a constructor, into its class `cls`, but none from
-/// the constructor itself.
+/// The references into the symbol `id` and into the class `cls` it is used with (`class_of`), but none
+/// from the symbol itself.
 fn refs_of(refs: &HashMap<i64, Vec<RefInto>>, id: i64, cls: Option<i64>) -> Vec<&RefInto> {
     let own = refs.get(&id).into_iter().flatten();
     let of_class = cls
@@ -607,14 +775,241 @@ fn category_of(
     Ok(None)
 }
 
+/// A use of a symbol: the named symbol it is in, and whether that is test code.
+#[derive(Clone, Copy)]
+struct User {
+    id: i64,
+    test: bool,
+}
+
+/// The symbols of `users`, the uses of each judged symbol, that tests alone reach: each user of one
+/// is test code or such a symbol itself, and a test is at the start of some chain into it. None of
+/// `maybe_used`, which production code may use, is one, nor is anything such a symbol uses.
+fn reached_from_tests_alone(
+    users: &HashMap<i64, Vec<User>>,
+    maybe_used: &HashSet<i64>,
+) -> HashSet<i64> {
+    let mut used_by: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (&id, users) in users {
+        for user in users.iter().filter(|user| !user.test) {
+            used_by.entry(user.id).or_default().push(id);
+        }
+    }
+    let uses_of = |id: &i64| used_by.get(id).into_iter().flatten().copied();
+    // Every used symbol, less those a production user outside the set reaches: a cycle stays whole.
+    let mut kept: HashSet<i64> = users
+        .iter()
+        .filter(|(id, users)| !users.is_empty() && !maybe_used.contains(id))
+        .map(|(&id, _)| id)
+        .collect();
+    let mut outside: Vec<i64> = used_by
+        .keys()
+        .copied()
+        .filter(|id| !kept.contains(id))
+        .collect();
+    while let Some(id) = outside.pop() {
+        outside.extend(uses_of(&id).filter(|used| kept.remove(used)));
+    }
+    // A cycle that no test reaches is no chain of a test.
+    let mut frontier: Vec<i64> = kept
+        .iter()
+        .copied()
+        .filter(|id| users[id].iter().any(|user| user.test))
+        .collect();
+    let mut reached: HashSet<i64> = frontier.iter().copied().collect();
+    while let Some(id) = frontier.pop() {
+        frontier.extend(uses_of(&id).filter(|used| kept.contains(used) && reached.insert(*used)));
+    }
+    reached
+}
+
+/// Those of `symbols` some file re-exports: by name, or by a star that names the symbol's file, which
+/// gives what the file exports but its default export. A member goes with its class (`class_of`).
+fn re_exported(
+    db: &Connection,
+    layer: &str,
+    symbols: &[&DeclaredSymbol],
+) -> rusqlite::Result<HashSet<i64>> {
+    let mut targets = db.prepare_cached(&format!(
+        "SELECT DISTINCT d.id, d.kind = 'file', d.path FROM edges e JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND e.kind = '{RE_EXPORT}'"
+    ))?;
+    let mut by_name: HashSet<i64> = HashSet::new();
+    let mut by_star: HashSet<String> = HashSet::new();
+    let mut rows = targets.query(params![layer])?;
+    while let Some(row) = rows.next()? {
+        if row.get(1)? {
+            by_star.insert(row.get(2)?);
+        } else {
+            by_name.insert(row.get(0)?);
+        }
+    }
+    let mut given: HashSet<i64> = symbols
+        .iter()
+        .filter(|s| {
+            by_name.contains(&s.row.id)
+                || s.row.exported == 1 && s.default_export == 0 && by_star.contains(&s.row.path)
+        })
+        .map(|s| s.row.id)
+        .collect();
+    let members: Vec<i64> = symbols
+        .iter()
+        .filter(|s| class_of(s).is_some_and(|class| given.contains(&class)))
+        .map(|s| s.row.id)
+        .collect();
+    given.extend(members);
+    Ok(given)
+}
+
+/// Each of the symbols `ids` with the files that re-export it by name and use it in no other way, as
+/// `import { x } from "./m"; export { x };` does.
+fn only_re_exporters(db: &Connection, ids: &[i64]) -> rusqlite::Result<HashSet<(i64, String)>> {
+    db.prepare_cached(&format!(
+        "SELECT e.dst_id, s.path FROM edges e JOIN symbols s ON s.id = e.src_id WHERE e.dst_id IN (SELECT value FROM json_each(?))
+        GROUP BY e.dst_id, s.path HAVING sum(e.kind = '{RE_EXPORT}') > 0 AND sum(e.kind NOT IN ('{RE_EXPORT}', 'imports')) = 0"
+    ))?
+    .query_map([json_ids(ids)], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .collect()
+}
+
+/// What the graph has of the uses of one judged symbol, with those of what it is used with.
+struct Uses<'a> {
+    symbol: &'a DeclaredSymbol,
+    calling: Vec<&'a RefInto>,
+    /// The imports from other files, each with whether its file only exports the symbol again.
+    importing: Vec<(&'a RefInto, bool)>,
+    /// The may edges, and the calls and may edges of a method above its class.
+    mays: Vec<&'a RefInto>,
+    /// The unresolved uses of the name of a method it implements.
+    by_name: Vec<&'a RefInto>,
+}
+
+/// The unresolved uses that have a symbol's name: read, or ignored as if the code had none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SameNameUses {
+    Read,
+    Ignored,
+}
+
+/// The list each symbol of `uses` is in, in their order, with who reaches it, and the symbols that
+/// tests alone reach. A symbol of `from_outside` ends a test's chain, but is not taken out of its
+/// own list here.
+fn classify(
+    db: &Connection,
+    layer: &str,
+    uses: &[Uses],
+    from_outside: &HashSet<i64>,
+    re_exported: &HashSet<i64>,
+    same_name: SameNameUses,
+    judge: &mut TestJudge,
+) -> rusqlite::Result<(Vec<Option<(&'static str, Reachability)>>, HashSet<i64>)> {
+    let mut direct = Vec::new();
+    let mut users: HashMap<i64, Vec<User>> = HashMap::new();
+    for of in uses {
+        let by_name = match same_name {
+            SameNameUses::Read => of.by_name.as_slice(),
+            SameNameUses::Ignored => &[],
+        };
+        let proven: Vec<Judged> = of
+            .calling
+            .iter()
+            .chain(&of.mays)
+            .map(|r| judged(r))
+            .collect();
+        let proven_test = judge.verdicts(db, layer, &proven)?;
+        let named: Vec<Judged> = by_name.iter().map(|r| judged(r)).collect();
+        let named_test = judge.verdicts(db, layer, &named)?;
+        // A use by name alone does not decide `test-only` here: `maybe_used` below holds such a symbol
+        // back from the list.
+        let may_callers: Vec<(&str, bool)> = of
+            .mays
+            .iter()
+            .zip(&proven_test[of.calling.len()..])
+            .map(|(r, test)| (r.path.as_str(), test.is_some()))
+            .chain(by_name.iter().map(|r| (r.path.as_str(), true)))
+            .collect();
+        // An import a file only exports again is no use when nothing else uses the symbol.
+        let otherwise_used = !of.calling.is_empty() || !may_callers.is_empty();
+        let importing: Vec<&RefInto> = of
+            .importing
+            .iter()
+            .filter(|(_, only_re_exports)| otherwise_used || !only_re_exports)
+            .map(|(r, _)| *r)
+            .collect();
+        direct.push(category_of(
+            db,
+            layer,
+            &of.symbol.row,
+            &of.calling,
+            &importing,
+            &may_callers,
+            judge,
+        )?);
+        let user = |(user, test): (&Judged, &Option<_>)| User {
+            id: user.id,
+            test: test.is_some(),
+        };
+        let proven_users = proven.iter().zip(&proven_test).map(user);
+        let named_users = named.iter().zip(&named_test).map(user);
+        users.insert(
+            of.symbol.row.id,
+            proven_users
+                .chain(named_users.filter(|user| user.test))
+                .collect(),
+        );
+    }
+    // Tests are not known to be the only users of a symbol that production code may use.
+    let maybe_used = match same_name {
+        SameNameUses::Read => {
+            let tested = reached_from_tests_alone(&users, &HashSet::new());
+            let candidates: Vec<&DeclaredSymbol> = uses
+                .iter()
+                .map(|of| of.symbol)
+                .filter(|s| tested.contains(&s.row.id) && !from_outside.contains(&s.row.id))
+                .collect();
+            maybe_used_in_production(db, layer, &candidates, judge)?
+        }
+        SameNameUses::Ignored => HashSet::new(),
+    };
+    // Nor is a base class outside the repo known not to call a method.
+    let not_proven: HashSet<i64> = maybe_used.union(from_outside).copied().collect();
+    let tested = reached_from_tests_alone(&users, &not_proven);
+    let lists = uses
+        .iter()
+        .zip(direct)
+        .map(|(of, category)| {
+            let id = of.symbol.row.id;
+            let reachability = if category == Some(UNUSED) {
+                if re_exported.contains(&id) {
+                    Reachability::ReExportOnly
+                } else {
+                    Reachability::Unused
+                }
+            } else if !tested.contains(&id) {
+                Reachability::Production
+            } else if users[&id].iter().all(|user| user.test) {
+                Reachability::TestOnly
+            } else {
+                Reachability::TestOnlyChain
+            };
+            let category = match reachability {
+                Reachability::TestOnlyChain => TEST_ONLY,
+                _ => category.filter(|c| *c != TEST_ONLY || !maybe_used.contains(&id))?,
+            };
+            Some((category, reachability))
+        })
+        .collect();
+    Ok((lists, tested))
+}
+
+/// The rows of the functions, methods and classes, and the symbols that tests alone reach.
 fn symbol_rows(
     db: &Connection,
     layer: &str,
-    kind: Option<&str>,
     unresolved: &HashMap<String, i64>,
     judge: &mut TestJudge,
-) -> rusqlite::Result<Vec<Listed>> {
-    let all = judged_symbols(db, layer, kind)?;
+) -> rusqlite::Result<(Vec<Listed>, HashSet<i64>)> {
+    let declared = declared_only(db, layer)?;
+    let all = judged_symbols(db, layer, &declared)?;
     // Symbols in test code are never listed: the graph cannot judge what a test needs.
     let refs: Vec<Judged> = all
         .iter()
@@ -632,7 +1027,7 @@ fn symbol_rows(
         .filter(|(_, test)| test.is_none())
         .map(|(s, _)| s)
         .collect();
-    // A constructor's class is read too: a use of the class is a use of its constructor.
+    // The class of a constructor or of a member under a computed name is read too (`class_of`).
     let mut seen = HashSet::new();
     let ids: Vec<i64> = symbols
         .iter()
@@ -644,11 +1039,19 @@ fn symbol_rows(
     let not_self = |refs: Vec<RefInto>| refs.into_iter().filter(|r| r.id != r.target).collect();
     let mut using: Vec<RefInto> = not_self(refs_into(db, &ids, &CALL_EDGES)?);
     using.extend(type_users(db, &ids)?);
+    let holders = holders_of(db, layer, &symbols)?;
+    let writers = class_expression_writers(db, layer)?;
+    using.extend(
+        writers
+            .into_iter()
+            .filter(|r| !holders.contains_key(&r.target)),
+    );
     let callers = by_target(using);
     let importers = by_target(refs_into(db, &ids, &["imports"])?);
+    let re_exported = re_exported(db, layer, &symbols)?;
+    let only_re_exporters = only_re_exporters(db, &ids)?;
     // A function written in the value of a variable or a field is used where that holder is read
     // (trustmybot/code-graph#58): the holder's readers and importers count as its own.
-    let holders = holders_of(db, layer, &symbols)?;
     let holder_ids: Vec<i64> = holders
         .values()
         .copied()
@@ -658,13 +1061,24 @@ fn symbol_rows(
     let holder_readers = by_target(refs_into(db, &holder_ids, &HOLDER_READ_EDGES)?);
     let holder_importers = by_target(refs_into(db, &holder_ids, &["imports"])?);
     let mays = by_target(not_self(may_edges_into(db, layer, &ids)?));
-    let inherited = inherited_callers(db, layer, &symbols)?;
+    let Inherited {
+        proven: inherited,
+        by_name,
+    } = inherited_callers(db, layer, &symbols, &declared)?;
+    let from_outside = called_from_outside(db, &symbols)?;
     let pairs = accessor_pairs(&symbols);
-    let mut listed = Vec::new();
-    let mut only_tested = Vec::new();
+    // Every user is judged in one read; the loop asks for the same verdicts.
+    let every_user: Vec<Judged> = [&callers, &holder_readers, &mays, &inherited, &by_name]
+        .into_iter()
+        .flat_map(HashMap::values)
+        .flatten()
+        .map(judged)
+        .collect();
+    judge.verdicts(db, layer, &every_user)?;
+    let mut uses = Vec::new();
     for symbol in symbols {
         let cls = class_of(symbol);
-        // Its own references and, for a constructor, its class's, but none from the constructor
+        // Its own references and those of the class it is used with, but none from the symbol
         // itself; for an accessor's half, the other's too, but none from either.
         let id = symbol.row.id;
         let half = pairs.get(&id).copied();
@@ -676,77 +1090,95 @@ fn symbol_rows(
             }
             found
         };
-        let may_refs: Vec<&RefInto> = into(&mays)
-            .into_iter()
-            .chain(inherited.get(&id).into_iter().flatten())
-            .collect();
-        let may_judged: Vec<Judged> = may_refs.iter().map(|r| judged(r)).collect();
-        let may_test = judge.verdicts(db, layer, &may_judged)?;
-        let may_callers: Vec<(&str, bool)> = may_refs
-            .iter()
-            .zip(may_test)
-            .map(|(r, test)| (r.path.as_str(), test.is_some()))
-            .collect();
         let holder = holders.get(&id).copied();
         let of_holder = |refs| refs_of_holder(refs, holder, id);
-        let importing: Vec<&RefInto> = into(&importers)
+        let mut calling = into(&callers);
+        calling.extend(of_holder(&holder_readers));
+        let importing = into(&importers)
             .into_iter()
             .chain(of_holder(&holder_importers))
             .filter(|r| r.path != symbol.row.path)
+            .map(|r| (r, only_re_exporters.contains(&(r.target, r.path.clone()))))
             .collect();
-        let mut calling = into(&callers);
-        calling.extend(of_holder(&holder_readers));
-        let Some(category) = category_of(
+        let mut may_refs = into(&mays);
+        may_refs.extend(inherited.get(&id).into_iter().flatten());
+        uses.push(Uses {
+            symbol,
+            calling,
+            importing,
+            mays: may_refs,
+            by_name: by_name.get(&id).into_iter().flatten().collect(),
+        });
+    }
+    let mut classified = |same_name| {
+        classify(
             db,
             layer,
-            &symbol.row,
-            &calling,
-            &importing,
-            &may_callers,
+            &uses,
+            &from_outside,
+            &re_exported,
+            same_name,
             judge,
-        )?
-        else {
-            continue;
+        )
+    };
+    let (lists, tested) = classified(SameNameUses::Read)?;
+    let (lists_without, _) = classified(SameNameUses::Ignored)?;
+    let mut listed = Vec::new();
+    for ((of, list), list_without) in uses.iter().zip(lists).zip(lists_without) {
+        let symbol = of.symbol;
+        let held_back = |category| category != FILE_LOCAL && from_outside.contains(&symbol.row.id);
+        // A list has it; or none does, and one would if unresolved same-name uses were ignored.
+        let ((category, reachability), left_out) = match (list, list_without) {
+            (Some(list), _) if !held_back(list.0) => (list, None),
+            (_, Some(list)) if held_back(list.0) => (list, Some(LeftOut::OutsideBase)),
+            (_, Some(list)) if list.0 == UNUSED => (list, Some(LeftOut::UnresolvedUnused)),
+            (_, Some(list)) if list.0 == TEST_ONLY => (list, Some(LeftOut::UnresolvedTestOnly)),
+            _ => continue,
         };
-        if category == TEST_ONLY {
-            only_tested.push(symbol);
-        }
-        listed.push((
-            id,
-            Listed {
-                row: DeadCodeRow {
-                    category,
-                    kind: symbol.row.kind.clone(),
-                    qualified_name: symbol.row.qualified_name.clone(),
-                    path: symbol.row.path.clone(),
-                    line: symbol.row.start_line,
-                    unresolved_same_name: unresolved.get(&symbol.row.name).copied().unwrap_or(0),
-                },
-                kept_by: vec![(symbol.row.path.clone(), symbol.row.qualified_name.clone())],
-                left_out: false,
+        listed.push(Listed {
+            row: DeadCodeRow {
+                category,
+                kind: symbol.row.kind.clone(),
+                qualified_name: symbol.row.qualified_name.clone(),
+                path: symbol.row.path.clone(),
+                line: symbol.row.start_line,
+                unresolved_same_name: unresolved.get(&symbol.row.name).copied().unwrap_or(0),
+                reachability,
+                line_count: symbol
+                    .row
+                    .start_line
+                    .zip(symbol.row.end_line)
+                    .map(|(start, end)| end - start + 1),
             },
-        ));
+            kept_by: vec![(symbol.row.path.clone(), symbol.row.qualified_name.clone())],
+            left_out,
+        });
     }
-    // Tests are not known to be the only callers of a symbol that production code may use.
-    let maybe_used = maybe_used_in_production(db, layer, &only_tested, judge)?;
-    Ok(listed
-        .into_iter()
-        .map(|(id, listed)| Listed {
-            left_out: maybe_used.contains(&id),
-            ..listed
-        })
-        .collect())
+    Ok((listed, tested))
 }
 
-/// The base classes of each class in `classes`, at every depth up the `instantiates` edges an
-/// extends clause makes from a class to a class, nearest first; a cycle is walked once. A class
-/// that a class's body makes outside a method is an `instantiates` edge from the class too: a `new`
-/// in a field initializer (`helper = new Helper()`) is a call, and a JSX element there is marked
-/// as made (`ExtractedEdge::made`), so each has a `call_state`; an extends clause has none.
-fn ancestors_of(db: &Connection, classes: &[i64]) -> rusqlite::Result<HashMap<i64, Vec<i64>>> {
+/// An `extends` clause of a class, as an edge `e`: an `instantiates` edge with no state. A class that
+/// a class's body makes outside a method is an `instantiates` edge from the class too: a `new` in a
+/// field initializer (`helper = new Helper()`) is a call, and a JSX element there is marked as made
+/// (`ExtractedEdge::made`), so each has a `call_state`.
+const EXTENDS: &str = "e.kind = 'instantiates' AND e.call_state IS NULL";
+
+/// Any clause that puts a type above another, as an edge `e`: `EXTENDS`, a class's `implements` or an
+/// interface's `extends`, which the graph stores as a use of a type with the hint `HERITAGE`.
+fn any_heritage() -> String {
+    format!("({EXTENDS} OR e.kind = '{TYPE_USE_EDGE}' AND e.hint = '{HERITAGE}')")
+}
+
+/// The types above each type in `types`, at every depth up the edges `clause` takes from a type to a
+/// type, nearest first; a cycle is walked once.
+fn ancestors_of(
+    db: &Connection,
+    types: &[i64],
+    clause: &str,
+) -> rusqlite::Result<HashMap<i64, Vec<i64>>> {
     let mut parents: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut asked: HashSet<i64> = HashSet::new();
-    let mut frontier: Vec<i64> = classes.to_vec();
+    let mut frontier: Vec<i64> = types.to_vec();
     while !frontier.is_empty() {
         frontier.retain(|id| asked.insert(*id));
         if frontier.is_empty() {
@@ -755,110 +1187,255 @@ fn ancestors_of(db: &Connection, classes: &[i64]) -> rusqlite::Result<HashMap<i6
         let edges: Vec<(i64, i64)> = db
             .prepare_cached(&format!(
                 "SELECT DISTINCT e.src_id, e.dst_id FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
-                WHERE e.src_id IN (SELECT value FROM json_each(?)) AND e.kind = 'instantiates' AND e.call_state IS NULL AND s.kind = '{TYPE_KIND}' AND d.kind = '{TYPE_KIND}' AND e.src_id <> e.dst_id ORDER BY e.src_id, e.dst_id"
+                WHERE e.src_id IN (SELECT value FROM json_each(?)) AND {clause} AND s.kind = '{TYPE_KIND}' AND d.kind = '{TYPE_KIND}' AND e.src_id <> e.dst_id ORDER BY e.src_id, e.dst_id"
             ))?
             .query_map(params![json_ids(&frontier)], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         frontier = Vec::new();
-        for (class, base) in edges {
-            parents.entry(class).or_default().push(base);
-            frontier.push(base);
+        for (below, above) in edges {
+            parents.entry(below).or_default().push(above);
+            frontier.push(above);
         }
     }
     let mut ancestors = HashMap::new();
-    for &class in classes {
-        let mut seen = HashSet::from([class]);
+    for &below in types {
+        let mut seen = HashSet::from([below]);
         let mut order = Vec::new();
-        let mut level = vec![class];
+        let mut level = vec![below];
         while !level.is_empty() {
             let mut next = Vec::new();
             for id in level {
-                for &base in parents.get(&id).into_iter().flatten() {
-                    if seen.insert(base) {
-                        order.push(base);
-                        next.push(base);
+                for &above in parents.get(&id).into_iter().flatten() {
+                    if seen.insert(above) {
+                        order.push(above);
+                        next.push(above);
                     }
                 }
             }
             level = next;
         }
-        ancestors.insert(class, order);
+        ancestors.insert(below, order);
     }
     Ok(ancestors)
 }
 
-/// The callers each method of `symbols` has through a base class (trustmybot/code-graph#58): the
-/// calls and may edges into a method of the same name of a class up its class's extends
-/// chain (`ancestors_of`), as a may edge to an override would be, where the language's resolution makes none. A
+/// The classes that hold a method of `symbols`, each once.
+fn classes_of(symbols: &[&DeclaredSymbol]) -> Vec<i64> {
+    let mut seen = HashSet::new();
+    symbols
+        .iter()
+        .filter(|s| s.row.kind == METHOD_KIND)
+        .filter_map(|s| s.parent_id)
+        .filter(|id| seen.insert(*id))
+        .collect()
+}
+
+/// Those of `symbols` a base class outside the repo may call: the methods of a TypeScript or
+/// JavaScript class that extends, itself or through its base classes, what the graph links to no class
+/// of the repo. No base class calls the constructor of a class below it, nor can it name its `#private`
+/// methods.
+fn called_from_outside(
+    db: &Connection,
+    symbols: &[&DeclaredSymbol],
+) -> rusqlite::Result<HashSet<i64>> {
+    let bases = ancestors_of(db, &classes_of(symbols), EXTENDS)?;
+    let chain: HashSet<i64> = bases
+        .iter()
+        .flat_map(|(class, above)| std::iter::once(class).chain(above))
+        .copied()
+        .collect();
+    let chain: Vec<i64> = chain.into_iter().collect();
+    let outside: HashSet<i64> = db
+        .prepare_cached(&format!(
+            "SELECT DISTINCT s.id FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id
+            WHERE e.src_id IN (SELECT value FROM json_each(?)) AND {EXTENDS} AND s.kind = '{TYPE_KIND}' AND d.kind IS NOT '{TYPE_KIND}' AND {IN_SCRIPT}"
+        ))?
+        .query_map([json_ids(&chain)], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(symbols
+        .iter()
+        .filter(|s| s.row.kind == METHOD_KIND && s.constructs == 0)
+        .filter(|s| !is_hash_private(&s.row.name, &s.row.signature))
+        .filter(|s| {
+            s.parent_id.is_some_and(|class| {
+                outside.contains(&class)
+                    || bases
+                        .get(&class)
+                        .is_some_and(|above| above.iter().any(|base| outside.contains(base)))
+            })
+        })
+        .map(|s| s.row.id)
+        .collect())
+}
+
+/// The unresolved uses of each name of `named`, a method an interface or an abstract class declares
+/// with no body: such a use may be one of that method, since name-based resolution proves no call on a
+/// value typed by the interface or the class.
+fn unresolved_uses_of(
+    db: &Connection,
+    layer: &str,
+    named: &[(i64, String)],
+) -> rusqlite::Result<Vec<RefInto>> {
+    let mut by_name: HashMap<&str, Vec<i64>> = HashMap::new();
+    for (id, name) in named {
+        by_name.entry(name).or_default().push(*id);
+    }
+    if by_name.is_empty() {
+        return Ok(Vec::new());
+    }
+    let asked = serde_json::to_string(&by_name.keys().collect::<Vec<_>>())
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let uses: Vec<(String, RefInto)> = db
+        .prepare_cached(&format!(
+            "SELECT DISTINCT e.dst_name, s.id, s.qualified_name, s.kind, s.path FROM edges e {NAMED_SOURCE}
+            WHERE e.layer = ? AND {UNRESOLVED_USE} AND e.dst_name IN (SELECT value FROM json_each(?)) ORDER BY s.path, s.id"
+        ))?
+        .query_map(params![layer, asked], |row| {
+            Ok((
+                row.get(0)?,
+                RefInto {
+                    id: row.get(1)?,
+                    qualified_name: row.get(2)?,
+                    kind: row.get(3)?,
+                    path: row.get(4)?,
+                    target: 0,
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(uses
+        .iter()
+        .flat_map(|(name, r)| {
+            by_name
+                .get(name.as_str())
+                .into_iter()
+                .flatten()
+                .map(|target| r.to(*target))
+        })
+        .collect())
+}
+
+/// The classes of the layer whose own `implements` clause names a type.
+fn implementers(db: &Connection, layer: &str) -> rusqlite::Result<Vec<i64>> {
+    db.prepare_cached(&format!(
+        "SELECT DISTINCT s.id FROM edges e JOIN symbols s ON s.id = e.src_id
+        WHERE e.layer = ? AND e.kind = '{TYPE_USE_EDGE}' AND e.hint = '{HERITAGE}' AND s.makes_objects = 1 ORDER BY s.id"
+    ))?
+    .query_map(params![layer], |row| row.get(0))?
+    .collect()
+}
+
+/// The callers `inherited_callers` gives each method, by its id.
+#[derive(Default)]
+struct Inherited {
+    /// Those by an edge.
+    proven: HashMap<i64, Vec<RefInto>>,
+    /// The unresolved uses of its name (`unresolved_uses_of`).
+    by_name: HashMap<i64, Vec<RefInto>>,
+}
+
+/// The callers each method of `symbols` has through a type above its class
+/// (trustmybot/code-graph#58): the calls and may edges into a method of the same name of a base class
+/// or of an interface (`ancestors_of`), as a may edge to an override would be, where the language's
+/// resolution makes none. An abstract method, one of `declared_only`, counts as an interface's does. A
+/// method a class inherits implements the interfaces the class names too. A
 /// call from the override itself, as through `super`, is no use of it.
 fn inherited_callers(
     db: &Connection,
     layer: &str,
     symbols: &[&DeclaredSymbol],
-) -> rusqlite::Result<HashMap<i64, Vec<RefInto>>> {
+    declared_only: &HashSet<i64>,
+) -> rusqlite::Result<Inherited> {
     let methods: Vec<&DeclaredSymbol> = symbols
         .iter()
         .copied()
         .filter(|s| s.row.kind == METHOD_KIND && s.parent_id.is_some())
         .collect();
-    let mut seen = HashSet::new();
-    let classes: Vec<i64> = methods
+    let implementers = implementers(db, layer)?;
+    let mut classes = classes_of(symbols);
+    classes.extend(&implementers);
+    let ancestors = ancestors_of(db, &classes, &any_heritage())?;
+    let held: Vec<i64> = ancestors
         .iter()
-        .filter_map(|s| s.parent_id)
-        .filter(|id| seen.insert(*id))
-        .collect();
-    let ancestors = ancestors_of(db, &classes)?;
-    let bases: Vec<i64> = ancestors
-        .values()
-        .flatten()
+        .filter(|(_, above)| !above.is_empty())
+        .flat_map(|(class, above)| std::iter::once(class).chain(above))
         .copied()
         .collect::<HashSet<i64>>()
         .into_iter()
         .collect();
-    if bases.is_empty() {
-        return Ok(HashMap::new());
+    if held.is_empty() {
+        return Ok(Inherited::default());
     }
-    let mut by_class_name: HashMap<(i64, String), Vec<i64>> = HashMap::new();
-    let rows: Vec<(i64, i64, String)> = db
+    // The methods of each type by name, and the names each declares with no body.
+    let mut by_type_name: HashMap<(i64, String), Vec<i64>> = HashMap::new();
+    let mut declared: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut bodiless: Vec<(i64, String)> = Vec::new();
+    let rows: Vec<(i64, i64, String, bool)> = db
         .prepare_cached(&format!(
-            "SELECT id, parent_id, name FROM symbols WHERE parent_id IN (SELECT value FROM json_each(?)) AND kind = '{METHOD_KIND}' ORDER BY id"
+            "SELECT m.id, m.parent_id, m.name, p.makes_objects = 0 FROM symbols m JOIN symbols p ON p.id = m.parent_id WHERE m.parent_id IN (SELECT value FROM json_each(?)) AND m.kind = '{METHOD_KIND}' ORDER BY m.id"
         ))?
-        .query_map(params![json_ids(&bases)], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        .query_map(params![json_ids(&held)], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    for (id, class, name) in rows {
-        by_class_name.entry((class, name)).or_default().push(id);
+    for (id, holder, name, interface) in rows {
+        if interface || declared_only.contains(&id) {
+            declared.entry(holder).or_default().push(name.clone());
+            bodiless.push((id, name.clone()));
+        }
+        by_type_name.entry((holder, name)).or_default().push(id);
     }
-    let base_methods: Vec<i64> = by_class_name.values().flatten().copied().collect();
-    let mut into_base = by_target(refs_into(db, &base_methods, &CALL_EDGES)?);
-    for (target, refs) in by_target(may_edges_into(db, layer, &base_methods)?) {
-        into_base.entry(target).or_default().extend(refs);
+    let above_methods: Vec<i64> = by_type_name.values().flatten().copied().collect();
+    let mut into_above = by_target(refs_into(db, &above_methods, &CALL_EDGES)?);
+    for r in may_edges_into(db, layer, &above_methods)? {
+        into_above.entry(r.target).or_default().push(r);
     }
-    let mut inherited: HashMap<i64, Vec<RefInto>> = HashMap::new();
+    let named_above = by_target(unresolved_uses_of(db, layer, &bodiless)?);
+    let of_type = |holder: i64, name: &str| by_type_name.get(&(holder, name.to_string()));
+    // For each method a class inherits, the methods of the interfaces the class names it implements.
+    let bases = ancestors_of(db, &implementers, EXTENDS)?;
+    let mut implemented: HashMap<i64, HashSet<i64>> = HashMap::new();
+    for class in &implementers {
+        for &interface in &ancestors[class] {
+            for name in declared.get(&interface).into_iter().flatten() {
+                if of_type(*class, name).is_some() {
+                    continue;
+                }
+                let inherited = bases[class].iter().find_map(|base| of_type(*base, name));
+                for method in inherited.into_iter().flatten() {
+                    let of = of_type(interface, name).into_iter().flatten();
+                    implemented.entry(*method).or_default().extend(of);
+                }
+            }
+        }
+    }
+    let mut inherited = Inherited::default();
     for method in methods {
         let Some(class) = method.parent_id else {
             continue;
         };
-        let overridden = ancestors
+        let above: Vec<i64> = ancestors
             .get(&class)
             .into_iter()
             .flatten()
-            .filter_map(|base| by_class_name.get(&(*base, method.row.name.clone())))
-            .flatten();
-        let callers: Vec<RefInto> = overridden
-            .flat_map(|base| into_base.get(base).into_iter().flatten())
-            .filter(|r| r.id != method.row.id && r.id != r.target)
-            .map(|r| RefInto {
-                id: r.id,
-                qualified_name: r.qualified_name.clone(),
-                kind: r.kind.clone(),
-                path: r.path.clone(),
-                target: r.target,
-            })
+            .filter_map(|above| of_type(*above, &method.row.name))
+            .flatten()
+            .chain(implemented.get(&method.row.id).into_iter().flatten())
+            .copied()
             .collect();
-        if !callers.is_empty() {
-            inherited.insert(method.row.id, callers);
+        for (refs, callers) in [
+            (&into_above, &mut inherited.proven),
+            (&named_above, &mut inherited.by_name),
+        ] {
+            let of_method: Vec<RefInto> = above
+                .iter()
+                .flat_map(|above| refs.get(above).into_iter().flatten())
+                .filter(|r| r.id != method.row.id && r.id != r.target)
+                .map(|r| r.to(r.target))
+                .collect();
+            if !of_method.is_empty() {
+                callers.insert(method.row.id, of_method);
+            }
         }
     }
     Ok(inherited)
@@ -872,11 +1449,16 @@ fn is_catalog(name: &str) -> bool {
         .any(|prefix| lower.starts_with(prefix))
 }
 
-/// `tableRows`: the tables production code reads and only test code writes, or nothing writes.
+/// `tableRows`: the tables the repo creates and production code reads, and only test code writes, or
+/// nothing writes, each at the production statement that creates it or, when only test code creates
+/// it, at its first production reader. All are left out, to be counted, when production code writes a
+/// table whose name it makes at run time: that write may be to any of them. `tested` are the symbols
+/// that tests alone reach.
 fn table_rows(
     db: &Connection,
     layer: &str,
     unresolved: &HashMap<String, i64>,
+    tested: &HashSet<i64>,
     judge: &mut TestJudge,
 ) -> rusqlite::Result<Vec<Listed>> {
     let mut production = |refs: Vec<TableRef>| -> rusqlite::Result<Vec<TableRef>> {
@@ -898,39 +1480,80 @@ fn table_rows(
             .collect())
     };
     let mut readers: HashMap<i64, Vec<TableRef>> = HashMap::new();
-    for r in production(table_refs(db, layer, "reads_data")?)? {
+    let tables = is_table_node("t");
+    for r in production(table_refs(db, layer, "reads_data", &tables)?)? {
         readers.entry(r.table_id).or_default().push(r);
     }
-    let writes: Vec<TableRef> = table_refs(db, layer, "writes_data")?
-        .into_iter()
-        .filter(|r| !r.creating)
-        .collect();
+    let (creates, writes): (Vec<TableRef>, Vec<TableRef>) =
+        table_refs(db, layer, "writes_data", &tables)?
+            .into_iter()
+            .partition(|r| r.creating);
+    let created: HashSet<i64> = creates.iter().map(|r| r.table_id).collect();
+    let mut creators: HashMap<i64, TableRef> = HashMap::new();
+    for r in production(creates)? {
+        creators.entry(r.table_id).or_insert(r);
+    }
+    let mut unnamed_writes = table_refs(db, layer, "writes_data", STORE_NODE)?;
+    unnamed_writes.retain(|r| !r.creating);
+    let held_back = !production(unnamed_writes)?.is_empty();
     let writers: HashSet<i64> = production(writes)?.iter().map(|r| r.table_id).collect();
     let mut listed = Vec::new();
     for table in tables_of(db, layer)? {
         let Some(reading) = readers.get(&table.id) else {
             continue;
         };
-        if writers.contains(&table.id) || is_catalog(&table.qualified_name) {
+        if writers.contains(&table.id)
+            || !created.contains(&table.id)
+            || is_catalog(&table.qualified_name)
+        {
             continue;
         }
+        let place = creators.get(&table.id).unwrap_or(&reading[0]);
         listed.push(Listed {
             row: DeadCodeRow {
                 category: UNWRITTEN_TABLE,
                 kind: table.kind,
                 qualified_name: table.qualified_name,
-                path: table.path,
-                line: table.start_line,
+                path: place.path.clone(),
+                line: place.line,
                 unresolved_same_name: unresolved.get(&table.name).copied().unwrap_or(0),
+                reachability: if reading.iter().all(|r| tested.contains(&r.id)) {
+                    Reachability::TestOnlyChain
+                } else {
+                    Reachability::Production
+                },
+                line_count: None,
             },
             kept_by: reading
                 .iter()
                 .map(|r| (r.path.clone(), r.qualified_name.clone()))
                 .collect(),
-            left_out: false,
+            left_out: held_back.then_some(LeftOut::UnnamedWrite),
         });
     }
     Ok(listed)
+}
+
+/// How many source lines `rows` take, a line two of them share, as a function's and one nested in it,
+/// counted once.
+fn distinct_lines(rows: &[DeadCodeRow]) -> i64 {
+    let mut spans: Vec<(&str, i64, i64)> = rows
+        .iter()
+        .filter_map(|r| Some((r.path.as_str(), r.line?, r.line? + r.line_count?)))
+        .collect();
+    spans.sort_unstable();
+    let mut total = 0;
+    let mut counted = ("", 0);
+    for (path, start, end) in spans {
+        let from = if counted.0 == path {
+            start.max(counted.1)
+        } else {
+            start
+        };
+        total += (end - from).max(0);
+        counted = (path, end.max(from));
+    }
+    total
 }
 
 /// `surestFirst`: the fewest unresolved uses of its name, then by path, line (none last) and name.
@@ -981,15 +1604,17 @@ pub fn dead_code(
     let unresolved = unresolved_by_name(db, layer)?;
     let mut judge = TestJudge::new(db)?;
     let kind = options.kind.as_deref();
-    let mut listed = Vec::new();
-    if kind != Some(DATA_SOURCE_KIND) {
-        listed.extend(symbol_rows(db, layer, kind, &unresolved, &mut judge)?);
-    }
+    // A symbol's row depends on users of every kind, so the kind filters the rows, not the read.
+    let (mut listed, tested) = symbol_rows(db, layer, &unresolved, &mut judge)?;
     if kind.is_none() || kind == Some(DATA_SOURCE_KIND) {
-        listed.extend(table_rows(db, layer, &unresolved, &mut judge)?);
+        listed.extend(table_rows(db, layer, &unresolved, &tested, &mut judge)?);
     }
+    listed.retain(|l| kind.is_none_or(|kind| l.row.kind == kind));
     let mut kept: Vec<DeadCodeRow> = Vec::new();
     let mut test_only_left_out = 0;
+    let mut unused_left_out = 0;
+    let mut outside_base_left_out = 0;
+    let mut unwritten_tables_held_back = 0;
     for l in listed {
         let keep = match &filter {
             None => true,
@@ -1004,10 +1629,15 @@ pub fn dead_code(
                 any
             }
         };
-        if keep && l.left_out {
-            test_only_left_out += 1;
-        } else if keep {
-            kept.push(l.row);
+        if !keep {
+            continue;
+        }
+        match l.left_out {
+            Some(LeftOut::UnresolvedTestOnly) => test_only_left_out += 1,
+            Some(LeftOut::UnresolvedUnused) => unused_left_out += 1,
+            Some(LeftOut::OutsideBase) => outside_base_left_out += 1,
+            Some(LeftOut::UnnamedWrite) => unwritten_tables_held_back += 1,
+            None => kept.push(l.row),
         }
     }
     let total = |category: &str| count(kept.iter().filter(|r| r.category == category).count());
@@ -1031,10 +1661,15 @@ pub fn dead_code(
         of.sort_by(surest_first);
         rows.extend(of);
     }
+    let total_line_count = distinct_lines(&rows);
     let (shown, more) = page(&rows, offset, limit);
     Ok(DeadCodeAnswer {
         totals,
         test_only_left_out,
+        unused_left_out,
+        outside_base_left_out,
+        unwritten_tables_held_back,
+        total_line_count,
         rows: shown.to_vec(),
         offset,
         limit,
@@ -1066,7 +1701,7 @@ pub fn dead_code_of(
 
 #[cfg(test)]
 mod tests {
-    use super::{DeadCodeRow, ancestors_of, is_catalog, surest_first};
+    use super::{DeadCodeRow, EXTENDS, ancestors_of, any_heritage, is_catalog, surest_first};
     use rusqlite::Connection;
     use std::cmp::Ordering;
 
@@ -1078,6 +1713,8 @@ mod tests {
             path: path.into(),
             line,
             unresolved_same_name: unresolved,
+            reachability: super::Reachability::Unused,
+            line_count: Some(1),
         }
     }
 
@@ -1122,6 +1759,53 @@ mod tests {
     }
 
     #[test]
+    fn an_abstract_method_is_told_by_the_modifier_before_its_name() {
+        for (signature, is) in [
+            ("abstract load(): void", true),
+            ("protected abstract override load<T>(a: T): void", true),
+            ("abstract get size(): number", true),
+            ("abstract [KEY](): void", true),
+            ("abstract abstract(): void", true),
+            ("abstract()", false),
+            ("abstract<T>(a: T)", false),
+            ("abstract?(): void", false),
+            ("get abstract()", false),
+            ("@abstract load()", false),
+            ("base(): abstract new () => T", false),
+            ("load(a: abstract new () => T)", false),
+            ("", false),
+        ] {
+            assert_eq!(super::is_abstract(signature), is, "{signature}");
+        }
+    }
+
+    #[test]
+    fn a_hash_private_member_is_told_from_a_quoted_name() {
+        for (name, signature, is) in [
+            ("#load", "async #load<T>(a: T)", true),
+            ("#size", "get #size(): number", true),
+            ("#load", "'#load'()", false),
+            ("#load", "['#load']()", false),
+            ("load", "private load()", false),
+        ] {
+            assert_eq!(super::is_hash_private(name, signature), is, "{signature}");
+        }
+    }
+
+    #[test]
+    fn a_computed_name_is_an_expression_in_brackets() {
+        for (name, signature, is) in [
+            ("Bag.[Symbol.iterator]", "[Symbol.iterator]()", true),
+            ("[KEY]", "static async *[KEY](a: string[])", true),
+            ("Bag.load", "['load']()", false),
+            ("Bag.a[]", "'a[]'()", false),
+            ("Bag.load", "load(): [number]", false),
+        ] {
+            assert_eq!(super::has_computed_name(name, signature), is, "{signature}");
+        }
+    }
+
+    #[test]
     fn surest_first_orders_by_unresolved_then_path_line_and_name() {
         assert_eq!(
             surest_first(&row(0, "b", Some(9), "z"), &row(1, "a", Some(1), "a")),
@@ -1142,6 +1826,30 @@ mod tests {
     }
 
     #[test]
+    fn a_line_that_two_rows_share_is_counted_once() {
+        let of = |path: &str, line, lines| DeadCodeRow {
+            line_count: Some(lines),
+            ..row(0, path, Some(line), "f")
+        };
+        let table = DeadCodeRow {
+            line_count: None,
+            ..row(0, "a", Some(40), "t")
+        };
+        // 1-10 holds 2-4 and 6-6, 10-12 starts on its last line, 20-20 stands alone, and b is another file.
+        let rows = [
+            of("a", 6, 1),
+            of("b", 1, 2),
+            of("a", 1, 10),
+            of("a", 2, 3),
+            of("a", 10, 3),
+            of("a", 20, 1),
+            table,
+        ];
+        assert_eq!(super::distinct_lines(&rows), 12 + 1 + 2);
+        assert_eq!(super::distinct_lines(&[]), 0);
+    }
+
+    #[test]
     fn the_catalog_is_known_by_its_prefix_in_any_case() {
         assert!(is_catalog("sqlite_master"));
         assert!(is_catalog("SQLITE_sequence"));
@@ -1150,20 +1858,70 @@ mod tests {
     }
 
     #[test]
+    fn a_chain_is_followed_from_a_test_through_any_depth_and_cycle() {
+        // 1 is called by a test, 2 by 1, 3 and 4 by each other and 3 by 2; 5 and 6 only by each
+        // other; 7 by 1 and by 8, which nothing calls; 9 by 7; 10 by 2 and by a file's own code.
+        let user = |id| super::User { id, test: id < 0 };
+        let users = [
+            (1, vec![-1]),
+            (2, vec![1]),
+            (3, vec![2, 4]),
+            (4, vec![3]),
+            (5, vec![6]),
+            (6, vec![5]),
+            (7, vec![1, 8]),
+            (8, vec![]),
+            (9, vec![7]),
+            (10, vec![2, 100]),
+        ]
+        .into_iter()
+        .map(|(id, by)| (id, by.into_iter().map(user).collect()))
+        .collect();
+        let reached = |maybe_used: &[i64]| {
+            let maybe_used = maybe_used.iter().copied().collect();
+            let mut ids: Vec<i64> = super::reached_from_tests_alone(&users, &maybe_used)
+                .into_iter()
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(reached(&[]), vec![1, 2, 3, 4]);
+        // Production code may use 2, so what 2 uses is no chain either.
+        assert_eq!(reached(&[2]), vec![1]);
+    }
+
+    #[test]
     fn a_class_a_field_initializer_constructs_is_no_base_class() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE symbols (id INTEGER PRIMARY KEY, kind TEXT);
-            CREATE TABLE edges (src_id INTEGER, dst_id INTEGER, kind TEXT, call_state TEXT);
+            CREATE TABLE edges (src_id INTEGER, dst_id INTEGER, kind TEXT, hint TEXT, call_state TEXT);
             INSERT INTO symbols VALUES (1, 'type'), (2, 'type'), (3, 'type'), (4, 'type');
             -- Owner (1) extends Base (2), which extends Root (3); Owner's field initializer and
             -- Base's both construct a Helper (4), as a call.
-            INSERT INTO edges VALUES (1, 2, 'instantiates', NULL), (2, 3, 'instantiates', NULL),
-              (1, 4, 'instantiates', 'resolved'), (2, 4, 'instantiates', 'unresolved');",
+            INSERT INTO edges VALUES (1, 2, 'instantiates', NULL, NULL), (2, 3, 'instantiates', NULL, NULL),
+              (1, 4, 'instantiates', NULL, 'resolved'), (2, 4, 'instantiates', NULL, 'unresolved');",
         )
         .unwrap();
-        let ancestors = ancestors_of(&db, &[1, 4]).unwrap();
+        let ancestors = ancestors_of(&db, &[1, 4], EXTENDS).unwrap();
         assert_eq!(ancestors[&1], vec![2, 3]);
         assert_eq!(ancestors[&4], Vec::<i64>::new());
+    }
+
+    #[test]
+    fn a_type_a_heritage_clause_names_is_above_the_class_and_one_an_annotation_names_is_not() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE symbols (id INTEGER PRIMARY KEY, kind TEXT);
+            CREATE TABLE edges (src_id INTEGER, dst_id INTEGER, kind TEXT, hint TEXT, call_state TEXT);
+            INSERT INTO symbols VALUES (1, 'type'), (2, 'type'), (3, 'type'), (4, 'type');
+            -- Class 1 implements 2, which extends 3 and 2 again; a field of 1 has the type 4.
+            INSERT INTO edges VALUES (1, 2, 'uses_type', '<heritage>', NULL), (2, 3, 'uses_type', '<heritage>', NULL),
+              (3, 2, 'uses_type', '<heritage>', NULL), (1, 4, 'uses_type', './four', NULL);",
+        )
+        .unwrap();
+        let above = |clause: &str| ancestors_of(&db, &[1], clause).unwrap()[&1].clone();
+        assert_eq!(above(&any_heritage()), vec![2, 3]);
+        assert_eq!(above(EXTENDS), Vec::<i64>::new());
     }
 }

@@ -105,6 +105,18 @@ describe("impact", () => {
     expect(page).toMatchObject({ total: 4, offset: 1, limit: 2, more: 1 });
   });
 
+  test("pages the tests as the callers, with their total and how many follow", () => {
+    const first = found(withDb((db) => impact(db, MAIN_LAYER, "leaf", { limit: 1 })));
+    expect(first.tests.map((t) => t.test)).toEqual(["tests/core.test.ts"]);
+    expect(first).toMatchObject({ testTotal: 2, testMore: 1 });
+    expect(first.mayTestTotal).toBeUndefined();
+    const second = found(withDb((db) => impact(db, MAIN_LAYER, "leaf", { limit: 1, offset: 1 })));
+    expect(second.tests.map((t) => t.test)).toEqual(["tests/mid.test.ts"]);
+    expect(second).toMatchObject({ testTotal: 2, testMore: 0 });
+    const may = found(withDb((db) => impact(db, MAIN_LAYER, "leaf", { limit: 1, may: true })));
+    expect(may).toMatchObject({ mayTests: [], mayTestTotal: 0, mayTestMore: 0 });
+  });
+
   test("with may, lists the callers reached only through may edges apart, labelled, and leaves the must list and counts as they are", () => {
     const plain = found(withDb((db) => impact(db, MAIN_LAYER, "leaf")));
     const answer = found(withDb((db) => impact(db, MAIN_LAYER, "leaf", { may: true })));
@@ -435,6 +447,7 @@ describe("the command line and the MCP tools", () => {
     expect(json.callers.map((c) => c.qualifiedName)).toEqual(["mid", "ping"]);
     const ambiguous = await cg(["impact", "twin"]);
     expect(ambiguous.out).toContain("twin names 2 symbols; pick one with --path <file> or path#name:");
+    expect((await cg(["impact", "leaf", "--limit", "1"])).out).toMatch(/Tests \(2\):\n.*tests\/core\.test\.ts.*\n  …and 1 more; pass --offset 1\./);
     const usage = await cg(["impact"]);
     expect(usage.code).toBe(2);
     expect((await cg(["impact", "leaf", "--depth", "0"])).err).toContain("--depth must be a whole number from 1, got 0");

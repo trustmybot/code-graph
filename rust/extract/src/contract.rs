@@ -38,6 +38,9 @@ pub const READS_FILE: &str = "reads_file";
 pub const TYPE_USE: &str = "uses_type";
 /// The `bound` of a use of a type that names a value, `typeof CONFIG`: its target is the value.
 pub const TYPE_USE_OF_VALUE: &str = "typeof";
+/// The hint the graph stores on a use of a type a heritage clause writes (`ExtractedEdge::heritage`).
+/// No module has it: a specifier holds no `<`.
+pub const HERITAGE: &str = "<heritage>";
 /// The kind of an edge from markup to a class or an id it names as text, which a stylesheet's rule
 /// may select by. `dst_name` is the name with its selector's mark, `.card` or `#main`. With a
 /// `local`, the name is read from what the file's import of a stylesheet binds under that name,
@@ -46,6 +49,13 @@ pub const SELECTOR_USE: &str = "uses_selector";
 /// The kind of an edge for an import that binds no name, `import "./site.css"`: `hint` is the
 /// module as written. It says which stylesheets a file loads, and makes no edge of its own.
 pub const UNBOUND_IMPORT: &str = "imports_unbound";
+/// The name an import or a re-export of a module as a whole carries, `import * as m from` or
+/// `export * from`: no declaration has it, so the edge ends at the module's file.
+pub const WHOLE_MODULE: &str = "*";
+/// The kind of an edge from a file to what it gives other files from another module, as
+/// `export { a as b } from "./m"` or `export * from "./m"` writes it. `dst_name` is the name the
+/// module gives it under, or `WHOLE_MODULE`, and `hint` the module as written. It uses nothing.
+pub const RE_EXPORT: &str = "re_exports";
 
 /// One definition of a file (`ExtractedSymbol`), with the fields the languages ported so far write.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -90,6 +100,10 @@ pub struct ExtractedSymbol {
     /// 1 on a symbol its own language marks as test code (`markedTest`), never by its name.
     #[serde(rename = "markedTest", skip_serializing_if = "Option::is_none")]
     pub marked_test: Option<u32>,
+    /// 1 on a declaration written as its file's default export, `export default function f`
+    /// (`defaultExport`), which no `export * from` gives.
+    #[serde(rename = "defaultExport", skip_serializing_if = "Option::is_none")]
+    pub default_export: Option<u32>,
     /// A class's bases by the names its file gives them, '' for one no lookup follows
     /// (`bases`). In Python, a dotted one, `conf.Shop`, starts with a name the file's imports bind.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -156,6 +170,11 @@ pub struct ExtractedEdge {
     /// `instantiates` edge with no state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub made: Option<u32>,
+    /// 1 on a `uses_type` edge a heritage clause writes: a class's `implements`, or the `extends` of
+    /// an interface (`heritage`). The graph stores it with the hint `HERITAGE`, so a reader tells the
+    /// types a class implements from those it only names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heritage: Option<u32>,
 }
 
 /// The default value of what a call calls (`HeldDefault`): a call that nothing resolves may run it,
