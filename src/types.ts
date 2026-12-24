@@ -147,14 +147,14 @@ export type DeadCodeAnswer = {
   /** The rows of each list the kind and area filters keep, whatever the category asked. */
   totals: Record<DeadCodeCategory, number>;
   /**
-   * The symbols only test code calls that `test-only` leaves out, since an unresolved use in
-   * production code has their name and may reach them. Filtered as the totals are; 0 when none.
+   * The symbols `test-only` would list, chain rows included, if unresolved same-name uses were
+   * ignored, and that no list has with them. Filtered as the totals are; 0 when none.
    */
   testOnlyLeftOut: number;
   /**
-   * The methods `unused` leaves out only since an unresolved use, in production or test code, has the
-   * name of the method they implement, of an interface or an abstract class, and may reach them. None
-   * that `file-local` lists or `outsideBaseLeftOut` counts. Filtered as the totals are; 0 when none.
+   * The symbols `unused` would list if unresolved same-name uses were ignored, and that no list
+   * has with them: methods that implement an interface's or an abstract one. Filtered as the totals
+   * are; 0 when none.
    */
   unusedLeftOut: number;
   /**

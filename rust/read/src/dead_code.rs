@@ -133,8 +133,9 @@ to_js_in_order!(Totals {
 /// What the listing answers: `DeadCodeAnswer`.
 pub struct DeadCodeAnswer {
     totals: Totals,
+    /// The symbols `test-only` would list if unresolved same-name uses were ignored, and no list has.
     test_only_left_out: i64,
-    /// The methods left out of `unused` since an unresolved use has the name they implement.
+    /// The same for `unused`.
     unused_left_out: i64,
     /// The methods left out of `unused` and `test-only` since a base class outside the repo may call them.
     outside_base_left_out: i64,
@@ -392,11 +393,10 @@ struct Listed {
 /// What may use a symbol that nothing is proven to use, or nothing but tests, or write a table.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LeftOut {
-    /// An unresolved use in production code has the name of a symbol tests alone reach.
-    UnresolvedUse,
-    /// An unresolved use has the name of a method an interface or an abstract class declares, and
-    /// nothing else uses the method that implements it.
-    UnresolvedImplementerUse,
+    /// `test-only` would list it if unresolved same-name uses were ignored.
+    UnresolvedTestOnly,
+    /// `unused` would list it if they were.
+    UnresolvedUnused,
     /// A base class outside the repo may call the method.
     OutsideBase,
     /// A production write to a name made at run time may fill the table.
@@ -871,6 +871,136 @@ fn only_re_exporters(db: &Connection, ids: &[i64]) -> rusqlite::Result<HashSet<(
     .collect()
 }
 
+/// What the graph has of the uses of one judged symbol, with those of what it is used with.
+struct Uses<'a> {
+    symbol: &'a DeclaredSymbol,
+    calling: Vec<&'a RefInto>,
+    /// The imports from other files, each with whether its file only exports the symbol again.
+    importing: Vec<(&'a RefInto, bool)>,
+    /// The may edges, and the calls and may edges of a method above its class.
+    mays: Vec<&'a RefInto>,
+    /// The unresolved uses of the name of a method it implements.
+    by_name: Vec<&'a RefInto>,
+}
+
+/// The unresolved uses that have a symbol's name: read, or ignored as if the code had none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SameNameUses {
+    Read,
+    Ignored,
+}
+
+/// The list each symbol of `uses` is in, in their order, with who reaches it, and the symbols that
+/// tests alone reach. A symbol of `from_outside` ends a test's chain, but is not taken out of its
+/// own list here.
+fn classify(
+    db: &Connection,
+    layer: &str,
+    uses: &[Uses],
+    from_outside: &HashSet<i64>,
+    re_exported: &HashSet<i64>,
+    same_name: SameNameUses,
+    judge: &mut TestJudge,
+) -> rusqlite::Result<(Vec<Option<(&'static str, Reachability)>>, HashSet<i64>)> {
+    let mut direct = Vec::new();
+    let mut users: HashMap<i64, Vec<User>> = HashMap::new();
+    for of in uses {
+        let by_name = match same_name {
+            SameNameUses::Read => of.by_name.as_slice(),
+            SameNameUses::Ignored => &[],
+        };
+        let proven: Vec<Judged> = of
+            .calling
+            .iter()
+            .chain(&of.mays)
+            .map(|r| judged(r))
+            .collect();
+        let proven_test = judge.verdicts(db, layer, &proven)?;
+        let named: Vec<Judged> = by_name.iter().map(|r| judged(r)).collect();
+        let named_test = judge.verdicts(db, layer, &named)?;
+        // A use by name alone does not decide `test-only` here: `maybe_used` below holds such a symbol
+        // back from the list.
+        let may_callers: Vec<(&str, bool)> = of
+            .mays
+            .iter()
+            .zip(&proven_test[of.calling.len()..])
+            .map(|(r, test)| (r.path.as_str(), test.is_some()))
+            .chain(by_name.iter().map(|r| (r.path.as_str(), true)))
+            .collect();
+        // An import a file only exports again is no use when nothing else uses the symbol.
+        let otherwise_used = !of.calling.is_empty() || !may_callers.is_empty();
+        let importing: Vec<&RefInto> = of
+            .importing
+            .iter()
+            .filter(|(_, only_re_exports)| otherwise_used || !only_re_exports)
+            .map(|(r, _)| *r)
+            .collect();
+        direct.push(category_of(
+            db,
+            layer,
+            &of.symbol.row,
+            &of.calling,
+            &importing,
+            &may_callers,
+            judge,
+        )?);
+        let user = |(user, test): (&Judged, &Option<_>)| User {
+            id: user.id,
+            test: test.is_some(),
+        };
+        let proven_users = proven.iter().zip(&proven_test).map(user);
+        let named_users = named.iter().zip(&named_test).map(user);
+        users.insert(
+            of.symbol.row.id,
+            proven_users
+                .chain(named_users.filter(|user| user.test))
+                .collect(),
+        );
+    }
+    // Tests are not known to be the only users of a symbol that production code may use.
+    let maybe_used = match same_name {
+        SameNameUses::Read => {
+            let tested = reached_from_tests_alone(&users, &HashSet::new());
+            let candidates: Vec<&DeclaredSymbol> = uses
+                .iter()
+                .map(|of| of.symbol)
+                .filter(|s| tested.contains(&s.row.id) && !from_outside.contains(&s.row.id))
+                .collect();
+            maybe_used_in_production(db, layer, &candidates, judge)?
+        }
+        SameNameUses::Ignored => HashSet::new(),
+    };
+    // Nor is a base class outside the repo known not to call a method.
+    let not_proven: HashSet<i64> = maybe_used.union(from_outside).copied().collect();
+    let tested = reached_from_tests_alone(&users, &not_proven);
+    let lists = uses
+        .iter()
+        .zip(direct)
+        .map(|(of, category)| {
+            let id = of.symbol.row.id;
+            let reachability = if category == Some(UNUSED) {
+                if re_exported.contains(&id) {
+                    Reachability::ReExportOnly
+                } else {
+                    Reachability::Unused
+                }
+            } else if !tested.contains(&id) {
+                Reachability::Production
+            } else if users[&id].iter().all(|user| user.test) {
+                Reachability::TestOnly
+            } else {
+                Reachability::TestOnlyChain
+            };
+            let category = match reachability {
+                Reachability::TestOnlyChain => TEST_ONLY,
+                _ => category.filter(|c| *c != TEST_ONLY || !maybe_used.contains(&id))?,
+            };
+            Some((category, reachability))
+        })
+        .collect();
+    Ok((lists, tested))
+}
+
 /// The rows of the functions, methods and classes, and the symbols that tests alone reach.
 fn symbol_rows(
     db: &Connection,
@@ -945,9 +1075,7 @@ fn symbol_rows(
         .map(judged)
         .collect();
     judge.verdicts(db, layer, &every_user)?;
-    let mut found = Vec::new();
-    let mut used_by_name: HashSet<i64> = HashSet::new();
-    let mut users: HashMap<i64, Vec<User>> = HashMap::new();
+    let mut uses = Vec::new();
     for symbol in symbols {
         let cls = class_of(symbol);
         // Its own references and those of the class it is used with, but none from the symbol
@@ -962,115 +1090,50 @@ fn symbol_rows(
             }
             found
         };
-        let mut may_refs: Vec<&RefInto> = into(&mays)
-            .into_iter()
-            .chain(inherited.get(&id).into_iter().flatten())
-            .collect();
-        let proven_mays = may_refs.len();
-        may_refs.extend(by_name.get(&id).into_iter().flatten());
-        let may_judged: Vec<Judged> = may_refs.iter().map(|r| judged(r)).collect();
-        let may_test = judge.verdicts(db, layer, &may_judged)?;
-        // A use by name alone does not decide `test-only` here: `maybe_used` below holds such a symbol
-        // back from the list and counts it.
-        let may_callers: Vec<(&str, bool)> = may_refs
-            .iter()
-            .zip(may_test)
-            .enumerate()
-            .map(|(at, (r, test))| (r.path.as_str(), test.is_some() || at >= proven_mays))
-            .collect();
         let holder = holders.get(&id).copied();
         let of_holder = |refs| refs_of_holder(refs, holder, id);
-        let mut importing: Vec<&RefInto> = into(&importers)
+        let mut calling = into(&callers);
+        calling.extend(of_holder(&holder_readers));
+        let importing = into(&importers)
             .into_iter()
             .chain(of_holder(&holder_importers))
             .filter(|r| r.path != symbol.row.path)
+            .map(|r| (r, only_re_exporters.contains(&(r.target, r.path.clone()))))
             .collect();
-        let mut calling = into(&callers);
-        calling.extend(of_holder(&holder_readers));
-        let only_re_exports = |r: &RefInto| only_re_exporters.contains(&(r.target, r.path.clone()));
-        // An import a file only exports again is no use when nothing else uses the symbol.
-        if calling.is_empty() && may_callers.is_empty() {
-            importing.retain(|r| !only_re_exports(r));
-        }
-        // Only an unresolved use of its name keeps it out of `unused`.
-        if calling.is_empty()
-            && proven_mays == 0
-            && !may_refs.is_empty()
-            && importing.iter().all(|r| only_re_exports(r))
-        {
-            used_by_name.insert(id);
-        }
-        let category = category_of(
+        let mut may_refs = into(&mays);
+        may_refs.extend(inherited.get(&id).into_iter().flatten());
+        uses.push(Uses {
+            symbol,
+            calling,
+            importing,
+            mays: may_refs,
+            by_name: by_name.get(&id).into_iter().flatten().collect(),
+        });
+    }
+    let mut classified = |same_name| {
+        classify(
             db,
             layer,
-            &symbol.row,
-            &calling,
-            &importing,
-            &may_callers,
+            &uses,
+            &from_outside,
+            &re_exported,
+            same_name,
             judge,
-        )?;
-        let using: Vec<Judged> = calling.iter().chain(&may_refs).map(|r| judged(r)).collect();
-        let tests = judge.verdicts(db, layer, &using)?;
-        let proven = calling.len() + proven_mays;
-        let using = using
-            .iter()
-            .zip(tests)
-            .enumerate()
-            .filter(|(at, (_, test))| *at < proven || test.is_some())
-            .map(|(_, (user, test))| User {
-                id: user.id,
-                test: test.is_some(),
-            });
-        users.insert(id, using.collect());
-        found.push((symbol, category));
-    }
-    // Tests are not known to be the only users of a symbol that production code may use.
-    let tested = reached_from_tests_alone(&users, &HashSet::new());
-    let candidates: Vec<&DeclaredSymbol> = found
-        .iter()
-        .map(|(symbol, _)| *symbol)
-        .filter(|symbol| tested.contains(&symbol.row.id) && !from_outside.contains(&symbol.row.id))
-        .collect();
-    let maybe_used = maybe_used_in_production(db, layer, &candidates, judge)?;
-    // Nor is a base class outside the repo known not to call a method.
-    let not_proven: HashSet<i64> = maybe_used.union(&from_outside).copied().collect();
-    let tested = reached_from_tests_alone(&users, &not_proven);
+        )
+    };
+    let (lists, tested) = classified(SameNameUses::Read)?;
+    let (lists_without, _) = classified(SameNameUses::Ignored)?;
     let mut listed = Vec::new();
-    for (symbol, category) in found {
-        let id = symbol.row.id;
-        let reachability = if category == Some(UNUSED) {
-            if re_exported.contains(&id) {
-                Reachability::ReExportOnly
-            } else {
-                Reachability::Unused
-            }
-        } else if !tested.contains(&id) {
-            Reachability::Production
-        } else if users[&id].iter().all(|user| user.test) {
-            Reachability::TestOnly
-        } else {
-            Reachability::TestOnlyChain
-        };
-        let category = match reachability {
-            Reachability::TestOnlyChain => TEST_ONLY,
-            _ => match category {
-                Some(category) => category,
-                None if used_by_name.contains(&id) => UNUSED,
-                // Without the unresolved use of its name it would be at the end of a test's chain.
-                None if maybe_used.contains(&id) && users[&id].iter().any(|user| !user.test) => {
-                    TEST_ONLY
-                }
-                None => continue,
-            },
-        };
-        let left_out = if [UNUSED, TEST_ONLY].contains(&category) && from_outside.contains(&id) {
-            Some(LeftOut::OutsideBase)
-        } else if category != FILE_LOCAL && used_by_name.contains(&id) {
-            Some(LeftOut::UnresolvedImplementerUse)
-        } else if category == TEST_ONLY && maybe_used.contains(&id) {
-            Some(LeftOut::UnresolvedUse)
-        } else {
-            None
+    for ((of, list), list_without) in uses.iter().zip(lists).zip(lists_without) {
+        let symbol = of.symbol;
+        let held_back = |category| category != FILE_LOCAL && from_outside.contains(&symbol.row.id);
+        // A list has it; or none does, and one would if unresolved same-name uses were ignored.
+        let ((category, reachability), left_out) = match (list, list_without) {
+            (Some(list), _) if !held_back(list.0) => (list, None),
+            (_, Some(list)) if held_back(list.0) => (list, Some(LeftOut::OutsideBase)),
+            (_, Some(list)) if list.0 == UNUSED => (list, Some(LeftOut::UnresolvedUnused)),
+            (_, Some(list)) if list.0 == TEST_ONLY => (list, Some(LeftOut::UnresolvedTestOnly)),
+            _ => continue,
         };
         listed.push(Listed {
             row: DeadCodeRow {
@@ -1570,8 +1633,8 @@ pub fn dead_code(
             continue;
         }
         match l.left_out {
-            Some(LeftOut::UnresolvedUse) => test_only_left_out += 1,
-            Some(LeftOut::UnresolvedImplementerUse) => unused_left_out += 1,
+            Some(LeftOut::UnresolvedTestOnly) => test_only_left_out += 1,
+            Some(LeftOut::UnresolvedUnused) => unused_left_out += 1,
             Some(LeftOut::OutsideBase) => outside_base_left_out += 1,
             Some(LeftOut::UnnamedWrite) => unwritten_tables_held_back += 1,
             None => kept.push(l.row),

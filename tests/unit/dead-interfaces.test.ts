@@ -260,31 +260,65 @@ describe.each(strategies)("%s", (layer) => {
   });
 });
 
-// Methods that lose their place in a list to an unresolved use of their name: one project without such uses, one with them.
+// The two counts of what unresolved uses leave out: one project without such uses, one with them.
 const PROVEN: Record<string, string> = {
   "tsconfig.json": FILES["tsconfig.json"]!,
   "src/stores.ts": lines(
+    'import { below } from "./below";',
     "export interface Store { tested(): void; chained(): void; idle(): void; probed(): void }",
-    "export class Disk implements Store { tested() {} chained() {} idle() {} probed() {} }",
+    "export class Disk implements Store { tested() {} chained() {} idle() {} probed() { below(); } }",
     "export class Plain { tested() {} chained() {} idle() {} probed() {} }",
   ),
+  "src/below.ts": lines("export function below() {}"),
   "src/run.ts": lines(
     'import type { Disk, Plain } from "./stores";',
     "export function run(disk: Disk, plain: Plain) { disk.chained(); plain.chained(); }",
   ),
+  "src/one-file.ts": lines("export interface Lone { solo(): void }", "export class Only implements Lone { solo() {} }"),
+  // A base outside the repo may call `go` and `rest`, so what `go` calls has a caller tests are not known to be behind.
+  "src/outside.ts": lines(
+    'import { Base } from "outside";',
+    'import { helper, Tool } from "./helper";',
+    "export interface Resting { rest(): void }",
+    "export class Middle extends Base implements Resting { go() { helper(); const tool = new Tool(); tool.fix(); } rest() {} }",
+  ),
+  "src/helper.ts": lines("export function helper() {}", "export class Tool { fix() {} }"),
+  // Each file calls the next, and a test calls the first.
+  "src/first.ts": lines('import { second } from "./second";', "export function first() { second(); }"),
+  "src/second.ts": lines('import { Third } from "./third";', "export function second() { const third = new Third(); third.third(); }"),
+  "src/third.ts": lines('import { fourth } from "./fourth";', "export class Third { third() { fourth(); } }"),
+  "src/fourth.ts": lines("export function fourth() {}"),
+  "src/outer.ts": lines('import { inner } from "./inner";', "export function outer() { inner(); }"),
+  "src/inner.ts": lines("export function inner() {}"),
+  "src/shared.ts": lines("export function shared() {}", "export class Shared { sharedMethod() {} }"),
+  "src/start.ts": lines('import { shared, Shared } from "./shared";', "shared();", "const held = new Shared();", "held.sharedMethod();"),
+  "src/nearby.ts": lines("export function nearby() {}", "nearby();"),
+  // `file-local` has `aid` once an unresolved use takes `entry` out of `test-only`.
+  "src/entry.ts": lines("export function entry() { aid(); }", "export function aid() {}"),
+  "src/nobody.ts": lines("export function nobody() {}"),
   "tests/a.test.ts": lines(
+    'import { entry } from "../src/entry";',
+    'import { first } from "../src/first";',
+    'import { outer } from "../src/outer";',
+    'import { Middle } from "../src/outside";',
     'import { run } from "../src/run";',
+    'import { shared, Shared } from "../src/shared";',
     'import { Disk, Plain } from "../src/stores";',
     "declare function test(name: string, run: () => void): void;",
     'test("both", () => { const disk = new Disk(); const plain = new Plain(); disk.tested(); plain.tested(); run(disk, plain); });',
+    'test("chains", () => { first(); outer(); entry(); });',
+    'test("outside", () => { const middle = new Middle(); middle.go(); });',
+    'test("shared", () => { shared(); const held = new Shared(); held.sharedMethod(); });',
   ),
 };
+const LOOSE = ["tested", "chained", "idle", "rest", "helper", "fix", "second", "outer", "inner", "entry", "shared", "sharedMethod", "nearby", "nobody"];
 const UNRESOLVED: Record<string, string> = {
-  "src/loose.ts": lines("export function loose(cfg: any) { cfg.tested(); cfg.chained(); cfg.idle(); }"),
+  "src/loose.ts": lines(`export function loose(cfg: any) { ${LOOSE.map((name) => `cfg.${name}();`).join(" ")} }`),
+  "src/one-file.ts": PROVEN["src/one-file.ts"]! + lines("export function lone(cfg: any) { cfg.solo(); }"),
   "tests/loose.test.ts": lines("export function probe(cfg: any) { cfg.probed(); }"),
 };
 
-describe("a method an unresolved use of its name takes out of a list is in exactly one count", () => {
+describe("each count is of what its list has when the unresolved uses are ignored, and no list has with them", () => {
   const dbs: Database[] = [];
   const roots: string[] = [];
   beforeAll(async () => {
@@ -303,20 +337,37 @@ describe("a method an unresolved use of its name takes out of a list is in exact
     for (const root of roots) rmSync(root, { recursive: true, force: true });
   });
 
-  test.each(strategies)("%s", (layer) => {
-    const [before, after] = dbs.map((built) => {
-      const names = (category: DeadCodeOptions["category"]) => deadCode(built, layer, { category, kind: "method", limit: 200 }).rows.map((row) => row.qualifiedName).sort();
-      const { testOnlyLeftOut, unusedLeftOut } = deadCode(built, layer, { kind: "method" });
-      return { unused: names("unused"), testOnly: names("test-only"), fileLocal: names("file-local"), testOnlyLeftOut, unusedLeftOut };
+  describe.each(strategies)("%s", (layer) => {
+    const lists = (built: Database, kind?: DeadCodeOptions["kind"]) => {
+      const names = (category: DeadCodeOptions["category"]) => deadCode(built, layer, { category, kind, limit: 200 }).rows.map((row) => row.qualifiedName).sort();
+      const { testOnlyLeftOut, unusedLeftOut, outsideBaseLeftOut } = deadCode(built, layer, { kind });
+      return { unused: names("unused"), testOnly: names("test-only"), fileLocal: names("file-local"), testOnlyLeftOut, unusedLeftOut, outsideBaseLeftOut };
+    };
+
+    test.each([undefined, "function", "method", "type"] as const)("the counts are the sizes of the differences (kind %s)", (kind) => {
+      const without = lists(dbs[0]!, kind);
+      const withUses = lists(dbs[1]!, kind);
+      const anywhere = [...withUses.unused, ...withUses.testOnly, ...withUses.fileLocal];
+      const lost = (names: string[]) => names.filter((name) => !anywhere.includes(name));
+      expect([without.testOnlyLeftOut, without.unusedLeftOut]).toEqual([0, 0]);
+      expect(withUses.testOnlyLeftOut).toBe(lost(without.testOnly).length);
+      expect(withUses.unusedLeftOut).toBe(lost(without.unused).length);
+      expect(withUses.outsideBaseLeftOut).toBe(without.outsideBaseLeftOut);
     });
-    expect(before).toEqual({
-      unused: ["Disk.idle", "Disk.probed", "Plain.idle", "Plain.probed"],
-      testOnly: ["Disk.chained", "Disk.tested", "Plain.chained", "Plain.tested"],
-      fileLocal: [],
-      testOnlyLeftOut: 0,
-      unusedLeftOut: 0,
+
+    test("a symbol is counted when an unresolved use names it or a caller tests reach it through, and not when a proven use or a base outside the repo keeps it out", () => {
+      const without = lists(dbs[0]!);
+      const withUses = lists(dbs[1]!);
+      const anywhere = [...withUses.unused, ...withUses.testOnly, ...withUses.fileLocal];
+      const lost = (names: string[]) => names.filter((name) => !anywhere.includes(name));
+      expect(lost(without.testOnly)).toEqual(["Disk.chained", "Disk.tested", "Plain.chained", "Plain.tested", "Third", "Third.third", "entry", "fourth", "inner", "outer", "second"]);
+      expect(lost(without.unused)).toEqual(["Disk.idle", "Disk.probed", "Only.solo"]);
+      expect(withUses).toMatchObject({ testOnlyLeftOut: 11, unusedLeftOut: 3, outsideBaseLeftOut: 2 });
+      expect(withUses.testOnly).toContain("first");
+      expect(without.testOnly).toContain("aid");
+      expect(withUses.unused).toEqual(expect.arrayContaining(["Plain.idle", "Plain.probed", "nobody"]));
+      expect(withUses.fileLocal).toEqual(expect.arrayContaining(["aid", "nearby"]));
+      for (const name of ["helper", "Tool.fix", "Middle.go", "Middle.rest", "shared", "Shared.sharedMethod"]) expect([...without.unused, ...without.testOnly, ...without.fileLocal, ...anywhere]).not.toContain(name);
     });
-    // The four of `test-only`, called by a test or through `run`, and the two of `unused` that implement the interface's.
-    expect(after).toEqual({ unused: ["Plain.idle", "Plain.probed"], testOnly: [], fileLocal: [], testOnlyLeftOut: 4, unusedLeftOut: 2 });
   });
 });
