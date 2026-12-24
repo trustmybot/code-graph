@@ -151,8 +151,9 @@ impl SymbolRow {
 /// The symbols a name given to a lookup stands for, in the file `path` when given: the code whose
 /// qualified or short name it is exactly, since the languages the graph reads tell names apart by
 /// case; else the code whose name differs from it by case. A settings key or a selector answers only
-/// for a name no code has in any case, the exact names first, or when written in full: a selector
-/// with its mark, a key below another with its path.
+/// for a name no code has in any case, the exact names first, or when written in full, a selector
+/// with its mark or a key below another with its path, and no code has exactly that name: such code
+/// answers first, alone.
 pub fn symbol_rows_named(
     db: &Connection,
     layer: &str,
