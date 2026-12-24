@@ -61,7 +61,7 @@ describe("the shared names and helpers", () => {
   test("the edge sets, short names and setting names are the TypeScript ones", () => {
     const sets = JSON.parse(addon().resolveEdgeSets()) as { proofOnly: string[] };
     frozen.expect("the edge sets", sets);
-    expect(sets.proofOnly).toEqual(["reads_config", "reads_field", "writes_field", "references", "reads_file", "uses_type"]);
+    expect(sets.proofOnly).toEqual(["reads_config", "reads_field", "writes_field", "references", "reads_file", "uses_type", "re_exports"]);
     for (const [kind, name] of [
       ["method", "Box.open"],
       ["method", "a.b.Box.open"],
