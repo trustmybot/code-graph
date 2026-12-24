@@ -20,7 +20,7 @@ use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
 use code_graph_extract::contract::{
     ExtractedEdge, ExtractedExport, PathConstant, RUNS, TYPE_USE, UnfinishedPath,
 };
-use code_graph_extract::{TOO_DEEP, on_deep_stack};
+use code_graph_extract::{STYLESHEETS, TOO_DEEP, on_deep_stack};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
 use code_graph_read::js_text::locale_compare;
 use code_graph_read::{CallCounts, EXTRACTOR_VERSION, calls_of};
@@ -185,7 +185,7 @@ fn store_parse(
     .map_err(|e| e.to_string())
 }
 
-/// Linguist's test for a minified JavaScript or CSS file, lines averaging more than
+/// Linguist's test for a minified JavaScript file or stylesheet, lines averaging more than
 /// 110 characters, counted in UTF-16 code units as JavaScript counts them.
 fn is_minified(text: &str) -> bool {
     let lines = text.matches('\n').count() + 1;
@@ -474,7 +474,7 @@ fn plan_commit(db: &Connection, repo_dir: &str, commit: &str) -> Result<Planned,
             if plan.entry.size > MAX_PARSE_BYTES {
                 plan.error = Some(TOO_LARGE.to_string());
             } else if let Some(text) = text {
-                if matches!(lang, "javascript" | "css") && is_minified(text) {
+                if (lang == "javascript" || STYLESHEETS.contains(&lang)) && is_minified(text) {
                     // A minified bundle stays a file of the graph, but adds no symbol.
                     plan.error = Some(MINIFIED.to_string());
                     store_parse(db, &plan.entry.blob, lang, None, Some(MINIFIED))?;
@@ -1326,9 +1326,7 @@ fn apply_layer(
     let unresolved_imports = resolver.unresolved_imports as i64;
     let mut unread = Counts::default();
     for plan in plans {
-        if plan.lang.is_none()
-            && let Some(language) = unread_language(table, &plan.languages, &plan.entry.path)
-        {
+        if let Some(language) = unread_language(table, &plan.languages, &plan.entry.path) {
             unread.add(&language);
         }
     }

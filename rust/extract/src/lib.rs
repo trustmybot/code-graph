@@ -29,7 +29,7 @@ pub use contract::{ExtractedEdge, ExtractedSymbol, Extraction};
 pub use depth::{MAX_DEPTH, STACK_BYTES, TOO_DEEP, on_deep_stack, within_max_depth};
 
 /// The languages ported so far but the settings formats, as their TypeScript modules name them.
-pub const CODE_LANGUAGES: [&str; 14] = [
+pub const CODE_LANGUAGES: [&str; 18] = [
     "bash",
     "c",
     "cpp",
@@ -38,18 +38,30 @@ pub const CODE_LANGUAGES: [&str; 14] = [
     "html",
     "java",
     "javascript",
+    "less",
     "perl",
     "python",
     "rust",
+    "scss",
     "sql",
+    "svelte",
     "tsx",
     "typescript",
+    "vue",
 ];
 
-/// Whether a language's files can hold no code, so no call in them waits on a tool: a settings
-/// format's keys, a stylesheet's selectors and a page's markup.
+/// The stylesheet languages: a file in one holds rules and no code.
+pub const STYLESHEETS: [&str; 3] = ["css", "scss", "less"];
+
+/// The markup languages whose files are read for the selectors of their `<style>` blocks.
+pub const STYLED_MARKUP: [&str; 3] = ["html", "vue", "svelte"];
+
+/// Whether a language's files are read for no code, so no call in them waits on a tool: a settings
+/// format's keys, a stylesheet's selectors, and a markup file's `<style>` blocks and tags.
 pub fn holds_no_code(language: &str) -> bool {
-    language == "css" || language == "html" || settings::FORMATS.contains(&language)
+    STYLESHEETS.contains(&language)
+        || STYLED_MARKUP.contains(&language)
+        || settings::FORMATS.contains(&language)
 }
 
 /// The extraction of the file at `rel_path` with text `src`, read as the language named `language`:
@@ -63,12 +75,21 @@ pub fn extract_file(language: &str, rel_path: &str, src: &str) -> Result<Extract
         "cpp" => cpp::extract_cpp(rel_path, src),
         "css" => css::extract_css(rel_path, src),
         "go" => go::extract_go(rel_path, src),
-        "html" => Ok(html::extract_html(rel_path, src)),
+        "html" => {
+            // The page's tags, then the selectors of its `<style>` blocks after the file's row.
+            let mut page = html::extract_html(rel_path, src);
+            let styled = css::extract_style_blocks(rel_path, src)?;
+            page.symbols.extend(styled.symbols.into_iter().skip(1));
+            Ok(page)
+        }
         "java" => java::extract_java(rel_path, src),
+        "less" => css::extract_less(rel_path, src),
         "perl" => Ok(perl::extract_perl(rel_path, src)),
         "python" => python::extract_python(rel_path, src),
         "rust" => rust::extract_rust(rel_path, src),
+        "scss" => css::extract_scss(rel_path, src),
         "sql" => Ok(sql::extract_sql(rel_path, src)),
+        _ if STYLED_MARKUP.contains(&language) => css::extract_style_blocks(rel_path, src),
         _ if typescript::LANGUAGES.contains(&language) => {
             typescript::extract_typescript(language, rel_path, src)
         }
