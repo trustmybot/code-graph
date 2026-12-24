@@ -112,11 +112,12 @@ export declare function areaEdges(db: Database, layer: string, options?: AreaEdg
 export type DeadCodeCategory = (typeof DEAD_CODE_CATEGORIES)[number];
 export type DeadCodeKind = (typeof DEAD_CODE_KINDS)[number];
 /**
- * Where the uses of a row come from: nothing uses it (`unused`), test code alone (`test-only`),
+ * Where the uses of a row come from: nothing uses it (`unused`), nothing uses it but some file
+ * re-exports it (`re-export-only`, TypeScript and JavaScript), test code alone (`test-only`),
  * production code that tests alone reach, at any depth (`test-only-chain`), or a production user not
  * known to be so (`production`). A table's are its readers.
  */
-export type DeadCodeReachability = "unused" | "test-only" | "test-only-chain" | "production";
+export type DeadCodeReachability = "unused" | "re-export-only" | "test-only" | "test-only-chain" | "production";
 /**
  * One listed symbol or table, a table at the statement that creates it, or at a production reader
  * when only test code creates it. `unresolvedSameName` counts the unresolved calls, and the reads of
@@ -160,7 +161,7 @@ export type DeadCodeAnswer = {
    * whose name it makes at run time. Filtered as the totals are; 0 when it writes none.
    */
   unwrittenTablesHeldBack: number;
-  /** The sum of `lineCount` over the rows of the asked lists, on every page. */
+  /** The lines the rows of the asked lists take, on every page; a line that two rows share counts once. */
   totalLineCount: number;
   /** This page: the lists in order, each surest first (fewest unresolved calls of its name), then by path and line. */
   rows: DeadCodeRow[];

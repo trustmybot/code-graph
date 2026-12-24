@@ -168,7 +168,7 @@ for (const strategy of STRATEGIES) {
     });
 
     test("it is no use: the symbol stays unused, with no caller, importer or impact, and the file lists no callee", () => {
-      expect(unused(strategy)).toEqual(expect.arrayContaining(["namedOnly", "starOnly"]));
+      expect(unused(strategy)).toEqual(expect.arrayContaining(["namedOnly", "starOnly", "joined"]));
       const db = graphs.get(strategy)!;
       const [card] = lookupSymbol(db, MAIN_LAYER, "namedOnly").cards;
       expect(card!.callers).toEqual([]);
@@ -184,6 +184,81 @@ test("by name, a member two stars give from two declarations stays unresolved, a
   const of = (name: string) => edges("name-based", "src/main.ts", ["calls"]).filter((row) => row.name === name && row.source === "main").map(({ target, state }) => ({ target, state }));
   expect(of("twice")).toEqual([{ target: null, state: "unresolved" }]);
   expect(of("join")).toEqual([{ target: null, state: "external" }]);
+});
+
+// What the dead-code listing says of a symbol that files re-export (CODE_GRAPH.md, "Answers and the Code page").
+describe("the reachability of a re-exported symbol", () => {
+  const LISTED: Record<string, string> = {
+    "src/named.ts": "export function given() { return 1; }\nexport function called() { return 2; }\nexport function kept() { return 3; }\n",
+    "src/star.ts": [
+      "export function one() { return 1; }",
+      "export default function main() { return 2; }",
+      "export class Box {",
+      "  constructor() {}",
+      "  open() {",
+      "    return 1;",
+      "  }",
+      "}",
+      "export function used() { return 4; }",
+      "export function tested() { return 5; }",
+      "export const arrow = () => 6;",
+      "",
+    ].join("\n"),
+    "src/both.ts": [
+      "export function passed() { return 1; }",
+      "export function run() { return 2; }",
+      "export function typed() { return 3; }",
+      "export function imported() { return 4; }",
+      "export function local() { return 5; }",
+      "export function own() { return local(); }",
+      "",
+    ].join("\n"),
+    "src/index.ts": [
+      'export { given, called } from "./named";',
+      'export * from "./star";',
+      'import { passed, run, typed, imported, local } from "./both";',
+      "export { passed, run, typed, imported, local };",
+      "export type Typed = typeof typed;",
+      "run();",
+      "",
+    ].join("\n"),
+    "src/main.ts": 'import { called, imported, used } from "./index";\ncalled();\nused();\n',
+    "src/alone.ts": "export function alone() { return 1; }\n",
+    "tests/a.test.ts": 'import { tested } from "../src/index";\ntested();\n',
+  };
+  let listed: string;
+  beforeAll(() => {
+    listed = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-re-exported-")));
+    gitRepo(listed, LISTED);
+  });
+  afterAll(() => rmSync(listed, { recursive: true, force: true }));
+
+  test.each(STRATEGIES)("is re-export only when a file gives it by name, by a star or as an import exported again, and nothing uses it, %s", async (strategy) => {
+    const db = openGraphDb(path.join(listed, strategy));
+    try {
+      await buildLayer(db, listed, resolveCommit(listed, "HEAD")!, MAIN_LAYER, { force: true, strategy });
+      const { rows } = deadCode(db, MAIN_LAYER, { limit: 200 });
+      const of = Object.fromEntries(rows.map((row) => [row.qualifiedName, `${row.category} ${row.reachability}`]));
+      expect(of).toEqual({
+        given: "unused re-export-only",
+        one: "unused re-export-only",
+        arrow: "unused re-export-only",
+        passed: "unused re-export-only",
+        // A constructor goes with its class; no re-export gives a method.
+        Box: "unused re-export-only",
+        "Box.constructor": "unused re-export-only",
+        "Box.open": "unused unused",
+        // No star gives a default export.
+        main: "unused unused",
+        kept: "unused unused",
+        own: "unused unused",
+        alone: "unused unused",
+        tested: "test-only test-only",
+      });
+    } finally {
+      db.close();
+    }
+  });
 });
 
 test("a namespace import has an import edge to the module's file", () => {

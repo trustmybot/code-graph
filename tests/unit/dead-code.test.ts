@@ -362,6 +362,7 @@ describe("classes, constructors and the catalog", () => {
     old.run("ALTER TABLE symbols DROP COLUMN constructs");
     old.run("ALTER TABLE symbols DROP COLUMN marked_test");
     old.run("ALTER TABLE symbols DROP COLUMN body_hash");
+    old.run("ALTER TABLE symbols DROP COLUMN default_export");
     old.run("PRAGMA user_version = 27");
     old.close();
     expect(() => openGraphDbReadOnly(langRepo).close()).toThrow(`has schema 27, not ${GRAPH_SCHEMA_VERSION}`);
@@ -683,6 +684,16 @@ describe("what a row carries", () => {
     expect(list({ category: "test-only", limit: 1 }).totalLineCount).toBe(8);
     expect(list({ limit: 1, offset: 5 }).totalLineCount).toBe(12);
     expect(list({ kind: "method" }).totalLineCount).toBe(0);
+  });
+
+  test("a line of a listed function nested in another, or of a method listed with its class, is counted once in the total", async () => {
+    const { list } = await listing("nested-lines", {
+      "src/a.ts": "export function outer() {\n  function inner() {\n    return 1;\n  }\n  return 2;\n}\nexport class Box {\n  open() {\n    return 1;\n  }\n}\n",
+    });
+    const { rows, totalLineCount } = list();
+    expect(rows.map((row) => [row.qualifiedName, row.lineCount])).toEqual([["outer", 6], ["inner", 3], ["Box", 5], ["Box.open", 3]]);
+    expect(totalLineCount).toBe(11);
+    expect(list({ kind: "method" }).totalLineCount).toBe(3);
   });
 
   test("a table is listed where the repo creates it, else where production code reads it, and one nothing creates is left out", async () => {

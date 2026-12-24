@@ -1094,13 +1094,15 @@ pub fn dead_lines(answer: &Value) -> Vec<String> {
             String::new()
         };
         // The list says every other class but production's, which is no news.
-        let chain = if is(row, "reachability", "test-only-chain") {
+        let class = if is(row, "reachability", "test-only-chain") {
             "  test-only chain"
+        } else if is(row, "reachability", "re-export-only") {
+            "  re-export only"
         } else {
             ""
         };
         lines.push(format!(
-            "  {} {}{place}{unresolved}{size}{chain}",
+            "  {} {}{place}{unresolved}{size}{class}",
             pad_end(text(row, "kind"), 11),
             text(row, "qualifiedName")
         ));
@@ -1423,12 +1425,13 @@ mod tests {
     #[test]
     fn dead_rows_come_under_their_list() {
         let answer = json!({
-            "totals": {"unused": 1, "test-only": 0, "file-local": 1, "unwritten-table": 0},
+            "totals": {"unused": 2, "test-only": 0, "file-local": 1, "unwritten-table": 0},
             "testOnlyLeftOut": 2,
             "unwrittenTablesHeldBack": 3,
             "totalLineCount": 5,
             "rows": [
                 {"category": "unused", "kind": "function", "qualifiedName": "a", "path": "a.ts", "line": 2, "unresolvedSameName": 1, "reachability": "unused", "lineCount": 1},
+                {"category": "unused", "kind": "function", "qualifiedName": "c", "path": "c.ts", "line": 1, "unresolvedSameName": 0, "reachability": "re-export-only", "lineCount": 2},
                 {"category": "file-local", "kind": "function", "qualifiedName": "b", "path": "b.ts", "line": 3, "unresolvedSameName": 0, "reachability": "production", "lineCount": 4}
             ],
             "more": 0, "offset": 0
@@ -1436,12 +1439,13 @@ mod tests {
         assert_eq!(
             dead_lines(&answer),
             vec![
-                "Totals: unused 1, test-only 0, file-local 1, unwritten-table 0",
+                "Totals: unused 2, test-only 0, file-local 1, unwritten-table 0",
                 "Left out of test-only: 2 (an unresolved use in production code may name them)",
                 "Lines of code: 5 (every page)",
                 "Held back from unwritten-table: 3 (production code writes a table whose name it makes at run time)",
                 "unused:",
                 "  function    a  a.ts:2  (1 unresolved use shares its name)  1 line",
+                "  function    c  c.ts:1  2 lines  re-export only",
                 "file-local:",
                 "  function    b  b.ts:3  4 lines",
             ]

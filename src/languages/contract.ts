@@ -115,6 +115,9 @@ export interface ExtractedSymbol {
   // graph links it to the class; the dead-code listing counts a use of the class as one of its
   // constructor. Absent on every other node.
   constructs?: 1;
+  // 1 on a declaration written as its file's default export, `export default function f`, which no
+  // `export * from` gives (TypeScript, TSX and JavaScript). Absent on every other node.
+  defaultExport?: 1;
   // A class's bases by the names its file gives them (`extends B`, `class C(B)`), which the
   // resolver looks up as the file binds them, an import under a new name included; '' for a
   // base that is no plain name, such as `extends mixin(B)`. In Python, a dotted base whose first

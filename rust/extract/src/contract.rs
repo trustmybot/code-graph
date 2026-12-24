@@ -100,6 +100,10 @@ pub struct ExtractedSymbol {
     /// 1 on a symbol its own language marks as test code (`markedTest`), never by its name.
     #[serde(rename = "markedTest", skip_serializing_if = "Option::is_none")]
     pub marked_test: Option<u32>,
+    /// 1 on a declaration written as its file's default export, `export default function f`
+    /// (`defaultExport`), which no `export * from` gives.
+    #[serde(rename = "defaultExport", skip_serializing_if = "Option::is_none")]
+    pub default_export: Option<u32>,
     /// A class's bases by the names its file gives them, '' for one no lookup follows
     /// (`bases`). In Python, a dotted one, `conf.Shop`, starts with a name the file's imports bind.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -70,6 +70,8 @@ pub(crate) struct Symbol {
     #[serde(rename = "markedTest")]
     pub(crate) marked_test: Option<i64>,
     pub(crate) body_hash: Option<String>,
+    #[serde(rename = "defaultExport")]
+    pub(crate) default_export: Option<i64>,
     pub(crate) bases: Option<Vec<String>>,
     pub(crate) fields: Option<Vec<String>>,
     pub(crate) data: Option<Vec<String>>,
@@ -811,6 +813,7 @@ fn apply_layer(
                 constructs: s.constructs == Some(1),
                 marked_test: s.marked_test == Some(1),
                 body_hash: code_hash(s).map(str::to_string),
+                default_export: s.default_export == Some(1),
             },
         )
         .map_err(sql)?;

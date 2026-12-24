@@ -427,6 +427,13 @@ fn lone_export<'t>(src: &Source16, decl: Node<'t>) -> Option<Node<'t>> {
         .filter(|p| p.kind() == "expression_statement" && text(src, *p) == "export")
 }
 
+/// Whether the declaration `node` is written as its file's default export.
+fn is_default_export(node: Node<'_>) -> bool {
+    node.parent().is_some_and(|p| {
+        p.kind() == "export_statement" && children(p).iter().any(|c| c.kind() == DEFAULT)
+    })
+}
+
 /// Whether the class member `m` is `static` alone on its line, a modifier of the member below it
 /// that tree-sitter reads as a field named `static` (trustmybot/code-graph#9). The TypeScript
 /// compiler joins a lone `static` to the next member, unless a `;` or the class's `}` comes first,
@@ -1763,11 +1770,19 @@ impl<'t> Walk<'t, '_> {
     }
 
     /// Whether a name read as a value is the file's own or an import, which no binding around it
-    /// hides. A variable of the file that is only exported is not read.
+    /// hides. A variable of the file that is only exported is not read, nor is an import that the file
+    /// exports again, `export { x }`, which has its own edge (`re_export`).
     fn bound_value(&self, node: Node<'_>, name: &str) -> bool {
         let of_file = self.bindings.names.contains(name)
             || (self.bindings.variables.contains(name) && !exports_name(node));
-        of_file && local_binding(node, name, self.src).is_none() && !self.types.hides(node, name)
+        let passed_on = self.imported.contains_key(name)
+            && node
+                .parent()
+                .is_some_and(|p| p.kind() == "export_specifier");
+        of_file
+            && !passed_on
+            && local_binding(node, name, self.src).is_none()
+            && !self.types.hides(node, name)
     }
 
     /// `definition`: a type, field or declared method's symbol.
@@ -1793,6 +1808,7 @@ impl<'t> Walk<'t, '_> {
                     .is_some_and(|p| p.kind() == "export_statement")
                     || lone_export(self.src, node).is_some(),
             ),
+            default_export: is_default_export(node).then_some(1),
             parent: Some(parent),
             params_json_after_parent: function.then(|| params_json(node, self.src)),
             ..Default::default()
@@ -2159,6 +2175,7 @@ impl<'t> Walk<'t, '_> {
             end_line: end_line(node),
             body_hash: normalized_hash(node, src),
             exported: u32::from(exported),
+            default_export: (is_default_export(anchor) || is_default_export(node)).then_some(1),
             params_json: Some(params_json(node, src)),
             parent: Some(at.container),
             unnamed: f.unnamed.then_some(1),

@@ -29,6 +29,8 @@ const DEAD_CODE_CATEGORIES: [&str; 4] = [UNUSED, TEST_ONLY, FILE_LOCAL, UNWRITTE
 enum Reachability {
     /// Nothing uses it.
     Unused,
+    /// Nothing uses it, and some file re-exports it.
+    ReExportOnly,
     /// Only test code uses it.
     TestOnly,
     /// Production code uses it, and tests alone reach every such user, at any depth.
@@ -41,6 +43,7 @@ impl Reachability {
     fn name(self) -> &'static str {
         match self {
             Reachability::Unused => "unused",
+            Reachability::ReExportOnly => "re-export-only",
             Reachability::TestOnly => "test-only",
             Reachability::TestOnlyChain => "test-only-chain",
             Reachability::Production => "production",
@@ -66,6 +69,8 @@ const DEAD_CODE_LIMIT_MAX: f64 = 200.0;
 const CREATING_WRITE: &str = "creates";
 /// The hint of a use of a type a heritage clause writes: `HERITAGE` in rust/extract/src/contract.rs.
 const HERITAGE: &str = "<heritage>";
+/// The kind of an edge from a file to what it re-exports: `RE_EXPORT` in rust/extract/src/contract.rs.
+const RE_EXPORT: &str = "re_exports";
 /// Whether the symbol `s` is written in TypeScript or JavaScript.
 const IN_SCRIPT: &str = "EXISTS (SELECT 1 FROM files f WHERE f.layer = s.layer AND f.path = s.path AND f.lang IN ('typescript', 'tsx', 'javascript'))";
 /// The SQL test that the data source `t` is the store alone, which a statement whose table name is
@@ -263,6 +268,7 @@ struct DeclaredSymbol {
     makes_objects: i64,
     constructs: i64,
     parent_id: Option<i64>,
+    default_export: i64,
 }
 
 /// `namedSymbolsOfKinds`: the named symbols of the layer of one of `kinds`, by path and line.
@@ -274,7 +280,7 @@ fn named_symbols_of_kinds(
     let kinds = serde_json::to_string(kinds)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     db.prepare_cached(&format!(
-        "SELECT {SYMBOL_ROW_COLUMNS}, s.makes_objects, s.constructs, s.parent_id FROM symbols s WHERE s.layer = ? AND s.unnamed = 0 AND s.kind IN (SELECT value FROM json_each(?)) ORDER BY s.path, s.start_line, s.qualified_name"
+        "SELECT {SYMBOL_ROW_COLUMNS}, s.makes_objects, s.constructs, s.parent_id, s.default_export FROM symbols s WHERE s.layer = ? AND s.unnamed = 0 AND s.kind IN (SELECT value FROM json_each(?)) ORDER BY s.path, s.start_line, s.qualified_name"
     ))?
     .query_map(params![layer, kinds], |row| {
         Ok(DeclaredSymbol {
@@ -282,6 +288,7 @@ fn named_symbols_of_kinds(
             makes_objects: row.get(10)?,
             constructs: row.get(11)?,
             parent_id: row.get(12)?,
+            default_export: row.get(13)?,
         })
     })?
     .collect()
@@ -740,6 +747,54 @@ fn reached_from_tests_alone(
     reached
 }
 
+/// Those of `symbols` some file re-exports: by name, or by a star that names the symbol's file, which
+/// gives what the file exports but its default export. A constructor goes with its class.
+fn re_exported(
+    db: &Connection,
+    layer: &str,
+    symbols: &[&DeclaredSymbol],
+) -> rusqlite::Result<HashSet<i64>> {
+    let mut targets = db.prepare_cached(&format!(
+        "SELECT DISTINCT d.id, d.kind = 'file', d.path FROM edges e JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND e.kind = '{RE_EXPORT}'"
+    ))?;
+    let mut by_name: HashSet<i64> = HashSet::new();
+    let mut by_star: HashSet<String> = HashSet::new();
+    let mut rows = targets.query(params![layer])?;
+    while let Some(row) = rows.next()? {
+        if row.get(1)? {
+            by_star.insert(row.get(2)?);
+        } else {
+            by_name.insert(row.get(0)?);
+        }
+    }
+    let mut given: HashSet<i64> = symbols
+        .iter()
+        .filter(|s| {
+            by_name.contains(&s.row.id)
+                || s.row.exported == 1 && s.default_export == 0 && by_star.contains(&s.row.path)
+        })
+        .map(|s| s.row.id)
+        .collect();
+    let constructors: Vec<i64> = symbols
+        .iter()
+        .filter(|s| class_of(s).is_some_and(|class| given.contains(&class)))
+        .map(|s| s.row.id)
+        .collect();
+    given.extend(constructors);
+    Ok(given)
+}
+
+/// Each of the symbols `ids` with the files that re-export it by name and use it in no other way, as
+/// `import { x } from "./m"; export { x };` does.
+fn only_re_exporters(db: &Connection, ids: &[i64]) -> rusqlite::Result<HashSet<(i64, String)>> {
+    db.prepare_cached(&format!(
+        "SELECT e.dst_id, s.path FROM edges e JOIN symbols s ON s.id = e.src_id WHERE e.dst_id IN (SELECT value FROM json_each(?))
+        GROUP BY e.dst_id, s.path HAVING sum(e.kind = '{RE_EXPORT}') > 0 AND sum(e.kind NOT IN ('{RE_EXPORT}', 'imports')) = 0"
+    ))?
+    .query_map([json_ids(ids)], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .collect()
+}
+
 /// The rows of the functions, methods and classes, and the symbols that tests alone reach.
 fn symbol_rows(
     db: &Connection,
@@ -779,6 +834,8 @@ fn symbol_rows(
     using.extend(type_users(db, &ids)?);
     let callers = by_target(using);
     let importers = by_target(refs_into(db, &ids, &["imports"])?);
+    let re_exported = re_exported(db, layer, &symbols)?;
+    let only_re_exporters = only_re_exporters(db, &ids)?;
     // A function written in the value of a variable or a field is used where that holder is read
     // (trustmybot/code-graph#58): the holder's readers and importers count as its own.
     let holders = holders_of(db, layer, &symbols)?;
@@ -831,13 +888,17 @@ fn symbol_rows(
             .collect();
         let holder = holders.get(&id).copied();
         let of_holder = |refs| refs_of_holder(refs, holder, id);
-        let importing: Vec<&RefInto> = into(&importers)
+        let mut importing: Vec<&RefInto> = into(&importers)
             .into_iter()
             .chain(of_holder(&holder_importers))
             .filter(|r| r.path != symbol.row.path)
             .collect();
         let mut calling = into(&callers);
         calling.extend(of_holder(&holder_readers));
+        // An import a file only exports again is no use when nothing else uses the symbol.
+        if calling.is_empty() && may_callers.is_empty() {
+            importing.retain(|r| !only_re_exporters.contains(&(r.target, r.path.clone())));
+        }
         let category = category_of(
             db,
             layer,
@@ -871,7 +932,11 @@ fn symbol_rows(
     for (symbol, category) in found {
         let id = symbol.row.id;
         let reachability = if category == Some(UNUSED) {
-            Reachability::Unused
+            if re_exported.contains(&id) {
+                Reachability::ReExportOnly
+            } else {
+                Reachability::Unused
+            }
         } else if !tested.contains(&id) {
             Reachability::Production
         } else if users[&id].iter().all(|user| user.test) {
@@ -1273,6 +1338,28 @@ fn table_rows(
     Ok(listed)
 }
 
+/// How many source lines `rows` take, a line two of them share, as a function's and one nested in it,
+/// counted once.
+fn distinct_lines(rows: &[DeadCodeRow]) -> i64 {
+    let mut spans: Vec<(&str, i64, i64)> = rows
+        .iter()
+        .filter_map(|r| Some((r.path.as_str(), r.line?, r.line? + r.line_count?)))
+        .collect();
+    spans.sort_unstable();
+    let mut total = 0;
+    let mut counted = ("", 0);
+    for (path, start, end) in spans {
+        let from = if counted.0 == path {
+            start.max(counted.1)
+        } else {
+            start
+        };
+        total += (end - from).max(0);
+        counted = (path, end.max(from));
+    }
+    total
+}
+
 /// `surestFirst`: the fewest unresolved uses of its name, then by path, line (none last) and name.
 fn surest_first(a: &DeadCodeRow, b: &DeadCodeRow) -> Ordering {
     a.unresolved_same_name
@@ -1376,7 +1463,7 @@ pub fn dead_code(
         of.sort_by(surest_first);
         rows.extend(of);
     }
-    let total_line_count = rows.iter().filter_map(|r| r.line_count).sum();
+    let total_line_count = distinct_lines(&rows);
     let (shown, more) = page(&rows, offset, limit);
     Ok(DeadCodeAnswer {
         totals,
@@ -1490,6 +1577,30 @@ mod tests {
             surest_first(&row(0, "a", None, "b"), &row(0, "a", None, "a")),
             Ordering::Greater
         );
+    }
+
+    #[test]
+    fn a_line_that_two_rows_share_is_counted_once() {
+        let of = |path: &str, line, lines| DeadCodeRow {
+            line_count: Some(lines),
+            ..row(0, path, Some(line), "f")
+        };
+        let table = DeadCodeRow {
+            line_count: None,
+            ..row(0, "a", Some(40), "t")
+        };
+        // 1-10 holds 2-4 and 6-6, 10-12 starts on its last line, 20-20 stands alone, and b is another file.
+        let rows = [
+            of("a", 6, 1),
+            of("b", 1, 2),
+            of("a", 1, 10),
+            of("a", 2, 3),
+            of("a", 10, 3),
+            of("a", 20, 1),
+            table,
+        ];
+        assert_eq!(super::distinct_lines(&rows), 12 + 1 + 2);
+        assert_eq!(super::distinct_lines(&[]), 0);
     }
 
     #[test]

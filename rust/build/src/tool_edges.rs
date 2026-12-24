@@ -464,6 +464,7 @@ fn make_nodes(
             constructs: None,
             marked_test: None,
             body_hash: None,
+            default_export: None,
             bases: None,
             fields: None,
             data: None,

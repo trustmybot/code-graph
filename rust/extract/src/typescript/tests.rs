@@ -428,6 +428,43 @@ fn what_hides_a_namespace_import_is_no_module() {
 }
 
 #[test]
+fn an_import_exported_again_is_no_read_of_it_and_any_other_use_is() {
+    let of = |src: &str| value_reads("typescript", src);
+    let import = "import { V, type T } from './v';\n";
+    assert!(of(&format!("{import}export {{ V, V as W, T }};\n")).is_empty());
+    for body in [
+        "export default V;",
+        "export { V }; g(V);",
+        "g(V); export { V };",
+    ] {
+        assert_eq!(of(&format!("{import}{body}\n")).len(), 1, "{body}");
+    }
+    // The file's own function is read where the file exports it.
+    assert_eq!(of("function f() {}\nexport { f };\n").len(), 1);
+}
+
+#[test]
+fn a_declaration_written_as_the_default_export_is_marked() {
+    let src = "export default function a() {}
+export default
+  class B { m() {} }
+export default async function* c() {}
+export function named(x = 1) { function inner() {} }
+export const held = () => 1;
+function late() {}
+export default late;
+";
+    let out = extract_typescript("typescript", "src/a.ts", src).expect("an extraction");
+    let marked: Vec<&str> = out
+        .symbols
+        .iter()
+        .filter(|s| s.default_export == Some(1))
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    assert_eq!(marked, vec!["a", "B", "c"]);
+}
+
+#[test]
 fn each_re_export_is_an_edge_from_the_file() {
     let src = "import { d as e, f } from './b';
 export { a, b as c } from './a';

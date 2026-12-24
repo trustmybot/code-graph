@@ -5,7 +5,11 @@ pub const DEAD_USAGE: &str = r#"Usage: code-graph dead [--category <list>] [--ki
   test code reaches, by a call or through production code only tests reach (test-only, the latter
   marked test-only chain), exported ones used only in their own file (file-local), and tables the repo
   creates and production code reads but never writes (unwritten-table). Types, interfaces and test code
-  are never listed; entry points are. Each row has its lines of code, and counts the unresolved calls sharing its name: a likely false positive.
+  are never listed; entry points are. Each row has its lines of code (lineCount), who uses it (reachability:
+  unused, re-export-only, test-only, test-only-chain or production; re-export only marks an unused one
+  that a TypeScript or JavaScript file re-exports), and counts the unresolved calls sharing its name: a
+  likely false positive. "Lines of code" (totalLineCount) are those of every matching row, a line two rows
+  share, as a nested function's, counted once.
   "Left out of test-only" (testOnlyLeftOut) counts the symbols left out of test-only because an
   unresolved use in production code has their name. "Left out for a base outside the repo"
   (outsideBaseLeftOut) counts the methods a base class outside the repo may call (TypeScript, JavaScript).
@@ -61,7 +65,8 @@ pub const DUPLICATES_USAGE: &str = r#"Usage: code-graph duplicates [--by name|si
   List named symbols that look like copies: the same short name defined in two or more files,
   or the same signature once parameter names are set aside. Name groups come first. In each,
   groups whose members share an identical body of 3 lines or more across files lead, the most
-  duplicated lines first; the rest follow by count.
+  duplicated lines first; the rest follow by count. A group says how many members share a body
+  (sameBody) and that body's lines (bodyLines).
   --by <way>         name or signature; both when left out
   --kind <kind>      only symbols of this kind: type, function, method, field, global_variable, data_source, setting, selector
   --min <n>          the smallest group to list (2 to 1000); default 2
@@ -106,6 +111,7 @@ pub const IMPACT_USAGE: &str = r#"Usage: code-graph impact <name or file> [--pat
   any caller. Code that runs a script in a process of its own is listed as running it, and is
   followed as a caller is. A cycle is walked once. With --may, callers reached only through a may edge, a possible
   but unproven call, are listed apart and labelled, never counted with the proven ones.
+  A page cuts the tests too: testMore and mayTestMore count those that follow it.
   --path <file>  the symbol's file, when several share the name (or write path#name)
   --depth <n>    the most calls away to walk, 1 or more; no limit by default
   --may          walk may edges too, and list their callers and tests apart

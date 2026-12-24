@@ -288,6 +288,7 @@ describe("identical bodies", () => {
     const before = groupsBy("name");
     const old = openGraphDb(copyRepo);
     old.run("ALTER TABLE symbols DROP COLUMN body_hash");
+    old.run("ALTER TABLE symbols DROP COLUMN default_export");
     old.run("PRAGMA user_version = 29");
     old.close();
     expect(() => openGraphDbReadOnly(copyRepo).close()).toThrow(`has schema 29, not ${GRAPH_SCHEMA_VERSION}`);
