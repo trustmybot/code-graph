@@ -1559,6 +1559,16 @@ impl Resolver {
         self.definition(from, edge).unwrap_or(None)
     }
 
+    /// The function, method or class of the repo that the holder a call calls holds by default, as
+    /// the file `from` gives it: what the call may run when nothing says what it runs.
+    pub fn held_default(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
+        let value = &edge.held.as_ref()?.value;
+        let default = self.resolve(from, value)?.dst;
+        self.candidate(default)
+            .is_some_and(Candidate::callable)
+            .then_some(default)
+    }
+
     /// What `resolve` gives, told apart from a name that is not known.
     fn definition(&self, from: &str, edge: &ExtractedEdge) -> Answer<ResolvedTarget> {
         let kind = edge.kind.as_str();
@@ -1861,6 +1871,7 @@ mod by_every_path;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use code_graph_extract::contract::HeldDefault;
 
     fn candidate(id: u64, path: &str, kind: &str, name: &str) -> Candidate {
         Candidate {
@@ -1997,6 +2008,31 @@ mod tests {
             unresolved_reason(&r, "a.ts", &member_call("helper", "helper")),
             None
         );
+    }
+
+    #[test]
+    fn a_holder_s_default_is_the_function_method_or_class_it_names() {
+        let mut candidates = files();
+        candidates.push(candidate(7, "a.ts", labels::FUNCTION, "send"));
+        candidates.push(candidate(8, "a.ts", labels::GLOBAL_VARIABLE, "limit"));
+        let r = resolver(candidates, &[]);
+        let holding = |value: Option<&str>| ExtractedEdge {
+            bound: Some("value".to_string()),
+            held: value.map(|name| {
+                Box::new(HeldDefault {
+                    rule: "parameter".to_string(),
+                    value: value_reference(name, 2),
+                })
+            }),
+            ..call("run", 3)
+        };
+        assert_eq!(r.held_default("a.ts", &holding(Some("send"))), Some(7));
+        // Data, a name of nothing, and no default.
+        assert_eq!(r.held_default("a.ts", &holding(Some("limit"))), None);
+        assert_eq!(r.held_default("a.ts", &holding(Some("gone"))), None);
+        assert_eq!(r.held_default("a.ts", &holding(None)), None);
+        // The call itself stays unresolved.
+        assert_eq!(r.resolve("a.ts", &holding(Some("send"))), None);
     }
 
     #[test]

@@ -28,7 +28,7 @@ use code_graph_resolve::{
     RE_EXPORTED_IMPORT, ResolvedTarget, Resolver, VALUE_REFERENCE, call_state, has_paths_to_settle,
     is_import_config_path, proof_only, reads_member, short_name, unresolved_reason, without_load,
 };
-use code_graph_tools::{CopyPlaces, ToolAnswer, machine_places, may_candidates};
+use code_graph_tools::{CopyPlaces, MayEdgeGroup, ToolAnswer, machine_places, may_candidates};
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -1191,13 +1191,25 @@ fn apply_layer(
             )
             .map_err(sql)?;
         }
-        // The call's may edges, in their own table: one row per candidate of each rule.
+        // The call's may edges, in their own table: one row per candidate of each rule. With no tool's
+        // answer, the default of the holder it calls is its one candidate.
+        let held: Option<MayEdgeGroup>;
         let may = match answer {
             Some(
                 ToolAnswer::Resolved { may, .. }
                 | ToolAnswer::External { may }
                 | ToolAnswer::Unresolved { may, .. },
             ) => may.as_slice(),
+            None if state == Some(CallState::Unresolved) => {
+                held = resolver
+                    .held_default(file, edge)
+                    .zip(edge.held.as_ref())
+                    .map(|(node, default)| MayEdgeGroup {
+                        rule: default.rule.clone(),
+                        nodes: vec![node as usize],
+                    });
+                held.as_slice()
+            }
             _ => &[],
         };
         let candidates = may_candidates(may) as i64;

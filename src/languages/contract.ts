@@ -192,6 +192,11 @@ export interface ExtractedEdge {
   // module as an import writes it, then each name looked up from there, ['pkg', 'conf'] for `conf`
   // under `from pkg import conf`; on an `import` statement's edge, the module the statement binds.
   key?: string[];
+  // On a call of a holder, a parameter or a class's field, the default value the file gives it: a
+  // call that nothing resolves may run it, since the holder can be given another value. `value` is
+  // the default as a name read as a value where it is written; `rule` is the may edge rule that
+  // reads such a holder in type-based resolution.
+  held?: { rule: MayEdgeRule; value: ExtractedEdge };
 }
 
 // Where a call's lookup ends outside the file's own definitions (trustmybot/tmb#252):

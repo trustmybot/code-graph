@@ -1305,3 +1305,81 @@ fn a_getter_is_marked_when_its_body_lists_its_setter() {
         assert_eq!(marked, expected, "{body}");
     }
 }
+
+/// The default each call's holder is given, by the call's name: `<rule> <default> <how it is bound>`.
+fn held(src: &str) -> Vec<String> {
+    let out = extract_typescript("typescript", "src/a.ts", src).expect("an extraction");
+    out.edges
+        .iter()
+        .filter_map(|e| Some((e, e.held.as_ref()?)))
+        .map(|(e, h)| {
+            let bound = h.value.bound.as_deref().unwrap_or("-");
+            format!("{} {} {} {bound}", e.dst_name, h.rule, h.value.dst_name)
+        })
+        .collect()
+}
+
+#[test]
+fn a_call_of_a_holder_keeps_the_default_the_file_gives_it() {
+    for (src, expected) in [
+        (
+            "function f(run = fn) { run(); }",
+            vec!["run parameter fn -"],
+        ),
+        (
+            "function f(run: () => void = (fn as F)) { (run)(); }",
+            vec!["run parameter fn -"],
+        ),
+        (
+            "function f(run = fn) { return () => run(); }",
+            vec!["run parameter fn -"],
+        ),
+        (
+            "import { a as b } from './b'; function f(run = b) { run(); }",
+            vec!["run parameter a import"],
+        ),
+        (
+            "const { b } = require('./b'); function f(run = b) { run(); }",
+            vec!["run parameter b loaded-variable"],
+        ),
+        (
+            "class A { run = fn; go() { this.run(); } }",
+            vec!["run member fn -"],
+        ),
+        (
+            "class A { static run = fn; static go() { this.run(); } }",
+            vec!["run member fn -"],
+        ),
+        (
+            "class A { constructor(private readonly run: typeof fn = fn) {} go() { this.run(); } }",
+            vec!["run member fn -"],
+        ),
+        // No default, a type alone, and a default that is no name.
+        ("function f(run: typeof fn) { run(); }", vec![]),
+        ("class A { run: typeof fn; go() { this.run(); } }", vec![]),
+        (
+            "class A { constructor(run = fn) {} go() { this.run(); } }",
+            vec![],
+        ),
+        ("function f(run = make()) { run(); }", vec![]),
+        // Given another value, hidden by a nearer name, or read from a pattern.
+        ("function f(run = fn) { run = other; run(); }", vec![]),
+        ("function f(run = fn) { [run] = list; run(); }", vec![]),
+        ("function f(run = fn) { ({ run } = o); run(); }", vec![]),
+        (
+            "function f(run = fn) { { const run = other; run(); } }",
+            vec![],
+        ),
+        ("function f([run] = fn) { run(); }", vec![]),
+        // The class's own, and not the object's; a method; another object; what a promise gives.
+        ("class A { static run = fn; go() { this.run(); } }", vec![]),
+        (
+            "class A { run = fn; run() {} go() { this.run(); } }",
+            vec![],
+        ),
+        ("class A { run = fn; go(a: A) { a.run(); } }", vec![]),
+        ("async function f(run = fn) { (await run)(); }", vec![]),
+    ] {
+        assert_eq!(held(src), expected, "{src}");
+    }
+}
