@@ -1140,7 +1140,8 @@ fn apply_layer(
         if target.is_none() && !own && !NAME_ONLY_EDGES.contains(&kind) {
             unresolved += 1;
         }
-        // A call written in a function records its state; any other reference has none.
+        // A call written in a function records its state, and so does an object a class's body
+        // makes with no call expression; any other reference has none.
         let state = if unasked {
             Some(CallState::Unresolved)
         } else if let Some(answer) = answer {
@@ -1149,7 +1150,7 @@ fn apply_layer(
                 ToolAnswer::Unresolved { .. } => CallState::Unresolved,
                 _ => CallState::Resolved,
             })
-        } else if edge.call == Some(1) {
+        } else if edge.call == Some(1) || edge.made == Some(1) {
             Some(call_state(&resolver, file, edge, target))
         } else {
             None

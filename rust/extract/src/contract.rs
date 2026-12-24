@@ -150,6 +150,12 @@ pub struct ExtractedEdge {
     /// (`held`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held: Option<Box<HeldDefault>>,
+    /// 1 on an `instantiates` edge that is no call expression where a class's body makes the object
+    /// outside a method, such as a JSX element in a field initializer (`made`). It records a state as
+    /// a call does, and no tool is asked about it. So a class's `extends` clause is its one
+    /// `instantiates` edge with no state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub made: Option<u32>,
 }
 
 /// The default value of what a call calls (`HeldDefault`): a call that nothing resolves may run it,

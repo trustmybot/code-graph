@@ -197,6 +197,11 @@ export interface ExtractedEdge {
   // the default as a name read as a value where it is written; `rule` is the may edge rule that
   // reads such a holder in type-based resolution.
   held?: { rule: MayEdgeRule; value: ExtractedEdge };
+  // 1 on an 'instantiates' edge that is no call expression where a class's body makes the object
+  // outside a method, such as a JSX element in a field initializer. It records a state as a call
+  // does, and no tool is asked about it. So a class's `extends` clause is its one 'instantiates' edge
+  // with no state.
+  made?: 1;
 }
 
 // Where a call's lookup ends outside the file's own definitions (trustmybot/tmb#252):
