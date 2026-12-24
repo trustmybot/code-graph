@@ -13,6 +13,7 @@ use crate::database::{
 };
 use crate::git_source::{TreeEntry, commit_reader, list_tree, read_blobs};
 use crate::languages::{file_languages, module_of_languages, unread_language};
+use crate::selector_links::{SELECTOR_NAME_RULE, feeds_selector_links, selector_links};
 use crate::summary::{file_summary, is_readme, readme_summary};
 use crate::tool_edges::{ToolEdges, still_built_with, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
@@ -929,6 +930,9 @@ fn apply_layer(
     // Each member read as a value on no proof, by its source and name.
     let mut unproven_reads: HashSet<(usize, &str)> = HashSet::new();
     for (index, (file, symbol_index, edge)) in pending.iter().enumerate() {
+        if feeds_selector_links(edge) {
+            continue;
+        }
         // A name taken from a loaded module is that module's definition, or what it is without it when
         // the module is known to give none.
         let module_gives_none = resolver.loaded_definition(file, edge) == Ok(None);
@@ -1243,6 +1247,52 @@ fn apply_layer(
                 )
                 .map_err(sql)?;
             }
+        }
+    }
+    // Markup's links to the selectors it names, after every other edge: a must edge is a value
+    // read of the selector, a may edge one row per stylesheet that may be the one meant.
+    let named_rows: Vec<(&str, &str, &str)> = symbol_rows
+        .iter()
+        .map(|(file, s, _)| (*file, s.kind.as_str(), s.qualified_name.as_str()))
+        .collect();
+    for link in selector_links(&pending, &named_rows, &resolver) {
+        let line = Some(i64::from(link.line));
+        match link.candidates {
+            None => {
+                written += 1;
+                write::write_edge(
+                    db,
+                    layer,
+                    &EdgeRow {
+                        src_id: ids[link.src],
+                        dst_id: Some(ids[link.dst]),
+                        dst_name: named_rows[link.dst].2.to_string(),
+                        kind: VALUE_REFERENCE.to_string(),
+                        resolution: "exact".to_string(),
+                        line,
+                        pos: None,
+                        hint: None,
+                        call_state: None,
+                        strategy: Some(NAME_BASED.to_string()),
+                        reason: None,
+                    },
+                )
+                .map_err(sql)?;
+            }
+            Some(candidates) => write::write_may_edge(
+                db,
+                layer,
+                &MayEdgeRow {
+                    src_id: ids[link.src],
+                    dst_id: ids[link.dst],
+                    kind: VALUE_REFERENCE.to_string(),
+                    line,
+                    pos: None,
+                    candidates: candidates as i64,
+                    rule: SELECTOR_NAME_RULE.to_string(),
+                },
+            )
+            .map_err(sql)?,
         }
     }
     let unresolved_imports = resolver.unresolved_imports as i64;

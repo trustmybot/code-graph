@@ -35,6 +35,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/build/src/languages": ["native/file-choice"],
   "rust/build/src/layer": ["native/build", "native/graph-db", "cli/checkout-layers", "type-uses", "value-references", "path-constants", "deep-files", "typescript/holder-defaults", "python-holder-defaults", "rust-macro-calls"],
   "rust/build/src/lib": ["native/file-choice", "minified", "not-read"],
+  "rust/build/src/selector_links": ["selector-links"],
   "rust/build/src/tool_edges": ["resolution-strategies", "layer-note-kinds", "deep-files", "python-holder-defaults", "rust-macro-calls"],
 
   "rust/cli": ["cli/cli", "native/cli-parity"],
@@ -55,6 +56,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/css": ["stylesheets"],
   "rust/extract/src/depth": ["deep-files"],
   "rust/extract/src/go": ["go", "go-fields", "native/go-java"],
+  "rust/extract/src/html": ["selector-links"],
   "rust/extract/src/java": ["java", "java-fields", "native/go-java"],
   "rust/extract/src/perl": ["perl", "native/code-languages"],
   "rust/extract/src/python": ["python-fields", "python-field-edges", "python-holder-defaults", "python-nested", "python-overload", "python-spans", "native/python"],
@@ -73,6 +75,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/typescript/type_uses": [...TYPESCRIPT_EXTRACTOR, "type-uses"],
   "rust/extract/src/typescript/mod": [...TYPESCRIPT_EXTRACTOR, "value-references", "typescript/holder-defaults"],
   "rust/extract/src/typescript/data_members": [...TYPESCRIPT_EXTRACTOR, "value-references"],
+  "rust/extract/src/typescript/selectors": [...TYPESCRIPT_EXTRACTOR, "selector-links"],
   "rust/extract/src/typescript/scope": [...TYPESCRIPT_EXTRACTOR, "destructured", "global-variable", "value-references", "typescript/holder-defaults", "typescript/same-file-holders"],
 
   "rust/knowledge": ["areas", "native/knowledge", "native/knowledge-recheck", "native/knowledge-writes"],
@@ -104,7 +107,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/read/src/scope": ["native/scope", "scope-table-definitions", "scope-folder-anchor"],
   "rust/read/src/stats": ["native/stats"],
   "rust/read/src/symbol_reads": ["native/layer-reads"],
-  "rust/read/src/text": ["native/text-lookups", "native/text-audits"],
+  "rust/read/src/text": ["native/text-lookups", "native/text-audits", "selector-links"],
   "rust/read/src/unresolved": ["unresolved-list", "native/audits"],
 
   "rust/resolve": RESOLVE,

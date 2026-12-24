@@ -9,6 +9,7 @@ pub mod cpp;
 pub mod css;
 mod depth;
 pub mod go;
+pub mod html;
 pub mod java;
 mod js;
 mod js_text;
@@ -28,12 +29,13 @@ pub use contract::{ExtractedEdge, ExtractedSymbol, Extraction};
 pub use depth::{MAX_DEPTH, STACK_BYTES, TOO_DEEP, on_deep_stack, within_max_depth};
 
 /// The languages ported so far but the settings formats, as their TypeScript modules name them.
-pub const CODE_LANGUAGES: [&str; 13] = [
+pub const CODE_LANGUAGES: [&str; 14] = [
     "bash",
     "c",
     "cpp",
     "css",
     "go",
+    "html",
     "java",
     "javascript",
     "perl",
@@ -45,9 +47,9 @@ pub const CODE_LANGUAGES: [&str; 13] = [
 ];
 
 /// Whether a language's files can hold no code, so no call in them waits on a tool: a settings
-/// format's keys and a stylesheet's selectors.
+/// format's keys, a stylesheet's selectors and a page's markup.
 pub fn holds_no_code(language: &str) -> bool {
-    language == "css" || settings::FORMATS.contains(&language)
+    language == "css" || language == "html" || settings::FORMATS.contains(&language)
 }
 
 /// The extraction of the file at `rel_path` with text `src`, read as the language named `language`:
@@ -61,6 +63,7 @@ pub fn extract_file(language: &str, rel_path: &str, src: &str) -> Result<Extract
         "cpp" => cpp::extract_cpp(rel_path, src),
         "css" => css::extract_css(rel_path, src),
         "go" => go::extract_go(rel_path, src),
+        "html" => Ok(html::extract_html(rel_path, src)),
         "java" => java::extract_java(rel_path, src),
         "perl" => Ok(perl::extract_perl(rel_path, src)),
         "python" => python::extract_python(rel_path, src),

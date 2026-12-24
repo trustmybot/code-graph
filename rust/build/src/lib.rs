@@ -6,6 +6,7 @@ pub mod git_source;
 pub mod id;
 pub mod languages;
 pub mod layer;
+mod selector_links;
 pub mod summary;
 pub mod tool_edges;
 

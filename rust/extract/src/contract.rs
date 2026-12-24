@@ -38,6 +38,14 @@ pub const READS_FILE: &str = "reads_file";
 pub const TYPE_USE: &str = "uses_type";
 /// The `bound` of a use of a type that names a value, `typeof CONFIG`: its target is the value.
 pub const TYPE_USE_OF_VALUE: &str = "typeof";
+/// The kind of an edge from markup to a class or an id it names as text, which a stylesheet's rule
+/// may select by. `dst_name` is the name with its selector's mark, `.card` or `#main`. With a
+/// `local`, the name is read from what the file's import of a stylesheet binds under that name,
+/// `styles.card`, and means that stylesheet's selector alone.
+pub const SELECTOR_USE: &str = "uses_selector";
+/// The kind of an edge for an import that binds no name, `import "./site.css"`: `hint` is the
+/// module as written. It says which stylesheets a file loads, and makes no edge of its own.
+pub const UNBOUND_IMPORT: &str = "imports_unbound";
 
 /// One definition of a file (`ExtractedSymbol`), with the fields the languages ported so far write.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]

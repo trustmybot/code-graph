@@ -453,6 +453,31 @@ fn setting_reader_lines(card: &Value, more: &Value) -> Vec<String> {
     })
 }
 
+/// Who uses a selector: the markup that names it by a must edge, then, apart, the markup that may
+/// mean it or another stylesheet's selector of its name. With neither, that the graph links none.
+fn selector_user_lines(card: &Value, more: &Value) -> Vec<String> {
+    let users = list(card, "callers");
+    let may_users = list(card, "mayCallers");
+    if users.is_empty() && may_users.is_empty() {
+        return vec!["  used by: the graph links no markup or code to a selector; search the files for its name.".to_string()];
+    }
+    let mut lines = list_lines("used by", users, number(more, "callers"), reference);
+    lines.extend(list_lines(
+        "may be used by",
+        may_users,
+        number(more, "mayCallers"),
+        |r| {
+            format!(
+                "{}  {} ({})",
+                reference(r),
+                text(r, "label"),
+                text(r, "rule")
+            )
+        },
+    ));
+    lines
+}
+
 pub fn card_lines(card: &Value) -> Vec<String> {
     let symbol = card.get("symbol").unwrap_or(&Value::Null);
     let more = card.get("more").unwrap_or(&Value::Null);
@@ -475,7 +500,7 @@ pub fn card_lines(card: &Value) -> Vec<String> {
         // A key is no call's or import's target and calls nothing: its readers stand in those sections' place.
         lines.extend(setting_reader_lines(card, more));
     } else if is(symbol, "kind", SELECTOR_LABEL) {
-        lines.push("  used by: the graph links no markup or code to a selector; search the files for its name.".to_string());
+        lines.extend(selector_user_lines(card, more));
     } else {
         lines.extend(list_lines(
             "called by",

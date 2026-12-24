@@ -11,6 +11,7 @@ mod load;
 pub mod paths;
 mod repair;
 mod scope;
+mod selectors;
 mod strings;
 mod type_uses;
 
@@ -21,7 +22,8 @@ use tree_sitter::{Language, Node};
 use crate::collector::Collector;
 use crate::contract::{
     EdgeChange, ExternalLookup, ExtractedEdge, ExtractedExport, ExtractedSymbol, Extraction,
-    HeldDefault, LOADED, LOADED_VARIABLE, PathConstant, UNKNOWN_PATH, UnfinishedPath, labels,
+    HeldDefault, LOADED, LOADED_VARIABLE, PathConstant, SELECTOR_USE, UNBOUND_IMPORT, UNKNOWN_PATH,
+    UnfinishedPath, labels,
 };
 use crate::js::{DOC_MAX, clip, is_space, one_line};
 use crate::kit::{member_hint, slash_file_row};
@@ -1797,6 +1799,18 @@ impl<'t> Walk<'t, '_> {
                 at: node,
             });
         }
+        if t == "jsx_attribute" {
+            for used in selectors::selector_uses(src, node) {
+                self.push_once(ExtractedEdge {
+                    src: at.scope,
+                    kind: SELECTOR_USE.to_string(),
+                    dst_name: used.name,
+                    line: line(used.at),
+                    local: used.local,
+                    ..Default::default()
+                });
+            }
+        }
         if FUNCTION_NODES.contains(&t) {
             self.function(node, at, &mut inner);
         } else if CLASS_DECLARATIONS.contains(&t) {
@@ -1899,6 +1913,18 @@ impl<'t> Walk<'t, '_> {
             self.reexports(node);
         } else if t == "import_statement" {
             let spec = field(node, "source").map(|s| inner_text(src, s));
+            if selectors::binds_nothing(node)
+                && let Some(module) = &spec
+            {
+                self.out.push_edge(ExtractedEdge {
+                    src: self.module,
+                    kind: UNBOUND_IMPORT.to_string(),
+                    dst_name: module.clone(),
+                    line: line(node),
+                    hint: spec.clone(),
+                    ..Default::default()
+                });
+            }
             if let Some(local) = default_import(node) {
                 self.out.push_edge(ExtractedEdge {
                     src: self.module,
