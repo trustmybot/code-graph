@@ -49,6 +49,13 @@ pub const SELECTOR_USE: &str = "uses_selector";
 /// The kind of an edge for an import that binds no name, `import "./site.css"`: `hint` is the
 /// module as written. It says which stylesheets a file loads, and makes no edge of its own.
 pub const UNBOUND_IMPORT: &str = "imports_unbound";
+/// The name an import or a re-export of a module as a whole carries, `import * as m from` or
+/// `export * from`: no declaration has it, so the edge ends at the module's file.
+pub const WHOLE_MODULE: &str = "*";
+/// The kind of an edge from a file to what it gives other files from another module, as
+/// `export { a as b } from "./m"` or `export * from "./m"` writes it. `dst_name` is the name the
+/// module gives it under, or `WHOLE_MODULE`, and `hint` the module as written. It uses nothing.
+pub const RE_EXPORT: &str = "re_exports";
 
 /// One definition of a file (`ExtractedSymbol`), with the fields the languages ported so far write.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]

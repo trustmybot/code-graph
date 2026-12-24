@@ -1,0 +1,191 @@
+// A member called on or read from a namespace import, `import * as api from "./api"`, resolves by
+// name to what that file exports, re-exports followed; and each `export ... from` has a `re_exports`
+// edge under both strategies, which is no use of what it gives (CODE_GRAPH.md, "How a name is
+// looked up").
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { buildLayer, deadCode, impact, lookupSymbol, openGraphDb, resolveCommit, type ResolutionStrategy } from "../../../src/index.ts";
+import { installPinnedTools } from "../../lib/pinned-tools.ts";
+import { gitRepo } from "../../lib/project.ts";
+import { MAIN_LAYER } from "../../lib/values.ts";
+
+// Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
+setDefaultTimeout(60_000);
+
+const STRATEGIES: ResolutionStrategy[] = ["name-based", "type-based"];
+
+const FILES: Record<string, string> = {
+  "src/api.ts": [
+    "export function direct() { return 1; }",
+    "export function throughStar() { return 2; }",
+    "export function original() { return 3; }",
+    "export function read() { return 4; }",
+    "export class Made {}",
+    "export function namedOnly() { return 5; }",
+    "export function starOnly() { return 6; }",
+    "export interface Shape { size: number }",
+    "export function spaced() { return 7; }",
+    "export function twice() { return 8; }",
+    "export function hidden() { return 9; }",
+    "export function joined() { return 10; }",
+    "",
+  ].join("\n"),
+  "src/other.ts": "export function twice() { return 0; }\n",
+  "src/index.ts": [
+    'export * from "./api";',
+    'export * from "./other";',
+    'export { original as renamed, namedOnly } from "./api";',
+    'export type { Shape } from "./api";',
+    'export * as space from "./api";',
+    'export { join } from "node:path";',
+    "",
+  ].join("\n"),
+  "src/top.ts": 'export { renamed as again } from "./index";\nexport * from "./index";\n',
+  "src/joined.ts": 'import { joined } from "./api";\nexport { joined };\n',
+  "src/main.ts": [
+    'import * as api from "./api";',
+    'import * as core from "./index";',
+    'import * as outside from "node:path";',
+    "export function main() {",
+    "  api.direct();",
+    "  core.throughStar();",
+    "  core.renamed();",
+    "  core.twice();",
+    "  new api.Made();",
+    '  outside.join("a");',
+    "  return [api.read];",
+    "}",
+    "export function shadows(api: { hidden(): void }) { api.hidden(); }",
+    "export function shadowsByFunction() {",
+    "  function api() {}",
+    "  // @ts-expect-error the function has no such member",
+    "  api.hidden();",
+    "}",
+    "export function shadowsByClass() {",
+    "  class api { static hidden() {} }",
+    "  api.hidden();",
+    "}",
+    "",
+  ].join("\n"),
+};
+
+let repo: string;
+const graphs = new Map<ResolutionStrategy, ReturnType<typeof openGraphDb>>();
+
+beforeAll(installPinnedTools);
+beforeAll(async () => {
+  repo = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-namespace-")));
+  gitRepo(repo, FILES);
+  for (const strategy of STRATEGIES) {
+    const db = openGraphDb(path.join(repo, strategy));
+    graphs.set(strategy, db);
+    await buildLayer(db, repo, resolveCommit(repo, "HEAD")!, MAIN_LAYER, { force: true, strategy });
+  }
+});
+
+afterAll(() => {
+  for (const db of graphs.values()) db.close();
+  rmSync(repo, { recursive: true, force: true });
+});
+
+type Row = { source: string; line: number; name: string; target: string | null; state: string | null };
+
+/** The edges of `kinds` out of the file `from`. */
+function edges(strategy: ResolutionStrategy, from: string, kinds: string[]): Row[] {
+  return graphs
+    .get(strategy)!
+    .query(
+      `SELECT s.qualified_name AS source, e.line, e.dst_name AS name, d.path || ':' || d.qualified_name AS target, e.call_state AS state
+         FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id
+        WHERE e.layer = ? AND s.path = ? AND e.kind IN (${kinds.map(() => "?").join(", ")}) ORDER BY e.line, e.rowid`,
+    )
+    .all(MAIN_LAYER, from, ...kinds) as Row[];
+}
+
+const targetsOf = (strategy: ResolutionStrategy, source: string, name: string) =>
+  edges(strategy, "src/main.ts", ["calls", "instantiates", "references"])
+    .filter((row) => row.source === source && row.name === name)
+    .map((row) => row.target);
+
+const unused = (strategy: ResolutionStrategy): string[] =>
+  deadCode(graphs.get(strategy)!, MAIN_LAYER, { category: "unused", limit: 100 }).rows.map((row) => row.qualifiedName);
+
+/** The files that re-export `symbol` by name, as docs/CODE_GRAPH.md gives the query. */
+const NAMED = `SELECT DISTINCT f.path FROM edges e JOIN symbols f ON f.id = e.src_id JOIN symbols s ON s.id = e.dst_id
+  WHERE e.layer = ?1 AND e.kind = 're_exports' AND s.qualified_name = ?2 ORDER BY f.path`;
+/** The files whose stars, one after another, reach the file of `symbol`. */
+const STARS = `WITH RECURSIVE given(id) AS (
+    SELECT m.id FROM symbols s JOIN symbols m ON m.layer = s.layer AND m.path = s.path AND m.kind = 'file' WHERE s.layer = ?1 AND s.qualified_name = ?2
+    UNION SELECT e.src_id FROM edges e JOIN given g ON e.dst_id = g.id WHERE e.kind = 're_exports')
+  SELECT DISTINCT f.path FROM edges e JOIN given g ON g.id = e.dst_id JOIN symbols f ON f.id = e.src_id
+  WHERE e.kind = 're_exports' ORDER BY f.path`;
+const paths = (strategy: ResolutionStrategy, sql: string, symbol: string) =>
+  (graphs.get(strategy)!.query(sql).all(MAIN_LAYER, symbol) as { path: string }[]).map((row) => row.path);
+
+for (const strategy of STRATEGIES) {
+  describe(`a namespace import, ${strategy}`, () => {
+    test.each([
+      ["direct", "direct"],
+      ["throughStar", "throughStar"],
+      ["renamed", "original"],
+      ["Made", "Made"],
+      ["read", "read"],
+    ])("its member %s is the file's export of that name, where it is declared", (member, declared) => {
+      expect(targetsOf(strategy, "main", member)).toEqual([`src/api.ts:${declared}`]);
+      expect(unused(strategy)).not.toContain(declared);
+    });
+
+    test("a parameter, a function or a class of its name hides it", () => {
+      for (const source of ["shadows", "shadowsByFunction", "shadowsByClass"]) expect(targetsOf(strategy, source, "hidden")).not.toContain("src/api.ts:hidden");
+    });
+  });
+
+  describe(`a re-export, ${strategy}`, () => {
+    test("each form has an edge from its file to the declaration, or to the file a star names; one from a package has none", () => {
+      const given = (file: string) => edges(strategy, file, ["re_exports"]).map((row) => [row.line, row.name, row.target]);
+      expect(given("src/index.ts")).toEqual([
+        [1, "*", "src/api.ts:src/api.ts"],
+        [2, "*", "src/other.ts:src/other.ts"],
+        [3, "original", "src/api.ts:original"],
+        [3, "namedOnly", "src/api.ts:namedOnly"],
+        [4, "Shape", "src/api.ts:Shape"],
+        [5, "*", "src/api.ts:src/api.ts"],
+      ]);
+      expect(given("src/top.ts")).toEqual([
+        [1, "renamed", "src/api.ts:original"],
+        [2, "*", "src/index.ts:src/index.ts"],
+      ]);
+      expect(given("src/joined.ts")).toEqual([[2, "joined", "src/api.ts:joined"]]);
+    });
+
+    test("a reader lists the files that re-export a symbol by name, and those that star-export its file", () => {
+      expect(paths(strategy, NAMED, "original")).toEqual(["src/index.ts", "src/top.ts"]);
+      expect(paths(strategy, NAMED, "namedOnly")).toEqual(["src/index.ts"]);
+      expect(paths(strategy, NAMED, "starOnly")).toEqual([]);
+      expect(paths(strategy, STARS, "starOnly")).toEqual(["src/index.ts", "src/top.ts"]);
+    });
+
+    test("it is no use: the symbol stays unused, with no caller, importer or impact, and the file lists no callee", () => {
+      expect(unused(strategy)).toEqual(expect.arrayContaining(["namedOnly", "starOnly"]));
+      const db = graphs.get(strategy)!;
+      const [card] = lookupSymbol(db, MAIN_LAYER, "namedOnly").cards;
+      expect(card!.callers).toEqual([]);
+      expect(card!.importers).toEqual([]);
+      expect(lookupSymbol(db, MAIN_LAYER, "src/index.ts").cards[0]!.callees).toEqual([]);
+      expect(impact(db, MAIN_LAYER, "namedOnly")).toMatchObject({ callers: [] });
+      expect(db.query("SELECT count(*) AS n FROM edges WHERE kind = 're_exports' AND (call_state IS NOT NULL OR dst_id IS NULL)").get()).toEqual({ n: 0 });
+    });
+  });
+}
+
+test("by name, a member two stars give from two declarations stays unresolved, and one of a package is external", () => {
+  const of = (name: string) => edges("name-based", "src/main.ts", ["calls"]).filter((row) => row.name === name && row.source === "main").map(({ target, state }) => ({ target, state }));
+  expect(of("twice")).toEqual([{ target: null, state: "unresolved" }]);
+  expect(of("join")).toEqual([{ target: null, state: "external" }]);
+});
+
+test("a namespace import has an import edge to the module's file", () => {
+  expect(edges("name-based", "src/main.ts", ["imports"]).map((row) => row.target)).toEqual(["src/api.ts:src/api.ts", "src/index.ts:src/index.ts", null]);
+});

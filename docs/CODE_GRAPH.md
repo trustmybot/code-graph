@@ -320,6 +320,25 @@ An edge is made on proof, and what is not proven is said so. The two errors do n
   - **Who reads it.** A type's card lists `typeUsers`, `impact` and `diff` name the use as one of a type, and the dead-code listing takes a class used so for used ([Answers and the Code page](#answers-and-the-code-page)). `tests-for`, a card's tests, `path` and the edges between areas leave it out.
   - **Example.** `function open(r: Row) {}` gives `open` a `uses_type` edge to `interface Row`, and `type Size = keyof typeof CONFIG` gives `Size` one to `CONFIG`.
   - **Edge case.** Not followed yet: `import("./rows").Row`, a member of a `namespace` block (`Shapes.Row`), a namespace import that its file exports again by `export { ns }`, `import X = require("./x")`, and a global declared by a file with no import. The use in a `declare function` or an overload's signature belongs to the file.
+- **A re-export is a `re_exports` edge, in TypeScript, TSX and JavaScript, by either strategy.** It goes from the file that writes the export to what it gives from another module, and it uses nothing. `export { a as b } from "./m"`, and `export { a }` of a name the file imports, end at the symbol `a` leads to, re-exports followed; `dst_name` is the name the module gives it under. `export * from "./m"` and `export * as ns from "./m"` end at the file `./m`, with `dst_name` `*`. `hint` is the module as written.
+  - **Proof.** The edge is made only when the name or the module leads to one symbol or file of the repo; any other re-export, such as one of a package, makes none and is counted nowhere.
+  - **Who reads it.** No answer yet: `dead`, `impact`, `tests-for`, `path`, `stats`, a symbol's or a file's card and the edges between areas leave it out, so a symbol that is only re-exported has no caller and no importer.
+  - **The files that re-export a symbol by name** are the sources of the `re_exports` edges into it; those that star-export its file are the sources of the ones into the file's node. A star of a star is one more step, from the file node the first star starts from:
+
+    ```sql
+    -- by name
+    SELECT DISTINCT f.path FROM edges e JOIN symbols f ON f.id = e.src_id
+     WHERE e.kind = 're_exports' AND e.dst_id = :symbol;
+    -- by star, through any chain of stars
+    WITH RECURSIVE given(id) AS (
+      SELECT m.id FROM symbols s JOIN symbols m ON m.layer = s.layer AND m.path = s.path AND m.kind = 'file' WHERE s.id = :symbol
+      UNION SELECT e.src_id FROM edges e JOIN given g ON e.dst_id = g.id WHERE e.kind = 're_exports')
+    SELECT DISTINCT f.path FROM edges e JOIN given g ON g.id = e.dst_id JOIN symbols f ON f.id = e.src_id
+     WHERE e.kind = 're_exports';
+    ```
+
+  - **Edge case 1.** A star gives only what the file exports, and never its default export: a reader of the second query checks the symbol's `exported` first.
+  - **Edge case 2.** Not stored: a CommonJS module's `module.exports = require("./m")`, `export =`, and a namespace import exported again by `export { ns }`.
 - **Precision has a floor.** Edges are added for recall only while precision of all edges stays at or above its floor ([Benchmark](#benchmark)).
 - **What is still not resolved is reported as unresolved**, and the agent searches by text for it.
 
@@ -934,6 +953,8 @@ The cases of [Edges on proof](#edges-on-proof).
   - **Example.** `ui/Button.tsx` ends with `export default Button`, `ui/index.ts` has `export { default as Action } from "./Button"` and `Page.tsx` has `import { Action } from "./ui"`. `Page.tsx` is an importer of `Button`, and `<Action />` there resolves to it.
   - **A chain may have any length, and files may re-export from one another.** A question opens each file and name once and keeps its answer, so files that each `export *` from all the others take time in the number of their exports, not of the paths between them ([follow.rs](../rust/resolve/src/follow.rs)). A chain that comes back to a file under the same name gives nothing there. The same holds for a member looked up through parent classes: each class is looked in once.
     - **Edge case.** In files that re-export from one another and lead to two declarations of the name, each file's answer can depend on every path from it. That search stops after a million steps for one such group and name, shared evenly among its files; a file that needs more leaves the name unresolved. What is not known is never read as "no file gives it": a question that reaches such a file is unresolved too, and takes no other star, submodule, parent class or variable in its place, unless two declarations already settle it.
+- **A member of a namespace import resolves to the module's export of that name**, when the module is a file of the repo. After `import * as api from "./api"`, a call `api.total()`, a `new api.Cart()` and a read `api.RATE` go where an import of the name does, through `export * from` and `export { a as b } from`. The import has an `imports` edge to the module's file, with the name `*`. A parameter, a variable, a function or a class of the import's name hides it, and a name two stars bring from different declarations stays unresolved.
+  - **Edge case.** Not resolved by name: a member of a member, `api.cart.total()`, a JSX element `<api.Card />`, and a base class `extends api.Base`.
 - **A JSX element resolves to its component, a `const` included**. `<Card />` resolves to `const Card = memo(...)` as it does to `function Card()`.
 - **A TypeScript or JavaScript class resolves to the parent it extends, a `const` included**. `class A extends Base` resolves to `const Base = mixin(X)` as it does to `class Base`.
 
@@ -979,7 +1000,7 @@ flowchart LR
   - **Example 1.** In `items.map(format)` the edge to `format` is at the word `format`.
   - **Example 2.** In `class B extends A` the edge to `A` is at `A`; in `<Card />` it is at `Card`.
   - **Edge case 1.** In a shell script, `deploy --dry-run` has an edge to the function `deploy` at the word `deploy`.
-  - **Edge case 2.** A `uses_type` edge and an import statement's `imports` edge have a line and no position: nothing asks a tool about them.
+  - **Edge case 2.** A `uses_type` edge, a `re_exports` edge and an import statement's `imports` edge have a line and no position: nothing asks a tool about them.
 - **Type-based resolution reads the working tree and the installed packages.** The packages installed on disk, in the working tree or in the environment type-based resolution found ([Type-based resolution per language](#type-based-resolution-per-language)), are how it knows a call is external. Without them a package call is unresolved. It is never guessed to be external.
   - **An import of a module that is not installed is unresolved.** Nothing static proves whose code it is, since the repo may build the module itself, as a compiled extension, a generated module or a workspace member whose own name the repo lists among its dependencies.
 - **Type-based resolution follows the project's own configs.** A file is resolved under the config that owns it.

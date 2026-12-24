@@ -35,6 +35,8 @@ pub(crate) const FIELD_WRITE_EDGE: &str = "writes_field";
 /// From the symbol that writes a type to a type it names, or to the value of a `typeof`. It runs
 /// nothing, so it is no call.
 pub(crate) const TYPE_USE_EDGE: &str = "uses_type";
+/// From a file to what it re-exports, a symbol or, of a star, a file. It uses nothing.
+const RE_EXPORT_EDGE: &str = "re_exports";
 /// `NODE_LABELS.type`: a class, or any other type.
 pub(crate) const TYPE_KIND: &str = "type";
 /// `NODE_LABELS.field`, `NODE_LABELS.dataSource` and `SQL_DATA.table`.
@@ -792,12 +794,12 @@ struct CalleeEdge {
 }
 
 /// The callees of `row`: what it and the unnamed functions it owns reference, one row each, reads
-/// of keys and fields, and the types it names, left out.
+/// of keys and fields, the types it names and what it re-exports, left out.
 fn callee_rows(db: &Connection, row: &SymbolRow) -> rusqlite::Result<Vec<CalleeRow>> {
     let sql = format!(
         "SELECT e.dst_name, e.kind, e.line, e.resolution, e.call_state, e.reason, e.dst_id, d.qualified_name AS target_name, d.path AS target_path
            FROM edges e LEFT JOIN symbols d ON d.id = e.dst_id
-          WHERE (e.src_id = ? OR e.src_id IN (SELECT id FROM symbols WHERE named_id = ?)) AND e.kind NOT IN ('{SETTING_READ_EDGE}', '{FIELD_READ_EDGE}', '{FIELD_WRITE_EDGE}', '{TYPE_USE_EDGE}') ORDER BY e.line"
+          WHERE (e.src_id = ? OR e.src_id IN (SELECT id FROM symbols WHERE named_id = ?)) AND e.kind NOT IN ('{SETTING_READ_EDGE}', '{FIELD_READ_EDGE}', '{FIELD_WRITE_EDGE}', '{TYPE_USE_EDGE}', '{RE_EXPORT_EDGE}') ORDER BY e.line"
     );
     let edges: Vec<CalleeEdge> = db
         .prepare_cached(&sql)?

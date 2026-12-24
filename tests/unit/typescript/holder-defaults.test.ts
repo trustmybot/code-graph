@@ -188,9 +188,9 @@ for (const strategy of strategies) {
   });
 }
 
-test("a member of a namespace import is a default by type alone, as a call of one is resolved by type alone", () => {
+test("a member of a namespace import is a default by either strategy, as a call of one is resolved by either", () => {
   expect(mayAt("type-based", "src/holders.ts", "namespace")).toEqual(["parameter alpha (1)"]);
-  expect(mayAt("name-based", "src/holders.ts", "namespace")).toEqual([]);
+  expect(mayAt("name-based", "src/holders.ts", "namespace")).toEqual(["parameter alpha (1)"]);
 });
 
 test("by type, a parameter property holds what the constructions pass too", async () => {

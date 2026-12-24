@@ -50,7 +50,10 @@ export type EdgeType =
   | 'writes_field'
   // From the symbol that writes a type to a type it names, or to the value of a `typeof` (TypeScript
   // and TSX so far). It runs nothing.
-  | 'uses_type';
+  | 'uses_type'
+  // From a file to what it re-exports: a symbol, or for a star the file it names (TypeScript, TSX
+  // and JavaScript so far). It uses nothing.
+  | 're_exports';
 
 /**
  * The edges from code to a field it reads or writes (CODE_GRAPH.md, "Edges on proof"): from the

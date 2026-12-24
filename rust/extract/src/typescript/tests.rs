@@ -387,6 +387,79 @@ fn imports(src: &str) -> Vec<String> {
 }
 
 #[test]
+fn a_namespace_import_imports_its_module_as_a_whole() {
+    assert_eq!(
+        imports("import * as api from './api';\nimport one, * as all from './b';\n"),
+        vec![
+            "* from ./api as api",
+            "default from ./b as one",
+            "* from ./b as all"
+        ]
+    );
+}
+
+#[test]
+fn what_hides_a_namespace_import_is_no_module() {
+    let call = |around: &str| {
+        let src = format!("import * as api from './api';\nclass Box {{ get() {{}} }}\n{around}\n");
+        let out = extract_typescript("typescript", "src/a.ts", &src).expect("an extraction");
+        let edge = out.edges.iter().find(|e| e.dst_name == "get").cloned();
+        let edge = edge.expect("the call's edge");
+        (edge.hint.unwrap_or_default(), edge.bound)
+    };
+    let value = Some("value".to_string());
+    for (around, hint, bound) in [
+        ("function f() { api.get(); }", "api", None),
+        ("function f(api) { api.get(); }", "api", value.clone()),
+        (
+            "function f() { function api() {} api.get(); }",
+            "api",
+            value.clone(),
+        ),
+        (
+            "function f() { enum api { A } api.get(); }",
+            "api",
+            value.clone(),
+        ),
+        ("function f(api: Box) { api.get(); }", "Box", None),
+    ] {
+        assert_eq!(call(around), (hint.to_string(), bound), "{around}");
+    }
+}
+
+#[test]
+fn each_re_export_is_an_edge_from_the_file() {
+    let src = "import { d as e, f } from './b';
+export { a, b as c } from './a';
+export * from './a';
+export * as ns from './a';
+export { e, f as g, own };
+export const own = 1;
+";
+    let out = extract_typescript("typescript", "src/a.ts", src).expect("an extraction");
+    let found: Vec<String> = out
+        .edges
+        .iter()
+        .filter(|e| e.kind == crate::contract::RE_EXPORT)
+        .map(|e| {
+            let hint = e.hint.as_deref().unwrap_or("-");
+            format!("{} {} from {hint} line {}", e.src, e.dst_name, e.line)
+        })
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            "0 a from ./a line 2",
+            "0 b from ./a line 2",
+            "0 * from ./a line 3",
+            "0 * from ./a line 4",
+            "0 d from ./b line 5",
+            "0 f from ./b line 5",
+        ]
+    );
+}
+
+#[test]
 fn a_load_imports_from_the_path_the_file_gives() {
     let path = "import { join, resolve, dirname } from 'node:path';\n";
     let url = "import { fileURLToPath } from 'node:url';\n";

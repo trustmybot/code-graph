@@ -380,7 +380,7 @@ describe.each(["name-based", "type-based"])("a member read as a value, %s", (str
   });
 
   test("a constant is read as a JSX attribute's value and in a template string through a file that re-exports it", () => {
-    expect(edgesOf("references", "src/view.tsx")).toEqual(["attribute > COLUMNS", ...(typed ? ["namespaced > SQL"] : []), "template > SQL"]);
+    expect(edgesOf("references", "src/view.tsx")).toEqual(["attribute > COLUMNS", "namespaced > SQL", "template > SQL"]);
   });
 
   test("a method read is not unused; one read on no proof is listed with that use counted, and the class's own data counts for none", () => {

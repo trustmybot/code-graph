@@ -23,8 +23,8 @@ use tree_sitter::{Language, Node};
 use crate::collector::Collector;
 use crate::contract::{
     EdgeChange, ExternalLookup, ExtractedEdge, ExtractedExport, ExtractedSymbol, Extraction,
-    HeldDefault, LOADED, LOADED_VARIABLE, PathConstant, SELECTOR_USE, UNBOUND_IMPORT, UNKNOWN_PATH,
-    UnfinishedPath, labels,
+    HeldDefault, LOADED, LOADED_VARIABLE, PathConstant, RE_EXPORT, SELECTOR_USE, UNBOUND_IMPORT,
+    UNKNOWN_PATH, UnfinishedPath, WHOLE_MODULE, labels,
 };
 use crate::js::{DOC_MAX, clip, is_space, one_line};
 use crate::kit::{member_hint, slash_file_row};
@@ -1992,6 +1992,20 @@ impl<'t> Walk<'t, '_> {
                     ..Default::default()
                 });
             }
+            for local in descendants_of_type(node, &["namespace_import"])
+                .into_iter()
+                .filter_map(|n| n.named_child(0))
+            {
+                self.out.push_edge(ExtractedEdge {
+                    src: self.module,
+                    kind: "imports".to_string(),
+                    dst_name: WHOLE_MODULE.to_string(),
+                    line: line(node),
+                    hint: spec.clone(),
+                    local: Some(text(src, local)),
+                    ..Default::default()
+                });
+            }
             for s in descendants_of_type(node, &["import_specifier"]) {
                 let Some(n) = field(s, "name")
                     .map(|n| text(src, n))
@@ -2329,10 +2343,15 @@ impl<'t> Walk<'t, '_> {
                     Receiver::Unknown if self.holds_loaded(object) => Receiver::Unbound,
                     of => of,
                 };
-                if of == Receiver::Unknown {
+                let local = local_binding(object, &written, src);
+                // What a declaration around the member hides is no member of the import.
+                let hidden = of == Receiver::Unbound
+                    && self.loads.is_namespace(&written)
+                    && (local.is_some() || self.types.hides(object, &written));
+                if of == Receiver::Unknown || hidden {
                     bound = Some("value");
                 }
-                if local_binding(object, &written, src).is_none() {
+                if local.is_none() {
                     external = self.external_mark(&written, Some(member));
                 }
                 match of {
@@ -2569,6 +2588,7 @@ impl<'t> Walk<'t, '_> {
                 .find(|c| c.kind() == "identifier")
                 .map(|n| text(src, n))
                 .filter(|n| !n.is_empty());
+            self.re_export(stmt, WHOLE_MODULE, spec);
             if let Some(name) = name {
                 self.out.export(ExtractedExport::Namespace {
                     name,
@@ -2580,6 +2600,7 @@ impl<'t> Walk<'t, '_> {
         let clause = parts.iter().find(|c| c.kind() == "export_clause");
         if let (Some(spec), None) = (&spec, clause) {
             if children(stmt).iter().any(|c| c.kind() == "*") {
+                self.re_export(stmt, WHOLE_MODULE, spec);
                 self.out.export(ExtractedExport::Star {
                     source: spec.clone(),
                 });
@@ -2606,6 +2627,7 @@ impl<'t> Walk<'t, '_> {
             let original = text(src, original);
             let name = field(s, "alias").map_or_else(|| original.clone(), |a| text(src, a));
             if let Some(spec) = &spec {
+                self.re_export(stmt, &original, spec);
                 self.out.export(ExtractedExport::Name {
                     name,
                     original,
@@ -2614,8 +2636,23 @@ impl<'t> Walk<'t, '_> {
                 });
                 continue;
             }
+            if let Some((imported, module)) = self.imported.get(&original).cloned() {
+                self.re_export(stmt, &imported, &module);
+            }
             self.export_own(name, original);
         }
+    }
+
+    /// The edge of an export statement to what it gives from `module` under the name `name` there.
+    fn re_export(&mut self, stmt: Node<'_>, name: &str, module: &str) {
+        self.out.push_edge(ExtractedEdge {
+            src: self.module,
+            kind: RE_EXPORT.to_string(),
+            dst_name: name.to_string(),
+            line: line(stmt),
+            hint: Some(module.to_string()),
+            ..Default::default()
+        });
     }
 
     /// Records that the file exports `original`, a name it imports or declares, as `name`.
