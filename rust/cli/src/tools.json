@@ -227,7 +227,7 @@
     "title": "List duplicate symbols",
     "group": "coding",
     "listedWhen": null,
-    "description": "List named symbols that look like copies: the same short name defined in two or more files (functions and methods as one family), or the same signature once parameter names are set aside, such as `(value: unknown): value is Record<string, unknown>` under several names. Use it when you scope removing duplicated helpers without knowing their names. Returns JSON: groups, name groups first, each by count, most first, with its key, count, members (qualified name, kind, file, lines) and how many more; the total and how many groups are past this page. While coding, code_graph_symbol shows one symbol's callers, calls and tests before you change it.",
+    "description": "List named symbols that look like copies: the same short name defined in two or more files (functions and methods as one family), or the same signature once parameter names are set aside, such as `(value: unknown): value is Record<string, unknown>` under several names. Use it when you scope removing duplicated helpers without knowing their names. Returns JSON: groups, name groups first; in each, identical bodies of 3 or more lines across files lead, the most duplicated lines first, then the rest by count; each with its key, count, how many members share a body (sameBody), its lines (bodyLines), members (qualified name, kind, file, lines) and how many more; the total and how many groups are past this page. While coding, code_graph_symbol shows one symbol's callers, calls and tests before you change it.",
     "inputSchema": {
       "type": "object",
       "properties": {

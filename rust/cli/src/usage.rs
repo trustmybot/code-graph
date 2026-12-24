@@ -59,7 +59,9 @@ pub const DIFF_USAGE: &str = r#"Usage: code-graph diff [<commit> [<commit>] | <c
 
 pub const DUPLICATES_USAGE: &str = r#"Usage: code-graph duplicates [--by name|signature] [--kind <kind>] [--min <n>] [--area <area>] [--skip-area <area>]... [--limit <n>] [--offset <n>]
   List named symbols that look like copies: the same short name defined in two or more files,
-  or the same signature once parameter names are set aside. Name groups come first, each by count.
+  or the same signature once parameter names are set aside. Name groups come first. In each,
+  groups whose members share an identical body of 3 lines or more across files lead, the most
+  duplicated lines first; the rest follow by count.
   --by <way>         name or signature; both when left out
   --kind <kind>      only symbols of this kind: type, function, method, field, global_variable, data_source, setting, selector
   --min <n>          the smallest group to list (2 to 1000); default 2

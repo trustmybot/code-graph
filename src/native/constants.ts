@@ -15,7 +15,7 @@ export const TOO_LARGE = "larger than 1000000 bytes; not parsed";
 export const TOO_DEEP = "nested deeper than 1000 levels; not parsed";
 export const CONCEPT_KINDS: readonly ["flow", "rule"] = ["flow", "rule"];
 export const BASE_LAYER = "base";
-export const GRAPH_SCHEMA_VERSION = 29;
+export const GRAPH_SCHEMA_VERSION = 30;
 /**
  * How long a read-only open waits on a lock another process holds: a read that only informs, such as
  * a close's reports, answers without the graph rather than wait out a long write.

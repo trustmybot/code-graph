@@ -133,6 +133,7 @@ export function layerRowsOf(db: Database, layer: string): unknown {
           makes_objects: s.makes_objects === 1,
           constructs: s.constructs === 1,
           marked_test: s.marked_test === 1,
+          body_hash: s.body_hash,
         },
   );
   const shapes = all("SELECT * FROM table_shapes WHERE layer = ? ORDER BY id").map((shape) => ({
@@ -218,6 +219,7 @@ export function makeOldGraph(file: string, version: number): void {
   const db = openSqlite(file);
   try {
     db.transaction(() => {
+      if (version < 30) db.run("ALTER TABLE symbols DROP COLUMN body_hash");
       if (version < 29) db.run("ALTER TABLE symbols DROP COLUMN marked_test");
       if (version < 28) for (const column of ["makes_objects", "constructs"]) db.run(`ALTER TABLE symbols DROP COLUMN ${column}`);
       if (version < 27) {

@@ -18,7 +18,7 @@ use crate::summary::{file_summary, is_readme, readme_summary};
 use crate::tool_edges::{ToolEdges, still_built_with, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
 use code_graph_extract::contract::{
-    ExtractedEdge, ExtractedExport, HERITAGE, PathConstant, RUNS, TYPE_USE, UnfinishedPath,
+    ExtractedEdge, ExtractedExport, HERITAGE, PathConstant, RUNS, TYPE_USE, UnfinishedPath, labels,
 };
 use code_graph_extract::{STYLED_MARKUP, STYLESHEETS, TOO_DEEP, on_deep_stack};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
@@ -69,6 +69,7 @@ pub(crate) struct Symbol {
     pub(crate) constructs: Option<i64>,
     #[serde(rename = "markedTest")]
     pub(crate) marked_test: Option<i64>,
+    pub(crate) body_hash: Option<String>,
     pub(crate) bases: Option<Vec<String>>,
     pub(crate) fields: Option<Vec<String>>,
     pub(crate) data: Option<Vec<String>>,
@@ -307,6 +308,17 @@ fn candidate_of(
         data: s.data.clone(),
         getter: s.getter,
     })
+}
+
+/// The hash a symbol's equal copies share, of its own code with comments and spacing set aside. None
+/// where the extractor hashes something else: a file's whole text, a setting's or a selector's name,
+/// and what the statement of an SQL routine names.
+fn code_hash(s: &Symbol) -> Option<&str> {
+    let hashed_otherwise = matches!(
+        s.kind.as_str(),
+        labels::FILE | labels::SETTING | labels::SELECTOR
+    ) || s.reach.as_deref() == Some("none");
+    s.body_hash.as_deref().filter(|_| !hashed_otherwise)
 }
 
 /// Puts together each path of the commit that constants of other files give a part of, before
@@ -798,6 +810,7 @@ fn apply_layer(
                 makes_objects: s.makes_objects == Some(1),
                 constructs: s.constructs == Some(1),
                 marked_test: s.marked_test == Some(1),
+                body_hash: code_hash(s).map(str::to_string),
             },
         )
         .map_err(sql)?;

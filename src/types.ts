@@ -194,6 +194,10 @@ export type DuplicateGroup = {
   key: string;
   family?: string;
   count: number;
+  /** How many members share one body across files, the first listed when bodyLines is 3 or more; 0 with none. */
+  sameBody: number;
+  /** The lines of that body, its declaration included; 0 with none. */
+  bodyLines: number;
   members: DuplicateMember[];
   more: number;
 };
@@ -230,7 +234,8 @@ export declare function normalizeSignature(signature: string, lang?: string): st
  * Groups of named symbols that look like copies: by `name`, the same short name in one kind family
  * defined in two or more files; by `signature`, functions and methods with the same normalized
  * signature (normalizeSignature).
- * Name groups come before signature groups, each sorted by count, most first; each lists at most
+ * Name groups come before signature groups. In each, groups whose members share an identical body of 3
+ * lines or more across files come first, by duplicated lines, then the rest by count; each lists at most
  * DUPLICATE_MEMBERS_MAX members and counts the rest. Throws UnknownKindError or UnknownAreaError.
  */
 export declare function duplicates(db: Database, layer: string, options?: DuplicatesOptions): DuplicatesResult;

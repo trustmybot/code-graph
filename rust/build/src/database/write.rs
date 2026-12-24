@@ -119,11 +119,12 @@ pub struct SymbolRow {
     pub makes_objects: bool,
     pub constructs: bool,
     pub marked_test: bool,
+    pub body_hash: Option<String>,
 }
 
 /// Writes a symbol and, unless it is unnamed, its full-text row; returns its id.
 pub fn write_symbol(db: &Connection, layer: &str, symbol: &SymbolRow) -> rusqlite::Result<i64> {
-    db.prepare_cached("INSERT INTO symbols (layer, path, kind, qualified_name, name, signature, doc, start_line, end_line, exported, parent_id, unnamed, named_id, lang, makes_objects, constructs, marked_test) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
+    db.prepare_cached("INSERT INTO symbols (layer, path, kind, qualified_name, name, signature, doc, start_line, end_line, exported, parent_id, unnamed, named_id, lang, makes_objects, constructs, marked_test, body_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
         .execute(params![
             layer,
             symbol.path,
@@ -141,7 +142,8 @@ pub fn write_symbol(db: &Connection, layer: &str, symbol: &SymbolRow) -> rusqlit
             symbol.lang,
             i64::from(symbol.makes_objects),
             i64::from(symbol.constructs),
-            i64::from(symbol.marked_test)
+            i64::from(symbol.marked_test),
+            symbol.body_hash
         ])?;
     let id = db.last_insert_rowid();
     // Unnamed functions stay out of search by name and by meaning.

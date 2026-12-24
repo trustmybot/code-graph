@@ -992,7 +992,21 @@ pub fn duplicates_lines(answer: &Value) -> Vec<String> {
         } else {
             format!("signature {}", text(group, "key"))
         };
-        lines.push(format!("{what}: {}", text(group, "count")));
+        let same = if number(group, "sameBody") > 0.0 {
+            format!(
+                ", {} sharing a body of {} line{}",
+                text(group, "sameBody"),
+                text(group, "bodyLines"),
+                if number(group, "bodyLines") == 1.0 {
+                    ""
+                } else {
+                    "s"
+                }
+            )
+        } else {
+            String::new()
+        };
+        lines.push(format!("{what}: {}{same}", text(group, "count")));
         for m in list(group, "members") {
             lines.push(format!(
                 "  {} {}  {}:{}-{}",

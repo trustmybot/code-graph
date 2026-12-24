@@ -361,6 +361,7 @@ describe("classes, constructors and the catalog", () => {
     old.run("ALTER TABLE symbols DROP COLUMN makes_objects");
     old.run("ALTER TABLE symbols DROP COLUMN constructs");
     old.run("ALTER TABLE symbols DROP COLUMN marked_test");
+    old.run("ALTER TABLE symbols DROP COLUMN body_hash");
     old.run("PRAGMA user_version = 27");
     old.close();
     expect(() => openGraphDbReadOnly(langRepo).close()).toThrow(`has schema 27, not ${GRAPH_SCHEMA_VERSION}`);

@@ -463,6 +463,7 @@ fn make_nodes(
             makes_objects: None,
             constructs: None,
             marked_test: None,
+            body_hash: None,
             bases: None,
             fields: None,
             data: None,
