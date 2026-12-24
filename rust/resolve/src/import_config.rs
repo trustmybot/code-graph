@@ -519,7 +519,11 @@ fn package_file(pkg: &RepoPackage, subpath: &str, files: &HashSet<String>) -> Op
     }
     if let Some((targets, star)) = export_pattern(&pkg.exports, &key) {
         let targets: Vec<String> = targets.iter().map(|t| t.replace('*', star)).collect();
-        return first(&targets);
+        let file = first(&targets);
+        // A pattern may name only files a build writes, with no setting that says from what.
+        if file.is_some() || targets.is_empty() {
+            return file;
+        }
     }
     first_file(&posix::join(&[pkg.dir.as_str(), subpath]), files)
 }

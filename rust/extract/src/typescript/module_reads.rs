@@ -154,7 +154,8 @@ impl<'t> Walk<'t, '_> {
         }
         let kept = match up.kind() {
             // Only its own type or its presence is asked, or another name holds it from here.
-            "unary_expression" => false,
+            "unary_expression" | "if_statement" => false,
+            "ternary_expression" => !is_field(up, "condition", at),
             "binary_expression" => {
                 field(up, "operator").is_some_and(|o| CHOOSING_OPERATORS.contains(&o.kind()))
             }

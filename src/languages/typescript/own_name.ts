@@ -57,7 +57,10 @@ function targetsFor(json: Record<string, unknown>, subpath: string): string[] | 
     if (longer) best = { before, pattern, star: subpath.slice(before.length, subpath.length - after.length) };
   }
   const found = best;
-  return found === null ? null : targetsOf(given[found.pattern]).map((target) => target.replaceAll("*", () => found.star));
+  if (found === null) return null;
+  const targets = targetsOf(given[found.pattern]).map((target) => target.replaceAll("*", () => found.star));
+  // A pattern may name only files a build writes, with no setting that says from what: then the subpath itself is tried.
+  return targets.length === 0 ? targets : [...targets, subpath];
 }
 
 /** The file of the repo `specifier` names in `from`, when a package that holds `from` has that name. */

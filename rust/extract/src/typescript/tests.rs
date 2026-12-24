@@ -1733,6 +1733,7 @@ fn a_module_read_by_names_uses_those_exports_alone() {
             "typeof m; m.a = 1; type T = typeof m; if (m === other) {}",
             "",
         ),
+        ("if (m) {} m ? 1 : 2;", ""),
         ("given.a; use(given); const { a } = given;", ""),
         ("export { m }; export default m;", ""),
     ] {
