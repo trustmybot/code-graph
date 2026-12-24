@@ -434,7 +434,7 @@ fn has_no_body(lang: &str, of_interface: bool, unhashed: bool, signature: &str) 
         "java" => signature.ends_with(';') && !top_level_tokens(signature).contains(&"native"),
         "rust" => signature.ends_with(';'),
         // An interface's method is written with no `func`.
-        "go" => of_interface && !signature.starts_with("func"),
+        "go" => of_interface && !signature.starts_with("func "),
         "python" => signature.ends_with(": ..."),
         _ => false,
     }
@@ -1233,8 +1233,9 @@ fn extends_class() -> String {
     )
 }
 
-/// Any clause that puts a type above another, as an edge `e`: `EXTENDS`, a class's `implements` or an
-/// interface's `extends`, the `extends` of a Java class or the trait of a Rust `impl`, which the graph stores as a use of a type with the hint `HERITAGE`.
+/// Any clause that puts a type above another, as an edge `e`: `EXTENDS`, or a class's `implements`, an
+/// interface's `extends`, a Java class's `extends` or the trait of a Rust `impl`, which the graph
+/// stores as a use of a type with the hint `HERITAGE`.
 fn any_heritage() -> String {
     format!("({EXTENDS} OR e.kind = '{TYPE_USE_EDGE}' AND e.hint = '{HERITAGE}')")
 }
@@ -1339,8 +1340,8 @@ fn called_from_outside(
 }
 
 /// The unresolved uses of each name of `named`, a method of an interface or a trait, or one an
-/// abstract class declares with no body: such a use may be one of that method, since name-based resolution proves no call on a
-/// value typed by the interface or the class.
+/// abstract class declares with no body: such a use may be one of that method, since name-based
+/// resolution proves no call on a value typed by the interface or the class.
 fn unresolved_uses_of(
     db: &Connection,
     layer: &str,
