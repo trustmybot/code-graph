@@ -485,13 +485,15 @@ export type AccessAnswer = { fields: readonly number[]; accessors: readonly numb
 // a local closure (CODE_GRAPH.md, "A call proven to run code of its own named symbol is resolved, with
 // no edge"): it is resolved, its target is that symbol, and no edge is drawn. Like `{ call: false }`,
 // it has no may edges.
+// `{ call: 'unanswered' }`, for a name in a macro's input, says the tool has no answer, as when it
+// cannot expand the macro: the name is answered as name-based resolution answers it.
 // An unresolved answer may say why it has no target (UnresolvedReason, CODE_GRAPH.md, "The three states
 // of a call site"); absent when the tool does not state one. A reason is never a target.
 export type ToolAnswer =
   | ({ nodes: readonly [number, ...number[]] } & MayEdges)
   | ({ state: 'external' } & MayEdges)
   | ({ state: 'unresolved'; reason?: UnresolvedReason } & MayEdges)
-  | { call: false | 'own' };
+  | { call: false | 'own' | 'unanswered' };
 
 /**
  * Why an unresolved call has no target, from the tool's own facts at the call (CODE_GRAPH.md, "The

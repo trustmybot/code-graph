@@ -4,6 +4,7 @@
 //! implementations and traits, and the calls each makes; each rule names the page of the Rust
 //! Reference (https://doc.rust-lang.org/reference/) it reads, as the TypeScript module does.
 pub mod keywords;
+mod macro_calls;
 mod test_marks;
 
 use std::collections::{HashMap, HashSet};
@@ -16,10 +17,10 @@ use crate::contract::{ExtractedSymbol, Extraction, labels};
 use crate::js::{DOC_MAX, clip, is_space, one_line};
 use crate::kit::{member_hint, slash_file_row};
 use crate::tree16::{
-    self, COMMENT_TYPES, Source16, ancestors, children, end_line, named, normalized_hash_with,
-    signature_of, start, start_line,
+    self, COMMENT_TYPES, Source16, ancestors, end_line, named, normalized_hash_with, signature_of,
+    start, start_line,
 };
-use keywords::is_name_token;
+use macro_calls::{Written, WrittenCall, calls_written};
 use test_marks::marks_test;
 
 /// The grammar's node types for a comment.
@@ -54,9 +55,8 @@ const OUTER_ATTRIBUTE: &str = "attribute_item";
 const OUTER_DOC_MARKER: &str = "outer_doc_comment_marker";
 /// A macro invocation (macros.html#macro-invocation): its input is a token tree.
 const MACRO_INVOCATION: &str = "macro_invocation";
-/// A delimited token tree, and the delimiter that opens a call's arguments.
+/// A macro's input: a delimited token tree.
 const TOKEN_TREE: &str = "token_tree";
-const CALL_OPEN: &str = "(";
 /// The type `Self` names inside an implementation (paths.html#self-1).
 const SELF_TYPE: &str = "Self";
 
@@ -253,23 +253,6 @@ fn callee(call: Node<'_>) -> Callee<'_> {
             _ => Callee::None(f),
         },
         _ => Callee::None(f),
-    }
-}
-
-/// The names written as calls in a macro's input, nested token trees included: a name, then a
-/// group in parentheses. The language's tool says whether the macro makes a call of it.
-fn names_written_as_calls<'t>(tree: Node<'t>, src: &Source16, into: &mut Vec<Node<'t>>) {
-    for c in children(tree) {
-        if is_name_token(c, src) {
-            let opens_call = c.next_sibling().is_some_and(|next| {
-                next.kind() == TOKEN_TREE && next.child(0).is_some_and(|f| f.kind() == CALL_OPEN)
-            });
-            if opens_call {
-                into.push(c);
-            }
-        } else if c.kind() == TOKEN_TREE {
-            names_written_as_calls(c, src, into);
-        }
     }
 }
 
@@ -503,7 +486,7 @@ struct RustFile<'a, 't> {
     locals: HashMap<usize, HashSet<String>>,
     pending: Vec<(Node<'t>, usize)>,
     /// The names written as calls in macros' inputs, each with the node a call there belongs to.
-    in_macros: Vec<(Node<'t>, usize)>,
+    in_macros: Vec<(WrittenCall<'t>, usize)>,
 }
 
 impl<'a, 't> RustFile<'a, 't> {
@@ -549,9 +532,17 @@ impl<'a, 't> RustFile<'a, 't> {
                 },
             );
         }
-        // A name in a macro's input is no call the rules can prove: only the tool says it is one.
-        for (name, scope) in std::mem::take(&mut self.in_macros) {
+        // A name in a macro's input is a call only by its shape: the tool says whether it is one.
+        // Its target is what the file's scopes give for the name, a candidate and no proof, since
+        // no rule says the macro makes a call of it, or declares no item of the name itself.
+        for (call, scope) in std::mem::take(&mut self.in_macros) {
+            let name = call.name;
             let text = self.text(name);
+            let target = match &call.written {
+                Written::Bare => self.value_target(name, &text, true),
+                Written::In(owner) => self.variant_target(name, owner, &text, true),
+                Written::Unproven => None,
+            };
             self.out.call(
                 scope,
                 &text,
@@ -559,6 +550,7 @@ impl<'a, 't> RustFile<'a, 't> {
                 CallAt {
                     bound: Some("value"),
                     pos: start(name),
+                    target,
                     in_macro: Some(1),
                     ..Default::default()
                 },
@@ -880,12 +872,10 @@ impl<'a, 't> RustFile<'a, 't> {
         } else if t == "call_expression" {
             self.pending.push((node, at.scope));
         } else if t == MACRO_INVOCATION {
-            let mut names = Vec::new();
             if let Some(input) = named(node).into_iter().find(|c| c.kind() == TOKEN_TREE) {
-                names_written_as_calls(input, self.src, &mut names);
-            }
-            for name in names {
-                self.in_macros.push((name, at.scope));
+                for call in calls_written(input, self.src) {
+                    self.in_macros.push((call, at.scope));
+                }
             }
         }
         // An item is in scope in its whole module or block, before its declaration too: the
@@ -932,8 +922,16 @@ impl<'a, 't> RustFile<'a, 't> {
 
     /// What a one-segment path names where it is written (names/name-resolution.html): the items
     /// of each block around it, innermost first, then the items of its module. `None` when no
-    /// scope proves one binding.
-    fn lookup(&mut self, node: Node<'t>, name: &str, space: Space) -> Option<Binding<'t>> {
+    /// scope proves one binding. With `past_open`, a block that may hold a name it does not write
+    /// out, by a glob import or a macro invocation, does not end the lookup: what is found is then
+    /// a candidate, and no proof.
+    fn lookup(
+        &mut self,
+        node: Node<'t>,
+        name: &str,
+        space: Space,
+        past_open: bool,
+    ) -> Option<Binding<'t>> {
         for n in ancestors(node) {
             let module = is_module_scope(n);
             if n.kind() != "block" && !module {
@@ -955,7 +953,7 @@ impl<'a, 't> RustFile<'a, 't> {
                     None
                 };
             }
-            if scope.open || module {
+            if (scope.open && !past_open) || module {
                 return None;
             }
         }
@@ -1019,24 +1017,7 @@ impl<'a, 't> RustFile<'a, 't> {
         let pos = start(name_node);
         let name = self.text(name_node);
         let Some(path) = path else {
-            let target = if name == SELF_TYPE {
-                // `Self(…)` in an implementation for a tuple struct of the file constructs that struct.
-                self.self_item(call)
-                    .filter(|item| is_tuple_struct(*item))
-                    .and_then(|item| self.node_of.get(&item.id()).copied())
-            } else if self.bound_locally(call, &name) {
-                // A local variable of the name hides every item of it.
-                None
-            } else {
-                // A function resolves to itself; a tuple struct's constructor to the struct; a
-                // global variable to its node.
-                match self.lookup(call, &name, Space::Values) {
-                    Some(
-                        Binding::Function(item) | Binding::TupleStruct(item) | Binding::Data(item),
-                    ) => self.node_of.get(&item.id()).copied(),
-                    _ => None,
-                }
-            };
+            let target = self.value_target(call, &name, false);
             return Mark {
                 name,
                 pos,
@@ -1044,8 +1025,6 @@ impl<'a, 't> RustFile<'a, 't> {
                 target,
             };
         };
-        // `E::V(…)`, where `E` is an enum of the file and `V` its tuple variant, constructs the
-        // enum; `Self::V(…)` in its implementation too.
         let path_text = self.text(path);
         let hint = Some(member_hint(&path_text));
         if path.kind() != "identifier" && path.kind() != "self" {
@@ -1056,24 +1035,58 @@ impl<'a, 't> RustFile<'a, 't> {
                 target: None,
             };
         }
-        let item = if path_text == SELF_TYPE {
-            self.self_item(call)
-        } else if !self.generic_around(call, &path_text) {
-            match self.lookup(call, &path_text, Space::Types) {
-                Some(Binding::Enum(item)) => Some(item),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let target = item
-            .filter(|i| i.kind() == "enum_item" && self.has_tuple_variant(*i, &name))
-            .and_then(|i| self.node_of.get(&i.id()).copied());
+        let target = self.variant_target(call, &path_text, &name, false);
         Mark {
             name,
             pos,
             hint,
             target,
         }
+    }
+
+    /// The node a one-segment path called at `at` names, when the file's scopes prove one;
+    /// `past_open` as `lookup` reads it.
+    fn value_target(&mut self, at: Node<'t>, name: &str, past_open: bool) -> Option<usize> {
+        if name == SELF_TYPE {
+            // `Self(…)` in an implementation for a tuple struct of the file constructs that struct.
+            self.self_item(at)
+                .filter(|item| is_tuple_struct(*item))
+                .and_then(|item| self.node_of.get(&item.id()).copied())
+        } else if self.bound_locally(at, name) {
+            // A local variable of the name hides every item of it.
+            None
+        } else {
+            // A function resolves to itself; a tuple struct's constructor to the struct; a
+            // global variable to its node.
+            match self.lookup(at, name, Space::Values, past_open) {
+                Some(
+                    Binding::Function(item) | Binding::TupleStruct(item) | Binding::Data(item),
+                ) => self.node_of.get(&item.id()).copied(),
+                _ => None,
+            }
+        }
+    }
+
+    /// `E::V(…)` called at `at`, where `E` is an enum of the file and `V` its tuple variant,
+    /// constructs the enum; `Self::V(…)` in its implementation too. `past_open` as `lookup` reads it.
+    fn variant_target(
+        &mut self,
+        at: Node<'t>,
+        owner: &str,
+        name: &str,
+        past_open: bool,
+    ) -> Option<usize> {
+        let item = if owner == SELF_TYPE {
+            self.self_item(at)
+        } else if !self.generic_around(at, owner) {
+            match self.lookup(at, owner, Space::Types, past_open) {
+                Some(Binding::Enum(item)) => Some(item),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        item.filter(|i| i.kind() == "enum_item" && self.has_tuple_variant(*i, name))
+            .and_then(|i| self.node_of.get(&i.id()).copied())
     }
 }

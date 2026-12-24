@@ -31,6 +31,9 @@ pub const ENCODING_UTF8: u64 = 1;
 /// The may edge rule of dispatch to an implementation's method.
 pub const OVERRIDE_RULE: &str = "override";
 
+/// A macro invocation (The Rust Reference, "Macros"), as the grammar names its node.
+const MACRO_INVOCATION: &str = "macro_invocation";
+
 /// Offsets of each line's start, in UTF-16 code units.
 pub fn line_starts(units: &[u16]) -> Vec<usize> {
     let mut out = vec![0];
@@ -287,6 +290,13 @@ pub struct Answers<'a> {
 enum Symbols {
     Found(Vec<String>),
     None(Answer),
+}
+
+/// What rust-analyzer says of a name written as a call in a macro's input.
+pub enum InMacro {
+    Call(Answer),
+    NotACall,
+    Unread,
 }
 
 impl<'a> Answers<'a> {
@@ -682,15 +692,47 @@ impl<'a> Answers<'a> {
         Answer::Unresolved(Some(UnresolvedReason::NoDeclaration))
     }
 
-    /// A name written as a call in a macro's input: answered as a call when the one symbol at it
-    /// is a function or a method; None, so dropped, otherwise.
-    pub fn as_call(&self, file: &str, pos: usize, length: usize) -> Option<Answer> {
+    /// A name written as a call in a macro's input: a call when the one symbol at it is a function
+    /// or a method, and no call when its symbols are anything else. With no symbol at it, it is a
+    /// call rust-analyzer does not resolve when rust-analyzer names the macro, and unread when it
+    /// does not, as for a macro of a crate that is not on disk: it then says nothing of the input.
+    pub fn as_call(&self, file: &str, pos: usize, length: usize) -> InMacro {
         match self.symbols_of(file, pos) {
             Symbols::Found(symbols) if symbols.len() == 1 && is_function(&symbols[0]) => {
-                Some(self.at(file, pos, length))
+                InMacro::Call(self.at(file, pos, length))
             }
-            _ => None,
+            Symbols::Found(_) => InMacro::NotACall,
+            Symbols::None(_) if self.in_unnamed_macro(file, pos, length) => InMacro::Unread,
+            Symbols::None(answer) => InMacro::Call(answer),
         }
+    }
+
+    /// Whether the name at `pos` is in the input of a macro invocation, in a file rust-analyzer
+    /// read, whose macro's name it gives no symbol for.
+    fn in_unnamed_macro(&self, file: &str, pos: usize, length: usize) -> bool {
+        if self.document(file).is_none() {
+            return false;
+        }
+        let Some(tree) = self.tree_of(file) else {
+            return false;
+        };
+        let Some(name) = descendant(tree.root_node(), pos, pos + length) else {
+            return false;
+        };
+        let mut around = name.parent();
+        while let Some(node) = around {
+            if node.kind() == MACRO_INVOCATION {
+                // The macro's own name: the last segment of its path.
+                let named = node
+                    .child_by_field_name("macro")
+                    .map(|path| path.child_by_field_name("name").unwrap_or(path));
+                return named.is_some_and(|macro_name| {
+                    matches!(self.symbols_of(file, start(macro_name)), Symbols::None(_))
+                });
+            }
+            around = node.parent();
+        }
+        false
     }
 
     /// A call of a local closure: its callee is a plain name, the one symbol at it is a local,
@@ -859,8 +901,9 @@ pub fn answer_calls(input: &ToolInput, out: &RustAnalyzerOutput) -> Vec<ToolAnsw
             let length = call.name.encode_utf16().count();
             let a = if call.in_macro {
                 match answers.as_call(&call.path, pos, length) {
-                    None => return ToolAnswer::NotACall,
-                    Some(a) => a,
+                    InMacro::NotACall => return ToolAnswer::NotACall,
+                    InMacro::Unread => return ToolAnswer::Unanswered,
+                    InMacro::Call(a) => a,
                 }
             } else {
                 answers.at(&call.path, pos, length)

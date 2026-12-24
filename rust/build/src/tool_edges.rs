@@ -831,6 +831,10 @@ pub(crate) fn tool_edges(
         }
         let node_row = |n: usize| node_rows[n];
         for (i, answer) in answered.into_iter().enumerate() {
+            // A name in a macro's input its tool has no answer for is left to name-based resolution.
+            if answer == ToolAnswer::Unanswered {
+                continue;
+            }
             if let Some(&row) = call_rows.get(i) {
                 answers.insert(row, rowed(answer, &node_row));
             }
