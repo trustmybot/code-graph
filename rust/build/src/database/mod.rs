@@ -473,28 +473,23 @@ pub fn layer_row(db: &Connection, layer: &str) -> rusqlite::Result<Option<LayerR
     .optional()
 }
 
-/// A layer's note column as a build writes it: its parts as a JSON array of strings, `None` when
-/// there are none: `layerNoteColumn`.
+/// A layer's note column as a build writes it: its parts, each as one line of plain text, as a JSON
+/// array of strings, `None` when there are none: `layerNoteColumn`.
 pub fn layer_note_column(parts: &[String]) -> Option<String> {
     if parts.is_empty() {
         None
     } else {
-        Some(serde_json::to_string(parts).expect("strings are JSON"))
+        let lines: Vec<String> = parts
+            .iter()
+            .map(|part| code_graph_read::one_line(part))
+            .collect();
+        Some(serde_json::to_string(&lines).expect("strings are JSON"))
     }
 }
 
-/// The parts of a note column: the JSON array a build writes, or an older build's prose as one
-/// part: `layerNoteParts`.
+/// The parts of a note column, as every read gives them: `layerNoteParts`.
 pub fn layer_note_parts(column: Option<&str>) -> Vec<String> {
-    let Some(column) = column else {
-        return Vec::new();
-    };
-    if column.starts_with('[')
-        && let Ok(parts) = serde_json::from_str::<Vec<String>>(column)
-    {
-        return parts;
-    }
-    vec![column.to_string()]
+    code_graph_read::note_parts(column)
 }
 
 /// A layer's note column as one line of prose, its parts joined by "; ": `layerNoteText`.
@@ -1212,6 +1207,10 @@ mod tests {
         assert_eq!(
             layer_note_text(column.as_deref()).as_deref(),
             Some("a; b; c")
+        );
+        assert_eq!(
+            layer_note_column(&["a\r\n b\u{1b}[31m".to_string()]).as_deref(),
+            Some(r#"["a b"]"#)
         );
         assert_eq!(layer_note_column(&[]), None);
         assert_eq!(layer_note_text(None), None);

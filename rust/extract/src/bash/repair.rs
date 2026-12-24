@@ -12,7 +12,7 @@ use tree_sitter::{Node, Parser, Tree};
 
 use crate::js::is_space;
 use crate::tree16::{
-    self, Point16, Range16, Source16, children, end, end_point, start, start_point,
+    self, Point16, Range16, Source16, ancestors, children, end, end_point, start, start_point,
 };
 
 /// A function definition whose body the grammar does not take: its name, where it starts, and
@@ -251,10 +251,14 @@ pub struct Repaired {
 }
 
 /// `parseRepaired`: the file's tree, repaired as above when that leaves no more errors.
-pub fn parse_repaired(parser: &mut Parser, src: &Source16) -> Option<Repaired> {
-    let first = tree16::parse(parser, src, &[])?;
+pub fn parse_repaired(
+    parser: &mut Parser,
+    rel_path: &str,
+    src: &Source16,
+) -> Result<Repaired, String> {
+    let first = tree16::parse(parser, rel_path, src, &[])?;
     if !first.root_node().has_error() {
-        return Some(Repaired {
+        return Ok(Repaired {
             tree: first,
             heads: Vec::new(),
         });
@@ -296,24 +300,24 @@ pub fn parse_repaired(parser: &mut Parser, src: &Source16) -> Option<Repaired> {
             .map(head_gap)
             .chain(pattern_gaps.iter().copied())
             .collect();
-        let Some(next) = tree16::parse(parser, src, &outside(&gaps)) else {
+        let Ok(next) = tree16::parse(parser, rel_path, src, &outside(&gaps)) else {
             break;
         };
         tree = Some(next);
     }
     let Some(tree) = tree else {
-        return Some(Repaired {
+        return Ok(Repaired {
             tree: first,
             heads: Vec::new(),
         });
     };
     if error_count(tree.root_node()) > error_count(first.root_node()) {
-        return Some(Repaired {
+        return Ok(Repaired {
             tree: first,
             heads: Vec::new(),
         });
     }
-    Some(Repaired { tree, heads: found })
+    Ok(Repaired { tree, heads: found })
 }
 
 /// A function head tree-sitter left in an error, whose body does not parse: its name, its first
@@ -345,15 +349,10 @@ fn is_name(t: Option<&Token<'_>>) -> bool {
 }
 
 fn outermost_error(node: Node<'_>) -> Node<'_> {
-    let mut top = node;
-    let mut at = Some(node);
-    while let Some(n) = at {
-        if n.is_error() {
-            top = n;
-        }
-        at = n.parent();
-    }
-    top
+    ancestors(node)
+        .filter(|n| n.is_error())
+        .last()
+        .unwrap_or(node)
 }
 
 /// Whether `[ \t]*\([ \t]*\)` matches at `from`.

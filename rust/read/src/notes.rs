@@ -1,4 +1,6 @@
 //! A layer's note columns read into parts: its notes and its informational notes.
+use regex::Regex;
+use std::sync::LazyLock;
 
 const NOTE_SEPARATOR: &str = "; ";
 /// How a note part of a language resolved by name ends: `NAME_BASED_FALLBACK` in
@@ -7,9 +9,44 @@ pub const NAME_BASED_FALLBACK: &str = ", so name-based resolution";
 /// How the note part of the languages with no tool ends.
 pub const NO_LANGUAGE_TOOL: &str = ": no language tool, so name-based resolution";
 
-/// The parts of a note column (`strategy_note` or `actionable_note`): the JSON array of strings a
-/// build writes, or, for a note an older build wrote as prose, the whole note as one part.
+/// A terminal escape sequence (ECMA-48), whole: a control sequence such as `ESC[31m`, a control
+/// string such as a title or a link up to its terminator, or a shorter one such as `ESC(B`. A note
+/// may quote an error cut inside a sequence: only what is surely the sequence's then matches, never
+/// the note's own words after the cut.
+static ESCAPE_SEQUENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?:\x1b\[|\x{9b})[0-?]*(?:[ -/]?[@-~])?",
+        r"|(?:\x1b[\]PX^_]|[\x{9d}\x{90}\x{98}\x{9e}\x{9f}])[^\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c})",
+        r"|\x1b(?:[ -/]?[0-~])?",
+    ))
+    .expect("the pattern is a regex")
+});
+
+/// A note's part as one line of plain text: its terminal escape sequences and other control
+/// characters taken out, then each run of white space, line breaks included, as one space, with
+/// none at either end.
+pub fn one_line(part: &str) -> String {
+    ESCAPE_SEQUENCE
+        .replace_all(part, "")
+        .replace(|c: char| c.is_control() && !c.is_whitespace(), "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The parts of a note column (`strategy_note` or `actionable_note`), each as one line: the JSON
+/// array of strings a build writes, or, for a note an older build wrote as prose, the whole note as
+/// one part.
 pub fn note_parts(column: Option<&str>) -> Vec<String> {
+    lines_of(stored_parts(column))
+}
+
+fn lines_of(parts: Vec<String>) -> Vec<String> {
+    parts.iter().map(|part| one_line(part)).collect()
+}
+
+/// The parts of a note column as they are stored; an older build's may hold line breaks.
+fn stored_parts(column: Option<&str>) -> Vec<String> {
     match column {
         None => Vec::new(),
         Some(text) => json_note_parts(text).unwrap_or_else(|| vec![text.to_string()]),
@@ -56,20 +93,23 @@ fn without_segments(prose: String, part: &str) -> String {
 
 /// The parts of a layer's note the user cannot act on: `strategy_note` without the parts of
 /// `actionable_note`. Prose an older build wrote loses each actionable part only as a whole run of
-/// "; "-separated segments, and what is left is one part.
+/// "; "-separated segments, and what is left is one part. Parts are compared as stored, and given as
+/// one line each.
 pub fn informational_note_parts(
     strategy_note: Option<&str>,
     actionable_note: Option<&str>,
 ) -> Vec<String> {
-    let actionable = note_parts(actionable_note);
+    let actionable = stored_parts(actionable_note);
     let Some(strategy_note) = strategy_note else {
         return Vec::new();
     };
     if let Some(parts) = json_note_parts(strategy_note) {
-        return parts
-            .into_iter()
-            .filter(|part| !actionable.contains(part))
-            .collect();
+        return lines_of(
+            parts
+                .into_iter()
+                .filter(|part| !actionable.contains(part))
+                .collect(),
+        );
     }
     let rest = actionable
         .iter()
@@ -79,13 +119,13 @@ pub fn informational_note_parts(
     if rest.is_empty() {
         Vec::new()
     } else {
-        vec![rest]
+        vec![one_line(&rest)]
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{informational_note_parts, note_parts};
+    use super::{informational_note_parts, note_parts, one_line};
 
     fn strings(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| part.to_string()).collect()
@@ -173,6 +213,59 @@ mod tests {
         assert_eq!(
             informational_note_parts(Some("a; x; b; y"), Some(r#"["a","b"]"#)),
             strings(&["x; y"])
+        );
+    }
+    #[test]
+    fn a_note_with_no_control_character_is_unchanged() {
+        let note = "java: javac cannot run (`java [31m` at /a/b; é ✓), so name-based resolution";
+        assert_eq!(one_line(note), note);
+        assert_eq!(one_line(""), "");
+    }
+
+    #[test]
+    fn white_space_is_joined_and_control_characters_go() {
+        assert_eq!(one_line("a\r\n\t b\u{2028}c\u{85}d\n"), "a b c d");
+        assert_eq!(one_line("a\0b \u{7} c\u{7f}"), "ab c");
+    }
+
+    #[test]
+    fn an_escape_sequence_goes_whole() {
+        assert_eq!(
+            one_line("\u{1b}[1;31mred\u{1b}[0m \u{9b}4mc1\u{1b}[K"),
+            "red c1"
+        );
+        assert_eq!(
+            one_line("\u{1b}[2 qcursor\u{1b}(B set\u{1b}7"),
+            "cursor set"
+        );
+        assert_eq!(
+            one_line("\u{1b}]8;;http://a.b\u{1b}\\link\u{1b}]8;;\u{7} \u{1b}]0;title\u{7}end"),
+            "link end"
+        );
+    }
+
+    #[test]
+    fn an_escape_sequence_an_error_was_cut_in_takes_none_of_the_notes_own_words() {
+        for cut in ["\u{1b}", "\u{1b}[", "\u{1b}[3", "\u{1b}[38;5", "\u{1b}]"] {
+            assert_eq!(
+                one_line(&format!("go: failed (bad{cut}), so name-based resolution")),
+                "go: failed (bad), so name-based resolution"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stored_line_break_is_read_as_one_space_and_the_actionable_part_still_comes_out() {
+        let act = "act\n \u{1b}[31mnow\u{1b}[0m\n";
+        assert_eq!(note_parts(Some(act)), strings(&["act now"]));
+        assert_eq!(
+            informational_note_parts(Some(&format!("{act}; in\nfo")), Some(act)),
+            strings(&["in fo"])
+        );
+        let json = |parts: &[&str]| serde_json::to_string(parts).unwrap();
+        assert_eq!(
+            informational_note_parts(Some(&json(&["in\nfo", act])), Some(&json(&[act]))),
+            strings(&["in fo"])
         );
     }
 }

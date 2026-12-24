@@ -12,6 +12,7 @@ use crate::git_source::commit_reader;
 use crate::languages::{LANGUAGES, file_languages, module_of_languages};
 use crate::layer::{Extraction, FilePlan, Planned, Symbol};
 use crate::{MAX_PARSE_BYTES, left_out_rule};
+use code_graph_extract::TOO_DEEP;
 use code_graph_extract::settings::FORMATS;
 use code_graph_linguist::{Attributes, linguist, utf16_prefix};
 use code_graph_read::js_text::locale_compare;
@@ -532,6 +533,12 @@ pub(crate) fn tool_edges(
     let mut renames: HashMap<usize, HashMap<usize, (String, String)>> = HashMap::new();
     let mut added: HashMap<String, Vec<AddedNode>> = HashMap::new();
     let rows = layer_rows(plans);
+    // As a file too large, one nested too deeply is given to no tool: tools walk syntax trees too.
+    let too_deep: HashSet<&str> = plans
+        .iter()
+        .filter(|p| p.error.as_deref() == Some(TOO_DEEP))
+        .map(|p| p.entry.path.as_str())
+        .collect();
     let no_attributes = Attributes::default();
     let python = python_tool_in(places, Some(Path::new(repo_dir)));
     for (tool, langs) in language_tools(typescript, python.tool) {
@@ -637,7 +644,9 @@ pub(crate) fn tool_edges(
                 Some(&mut ask),
                 &planned.attributes.of(&e.path),
             );
-            if module_of_languages(&e.path, &languages).is_some_and(|lang| langs.contains(&lang))
+            if !too_deep.contains(e.path.as_str())
+                && module_of_languages(&e.path, &languages)
+                    .is_some_and(|lang| langs.contains(&lang))
                 && !files.iter().any(|(p, _)| *p == e.path)
             {
                 files.push((e.path.clone(), text.clone()));

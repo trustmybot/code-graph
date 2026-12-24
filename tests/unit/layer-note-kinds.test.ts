@@ -6,13 +6,19 @@
 // schema 25 opens with the new column and its layers are rebuilt. The Rust tool is a stand-in
 // rust-analyzer on PATH whose `scip` run fails, so the test needs no Rust tools; a shell script stands for a language with no language tool.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer, EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, layerInformationalNoteParts, layerNoteParts, layerRow, openGraphDb } from "../../src/index.ts";
+import { buildLayer, EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, layerInformationalNoteParts, layerNoteParts, layerNoteText, layerRow, openGraphDb } from "../../src/index.ts";
+import { createServer } from "../../src/mcp/index.ts";
 import { restoreEnv, setEnv } from "../lib/env.ts";
 import { git } from "../lib/git.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
+import { MAIN_LAYER } from "../lib/values.ts";
+import { ensureCliBinary } from "./native/cli-binary.ts";
+import { runCli } from "./rust-cli.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);
@@ -173,5 +179,98 @@ describe("the informational parts of a layer's note", () => {
     expect(informational("bash: no tool, so x; y", "so x")).toEqual(["bash: no tool, so x; y"]);
     expect(informational("a; bb", "b")).toEqual(["a; bb"]);
     expect(informational("aa; b", "a")).toEqual(["aa; b"]);
+  });
+});
+
+describe("a note that quotes a tool's error of several lines, with an escape code", () => {
+  /** What the stand-in `java -version` prints on standard error before it fails, for the shell's printf. */
+  const JAVA_ERROR = "\\033[31mUnable to locate a Java Runtime.\\033[0m\\r\\n\\tPlease install one.\\n";
+  /** The note of the build, and the same note as a build stored it before notes were cleaned. */
+  let JAVA_NOTE: string;
+  let STORED: string;
+
+  let dir: string;
+  let sha: string;
+  beforeAll(() => {
+    ensureCliBinary();
+    writeFileSync(path.join(bin, "java"), `#!/bin/sh\nprintf '${JAVA_ERROR}' >&2\nexit 1\n`);
+    chmodSync(path.join(bin, "java"), 0o755);
+    const noteOf = (error: string) => `java: javac cannot run (the \`java\` at ${path.join(bin, "java")} does not run (\`java -version\` failed: ${error}); install the language's toolchain, as code-graph installs no language), so name-based resolution`;
+    JAVA_NOTE = noteOf("Unable to locate a Java Runtime. Please install one.");
+    STORED = noteOf("\u001b[31mUnable to locate a Java Runtime.\u001b[0m\r\n\tPlease install one.");
+    ({ dir, sha } = repo({ "Till.java": "class Till {\n  int ring() {\n    return 1;\n  }\n}\n", "tools/run.sh": SCRIPT }));
+  }, 600_000);
+
+  /** What `code-graph <args>` prints on standard output in the repo. */
+  async function cli(...args: string[]): Promise<string> {
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCli(args, { cwd: dir, out: (text) => void out.push(text), err: (text) => void err.push(text) });
+    expect({ code, err: code === 0 ? "" : err.join("\n") }).toEqual({ code: 0, err: "" });
+    return out.join("\n");
+  }
+
+  /** The text of an MCP tool's answer in the repo. */
+  async function mcp(name: string, args: Record<string, unknown> = {}): Promise<string> {
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await createServer(dir).connect(serverSide);
+    const client = new Client({ name: "test", version: "0.0.0" });
+    await client.connect(clientSide);
+    try {
+      const { content } = (await client.callTool({ name, arguments: args })) as { content: { text: string }[] };
+      return content[0]!.text;
+    } finally {
+      await client.close();
+    }
+  }
+
+  /** Each answer that shows the layer's notes holds them as one line. */
+  async function expectOneLineAnswers(): Promise<void> {
+    const all = `${NO_TOOL}; ${JAVA_NOTE}`;
+    const header = `Resolution: name-based (${all}). `;
+    const stats = (await cli("stats")).split("\n");
+    expect(stats[0]).toContain(header);
+    expect(stats).toContain(`Note (actionable): ${JAVA_NOTE}`);
+    expect(stats).toContain(`Note (informational): ${NO_TOOL}`);
+    const json = JSON.parse(await cli("stats", "--json"));
+    expect(json.notes).toEqual({ actionable: [JAVA_NOTE], informational: [NO_TOOL] });
+    expect(json.freshness.note).toBe(all);
+    expect((await cli("find", "ring")).split("\n")[0]).toContain(header);
+    expect((await cli("symbol", "ring")).split("\n")[0]).toContain(header);
+    expect((await mcp("code_graph_stats")).split("\n")).toContain(`Note (actionable): ${JAVA_NOTE}`);
+    expect(JSON.parse(await mcp("code_graph_find", { query: "ring" })).freshness.note).toBe(all);
+  }
+
+  test("a build stores it as one line, and every answer that shows notes prints it so", async () => {
+    expect((await cli("index")).split("\n")).toContain(`Note: ${NO_TOOL}; ${JAVA_NOTE}`);
+    const db = openGraphDb(dir, null);
+    try {
+      expect(notesOf(layerRow(db, MAIN_LAYER))).toEqual({ all: [NO_TOOL, JAVA_NOTE], actionable: [JAVA_NOTE] });
+      expect(layerRow(db, MAIN_LAYER)!.actionable_note).toBe(layerNoteColumn([JAVA_NOTE]));
+      const stats = await buildLayer(db, dir, sha, "b", { force: true, strategy: "type-based" });
+      expect(stats).toMatchObject({ strategyNote: `${NO_TOOL}; ${JAVA_NOTE}`, actionableNote: JAVA_NOTE });
+    } finally {
+      db.close();
+    }
+    await expectOneLineAnswers();
+  });
+
+  test("a graph that stores it with its line breaks, as JSON or as an older build's prose, shows it as one line", async () => {
+    await cli("index");
+    const columns = [
+      [layerNoteColumn([NO_TOOL, STORED]), layerNoteColumn([STORED])],
+      [`${NO_TOOL}; ${STORED}`, STORED],
+    ];
+    for (const [strategy, actionable] of columns) {
+      const db = openGraphDb(dir, null);
+      try {
+        db.run("UPDATE layers SET strategy_note = ?, actionable_note = ? WHERE layer = ?", [strategy!, actionable!, MAIN_LAYER]);
+        expect(layerNoteText(layerRow(db, MAIN_LAYER)!.strategy_note)).toBe(`${NO_TOOL}; ${JAVA_NOTE}`);
+        expect(layerInformationalNoteParts(layerRow(db, MAIN_LAYER)!)).toEqual([NO_TOOL]);
+      } finally {
+        db.close();
+      }
+      await expectOneLineAnswers();
+    }
   });
 });

@@ -2,7 +2,7 @@
 use tree_sitter::Node;
 
 use super::{TARGET_GROUPS, is_dotted_name};
-use crate::tree16::named;
+use crate::tree16::{ancestors, named};
 
 /// Whether an identifier, or an attribute, is read as a value: any use of a name but the callee of a call, a bare or
 /// dotted decorator, a base class, a name in an annotation, a target of an assignment, a loop, an
@@ -47,7 +47,7 @@ pub fn dotted_pattern(name: Node<'_>) -> bool {
 /// Whether an expression is what a call calls or a decorator names, in parentheses or not.
 fn is_callee(node: Node<'_>) -> bool {
     let mut at = node;
-    while let Some(parent) = at.parent() {
+    for parent in ancestors(node) {
         match parent.kind() {
             "parenthesized_expression" => at = parent,
             "call" => return parent.child_by_field_name("function") == Some(at),
@@ -60,24 +60,27 @@ fn is_callee(node: Node<'_>) -> bool {
 
 /// Whether an attribute is part of a dotted decorator, `@app.hooks.start`.
 fn is_decorator_name(attribute: Node<'_>) -> bool {
-    let mut at = attribute;
-    while let Some(parent) = at.parent().filter(|p| p.kind() == "attribute") {
-        at = parent;
-    }
-    is_dotted_name(at) && at.parent().is_some_and(|p| p.kind() == "decorator")
+    let mut whole = attribute;
+    let around = ancestors(attribute).find(|p| {
+        if p.kind() == "attribute" {
+            whole = *p;
+        }
+        p.kind() != "attribute"
+    });
+    around.is_some_and(|p| p.kind() == "decorator") && is_dotted_name(whole)
 }
 
 /// Whether a name is written to, itself or as an item of a tuple or list of targets, or is a
 /// parameter.
 fn is_target(node: Node<'_>) -> bool {
     let mut child = node;
-    let mut parent = node.parent();
-    while let Some(group) = parent
-        .filter(|p| TARGET_GROUPS.contains(&p.kind()) || p.kind() == "dictionary_splat_pattern")
-    {
-        child = group;
-        parent = group.parent();
-    }
+    let parent = ancestors(node).find(|p| {
+        let group = TARGET_GROUPS.contains(&p.kind()) || p.kind() == "dictionary_splat_pattern";
+        if group {
+            child = *p;
+        }
+        !group
+    });
     parent.is_some_and(|p| match p.kind() {
         "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => {
             p.child_by_field_name("left") == Some(child)
@@ -90,12 +93,7 @@ fn is_target(node: Node<'_>) -> bool {
 
 /// Whether a node is inside an annotation, a type parameter or a `type` statement.
 fn in_annotation(node: Node<'_>) -> bool {
-    let mut at = node.parent();
-    while let Some(p) = at.filter(|p| !matches!(p.kind(), "block" | "module")) {
-        if p.kind() == "type" {
-            return true;
-        }
-        at = p.parent();
-    }
-    false
+    ancestors(node)
+        .take_while(|p| !matches!(p.kind(), "block" | "module"))
+        .any(|p| p.kind() == "type")
 }

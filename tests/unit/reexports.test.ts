@@ -20,7 +20,33 @@ setDefaultTimeout(30_000);
 let project: string;
 let store: Store;
 
+/** Files that each `export *` from all the others: more paths between them than can be tried. */
+const RING = 12;
+const ring = (file: (i: number) => string, line: (i: number) => string, last: string): Record<string, string> =>
+  Object.fromEntries(
+    Array.from({ length: RING }, (_, i) => {
+      const others = Array.from({ length: RING }, (_, j) => j).filter((j) => j !== i);
+      return [file(i), `${others.map(line).join("\n")}\n${i === RING - 1 ? last : ""}`];
+    }),
+  );
+
+/** The files of `ts/cut`: ten that each `export *` from all the others, three of their stars of a file outside. */
+const CUT = 10;
+const cutStars = (i: number): string[] => [
+  ...Array.from({ length: CUT }, (_, j) => `f${j}`).filter((f) => f !== `f${i}`),
+  ...(i === 0 ? ["y", "z"] : i === 1 ? ["x"] : []),
+];
+const stars = (names: string[]): string => names.map((name) => `export * from './${name}';\n`).join("");
+
 const FIXTURE: Record<string, string> = {
+  ...Object.fromEntries(Array.from({ length: CUT }, (_, i) => [`ts/cut/f${i}.ts`, stars(cutStars(i))])),
+  ...Object.fromEntries(["w", "x", "y", "z"].map((end) => [`ts/cut/${end}.ts`, "export function a() { return 1; }\n"])),
+  "ts/cut/top.ts": stars(["f1", "w"]),
+  "ts/cut/use.ts": "import { a } from './top';\nexport function use() { a(); }\n",
+  ...ring((i) => `ts/ring/r${i}.ts`, (j) => `export * from './r${j}';`, "export function around() { return 1; }\n"),
+  "ts/ring/use.ts": "import { around, nowhere } from './r0';\nexport function use() { around(); nowhere(); }\n",
+  ...ring((i) => `ring/r${i}.py`, (j) => `from .r${j} import *`, "\n\ndef around():\n    return 1\n"),
+  "ring/use.py": "from .r0 import around, nowhere\n\n\ndef use():\n    around(); nowhere()\n",
   ".gitignore": ".code-graph/\n",
   "ts/a.ts": [
     "export function plain() { return 1; }",
@@ -46,6 +72,9 @@ const FIXTURE: Record<string, string> = {
     "export * as space from './a';",
     "",
   ].join("\n"),
+  // Two stars of f0 give two declarations, so it gives none; what f1 gives is not known.
+  "ts/cut/load-none.ts": "const { a } = require('./f0');\nexport function use() { a(); }\n",
+  "ts/cut/load-cut.ts": "const { a } = require('./f1');\nexport function use() { a(); }\n",
   "ts/chain/c.ts": "export function deep() { return 1; }\n",
   "ts/chain/b.ts": "export { deep } from './c';\n",
   "ts/chain/a.ts": "export { deep } from './b';\n",
@@ -178,6 +207,22 @@ test("a chain of three files is followed step by step", async () => {
 
 test("a cycle of two files leaves the name unresolved", async () => {
   expect((await linksFrom("ts/use.ts", ["calls"])).loop).toBeNull();
+});
+
+test("files that each re-export all the others by a star give a name one of them declares, and no other", async () => {
+  expect(await linksFrom("ts/ring/use.ts", ["calls"])).toEqual({ around: "ts/ring/r11.ts:around", nowhere: null });
+  expect(await linksFrom("ring/use.py", ["calls"])).toEqual({ around: "ring/r11.py:around", nowhere: null });
+});
+
+test("a star beside files that re-export one another in too many ways to follow does not give the name", async () => {
+  expect(await linksFrom("ts/cut/use.ts", ["calls"])).toEqual({ a: null });
+  expect(await linksFrom("ts/cut/use.ts", ["imports"])).toEqual({ a: "ts/cut/top.ts" });
+  expect(await linksFrom("ts/cut/use.ts", ["imports"], true)).toEqual({});
+});
+
+test("a loaded name is the file's own variable only when the module is known to give none", async () => {
+  expect(await linksFrom("ts/cut/load-none.ts", ["calls"])).toEqual({ a: "ts/cut/load-none.ts:a", require: null });
+  expect(await linksFrom("ts/cut/load-cut.ts", ["calls"])).toEqual({ a: null, require: null });
 });
 
 test("a name two stars bring from two declarations is unresolved; one star's own name is resolved", async () => {

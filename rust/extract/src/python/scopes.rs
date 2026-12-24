@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
-use crate::tree16::{Source16, descendants_of_type, field_children, named};
+use crate::tree16::{Source16, ancestors, descendants_of_type, field_children, named};
 
 /// Python's own scopes, each with names of its own: a function, a lambda and a comprehension
 /// (`PY_SCOPES`). A class body is none for the functions inside it.
@@ -540,13 +540,11 @@ pub fn global_names(root: Node<'_>, src: &Source16) -> HashSet<String> {
 pub fn rebound_globals(root: Node<'_>, src: &Source16) -> HashSet<String> {
     let mut scopes = HashMap::new();
     for statement in descendants_of_type(root, &["global_statement"]) {
-        let mut at = statement.parent();
-        while let Some(scope) = at {
+        for scope in ancestors(statement) {
             if matches!(scope.kind(), "function_definition" | "class_definition") {
                 scopes.insert(scope.id(), scope);
                 break;
             }
-            at = scope.parent();
         }
     }
     scopes

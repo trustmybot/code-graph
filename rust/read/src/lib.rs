@@ -51,7 +51,7 @@ pub use impact::{ImpactAnswer, ImpactOptions, PathAnswer, TestsForAnswer};
 pub use layer::{EXTRACTOR_VERSION, LayerInfo};
 pub use map::MapResult;
 pub use near::NearName;
-pub use notes::{informational_note_parts, note_parts};
+pub use notes::{informational_note_parts, note_parts, one_line};
 pub use scope::ScopeResult;
 pub use stats::{CallCounts, calls_of, counts_of};
 pub use unresolved::{UnresolvedCalls, UnresolvedOptions};

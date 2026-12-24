@@ -30,12 +30,12 @@ const RESOLVE = ["native/resolve", "native/name-based-reasons", "imports", "reex
  */
 export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/build": ["native/build", "native/graph-db", "cli/checkout-layers"],
-  "rust/build/src/database": ["native/graph-db", "standard-terms-migration", "strategy-rename-migration", "miss-lookup-migration"],
+  "rust/build/src/database": ["native/graph-db", "layer-note-kinds", "standard-terms-migration", "strategy-rename-migration", "miss-lookup-migration"],
   "rust/build/src/git_source": ["native/rest-tooling", "no-commit"],
   "rust/build/src/languages": ["native/file-choice"],
-  "rust/build/src/layer": ["native/build", "native/graph-db", "cli/checkout-layers", "type-uses", "value-references", "path-constants"],
+  "rust/build/src/layer": ["native/build", "native/graph-db", "cli/checkout-layers", "type-uses", "value-references", "path-constants", "deep-files"],
   "rust/build/src/lib": ["native/file-choice", "minified", "not-read"],
-  "rust/build/src/tool_edges": ["resolution-strategies", "layer-note-kinds"],
+  "rust/build/src/tool_edges": ["resolution-strategies", "layer-note-kinds", "deep-files"],
 
   "rust/cli": ["cli/cli", "native/cli-parity"],
   "rust/cli/src/build": ["cli/cli", "native/cli-build-parity"],
@@ -52,6 +52,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/c": ["c", "c-family-fields", "native/c-cpp"],
   "rust/extract/src/c/macro_functions": ["c-macro-functions", "native/c-cpp"],
   "rust/extract/src/cpp": ["cpp", "c-family-fields", "native/c-cpp"],
+  "rust/extract/src/depth": ["deep-files"],
   "rust/extract/src/go": ["go", "go-fields", "native/go-java"],
   "rust/extract/src/java": ["java", "java-fields", "native/go-java"],
   "rust/extract/src/perl": ["perl", "native/code-languages"],
@@ -62,6 +63,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/rust/test_marks": ["rust-test-marks", "native/rust-language"],
   "rust/extract/src/settings": ["settings-keys", "settings-coverage", "settings-reads", "native/settings"],
   "rust/extract/src/sql": ["sql", "sql-labels", "sql-shape", "sql-call-site", "native/sql"],
+  "rust/extract/src/sql/chain": ["deep-files", "sql", "native/sql"],
   "rust/extract/src/typescript": TYPESCRIPT_EXTRACTOR,
   "rust/extract/src/typescript/files": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports", "path-constants"],
   "rust/extract/src/typescript/load": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports", "path-constants"],
@@ -104,6 +106,8 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/read/src/unresolved": ["unresolved-list", "native/audits"],
 
   "rust/resolve": RESOLVE,
+  "rust/resolve/src/follow": [...RESOLVE, "type-uses", "path-constants"],
+  "rust/resolve/src/json": [...RESOLVE, "deep-files"],
   "rust/resolve/src/paths": ["path-constants", "run-scripts", "dynamic-imports"],
   "rust/resolve/src/resolver": [...RESOLVE, "type-uses"],
   "rust/resolve/src/builtins": ["native/builtins-list", "native/name-based-reasons"],

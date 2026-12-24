@@ -2,6 +2,7 @@
 //! name"): given the candidates, references, import settings and exports, it gives each reference
 //! its target and each call its state, and resolves only on proof.
 pub mod builtins;
+mod follow;
 pub mod import_config;
 pub mod json;
 pub mod paths;
@@ -9,6 +10,7 @@ pub mod posix;
 pub mod resolver;
 
 pub use code_graph_extract::settings::keys::setting_name;
+pub use follow::{Answer, NotKnown};
 pub use import_config::{
     ImportConfig, ImportTarget, file_candidates, is_import_config_path, parse_jsonc,
 };

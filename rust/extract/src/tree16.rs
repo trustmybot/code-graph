@@ -1,11 +1,12 @@
 //! A tree-sitter tree over a file's text in UTF-16, as web-tree-sitter parses it: indices and
 //! columns are UTF-16 code units, so they are the TypeScript side's own. With `docOf` and
 //! `normalizedHash` of src/languages/kit.ts, which read a node's text and comments.
-use tree_sitter::{Language, Node, Parser, Point, Range, Tree};
+use tree_sitter::{Language, Node, Parser, Point, Range, Tree, ffi};
 
 use crate::js::{DOC_MAX, clip, one_line};
 use crate::kit::after_last_banner;
 use crate::md5_hex::md5_hex;
+use crate::tree::measured;
 
 /// A place in the text, in UTF-16 code units: `startPosition` and `endPosition` of web-tree-sitter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,8 +86,15 @@ pub fn parser(language: &Language, rel_path: &str) -> Result<Parser, String> {
 }
 
 /// The tree of `src` read over `ranges` only, or over the whole text when there are none. Ranges
-/// tree-sitter refuses leave the ones it read last, as web-tree-sitter's parse does.
-pub fn parse(parser: &mut Parser, src: &Source16, ranges: &[Range16]) -> Option<Tree> {
+/// tree-sitter refuses leave the ones it read last, as web-tree-sitter's parse does. Every tree of a
+/// code file comes from here, so none is walked that is `TOO_DEEP`; an error is that, or names the
+/// file at `rel_path`.
+pub fn parse(
+    parser: &mut Parser,
+    rel_path: &str,
+    src: &Source16,
+    ranges: &[Range16],
+) -> Result<Tree, String> {
     let bytes = |units: usize| units.saturating_mul(2).min(u32::MAX as usize);
     let point = |p: Point16| Point::new(p.row.min(u32::MAX as usize), bytes(p.column));
     let ranges: Vec<Range> = ranges
@@ -100,7 +108,7 @@ pub fn parse(parser: &mut Parser, src: &Source16, ranges: &[Range16]) -> Option<
         .collect();
     // A refusal keeps the ranges set before, as the C library's own call does.
     let _ = parser.set_included_ranges(&ranges);
-    parser.parse_utf16_le(&src.units, None)
+    measured(parser.parse_utf16_le(&src.units, None), rel_path)
 }
 
 /// The named node before `node`; a block that starts at its first statement leaves a comment above
@@ -221,6 +229,25 @@ pub fn normalized_hash_with(node: Node<'_>, src: &Source16, comment_types: &[&st
         text.splice(from.min(to)..to, std::iter::empty());
     }
     md5_hex(&one_line(&String::from_utf16_lossy(&text)))
+}
+
+/// Every node around `node`, its parent first and the root last. A `parent()` walks down from the
+/// root each time; this walks down once for the whole climb, so a loop over the nodes around a
+/// node takes time in its depth and not in the square of it.
+pub fn ancestors<'t>(node: Node<'t>) -> impl Iterator<Item = Node<'t>> {
+    // SAFETY: the tree is the one `node` was read from, borrowed for `'t`, and the root of a tree is
+    // never null.
+    let root: Node<'t> = unsafe { Node::from_raw(ffi::ts_tree_root_node(node.into_raw().tree)) };
+    let mut around = Vec::new();
+    let mut at = root;
+    while at != node {
+        around.push(at);
+        match at.child_with_descendant(node) {
+            Some(next) => at = next,
+            None => break,
+        }
+    }
+    around.into_iter().rev()
 }
 
 /// `descendantsOfType`: every node below `node`, named or not, of one of `kinds`, in the order of the text.

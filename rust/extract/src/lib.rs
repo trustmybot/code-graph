@@ -6,6 +6,7 @@ pub mod c;
 mod collector;
 pub mod contract;
 pub mod cpp;
+mod depth;
 pub mod go;
 pub mod java;
 mod js;
@@ -23,6 +24,7 @@ mod tree16;
 pub mod typescript;
 
 pub use contract::{ExtractedEdge, ExtractedSymbol, Extraction};
+pub use depth::{MAX_DEPTH, STACK_BYTES, TOO_DEEP, on_deep_stack, within_max_depth};
 
 /// The code languages ported so far, as their TypeScript modules name them.
 pub const CODE_LANGUAGES: [&str; 12] = [
@@ -42,7 +44,8 @@ pub const CODE_LANGUAGES: [&str; 12] = [
 
 /// The extraction of the file at `rel_path` with text `src`, read as the language named `language`:
 /// the symbols and references that language's module finds. A language with no module is an error
-/// that names those that have one.
+/// that names those that have one, and a file nested deeper than `MAX_DEPTH` is `TOO_DEEP`. Its walks
+/// need the stack `on_deep_stack` gives.
 pub fn extract_file(language: &str, rel_path: &str, src: &str) -> Result<Extraction, String> {
     match language {
         "bash" => bash::extract_bash(rel_path, src),

@@ -12,7 +12,7 @@ use super::{
     declaration_of, declares_type, field, innermost_declaration, is_constructor, key_text,
     member_key, named, static_modifier, symbol_start, text, unwrapped,
 };
-use crate::tree16::{Source16, descendants_of_type};
+use crate::tree16::{Source16, ancestors, descendants_of_type};
 
 /// The functions a name can be bound in (`FUNCTION_SCOPES`): the same nodes as FUNCTION_NODES.
 const FUNCTION_SCOPES: &[&str] = FUNCTION_NODES;
@@ -123,13 +123,9 @@ pub fn pattern_names(src: &Source16, pattern: Option<Node<'_>>) -> Vec<String> {
 
 /// Whether a `var` written in `at` is scoped to the file (`varOfFile`).
 fn var_of_file(at: Node<'_>) -> bool {
-    let mut scope = at.parent();
-    while let Some(s) =
-        scope.filter(|s| !VAR_SCOPES.contains(&s.kind()) && !NAMESPACES.contains(&s.kind()))
-    {
-        scope = s.parent();
-    }
-    scope.is_some_and(|s| s.kind() == "program")
+    ancestors(at)
+        .find(|s| VAR_SCOPES.contains(&s.kind()) || NAMESPACES.contains(&s.kind()))
+        .is_some_and(|s| s.kind() == "program")
 }
 
 /// Whether a statement is a `var` declaration the whole file sees (`fileVar`).
@@ -168,8 +164,7 @@ fn declared_as(stmt: Node<'_>, name: &str, src: &Source16) -> Option<Local> {
 /// How a parameter or a declaration of an enclosing function or block, below the module, binds
 /// the name `node` reads (`localBinding`); `None` when none does.
 pub fn local_binding(node: Node<'_>, name: &str, src: &Source16) -> Option<Local> {
-    let mut a = node.parent();
-    while let Some(at) = a.filter(|a| a.kind() != "program") {
+    for at in ancestors(node).take_while(|a| a.kind() != "program") {
         let kind = at.kind();
         if FUNCTION_SCOPES.contains(&kind) {
             let params = field(at, "parameters").or_else(|| field(at, "parameter"));
@@ -206,18 +201,15 @@ pub fn local_binding(node: Node<'_>, name: &str, src: &Source16) -> Option<Local
         } else if kind == "catch_clause" && binds_name(field(at, "parameter"), name, src) {
             return Some(Local::Value);
         }
-        a = at.parent();
     }
     None
 }
 
 /// The class a `this` inside it is an instance of (`thisClass`).
 pub fn this_class(node: Node<'_>) -> Option<Node<'_>> {
-    let mut a = node.parent();
-    while let Some(at) = a {
+    for at in ancestors(node) {
         let kind = at.kind();
         if kind == "arrow_function" {
-            a = at.parent();
             continue;
         }
         if kind == "class_body" {
@@ -230,7 +222,6 @@ pub fn this_class(node: Node<'_>) -> Option<Node<'_>> {
         if (FUNCTION_SCOPES.contains(&kind) && !method) || kind == "program" {
             return None;
         }
-        a = at.parent();
     }
     None
 }
@@ -508,11 +499,7 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
             let Some(stmt) = d.parent().filter(|p| p.kind() == "variable_declaration") else {
                 continue;
             };
-            let mut scope = stmt.parent();
-            while let Some(s) = scope.filter(|s| !VAR_SCOPES.contains(&s.kind())) {
-                scope = s.parent();
-            }
-            if let Some(scope) = scope {
+            if let Some(scope) = ancestors(stmt).find(|s| VAR_SCOPES.contains(&s.kind())) {
                 vars.entry(scope.id()).or_default().push(d);
             }
         }
@@ -541,9 +528,7 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
     /// What binds `name` for the code at `node`, in the nearest scope that does.
     pub fn binder(&self, node: Node<'t>, name: &str) -> Binder<'t> {
         let src = self.src;
-        let mut a = node.parent();
-        while let Some(at) = a {
-            a = at.parent();
+        for at in ancestors(node) {
             let kind = at.kind();
             let mut bound: Vec<Node<'t>> = Vec::new();
             let mut other = false;
@@ -604,9 +589,7 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
     fn type_named(&self, name: Node<'_>) -> Receiver {
         let src = self.src;
         let written = text(src, name);
-        let mut a = name.parent();
-        while let Some(at) = a {
-            a = at.parent();
+        for at in ancestors(name) {
             if type_parameter(at, &written, src) {
                 return Receiver::Unknown;
             }
@@ -729,8 +712,7 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
                             && field(s, "name").is_some_and(|n| text(src, n) == name)
                 })
         };
-        let mut a = node.parent();
-        while let Some(at) = a.filter(|a| a.kind() != "program") {
+        for at in ancestors(node).take_while(|a| a.kind() != "program") {
             let kind = at.kind();
             let hidden = if kind == "switch_body" {
                 named(at).into_iter().any(declares)
@@ -744,7 +726,6 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
             if hidden || VAR_SCOPES.contains(&kind) && !self.hoisted(at, name).is_empty() {
                 return true;
             }
-            a = at.parent();
         }
         false
     }
@@ -752,9 +733,7 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
     fn of_name(&self, object: Node<'t>) -> Receiver {
         let src = self.src;
         let name = text(src, object);
-        let mut a = object.parent();
-        while let Some(at) = a {
-            a = at.parent();
+        for at in ancestors(object) {
             let kind = at.kind();
             if FUNCTION_SCOPES.contains(&kind) {
                 let params = match (field(at, "parameters"), field(at, "parameter")) {

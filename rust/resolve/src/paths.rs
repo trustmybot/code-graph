@@ -137,7 +137,8 @@ impl<'a> Paths<'a> {
             Value::Named { module, names } => {
                 let mut module = self.resolver.module_file(file, module)?;
                 for (at, name) in names.iter().enumerate() {
-                    match self.resolver.origin_of(&module, name)? {
+                    // A name whose search was cut leaves the path not known.
+                    match self.resolver.origin_of(&module, name).ok()?? {
                         Origin::Namespace(next) => module = next,
                         Origin::Symbol(_) => return None,
                         Origin::Declared { path, name } => {

@@ -20,6 +20,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use code_graph_extract::settings::quoted::unquoted;
+use code_graph_extract::within_max_depth;
 use regex::{Captures, Regex};
 use tree_sitter::{Node, Parser};
 
@@ -105,7 +106,7 @@ impl PyreflySettings {
         parser
             .set_language(&tree_sitter_toml_ng::LANGUAGE.into())
             .ok()?;
-        let tree = parser.parse(text, None)?;
+        let tree = parser.parse(text, None).filter(within_max_depth)?;
         if tree.root_node().has_error() {
             return None;
         }
