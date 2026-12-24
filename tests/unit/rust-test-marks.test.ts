@@ -143,7 +143,8 @@ describe("a Rust test inside a production file, with nothing set up", () => {
   });
 
   test("a function only tests call is test-only, one nothing calls is unused, and a test and its helper are in no list", () => {
-    expect(deadNames("test-only").sort()).toEqual(["frozen", "only_tested", "total"]);
+    // `total` is not: name-based resolution leaves the call of it in stock.rs, production code, unresolved.
+    expect(deadNames("test-only").sort()).toEqual(["frozen", "only_tested"]);
     const unused = deadNames("unused");
     expect(unused).toContain("never");
     for (const name of ["rounds", "totals", "checks.sample", "checks.samples"]) expect(unused).not.toContain(name);
