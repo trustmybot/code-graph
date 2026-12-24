@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer, duplicates, find, lookupSymbol, NODE_LABELS, openGraphDb } from "../../src/index.ts";
+import { buildLayer, callPaths, duplicates, find, impact, lookupSymbol, NODE_LABELS, openGraphDb, scope, testsFor } from "../../src/index.ts";
 import { cardLinesNative } from "../../src/native/index.ts";
 import { gitRepo } from "../lib/project.ts";
 
@@ -40,9 +40,26 @@ const FILES: Record<string, string> = {
   "src/theme.scss": lines(".nested { &-part { top: 0 } }"),
 };
 
+// Names code shares with a selector and with a settings key, in the same case and in another.
+const SHARED: Record<string, string> = {
+  "src/ui.ts": lines(
+    "export function badge() { return 1; }",
+    "export function toolbar() { return badge(); }",
+    "export function Panel() { return 2; }",
+    "export function port() { return 3; }",
+    "export function Modal() { return 4; }",
+    "export class Server { Port() { return 5; } }",
+    "export function screen() { return toolbar() + Panel() + port() + Modal(); }",
+  ),
+  "tests/ui.test.ts": lines('import { screen } from "../src/ui.ts";', "export function checksScreen() { return screen(); }"),
+  "src/ui.css": lines(".badge { top: 0 }", ".panel { top: 0 }", "#masthead { top: 0 }", ".Footer { top: 0 }", ".footer { top: 0 }"),
+  "config/ui.json": '{ "port": 1, "modal": 2, "server": { "port": 3, "host": "h" }, "theme": "x" }\n',
+};
+
 let scratch: string;
 let db: Database;
 let plain: Database;
+let shared: Database;
 
 beforeAll(async () => {
   scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-stylesheets-")));
@@ -55,11 +72,13 @@ beforeAll(async () => {
   };
   db = await built("styled", FILES);
   plain = await built("plain", CODE);
+  shared = await built("shared", SHARED);
 });
 
 afterAll(() => {
   db?.close();
   plain?.close();
+  shared?.close();
   if (scratch !== undefined) rmSync(scratch, { recursive: true, force: true });
 });
 
@@ -128,4 +147,58 @@ test("stylesheets leave the nodes and edges of the other files as they are witho
       .all(LAYER);
   expect(graph(plain).length).toBeGreaterThan(0);
   expect(graph(db)).toEqual(graph(plain));
+});
+
+describe("a name code shares with a selector or a settings key", () => {
+  /** What each lookup takes `name` for: the kinds and qualified names of the symbols it answers for. */
+  const taken = (name: string) => {
+    const walked = impact(shared, LAYER, name);
+    const covered = testsFor(shared, LAYER, [name]);
+    return {
+      symbol: lookupSymbol(shared, LAYER, name).cards.map((card) => `${card.symbol.kind} ${card.symbol.qualifiedName}`),
+      impact: walked.symbol === null ? walked.miss : `${walked.symbol.kind} ${walked.symbol.qualifiedName}`,
+      testsFor: covered.symbols.map((symbol) => `${symbol.kind} ${symbol.qualifiedName}`),
+      misses: covered.misses,
+    };
+  };
+  const only = (symbol: string) => ({ symbol: [symbol], impact: symbol, testsFor: [symbol], misses: [] });
+
+  test.each([
+    ["a selector, in the same case", "badge", "function badge"],
+    ["a settings key, in the same case", "port", "function port"],
+    ["a selector, in another case", "panel", "function Panel"],
+    ["a settings key, in another case", "modal", "function Modal"],
+  ])("means the code: %s", (_shape, name, symbol) => {
+    expect(taken(name)).toEqual(only(symbol));
+    expect(testsFor(shared, LAYER, [name]).tests.map((covering) => covering.test)).toEqual(["tests/ui.test.ts"]);
+    const paths = callPaths(shared, LAYER, "screen", name);
+    expect(paths).toMatchObject({ to: { kind: "function", qualifiedName: symbol.split(" ")[1]! } });
+    expect(scope(shared, LAYER, { objective: "", anchors: [name] }).files.filter((file) => file.via.includes("anchor")).map((file) => file.path)).toEqual(["src/ui.ts"]);
+  });
+
+  test.each([
+    [".badge", "selector .badge"],
+    [".panel", "selector .panel"],
+    ["#masthead", "selector #masthead"],
+    ["server.port", "setting server.port"],
+  ])("a selector written with its mark and a key written with its path are reached: %s", (name, symbol) => {
+    expect(taken(name)).toEqual(only(symbol));
+  });
+
+  test("the file reaches a selector or a key whose name the code has", () => {
+    expect(lookupSymbol(shared, LAYER, "panel", "src/ui.css").cards.map((card) => card.symbol.qualifiedName)).toEqual([".panel"]);
+    expect(impact(shared, LAYER, "config/ui.json#modal").symbol).toMatchObject({ kind: "setting", qualifiedName: "modal" });
+  });
+
+  test.each([
+    ["masthead", "selector #masthead"],
+    ["MASTHEAD", "selector #masthead"],
+    ["footer", "selector .footer"],
+    ["Footer", "selector .Footer"],
+    ["SERVER.HOST", "setting server.host"],
+    ["theme", "setting theme"],
+    ["Theme", "setting theme"],
+  ])("a name no code has in any case reaches the selector or the key, the exact case first: %s", (name, symbol) => {
+    expect(taken(name)).toEqual(only(symbol));
+  });
 });

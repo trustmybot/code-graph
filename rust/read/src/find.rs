@@ -140,9 +140,19 @@ pub fn symbol_row(row: &rusqlite::Row) -> rusqlite::Result<SymbolRow> {
     })
 }
 
-/// The symbols a name given to a lookup stands for, in the file `path` when given: those whose
+impl SymbolRow {
+    /// Whether the row is code, which references name: not a file, nor a node of a file that holds
+    /// names and no code, a settings key or a selector.
+    pub fn is_code(&self) -> bool {
+        ![FILE_KIND, SETTING_KIND, SELECTOR_KIND].contains(&self.kind.as_str())
+    }
+}
+
+/// The symbols a name given to a lookup stands for, in the file `path` when given: the code whose
 /// qualified or short name it is exactly, since the languages the graph reads tell names apart by
-/// case; only when there is none, those that differ from it by case.
+/// case; else the code whose name differs from it by case. A settings key or a selector answers only
+/// for a name no code has in any case, the exact names first, or when written in full: a selector
+/// with its mark, a key below another with its path.
 pub fn symbol_rows_named(
     db: &Connection,
     layer: &str,
@@ -154,6 +164,12 @@ pub fn symbol_rows_named(
         rows.retain(|row| row.path == path);
     }
     let exact = |row: &SymbolRow| row.qualified_name == name || row.name == name;
+    // A selector's mark or a key's path holds one of these; a key with nothing above it has a bare name.
+    let in_full = |row: &SymbolRow| row.qualified_name == name && name.contains(['.', '#']);
+    let exact_code = rows.iter().any(|row| row.is_code() && exact(row));
+    if exact_code || (rows.iter().any(SymbolRow::is_code) && !rows.iter().any(in_full)) {
+        rows.retain(SymbolRow::is_code);
+    }
     if rows.iter().any(exact) {
         rows.retain(exact);
     }
@@ -683,6 +699,57 @@ mod tests {
         );
         assert_eq!(named(&db, "total", Some("c.ts")), rows(&[]));
         assert_eq!(named(&db, "tota", None), rows(&[]));
+    }
+
+    /// Adds a node of `kind`: a selector's short name leaves out its mark, a key's is its whole path.
+    fn add_node(db: &Connection, path: &str, kind: &str, qualified_name: &str, name: &str) {
+        db.execute(
+            "INSERT INTO symbols (layer, path, kind, qualified_name, name) VALUES ('base', ?1, ?2, ?3, ?4)",
+            [path, kind, qualified_name, name],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_selector_or_a_settings_key_never_takes_the_name_of_code() {
+        let db = graph_of(&[
+            ("a.ts", "badge"),
+            ("a.ts", "Panel"),
+            ("a.ts", "Server.Port"),
+        ]);
+        add_node(&db, "a.css", "selector", ".badge", "badge");
+        add_node(&db, "a.css", "selector", ".panel", "panel");
+        add_node(&db, "a.json", "setting", "badge", "badge");
+        add_node(&db, "a.json", "setting", "panel", "panel");
+        add_node(&db, "a.json", "setting", "server.port", "server.port");
+        assert_eq!(named(&db, "badge", None), rows(&[("a.ts", "badge")]));
+        assert_eq!(named(&db, "BADGE", None), rows(&[("a.ts", "badge")]));
+        assert_eq!(named(&db, "panel", None), rows(&[("a.ts", "Panel")]));
+        assert_eq!(named(&db, "port", None), rows(&[("a.ts", "Server.Port")]));
+        // Written with its mark or its whole path, or in its file, the node itself is meant.
+        assert_eq!(named(&db, ".panel", None), rows(&[("a.css", ".panel")]));
+        assert_eq!(
+            named(&db, "server.port", None),
+            rows(&[("a.json", "server.port")])
+        );
+        assert_eq!(
+            named(&db, "panel", Some("a.css")),
+            rows(&[("a.css", ".panel")])
+        );
+    }
+
+    #[test]
+    fn a_name_no_code_has_stands_for_the_selectors_and_keys_the_exact_case_first() {
+        let db = graph_of(&[]);
+        add_node(&db, "a.css", "selector", ".card", "card");
+        add_node(&db, "a.css", "selector", ".Card", "Card");
+        add_node(&db, "a.json", "setting", "card", "card");
+        assert_eq!(
+            named(&db, "card", None),
+            rows(&[("a.css", ".card"), ("a.json", "card")])
+        );
+        assert_eq!(named(&db, "Card", None), rows(&[("a.css", ".Card")]));
+        assert_eq!(named(&db, "CARD", None).len(), 3);
     }
 
     #[test]

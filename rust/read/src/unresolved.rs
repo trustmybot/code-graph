@@ -2,8 +2,8 @@
 //! or by the called name. Asked for a name, the listing holds every unresolved reference to it, a read
 //! of a value too, as a symbol's card and the diff count them.
 use crate::areas::AreaFilter;
-use crate::card::{NAMED_SOURCE, UNRESOLVED_REFERENCE, takes_references};
-use crate::find::symbol_rows_named;
+use crate::card::{NAMED_SOURCE, UNRESOLVED_REFERENCE};
+use crate::find::{SymbolRow, symbol_rows_named};
 use crate::impact::{VALUE_REFERENCE, page};
 use crate::js_number::{js_clamp, js_max};
 use crate::js_order::{Either, to_js_in_order};
@@ -274,7 +274,7 @@ fn name_condition(
     if exact || !written()? {
         let short: BTreeSet<String> = symbols
             .into_iter()
-            .filter(takes_references)
+            .filter(SymbolRow::is_code)
             .map(|row| row.name)
             .collect();
         for name in short {

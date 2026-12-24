@@ -5,6 +5,8 @@ pub const DEAD_USAGE: &str = r#"Usage: code-graph dead [--category <list>] [--ki
   test code calls (test-only), exported ones used only in their own file (file-local), and tables
   production code reads but never writes (unwritten-table). Types, interfaces and test code are never
   listed; entry points are. Each row counts the unresolved calls sharing its name: a likely false positive.
+  "Left out of test-only" (testOnlyLeftOut) counts the symbols left out of test-only because an
+  unresolved use in production code has their name.
   --category <list>  only this list: unused, test-only, file-local, unwritten-table
   --kind <kind>      only this kind: function, method, type, data_source
   --area <area>      only this area and those nested in it
