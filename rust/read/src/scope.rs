@@ -349,6 +349,8 @@ fn concepts_on(db: &Connection, paths: &[&str]) -> rusqlite::Result<Vec<ScopeCon
 pub struct ScopeInput<'a> {
     pub objective: &'a str,
     pub anchors: &'a [String],
+    /// The file of the symbols among the anchors.
+    pub path: Option<&'a str>,
     pub k: i64,
     pub filter: Option<&'a AreaFilter>,
 }
@@ -376,12 +378,8 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
             }
             continue;
         }
-        let rows: Vec<SymbolRow> = match text.find('#') {
-            Some(hash) if hash > 0 => {
-                symbol_rows_named(db, layer, &text[hash + 1..], Some(&text[..hash]))?
-            }
-            _ => symbol_rows_named(db, layer, text, None)?,
-        };
+        let asked = find::asked(db, layer, text, input.path)?;
+        let rows = symbol_rows_named(db, layer, asked.name, asked.file)?;
         if rows.is_empty() {
             let below = files_under(db, layer, text)?;
             if !below.is_empty() {

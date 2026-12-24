@@ -28,6 +28,7 @@ setDefaultTimeout(30_000);
 
 const HUMAN: Actor = { kind: "human" };
 const CAP_LAYER = "cap";
+const SHARED_LAYER = "shared";
 
 let scratch: string;
 let db: Database;
@@ -82,6 +83,14 @@ beforeAll(() => {
   const spammer = symbol(CAP_LAYER, "src/spam.ts", "spammer");
   for (let line = 1; line <= 60; line++) call(CAP_LAYER, spammer, "spam", line, "unresolved", "ambiguous");
   for (let n = 1; n <= 12; n++) call(CAP_LAYER, spammer, `name${String(n).padStart(2, "0")}`, 100 + n, "unresolved", "ambiguous");
+
+  // Names that code shares with a settings key, in another case and in the same.
+  const opener = symbol(SHARED_LAYER, "src/ui.ts", "Modal");
+  const insert = "INSERT INTO symbols (layer, path, kind, qualified_name, name) VALUES (?, ?, ?, ?, ?)";
+  db.query(insert).run(SHARED_LAYER, "src/ui.ts", "method", "cache.size", "size");
+  for (const key of ["modal", "cache.size"]) db.query(insert).run(SHARED_LAYER, "config/ui.json", "setting", key, key);
+  call(SHARED_LAYER, opener, "Modal", 1, "unresolved", "indirect");
+  call(SHARED_LAYER, opener, "size", 2, "unresolved", "untyped-receiver", "store");
 });
 
 afterAll(() => {
@@ -162,6 +171,12 @@ describe("by name", () => {
     const member = unresolvedCalls(db, BASE_LAYER, { by: "name", name: "exec" });
     expect((member.groups as UnresolvedNameGroup[]).map((g) => [g.name, g.calls])).toEqual([["db.exec", 2]]);
     expect(unresolvedCalls(db, BASE_LAYER, { name: "nothing" }).totalCalls).toBe(0);
+  });
+
+  test("a name code shares with a settings key keeps the calls the code may be meant by", () => {
+    const named = (name: string) => (unresolvedCalls(db, SHARED_LAYER, { by: "name", name }).groups as UnresolvedNameGroup[]).map((g) => [g.name, g.calls]);
+    expect(named("modal")).toEqual([["Modal", 1]]);
+    expect(named("cache.size")).toEqual([["store.size", 1]]);
   });
 
   test("the reason and name filters combine", () => {

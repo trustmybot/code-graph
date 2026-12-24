@@ -344,6 +344,27 @@ pub fn nearest_names(
     })
 }
 
+/// Refuses a name that gives its file as `path#name` when `path` gives another.
+fn one_file_each<'a>(
+    db: &rusqlite::Connection,
+    graph: &Graph,
+    layer: &str,
+    names: impl IntoIterator<Item = &'a str>,
+    path: Option<&str>,
+) -> Result<(), LookupError> {
+    let Some(path) = path else { return Ok(()) };
+    for name in names {
+        let asked = find::asked(db, layer, name, Some(path))
+            .map_err(|error| LookupError::read(graph.file(), error))?;
+        if let (Some(file), Some(other)) = (asked.file, asked.other_file) {
+            return Err(LookupError::invalid(format!(
+                "{name} names the file {file}, but the path given is {other}; give one file, as path#name or as the path"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Cards for every symbol of `layer` named `name` (or the file at that path), at most ten, as
 /// `lookupSymbol(db, layer, name, path)` answers them; else the calls to that name, else the
 /// nearest names.
@@ -354,6 +375,7 @@ pub fn lookup_symbol(
     path: Option<&str>,
 ) -> Result<LookupAnswer, LookupError> {
     graph.read(|db| {
+        one_file_each(db, graph, layer, [name], path)?;
         card::lookup_symbol(db, layer, name, path)
             .map_err(|error| LookupError::read(graph.file(), error))
     })
@@ -379,6 +401,8 @@ pub fn project_map(
 pub struct ScopeOptions {
     pub objective: String,
     pub anchors: Vec<String>,
+    /// The file of the symbols among the anchors.
+    pub path: Option<String>,
     pub k: Option<f64>,
     pub area: Option<String>,
     pub skip: Option<Vec<String>>,
@@ -399,9 +423,13 @@ pub fn scope(
             skip: options.skip.clone(),
         };
         let filter = area_filter(db, graph.file(), layer, Some(&areas))?;
+        let path = options.path.as_deref();
+        let anchors = options.anchors.iter().map(String::as_str);
+        one_file_each(db, graph, layer, anchors, path)?;
         let input = scope::ScopeInput {
             objective: &options.objective,
             anchors: &options.anchors,
+            path,
             k,
             filter: filter.as_ref(),
         };
@@ -419,34 +447,41 @@ pub fn impact(
     options: &ImpactOptions,
 ) -> Result<ImpactAnswer, LookupError> {
     graph.read(|db| {
+        one_file_each(db, graph, layer, [name], options.path.as_deref())?;
         impact::impact(db, layer, name, options)
             .map_err(|error| LookupError::read(graph.file(), error))
     })
 }
 
-/// The tests to run for a change to the symbols `names` in `layer`, as `testsFor(db, layer, names)`
-/// answers them, the names that resolve to no single symbol as misses.
+/// The tests to run for a change to the symbols `names` in `layer`, each in the file `path` when
+/// given, as `testsFor(db, layer, names, path)` answers them, the names that resolve to no single symbol as misses.
 pub fn tests_for(
     graph: &Graph,
     layer: &str,
     names: &[String],
+    path: Option<&str>,
 ) -> Result<TestsForAnswer, LookupError> {
     graph.read(|db| {
-        impact::tests_for(db, layer, names).map_err(|error| LookupError::read(graph.file(), error))
+        one_file_each(db, graph, layer, names.iter().map(String::as_str), path)?;
+        impact::tests_for(db, layer, names, path)
+            .map_err(|error| LookupError::read(graph.file(), error))
     })
 }
 
 /// The call paths in `layer` from the symbol `from` to the symbol `to`, at most `max_depth` calls
-/// long (8 when absent), as `callPaths(db, layer, from, to, maxDepth)` answers them.
+/// long (8 when absent), both in the file `path` when given, as
+/// `callPaths(db, layer, from, to, maxDepth, path)` answers them.
 pub fn call_paths(
     graph: &Graph,
     layer: &str,
     from: &str,
     to: &str,
     max_depth: Option<f64>,
+    path: Option<&str>,
 ) -> Result<PathAnswer, LookupError> {
     graph.read(|db| {
-        impact::call_paths(db, layer, from, to, max_depth)
+        one_file_each(db, graph, layer, [from, to], path)?;
+        impact::call_paths(db, layer, from, to, max_depth, path)
             .map_err(|error| LookupError::read(graph.file(), error))
     })
 }

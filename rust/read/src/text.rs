@@ -677,6 +677,18 @@ pub fn symbol_lines(answer: &Value) -> Vec<String> {
             text(answer, "more")
         ));
     }
+    let left_out = number(answer, "leftOut");
+    if left_out > 0.0 {
+        lines.push(format!(
+            "Left out {} {} of that name; pass --path <file> or write path#name to see one, and code-graph find to list them.",
+            text(answer, "leftOut"),
+            plural(
+                left_out,
+                "selector or settings key",
+                "selectors and settings keys"
+            )
+        ));
+    }
     lines
 }
 

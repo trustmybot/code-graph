@@ -358,7 +358,10 @@ fn symbol(args: &[String], cwd: &Path) -> Result<Out, Fail> {
 }
 
 fn scope(args: &[String], cwd: &Path) -> Result<Out, Fail> {
-    let values = parse(args, &[REF, text("objective"), texts("anchor")])?;
+    let values = parse(
+        args,
+        &[REF, text("objective"), texts("anchor"), text("path")],
+    )?;
     if values.flag("help") {
         return help(usage::SCOPE_USAGE);
     }
@@ -381,6 +384,7 @@ fn scope(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     let options = read::ScopeOptions {
         objective,
         anchors,
+        path: values.text("path").map(str::to_string),
         ..Default::default()
     };
     answer_read(
@@ -738,7 +742,7 @@ fn impact(args: &[String], cwd: &Path) -> Result<Out, Fail> {
 }
 
 fn tests_for(args: &[String], cwd: &Path) -> Result<Out, Fail> {
-    let values = parse(args, &[REF])?;
+    let values = parse(args, &[REF, text("path")])?;
     if values.flag("help") {
         return help(usage::TESTS_FOR_USAGE);
     }
@@ -756,13 +760,20 @@ fn tests_for(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     answer_read(
         &values,
         cwd,
-        |read| value(read::tests_for(&read.graph, &read.layer, &names)?),
+        |read| {
+            value(read::tests_for(
+                &read.graph,
+                &read.layer,
+                &names,
+                values.text("path"),
+            )?)
+        },
         lines::tests_for_lines,
     )
 }
 
 fn path(args: &[String], cwd: &Path) -> Result<Out, Fail> {
-    let values = parse(args, &[REF, text("max-depth")])?;
+    let values = parse(args, &[REF, text("path"), text("max-depth")])?;
     if values.flag("help") {
         return help(usage::PATH_USAGE);
     }
@@ -785,6 +796,7 @@ fn path(args: &[String], cwd: &Path) -> Result<Out, Fail> {
                 &from,
                 &to,
                 max_depth,
+                values.text("path"),
             )?)
         },
         lines::path_lines,

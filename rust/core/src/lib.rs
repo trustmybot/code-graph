@@ -197,6 +197,8 @@ pub fn project_map(
 pub struct ScopeOptions {
     pub objective: String,
     pub anchors: Vec<String>,
+    /// The file of the symbols among the anchors.
+    pub path: Option<String>,
     pub k: Option<f64>,
     pub area: Option<String>,
     pub skip: Option<Vec<String>>,
@@ -214,6 +216,7 @@ pub fn scope(
     let options = read::ScopeOptions {
         objective: options.objective,
         anchors: options.anchors,
+        path: options.path,
         k: options.k,
         area: options.area,
         skip: options.skip,
@@ -257,19 +260,23 @@ pub fn impact_of(
     with_graph(&db, |graph| read::impact(graph, &layer, &name, &options))
 }
 
-/// The tests to run for a change to the symbols `names` in `layer`, as `testsFor(db, layer, names)`
-/// answers them, the names that resolve to no single symbol as misses.
+/// The tests to run for a change to the symbols `names` in `layer`, each in the file `path` when
+/// given, as `testsFor(db, layer, names, path)` answers them, the names that resolve to no single symbol as misses.
 #[napi(js_name = "testsFor")]
 pub fn tests_for(
     db: crate::handle::GraphRef,
     layer: String,
     names: Vec<String>,
+    path: Option<String>,
 ) -> Result<Js<read::TestsForAnswer>> {
-    with_graph(&db, |graph| read::tests_for(graph, &layer, &names))
+    with_graph(&db, |graph| {
+        read::tests_for(graph, &layer, &names, path.as_deref())
+    })
 }
 
 /// The call paths in `layer` from the symbol `from` to the symbol `to`, at most `max_depth` calls
-/// long (8 when absent), as `callPaths(db, layer, from, to, maxDepth)` answers them.
+/// long (8 when absent), both in the file `path` when given, as
+/// `callPaths(db, layer, from, to, maxDepth, path)` answers them.
 #[napi(js_name = "callPaths")]
 pub fn call_paths(
     db: crate::handle::GraphRef,
@@ -277,9 +284,10 @@ pub fn call_paths(
     from: String,
     to: String,
     max_depth: Option<f64>,
+    path: Option<String>,
 ) -> Result<Js<read::PathAnswer>> {
     with_graph(&db, |graph| {
-        read::call_paths(graph, &layer, &from, &to, max_depth)
+        read::call_paths(graph, &layer, &from, &to, max_depth, path.as_deref())
     })
 }
 

@@ -125,21 +125,23 @@ pub const MCP_USAGE: &str = r#"Usage: code-graph mcp [--repo <dir>]
   --json         print machine output
   --help         print this help"#;
 
-pub const PATH_USAGE: &str = r#"Usage: code-graph path <from> <to> [--max-depth <n>]
+pub const PATH_USAGE: &str = r#"Usage: code-graph path <from> <to> [--path <file>] [--max-depth <n>]
   List the call paths from one symbol to another over proven calls and constructions, shortest
   first, at most 10 paths, each as its symbols with the line of each call. With no path within
-  the cap, says so. Write path#name for a name several files define.
+  the cap, says so.
+  --path <file>    the file of both symbols, when several share a name (or write path#name for each)
   --max-depth <n>  the most calls a path may have, 1 to 20; default 8
   --ref <ref>    the commit to compare the graph to; default HEAD
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output
   --help         print this help"#;
 
-pub const SCOPE_USAGE: &str = r#"Usage: code-graph scope --objective <text> [--anchor <symbol, file or folder>]...
+pub const SCOPE_USAGE: &str = r#"Usage: code-graph scope --objective <text> [--anchor <symbol, file or folder>]... [--path <file>]
   Draft a change's files and tests from the code graph; needs an objective or an anchor.
   --objective <text>  what the change should achieve
   --anchor <name>     a symbol (name, Class.method or path#name), a file, or a folder for every file
                       under it (end it in / when a symbol has its name), the change is about; repeatable
+  --path <file>       the file of the symbols among the anchors, when several share a name (or write path#name)
   --ref <ref>    the commit to compare the graph to; default HEAD
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output
@@ -156,18 +158,19 @@ pub const SYMBOL_USAGE: &str = r#"Usage: code-graph symbol <name or file> [--pat
   Show a symbol's (or a file's) callers, importers, callees and tests. When it has no test, the test
   files that load a module by a path the graph could not follow are named.
   For a name the project calls but never defines, such as a library function, lists its callers.
-  --path <file>  the symbol's file, when several share the name
+  --path <file>  the symbol's file, when several share the name (or write path#name)
   --ref <ref>    the commit to compare the graph to; default HEAD
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output
   --help         print this help"#;
 
-pub const TESTS_FOR_USAGE: &str = r#"Usage: code-graph tests-for <name or file>...
+pub const TESTS_FOR_USAGE: &str = r#"Usage: code-graph tests-for <name or file>... [--path <file>]
   List the tests to run for a change: those that cover each named symbol (or file) directly or
   through its callers at any depth, over proven calls, each once, with the symbol it reaches and
   how many calls away it is. A test that runs a script in a process of its own covers what the
   script loads and calls, and one that reads a file as text covers the file; the line says so. When a symbol has no test, the test files that load a module by a path
-  the graph could not follow are named too. Write path#name for a name several files define.
+  the graph could not follow are named too.
+  --path <file>  the file of every symbol named, when several share a name (or write path#name for each)
   --ref <ref>    the commit to compare the graph to; default HEAD
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output

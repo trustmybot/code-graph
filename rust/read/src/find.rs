@@ -148,11 +148,75 @@ impl SymbolRow {
     }
 }
 
+/// What a lookup is asked for: a name, and its file when given.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Asked<'a> {
+    pub name: &'a str,
+    pub file: Option<&'a str>,
+    /// The file `path#name` gives when the file given apart is another: the lookup refuses the two.
+    pub other_file: Option<&'a str>,
+}
+
+/// The text without the spaces around it and a leading `./`.
+fn bare(text: &str) -> &str {
+    let trimmed = js_trim(text);
+    trimmed.strip_prefix("./").unwrap_or(trimmed)
+}
+
+/// Reads the name every lookup takes, as `path#name` or with its file apart in `path`. A `#` also
+/// starts a private method (`Box.#side`) or an id selector (`#side`), and may be in a path: the file is
+/// what precedes the first `#` that ends a file the graph holds; with none, and when no symbol has
+/// the whole text as its name, what precedes the first `#` that is neither first, last nor after a dot.
+pub fn asked<'a>(
+    db: &Connection,
+    layer: &str,
+    text: &'a str,
+    path: Option<&'a str>,
+) -> rusqlite::Result<Asked<'a>> {
+    let text = bare(text);
+    let path = path.map(bare);
+    let whole = Asked {
+        name: text,
+        file: path,
+        other_file: None,
+    };
+    let hashes: Vec<usize> = text
+        .match_indices('#')
+        .map(|(at, _)| at)
+        .filter(|at| *at > 0 && at + 1 < text.len())
+        .collect();
+    if hashes.is_empty() || holds_file(db, layer, text)? {
+        return Ok(whole);
+    }
+    let mut split = None;
+    for at in &hashes {
+        if holds_file(db, layer, &text[..*at])? {
+            split = Some(*at);
+            break;
+        }
+    }
+    if split.is_none() && symbol_rows_in_any_case(db, layer, text)?.is_empty() {
+        split = hashes.into_iter().find(|at| !text[..*at].ends_with('.'));
+    }
+    let Some(at) = split else { return Ok(whole) };
+    let file = &text[..at];
+    Ok(Asked {
+        name: &text[at + 1..],
+        file: Some(file),
+        other_file: path.filter(|path| *path != file),
+    })
+}
+
+fn holds_file(db: &Connection, layer: &str, path: &str) -> rusqlite::Result<bool> {
+    db.prepare_cached("SELECT 1 FROM files WHERE layer = ? AND path = ?")?
+        .exists(params![layer, path])
+}
+
 /// The symbols a name given to a lookup stands for, in the file `path` when given: the code whose
 /// qualified or short name it is exactly, since the languages the graph reads tell names apart by
 /// case; else the code whose name differs from it by case. A settings key or a selector answers only
 /// for a name no code has in any case, the exact names first, or when written in full, a selector
-/// with its mark or a key below another with its path, and no code has exactly that name: such code
+/// with its mark or a key below another with its path, unless code has exactly that name: such code
 /// answers first, alone.
 pub fn symbol_rows_named(
     db: &Connection,
@@ -160,6 +224,23 @@ pub fn symbol_rows_named(
     name: &str,
     path: Option<&str>,
 ) -> rusqlite::Result<Vec<SymbolRow>> {
+    Ok(named_rows(db, layer, name, path)?.rows)
+}
+
+/// The symbols a name stands for, and how many selectors and settings keys of that name the code
+/// among them left out.
+pub struct NamedRows {
+    pub rows: Vec<SymbolRow>,
+    pub left_out: usize,
+}
+
+/// `symbol_rows_named` with the count of what it left out.
+pub fn named_rows(
+    db: &Connection,
+    layer: &str,
+    name: &str,
+    path: Option<&str>,
+) -> rusqlite::Result<NamedRows> {
     let mut rows = symbol_rows_in_any_case(db, layer, name)?;
     if let Some(path) = path {
         rows.retain(|row| row.path == path);
@@ -168,13 +249,19 @@ pub fn symbol_rows_named(
     // A selector's mark or a key's path holds one of these; a key with nothing above it has a bare name.
     let in_full = |row: &SymbolRow| row.qualified_name == name && name.contains(['.', '#']);
     let exact_code = rows.iter().any(|row| row.is_code() && exact(row));
+    let mut left_out = 0;
     if exact_code || (rows.iter().any(SymbolRow::is_code) && !rows.iter().any(in_full)) {
+        let any_exact = rows.iter().any(exact);
+        left_out = rows
+            .iter()
+            .filter(|row| !row.is_code() && (!any_exact || exact(row)))
+            .count();
         rows.retain(SymbolRow::is_code);
     }
     if rows.iter().any(exact) {
         rows.retain(exact);
     }
-    Ok(rows)
+    Ok(NamedRows { rows, left_out })
 }
 
 /// Symbols by qualified or short name, case ignored, files and unnamed functions left out; code
@@ -566,8 +653,8 @@ fn with_areas(db: &Connection, layer: &str, hits: Vec<Hit>) -> rusqlite::Result<
 #[cfg(test)]
 mod tests {
     use super::{
-        Found, Hit, SymbolHit, clamped_limit, code_first, find, fuse_ranks, like_escaped,
-        symbol_rows_named,
+        Asked, Found, Hit, SymbolHit, asked, clamped_limit, code_first, find, fuse_ranks,
+        like_escaped, symbol_rows_named,
     };
     use crate::areas::AreaFilter;
     use rusqlite::{Connection, params};
@@ -751,6 +838,55 @@ mod tests {
         );
         assert_eq!(named(&db, "Card", None), rows(&[("a.css", ".Card")]));
         assert_eq!(named(&db, "CARD", None).len(), 3);
+    }
+
+    #[test]
+    fn a_name_gives_its_file_before_the_hash_that_ends_one() {
+        let db = graph_of(&[("a.ts", "Box.#side")]);
+        for path in ["a.ts", "odd#dir/b.ts"] {
+            db.execute(
+                "INSERT INTO files (layer, path, lane) VALUES ('base', ?1, 'code')",
+                [path],
+            )
+            .unwrap();
+        }
+        let split = |text, path| {
+            let Asked {
+                name,
+                file,
+                other_file,
+            } = asked(&db, "base", text, path).unwrap();
+            (name, file, other_file)
+        };
+        assert_eq!(split(" ./a.ts#total ", None), ("total", Some("a.ts"), None));
+        assert_eq!(split("a.ts##side", None), ("#side", Some("a.ts"), None));
+        assert_eq!(
+            split("a.ts#Box.#side", None),
+            ("Box.#side", Some("a.ts"), None)
+        );
+        assert_eq!(
+            split("odd#dir/b.ts#total", None),
+            ("total", Some("odd#dir/b.ts"), None)
+        );
+        assert_eq!(split("odd#dir/b.ts", None), ("odd#dir/b.ts", None, None));
+        // No file the graph holds: the hash of a private method or a selector ends none.
+        assert_eq!(
+            split("gone.ts#total", None),
+            ("total", Some("gone.ts"), None)
+        );
+        for whole in ["#side", "Box.#side", "Box.#other", "total#", "total"] {
+            assert_eq!(split(whole, None), (whole, None, None));
+            assert_eq!(split(whole, Some("./a.ts")), (whole, Some("a.ts"), None));
+        }
+        // Both forms: one file, or two that the lookup refuses.
+        assert_eq!(
+            split("a.ts#total", Some("./a.ts")),
+            ("total", Some("a.ts"), None)
+        );
+        assert_eq!(
+            split("a.ts#total", Some("b.ts")),
+            ("total", Some("a.ts"), Some("b.ts"))
+        );
     }
 
     #[test]

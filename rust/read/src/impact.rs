@@ -7,9 +7,9 @@ use crate::card::{
     CALL_EDGES, Judged, NAMED_SOURCE, TYPE_KIND, TYPE_USE_EDGE, TestCode, TestJudge, contained_in,
     json_ids, module_of, placeholders, text,
 };
-use crate::find::{FILE_KIND, SymbolRow, symbol_rows_named};
+use crate::find::{self, FILE_KIND, SymbolRow, symbol_rows_named};
 use crate::js_order::{Either, Null};
-use crate::js_text::{js_trim, locale_compare, utf16_compare};
+use crate::js_text::{locale_compare, utf16_compare};
 use crate::near;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
@@ -399,17 +399,11 @@ fn resolve_name(
     name: &str,
     path: Option<&str>,
 ) -> rusqlite::Result<Resolved> {
-    let trimmed = js_trim(name);
-    let mut trimmed = trimmed.strip_prefix("./").unwrap_or(trimmed);
-    let mut file = path;
-    if file.is_none()
-        && let Some(hash) = trimmed.find('#')
-        && hash > 0
-        && hash + 1 < trimmed.len()
-    {
-        file = Some(&trimmed[..hash]);
-        trimmed = &trimmed[hash + 1..];
-    }
+    let find::Asked {
+        name: trimmed,
+        file,
+        ..
+    } = find::asked(db, layer, name, path)?;
     if (file.is_none() || file == Some(trimmed))
         && let Some(module) = module_of(db, layer, trimmed)?
     {
@@ -1219,19 +1213,20 @@ pub(crate) fn not_followed(db: &Connection, layer: &str) -> rusqlite::Result<Opt
 
 /// `testsFor(db, layer, names)`: the tests covering each named symbol directly or through its
 /// callers, once each at its least depth, with the symbol asked about; the names that resolved to
-/// no single symbol as misses; and, when a symbol has no test, the test files whose loads could not
+/// no single symbol as misses; each in the file `path` when given; and, when a symbol has no test, the test files whose loads could not
 /// be followed.
 pub fn tests_for(
     db: &Connection,
     layer: &str,
     names: &[String],
+    path: Option<&str>,
 ) -> rusqlite::Result<TestsForAnswer> {
     let mut symbols = Vec::new();
     let mut misses = Vec::new();
     let mut tests: Ordered<String, SymbolTest> = Ordered::default();
     let mut untested = false;
     for name in names {
-        let row = match resolve_name(db, layer, name, None)? {
+        let row = match resolve_name(db, layer, name, path)? {
             Resolved::Row(row) => row,
             Resolved::Miss(miss) => {
                 misses.push(miss);
@@ -1510,7 +1505,7 @@ fn path_step(node: &Node, call_line: Option<Option<i64>>) -> PathStep {
 }
 
 /// `callPaths(db, layer, from, to, maxDepth)`: the call paths over must edges from one symbol to
-/// another, shortest first, at most `max_depth` calls long, at most PATHS_MAX of them; with none, a
+/// another, both in the file `path` when given, shortest first, at most `max_depth` calls long, at most PATHS_MAX of them; with none, a
 /// note says so and gives the cap.
 pub fn call_paths(
     db: &Connection,
@@ -1518,10 +1513,11 @@ pub fn call_paths(
     from_name: &str,
     to_name: &str,
     max_depth: Option<f64>,
+    path: Option<&str>,
 ) -> rusqlite::Result<PathAnswer> {
     let max_depth = max_depth.unwrap_or(PATH_MAX_DEPTH);
-    let from = resolve_name(db, layer, from_name, None)?;
-    let to = resolve_name(db, layer, to_name, None)?;
+    let from = resolve_name(db, layer, from_name, path)?;
+    let to = resolve_name(db, layer, to_name, path)?;
     let (from, to) = match (from, to) {
         (Resolved::Row(from), Resolved::Row(to)) => (from, to),
         (from, to) => {
