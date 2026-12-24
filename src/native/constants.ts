@@ -6,7 +6,7 @@ import packageJson from "../../package.json" with { type: "json" };
 /** The area every project has: the test files. Its patterns add to and take from the built-in test rule. */
 export const TESTS_AREA = "tests";
 /** Bumped whenever extraction changes what it returns, so cached parses and built layers are redone. */
-export const EXTRACTOR_VERSION = 148;
+export const EXTRACTOR_VERSION = 149;
 /** Why a minified bundle has no symbols: by design, so the doctor does not count it as a problem. */
 export const MINIFIED = "minified; not parsed";
 /** Why a file over MAX_PARSE_BYTES has no symbols: by design, so the doctor does not count it as a problem. */
@@ -53,6 +53,7 @@ export const NODE_LABELS: typeof import("../languages/contract.ts").NODE_LABELS 
   globalVariable: "global_variable",
   dataSource: "data_source",
   setting: "setting",
+  selector: "selector",
 };
 /** The node labels that are functions. */
 export const FUNCTION_KINDS: ReadonlySet<string> = new Set<string>([NODE_LABELS.function, NODE_LABELS.method]);

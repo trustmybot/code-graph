@@ -55,7 +55,7 @@ pub const DUPLICATES_USAGE: &str = r#"Usage: code-graph duplicates [--by name|si
   List named symbols that look like copies: the same short name defined in two or more files,
   or the same signature once parameter names are set aside. Name groups come first, each by count.
   --by <way>         name or signature; both when left out
-  --kind <kind>      only symbols of this kind: type, function, method, field, global_variable, data_source, setting
+  --kind <kind>      only symbols of this kind: type, function, method, field, global_variable, data_source, setting, selector
   --min <n>          the smallest group to list (2 to 1000); default 2
   --area <area>      only members in this area and those nested in it
   --skip-area <area> leave out members in this area; repeatable

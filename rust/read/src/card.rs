@@ -2,7 +2,8 @@
 //! A key the answer has only when present is absent otherwise.
 use crate::areas::{self, Area, SymbolAreas, SymbolAt};
 use crate::find::{
-    FILE_KIND, SETTING_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row, symbol_rows_named,
+    FILE_KIND, SELECTOR_KIND, SETTING_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row,
+    symbol_rows_named,
 };
 use crate::impact::{self, NotFollowed, RUN_EDGE, TestThrough};
 use crate::js_order::{Either, Null};
@@ -1087,13 +1088,14 @@ pub(crate) fn listed_callers_and_importers(
 /// The unresolved references on `layer` to the short name of `row`, each from the nearest named
 /// symbol around it, calls before reads, by path and line; an unresolved import is not one, and neither is a call whose
 /// target is known: one proven external, or resolved to code that has no node. A file has none, and
-/// neither has a settings key: a key is never a reference's target, so no unresolved name may mean it.
+/// neither has a settings key or a selector: neither is ever a reference's target, so no unresolved
+/// name may mean it.
 pub(crate) fn unresolved_references(
     db: &Connection,
     layer: &str,
     row: &SymbolRow,
 ) -> rusqlite::Result<Vec<SymbolRef>> {
-    if row.kind == FILE_KIND || row.kind == SETTING_KIND {
+    if [FILE_KIND, SETTING_KIND, SELECTOR_KIND].contains(&row.kind.as_str()) {
         return Ok(Vec::new());
     }
     let sql = format!(

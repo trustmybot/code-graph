@@ -171,7 +171,14 @@ pub enum CallState {
 }
 
 /// A symbol's name as references use it: a method's own name, else its qualified name.
+/// A selector's is its class or id without the mark, `card` of `.card`.
 pub fn short_name(kind: &str, qualified_name: &str) -> String {
+    if kind == labels::SELECTOR {
+        return qualified_name
+            .strip_prefix(['.', '#'])
+            .unwrap_or(qualified_name)
+            .to_string();
+    }
     if kind == labels::METHOD {
         qualified_name
             .rsplit('.')
@@ -436,6 +443,9 @@ impl Resolver {
                     .entry(posix::basename(&c.path))
                     .or_default()
                     .push(index);
+            } else if c.kind == labels::SELECTOR {
+                // No code names a stylesheet's class or id by a reference of its own.
+                continue;
             } else {
                 resolver
                     .by_name
@@ -2386,6 +2396,8 @@ mod tests {
     fn short_names_and_python_imports() {
         assert_eq!(short_name(labels::METHOD, "a.Box.open"), "open");
         assert_eq!(short_name(labels::FUNCTION, "a.b"), "a.b");
+        assert_eq!(short_name(labels::SELECTOR, ".w-1.5"), "w-1.5");
+        assert_eq!(short_name(labels::SELECTOR, "#main"), "main");
         let files: HashSet<String> = ["pkg/__init__.py", "pkg/util.py"]
             .iter()
             .map(|f| f.to_string())

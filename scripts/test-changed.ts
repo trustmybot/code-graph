@@ -52,6 +52,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/c": ["c", "c-family-fields", "native/c-cpp"],
   "rust/extract/src/c/macro_functions": ["c-macro-functions", "native/c-cpp"],
   "rust/extract/src/cpp": ["cpp", "c-family-fields", "native/c-cpp"],
+  "rust/extract/src/css": ["stylesheets"],
   "rust/extract/src/depth": ["deep-files"],
   "rust/extract/src/go": ["go", "go-fields", "native/go-java"],
   "rust/extract/src/java": ["java", "java-fields", "native/go-java"],

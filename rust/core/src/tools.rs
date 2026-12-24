@@ -7,7 +7,7 @@
 //! version number it prints at or above `lowestVersion`; or a library.
 use std::collections::HashMap;
 
-use code_graph_extract::settings::FORMATS;
+use code_graph_extract::holds_no_code;
 use code_graph_tools::{
     self as tools, Answered, CopyPlaces, Fetched, LanguageTool, LibraryCopy, Opened, ProgramCopy,
     ToolCall, ToolCopy, ToolInput, ToolNode, ToolOf, ToolRelease, ToolRow,
@@ -175,8 +175,8 @@ fn copy_of(text: &str) -> Result<CopyOf> {
 /// The tools the Rust half has, by language: javac for Java, Go's type checker for Go, clangd for C
 /// and C++, rust-analyzer for Rust, Pyrefly or ty for Python (as the build chooses it for the
 /// places and the repo at or above `repo`, the working folder's when None) and the TypeScript
-/// compiler for TypeScript, TSX and JavaScript; a settings format waits on no tool; every other
-/// language has none here yet (its adapter is a later task).
+/// compiler for TypeScript, TSX and JavaScript; a settings format and a stylesheet wait on no tool;
+/// every other language has none here yet (its adapter is a later task).
 fn ported_tool_of(language: &str, places: &CopyPlaces, repo: Option<&str>) -> ToolOf {
     if language == "java" {
         ToolOf::Tool(&*JAVAC_TOOL)
@@ -193,8 +193,8 @@ fn ported_tool_of(language: &str, places: &CopyPlaces, repo: Option<&str>) -> To
         )
     } else if matches!(language, "typescript" | "tsx" | "javascript") {
         ToolOf::Tool(&*TYPESCRIPT_COMPILER)
-    } else if FORMATS.contains(&language) {
-        ToolOf::KeysOnly
+    } else if holds_no_code(language) {
+        ToolOf::NoCode
     } else {
         ToolOf::NoTool
     }

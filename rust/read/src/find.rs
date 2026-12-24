@@ -12,9 +12,10 @@ const MIN_AND_HITS: usize = 3;
 /// The constant of reciprocal rank fusion: `RRF_K`.
 const RRF_K: f64 = 60.0;
 
-/// `NODE_LABELS.file` and `NODE_LABELS.setting` in src/languages/contract.ts.
+/// `NODE_LABELS.file`, `NODE_LABELS.setting` and `NODE_LABELS.selector` in src/languages/contract.ts.
 pub const FILE_KIND: &str = "file";
 pub const SETTING_KIND: &str = "setting";
+pub const SELECTOR_KIND: &str = "selector";
 
 /// A symbol's columns as a search reads them.
 #[derive(Debug, Clone, PartialEq)]
@@ -74,8 +75,18 @@ impl Hit {
         }
     }
 
-    fn is_setting(&self) -> bool {
-        matches!(self, Hit::Symbol(symbol) if symbol.kind == SETTING_KIND)
+    /// Where a search for `query` lists a symbol: code and a selector `query` names first, then the
+    /// selectors only its words match, then the settings keys.
+    fn order(&self, query: &str) -> u8 {
+        match self {
+            Hit::Symbol(symbol) if symbol.kind == SETTING_KIND => 2,
+            Hit::Symbol(symbol) if symbol.kind == SELECTOR_KIND => {
+                let named = symbol.name.eq_ignore_ascii_case(query)
+                    || symbol.qualified_name.eq_ignore_ascii_case(query);
+                u8::from(!named)
+            }
+            _ => 0,
+        }
     }
 }
 
@@ -149,8 +160,8 @@ pub fn symbol_rows_named(
     Ok(rows)
 }
 
-/// Symbols by qualified or short name, case ignored, files and unnamed functions left out; settings
-/// last, then exact names first.
+/// Symbols by qualified or short name, case ignored, files and unnamed functions left out; code
+/// first, then selectors, then settings, in each exact names first.
 fn symbol_rows_in_any_case(
     db: &Connection,
     layer: &str,
@@ -159,7 +170,7 @@ fn symbol_rows_in_any_case(
     let sql = format!(
         "SELECT {SYMBOL_ROW_COLUMNS} FROM symbols s WHERE s.layer = ? AND s.kind <> '{FILE_KIND}' AND s.unnamed = 0
            AND (s.qualified_name = ? COLLATE NOCASE OR s.name = ? COLLATE NOCASE)
-         ORDER BY s.kind = '{SETTING_KIND}', s.qualified_name = ? DESC, s.name = ? DESC, s.exported DESC, s.path"
+         ORDER BY CASE s.kind WHEN '{SETTING_KIND}' THEN 2 WHEN '{SELECTOR_KIND}' THEN 1 ELSE 0 END, s.qualified_name = ? DESC, s.name = ? DESC, s.exported DESC, s.path"
     );
     db.prepare(&sql)?
         .query_map(params![layer, name, name, name, name], symbol_row)?
@@ -390,14 +401,15 @@ fn fuse_ranks(lists: Vec<RankedHits>) -> Vec<Hit> {
     scored.into_iter().map(|(_, hit)| hit).collect()
 }
 
-/// `settingsAfterCode`: each settings key moved after every other symbol hit, files and directories
-/// kept in place, each group in its order.
-fn settings_after_code(hits: Vec<Hit>) -> Vec<Hit> {
-    let (settings, code): (Vec<&Hit>, Vec<&Hit>) = hits
+/// The symbol hits put in the order `Hit::order` gives them for `query`, files and directories kept
+/// in place, each group in its order.
+fn code_first(hits: Vec<Hit>, query: &str) -> Vec<Hit> {
+    let mut symbols: Vec<&Hit> = hits
         .iter()
         .filter(|hit| matches!(hit, Hit::Symbol(_)))
-        .partition(|hit| hit.is_setting());
-    let mut reordered = code.into_iter().chain(settings).cloned();
+        .collect();
+    symbols.sort_by_key(|hit| hit.order(query));
+    let mut reordered = symbols.into_iter().cloned();
     hits.iter()
         .map(|hit| match hit {
             Hit::Symbol(_) => reordered
@@ -481,7 +493,7 @@ pub fn find(
             add(hit)?;
         }
     }
-    let mut hits = settings_after_code(candidates);
+    let mut hits = code_first(candidates, trimmed);
     hits.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
     with_areas(db, layer, hits)
 }
@@ -537,7 +549,7 @@ fn with_areas(db: &Connection, layer: &str, hits: Vec<Hit>) -> rusqlite::Result<
 #[cfg(test)]
 mod tests {
     use super::{
-        Found, Hit, SymbolHit, clamped_limit, find, fuse_ranks, like_escaped, settings_after_code,
+        Found, Hit, SymbolHit, clamped_limit, code_first, find, fuse_ranks, like_escaped,
         symbol_rows_named,
     };
     use crate::areas::AreaFilter;
@@ -758,12 +770,35 @@ mod tests {
             symbol("code", "function"),
         ];
         assert_eq!(
-            settings_after_code(hits),
+            code_first(hits, "key"),
             [
                 symbol("code", "function"),
                 dir("d"),
                 symbol("key", "setting")
             ]
+        );
+    }
+
+    #[test]
+    fn a_selector_comes_after_code_unless_the_query_names_it() {
+        let hits = vec![
+            symbol("key", "setting"),
+            symbol("card", "selector"),
+            symbol("code", "function"),
+        ];
+        let order = |query: &str| -> Vec<String> {
+            code_first(hits.clone(), query)
+                .iter()
+                .map(Hit::key)
+                .collect()
+        };
+        assert_eq!(
+            order("card"),
+            ["s:a.ts#card", "s:a.ts#code", "s:a.ts#key"].map(String::from)
+        );
+        assert_eq!(
+            order("card code"),
+            ["s:a.ts#code", "s:a.ts#card", "s:a.ts#key"].map(String::from)
         );
     }
 }

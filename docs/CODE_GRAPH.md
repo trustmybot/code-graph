@@ -134,7 +134,7 @@ Today the graph stores code at function level, and no function is left out. The 
 - **Nothing is skipped in silence.** A file that could not be parsed is in the graph as a file marked so, and indexing prints how many there are. "Not parsed" means only a file in a language code-graph reads that failed to parse.
 - **What the graph does not read is named and counted.**
   - **Example.** A lookup finds nothing. Its answer names the unread languages, so "not there" is never mistaken for "not read". A lookup of a file in an unread language says the file is there and its language is not read.
-- **A minified file is kept as a file and not parsed**, whatever its name. The test is the one used by [GitHub Linguist](https://github.com/github-linguist/linguist), the library GitHub uses to tell a repo's languages and to mark vendored and generated files: lines that average more than 110 characters. The test runs on JavaScript files only, on every ending code-graph reads as JavaScript (`.js`, `.mjs`, `.cjs`, `.jsx`), since bundles ship under each of them; Linguist too runs it only on the endings it names as commonly minified. TypeScript is written by people and compiled, never shipped minified, so a `.ts` or `.tsx` file with long lines, such as an index of long re-exports, is parsed like any other (trustmybot/tmb#717).
+- **A minified file is kept as a file and not parsed**, whatever its name. The test is the one used by [GitHub Linguist](https://github.com/github-linguist/linguist), the library GitHub uses to tell a repo's languages and to mark vendored and generated files: lines that average more than 110 characters. The test runs on CSS files and on JavaScript files only, on every ending code-graph reads as JavaScript (`.js`, `.mjs`, `.cjs`, `.jsx`), since bundles ship under each of them; Linguist too runs it only on the endings it names as commonly minified, `.js` and `.css`. TypeScript is written by people and compiled, never shipped minified, so a `.ts` or `.tsx` file with long lines, such as an index of long re-exports, is parsed like any other (trustmybot/tmb#717).
   - **Why.** One bundle of one line can add thousands of functions and answer a search first.
 - **A file larger than 1,000,000 bytes is kept as a file and not parsed**, in every language. Like a minified file, it is skipped by design: `code-graph doctor` counts neither among the files not parsed, as indexing again cannot parse them.
 - **A file nested deeper than 1,000 levels is kept as a file and not parsed**, in every language ([depth.rs](../rust/extract/src/depth.rs)). The levels are those of its syntax tree below the root, counted once per tree before anything else reads it. The layer's note says how many such files there are and names one.
@@ -192,6 +192,7 @@ The graph uses one set of node labels for every language. Each language module m
 | Global variable | A constant or variable declared outside any type or function, each name a destructuring binds included | Yes |
 | Data source | A place the code reads or writes data: a table, a bucket, a collection, a queue ([Data sources](#data-sources)) | A table, a database and a queue. Planned (trustmybot/tmb#398): a bucket and a collection |
 | Setting | A key of a settings file, named by its path in the file, with no value ([Settings keys](#settings-keys)) | `.env`, INI, JSON, JSON with Comments, YAML and TOML files |
+| Selector | A class or an id a stylesheet's rule selects by, `.card` or `#main` ([Stylesheet selectors](#stylesheet-selectors)) | CSS files |
 | Local | A variable, a parameter or a statement inside a callable; a name bound by a block, a loop or a catch at file level, when the language's scope rule hides it from the rest of the file | No |
 
 - **Everything is a node, and the graph judges nothing.** A member is in the graph whether or not anything uses it. Showing it costs almost nothing; deciding which members matter would cost a judgment on every one.
@@ -218,6 +219,8 @@ Each language is a module of its own. Every module answers the same questions fo
 | bash | Yes, each named function as its name, held by its file wherever it is written, proven one to one against shfmt ([bash](../src/languages/bash/README.md)) | No |
 | SQL | Yes, each `CREATE FUNCTION` and `CREATE PROCEDURE` as its name's last part, held by its file or by the function that holds its string; in an `.sql` file one the parser reads in no dialect is named from its head alone, with no table edge; proven one to one against sqlglot ([SQL](../src/languages/sql/README.md)) | No |
 | Perl | Yes, each named sub as `Package::name`, proven one to one against PPI ([Perl](../src/languages/perl/README.md)) | No |
+
+Two modules read files that hold names and no code: settings formats ([Settings keys](#settings-keys)) and CSS ([Stylesheet selectors](#stylesheet-selectors)).
 
 **Planned: code-graph's build holds no language.** Today every module in this table is built into the compiled code-graph. The plan is that the code graph in code-graph's build is a launcher, and each module is downloaded for the languages a repo holds ([The launcher and language modules](#the-launcher-and-language-modules)).
 
@@ -505,6 +508,20 @@ A settings file, such as `.env` or `config.ini`, is read for its keys (trustmybo
 - **The close names the readers of a changed key.** The close's report of files outside the commit that call a symbol it changed or removed names, for a changed or removed key, the files that read it through a `reads_config` edge. The callers of one changed file's symbols are read in one query, so a settings file of thousands of keys costs no query per key.
 - **Edge case.** A key is never the target of a call, so a key named `type` does not hide the builtin `type`.
 
+## Stylesheet selectors
+
+A CSS file is read for the classes and ids its rules select by. Each is a node labelled `selector`, so a lookup of a class name gives the stylesheet and the line that style it.
+
+- **One node per name per file, at its first rule.** A class is named with its dot and an id with its `#`, as in `.card` and `#main`; its short name, which a lookup takes too, is `card`. A class and an id of one name are two nodes. The node's first line is where the name is written, its last the end of that rule, and it is held by its file.
+- **Every place a rule names one counts**: each selector of a list (`.a, .b`), each part of a compound or combined one (`.a.b:hover > #c`), the argument of `:is()`, `:where()`, `:has()` and any other pseudo-class but `:not()`, and rules nested in `@media`, another at-rule or a rule.
+  - **Example.** `.toolbar .badge:hover, #main { … }` at line 3 gives `.toolbar`, `.badge` and `#main`, each at line 3. A second rule for `.badge` at line 9 adds nothing.
+  - **Edge case 1.** An escape is read as CSS reads it: `.sm\:w-1\.5` is the class `sm:w-1.5`.
+  - **Edge case 2.** Not a definition: a name inside `:not()`, an attribute selector (`[class="card"]`), a property's value, and an at-rule's own condition, `@scope (.card)` or `@supports selector(.card)`.
+- **Code before selectors, and selectors before settings.** A lookup by name lists every code symbol of that name first, then the selectors, then the settings keys. `find` lists a selector only its words match after the code symbols; one named as the query is written keeps its place.
+- **No edge leads to a selector.** A call or a read of the same name is never taken for one, and its card says so. A stylesheet's file is linked as any other is: by an import that binds a name (`import site from "./site.css"`) and by a read of its text.
+- **Left out.** SCSS, Sass and Less, whose nested names (`&-part`), variables and mixins need a grammar and rules of their own: their files are not read. So are `<style>` blocks in HTML, Vue and Svelte files, styles written in code, a link from markup or a component's `className` to the selector, the `@import` of one stylesheet by another, and a minified stylesheet ([Every function](#every-function)).
+  - **Edge case.** The grammar is [tree-sitter-css](https://github.com/tree-sitter/tree-sitter-css). It reads a name of ASCII and Latin-1 characters and escapes; a class with other characters written as they are, such as `.按钮`, and an id with an escape, give no node.
+
 ## Concepts
 
 A concept is a flow or a rule, written by an agent. It is the bridge from a design page to the code that carries it out: a name, a one-line meaning, and an ordered list of anchors, each a symbol or a file.
@@ -725,7 +742,7 @@ flowchart TD
     B -- yes --> L["Not in the graph; counted by rule"]
     B -- no --> C{Language code-graph has a module for?}
     C -- no --> U["Not read; counted by language"]
-    C -- yes --> D{Minified JavaScript, too large or nested too deeply?}
+    C -- yes --> D{Minified JavaScript or CSS, too large or nested too deeply?}
     D -- yes --> M["Kept as a file, not parsed"]
     D -- no --> E{Parses?}
     E -- no --> N["Kept as a file marked not parsed; counted"]
@@ -849,7 +866,7 @@ The cases of [Edges on proof](#edges-on-proof).
   - **Edge case.** A path from a parameter, a loop's variable, a `let` or `process.cwd()` is not known. Neither are the names of an assignment, `({ total } = await import(p))`: only the module is imported there.
 - **In TypeScript and JavaScript, code links to a script it runs in a process of its own, and to a file it reads as text**, when the path is known, by the rule for `import(p)` above. The edge goes from the function that holds the call, or the file, to the other file's node. It is made only on proof, so a call that names no such file leaves nothing, and it is never an import or a call.
   - **A `runs` edge** is made by `spawn`, `spawnSync`, `execFile`, `execFileSync` and `fork` of `node:child_process`, by `Bun.spawn` and `Bun.spawnSync`, and by `new Worker(p)`, when the program or an element of the argument list written there is a path to a file of the repo in a programming language, as Linguist has it. A shell script's run of another script is the same kind of edge, by the script's name.
-  - **A `reads_file` edge** is made by `readFile` and `readFileSync` of `node:fs` and `node:fs/promises`, and by `Bun.file`, for any file of the repo with a node. A file with no node, such as a stylesheet or a Markdown page, has no such edge.
+  - **A `reads_file` edge** is made by `readFile` and `readFileSync` of `node:fs` and `node:fs/promises`, and by `Bun.file`, for any file of the repo with a node. A file with no node, such as a Markdown page, has no such edge.
   - **The function** is reached through the import, the `require` or the global that names it; a function of the same name from elsewhere makes no edge.
   - **Example.** `spawnSync("bun", [path.join(import.meta.dir, "../scripts/seed.ts"), "--dry"])` in `seed.test.ts`: a `runs` edge from `seed.test.ts` to `scripts/seed.ts`. So does `path.join(ROOT, "scripts/seed.ts")` with `ROOT` from `./lib/paths`.
   - **Edge case.** The path is the file's own, with its ending: `seed.js` does not name `seed.ts`. A shell string (`exec("node seed.ts")`), an argument list held by a variable, a function wrapped by another, such as `promisify(execFile)`, and a relative path, which starts at the working folder, make no edge. A source file given to a program that only checks or formats it is an argument like any other, and has a `runs` edge.
@@ -1181,6 +1198,7 @@ flowchart LR
   | Perl | Perl | Nothing |
   | SQL | SQL and its dialects | Nothing |
   | Settings | JSON, TOML, YAML, `.env` | bash, whose grammar reads `.env` |
+  | CSS | CSS | Nothing |
 
   - **A module is downloaded with what it needs.** A repo with only Python downloads Python's module and SQL's, and nothing else.
   - **Edge case.** A repo with Python and one `.env` file downloads Python, SQL, settings and bash. It never downloads TypeScript.

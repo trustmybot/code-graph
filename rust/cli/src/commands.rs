@@ -571,7 +571,7 @@ fn unresolved_command(args: &[String], cwd: &Path) -> Result<Out, Fail> {
 }
 
 /// `DUPLICATE_KINDS` of src/index.ts.
-const DUPLICATE_KINDS: [&str; 7] = [
+const DUPLICATE_KINDS: [&str; 8] = [
     "type",
     "function",
     "method",
@@ -579,6 +579,7 @@ const DUPLICATE_KINDS: [&str; 7] = [
     "global_variable",
     "data_source",
     "setting",
+    "selector",
 ];
 
 fn duplicates_command(args: &[String], cwd: &Path) -> Result<Out, Fail> {

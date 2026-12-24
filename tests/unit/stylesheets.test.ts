@@ -1,0 +1,131 @@
+// The classes and ids a stylesheet's rules select by, as nodes of the code graph (CODE_GRAPH.md,
+// "Stylesheet selectors"): each is one `selector` node per file, at its first rule, so a lookup of a
+// class name gives the stylesheet and the line that style it.
+import type { Database } from "bun:sqlite";
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { buildLayer, duplicates, find, lookupSymbol, NODE_LABELS, openGraphDb } from "../../src/index.ts";
+import { cardLinesNative } from "../../src/native/index.ts";
+import { gitRepo } from "../lib/project.ts";
+
+setDefaultTimeout(30_000);
+
+const LAYER = "base";
+const lines = (...l: string[]): string => `${l.join("\n")}\n`;
+
+const CODE: Record<string, string> = {
+  "src/badge.ts": lines("export function badge() { return 1; }", "export function invoiceTotal() { return badge(); }"),
+  "config/ui.json": '{ "badge": "on" }\n',
+};
+
+const FILES: Record<string, string> = {
+  ...CODE,
+  "src/page.ts": lines('import site from "./site.css";', "export function page() { return drawer(site); }"),
+  "src/site.css": lines(
+    "/* The site's own look. */",
+    ".toolbar, .badge {",
+    "  color: #fade;",
+    "}",
+    "#masthead .invoice-total:hover:not(.muted) { top: 0 }",
+    "@media print {",
+    "  .drawer[data-side=\".left\"] { display: none }",
+    "}",
+    ".badge { top: 1px }",
+  ),
+  "src/print.css": lines(".badge { color: black }"),
+  // Lines that average more than 110 characters, under a name that does not say so.
+  "src/bundle.css": `${Array.from({ length: 40 }, (_, i) => `.packed-${i}{top:0}`).join("")}\n`,
+  "src/theme.scss": lines(".nested { &-part { top: 0 } }"),
+};
+
+let scratch: string;
+let db: Database;
+let plain: Database;
+
+beforeAll(async () => {
+  scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-stylesheets-")));
+  const built = async (name: string, files: Record<string, string>): Promise<Database> => {
+    const repo = path.join(scratch, name);
+    const sha = gitRepo(repo, files);
+    const graph = openGraphDb(repo, null);
+    await buildLayer(graph, repo, sha, LAYER, { force: true, strategy: "name-based" });
+    return graph;
+  };
+  db = await built("styled", FILES);
+  plain = await built("plain", CODE);
+});
+
+afterAll(() => {
+  db?.close();
+  plain?.close();
+  if (scratch !== undefined) rmSync(scratch, { recursive: true, force: true });
+});
+
+const symbolHits = (query: string) => find(db, LAYER, query, 20).flatMap((hit) => (hit.kind === "symbol" ? [hit] : []));
+
+describe("find", () => {
+  test("a class name gives the rule that defines it, with its file and line, first", () => {
+    expect(find(db, LAYER, "invoice-total", 20)[0]).toMatchObject({ symbolKind: NODE_LABELS.selector, qualifiedName: ".invoice-total", path: "src/site.css", line: 5 });
+    expect(find(db, LAYER, ".toolbar", 20)[0]).toMatchObject({ qualifiedName: ".toolbar", path: "src/site.css", line: 2 });
+    expect(find(db, LAYER, "masthead", 20)[0]).toMatchObject({ qualifiedName: "#masthead", path: "src/site.css", line: 5 });
+  });
+
+  test("a name code, stylesheets and settings share gives the code first, then the selectors, then the settings", () => {
+    expect(symbolHits("badge").filter((hit) => hit.name === "badge").map((hit) => `${hit.qualifiedName} ${hit.path}`)).toEqual(["badge src/badge.ts", ".badge src/print.css", ".badge src/site.css", "badge config/ui.json"]);
+  });
+
+  test("words match code before a selector", () => {
+    expect(symbolHits("invoice total").map((hit) => hit.qualifiedName)).toEqual(["invoiceTotal", ".invoice-total"]);
+  });
+});
+
+test("each class and id is one node per file, at its first rule, and what a rule only leaves out or quotes is none", () => {
+  const rows = db.query("SELECT path || ' ' || qualified_name || ' ' || name || ' ' || start_line AS row FROM symbols WHERE layer = ? AND kind = 'selector' ORDER BY path, id").all(LAYER) as { row: string }[];
+  expect(rows.map(({ row }) => row)).toEqual([
+    "src/print.css .badge badge 1",
+    "src/site.css .toolbar toolbar 2",
+    "src/site.css .badge badge 2",
+    "src/site.css #masthead masthead 5",
+    "src/site.css .invoice-total invoice-total 5",
+    "src/site.css .drawer drawer 7",
+  ]);
+});
+
+test("a minified stylesheet stays a file with no selector, and an SCSS file is not read", () => {
+  const row = (file: string) => db.query("SELECT lang, parse_error FROM files WHERE layer = ? AND path = ?").get(LAYER, file);
+  expect(row("src/bundle.css")).toEqual({ lang: "css", parse_error: "minified; not parsed" });
+  expect(row("src/theme.scss")).toMatchObject({ parse_error: null });
+  expect(find(db, LAYER, "nested", 20)).toEqual([]);
+});
+
+test("a selector's card gives its lines, and no call or reference is taken for one", () => {
+  const { cards } = lookupSymbol(db, LAYER, "drawer");
+  expect(cards.map((card) => card.symbol)).toMatchObject([{ kind: "selector", qualifiedName: ".drawer", path: "src/site.css", startLine: 7, endLine: 7 }]);
+  // `page` calls a `drawer` that nothing defines: the call stays unresolved, and is none of the selector's.
+  expect(cards[0]).toMatchObject({ callers: [], unresolved: { count: 0 } });
+  expect(lookupSymbol(db, LAYER, "page").cards[0]!.callees).toMatchObject([{ name: "drawer", target: null }]);
+  expect(cardLinesNative(cards[0]!)).toEqual(["selector .drawer  src/site.css:7-7", "  used by: the graph links no markup or code to a selector; search the files for its name."]);
+});
+
+test("an import of a stylesheet links to its file", () => {
+  expect(lookupSymbol(db, LAYER, "src/site.css").cards[0]!.importers.map((importer) => importer.path)).toEqual(["src/page.ts"]);
+});
+
+test("duplicates lists the selectors two stylesheets share when asked for that kind", () => {
+  expect(duplicates(db, LAYER, { kind: "selector" }).groups.map((group) => group.key)).toEqual(["badge"]);
+});
+
+test("stylesheets leave the nodes and edges of the other files as they are without them", () => {
+  const graph = (from: Database) =>
+    from
+      .query(
+        `SELECT s.kind, s.path, s.qualified_name, s.start_line, e.kind AS edge, e.dst_name, e.resolution, d.path AS target
+           FROM symbols s LEFT JOIN edges e ON e.src_id = s.id LEFT JOIN symbols d ON d.id = e.dst_id
+          WHERE s.layer = ? AND s.path IN ('src/badge.ts', 'config/ui.json') ORDER BY s.path, s.start_line, s.qualified_name, e.dst_name`,
+      )
+      .all(LAYER);
+  expect(graph(plain).length).toBeGreaterThan(0);
+  expect(graph(db)).toEqual(graph(plain));
+});

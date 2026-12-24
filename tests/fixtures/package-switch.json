@@ -32,7 +32,8 @@
    "field": "field",
    "globalVariable": "global_variable",
    "dataSource": "data_source",
-   "setting": "setting"
+   "setting": "setting",
+   "selector": "selector"
   },
   "PROGRAM_NAME": "code-graph",
   "STATE_DIR_ENV": "CODE_GRAPH_STATE_DIR",
@@ -84,7 +85,8 @@
    "field",
    "global_variable",
    "data_source",
-   "setting"
+   "setting",
+   "selector"
   ],
   "DUPLICATE_MEMBERS_MAX": 20,
   "DUPLICATES_LIMIT": 20,
@@ -121,7 +123,8 @@
   "ini",
   "json",
   "yaml",
-  "toml"
+  "toml",
+  "css"
  ],
  "mcp": {
   "SERVER_NAME": "code-graph",

@@ -9,6 +9,7 @@ use serde_json::Value;
 /// them.
 const FILE_LABEL: &str = "file";
 const SETTING_LABEL: &str = "setting";
+const SELECTOR_LABEL: &str = "selector";
 
 /// The dead-code lists in the order their totals are written.
 const DEAD_CODE_CATEGORIES: [&str; 4] = ["unused", "test-only", "file-local", "unwritten-table"];
@@ -473,6 +474,8 @@ pub fn card_lines(card: &Value) -> Vec<String> {
     if is(symbol, "kind", SETTING_LABEL) {
         // A key is no call's or import's target and calls nothing: its readers stand in those sections' place.
         lines.extend(setting_reader_lines(card, more));
+    } else if is(symbol, "kind", SELECTOR_LABEL) {
+        lines.push("  used by: the graph links no markup or code to a selector; search the files for its name.".to_string());
     } else {
         lines.extend(list_lines(
             "called by",

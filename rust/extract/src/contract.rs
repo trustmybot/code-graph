@@ -14,6 +14,7 @@ pub mod labels {
     pub const FIELD: &str = "field";
     pub const GLOBAL_VARIABLE: &str = "global_variable";
     pub const SETTING: &str = "setting";
+    pub const SELECTOR: &str = "selector";
 }
 
 /// The `bound` of a name the code takes from a module it loads by a call, `import(p)` or

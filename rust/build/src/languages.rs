@@ -36,7 +36,7 @@ const fn module(
 }
 
 /// The language modules, in the order a file's languages are matched against them.
-pub const LANGUAGES: [Module; 17] = [
+pub const LANGUAGES: [Module; 18] = [
     module("typescript", &["TypeScript"], &[".ts", ".mts", ".cts"]),
     module("tsx", &["TSX"], &[".tsx"]),
     module(
@@ -77,6 +77,7 @@ pub const LANGUAGES: [Module; 17] = [
     ),
     module("yaml", &["YAML"], &[".yml", ".yaml"]),
     module("toml", &["TOML"], &[".toml"]),
+    module("css", &["CSS"], &[".css"]),
 ];
 
 /// `languageOfLinguist`: the module that reads a language of Linguist's list, by its name.

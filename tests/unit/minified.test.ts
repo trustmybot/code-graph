@@ -98,8 +98,8 @@ test("a .ts and a .tsx file with long lines are parsed, and an import re-exporte
 });
 
 test("an import of a real file the graph has no file node for is not counted as unresolved; one of no file is", async () => {
-  // A parsed file imports the minified bundle, a stylesheet no module reads, a JSON settings file the
-  // graph reads, and a path that names no file.
+  // A parsed file imports the minified bundle, a stylesheet and a JSON settings file the graph
+  // reads, and a path that names no file.
   const files: Record<string, string> = {
     "src/data.json": '{ "rows": 1 }\n',
     "src/report.css": ".report { color: red; }\n",
@@ -119,7 +119,7 @@ test("an import of a real file the graph has no file node for is not counted as 
   expect(stats.unresolvedImports).toBe(1);
   const view = await openView(project, store);
   try {
-    // The count moves, the edges do not: only the JSON file has a file node, so only its import has a target.
+    // The count moves, the edges do not: only the stylesheet and the JSON file have a file node, so only their imports have a target.
     const imports = view.db
       .query(
         "SELECT e.hint, t.path AS target FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols t ON t.id = e.dst_id WHERE e.layer = ? AND s.path = ? AND e.kind = 'imports' ORDER BY e.line",
@@ -128,7 +128,7 @@ test("an import of a real file the graph has no file node for is not counted as 
     expect(imports).toEqual([
       { hint: "../static/editor-6.0.1.bundle.js", target: null },
       { hint: "./data.json", target: "src/data.json" },
-      { hint: "./report.css", target: null },
+      { hint: "./report.css", target: "src/report.css" },
       { hint: "./missing", target: null },
     ]);
   } finally {

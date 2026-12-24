@@ -245,7 +245,8 @@
             "field",
             "global_variable",
             "data_source",
-            "setting"
+            "setting",
+            "selector"
           ]
         },
         "min": {

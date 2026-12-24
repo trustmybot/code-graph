@@ -39,6 +39,7 @@ const FILES: Record<string, string> = {
   "src/page.ts": lines("export function render() { return 1; }", "render();"),
   "src/schema.sql": "CREATE TABLE orders (id INTEGER);\n",
   "src/style.css": "a { color: red; }\n",
+  "src/notes.md": "# Notes\n",
   "config/app.json": '{ "port": 1 }\n',
   "tests/seed.test.ts": lines(CHILD, 'spawnSync("bun", [join(import.meta.dir, "../scripts/seed.ts"), "--dry"]);'),
   "tests/pool.test.ts": lines('import { startPool } from "../src/pool.ts";', "startPool();"),
@@ -47,6 +48,7 @@ const FILES: Record<string, string> = {
     'export function pageText() { return readFileSync(new URL("../src/page.ts", import.meta.url), "utf8"); }',
     'Bun.file(import.meta.dir + "/../src/schema.sql");',
     'Bun.file(import.meta.dir + "/../src/style.css");',
+    'Bun.file(import.meta.dir + "/../src/notes.md");',
   ),
   // A script that is itself test code, run by a test, which another test runs.
   "tests/fixtures/check.ts": lines('import { clean } from "../../src/store.ts";', "clean();"),
@@ -101,6 +103,7 @@ describe("the edges", () => {
       "tests/all.test.ts runs tests/check.test.ts",
       "tests/check.test.ts runs tests/fixtures/check.ts",
       "tests/page.test.ts reads_file src/schema.sql",
+      "tests/page.test.ts reads_file src/style.css",
       "tests/seed.test.ts runs scripts/seed.ts",
     ]);
   });

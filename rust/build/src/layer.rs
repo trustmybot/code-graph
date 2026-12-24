@@ -181,9 +181,9 @@ fn store_parse(
     .map_err(|e| e.to_string())
 }
 
-/// `isMinifiedScript`: Linguist's test for a minified JavaScript file, lines averaging more than
+/// Linguist's test for a minified JavaScript or CSS file, lines averaging more than
 /// 110 characters, counted in UTF-16 code units as JavaScript counts them.
-fn is_minified_script(text: &str) -> bool {
+fn is_minified(text: &str) -> bool {
     let lines = text.matches('\n').count() + 1;
     let units = text.encode_utf16().count();
     (units - (lines - 1)) as f64 / lines as f64 > 110.0
@@ -470,7 +470,7 @@ fn plan_commit(db: &Connection, repo_dir: &str, commit: &str) -> Result<Planned,
             if plan.entry.size > MAX_PARSE_BYTES {
                 plan.error = Some(TOO_LARGE.to_string());
             } else if let Some(text) = text {
-                if lang == "javascript" && is_minified_script(text) {
+                if matches!(lang, "javascript" | "css") && is_minified(text) {
                     // A minified bundle stays a file of the graph, but adds no symbol.
                     plan.error = Some(MINIFIED.to_string());
                     store_parse(db, &plan.entry.blob, lang, None, Some(MINIFIED))?;
@@ -1471,14 +1471,14 @@ mod tests {
 
     #[test]
     fn a_script_is_minified_when_its_lines_average_over_110_characters() {
-        assert!(!is_minified_script("a\nb\n"));
-        assert!(is_minified_script(&"x".repeat(222)));
-        assert!(!is_minified_script(&format!(
+        assert!(!is_minified("a\nb\n"));
+        assert!(is_minified(&"x".repeat(222)));
+        assert!(!is_minified(&format!(
             "{}\n{}",
             "x".repeat(110),
             "x".repeat(110)
         )));
-        assert!(is_minified_script(&format!(
+        assert!(is_minified(&format!(
             "{}\n{}",
             "x".repeat(111),
             "x".repeat(111)
