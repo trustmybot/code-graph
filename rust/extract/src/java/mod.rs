@@ -11,7 +11,7 @@ use std::rc::Rc;
 use tree_sitter::Node;
 
 use crate::collector::{CallAt, Collector};
-use crate::contract::{ExternalLookup, ExtractedSymbol, Extraction, labels};
+use crate::contract::{ExternalLookup, ExtractedEdge, ExtractedSymbol, Extraction, labels};
 use crate::js::trim;
 use crate::kit::{member_hint, slash_file_row};
 use crate::tree16::{
@@ -92,6 +92,32 @@ const VARIABLE_LISTS: &[&str] = &[
     "type_pattern",
 ];
 
+/// The declarations that make a field of a type (8.3, 9.3).
+const FIELD_DECLARATIONS: &[&str] = &["field_declaration", "constant_declaration"];
+
+/// The nodes an identifier child of which is no expression name (6.5.6.1): a part of a qualified name,
+/// a label, a parameter with no type, a pattern's variable, a type parameter. A `case` label's name is
+/// an enum constant of the selector's type when that is an enum (14.11.1), which no rule here proves;
+/// `x++` writes what it names.
+const NO_VALUE_HOLDERS: &[&str] = &[
+    "scoped_identifier",
+    "labeled_statement",
+    "break_statement",
+    "continue_statement",
+    "inferred_parameters",
+    "record_pattern_component",
+    "type_pattern",
+    "type_parameter",
+    "receiver_parameter",
+    "switch_label",
+    "update_expression",
+    "ERROR",
+];
+
+/// The edge of a field read (`reads_field`) and of a method named as a value (`references`).
+const FIELD_READ: &str = "reads_field";
+const VALUE_REFERENCE: &str = "references";
+
 /// The extraction of a Java file, as `extractFile` gives it for the `java` module.
 pub fn extract_java(rel_path: &str, text: &str) -> Result<Extraction, String> {
     let src = Source16::new(text);
@@ -105,7 +131,9 @@ pub fn extract_java(rel_path: &str, text: &str) -> Result<Extraction, String> {
         decls: Vec::new(),
         types: HashMap::new(),
         callables: HashMap::new(),
+        fields: HashMap::new(),
         pending: Vec::new(),
+        uses: Vec::new(),
     };
     java.visit(root, 0, 0, 0, None);
     java.calls(root);
@@ -305,13 +333,51 @@ fn imports_of(root: Node<'_>, src: &Source16) -> Imports {
     out
 }
 
-/// Every name the file declares a variable by, anywhere in it.
-fn variables_of(root: Node<'_>, src: &Source16) -> HashSet<String> {
+/// Whether a node that declares a variable declares a field: a field's declarator or an enum constant.
+fn declares_field(holder: Node<'_>) -> bool {
+    holder.kind() == "enum_constant"
+        || holder
+            .parent()
+            .is_some_and(|p| FIELD_DECLARATIONS.contains(&p.kind()))
+}
+
+/// Whether a node is written where its value is assigned: the left of an assignment (15.26).
+fn assigned(node: Node<'_>) -> bool {
+    node.parent().is_some_and(|p| {
+        p.kind() == "assignment_expression"
+            && p.child_by_field_name("left").map(|l| l.id()) == Some(node.id())
+    })
+}
+
+/// Whether an identifier is an expression name (6.5.6.1) whose value is read: no name a declaration,
+/// an invocation, a member access or an annotation's element gives, and no assignment's target.
+fn reads_a_value(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let is = |field: &str| parent.child_by_field_name(field).map(|c| c.id()) == Some(node.id());
+    if is("name") || is("field") || is("key") || assigned(node) {
+        return false;
+    }
+    match parent.kind() {
+        "lambda_expression" => !is("parameters"),
+        // `x::m` reads `x`; the method's name after `::` is no expression.
+        "method_reference" => parent.child(0).map(|c| c.id()) == Some(node.id()),
+        kind => !NO_VALUE_HOLDERS.contains(&kind),
+    }
+}
+
+/// Every name the file declares a variable by, anywhere in it; without `fields`, every one but its
+/// fields: the parameters, locals and pattern variables, each of which shadows a field in its scope (6.4.1).
+fn variables_of(root: Node<'_>, src: &Source16, fields: bool) -> HashSet<String> {
     let mut names = HashSet::new();
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
         if VARIABLE_HOLDERS.contains(&n.kind()) {
-            if let Some(name) = n.child_by_field_name("name") {
+            if let Some(name) = n
+                .child_by_field_name("name")
+                .filter(|_| fields || !declares_field(n))
+            {
                 names.insert(src.text(name));
             }
         } else if VARIABLE_LISTS.contains(&n.kind()) {
@@ -366,6 +432,15 @@ impl Mark {
     }
 }
 
+/// A read the rules prove: the edge's kind, the node that names what is read, the receiver as
+/// written, and the symbol of the file it reaches.
+struct ValueUse<'t> {
+    kind: &'static str,
+    name: Node<'t>,
+    hint: Option<String>,
+    target: usize,
+}
+
 struct Java<'a, 't> {
     src: &'a Source16,
     out: &'a mut Collector,
@@ -374,8 +449,13 @@ struct Java<'a, 't> {
     /// The type declarations of the file, by node id, as indices into `decls`.
     types: HashMap<usize, usize>,
     callables: HashMap<usize, usize>,
+    /// The fields each type declaration declares, by its index into `decls` and their name: each
+    /// one's symbol, and whether it is a constant, `static final` (8.3.1.1, 8.9.3, 9.3).
+    fields: HashMap<usize, HashMap<String, Vec<(usize, bool)>>>,
     /// The calls, each with the node it belongs to and the innermost type around it.
     pending: Vec<(Node<'t>, usize, Option<usize>)>,
+    /// The names read as values, the member accesses and the method references, each as a call is.
+    uses: Vec<(Node<'t>, usize, Option<usize>)>,
 }
 
 /// The lookups of the second pass, over what the first found.
@@ -383,6 +463,8 @@ struct Lookup<'j, 'a, 't> {
     java: &'j Java<'a, 't>,
     imports: Imports,
     variables: HashSet<String>,
+    /// The variables of the file that are no fields.
+    locals: HashSet<String>,
     hiding: HashSet<String>,
     top_types: HashMap<String, usize>,
     /// What `members_of` found, by type.
@@ -439,13 +521,14 @@ impl<'a, 't> Java<'a, 't> {
         owner_type: Option<Node<'_>>,
         container: usize,
         exported: bool,
+        constant: bool,
     ) {
         let holder = owner_type
             .and_then(|t| self.types.get(&t.id()))
-            .map(|&i| (self.decls[i].name.clone(), self.decls[i].symbol));
+            .map(|&i| (i, self.decls[i].name.clone(), self.decls[i].symbol));
         match holder {
-            Some((holder, symbol)) => {
-                self.symbol_of(
+            Some((index, holder, symbol)) => {
+                let field = self.symbol_of(
                     labels::FIELD,
                     &format!("{holder}.{name}"),
                     node,
@@ -453,6 +536,11 @@ impl<'a, 't> Java<'a, 't> {
                     exported,
                     None,
                 );
+                let named = self.fields.entry(index).or_default();
+                named
+                    .entry(name.to_string())
+                    .or_default()
+                    .push((field, constant));
             }
             None => {
                 self.symbol_of(
@@ -540,7 +628,7 @@ impl<'a, 't> Java<'a, 't> {
                     let header = node.child_by_field_name("parameters").unwrap_or(node);
                     for c in named(header) {
                         if let Some(name) = component_name(c, self.src).filter(|n| !n.is_empty()) {
-                            self.field_of(&name, c, Some(node), symbol, false);
+                            self.field_of(&name, c, Some(node), symbol, false, false);
                         }
                     }
                 }
@@ -590,7 +678,7 @@ impl<'a, 't> Java<'a, 't> {
                 self.callables.insert(node.id(), symbol);
                 (inner, inner_container, inner_owner) = (symbol, symbol, symbol);
             }
-        } else if node.kind() == "field_declaration" || node.kind() == "constant_declaration" {
+        } else if FIELD_DECLARATIONS.contains(&node.kind()) {
             // Each variable declarator is one field (8.3, 9.3), over the whole declaration.
             let place = place_of(node);
             let owner_type = match place {
@@ -600,6 +688,9 @@ impl<'a, 't> Java<'a, 't> {
             };
             if let Some(owner_type) = owner_type {
                 let exported = Self::exported_decl(node);
+                // Every field of an interface is implicitly static and final (9.3).
+                let constant = node.kind() == "constant_declaration"
+                    || (has_modifier(node, "static") && has_modifier(node, "final"));
                 for d in named(node) {
                     if d.kind() != "variable_declarator" {
                         continue;
@@ -609,7 +700,7 @@ impl<'a, 't> Java<'a, 't> {
                         .map(|n| self.text(n))
                         .filter(|n| !n.is_empty())
                     {
-                        self.field_of(&name, node, owner_type, container, exported);
+                        self.field_of(&name, node, owner_type, container, exported, constant);
                     }
                 }
             }
@@ -624,7 +715,7 @@ impl<'a, 't> Java<'a, 't> {
                 .and_then(|p| p.parent())
                 .filter(|e| e.kind() == "enum_declaration");
             if let (Some(name), Some(enum_decl)) = (name, enum_decl) {
-                self.field_of(&name, node, Some(enum_decl), container, true);
+                self.field_of(&name, node, Some(enum_decl), container, true, true);
             }
         } else if node.kind() == "lambda_expression" {
             // A lambda (15.27) is a function with no name, owned by the nearest named node.
@@ -651,9 +742,20 @@ impl<'a, 't> Java<'a, 't> {
             "method_invocation" | "object_creation_expression" | "explicit_constructor_invocation"
         ) {
             self.pending.push((node, scope, type_decl));
+        } else if matches!(node.kind(), "field_access" | "method_reference")
+            || (node.kind() == "identifier" && reads_a_value(node))
+        {
+            self.uses.push((node, scope, type_decl));
         }
+        // What a type declaration writes before its body, such as its annotations, is in the scope
+        // around the type, not in the type's own (6.3).
+        let body = type_declaration(node.kind())
+            .and_then(|_| node.child_by_field_name("body"))
+            .map(|b| b.id());
         for c in named(node) {
-            self.visit(c, inner, inner_container, inner_owner, inner_type);
+            let around = body.is_some_and(|b| b != c.id());
+            let in_type = if around { type_decl } else { inner_type };
+            self.visit(c, inner, inner_container, inner_owner, in_type);
         }
     }
 
@@ -689,7 +791,8 @@ impl<'a, 't> Java<'a, 't> {
         let lookup = Lookup {
             java: self,
             imports: imports_of(root, self.src),
-            variables: variables_of(root, self.src),
+            variables: variables_of(root, self.src, true),
+            locals: variables_of(root, self.src, false),
             hiding,
             top_types,
             members: RefCell::default(),
@@ -713,8 +816,31 @@ impl<'a, 't> Java<'a, 't> {
                 },
             ));
         }
+        // One edge for each symbol and what it reads, however often it reads it.
+        let mut read = HashSet::new();
+        let mut reads = Vec::new();
+        for &(node, scope, type_decl) in &self.uses {
+            let Some(found) = lookup.value_of(node, type_decl) else {
+                continue;
+            };
+            if read.insert((scope, found.kind, found.target)) {
+                reads.push(ExtractedEdge {
+                    src: scope,
+                    kind: found.kind.to_string(),
+                    dst_name: self.text(found.name),
+                    line: start_line(found.name),
+                    hint: found.hint,
+                    pos: Some(start(found.name)),
+                    target: Some(found.target),
+                    ..Default::default()
+                });
+            }
+        }
         for (scope, name, line, at) in edges {
             self.out.call(scope, &name, line, at);
+        }
+        for edge in reads {
+            self.out.push_edge(edge);
         }
     }
 }
@@ -975,6 +1101,113 @@ impl<'t> Lookup<'_, '_, 't> {
         }
     }
 
+    /// The type of the file that `object`, the simple name before a `.` or a `::`, names: a simple
+    /// name that is no variable is a type (6.5.2), by the proof a call on a type's name needs.
+    fn type_written(&self, object: Node<'_>, from: Option<usize>) -> Option<usize> {
+        if !matches!(object.kind(), "identifier" | "type_identifier") {
+            return None;
+        }
+        let text = self.text(object);
+        if self.variables.contains(&text)
+            || self.imports.statics.contains(&text)
+            || self.imports.static_on_demand
+        {
+            return None;
+        }
+        match self.type_named(&text, from, &[]) {
+            Found::Decl(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// The one constant a type itself declares by `name`; a field that is not `static final`, and one
+    /// the type inherits, is none.
+    fn constant_of(&self, t: usize, name: &str) -> Option<usize> {
+        match self.java.fields.get(&t)?.get(name)?[..] {
+            [(symbol, true)] => Some(symbol),
+            _ => None,
+        }
+    }
+
+    /// The constant a simple expression name means where `from` is the innermost type around it
+    /// (6.4.1, 6.5.6.1): the field of the nearest type around that declares one by the name. A
+    /// variable of the name anywhere in the file may shadow it, and a type that has a supertype may
+    /// inherit a field of the name, which is nearer than any field of a type around it.
+    fn constant_named(&self, name: &str, from: Option<usize>) -> Option<usize> {
+        if self.locals.contains(name) {
+            return None;
+        }
+        let mut at = from;
+        while let Some(t) = at {
+            if self
+                .java
+                .fields
+                .get(&t)
+                .is_some_and(|f| f.contains_key(name))
+            {
+                return self.constant_of(t, name);
+            }
+            let decl = self.decl(t);
+            let kind = decl.kind?;
+            let given = BUILTINS
+                .inherited
+                .get(kind)
+                .is_some_and(|g| g.fields.iter().any(|f| f == name));
+            if given || !supertypes_of(decl.node).is_empty() {
+                return None;
+            }
+            at = decl.outer;
+        }
+        None
+    }
+
+    /// What a name read as a value, a member access or a method reference is proven to read: a
+    /// constant by its simple name or as `Type.NAME` (15.11), or the method `Type::name` or
+    /// `this::name` names (15.13).
+    fn value_of(&self, node: Node<'t>, from: Option<usize>) -> Option<ValueUse<'t>> {
+        match node.kind() {
+            "identifier" => Some(ValueUse {
+                kind: FIELD_READ,
+                name: node,
+                hint: None,
+                target: self.constant_named(&self.text(node), from)?,
+            }),
+            "field_access" => {
+                let object = node.child_by_field_name("object")?;
+                let name = node.child_by_field_name("field")?;
+                if assigned(node) || name.kind() != "identifier" {
+                    return None;
+                }
+                let t = self.type_written(object, from)?;
+                Some(ValueUse {
+                    kind: FIELD_READ,
+                    name,
+                    hint: Some(member_hint(&self.text(object))),
+                    target: self.constant_of(t, &self.text(name))?,
+                })
+            }
+            _ => {
+                // `Type::new` names a constructor: its last child is no identifier.
+                let object = node.child(0)?;
+                let name = node
+                    .child(node.child_count().checked_sub(1)?)
+                    .filter(|n| n.kind() == "identifier" && n.id() != object.id())?;
+                let method = self.text(name);
+                let mark = if object.kind() == "this" {
+                    self.method_named(&method, from, true)
+                } else {
+                    self.method_named(&method, Some(self.type_written(object, from)?), true)
+                };
+                Some(ValueUse {
+                    kind: VALUE_REFERENCE,
+                    name,
+                    hint: Some(member_hint(&self.text(object))),
+                    target: mark.target?,
+                })
+            }
+        }
+    }
+
     /// A found type with its declaration's index read as its symbol, for a call's target.
     fn found_symbol(&self, found: Found) -> Found {
         match found {
@@ -1017,6 +1250,96 @@ mod tests {
         let holds = format!("interface T0 {{ class Q {{}} }}\n{levels}");
         assert!(!makes_a_q_of_the_file(&holds, "T60"));
         assert!(makes_a_q_of_the_file(&holds, "T0"));
+    }
+
+    /// The value edges of a file, each as `source kind target`, in the order made.
+    fn value_edges(text: &str) -> Vec<String> {
+        let found = extract_java("A.java", text).expect("an extraction");
+        let name = |row: usize| found.symbols[row].qualified_name.clone();
+        found
+            .edges
+            .iter()
+            .filter(|e| e.kind == FIELD_READ || e.kind == VALUE_REFERENCE)
+            .map(|e| {
+                let target = e.target.expect("a value edge is made on proof alone");
+                format!("{} {} {}", name(e.src), e.kind, name(target))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_constant_read_by_its_name_or_through_its_type_is_a_field_read() {
+        let text = "class A {\n  static final int LIMIT = 1;\n  static int count;\n  int size;\n  int f() { return LIMIT + LIMIT + count + size; }\n  int g() { return B.MAX + A.LIMIT + B.next + Color.RED.ordinal(); }\n  class In { int h() { return LIMIT; } }\n}\nclass B { static final int MAX = 2; static int next; }\ninterface Rate { double RATE = 0.1; default double r() { return RATE; } }\nenum Color { RED, GREEN; Color other() { return GREEN; } }\n";
+        assert_eq!(
+            value_edges(text),
+            [
+                "A.f reads_field A.LIMIT",
+                "A.g reads_field B.MAX",
+                "A.g reads_field A.LIMIT",
+                "A.g reads_field Color.RED",
+                "A.In.h reads_field A.LIMIT",
+                "Rate.r reads_field Rate.RATE",
+                "Color.other reads_field Color.GREEN",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_constant_read_in_a_fields_value_or_a_lambda_is_read_by_what_owns_a_call_there() {
+        let text = "class A {\n  static final int LIMIT = 1;\n  static final int TWICE = LIMIT * 2;\n  Runnable r() { return () -> use(LIMIT); }\n  static void use(int n) {}\n}\n";
+        assert_eq!(
+            value_edges(text),
+            [
+                "A reads_field A.LIMIT",
+                "function at line 4 reads_field A.LIMIT"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_shadowed_name_and_an_assigned_one_read_no_field() {
+        for body in [
+            "int f(int LIMIT) { return LIMIT; }",
+            "int f() { int LIMIT = 2; return LIMIT; }",
+            "java.util.function.IntUnaryOperator f() { return LIMIT -> LIMIT + 1; }",
+            "java.util.function.IntBinaryOperator f() { return (LIMIT, b) -> LIMIT + b; }",
+            "boolean f(Object o) { return o instanceof Integer LIMIT && LIMIT > 0; }",
+            "int f() { for (int LIMIT : new int[0]) { return LIMIT; } return 0; }",
+            "int f() { try { return 0; } catch (RuntimeException LIMIT) { return LIMIT.hashCode(); } }",
+            "static { LIMIT = 3; }",
+            "int f(int n) { switch (n) { case LIMIT: return 1; default: return 0; } }",
+            "int f(A A) { return A.LIMIT; }",
+            "int f() { return new Object() { int g() { return LIMIT; } }.g(); }",
+            "class In extends Base { int g() { return LIMIT; } }",
+        ] {
+            let text = format!("class A {{\n  static final int LIMIT;\n  {body}\n}}\n");
+            assert_eq!(value_edges(&text), [] as [&str; 0], "{body}");
+        }
+    }
+
+    #[test]
+    fn a_nearer_field_of_the_name_is_the_one_read() {
+        let text = "class A {\n  static final int LIMIT = 1;\n  static class In {\n    static final int LIMIT = 2;\n    int f() { return LIMIT; }\n  }\n  static class Plain {\n    int LIMIT;\n    int f() { return LIMIT; }\n  }\n}\n";
+        assert_eq!(value_edges(text), ["A.In.f reads_field A.In.LIMIT"]);
+    }
+
+    #[test]
+    fn a_constant_in_a_types_annotation_is_looked_up_around_the_type() {
+        let text = "class A {\n  static final String NAME = \"a\";\n  @SuppressWarnings(NAME)\n  static class In { static final String NAME = \"b\"; }\n}\n";
+        assert_eq!(value_edges(text), ["A.In reads_field A.NAME"]);
+    }
+
+    #[test]
+    fn a_method_reference_references_the_one_method_of_the_name() {
+        let text = "import java.util.function.Supplier;\nclass A {\n  static int helper() { return 1; }\n  int run() { return 2; }\n  int twice(int n) { return n; }\n  int twice(long n) { return 0; }\n  void f(Supplier<Integer> s, Other other) {\n    f(A::helper, other);\n    f(this::run, other);\n    f(A::helper, other);\n    f(B::made, other);\n    f(other::get, other);\n    f(A::new, other);\n    f(this::twice, other);\n    f(Far::get, other);\n  }\n}\nclass B { static Integer made() { return 3; } }\n";
+        assert_eq!(
+            value_edges(text),
+            [
+                "A.f references A.helper",
+                "A.f references A.run",
+                "A.f references B.made",
+            ]
+        );
     }
 
     #[test]

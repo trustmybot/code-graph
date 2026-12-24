@@ -922,6 +922,13 @@ fn apply_layer(
         .map_err(sql)?;
         Ok(true)
     };
+    // The symbol of its own file a language's rules prove an edge goes to: its row among the layer's.
+    let own_proof = |src: usize, edge: &ExtractedEdge| {
+        edge.target.map(|t| ResolvedTarget {
+            dst: (src - edge.src + t) as u64,
+            how: How::Exact,
+        })
+    };
     // Each value read stored, by its source and target: a symbol has one edge to what it reads,
     // whether by `RATE` or by `conf.RATE`.
     let mut value_reads: HashSet<(usize, u64)> = HashSet::new();
@@ -971,7 +978,8 @@ fn apply_layer(
                         written += 1;
                     }
                 }
-            } else if let Some(proof) = resolver.resolve(file, edge)
+            } else if let Some(proof) =
+                own_proof(*symbol_index, edge).or_else(|| resolver.resolve(file, edge))
                 && field_edge(
                     *symbol_index,
                     field_kind,
@@ -1048,10 +1056,7 @@ fn apply_layer(
         }
         if proof_only(edge) {
             // Made by the file's own rules or the resolver alone, and only on proof.
-            let own = edge.target.map(|t| ResolvedTarget {
-                dst: (symbol_index - edge.src + t) as u64,
-                how: How::Exact,
-            });
+            let own = own_proof(*symbol_index, edge);
             // A name read as a value in a macro's input is a read by its shape alone, as a call
             // there is: what the file's scopes give for the name is its may edge, and no proof.
             if kind == VALUE_REFERENCE && edge.in_macro == Some(1) {
@@ -1119,10 +1124,7 @@ fn apply_layer(
         // A call proven to run code of its own named symbol is resolved with no edge.
         let own = answer == Some(&ToolAnswer::Own);
         // A call the language's own rules prove goes to a symbol of its file has an edge to it.
-        let proven = edge.target.map(|t| ResolvedTarget {
-            dst: (symbol_index - edge.src + t) as u64,
-            how: How::Exact,
-        });
+        let proven = own_proof(*symbol_index, edge);
         // A name in a macro's input with no answer from a tool is a call by its shape alone: no
         // rule proves the macro makes a call of it, so it is unresolved, and what the file's scopes
         // give for the name is its may edge.
