@@ -415,10 +415,7 @@ fn resolve_name(
     {
         return Ok(Resolved::Row(module));
     }
-    let mut rows: Vec<SymbolRow> = symbol_rows_named(db, layer, trimmed)?
-        .into_iter()
-        .filter(|row| file.is_none_or(|file| row.path == file))
-        .collect();
+    let mut rows = symbol_rows_named(db, layer, trimmed, file)?;
     if rows.len() == 1 {
         return Ok(Resolved::Row(rows.remove(0)));
     }

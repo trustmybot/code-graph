@@ -129,9 +129,29 @@ pub fn symbol_row(row: &rusqlite::Row) -> rusqlite::Result<SymbolRow> {
     })
 }
 
-/// `symbolsNamed` with no path: symbols by qualified or short name, case ignored, files and unnamed
-/// functions left out; settings last.
+/// The symbols a name given to a lookup stands for, in the file `path` when given: those whose
+/// qualified or short name it is exactly, since the languages the graph reads tell names apart by
+/// case; only when there is none, those that differ from it by case.
 pub fn symbol_rows_named(
+    db: &Connection,
+    layer: &str,
+    name: &str,
+    path: Option<&str>,
+) -> rusqlite::Result<Vec<SymbolRow>> {
+    let mut rows = symbol_rows_in_any_case(db, layer, name)?;
+    if let Some(path) = path {
+        rows.retain(|row| row.path == path);
+    }
+    let exact = |row: &SymbolRow| row.qualified_name == name || row.name == name;
+    if rows.iter().any(exact) {
+        rows.retain(exact);
+    }
+    Ok(rows)
+}
+
+/// Symbols by qualified or short name, case ignored, files and unnamed functions left out; settings
+/// last, then exact names first.
+fn symbol_rows_in_any_case(
     db: &Connection,
     layer: &str,
     name: &str,
@@ -146,9 +166,9 @@ pub fn symbol_rows_named(
         .collect()
 }
 
-/// `symbolsNamed` as a search's hits.
+/// `symbolsNamed` as a search's hits: a search ignores case, so every such symbol is one.
 fn symbols_named(db: &Connection, layer: &str, name: &str) -> rusqlite::Result<Vec<SymbolHit>> {
-    Ok(symbol_rows_named(db, layer, name)?
+    Ok(symbol_rows_in_any_case(db, layer, name)?
         .into_iter()
         .map(|row| SymbolHit {
             name: row.name,
@@ -518,6 +538,7 @@ fn with_areas(db: &Connection, layer: &str, hits: Vec<Hit>) -> rusqlite::Result<
 mod tests {
     use super::{
         Found, Hit, SymbolHit, clamped_limit, find, fuse_ranks, like_escaped, settings_after_code,
+        symbol_rows_named,
     };
     use crate::areas::AreaFilter;
     use rusqlite::{Connection, params};
@@ -580,6 +601,85 @@ mod tests {
                 other => format!("{other:?}"),
             })
             .collect()
+    }
+
+    /// A graph of one function at each path, of the qualified name beside it.
+    fn graph_of(symbols: &[(&str, &str)]) -> Connection {
+        let db = graph_with_one_test_widget_below(0);
+        for (path, qualified_name) in symbols {
+            let name = qualified_name.rsplit('.').next().unwrap();
+            db.execute(
+                "INSERT INTO symbols (layer, path, kind, qualified_name, name) VALUES ('base', ?1, 'function', ?2, ?3)",
+                [path, qualified_name, name],
+            )
+            .unwrap();
+        }
+        db
+    }
+
+    fn named(db: &Connection, name: &str, path: Option<&str>) -> Vec<(String, String)> {
+        symbol_rows_named(db, "base", name, path)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.path, row.qualified_name))
+            .collect()
+    }
+
+    fn rows(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(path, name)| ((*path).to_string(), (*name).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_name_stands_for_the_symbols_of_exactly_that_name() {
+        let db = graph_of(&[
+            ("a.ts", "total"),
+            ("b.ts", "Total"),
+            ("a.ts", "Cart.open"),
+            ("b.ts", "cart.Open"),
+            ("c.ts", "same"),
+            ("d.ts", "same"),
+            ("e.ts", "Same"),
+        ]);
+        assert_eq!(named(&db, "total", None), rows(&[("a.ts", "total")]));
+        assert_eq!(named(&db, "Total", None), rows(&[("b.ts", "Total")]));
+        assert_eq!(
+            named(&db, "Cart.open", None),
+            rows(&[("a.ts", "Cart.open")])
+        );
+        assert_eq!(named(&db, "Open", None), rows(&[("b.ts", "cart.Open")]));
+        // Several of exactly that name are all of them, and no other.
+        assert_eq!(
+            named(&db, "same", None),
+            rows(&[("c.ts", "same"), ("d.ts", "same")])
+        );
+    }
+
+    #[test]
+    fn a_name_no_symbol_has_exactly_stands_for_those_that_differ_by_case() {
+        let db = graph_of(&[("a.ts", "total"), ("b.ts", "Total")]);
+        assert_eq!(
+            named(&db, "TOTAL", None),
+            rows(&[("a.ts", "total"), ("b.ts", "Total")])
+        );
+        // The file narrows first: the exact name in another file leaves this file's symbol found.
+        assert_eq!(
+            named(&db, "total", Some("b.ts")),
+            rows(&[("b.ts", "Total")])
+        );
+        assert_eq!(named(&db, "total", Some("c.ts")), rows(&[]));
+        assert_eq!(named(&db, "tota", None), rows(&[]));
+    }
+
+    #[test]
+    fn a_search_lists_the_symbols_that_differ_by_case_too() {
+        let db = graph_of(&[("a.ts", "total"), ("b.ts", "Total")]);
+        assert_eq!(
+            names(&find(&db, "base", "Total", 5, None).unwrap()),
+            ["Total", "total"]
+        );
     }
 
     #[test]

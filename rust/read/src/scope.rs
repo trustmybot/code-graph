@@ -378,13 +378,9 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
         }
         let rows: Vec<SymbolRow> = match text.find('#') {
             Some(hash) if hash > 0 => {
-                let path = &text[..hash];
-                symbol_rows_named(db, layer, &text[hash + 1..])?
-                    .into_iter()
-                    .filter(|row| row.path == path)
-                    .collect()
+                symbol_rows_named(db, layer, &text[hash + 1..], Some(&text[..hash]))?
             }
-            _ => symbol_rows_named(db, layer, text)?,
+            _ => symbol_rows_named(db, layer, text, None)?,
         };
         if rows.is_empty() {
             let below = files_under(db, layer, text)?;
@@ -441,9 +437,10 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
                 Found::Symbol { hit, .. } => {
                     reasons.add(&hit.path, SEARCH.to_string());
                     if widened < SEARCH_WIDENED_MAX {
-                        let row = symbol_rows_named(db, layer, &hit.qualified_name)?
-                            .into_iter()
-                            .find(|row| row.path == hit.path);
+                        let row =
+                            symbol_rows_named(db, layer, &hit.qualified_name, Some(&hit.path))?
+                                .into_iter()
+                                .next();
                         if let Some(row) = row {
                             seeds.push(row);
                             widened += 1;

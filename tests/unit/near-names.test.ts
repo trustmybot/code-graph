@@ -94,7 +94,7 @@ test("a symbol lookup that finds nothing names the nearest names, each with its 
   const answer = await symbol("symbolCards");
   expect(answer.cards).toEqual([]);
   expect(answer.nearest?.[0]).toEqual({ qualifiedName: "symbolCard", kind: "function", path: "src/lookups.ts" });
-  // A name of another case is no miss: the lookup ignores case and answers with the symbol itself.
+  // A name of another case is no miss: with none of exactly that name, the lookup answers with the symbol that differs by case.
   const cased = await symbol("symbolcard");
   expect(cased.cards.map((c) => [c.symbol.qualifiedName, c.symbol.path])).toEqual([["symbolCard", "src/lookups.ts"]]);
   expect(cased.nearest).toBeUndefined();

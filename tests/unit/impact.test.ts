@@ -301,6 +301,70 @@ describe("a class and its members", () => {
   });
 });
 
+// The languages the graph reads tell names apart by case, so a name written exactly as one symbol is
+// asks about that symbol, whatever other symbol differs from it only by case.
+describe("names that differ only by case", () => {
+  const CASE_FILES: Record<string, string> = {
+    "src/totals.ts": [
+      "export function invoiceTotals() { return 1; }",
+      "export class Ledger { static close() { return 2; } }",
+      "export function reopen() { return 3; }",
+      "",
+    ].join("\n"),
+    "src/types.ts": ["export type InvoiceTotals = { sum: number };", "export class ledger { static Close() { return 4; } }", ""].join("\n"),
+    "src/page.ts": ['import { invoiceTotals, Ledger } from "./totals.ts";', "export function page() { return invoiceTotals() + Ledger.close(); }", ""].join("\n"),
+    "src/other.ts": "export function reopen() { return 5; }\nexport function Reopen() { return 6; }\n",
+    "tests/page.test.ts": ['import { page } from "../src/page.ts";', "page();", ""].join("\n"),
+  };
+  let caseRepo: string;
+
+  beforeAll(async () => {
+    caseRepo = path.join(scratch, "cases");
+    gitRepo(caseRepo, CASE_FILES);
+    expect(await runCli(["index", "--strategy", "name-based"], { out: () => {}, err: () => {}, cwd: caseRepo })).toBe(0);
+  });
+
+  function read<T>(ask: (db: ReturnType<typeof openGraphDb>) => T): T {
+    const db = openGraphDb(caseRepo);
+    try {
+      return ask(db);
+    } finally {
+      db.close();
+    }
+  }
+  const candidatesOf = (name: string) => {
+    const answer = read((db) => impact(db, MAIN_LAYER, name));
+    return answer.symbol === null ? answer.miss.candidates?.map((c) => `${c.path}#${c.qualifiedName}`).sort() : answer.symbol;
+  };
+
+  test("the one symbol of exactly that name is the answer of tests-for, symbol, impact, path and a scope's anchor", () => {
+    for (const [name, file] of [["invoiceTotals", "src/totals.ts"], ["InvoiceTotals", "src/types.ts"], ["Ledger.close", "src/totals.ts"], ["ledger.Close", "src/types.ts"]] as const) {
+      const tests = read((db) => testsFor(db, MAIN_LAYER, [name]));
+      expect(tests.misses).toEqual([]);
+      expect(tests.symbols.map((s) => [s.qualifiedName, s.path])).toEqual([[name, file]]);
+      expect(read((db) => lookupSymbol(db, MAIN_LAYER, name)).cards.map((c) => [c.symbol.qualifiedName, c.symbol.path])).toEqual([[name, file]]);
+      expect(found(read((db) => impact(db, MAIN_LAYER, name))).symbol).toMatchObject({ qualifiedName: name, path: file });
+      const scoped = read((db) => scope(db, MAIN_LAYER, { objective: "", anchors: [name] }));
+      expect(scoped.files.filter((f) => f.via.includes("anchor")).map((f) => f.path)).toEqual([file]);
+    }
+    expect(read((db) => testsFor(db, MAIN_LAYER, ["invoiceTotals"])).tests.map((t) => t.test)).toEqual(["tests/page.test.ts"]);
+    expect("misses" in read((db) => callPaths(db, MAIN_LAYER, "page", "invoiceTotals"))).toBe(false);
+  });
+
+  test("with no symbol of exactly that name, those that differ by case are the candidates", () => {
+    expect(candidatesOf("INVOICETOTALS")).toEqual(["src/totals.ts#invoiceTotals", "src/types.ts#InvoiceTotals"]);
+    expect(read((db) => testsFor(db, MAIN_LAYER, ["INVOICETOTALS"])).misses[0]?.candidates).toHaveLength(2);
+    // One that differs by case alone in the whole graph, or in the file named, is still found.
+    expect(candidatesOf("PAGE")).toMatchObject({ qualifiedName: "page" });
+    expect(candidatesOf("src/types.ts#invoiceTotals")).toMatchObject({ qualifiedName: "InvoiceTotals" });
+  });
+
+  test("two symbols of exactly that name stay ambiguous, without the one that differs by case", () => {
+    expect(candidatesOf("reopen")).toEqual(["src/other.ts#reopen", "src/totals.ts#reopen"]);
+    expect(candidatesOf("src/other.ts#reopen")).toMatchObject({ qualifiedName: "reopen", path: "src/other.ts" });
+  });
+});
+
 describe("path", () => {
   test("returns the call paths shortest first, with the line of each call", () => {
     const answer = withDb((db) => callPaths(db, MAIN_LAYER, "top", "leaf"));

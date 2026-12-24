@@ -1373,10 +1373,7 @@ pub fn lookup_symbol(
     let trimmed = trimmed.strip_prefix("./").unwrap_or(trimmed);
     let rows: Vec<SymbolRow> = match module_of(db, layer, trimmed)? {
         Some(module) => vec![module],
-        None => symbol_rows_named(db, layer, trimmed)?
-            .into_iter()
-            .filter(|row| path.is_none_or(|path| row.path == path))
-            .collect(),
+        None => symbol_rows_named(db, layer, trimmed, path)?,
     };
     let all_areas = areas::list_areas(db)?;
     let cards = rows
@@ -1394,7 +1391,7 @@ pub fn lookup_symbol(
         return Ok(answer);
     }
     // With a path, a symbol of that name elsewhere still defines it: its calls are not to an undefined name.
-    if path.is_none() || symbol_rows_named(db, layer, trimmed)?.is_empty() {
+    if path.is_none() || symbol_rows_named(db, layer, trimmed, None)?.is_empty() {
         answer.calls_to = calls_to(db, layer, trimmed)?;
         if answer.calls_to.is_some() {
             return Ok(answer);
