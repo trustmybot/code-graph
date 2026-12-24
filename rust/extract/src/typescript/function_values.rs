@@ -13,7 +13,7 @@ use crate::contract::{ExtractedEdge, labels};
 use crate::tree16::start;
 
 /// The operators that give one of their sides as it is.
-const CHOOSING_OPERATORS: &[&str] = &["||", "&&", "??"];
+pub(super) const CHOOSING_OPERATORS: &[&str] = &["||", "&&", "??"];
 
 /// What the value a function is written in goes to.
 enum Place<'t> {

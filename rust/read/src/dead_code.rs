@@ -404,10 +404,12 @@ enum LeftOut {
 }
 
 /// The methods TypeScript declares with no body, so with no code to remove: those of an interface or
-/// an object type, and the abstract ones of a class.
+/// an object type, and of a class the abstract ones, those of a `declare class` and the optional ones
+/// written so. A class's method with no body has no hash of its code, though its class has one: a layer
+/// built before the graph kept hashes has neither.
 fn declared_only(db: &Connection, layer: &str) -> rusqlite::Result<HashSet<i64>> {
     db.prepare_cached(&format!(
-        "SELECT s.id, p.makes_objects = 0, s.signature FROM symbols s JOIN symbols p ON p.id = s.parent_id
+        "SELECT s.id, p.makes_objects = 0 OR s.body_hash IS NULL AND p.body_hash IS NOT NULL, s.signature FROM symbols s JOIN symbols p ON p.id = s.parent_id
         WHERE s.layer = ? AND s.kind = '{METHOD_KIND}' AND p.kind = '{TYPE_KIND}' AND {IN_SCRIPT}"
     ))?
     .query_map(params![layer], |row| {

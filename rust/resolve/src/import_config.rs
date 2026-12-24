@@ -150,6 +150,10 @@ struct PathPattern {
 struct CompilerPaths {
     base_url: Option<String>,
     paths: Vec<PathPattern>,
+    /// The folder the sources are in (`rootDir`), and those their build is written to (`outDir`,
+    /// `declarationDir`).
+    root_dir: Option<String>,
+    out_dirs: [Option<String>; 2],
 }
 
 /// One package of the repo: its name, its folder and the files its package.json names as its entry.
@@ -157,7 +161,11 @@ struct CompilerPaths {
 struct RepoPackage {
     dir: String,
     entries: Vec<String>,
-    exports: Vec<(String, String)>,
+    /// Each subpath `exports` gives, `.` for the package itself, with the files it may lead to, in
+    /// the order they are tried; none for one it closes with `null`.
+    exports: Vec<(String, Vec<String>)>,
+    /// Each folder a build of the package writes, with the folder of its sources.
+    built: Vec<(String, String)>,
 }
 
 /// What an import resolved to: the file, or None; `local` when it named the repo's own code, so a miss counts.
@@ -167,18 +175,27 @@ pub struct ImportTarget {
     pub local: bool,
 }
 
-/// The first string an `exports` condition object leads to, in the order a TypeScript build reads them.
-fn export_target(value: &JsValue) -> Option<String> {
+/// The conditions of `exports` a TypeScript build reads, in the order they are tried. Any other, such
+/// as one the repo's own tools set, is tried after them.
+const CONDITIONS: [&str; 7] = [
+    "source", "types", "import", "module", "default", "require", "node",
+];
+
+/// Every string an `exports` target leads to, in the order they are tried: a package may name the
+/// files a build writes, which the repo does not hold, beside its sources.
+fn export_targets(value: &JsValue) -> Vec<String> {
     match value {
-        JsValue::String(s) => Some(s.clone()),
-        JsValue::Array(items) => items.iter().find_map(export_target),
-        JsValue::Object(_) => [
-            "source", "types", "import", "module", "default", "require", "node",
-        ]
-        .iter()
-        .filter_map(|key| value.get(key))
-        .find_map(export_target),
-        _ => None,
+        JsValue::String(s) => vec![s.clone()],
+        JsValue::Array(items) => items.iter().flat_map(export_targets).collect(),
+        JsValue::Object(entries) => {
+            let known = CONDITIONS.iter().filter_map(|key| value.get(key));
+            let others = entries
+                .iter()
+                .filter(|(key, _)| !CONDITIONS.contains(&key.as_str()))
+                .map(|(_, target)| target);
+            known.chain(others).flat_map(export_targets).collect()
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -188,66 +205,33 @@ fn package_of(dir: String, json: &JsValue) -> Option<(String, RepoPackage)> {
         .as_str()
         .filter(|n| !n.is_empty())?
         .to_string();
-    let mut exports: Vec<(String, String)> = Vec::new();
-    let mut set = |key: &str, target: String| match exports.iter_mut().find(|(k, _)| k == key) {
-        Some(entry) => entry.1 = target,
-        None => exports.push((key.to_string(), target)),
+    let exports: Vec<(String, Vec<String>)> = match json.get("exports") {
+        // An exports object keyed by conditions, not subpaths, is the package's one entry.
+        Some(JsValue::Object(entries)) if entries.iter().any(|(key, _)| key.starts_with('.')) => {
+            entries
+                .iter()
+                .map(|(key, value)| (key.clone(), export_targets(value)))
+                .collect()
+        }
+        Some(raw) => vec![(".".to_string(), export_targets(raw))],
+        None => Vec::new(),
     };
-    match json.get("exports") {
-        Some(raw @ (JsValue::String(_) | JsValue::Array(_))) => {
-            if let Some(target) = export_target(raw) {
-                set(".", target);
-            }
-        }
-        Some(raw @ JsValue::Object(entries)) => {
-            // An exports object keyed by conditions, not subpaths, is the package's one entry.
-            if entries.iter().all(|(key, _)| !key.starts_with('.')) {
-                if let Some(target) = export_target(raw) {
-                    set(".", target);
-                }
-            } else {
-                for (key, value) in entries {
-                    if let Some(target) = export_target(value)
-                        && !key.contains('*')
-                    {
-                        set(key, target);
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    let dot = exports
-        .iter()
-        .find(|(k, _)| k == ".")
-        .map(|(_, v)| v.clone());
-    let entries = [
-        json.get("source")
-            .and_then(JsValue::as_str)
-            .map(str::to_string),
-        json.get("types")
-            .and_then(JsValue::as_str)
-            .map(str::to_string),
-        json.get("typings")
-            .and_then(JsValue::as_str)
-            .map(str::to_string),
-        dot,
-        json.get("module")
-            .and_then(JsValue::as_str)
-            .map(str::to_string),
-        json.get("main")
-            .and_then(JsValue::as_str)
-            .map(str::to_string),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let dot = exports.iter().find(|(k, _)| k == ".").map(|(_, v)| v);
+    let field = |name: &str| json.get(name).and_then(JsValue::as_str).map(str::to_string);
+    let entries = [field("source"), field("types"), field("typings")]
+        .into_iter()
+        .flatten()
+        .chain(dot.into_iter().flatten().cloned())
+        .chain(field("module"))
+        .chain(field("main"))
+        .collect();
     Some((
         name,
         RepoPackage {
             dir,
             entries,
             exports,
+            built: Vec::new(),
         },
     ))
 }
@@ -257,7 +241,8 @@ fn package_of(dir: String, json: &JsValue) -> Option<(String, RepoPackage)> {
 pub struct ImportConfig {
     /// Each folder that holds a tsconfig.json (else a jsconfig.json), with its settings after `extends`.
     configs: HashMap<String, CompilerPaths>,
-    packages: HashMap<String, RepoPackage>,
+    /// The packages of each name.
+    packages: HashMap<String, Vec<RepoPackage>>,
 }
 
 impl ImportConfig {
@@ -277,26 +262,32 @@ impl ImportConfig {
         let by_path: HashMap<&str, &JsValue> =
             parsed.iter().map(|(f, j)| (f.as_str(), j)).collect();
         let mut config = Self::default();
-        let mut ambiguous: HashSet<String> = HashSet::new();
+        let built: Vec<(String, String, String)> = parsed
+            .iter()
+            .filter(|(file, _)| posix::basename(file) != "package.json")
+            .flat_map(|(file, _)| {
+                let paths = compiler_paths(file, &by_path, &mut HashSet::new());
+                let dir = posix::dirname(file);
+                let root = paths.root_dir;
+                paths.out_dirs.into_iter().flatten().filter_map(move |out| {
+                    let root = root.clone().filter(|root| *root != out)?;
+                    Some((dir.clone(), out, root))
+                })
+            })
+            .collect();
         for (file, json) in &parsed {
             if posix::basename(file) != "package.json" {
                 continue;
             }
-            let Some((name, pkg)) = package_of(posix::dirname(file), json) else {
+            let Some((name, mut pkg)) = package_of(posix::dirname(file), json) else {
                 continue;
             };
-            // Two packages of one name: an import of it names neither for sure.
-            match config.packages.entry(name) {
-                std::collections::hash_map::Entry::Occupied(taken) => {
-                    ambiguous.insert(taken.key().clone());
-                }
-                std::collections::hash_map::Entry::Vacant(free) => {
-                    free.insert(pkg);
-                }
-            }
-        }
-        for name in &ambiguous {
-            config.packages.remove(name);
+            pkg.built = built
+                .iter()
+                .filter(|(config, ..)| below(config, &pkg.dir).is_some())
+                .map(|(_, out, root)| (out.clone(), root.clone()))
+                .collect();
+            config.packages.entry(name).or_default().push(pkg);
         }
         for (file, _) in &parsed {
             let name = posix::basename(file);
@@ -354,7 +345,7 @@ impl ImportConfig {
                 };
             }
         }
-        if let Some((pkg, subpath)) = self.package_named(spec) {
+        if let Some((pkg, subpath)) = self.package_named(from_file, spec) {
             return ImportTarget {
                 file: package_file(pkg, &subpath, files),
                 local: true,
@@ -363,14 +354,23 @@ impl ImportConfig {
         ImportTarget { file: None, local }
     }
 
-    fn package_named(&self, spec: &str) -> Option<(&RepoPackage, String)> {
+    /// The package of the repo a specifier names, and the subpath of it. Of several with one name it is
+    /// the innermost that holds the importing file, as a package's own name means itself inside it;
+    /// from anywhere else it names none of them for sure.
+    fn package_named(&self, from_file: &str, spec: &str) -> Option<(&RepoPackage, String)> {
         // A scoped name has two parts: @scope/name.
         let parts: Vec<&str> = spec.split('/').collect();
         let name_parts = if spec.starts_with('@') { 2 } else { 1 };
         if parts.len() < name_parts {
             return None;
         }
-        let pkg = self.packages.get(&parts[..name_parts].join("/"))?;
+        let pkg = match &self.packages.get(&parts[..name_parts].join("/"))?[..] {
+            [only] => only,
+            several => several
+                .iter()
+                .filter(|p| below(from_file, &p.dir).is_some())
+                .max_by_key(|p| p.dir.len())?,
+        };
         Some((pkg, parts[name_parts..].join("/")))
     }
 }
@@ -416,10 +416,17 @@ fn compiler_paths(
             } else {
                 from.paths
             },
+            root_dir: from.root_dir.or(inherited.root_dir),
+            out_dirs: or_each(from.out_dirs, inherited.out_dirs),
         };
     }
     let Some(options @ JsValue::Object(_)) = json.and_then(|j| j.get("compilerOptions")) else {
         return inherited;
+    };
+    let folder = |option: &str| {
+        let written = options.get(option)?.as_str()?;
+        let path = posix::normalize(&posix::join(&[dir.as_str(), written]));
+        Some(path.strip_suffix('/').unwrap_or(&path).to_string())
     };
     let own_base = options
         .get("baseUrl")
@@ -428,6 +435,11 @@ fn compiler_paths(
     let mut result = CompilerPaths {
         base_url: own_base.or(inherited.base_url),
         paths: inherited.paths,
+        root_dir: folder("rootDir").or(inherited.root_dir),
+        out_dirs: or_each(
+            [folder("outDir"), folder("declarationDir")],
+            inherited.out_dirs,
+        ),
     };
     if let Some(JsValue::Object(entries)) = options.get("paths") {
         // Paths are relative to baseUrl when there is one, else to the config that sets them.
@@ -450,21 +462,84 @@ fn compiler_paths(
     result
 }
 
+/// Each of the first values, else the second one at its place.
+fn or_each<T>(first: [Option<T>; 2], second: [Option<T>; 2]) -> [Option<T>; 2] {
+    let [a, b] = first;
+    let [c, d] = second;
+    [a.or(c), b.or(d)]
+}
+
+/// The path of `path` inside the folder `dir`, both from the repo's top; None when it is not in it.
+fn below<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
+    if dir == "." {
+        return Some(path);
+    }
+    let rest = path.strip_prefix(dir)?;
+    if rest.is_empty() {
+        return Some(rest);
+    }
+    rest.strip_prefix('/')
+}
+
+/// The endings of the files a build writes for a script, longest first.
+const BUILT_ENDINGS: [&str; 7] = [".d.ts", ".d.mts", ".d.cts", ".js", ".mjs", ".cjs", ".jsx"];
+
+/// The source of the repo a file that a build of the package writes is made from, as TypeScript finds
+/// it for a package that imports itself: the file at the same place under `rootDir`.
+fn source_of(pkg: &RepoPackage, target: &str, files: &HashSet<String>) -> Option<String> {
+    let path = posix::normalize(target);
+    let stem = BUILT_ENDINGS
+        .iter()
+        .find_map(|ending| path.strip_suffix(ending))?;
+    pkg.built.iter().find_map(|(out, root)| {
+        let source = posix::join(&[root.as_str(), below(stem, out)?]);
+        [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
+            .iter()
+            .map(|ending| format!("{source}{ending}"))
+            .find(|file| files.contains(file))
+    })
+}
+
 fn package_file(pkg: &RepoPackage, subpath: &str, files: &HashSet<String>) -> Option<String> {
+    let first = |targets: &[String]| {
+        let paths: Vec<String> = targets
+            .iter()
+            .map(|target| posix::join(&[pkg.dir.as_str(), target.as_str()]))
+            .collect();
+        let held = paths.iter().find_map(|path| first_file(path, files));
+        held.or_else(|| paths.iter().find_map(|path| source_of(pkg, path, files)))
+    };
     if subpath.is_empty() {
-        for entry in &pkg.entries {
-            if let Some(file) = first_file(&posix::join(&[pkg.dir.as_str(), entry.as_str()]), files)
-            {
-                return Some(file);
-            }
-        }
-        return first_file(&posix::join(&[pkg.dir.as_str(), "index"]), files);
+        return first(&pkg.entries)
+            .or_else(|| first_file(&posix::join(&[pkg.dir.as_str(), "index"]), files));
     }
     let key = format!("./{subpath}");
-    if let Some((_, exported)) = pkg.exports.iter().find(|(k, _)| *k == key) {
-        return first_file(&posix::join(&[pkg.dir.as_str(), exported.as_str()]), files);
+    if let Some((_, targets)) = pkg.exports.iter().find(|(k, _)| *k == key) {
+        return first(targets);
+    }
+    if let Some((targets, star)) = export_pattern(&pkg.exports, &key) {
+        let targets: Vec<String> = targets.iter().map(|t| t.replace('*', star)).collect();
+        return first(&targets);
     }
     first_file(&posix::join(&[pkg.dir.as_str(), subpath]), files)
+}
+
+/// The files of the `exports` pattern a subpath matches, as Node picks it: the one with the longest
+/// text before its `*`, then the longest in all. With what the `*` stands for.
+fn export_pattern<'a, 'k>(
+    exports: &'a [(String, Vec<String>)],
+    key: &'k str,
+) -> Option<(&'a [String], &'k str)> {
+    exports
+        .iter()
+        .filter_map(|(pattern, targets)| {
+            let (before, after) = pattern.split_once('*')?;
+            let star = key.strip_prefix(before)?.strip_suffix(after)?;
+            let rank = (before.len(), pattern.len());
+            (!star.is_empty()).then_some((rank, targets.as_slice(), star))
+        })
+        .max_by_key(|(rank, ..)| *rank)
+        .map(|(_, targets, star)| (targets, star))
 }
 
 /// The `paths` pattern a specifier matches, as TypeScript picks it: an exact one first, else the
@@ -620,6 +695,72 @@ mod tests {
                 local: false
             }
         );
+    }
+
+    #[test]
+    fn a_package_s_own_name_leads_to_its_sources() {
+        let package = r#"{ "name": "kit", "exports": {
+            ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+            "./deep": { "import": { "types": "./dist/deep.d.cts", "workshop": "./src/deep.ts" } },
+            "./own": { "workshop": "./src/own.ts", "types": "./gone/own.d.ts" },
+            "./parts/*": "./src/parts/*.ts",
+            "./parts/inner/*": "./src/inner/*.ts",
+            "./parts/closed/*": null,
+            "./gone": "./dist/gone.js"
+        } }"#;
+        let build = r#"{ "compilerOptions": { "rootDir": "./src/", "outDir": "./dist/" } }"#;
+        let files = set(&[
+            "src/index.ts",
+            "src/deep.ts",
+            "src/own.ts",
+            "src/parts/a.ts",
+            "src/parts/closed/b.ts",
+            "src/inner/c.ts",
+            "gone.ts",
+        ]);
+        let config = ImportConfig::new(&[
+            ("package.json", package),
+            (
+                "tsconfig.build.json",
+                r#"{ "extends": "./tsconfig.base.json" }"#,
+            ),
+            ("tsconfig.base.json", build),
+        ]);
+        for (spec, file) in [
+            ("kit", Some("src/index.ts")),
+            ("kit/deep", Some("src/deep.ts")),
+            ("kit/own", Some("src/own.ts")),
+            ("kit/parts/a", Some("src/parts/a.ts")),
+            ("kit/parts/inner/c", Some("src/inner/c.ts")),
+            ("kit/parts/closed/b", None),
+            ("kit/gone", None),
+        ] {
+            let target = config.resolve("tests/use.ts", spec, &files);
+            assert_eq!(target.file.as_deref(), file, "{spec}");
+            assert!(target.local, "{spec}");
+        }
+        // With no setting that says where the build comes from, nothing is guessed.
+        let unknown = ImportConfig::new(&[("package.json", package)]);
+        assert_eq!(unknown.resolve("tests/use.ts", "kit", &files).file, None);
+    }
+
+    #[test]
+    fn a_name_two_packages_have_is_each_one_s_own_inside_it() {
+        let named = r#"{ "name": "app", "main": "index.ts" }"#;
+        let config = ImportConfig::new(&[
+            ("a/package.json", named),
+            ("a/inner/package.json", named),
+            ("b/package.json", named),
+        ]);
+        let files = set(&["a/index.ts", "a/inner/index.ts", "b/index.ts"]);
+        for (from, file) in [
+            ("a/x.ts", Some("a/index.ts")),
+            ("a/inner/x.ts", Some("a/inner/index.ts")),
+            ("b/x.ts", Some("b/index.ts")),
+            ("bc/x.ts", None),
+        ] {
+            assert_eq!(config.resolve(from, "app", &files).file.as_deref(), file);
+        }
     }
 
     #[test]

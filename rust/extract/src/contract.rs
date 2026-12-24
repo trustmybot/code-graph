@@ -52,6 +52,11 @@ pub const UNBOUND_IMPORT: &str = "imports_unbound";
 /// The name an import or a re-export of a module as a whole carries, `import * as m from` or
 /// `export * from`: no declaration has it, so the edge ends at the module's file.
 pub const WHOLE_MODULE: &str = "*";
+/// The kind of an edge from code that reads a module as a whole, `m[key]` or `f(m)`, where any export
+/// may be the one used. `hint` is the module as written, and `dst_name` is `WHOLE_MODULE` or, for a
+/// name imported from there, the name it is exported under, which may be a module too. The graph
+/// stores a may edge to each export, and never this one.
+pub const WHOLE_READ: &str = "reads_module";
 /// The kind of an edge from a file to what it gives other files from another module, as
 /// `export { a as b } from "./m"` or `export * from "./m"` writes it. `dst_name` is the name the
 /// module gives it under, or `WHOLE_MODULE`, and `hint` the module as written. It uses nothing.

@@ -1,4 +1,5 @@
 use super::extract_typescript;
+use crate::contract::ExtractedEdge;
 
 fn symbols(language: &str, src: &str) -> Vec<String> {
     let out = extract_typescript(language, "src/a.ts", src).expect("an extraction");
@@ -582,6 +583,11 @@ fn a_path_from_another_file_s_constant_keeps_what_it_is_made_of() {
             named(&["ROOT"]),
         ),
         ("const p = require('./p');\n", "p.ROOT", named(&["ROOT"])),
+        (
+            "import * as p from './p';\nconst { ROOT: R } = p;\n",
+            "R",
+            named(&["ROOT"]),
+        ),
         (
             "import { ROOT } from './p';\nconst A = ROOT;\n",
             "`${A}/b.ts`",
@@ -1662,4 +1668,126 @@ function g() { const h = { a: () => 1 }; { const h = 1; use(h); } }
 function k(c) { const pick = c || function late() {}; pick(); }
 ";
     assert_eq!(function_values(src), vec!["f a", "f b", "k late"]);
+}
+
+/// What the uses of a module's name read of it: each export by its name, `*` for any of them.
+fn module_reads(src: &str) -> Vec<String> {
+    let src = format!("import * as m from './m';\nimport {{ given }} from './given';\n{src}\n");
+    let out = extract_typescript("tsx", "src/a.tsx", &src).expect("an extraction");
+    let read = |e: &&ExtractedEdge| {
+        e.kind == "reads_module" || e.kind == "references" && e.bound.as_deref() == Some("import")
+    };
+    out.edges
+        .iter()
+        .filter(read)
+        .map(|e| {
+            let module = e.hint.as_deref().unwrap_or("-");
+            let any = if e.kind == "reads_module" {
+                "any of "
+            } else {
+                ""
+            };
+            format!("{any}{} {module}", e.dst_name)
+        })
+        .collect()
+}
+
+#[test]
+fn a_module_read_by_a_computed_key_or_as_a_whole_may_use_any_export() {
+    for src in [
+        "m[key];",
+        "(m as any)[key]();",
+        "function f(key) { return m[key]; }",
+        "Object.values(m);",
+        "const all = [m];",
+        "const { a, ...rest } = m;",
+        "const { [key]: one } = m;",
+        "const again = m; again[key];",
+        "const copy = { ...m }; copy[key];",
+        "const copy = { ...m }; use(copy);",
+        "export const copy = { ...m };",
+        "use({ ...m });",
+    ] {
+        let found = module_reads(src);
+        assert!(
+            found.contains(&"any of * ./m".to_string()),
+            "{src}: {found:?}"
+        );
+    }
+    assert_eq!(module_reads("given[key];"), vec!["any of given ./given"]);
+}
+
+#[test]
+fn a_module_read_by_names_uses_those_exports_alone() {
+    for (src, names) in [
+        ("const { a, b: c, d = 1, 'e': f } = m;", "a b d e"),
+        ("function g() { const { a } = m; }", "a"),
+        ("let a; ({ a } = m);", "a"),
+        ("function g({ a } = m) {}", "a"),
+        ("(m as any).a;", "a"),
+        ("const again = m; const { a } = again;", "a"),
+        ("const copy = { ...m }; copy.a(); copy['b'];", "a b"),
+        ("const copy = { ...m }; function g(copy) { copy[key]; }", ""),
+        ("function g(m) { m[key]; const { a } = m; }", ""),
+        (
+            "typeof m; m.a = 1; type T = typeof m; if (m === other) {}",
+            "",
+        ),
+        ("given.a; use(given); const { a } = given;", ""),
+        ("export { m }; export default m;", ""),
+    ] {
+        let expected: Vec<String> = names
+            .split_whitespace()
+            .map(|name| format!("{name} ./m"))
+            .collect();
+        assert_eq!(module_reads(src), expected, "{src}");
+    }
+}
+
+#[test]
+fn a_member_named_as_a_modifier_is_a_member_and_loses_none_after_it() {
+    for name in ["abstract", "accessor", "private", "protected", "public"] {
+        for member in [
+            format!("{name}() {{ return 1; }}"),
+            format!("{name}<T>(x: T): T {{ return x; }}"),
+            format!("async {name}() {{}}"),
+        ] {
+            let src = format!("class A {{\n  {member}\n  after() {{}}\n}}\n");
+            let found = symbols("typescript", &src);
+            for method in [name, "after"] {
+                let start = format!("method A.{method} ");
+                assert!(
+                    found.iter().any(|s| s.starts_with(&start)),
+                    "{src}: {found:?}"
+                );
+            }
+        }
+        let field = format!("class A {{\n  {name} = 1;\n  after() {{}}\n}}\n");
+        let found = symbols("typescript", &field);
+        assert!(
+            found.contains(&format!("field A.{name} 2-2")),
+            "{field}: {found:?}"
+        );
+    }
+    // A modifier stays one, and a file with another error keeps its text.
+    let src = "abstract class A {\n  abstract abstract(): void;\n  private b() {}\n}\n";
+    let found = symbols("typescript", src);
+    assert_eq!(found[2..], ["method A.abstract 2-2", "method A.b 3-3"]);
+}
+
+#[test]
+fn a_member_of_a_class_with_no_body_has_no_hash_of_code() {
+    let src = "declare class A { one(): void; two(): void }
+class B { three?(): void; four(): void; four(x?: number) {} five() {} }
+abstract class C { abstract six(): void }
+interface D { seven(): void }
+";
+    let out = extract_typescript("typescript", "src/a.ts", src).expect("an extraction");
+    let bare: Vec<&str> = out
+        .symbols
+        .iter()
+        .filter(|s| s.body_hash.is_empty())
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    assert_eq!(bare, vec!["A.one", "A.two", "B.three"]);
 }

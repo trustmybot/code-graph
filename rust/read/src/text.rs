@@ -1041,7 +1041,7 @@ pub fn dead_lines(answer: &Value) -> Vec<String> {
     let mut lines = vec![
         format!("Totals: {}", counts.join(", ")),
         format!(
-            "Left out of test-only: {} (an unresolved use in production code may name them)",
+            "Left out of test-only: {} (an unresolved use in production code may name them or a caller of them)",
             text(answer, "testOnlyLeftOut")
         ),
         format!(
@@ -1447,7 +1447,7 @@ mod tests {
             dead_lines(&answer),
             vec![
                 "Totals: unused 2, test-only 0, file-local 1, unwritten-table 0",
-                "Left out of test-only: 2 (an unresolved use in production code may name them)",
+                "Left out of test-only: 2 (an unresolved use in production code may name them or a caller of them)",
                 "Lines of code: 5 (every page)",
                 "Left out of unused: 4 (methods an unresolved use may call through an interface or an abstract class)",
                 "Held back from unwritten-table: 3 (production code writes a table whose name it makes at run time)",

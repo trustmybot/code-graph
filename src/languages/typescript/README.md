@@ -20,9 +20,11 @@ Every field a class declares whose value is no function, in a class declaration 
 
 A field whose value is a function, `onChange = () => {}`, is a method, not a field. A property of an interface, of an object type or of an object literal is no field: it stores nothing on a class. A field is no scope: a call in its initial value belongs to its class.
 
-## A repair of one parser misreading
+## Repairs of two parser misreadings
 
 tree-sitter-typescript 0.23 reads a `<` that starts a line as type arguments of the type on the line before. A generic call signature on its own line in an interface then breaks the parse to the end of the file, and every function after it is lost (trustmybot/tmb#247). [repair.rs](../../../rust/extract/src/typescript/repair.rs) writes a `;` over the space before each such `<`, so every line and column stays where it was, and keeps the repaired tree only when it has fewer errors. It runs for TypeScript and TSX only. It goes when the parser is fixed upstream.
+
+It also reads a member named as a modifier, `abstract() {}`, as the modifier of a member with no name, and loses the members after it. The word is a name when its parameters, its type or its value follow it, so the repair writes a plain name of the same length over it, under the same condition, and the member keeps the name the file gives it.
 
 ## How a call's name is looked up
 

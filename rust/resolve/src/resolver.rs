@@ -7,7 +7,8 @@ use std::collections::{HashMap, HashSet};
 
 use code_graph_extract::contract::{
     ExternalLookup, ExtractedEdge, ExtractedExport, LOADED, LOADED_VARIABLE, RE_EXPORT, READS_FILE,
-    RUNS, TYPE_USE, TYPE_USE_OF_VALUE, UNKNOWN_PATH, WHOLE_EXPORT, WHOLE_MODULE, labels,
+    RUNS, TYPE_USE, TYPE_USE_OF_VALUE, UNKNOWN_PATH, WHOLE_EXPORT, WHOLE_MODULE, WHOLE_READ,
+    labels,
 };
 use code_graph_extract::settings::keys::setting_name;
 use serde::{Deserialize, Serialize};
@@ -814,6 +815,59 @@ impl Resolver {
             Some(Origin::Namespace(module)) => Some(module),
             _ => None,
         })
+    }
+
+    /// What a read of a module as a whole (`WHOLE_READ`) written in `from` may use: each function,
+    /// class and variable the module exports, once, in the order of the graph; none for another
+    /// edge, for a name that is no module, and for a module that is no file of the repo.
+    pub fn whole_read(&self, from: &str, edge: &ExtractedEdge) -> Vec<u64> {
+        if edge.kind != WHOLE_READ {
+            return Vec::new();
+        }
+        let file = edge
+            .hint
+            .as_deref()
+            .and_then(|spec| self.module_file(from, spec));
+        let module = file.and_then(|file| self.whole_module(&file, &edge.dst_name).ok()?);
+        let Some(module) = module else {
+            return Vec::new();
+        };
+        let mut given: Vec<u64> = self
+            .exported_names(&module)
+            .into_iter()
+            .filter_map(|name| self.declaration_at(self.origin_of(&module, &name).ok()?, true))
+            .collect();
+        given.sort_unstable();
+        given.dedup();
+        given
+    }
+
+    /// Every name the script `file` exports, by name or by a star at any depth. A star may name one
+    /// `origin_of` then finds no answer for, such as a default export.
+    fn exported_names(&self, file: &str) -> HashSet<String> {
+        let mut names = HashSet::new();
+        let mut seen = HashSet::from([file.to_string()]);
+        let mut ahead = vec![file.to_string()];
+        while let Some(file) = ahead.pop() {
+            for export in self.exports.get(&file).into_iter().flatten() {
+                match export {
+                    ExtractedExport::Name { name, .. }
+                    | ExtractedExport::Held { name, .. }
+                    | ExtractedExport::Namespace { name, .. } => {
+                        names.insert(name.clone());
+                    }
+                    ExtractedExport::Star { source } => {
+                        if let Some(given) = self.module_file(&file, source)
+                            && seen.insert(given.clone())
+                        {
+                            ahead.push(given);
+                        }
+                    }
+                    ExtractedExport::All { .. } => {}
+                }
+            }
+        }
+        names
     }
 
     /// What a use of a type written in `from` names through an import: its `key`, followed from the

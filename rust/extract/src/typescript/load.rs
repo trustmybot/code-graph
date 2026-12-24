@@ -126,6 +126,14 @@ pub(super) fn wrapped_whole(node: Node<'_>) -> Node<'_> {
     at
 }
 
+/// Whether the statement of a declarator exports what it declares.
+pub(super) fn is_exported(declarator: Node<'_>) -> bool {
+    declarator
+        .parent()
+        .and_then(|statement| statement.parent())
+        .is_some_and(|p| p.kind() == "export_statement")
+}
+
 /// The arguments of a call or a `new`, past comments.
 pub(super) fn arguments_of(call: Node<'_>) -> Vec<Node<'_>> {
     field(call, "arguments")
@@ -206,10 +214,64 @@ impl<'t, 's> Loads<'t, 's> {
         let (plain, made): (Vec<_>, Vec<_>) = calls
             .into_iter()
             .partition(|(_, path, _)| bare(*path).kind() == "string");
-        for (call, path, import) in plain.into_iter().chain(made) {
-            loads.add(call, path, import, types);
+        // A path may be made of a name a pattern takes from a module, so what holds one is read before.
+        for calls in [plain, made] {
+            for (call, path, import) in calls {
+                loads.add(call, path, import, types);
+            }
+            loads.hold_again(root, types);
         }
         loads
+    }
+
+    /// Records what each declarator holds that is given a name which holds a module already, as
+    /// `const { a } = m` and `const n = m` are.
+    fn hold_again(&mut self, root: Node<'t>, types: &ReceiverTypes<'t, 's>) {
+        if self.namespaces.is_empty() && self.names.is_empty() {
+            return;
+        }
+        for declarator in descendants_of_type(root, &["variable_declarator"]) {
+            if let Some(value) = field(declarator, "value").map(bare)
+                && value.kind() == "identifier"
+                && let Some(pattern) = field(declarator, "name")
+                && let Some(module) = self.whole_module(value, types)
+            {
+                self.hold(declarator, pattern, &module, of_file(declarator));
+            }
+        }
+    }
+
+    /// The module the name at `node` holds as a whole: a namespace import, or a variable given one.
+    pub(super) fn whole_module(
+        &self,
+        node: Node<'t>,
+        types: &ReceiverTypes<'t, 's>,
+    ) -> Option<String> {
+        let name = text(self.src, node);
+        if self.namespaces.contains(&name) {
+            let module = self.modules.get(&name)?;
+            return self.is_import(node, types).then(|| module.clone());
+        }
+        match self.held_by(node, types)? {
+            Taken::Module { module } => Some(module.clone()),
+            Taken::Name { .. } => None,
+        }
+    }
+
+    /// Whether the name at `node` is the one an import statement binds, which nothing nearer hides.
+    pub(super) fn is_import(&self, node: Node<'t>, types: &ReceiverTypes<'t, 's>) -> bool {
+        let name = text(self.src, node);
+        self.modules.contains_key(&name) && types.binder(node, &name) == Binder::Free
+    }
+
+    /// Whether what a declarator is given is followed through the plain name it binds: a module that
+    /// name holds for good, in this file alone.
+    pub(super) fn follows(&self, declarator: Node<'t>, types: &ReceiverTypes<'t, 's>) -> bool {
+        field(declarator, "name").is_some_and(|name| {
+            !is_exported(declarator)
+                && name.kind() == "identifier"
+                && self.whole_module(name, types).is_some()
+        })
     }
 
     /// Whether an import statement binds `name` to a whole module.
