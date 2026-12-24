@@ -220,7 +220,7 @@ Each language is a module of its own. Every module answers the same questions fo
 | SQL | Yes, each `CREATE FUNCTION` and `CREATE PROCEDURE` as its name's last part, held by its file or by the function that holds its string; in an `.sql` file one the parser reads in no dialect is named from its head alone, with no table edge; proven one to one against sqlglot ([SQL](../src/languages/sql/README.md)) | No |
 | Perl | Yes, each named sub as `Package::name`, proven one to one against PPI ([Perl](../src/languages/perl/README.md)) | No |
 
-Two modules read files that hold names and no code: settings formats ([Settings keys](#settings-keys)) and CSS ([Stylesheet selectors](#stylesheet-selectors)).
+Three modules read files that hold names and no code: settings formats ([Settings keys](#settings-keys)), CSS ([Stylesheet selectors](#stylesheet-selectors)) and HTML, whose file is a node and whose `class` and `id` attributes link it to selectors ([Markup that names a selector](#markup-that-names-a-selector)).
 
 **Planned: code-graph's build holds no language.** Today every module in this table is built into the compiled code-graph. The plan is that the code graph in code-graph's build is a launcher, and each module is downloaded for the languages a repo holds ([The launcher and language modules](#the-launcher-and-language-modules)).
 
@@ -383,7 +383,7 @@ code-graph builds two ways to resolve names, side by side, and the benchmark com
 | Strong at | Any repo, any commit, offline | A method call on an object, an inherited method, a worked-out type |
 | Weak at | Calls that need a type | A repo that is not set up, a language with no tool, a commit the tool did not index |
 
-- **The rule is the same for both.** A must edge is made only on proof. In type-based resolution the proof is the compiler's own answer for that name. May edges ([Edges on proof](#edges-on-proof)) are made in type-based resolution, and in name-based resolution only in two cases: the default of a holder in TypeScript, TSX, JavaScript and Python, and a call in a Rust macro's input (rule `macro-input`, [Type-based resolution per language](#type-based-resolution-per-language)).
+- **The rule is the same for both.** A must edge is made only on proof. In type-based resolution the proof is the compiler's own answer for that name. May edges ([Edges on proof](#edges-on-proof)) are made in type-based resolution, and in name-based resolution only in three cases: the default of a holder in TypeScript, TSX, JavaScript and Python, a call in a Rust macro's input (rule `macro-input`, [Type-based resolution per language](#type-based-resolution-per-language)), and a class or an id in markup that a few stylesheets define (rule `selector-name`, [Markup that names a selector](#markup-that-names-a-selector)).
 - **The nodes are the same for both.** The built-in parser decides which symbols exist. Each adds edges and never adds or removes a node, so the two are compared edge by edge.
 - **The language's tool is the default.** Where a language has a tool, type-based resolution makes its edges. Name-based resolution serves a language with no tool and is the fallback. code-graph does not try to beat a language's own compiler, and a user trusts the compiler's answer more than code-graph's.
 - **Which tool: the official compiler first, then a reputable open source tool.** The choice is made by an A/B test on the benchmark, not by the word "official".
@@ -523,9 +523,25 @@ A CSS file is read for the classes and ids its rules select by. Each is a node l
   - **Edge case 1.** An escape is read as CSS reads it: `.sm\:w-1\.5` is the class `sm:w-1.5`.
   - **Edge case 2.** Not a definition: a name inside `:not()`, an attribute selector (`[class="card"]`), a property's value, and an at-rule's own condition, `@scope (.card)` or `@supports selector(.card)`.
 - **Code before selectors, and selectors before settings.** A lookup by name answers for a selector only when no code symbol has the name, or when the selector is written with its mark and no code symbol has exactly that name; the selector's file with the name always reaches it ([Answers and the Code page](#answers-and-the-code-page)). `find` lists every code symbol of that name first, then the selectors, then the settings keys; it lists a selector only its words match after the code symbols; one named as the query is written keeps its place.
-- **No edge leads to a selector.** A call or a read of the same name is never taken for one, and its card says so. A stylesheet's file is linked as any other is: by an import that binds a name (`import site from "./site.css"`) and by a read of its text.
-- **Left out.** SCSS, Sass and Less, whose nested names (`&-part`), variables and mixins need a grammar and rules of their own: their files are not read. So are `<style>` blocks in HTML, Vue and Svelte files, styles written in code, a link from markup or a component's `className` to the selector, the `@import` of one stylesheet by another, and a minified stylesheet ([Every function](#every-function)).
+- **Only markup leads to a selector.** A call or a read of the same name is never taken for one. The one edge into a selector comes from markup that names it ([Markup that names a selector](#markup-that-names-a-selector)); the card of a selector with no such edge says that the graph links nothing to it. A stylesheet's file is linked as any other is: by an import that binds a name (`import site from "./site.css"`) and by a read of its text.
+- **Left out.** SCSS, Sass and Less, whose nested names (`&-part`), variables and mixins need a grammar and rules of their own: their files are not read. So are `<style>` blocks in HTML, Vue and Svelte files, styles written in code, the `@import` of one stylesheet by another, and a minified stylesheet ([Every function](#every-function)).
   - **Edge case.** The grammar is [tree-sitter-css](https://github.com/tree-sitter/tree-sitter-css). It reads a name of ASCII and Latin-1 characters and escapes; a class with other characters written as they are, such as `.按钮`, and an id with an escape, give no node.
+
+## Markup that names a selector
+
+A class or an id written as text in markup links the symbol that holds the markup to the selector of exactly that name, by a `references` edge. `symbol .card` then lists who uses the selector, and `impact` and `tests-for` walk from a selector to the components and pages that name it. The code is [selectors.rs](../rust/extract/src/typescript/selectors.rs) for JSX, [html](../rust/extract/src/html/mod.rs) for HTML and [selector_links.rs](../rust/build/src/selector_links.rs) for the rule.
+
+- **What is read.** In TSX and JSX, the attributes `className` and `class` on any element, and `id` on an element of the page (a lowercase tag: a component's `id` prop is its own). In HTML, the attributes `class` and `id` of every tag. A class value is split on whitespace and each word is a name; an id is one word.
+- **The owner.** In JSX the function, method or class around the markup, else the file. In HTML the file, which is a node as any file is; an HTML file holds no other symbol.
+- **Names written as text only.** Read: a string, a template with no `${}`, each branch of `a ? "x" : "y"`, the right side of `cond && "x"`, both sides of `||` and `??`, and each string argument of a call inside the attribute, whatever the called helper is named. A name the code computes (a variable, a template with `${}`, a concatenation) makes no edge.
+  - **Edge case 1.** An HTML value a template writes at run time, one holding `{{`, `{%`, `{#`, `<%`, `<?` or `${`, names nothing, its plain words included.
+  - **Edge case 2.** HTML comments and the text of `<script>` and `<style>` hold no markup.
+- **Must or may.** The edge is a must edge when the file imports a stylesheet that defines the name (`import "./site.css"` or one that binds a name), or when exactly one stylesheet of the repo defines it. When two or three stylesheets define it and the file imports none of them, each gets a may edge with the rule `selector-name` ("may, 1 of 3"). When more than three do, no edge is made.
+  - **Why three.** Measured on seven repos with stylesheets (about 1,750 selector names), no name had more than two defining stylesheets; three is that maximum plus one. No repo measured held a component app with many stylesheets, so the number rests on thin evidence.
+  - **Measured precision.** Of 30 must-edge candidates of HTML pages read against their source on four repos, 27 were right. The three wrong ones were a generated page with its own `<style>` block whose classes another folder's stylesheet also defines by coincidence: the one-definer rule cannot tell them apart.
+- **Scoped stylesheets.** A stylesheet whose file name holds `.module.` scopes its classes to its importers. A name written as text never links to it. `styles.card` and `styles["card-wide"]`, where `styles` is the name a default import binds to a stylesheet, link to that stylesheet's selector by a must edge, and to nothing when it defines none.
+- **Linked by kind and name.** The target is any node labelled `selector` of that exact name with its mark, `.card` or `#main`, whatever the extension of the file that defines it.
+- **Left out.** `classList.add` and `querySelector`, the names a utility-class framework generates, Vue and Svelte templates, the keys of an object or the items of an array passed to a class helper (`{ active: on }`), a namespace import (`import * as styles`), and the stylesheets an HTML page loads by `<link>`: a page's names follow the one-definer rule alone.
 
 ## Concepts
 
@@ -2017,7 +2033,7 @@ One row per may edge ([Edges on proof](#edges-on-proof)), from the call at `line
 | `line` | INTEGER | nullable |  |  |
 | `pos` | INTEGER | nullable |  |  |
 | `candidates` | INTEGER | NOT NULL |  | CHECK `candidates >= 1`; the number of may edges of the call site |
-| `rule` | TEXT | NOT NULL |  | The rule that made the edge, such as `override`, `parameter` or `macro-input` |
+| `rule` | TEXT | NOT NULL |  | The rule that made the edge, such as `override`, `parameter`, `macro-input` or `selector-name` |
 
 ##### `table_shapes`
 
