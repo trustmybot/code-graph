@@ -447,15 +447,80 @@ fn class_of(symbol: &DeclaredSymbol) -> Option<i64> {
     }
 }
 
+/// Which edges `e` are unresolved uses of a name: a call, or a read of a member nothing proves.
+const UNRESOLVED_USE: &str =
+    "(e.call_state = 'unresolved' OR (e.kind = 'references' AND e.dst_id IS NULL))";
+
 /// `unresolvedByName`: how many unresolved calls, and unproven reads of a member, name each short name.
 fn unresolved_by_name(db: &Connection, layer: &str) -> rusqlite::Result<HashMap<String, i64>> {
-    db.prepare_cached("SELECT dst_name AS name, count(*) AS n FROM edges WHERE layer = ? AND (call_state = 'unresolved' OR (kind = 'references' AND dst_id IS NULL)) GROUP BY dst_name")?
+    db.prepare_cached(&format!("SELECT e.dst_name AS name, count(*) AS n FROM edges e WHERE e.layer = ? AND {UNRESOLVED_USE} GROUP BY e.dst_name"))?
         .query_map(params![layer], |row| {
             Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?))
         })?
         // A symbol's name is never null, so a count of calls with no name is looked up by none.
         .filter_map(|counted| counted.map(|(name, n)| name.map(|name| (name, n))).transpose())
         .collect()
+}
+
+/// Those of `symbols` whose short name an unresolved use in production code has, so production code
+/// may use them. A use of a class is one of its constructor, so a constructor has its class's name too.
+fn maybe_used_in_production(
+    db: &Connection,
+    layer: &str,
+    symbols: &[&DeclaredSymbol],
+    judge: &mut TestJudge,
+) -> rusqlite::Result<HashSet<i64>> {
+    let owners: Vec<(i64, i64)> = symbols
+        .iter()
+        .flat_map(|s| {
+            std::iter::once(s.row.id)
+                .chain(class_of(s))
+                .map(|named| (named, s.row.id))
+        })
+        .collect();
+    let named: Vec<i64> = owners.iter().map(|(named, _)| *named).collect();
+    let names: HashMap<i64, String> = db
+        .prepare_cached(
+            "SELECT id, name FROM symbols WHERE id IN (SELECT value FROM json_each(?))",
+        )?
+        .query_map([json_ids(&named)], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let asked = serde_json::to_string(&names.values().collect::<HashSet<_>>())
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let uses: Vec<(String, i64, String, String, String)> = db
+        .prepare_cached(&format!(
+            "SELECT DISTINCT e.dst_name, s.id, s.qualified_name, s.kind, s.path FROM edges e {NAMED_SOURCE}
+            WHERE e.layer = ? AND {UNRESOLVED_USE} AND e.dst_name IN (SELECT value FROM json_each(?))"
+        ))?
+        .query_map(params![layer, asked], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let sources: Vec<Judged> = uses
+        .iter()
+        .map(|(_, id, qualified_name, kind, path)| Judged {
+            id: *id,
+            path,
+            qualified_name,
+            kind,
+        })
+        .collect();
+    let verdicts = judge.verdicts(db, layer, &sources)?;
+    let in_production: HashSet<&str> = uses
+        .iter()
+        .zip(verdicts)
+        .filter(|(_, test)| test.is_none())
+        .map(|((name, ..), _)| name.as_str())
+        .collect();
+    Ok(owners
+        .into_iter()
+        .filter(|(named, _)| {
+            names
+                .get(named)
+                .is_some_and(|name| in_production.contains(name.as_str()))
+        })
+        .map(|(_, id)| id)
+        .collect())
 }
 
 fn by_target(refs: Vec<RefInto>) -> HashMap<i64, Vec<RefInto>> {
@@ -592,6 +657,7 @@ fn symbol_rows(
     let inherited = inherited_callers(db, layer, &symbols)?;
     let pairs = accessor_pairs(&symbols);
     let mut listed = Vec::new();
+    let mut only_tested = Vec::new();
     for symbol in symbols {
         let cls = class_of(symbol);
         // Its own references and, for a constructor, its class's, but none from the constructor
@@ -638,19 +704,31 @@ fn symbol_rows(
         else {
             continue;
         };
-        listed.push(Listed {
-            row: DeadCodeRow {
-                category,
-                kind: symbol.row.kind.clone(),
-                qualified_name: symbol.row.qualified_name.clone(),
-                path: symbol.row.path.clone(),
-                line: symbol.row.start_line,
-                unresolved_same_name: unresolved.get(&symbol.row.name).copied().unwrap_or(0),
+        if category == TEST_ONLY {
+            only_tested.push(symbol);
+        }
+        listed.push((
+            id,
+            Listed {
+                row: DeadCodeRow {
+                    category,
+                    kind: symbol.row.kind.clone(),
+                    qualified_name: symbol.row.qualified_name.clone(),
+                    path: symbol.row.path.clone(),
+                    line: symbol.row.start_line,
+                    unresolved_same_name: unresolved.get(&symbol.row.name).copied().unwrap_or(0),
+                },
+                kept_by: vec![(symbol.row.path.clone(), symbol.row.qualified_name.clone())],
             },
-            kept_by: vec![(symbol.row.path.clone(), symbol.row.qualified_name.clone())],
-        });
+        ));
     }
-    Ok(listed)
+    // Tests are not known to be the only callers of a symbol that production code may use.
+    let maybe_used = maybe_used_in_production(db, layer, &only_tested, judge)?;
+    Ok(listed
+        .into_iter()
+        .filter(|(id, _)| !maybe_used.contains(id))
+        .map(|(_, row)| row)
+        .collect())
 }
 
 /// The base classes of each class in `classes`, at every depth up the `instantiates` edges an

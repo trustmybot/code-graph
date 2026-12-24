@@ -518,3 +518,64 @@ describe("overrides called through their base", () => {
     });
   }
 });
+
+// A call the graph could not prove may be production's, so tests are not known to be the only callers.
+describe("a function tests call, whose name an unresolved call uses too", () => {
+  const LOAD = "declare function load(name: string): { [member: string]: () => number };\n";
+  const SAME_NAME_FILES: Record<string, string> = {
+    "src/till.ts": [
+      "export function charged() { return 1; }",
+      "export function refunded() { return 2; }",
+      "export function voided() { return 3; }",
+      "export function own() { return 4; }",
+      "export function nobody() { return 5; }",
+      "",
+    ].join("\n"),
+    "src/pay.ts": `${LOAD}export function pay() { return load("x").charged() + load("x").nobody(); }\n`,
+    "src/start.ts": `${LOAD}load("x").own();\n`,
+    "tests/till.test.ts": `import { charged, own, refunded, voided } from "../src/till.ts";\n${LOAD}charged();\nown();\nrefunded();\nvoided();\nload("x").voided();\n`,
+    "store.py": "class Drawer:\n    def __init__(self):\n        self.n = 1\n\nclass Purse:\n    def __init__(self):\n        self.n = 1\n",
+    "shop.py": "def fill(kinds):\n    return kinds.Drawer()\n",
+    "tests/test_store.py": "from store import Drawer, Purse\n\ndef test_store():\n    assert Drawer() and Purse()\n",
+  };
+  let sameNameRepo: string;
+
+  beforeAll(async () => {
+    sameNameRepo = path.join(scratch, "same-name");
+    gitRepo(sameNameRepo, SAME_NAME_FILES);
+    const err: string[] = [];
+    expect(await runCli(["index", "--strategy", "name-based"], { out: () => {}, err: (t) => err.push(t), cwd: sameNameRepo })).toBe(0);
+    expect(err.join("\n")).toBe("");
+  });
+
+  function sameNameDead(): DeadCodeAnswer {
+    const db = openGraphDb(sameNameRepo);
+    try {
+      return deadCode(db, MAIN_LAYER);
+    } finally {
+      db.close();
+    }
+  }
+
+  test("is in no list when production code makes that call, in a function or at the top of a file", () => {
+    const listed = names(sameNameDead().rows);
+    expect(listed).not.toContain("charged");
+    expect(listed).not.toContain("own");
+  });
+
+  test("is test-only still when only tests make that call, or nothing does, and the total counts the listed rows", () => {
+    const { rows, totals } = sameNameDead();
+    expect(names(rows, "test-only").sort()).toEqual(["Purse", "Purse.__init__", "refunded", "voided"]);
+    expect(totals["test-only"]).toBe(4);
+  });
+
+  test("takes a constructor with its class: a call by the class's name may construct it", () => {
+    const listed = names(sameNameDead().rows);
+    expect(listed).not.toContain("Drawer");
+    expect(listed).not.toContain("Drawer.__init__");
+  });
+
+  test("leaves a function nothing calls in the unused list, with the count", () => {
+    expect(sameNameDead().rows.find((row) => row.qualifiedName === "nobody")).toMatchObject({ category: "unused", unresolvedSameName: 1 });
+  });
+});
