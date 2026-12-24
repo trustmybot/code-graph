@@ -9,7 +9,8 @@ live in `.code-graph/` in the repo's top folder (a linked worktree uses its main
 and the language tools it installs in the `code-graph` state folder
 (`$XDG_STATE_HOME/code-graph`, or `CODE_GRAPH_STATE_DIR`).
 
-The design, what the graph holds and why, is [docs/CODE_GRAPH.md](docs/CODE_GRAPH.md).
+The design, what the graph holds and why, is [docs/CODE_GRAPH.md](docs/CODE_GRAPH.md), which also
+lists the [product's names](docs/CODE_GRAPH.md#names).
 
 ## Install
 
