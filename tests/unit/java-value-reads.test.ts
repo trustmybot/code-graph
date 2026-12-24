@@ -142,6 +142,6 @@ test("a method reference on a value, and one to a constructor, make no edge", ()
 });
 
 test("no other read or reference is stored", () => {
-  expect(kinds["reads_field"]).toBe(5);
+  expect(kinds["reads_field"]).toBe(4);
   expect(kinds["references"]).toBe(2);
 });

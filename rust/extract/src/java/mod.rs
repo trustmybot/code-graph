@@ -367,7 +367,7 @@ fn reads_a_value(node: Node<'_>) -> bool {
     }
 }
 
-/// Every name the file declares a variable by, anywhere in it; without `fields`, every one but its
+/// Every name a variable is declared by anywhere in `root`; without `fields`, every one but the
 /// fields: the parameters, locals and pattern variables, each of which shadows a field in its scope (6.4.1).
 fn variables_of(root: Node<'_>, src: &Source16, fields: bool) -> HashSet<String> {
     let mut names = HashSet::new();
@@ -463,8 +463,8 @@ struct Lookup<'j, 'a, 't> {
     java: &'j Java<'a, 't>,
     imports: Imports,
     variables: HashSet<String>,
-    /// The variables of the file that are no fields.
-    locals: HashSet<String>,
+    /// The variables that are no fields, by the member of a type they are declared in.
+    locals: RefCell<HashMap<usize, Rc<HashSet<String>>>>,
     hiding: HashSet<String>,
     top_types: HashMap<String, usize>,
     /// What `members_of` found, by type.
@@ -792,7 +792,7 @@ impl<'a, 't> Java<'a, 't> {
             java: self,
             imports: imports_of(root, self.src),
             variables: variables_of(root, self.src, true),
-            locals: variables_of(root, self.src, false),
+            locals: RefCell::default(),
             hiding,
             top_types,
             members: RefCell::default(),
@@ -1129,14 +1129,42 @@ impl<'t> Lookup<'_, '_, 't> {
         }
     }
 
-    /// The constant a simple expression name means where `from` is the innermost type around it
-    /// (6.4.1, 6.5.6.1): the field of the nearest type around that declares one by the name. A
-    /// variable of the name anywhere in the file may shadow it, and a type that has a supertype may
-    /// inherit a field of the name, which is nearer than any field of a type around it.
-    fn constant_named(&self, name: &str, from: Option<usize>) -> Option<usize> {
-        if self.locals.contains(name) {
-            return None;
+    /// Whether a variable that is no field is declared by `name` in the member of the type `t` that
+    /// `node` is written in: a parameter, a local, a lambda's parameter or a pattern variable, any of
+    /// which may shadow a field of `t` where `node` is (6.4.1).
+    fn shadowed_in(&self, t: usize, node: Node<'_>, name: &str) -> bool {
+        let body = self
+            .decl(t)
+            .node
+            .child_by_field_name("body")
+            .map(|b| b.id());
+        let mut member = node;
+        while let Some(parent) = member.parent() {
+            let holder = if parent.kind() == "enum_body_declarations" {
+                parent.parent()
+            } else {
+                Some(parent)
+            };
+            if holder.map(|h| h.id()) == body {
+                break;
+            }
+            member = parent;
         }
+        let known = self.locals.borrow().get(&member.id()).cloned();
+        let locals = known.unwrap_or_else(|| {
+            let found = Rc::new(variables_of(member, self.java.src, false));
+            self.locals.borrow_mut().insert(member.id(), found.clone());
+            found
+        });
+        locals.contains(name)
+    }
+
+    /// The constant the simple expression name `node` means where `from` is the innermost type around
+    /// it (6.4.1, 6.5.6.1): the field of the nearest type around that declares one by the name. A
+    /// variable of the name in the same member of that type may shadow it, and a type that has a
+    /// supertype may inherit a field of the name, which is nearer than any field of a type around it.
+    fn constant_named(&self, node: Node<'_>, from: Option<usize>) -> Option<usize> {
+        let name = &self.text(node);
         let mut at = from;
         while let Some(t) = at {
             if self
@@ -1145,7 +1173,9 @@ impl<'t> Lookup<'_, '_, 't> {
                 .get(&t)
                 .is_some_and(|f| f.contains_key(name))
             {
-                return self.constant_of(t, name);
+                return self
+                    .constant_of(t, name)
+                    .filter(|_| !self.shadowed_in(t, node, name));
             }
             let decl = self.decl(t);
             let kind = decl.kind?;
@@ -1170,7 +1200,7 @@ impl<'t> Lookup<'_, '_, 't> {
                 kind: FIELD_READ,
                 name: node,
                 hint: None,
-                target: self.constant_named(&self.text(node), from)?,
+                target: self.constant_named(node, from)?,
             }),
             "field_access" => {
                 let object = node.child_by_field_name("object")?;
@@ -1315,6 +1345,15 @@ mod tests {
             let text = format!("class A {{\n  static final int LIMIT;\n  {body}\n}}\n");
             assert_eq!(value_edges(&text), [] as [&str; 0], "{body}");
         }
+    }
+
+    #[test]
+    fn a_name_shadowed_in_one_member_is_still_read_in_another() {
+        let text = "class A {\n  static final int LIMIT = 1;\n  int f(int LIMIT) { return LIMIT; }\n  int g() { return LIMIT; }\n  int h() { Runnable r = new Runnable() { public void run() { int LIMIT = 2; } }; return LIMIT; }\n}\nenum E {\n  ONE;\n  static final int LIMIT = 1;\n  int f(int LIMIT) { return LIMIT; }\n  int g() { return LIMIT; }\n}\n";
+        assert_eq!(
+            value_edges(text),
+            ["A.g reads_field A.LIMIT", "E.g reads_field E.LIMIT"]
+        );
     }
 
     #[test]
