@@ -259,3 +259,64 @@ describe.each(strategies)("%s", (layer) => {
     expect(above.map((row) => row.pair)).toEqual(["Cache Store", "Disk Store", "Real Probe", "Remote Source", "Store Root"]);
   });
 });
+
+// Methods that lose their place in a list to an unresolved use of their name: one project without such uses, one with them.
+const PROVEN: Record<string, string> = {
+  "tsconfig.json": FILES["tsconfig.json"]!,
+  "src/stores.ts": lines(
+    "export interface Store { tested(): void; chained(): void; idle(): void; probed(): void }",
+    "export class Disk implements Store { tested() {} chained() {} idle() {} probed() {} }",
+    "export class Plain { tested() {} chained() {} idle() {} probed() {} }",
+  ),
+  "src/run.ts": lines(
+    'import type { Disk, Plain } from "./stores";',
+    "export function run(disk: Disk, plain: Plain) { disk.chained(); plain.chained(); }",
+  ),
+  "tests/a.test.ts": lines(
+    'import { run } from "../src/run";',
+    'import { Disk, Plain } from "../src/stores";',
+    "declare function test(name: string, run: () => void): void;",
+    'test("both", () => { const disk = new Disk(); const plain = new Plain(); disk.tested(); plain.tested(); run(disk, plain); });',
+  ),
+};
+const UNRESOLVED: Record<string, string> = {
+  "src/loose.ts": lines("export function loose(cfg: any) { cfg.tested(); cfg.chained(); cfg.idle(); }"),
+  "tests/loose.test.ts": lines("export function probe(cfg: any) { cfg.probed(); }"),
+};
+
+describe("a method an unresolved use of its name takes out of a list is in exactly one count", () => {
+  const dbs: Database[] = [];
+  const roots: string[] = [];
+  beforeAll(async () => {
+    for (const files of [PROVEN, { ...PROVEN, ...UNRESOLVED }]) {
+      const root = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-dead-left-out-")));
+      roots.push(root);
+      git(root, "init", "-q");
+      const sha = commitFiles(root, { ".gitignore": RECORD_IGNORE, ...files }, "stores");
+      const built = openGraphDb(root, null);
+      dbs.push(built);
+      for (const strategy of strategies) await buildLayer(built, root, sha, strategy, { force: true, strategy });
+    }
+  }, 600_000);
+  afterAll(() => {
+    for (const built of dbs) built.close();
+    for (const root of roots) rmSync(root, { recursive: true, force: true });
+  });
+
+  test.each(strategies)("%s", (layer) => {
+    const [before, after] = dbs.map((built) => {
+      const names = (category: DeadCodeOptions["category"]) => deadCode(built, layer, { category, kind: "method", limit: 200 }).rows.map((row) => row.qualifiedName).sort();
+      const { testOnlyLeftOut, unusedLeftOut } = deadCode(built, layer, { kind: "method" });
+      return { unused: names("unused"), testOnly: names("test-only"), fileLocal: names("file-local"), testOnlyLeftOut, unusedLeftOut };
+    });
+    expect(before).toEqual({
+      unused: ["Disk.idle", "Disk.probed", "Plain.idle", "Plain.probed"],
+      testOnly: ["Disk.chained", "Disk.tested", "Plain.chained", "Plain.tested"],
+      fileLocal: [],
+      testOnlyLeftOut: 0,
+      unusedLeftOut: 0,
+    });
+    // The four of `test-only`, called by a test or through `run`, and the two of `unused` that implement the interface's.
+    expect(after).toEqual({ unused: ["Plain.idle", "Plain.probed"], testOnly: [], fileLocal: [], testOnlyLeftOut: 4, unusedLeftOut: 2 });
+  });
+});

@@ -392,7 +392,7 @@ struct Listed {
 /// What may use a symbol that nothing is proven to use, or nothing but tests, or write a table.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LeftOut {
-    /// An unresolved use in production code has the name of a symbol only tests call.
+    /// An unresolved use in production code has the name of a symbol tests alone reach.
     UnresolvedUse,
     /// An unresolved use has the name of a method an interface or an abstract class declares, and
     /// nothing else uses the method that implements it.
@@ -970,10 +970,13 @@ fn symbol_rows(
         may_refs.extend(by_name.get(&id).into_iter().flatten());
         let may_judged: Vec<Judged> = may_refs.iter().map(|r| judged(r)).collect();
         let may_test = judge.verdicts(db, layer, &may_judged)?;
+        // A use by name alone does not decide `test-only` here: `maybe_used` below holds such a symbol
+        // back from the list and counts it.
         let may_callers: Vec<(&str, bool)> = may_refs
             .iter()
             .zip(may_test)
-            .map(|(r, test)| (r.path.as_str(), test.is_some()))
+            .enumerate()
+            .map(|(at, (r, test))| (r.path.as_str(), test.is_some() || at >= proven_mays))
             .collect();
         let holder = holders.get(&id).copied();
         let of_holder = |refs| refs_of_holder(refs, holder, id);
@@ -1008,10 +1011,16 @@ fn symbol_rows(
         )?;
         let using: Vec<Judged> = calling.iter().chain(&may_refs).map(|r| judged(r)).collect();
         let tests = judge.verdicts(db, layer, &using)?;
-        let using = using.iter().zip(tests).map(|(user, test)| User {
-            id: user.id,
-            test: test.is_some(),
-        });
+        let proven = calling.len() + proven_mays;
+        let using = using
+            .iter()
+            .zip(tests)
+            .enumerate()
+            .filter(|(at, (_, test))| *at < proven || test.is_some())
+            .map(|(_, (user, test))| User {
+                id: user.id,
+                test: test.is_some(),
+            });
         users.insert(id, using.collect());
         found.push((symbol, category));
     }
@@ -1047,6 +1056,10 @@ fn symbol_rows(
             _ => match category {
                 Some(category) => category,
                 None if used_by_name.contains(&id) => UNUSED,
+                // Without the unresolved use of its name it would be at the end of a test's chain.
+                None if maybe_used.contains(&id) && users[&id].iter().any(|user| !user.test) => {
+                    TEST_ONLY
+                }
                 None => continue,
             },
         };
