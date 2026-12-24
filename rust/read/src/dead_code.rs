@@ -3,8 +3,8 @@
 //! rule for test code, so the listing and the card agree.
 use crate::areas::{self, AreaFilter};
 use crate::card::{
-    CALL_EDGES, Judged, NAMED_SOURCE, TYPE_USE_EDGE, TestJudge, is_table_node, json_ids,
-    placeholders, text,
+    CALL_EDGES, IMPLEMENTS_EDGE, Judged, NAMED_SOURCE, TYPE_USE_EDGE, TestJudge, is_table_node,
+    json_ids, placeholders, text,
 };
 use crate::duplicates::split_top_level;
 use crate::find::{SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row};
@@ -16,7 +16,7 @@ use crate::layer::EXTRACTOR_VERSION;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// The four lists, in the order the answer gives them: `DEAD_CODE_CATEGORIES`.
 const UNUSED: &str = "unused";
@@ -1407,29 +1407,65 @@ fn super_calls(db: &Connection, ids: &[i64]) -> rusqlite::Result<HashSet<(i64, i
     .collect()
 }
 
-/// Those of `above`, methods of the name of one that takes `own`, that it may override: the ones that
-/// take the same types, else, as a type argument may stand for a type parameter, as many. A language
-/// with no overloads has no entry in `parameters`, and any of them counts.
-fn overridden(
-    own: Option<&Vec<String>>,
-    above: &[i64],
-    parameters: &HashMap<i64, Vec<String>>,
-) -> Vec<i64> {
-    let of_kind = |fits: &dyn Fn(&Vec<String>, &Vec<String>) -> bool| -> Vec<i64> {
-        above
+/// The methods of the types of a layer that a type above them, or below, may share.
+#[derive(Default)]
+struct Members {
+    /// The methods of each type, by name.
+    by_name: HashMap<i64, HashMap<String, Vec<i64>>>,
+    /// What each method of a language with overloads takes. A method with no entry, as every one of
+    /// another language, may take anything.
+    parameters: HashMap<i64, Vec<String>>,
+    /// The methods of a language whose method implements a trait's only in the trait's own
+    /// implementation block, each with the traits of its block: None for one nothing proves, and no
+    /// entry for a method outside such a block.
+    blocks: HashMap<i64, Vec<Option<i64>>>,
+}
+
+impl Members {
+    fn named(&self, holder: i64, name: &str) -> &[i64] {
+        let methods = self.by_name.get(&holder).and_then(|names| names.get(name));
+        methods.map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether a method may implement the members of the type `above`, by where it is written.
+    fn stands_for(&self, method: i64, above: i64) -> bool {
+        self.blocks
+            .get(&method)
+            .is_none_or(|traits| traits.iter().any(|t| t.is_none_or(|id| id == above)))
+    }
+
+    /// Whether two methods take the same types; None when what one takes is not known.
+    fn same_types(&self, a: i64, b: i64) -> Option<bool> {
+        Some(self.parameters.get(&a)? == self.parameters.get(&b)?)
+    }
+
+    /// Those of the methods `name` of `holder` that may be `member`, a method of that name of the type
+    /// `above`: the ones that take the same types, else, as a type argument may stand for a type
+    /// parameter, those that take as many and not the types of another member of `above`. With them,
+    /// whether one takes the same types.
+    fn overriding(&self, holder: i64, name: &str, above: i64, member: i64) -> (Vec<i64>, bool) {
+        let own: Vec<i64> = self
+            .named(holder, name)
             .iter()
-            .filter(|id| match (own, parameters.get(id)) {
-                (Some(own), Some(theirs)) => fits(own, theirs),
-                _ => true,
-            })
             .copied()
-            .collect()
-    };
-    let same = of_kind(&|own, theirs| own == theirs);
-    if same.is_empty() {
-        of_kind(&|own, theirs| own.len() == theirs.len())
-    } else {
-        same
+            .filter(|id| self.stands_for(*id, above))
+            .collect();
+        let of = |fits: &dyn Fn(i64) -> bool| -> Vec<i64> {
+            own.iter().copied().filter(|id| fits(*id)).collect()
+        };
+        let same = of(&|id| self.same_types(id, member) != Some(false));
+        if same.iter().any(|id| {
+            self.same_types(*id, member) == Some(true) || !self.parameters.contains_key(&member)
+        }) {
+            return (same, true);
+        }
+        let count = |id: i64| self.parameters.get(&id).map(Vec::len);
+        let others = self.named(above, name);
+        let as_many = of(&|id| {
+            count(id).is_none_or(|n| Some(n) == count(member))
+                && !others.iter().any(|o| self.same_types(id, *o) == Some(true))
+        });
+        (as_many, false)
     }
 }
 
@@ -1442,13 +1478,43 @@ struct Inherited {
     by_name: HashMap<i64, Vec<RefInto>>,
 }
 
+/// A method of a type, as `inherited_callers` reads it.
+struct MemberRow {
+    id: i64,
+    holder: i64,
+    name: String,
+    /// Whether an interface or a trait holds it.
+    interface: bool,
+    /// Its signature, in a language with overloads.
+    signature: Option<String>,
+    /// Whether its language says by the block it is written in which trait it implements.
+    in_block: bool,
+}
+
+/// The trait each of `methods` implements, by the implementation block it stands in; None for one
+/// nothing proves.
+fn implemented_traits(
+    db: &Connection,
+    methods: &[i64],
+) -> rusqlite::Result<Vec<(i64, Option<i64>)>> {
+    if methods.is_empty() {
+        return Ok(Vec::new());
+    }
+    db.prepare_cached(&format!(
+        "SELECT e.src_id, e.dst_id FROM edges e WHERE e.src_id IN (SELECT value FROM json_each(?)) AND e.kind = '{IMPLEMENTS_EDGE}'"
+    ))?
+    .query_map([json_ids(methods)], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .collect()
+}
+
 /// The callers each method of `symbols` has through a type above its class
 /// (trustmybot/code-graph#58): the calls and may edges into a method of the same name of a base class
 /// or of an interface (`ancestors_of`), as a may edge to an override would be, where the language's
 /// resolution makes none. An abstract method, one of `declared_only`, counts as an interface's does. A
 /// method a class inherits implements the interfaces the class names too. A
-/// call from the override itself, and one through `super`, is no use of it, nor is a use of an
-/// overload it does not override, in Java.
+/// call from the override itself, and one through `super`, is no use of it, nor is a use of a member it
+/// does not implement (`Members::overriding`): another overload, in Java, or another trait's method, in
+/// Rust.
 fn inherited_callers(
     db: &Connection,
     layer: &str,
@@ -1475,40 +1541,60 @@ fn inherited_callers(
     if held.is_empty() {
         return Ok(Inherited::default());
     }
-    // The methods of each type by name, and the names each declares with no body.
-    let mut by_type_name: HashMap<(i64, String), Vec<i64>> = HashMap::new();
-    let mut declared: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut members = Members::default();
+    // The methods each type declares with no body, by name, and each of them with its name.
+    let mut declared: HashMap<i64, Vec<(String, i64)>> = HashMap::new();
     let mut bodiless: Vec<(i64, String)> = Vec::new();
     let mut interfaces: HashSet<i64> = HashSet::new();
-    // What each method of a language with overloads takes.
-    let mut parameters: HashMap<i64, Vec<String>> = HashMap::new();
-    let rows: Vec<(i64, i64, String, bool, Option<String>)> = db
+    let rows: Vec<MemberRow> = db
         .prepare_cached(&format!(
-            "SELECT m.id, m.parent_id, m.name, p.makes_objects = 0, iif(m.path LIKE '%.java', m.signature, NULL) FROM symbols m JOIN symbols p ON p.id = m.parent_id WHERE m.parent_id IN (SELECT value FROM json_each(?)) AND m.kind = '{METHOD_KIND}' ORDER BY m.id"
+            "SELECT m.id, m.parent_id, m.name, p.makes_objects = 0, iif(m.path LIKE '%.java', m.signature, NULL), m.path LIKE '%.rs'
+            FROM symbols m JOIN symbols p ON p.id = m.parent_id WHERE m.parent_id IN (SELECT value FROM json_each(?)) AND m.kind = '{METHOD_KIND}' ORDER BY m.id"
         ))?
         .query_map(params![json_ids(&held)], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
+            Ok(MemberRow {
+                id: row.get(0)?,
+                holder: row.get(1)?,
+                name: row.get(2)?,
+                interface: row.get(3)?,
+                signature: row.get(4)?,
+                in_block: row.get(5)?,
+            })
         })?
         .collect::<rusqlite::Result<_>>()?;
-    for (id, holder, name, interface, signature) in rows {
+    let in_blocks: Vec<i64> = rows.iter().filter(|m| m.in_block).map(|m| m.id).collect();
+    members.blocks = in_blocks.iter().map(|id| (*id, Vec::new())).collect();
+    for (method, of) in implemented_traits(db, &in_blocks)? {
+        members.blocks.entry(method).or_default().push(of);
+    }
+    for MemberRow {
+        id,
+        holder,
+        name,
+        interface,
+        signature,
+        ..
+    } in rows
+    {
         let takes = signature.and_then(|s| parameter_types(&name, &s));
-        parameters.extend(takes.map(|types| (id, types)));
+        members.parameters.extend(takes.map(|types| (id, types)));
         if interface {
             interfaces.insert(holder);
         }
         if interface || declared_only.contains(&id) {
-            declared.entry(holder).or_default().push(name.clone());
+            declared.entry(holder).or_default().push((name.clone(), id));
             bodiless.push((id, name.clone()));
         }
-        by_type_name.entry((holder, name)).or_default().push(id);
+        let named = members.by_name.entry(holder).or_default();
+        named.entry(name).or_default().push(id);
     }
-    let above_methods: Vec<i64> = by_type_name.values().flatten().copied().collect();
+    let above_methods: Vec<i64> = members
+        .by_name
+        .values()
+        .flat_map(HashMap::values)
+        .flatten()
+        .copied()
+        .collect();
     let mut calling = refs_into(db, &above_methods, &CALL_EDGES)?;
     let through_super = super_calls(db, &above_methods)?;
     calling.retain(|r| !through_super.contains(&(r.id, r.target)));
@@ -1521,21 +1607,40 @@ fn inherited_callers(
     // a body to, as it may of one they only declare.
     let above: HashSet<i64> = ancestors.values().flatten().copied().collect();
     interfaces.retain(|id| above.contains(id));
-    let of_type = |holder: i64, name: &str| by_type_name.get(&(holder, name.to_string()));
-    // For each method a class inherits, the methods of the interfaces the class names it implements.
+    // The methods of the types above each method that it may override or implement.
+    let mut overridden: HashMap<i64, BTreeSet<i64>> = HashMap::new();
     let bases = ancestors_of(db, &implementers, &extends_class())?;
-    let mut implemented: HashMap<i64, HashSet<i64>> = HashMap::new();
-    for class in &implementers {
-        for &interface in &ancestors[class] {
-            for name in declared.get(&interface).into_iter().flatten() {
-                if of_type(*class, name).is_some() {
-                    continue;
+    let types: BTreeSet<i64> = classes.iter().copied().collect();
+    for class in types {
+        for &above in &ancestors[&class] {
+            for name in members
+                .by_name
+                .get(&class)
+                .into_iter()
+                .flat_map(HashMap::keys)
+            {
+                for &member in members.named(above, name) {
+                    for method in members.overriding(class, name, above, member).0 {
+                        overridden.entry(method).or_default().insert(member);
+                    }
                 }
-                let inherited = bases[class].iter().find_map(|base| of_type(*base, name));
-                for method in inherited.into_iter().flatten() {
-                    let of = of_type(interface, name).map_or(&[][..], Vec::as_slice);
-                    let of = overridden(parameters.get(method), of, &parameters);
-                    implemented.entry(*method).or_default().extend(of);
+            }
+            // A method the class inherits implements what no method of its own surely does.
+            for (name, member) in declared.get(&above).into_iter().flatten() {
+                let (own, mut surely) = members.overriding(class, name, above, *member);
+                let mut found = !own.is_empty();
+                for &base in bases.get(&class).into_iter().flatten() {
+                    if surely {
+                        break;
+                    }
+                    let (inherited, same) = members.overriding(base, name, above, *member);
+                    if same || !found {
+                        for method in &inherited {
+                            overridden.entry(*method).or_default().insert(*member);
+                        }
+                    }
+                    found |= !inherited.is_empty();
+                    surely = same;
                 }
             }
         }
@@ -1545,27 +1650,15 @@ fn inherited_callers(
         let Some(class) = method.parent_id else {
             continue;
         };
-        let above: Vec<i64> = ancestors
-            .get(&class)
-            .into_iter()
-            .flatten()
-            .filter_map(|above| of_type(*above, &method.row.name))
-            .flat_map(|above| overridden(parameters.get(&method.row.id), above, &parameters))
-            .chain(
-                implemented
-                    .get(&method.row.id)
-                    .into_iter()
-                    .flatten()
-                    .copied(),
-            )
-            .collect();
+        let above = overridden.get(&method.row.id);
         for (refs, callers, by_name) in [
             (&into_above, &mut inherited.proven, false),
             (&named_above, &mut inherited.by_name, true),
         ] {
             let itself = by_name && interfaces.contains(&class);
             let of_method: Vec<RefInto> = above
-                .iter()
+                .into_iter()
+                .flatten()
                 .chain(itself.then_some(&method.row.id))
                 .flat_map(|above| refs.get(above).into_iter().flatten())
                 .filter(|r| r.id != method.row.id && r.id != r.target)

@@ -18,7 +18,7 @@ use crate::summary::{file_summary, is_readme, readme_summary};
 use crate::tool_edges::{ToolEdges, still_built_with, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
 use code_graph_extract::contract::{
-    ExtractedEdge, ExtractedExport, HERITAGE, PathConstant, RE_EXPORT, RUNS, TYPE_USE,
+    ExtractedEdge, ExtractedExport, HERITAGE, IMPLEMENTS, PathConstant, RE_EXPORT, RUNS, TYPE_USE,
     UnfinishedPath, WHOLE_READ, labels,
 };
 use code_graph_extract::{STYLED_MARKUP, STYLESHEETS, TOO_DEEP, on_deep_stack};
@@ -1141,8 +1141,8 @@ fn apply_layer(
                 && (kind != VALUE_REFERENCE || value_reads.insert((*symbol_index, proof.dst)))
                 && (kind != TYPE_USE || type_uses.insert((*symbol_index, proof.dst)))
             {
-                // A re-export uses nothing, so it is no reference of the layer's count.
-                written += i64::from(kind != RE_EXPORT);
+                // These two use nothing, so they are no references of the layer's count.
+                written += i64::from(![RE_EXPORT, IMPLEMENTS].contains(&kind));
                 write::write_edge(
                     db,
                     layer,
@@ -1158,6 +1158,9 @@ fn apply_layer(
                     },
                 )
                 .map_err(sql)?;
+            } else if kind == IMPLEMENTS {
+                // That the method is some trait's is known, so it is told apart from one of none.
+                write::write_edge(db, layer, &edge_row(*symbol_index, edge)).map_err(sql)?;
             }
             continue;
         }

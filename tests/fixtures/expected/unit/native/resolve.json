@@ -42,9 +42,9 @@
   "the Collector's settingRead edge of [\"db\"] in ./missing.yaml": {"src":0,"kind":"reads_config","dst_name":"db","line":1,"hint":"./missing.yaml","pos":0,"key":["db"]},
   "the Collector's settingRead edge of [\"db\"] in ./other.any": {"src":0,"kind":"reads_config","dst_name":"db","line":1,"hint":"./other.any","pos":0,"key":["db"]},
   "the Collector's settingRead edge of [] in ./conf.yaml": {"src":0,"kind":"reads_config","dst_name":"","line":1,"hint":"./conf.yaml","pos":0,"key":[]},
-  "the edge sets": {"nameOnly":["covers"],"proofOnly":["reads_config","reads_field","writes_field","references","reads_file","uses_type","re_exports"],"field":["reads_field","writes_field"]},
+  "the edge sets": {"nameOnly":["covers"],"proofOnly":["reads_config","reads_field","writes_field","references","reads_file","uses_type","re_exports","implements"],"field":["reads_field","writes_field"]},
   "the scope case": {"answers":[{"target":{"dst":4,"how":"exact"},"state":"resolved"},{"target":{"dst":2,"how":"exact"},"state":"resolved"},{"target":{"dst":3,"how":"exact"},"state":"resolved"},{"target":null,"state":"unresolved"},{"target":null,"state":"unresolved"},{"target":{"dst":6,"how":"exact"},"state":null},{"target":null,"state":"unresolved"},{"target":null,"state":"unresolved"},{"target":{"dst":11,"how":"exact"},"state":"resolved"},{"target":{"dst":17,"how":"exact"},"state":"resolved"},{"target":null,"state":"unresolved"},{"target":null,"state":"unresolved"},{"target":{"dst":20,"how":"exact"},"state":null},{"target":{"dst":22,"how":"exact"},"state":"resolved"}],"unresolvedImports":0},
-  "this repo at the frozen commit: answers": {"$sha256":"3d3fb000794e9080044951930370d8640c7fcb268daf3efd208c214687690bd5","$length":5981052},
-  "this repo at the frozen commit: counts": {"files":695,"references":136467,"resolved":34330,"external":21618,"unresolvedImports":4},
+  "this repo at the frozen commit: answers": {"$sha256":"c21ee72b44251f73a883cb4d74bd3914c75bd0b7f3cd9e7303d745d9fbcf398c","$length":5984069},
+  "this repo at the frozen commit: counts": {"files":695,"references":136546,"resolved":34363,"external":21618,"unresolvedImports":4},
   "two declarations of one name, or data bound twice": {"answers":[{"target":null,"state":"unresolved"},{"target":{"dst":8,"how":"exact"},"state":null},{"target":null,"state":"unresolved"}],"unresolvedImports":0}
 }

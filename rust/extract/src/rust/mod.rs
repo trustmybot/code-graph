@@ -569,9 +569,7 @@ impl<'a, 't> RustFile<'a, 't> {
             }
         }
         for (item, of) in std::mem::take(&mut self.implementations) {
-            if let Some(edge) = self.trait_of(item, of) {
-                self.out.push_edge(edge);
-            }
+            self.implementation(item, of);
         }
         for declaration in std::mem::take(&mut self.uses) {
             self.use_given(declaration);

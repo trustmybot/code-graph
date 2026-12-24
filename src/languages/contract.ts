@@ -53,7 +53,9 @@ export type EdgeType =
   | 'uses_type'
   // From a file to what it re-exports: a symbol, or for a star the file it names (TypeScript, TSX
   // and JavaScript so far). It uses nothing.
-  | 're_exports';
+  | 're_exports'
+  // From a method to the trait whose implementation block it stands in (Rust). It uses nothing.
+  | 'implements';
 
 /**
  * The edges from code to a field it reads or writes (CODE_GRAPH.md, "Edges on proof"): from the

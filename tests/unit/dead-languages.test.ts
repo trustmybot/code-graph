@@ -286,6 +286,27 @@ const JAVA: Record<string, string> = {
   "src/main/java/geo/Loose.java": java("geo", "public class Loose {", "  public double area() { return 1; }", "}"),
   "src/main/java/far/Far.java": java("far", "import geo.Shape;", "public class Far extends geo.Kept implements Shape.Part {", "  public int run() { return 1; }", "  public int rest() { return 1; }", "}"),
   "src/main/java/far/Again.java": java("far", "import geo.*;", "public abstract class Again extends Kept implements Shape<String> {}"),
+  // Each overload of an interface's method is used or not on its own, whichever class holds it.
+  "src/main/java/sink/Sink.java": java("sink", "public interface Sink<T> {", "  void put(String s);", "  void put(String s, T t);", "  void skip(String s);", "}"),
+  "src/main/java/sink/Impl.java": java(
+    "sink",
+    "public class Impl implements Sink<Long> {",
+    "  public void put(String s) {}",
+    "  public void put(int i) {}",
+    "  public void put(String s, Long t) {}",
+    "  public void put(int i, int j, int k) {}",
+    "  public void skip(String s) {}",
+    "}",
+  ),
+  "src/main/java/sink/Held.java": java("sink", "public class Held {", "  public void put(String s) {}", "  public void put(int i) {}", "  public void put(String s, Long t) {}", "  public void skip(String s) {}", "}"),
+  "src/main/java/sink/Heir.java": java("sink", "public class Heir extends Held implements Sink<Long> {", "  public void put(int i, int j, int k) {}", "}"),
+  "src/main/java/sink/Run.java": java(
+    "sink",
+    "public class Run {",
+    "  static void all(Sink<Long> s) { s.put(\"x\"); s.put(\"x\", 1L); }",
+    "  public static void main(String[] a) { all(new Impl()); all(new Heir()); }",
+    "}",
+  ),
   "src/main/java/geo/Use.java": java(
     "geo",
     "public class Use {",
@@ -332,11 +353,18 @@ inBoth("java", JAVA, { runs: javaFound, required: jdkRequired, name: "JDK" }, (l
     expect(at("Circle.put")).toEqual(layer === TYPE ? [8] : []);
   });
 
+  test("an overload beside the one that takes the member's own types is no use of it, in the class or in one it inherits from", () => {
+    expect(at("Impl.put")).toEqual([6, 8]);
+    expect(at("Held.put")).toEqual([6]);
+    expect(at("Heir.put")).toEqual([5]);
+    expect(unused(layer)).toEqual(expect.arrayContaining(["Impl.skip", "Held.skip"]));
+  });
+
   test("a type's heritage clause is an edge to each type of the repo it names", () => {
     const above = db()
       .query("SELECT s.qualified_name || ' ' || d.qualified_name AS pair FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND e.kind = 'uses_type' AND e.hint = '<heritage>' ORDER BY pair")
       .all(layer) as { pair: string }[];
-    expect(above.map((row) => row.pair)).toEqual(["Again Kept", "Again Shape", "Below Values", "Circle Base", "Circle Shape", "Far Kept", "Far Shape.Part"]);
+    expect(above.map((row) => row.pair)).toEqual(["Again Kept", "Again Shape", "Below Values", "Circle Base", "Circle Shape", "Far Kept", "Far Shape.Part", "Heir Held", "Heir Sink", "Impl Sink"]);
   });
 });
 
@@ -396,6 +424,8 @@ const RUST: Record<string, string> = {
     "mod core;",
     "mod star;",
     "mod own;",
+    "mod twice;",
+    "mod glob;",
     "pub use crate::core::exported;",
     "pub use self::core::{renamed as other, used};",
     "pub use star::*;",
@@ -449,6 +479,23 @@ const RUST: Record<string, string> = {
     "impl Here for Loose { fn here(&self) -> i32 { 1 } }",
     "pub fn ask(h: &dyn Here) -> i32 { h.here() }",
   ),
+  "src/twice.rs": lines(
+    "use crate::glob::*;",
+    "pub trait One { fn hit(&self); }",
+    "pub trait Two { fn hit(&self); }",
+    "pub struct Both;",
+    "impl One for Both { fn hit(&self) {} }",
+    "impl Two for Both { fn hit(&self) {} }",
+    "pub struct Own;",
+    "impl One for Own { fn hit(&self) {} }",
+    "impl Own { pub fn hit(&self, _: i32) {} }",
+    // Its trait is one only a glob import names, which no edge proves.
+    "pub struct Star;",
+    "impl One for Star { fn hit(&self) {} }",
+    "impl Starred for Star { fn hit(&self) {} }",
+    "pub fn go(a: &dyn One) { a.hit(); }",
+  ),
+  "src/glob.rs": lines("pub trait Starred { fn hit(&self); }"),
   "src/core.rs": lines(...["exported", "used", "renamed", "lone", "through_alias"].map((name) => `pub fn ${name}() -> i32 { 1 }`)),
   "src/star.rs": lines("pub fn starred() -> i32 { 1 }", "fn hidden() -> i32 { 1 }"),
   "src/own.rs": lines(...["private_use", "private_too", "nested", "for_crate"].map((name) => `pub fn ${name}() -> i32 { 1 }`)),
@@ -470,6 +517,15 @@ inBoth("rust", RUST, { runs: runs("rust-analyzer", "--version"), required: requi
     expect(unused(layer)).toEqual(expect.arrayContaining(["Disk.unasked", "Disk.long", "Disk.extra", "Of.unasked", "Loose.load"]));
   });
 
+  test("a use of a trait's method uses no method of another trait's block, nor an inherent one", () => {
+    const at = (name: string) => deadCode(db(), layer, { category: "unused", limit: 200 }).rows.filter((row) => row.qualifiedName === name).map((row) => row.line);
+    // By name the call `a.hit()` may be of either trait.
+    expect(at("Both.hit")).toEqual(layer === TYPE ? [6] : []);
+    expect(at("Own.hit")).toEqual([9]);
+    // Which trait the second block is of is not proven, so its method may be the one called.
+    expect(at("Star.hit")).toEqual([]);
+  });
+
   test("what only a public `use` gives again is re-export-only; a private `use` gives nothing", () => {
     each(["exported", "renamed", "starred", "through_alias", "nested", "for_crate"], (name) => expect(reached(layer, name)).toBe("re-export-only"));
     each(["lone", "hidden", "private_use", "private_too"], (name) => expect(reached(layer, name)).toBe("unused"));
@@ -480,6 +536,6 @@ inBoth("rust", RUST, { runs: runs("rust-analyzer", "--version"), required: requi
     const above = db()
       .query("SELECT s.name || ' ' || d.name AS pair FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND e.kind = 'uses_type' AND e.hint = '<heritage>' ORDER BY pair")
       .all(layer) as { pair: string }[];
-    expect(above.map((row) => row.pair)).toEqual(["Disk Store", "Loose Here", "Of Store"]);
+    expect(above.map((row) => row.pair)).toEqual(["Both One", "Both Two", "Disk Store", "Loose Here", "Of Store", "Own One", "Star One"]);
   });
 });

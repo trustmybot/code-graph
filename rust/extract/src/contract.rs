@@ -42,6 +42,10 @@ pub const TYPE_USE_OF_VALUE: &str = "typeof";
 /// The hint the graph stores on a use of a type a heritage clause writes (`ExtractedEdge::heritage`).
 /// No module has it: a specifier holds no `<`.
 pub const HERITAGE: &str = "<heritage>";
+/// The kind of an edge from a method to the trait whose implementation block, `impl Trait for Type`,
+/// it stands in, in Rust; it finds the trait as a `TYPE_USE` does. The graph keeps one that proves no
+/// trait too, with no end: a method with no such edge stands in no trait's block. It uses nothing.
+pub const IMPLEMENTS: &str = "implements";
 /// The kind of an edge from markup to a class or an id it names as text, which a stylesheet's rule
 /// may select by. `dst_name` is the name with its selector's mark, `.card` or `#main`. With a
 /// `local`, the name is read from what the file's import of a stylesheet binds under that name,

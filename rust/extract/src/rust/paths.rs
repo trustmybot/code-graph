@@ -7,7 +7,9 @@ use std::iter;
 use tree_sitter::Node;
 
 use super::{Binding, IMPL_ITEM, MOD_ITEM, RustFile, Space, field_text, is_module_scope};
-use crate::contract::{ExtractedEdge, ExtractedExport, RE_EXPORT, TYPE_USE, WHOLE_MODULE};
+use crate::contract::{
+    ExtractedEdge, ExtractedExport, IMPLEMENTS, RE_EXPORT, TYPE_USE, WHOLE_MODULE,
+};
 use crate::tree16::{self, Source16, ancestors, named, start, start_line};
 
 /// The most `use` declarations a path is followed through in its file.
@@ -231,9 +233,39 @@ impl<'t> RustFile<'_, 't> {
         self.full_path(declaration, path, 0)
     }
 
+    /// What the implementation `item` of a trait for the type `of` gives: an edge from the type to
+    /// the trait, and one from each method written in it. A method's is made for a trait nothing
+    /// proves too, with neither a target nor a module.
+    pub(super) fn implementation(&mut self, item: Node<'t>, of: usize) {
+        let Some(written) = item.child_by_field_name("trait") else {
+            return;
+        };
+        let proven = self.trait_of(item, of);
+        let edge = proven.clone().unwrap_or_else(|| ExtractedEdge {
+            dst_name: self.text(written),
+            ..Default::default()
+        });
+        if let Some(proven) = proven {
+            self.out.push_edge(proven);
+        }
+        let body = item.child_by_field_name("body");
+        for function in body.into_iter().flat_map(named) {
+            if let Some(&method) = self.node_of.get(&function.id()) {
+                self.out.push_edge(ExtractedEdge {
+                    src: method,
+                    kind: IMPLEMENTS.to_string(),
+                    line: start_line(written),
+                    pos: None,
+                    heritage: None,
+                    ..edge.clone()
+                });
+            }
+        }
+    }
+
     /// The edge from the type `of`, which the implementation `item` is for, to the trait it
     /// implements: a trait of the file by its row, any other by the module it is in.
-    pub(super) fn trait_of(&mut self, item: Node<'t>, of: usize) -> Option<ExtractedEdge> {
+    fn trait_of(&mut self, item: Node<'t>, of: usize) -> Option<ExtractedEdge> {
         debug_assert_eq!(item.kind(), IMPL_ITEM);
         // `impl !Send for T` implements nothing.
         if tree16::children(item).iter().any(|c| c.kind() == "!") {
@@ -275,7 +307,7 @@ impl<'t> RustFile<'_, 't> {
 #[cfg(test)]
 mod tests {
     use super::super::extract_rust;
-    use crate::contract::{ExtractedEdge, Extraction, RE_EXPORT};
+    use crate::contract::{ExtractedEdge, Extraction, IMPLEMENTS, RE_EXPORT};
 
     fn edges(text: &str, wanted: fn(&ExtractedEdge) -> bool) -> Vec<String> {
         let Extraction { edges, symbols, .. } = extract_rust("src/lib.rs", text).expect("parsed");
@@ -315,6 +347,21 @@ mod tests {
                 "Deep self::a::deep",
                 "Whole crate::a",
                 "Piece self::a::part"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_method_of_an_implementation_block_implements_its_trait_and_an_inherent_one_none() {
+        let text = "mod a;\nuse a::Far as Near;\nuse a::*;\ntrait Own<T> { fn hit(&self); }\nstruct S;\nimpl Own<i32> for S { const N: u8 = 1; fn hit(&self) {} }\nimpl Near for S { fn hit(&self) {} fn other(&self) {} }\nimpl Starred for S { fn hit(&self) {} }\nimpl std::fmt::Debug for S { fn fmt(&self) {} }\nimpl S { fn hit(&self) { fn nested() {} } }\n";
+        assert_eq!(
+            edges(text, |e| e.kind == IMPLEMENTS),
+            [
+                "Own -",
+                "Far self::a",
+                "Far self::a",
+                "Starred -",
+                "std::fmt::Debug -"
             ]
         );
     }

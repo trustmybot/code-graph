@@ -37,6 +37,9 @@ pub(crate) const FIELD_WRITE_EDGE: &str = "writes_field";
 pub(crate) const TYPE_USE_EDGE: &str = "uses_type";
 /// From a file to what it re-exports, a symbol or, of a star, a file. It uses nothing.
 const RE_EXPORT_EDGE: &str = "re_exports";
+/// From a method to the trait whose implementation block it stands in: `IMPLEMENTS` in
+/// rust/extract/src/contract.rs. With no end, the trait is not proven.
+pub(crate) const IMPLEMENTS_EDGE: &str = "implements";
 /// `NODE_LABELS.type`: a class, or any other type.
 pub(crate) const TYPE_KIND: &str = "type";
 /// `NODE_LABELS.field`, `NODE_LABELS.dataSource` and `SQL_DATA.table`.
@@ -794,12 +797,12 @@ struct CalleeEdge {
 }
 
 /// The callees of `row`: what it and the unnamed functions it owns reference, one row each, reads
-/// of keys and fields, the types it names and what it re-exports, left out.
+/// of keys and fields, the types it names, what it re-exports and the trait it implements, left out.
 fn callee_rows(db: &Connection, row: &SymbolRow) -> rusqlite::Result<Vec<CalleeRow>> {
     let sql = format!(
         "SELECT e.dst_name, e.kind, e.line, e.resolution, e.call_state, e.reason, e.dst_id, d.qualified_name AS target_name, d.path AS target_path
            FROM edges e LEFT JOIN symbols d ON d.id = e.dst_id
-          WHERE (e.src_id = ? OR e.src_id IN (SELECT id FROM symbols WHERE named_id = ?)) AND e.kind NOT IN ('{SETTING_READ_EDGE}', '{FIELD_READ_EDGE}', '{FIELD_WRITE_EDGE}', '{TYPE_USE_EDGE}', '{RE_EXPORT_EDGE}') ORDER BY e.line"
+          WHERE (e.src_id = ? OR e.src_id IN (SELECT id FROM symbols WHERE named_id = ?)) AND e.kind NOT IN ('{SETTING_READ_EDGE}', '{FIELD_READ_EDGE}', '{FIELD_WRITE_EDGE}', '{TYPE_USE_EDGE}', '{RE_EXPORT_EDGE}', '{IMPLEMENTS_EDGE}') ORDER BY e.line"
     );
     let edges: Vec<CalleeEdge> = db
         .prepare_cached(&sql)?
@@ -1090,8 +1093,9 @@ pub(crate) fn listed_callers_and_importers(
 }
 
 /// Whether an edge `e` is an unresolved reference to its name, as SQL: an unresolved import is not one,
-/// and neither is a call whose target is known, one proven external or resolved to code that has no node.
-pub(crate) const UNRESOLVED_REFERENCE: &str = "e.resolution = 'unresolved' AND e.kind <> 'imports' AND (e.call_state IS NULL OR e.call_state = 'unresolved')";
+/// nor is the trait of a method's implementation block that nothing proves (`IMPLEMENTS_EDGE`), and
+/// neither is a call whose target is known, one proven external or resolved to code that has no node.
+pub(crate) const UNRESOLVED_REFERENCE: &str = "e.resolution = 'unresolved' AND e.kind NOT IN ('imports', 'implements') AND (e.call_state IS NULL OR e.call_state = 'unresolved')";
 
 /// The unresolved references on `layer` to the short name of `row`, each from the nearest named
 /// symbol around it, calls before reads, by path and line (`UNRESOLVED_REFERENCE`). A file has none, and

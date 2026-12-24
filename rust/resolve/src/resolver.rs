@@ -6,9 +6,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use code_graph_extract::contract::{
-    ExternalLookup, ExtractedEdge, ExtractedExport, LOADED, LOADED_VARIABLE, RE_EXPORT, READS_FILE,
-    RUNS, TYPE_USE, TYPE_USE_OF_VALUE, UNKNOWN_PATH, WHOLE_EXPORT, WHOLE_MODULE, WHOLE_READ,
-    labels,
+    ExternalLookup, ExtractedEdge, ExtractedExport, IMPLEMENTS, LOADED, LOADED_VARIABLE, RE_EXPORT,
+    READS_FILE, RUNS, TYPE_USE, TYPE_USE_OF_VALUE, UNKNOWN_PATH, WHOLE_EXPORT, WHOLE_MODULE,
+    WHOLE_READ, labels,
 };
 use code_graph_extract::settings::keys::setting_name;
 use serde::{Deserialize, Serialize};
@@ -27,8 +27,8 @@ pub const NAME_ONLY_EDGES: [&str; 1] = ["covers"];
 /// (`references`). It ends at the variable, the function or the class it names.
 pub const VALUE_REFERENCE: &str = "references";
 /// Edges kept only on proof (`PROOF_ONLY_EDGES`): one the resolver cannot tie to a node is neither
-/// stored nor counted as unresolved.
-pub const PROOF_ONLY_EDGES: [&str; 7] = [
+/// stored nor counted as unresolved, but for an `IMPLEMENTS` edge, which is stored with no end.
+pub const PROOF_ONLY_EDGES: [&str; 8] = [
     "reads_config",
     FIELD_EDGES[0],
     FIELD_EDGES[1],
@@ -36,6 +36,7 @@ pub const PROOF_ONLY_EDGES: [&str; 7] = [
     READS_FILE,
     TYPE_USE,
     RE_EXPORT,
+    IMPLEMENTS,
 ];
 
 /// Whether an edge is kept only on proof: one of `PROOF_ONLY_EDGES`, a run of a script by its path,
@@ -1718,7 +1719,7 @@ impl Resolver {
         if FIELD_EDGES.contains(&kind) {
             return Ok(exact(self.field_target(from, edge)?));
         }
-        if kind == TYPE_USE {
+        if [TYPE_USE, IMPLEMENTS].contains(&kind) {
             return Ok(exact(self.type_target(from, edge)?));
         }
         if kind == "imports" {
