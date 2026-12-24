@@ -2,6 +2,7 @@
 //! calls, the names a module gives other modules, and the SQL in its strings. Type-based resolution
 //! is no part of the extraction: code-graph-tools does it.
 pub mod builtins;
+mod holders;
 mod reads;
 mod scopes;
 mod strings;
@@ -14,7 +15,8 @@ use tree_sitter::{Node, Tree};
 
 use crate::collector::Collector;
 use crate::contract::{
-    ExternalLookup, ExtractedEdge, ExtractedExport, ExtractedSymbol, Extraction, labels,
+    ExternalLookup, ExtractedEdge, ExtractedExport, ExtractedSymbol, Extraction, HeldDefault,
+    labels,
 };
 use crate::js::{DOC_MAX, clip, one_line};
 use crate::kit::{hash_file_row, member_hint};
@@ -25,6 +27,7 @@ use crate::tree16::{
     field_children, named, normalized_hash, signature_of, start, start_line,
 };
 use builtins::BUILTINS;
+use holders::{AttributeDefaults, Defaults, attribute_defaults, parameter_defaults};
 use reads::{dotted_pattern, is_read};
 use scopes::{
     Binding, BodyNames, body_names, field_text, global_names, has_type_parameter, import_names,
@@ -43,6 +46,12 @@ const SIGNATURE_MAX: usize = 200;
 const RECEIVERS_OF_CLASS: [&str; 2] = ["self", "cls"];
 /// The methods a call of a class runs to make and set up its instance (`PY_CONSTRUCTORS`).
 const CONSTRUCTORS: [&str; 2] = ["__init__", "__new__"];
+/// The methods Python gives the class itself with no `@classmethod`.
+const METHODS_OF_CLASS: [&str; 3] = ["__new__", "__init_subclass__", "__class_getitem__"];
+/// The may edge rules of a call of a parameter and of an attribute, as in the other languages that
+/// read a holder's default.
+const PARAMETER_RULE: &str = "parameter";
+const MEMBER_RULE: &str = "member";
 /// The decorator that marks an overload stub, and the modules that give it (`OVERLOAD`).
 const OVERLOAD: &str = "overload";
 const OVERLOAD_MODULES: [&str; 2] = ["typing", "typing_extensions"];
@@ -356,9 +365,9 @@ fn first_parameter(function: Node<'_>, src: &Source16) -> Option<String> {
     param_name(first, src)
 }
 
-/// Whether `function` is decorated `@staticmethod` or `@builtins.staticmethod`; a name rebound to
-/// `staticmethod` or imported under another name is not followed.
-fn is_static_method(function: Node<'_>, src: &Source16) -> bool {
+/// Whether `function` is decorated by the built-in `name`, `@staticmethod` or
+/// `@builtins.staticmethod`; a name rebound to it or imported under another name is not followed.
+fn is_decorated(function: Node<'_>, name: &str, src: &Source16) -> bool {
     function
         .parent()
         .filter(|p| p.kind() == "decorated_definition")
@@ -369,10 +378,8 @@ fn is_static_method(function: Node<'_>, src: &Source16) -> bool {
                         .into_iter()
                         .find(|c| c.kind() != "comment")
                         .is_some_and(|c| {
-                            matches!(
-                                src.text(c).as_str(),
-                                "staticmethod" | "builtins.staticmethod"
-                            )
+                            let written = src.text(c);
+                            written.strip_prefix("builtins.").unwrap_or(&written) == name
                         })
             })
         })
@@ -433,7 +440,7 @@ fn py_field_nodes<'t>(cls: Node<'t>, src: &Source16) -> Vec<(String, Node<'t>)> 
     }
     let mut on_first: Vec<(String, Node<'t>)> = Vec::new();
     for m in &methods {
-        let first = if is_static_method(*m, src) {
+        let first = if is_decorated(*m, "staticmethod", src) {
             None
         } else {
             first_parameter(*m, src)
@@ -769,6 +776,28 @@ struct Edge<'a> {
     key: Option<Vec<String>>,
 }
 
+/// The edge a rule states, from row `src`.
+fn written(src: usize, e: Edge<'_>) -> ExtractedEdge {
+    let (call, pos, external) = match (e.call, e.at) {
+        (Some((pos, external)), _) => (Some(1), Some(pos), external),
+        (None, at) => (None, at, None),
+    };
+    ExtractedEdge {
+        src,
+        kind: e.kind.to_string(),
+        dst_name: e.dst,
+        line: e.line,
+        hint: e.hint,
+        bound: e.bound.map(str::to_string),
+        local: e.local.filter(|l| !l.is_empty()),
+        call,
+        pos,
+        external,
+        key: e.key,
+        ..Default::default()
+    }
+}
+
 type Bindings = Rc<HashMap<String, Binding>>;
 
 /// A value read: its symbol, its name, the module it is imported from and the one it is reached through.
@@ -799,6 +828,9 @@ struct Py<'t> {
     read: HashSet<ValueRead>,
     globals: HashSet<String>,
     class_names: RefCell<HashMap<usize, Rc<BodyNames>>>,
+    /// The defaults of each function's parameters and of each class's attributes a call reads.
+    parameter_defaults: RefCell<HashMap<usize, Rc<Defaults<'t>>>>,
+    attribute_defaults: RefCell<HashMap<usize, Rc<AttributeDefaults<'t>>>>,
     /// The names handed bare to a database call as its SQL.
     sql_bound: HashSet<String>,
     /// The lines a `language=` comment marks, each with whether it marks SQL.
@@ -811,23 +843,15 @@ impl<'t> Py<'t> {
     }
 
     fn edge(&mut self, src: usize, e: Edge<'_>) {
-        let (call, pos, external) = match (e.call, e.at) {
-            (Some((pos, external)), _) => (Some(1), Some(pos), external),
-            (None, at) => (None, at, None),
-        };
+        self.out.push_edge(written(src, e));
+    }
+
+    /// `edge` for a call of what may be a holder, with the default the file gives it.
+    fn holder_call(&mut self, callee: Node<'t>, src: usize, e: Edge<'_>) {
+        let held = self.held_default(callee, src).map(Box::new);
         self.out.push_edge(ExtractedEdge {
-            src,
-            kind: e.kind.to_string(),
-            dst_name: e.dst,
-            line: e.line,
-            hint: e.hint,
-            bound: e.bound.map(str::to_string),
-            local: e.local.filter(|l| !l.is_empty()),
-            call,
-            pos,
-            external,
-            key: e.key,
-            ..Default::default()
+            held,
+            ..written(src, e)
         });
     }
 
@@ -1110,62 +1134,184 @@ impl<'t> Py<'t> {
     /// A name read as a value through what may be a module, `conf.RATE`: a `references` edge, once
     /// per symbol and target.
     fn member_read(&mut self, member: Node<'_>, object: String, key: Vec<String>, scope: usize) {
-        let dst = self.text(member);
-        if dst.is_empty()
-            || !self
-                .read
-                .insert((scope, dst.clone(), None, Some(key.clone())))
-        {
-            return;
-        }
-        self.edge(
-            scope,
-            Edge {
-                kind: "references",
-                dst,
-                line: start_line(member),
-                hint: Some(member_hint(&object)),
-                bound: None,
-                local: None,
-                call: None,
-                at: Some(start(member)),
-                key: Some(key),
-            },
-        );
+        let edge = self.member_value(member, &object, key);
+        self.read_once(scope, edge);
     }
 
-    /// A name read as a value: a `references` edge, once per symbol and target, to what the name is
-    /// on proof (`proven_binding`): a name imported from a module, or one the module itself binds.
+    /// A name read as a value: a `references` edge, once per symbol and target.
     fn value_read(&mut self, node: Node<'_>, scope: usize) {
+        if let Some(edge) = self.name_value(node) {
+            self.read_once(scope, edge);
+        }
+    }
+
+    fn read_once(&mut self, scope: usize, edge: Edge<'_>) {
+        let module = edge.hint.clone().filter(|_| edge.key.is_none());
+        let read = (scope, edge.dst.clone(), module, edge.key.clone());
+        if !edge.dst.is_empty() && self.read.insert(read) {
+            self.edge(scope, edge);
+        }
+    }
+
+    /// The `references` edge of `member`, read on `object`, which may be the module `key`.
+    fn member_value(&self, member: Node<'_>, object: &str, key: Vec<String>) -> Edge<'static> {
+        Edge {
+            kind: "references",
+            dst: self.text(member),
+            line: start_line(member),
+            hint: Some(member_hint(object)),
+            bound: None,
+            local: None,
+            call: None,
+            at: Some(start(member)),
+            key: Some(key),
+        }
+    }
+
+    /// The `references` edge of a name read as a value, to what the name is on proof
+    /// (`proven_binding`): a name imported from a module, or one the module itself binds.
+    fn name_value(&self, node: Node<'_>) -> Option<Edge<'static>> {
         let name = self.text(node);
         let (dst, module) = match self.binding_where(true, node, &name) {
             Some((Binding::Import { name, module }, _)) => (name, Some(module)),
-            Some(_) => return,
-            None => match self.proven_binding(node, &name) {
-                Some(Binding::Import { name, module }) => (name, Some(module)),
-                Some(Binding::Value | Binding::Function { .. } | Binding::Class { .. }) => {
-                    (name, None)
-                }
-                _ => return,
+            Some(_) => return None,
+            None => match self.proven_binding(node, &name)? {
+                Binding::Import { name, module } => (name, Some(module)),
+                Binding::Value | Binding::Function { .. } | Binding::Class { .. } => (name, None),
+                _ => return None,
             },
         };
-        if !self.read.insert((scope, dst.clone(), module.clone(), None)) {
-            return;
+        Some(Edge {
+            kind: "references",
+            dst,
+            line: start_line(node),
+            bound: module.is_some().then_some("import"),
+            hint: module,
+            local: None,
+            call: None,
+            at: Some(start(node)),
+            key: None,
+        })
+    }
+
+    /// The default the file gives the holder a call calls: a parameter, or an attribute of the class
+    /// the call is in, read on the method's own first parameter. None when it is no name.
+    fn held_default(&self, callee: Node<'t>, scope: usize) -> Option<HeldDefault> {
+        let (rule, value) = match callee.kind() {
+            "identifier" => (PARAMETER_RULE, self.parameter_default(callee)?),
+            "attribute" => (MEMBER_RULE, self.attribute_default(callee)?),
+            _ => return None,
+        };
+        let value = unparenthesized(Some(value))?;
+        let edge = match value.kind() {
+            "identifier" => {
+                let name = self.text(value);
+                match self.local_binding(value, &name) {
+                    // One defined in a function or a class around it is found by its line.
+                    Some(Binding::Function { line } | Binding::Class { line }) => Edge {
+                        kind: "calls",
+                        dst: name,
+                        line: start_line(value),
+                        hint: Some(line.to_string()),
+                        bound: Some("function"),
+                        local: None,
+                        call: None,
+                        at: Some(start(value)),
+                        key: None,
+                    },
+                    _ => self.name_value(value)?,
+                }
+            }
+            "attribute" => {
+                let object = value.child_by_field_name("object")?;
+                let key = self.module_path_of(object)?;
+                let member = value.child_by_field_name("attribute")?;
+                self.member_value(member, &self.text(object), key)
+            }
+            _ => return None,
+        };
+        Some(HeldDefault {
+            rule: rule.to_string(),
+            value: written(scope, edge),
+        })
+    }
+
+    /// The default of the parameter a name is, when nothing gives the parameter another value.
+    fn parameter_default(&self, name: Node<'t>) -> Option<Node<'t>> {
+        let text = self.text(name);
+        let (_, function) = self.binding_where(true, name, &text)?;
+        let known = self
+            .parameter_defaults
+            .borrow()
+            .get(&function.id())
+            .cloned();
+        let defaults = known.unwrap_or_else(|| {
+            let read = Rc::new(parameter_defaults(function, self.src));
+            let mut cache = self.parameter_defaults.borrow_mut();
+            cache.insert(function.id(), read.clone());
+            read
+        });
+        defaults.get(&text).copied()
+    }
+
+    /// The value the class around a method gives the attribute `self.x` the method reads: what
+    /// `__init__` stores there, a parameter's default when it stores that parameter, else what the
+    /// class's body gives it.
+    fn attribute_default(&self, attribute: Node<'t>) -> Option<Node<'t>> {
+        let object = attribute.child_by_field_name("object")?;
+        if object.kind() != "identifier" {
+            return None;
         }
-        self.edge(
-            scope,
-            Edge {
-                kind: "references",
-                dst,
-                line: start_line(node),
-                bound: module.is_some().then_some("import"),
-                hint: module,
-                local: None,
-                call: None,
-                at: Some(start(node)),
-                key: None,
-            },
-        );
+        let receiver = self.text(object);
+        let (_, method) = self.binding_where(true, object, &receiver)?;
+        let around = ["class_definition", "function_definition", "lambda"];
+        let class = nearest_of(method, &around).filter(|c| c.kind() == "class_definition")?;
+        if method.kind() != "function_definition"
+            || is_decorated(method, "staticmethod", self.src)
+            || first_parameter(method, self.src).as_ref() != Some(&receiver)
+        {
+            return None;
+        }
+        let of_class = is_decorated(method, "classmethod", self.src)
+            || field_text(method, "name", self.src)
+                .is_some_and(|n| METHODS_OF_CLASS.contains(&n.as_str()));
+        let known = self.attribute_defaults.borrow().get(&class.id()).cloned();
+        let defaults = known.unwrap_or_else(|| {
+            let read = attribute_defaults(class, self.src, &|d| self.is_stub(d));
+            let read = Rc::new(read);
+            let mut cache = self.attribute_defaults.borrow_mut();
+            cache.insert(class.id(), read.clone());
+            read
+        });
+        let name = field_text(attribute, "attribute", self.src)?;
+        let value = self.wrapped_value(defaults.get(&name, !of_class)?)?;
+        let passed = (value.kind() == "identifier").then(|| self.parameter_default(value));
+        Some(passed.flatten().unwrap_or(value))
+    }
+
+    /// The value an attribute given `value` has: what the built-in `staticmethod(…)` wraps, the
+    /// `default` of a dataclass's `field(…)`, else `value` itself.
+    fn wrapped_value(&self, value: Node<'t>) -> Option<Node<'t>> {
+        let value = unparenthesized(Some(value))?;
+        if value.kind() != "call" {
+            return Some(value);
+        }
+        let function = value.child_by_field_name("function")?;
+        let name = self.text(function);
+        if name == "staticmethod"
+            && self.local_binding(function, &name).is_none()
+            && self.external_mark(function, &name, None) == Some(ExternalLookup::builtin(&name))
+        {
+            return first_positional(value);
+        }
+        if self.module_path_of(function)? != ["dataclasses", "field"] {
+            return None;
+        }
+        named(value.child_by_field_name("arguments")?)
+            .into_iter()
+            .filter(|a| a.kind() == "keyword_argument")
+            .find(|a| field_text(*a, "name", self.src).as_deref() == Some("default"))?
+            .child_by_field_name("value")
     }
 
     /// `definition`: a definition's node; `last` is where stubs that are one node together end.
@@ -1337,7 +1483,7 @@ impl<'t> Py<'t> {
     }
 
     /// `calledName`: a call of `fn` on `line`, when `fn` is a name or an attribute.
-    fn called_name(&mut self, function: Node<'_>, line: u32, at: &Around) -> bool {
+    fn called_name(&mut self, function: Node<'t>, line: u32, at: &Around) -> bool {
         let scope = at.scope;
         if function.kind() == "identifier" {
             let text = self.text(function);
@@ -1402,7 +1548,8 @@ impl<'t> Py<'t> {
                         key: None,
                     },
                 ),
-                Some(_) => self.edge(
+                Some(_) => self.holder_call(
+                    function,
                     scope,
                     Edge {
                         kind: "calls",
@@ -1457,7 +1604,8 @@ impl<'t> Py<'t> {
             None => self.module_path_of(object),
         };
         match of_class {
-            Some(cls) => self.edge(
+            Some(cls) => self.holder_call(
+                function,
                 scope,
                 Edge {
                     kind: "calls",
@@ -1471,7 +1619,8 @@ impl<'t> Py<'t> {
                     key: None,
                 },
             ),
-            None => self.edge(
+            None => self.holder_call(
+                function,
                 scope,
                 Edge {
                     kind: "calls",
@@ -2051,6 +2200,8 @@ pub fn extract_python(rel_path: &str, src: &str) -> Result<Extraction, String> {
         read: HashSet::new(),
         globals: global_names(root, &source),
         class_names: RefCell::default(),
+        parameter_defaults: RefCell::default(),
+        attribute_defaults: RefCell::default(),
         sql_bound: sql_bound_names(root, &source),
         language_marked: language_marked_lines(src),
     };
