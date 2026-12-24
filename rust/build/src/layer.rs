@@ -20,7 +20,7 @@ use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
 use code_graph_extract::contract::{
     ExtractedEdge, ExtractedExport, PathConstant, RUNS, TYPE_USE, UnfinishedPath,
 };
-use code_graph_extract::{STYLESHEETS, TOO_DEEP, on_deep_stack};
+use code_graph_extract::{STYLED_MARKUP, STYLESHEETS, TOO_DEEP, on_deep_stack};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
 use code_graph_read::js_text::locale_compare;
 use code_graph_read::{CallCounts, EXTRACTOR_VERSION, calls_of};
@@ -1283,7 +1283,12 @@ fn apply_layer(
         .iter()
         .map(|(file, s, _)| (*file, s.kind.as_str(), s.qualified_name.as_str()))
         .collect();
-    for link in selector_links(&pending, &named_rows, &resolver) {
+    let styled_markup: HashSet<&str> = plans
+        .iter()
+        .filter(|plan| plan.lang.is_some_and(|lang| STYLED_MARKUP.contains(&lang)))
+        .map(|plan| plan.entry.path.as_str())
+        .collect();
+    for link in selector_links(&pending, &named_rows, &styled_markup, &resolver) {
         let line = Some(i64::from(link.line));
         match link.candidates {
             None => {

@@ -1,7 +1,9 @@
 //! The links from markup to the stylesheet selectors it names (CODE_GRAPH.md, "Markup that names a
 //! selector"). A class or an id written as text is matched to the `selector` nodes of exactly that
-//! name, whatever file holds them: a must edge when the markup's file loads the stylesheet or one
-//! stylesheet alone defines the name, a may edge to each definer when a few do, and none past that.
+//! name. One that a `<style>` block of the markup's own file defines is that block's alone, and a
+//! block defines nothing for another file. Else the stylesheet files count: a must edge when the
+//! markup's file loads the stylesheet or one stylesheet alone defines the name, a may edge to each
+//! definer when a few do, and none past that.
 use std::collections::{HashMap, HashSet};
 
 use code_graph_extract::contract::{ExtractedEdge, SELECTOR_USE, UNBOUND_IMPORT, labels};
@@ -54,10 +56,12 @@ fn is_scoped(path: &str) -> bool {
 }
 
 /// The links of every use in `pending`, a reference with its file and the row of its symbol, in
-/// the order written. `symbols` is each row's file, kind and qualified name.
+/// the order written. `symbols` is each row's file, kind and qualified name; `styled_markup` the
+/// files whose selectors are those of their `<style>` blocks.
 pub(crate) fn selector_links(
     pending: &[(&str, usize, &ExtractedEdge)],
     symbols: &[(&str, &str, &str)],
+    styled_markup: &HashSet<&str>,
     resolver: &Resolver,
 ) -> Vec<SelectorLink> {
     let mut definers: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -65,7 +69,9 @@ pub(crate) fn selector_links(
     for (row, (file, kind, name)) in symbols.iter().enumerate() {
         if *kind == labels::SELECTOR {
             definers.entry(name).or_default().push(row);
-            stylesheets.insert(file);
+            if !styled_markup.contains(file) {
+                stylesheets.insert(file);
+            }
         }
     }
     let mut links = Vec::new();
@@ -127,17 +133,27 @@ pub(crate) fn selector_links(
                 (there, Vec::new())
             }
             None => {
+                let own: Vec<usize> = named
+                    .iter()
+                    .copied()
+                    .filter(|&row| symbols[row].0 == *file)
+                    .collect();
                 let open: Vec<usize> = named
                     .iter()
                     .copied()
-                    .filter(|&row| !is_scoped(symbols[row].0))
+                    .filter(|&row| {
+                        let path = symbols[row].0;
+                        stylesheets.contains(path) && !is_scoped(path)
+                    })
                     .collect();
                 let here: Vec<usize> = open
                     .iter()
                     .copied()
                     .filter(|&row| of_file.files.contains(symbols[row].0))
                     .collect();
-                if !here.is_empty() {
+                if !own.is_empty() {
+                    (own, Vec::new())
+                } else if !here.is_empty() {
                     (here, Vec::new())
                 } else if open.len() == 1 {
                     (open, Vec::new())

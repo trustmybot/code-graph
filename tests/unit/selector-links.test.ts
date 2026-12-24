@@ -2,7 +2,7 @@
 // selector"): a class or an id written as text in JSX or HTML links the symbol that holds the markup
 // to the selector of exactly that name. A must edge when the file loads the stylesheet or one
 // stylesheet alone defines the name, a may edge to each definer when a few do, none past that, and
-// none for a name the code computes.
+// none for a name the code computes. A `<style>` block of a markup file counts for its own file alone.
 import type { Database } from "bun:sqlite";
 import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -48,8 +48,32 @@ const FILES: Record<string, string> = {
   "tests/card.test.tsx": lines('import { Card } from "../src/Card";', "export function checksCard() { return <Card on kind=\"a\" />; }"),
 };
 
+// Names that the `<style>` blocks of markup files define, some of them in stylesheets too.
+const BLOCKS: Record<string, string> = {
+  "a.html": lines("<style>.hero { top: 0 } .card { top: 0 } .wide { top: 0 }</style>", '<div class="card hero wide sheet">x</div>'),
+  "b.html": lines("<style>.card { top: 1px }</style>", '<div class="hero card">x</div>', '<div class="scoped-box global-box svelte-box">x</div>'),
+  "c.html": lines('<div class="hero card wide sheet pair">x</div>'),
+  "Scoped.vue": lines("<style scoped>", ".scoped-box, .card, .sheet, .pair { top: 0 }", "</style>"),
+  "Global.vue": lines("<style>", ".global-box, .card, .sheet, .pair { top: 0 }", "</style>"),
+  "Box.svelte": lines("<style>", ".svelte-box, .card, .sheet, .pair { top: 0 }", "</style>"),
+  "App.tsx": lines(
+    'import Scoped from "./Scoped.vue";',
+    'import "./Global.vue";',
+    'import page from "./a.html";',
+    "export function App() {",
+    '  return <Scoped><p className="hero scoped-box global-box svelte-box card pair" /><p className={page.hero} /></Scoped>;',
+    "}",
+  ),
+  // `.card` and `.sheet` have one stylesheet, `.pair` two and `.wide` four.
+  "site.css": lines(".card, .sheet, .pair, .wide { top: 0 }"),
+  "two.css": lines(".pair, .wide { top: 0 }"),
+  "three.css": lines(".wide { top: 0 }"),
+  "four.css": lines(".wide { top: 0 }"),
+};
+
 let scratch: string;
 let db: Database;
+let blocks: Database;
 
 beforeAll(async () => {
   scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-selector-links-")));
@@ -57,10 +81,15 @@ beforeAll(async () => {
   const sha = gitRepo(repo, FILES);
   db = openGraphDb(repo, null);
   await buildLayer(db, repo, sha, LAYER, { force: true, strategy: "name-based" });
+  const blocksRepo = path.join(scratch, "blocks");
+  const blocksSha = gitRepo(blocksRepo, BLOCKS);
+  blocks = openGraphDb(blocksRepo, null);
+  await buildLayer(blocks, blocksRepo, blocksSha, LAYER, { force: true, strategy: "name-based" });
 });
 
 afterAll(() => {
   db?.close();
+  blocks?.close();
   if (scratch !== undefined) rmSync(scratch, { recursive: true, force: true });
 });
 
@@ -159,4 +188,29 @@ test("a class read from the name an import binds a stylesheet under is that styl
   // The scoped stylesheet's `.card` is none of the markup that writes `card` as text.
   expect(users(".card", "src/tile.module.css")).toEqual([]);
   expect(mayUsers(".card", "src/tile.module.css")).toEqual([]);
+});
+
+/** The links of `file` to selectors in the repo of BLOCKS, each as "must" or "may" with the selector and its file. */
+const blockLinks = (file: string): string[] =>
+  (["edges", "may_edges"] as const).flatMap((table) =>
+    (blocks.query(`SELECT d.qualified_name || ' ' || d.path AS link FROM ${table} e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND s.path = ? AND d.kind = 'selector' ORDER BY link`).all(LAYER, file) as { link: string }[]).map(
+      ({ link }) => `${table === "edges" ? "must" : "may"} ${link}`,
+    ),
+  );
+
+test("a name the page's own style block defines is that block's alone, whatever else defines it", () => {
+  // `.card` is in site.css and the blocks of five files, `.wide` in four stylesheets; `.sheet` is not in this page's block.
+  expect(blockLinks("a.html")).toEqual(["must .card a.html", "must .hero a.html", "must .sheet site.css", "must .wide a.html"]);
+});
+
+test("a style block of an HTML, Vue or Svelte file defines no name for another page", () => {
+  // `.hero` and the three component names have no definer but blocks of other files.
+  expect(blockLinks("b.html")).toEqual(["must .card b.html"]);
+});
+
+test("a style block of an HTML, Vue or Svelte file defines no name for TSX, imported or not, and blocks count toward no number of definers", () => {
+  expect(blockLinks("App.tsx")).toEqual(["must .card site.css", "may .pair site.css", "may .pair two.css"]);
+  expect(blockLinks("c.html")).toEqual(["must .card site.css", "must .sheet site.css", "may .pair site.css", "may .pair two.css"]);
+  const candidates = blocks.query("SELECT DISTINCT candidates AS n, rule FROM may_edges WHERE layer = ?").all(LAYER);
+  expect(candidates).toEqual([{ n: 2, rule: "selector-name" }]);
 });

@@ -570,4 +570,20 @@ mod tests {
             [("uses_selector", ".card", 4), ("uses_selector", "#main", 4)]
         );
     }
+
+    #[test]
+    fn css_html_file_whose_style_block_is_too_deep_to_read_keeps_the_names_its_tags_write() {
+        let deep = crate::MAX_DEPTH;
+        let sheet = format!("{}{}", ".a { ".repeat(deep), "}".repeat(deep));
+        let page = format!("<style>{sheet}</style>\n<p class=\"card\">a</p>\n");
+        let out = crate::on_deep_stack(|| {
+            assert!(extract_style_blocks("page.html", &page).is_err());
+            crate::extract_file("html", "page.html", &page)
+        })
+        .expect("a thread")
+        .expect("an HTML file is read");
+        assert_eq!(out.symbols.len(), 1);
+        let uses: Vec<&str> = out.edges.iter().map(|e| e.dst_name.as_str()).collect();
+        assert_eq!(uses, [".card"]);
+    }
 }

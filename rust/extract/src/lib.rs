@@ -76,10 +76,12 @@ pub fn extract_file(language: &str, rel_path: &str, src: &str) -> Result<Extract
         "css" => css::extract_css(rel_path, src),
         "go" => go::extract_go(rel_path, src),
         "html" => {
-            // The page's tags, then the selectors of its `<style>` blocks after the file's row.
+            // The page's tags, then the selectors of its `<style>` blocks after the file's row. Blocks
+            // that cannot be read are left out: the tags are read without a grammar, so they stay.
             let mut page = html::extract_html(rel_path, src);
-            let styled = css::extract_style_blocks(rel_path, src)?;
-            page.symbols.extend(styled.symbols.into_iter().skip(1));
+            if let Ok(styled) = css::extract_style_blocks(rel_path, src) {
+                page.symbols.extend(styled.symbols.into_iter().skip(1));
+            }
             Ok(page)
         }
         "java" => java::extract_java(rel_path, src),
