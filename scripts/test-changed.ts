@@ -61,6 +61,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/python/reads": ["value-references", "native/python"],
   "rust/extract/src/python/scopes": ["local-class-scope", "python-annotations", "python-holder-defaults", "python-nested", "native/python"],
   "rust/extract/src/rust": ["rust", "rust-fields", "native/rust-language"],
+  "rust/extract/src/rust/macro_calls": ["rust-macro-calls", "rust-tool", "native/rust-language"],
   "rust/extract/src/rust/test_marks": ["rust-test-marks", "native/rust-language"],
   "rust/extract/src/settings": ["settings-keys", "settings-coverage", "settings-reads", "native/settings"],
   "rust/extract/src/sql": ["sql", "sql-labels", "sql-shape", "sql-call-site", "native/sql"],

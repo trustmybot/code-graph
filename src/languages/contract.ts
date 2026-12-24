@@ -181,8 +181,8 @@ export interface ExtractedEdge {
   target?: number;
   // 1 on a name written as a call inside a macro's input, which the parser cannot see as code
   // (CODE_GRAPH.md, "Inside a macro, the tool says what is a call"). The language's tool says
-  // whether it is a call, and one it does not answer as a call is dropped; with no tool to ask, it
-  // is a call that is unresolved, and no edge is made from it.
+  // whether it is a call, and one it answers as another symbol is dropped; with no answer, it is a
+  // call that is unresolved, with a may edge to `target`, here a candidate and no proof.
   inMacro?: 1;
   // On a 'reads_config' edge (CODE_GRAPH.md, "Settings keys"): the path of the key the code reads,
   // outermost part first, in the settings file `hint` names as an import of that file writes it.

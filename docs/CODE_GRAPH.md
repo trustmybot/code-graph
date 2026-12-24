@@ -1014,10 +1014,13 @@ The per-language cases of [Name-based and type-based resolution](#name-based-and
   - **Edge case 1.** A named type that lists its methods holds them, whatever keyword declares it: `type Store = { get(): string }` gives `Store.get` too.
   - **Edge case 2.** A class and an interface of one name both list `get`. The class's `get` is the definition, so it is the one node.
   - **Edge case 3.** A function with only a declaration, `declare function f()`, is no node. The code that runs is elsewhere, and nothing in the file proves where.
-- **Inside a macro, the tool says what is a call.** The parser cannot see into a macro's input. A name there that is followed by a group in parentheses has the shape of a call. Type-based resolution asks the tool about each such name: it is a call when the tool answers a function or a method, and it is dropped otherwise.
+- **Inside a macro, the tool says what is a call.** The parser cannot see into a macro's input. A name there that is followed by a group in parentheses has the shape of a call. Type-based resolution asks the tool about each such name: it is a call when the tool answers a function or a method, and it is dropped when the tool answers another symbol. A name the tool gives no answer for, since name-based resolution has no tool or the tool cannot read the macro, is an unresolved call with a may edge, rule `macro-input`, to the one function or tuple struct the file's own scopes give for the name.
   - **Example 1.** `println!("{}", total(cart))`. The tool answers that `total` is a function, so the call resolves to it.
   - **Example 2.** `assert_eq!(parse(x), Some(Item(1)))`. `parse` is a call. `Some` and `Item` are a variant and a tuple struct to the tool, so they are dropped.
-  - **Edge case 1.** Name-based resolution has no tool to ask. It keeps each such name as an unresolved call, and makes no edge from it. `Item(1)` is then one more unresolved call: name-based resolution cannot tell it from a call.
+  - **Edge case 1.** Name-based resolution has no tool to ask. It keeps each such name as an unresolved call. `Item(1)` is then one more unresolved call: name-based resolution cannot tell it from a call.
+  - **The may edge.** No rule proves the macro makes a call of the name, or declares no item of that name itself, so the edge is a may edge, with one candidate. The candidate is found as a call written as code finds its target in the file, a block with a glob import or a macro invocation not ending the lookup. `fn pay() { assert_eq!(total(1), 3); }` beside `fn total` in the file gets a may edge from `pay` to `total`.
+  - **Names that get no may edge.** A method's name (`xs.count()`), the last segment of a longer path (`a::b::trim()`), a name after `fn` or `struct`, a name inside an attribute, a name bound in the function, and a name the same macro input also writes with no group in parentheses after it, as a macro that binds its own names does. A nested macro's name before `!`, a keyword and a struct expression `Name { … }` have no group in parentheses after the name, so they are no call at all.
+  - **When the tool cannot read the macro.** Rust: rust-analyzer gives no symbol at the macro's own name, as for a macro of a crate that is not on disk. Each name in its input is then answered as name-based resolution answers it. In a macro the tool does name, a name with no symbol is an unresolved call with the tool's reason and no may edge: `stringify!(total(1))` makes no call.
   - **Edge case 2.** A word the parser treats as a keyword and the language does not, such as `default` in Rust, is a name: `default()` in a macro's input is a call. The language's own keyword list decides.
   - **Edge case 3.** C and C++: the parser already reads a macro's arguments as code, so calls there are found without this rule.
 - **Overload stubs are one function.** The stubs are no nodes; the one definition that runs is the node, in either resolution. Stubs with no definition after them, as in a Python `Protocol`, are one node together: a method with only a declaration. A call that the tool resolves to a function's `@overload` stubs resolves to the function itself.
@@ -2014,7 +2017,7 @@ One row per may edge ([Edges on proof](#edges-on-proof)), from the call at `line
 | `line` | INTEGER | nullable |  |  |
 | `pos` | INTEGER | nullable |  |  |
 | `candidates` | INTEGER | NOT NULL |  | CHECK `candidates >= 1`; the number of may edges of the call site |
-| `rule` | TEXT | NOT NULL |  | The rule that made the edge: `override` today |
+| `rule` | TEXT | NOT NULL |  | The rule that made the edge, such as `override`, `parameter` or `macro-input` |
 
 ##### `table_shapes`
 
