@@ -176,7 +176,8 @@ pub const UNRESOLVED_USAGE: &str = r#"Usage: code-graph unresolved [--by reason|
   each with its first call sites.
   --by <how>         group by reason (default) or by name
   --reason <reason>  only the calls of this reason: indirect, untyped-receiver, no-declaration, tool-error, ambiguous, outside-type-only, outside-produced, not-stated
-  --name <name>      only the calls of this name; obj.method for the member on that receiver
+  --name <name>      only the calls and value reads of this name; obj.method for the member on that receiver,
+                     a symbol's qualified name for every one of its short name
   --area <area>      only calls whose caller's file is in this area or one nested in it
   --skip-area <area> leave out calls whose caller's file is in this area; repeatable
   --limit <n>        groups per page, 1 to 100; default 20

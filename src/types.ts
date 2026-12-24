@@ -213,6 +213,8 @@ export type UnresolvedCallSite = {
   caller: string;
   path: string;
   line: number | null;
+  /** `references` when it is a read of a value, not a call; only a listing for a name holds such. */
+  kind?: string;
 };
 export type UnresolvedNameCount = {
   name: string;
@@ -243,7 +245,11 @@ export type UnresolvedOptions = {
   by?: UnresolvedGrouping;
   /** Only the calls of this reason. */
   reason?: string;
-  /** Only the calls of this name: `obj.method` matches the member written on that receiver, `method` every call of that name. */
+  /**
+   * Only the unresolved references to this name, reads of a value included: `obj.method` matches the
+   * member written on that receiver, `method` every reference to that name, and a symbol's qualified
+   * name every reference to its short name.
+   */
   name?: string;
   /** Only the calls whose caller's file is in this area or one nested in it. */
   area?: string;

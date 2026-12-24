@@ -1085,23 +1085,30 @@ pub(crate) fn listed_callers_and_importers(
     ))
 }
 
+/// Whether an unresolved name may mean this symbol: a file, a settings key or a selector is never a
+/// reference's target.
+pub(crate) fn takes_references(row: &SymbolRow) -> bool {
+    ![FILE_KIND, SETTING_KIND, SELECTOR_KIND].contains(&row.kind.as_str())
+}
+
+/// Whether an edge `e` is an unresolved reference to its name, as SQL: an unresolved import is not one,
+/// and neither is a call whose target is known, one proven external or resolved to code that has no node.
+pub(crate) const UNRESOLVED_REFERENCE: &str = "e.resolution = 'unresolved' AND e.kind <> 'imports' AND (e.call_state IS NULL OR e.call_state = 'unresolved')";
+
 /// The unresolved references on `layer` to the short name of `row`, each from the nearest named
-/// symbol around it, calls before reads, by path and line; an unresolved import is not one, and neither is a call whose
-/// target is known: one proven external, or resolved to code that has no node. A file has none, and
-/// neither has a settings key or a selector: neither is ever a reference's target, so no unresolved
-/// name may mean it.
+/// symbol around it, calls before reads, by path and line (`UNRESOLVED_REFERENCE`). A file has none, and
+/// neither has a settings key or a selector (`takes_references`).
 pub(crate) fn unresolved_references(
     db: &Connection,
     layer: &str,
     row: &SymbolRow,
 ) -> rusqlite::Result<Vec<SymbolRef>> {
-    if [FILE_KIND, SETTING_KIND, SELECTOR_KIND].contains(&row.kind.as_str()) {
+    if !takes_references(row) {
         return Ok(Vec::new());
     }
     let sql = format!(
         "SELECT s.qualified_name, s.kind, s.path, e.line FROM edges e {NAMED_SOURCE}
-          WHERE e.layer = ? AND e.dst_name = ? AND e.resolution = 'unresolved' AND e.kind <> 'imports'
-            AND (e.call_state IS NULL OR e.call_state = 'unresolved') ORDER BY e.kind = 'references', s.path, e.line"
+          WHERE e.layer = ? AND e.dst_name = ? AND {UNRESOLVED_REFERENCE} ORDER BY e.kind = 'references', s.path, e.line"
     );
     db.prepare_cached(&sql)?
         .query_map(params![layer, row.name], |r| {

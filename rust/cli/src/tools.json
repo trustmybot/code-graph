@@ -179,7 +179,7 @@
         },
         "name": {
           "type": "string",
-          "description": "Only the calls of this name: obj.method for the member on that receiver, method for every call of that name.",
+          "description": "Only the calls and value reads of this name: obj.method for the member on that receiver, method for every one of that name, a symbol's qualified name for every one of its short name.",
           "pattern": "\\S"
         },
         "area": {

@@ -21,7 +21,7 @@ import {
   upsertArea,
 } from "../../src/index.ts";
 import { GraphSession, TOOLS } from "../../src/mcp/index.ts";
-import { gitRepo } from "../lib/project.ts";
+import { commitFiles, gitRepo } from "../lib/project.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
 setDefaultTimeout(30_000);
@@ -346,5 +346,79 @@ describe("on an indexed repo", () => {
     const sites = await session.call("code_graph_unresolved", { sites: 101 });
     expect(sites.isError).toBe(true);
     expect((sites.content[0] as { text: string }).text).toMatch(/sites must be an integer from 1 to 100/);
+  });
+});
+
+describe("a name filter and the unresolved references diff lists", () => {
+  type Site = { path: string; line: number };
+  type Listed = { groups: { calls: number; sites: (Site & { kind?: string })[] }[]; totalCalls: number };
+  let repo: string;
+  let changed: { base: { qualifiedName: string }; unresolved: { items: Site[] } }[];
+
+  /** What a command prints in the repo. */
+  async function printed(args: string[]): Promise<string> {
+    const out: string[] = [];
+    const err: string[] = [];
+    expect({ code: await runCli(args, { out: (t) => out.push(t), err: (t) => err.push(t), cwd: repo }), err }).toEqual({ code: 0, err: [] });
+    return out.join("\n");
+  }
+  const listed = async (...args: string[]): Promise<Listed> => JSON.parse(await printed(["unresolved", "--sites", "100", "--json", ...args]));
+  const at = (sites: Site[]) => sites.map((s) => `${s.path}:${s.line}`).sort();
+  const sitesOf = (answer: Listed) => at(answer.groups.flatMap((g) => g.sites));
+
+  beforeAll(async () => {
+    repo = path.join(scratch, "names");
+    const shop = (n: number) =>
+      ["export class Shop {", `  release() { return ${n}; }`, `  onOpen() { return ${n}; }`, "}", `export const table = { a: ${n} };`, `export function Totals() { return ${n}; }`, `export function starts() { return ${n}; }`, ""].join("\n");
+    gitRepo(repo, {
+      ".gitignore": ".code-graph\n",
+      "src/shop.ts": shop(1),
+      "src/app.ts": [
+        "export function run(shop: any, bag: any) {",
+        "  shop.release();",
+        "  bag.on(shop.onOpen);",
+        "  bag.table();",
+        "  bag.totals();",
+        "  bag.Totals();",
+        "}",
+        "declare const outer: any;",
+        "outer.starts();",
+        "",
+      ].join("\n"),
+    });
+    commitFiles(repo, { "src/shop.ts": shop(2) }, "change every body");
+    await printed(["index", "--strategy", "name-based"]);
+    changed = JSON.parse(await printed(["diff", "HEAD~1", "HEAD", "--strategy", "name-based", "--json"])).changed.items;
+  });
+
+  test("a listing by a changed symbol's name holds every reference diff lists for it: a method, a value read, an object, a top-level call", async () => {
+    const withReferences = changed.filter((c) => c.unresolved.items.length > 0);
+    expect(withReferences.map((c) => c.base.qualifiedName).sort()).toEqual(["Shop.onOpen", "Shop.release", "Totals", "starts", "table"]);
+    for (const { base, unresolved } of withReferences) {
+      const short = base.qualifiedName.split(".").at(-1)!;
+      for (const name of new Set([base.qualifiedName, short])) {
+        for (const by of ["name", "reason"]) {
+          expect({ name, by, sites: sitesOf(await listed("--by", by, "--name", name)) }).toEqual({ name, by, sites: at(unresolved.items) });
+        }
+      }
+    }
+  });
+
+  test("a read of a value is marked as no call, and a call is not", async () => {
+    expect((await listed("--name", "onOpen")).groups[0]!.sites[0]!.kind).toBe("references");
+    expect(await printed(["unresolved", "--name", "onOpen"])).toContain("run  src/app.ts:3 (read, not a call)");
+    expect((await listed("--name", "starts")).groups[0]!.sites[0]).not.toHaveProperty("kind");
+  });
+
+  test("the exact name comes first, and one that differs by case is taken only when nothing has the name asked", async () => {
+    expect(sitesOf(await listed("--name", "totals"))).toEqual(["src/app.ts:5"]);
+    expect(sitesOf(await listed("--name", "Totals"))).toEqual(["src/app.ts:6"]);
+    expect(sitesOf(await listed("--name", "SHOP.RELEASE"))).toEqual(["src/app.ts:2"]);
+  });
+
+  test("with no name, the listing is the unresolved calls alone, no read of a value", async () => {
+    const all = await listed();
+    expect(sitesOf(all)).toEqual(["src/app.ts:2", "src/app.ts:3", "src/app.ts:4", "src/app.ts:5", "src/app.ts:6", "src/app.ts:9"]);
+    expect(all.groups.flatMap((g) => g.sites).some((s) => "kind" in s)).toBe(false);
   });
 });

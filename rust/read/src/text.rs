@@ -880,10 +880,15 @@ pub fn unresolved_lines(answer: &Value) -> Vec<String> {
     )];
     let site = |s: &Value| {
         format!(
-            "{}  {}:{}",
+            "{}  {}:{}{}",
             text(s, "caller"),
             text(s, "path"),
-            or_unknown(s, "line")
+            or_unknown(s, "line"),
+            if s.get("kind").is_some() {
+                " (read, not a call)"
+            } else {
+                ""
+            }
         )
     };
     let by_reason = is(answer, "by", "reason");
