@@ -22,8 +22,8 @@ use code_graph_build::git_source::resolve_commit;
 use code_graph_read::GraphCache;
 use code_graph_read::{
     self as read, AreaEdgesOptions, ConceptPageOptions, DeadCodeOptions, DuplicatesOptions,
-    ImpactOptions, UnresolvedOptions, answer_cap, area_edges, area_list, concepts, dead_code,
-    duplicates, js_json, text as lines, unresolved,
+    ImpactOptions, LookupError, UnresolvedOptions, answer_cap, area_edges, area_list, concepts,
+    dead_code, duplicates, js_json, text as lines, unresolved,
 };
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
@@ -297,6 +297,17 @@ pub fn area_answer(area: Value) -> Value {
     Value::Object(area)
 }
 
+/// Every area as `area_answer` gives it and the files of the layer in none, at most `unplaced`
+/// listed, 50 when absent: what code_graph_area_list and `code-graph area list` answer.
+pub fn area_list_answer(read: &GraphRead, unplaced: Option<f64>) -> Result<Value, LookupError> {
+    let areas: Vec<Value> = area_list::list_areas_of(&read.graph)?
+        .into_iter()
+        .map(|area| area_answer(json!(area)))
+        .collect();
+    let files = area_list::unplaced_files(&read.graph, &read.layer, unplaced)?;
+    Ok(json!({ "areas": areas, "unplaced": files }))
+}
+
 /// Whether the graph holds an area of its own, not only the built-in ones.
 fn has_own_areas(read: &GraphRead) -> Result<bool, String> {
     let areas = to_value(area_list::list_areas_of(&read.graph).map_err(|e| e.message)?)?;
@@ -447,16 +458,7 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
             )?
         }
         "code_graph_area_list" => {
-            let unplaced = number_of(input, "unplaced").unwrap_or(50.0);
-            let areas = to_value(area_list::list_areas_of(graph).map_err(|e| e.message)?)?;
-            let areas: Vec<Value> = match areas {
-                Value::Array(items) => items.into_iter().map(area_answer).collect(),
-                _ => Vec::new(),
-            };
-            let files = to_value(
-                area_list::unplaced_files(graph, layer, Some(unplaced)).map_err(|e| e.message)?,
-            )?;
-            json!({ "areas": areas, "unplaced": files })
+            area_list_answer(read, number_of(input, "unplaced")).map_err(|e| e.message)?
         }
         "code_graph_edges" => {
             let options = AreaEdgesOptions {

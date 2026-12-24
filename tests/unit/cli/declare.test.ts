@@ -1,5 +1,5 @@
 // `code-graph area`, `concept` and `database`: in a repo the command line alone indexed, `set` adds
-// and replaces an entry by name and `remove` drops it, and the reads show the result. Each refusal of
+// and replaces an entry by name and `remove` drops it, and the reads and `list` show the result. Each refusal of
 // the library's writes exits 1 and leaves the declared rows as they were, and a wrong option exits 2.
 // Nothing is written but graph.db, a host's graph is checked against the host's `base`, and
 // `code-graph mcp` gains no tool. Each runs the Rust binary (tests/unit/rust-cli.ts).
@@ -113,6 +113,55 @@ describe("code-graph area", () => {
     expect((await json(...SHOP, "--place", "src/shop.ts#total")).placements).toEqual([{ path: "src/shop.ts", name: "total" }]);
   });
 
+  test("list shows each area with its declared fields and the files in none, and not a removed one", async () => {
+    await index();
+    const none = await ok("area", "list");
+    expect(none).toContain("tests  (built in, ");
+    expect(none).toContain("No area is declared; add one with `code-graph area set <name>");
+    expect(none).toContain("Files in no area: 5\n  db/audit.sql\n");
+
+    await ok("area", "set", "code", "--purpose", "All code.", "--include", "src/**");
+    await ok(...SHOP, "--include", "src/**", "--include", "db/**", "--exclude", "db/audit.sql", "--parent", "code", "--place", "src/login.ts#login");
+    const listed = await ok("area", "list");
+    expect(listed).toContain("code  (ok, 2 files)\n  All code.\n  include: src/**\n");
+    expect(listed).toContain("shop  (ok, 3 files)\n  The shop.\n  include: src/**, db/**\n  exclude: db/audit.sql\n  parent: code\n  - src/login.ts#login\n");
+    expect(listed).toEndWith("Files in no area: 2\n  db/audit.sql\n  docs/design.md");
+    expect(listed).not.toContain("No area is declared");
+
+    await ok("area", "remove", "shop");
+    expect(await ok("area", "list")).not.toContain("shop  (");
+    expect((await json("area", "list")).areas.map((area: { name: string }) => area.name)).toEqual(["tests", "code"]);
+  });
+
+  test("list says why an area is broken, which placement is gone, and how many more files are in no area", async () => {
+    await index();
+    await ok(...SHOP, "--include", "src/shop.ts", "--place", "src/login.ts#login");
+    const more = Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`more/f${i}.ts`, "export {};\n"]));
+    commitFiles(repo, { "src/login.ts": "export function signIn(): void {}\n", ...more }, "rename");
+    await index();
+    const listed = await ok("area", "list");
+    expect(listed).toMatch(/^shop  \(broken, 1 file\)\n  status: .*login/m);
+    expect(listed).toContain("  - src/login.ts#login  gone");
+    const { unplaced } = await json("area", "list");
+    expect(unplaced.files).toHaveLength(50);
+    expect(listed).toEndWith(`  …and ${unplaced.count - 50} more`);
+  });
+
+  test("list --json equals the answer of code_graph_area_list", async () => {
+    await index();
+    const tool = async () => JSON.parse(((await new GraphSession(repo).call("code_graph_area_list", {})).content[0] as { text: string }).text);
+    expect(await json("area", "list")).toEqual(await tool());
+    await ok(...SHOP, "--include", "src/shop.ts", "--place", "src/login.ts#login");
+    expect(await json("area", "list")).toEqual(await tool());
+  });
+
+  test("edges, with no area declared, names area set", async () => {
+    await index();
+    const said = await ok("edges");
+    expect(said).toContain("Declare an area with `code-graph area set <name>");
+    expect(said).not.toContain("only reads");
+  });
+
   test("each refusal of the write exits 1 and changes nothing", async () => {
     await index();
     await ok(...SHOP, "--include", "src/**");
@@ -181,6 +230,18 @@ describe("code-graph database", () => {
     expect(databases()).toEqual([]);
   });
 
+  test("list shows each named database with its declared fields, and not a removed one", async () => {
+    await index();
+    expect(await ok("database", "list")).toContain("No named database is declared; add one with `code-graph database set <name>");
+    expect((await json("database", "list")).databases).toEqual([]);
+    await ok(...ORDERS, "--include", "db/**", "--exclude", "db/audit.sql");
+    await ok("database", "set", "audit", "--purpose", "The log.", "--include", "db/audit.sql");
+    expect(await ok("database", "list")).toEndWith("\naudit\n  The log.\n  include: db/audit.sql\norders\n  The orders.\n  include: db/**\n  exclude: db/audit.sql");
+    expect((await json("database", "list")).databases).toEqual(databases());
+    await ok("database", "remove", "orders");
+    expect(await ok("database", "list")).not.toContain("orders");
+  });
+
   test("each refusal of the write exits 1 and changes nothing", async () => {
     await index();
     await ok(...ORDERS, "--include", "db/**");
@@ -193,9 +254,11 @@ describe("code-graph database", () => {
 test("a wrong command line exits 2 with the command's usage and changes nothing", async () => {
   await index();
   const cases: [string, string[]][] = [
-    ["area needs a subcommand: set or remove", ["area"]],
+    ["area needs a subcommand: list, set or remove", ["area"]],
     ["concept has no subcommand drop", ["concept", "drop", "x"]],
-    ["database has no subcommand list", ["database", "list"]],
+    ["database has no subcommand drop", ["database", "drop", "x"]],
+    ["area list takes no arguments, got shop", ["area", "list", "shop"]],
+    ["Unknown option '--purpose'", ["database", "list", "--purpose", "x"]],
     ["area set takes one name", ["area", "set", "--purpose", "x"]],
     ["area set takes one name", ["area", "set", "two", "names", "--purpose", "x"]],
     ["Unknown option '--colour'", [...SHOP, "--colour", "red"]],
@@ -211,15 +274,15 @@ test("a wrong command line exits 2 with the command's usage and changes nothing"
     expect((await cg(args)).err).toContain(`code-graph ${args[0]} set <name>`);
   }
   for (const command of ["area", "concept", "database"]) {
-    for (const args of [[command, "--help"], [command, "set", "--help"], [command, "remove", "-h"]]) expect(await ok(...args)).toMatch(new RegExp(`^Usage:[^]* code-graph ${command} set <name>`));
+    for (const args of [[command, "--help"], [command, "list", "--help"], [command, "set", "--help"], [command, "remove", "-h"]]) expect(await ok(...args)).toMatch(new RegExp(`^Usage:[^]* code-graph ${command} set <name>`));
   }
 });
 
 test("with no graph built, each command says to run index first and makes none", async () => {
-  for (const args of [[...SHOP, "--include", "src/**"], ["concept", "remove", "x"], [...ORDERS, "--include", "db/**"]]) {
+  for (const args of [[...SHOP, "--include", "src/**"], ["area", "list"], ["concept", "remove", "x"], [...ORDERS, "--include", "db/**"], ["database", "list"]]) {
     const run = await cg(args);
     expect(run).toMatchObject({ code: 1, out: "" });
-    expect(run.err).toContain(`no code graph of ${repo} yet; run \`code-graph index\` to build it first`);
+    expect(run.err).toContain(`no code graph of ${repo} yet; run \`code-graph index\` to build it`);
   }
   expect(existsSync(path.join(repo, ".code-graph"))).toBe(false);
 });

@@ -665,7 +665,7 @@ What happens when a pattern matches no file, a file is in no area or an area bre
 - **With `from` and `to`**, the file pairs between the two areas, most edges first, each with its count and up to five sample edges (caller, callee, kind, line) and a more count.
 - **With only `from` or only `to`**, the edge counts to or from each other area, the files in no area counted as no area. **With neither**, the counts between every pair of areas that has edges.
 - **A file in several areas counts for each**, and an edge inside one area is left out of the counts. An edge counts from area A to area B unless both its files are in both A and B: such an edge lies inside the part the two areas share, so it counts in neither direction. The pairs, the summaries and the matrix all follow this rule. Example: with engine = `src/engine/**` and graph = `src/engine/graph/**`, an edge between two files under `src/engine/graph` counts for neither pair, `src/engine/run.ts` → `src/engine/graph/walk.ts` counts engine→graph, and `src/engine/graph/x.ts` → `src/engine/run.ts` counts graph→engine. Areas that do not overlap are not affected. `kind` keeps calls or imports; `limit` (20, at most 100) and `offset` page the pairs or rows, and the answer gives the totals. An area the graph does not have is refused, naming `code_graph_area_list`.
-- **With no area declared, it answers and says so.** The tool is listed for every graph, as many MCP clients read the tool list once, at their start, and a host may serve one list for several repos. With no area, or only the built-in tests area, the answer is no error, whatever area it names: it adds a `note` that areas are what it compares, that none are declared, and that the program hosting the graph declares them.
+- **With no area declared, it answers and says so.** The tool is listed for every graph, as many MCP clients read the tool list once, at their start, and a host may serve one list for several repos. With no area, or only the built-in tests area, the answer is no error, whatever area it names: it adds a `note` that areas are what it compares, that none are declared, and that `code-graph area set` declares one, as a program hosting the graph also can.
 
 ### When the areas change
 
@@ -688,13 +688,16 @@ What happens when a pattern matches no file, a file is in no area or an area bre
 | Command | Example |
 |---|---|
 | `area set` | `code-graph area set billing --purpose "Prices and invoices" --include 'src/billing/**' --place src/utils.ts#formatInvoice` |
+| `area list` | `code-graph area list` |
 | `area remove` | `code-graph area remove billing` |
 | `concept set` | `code-graph concept set checkout --kind flow --body "Charge, then save" --anchor src/pay.ts#chargeCard --anchor src/orders.ts#saveOrder --design-page docs/checkout.md#steps` |
 | `concept remove` | `code-graph concept remove checkout` |
 | `database set` | `code-graph database set shop --purpose "The shop's tables" --include 'db/shop/**' --exclude 'db/shop/old/**'` |
+| `database list` | `code-graph database list` |
 | `database remove` | `code-graph database remove shop` |
 
 - **Where they are kept.** In `graph.db` alone ([What the file holds](#what-the-file-holds)), never in a file of the repo, so nothing is committed and another clone does not get them. An index keeps them; deleting `.code-graph/` deletes them.
+- **`list` reads them back**, opening the graph read-only as every read does. `area list` answers as the tool `code_graph_area_list`: each area with its purpose, parent, patterns, placements, file count and status with its reason, then the files in no area. `database list` answers each named database with its purpose and patterns. With none declared, each names its `set` command. The concepts' list is `concept list` ([Concepts](#concepts)).
 - **`set` adds the entry or replaces the whole of it.** An option left out is empty in the new entry. The one exception: an area written without `--place` keeps the symbols it places by name. To drop them all, remove the area and write it again.
 - **What a write is checked against** is what an index re-checks against: a host's `base` in a graph a host marked, else the layer built last. The answer names the layer and its commit. A file added since that commit is not found until `code-graph index` runs again.
 - **Exit codes.** A refused write exits 1, says why and changes nothing. A wrong or missing option exits 2. Removing a name the graph does not hold exits 1 and lists the names it does. With no graph built, each command says to run `code-graph index` first.

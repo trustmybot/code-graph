@@ -151,11 +151,13 @@ code-graph index --ref main --force    # build from another commit, even when th
 code-graph tools                       # each language tool, and whose copy is used or that it is missing
 code-graph tools install rust          # install a tool into the code-graph state folder
 code-graph area set billing --purpose "Prices and invoices" --include 'src/billing/**'   # name a part of the project
+code-graph area list                   # each area with its patterns, files and status, then the files in no area
 code-graph area remove billing
 code-graph concept set checkout --kind flow --body "Total the cart, charge the card, save the order" \
   --anchor src/cart.ts#Cart.total --anchor src/pay.ts#chargeCard --anchor src/orders.ts   # a flow or a rule, with its code in order
 code-graph concept remove checkout
 code-graph database set shop --purpose "The shop's tables" --include 'db/shop/**'   # tell several SQL databases apart
+code-graph database list               # each named database with its purpose and patterns
 code-graph database remove shop
 code-graph mcp                         # serve the graph to an agent host as MCP tools over stdio
 ```

@@ -1222,6 +1222,96 @@ pub fn concept_list_lines(answer: &Value) -> Vec<String> {
     lines
 }
 
+/// A row's purpose and the patterns that say what it holds, each kind on its own line.
+fn purpose_lines(row: &Value) -> Vec<String> {
+    let mut lines = vec![format!("  {}", text(row, "purpose"))];
+    for key in ["include", "exclude"] {
+        let patterns = list(row, key);
+        if !patterns.is_empty() {
+            lines.push(format!("  {key}: {}", join(patterns, ", ")));
+        }
+    }
+    lines
+}
+
+/// Each area with its rule, its placements and whether it still matches, then the files in none.
+pub fn area_list_lines(answer: &Value) -> Vec<String> {
+    let areas = list(answer, "areas");
+    let mut lines = Vec::new();
+    for area in areas {
+        let files = number(area, "files");
+        lines.push(format!(
+            "{}  ({}{}, {} {})",
+            text(area, "name"),
+            if truthy(area.get("builtin")) {
+                "built in, "
+            } else {
+                ""
+            },
+            text(area, "status"),
+            number_text(files),
+            plural(files, "file", "files")
+        ));
+        if truthy(area.get("statusReason")) {
+            lines.push(format!("  status: {}", text(area, "statusReason")));
+        }
+        lines.extend(purpose_lines(area));
+        if truthy(area.get("parent")) {
+            lines.push(format!("  parent: {}", text(area, "parent")));
+        }
+        for placement in list(area, "placements") {
+            let gone = if truthy(placement.get("gone")) {
+                "  gone"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "  - {}#{}{gone}",
+                text(placement, "path"),
+                text(placement, "name")
+            ));
+        }
+    }
+    if areas.iter().all(|area| truthy(area.get("builtin"))) {
+        lines.push(
+            "No area is declared; add one with `code-graph area set <name> --purpose <text> --include <glob>`."
+                .to_string(),
+        );
+    }
+    let unplaced = answer.get("unplaced").unwrap_or(&Value::Null);
+    let files = list(unplaced, "files");
+    lines.push(format!("Files in no area: {}", text(unplaced, "count")));
+    lines.extend(
+        files
+            .iter()
+            .map(|file| format!("  {}", display(Some(file)))),
+    );
+    let more = number(unplaced, "count") - files.len() as f64;
+    if more > 0.0 {
+        lines.push(format!("  …and {} more", number_text(more)));
+    }
+    lines
+}
+
+/// Each named database with the files whose statements create its tables.
+pub fn database_list_lines(answer: &Value) -> Vec<String> {
+    let databases = list(answer, "databases");
+    if databases.is_empty() {
+        return vec![
+            "No named database is declared; add one with `code-graph database set <name> --purpose <text> --include <glob>`."
+                .to_string(),
+        ];
+    }
+    databases
+        .iter()
+        .flat_map(|database| {
+            let mut lines = vec![text(database, "name")];
+            lines.extend(purpose_lines(database));
+            lines
+        })
+        .collect()
+}
+
 fn node_text(node: &Value) -> String {
     format!(
         "{}  {}:{}",

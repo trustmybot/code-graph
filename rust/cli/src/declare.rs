@@ -1,18 +1,21 @@
-//! The commands that write what a repo's readers declare: `area`, `concept` and `database`, each
-//! with `set` and `remove`. They write through code-graph-knowledge, as the package's functions do,
-//! so both refuse the same things; a refused write leaves graph.db as it was.
+//! The commands on what a repo's readers declare: `area`, `concept` and `database`, each with `set`
+//! and `remove`, and the `list` of areas and of databases (concept_list.rs has the concepts'), which
+//! opens the graph as the other reads do. The writes go through code-graph-knowledge, as the
+//! package's functions do, so both refuse the same things; a refused write leaves graph.db as it was.
 use crate::args::{self, Opt, Parsed, text, texts};
-use crate::commands::{Fail, Out};
-use crate::mcp::area_answer;
-use crate::repo::{self, PROGRAM, js_trim};
+use crate::commands::{Fail, Out, REF, answer_read};
+use crate::mcp::{area_answer, area_list_answer};
+use crate::repo::{self, GraphRead, PROGRAM, js_trim};
 use crate::usage;
 use code_graph_build::database::{BASE_LAYER, layer_row, open_graph_db};
 use code_graph_build::git_source::lazy_commit_reader;
 use code_graph_knowledge::concepts::{AnchorInput, ConceptInput, remove_concept, upsert_concept};
-use code_graph_knowledge::databases::{DatabaseInput, remove_database, upsert_database};
+use code_graph_knowledge::databases::{
+    DatabaseInput, list_databases, remove_database, upsert_database,
+};
 use code_graph_knowledge::writes::{AreaInput, Placement, Written, remove_area, upsert_area};
 use code_graph_knowledge::{checked_layer, parse_anchor};
-use code_graph_read::{area_list, js_json};
+use code_graph_read::{LookupError, area_list, js_json, text as lines};
 use rusqlite::{Connection, TransactionBehavior};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -48,10 +51,17 @@ const DATABASE: Entry = Entry {
     usage: usage::DATABASE_USAGE,
 };
 
-/// `area set` and `area remove`.
+/// `area list`, `area set` and `area remove`.
 pub fn area(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     let (action, rest) = subcommand(args);
     match action {
+        "list" => list_entries(
+            &AREA,
+            rest,
+            cwd,
+            |read| Ok(area_list_answer(read, None)?),
+            lines::area_list_lines,
+        ),
         "set" => area_set(rest, cwd),
         "remove" => remove(&AREA, rest, cwd, remove_area),
         "--help" | "-h" => Ok(vec![AREA.usage.to_string()]),
@@ -64,10 +74,17 @@ pub fn concept_remove(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     remove(&CONCEPT, args, cwd, remove_concept)
 }
 
-/// `database set` and `database remove`.
+/// `database list`, `database set` and `database remove`.
 pub fn database(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     let (action, rest) = subcommand(args);
     match action {
+        "list" => list_entries(
+            &DATABASE,
+            rest,
+            cwd,
+            databases_answer,
+            lines::database_list_lines,
+        ),
         "set" => database_set(rest, cwd),
         "remove" => remove(&DATABASE, rest, cwd, remove_database),
         "--help" | "-h" => Ok(vec![DATABASE.usage.to_string()]),
@@ -83,7 +100,7 @@ fn subcommand(args: &[String]) -> (&str, &[String]) {
 
 fn no_subcommand(entry: &Entry, given: &str) -> Fail {
     Fail::Usage(if given.is_empty() {
-        format!("{} needs a subcommand: set or remove", entry.word)
+        format!("{} needs a subcommand: list, set or remove", entry.word)
     } else {
         format!("{} has no subcommand {given}", entry.word)
     })
@@ -132,6 +149,36 @@ fn list(values: &Parsed, option: &str) -> Vec<String> {
         .texts(option)
         .map(<[String]>::to_vec)
         .unwrap_or_default()
+}
+
+/// `<entry> list`: every entry, as `answer` reads them and `to_lines` prints them.
+fn list_entries(
+    entry: &Entry,
+    args: &[String],
+    cwd: &Path,
+    answer: fn(&GraphRead) -> Result<Value, Fail>,
+    to_lines: fn(&Value) -> Vec<String>,
+) -> Result<Out, Fail> {
+    let values = args::parse(args, &[REF]).map_err(Fail::Usage)?;
+    if values.flag("help") {
+        return Ok(vec![entry.usage.to_string()]);
+    }
+    if !values.positionals.is_empty() {
+        return Err(Fail::Usage(format!(
+            "{} list takes no arguments, got {}",
+            entry.word,
+            values.positionals.join(" ")
+        )));
+    }
+    answer_read(&values, cwd, answer, to_lines)
+}
+
+/// The named databases, by name, as the package's `listDatabases` gives them.
+fn databases_answer(read: &GraphRead) -> Result<Value, Fail> {
+    let graph = &read.graph;
+    let databases = graph
+        .read(|db| list_databases(db).map_err(|error| LookupError::read(graph.file(), error)))?;
+    Ok(json!({ "databases": to_value(databases)? }))
 }
 
 /// The layer a write is checked against and the commit it holds.

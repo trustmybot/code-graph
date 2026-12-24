@@ -269,8 +269,8 @@ Debugging and review:
 Setup:
   index       build the repo's code graph from HEAD or --ref
   tools       list or install the language tools
-  area        add, replace or remove an area, a named part of the project
-  database    add, replace or remove a named SQL database
+  area        list, add, replace or remove an area, a named part of the project
+  database    list, add, replace or remove a named SQL database
   mcp         serve the graph as read-only MCP tools over stdio
 
 Every command takes --repo <dir> and --help, and every one but mcp --json. Run `code-graph <command> --help` for its options."#;
@@ -303,9 +303,11 @@ pub const TOOLS_USAGE: &str = r#"Usage: code-graph tools
   --help         print this help"#;
 
 /// The usage of `code-graph area`.
-pub const AREA_USAGE: &str = r#"Usage: code-graph area set <name> --purpose <text> --include <glob>... [--exclude <glob>]... [--parent <area>] [--place <path#Qualified.name>]...
+pub const AREA_USAGE: &str = r#"Usage: code-graph area list
+       code-graph area set <name> --purpose <text> --include <glob>... [--exclude <glob>]... [--parent <area>] [--place <path#Qualified.name>]...
        code-graph area remove <name>
   An area is a named part of the project, such as billing: find and symbol show it, --area options take it.
+  area list     list each area with its patterns, placements, file count and status, then the files in no area
   area set      add the area, or replace the one of this name with what is given; without --place, a
                 replaced area keeps the symbols it places by name
   area remove   remove the area and what it places; not the built-in tests, nor one with areas nested in it
@@ -317,15 +319,18 @@ pub const AREA_USAGE: &str = r#"Usage: code-graph area set <name> --purpose <tex
   --exclude <glob>  files to leave out of those; repeatable
   --parent <area>   the area it is nested in, one level deep
   --place <symbol>  a function or class it holds by name, whatever its file, as path#Qualified.name; repeatable
+  --ref <ref>    the commit to compare the graph to; default HEAD; area list only
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output
   --help         print this help"#;
 
 /// The usage of `code-graph database`.
-pub const DATABASE_USAGE: &str = r#"Usage: code-graph database set <name> --purpose <text> --include <glob>... [--exclude <glob>]...
+pub const DATABASE_USAGE: &str = r#"Usage: code-graph database list
+       code-graph database set <name> --purpose <text> --include <glob>... [--exclude <glob>]...
        code-graph database remove <name>
   A named database says which files create its tables, so a repo with several SQL databases gets one
   diagram for each.
+  database list     list each named database with its purpose and patterns
   database set      add the database, or replace the one of this name with what is given
   database remove   remove the name; its tables go back to those in no named database
   No file may be in two databases, checked on the files of the layer built last, or of base in a graph
@@ -334,6 +339,7 @@ pub const DATABASE_USAGE: &str = r#"Usage: code-graph database set <name> --purp
   --purpose <text>  what the database is for, in one line
   --include <glob>  the files whose statements create its tables, such as 'db/shop/**'; repeatable
   --exclude <glob>  files to leave out of those; repeatable
+  --ref <ref>    the commit to compare the graph to; default HEAD; database list only
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output
   --help         print this help"#;
