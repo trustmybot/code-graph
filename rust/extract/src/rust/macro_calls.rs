@@ -1,7 +1,8 @@
-//! The calls written in a macro's input (macros.html#macro-invocation). The parser reads the input
-//! as tokens, not expressions, so a call is found by its shape: a name, then a group in
-//! parentheses. What the tokens before the name say decides whether a scope of the file may prove
-//! its target, as it does for a call written as code.
+//! The calls written in a macro's input (macros.html#macro-invocation), and the names read there
+//! as values. The parser reads the input as tokens, not expressions, so a call is found by its
+//! shape: a name, then a group in parentheses. What the tokens before the name say decides whether
+//! a scope of the file may prove its target, as it does for a call written as code. A read is
+//! found by its shape too: a name the tokens around it make nothing else of.
 use std::collections::HashSet;
 
 use tree_sitter::Node;
@@ -27,6 +28,22 @@ const DECLARING_KEYWORDS: &[&str] = &["fn", "struct"];
 const MACRO_MARK: &str = "!";
 /// The type `Self` names inside an implementation (paths.html#self-1).
 const SELF_TYPE: &str = "Self";
+/// The tokens a name is no value before: `!` makes it a macro's, `::` a path's segment, `:` a
+/// field's or a binding's with its type, `=` one that is assigned or a named argument, `=>` the
+/// left side of an arm.
+const NOT_READ_BEFORE: &[&str] = &[MACRO_MARK, PATH_SEPARATOR, ":", "=", "=>"];
+/// The keywords that declare or bind the name after them (items.html,
+/// patterns.html#identifier-patterns).
+const BINDING_KEYWORDS: &[&str] = &[
+    "fn", "struct", "enum", "union", "type", "trait", "mod", "const", "static", "let", "mut",
+    "ref", "for", "use",
+];
+/// The tokens a name is no value after: a member's `.`, a path's `::`, the `'` of a lifetime or a
+/// label, and the keywords that make it a type
+/// (expressions/operator-expr.html#type-cast-expressions, types/impl-trait.html).
+const NOT_READ_AFTER: &[&str] = &[MEMBER_ACCESS, PATH_SEPARATOR, "'", "as", "impl", "dyn"];
+/// The token a closure's parameters are written between (expressions/closure-expr.html).
+const CLOSURE_BAR: &str = "|";
 
 /// How a name written as a call in a macro's input is written.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,35 +65,92 @@ pub struct WrittenCall<'t> {
     pub written: Written,
 }
 
-/// The names written as calls in a macro's input, nested token trees included, in the order
-/// written: a name, then a group in parentheses. A name before `!` is a macro's and a name before
-/// `{` a struct's, so neither is one.
-pub fn calls_written<'t>(input: Node<'t>, src: &Source16) -> Vec<WrittenCall<'t>> {
-    let mut calls = Vec::new();
-    let mut alone = HashSet::new();
-    read_tokens(input, src, false, &mut calls, &mut alone);
-    for call in &mut calls {
-        if call.written == Written::Bare && alone.contains(&src.text(call.name)) {
+/// What a macro's input writes, nested token trees included, in the order written.
+#[derive(Default)]
+pub struct MacroInput<'t> {
+    /// The names written as calls: a name, then a group in parentheses. A name before `!` is a
+    /// macro's and a name before `{` a struct's, so neither is one.
+    pub calls: Vec<WrittenCall<'t>>,
+    /// The names written as values: a name that is no call, with nothing before or after it that
+    /// makes it a macro's, a member, a path's segment, a type or a field's name, outside an
+    /// attribute, and that the input neither declares nor binds.
+    pub reads: Vec<Node<'t>>,
+}
+
+/// The calls and the value reads a macro's input writes. A name the input itself declares or
+/// binds, after a keyword that does so or as a closure's parameter, is read nowhere in it.
+pub fn names_written<'t>(input: Node<'t>, src: &Source16) -> MacroInput<'t> {
+    let mut written = MacroInput::default();
+    let mut names = Names::default();
+    read_tokens(input, src, false, &mut written, &mut names);
+    for call in &mut written.calls {
+        if call.written == Written::Bare && names.alone.contains(&src.text(call.name)) {
             call.written = Written::Unproven;
         }
     }
-    calls
+    written
+        .reads
+        .retain(|name| !names.bound.contains(&src.text(*name)));
+    written
+}
+
+/// The names a macro's input writes with nothing that makes them a call, a macro, a member or a
+/// path's segment (`alone`), and those of them it declares or binds (`bound`).
+#[derive(Default)]
+struct Names {
+    alone: HashSet<String>,
+    bound: HashSet<String>,
+}
+
+/// Whether a token ends an operand, so that a `|` after it is an operator and opens no closure's
+/// parameters: a name, a literal, `self` or a group.
+fn ends_operand(token: Node<'_>, src: &Source16) -> bool {
+    let kind = token.kind();
+    kind == TOKEN_TREE
+        || kind == "self"
+        || kind == "metavariable"
+        || kind.ends_with("_literal")
+        || is_name_token(token, src)
+}
+
+/// For each token of a token tree, whether it is written between the two `|` of a closure's
+/// parameters.
+fn closure_parameters(tokens: &[Node<'_>], src: &Source16) -> Vec<bool> {
+    let mut inside = vec![false; tokens.len()];
+    let mut i = 0;
+    while i < tokens.len() {
+        let opens = tokens[i].kind() == CLOSURE_BAR
+            && i.checked_sub(1)
+                .is_none_or(|before| !ends_operand(tokens[before], src));
+        let close = opens
+            .then(|| (i + 1..tokens.len()).find(|j| tokens[*j].kind() == CLOSURE_BAR))
+            .flatten();
+        match close {
+            Some(close) => {
+                inside[i + 1..close].fill(true);
+                i = close + 1;
+            }
+            None => i += 1,
+        }
+    }
+    inside
 }
 
 fn opens_with(tree: Node<'_>, delimiter: &str) -> bool {
     tree.kind() == TOKEN_TREE && tree.child(0).is_some_and(|open| open.kind() == delimiter)
 }
 
-/// Reads one token tree: its calls into `calls`, and into `alone` each name it writes with nothing
-/// that makes it a call, a macro, a member or a path's segment.
+/// Reads one token tree: its calls and value reads into `written`, and into `names` each name it
+/// writes with nothing that makes it a call, a macro, a member or a path's segment.
 fn read_tokens<'t>(
     tree: Node<'t>,
     src: &Source16,
     in_attribute: bool,
-    calls: &mut Vec<WrittenCall<'t>>,
-    alone: &mut HashSet<String>,
+    written: &mut MacroInput<'t>,
+    names: &mut Names,
 ) {
     let tokens = children(tree);
+    let parameters = closure_parameters(&tokens, src);
     let kind_at = |i: usize| tokens.get(i).map(|t| t.kind());
     for (i, &token) in tokens.iter().enumerate() {
         let before = i.checked_sub(1).and_then(kind_at);
@@ -88,7 +162,7 @@ fn read_tokens<'t>(
                 _ => false,
             };
             let attribute = marked && opens_with(token, ATTRIBUTE_OPEN);
-            read_tokens(token, src, in_attribute || attribute, calls, alone);
+            read_tokens(token, src, in_attribute || attribute, written, names);
             continue;
         }
         if !is_name_token(token, src) {
@@ -98,19 +172,28 @@ fn read_tokens<'t>(
             .get(i + 1)
             .is_some_and(|next| opens_with(*next, CALL_OPEN))
         {
-            let written = if in_attribute {
+            let how = if in_attribute {
                 Written::Unproven
             } else {
                 written_after(&tokens[..i], src)
             };
-            calls.push(WrittenCall {
+            written.calls.push(WrittenCall {
                 name: token,
-                written,
+                written: how,
             });
         } else if ![Some(MEMBER_ACCESS), Some(PATH_SEPARATOR)].contains(&before)
             && ![Some(MACRO_MARK), Some(PATH_SEPARATOR)].contains(&kind_at(i + 1))
         {
-            alone.insert(src.text(token));
+            names.alone.insert(src.text(token));
+            let after = kind_at(i + 1);
+            if parameters[i] || before.is_some_and(|kind| BINDING_KEYWORDS.contains(&kind)) {
+                names.bound.insert(src.text(token));
+            } else if !in_attribute
+                && before.is_none_or(|kind| !NOT_READ_AFTER.contains(&kind))
+                && after.is_none_or(|kind| !NOT_READ_BEFORE.contains(&kind))
+            {
+                written.reads.push(token);
+            }
         }
     }
 }
@@ -152,7 +235,7 @@ mod tests {
         extraction
             .edges
             .iter()
-            .filter(|e| e.in_macro == Some(1))
+            .filter(|e| e.in_macro == Some(1) && e.kind == "calls")
             .map(|e| {
                 let target = e.target.map_or("-".to_string(), |t| {
                     extraction.symbols[t].qualified_name.clone()

@@ -925,6 +925,8 @@ fn apply_layer(
     // Each value read stored, by its source and target: a symbol has one edge to what it reads,
     // whether by `RATE` or by `conf.RATE`.
     let mut value_reads: HashSet<(usize, u64)> = HashSet::new();
+    // Each value read in a macro's input stored as a may edge, by its source and candidate.
+    let mut macro_reads: HashSet<(usize, u64)> = HashSet::new();
     // Each use of a type stored, by its source and target: a symbol has one edge to a type it names.
     let mut type_uses: HashSet<(usize, u64)> = HashSet::new();
     // Each member read as a value on no proof, by its source and name.
@@ -1050,6 +1052,29 @@ fn apply_layer(
                 dst: (symbol_index - edge.src + t) as u64,
                 how: How::Exact,
             });
+            // A name read as a value in a macro's input is a read by its shape alone, as a call
+            // there is: what the file's scopes give for the name is its may edge, and no proof.
+            if kind == VALUE_REFERENCE && edge.in_macro == Some(1) {
+                if let Some(candidate) = own
+                    && macro_reads.insert((*symbol_index, candidate.dst))
+                {
+                    write::write_may_edge(
+                        db,
+                        layer,
+                        &MayEdgeRow {
+                            src_id: ids[*symbol_index],
+                            dst_id: ids[candidate.dst as usize],
+                            kind: edge.kind.clone(),
+                            line: Some(i64::from(edge.line)),
+                            pos: edge.pos.map(|p| p as i64),
+                            candidates: 1,
+                            rule: MACRO_INPUT_RULE.to_string(),
+                        },
+                    )
+                    .map_err(sql)?;
+                }
+                continue;
+            }
             if let Some(proof) = own.or_else(|| resolver.resolve(file, edge))
                 // A file of data given to a program, such as its settings, is not run.
                 && (kind != RUNS || programs.contains(symbol_rows[proof.dst as usize].0))

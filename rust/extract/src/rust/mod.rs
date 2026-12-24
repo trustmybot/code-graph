@@ -5,6 +5,7 @@
 //! Reference (https://doc.rust-lang.org/reference/) it reads, as the TypeScript module does.
 pub mod keywords;
 mod macro_calls;
+mod reads;
 mod test_marks;
 
 use std::collections::{HashMap, HashSet};
@@ -13,14 +14,15 @@ use std::iter;
 use tree_sitter::Node;
 
 use crate::collector::{CallAt, Collector};
-use crate::contract::{ExtractedSymbol, Extraction, labels};
+use crate::contract::{ExtractedEdge, ExtractedSymbol, Extraction, labels};
 use crate::js::{DOC_MAX, clip, is_space, one_line};
 use crate::kit::{member_hint, slash_file_row};
 use crate::tree16::{
     self, COMMENT_TYPES, Source16, ancestors, end_line, named, normalized_hash_with, signature_of,
     start, start_line,
 };
-use macro_calls::{Written, WrittenCall, calls_written};
+use macro_calls::{Written, WrittenCall, names_written};
+use reads::is_read;
 use test_marks::marks_test;
 
 /// The grammar's node types for a comment.
@@ -59,6 +61,8 @@ const MACRO_INVOCATION: &str = "macro_invocation";
 const TOKEN_TREE: &str = "token_tree";
 /// The type `Self` names inside an implementation (paths.html#self-1).
 const SELF_TYPE: &str = "Self";
+/// The edge of a name read as a value, not called (`VALUE_REFERENCE` of rust/resolve).
+const VALUE_REFERENCE: &str = "references";
 
 /// The nodes whose identifiers a pattern binds as local variables (patterns.html,
 /// statements.html#let-statements), with the field that holds the pattern; `None` when the whole
@@ -487,6 +491,11 @@ struct RustFile<'a, 't> {
     pending: Vec<(Node<'t>, usize)>,
     /// The names written as calls in macros' inputs, each with the node a call there belongs to.
     in_macros: Vec<(WrittenCall<'t>, usize)>,
+    /// The field each constant or static of a module is, by the item's syntax node.
+    data_fields: HashMap<usize, usize>,
+    /// The names read as values, each with the node the read belongs to and whether it is written
+    /// in a macro's input.
+    reads: Vec<(Node<'t>, usize, bool)>,
 }
 
 impl<'a, 't> RustFile<'a, 't> {
@@ -499,6 +508,8 @@ impl<'a, 't> RustFile<'a, 't> {
             locals: HashMap::new(),
             pending: Vec::new(),
             in_macros: Vec::new(),
+            data_fields: HashMap::new(),
+            reads: Vec::new(),
         }
     }
 
@@ -555,6 +566,29 @@ impl<'a, 't> RustFile<'a, 't> {
                     ..Default::default()
                 },
             );
+        }
+        // A symbol has one edge to what it reads, however often it reads it; a read written as
+        // code comes before one a macro's input only has the shape of.
+        let mut reads = std::mem::take(&mut self.reads);
+        reads.sort_by_key(|(_, _, in_macro)| *in_macro);
+        let mut read = HashSet::new();
+        for (name, scope, in_macro) in reads {
+            let text = self.text(name);
+            let Some(target) = self.read_target(name, &text, in_macro) else {
+                continue;
+            };
+            if read.insert((scope, target)) {
+                self.out.push_edge(ExtractedEdge {
+                    src: scope,
+                    kind: VALUE_REFERENCE.to_string(),
+                    dst_name: text,
+                    line: start_line(name),
+                    pos: Some(start(name)),
+                    target: Some(target),
+                    in_macro: in_macro.then_some(1),
+                    ..Default::default()
+                });
+            }
         }
     }
 
@@ -815,7 +849,7 @@ impl<'a, 't> RustFile<'a, 't> {
             let exported = is_pub(node, self.src);
             if grand_kind == Some(MOD_ITEM) {
                 let own = qualified(&name);
-                self.symbol_of(
+                let field = self.symbol_of(
                     labels::FIELD,
                     own,
                     node,
@@ -825,6 +859,7 @@ impl<'a, 't> RustFile<'a, 't> {
                     None,
                     at.in_test,
                 );
+                self.data_fields.insert(node.id(), field);
             } else if let Some(member) = &at.member {
                 let exported = if grand_kind == Some(TRAIT_ITEM) {
                     member.exported
@@ -873,10 +908,16 @@ impl<'a, 't> RustFile<'a, 't> {
             self.pending.push((node, at.scope));
         } else if t == MACRO_INVOCATION {
             if let Some(input) = named(node).into_iter().find(|c| c.kind() == TOKEN_TREE) {
-                for call in calls_written(input, self.src) {
+                let written = names_written(input, self.src);
+                for call in written.calls {
                     self.in_macros.push((call, at.scope));
                 }
+                for name in written.reads {
+                    self.reads.push((name, at.scope, true));
+                }
             }
+        } else if t == "identifier" && is_read(node) {
+            self.reads.push((node, at.scope, false));
         }
         // An item is in scope in its whole module or block, before its declaration too: the
         // implementations come after the types they are for.
@@ -1064,6 +1105,28 @@ impl<'a, 't> RustFile<'a, 't> {
                 ) => self.node_of.get(&item.id()).copied(),
                 _ => None,
             }
+        }
+    }
+
+    /// The node a one-segment path read as a value at `at` names, when the file's scopes prove
+    /// one: a function, a tuple struct, whose name is its constructor, or a constant or a static of
+    /// the file or of the module the read is in. A local variable or a generic parameter of the
+    /// name hides the items. In a macro's input (`in_macro`) what is found is a candidate, as for
+    /// a call there, and only a function, a constant or a static: a tuple struct's name is as often
+    /// written as a type.
+    fn read_target(&mut self, at: Node<'t>, name: &str, in_macro: bool) -> Option<usize> {
+        if self.bound_locally(at, name) || self.generic_around(at, name) {
+            return None;
+        }
+        match self.lookup(at, name, Space::Values, in_macro)? {
+            Binding::Function(item) => self.node_of.get(&item.id()).copied(),
+            Binding::TupleStruct(item) if !in_macro => self.node_of.get(&item.id()).copied(),
+            Binding::Data(item) => self
+                .node_of
+                .get(&item.id())
+                .or_else(|| self.data_fields.get(&item.id()))
+                .copied(),
+            _ => None,
         }
     }
 
