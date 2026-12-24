@@ -17,6 +17,7 @@ use crate::builtins;
 use crate::follow::{self, Answer, CYCLE_STEPS_MAX, NotKnown, Step};
 use crate::import_config::{ImportConfig, ImportTarget, file_candidates};
 use crate::posix;
+use crate::rust_modules::{RUST_FILE, module_at};
 
 /// The edges that read or write a field of a class (`FIELD_EDGES`).
 pub const FIELD_EDGES: [&str; 2] = ["reads_field", "writes_field"];
@@ -45,11 +46,12 @@ pub fn proof_only(edge: &ExtractedEdge) -> bool {
         || is_module_base(edge)
 }
 
-/// Whether an edge written in `from` reads a member as a value, `x.f` with no call, in TypeScript or
-/// JavaScript: it is proven as a call of that member written there is, by either strategy.
+/// Whether an edge written in `from` reads a member as a value, `x.f` with no call in TypeScript or
+/// JavaScript and `x::f` in Java: it is proven as a call of that member written there is, by either
+/// strategy.
 pub fn reads_member(from: &str, edge: &ExtractedEdge) -> bool {
     edge.kind == VALUE_REFERENCE
-        && builtins::is_script(from)
+        && (builtins::is_script(from) || from.ends_with(JAVA_FILE))
         && edge.hint.is_some()
         && match edge.bound.as_deref() {
             None | Some("self" | "value") => true,
@@ -63,6 +65,9 @@ pub fn reads_member(from: &str, edge: &ExtractedEdge) -> bool {
 fn is_module_base(edge: &ExtractedEdge) -> bool {
     edge.kind == "instantiates" && edge.call != Some(1) && edge.key.is_some()
 }
+
+/// How the name of a Java file ends.
+const JAVA_FILE: &str = ".java";
 
 /// The hint of the edge an import has to the definition a re-exporting file leads it to, beside its
 /// edge to the file its statement names, whose hint is the specifier as written. No package name or
@@ -632,6 +637,9 @@ impl Resolver {
         if from.ends_with(".py") {
             return resolve_python_import(from, Some(spec), &self.file_set);
         }
+        if from.ends_with(RUST_FILE) {
+            return module_at(from, spec, &self.file_set);
+        }
         if spec.starts_with('.') {
             return resolve_import(from, Some(spec), &self.file_set);
         }
@@ -873,6 +881,10 @@ impl Resolver {
     /// What a use of a type written in `from` names through an import: its `key`, followed from the
     /// module it is imported from, through each whole module a name on the way is.
     fn type_target(&self, from: &str, edge: &ExtractedEdge) -> Answer<u64> {
+        if from.ends_with(JAVA_FILE) {
+            let mut names = edge.key.iter().flatten();
+            return Ok(names.find_map(|name| self.java_type(from, name)).flatten());
+        }
         let of_value = edge.bound.as_deref() == Some(TYPE_USE_OF_VALUE);
         let spec = edge.hint.as_deref();
         let (Some(mut module), Some(path)) = (
@@ -896,6 +908,45 @@ impl Resolver {
             }
         }
         Ok(None)
+    }
+
+    /// The type of the repo with the canonical name `name`, `a.b.Outer.Inner`, as `from` sees it: None
+    /// when no file is where the package's folders and the outermost type's name put it (JLS 7.2,
+    /// 7.6), and Some(None) when the file there, or which of several it is, proves no one type.
+    fn java_type(&self, from: &str, name: &str) -> Option<Option<u64>> {
+        let parts: Vec<&str> = name.split('.').collect();
+        (0..parts.len()).rev().find_map(|outermost| {
+            let file = format!("{}{JAVA_FILE}", parts[outermost]);
+            let folders = parts[..outermost].join("/");
+            // The file beside this one comes first: two source roots may hold one package.
+            let place = posix::join(&[folders.as_str(), file.as_str()]);
+            let at: Vec<&str> = self
+                .by_base
+                .get(&file)?
+                .iter()
+                .map(|&i| self.candidates[i].path.as_str())
+                .filter(|path| {
+                    path.strip_suffix(place.as_str())
+                        .is_some_and(|root| root.is_empty() || root.ends_with('/'))
+                })
+                .collect();
+            let beside = posix::join(&[posix::dirname(from).as_str(), file.as_str()]);
+            let path = match at[..] {
+                [] => return None,
+                [one] => one,
+                _ => match at.iter().find(|path| **path == beside) {
+                    Some(path) => path,
+                    None => return Some(None),
+                },
+            };
+            let declared = parts[outermost..].join(".");
+            let types: Vec<u64> = self
+                .named(&declared)
+                .filter(|c| c.kind == labels::TYPE && c.path == path && c.reach.is_none())
+                .map(|c| c.id)
+                .collect();
+            Some(sole(&types))
+        })
     }
 
     /// The symbols named `name` at the top level of `path`, one inside a function left out.
@@ -1564,12 +1615,32 @@ impl Resolver {
         Ok(Some(Held::Module(at)))
     }
 
-    /// The variable, function or class a Python value reference names: one the file declares; with
+    /// The one function or class named `name` that starts on `line` of `from`, for a name its file
+    /// binds inside a function or a class: no member of an object literal, which no name reaches.
+    fn defined_at(&self, from: &str, name: &str, line: Option<&str>) -> Option<u64> {
+        let at: Vec<u64> = self
+            .named(name)
+            .filter(|c| {
+                c.callable()
+                    && c.path == from
+                    && !c.reach_is("member")
+                    && c.line.map(|l| l.to_string()).as_deref() == line
+            })
+            .map(|c| c.id)
+            .collect();
+        sole(&at)
+    }
+
+    /// The variable, function or class a Python value reference names: one the file declares, by its
+    /// line when it is bound inside a function or a class (`defined_at`); with
     /// a module in its hint, one that module gives, through its own imports to where it is declared;
     /// or one reached through a module's name, `conf.RATE`. A submodule is none of these:
     /// `from pkg import part` may name pkg/part.py itself.
     fn python_value(&self, from: &str, edge: &ExtractedEdge) -> Answer<u64> {
         let name = edge.dst_name.as_str();
+        if edge.bound.as_deref() == Some("function") {
+            return Ok(self.defined_at(from, name, edge.hint.as_deref()));
+        }
         let held = if edge.key.is_some() {
             let Some(Held::Module(module)) = self.receiver(from, edge)? else {
                 return Ok(None);
@@ -1750,20 +1821,7 @@ impl Resolver {
                 }));
             }
             Some("function") => {
-                let at: Vec<u64> = self
-                    .named(name)
-                    .filter(|c| {
-                        c.callable()
-                            && c.path == from
-                            && !c.reach_is("member")
-                            && Some(
-                                c.line
-                                    .map_or_else(|| "undefined".to_string(), |l| l.to_string()),
-                            ) == edge.hint
-                    })
-                    .map(|c| c.id)
-                    .collect();
-                return Ok(exact(sole(&at)));
+                return Ok(exact(self.defined_at(from, name, edge.hint.as_deref())));
             }
             _ => {}
         }

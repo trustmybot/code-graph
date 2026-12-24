@@ -6,17 +6,20 @@ pub mod builtins;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::iter;
 use std::rc::Rc;
 
 use tree_sitter::Node;
 
 use crate::collector::{CallAt, Collector};
-use crate::contract::{ExternalLookup, ExtractedEdge, ExtractedSymbol, Extraction, labels};
+use crate::contract::{
+    ExternalLookup, ExtractedEdge, ExtractedSymbol, Extraction, TYPE_USE, labels,
+};
 use crate::js::trim;
 use crate::kit::{member_hint, slash_file_row};
 use crate::tree16::{
-    self, COMMENT_TYPES, Source16, descendants_of_type, doc_of_with, end_line, named,
-    normalized_hash_with, signature_of, start, start_line,
+    self, COMMENT_TYPES, Source16, callable_signature, descendants_of_type, doc_of_with, end_line,
+    named, normalized_hash_with, signature_of, start, start_line,
 };
 use builtins::{BUILTINS, JAVA_LANG_TYPES};
 
@@ -114,7 +117,8 @@ const NO_VALUE_HOLDERS: &[&str] = &[
     "ERROR",
 ];
 
-/// The edge of a field read (`reads_field`) and of a method named as a value (`references`).
+/// The edge of a field read (`reads_field`), of a method named as a value (`references`) and of a
+/// type a type declaration names above its own (`uses_type`, marked as a heritage clause's).
 const FIELD_READ: &str = "reads_field";
 const VALUE_REFERENCE: &str = "references";
 
@@ -219,6 +223,29 @@ fn simple_type_name(t: Option<Node<'_>>, src: &Source16) -> Option<String> {
         .map(|t| src.text(t))
 }
 
+/// The names a type is written by, in order, less its type arguments and annotations: `Outer` and
+/// `Inner` in `Outer<A>.Inner`.
+fn qualified_type_name(t: Node<'_>, src: &Source16) -> Option<Vec<String>> {
+    match t.kind() {
+        "type_identifier" => Some(vec![src.text(t)]),
+        "generic_type" => qualified_type_name(named(t).first().copied()?, src),
+        "annotated_type" => qualified_type_name(named(t).last().copied()?, src),
+        "scoped_type_identifier" => {
+            let mut names = Vec::new();
+            for part in named(t) {
+                match part.kind() {
+                    "type_identifier" | "generic_type" | "scoped_type_identifier" => {
+                        names.extend(qualified_type_name(part, src)?);
+                    }
+                    _ => {}
+                }
+            }
+            (!names.is_empty()).then_some(names)
+        }
+        _ => None,
+    }
+}
+
 /// The class a class declaration extends (8.1.4).
 fn superclass_of(decl: Node<'_>) -> Option<Node<'_>> {
     decl.child_by_field_name("superclass")
@@ -293,9 +320,15 @@ fn lambda_label(lambda: Node<'_>, src: &Source16) -> String {
     }
 }
 
-/// What a file's imports name (7.5).
+/// What a file's imports name (7.5), and the package it is in (7.4).
 struct Imports {
     types: HashSet<String>,
+    /// The canonical name of each type a single-type import names, by its simple name.
+    canonical: HashMap<String, String>,
+    /// The packages, and the types with member types, imported on demand.
+    on_demand: Vec<String>,
+    /// The file's own package, '' for the unnamed one.
+    package: String,
     statics: HashSet<String>,
     static_on_demand: bool,
 }
@@ -303,10 +336,30 @@ struct Imports {
 fn imports_of(root: Node<'_>, src: &Source16) -> Imports {
     let mut out = Imports {
         types: HashSet::new(),
+        canonical: HashMap::new(),
+        on_demand: Vec::new(),
+        package: String::new(),
         statics: HashSet::new(),
         static_on_demand: false,
     };
+    // A qualified name as written, less the blanks and comments it may hold.
+    let written = |n: Node<'_>| {
+        let mut parts: Vec<String> = descendants_of_type(n, &["identifier"])
+            .into_iter()
+            .map(|part| src.text(part))
+            .collect();
+        if n.kind() == "identifier" {
+            parts = vec![src.text(n)];
+        }
+        parts.join(".")
+    };
     for imp in named(root) {
+        if imp.kind() == "package_declaration" {
+            let name = named(imp)
+                .into_iter()
+                .find(|c| c.kind() == "scoped_identifier" || c.kind() == "identifier");
+            out.package = name.map(written).unwrap_or_default();
+        }
         if imp.kind() != "import_declaration" {
             continue;
         }
@@ -322,10 +375,15 @@ fn imports_of(root: Node<'_>, src: &Source16) -> Imports {
         });
         if on_demand {
             out.static_on_demand |= is_static;
+            if !is_static {
+                out.on_demand.extend(path.map(written));
+            }
         } else if let Some(last) = last.filter(|l| !l.is_empty()) {
             if is_static {
                 out.statics.insert(last)
             } else {
+                out.canonical
+                    .extend(path.map(|p| (last.clone(), written(p))));
                 out.types.insert(last)
             };
         }
@@ -432,13 +490,13 @@ impl Mark {
     }
 }
 
-/// A read the rules prove: the edge's kind, the node that names what is read, the receiver as
-/// written, and the symbol of the file it reaches.
+/// A read: the edge's kind, the node that names what is read, the receiver as written, and the
+/// symbol of the file the rules prove it reaches, which a method reference alone may lack.
 struct ValueUse<'t> {
     kind: &'static str,
     name: Node<'t>,
     hint: Option<String>,
-    target: usize,
+    target: Option<usize>,
 }
 
 struct Java<'a, 't> {
@@ -485,10 +543,15 @@ impl<'a, 't> Java<'a, 't> {
         exported: bool,
         reach: Option<&str>,
     ) -> usize {
+        let signature = if kind == labels::METHOD {
+            callable_signature(node, self.src, COMMENT_TYPES)
+        } else {
+            signature_of(node, self.src, COMMENT_TYPES)
+        };
         let symbol = ExtractedSymbol {
             kind: kind.to_string(),
             qualified_name: name.to_string(),
-            signature: signature_of(node, self.src, COMMENT_TYPES),
+            signature,
             doc: doc_of_with(node, self.src, JAVA_COMMENTS),
             start_line: start_line(node),
             end_line: end_line(node),
@@ -823,23 +886,28 @@ impl<'a, 't> Java<'a, 't> {
             let Some(found) = lookup.value_of(node, type_decl) else {
                 continue;
             };
-            if read.insert((scope, found.kind, found.target)) {
+            let pos = start(found.name);
+            // A reference no rule proves is a use of its own, by where it is written.
+            let once = found.target.ok_or(pos);
+            if read.insert((scope, found.kind, once)) {
                 reads.push(ExtractedEdge {
                     src: scope,
                     kind: found.kind.to_string(),
                     dst_name: self.text(found.name),
                     line: start_line(found.name),
                     hint: found.hint,
-                    pos: Some(start(found.name)),
-                    target: Some(found.target),
+                    bound: found.target.is_none().then(|| "value".to_string()),
+                    pos: Some(pos),
+                    target: found.target,
                     ..Default::default()
                 });
             }
         }
+        let above = lookup.types_above();
         for (scope, name, line, at) in edges {
             self.out.call(scope, &name, line, at);
         }
-        for edge in reads {
+        for edge in reads.into_iter().chain(above) {
             self.out.push_edge(edge);
         }
     }
@@ -948,6 +1016,100 @@ impl<'t> Lookup<'_, '_, 't> {
         } else {
             Found::Unknown
         }
+    }
+
+    /// The type each type of the file extends or implements (8.1.4, 8.1.5, 9.1.3), once for each: one
+    /// of the file by its row, any other by the canonical names it may have (`canonical_names`).
+    fn types_above(&self) -> Vec<ExtractedEdge> {
+        let mut out = Vec::new();
+        for decl in self.java.decls.iter().filter(|d| d.kind.is_some()) {
+            let mut seen = HashSet::new();
+            for sup in supertypes_of(decl.node) {
+                let Some(name) = qualified_type_name(sup, self.java.src) else {
+                    continue;
+                };
+                let written = name.join(".");
+                if !seen.insert(written.clone()) {
+                    continue;
+                }
+                let target = self.type_of_file(&name, decl.outer);
+                let names = match target {
+                    Some(_) => Vec::new(),
+                    None => self.canonical_names(&name, decl.outer),
+                };
+                if target.is_none() && names.is_empty() {
+                    continue;
+                }
+                out.push(ExtractedEdge {
+                    src: decl.symbol,
+                    kind: TYPE_USE.to_string(),
+                    dst_name: name.last().cloned().unwrap_or_default(),
+                    line: start_line(sup),
+                    key: (!names.is_empty()).then_some(names),
+                    pos: Some(start(sup)),
+                    target: target.map(|t| self.decl(t).symbol),
+                    heritage: Some(1),
+                    ..Default::default()
+                });
+            }
+        }
+        out
+    }
+
+    /// The type of the file a type name written by its parts means, `Outer.Inner` among them (6.5.5).
+    fn type_of_file(&self, name: &[String], from: Option<usize>) -> Option<usize> {
+        let (first, members) = name.split_first()?;
+        let Found::Decl(mut at) = self.type_named(first, from, &[]) else {
+            return None;
+        };
+        for member in members {
+            at = match self.members_of(at, &[])?.types.get(member)?[..] {
+                [one] => one,
+                _ => return None,
+            };
+        }
+        Some(at)
+    }
+
+    /// The canonical names a type of another file may have under the name written, in the order they
+    /// are looked up (6.4.1, 6.5.5): the one its import names, else one of the file's package, then
+    /// one each on-demand import gives, then the name as it is, its package in front. None when a type around it may have a member type of the
+    /// name, or the file declares the name itself.
+    fn canonical_names(&self, name: &[String], from: Option<usize>) -> Vec<String> {
+        let Some((first, members)) = name.split_first() else {
+            return Vec::new();
+        };
+        let mut around = from;
+        while let Some(t) = around {
+            match self.members_of(t, &[]) {
+                Some(known) if !known.types.contains_key(first) => around = self.decl(t).outer,
+                _ => return Vec::new(),
+            }
+        }
+        if self.hiding.contains(first) || self.top_types.contains_key(first) {
+            return Vec::new();
+        }
+        let whole = |root: &str| {
+            let root = Some(root.to_string()).filter(|r| !r.is_empty());
+            let parts: Vec<String> = root.into_iter().chain(members.iter().cloned()).collect();
+            parts.join(".")
+        };
+        if let Some(imported) = self.imports.canonical.get(first) {
+            return vec![whole(imported)];
+        }
+        if self.imports.statics.contains(first) {
+            return Vec::new();
+        }
+        // Written with its package, `a.b.Outer`: a name with a dot that no type in scope starts (6.5.2).
+        let with_package = (!members.is_empty()).then(|| whole(first));
+        iter::once(&self.imports.package)
+            .chain(&self.imports.on_demand)
+            .map(|holder| match holder.as_str() {
+                "" => whole(first),
+                holder => whole(&format!("{holder}.{first}")),
+            })
+            .chain(with_package)
+            .collect()
     }
 
     /// The methods a type declares by `name`, as nodes.
@@ -1193,14 +1355,14 @@ impl<'t> Lookup<'_, '_, 't> {
 
     /// What a name read as a value, a member access or a method reference is proven to read: a
     /// constant by its simple name or as `Type.NAME` (15.11), or the method `Type::name` or
-    /// `this::name` names (15.13).
+    /// `this::name` names (15.13). A method reference the rules do not prove is kept with no target.
     fn value_of(&self, node: Node<'t>, from: Option<usize>) -> Option<ValueUse<'t>> {
         match node.kind() {
             "identifier" => Some(ValueUse {
                 kind: FIELD_READ,
                 name: node,
                 hint: None,
-                target: self.constant_named(node, from)?,
+                target: Some(self.constant_named(node, from)?),
             }),
             "field_access" => {
                 let object = node.child_by_field_name("object")?;
@@ -1213,7 +1375,7 @@ impl<'t> Lookup<'_, '_, 't> {
                     kind: FIELD_READ,
                     name,
                     hint: Some(member_hint(&self.text(object))),
-                    target: self.constant_of(t, &self.text(name))?,
+                    target: Some(self.constant_of(t, &self.text(name))?),
                 })
             }
             _ => {
@@ -1226,13 +1388,16 @@ impl<'t> Lookup<'_, '_, 't> {
                 let mark = if object.kind() == "this" {
                     self.method_named(&method, from, true)
                 } else {
-                    self.method_named(&method, Some(self.type_written(object, from)?), true)
+                    match self.type_written(object, from) {
+                        Some(t) => self.method_named(&method, Some(t), true),
+                        None => Mark::default(),
+                    }
                 };
                 Some(ValueUse {
                     kind: VALUE_REFERENCE,
                     name,
                     hint: Some(member_hint(&self.text(object))),
-                    target: mark.target?,
+                    target: mark.target,
                 })
             }
         }
@@ -1282,7 +1447,8 @@ mod tests {
         assert!(makes_a_q_of_the_file(&holds, "T0"));
     }
 
-    /// The value edges of a file, each as `source kind target`, in the order made.
+    /// The value edges of a file, each as `source kind target`, in the order made; one with no proof
+    /// names what it reads after a `?`.
     fn value_edges(text: &str) -> Vec<String> {
         let found = extract_java("A.java", text).expect("an extraction");
         let name = |row: usize| found.symbols[row].qualified_name.clone();
@@ -1291,8 +1457,8 @@ mod tests {
             .iter()
             .filter(|e| e.kind == FIELD_READ || e.kind == VALUE_REFERENCE)
             .map(|e| {
-                let target = e.target.expect("a value edge is made on proof alone");
-                format!("{} {} {}", name(e.src), e.kind, name(target))
+                let target = e.target.map_or(format!("?{}", e.dst_name), name);
+                format!("{} {} {target}", name(e.src), e.kind)
             })
             .collect()
     }
@@ -1377,6 +1543,38 @@ mod tests {
                 "A.f references A.helper",
                 "A.f references A.run",
                 "A.f references B.made",
+                "A.f references ?get",
+                "A.f references ?twice",
+                "A.f references ?get",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_heritage_clause_is_an_edge_by_the_row_of_the_file_or_by_the_canonical_names_in_lookup_order()
+     {
+        let text = "package a.b;\nimport x.One;\nimport y.*;\nimport static z.Of.Named;\nclass A<T> extends Up<T> implements One, Two.In, B.Part, Named {}\nclass B { interface Part {} }\nclass C extends Far { class D extends Near {} }\n";
+        let found = extract_java("a/b/A.java", text).expect("an extraction");
+        let name = |row: usize| found.symbols[row].qualified_name.clone();
+        let above: Vec<String> = found
+            .edges
+            .iter()
+            .filter(|e| e.heritage == Some(1))
+            .map(|e| {
+                let names = e.key.clone().unwrap_or_default().join(" ");
+                format!("{} {}", name(e.src), e.target.map_or(names, name))
+            })
+            .collect();
+        // A type a static import may give, and one inside a class whose superclass may have a member
+        // of the name, are left out.
+        assert_eq!(
+            above,
+            [
+                "A a.b.Up y.Up",
+                "A x.One",
+                "A a.b.Two.In y.Two.In Two.In",
+                "A B.Part",
+                "C a.b.Far y.Far",
             ]
         );
     }

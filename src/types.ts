@@ -113,7 +113,7 @@ export type DeadCodeCategory = (typeof DEAD_CODE_CATEGORIES)[number];
 export type DeadCodeKind = (typeof DEAD_CODE_KINDS)[number];
 /**
  * Where the uses of a row come from: nothing uses it (`unused`), nothing uses it but some file
- * re-exports it (`re-export-only`, TypeScript and JavaScript), test code alone (`test-only`),
+ * re-exports it (`re-export-only`), test code alone (`test-only`),
  * production code that tests alone reach, at any depth (`test-only-chain`), or a production user not
  * known to be so (`production`). A table's are its readers.
  */

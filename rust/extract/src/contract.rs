@@ -34,7 +34,8 @@ pub const RUNS: &str = "runs";
 pub const READS_FILE: &str = "reads_file";
 /// The kind of an edge from the symbol that writes a type to a type it names. It has a `target` when
 /// the file declares the type; else `hint` is the module it is imported from and `key` the names that
-/// lead to it from there, as an import's.
+/// lead to it from there, as an import's. In Java there is no `hint`, and `key` holds the canonical
+/// names the type may have, in the order the language looks them up.
 pub const TYPE_USE: &str = "uses_type";
 /// The `bound` of a use of a type that names a value, `typeof CONFIG`: its target is the value.
 pub const TYPE_USE_OF_VALUE: &str = "typeof";
@@ -175,8 +176,8 @@ pub struct ExtractedEdge {
     /// `instantiates` edge with no state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub made: Option<u32>,
-    /// 1 on a `uses_type` edge a heritage clause writes: a class's `implements`, or the `extends` of
-    /// an interface (`heritage`). The graph stores it with the hint `HERITAGE`, so a reader tells the
+    /// 1 on a `uses_type` edge a heritage clause writes: a class's `implements`, the `extends` of an
+    /// interface, in Java that of a class too, or the trait of a Rust `impl` (`heritage`). The graph stores it with the hint `HERITAGE`, so a reader tells the
     /// types a class implements from those it only names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heritage: Option<u32>,

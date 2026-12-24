@@ -303,6 +303,31 @@ pub fn scope_bindings(
     scope_found(scope, src, is_stub).bindings()
 }
 
+/// The names a scope binds by several definitions and nothing else, as one in each branch of an
+/// `if`: each with the lines of the functions and classes it may mean.
+pub fn defined_more_than_once(
+    scope: Node<'_>,
+    src: &Source16,
+    is_stub: &dyn Fn(Node<'_>) -> bool,
+) -> HashMap<String, Vec<u32>> {
+    let found = scope_found(scope, src, is_stub);
+    let line_of = |b: &Binding| match b {
+        Binding::Function { line } | Binding::Class { line } => Some(*line),
+        _ => None,
+    };
+    found
+        .names
+        .iter()
+        .filter(|(name, all)| {
+            all.len() > 1 && !found.deleted.contains(name) && !found.globals.contains(name)
+        })
+        .filter_map(|(name, all)| {
+            let lines: Option<Vec<u32>> = all.iter().map(line_of).collect();
+            lines.map(|lines| (name.clone(), lines))
+        })
+        .collect()
+}
+
 fn scope_found(scope: Node<'_>, src: &Source16, is_stub: &dyn Fn(Node<'_>) -> bool) -> Found {
     let mut found = Found::default();
     if let Some(params) = scope.child_by_field_name("parameters") {

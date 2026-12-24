@@ -8,6 +8,7 @@ pub mod json;
 pub mod paths;
 pub mod posix;
 pub mod resolver;
+mod rust_modules;
 
 pub use code_graph_extract::settings::keys::setting_name;
 pub use follow::{Answer, NotKnown};

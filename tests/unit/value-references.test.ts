@@ -899,12 +899,28 @@ describe.each(["name-based", "type-based"])("where Python reads a name, %s", (st
     ["cross.py", "conf.py"],
     ["alias.py", "conf.py"],
     ["same.py", "same.py"],
-  ])("each value position of %s makes one edge from its reader", (src, dst) => {
-    expect(references(src)).toEqual(Object.keys(PY_READS).sort().map((name) => [name, dst, "V"]));
+  ])("each value position of %s makes one edge from its reader to the module's variable", (src, dst) => {
+    // Two of the readers return a class of their own too.
+    const own = ["metaclass_like", "past_class_name"].map((name) => [name, src, "Inner"]);
+    expect(references(src)).toEqual([...Object.keys(PY_READS).map((name) => [name, dst, "V"]), ...own].sort());
   });
 
-  test.each(["none_cross.py", "none_alias.py", "none_same.py"])("a use that is no read and a shadowed name make no edge in %s", (src) => {
-    expect(references(src)).toEqual([]);
+  test.each(["none_cross.py", "none_alias.py", "none_same.py"])("a use that is no read and a shadowed name make no edge to the module's variable in %s", (src) => {
+    // What is read there is a function or a class inside the reader, under the name `V` or another.
+    const name = src === "none_alias.py" ? "R" : "V";
+    expect(references(src)).toEqual([
+      ["based", src, "Inner"],
+      ["nested_class", src, name],
+      ["nested_def", src, name],
+      ["walrus_in_default", src, "inner"],
+    ]);
+    const db = openGraphDb(project);
+    try {
+      const kinds = db.query("SELECT DISTINCT d.kind FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND e.kind = 'references' AND s.path = ? ORDER BY 1").all(MAIN_LAYER, src);
+      expect(kinds).toEqual([{ kind: "function" }, { kind: "type" }]);
+    } finally {
+      db.close();
+    }
   });
 
   test("a function and a class are read as a variable is, once per reader, a default's by the code around the function", () => {
@@ -1124,7 +1140,8 @@ describe.each(["name-based", "type-based"])("a name reached through an imported 
   });
 
   test("a hidden name, a second binding, a submodule, a target, `del` and an annotation make no edge", () => {
-    expect(edgesOf("none.py", ["references", "reads_field", "writes_field"])).toEqual([]);
+    // `around` returns the function inside it.
+    expect(edgesOf("none.py", ["references", "reads_field", "writes_field"])).toEqual([["around", "references", "none.py:inner"]]);
     if (named) expect(edgesOf("none.py", ["calls", "instantiates"])).toEqual([]);
   });
 

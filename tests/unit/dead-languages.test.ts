@@ -1,0 +1,485 @@
+// The unused list in Python, Java, Go and Rust (docs/CODE_GRAPH.md, "Dead code is listed in four
+// categories"): a function read as a value is used where it is read; a use of a method an interface, a
+// protocol, a trait or an abstract class declares is a use of each method that implements it, and the
+// declaration itself is never listed; and a name its package or module only gives again is
+// `re-export-only`. Beside each used symbol is one nothing uses, which stays listed. By name and by
+// type alike, unless a test says why the two differ. A language whose own tool this machine lacks is
+// tested by name alone, unless CI requires the tool (CODE_GRAPH_REQUIRE_JDK, _GO, _RUST_ANALYZER).
+import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import type { Database } from "bun:sqlite";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { git } from "../lib/git.ts";
+import { javaFound, jdkRequired } from "../lib/jdk.ts";
+import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
+import { buildLayer, type DeadCodeRow, deadCode, openGraphDb } from "../../src/index.ts";
+
+// Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
+setDefaultTimeout(30_000);
+
+const lines = (...l: string[]) => [...l, ""].join("\n");
+const NAME = "name-based";
+const TYPE = "type-based";
+const runs = (program: string, arg: string): boolean => spawnSync(program, [arg]).status === 0;
+const required = (name: string): boolean => (process.env[name] ?? "") !== "";
+
+/** A layer of the project `files` make, by each strategy asked, and its lists. */
+interface Lists {
+  db: () => Database;
+  /** The rows of the unused list, by name. */
+  unused: (layer: string) => string[];
+  /** The rows of every list, by name. */
+  listed: (layer: string) => string[];
+  /** How a row of the unused list is reached. */
+  reached: (layer: string, name: string) => DeadCodeRow["reachability"] | undefined;
+}
+
+/** Runs `tests` over the project of `files`, once by name and, where `tool` runs or CI requires it, once by type. */
+function inBoth(language: string, files: Record<string, string>, tool: { runs: boolean; required: boolean; name: string }, tests: (layer: string, lists: Lists) => void): void {
+  const typed = tool.runs || tool.required;
+  if (!typed) console.warn(`skipped: the type-based tests of dead-languages.test.ts for ${language}: no ${tool.name}`);
+  describe(language, () => {
+    let project: string;
+    let db: Database;
+    const rows = (layer: string) => deadCode(db, layer, { limit: 200 }).rows;
+    const lists: Lists = {
+      db: () => db,
+      unused: (layer) => rows(layer).filter((row) => row.category === "unused").map((row) => row.qualifiedName),
+      listed: (layer) => rows(layer).map((row) => row.qualifiedName),
+      reached: (layer, name) => rows(layer).find((row) => row.category === "unused" && row.qualifiedName === name)?.reachability,
+    };
+    beforeAll(async () => {
+      project = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-dead-languages-")));
+      git(project, "init", "-q");
+      const sha = commitFiles(project, { ".gitignore": RECORD_IGNORE, ...files }, language);
+      db = openGraphDb(project, null);
+      for (const strategy of typed ? [NAME, TYPE] : [NAME]) await buildLayer(db, project, sha, strategy as "name-based", { force: true, strategy: strategy as "name-based" });
+    }, 600_000);
+    afterAll(() => {
+      db?.close();
+      if (project) rmSync(project, { recursive: true, force: true });
+    });
+    describe.each(typed ? [NAME, TYPE] : [NAME])("%s", (layer) => {
+      beforeEach(() => {
+        if (layer === TYPE && !tool.runs) throw new Error(`this run requires ${tool.name}, and it does not run`);
+      });
+      tests(layer, lists);
+    });
+  });
+}
+
+const each = (names: string[], check: (name: string) => void): void => names.forEach(check);
+
+// ---------------------------------------------------------------------------------------------------
+
+const PYTHON: Record<string, string> = {
+  "app/values.py": lines(
+    "import functools",
+    "def make():",
+    "    def returned(): return 1",
+    "    def idle(): return 2",
+    "    return returned",
+    "def give(run):",
+    "    def passed(): return 1",
+    "    run(passed)",
+    "def keep(box):",
+    "    def stored(): return 1",
+    "    def keyed(): return 1",
+    "    box.cb = stored",
+    "    box.all = {'k': keyed}",
+    "def kinds():",
+    "    class Local: pass",
+    "    class IdleLocal: pass",
+    "    return Local",
+    "def decorate(fn):",
+    "    @functools.wraps(fn)",
+    "    def wrapper(): return fn()",
+    "    return wrapper",
+    "def outer():",
+    "    def one(): return 1",
+    "    def two(): return give(one)",
+    "    return two()",
+    "def choose(first):",
+    "    if first:",
+    "        def either(): return 1",
+    "    else:",
+    "        def either(): return 2",
+    "    return either",
+    // Only itself reads it.
+    "def again():",
+    "    def itself(): return itself",
+    // The parameter, not the function another scope has, is what is returned.
+    "def hidden(shadowed): return shadowed",
+    "def other():",
+    "    def shadowed(): return 1",
+    "make(); give(print); keep(object()); kinds(); decorate(print); outer(); again(); hidden(1); other(); choose(1)",
+  ),
+  "app/store.py": lines(
+    "import abc",
+    "from typing import Generic, Protocol, TypeVar",
+    "T = TypeVar('T')",
+    "class Store(abc.ABC, Generic[T]):",
+    "    @abc.abstractmethod",
+    "    def load(self): ...",
+    "    @property",
+    "    @abc.abstractmethod",
+    '    def idle(self):',
+    '        """Says whether it is idle."""',
+    "        raise NotImplementedError",
+    "    @abc.abstractmethod",
+    "    def coded(self): return print(1)",
+    "    def empty(self): pass",
+    "class Shape(Protocol):",
+    "    def area(self) -> int: ...",
+    "    def unasked(self) -> int: pass",
+  ),
+  "app/impl.py": lines(
+    "from .store import Store, Shape",
+    "class Disk(Store):",
+    "    def load(self): return 1",
+    "    def idle(self): return 2",
+    "    def coded(self): return 2",
+    "    def extra(self): return 3",
+    "class Typed(Store[int]):",
+    "    def load(self): return 4",
+    "class Square(Shape):",
+    "    def area(self) -> int: return 1",
+    "    def unasked(self) -> int: return 2",
+    "class Loose:",
+    "    def area(self) -> int: return 5",
+    "Disk(); Typed(); Square(); Loose()",
+  ),
+  "app/use.py": lines("from .store import Store, Shape", "def run(store: Store, shape: Shape):", "    return store.load() + shape.area()", "run(None, None)"),
+  "pkg/__init__.py": lines(
+    "from .core import exported, used, _private",
+    "from .core import renamed as other",
+    "from .core import annotated, called",
+    "from .star import *",
+    "from .sub import deep",
+    "try:",
+    "    from .core import tried",
+    "except ImportError:",
+    "    tried = None",
+    "def of(x: annotated): return called()",
+  ),
+  "pkg/core.py": lines(...["exported", "used", "_private", "renamed", "called", "tried", "lone", "imported"].map((name) => `def ${name}(): return "${name}"`), "class annotated: pass"),
+  "pkg/star.py": lines("def starred(): return 1", "def _hidden(): return 2"),
+  "pkg/sub/__init__.py": lines("from .impl import deep"),
+  "pkg/sub/impl.py": lines("def deep(): return 1"),
+  "pkg/plain.py": lines("from .core import imported"),
+  "app/usepkg.py": lines("from pkg import used", "used()"),
+};
+
+inBoth("python", PYTHON, { runs: true, required: true, name: "pyrefly" }, (layer, { unused, listed, reached, db }) => {
+  test("a nested function or class returned, passed, stored or kept in a literal is used where it is written", () => {
+    each(["returned", "passed", "stored", "keyed", "Local", "wrapper", "one", "either"], (name) => expect(listed(layer)).not.toContain(name));
+  });
+
+  test("one nothing reads, one only itself reads and one whose name a parameter hides stay unused", () => {
+    expect(unused(layer)).toEqual(expect.arrayContaining(["idle", "IdleLocal", "itself", "shadowed"]));
+  });
+
+  test("a method an abstract class or a protocol declares with no code is in no list; one with code is judged", () => {
+    each(["Store.load", "Store.idle", "Shape.area", "Shape.unasked"], (name) => expect(listed(layer)).not.toContain(name));
+    expect(unused(layer)).toEqual(expect.arrayContaining(["Store.coded", "Store.empty"]));
+  });
+
+  test("a use of a declared method uses each method that implements it, a generic base's too", () => {
+    each(["Disk.load", "Typed.load", "Square.area"], (name) => expect(listed(layer)).not.toContain(name));
+    expect(unused(layer)).toEqual(expect.arrayContaining(["Disk.idle", "Disk.coded", "Disk.extra", "Square.unasked", "Loose.area"]));
+  });
+
+  test("a name only a package's __init__ imports is re-export-only", () => {
+    each(["exported", "_private", "renamed", "starred", "deep", "tried"], (name) => expect(reached(layer, name)).toBe("re-export-only"));
+    each(["lone", "_hidden"], (name) => expect(reached(layer, name)).toBe("unused"));
+  });
+
+  test("one another file uses through the package, one the __init__ reads and one a plain module imports are used", () => {
+    each(["used", "called", "annotated", "imported"], (name) => expect(unused(layer)).not.toContain(name));
+  });
+
+  test("the edges name the package's file, the symbol and the module as written", () => {
+    const edges = db()
+      .query("SELECT s.path || ' ' || e.dst_name || ' ' || e.hint || ' ' || d.qualified_name AS edge FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND e.kind = 're_exports' ORDER BY edge")
+      .all(layer) as { edge: string }[];
+    expect(edges.map((row) => row.edge)).toEqual([
+      "pkg/__init__.py * .star pkg/star.py",
+      "pkg/__init__.py _private .core _private",
+      "pkg/__init__.py deep .sub deep",
+      "pkg/__init__.py exported .core exported",
+      "pkg/__init__.py renamed .core renamed",
+      "pkg/__init__.py tried .core tried",
+      "pkg/__init__.py used .core used",
+      "pkg/sub/__init__.py deep .impl deep",
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------
+
+const java = (pkg: string, ...body: string[]): string => lines(`package ${pkg};`, "import java.util.function.Supplier;", "import java.util.function.IntFunction;", ...body);
+
+const JAVA: Record<string, string> = {
+  "src/main/java/geo/Values.java": java(
+    "geo",
+    "public class Values {",
+    "  Supplier<Integer> kept;",
+    "  int viaThis() { return 1; }",
+    "  static int viaType() { return 2; }",
+    "  int stored() { return 3; }",
+    "  int idle() { return 4; }",
+    "  int over() { return 1; }",
+    "  int over(int a, int b) { return a; }",
+    "  static int take(Supplier<Integer> s) { return s.get(); }",
+    "  Supplier<Integer> run() {",
+    "    take(this::viaThis);",
+    "    kept = this::stored;",
+    "    take(this::over);",
+    "    return Values::viaType;",
+    "  }",
+    "}",
+    "class Below extends Values {",
+    "  int own() { return 1; }",
+    "  int alone() { return 1; }",
+    "  { take(this::own); take(Other::given); }",
+    "}",
+  ),
+  "src/main/java/geo/Other.java": java("geo", "public class Other {", "  static int given() { return 1; }", "  static int kept() { return 1; }", "}"),
+  "src/main/java/geo/Shape.java": java(
+    "geo",
+    "public interface Shape<T> {",
+    "  double area();",
+    "  double unasked();",
+    "  void put(T value);",
+    "  void put(T value, int times);",
+    "  default double twice() { return 2; }",
+    "  default double idleDefault() { return 2; }",
+    "  interface Part { int run(); }",
+    "}",
+  ),
+  "src/main/java/geo/Base.java": java(
+    "geo",
+    "public abstract class Base {",
+    "  abstract double load();",
+    "  abstract double idle();",
+    "  double plain() { return 1; }",
+    "  native int elsewhere();",
+    "}",
+  ),
+  "src/main/java/geo/Circle.java": java(
+    "geo",
+    "public class Circle extends Base implements Shape<Integer> {",
+    "  public double area() { return 1; }",
+    "  public double unasked() { return 1; }",
+    "  public void put(Integer value) {}",
+    "  public void put(Integer value, int times) {}",
+    "  double load() { return 1; }",
+    "  double idle() { return 1; }",
+    "  double plain() { return super.plain(); }",
+    "  double extra() { return 2; }",
+    "}",
+  ),
+  // It implements the interface through a class that does not name it.
+  "src/main/java/geo/Kept.java": java("geo", "public class Kept {", "  public double area() { return 3; }", "  public double unasked() { return 3; }", "}"),
+  "src/main/java/geo/Loose.java": java("geo", "public class Loose {", "  public double area() { return 1; }", "}"),
+  "src/main/java/far/Far.java": java("far", "import geo.Shape;", "public class Far extends geo.Kept implements Shape.Part {", "  public int run() { return 1; }", "  public int rest() { return 1; }", "}"),
+  "src/main/java/far/Again.java": java("far", "import geo.*;", "public abstract class Again extends Kept implements Shape<String> {}"),
+  "src/main/java/geo/Use.java": java(
+    "geo",
+    "public class Use {",
+    "  static double all(Shape<Integer> s, Base b, Shape.Part p) { s.put(1); p.run(); return s.area() + s.twice() + b.load(); }",
+    "  public static void main(String[] a) { all(new Circle(), new Circle(), new far.Far()); new Loose(); new Values().run(); new Below(); }",
+    "}",
+  ),
+};
+
+inBoth("java", JAVA, { runs: javaFound, required: jdkRequired, name: "JDK" }, (layer, { unused, listed, db }) => {
+  const at = (name: string) => deadCode(db(), layer, { category: "unused", limit: 200 }).rows.filter((row) => row.qualifiedName === name).map((row) => row.line);
+
+  test("a method a method reference names, on `this` or on a type, is used", () => {
+    each(["Values.viaThis", "Values.viaType", "Values.stored"], (name) => expect(listed(layer)).not.toContain(name));
+    expect(unused(layer)).toEqual(expect.arrayContaining(["Values.idle", "Below.alone", "Other.kept"]));
+  });
+
+  test("an overload, a method of a class with a superclass and one of another file: javac proves which; by name the reference is an unresolved use", () => {
+    if (layer === TYPE) {
+      each(["Below.own", "Other.given"], (name) => expect(listed(layer)).not.toContain(name));
+      expect(at("Values.over")).toEqual([11]);
+      return;
+    }
+    const sameName = deadCode(db(), layer, { limit: 200 }).rows.filter((row) => ["Below.own", "Other.given", "Values.over"].includes(row.qualifiedName)).map((row) => row.unresolvedSameName);
+    expect(sameName).toEqual([1, 1, 1, 1]);
+  });
+
+  test("a method an interface or an abstract class declares with no body is in no list; a `native` one is", () => {
+    each(["Shape.area", "Shape.unasked", "Shape.put", "Shape.Part.run", "Base.load", "Base.idle"], (name) => expect(listed(layer)).not.toContain(name));
+    expect(unused(layer)).toEqual(expect.arrayContaining(["Shape.idleDefault", "Base.elsewhere"]));
+  });
+
+  test("a use of a declared method uses each method that implements or overrides it, an inherited one too", () => {
+    each(["Circle.area", "Circle.load", "Kept.area", "Far.run"], (name) => expect(listed(layer)).not.toContain(name));
+    expect(unused(layer)).toEqual(expect.arrayContaining(["Circle.unasked", "Circle.idle", "Circle.extra", "Kept.unasked", "Loose.area", "Far.rest"]));
+  });
+
+  test("a call through `super` runs the method it names, and no override of it", () => {
+    expect(listed(layer)).toContain("Circle.plain");
+  });
+
+  test("an overload nothing calls through the interface stays unused beside the one that is called", () => {
+    // By name the call `s.put(1)` may be of either.
+    expect(at("Circle.put")).toEqual(layer === TYPE ? [8] : []);
+  });
+
+  test("a type's heritage clause is an edge to each type of the repo it names", () => {
+    const above = db()
+      .query("SELECT s.qualified_name || ' ' || d.qualified_name AS pair FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND e.kind = 'uses_type' AND e.hint = '<heritage>' ORDER BY pair")
+      .all(layer) as { pair: string }[];
+    expect(above.map((row) => row.pair)).toEqual(["Again Kept", "Again Shape", "Below Values", "Circle Base", "Circle Shape", "Far Kept", "Far Shape.Part"]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------
+
+const GO: Record<string, string> = {
+  "go.mod": lines("module example.test/m", "", "go 1.21"),
+  "main.go": lines(
+    "package main",
+    "",
+    "type Shape interface {",
+    "\tArea() int",
+    "\tUnasked() int",
+    "}",
+    "",
+    "type Square struct{}",
+    "",
+    "func (Square) Area() int { return 1 }",
+    "func (Square) Unasked() int { return 1 }",
+    "func (Square) Extra() int { return 1 }",
+    "",
+    "type Loose struct{}",
+    "",
+    "func (Loose) Area() int { return 1 }",
+    "",
+    "func all(s Shape) int { return s.Area() }",
+    "",
+    "func main() {",
+    "\tall(Square{})",
+    "\t_ = Loose{}",
+    "}",
+  ),
+};
+
+inBoth("go", GO, { runs: runs("go", "version"), required: required("CODE_GRAPH_REQUIRE_GO"), name: "go" }, (layer, { unused, listed }) => {
+  test("a method an interface declares is in no list, called or not", () => {
+    each(["Shape.Area", "Shape.Unasked"], (name) => expect(listed(layer)).not.toContain(name));
+  });
+
+  test("a method that is in no interface, one nothing calls through it and one of a type that does not satisfy it stay unused", () => {
+    expect(unused(layer)).toEqual(expect.arrayContaining(["Square.Unasked", "Square.Extra", "Loose.Area"]));
+  });
+
+  test("a call through the interface uses the method of a type the checker says satisfies it; by name nothing says so", () => {
+    expect(unused(layer).includes("Square.Area")).toBe(layer === NAME);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------
+
+const LONG = "std::collections::HashMap<String, std::collections::HashMap<String, Vec<String>>>";
+const RUST: Record<string, string> = {
+  "Cargo.toml": lines("[package]", 'name = "m"', 'version = "0.1.0"', 'edition = "2021"'),
+  "src/lib.rs": lines(
+    "mod store;",
+    "pub mod disk;",
+    "mod core;",
+    "mod star;",
+    "mod own;",
+    "pub use crate::core::exported;",
+    "pub use self::core::{renamed as other, used};",
+    "pub use star::*;",
+    "use core as c;",
+    "pub use c::through_alias;",
+    "use own::private_use;",
+    "pub(self) use own::private_too;",
+    "pub mod prelude {",
+    "    pub use super::own::nested;",
+    "    pub(crate) use crate::own::for_crate;",
+    "}",
+    "use crate::store::Store;",
+    "",
+    "pub fn run(s: &dyn Store) -> i32 { used(); s.load() + s.shared() }",
+    "",
+    "pub fn make() -> fn() -> i32 {",
+    "    fn returned() -> i32 { 1 }",
+    "    fn idle() -> i32 { 2 }",
+    "    returned",
+    "}",
+  ),
+  "src/store.rs": lines(
+    "pub trait Store {",
+    "    fn load(&self) -> i32;",
+    "    fn unasked(&self) -> i32;",
+    `    fn long(&self, first: ${LONG}, second: ${LONG}) -> i32 where Self: Sized;`,
+    "    fn shared(&self) -> i32 { 1 }",
+    "    fn idle_default(&self) -> i32 { 1 }",
+    "}",
+  ),
+  "src/disk.rs": lines(
+    "use crate::store::Store as Kept;",
+    "use crate::store;",
+    "pub struct Disk;",
+    "impl Kept for Disk {",
+    "    fn load(&self) -> i32 { 1 }",
+    "    fn unasked(&self) -> i32 { 1 }",
+    `    fn long(&self, _: ${LONG}, _: ${LONG}) -> i32 { 1 }`,
+    "    fn shared(&self) -> i32 { 2 }",
+    "}",
+    "impl Disk { pub fn extra(&self) -> i32 { 1 } }",
+    "pub struct Of<T>(pub T);",
+    "impl<T> store::Store for Of<T> {",
+    "    fn load(&self) -> i32 { 1 }",
+    "    fn unasked(&self) -> i32 { 1 }",
+    `    fn long(&self, _: ${LONG}, _: ${LONG}) -> i32 { 1 }`,
+    "}",
+    "pub struct Loose;",
+    "impl Loose { pub fn load(&self) -> i32 { 1 } }",
+    "pub trait Here { fn here(&self) -> i32; }",
+    "impl Here for Loose { fn here(&self) -> i32 { 1 } }",
+    "pub fn ask(h: &dyn Here) -> i32 { h.here() }",
+  ),
+  "src/core.rs": lines(...["exported", "used", "renamed", "lone", "through_alias"].map((name) => `pub fn ${name}() -> i32 { 1 }`)),
+  "src/star.rs": lines("pub fn starred() -> i32 { 1 }", "fn hidden() -> i32 { 1 }"),
+  "src/own.rs": lines(...["private_use", "private_too", "nested", "for_crate"].map((name) => `pub fn ${name}() -> i32 { 1 }`)),
+};
+
+inBoth("rust", RUST, { runs: runs("rust-analyzer", "--version"), required: required("CODE_GRAPH_REQUIRE_RUST_ANALYZER"), name: "rust-analyzer" }, (layer, { unused, listed, reached, db }) => {
+  test("a nested function returned is used, and one nothing reads is not", () => {
+    expect(listed(layer)).not.toContain("returned");
+    expect(unused(layer)).toContain("idle");
+  });
+
+  test("a method a trait declares with no body is in no list, however long its signature; one with a body is judged", () => {
+    each(["Store.load", "Store.unasked", "Store.long", "Here.here"], (name) => expect(listed(layer)).not.toContain(name));
+    expect(unused(layer)).toContain("Store.idle_default");
+  });
+
+  test("a use of a trait's method uses each method that implements it, a default one's override too", () => {
+    each(["Disk.load", "Disk.shared", "Of.load", "Loose.here"], (name) => expect(listed(layer)).not.toContain(name));
+    expect(unused(layer)).toEqual(expect.arrayContaining(["Disk.unasked", "Disk.long", "Disk.extra", "Of.unasked", "Loose.load"]));
+  });
+
+  test("what only a public `use` gives again is re-export-only; a private `use` gives nothing", () => {
+    each(["exported", "renamed", "starred", "through_alias", "nested", "for_crate"], (name) => expect(reached(layer, name)).toBe("re-export-only"));
+    each(["lone", "hidden", "private_use", "private_too"], (name) => expect(reached(layer, name)).toBe("unused"));
+    if (layer === TYPE) expect(unused(layer)).not.toContain("used");
+  });
+
+  test("a trait's implementation is an edge from the type to the trait, in the file or in another", () => {
+    const above = db()
+      .query("SELECT s.name || ' ' || d.name AS pair FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND e.kind = 'uses_type' AND e.hint = '<heritage>' ORDER BY pair")
+      .all(layer) as { pair: string }[];
+    expect(above.map((row) => row.pair)).toEqual(["Disk Store", "Loose Here", "Of Store"]);
+  });
+});

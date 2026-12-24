@@ -9,7 +9,7 @@
 //    "calls": [{"file", "pos", "line", "name", "callee", "answer"}]}
 //
 // "callee" is how the call is written: "name" (`m()`), "qualified" (`x.m()`, `T.m()`), "creation"
-// (`new C()`), or "this" or "super" (`this(…)`, `super(…)`). "answer" is one of:
+// (`new C()`), "this" or "super" (`this(…)`, `super(…)`), or "reference" (`x::m`). "answer" is one of:
 //   {"repo": {"file", "name", "start", "end"}}  a declaration in the repo: its file, its simple name,
 //                                               and its first and last lines; a construction's is
 //                                               the class
@@ -63,6 +63,7 @@ import com.sun.source.tree.CompilationUnitTree;
 import com.sun.source.tree.ExpressionTree;
 import com.sun.source.tree.IdentifierTree;
 import com.sun.source.tree.ImportTree;
+import com.sun.source.tree.MemberReferenceTree;
 import com.sun.source.tree.MemberSelectTree;
 import com.sun.source.tree.MethodInvocationTree;
 import com.sun.source.tree.NewClassTree;
@@ -354,9 +355,9 @@ public final class javac_links {
       String text = cu.getSourceFile().getCharContent(true).toString();
       new TreePathScanner<Void, Void>() {
         void emit(Tree call, Tree name, String callee, String answer) {
-          String called = name instanceof IdentifierTree ? ((IdentifierTree) name).getName().toString() : name instanceof MemberSelectTree ? ((MemberSelectTree) name).getIdentifier().toString() : "";
+          String called = name instanceof IdentifierTree ? ((IdentifierTree) name).getName().toString() : name instanceof MemberSelectTree ? ((MemberSelectTree) name).getIdentifier().toString() : name instanceof MemberReferenceTree ? ((MemberReferenceTree) name).getName().toString() : "";
           if (called.isEmpty()) return;
-          long at = name instanceof MemberSelectTree ? sp.getEndPosition(cu, name) - called.length() : sp.getStartPosition(cu, name);
+          long at = name instanceof MemberSelectTree || name instanceof MemberReferenceTree ? sp.getEndPosition(cu, name) - called.length() : sp.getStartPosition(cu, name);
           // A call javac makes up, such as a default constructor's `super()`, is written nowhere.
           if (!writtenAt(text, at, called)) return;
           // An answer may end with the call's "may" field, which belongs to the call.
@@ -386,6 +387,13 @@ public final class javac_links {
           emit(t, type, "creation", wholeFile != null ? unresolved(wholeFile) : errorAt(t) ? unresolved("javac reports an error at the call") : creation(getCurrentPath(), t, type));
           return super.visitNewClass(t, v);
         }
+
+        @Override
+        public Void visitMemberReference(MemberReferenceTree t, Void v) {
+          if (t.getMode() == MemberReferenceTree.ReferenceMode.INVOKE)
+            emit(t, t, "reference", wholeFile != null ? unresolved(wholeFile) : errorAt(t) ? unresolved("javac reports an error at the reference") : reference(getCurrentPath(), t));
+          return super.visitMemberReference(t, v);
+        }
       }.scan(cu, null);
       return out;
     }
@@ -410,6 +418,16 @@ public final class javac_links {
         if (!memberOfEnclosing(path, method.getEnclosingElement()) && staticImportFailed) return unresolved("a static import javac cannot find may name an overload");
       }
       return target(method.getKind() == ElementKind.CONSTRUCTOR ? method.getEnclosingElement() : method);
+    }
+
+    /** The answer for a method reference, `x::m`: the method javac finds for it (JLS 15.13.1). */
+    String reference(TreePath path, MemberReferenceTree t) {
+      Element el = trees.getElement(path);
+      if (!(el instanceof ExecutableElement) || el.getKind() != ElementKind.METHOD) return unresolved("javac names no method");
+      for (VariableElement p : ((ExecutableElement) el).getParameters()) if (hasError(p.asType())) return unresolved("a parameter's type is one javac cannot find");
+      TypeMirror type = trees.getTypeMirror(new TreePath(path, t.getQualifierExpression()));
+      if (type == null || restsOnError(type)) return unresolved("the type the method is looked up in has a type javac cannot find");
+      return target(el);
     }
 
     String creation(TreePath path, NewClassTree t, Tree type) {

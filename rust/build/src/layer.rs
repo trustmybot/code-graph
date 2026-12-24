@@ -1041,6 +1041,10 @@ fn apply_layer(
             continue;
         }
         if reads_member(file, edge) {
+            // What the file's own rules prove stands where the tool finds nothing.
+            let own = own_proof(*symbol_index, edge);
+            let answer =
+                answer.filter(|a| own.is_none() || !matches!(a, ToolAnswer::Unresolved { .. }));
             let targets: Vec<ResolvedTarget> = match answer {
                 Some(ToolAnswer::Resolved { nodes, .. }) => nodes
                     .iter()
@@ -1050,7 +1054,10 @@ fn apply_layer(
                     })
                     .collect(),
                 Some(_) => Vec::new(),
-                None => resolver.resolve(file, edge).into_iter().collect(),
+                None => own
+                    .or_else(|| resolver.resolve(file, edge))
+                    .into_iter()
+                    .collect(),
             };
             let unproven = match answer {
                 Some(answer) => matches!(answer, ToolAnswer::Unresolved { .. }),
