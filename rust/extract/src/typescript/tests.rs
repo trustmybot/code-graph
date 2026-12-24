@@ -110,6 +110,57 @@ fn an_object_a_class_body_makes_outside_a_method_is_no_base_of_the_class() {
     );
 }
 
+/// The types each heritage clause names, as `below above`, in order.
+fn heritage(src: &str) -> Vec<String> {
+    let out = extract_typescript("tsx", "src/a.tsx", src).expect("an extraction");
+    out.edges
+        .iter()
+        .filter(|e| e.heritage == Some(1))
+        .map(|e| {
+            assert_eq!(e.kind, "uses_type");
+            format!("{} {}", out.symbols[e.src].qualified_name, e.dst_name)
+        })
+        .collect()
+}
+
+#[test]
+fn a_heritage_clause_marks_the_types_it_names_and_no_other_use() {
+    let types = "interface A {}\ninterface B<T> { t: T }\ninterface Row {}\n";
+    for (written, above) in [
+        ("class C implements A, B<Row> {}", vec!["C A", "C B"]),
+        ("interface I extends B<Row> { a: A }", vec!["I B"]),
+        ("class C { a: A }", vec![]),
+        // One edge stands for both uses.
+        ("class C<T extends A> implements A {}", vec!["C A"]),
+        // A class expression has no symbol: the class around it implements nothing.
+        ("class C { static D = class implements A {}; }", vec![]),
+        ("function f(a: A) {}", vec![]),
+    ] {
+        assert_eq!(heritage(&format!("{types}{written}\n")), above, "{written}");
+    }
+}
+
+#[test]
+fn a_class_names_its_base_through_a_module_and_in_javascript() {
+    assert_eq!(
+        instantiations("import * as ns from 'kit';\nclass Q extends ns.Base {}\n"),
+        vec!["Q Base plain"]
+    );
+    let out = extract_typescript(
+        "javascript",
+        "src/a.js",
+        "class Base {}\nclass Q extends Base {}\n",
+    )
+    .expect("an extraction");
+    let bases: Vec<&str> = out
+        .edges
+        .iter()
+        .filter(|e| e.kind == "instantiates")
+        .map(|e| e.dst_name.as_str())
+        .collect();
+    assert_eq!(bases, vec!["Base"]);
+}
+
 #[test]
 fn an_element_of_an_imported_component_in_a_class_body_ends_its_lookup_at_the_import() {
     let src = "import { Card } from 'kit';\nclass Q {\n  el = <Card />;\n}\n";

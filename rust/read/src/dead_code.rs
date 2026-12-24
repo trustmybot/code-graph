@@ -33,6 +33,10 @@ const DEAD_CODE_LIMIT: f64 = 50.0;
 const DEAD_CODE_LIMIT_MAX: f64 = 200.0;
 /// The hint of a write that creates its table: `CREATING_WRITE` in src/languages/contract.ts.
 const CREATING_WRITE: &str = "creates";
+/// The hint of a use of a type a heritage clause writes: `HERITAGE` in rust/extract/src/contract.rs.
+const HERITAGE: &str = "<heritage>";
+/// Whether the symbol `s` is written in TypeScript or JavaScript.
+const IN_SCRIPT: &str = "EXISTS (SELECT 1 FROM files f WHERE f.layer = s.layer AND f.path = s.path AND f.lang IN ('typescript', 'tsx', 'javascript'))";
 /// The prefixes of SQLite's own catalog: `CATALOG_PREFIXES`.
 const CATALOG_PREFIXES: [&str; 2] = ["sqlite_", "pragma_"];
 
@@ -86,6 +90,8 @@ to_js_in_order!(Totals {
 pub struct DeadCodeAnswer {
     totals: Totals,
     test_only_left_out: i64,
+    /// The methods left out of `unused` and `test-only` since a base class outside the repo may call them.
+    outside_base_left_out: i64,
     rows: Vec<DeadCodeRow>,
     offset: f64,
     limit: f64,
@@ -95,6 +101,7 @@ pub struct DeadCodeAnswer {
 to_js_in_order!(DeadCodeAnswer {
     totals: "totals",
     test_only_left_out: "testOnlyLeftOut",
+    outside_base_left_out: "outsideBaseLeftOut",
     rows: "rows",
     offset: "offset",
     limit: "limit",
@@ -124,6 +131,19 @@ struct RefInto {
     kind: String,
     path: String,
     target: i64,
+}
+
+impl RefInto {
+    /// The same reference, into `target`.
+    fn to(&self, target: i64) -> RefInto {
+        RefInto {
+            id: self.id,
+            qualified_name: self.qualified_name.clone(),
+            kind: self.kind.clone(),
+            path: self.path.clone(),
+            target,
+        }
+    }
 }
 
 /// `refsInto`: the `kinds` references into the symbols `ids`.
@@ -269,8 +289,27 @@ fn table_refs(db: &Connection, layer: &str, edge: &str) -> rusqlite::Result<Vec<
 struct Listed {
     row: DeadCodeRow,
     kept_by: Vec<(String, String)>,
-    /// Whether the row is only counted: a symbol only tests call, which production code may use.
-    left_out: bool,
+    /// Why the row is only counted, when it is.
+    left_out: Option<LeftOut>,
+}
+
+/// What may use a symbol that nothing is proven to use, or nothing but tests.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeftOut {
+    /// An unresolved use in production code has the name of a symbol only tests call.
+    UnresolvedUse,
+    /// A base class outside the repo may call the method.
+    OutsideBase,
+}
+
+/// The methods an interface or an object type of TypeScript declares: no code to remove.
+fn declared_only(db: &Connection, layer: &str) -> rusqlite::Result<HashSet<i64>> {
+    db.prepare_cached(&format!(
+        "SELECT s.id FROM symbols s JOIN symbols p ON p.id = s.parent_id
+        WHERE s.layer = ? AND s.kind = '{METHOD_KIND}' AND p.kind = '{TYPE_KIND}' AND p.makes_objects = 0 AND {IN_SCRIPT}"
+    ))?
+    .query_map(params![layer], |row| row.get(0))?
+    .collect()
 }
 
 /// `judgedSymbols`: the functions, methods and classes the graph can judge.
@@ -284,9 +323,11 @@ fn judged_symbols(
         Some(DATA_SOURCE_KIND) => Vec::new(),
         Some(kind) => vec![kind],
     };
+    let declared = declared_only(db, layer)?;
     Ok(named_symbols_of_kinds(db, layer, &kinds)?
         .into_iter()
         .filter(|s| s.row.kind != TYPE_KIND || s.makes_objects == 1)
+        .filter(|s| !declared.contains(&s.row.id))
         .collect())
 }
 
@@ -659,6 +700,7 @@ fn symbol_rows(
     let holder_importers = by_target(refs_into(db, &holder_ids, &["imports"])?);
     let mays = by_target(not_self(may_edges_into(db, layer, &ids)?));
     let inherited = inherited_callers(db, layer, &symbols)?;
+    let from_outside = called_from_outside(db, &symbols)?;
     let pairs = accessor_pairs(&symbols);
     let mut listed = Vec::new();
     let mut only_tested = Vec::new();
@@ -708,7 +750,8 @@ fn symbol_rows(
         else {
             continue;
         };
-        if category == TEST_ONLY {
+        let by_outside_base = [UNUSED, TEST_ONLY].contains(&category) && from_outside.contains(&id);
+        if category == TEST_ONLY && !by_outside_base {
             only_tested.push(symbol);
         }
         listed.push((
@@ -723,7 +766,7 @@ fn symbol_rows(
                     unresolved_same_name: unresolved.get(&symbol.row.name).copied().unwrap_or(0),
                 },
                 kept_by: vec![(symbol.row.path.clone(), symbol.row.qualified_name.clone())],
-                left_out: false,
+                left_out: by_outside_base.then_some(LeftOut::OutsideBase),
             },
         ));
     }
@@ -732,21 +775,36 @@ fn symbol_rows(
     Ok(listed
         .into_iter()
         .map(|(id, listed)| Listed {
-            left_out: maybe_used.contains(&id),
+            left_out: listed
+                .left_out
+                .or(maybe_used.contains(&id).then_some(LeftOut::UnresolvedUse)),
             ..listed
         })
         .collect())
 }
 
-/// The base classes of each class in `classes`, at every depth up the `instantiates` edges an
-/// extends clause makes from a class to a class, nearest first; a cycle is walked once. A class
-/// that a class's body makes outside a method is an `instantiates` edge from the class too: a `new`
-/// in a field initializer (`helper = new Helper()`) is a call, and a JSX element there is marked
-/// as made (`ExtractedEdge::made`), so each has a `call_state`; an extends clause has none.
-fn ancestors_of(db: &Connection, classes: &[i64]) -> rusqlite::Result<HashMap<i64, Vec<i64>>> {
+/// An `extends` clause of a class, as an edge `e`: an `instantiates` edge with no state. A class that
+/// a class's body makes outside a method is an `instantiates` edge from the class too: a `new` in a
+/// field initializer (`helper = new Helper()`) is a call, and a JSX element there is marked as made
+/// (`ExtractedEdge::made`), so each has a `call_state`.
+const EXTENDS: &str = "e.kind = 'instantiates' AND e.call_state IS NULL";
+
+/// Any clause that puts a type above another, as an edge `e`: `EXTENDS`, a class's `implements` or an
+/// interface's `extends`, which the graph stores as a use of a type with the hint `HERITAGE`.
+fn any_heritage() -> String {
+    format!("({EXTENDS} OR e.kind = '{TYPE_USE_EDGE}' AND e.hint = '{HERITAGE}')")
+}
+
+/// The types above each type in `types`, at every depth up the edges `clause` takes from a type to a
+/// type, nearest first; a cycle is walked once.
+fn ancestors_of(
+    db: &Connection,
+    types: &[i64],
+    clause: &str,
+) -> rusqlite::Result<HashMap<i64, Vec<i64>>> {
     let mut parents: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut asked: HashSet<i64> = HashSet::new();
-    let mut frontier: Vec<i64> = classes.to_vec();
+    let mut frontier: Vec<i64> = types.to_vec();
     while !frontier.is_empty() {
         frontier.retain(|id| asked.insert(*id));
         if frontier.is_empty() {
@@ -755,41 +813,145 @@ fn ancestors_of(db: &Connection, classes: &[i64]) -> rusqlite::Result<HashMap<i6
         let edges: Vec<(i64, i64)> = db
             .prepare_cached(&format!(
                 "SELECT DISTINCT e.src_id, e.dst_id FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
-                WHERE e.src_id IN (SELECT value FROM json_each(?)) AND e.kind = 'instantiates' AND e.call_state IS NULL AND s.kind = '{TYPE_KIND}' AND d.kind = '{TYPE_KIND}' AND e.src_id <> e.dst_id ORDER BY e.src_id, e.dst_id"
+                WHERE e.src_id IN (SELECT value FROM json_each(?)) AND {clause} AND s.kind = '{TYPE_KIND}' AND d.kind = '{TYPE_KIND}' AND e.src_id <> e.dst_id ORDER BY e.src_id, e.dst_id"
             ))?
             .query_map(params![json_ids(&frontier)], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         frontier = Vec::new();
-        for (class, base) in edges {
-            parents.entry(class).or_default().push(base);
-            frontier.push(base);
+        for (below, above) in edges {
+            parents.entry(below).or_default().push(above);
+            frontier.push(above);
         }
     }
     let mut ancestors = HashMap::new();
-    for &class in classes {
-        let mut seen = HashSet::from([class]);
+    for &below in types {
+        let mut seen = HashSet::from([below]);
         let mut order = Vec::new();
-        let mut level = vec![class];
+        let mut level = vec![below];
         while !level.is_empty() {
             let mut next = Vec::new();
             for id in level {
-                for &base in parents.get(&id).into_iter().flatten() {
-                    if seen.insert(base) {
-                        order.push(base);
-                        next.push(base);
+                for &above in parents.get(&id).into_iter().flatten() {
+                    if seen.insert(above) {
+                        order.push(above);
+                        next.push(above);
                     }
                 }
             }
             level = next;
         }
-        ancestors.insert(class, order);
+        ancestors.insert(below, order);
     }
     Ok(ancestors)
 }
 
-/// The callers each method of `symbols` has through a base class (trustmybot/code-graph#58): the
-/// calls and may edges into a method of the same name of a class up its class's extends
-/// chain (`ancestors_of`), as a may edge to an override would be, where the language's resolution makes none. A
+/// The classes that hold a method of `symbols`, each once.
+fn classes_of(symbols: &[&DeclaredSymbol]) -> Vec<i64> {
+    let mut seen = HashSet::new();
+    symbols
+        .iter()
+        .filter(|s| s.row.kind == METHOD_KIND)
+        .filter_map(|s| s.parent_id)
+        .filter(|id| seen.insert(*id))
+        .collect()
+}
+
+/// Those of `symbols` a base class outside the repo may call: the methods of a TypeScript or
+/// JavaScript class that extends, itself or through its base classes, what the graph links to no class
+/// of the repo. No base class calls the constructor of a class below it.
+fn called_from_outside(
+    db: &Connection,
+    symbols: &[&DeclaredSymbol],
+) -> rusqlite::Result<HashSet<i64>> {
+    let bases = ancestors_of(db, &classes_of(symbols), EXTENDS)?;
+    let chain: HashSet<i64> = bases
+        .iter()
+        .flat_map(|(class, above)| std::iter::once(class).chain(above))
+        .copied()
+        .collect();
+    let chain: Vec<i64> = chain.into_iter().collect();
+    let outside: HashSet<i64> = db
+        .prepare_cached(&format!(
+            "SELECT DISTINCT s.id FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id
+            WHERE e.src_id IN (SELECT value FROM json_each(?)) AND {EXTENDS} AND s.kind = '{TYPE_KIND}' AND d.kind IS NOT '{TYPE_KIND}' AND {IN_SCRIPT}"
+        ))?
+        .query_map([json_ids(&chain)], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(symbols
+        .iter()
+        .filter(|s| s.row.kind == METHOD_KIND && s.constructs == 0)
+        .filter(|s| {
+            s.parent_id.is_some_and(|class| {
+                outside.contains(&class)
+                    || bases
+                        .get(&class)
+                        .is_some_and(|above| above.iter().any(|base| outside.contains(base)))
+            })
+        })
+        .map(|s| s.row.id)
+        .collect())
+}
+
+/// The unresolved uses of each name of `named`, a method an interface declares: such a use may be one
+/// of the interface's method, since name-based resolution proves no call on a value an interface types.
+fn unresolved_uses_of(
+    db: &Connection,
+    layer: &str,
+    named: &[(i64, String)],
+) -> rusqlite::Result<Vec<RefInto>> {
+    let mut by_name: HashMap<&str, Vec<i64>> = HashMap::new();
+    for (id, name) in named {
+        by_name.entry(name).or_default().push(*id);
+    }
+    if by_name.is_empty() {
+        return Ok(Vec::new());
+    }
+    let asked = serde_json::to_string(&by_name.keys().collect::<Vec<_>>())
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let uses: Vec<(String, RefInto)> = db
+        .prepare_cached(&format!(
+            "SELECT DISTINCT e.dst_name, s.id, s.qualified_name, s.kind, s.path FROM edges e {NAMED_SOURCE}
+            WHERE e.layer = ? AND {UNRESOLVED_USE} AND e.dst_name IN (SELECT value FROM json_each(?)) ORDER BY s.path, s.id"
+        ))?
+        .query_map(params![layer, asked], |row| {
+            Ok((
+                row.get(0)?,
+                RefInto {
+                    id: row.get(1)?,
+                    qualified_name: row.get(2)?,
+                    kind: row.get(3)?,
+                    path: row.get(4)?,
+                    target: 0,
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(uses
+        .iter()
+        .flat_map(|(name, r)| {
+            by_name
+                .get(name.as_str())
+                .into_iter()
+                .flatten()
+                .map(|target| r.to(*target))
+        })
+        .collect())
+}
+
+/// The classes of the layer whose own `implements` clause names a type.
+fn implementers(db: &Connection, layer: &str) -> rusqlite::Result<Vec<i64>> {
+    db.prepare_cached(&format!(
+        "SELECT DISTINCT s.id FROM edges e JOIN symbols s ON s.id = e.src_id
+        WHERE e.layer = ? AND e.kind = '{TYPE_USE_EDGE}' AND e.hint = '{HERITAGE}' AND s.makes_objects = 1 ORDER BY s.id"
+    ))?
+    .query_map(params![layer], |row| row.get(0))?
+    .collect()
+}
+
+/// The callers each method of `symbols` has through a type above its class
+/// (trustmybot/code-graph#58): the calls and may edges into a method of the same name of a base class
+/// or of an interface (`ancestors_of`), as a may edge to an override would be, where the language's
+/// resolution makes none. A method a class inherits implements the interfaces the class names too. A
 /// call from the override itself, as through `super`, is no use of it.
 fn inherited_callers(
     db: &Connection,
@@ -801,61 +963,83 @@ fn inherited_callers(
         .copied()
         .filter(|s| s.row.kind == METHOD_KIND && s.parent_id.is_some())
         .collect();
-    let mut seen = HashSet::new();
-    let classes: Vec<i64> = methods
+    let implementers = implementers(db, layer)?;
+    let mut classes = classes_of(symbols);
+    classes.extend(&implementers);
+    let ancestors = ancestors_of(db, &classes, &any_heritage())?;
+    let held: Vec<i64> = ancestors
         .iter()
-        .filter_map(|s| s.parent_id)
-        .filter(|id| seen.insert(*id))
-        .collect();
-    let ancestors = ancestors_of(db, &classes)?;
-    let bases: Vec<i64> = ancestors
-        .values()
-        .flatten()
+        .filter(|(_, above)| !above.is_empty())
+        .flat_map(|(class, above)| std::iter::once(class).chain(above))
         .copied()
         .collect::<HashSet<i64>>()
         .into_iter()
         .collect();
-    if bases.is_empty() {
+    if held.is_empty() {
         return Ok(HashMap::new());
     }
-    let mut by_class_name: HashMap<(i64, String), Vec<i64>> = HashMap::new();
-    let rows: Vec<(i64, i64, String)> = db
+    // The methods of each type by name, and the names each interface declares.
+    let mut by_type_name: HashMap<(i64, String), Vec<i64>> = HashMap::new();
+    let mut declared: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut of_interfaces: Vec<(i64, String)> = Vec::new();
+    let rows: Vec<(i64, i64, String, bool)> = db
         .prepare_cached(&format!(
-            "SELECT id, parent_id, name FROM symbols WHERE parent_id IN (SELECT value FROM json_each(?)) AND kind = '{METHOD_KIND}' ORDER BY id"
+            "SELECT m.id, m.parent_id, m.name, p.makes_objects = 0 FROM symbols m JOIN symbols p ON p.id = m.parent_id WHERE m.parent_id IN (SELECT value FROM json_each(?)) AND m.kind = '{METHOD_KIND}' ORDER BY m.id"
         ))?
-        .query_map(params![json_ids(&bases)], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        .query_map(params![json_ids(&held)], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    for (id, class, name) in rows {
-        by_class_name.entry((class, name)).or_default().push(id);
+    for (id, holder, name, interface) in rows {
+        if interface {
+            declared.entry(holder).or_default().push(name.clone());
+            of_interfaces.push((id, name.clone()));
+        }
+        by_type_name.entry((holder, name)).or_default().push(id);
     }
-    let base_methods: Vec<i64> = by_class_name.values().flatten().copied().collect();
-    let mut into_base = by_target(refs_into(db, &base_methods, &CALL_EDGES)?);
-    for (target, refs) in by_target(may_edges_into(db, layer, &base_methods)?) {
-        into_base.entry(target).or_default().extend(refs);
+    let above_methods: Vec<i64> = by_type_name.values().flatten().copied().collect();
+    let mut into_above = by_target(refs_into(db, &above_methods, &CALL_EDGES)?);
+    let mays = may_edges_into(db, layer, &above_methods)?;
+    for r in mays
+        .into_iter()
+        .chain(unresolved_uses_of(db, layer, &of_interfaces)?)
+    {
+        into_above.entry(r.target).or_default().push(r);
+    }
+    let of_type = |holder: i64, name: &str| by_type_name.get(&(holder, name.to_string()));
+    // For each method a class inherits, the methods of the interfaces the class names it implements.
+    let bases = ancestors_of(db, &implementers, EXTENDS)?;
+    let mut implemented: HashMap<i64, HashSet<i64>> = HashMap::new();
+    for class in &implementers {
+        for &interface in &ancestors[class] {
+            for name in declared.get(&interface).into_iter().flatten() {
+                if of_type(*class, name).is_some() {
+                    continue;
+                }
+                let inherited = bases[class].iter().find_map(|base| of_type(*base, name));
+                for method in inherited.into_iter().flatten() {
+                    let of = of_type(interface, name).into_iter().flatten();
+                    implemented.entry(*method).or_default().extend(of);
+                }
+            }
+        }
     }
     let mut inherited: HashMap<i64, Vec<RefInto>> = HashMap::new();
     for method in methods {
         let Some(class) = method.parent_id else {
             continue;
         };
-        let overridden = ancestors
+        let above = ancestors
             .get(&class)
             .into_iter()
             .flatten()
-            .filter_map(|base| by_class_name.get(&(*base, method.row.name.clone())))
+            .filter_map(|above| of_type(*above, &method.row.name))
             .flatten();
-        let callers: Vec<RefInto> = overridden
-            .flat_map(|base| into_base.get(base).into_iter().flatten())
+        let callers: Vec<RefInto> = above
+            .chain(implemented.get(&method.row.id).into_iter().flatten())
+            .flat_map(|above| into_above.get(above).into_iter().flatten())
             .filter(|r| r.id != method.row.id && r.id != r.target)
-            .map(|r| RefInto {
-                id: r.id,
-                qualified_name: r.qualified_name.clone(),
-                kind: r.kind.clone(),
-                path: r.path.clone(),
-                target: r.target,
-            })
+            .map(|r| r.to(r.target))
             .collect();
         if !callers.is_empty() {
             inherited.insert(method.row.id, callers);
@@ -927,7 +1111,7 @@ fn table_rows(
                 .iter()
                 .map(|r| (r.path.clone(), r.qualified_name.clone()))
                 .collect(),
-            left_out: false,
+            left_out: None,
         });
     }
     Ok(listed)
@@ -990,6 +1174,7 @@ pub fn dead_code(
     }
     let mut kept: Vec<DeadCodeRow> = Vec::new();
     let mut test_only_left_out = 0;
+    let mut outside_base_left_out = 0;
     for l in listed {
         let keep = match &filter {
             None => true,
@@ -1004,10 +1189,13 @@ pub fn dead_code(
                 any
             }
         };
-        if keep && l.left_out {
-            test_only_left_out += 1;
-        } else if keep {
-            kept.push(l.row);
+        if !keep {
+            continue;
+        }
+        match l.left_out {
+            Some(LeftOut::UnresolvedUse) => test_only_left_out += 1,
+            Some(LeftOut::OutsideBase) => outside_base_left_out += 1,
+            None => kept.push(l.row),
         }
     }
     let total = |category: &str| count(kept.iter().filter(|r| r.category == category).count());
@@ -1035,6 +1223,7 @@ pub fn dead_code(
     Ok(DeadCodeAnswer {
         totals,
         test_only_left_out,
+        outside_base_left_out,
         rows: shown.to_vec(),
         offset,
         limit,
@@ -1066,7 +1255,7 @@ pub fn dead_code_of(
 
 #[cfg(test)]
 mod tests {
-    use super::{DeadCodeRow, ancestors_of, is_catalog, surest_first};
+    use super::{DeadCodeRow, EXTENDS, ancestors_of, any_heritage, is_catalog, surest_first};
     use rusqlite::Connection;
     use std::cmp::Ordering;
 
@@ -1154,16 +1343,33 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE symbols (id INTEGER PRIMARY KEY, kind TEXT);
-            CREATE TABLE edges (src_id INTEGER, dst_id INTEGER, kind TEXT, call_state TEXT);
+            CREATE TABLE edges (src_id INTEGER, dst_id INTEGER, kind TEXT, hint TEXT, call_state TEXT);
             INSERT INTO symbols VALUES (1, 'type'), (2, 'type'), (3, 'type'), (4, 'type');
             -- Owner (1) extends Base (2), which extends Root (3); Owner's field initializer and
             -- Base's both construct a Helper (4), as a call.
-            INSERT INTO edges VALUES (1, 2, 'instantiates', NULL), (2, 3, 'instantiates', NULL),
-              (1, 4, 'instantiates', 'resolved'), (2, 4, 'instantiates', 'unresolved');",
+            INSERT INTO edges VALUES (1, 2, 'instantiates', NULL, NULL), (2, 3, 'instantiates', NULL, NULL),
+              (1, 4, 'instantiates', NULL, 'resolved'), (2, 4, 'instantiates', NULL, 'unresolved');",
         )
         .unwrap();
-        let ancestors = ancestors_of(&db, &[1, 4]).unwrap();
+        let ancestors = ancestors_of(&db, &[1, 4], EXTENDS).unwrap();
         assert_eq!(ancestors[&1], vec![2, 3]);
         assert_eq!(ancestors[&4], Vec::<i64>::new());
+    }
+
+    #[test]
+    fn a_type_a_heritage_clause_names_is_above_the_class_and_one_an_annotation_names_is_not() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE symbols (id INTEGER PRIMARY KEY, kind TEXT);
+            CREATE TABLE edges (src_id INTEGER, dst_id INTEGER, kind TEXT, hint TEXT, call_state TEXT);
+            INSERT INTO symbols VALUES (1, 'type'), (2, 'type'), (3, 'type'), (4, 'type');
+            -- Class 1 implements 2, which extends 3 and 2 again; a field of 1 has the type 4.
+            INSERT INTO edges VALUES (1, 2, 'uses_type', '<heritage>', NULL), (2, 3, 'uses_type', '<heritage>', NULL),
+              (3, 2, 'uses_type', '<heritage>', NULL), (1, 4, 'uses_type', './four', NULL);",
+        )
+        .unwrap();
+        let above = |clause: &str| ancestors_of(&db, &[1], clause).unwrap()[&1].clone();
+        assert_eq!(above(&any_heritage()), vec![2, 3]);
+        assert_eq!(above(EXTENDS), Vec::<i64>::new());
     }
 }

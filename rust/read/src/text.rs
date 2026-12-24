@@ -1031,6 +1031,12 @@ pub fn dead_lines(answer: &Value) -> Vec<String> {
             text(answer, "testOnlyLeftOut")
         ),
     ];
+    if number(answer, "outsideBaseLeftOut") > 0.0 {
+        lines.push(format!(
+            "Left out for a base outside the repo: {} (methods the base class may call)",
+            text(answer, "outsideBaseLeftOut")
+        ));
+    }
     let rows = list(answer, "rows");
     if rows.is_empty() {
         lines.push("No rows.".to_string());

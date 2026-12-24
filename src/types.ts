@@ -140,6 +140,11 @@ export type DeadCodeAnswer = {
    * production code has their name and may reach them. Filtered as the totals are; 0 when none.
    */
   testOnlyLeftOut: number;
+  /**
+   * The methods `unused` and `test-only` leave out, since their class has a base class outside the
+   * repo, which may call them. TypeScript and JavaScript only. Filtered as the totals are; 0 when none.
+   */
+  outsideBaseLeftOut: number;
   /** This page: the lists in order, each surest first (fewest unresolved calls of its name), then by path and line. */
   rows: DeadCodeRow[];
   offset: number;

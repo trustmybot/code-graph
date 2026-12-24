@@ -1,0 +1,166 @@
+// The unused and test-only lists and the types above a class (docs/CODE_GRAPH.md, "TypeScript and
+// JavaScript: a method is judged with the types above its class"): an interface's own members are
+// never listed, a use of an interface's method is a use of each method that implements it, and a
+// method a base class outside the repo may call is counted and not listed. By name and by type alike.
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import type { Database } from "bun:sqlite";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { installPinnedTools } from "../lib/pinned-tools.ts";
+import { git } from "../lib/git.ts";
+import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
+import { buildLayer, deadCode, type DeadCodeOptions, openGraphDb } from "../../src/index.ts";
+
+// Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
+setDefaultTimeout(30_000);
+
+const lines = (...l: string[]) => [...l, ""].join("\n");
+
+const FILES: Record<string, string> = {
+  "tsconfig.json": '{ "compilerOptions": { "strict": true, "allowJs": true, "target": "es2022", "module": "esnext", "moduleResolution": "bundler" }, "include": ["src", "tests"] }\n',
+  "src/types.ts": lines(
+    "export interface Root { rooted(): void }",
+    "export interface Store<T> extends Root { load(): T; drop?(): void; idle(): void }",
+    "export type Shape = { area(): number };",
+    "export interface Merged { fromInterface(): void }",
+    "export class Merged { fromClass() {} }",
+  ),
+  "src/stores.ts": lines(
+    'import type { Store } from "./types";',
+    "export class Disk implements Store<string> {",
+    '  load() { return "d"; }',
+    "  drop() {}",
+    "  idle() {}",
+    "  rooted() {}",
+    "  extra() {}",
+    "}",
+    "export class Net extends Disk {",
+    '  load() { return "n"; }',
+    "}",
+    "export class Kept {",
+    '  load() { return "k"; }',
+    "  idle() {}",
+    "  rooted() {}",
+    "}",
+    "export class Cache extends Kept implements Store<string> {}",
+    "// It names the interface in a type and does not implement it.",
+    "export class Holder {",
+    "  constructor(readonly store: Store<string>) {}",
+    "  rooted() {}",
+    "}",
+  ),
+  "src/use.ts": lines(
+    'import type { Store } from "./types";',
+    "export function open(store: Store<string>) {",
+    "  store.drop?.();",
+    "  store.rooted();",
+    "  return store.load();",
+    "}",
+  ),
+  "src/outside.ts": lines(
+    'import * as stream from "node:stream";',
+    'import { Transform } from "node:stream";',
+    "export class Upper extends Transform {",
+    "  constructor() { super(); }",
+    "  _transform() {}",
+    "}",
+    "export class Louder extends Upper { shout() {} }",
+    "export class Lower extends stream.Transform { _flush() {} }",
+    "export class Failure extends Error { explain() {} }",
+    "export class Plain { alone() {} }",
+    "export class Child extends Plain { apart() {} }",
+    "export function wrap() { return class extends Transform { _final() {} }; }",
+  ),
+  "src/script.js": lines(
+    'import { Transform } from "node:stream";',
+    "export class Script extends Transform { _write() {} }",
+    "export class Bare { quiet() {} }",
+    "export class Below extends Bare { still() {} }",
+  ),
+  "src/testers.ts": lines(
+    "export interface Probe { ping(): void }",
+    "export class Real implements Probe { ping() {} }",
+    'import { Transform } from "node:stream";',
+    "export class Tested extends Transform { poke() {} }",
+  ),
+  "tests/a.test.ts": lines(
+    'import { Net } from "../src/stores";',
+    'import { Real, Tested } from "../src/testers";',
+    "declare function test(name: string, run: () => void): void;",
+    'test("net", () => { const net = new Net(); net.load(); });',
+    'test("real", () => { const real = new Real(); real.ping(); });',
+    'test("tested", () => { const tested = new Tested(); tested.poke(); });',
+  ),
+};
+
+const strategies = ["name-based", "type-based"] as const;
+let project: string;
+let db: Database;
+
+beforeAll(async () => {
+  await installPinnedTools();
+  project = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-dead-interfaces-")));
+  git(project, "init", "-q");
+  const sha = commitFiles(project, { ".gitignore": RECORD_IGNORE, ...FILES }, "stores");
+  db = openGraphDb(project, null);
+  for (const strategy of strategies) await buildLayer(db, project, sha, strategy, { force: true, strategy });
+}, 600_000);
+
+afterAll(() => {
+  db?.close();
+  if (project) rmSync(project, { recursive: true, force: true });
+});
+
+const listed = (layer: string, category: DeadCodeOptions["category"]): string[] => deadCode(db, layer, { category, kind: "method", limit: 200 }).rows.map((row) => row.qualifiedName);
+
+describe.each(strategies)("%s", (layer) => {
+  const unused = () => listed(layer, "unused");
+  const anywhere = () => [...unused(), ...listed(layer, "test-only"), ...listed(layer, "file-local")];
+
+  test("a member of an interface or of an object type is in no list, used or not", () => {
+    for (const member of ["Root.rooted", "Store.load", "Store.drop", "Store.idle", "Shape.area", "Merged.fromInterface", "Probe.ping"]) expect(anywhere()).not.toContain(member);
+    expect(unused()).toContain("Merged.fromClass");
+  });
+
+  test("a call through the interface, plain or optional, uses the method that implements it", () => {
+    expect(anywhere()).not.toContain("Disk.load");
+    expect(anywhere()).not.toContain("Disk.drop");
+  });
+
+  test("it does so through a parent interface, through a base class that implements it, and for a method a class inherits", () => {
+    expect(anywhere()).not.toContain("Disk.rooted");
+    expect(anywhere()).not.toContain("Net.load");
+    expect(anywhere()).not.toContain("Kept.load");
+    expect(anywhere()).not.toContain("Kept.rooted");
+  });
+
+  test("a method the interface does not declare, one nothing calls through it, and one of a class that only names it in a type stay unused", () => {
+    expect(unused()).toEqual(expect.arrayContaining(["Disk.extra", "Disk.idle", "Kept.idle", "Holder.rooted"]));
+  });
+
+  test("a method only a test calls stays test-only when no production code uses the interface's", () => {
+    expect(listed(layer, "test-only")).toEqual(["Real.ping"]);
+  });
+
+  test("a method of a class with a base outside the repo, itself or through a base of the repo, is counted and not listed", () => {
+    for (const method of ["Upper._transform", "Louder.shout", "Lower._flush", "Failure.explain", "Script._write", "Tested.poke"]) expect(anywhere()).not.toContain(method);
+    expect(deadCode(db, layer).outsideBaseLeftOut).toBe(6);
+    expect(deadCode(db, layer, { kind: "function" }).outsideBaseLeftOut).toBe(0);
+  });
+
+  test("a constructor is judged by its class, whatever its base", () => {
+    expect(unused()).not.toContain("Upper.constructor");
+  });
+
+  test("a method of a class whose bases are all the repo's stays unused", () => {
+    expect(unused()).toEqual(expect.arrayContaining(["Plain.alone", "Child.apart", "Bare.quiet", "Below.still"]));
+  });
+
+  test("a reader finds what a class implements by the edge's hint", () => {
+    const above = db
+      .query("SELECT s.name || ' ' || d.name AS pair FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND e.kind = 'uses_type' AND e.hint = '<heritage>' ORDER BY pair")
+      .all(layer) as { pair: string }[];
+    expect(above.map((row) => row.pair)).toEqual(["Cache Store", "Disk Store", "Real Probe", "Store Root"]);
+  });
+});

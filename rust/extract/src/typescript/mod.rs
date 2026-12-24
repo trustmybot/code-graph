@@ -46,7 +46,7 @@ use scope::{
     pattern_names, this_class,
 };
 use strings::{Constants, holes, params_json, string_pieces, string_value};
-use type_uses::{TypeUse, is_type_use};
+use type_uses::{TypeUse, in_heritage, is_type_use};
 
 /// The languages this module reads, as their TypeScript modules name them.
 pub const LANGUAGES: [&str; 3] = ["typescript", "tsx", "javascript"];
@@ -714,6 +714,17 @@ fn own_field_default<'t>(src: &Source16, member: Node<'t>) -> Option<Node<'t>> {
 /// `[...strings].sort()`: by UTF-16 code units.
 fn sort_utf16(names: &mut [String]) {
     names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+}
+
+/// What the `extends` clause `node` names. The JavaScript grammar writes it in the heritage itself.
+fn extended(node: Node<'_>) -> Option<Node<'_>> {
+    match node.kind() {
+        "extends_clause" => field(node, "value"),
+        "class_heritage" => node
+            .named_child(0)
+            .filter(|c| !matches!(c.kind(), "extends_clause" | "implements_clause")),
+        _ => None,
+    }
 }
 
 /// Whether a class member is declared `static`, on the class and not on its objects.
@@ -1674,6 +1685,20 @@ impl<'t> Walk<'t, '_> {
         }
     }
 
+    /// The `instantiates` edge of a class whose `extends` clause names a member, `ns.Base`.
+    fn member_base(&mut self, scope: usize, base: Node<'t>) {
+        if self.loaded_member(scope, "instantiates", base) {
+            return;
+        }
+        if let Some(edge) = self.member_edge(base, scope) {
+            self.push_once(ExtractedEdge {
+                kind: "instantiates".to_string(),
+                external: None,
+                ..edge
+            });
+        }
+    }
+
     /// A bare name as the language looks it up (`reference`).
     fn reference(&mut self, scope: usize, kind: &str, name: &str, at: Node<'t>) {
         let edge = self.name_edge(scope, kind, name, at);
@@ -1825,6 +1850,8 @@ impl<'t> Walk<'t, '_> {
             self.type_uses.push(TypeUse {
                 owner: at.written_type.unwrap_or(at.scope),
                 at: node,
+                // A class expression has no symbol of its own to implement anything.
+                heritage: in_heritage(node) && (at.written_type.is_some() || at.cls.is_some()),
             });
         }
         if t == "jsx_attribute" {
@@ -2013,8 +2040,8 @@ impl<'t> Walk<'t, '_> {
             }
         } else if CHAIN_LINKS.contains(&t) && in_value_position(node, self.typed) {
             self.either_way(|walk| walk.member_read(node, at.scope));
-        } else if t == "extends_clause" {
-            if let Some(base) = field(node, "value").filter(|b| b.kind() == "identifier") {
+        } else if let Some(base) = extended(node) {
+            if base.kind() == "identifier" {
                 let name = text(src, base);
                 // A class expression has no symbol of its own: its base is no base of the class
                 // whose body writes it.
@@ -2028,6 +2055,8 @@ impl<'t> Walk<'t, '_> {
                         });
                     }
                 });
+            } else if base.kind() == "member_expression" && at.cls.is_some() {
+                self.either_way(|walk| walk.member_base(at.scope, base));
             }
         } else if t == "jsx_opening_element" || t == "jsx_self_closing_element" {
             if let Some(tag) = field(node, "name").filter(|n| n.kind() == "identifier") {

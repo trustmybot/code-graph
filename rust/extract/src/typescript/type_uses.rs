@@ -1,7 +1,8 @@
 //! The uses of a type a TypeScript or TSX file writes: each name in a type position, with the
 //! declaration of the file it means or the import that brings it. What binds a name there is looked
 //! up scope by scope, as the language does; a name nothing in the file binds makes no edge.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use tree_sitter::Node;
 
@@ -35,6 +36,8 @@ const NAMES_ITSELF: &[&str] = &[
 pub(super) struct TypeUse<'t> {
     pub owner: usize,
     pub at: Node<'t>,
+    /// Whether a heritage clause of the owner names it (`in_heritage`).
+    pub heritage: bool,
 }
 
 /// What a name in a type position is looked up as.
@@ -64,6 +67,18 @@ pub(super) fn is_type_use(node: Node<'_>) -> bool {
         "nested_type_identifier" | "type_query" => true,
         _ => false,
     }
+}
+
+/// Whether `node` is what a class `implements` or an interface `extends`, itself and not a type
+/// argument of it: `Store` in `implements Store<Row>`, never `Row`.
+pub(super) fn in_heritage(node: Node<'_>) -> bool {
+    let named = node
+        .parent()
+        .filter(|p| p.kind() == "generic_type" && field(*p, "name") == Some(node))
+        .unwrap_or(node);
+    named
+        .parent()
+        .is_some_and(|p| matches!(p.kind(), "implements_clause" | "extends_type_clause"))
 }
 
 /// The names of a dotted name or a chain of member reads, first to last; empty when it starts with
@@ -267,9 +282,15 @@ impl<'t> Walk<'t, '_> {
             values,
             scopes: HashMap::new(),
         };
-        let mut seen: HashSet<(usize, Option<usize>, String)> = HashSet::new();
-        let mut edges = Vec::new();
-        for TypeUse { owner, at } in uses {
+        // The place in `edges` of each use kept.
+        let mut seen: HashMap<(usize, Option<usize>, String), usize> = HashMap::new();
+        let mut edges: Vec<ExtractedEdge> = Vec::new();
+        for TypeUse {
+            owner,
+            at,
+            heritage,
+        } in uses
+        {
             let names = dotted(at);
             let of_value = at.kind() == "type_query";
             let Some((name, target)) = self.named_by(&names, of_value, &mut lookup) else {
@@ -282,6 +303,7 @@ impl<'t> Walk<'t, '_> {
                 dst_name: text(self.src, name),
                 line: line(name),
                 bound,
+                heritage: heritage.then_some(1),
                 ..Default::default()
             };
             match target {
@@ -292,8 +314,16 @@ impl<'t> Walk<'t, '_> {
                 }
             }
             let place = format!("{:?}\u{0}{:?}\u{0}{of_value}", edge.hint, edge.key);
-            if seen.insert((owner, edge.target, place)) {
-                edges.push(edge);
+            match seen.entry((owner, edge.target, place)) {
+                // One edge stands for every use, so it says when any of them is heritage.
+                Entry::Occupied(kept) => {
+                    let kept = &mut edges[*kept.get()];
+                    kept.heritage = kept.heritage.or(edge.heritage);
+                }
+                Entry::Vacant(free) => {
+                    free.insert(edges.len());
+                    edges.push(edge);
+                }
             }
         }
         for edge in edges {

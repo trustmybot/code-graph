@@ -202,6 +202,10 @@ export interface ExtractedEdge {
   // does, and no tool is asked about it. So a class's `extends` clause is its one 'instantiates' edge
   // with no state.
   made?: 1;
+  // 1 on a 'uses_type' edge a heritage clause writes: a class's `implements`, or the `extends` of an
+  // interface. The graph stores it with the hint `<heritage>`, so a reader tells the types a class
+  // implements from those it only names.
+  heritage?: 1;
 }
 
 // Where a call's lookup ends outside the file's own definitions (trustmybot/tmb#252):

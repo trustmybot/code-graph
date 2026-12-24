@@ -18,7 +18,7 @@ use crate::summary::{file_summary, is_readme, readme_summary};
 use crate::tool_edges::{ToolEdges, still_built_with, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
 use code_graph_extract::contract::{
-    ExtractedEdge, ExtractedExport, PathConstant, RUNS, TYPE_USE, UnfinishedPath,
+    ExtractedEdge, ExtractedExport, HERITAGE, PathConstant, RUNS, TYPE_USE, UnfinishedPath,
 };
 use code_graph_extract::{STYLED_MARKUP, STYLESHEETS, TOO_DEEP, on_deep_stack};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
@@ -1093,6 +1093,11 @@ fn apply_layer(
                     &EdgeRow {
                         dst_id: Some(ids[proof.dst as usize]),
                         resolution: how_text(proof.how).to_string(),
+                        hint: if edge.heritage == Some(1) {
+                            Some(HERITAGE.to_string())
+                        } else {
+                            edge.hint.clone()
+                        },
                         ..edge_row(*symbol_index, edge)
                     },
                 )

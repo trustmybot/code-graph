@@ -38,6 +38,9 @@ pub const READS_FILE: &str = "reads_file";
 pub const TYPE_USE: &str = "uses_type";
 /// The `bound` of a use of a type that names a value, `typeof CONFIG`: its target is the value.
 pub const TYPE_USE_OF_VALUE: &str = "typeof";
+/// The hint the graph stores on a use of a type a heritage clause writes (`ExtractedEdge::heritage`).
+/// No module has it: a specifier holds no `<`.
+pub const HERITAGE: &str = "<heritage>";
 /// The kind of an edge from markup to a class or an id it names as text, which a stylesheet's rule
 /// may select by. `dst_name` is the name with its selector's mark, `.card` or `#main`. With a
 /// `local`, the name is read from what the file's import of a stylesheet binds under that name,
@@ -156,6 +159,11 @@ pub struct ExtractedEdge {
     /// `instantiates` edge with no state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub made: Option<u32>,
+    /// 1 on a `uses_type` edge a heritage clause writes: a class's `implements`, or the `extends` of
+    /// an interface (`heritage`). The graph stores it with the hint `HERITAGE`, so a reader tells the
+    /// types a class implements from those it only names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heritage: Option<u32>,
 }
 
 /// The default value of what a call calls (`HeldDefault`): a call that nothing resolves may run it,
