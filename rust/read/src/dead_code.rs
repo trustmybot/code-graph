@@ -23,6 +23,37 @@ const TEST_ONLY: &str = "test-only";
 const FILE_LOCAL: &str = "file-local";
 const UNWRITTEN_TABLE: &str = "unwritten-table";
 const DEAD_CODE_CATEGORIES: [&str; 4] = [UNUSED, TEST_ONLY, FILE_LOCAL, UNWRITTEN_TABLE];
+
+/// Where the uses of a listed row come from: `DeadCodeReachability`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reachability {
+    /// Nothing uses it.
+    Unused,
+    /// Only test code uses it.
+    TestOnly,
+    /// Production code uses it, and tests alone reach every such user, at any depth.
+    TestOnlyChain,
+    /// A production user is not known to be reached from tests alone.
+    Production,
+}
+
+impl Reachability {
+    fn name(self) -> &'static str {
+        match self {
+            Reachability::Unused => "unused",
+            Reachability::TestOnly => "test-only",
+            Reachability::TestOnlyChain => "test-only-chain",
+            Reachability::Production => "production",
+        }
+    }
+}
+
+impl serde::Serialize for Reachability {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
 /// `NODE_LABELS.function`, `.method`, `.type` and `.dataSource`.
 const FUNCTION_KIND: &str = "function";
 const METHOD_KIND: &str = "method";
@@ -37,6 +68,9 @@ const CREATING_WRITE: &str = "creates";
 const HERITAGE: &str = "<heritage>";
 /// Whether the symbol `s` is written in TypeScript or JavaScript.
 const IN_SCRIPT: &str = "EXISTS (SELECT 1 FROM files f WHERE f.layer = s.layer AND f.path = s.path AND f.lang IN ('typescript', 'tsx', 'javascript'))";
+/// The SQL test that the data source `t` is the store alone, which a statement whose table name is
+/// made at run time reaches.
+const STORE_NODE: &str = "t.kind = 'data_source' AND t.signature = 'database'";
 /// The prefixes of SQLite's own catalog: `CATALOG_PREFIXES`.
 const CATALOG_PREFIXES: [&str; 2] = ["sqlite_", "pragma_"];
 
@@ -60,6 +94,9 @@ pub struct DeadCodeRow {
     path: String,
     line: Option<i64>,
     unresolved_same_name: i64,
+    reachability: Reachability,
+    /// The lines its declaration takes; none for a table.
+    line_count: Option<i64>,
 }
 
 to_js_in_order!(DeadCodeRow {
@@ -69,6 +106,8 @@ to_js_in_order!(DeadCodeRow {
     path: "path",
     line: "line",
     unresolved_same_name: "unresolvedSameName",
+    reachability: "reachability",
+    line_count: "lineCount",
 });
 
 /// The rows of each list: `Record<DeadCodeCategory, number>`, in the order of the categories.
@@ -92,6 +131,8 @@ pub struct DeadCodeAnswer {
     test_only_left_out: i64,
     /// The methods left out of `unused` and `test-only` since a base class outside the repo may call them.
     outside_base_left_out: i64,
+    unwritten_tables_held_back: i64,
+    total_line_count: i64,
     rows: Vec<DeadCodeRow>,
     offset: f64,
     limit: f64,
@@ -102,6 +143,8 @@ to_js_in_order!(DeadCodeAnswer {
     totals: "totals",
     test_only_left_out: "testOnlyLeftOut",
     outside_base_left_out: "outsideBaseLeftOut",
+    unwritten_tables_held_back: "unwrittenTablesHeldBack",
+    total_line_count: "totalLineCount",
     rows: "rows",
     offset: "offset",
     limit: "limit",
@@ -260,16 +303,22 @@ struct TableRef {
     qualified_name: String,
     kind: String,
     path: String,
+    line: Option<i64>,
     table_id: i64,
     creating: bool,
 }
 
-/// `tableRefs`: every `edge` (a read or a write) of a table in the layer.
-fn table_refs(db: &Connection, layer: &str, edge: &str) -> rusqlite::Result<Vec<TableRef>> {
+/// `tableRefs`: every `edge` (a read or a write) in the layer of a data source `t` that `target`, an
+/// SQL test, holds for: a table (`is_table_node`) or the store alone (`STORE_NODE`).
+fn table_refs(
+    db: &Connection,
+    layer: &str,
+    edge: &str,
+    target: &str,
+) -> rusqlite::Result<Vec<TableRef>> {
     db.prepare_cached(&format!(
         "SELECT s.id, s.qualified_name, s.kind, s.path, e.line, t.id AS table_id, t.qualified_name AS table_name, e.hint FROM edges e {NAMED_SOURCE} JOIN symbols t ON t.id = e.dst_id
-        WHERE e.layer = ? AND e.kind = ? AND {} ORDER BY t.qualified_name, s.path, e.line",
-        is_table_node("t")
+        WHERE e.layer = ? AND e.kind = ? AND {target} ORDER BY t.qualified_name, s.path, e.line"
     ))?
     .query_map(params![layer, edge], |row| {
         let hint: Option<String> = row.get(7)?;
@@ -278,6 +327,7 @@ fn table_refs(db: &Connection, layer: &str, edge: &str) -> rusqlite::Result<Vec<
             qualified_name: row.get(1)?,
             kind: row.get(2)?,
             path: row.get(3)?,
+            line: row.get(4)?,
             table_id: row.get(5)?,
             creating: hint.as_deref() == Some(CREATING_WRITE),
         })
@@ -293,13 +343,15 @@ struct Listed {
     left_out: Option<LeftOut>,
 }
 
-/// What may use a symbol that nothing is proven to use, or nothing but tests.
+/// What may use a symbol that nothing is proven to use, or nothing but tests, or write a table.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LeftOut {
     /// An unresolved use in production code has the name of a symbol only tests call.
     UnresolvedUse,
     /// A base class outside the repo may call the method.
     OutsideBase,
+    /// A production write to a name made at run time may fill the table.
+    UnnamedWrite,
 }
 
 /// The methods an interface or an object type of TypeScript declares: no code to remove.
@@ -313,16 +365,8 @@ fn declared_only(db: &Connection, layer: &str) -> rusqlite::Result<HashSet<i64>>
 }
 
 /// `judgedSymbols`: the functions, methods and classes the graph can judge.
-fn judged_symbols(
-    db: &Connection,
-    layer: &str,
-    kind: Option<&str>,
-) -> rusqlite::Result<Vec<DeclaredSymbol>> {
-    let kinds: Vec<&str> = match kind {
-        None => vec![FUNCTION_KIND, METHOD_KIND, TYPE_KIND],
-        Some(DATA_SOURCE_KIND) => Vec::new(),
-        Some(kind) => vec![kind],
-    };
+fn judged_symbols(db: &Connection, layer: &str) -> rusqlite::Result<Vec<DeclaredSymbol>> {
+    let kinds = [FUNCTION_KIND, METHOD_KIND, TYPE_KIND];
     let declared = declared_only(db, layer)?;
     Ok(named_symbols_of_kinds(db, layer, &kinds)?
         .into_iter()
@@ -648,14 +692,62 @@ fn category_of(
     Ok(None)
 }
 
+/// A use of a symbol: the named symbol it is in, and whether that is test code.
+#[derive(Clone, Copy)]
+struct User {
+    id: i64,
+    test: bool,
+}
+
+/// The symbols of `users`, the uses of each judged symbol, that tests alone reach: each user of one
+/// is test code or such a symbol itself, and a test is at the start of some chain into it. None of
+/// `maybe_used`, which production code may use, is one, nor is anything such a symbol uses.
+fn reached_from_tests_alone(
+    users: &HashMap<i64, Vec<User>>,
+    maybe_used: &HashSet<i64>,
+) -> HashSet<i64> {
+    let mut used_by: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (&id, users) in users {
+        for user in users.iter().filter(|user| !user.test) {
+            used_by.entry(user.id).or_default().push(id);
+        }
+    }
+    let uses_of = |id: &i64| used_by.get(id).into_iter().flatten().copied();
+    // Every used symbol, less those a production user outside the set reaches: a cycle stays whole.
+    let mut kept: HashSet<i64> = users
+        .iter()
+        .filter(|(id, users)| !users.is_empty() && !maybe_used.contains(id))
+        .map(|(&id, _)| id)
+        .collect();
+    let mut outside: Vec<i64> = used_by
+        .keys()
+        .copied()
+        .filter(|id| !kept.contains(id))
+        .collect();
+    while let Some(id) = outside.pop() {
+        outside.extend(uses_of(&id).filter(|used| kept.remove(used)));
+    }
+    // A cycle that no test reaches is no chain of a test.
+    let mut frontier: Vec<i64> = kept
+        .iter()
+        .copied()
+        .filter(|id| users[id].iter().any(|user| user.test))
+        .collect();
+    let mut reached: HashSet<i64> = frontier.iter().copied().collect();
+    while let Some(id) = frontier.pop() {
+        frontier.extend(uses_of(&id).filter(|used| kept.contains(used) && reached.insert(*used)));
+    }
+    reached
+}
+
+/// The rows of the functions, methods and classes, and the symbols that tests alone reach.
 fn symbol_rows(
     db: &Connection,
     layer: &str,
-    kind: Option<&str>,
     unresolved: &HashMap<String, i64>,
     judge: &mut TestJudge,
-) -> rusqlite::Result<Vec<Listed>> {
-    let all = judged_symbols(db, layer, kind)?;
+) -> rusqlite::Result<(Vec<Listed>, HashSet<i64>)> {
+    let all = judged_symbols(db, layer)?;
     // Symbols in test code are never listed: the graph cannot judge what a test needs.
     let refs: Vec<Judged> = all
         .iter()
@@ -702,8 +794,16 @@ fn symbol_rows(
     let inherited = inherited_callers(db, layer, &symbols)?;
     let from_outside = called_from_outside(db, &symbols)?;
     let pairs = accessor_pairs(&symbols);
-    let mut listed = Vec::new();
-    let mut only_tested = Vec::new();
+    // Every user is judged in one read; the loop asks for the same verdicts.
+    let every_user: Vec<Judged> = [&callers, &holder_readers, &mays, &inherited]
+        .into_iter()
+        .flat_map(HashMap::values)
+        .flatten()
+        .map(judged)
+        .collect();
+    judge.verdicts(db, layer, &every_user)?;
+    let mut found = Vec::new();
+    let mut users: HashMap<i64, Vec<User>> = HashMap::new();
     for symbol in symbols {
         let cls = class_of(symbol);
         // Its own references and, for a constructor, its class's, but none from the constructor
@@ -738,7 +838,7 @@ fn symbol_rows(
             .collect();
         let mut calling = into(&callers);
         calling.extend(of_holder(&holder_readers));
-        let Some(category) = category_of(
+        let category = category_of(
             db,
             layer,
             &symbol.row,
@@ -746,41 +846,73 @@ fn symbol_rows(
             &importing,
             &may_callers,
             judge,
-        )?
-        else {
-            continue;
-        };
-        let by_outside_base = [UNUSED, TEST_ONLY].contains(&category) && from_outside.contains(&id);
-        if category == TEST_ONLY && !by_outside_base {
-            only_tested.push(symbol);
-        }
-        listed.push((
-            id,
-            Listed {
-                row: DeadCodeRow {
-                    category,
-                    kind: symbol.row.kind.clone(),
-                    qualified_name: symbol.row.qualified_name.clone(),
-                    path: symbol.row.path.clone(),
-                    line: symbol.row.start_line,
-                    unresolved_same_name: unresolved.get(&symbol.row.name).copied().unwrap_or(0),
-                },
-                kept_by: vec![(symbol.row.path.clone(), symbol.row.qualified_name.clone())],
-                left_out: by_outside_base.then_some(LeftOut::OutsideBase),
-            },
-        ));
+        )?;
+        let using: Vec<Judged> = calling.iter().chain(&may_refs).map(|r| judged(r)).collect();
+        let tests = judge.verdicts(db, layer, &using)?;
+        let using = using.iter().zip(tests).map(|(user, test)| User {
+            id: user.id,
+            test: test.is_some(),
+        });
+        users.insert(id, using.collect());
+        found.push((symbol, category));
     }
-    // Tests are not known to be the only callers of a symbol that production code may use.
-    let maybe_used = maybe_used_in_production(db, layer, &only_tested, judge)?;
-    Ok(listed
-        .into_iter()
-        .map(|(id, listed)| Listed {
-            left_out: listed
-                .left_out
-                .or(maybe_used.contains(&id).then_some(LeftOut::UnresolvedUse)),
-            ..listed
-        })
-        .collect())
+    // Tests are not known to be the only users of a symbol that production code may use.
+    let tested = reached_from_tests_alone(&users, &HashSet::new());
+    let candidates: Vec<&DeclaredSymbol> = found
+        .iter()
+        .map(|(symbol, _)| *symbol)
+        .filter(|symbol| tested.contains(&symbol.row.id) && !from_outside.contains(&symbol.row.id))
+        .collect();
+    let maybe_used = maybe_used_in_production(db, layer, &candidates, judge)?;
+    // Nor is a base class outside the repo known not to call a method.
+    let not_proven: HashSet<i64> = maybe_used.union(&from_outside).copied().collect();
+    let tested = reached_from_tests_alone(&users, &not_proven);
+    let mut listed = Vec::new();
+    for (symbol, category) in found {
+        let id = symbol.row.id;
+        let reachability = if category == Some(UNUSED) {
+            Reachability::Unused
+        } else if !tested.contains(&id) {
+            Reachability::Production
+        } else if users[&id].iter().all(|user| user.test) {
+            Reachability::TestOnly
+        } else {
+            Reachability::TestOnlyChain
+        };
+        let category = match reachability {
+            Reachability::TestOnlyChain => TEST_ONLY,
+            _ => match category {
+                Some(category) => category,
+                None => continue,
+            },
+        };
+        let left_out = if [UNUSED, TEST_ONLY].contains(&category) && from_outside.contains(&id) {
+            Some(LeftOut::OutsideBase)
+        } else if category == TEST_ONLY && maybe_used.contains(&id) {
+            Some(LeftOut::UnresolvedUse)
+        } else {
+            None
+        };
+        listed.push(Listed {
+            row: DeadCodeRow {
+                category,
+                kind: symbol.row.kind.clone(),
+                qualified_name: symbol.row.qualified_name.clone(),
+                path: symbol.row.path.clone(),
+                line: symbol.row.start_line,
+                unresolved_same_name: unresolved.get(&symbol.row.name).copied().unwrap_or(0),
+                reachability,
+                line_count: symbol
+                    .row
+                    .start_line
+                    .zip(symbol.row.end_line)
+                    .map(|(start, end)| end - start + 1),
+            },
+            kept_by: vec![(symbol.row.path.clone(), symbol.row.qualified_name.clone())],
+            left_out,
+        });
+    }
+    Ok((listed, tested))
 }
 
 /// An `extends` clause of a class, as an edge `e`: an `instantiates` edge with no state. A class that
@@ -1056,11 +1188,16 @@ fn is_catalog(name: &str) -> bool {
         .any(|prefix| lower.starts_with(prefix))
 }
 
-/// `tableRows`: the tables production code reads and only test code writes, or nothing writes.
+/// `tableRows`: the tables the repo creates and production code reads, and only test code writes, or
+/// nothing writes, each at the production statement that creates it or, when only test code creates
+/// it, at its first production reader. All are left out, to be counted, when production code writes a
+/// table whose name it makes at run time: that write may be to any of them. `tested` are the symbols
+/// that tests alone reach.
 fn table_rows(
     db: &Connection,
     layer: &str,
     unresolved: &HashMap<String, i64>,
+    tested: &HashSet<i64>,
     judge: &mut TestJudge,
 ) -> rusqlite::Result<Vec<Listed>> {
     let mut production = |refs: Vec<TableRef>| -> rusqlite::Result<Vec<TableRef>> {
@@ -1082,36 +1219,55 @@ fn table_rows(
             .collect())
     };
     let mut readers: HashMap<i64, Vec<TableRef>> = HashMap::new();
-    for r in production(table_refs(db, layer, "reads_data")?)? {
+    let tables = is_table_node("t");
+    for r in production(table_refs(db, layer, "reads_data", &tables)?)? {
         readers.entry(r.table_id).or_default().push(r);
     }
-    let writes: Vec<TableRef> = table_refs(db, layer, "writes_data")?
-        .into_iter()
-        .filter(|r| !r.creating)
-        .collect();
+    let (creates, writes): (Vec<TableRef>, Vec<TableRef>) =
+        table_refs(db, layer, "writes_data", &tables)?
+            .into_iter()
+            .partition(|r| r.creating);
+    let created: HashSet<i64> = creates.iter().map(|r| r.table_id).collect();
+    let mut creators: HashMap<i64, TableRef> = HashMap::new();
+    for r in production(creates)? {
+        creators.entry(r.table_id).or_insert(r);
+    }
+    let mut unnamed_writes = table_refs(db, layer, "writes_data", STORE_NODE)?;
+    unnamed_writes.retain(|r| !r.creating);
+    let held_back = !production(unnamed_writes)?.is_empty();
     let writers: HashSet<i64> = production(writes)?.iter().map(|r| r.table_id).collect();
     let mut listed = Vec::new();
     for table in tables_of(db, layer)? {
         let Some(reading) = readers.get(&table.id) else {
             continue;
         };
-        if writers.contains(&table.id) || is_catalog(&table.qualified_name) {
+        if writers.contains(&table.id)
+            || !created.contains(&table.id)
+            || is_catalog(&table.qualified_name)
+        {
             continue;
         }
+        let place = creators.get(&table.id).unwrap_or(&reading[0]);
         listed.push(Listed {
             row: DeadCodeRow {
                 category: UNWRITTEN_TABLE,
                 kind: table.kind,
                 qualified_name: table.qualified_name,
-                path: table.path,
-                line: table.start_line,
+                path: place.path.clone(),
+                line: place.line,
                 unresolved_same_name: unresolved.get(&table.name).copied().unwrap_or(0),
+                reachability: if reading.iter().all(|r| tested.contains(&r.id)) {
+                    Reachability::TestOnlyChain
+                } else {
+                    Reachability::Production
+                },
+                line_count: None,
             },
             kept_by: reading
                 .iter()
                 .map(|r| (r.path.clone(), r.qualified_name.clone()))
                 .collect(),
-            left_out: None,
+            left_out: held_back.then_some(LeftOut::UnnamedWrite),
         });
     }
     Ok(listed)
@@ -1165,16 +1321,16 @@ pub fn dead_code(
     let unresolved = unresolved_by_name(db, layer)?;
     let mut judge = TestJudge::new(db)?;
     let kind = options.kind.as_deref();
-    let mut listed = Vec::new();
-    if kind != Some(DATA_SOURCE_KIND) {
-        listed.extend(symbol_rows(db, layer, kind, &unresolved, &mut judge)?);
-    }
+    // A symbol's row depends on users of every kind, so the kind filters the rows, not the read.
+    let (mut listed, tested) = symbol_rows(db, layer, &unresolved, &mut judge)?;
     if kind.is_none() || kind == Some(DATA_SOURCE_KIND) {
-        listed.extend(table_rows(db, layer, &unresolved, &mut judge)?);
+        listed.extend(table_rows(db, layer, &unresolved, &tested, &mut judge)?);
     }
+    listed.retain(|l| kind.is_none_or(|kind| l.row.kind == kind));
     let mut kept: Vec<DeadCodeRow> = Vec::new();
     let mut test_only_left_out = 0;
     let mut outside_base_left_out = 0;
+    let mut unwritten_tables_held_back = 0;
     for l in listed {
         let keep = match &filter {
             None => true,
@@ -1195,6 +1351,7 @@ pub fn dead_code(
         match l.left_out {
             Some(LeftOut::UnresolvedUse) => test_only_left_out += 1,
             Some(LeftOut::OutsideBase) => outside_base_left_out += 1,
+            Some(LeftOut::UnnamedWrite) => unwritten_tables_held_back += 1,
             None => kept.push(l.row),
         }
     }
@@ -1219,11 +1376,14 @@ pub fn dead_code(
         of.sort_by(surest_first);
         rows.extend(of);
     }
+    let total_line_count = rows.iter().filter_map(|r| r.line_count).sum();
     let (shown, more) = page(&rows, offset, limit);
     Ok(DeadCodeAnswer {
         totals,
         test_only_left_out,
         outside_base_left_out,
+        unwritten_tables_held_back,
+        total_line_count,
         rows: shown.to_vec(),
         offset,
         limit,
@@ -1267,6 +1427,8 @@ mod tests {
             path: path.into(),
             line,
             unresolved_same_name: unresolved,
+            reachability: super::Reachability::Unused,
+            line_count: Some(1),
         }
     }
 
@@ -1336,6 +1498,39 @@ mod tests {
         assert!(is_catalog("SQLITE_sequence"));
         assert!(is_catalog("Pragma_table_info"));
         assert!(!is_catalog("orders"));
+    }
+
+    #[test]
+    fn a_chain_is_followed_from_a_test_through_any_depth_and_cycle() {
+        // 1 is called by a test, 2 by 1, 3 and 4 by each other and 3 by 2; 5 and 6 only by each
+        // other; 7 by 1 and by 8, which nothing calls; 9 by 7; 10 by 2 and by a file's own code.
+        let user = |id| super::User { id, test: id < 0 };
+        let users = [
+            (1, vec![-1]),
+            (2, vec![1]),
+            (3, vec![2, 4]),
+            (4, vec![3]),
+            (5, vec![6]),
+            (6, vec![5]),
+            (7, vec![1, 8]),
+            (8, vec![]),
+            (9, vec![7]),
+            (10, vec![2, 100]),
+        ]
+        .into_iter()
+        .map(|(id, by)| (id, by.into_iter().map(user).collect()))
+        .collect();
+        let reached = |maybe_used: &[i64]| {
+            let maybe_used = maybe_used.iter().copied().collect();
+            let mut ids: Vec<i64> = super::reached_from_tests_alone(&users, &maybe_used)
+                .into_iter()
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(reached(&[]), vec![1, 2, 3, 4]);
+        // Production code may use 2, so what 2 uses is no chain either.
+        assert_eq!(reached(&[2]), vec![1]);
     }
 
     #[test]

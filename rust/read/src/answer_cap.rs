@@ -17,6 +17,12 @@ const PAGING_FIELDS: [&str; 3] = ["offset", "limit", "k"];
 /// The answer fields a paged handler writes for the next page: its offset, and its hint that more are left.
 const NEXT_OFFSET_FIELD: &str = "nextOffset";
 const MORE_FIELD: &str = "more";
+/// The count field of each page list that has one of its own beside `more`: an impact's.
+const LIST_MORE_FIELDS: [(&str, &str); 3] = [
+    ("mayCallers", "mayMore"),
+    ("tests", "testMore"),
+    ("mayTests", "mayTestMore"),
+];
 
 #[derive(Clone, Debug)]
 enum Step {
@@ -176,14 +182,27 @@ fn number_value(n: f64) -> Value {
     Number::from_f64(n).map_or(Value::Null, Value::Number)
 }
 
-/// The object answer's paging fields corrected for a page that now ends at `next`: nextOffset is set,
-/// a boolean more becomes true, and a string more names the new offset and, with a total, the count left.
-fn correct_paging(root: &Value, next: f64) -> Value {
+/// The object answer's paging fields corrected for a page that now ends at `next`, with the last
+/// `dropped` items of the list at `path` left out: nextOffset is set, a count of the items after that
+/// list grows by those dropped, a boolean more becomes true, and a string more names the new offset
+/// and, with a total, the count left.
+fn correct_paging(root: &Value, path: &[Step], next: f64, dropped: usize) -> Value {
     let Value::Object(object) = root else {
         return root.clone();
     };
     let mut corrected = object.clone();
     corrected.insert(NEXT_OFFSET_FIELD.to_string(), number_value(next));
+    let list = match path.first() {
+        Some(Step::Key(key)) => key.as_str(),
+        _ => "",
+    };
+    let counted = LIST_MORE_FIELDS
+        .iter()
+        .find(|(name, _)| *name == list)
+        .map_or(MORE_FIELD, |(_, field)| field);
+    if let Some(more) = object.get(counted).and_then(Value::as_f64) {
+        corrected.insert(counted.to_string(), number_value(more + dropped as f64));
+    }
     match object.get(MORE_FIELD) {
         Some(Value::Bool(_)) => {
             corrected.insert(MORE_FIELD.to_string(), Value::Bool(true));
@@ -281,7 +300,7 @@ fn cut_array(
             field_name(&path)
         );
         let base = match paged {
-            Some(_) => correct_paging(root, next),
+            Some(_) => correct_paging(root, &path, next, items.len() - kept),
             None => root.clone(),
         };
         render(&base, &path, Value::Array(items[..kept].to_vec()), &note)
@@ -312,7 +331,7 @@ fn cut_first_item(
     let units: Vec<u16> = text.encode_utf16().collect();
     let next = page_offset + 1.0;
     let page = replace_at(
-        &correct_paging(root, next),
+        &correct_paging(root, path, next, items.len() - 1),
         path,
         Value::Array(vec![first.clone()]),
     );
@@ -370,7 +389,7 @@ fn skip_first_item(
         number_text(next)
     );
     let answer = render(
-        &correct_paging(root, next),
+        &correct_paging(root, path, next, items.len() - 1),
         path,
         Value::Array(Vec::new()),
         &note,
@@ -492,6 +511,7 @@ fn safe_end(units: &[u16], end: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{cap_answer, grouped, replace_leading_count, replace_offsets};
+    use serde_json::{Value, json};
 
     #[test]
     fn an_answer_at_the_cap_is_unchanged() {
@@ -520,6 +540,32 @@ mod tests {
             replace_offsets("offset 1 offset 22", "5"),
             "offset 5 offset 5"
         );
+    }
+
+    #[test]
+    fn a_count_of_the_items_left_grows_by_those_a_cut_drops() {
+        let fields = ["offset".to_string()];
+        for (list, count, other) in [
+            ("rows", "more", "testMore"),
+            ("callers", "more", "testMore"),
+            ("tests", "testMore", "more"),
+            ("mayCallers", "mayMore", "more"),
+            ("mayTests", "mayTestMore", "more"),
+        ] {
+            let items: Vec<String> = (0..40).map(|n| format!("item number {n}")).collect();
+            let text = json!({ list: items, count: 7, other: 3 }).to_string();
+            let cut: Value =
+                serde_json::from_str(&cap_answer(&text, &fields, 500, Some(10.0))).unwrap();
+            let shown = cut[list].as_array().unwrap().len();
+            assert!(shown < 40, "{list}");
+            assert_eq!(cut[count].as_f64(), Some((40 - shown + 7) as f64), "{list}");
+            assert_eq!(cut[other].as_f64(), Some(3.0), "{list}");
+            assert_eq!(cut["nextOffset"].as_f64(), Some((10 + shown) as f64));
+        }
+        // A first item that alone passes the cap is shown cut: only the others follow.
+        let text = json!({ "rows": ["x".repeat(900), "b", "c"], "more": 2 }).to_string();
+        let cut: Value = serde_json::from_str(&cap_answer(&text, &fields, 500, None)).unwrap();
+        assert_eq!(cut["more"].as_f64(), Some(4.0));
     }
 
     #[test]

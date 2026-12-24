@@ -148,9 +148,9 @@ describe("dead code", () => {
   test("a function written in an object that is read is not unused; one in an object nothing reads is", () => {
     const rows = read((db) => deadCode(db, MAIN_LAYER, {})).rows;
     const unused = rows.filter((r) => r.category === "unused").map((r) => r.qualifiedName);
-    const listed = rows.map((r) => r.qualifiedName);
-    expect(listed).not.toContain("start");
-    expect(listed).not.toContain("stop");
+    // `fire` reads the object that holds them, and only a test calls `fire`.
+    const chain = rows.filter((r) => r.reachability === "test-only-chain").map((r) => r.qualifiedName);
+    expect(chain).toEqual(expect.arrayContaining(["start", "stop"]));
     expect(unused).not.toContain("oldBuildChecks");
     expect(unused).toContain("lost");
   });

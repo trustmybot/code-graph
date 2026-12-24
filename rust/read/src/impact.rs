@@ -168,6 +168,8 @@ pub struct ImpactFound {
     pub limit: f64,
     pub more: f64,
     pub tests: Vec<CoveringTest>,
+    pub test_total: i64,
+    pub test_more: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub may_callers: Option<Vec<MayImpactCaller>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -176,6 +178,10 @@ pub struct ImpactFound {
     pub may_more: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub may_tests: Option<Vec<CoveringTest>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub may_test_total: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub may_test_more: Option<f64>,
 }
 
 /// What `impact` answers for a name that resolved to no single symbol.
@@ -1110,7 +1116,7 @@ pub(crate) fn page<T>(rows: &[T], offset: f64, limit: f64) -> (&[T], f64) {
 
 /// `impact(db, layer, name, options)`: the callers of a symbol (of each symbol of a file, of a class
 /// and each symbol it contains) at every depth over must edges, with the code that names it in a type,
-/// a page of them, and the tests that cover the symbol or a caller; with `may`, the callers reached only through may edges apart,
+/// a page of them, and the same page of the tests that cover the symbol or a caller; with `may`, the callers reached only through may edges apart,
 /// labelled, with their own tests.
 pub fn impact(
     db: &Connection,
@@ -1135,6 +1141,8 @@ pub fn impact(
         may.may_only.retain(|c| !proven.contains(&c.edge.source.id));
     }
     let (callers, more) = page(&found.callers, offset, limit);
+    let tests = sorted_tests(&found.must.tests);
+    let (shown_tests, test_more) = page(&tests, offset, limit);
     let mut answer = ImpactFound {
         symbol: Node::of_row(&row).shown(),
         depth: options.max_depth.map_or(Either::B(Null), Either::A),
@@ -1146,11 +1154,15 @@ pub fn impact(
         offset,
         limit,
         more,
-        tests: sorted_tests(&found.must.tests),
+        tests: shown_tests.to_vec(),
+        test_total: i64::try_from(tests.len()).unwrap_or(i64::MAX),
+        test_more,
         may_callers: None,
         may_total: None,
         may_more: None,
         may_tests: None,
+        may_test_total: None,
+        may_test_more: None,
     };
     let Some(may) = found.may else {
         return Ok(Either::A(answer));
@@ -1181,7 +1193,11 @@ pub fn impact(
     );
     answer.may_total = Some(i64::try_from(may.may_only.len()).unwrap_or(i64::MAX));
     answer.may_more = Some(may_more);
-    answer.may_tests = Some(sorted_tests(&may.may_tests));
+    let may_tests = sorted_tests(&may.may_tests);
+    let (shown_tests, may_test_more) = page(&may_tests, offset, limit);
+    answer.may_tests = Some(shown_tests.to_vec());
+    answer.may_test_total = Some(i64::try_from(may_tests.len()).unwrap_or(i64::MAX));
+    answer.may_test_more = Some(may_test_more);
     Ok(Either::A(answer))
 }
 

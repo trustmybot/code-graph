@@ -2,12 +2,15 @@
 
 pub const DEAD_USAGE: &str = r#"Usage: code-graph dead [--category <list>] [--kind <kind>] [--area <area>] [--skip-area <area>]... [--limit <n>] [--offset <n>]
   List dead code: production functions, methods and classes nothing references (unused), those only
-  test code calls (test-only), exported ones used only in their own file (file-local), and tables
-  production code reads but never writes (unwritten-table). Types, interfaces and test code are never
-  listed; entry points are. Each row counts the unresolved calls sharing its name: a likely false positive.
+  test code reaches, by a call or through production code only tests reach (test-only, the latter
+  marked test-only chain), exported ones used only in their own file (file-local), and tables the repo
+  creates and production code reads but never writes (unwritten-table). Types, interfaces and test code
+  are never listed; entry points are. Each row has its lines of code, and counts the unresolved calls sharing its name: a likely false positive.
   "Left out of test-only" (testOnlyLeftOut) counts the symbols left out of test-only because an
   unresolved use in production code has their name. "Left out for a base outside the repo"
   (outsideBaseLeftOut) counts the methods a base class outside the repo may call (TypeScript, JavaScript).
+  When production code writes a table whose name it makes at run time, the unwritten tables are counted
+  (unwrittenTablesHeldBack), not listed.
   --category <list>  only this list: unused, test-only, file-local, unwritten-table
   --kind <kind>      only this kind: function, method, type, data_source
   --area <area>      only this area and those nested in it
@@ -104,8 +107,8 @@ pub const IMPACT_USAGE: &str = r#"Usage: code-graph impact <name or file> [--pat
   --path <file>  the symbol's file, when several share the name (or write path#name)
   --depth <n>    the most calls away to walk, 1 or more; no limit by default
   --may          walk may edges too, and list their callers and tests apart
-  --limit <n>    callers per page, 1 to 500; default 50
-  --offset <n>   callers to skip, to read the next page; default 0
+  --limit <n>    callers per page, and tests per page, 1 to 500; default 50
+  --offset <n>   callers and tests to skip, to read the next page; default 0
   --ref <ref>    the commit to compare the graph to; default HEAD
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output

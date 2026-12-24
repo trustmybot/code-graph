@@ -70,6 +70,14 @@ describe("capAnswer from the Rust addon on JSON answers", () => {
     expect(limited.more).toBe(false);
   });
 
+  test("a page with a count of the rows after it counts those the cut leaves out too", () => {
+    const text = JSON.stringify({ rows: Array.from({ length: 40 }, (_, i) => row(i)), offset: 5, limit: 40, more: 12 });
+    const cut = JSON.parse(capsParity("a page with a count of the rows after it", text, ["offset", "limit"], 700, { offset: 5 }).farOver) as { rows: unknown[]; more: number; nextOffset: number };
+    expect(cut.rows.length).toBeLessThan(40);
+    expect(cut.more).toBe(5 + 40 + 12 - cut.nextOffset);
+    expect(cut.nextOffset).toBe(5 + cut.rows.length);
+  });
+
   test("an array answer and a nested list, which are not pages", () => {
     const array = JSON.stringify(Array.from({ length: 50 }, (_, i) => row(i)));
     expect(capsParity("an array answer", array, [], 600).farOver).toMatch(/\nAnswer cut to fit 600 characters: left out the last \d+ of 50 items of the answer\. Narrow the query to read the rest\.$/);
