@@ -1,7 +1,8 @@
-//! The calls written in a macro's input (macros.html#macro-invocation). The parser reads the input
-//! as tokens, not expressions, so a call is found by its shape: a name, then a group in
-//! parentheses. What the tokens before the name say decides whether a scope of the file may prove
-//! its target, as it does for a call written as code.
+//! The calls written in a macro's input (macros.html#macro-invocation), and the names read there
+//! as values. The parser reads the input as tokens, not expressions, so a call is found by its
+//! shape: a name, then a group in parentheses. What the tokens before the name say decides whether
+//! a scope of the file may prove its target, as it does for a call written as code. A read is
+//! found by its shape too: a name the tokens around it make nothing else of.
 use std::collections::HashSet;
 
 use tree_sitter::Node;
@@ -27,6 +28,25 @@ const DECLARING_KEYWORDS: &[&str] = &["fn", "struct"];
 const MACRO_MARK: &str = "!";
 /// The type `Self` names inside an implementation (paths.html#self-1).
 const SELF_TYPE: &str = "Self";
+/// The tokens a name is no value before: `!` makes it a macro's, `::` a path's segment, `:` a
+/// field's or a binding's with its type, `=` one that is assigned or a named argument, `=>` the
+/// left side of an arm.
+const NOT_READ_BEFORE: &[&str] = &[MACRO_MARK, PATH_SEPARATOR, ":", "=", "=>"];
+/// The keywords that declare or bind the name after them (items.html,
+/// patterns.html#identifier-patterns).
+const BINDING_KEYWORDS: &[&str] = &[
+    "fn", "struct", "enum", "union", "type", "trait", "mod", "const", "static", "let", "mut",
+    "ref", "for", "use",
+];
+/// The tokens a name is no value after: a member's `.`, a path's `::`, the `'` of a lifetime or a
+/// label, and the keywords that make it a type
+/// (expressions/operator-expr.html#type-cast-expressions, types/impl-trait.html).
+const NOT_READ_AFTER: &[&str] = &[MEMBER_ACCESS, PATH_SEPARATOR, "'", "as", "impl", "dyn"];
+/// The keywords a whole pattern follows, each with the tokens that end the pattern
+/// (statements.html#let-statements, expressions/loop-expr.html#iterator-loops).
+const PATTERN_KEYWORDS: &[(&str, &[&str])] = &[("let", &["=", ":", ";"]), ("for", &["in"])];
+/// The token a closure's parameters are written between (expressions/closure-expr.html).
+const CLOSURE_BAR: &str = "|";
 
 /// How a name written as a call in a macro's input is written.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,9 +55,8 @@ pub enum Written {
     Bare,
     /// A name after one segment and `::`, `Kind::Leaf(x)`: the segment may name an enum of the file.
     In(String),
-    /// A name no scope of the file proves: a method's after `.`, the end of a longer path, one a
-    /// `fn` or `struct` declares there, one in an attribute, and one the input also writes alone,
-    /// as a closure's parameter or a `let` there would.
+    /// A name no scope of the file proves: a method's after `.`, the end of a longer path, one in
+    /// an attribute, and one the input may declare or bind itself (`Names::may_be_bound`).
     Unproven,
 }
 
@@ -48,38 +67,130 @@ pub struct WrittenCall<'t> {
     pub written: Written,
 }
 
-/// The names written as calls in a macro's input, nested token trees included, in the order
-/// written: a name, then a group in parentheses. A name before `!` is a macro's and a name before
-/// `{` a struct's, so neither is one.
-pub fn calls_written<'t>(input: Node<'t>, src: &Source16) -> Vec<WrittenCall<'t>> {
-    let mut calls = Vec::new();
-    let mut alone = HashSet::new();
-    read_tokens(input, src, false, &mut calls, &mut alone);
-    for call in &mut calls {
-        if call.written == Written::Bare && alone.contains(&src.text(call.name)) {
+/// What a macro's input writes, nested token trees included, in the order written.
+#[derive(Default)]
+pub struct MacroInput<'t> {
+    /// The names written as calls: a name, then a group in parentheses. A name before `!` is a
+    /// macro's and a name before `{` a struct's, so neither is one.
+    pub calls: Vec<WrittenCall<'t>>,
+    /// The names written as values: a name that is no call, with nothing before or after it that
+    /// makes it a macro's, a member, a path's segment, a type or a field's name, outside an
+    /// attribute, and that the input itself does not declare or bind (`Names::may_be_bound`).
+    pub reads: Vec<Node<'t>>,
+}
+
+/// The calls and the value reads a macro's input writes. A name the input may declare or bind
+/// itself names no item of the file, neither where it is called nor where it is read.
+pub fn names_written<'t>(input: Node<'t>, src: &Source16) -> MacroInput<'t> {
+    let mut written = MacroInput::default();
+    let mut names = Names::default();
+    read_tokens(input, src, false, false, &mut written, &mut names);
+    for call in &mut written.calls {
+        if call.written == Written::Bare && names.may_be_bound(&src.text(call.name)) {
             call.written = Written::Unproven;
         }
     }
-    calls
+    written
+        .reads
+        .retain(|name| !names.may_be_bound(&src.text(*name)));
+    written
+}
+
+/// The names a macro's input writes, by what their tokens say of them.
+#[derive(Default)]
+struct Names {
+    /// Written with nothing that makes them a call, a macro, a member or a path's segment.
+    alone: HashSet<String>,
+    /// Written as a call's bare name.
+    called: HashSet<String>,
+    /// Declared or bound: after a keyword that does so, in the pattern of a `let` or a `for`, or
+    /// as a closure's parameter.
+    bound: HashSet<String>,
+}
+
+impl Names {
+    /// Whether the input may declare or bind the name itself: it does so where its tokens say so,
+    /// and it may where it writes the name both alone and as a call. Tokens do not always tell a
+    /// binding from a use, as a `|` after a group opens a closure's parameters or is an operator,
+    /// so the name written alone may be the binding of the one called.
+    fn may_be_bound(&self, name: &str) -> bool {
+        self.bound.contains(name) || (self.alone.contains(name) && self.called.contains(name))
+    }
+}
+
+/// Whether a token ends an operand, so that a `|` after it is an operator and opens no closure's
+/// parameters: a name, a literal, `self` or a group.
+fn ends_operand(token: Node<'_>, src: &Source16) -> bool {
+    let kind = token.kind();
+    kind == TOKEN_TREE
+        || kind == "self"
+        || kind == "metavariable"
+        || kind.ends_with("_literal")
+        || is_name_token(token, src)
+}
+
+/// For each token of a token tree, whether it is written between the two `|` of a closure's
+/// parameters.
+fn closure_parameters(tokens: &[Node<'_>], src: &Source16) -> Vec<bool> {
+    let mut inside = vec![false; tokens.len()];
+    let mut i = 0;
+    while i < tokens.len() {
+        let opens = tokens[i].kind() == CLOSURE_BAR
+            && i.checked_sub(1)
+                .is_none_or(|before| !ends_operand(tokens[before], src));
+        let close = opens
+            .then(|| (i + 1..tokens.len()).find(|j| tokens[*j].kind() == CLOSURE_BAR))
+            .flatten();
+        match close {
+            Some(close) => {
+                inside[i + 1..close].fill(true);
+                i = close + 1;
+            }
+            None => i += 1,
+        }
+    }
+    inside
+}
+
+/// For each token of a token tree, whether it is written in the pattern of a `let` or a `for`. With
+/// no token that ends the pattern, as in `impl Till for Coin {}`, the keyword starts none.
+fn keyword_patterns(tokens: &[Node<'_>], src: &Source16) -> Vec<bool> {
+    let mut inside = vec![false; tokens.len()];
+    for (i, token) in tokens.iter().enumerate() {
+        let Some((_, ends)) = PATTERN_KEYWORDS.iter().find(|(k, _)| *k == token.kind()) else {
+            continue;
+        };
+        // The grammar gives `in` no token of its own kind, so an end is told by its text.
+        let ends_pattern =
+            |t: &Node<'_>| t.kind() != TOKEN_TREE && ends.contains(&src.text(*t).as_str());
+        if let Some(length) = tokens[i + 1..].iter().position(ends_pattern) {
+            inside[i + 1..i + 1 + length].fill(true);
+        }
+    }
+    inside
 }
 
 fn opens_with(tree: Node<'_>, delimiter: &str) -> bool {
     tree.kind() == TOKEN_TREE && tree.child(0).is_some_and(|open| open.kind() == delimiter)
 }
 
-/// Reads one token tree: its calls into `calls`, and into `alone` each name it writes with nothing
-/// that makes it a call, a macro, a member or a path's segment.
+/// Reads one token tree: its calls and value reads into `written`, and into `names` each name it
+/// writes. In a pattern (`in_pattern`) a name written alone is bound.
 fn read_tokens<'t>(
     tree: Node<'t>,
     src: &Source16,
     in_attribute: bool,
-    calls: &mut Vec<WrittenCall<'t>>,
-    alone: &mut HashSet<String>,
+    in_pattern: bool,
+    written: &mut MacroInput<'t>,
+    names: &mut Names,
 ) {
     let tokens = children(tree);
+    let parameters = closure_parameters(&tokens, src);
+    let patterns = keyword_patterns(&tokens, src);
     let kind_at = |i: usize| tokens.get(i).map(|t| t.kind());
     for (i, &token) in tokens.iter().enumerate() {
         let before = i.checked_sub(1).and_then(kind_at);
+        let binds = in_pattern || parameters[i] || patterns[i];
         if token.kind() == TOKEN_TREE {
             // `#[…]`, or `#![…]`; `vec![…]` is a macro's input.
             let marked = match before {
@@ -88,7 +199,7 @@ fn read_tokens<'t>(
                 _ => false,
             };
             let attribute = marked && opens_with(token, ATTRIBUTE_OPEN);
-            read_tokens(token, src, in_attribute || attribute, calls, alone);
+            read_tokens(token, src, in_attribute || attribute, binds, written, names);
             continue;
         }
         if !is_name_token(token, src) {
@@ -98,19 +209,33 @@ fn read_tokens<'t>(
             .get(i + 1)
             .is_some_and(|next| opens_with(*next, CALL_OPEN))
         {
-            let written = if in_attribute {
+            let how = if in_attribute {
                 Written::Unproven
             } else {
                 written_after(&tokens[..i], src)
             };
-            calls.push(WrittenCall {
+            if before.is_some_and(|kind| DECLARING_KEYWORDS.contains(&kind)) {
+                names.bound.insert(src.text(token));
+            } else if how == Written::Bare {
+                names.called.insert(src.text(token));
+            }
+            written.calls.push(WrittenCall {
                 name: token,
-                written,
+                written: how,
             });
         } else if ![Some(MEMBER_ACCESS), Some(PATH_SEPARATOR)].contains(&before)
             && ![Some(MACRO_MARK), Some(PATH_SEPARATOR)].contains(&kind_at(i + 1))
         {
-            alone.insert(src.text(token));
+            names.alone.insert(src.text(token));
+            let after = kind_at(i + 1);
+            if binds || before.is_some_and(|kind| BINDING_KEYWORDS.contains(&kind)) {
+                names.bound.insert(src.text(token));
+            } else if !in_attribute
+                && before.is_none_or(|kind| !NOT_READ_AFTER.contains(&kind))
+                && after.is_none_or(|kind| !NOT_READ_BEFORE.contains(&kind))
+            {
+                written.reads.push(token);
+            }
         }
     }
 }
@@ -152,7 +277,7 @@ mod tests {
         extraction
             .edges
             .iter()
-            .filter(|e| e.in_macro == Some(1))
+            .filter(|e| e.in_macro == Some(1) && e.kind == "calls")
             .map(|e| {
                 let target = e.target.map_or("-".to_string(), |t| {
                     extraction.symbols[t].qualified_name.clone()
@@ -211,6 +336,10 @@ mod tests {
         );
         assert_eq!(in_function("make!(struct Coin(u32););"), ["Coin -"]);
         assert_eq!(in_function("each!(|total| total(1));"), ["total -"]);
+        assert_eq!(
+            in_function("make!(fn total(n: u32) {} total(1));"),
+            ["total -", "total -"]
+        );
         assert_eq!(in_function("make!(#[count(1)] x);"), ["count -"]);
         // A local variable around the macro hides the function, as for a call written as code.
         assert_eq!(
@@ -218,6 +347,57 @@ mod tests {
                 "{ITEMS}fn pay(total: fn(u32) -> u32) {{ dbg!(total(1)); }}\n"
             )),
             ["total -"]
+        );
+    }
+
+    /// The names a macro's input in `body` reads as values, that the file's scopes prove.
+    fn macro_reads(body: &str) -> Vec<String> {
+        let text = format!("{ITEMS}fn pay(xs: Vec<u32>) {{ {body} }}\n");
+        let extraction = extract_rust("src/cart.rs", &text).expect("a Rust file");
+        extraction
+            .edges
+            .iter()
+            .filter(|e| e.in_macro == Some(1) && e.kind == "references")
+            .map(|e| e.dst_name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_closure_parameter_of_a_macro_input_is_neither_called_nor_read_there() {
+        for body in [
+            "each!(|total| total(1));",
+            "each!(|total| total(total));",
+            // After a group a `|` may be an operator, or open the parameters.
+            "each!(if (a) return (7) |total| total(1));",
+            "each!((7) |n, total| total(1));",
+            "each!(|(n, total)| total(1));",
+        ] {
+            assert_eq!(in_function(body), ["total -"], "{body}");
+            assert_eq!(macro_reads(body), [""; 0], "{body}");
+        }
+        assert_eq!(macro_reads("each!(|(n, total)| total);"), [""; 0]);
+    }
+
+    #[test]
+    fn a_let_or_for_pattern_of_a_macro_input_is_neither_called_nor_read_there() {
+        for body in [
+            "make!(let total = f; total(1));",
+            "make!(let total: F = f; total(1));",
+            "make!(let (n, total) = f; total(1));",
+            "make!(let Till { open: total } = f; { total(1) });",
+            "make!(for (n, total) in fs { total(1) });",
+        ] {
+            assert_eq!(in_function(body), ["total -"], "{body}");
+            assert_eq!(macro_reads(body), [""; 0], "{body}");
+        }
+        assert_eq!(macro_reads("make!(let (n, total) = f; total);"), [""; 0]);
+        // The value a `let` binds and what a `for` goes over are read, as is a name in the body of
+        // an implementation.
+        assert_eq!(macro_reads("make!(let n = total; n);"), ["total"]);
+        assert_eq!(macro_reads("make!(for n in total { n });"), ["total"]);
+        assert_eq!(
+            macro_reads("make!(impl Shop for Till { [total] });"),
+            ["total"]
         );
     }
 }

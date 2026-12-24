@@ -13,13 +13,14 @@ use crate::database::{
 };
 use crate::git_source::{TreeEntry, commit_reader, list_tree, read_blobs};
 use crate::languages::{file_languages, module_of_languages, unread_language};
+use crate::selector_links::{SELECTOR_NAME_RULE, feeds_selector_links, selector_links};
 use crate::summary::{file_summary, is_readme, readme_summary};
 use crate::tool_edges::{ToolEdges, still_built_with, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
 use code_graph_extract::contract::{
     ExtractedEdge, ExtractedExport, PathConstant, RUNS, TYPE_USE, UnfinishedPath,
 };
-use code_graph_extract::{TOO_DEEP, on_deep_stack};
+use code_graph_extract::{STYLED_MARKUP, STYLESHEETS, TOO_DEEP, on_deep_stack};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
 use code_graph_read::js_text::locale_compare;
 use code_graph_read::{CallCounts, EXTRACTOR_VERSION, calls_of};
@@ -184,7 +185,7 @@ fn store_parse(
     .map_err(|e| e.to_string())
 }
 
-/// Linguist's test for a minified JavaScript or CSS file, lines averaging more than
+/// Linguist's test for a minified JavaScript file or stylesheet, lines averaging more than
 /// 110 characters, counted in UTF-16 code units as JavaScript counts them.
 fn is_minified(text: &str) -> bool {
     let lines = text.matches('\n').count() + 1;
@@ -473,7 +474,7 @@ fn plan_commit(db: &Connection, repo_dir: &str, commit: &str) -> Result<Planned,
             if plan.entry.size > MAX_PARSE_BYTES {
                 plan.error = Some(TOO_LARGE.to_string());
             } else if let Some(text) = text {
-                if matches!(lang, "javascript" | "css") && is_minified(text) {
+                if (lang == "javascript" || STYLESHEETS.contains(&lang)) && is_minified(text) {
                     // A minified bundle stays a file of the graph, but adds no symbol.
                     plan.error = Some(MINIFIED.to_string());
                     store_parse(db, &plan.entry.blob, lang, None, Some(MINIFIED))?;
@@ -921,14 +922,26 @@ fn apply_layer(
         .map_err(sql)?;
         Ok(true)
     };
+    // The symbol of its own file a language's rules prove an edge goes to: its row among the layer's.
+    let own_proof = |src: usize, edge: &ExtractedEdge| {
+        edge.target.map(|t| ResolvedTarget {
+            dst: (src - edge.src + t) as u64,
+            how: How::Exact,
+        })
+    };
     // Each value read stored, by its source and target: a symbol has one edge to what it reads,
     // whether by `RATE` or by `conf.RATE`.
     let mut value_reads: HashSet<(usize, u64)> = HashSet::new();
+    // Each value read in a macro's input stored as a may edge, by its source and candidate.
+    let mut macro_reads: HashSet<(usize, u64)> = HashSet::new();
     // Each use of a type stored, by its source and target: a symbol has one edge to a type it names.
     let mut type_uses: HashSet<(usize, u64)> = HashSet::new();
     // Each member read as a value on no proof, by its source and name.
     let mut unproven_reads: HashSet<(usize, &str)> = HashSet::new();
     for (index, (file, symbol_index, edge)) in pending.iter().enumerate() {
+        if feeds_selector_links(edge) {
+            continue;
+        }
         // A name taken from a loaded module is that module's definition, or what it is without it when
         // the module is known to give none.
         let module_gives_none = resolver.loaded_definition(file, edge) == Ok(None);
@@ -965,7 +978,8 @@ fn apply_layer(
                         written += 1;
                     }
                 }
-            } else if let Some(proof) = resolver.resolve(file, edge)
+            } else if let Some(proof) =
+                own_proof(*symbol_index, edge).or_else(|| resolver.resolve(file, edge))
                 && field_edge(
                     *symbol_index,
                     field_kind,
@@ -1042,10 +1056,30 @@ fn apply_layer(
         }
         if proof_only(edge) {
             // Made by the file's own rules or the resolver alone, and only on proof.
-            let own = edge.target.map(|t| ResolvedTarget {
-                dst: (symbol_index - edge.src + t) as u64,
-                how: How::Exact,
-            });
+            let own = own_proof(*symbol_index, edge);
+            // A name read as a value in a macro's input is a read by its shape alone, as a call
+            // there is: what the file's scopes give for the name is its may edge, and no proof.
+            if kind == VALUE_REFERENCE && edge.in_macro == Some(1) {
+                if let Some(candidate) = own
+                    && macro_reads.insert((*symbol_index, candidate.dst))
+                {
+                    write::write_may_edge(
+                        db,
+                        layer,
+                        &MayEdgeRow {
+                            src_id: ids[*symbol_index],
+                            dst_id: ids[candidate.dst as usize],
+                            kind: edge.kind.clone(),
+                            line: Some(i64::from(edge.line)),
+                            pos: edge.pos.map(|p| p as i64),
+                            candidates: 1,
+                            rule: MACRO_INPUT_RULE.to_string(),
+                        },
+                    )
+                    .map_err(sql)?;
+                }
+                continue;
+            }
             if let Some(proof) = own.or_else(|| resolver.resolve(file, edge))
                 // A file of data given to a program, such as its settings, is not run.
                 && (kind != RUNS || programs.contains(symbol_rows[proof.dst as usize].0))
@@ -1090,10 +1124,7 @@ fn apply_layer(
         // A call proven to run code of its own named symbol is resolved with no edge.
         let own = answer == Some(&ToolAnswer::Own);
         // A call the language's own rules prove goes to a symbol of its file has an edge to it.
-        let proven = edge.target.map(|t| ResolvedTarget {
-            dst: (symbol_index - edge.src + t) as u64,
-            how: How::Exact,
-        });
+        let proven = own_proof(*symbol_index, edge);
         // A name in a macro's input with no answer from a tool is a call by its shape alone: no
         // rule proves the macro makes a call of it, so it is unresolved, and what the file's scopes
         // give for the name is its may edge.
@@ -1111,7 +1142,8 @@ fn apply_layer(
         if target.is_none() && !own && !NAME_ONLY_EDGES.contains(&kind) {
             unresolved += 1;
         }
-        // A call written in a function records its state; any other reference has none.
+        // A call written in a function records its state, and so does an object a class's body
+        // makes with no call expression; any other reference has none.
         let state = if unasked {
             Some(CallState::Unresolved)
         } else if let Some(answer) = answer {
@@ -1120,7 +1152,7 @@ fn apply_layer(
                 ToolAnswer::Unresolved { .. } => CallState::Unresolved,
                 _ => CallState::Resolved,
             })
-        } else if edge.call == Some(1) {
+        } else if edge.call == Some(1) || edge.made == Some(1) {
             Some(call_state(&resolver, file, edge, target))
         } else {
             None
@@ -1245,12 +1277,61 @@ fn apply_layer(
             }
         }
     }
+    // Markup's links to the selectors it names, after every other edge: a must edge is a value
+    // read of the selector, a may edge one row per stylesheet that may be the one meant.
+    let named_rows: Vec<(&str, &str, &str)> = symbol_rows
+        .iter()
+        .map(|(file, s, _)| (*file, s.kind.as_str(), s.qualified_name.as_str()))
+        .collect();
+    let styled_markup: HashSet<&str> = plans
+        .iter()
+        .filter(|plan| plan.lang.is_some_and(|lang| STYLED_MARKUP.contains(&lang)))
+        .map(|plan| plan.entry.path.as_str())
+        .collect();
+    for link in selector_links(&pending, &named_rows, &styled_markup, &resolver) {
+        let line = Some(i64::from(link.line));
+        match link.candidates {
+            None => {
+                written += 1;
+                write::write_edge(
+                    db,
+                    layer,
+                    &EdgeRow {
+                        src_id: ids[link.src],
+                        dst_id: Some(ids[link.dst]),
+                        dst_name: named_rows[link.dst].2.to_string(),
+                        kind: VALUE_REFERENCE.to_string(),
+                        resolution: "exact".to_string(),
+                        line,
+                        pos: None,
+                        hint: None,
+                        call_state: None,
+                        strategy: Some(NAME_BASED.to_string()),
+                        reason: None,
+                    },
+                )
+                .map_err(sql)?;
+            }
+            Some(candidates) => write::write_may_edge(
+                db,
+                layer,
+                &MayEdgeRow {
+                    src_id: ids[link.src],
+                    dst_id: ids[link.dst],
+                    kind: VALUE_REFERENCE.to_string(),
+                    line,
+                    pos: None,
+                    candidates: candidates as i64,
+                    rule: SELECTOR_NAME_RULE.to_string(),
+                },
+            )
+            .map_err(sql)?,
+        }
+    }
     let unresolved_imports = resolver.unresolved_imports as i64;
     let mut unread = Counts::default();
     for plan in plans {
-        if plan.lang.is_none()
-            && let Some(language) = unread_language(table, &plan.languages, &plan.entry.path)
-        {
+        if let Some(language) = unread_language(table, &plan.languages, &plan.entry.path) {
             unread.add(&language);
         }
     }

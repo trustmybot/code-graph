@@ -11,6 +11,7 @@ mod load;
 pub mod paths;
 mod repair;
 mod scope;
+mod selectors;
 mod strings;
 mod type_uses;
 
@@ -21,7 +22,8 @@ use tree_sitter::{Language, Node};
 use crate::collector::Collector;
 use crate::contract::{
     EdgeChange, ExternalLookup, ExtractedEdge, ExtractedExport, ExtractedSymbol, Extraction,
-    HeldDefault, LOADED, LOADED_VARIABLE, PathConstant, UNKNOWN_PATH, UnfinishedPath, labels,
+    HeldDefault, LOADED, LOADED_VARIABLE, PathConstant, SELECTOR_USE, UNBOUND_IMPORT, UNKNOWN_PATH,
+    UnfinishedPath, labels,
 };
 use crate::js::{DOC_MAX, clip, is_space, one_line};
 use crate::kit::{member_hint, slash_file_row};
@@ -1644,6 +1646,30 @@ impl<'t> Walk<'t, '_> {
         )
     }
 
+    /// The `instantiates` edge `write` makes in `scope` for what is no call expression and no base of
+    /// `scope`: a JSX element, or the base of a class expression, named by the bare name `name` when
+    /// it is one. Where a class's body holds it outside a method, in a field initializer or a static
+    /// block, it is made where the class is set up, as a `new` there is: it is marked as `made`, with
+    /// where its lookup ends as a call's has. So the class's own `extends` clause stays its one
+    /// `instantiates` edge with no state, which is how a reader knows a base class.
+    fn made_in_body(&mut self, scope: usize, name: Option<&str>, write: impl Fn(&mut Self)) {
+        let first = self.out.edge_count();
+        write(self);
+        if self.out.symbols()[scope].kind != labels::TYPE {
+            return;
+        }
+        for mut edge in self.out.take_edges(first) {
+            if edge.kind == "instantiates" {
+                edge.made = Some(1);
+                // A name bound in no scope around it is the file's own or an import's.
+                if matches!(edge.bound.as_deref(), None | Some("import")) {
+                    edge.external = name.and_then(|name| self.external_mark(name, None));
+                }
+            }
+            self.out.push_edge(edge);
+        }
+    }
+
     /// A bare name as the language looks it up (`reference`).
     fn reference(&mut self, scope: usize, kind: &str, name: &str, at: Node<'t>) {
         let edge = self.name_edge(scope, kind, name, at);
@@ -1797,6 +1823,18 @@ impl<'t> Walk<'t, '_> {
                 at: node,
             });
         }
+        if t == "jsx_attribute" {
+            for used in selectors::selector_uses(src, node) {
+                self.push_once(ExtractedEdge {
+                    src: at.scope,
+                    kind: SELECTOR_USE.to_string(),
+                    dst_name: used.name,
+                    line: line(used.at),
+                    local: used.local,
+                    ..Default::default()
+                });
+            }
+        }
         if FUNCTION_NODES.contains(&t) {
             self.function(node, at, &mut inner);
         } else if CLASS_DECLARATIONS.contains(&t) {
@@ -1899,6 +1937,18 @@ impl<'t> Walk<'t, '_> {
             self.reexports(node);
         } else if t == "import_statement" {
             let spec = field(node, "source").map(|s| inner_text(src, s));
+            if selectors::binds_nothing(node)
+                && let Some(module) = &spec
+            {
+                self.out.push_edge(ExtractedEdge {
+                    src: self.module,
+                    kind: UNBOUND_IMPORT.to_string(),
+                    dst_name: module.clone(),
+                    line: line(node),
+                    hint: spec.clone(),
+                    ..Default::default()
+                });
+            }
             if let Some(local) = default_import(node) {
                 self.out.push_edge(ExtractedEdge {
                     src: self.module,
@@ -1960,19 +2010,34 @@ impl<'t> Walk<'t, '_> {
         } else if t == "extends_clause" {
             if let Some(base) = field(node, "value").filter(|b| b.kind() == "identifier") {
                 let name = text(src, base);
-                self.either_way(|walk| walk.reference(at.scope, "instantiates", &name, base));
+                // A class expression has no symbol of its own: its base is no base of the class
+                // whose body writes it.
+                let own = at.cls.is_some();
+                self.either_way(|walk| {
+                    if own {
+                        walk.reference(at.scope, "instantiates", &name, base);
+                    } else {
+                        walk.made_in_body(at.scope, Some(&name), |walk| {
+                            walk.reference(at.scope, "instantiates", &name, base);
+                        });
+                    }
+                });
             }
         } else if t == "jsx_opening_element" || t == "jsx_self_closing_element" {
             if let Some(tag) = field(node, "name").filter(|n| n.kind() == "identifier") {
                 let tag_name = text(src, tag);
                 if tag_name.starts_with(|c: char| c.is_ascii_uppercase()) {
                     self.either_way(|walk| {
-                        walk.reference(at.scope, "instantiates", &tag_name, tag);
+                        walk.made_in_body(at.scope, Some(&tag_name), |walk| {
+                            walk.reference(at.scope, "instantiates", &tag_name, tag);
+                        });
                     });
                 }
             } else if let Some(tag) = field(node, "name") {
                 self.either_way(|walk| {
-                    walk.loaded_member(at.scope, "instantiates", tag);
+                    walk.made_in_body(at.scope, None, |walk| {
+                        walk.loaded_member(at.scope, "instantiates", tag);
+                    });
                 });
             }
         } else if (t == "string" || t == "template_string" || is_plus(Some(node)))

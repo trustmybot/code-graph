@@ -740,8 +740,9 @@ fn symbol_rows(
 
 /// The base classes of each class in `classes`, at every depth up the `instantiates` edges an
 /// extends clause makes from a class to a class, nearest first; a cycle is walked once. A class
-/// that a field initializer constructs (`helper = new Helper()`) is an `instantiates` edge from the
-/// class too, but a call, so it has a `call_state`; an extends clause is no call and has none.
+/// that a class's body makes outside a method is an `instantiates` edge from the class too: a `new`
+/// in a field initializer (`helper = new Helper()`) is a call, and a JSX element there is marked
+/// as made (`ExtractedEdge::made`), so each has a `call_state`; an extends clause has none.
 fn ancestors_of(db: &Connection, classes: &[i64]) -> rusqlite::Result<HashMap<i64, Vec<i64>>> {
     let mut parents: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut asked: HashSet<i64> = HashSet::new();

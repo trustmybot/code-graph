@@ -71,6 +71,64 @@ fn jsx_names_a_component_it_instantiates() {
 }
 
 /// The names of the file its functions reference by value, as `reader name`, in order.
+/// Each `instantiates` edge as its source's name, its target, and how it is marked: `call`, `made`
+/// or `plain`, which a class has to its base alone.
+fn instantiations(src: &str) -> Vec<String> {
+    let out = extract_typescript("tsx", "src/a.tsx", src).expect("an extraction");
+    out.edges
+        .iter()
+        .filter(|e| e.kind == "instantiates")
+        .map(|e| {
+            let mark = match (e.call, e.made) {
+                (Some(1), None) => "call",
+                (None, Some(1)) => "made",
+                (None, None) => "plain",
+                _ => "both",
+            };
+            format!(
+                "{} {} {mark}",
+                out.symbols[e.src].qualified_name, e.dst_name
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn an_object_a_class_body_makes_outside_a_method_is_no_base_of_the_class() {
+    let src = "class Base {}\nclass Part {}\nclass Other {}\nclass Q extends Base {\n  el = <Part />;\n  pair = <Other></Other>;\n  made = new Part();\n  static Inner = class extends Other {};\n  static { new Other(); }\n  show() { return <Part />; }\n}\nconst top = <Part />;\n";
+    assert_eq!(
+        instantiations(src),
+        vec![
+            "Q Base plain",
+            "Q Part made",
+            "Q Other made",
+            "Q Part call",
+            "Q Other call",
+            "Q.show Part plain",
+            "top Part plain",
+        ]
+    );
+}
+
+#[test]
+fn an_element_of_an_imported_component_in_a_class_body_ends_its_lookup_at_the_import() {
+    let src = "import { Card } from 'kit';\nclass Q {\n  el = <Card />;\n}\n";
+    let out = extract_typescript("tsx", "src/a.tsx", src).expect("an extraction");
+    let edge = out
+        .edges
+        .iter()
+        .find(|e| e.kind == "instantiates")
+        .expect("the element's edge");
+    assert_eq!(edge.made, Some(1));
+    assert_eq!(
+        edge.external,
+        Some(crate::contract::ExternalLookup::Import {
+            module: "kit".to_string(),
+            searched: None
+        })
+    );
+}
+
 fn value_reads(language: &str, src: &str) -> Vec<String> {
     references(language, src, false)
 }

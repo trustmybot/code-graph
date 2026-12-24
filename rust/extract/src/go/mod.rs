@@ -2,6 +2,7 @@
 //! function literals in them, and the calls each makes; each rule names the part of the Go spec
 //! (https://go.dev/ref/spec) it reads.
 pub mod builtins;
+mod reads;
 
 use std::collections::{HashMap, HashSet};
 
@@ -263,6 +264,12 @@ struct Go<'a> {
     bindings: HashMap<usize, HashSet<String>>,
     /// A function literal that is the one value of a package-level name: that name's own node.
     made: HashMap<usize, usize>,
+    /// The names package-level function declarations bind.
+    functions: HashSet<String>,
+    /// The names calls call, by node id: no reads.
+    callees: HashSet<usize>,
+    /// The symbols and the names they read, each once.
+    read: HashSet<(usize, String)>,
 }
 
 impl<'a> Go<'a> {
@@ -274,6 +281,9 @@ impl<'a> Go<'a> {
             top_data: HashSet::new(),
             bindings: HashMap::new(),
             made: HashMap::new(),
+            functions: HashSet::new(),
+            callees: HashSet::new(),
+            read: HashSet::new(),
         }
     }
 
@@ -337,6 +347,12 @@ impl<'a> Go<'a> {
                             let name = self.text(n);
                             self.top_data.insert(name);
                         }
+                    }
+                }
+                "function_declaration" => {
+                    if let Some(name) = decl.child_by_field_name("name") {
+                        let name = self.text(name);
+                        self.functions.insert(name);
                     }
                 }
                 _ => {}
@@ -463,6 +479,10 @@ impl<'a> Go<'a> {
                 indexed,
             } => {
                 let name = self.text(node);
+                // An element of a global variable is called, so the variable itself is read.
+                if !(indexed && self.top_data.contains(&name)) {
+                    self.callees.insert(node.id());
+                }
                 // A name bound in the declaration is no package-level one; `x[i](…)` on a global
                 // variable calls an element of it.
                 let bound =
@@ -481,6 +501,30 @@ impl<'a> Go<'a> {
                 self.out.call(scope, &name, line, at);
             }
         }
+    }
+
+    /// A name read as a value and not called ("Declarations and scope"): a `references` edge to the
+    /// package-level `var`, `const` or function of that name the file declares, once per symbol
+    /// and name. None when the package-level declaration around the read binds the name itself.
+    fn value_read(&mut self, node: Node<'_>, scope: usize) {
+        let name = self.text(node);
+        let declared = self.top_data.contains(&name) || self.functions.contains(&name);
+        if name == BLANK
+            || !declared
+            || self.callees.contains(&node.id())
+            || !reads::is_read(node)
+            || self.bound_around(node, &name)
+            || !self.read.insert((scope, name.clone()))
+        {
+            return;
+        }
+        self.out.edge(
+            scope,
+            "references",
+            &name,
+            start_line(node),
+            Some(start(node)),
+        );
     }
 
     /// `scope` is the symbol a call here starts from, `container` what holds a symbol made here,
@@ -548,6 +592,7 @@ impl<'a> Go<'a> {
                 }
             }
             "call_expression" | "type_conversion_expression" => self.call_edge(node, scope),
+            "identifier" => self.value_read(node, scope),
             _ => {}
         }
         for c in named(node) {
@@ -603,5 +648,62 @@ impl<'a> Go<'a> {
             self.made.insert(lit.id(), ids[0]);
         }
         (names.len() == 1 && ids.len() == 1).then(|| ids[0])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_go;
+
+    /// Each `references` edge of a file, as its reader and the name it reads.
+    fn reads(text: &str) -> Vec<(String, String)> {
+        let extraction = extract_go("shop.go", text).expect("the file parses");
+        extraction
+            .edges
+            .iter()
+            .filter(|e| e.kind == "references")
+            .map(|e| {
+                let reader = extraction.symbols[e.src].qualified_name.clone();
+                (reader, e.dst_name.clone())
+            })
+            .collect()
+    }
+
+    fn pair(reader: &str, name: &str) -> (String, String) {
+        (reader.to_string(), name.to_string())
+    }
+
+    #[test]
+    fn go_reads_a_package_level_name_once_per_symbol() {
+        let text = "package shop\nconst Rate = 2\nfunc helper() int { return Rate }\nfunc Price(n int) int { return apply(helper) * Rate + Rate }\n";
+        assert_eq!(
+            reads(text),
+            vec![
+                pair("helper", "Rate"),
+                pair("Price", "helper"),
+                pair("Price", "Rate")
+            ]
+        );
+    }
+
+    #[test]
+    fn go_reads_no_name_its_declaration_binds() {
+        let text = "package shop\nvar limit = 1\nfunc helper() {}\nfunc a(limit int) int { return limit }\nfunc b() (limit int) { return limit }\nfunc c() int { helper := 1; return helper }\nfunc d(xs []int) { for limit := range xs { _ = limit } }\n";
+        assert_eq!(reads(text), vec![]);
+    }
+
+    #[test]
+    fn go_reads_no_callee_target_or_field_key() {
+        let text = "package shop\nvar limit = 1\nfunc helper() {}\ntype T struct{ limit int }\nfunc a() T { helper(); limit = 2; limit++; return T{limit: 3} }\n";
+        assert_eq!(reads(text), vec![]);
+    }
+
+    #[test]
+    fn go_table_reads_the_functions_it_holds() {
+        let text = "package shop\nfunc hookA() {}\nvar HOOKS = map[string]func(){\"a\": hookA}\nfunc Fire(n string) { HOOKS[n]() }\n";
+        assert_eq!(
+            reads(text),
+            vec![pair("HOOKS", "hookA"), pair("Fire", "HOOKS")]
+        );
     }
 }

@@ -36,7 +36,7 @@ const fn module(
 }
 
 /// The language modules, in the order a file's languages are matched against them.
-pub const LANGUAGES: [Module; 18] = [
+pub const LANGUAGES: [Module; 23] = [
     module("typescript", &["TypeScript"], &[".ts", ".mts", ".cts"]),
     module("tsx", &["TSX"], &[".tsx"]),
     module(
@@ -78,6 +78,12 @@ pub const LANGUAGES: [Module; 18] = [
     module("yaml", &["YAML"], &[".yml", ".yaml"]),
     module("toml", &["TOML"], &[".toml"]),
     module("css", &["CSS"], &[".css"]),
+    module("html", &["HTML"], &[".html", ".htm"]),
+    module("scss", &["SCSS"], &[".scss"]),
+    module("less", &["Less"], &[".less"]),
+    // Read for their `<style>` blocks alone.
+    module("vue", &["Vue"], &[".vue"]),
+    module("svelte", &["Svelte"], &[".svelte"]),
 ];
 
 /// `languageOfLinguist`: the module that reads a language of Linguist's list, by its name.
@@ -170,7 +176,8 @@ fn starts_with_tag(text: &str) -> bool {
         .starts_with('<')
 }
 
-/// Languages Linguist types as markup that hold script, so their files count as code.
+/// Languages Linguist types as markup that hold script, so their files count as code. Their module
+/// reads the `<style>` blocks and not the script, so the script stays code no module reads.
 const SCRIPT_MARKUP: [&str; 2] = ["Vue", "Svelte"];
 
 /// `oneOf`: how a file Linguist's rules leave several languages is named.
@@ -179,21 +186,24 @@ fn one_of(languages: &[String]) -> String {
 }
 
 /// `unreadLanguage`: the language code-graph does not read that a file is in, from the languages
-/// Linguist's rules leave it: `None` when a module reads the file, and for prose, data, markup and
-/// files Linguist does not know.
+/// Linguist's rules leave it: `None` when a module reads the file's code, and for prose, data,
+/// markup and files Linguist does not know.
 pub fn unread_language(
     linguist: &Linguist,
     languages: &[String],
     rel_path: &str,
 ) -> Option<String> {
-    if languages.is_empty() || reading_module(rel_path, languages).is_some() {
+    let holds_script = |name: &String| SCRIPT_MARKUP.contains(&name.as_str());
+    if languages.is_empty()
+        || (reading_module(rel_path, languages).is_some() && !languages.iter().any(holds_script))
+    {
         return None;
     }
     let is_code = |name: &String| {
         linguist
             .language(name)
             .is_some_and(|l| l.kind == "programming")
-            || SCRIPT_MARKUP.contains(&name.as_str())
+            || holds_script(name)
     };
     if !languages.iter().any(is_code) {
         return None;
@@ -353,5 +363,33 @@ mod tests {
             Some("Vue".into())
         );
         assert_eq!(unread_language(table, &names(&["Go"]), "a.go"), None);
+    }
+
+    #[test]
+    fn stylesheets_and_markup_with_style_blocks_have_a_module() {
+        let table = linguist().unwrap();
+        for (path, language, module) in [
+            ("web/site.scss", "SCSS", "scss"),
+            ("web/site.less", "Less", "less"),
+            ("web/page.html", "HTML", "html"),
+            ("web/Card.vue", "Vue", "vue"),
+            ("web/Card.svelte", "Svelte", "svelte"),
+        ] {
+            assert_eq!(languages_of(path, ".a { top: 0 }\n"), [language]);
+            assert_eq!(module_of_languages(path, &names(&[language])), Some(module));
+        }
+        // A component's script is still code that no module reads; a page's markup is not code.
+        assert_eq!(
+            unread_language(table, &names(&["Svelte"]), "web/Card.svelte"),
+            Some("Svelte".into())
+        );
+        assert_eq!(
+            unread_language(table, &names(&["HTML"]), "web/page.html"),
+            None
+        );
+        assert_eq!(
+            unread_language(table, &names(&["SCSS"]), "web/site.scss"),
+            None
+        );
     }
 }

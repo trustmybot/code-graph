@@ -111,14 +111,16 @@ test("each class and id is one node per file, at its first rule, and what a rule
     "src/site.css #masthead masthead 5",
     "src/site.css .invoice-total invoice-total 5",
     "src/site.css .drawer drawer 7",
+    "src/theme.scss .nested nested 1",
+    "src/theme.scss .nested-part nested-part 1",
   ]);
 });
 
-test("a minified stylesheet stays a file with no selector, and an SCSS file is not read", () => {
+test("a minified stylesheet stays a file with no selector, and an SCSS file's part is found by its full name", () => {
   const row = (file: string) => db.query("SELECT lang, parse_error FROM files WHERE layer = ? AND path = ?").get(LAYER, file);
   expect(row("src/bundle.css")).toEqual({ lang: "css", parse_error: "minified; not parsed" });
   expect(row("src/theme.scss")).toMatchObject({ parse_error: null });
-  expect(find(db, LAYER, "nested", 20)).toEqual([]);
+  expect(find(db, LAYER, "nested-part", 20)[0]).toMatchObject({ qualifiedName: ".nested-part", path: "src/theme.scss", line: 1 });
 });
 
 test("a selector's card gives its lines, and no call or reference is taken for one", () => {

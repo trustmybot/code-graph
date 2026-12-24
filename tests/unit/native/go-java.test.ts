@@ -229,5 +229,5 @@ describe("cases of their own", () => {
 });
 
 test("a language rust/extract does not port throws naming those it does", () => {
-  expect(() => extractFileNative("kotlin", "x.kt", "")).toThrow("no language module for kotlin in rust/extract; it reads bash, c, cpp, go, java, javascript, perl, python, rust, sql, tsx, typescript");
+  expect(() => extractFileNative("kotlin", "x.kt", "")).toThrow("no language module for kotlin in rust/extract; it reads bash, c, cpp, css, go, html, java, javascript, less, perl, python, rust, scss, sql, svelte, tsx, typescript, vue");
 });
