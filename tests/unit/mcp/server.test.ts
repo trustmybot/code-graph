@@ -158,7 +158,7 @@ describe("the tool list", () => {
     expect(Object.keys(byName.code_graph_find!.properties ?? {})).toEqual(["query", "k", "area", "skip_areas"]);
     expect(byName.code_graph_find!.required).toEqual(["query"]);
     expect(Object.keys(byName.code_graph_symbol!.properties ?? {})).toEqual(["name", "path"]);
-    expect(Object.keys(byName.code_graph_scope!.properties ?? {})).toEqual(["objective", "anchors", "k", "area", "skip_areas"]);
+    expect(Object.keys(byName.code_graph_scope!.properties ?? {})).toEqual(["objective", "anchors", "path", "k", "area", "skip_areas"]);
     expect(Object.keys(byName.code_graph_map!.properties ?? {})).toEqual(["path", "depth"]);
     expect(byName.code_graph_stats!.properties).toEqual({});
     await client.close();
