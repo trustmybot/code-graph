@@ -22,8 +22,8 @@ use code_graph_build::git_source::resolve_commit;
 use code_graph_read::GraphCache;
 use code_graph_read::{
     self as read, AreaEdgesOptions, ConceptPageOptions, DeadCodeOptions, DuplicatesOptions,
-    ImpactOptions, LookupError, UnresolvedOptions, answer_cap, area_edges, area_list, concepts,
-    dead_code, duplicates, js_json, text as lines, unresolved,
+    GraphError, ImpactOptions, LookupError, UnresolvedOptions, answer_cap, area_edges, area_list,
+    concepts, dead_code, duplicates, js_json, text as lines, unresolved,
 };
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
@@ -263,7 +263,9 @@ fn to_value<T: serde::Serialize>(answer: T) -> Result<Value, String> {
 
 fn fail_text(fail: Fail) -> String {
     match fail {
-        Fail::Usage(message) | Fail::Failure(message) => message,
+        Fail::Usage(message) | Fail::Failure(message) | Fail::Graph(GraphError { message, .. }) => {
+            message
+        }
     }
 }
 

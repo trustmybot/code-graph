@@ -4,11 +4,12 @@
 //! Each read answers from the layer `repo::read_layer` chooses as it was built,
 //! says what it was read from, and says when the graph is behind HEAD (or --ref).
 use crate::args::{self, Opt, Parsed, flag, text, texts};
-use crate::repo::{self, GraphRead, js_trim};
+use crate::repo::{self, GraphRead, OnDamage, js_trim};
 use crate::usage;
 use code_graph_read::{
-    self as read, AreaEdgesOptions, DeadCodeOptions, DuplicatesOptions, ImpactOptions, LookupError,
-    UnresolvedOptions, area_edges, dead_code, duplicates, js_json, text as lines, unresolved,
+    self as read, AreaEdgesOptions, DeadCodeOptions, DuplicatesOptions, GraphError, ImpactOptions,
+    LookupError, UnresolvedOptions, area_edges, dead_code, duplicates, js_json, text as lines,
+    unresolved,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -19,24 +20,43 @@ use std::path::Path;
 pub enum Fail {
     Usage(String),
     Failure(String),
+    /// A failure SQLite gave on the graph file, with its result code.
+    Graph(GraphError),
 }
 
 impl Fail {
-    /// The same failure of a command on the graph of `repo` at `file`, with what to do when it says
-    /// that the file is damaged (`repo::with_damage_advice`).
-    pub fn with_damage_advice(self, file: &str, repo: &str, name_repo: bool) -> Self {
+    /// The same failure of `command` on the graph of `repo` at `file`, with what to do when the file
+    /// is damaged (`repo::damage_advice`).
+    pub fn with_damage_advice(
+        self,
+        command: OnDamage,
+        file: &str,
+        repo: &str,
+        name_repo: bool,
+    ) -> Self {
         match self {
-            Fail::Failure(message) => {
-                Fail::Failure(repo::with_damage_advice(message, file, repo, name_repo))
-            }
-            Fail::Usage(message) => Fail::Usage(message),
+            Fail::Graph(error) if repo::is_damaged(&error, file) => Fail::Failure(format!(
+                "{error}\n{}",
+                repo::damage_advice(command, file, repo, name_repo)
+            )),
+            other => other,
+        }
+    }
+}
+
+impl From<GraphError> for Fail {
+    fn from(error: GraphError) -> Self {
+        if error.is_sqlite() {
+            Fail::Graph(error)
+        } else {
+            Fail::Failure(error.message)
         }
     }
 }
 
 impl From<LookupError> for Fail {
     fn from(error: LookupError) -> Self {
-        Fail::Failure(error.message)
+        GraphError::from(error).into()
     }
 }
 

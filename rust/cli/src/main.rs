@@ -6,6 +6,7 @@ mod build_commands;
 
 use code_graph_cli::commands::{COMMANDS, Fail};
 use code_graph_cli::{args, mcp, repo, usage};
+use code_graph_read::GraphError;
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
@@ -58,7 +59,9 @@ fn failed(name: &str, usage: &str, fail: Fail) -> Run {
         Fail::Usage(message) => {
             Run::err(format!("{} {name}: {message}\n{usage}", repo::PROGRAM), 2)
         }
-        Fail::Failure(message) => Run::err(format!("{} {name}: {message}", repo::PROGRAM), 1),
+        Fail::Failure(message) | Fail::Graph(GraphError { message, .. }) => {
+            Run::err(format!("{} {name}: {message}", repo::PROGRAM), 1)
+        }
     }
 }
 

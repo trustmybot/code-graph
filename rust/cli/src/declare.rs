@@ -223,7 +223,7 @@ fn write(
     if !Path::new(&file).exists() {
         return Err(no_graph());
     }
-    let mut db = open_graph_db(Path::new(&file), PROGRAM).map_err(Fail::Failure)?;
+    let mut db = open_graph_db(Path::new(&file), PROGRAM)?;
     let writing = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(failure)?;

@@ -2,7 +2,7 @@
 // writes the areas, concepts and named databases as one text and `knowledge import` reads it back
 // (rust/knowledge/src/transfer.rs), and a schema upgrade and a forced rebuild keep each as it was.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { type Actor, exportKnowledge, getConcept, getDatabase, GRAPH_SCHEMA_VERSION, importKnowledge, listAreas, listConcepts, listDatabases, openGraphDb, TESTS_AREA, upsertArea, upsertConcept, upsertDatabase } from "../../src/index.ts";
@@ -410,54 +410,311 @@ describe("an export that is not written leaves the file there as it was", () => 
     await ok("knowledge", "export", "--out", "/dev/null");
     expect(statSync("/dev/null").isFile()).toBe(false);
   });
+
+  test.skipIf(process.platform === "win32")("a new file a killed run left does not block an export", async () => {
+    await index();
+    declare();
+    writeFileSync(inRepo("kept.json"), OLD);
+    // `exec` keeps the shell's process id, which the name of the new file starts with.
+    const run = Bun.spawnSync(["sh", "-c", ': > ".code-graph-export-$$.tmp"; exec "$0" knowledge export --out kept.json', ensureCliBinary()], { cwd: repo });
+    expect({ code: run.exitCode, err: run.stderr.toString() }).toEqual({ code: 0, err: "" });
+    expect(readFileSync(inRepo("kept.json"), "utf8")).toBe(`${await ok("knowledge", "export")}\n`);
+    expect(leftovers(repo)).toHaveLength(1);
+  });
+
+  test.skipIf(process.platform === "win32")("standard output under its name takes the text after what it holds", async () => {
+    await index();
+    declare();
+    const text = `${await ok("knowledge", "export")}\n`;
+    const shell = (script: string) => {
+      const run = Bun.spawnSync(["sh", "-c", script, ensureCliBinary()], { cwd: repo });
+      expect({ code: run.exitCode, err: run.stderr.toString() }).toEqual({ code: 0, err: "" });
+      return run.stdout.toString();
+    };
+    for (const name of ["/dev/stdout", "/dev/fd/1"]) {
+      shell(`"$0" knowledge export --out ${name} > out.json`);
+      expect(readFileSync(inRepo("out.json"), "utf8")).toBe(text);
+      expect(shell(`"$0" knowledge export --out ${name} | cat`)).toBe(text);
+    }
+    writeFileSync(inRepo("log"), OLD);
+    shell('"$0" knowledge export --out /dev/stdout >> log');
+    expect(readFileSync(inRepo("log"), "utf8")).toBe(OLD + text);
+    expect(leftovers(repo)).toEqual([]);
+  });
+
+  // Windows has no such paths, and a sandbox may refuse to open them.
+  const opensDescriptors = process.platform !== "win32" && Bun.spawnSync(["sh", "-c", 'file=$(mktemp) && : | tee /dev/fd/3 3> "$file"; code=$?; rm -f "$file"; exit $code']).exitCode === 0;
+  test.skipIf(!opensDescriptors)("another open file under its name takes the text after what it holds", async () => {
+    await index();
+    declare();
+    const text = `${await ok("knowledge", "export")}\n`;
+    writeFileSync(inRepo("third"), OLD);
+    const run = Bun.spawnSync(["sh", "-c", '"$0" knowledge export --out /dev/fd/3 3>> third', ensureCliBinary()], { cwd: repo });
+    expect({ code: run.exitCode, err: run.stderr.toString() }).toEqual({ code: 0, err: "" });
+    expect(run.stdout.toString()).toContain("Exported the declared");
+    expect(readFileSync(inRepo("third"), "utf8")).toBe(OLD + text);
+  });
 });
 
+const PAGE = 4096;
+const graphFile = () => path.join(repo, ".code-graph", "graph.db");
+const overwritePage = (bytes: Buffer, page: number) => bytes.fill(0xa5, (page - 1) * PAGE, page * PAGE);
+
+/** Writes what the graph's WAL holds into the file, closes it whole and gives its bytes. */
+function settledGraph(): Buffer {
+  onGraph((db) => db.query("PRAGMA wal_checkpoint(TRUNCATE)").all());
+  for (const side of ["-wal", "-shm"]) rmSync(`${graphFile()}${side}`, { force: true });
+  return readFileSync(graphFile());
+}
+
+/** The first page of the tree of the table `name`. */
+const rootPage = (name: string) => onGraph((db) => (db.query("SELECT rootpage FROM sqlite_master WHERE name = ?").get(name) as { rootpage: number }).rootpage);
+
+/** The numbered steps an error prints. */
+const stepsOf = (err: string) => err.split("\n").flatMap((line) => /^ {2}\d+\. (.*)$/.exec(line)?.[1] ?? []);
+
+/** Does what each printed step says, in order: moves the files named, and runs the command in backticks with `newFile` and `file` for its placeholders. */
+async function follow(steps: string[], newFile: string, file: string): Promise<void> {
+  for (const step of steps) {
+    const command = /`code-graph ([^`]+)`/.exec(step)?.[1];
+    if (command === undefined) {
+      const files = /^move (\S+) aside, with (\S+) and (\S+) when they are there, and keep them$/.exec(step);
+      expect(files).not.toBeNull();
+      for (const from of files!.slice(1)) if (existsSync(from)) renameSync(from, `${from}.aside`);
+    } else {
+      const words = command.replace("<a new file>", newFile).replace("<file>", file).split(" ");
+      await ok(...words, ...(words[0] === "index" ? ["--strategy", "name-based"] : []));
+    }
+  }
+}
+
 describe("a damaged graph file", () => {
+  /** The steps of the export's own error, which starts at the move. */
+  function expectExportSteps(err: string): string[] {
+    const file = graphFile();
+    expect(err).toContain(`The code graph file ${file} is damaged, and the areas, concepts and databases declared in it cannot be read from it.`);
+    const steps = stepsOf(err);
+    expect(steps).toEqual([
+      `move ${file} aside, with ${file}-wal and ${file}-shm when they are there, and keep them`,
+      "run `code-graph index`, which builds a new graph",
+      "run `code-graph knowledge import <file>`, with an earlier export",
+    ]);
+    return steps;
+  }
+
+  function expectSteps(err: string): string[] {
+    const file = graphFile();
+    expect(err).toContain(`The code graph file ${file} is damaged. The areas, concepts and databases declared in it may still be readable.`);
+    const steps = stepsOf(err);
+    expect(steps).toEqual([
+      "run `code-graph knowledge export --out <a new file>`, which works when the damage is elsewhere in the file",
+      `move ${file} aside, with ${file}-wal and ${file}-shm when they are there, and keep them`,
+      "run `code-graph index`, which builds a new graph",
+      "run `code-graph knowledge import <file>`, with the file of step 1, or an earlier export when step 1 failed",
+    ]);
+    return steps;
+  }
+
   const damages: Record<string, (file: string) => void> = {
     "holds other bytes": (file) => writeFileSync(file, "no graph at all, but long enough to have a header\n".repeat(200)),
-    "is cut short": (file) => truncateSync(file, 4096 * 3),
+    "is cut short": (file) => truncateSync(file, PAGE * 3),
     "has its pages overwritten": (file) => {
       const bytes = readFileSync(file);
-      bytes.fill(0xa5, 4096);
+      bytes.fill(0xa5, PAGE);
       writeFileSync(file, bytes);
     },
     "has lost its tables": (file) => {
       // The first page's header stays, and its list of tables is made empty.
       const bytes = readFileSync(file);
-      bytes.fill(0, 100, 4096);
+      bytes.fill(0, 100, PAGE);
       bytes[100] = 0x0d;
       bytes[105] = 0x10;
       writeFileSync(file, bytes);
     },
   };
   for (const [what, damage] of Object.entries(damages)) {
-    test(`one that ${what} is refused with the steps, and following them brings every entry back`, async () => {
+    test(`one that ${what} is refused with the steps, and following the export's brings every entry back from an earlier export`, async () => {
       await index();
       declare();
       await ok("knowledge", "export", "--out", "kept.json");
       const kept = readFileSync(path.join(repo, "kept.json"), "utf8");
-      const file = path.join(repo, ".code-graph", "graph.db");
+      const file = graphFile();
       damage(file);
       const damaged = readFileSync(file);
-      for (const args of [["knowledge", "import", "kept.json"], ["knowledge", "export", "--out", "kept.json"], ["knowledge", "export"], ["index", "--strategy", "name-based"], ["index", "--strategy", "name-based", "--force"]]) {
+      let steps: string[] = [];
+      for (const args of [["knowledge", "import", "kept.json"], ["index", "--strategy", "name-based"], ["index", "--strategy", "name-based", "--force"], ["knowledge", "export"], ["knowledge", "export", "--out", "kept.json"]]) {
         const run = await cg(...args);
         expect(run).toMatchObject({ code: 1, out: "" });
-        expect(run.err).toContain(`The code graph file ${file} is damaged. Delete it, then run \`code-graph index\` to build it again.`);
-        expect(run.err).toContain("come back only from a file `code-graph knowledge export` wrote before: with one, then run `code-graph knowledge import <file>`.");
+        steps = args[1] === "export" ? expectExportSteps(run.err) : (expectSteps(run.err), []);
         expect(readFileSync(file).equals(damaged)).toBe(true);
         expect(readFileSync(path.join(repo, "kept.json"), "utf8")).toBe(kept);
       }
-      rmSync(file);
-      await index();
-      await ok("knowledge", "import", "kept.json");
+      await follow(steps, "unused", "kept.json");
+      expect(readFileSync(`${file}.aside`).equals(damaged)).toBe(true);
       expect(await ok("knowledge", "export")).toBe(kept.trimEnd());
     });
   }
 
-  test("a failure that is no damage names no file to delete", async () => {
-    write("[]");
-    expect((await cg("knowledge", "import", "in.json")).err).not.toContain("damaged");
-    expect((await cg("index", "--ref", "nowhere")).err).not.toContain("damaged");
+  test("with a derived table damaged, following the steps brings every entry back with no earlier export", async () => {
+    await index();
+    declare();
+    const text = await ok("knowledge", "export");
+    const page = rootPage("symbols");
+    writeFileSync(graphFile(), overwritePage(settledGraph(), page));
+    const run = await cg("index", "--strategy", "name-based", "--force");
+    expect(run).toMatchObject({ code: 1, out: "" });
+    await follow(expectSteps(run.err), "saved.json", "saved.json");
+    expect(await ok("knowledge", "export")).toBe(text);
+  });
+
+  test("--repo is in every step's command", async () => {
+    writeFileSync(path.join(repo, "in.json"), JSON.stringify(EXPORTED));
+    mkdirSync(path.join(repo, ".code-graph"));
+    writeFileSync(graphFile(), "no graph at all\n".repeat(400));
+    const run = await cg("knowledge", "import", "in.json", "--repo", repo);
+    expect(run.err.match(/`code-graph [^`]+`/g)).toEqual([`\`code-graph knowledge export --repo ${repo} --out <a new file>\``, `\`code-graph index --repo ${repo}\``, `\`code-graph knowledge import --repo ${repo} <file>\``]);
+  });
+
+  test("whichever page is damaged, an export gives every entry or fails whole, also after a command that stopped on the damage", async () => {
+    await index();
+    declare();
+    // Longer than a page, so its end is on pages that hold nothing but text.
+    onGraph((db) => upsertConcept(db, PLANNER, { name: "Long", kind: "rule", body: "é ".repeat(PAGE), anchors: [{ path: "src/utils.ts", qualifiedName: "" }] }, { repoDir: repo, commit }));
+    const text = `${await ok("knowledge", "export")}\n`;
+    const whole = settledGraph();
+    const count = whole.length / PAGE;
+    const binary = ensureCliBinary();
+    const copies = mkdtempSync(path.join(tmpdir(), "code-graph-pages-"));
+    const outcomes = { exported: 0, refused: 0, stopped: 0 };
+    const sweep = async (page: number) => {
+      const copy = path.join(copies, String(page));
+      cpSync(repo, copy, { recursive: true });
+      writeFileSync(path.join(copy, ".code-graph", "graph.db"), overwritePage(Buffer.from(whole), page));
+      const run = async (...args: string[]) => {
+        const done = Bun.spawn([binary, ...args], { cwd: copy, stdout: "ignore", stderr: "pipe" });
+        const [err, code] = await Promise.all([new Response(done.stderr).text(), done.exited]);
+        return { code, err };
+      };
+      const before = await run("knowledge", "export", "--out", "before.json");
+      const built = await run("index", "--strategy", "name-based", "--force");
+      const after = await run("knowledge", "export", "--out", "after.json");
+      if (built.code !== 0) {
+        outcomes.stopped++;
+        expect({ page, steps: stepsOf(built.err).length }).toEqual({ page, steps: 4 });
+      }
+      for (const [name, { code, err }] of [["before.json", before], ["after.json", after]] as const) {
+        const out = path.join(copy, name);
+        if (code === 0) expect({ page, name, whole: readFileSync(out, "utf8") === text }).toEqual({ page, name, whole: true });
+        else expect({ page, name, steps: stepsOf(err).length, written: existsSync(out) }).toEqual({ page, name, steps: 3, written: false });
+      }
+      expect({ page, code: after.code }).toEqual({ page, code: before.code });
+      outcomes[before.code === 0 ? "exported" : "refused"]++;
+      rmSync(copy, { recursive: true });
+    };
+    try {
+      let next = 1;
+      const worker = async () => {
+        while (next <= count) await sweep(next++);
+      };
+      await Promise.all(Array.from({ length: 6 }, worker));
+    } finally {
+      rmSync(copies, { recursive: true, force: true });
+    }
+    expect(outcomes.exported + outcomes.refused).toBe(count);
+    // Each of the five declared tables and the long text has a page; most of the file is elsewhere.
+    expect(outcomes.refused).toBeGreaterThan(5);
+    expect(outcomes.exported).toBeGreaterThan(outcomes.refused);
+    expect(outcomes.stopped).toBeGreaterThan(5);
+  });
+
+  test("damage in the indexes of the declared tables loses no entry", async () => {
+    await index();
+    declare();
+    const text = await ok("knowledge", "export");
+    const indexes = onGraph((db) => db.query("SELECT rootpage FROM sqlite_master WHERE type = 'index' AND tbl_name IN ('areas', 'area_placements', 'concepts', 'concept_anchors', 'databases')").all() as { rootpage: number }[]);
+    expect(indexes.length).toBeGreaterThan(5);
+    const bytes = settledGraph();
+    for (const { rootpage } of indexes) overwritePage(bytes, rootpage);
+    writeFileSync(graphFile(), bytes);
+    expect(await ok("knowledge", "export")).toBe(text);
+  });
+
+  test("a declared table whose page reads as an empty one is damage, not a graph with fewer entries", async () => {
+    await index();
+    declare();
+    for (const table of ["concepts", "concept_anchors", "area_placements", "databases", "areas"]) {
+      const start = (rootPage(table) - 1) * PAGE;
+      const bytes = settledGraph();
+      const whole = Buffer.from(bytes);
+      bytes.fill(0, start, start + PAGE);
+      bytes[start] = 0x0d;
+      bytes[start + 5] = PAGE >> 8;
+      writeFileSync(graphFile(), bytes);
+      const run = await cg("knowledge", "export", "--out", "out.json");
+      expect(run).toMatchObject({ code: 1, out: "" });
+      expectExportSteps(run.err);
+      expect(existsSync(path.join(repo, "out.json"))).toBe(false);
+      for (const side of ["-wal", "-shm"]) rmSync(`${graphFile()}${side}`, { force: true });
+      writeFileSync(graphFile(), whole);
+    }
+  });
+
+  describe("a failure that is no damage gets no steps, whatever it quotes", () => {
+    const expectNoSteps = (run: { code: number; err: string }, says: string) => {
+      expect(run.code).toBe(1);
+      expect(run.err).toContain(says);
+      expect(run.err).not.toContain("is damaged");
+      expect(stepsOf(run.err)).toEqual([]);
+    };
+
+    test("names in the words SQLite uses", async () => {
+      await index();
+      for (const parent of ["no such table", "database disk image is malformed", "file is not a database", "malformed database schema"]) {
+        write({ formatVersion: 1, areas: [{ name: "child", purpose: "", include: ["src/**"], parent }] });
+        expectNoSteps(await cg("knowledge", "import", "in.json"), parent);
+      }
+      write("[]");
+      expectNoSteps(await cg("knowledge", "import", "in.json"), "nothing was imported");
+      expectNoSteps(await cg("index", "--ref", "no such table"), "no such table names no commit");
+    });
+
+    test("a locked graph", async () => {
+      await index();
+      settledGraph();
+      const holder = openSqlite(graphFile());
+      try {
+        holder.run("PRAGMA locking_mode = EXCLUSIVE");
+        holder.run("BEGIN EXCLUSIVE");
+        holder.run("UPDATE areas SET purpose = purpose");
+        expectNoSteps(await cg("knowledge", "export"), "locked");
+      } finally {
+        holder.close();
+      }
+    });
+
+    test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("no permission", async () => {
+      await index();
+      settledGraph();
+      write(EXPORTED);
+      chmodSync(graphFile(), 0o000);
+      try {
+        for (const args of [["knowledge", "export"], ["knowledge", "import", "in.json"], ["index", "--strategy", "name-based"]]) expectNoSteps(await cg(...args), "unable to open database file");
+      } finally {
+        chmodSync(graphFile(), 0o644);
+      }
+    });
+
+    test("an older and a newer schema", async () => {
+      onGraph(() => {});
+      makeOldGraph(graphFile(), 22);
+      expectNoSteps(await cg("knowledge", "export"), "has schema 22");
+      await index();
+      const db = openSqlite(graphFile());
+      db.run(`PRAGMA user_version = ${GRAPH_SCHEMA_VERSION + 1}`);
+      db.close();
+      write(EXPORTED);
+      for (const args of [["knowledge", "export"], ["knowledge", "import", "in.json"], ["index", "--strategy", "name-based"]]) expectNoSteps(await cg(...args), `schema ${GRAPH_SCHEMA_VERSION + 1}`);
+    });
   });
 });
 

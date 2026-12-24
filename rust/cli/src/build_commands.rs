@@ -14,10 +14,10 @@ use code_graph_cli::build_setup::{
     TYPE_BASED, download, ignore_graph_folder, install_build_tools, strategy_of, typescript_script,
 };
 use code_graph_cli::commands::Fail;
-use code_graph_cli::repo::{self, PROGRAM};
+use code_graph_cli::repo::{self, OnDamage, PROGRAM};
 use code_graph_cli::usage;
 use code_graph_extract::holds_no_code;
-use code_graph_read::{Graph, js_json, text as lines};
+use code_graph_read::{Graph, GraphError, js_json, text as lines};
 use code_graph_tools::{
     CopyPlaces, InstallResult, LanguageTool, ToolCopy, ToolOf, install_tool, machine_places,
     missing_tools, tool_line, tool_rows,
@@ -100,7 +100,8 @@ pub fn index(args: &[String], cwd: &Path) -> Result<Done, Fail> {
         force: values.flag("force"),
         json: values.flag("json"),
     };
-    index_into(&file, asked).map_err(|fail| fail.with_damage_advice(&file, &repo, name_repo))
+    index_into(&file, asked)
+        .map_err(|fail| fail.with_damage_advice(OnDamage::Export, &file, &repo, name_repo))
 }
 
 /// What an `index` was asked to build.
@@ -125,8 +126,8 @@ fn index_into(file: &str, asked: Asked) -> Result<Done, Fail> {
         force,
         json,
     } = asked;
-    let sql_failure = |e: rusqlite::Error| Fail::Failure(e.to_string());
-    let mut db = open_graph_db(Path::new(file), PROGRAM).map_err(Fail::Failure)?;
+    let sql_failure = |e: rusqlite::Error| Fail::from(GraphError::from(e));
+    let mut db = open_graph_db(Path::new(file), PROGRAM)?;
     ignore_graph_folder(file).map_err(Fail::Failure)?;
     let env = environment();
     let places = machine_places(&env, PROGRAM);
@@ -148,7 +149,7 @@ fn index_into(file: &str, asked: Asked) -> Result<Done, Fail> {
     };
     if let Some(layer) = current {
         // Before a layer is dropped: the rows may follow the one to go, which is then built last no more.
-        recheck_against_current(&mut db, PROGRAM, &repo, &layer, &commit).map_err(Fail::Failure)?;
+        recheck_against_current(&mut db, PROGRAM, &repo, &layer, &commit)?;
         repo::drop_gone_checkouts(&mut db, &repo).map_err(sql_failure)?;
         return Ok(Done::with_err(
             vec![if json {
@@ -176,8 +177,7 @@ fn index_into(file: &str, asked: Asked) -> Result<Done, Fail> {
         places: Some(places),
         typescript_script,
     };
-    let stats =
-        build_layer(&mut db, &repo, &commit, &own_layer, &options).map_err(Fail::Failure)?;
+    let stats = build_layer(&mut db, &repo, &commit, &own_layer, &options)?;
     // After the build, which reuses the parses the dropped layers held.
     repo::drop_gone_checkouts(&mut db, &repo).map_err(sql_failure)?;
     drop(db);
@@ -302,7 +302,7 @@ fn indexed_languages(cwd: &Path, repo_option: Option<&str>) -> Result<Vec<String
     if !Path::new(&file).exists() {
         return Err(refusal());
     }
-    let db = open_graph_db(Path::new(&file), PROGRAM).map_err(Fail::Failure)?;
+    let db = open_graph_db(Path::new(&file), PROGRAM)?;
     let failure = |e: rusqlite::Error| Fail::Failure(e.to_string());
     let head = resolve_commit(&repo, "HEAD");
     // One read transaction, so a layer a host drops meanwhile is still read whole.

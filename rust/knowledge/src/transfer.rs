@@ -77,16 +77,90 @@ struct DeclaredDatabase {
 /// What the graph declares, as indented JSON ending in a newline: each group sorted by name, each
 /// list in its stored order. The built-in "tests" area is among the areas, since `upsert_area` lets
 /// its patterns be changed.
+///
+/// It reads the declared tables themselves and none of their indexes, so damage anywhere else in the
+/// file does not stop it, and it fails whole on damage in them (`refuse_damaged_tables`).
 pub fn export_knowledge(db: &Connection) -> rusqlite::Result<String> {
-    let knowledge = Knowledge {
-        format_version: FORMAT_VERSION,
-        areas: declared_areas(db)?,
-        concepts: declared_concepts(db)?,
-        databases: declared_databases(db)?,
+    let read = || -> rusqlite::Result<Knowledge> {
+        Ok(Knowledge {
+            format_version: FORMAT_VERSION,
+            areas: declared_areas(db)?,
+            concepts: declared_concepts(db)?,
+            databases: declared_databases(db)?,
+        })
     };
-    let text = serde_json::to_string_pretty(&knowledge)
+    let read = read();
+    // Asked of a read that failed too: text cut by damage fails as text, not as damage.
+    refuse_damaged_tables(db)?;
+    let text = serde_json::to_string_pretty(&read?)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     Ok(text + "\n")
+}
+
+/// The tables an export reads.
+const DECLARED_TABLES: [&str; 5] = [
+    "areas",
+    AREA_PLACEMENTS.name,
+    "concepts",
+    CONCEPT_ANCHORS.name,
+    "databases",
+];
+
+/// Fails with SQLite's own code for a damaged file when a declared table is damaged in a way that a
+/// read of its rows need not meet: rows its index still holds and it lacks, or a page of it that
+/// SQLite's integrity check refuses. Damage in an index alone is none, as an export reads no index.
+fn refuse_damaged_tables(db: &Connection) -> rusqlite::Result<()> {
+    for table in DECLARED_TABLES {
+        let damaged = |what: String| {
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                Some(format!("the table {table} is damaged: {what}")),
+            ))
+        };
+        let count = |from: &str| -> rusqlite::Result<i64> {
+            db.query_row(&format!("SELECT count(*) FROM {table} {from}"), [], |row| {
+                row.get(0)
+            })
+        };
+        let rows = count("NOT INDEXED")?;
+        let indexes: Vec<String> = db
+            .prepare(&format!("PRAGMA index_list({table})"))?
+            .query_map([], |row| row.get(1))?
+            .collect::<rusqlite::Result<_>>()?;
+        for index in indexes {
+            // An index that cannot be read says nothing about the table.
+            if let Ok(indexed) = count(&format!("INDEXED BY {}", quoted(&index)))
+                && indexed > rows
+            {
+                return damaged(format!("it holds {rows} of {indexed} rows"));
+            }
+        }
+        let root: i64 = db.query_row(
+            "SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = ?",
+            [table],
+            |row| row.get(0),
+        )?;
+        // The check reads the indexes too and fails on one it cannot open, which says nothing about
+        // the table: its rows were read whole above.
+        let Ok(found) = integrity_problems(db, table) else {
+            continue;
+        };
+        // A problem in a tree of pages names the tree by its root page: the table's or an index's.
+        let of_table = format!("Tree {root} ");
+        if let Some(problem) = found.lines().find(|line| line.starts_with(&of_table)) {
+            return damaged(problem.to_string());
+        }
+    }
+    Ok(())
+}
+
+/// What SQLite's integrity check of `table` and its indexes finds, a line for each problem.
+fn integrity_problems(db: &Connection, table: &str) -> rusqlite::Result<String> {
+    let problems: Vec<String> = db
+        .prepare(&format!("PRAGMA integrity_check({table})"))?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(problems.join("\n"))
 }
 
 /// Whether nobody declared anything in the graph: it has no concept, no named database and no area
@@ -104,33 +178,45 @@ pub fn declares_nothing(db: &Connection) -> rusqlite::Result<bool> {
         && declared_databases(db)?.is_empty())
 }
 
-/// The rows of `table` under one owner, in their stored order, each as its path and qualified name.
-fn places_of(
+/// The rows of `table` by owner, each owner's in their stored order, as path and qualified name.
+fn places_by_owner(
     db: &Connection,
     table: PlaceTable,
-    owner: &str,
-) -> rusqlite::Result<Vec<(String, String)>> {
-    db.prepare_cached(&format!(
-        "SELECT path, qualified_name FROM {} WHERE {} = ? ORDER BY ordinal",
-        table.name, table.owner
-    ))?
-    .query_map([owner], |row| Ok((row.get(0)?, row.get(1)?)))?
-    .collect()
+) -> rusqlite::Result<HashMap<String, Vec<(String, String)>>> {
+    let PlaceTable { name, owner } = table;
+    let mut places: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut all = db.prepare(&format!(
+        "SELECT {owner}, path, qualified_name FROM {name} NOT INDEXED ORDER BY {owner}, ordinal"
+    ))?;
+    let mut rows = all.query([])?;
+    while let Some(row) = rows.next()? {
+        let place = (row.get(1)?, row.get(2)?);
+        places.entry(row.get(0)?).or_default().push(place);
+    }
+    Ok(places)
 }
 
 fn declared_areas(db: &Connection) -> rusqlite::Result<Vec<DeclaredArea>> {
+    let mut placements = places_by_owner(db, AREA_PLACEMENTS)?;
+    let names: HashMap<String, String> = db
+        .prepare("SELECT id, name FROM areas NOT INDEXED")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
     db.prepare(
-        "SELECT a.id, a.name, a.purpose, p.name, a.include, a.exclude FROM areas a LEFT JOIN areas p ON p.id = a.parent_id ORDER BY a.name",
+        "SELECT id, name, purpose, parent_id, include, exclude FROM areas NOT INDEXED ORDER BY name",
     )?
     .query_map([], |row| {
         let id: String = row.get(0)?;
+        let parent: Option<String> = row.get(3)?;
         Ok(DeclaredArea {
             name: row.get(1)?,
             purpose: row.get(2)?,
-            parent: row.get(3)?,
+            parent: parent.and_then(|parent| names.get(&parent).cloned()),
             include: patterns(&row.get::<_, String>(4)?)?,
             exclude: patterns(&row.get::<_, String>(5)?)?,
-            placements: places_of(db, AREA_PLACEMENTS, &id)?
+            placements: placements
+                .remove(&id)
+                .unwrap_or_default()
                 .into_iter()
                 .map(|(path, qualified_name)| Placement {
                     path,
@@ -143,7 +229,8 @@ fn declared_areas(db: &Connection) -> rusqlite::Result<Vec<DeclaredArea>> {
 }
 
 fn declared_concepts(db: &Connection) -> rusqlite::Result<Vec<DeclaredConcept>> {
-    db.prepare("SELECT id, name, kind, body, design_page FROM concepts ORDER BY name")?
+    let mut anchors = places_by_owner(db, CONCEPT_ANCHORS)?;
+    db.prepare("SELECT id, name, kind, body, design_page FROM concepts NOT INDEXED ORDER BY name")?
         .query_map([], |row| {
             let id: String = row.get(0)?;
             Ok(DeclaredConcept {
@@ -151,7 +238,9 @@ fn declared_concepts(db: &Connection) -> rusqlite::Result<Vec<DeclaredConcept>> 
                 kind: row.get(2)?,
                 body: row.get(3)?,
                 design_page: row.get(4)?,
-                anchors: places_of(db, CONCEPT_ANCHORS, &id)?
+                anchors: anchors
+                    .remove(&id)
+                    .unwrap_or_default()
                     .into_iter()
                     .map(|(path, qualified_name)| DeclaredAnchor {
                         path,

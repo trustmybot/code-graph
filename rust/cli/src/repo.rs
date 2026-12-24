@@ -2,10 +2,12 @@
 //! A read never builds; it says what `code-graph index` would bring the graph to.
 use code_graph_build::database::{
     BASE_LAYER, DIFF_LAYER_PREFIX, LayerRow, checkout_layer, checkout_layers, drop_layers,
-    host_graph_refusal, host_mark, layer_row,
+    host_graph_refusal, host_mark, lacks_table, layer_row,
 };
 use code_graph_build::layer::layer_is_current;
-use code_graph_read::{EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, Graph, LayerInfo, js_json};
+use code_graph_read::{
+    EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, Graph, GraphError, LayerInfo, js_json,
+};
 use code_graph_tools::CopyPlaces;
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
@@ -301,26 +303,60 @@ fn repo_option(repo: &str, name_repo: bool) -> String {
     }
 }
 
-/// How SQLite words the failures only a damaged graph file gives: no SQLite file at all, one whose
-/// pages or schema cannot be read, and one of this schema that lacks a table.
-const DAMAGE_WORDS: [&str; 4] = [
-    "file is not a database",
-    "database disk image is malformed",
-    "malformed database schema",
-    "no such table",
-];
+/// Whether `error`, a command's failure on the graph file `file`, says that the file is damaged: by
+/// SQLite's result code, or, for a statement SQLite could not run, by a table the file's schema
+/// version says it has and it lacks. Its words never count, as they may quote what a person wrote.
+pub fn is_damaged(error: &GraphError, file: &str) -> bool {
+    error.is_damage() || (error.is_statement_error() && lacks_table(Path::new(file)))
+}
 
-/// `message`, why a command on the graph of `repo` at `file` failed, with what to do when it says that
-/// the file is damaged: no command deletes it, as it holds the only copy of what was declared.
-pub fn with_damage_advice(message: String, file: &str, repo: &str, name_repo: bool) -> String {
-    if !DAMAGE_WORDS.iter().any(|words| message.contains(words)) {
-        return message;
-    }
-    format!(
-        "{message}\nThe code graph file {file} is damaged. Delete it, then run {} to build it again. The areas, concepts and databases declared in it come back only from a file `{PROGRAM} knowledge export` wrote before: with one, then run `{PROGRAM} knowledge import{} <file>`.",
-        index_command_text(repo, "HEAD", name_repo),
-        repo_option(repo, name_repo)
-    )
+/// Where the steps for a damaged graph file start.
+#[derive(Clone, Copy)]
+pub enum OnDamage {
+    /// With an export, which works when the damage is elsewhere than in what was declared.
+    Export,
+    /// With moving the file, as the export itself is what failed.
+    Move,
+}
+
+/// What to do about the damaged graph file `file` of `repo`. No step and no command removes it, as
+/// it may hold the only copy of what was declared.
+pub fn damage_advice(start: OnDamage, file: &str, repo: &str, name_repo: bool) -> String {
+    let repo_arg = repo_option(repo, name_repo);
+    let import = format!("run `{PROGRAM} knowledge import{repo_arg} <file>`, with");
+    let aside = format!(
+        "move {file} aside, with {file}-wal and {file}-shm when they are there, and keep them"
+    );
+    let index = format!(
+        "run {}, which builds a new graph",
+        index_command_text(repo, "HEAD", name_repo)
+    );
+    let (says, steps) = match start {
+        OnDamage::Export => (
+            format!(
+                "The code graph file {file} is damaged. The areas, concepts and databases declared in it may still be readable. In this order:"
+            ),
+            vec![
+                format!(
+                    "run `{PROGRAM} knowledge export{repo_arg} --out <a new file>`, which works when the damage is elsewhere in the file"
+                ),
+                aside,
+                index,
+                format!("{import} the file of step 1, or an earlier export when step 1 failed"),
+            ],
+        ),
+        OnDamage::Move => (
+            format!(
+                "The code graph file {file} is damaged, and the areas, concepts and databases declared in it cannot be read from it. In this order:"
+            ),
+            vec![aside, index, format!("{import} an earlier export")],
+        ),
+    };
+    let steps = steps.iter().enumerate();
+    let steps: Vec<String> = steps
+        .map(|(i, step)| format!("  {}. {step}", i + 1))
+        .collect();
+    format!("{says}\n{}", steps.join("\n"))
 }
 
 /// `indexCommandText(repo, ref, asked)`: the index command, in backticks, that builds the graph
@@ -593,19 +629,21 @@ pub fn refuse_other_schema(
     repo: &str,
     target: &str,
     name_repo: bool,
-) -> Result<(), String> {
+) -> Result<(), GraphError> {
     let version = graph.schema_version();
     // `index` would refuse it too, so it is not named as the way out.
     if version < GRAPH_SCHEMA_VERSION
-        && host_mark::is_marked(graph.connection()).map_err(|error| format!("{file}: {error}"))?
+        && host_mark::is_marked(graph.connection())
+            .map_err(|error| GraphError::of(format!("{file}: {error}"), &error))?
     {
-        return Err(host_graph_refusal(file, version));
+        return Err(host_graph_refusal(file, version).into());
     }
     if version != GRAPH_SCHEMA_VERSION {
         return Err(format!(
             "the code graph at {file} has schema {version}, not {GRAPH_SCHEMA_VERSION}; an ordinary open upgrades an older one, and a newer one needs a newer {PROGRAM}; run {} to upgrade an older one",
             index_command_text(repo, target, name_repo)
-        ));
+        )
+        .into());
     }
     Ok(())
 }

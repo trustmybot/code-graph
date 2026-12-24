@@ -43,7 +43,7 @@ pub use concepts::ConceptAnswer;
 pub use dead_code::{DeadCodeAnswer, DeadCodeOptions};
 pub use diff::GraphDiff;
 pub use duplicates::{DuplicatesOptions, DuplicatesResult};
-pub use error::{ErrorKind, LookupError};
+pub use error::{ErrorKind, GraphError, LookupError};
 pub use find::SymbolRow;
 pub use graph::{
     GRAPH_SCHEMA_VERSION, Graph, GraphCache, PROGRAM_NAME, SharedGraph, newer_graph_refusal,

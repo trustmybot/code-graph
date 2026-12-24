@@ -4,7 +4,7 @@ use crate::args::{self, Parsed, text};
 use crate::build_setup::ignore_graph_folder;
 use crate::commands::{Fail, Out};
 use crate::declare::actor;
-use crate::repo;
+use crate::repo::{self, OnDamage};
 use crate::usage;
 use code_graph_build::database::open_graph_db;
 use code_graph_build::git_source::lazy_commit_reader;
@@ -12,13 +12,14 @@ use code_graph_knowledge::transfer::{
     ImportAnswer, Imported, Knowledge, declares_nothing, export_knowledge, import_knowledge,
     parse_knowledge, refusal_in_new_graph,
 };
-use code_graph_read::{Graph, js_json};
+use code_graph_read::{Graph, GraphError, js_json};
 use rusqlite::TransactionBehavior;
 use serde::Serialize;
 use serde_json::json;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `code-graph knowledge export` and `code-graph knowledge import`.
 pub fn knowledge(args: &[String], cwd: &Path) -> Result<Out, Fail> {
@@ -54,7 +55,11 @@ fn export(values: &Parsed, cwd: &Path) -> Result<Out, Fail> {
             repo::index_command_text(&top, "HEAD", name_repo)
         )));
     }
-    let out = values.text("out").map(|out| repo::resolve(cwd, out));
+    // Standard output under a file's name takes the text alone, as with no `--out`.
+    let out = values
+        .text("out")
+        .map(|out| repo::resolve(cwd, out))
+        .filter(|out| descriptor(Path::new(out)).as_deref() != Some("1"));
     if let Some(out) = &out
         && is_graph_file(Path::new(out), Path::new(&file))
     {
@@ -63,17 +68,18 @@ fn export(values: &Parsed, cwd: &Path) -> Result<Out, Fail> {
         )));
     }
     let (text, is_empty) = exported(&file, &top, name_repo)
-        .map_err(|fail| fail.with_damage_advice(&file, &top, name_repo))?;
+        .map_err(|fail| fail.with_damage_advice(OnDamage::Move, &file, &top, name_repo))?;
     let Some(out) = out else {
         // The line end is written by the caller, so the output is the file `--out` writes.
         return Ok(vec![text.trim_end_matches('\n').to_string()]);
     };
-    if is_empty && Path::new(&out).is_file() {
+    let path = Path::new(&out);
+    if is_empty && path.is_file() && descriptor(path).is_none() {
         return Err(Fail::Failure(format!(
             "{out} was left as it is: the graph of {top} declares no area, concept or database, so an export would replace that file with one that holds nothing; name another file, or remove that one first"
         )));
     }
-    replace_file(Path::new(&out), &text).map_err(|error| {
+    replace_file(path, &text).map_err(|error| {
         Fail::Failure(format!(
             "could not write {out}, which is left as it was: {error}"
         ))
@@ -87,28 +93,45 @@ fn export(values: &Parsed, cwd: &Path) -> Result<Out, Fail> {
 
 /// What the graph in `file` declares, as the text of an export, and whether that is nothing.
 fn exported(file: &str, top: &str, name_repo: bool) -> Result<(String, bool), Fail> {
-    let failure = |error: rusqlite::Error| Fail::Failure(format!("{file}: {error}"));
+    let failure =
+        |error: rusqlite::Error| Fail::from(GraphError::of(format!("{file}: {error}"), &error));
     let mut graph = Graph::open(file)?;
-    repo::refuse_other_schema(&mut graph, file, top, "HEAD", name_repo).map_err(Fail::Failure)?;
+    repo::refuse_other_schema(&mut graph, file, top, "HEAD", name_repo)?;
     graph.begin_reading()?;
     let db = graph.connection();
     let text = export_knowledge(db).map_err(failure)?;
     Ok((text, declares_nothing(db).map_err(failure)?))
 }
 
+/// As many links as Linux follows; a longer chain is a loop, which the write then fails on.
+const LINKS_MAX: usize = 40;
+
+/// `path`, then each path its symlinks lead to in turn.
+fn link_chain(path: &Path) -> impl Iterator<Item = PathBuf> {
+    std::iter::successors(Some(path.to_path_buf()), |link| {
+        let next = fs::read_link(link).ok()?;
+        // A relative link is read against the folder it is in.
+        Some(link.parent().unwrap_or(Path::new("/")).join(next))
+    })
+    .take(LINKS_MAX + 1)
+}
+
+/// The number of the open file descriptor `path` names, as `/dev/stdout` and `/dev/fd/3` do; `None`
+/// for any other path. What it leads to may be a regular file, which a redirect of the shell opened.
+fn descriptor(path: &Path) -> Option<String> {
+    link_chain(path).find_map(|link| {
+        let folder = link.parent()?;
+        let holds_descriptors = folder == Path::new("/dev/fd")
+            || (folder.starts_with("/proc") && folder.ends_with("fd"));
+        holds_descriptors.then(|| link.file_name().map(|name| name.to_string_lossy().into()))?
+    })
+}
+
 /// The file a write to `path` reaches through its symlinks, there or not yet.
 fn link_target(path: &Path) -> PathBuf {
-    /// As many links as Linux follows; a longer chain is a loop, which the write then fails on.
-    const LINKS_MAX: usize = 40;
-    let mut target = path.to_path_buf();
-    for _ in 0..LINKS_MAX {
-        let Ok(next) = fs::read_link(&target) else {
-            break;
-        };
-        // A relative link is read against the folder it is in.
-        target = target.parent().unwrap_or(Path::new("/")).join(next);
-    }
-    target
+    link_chain(path)
+        .last()
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// Whether a write to `out` reaches the graph file `graph`, which is there, or one of the files
@@ -164,25 +187,33 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Writes `text` to `path` whole or not at all: to a new file beside it, which then takes its name,
 /// so any failure leaves the file there with its old bytes. A symlink is followed and stays, and the
-/// file keeps its permissions. A pipe or a device holds no old bytes and is written as it is.
+/// file keeps its permissions. A pipe, a device or an open file descriptor is written as it is.
 fn replace_file(path: &Path, text: &str) -> io::Result<()> {
-    let permissions = match fs::metadata(path) {
-        Ok(there) if !there.is_file() => return fs::write(path, text),
+    let there = match fs::metadata(path) {
+        Ok(there) if !there.is_file() || descriptor(path).is_some() => {
+            // Added to the end: a descriptor may lead to a file that holds an earlier command's output,
+            // which Linux opens anew, at its start.
+            return OpenOptions::new()
+                .append(true)
+                .open(path)?
+                .write_all(text.as_bytes());
+        }
         Ok(there) => {
             // A file its owner made read-only is refused, as a write to it would be.
             OpenOptions::new().write(true).open(path)?;
-            Some(there.permissions())
+            Some(there)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
     let target = link_target(path);
-    let beside = target.with_file_name(format!(".code-graph-export-{}.tmp", std::process::id()));
-    let mut new = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&beside)?;
-    let written = fill(&mut new, text, permissions);
+    // A process id alone comes back once its process has ended.
+    let started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos());
+    let run = format!("{}-{started}", std::process::id());
+    let (mut new, beside) = new_file_beside(&target, there.is_some(), &run)?;
+    let written = fill(&mut new, text, there.as_ref());
     // Closed before it is renamed, which Windows needs.
     drop(new);
     written
@@ -192,13 +223,62 @@ fn replace_file(path: &Path, text: &str) -> io::Result<()> {
         })
 }
 
-/// Writes `text` to the new file `file` through to the disk, and gives it `permissions`.
-fn fill(file: &mut File, text: &str, permissions: Option<fs::Permissions>) -> io::Result<()> {
+/// Makes a file beside `target` under a name nothing has yet, whatever a killed run left there. A
+/// `private` one is its owner's alone until it gets the permissions of the file it replaces;
+/// any other has those a new file gets, as `target` then does. `run` tells this run's names from
+/// those of others.
+fn new_file_beside(target: &Path, private: bool, run: &str) -> io::Result<(File, PathBuf)> {
+    /// More names than could be taken by chance, so a file system that calls each taken ends the loop.
+    const TRIES_MAX: u32 = 1000;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut tried = 0;
+    loop {
+        let beside = target.with_file_name(format!(".code-graph-export-{run}-{tried}.tmp"));
+        match options.open(&beside) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && tried < TRIES_MAX => {
+                tried += 1;
+            }
+            opened => return opened.map(|file| (file, beside)),
+        }
+    }
+}
+
+/// Writes `text` to the new file `file` through to the disk, and gives it the permissions of the file
+/// it replaces, `there`.
+fn fill(file: &mut File, text: &str, there: Option<&fs::Metadata>) -> io::Result<()> {
     file.write_all(text.as_bytes())?;
-    if let Some(permissions) = permissions {
-        file.set_permissions(permissions)?;
+    if let Some(there) = there {
+        file.set_permissions(permissions_like(there, file)?)?;
     }
     file.sync_all()
+}
+
+/// The permissions of `there` for `file`, which is given its group; without those of the group when
+/// it cannot be, as they would let another group read it.
+#[cfg(unix)]
+fn permissions_like(there: &fs::Metadata, file: &File) -> io::Result<fs::Permissions> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+    let has_its_group =
+        file.metadata()?.gid() == there.gid() || fchown(file, None, Some(there.gid())).is_ok();
+    let mode = there.permissions().mode();
+    Ok(fs::Permissions::from_mode(if has_its_group {
+        mode
+    } else {
+        mode & !0o070
+    }))
+}
+
+#[cfg(not(unix))]
+fn permissions_like(there: &fs::Metadata, _file: &File) -> io::Result<fs::Permissions> {
+    Ok(there.permissions())
 }
 
 fn import(file: &str, values: &Parsed, cwd: &Path) -> Result<Out, Fail> {
@@ -217,8 +297,8 @@ fn import(file: &str, values: &Parsed, cwd: &Path) -> Result<Out, Fail> {
     {
         return Err(refused(reason));
     }
-    let imported = import_into(&graph, &top, &knowledge, &refused)
-        .map_err(|fail| fail.with_damage_advice(&graph, &top, name_repo))?;
+    let imported = import_into(&graph, &top, &knowledge, &from)
+        .map_err(|fail| fail.with_damage_advice(OnDamage::Export, &graph, &top, name_repo))?;
     if values.flag("json") {
         return Ok(vec![json_text(&imported)?]);
     }
@@ -227,26 +307,31 @@ fn import(file: &str, values: &Parsed, cwd: &Path) -> Result<Out, Fail> {
 }
 
 /// Writes `knowledge` into the graph file `graph` of the repo `top`, made when there is none, in one
-/// transaction; `refused` words a failure after which nothing was written.
+/// transaction; a failure, after which nothing was written, names the file `from` they were read from.
 fn import_into(
     graph: &str,
     top: &str,
     knowledge: &Knowledge,
-    refused: &impl Fn(String) -> Fail,
+    from: &str,
 ) -> Result<Imported, Fail> {
-    let mut db = open_graph_db(Path::new(graph), repo::PROGRAM).map_err(Fail::Failure)?;
+    let mut db = open_graph_db(Path::new(graph), repo::PROGRAM)?;
     ignore_graph_folder(graph).map_err(Fail::Failure)?;
-    let failure = |error: rusqlite::Error| refused(error.to_string());
+    let worded = |reason: &str| format!("nothing was imported from {from}: {reason}");
+    let failed = |error: GraphError| {
+        let message = worded(&error.message);
+        Fail::from(error.worded(message))
+    };
+    let failure = |error: rusqlite::Error| failed(error.into());
     let writing = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(failure)?;
     let answer = import_knowledge(&writing, &actor(), knowledge, |commit: &str| {
         lazy_commit_reader(top, commit)
     })
-    .map_err(|error| refused(error.to_string()))?;
+    .map_err(|error| failed(error.into()))?;
     let imported = match answer {
         ImportAnswer::Imported(imported) => imported,
-        ImportAnswer::Refused { reason } => return Err(refused(reason)),
+        ImportAnswer::Refused { reason } => return Err(Fail::Failure(worded(&reason))),
     };
     writing.commit().map_err(failure)?;
     Ok(imported)
@@ -288,4 +373,39 @@ fn import_lines(imported: &Imported, from: &str, index: &str) -> Vec<String> {
         ));
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{descriptor, new_file_beside};
+    use std::fs;
+    use std::path::Path;
+
+    #[test]
+    fn a_new_file_takes_no_name_that_is_there_and_a_private_one_is_its_owners_alone() {
+        let folder =
+            std::env::temp_dir().join(format!("code-graph-new-file-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let target = folder.join("kept.json");
+        let made: Vec<_> = (0..3)
+            .map(|_| new_file_beside(&target, true, "run").unwrap().1)
+            .collect();
+        assert!(made[0] != made[1] && made[1] != made[2] && made[0] != made[2]);
+        #[cfg(unix)]
+        for file in &made {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o177, 0, "{mode:o}");
+        }
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn an_open_file_descriptor_is_told_by_its_folder() {
+        let number = |path: &str| descriptor(Path::new(path));
+        assert_eq!(number("/dev/fd/3").as_deref(), Some("3"));
+        assert_eq!(number("/proc/self/fd/1").as_deref(), Some("1"));
+        assert_eq!(number("/dev/null"), None);
+        assert_eq!(number("/fd/1"), None);
+    }
 }

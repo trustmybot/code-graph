@@ -224,7 +224,8 @@ are written by people and agents, and live only in `.code-graph/graph.db`.
 |---|---|
 | A newer `code-graph` upgrades it | Kept, each as it was |
 | `code-graph index`, with or without `--force`, rebuilds the code's part | Kept. The areas and concepts are checked against the new code, and one whose code is gone is marked broken, never dropped |
-| It is deleted, or damaged so that it no longer opens | Lost, unless you exported them. See the steps below |
+| It is damaged | Often still readable. See the steps below |
+| It is gone | Back from an earlier export: `code-graph index`, then `code-graph knowledge import <file>` |
 
 `code-graph knowledge export` writes them all as one JSON file, wherever you say, and
 `code-graph knowledge import` reads it back:
@@ -235,15 +236,18 @@ code-graph knowledge export --out ~/backups/shop.json   # without --out, to stan
 
 Keep the file outside the repo, as code-graph itself puts nothing in a repo's history.
 
-**When the graph is deleted or damaged**, build it again and import the last export. On a damaged
-`graph.db`, `index` and `knowledge import` stop with an error that names the file, and no command
-deletes it:
+**When `graph.db` is damaged**, `index` and `knowledge import` stop with an error that names the file
+and prints these steps. Do them in this order, and keep the damaged file, as it may hold the only copy:
 
 ```sh
-rm .code-graph/graph.db                             # the damaged file, when there is one
-code-graph index                                    # the graph is made again, with nothing declared
-code-graph knowledge import ~/backups/shop.json     # every area, concept and database is back
+code-graph knowledge export --out ~/backups/saved.json   # works when the damage is elsewhere in the file
+mkdir .code-graph/damaged && mv .code-graph/graph.db* .code-graph/damaged/   # with its -wal and -shm files
+code-graph index                                         # a new graph, with nothing declared yet
+code-graph knowledge import ~/backups/saved.json         # every area, concept and database is back
 ```
+
+When the export fails too, what was declared cannot be read from the file: it writes nothing, and its
+error starts at the move. Import an earlier export then.
 
 - **The file keeps** each area with its patterns, parent and placements, each concept with its anchors
   and design page, and each database with its patterns. The built-in `tests` area is in it too, as you

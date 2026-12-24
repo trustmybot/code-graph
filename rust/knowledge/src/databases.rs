@@ -46,9 +46,10 @@ fn load(row: &Row) -> rusqlite::Result<NamedDatabase> {
     })
 }
 
-/// `listDatabases`: the named databases, by name.
+/// `listDatabases`: the named databases, by name. Read from the table and no index of it, so an
+/// export does not depend on more of a damaged file than it must.
 pub fn list_databases(db: &Connection) -> rusqlite::Result<Vec<NamedDatabase>> {
-    db.prepare(&format!("{COLUMNS} ORDER BY name"))?
+    db.prepare(&format!("{COLUMNS} NOT INDEXED ORDER BY name"))?
         .query_map([], load)?
         .collect()
 }

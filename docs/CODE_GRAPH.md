@@ -712,19 +712,22 @@ Areas, concepts and named databases are written by people and agents, so no buil
 |---|---|
 | An upgrade to a newer schema | Each is kept unchanged, from schema 1 on; placements exist since schema 20 and named databases since schema 22 |
 | A rebuild, `code-graph index --force` included | Each is kept. Areas and concepts are re-checked: their status may change, what was declared does not |
-| The file is deleted or damaged | All are lost. An earlier export brings them back, by the steps below |
+| The file is damaged | They can often still be read from it, by the steps below. Else an earlier export brings them back |
+| The file is gone | An earlier export brings them back: run `code-graph index`, then `code-graph knowledge import <file>` |
 
-**To recover from a deleted or damaged graph:**
+**To recover from a damaged graph**, in this order:
 
-1. Delete the damaged `.code-graph/graph.db`, when there is one.
-2. Run `code-graph index`, which builds the code's part again.
-3. Run `code-graph knowledge import <file>` with the last export.
+1. Run `code-graph knowledge export --out <a new file>`. It works when the damage is elsewhere in the file, since it reads only the tables of what was declared.
+2. Move `.code-graph/graph.db` aside, with `graph.db-wal` and `graph.db-shm` when they are there, and keep them.
+3. Run `code-graph index`, which builds a new graph.
+4. Run `code-graph knowledge import <file>` with the file of step 1, or an earlier export when step 1 failed.
 
-On a damaged file `index`, `knowledge import` and `knowledge export` stop, leave it as it is and name it with these steps. No command deletes it, since it holds the only copy of what was declared after the last export.
+When `index` or `knowledge import` stops on the damage, its error names the file and prints these steps. When `knowledge export` itself does, the declared entries cannot be read from the file: it writes nothing, never a part of them, and its steps start at the move. The file is judged damaged by SQLite's result code (`SQLITE_CORRUPT`, `SQLITE_NOTADB`) or by a table its schema version says it has and it lacks, never by the words of an error. No command moves or removes the file, as it may hold the only copy of what was declared.
 
 **`code-graph knowledge export [--out <file>]`** writes them as one JSON text to the file, or to standard output, and then writes no file ([transfer.rs](../rust/knowledge/src/transfer.rs)). It only reads the graph. code-graph puts nothing in a repo's history, so keep the file outside the repo.
 
-- **`--out` replaces a file whole or not at all.** The text goes to a new file beside it, which then takes its name, so a full disk leaves the old export as it was. A symlink is followed to its target.
+- **`--out` replaces a file whole or not at all.** The text goes to a new file beside it, which then takes its name, so a full disk leaves the old export as it was. A symlink is followed to its target. The new file is never readable by more people than the one it replaces.
+- **A pipe, a device or an open file (`/dev/stdout`, `/dev/fd/3`) is written directly**, after what it holds. `--out /dev/stdout` gives the text alone, as with no `--out`.
 - **`--out` never replaces the graph.** The export is refused, with nothing written, when the file is `graph.db` or one SQLite keeps beside it (`-wal`, `-shm`, `-journal`), also through a relative path, a symlink, a hard link or another letter case where the file system ignores case. Edge case: on Windows a hard link to the graph is not refused; only that name gets the new file, and the graph stays.
 - **A graph with nothing declared replaces no file.** The export is refused, since after a lost graph it would put an empty file in the place of a good one. The built-in "tests" area counts only once someone changed it. A file that is not there yet is written.
 
