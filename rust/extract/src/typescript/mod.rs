@@ -6,6 +6,7 @@
 mod data_members;
 mod exports;
 mod files;
+mod function_values;
 pub mod globals;
 mod load;
 pub mod paths;
@@ -37,6 +38,7 @@ use crate::tree16::{
     end_point, normalized_hash, signature_of, start, start_point,
 };
 use data_members::{DataMembers, interface_bases};
+use function_values::FunctionValues;
 use load::{Loads, Taken};
 pub(crate) use scope::local_binding;
 use scope::{
@@ -1381,6 +1383,8 @@ struct Walk<'t, 's> {
     type_rows: HashMap<usize, usize>,
     /// The node of the scope each such row's type is declared in.
     type_scopes: HashMap<usize, Option<usize>>,
+    /// The functions and classes met as values so far, joined at the end (`write_function_values`).
+    function_values: FunctionValues<'t>,
 }
 
 impl<'t> Walk<'t, '_> {
@@ -1842,6 +1846,7 @@ impl<'t> Walk<'t, '_> {
                 let key = format!("class\u{0}{}", start(node));
                 let row = self.definition(node, labels::TYPE, n.clone(), at.container, Some(key));
                 self.keep_type_row(node, row);
+                self.keep_declared(node, row);
                 let bases = bases_of(src, node);
                 let fields = fields_of(src, node);
                 let symbol = self.out.symbol_mut(row);
@@ -2002,6 +2007,7 @@ impl<'t> Walk<'t, '_> {
                     }
                 });
             }
+            self.keep_read(node, at.scope);
             if t == "identifier" {
                 self.key_read(at.scope, node);
             }
@@ -2131,6 +2137,7 @@ impl<'t> Walk<'t, '_> {
         inner.container = row;
         if !f.unnamed {
             inner.owner = row;
+            self.keep_function(node, row, at.scope);
         }
     }
 
@@ -2718,6 +2725,7 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
         type_uses: Vec::new(),
         type_rows: HashMap::new(),
         type_scopes: HashMap::new(),
+        function_values: FunctionValues::default(),
     };
     let top = Around {
         scope: 0,
@@ -2728,7 +2736,13 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
     };
     walk.visit(root, &top);
     walk.write_type_uses(root);
-    for (name, own) in exports::own_exports(&text, root, rel_path, &walk.bindings, &walk.loads) {
+    let own_exports = exports::own_exports(&text, root, rel_path, &walk.bindings, &walk.loads);
+    let in_place = own_exports.iter().filter_map(|(_, own)| match own {
+        exports::Own::Function(at) => Some(*at),
+        _ => None,
+    });
+    walk.write_function_values(&in_place.collect());
+    for (name, own) in own_exports {
         match own {
             exports::Own::Name(original) => walk.export_own(name, original),
             exports::Own::Function(at) => walk.export_in_place(name, at),

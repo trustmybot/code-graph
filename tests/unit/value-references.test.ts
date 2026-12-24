@@ -603,8 +603,8 @@ const HELD_ACCESSOR_FILES: Record<string, string> = {
   "src/ref.ts": [
     "export function makeRef() { let held = 1; return { get value() { return held; }, set value(x) { held = x; } }; }",
     "export function useRef() { const r = makeRef(); r.value = 2; return r.value; }",
-    "export function makeIdle() { return { get idle() { return 1; }, set idle(x: number) {} }; }",
-    "export function makeOwn() { return { get own() { return 1; }, set own(x: number) { if (x !== this.own) this.own = x; } }; }",
+    "export function makeIdle() { const held = { get idle() { return 1; }, set idle(x: number) {} }; return 1; }",
+    "export function makeOwn() { const held = { get own() { return 1; }, set own(x: number) { if (x !== this.own) this.own = x; } }; return 1; }",
     "export function makeNamed() {",
     "  return {",
     "    get 'named'() { return 1; },",

@@ -1441,3 +1441,64 @@ fn a_call_of_a_holder_keeps_the_default_the_file_gives_it() {
         assert_eq!(held(src), expected, "{src}");
     }
 }
+
+/// Each `references` edge whose target the file's own rules prove, as `source target`.
+fn function_values(src: &str) -> Vec<String> {
+    let out = extract_typescript("tsx", "src/a.tsx", src).expect("an extraction");
+    out.edges
+        .iter()
+        .filter(|e| e.kind == "references")
+        .filter_map(|e| Some((e.src, e.target?)))
+        .map(|(from, to)| {
+            let name = |row: usize| out.symbols[row].qualified_name.as_str();
+            format!("{} {}", name(from), name(to))
+        })
+        .collect()
+}
+
+#[test]
+fn a_nested_function_is_used_where_its_name_is_read_not_where_it_is_hidden_or_called() {
+    let src = "function f() { function g() {} use(g); use(g); return () => g; }
+function called() { function g() {} return g(); }
+function hidden() { function g(g) { return g; } return (g) => g; }
+function again() { const tick = () => { setTimeout(tick); }; }
+";
+    assert_eq!(
+        function_values(src),
+        vec!["f g", "function at line 1 g"],
+        "one edge from each reader, none for a call, a parameter or the function itself"
+    );
+}
+
+#[test]
+fn a_function_in_a_value_position_is_used_by_the_symbol_that_owns_it() {
+    let src = "function f(on = { start() {} }) {
+  x.stop = () => 1;
+  (function run() {})();
+  return <A items={[function item() {}]} go={() => ({ deep() {} })} />;
+}
+class C { table = { cell: () => 1 }; go = () => 1; }
+export default { fetch() {} };
+const file = { row: () => 1 };
+";
+    assert_eq!(
+        function_values(src),
+        vec![
+            "f start",
+            "f stop",
+            "f item",
+            "callback of `go` deep",
+            "src/a.tsx fetch"
+        ],
+        "a callee, a class's field and a file's variable are other rules'"
+    );
+}
+
+#[test]
+fn a_member_of_a_literal_a_local_holds_is_used_where_the_local_is_read() {
+    let src = "function f(k) { const h = { a: () => 1, ...{ b() {} } }; h[k](); }
+function g() { const h = { a: () => 1 }; { const h = 1; use(h); } }
+function k(c) { const pick = c || function late() {}; pick(); }
+";
+    assert_eq!(function_values(src), vec!["f a", "f b", "k late"]);
+}
