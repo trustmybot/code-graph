@@ -307,11 +307,52 @@ const JAVA: Record<string, string> = {
     "  public static void main(String[] a) { all(new Impl()); all(new Heir()); }",
     "}",
   ),
+  // A type parameter hides which overload implements a member: each class that `Fill` calls has one that does.
+  "src/main/java/fill/Slot.java": java("fill", "public interface Slot<T> { void fill(T t); }"),
+  "src/main/java/fill/Text.java": java("fill", "public interface Text { void fill(String s); }"),
+  "src/main/java/fill/Plain.java": java("fill", "public class Plain {", "  public void fill(String s) {}", "}"),
+  "src/main/java/fill/Beside.java": java("fill", "public class Beside extends Plain implements Slot<String> {", "  public void fill(Long idle) {}", "  public void fill(Long idle, int two) {}", "}"),
+  "src/main/java/fill/Bound.java": java("fill", "public class Bound<T extends Number> {", "  public void fill(T idle) {}", "  public void fill(String s) {}", "}"),
+  "src/main/java/fill/Under.java": java("fill", "public class Under extends Bound<Integer> implements Slot<String> {}"),
+  "src/main/java/fill/Own.java": java("fill", "public class Own<T extends Number> implements Slot<String> {", "  public void fill(T idle) {}", "  public void fill(String s) {}", "}"),
+  // `Far` inherits neither the private nor the abstract method, so `Top.fill(T)` is the one that runs.
+  "src/main/java/fill/Top.java": java("fill", "public abstract class Top<T> {", "  private void fill(String idle) {}", "  public void fill(T t) {}", "}"),
+  "src/main/java/fill/Mid.java": java("fill", "public class Mid<U> extends Top<U> {}"),
+  "src/main/java/fill/Far.java": java("fill", "public class Far extends Mid<String> implements Text {}"),
+  "src/main/java/fill/Root.java": java("fill", "public abstract class Root {", "  public abstract void fill(String s);", "}"),
+  "src/main/java/fill/Stem.java": java("fill", "public abstract class Stem<T> extends Root {", "  public void fill(T t) {}", "}"),
+  "src/main/java/fill/Leaf.java": java("fill", "public class Leaf extends Stem<String> implements Text {}"),
+  "src/main/java/fill/Local.java": java(
+    "fill",
+    "public class Local {",
+    "  static <T extends Number> Slot<String> make() {",
+    "    class Inside implements Slot<String> {",
+    "      public void fill(T idle) {}",
+    "      public void fill(String s) {}",
+    "    }",
+    "    return new Inside();",
+    "  }",
+    "}",
+  ),
+  // `Text.fill(String)` is `Sure`'s own beside one it inherits, and one `Kin` inherits beside its own.
+  "src/main/java/fill/Sure.java": java("fill", "public class Sure extends Bound<Integer> implements Text {", "  public void fill(String s) {}", "  public void fill(Long idle) {}", "}"),
+  "src/main/java/fill/Kin.java": java("fill", "public class Kin extends Plain implements Text {", "  public void fill(Long idle) {}", "}"),
+  "src/main/java/fill/Fill.java": java(
+    "fill",
+    "public class Fill {",
+    "  static void slot(Slot<String> s) { s.fill(\"x\"); }",
+    "  static void text(Text t) { t.fill(\"x\"); }",
+    "  static void all() {",
+    "    slot(new Beside()); slot(new Under()); slot(new Own<Integer>()); slot(Local.make());",
+    "    text(new Far()); text(new Leaf()); text(new Sure()); text(new Kin());",
+    "  }",
+    "}",
+  ),
   "src/main/java/geo/Use.java": java(
     "geo",
     "public class Use {",
     "  static double all(Shape<Integer> s, Base b, Shape.Part p) { s.put(1); p.run(); return s.area() + s.twice() + b.load(); }",
-    "  public static void main(String[] a) { all(new Circle(), new Circle(), new far.Far()); new Loose(); new Values().run(); new Below(); }",
+    "  public static void main(String[] a) { all(new Circle(), new Circle(), new far.Far()); new Loose(); new Values().run(); new Below(); fill.Fill.all(); }",
     "}",
   ),
 };
@@ -360,11 +401,29 @@ inBoth("java", JAVA, { runs: javaFound, required: jdkRequired, name: "JDK" }, (l
     expect(unused(layer)).toEqual(expect.arrayContaining(["Impl.skip", "Held.skip"]));
   });
 
+  test("with a type parameter in the way, each method of the class that takes as many parameters may implement the member, its own and an inherited one", () => {
+    // The package's import lines come first: a class's first method is on line 5, `Inside`'s on line 7.
+    each(["Plain.fill", "Bound.fill", "Own.fill", "Inside.fill", "Stem.fill"], (name) => expect(at(name)).toEqual([]));
+    // The one that takes one more parameter implements nothing.
+    expect(at("Beside.fill")).toEqual([6]);
+  });
+
+  test("a private or an abstract method that takes the member's types does not hide the inherited one that runs", () => {
+    expect(at("Top.fill")).not.toContain(6);
+    expect(at("Stem.fill")).toEqual([]);
+  });
+
+  test("a method that surely implements the member leaves the overloads beside it unused, in the class or inherited", () => {
+    expect(at("Sure.fill")).toEqual([6]);
+    expect(at("Kin.fill")).toEqual([5]);
+  });
+
   test("a type's heritage clause is an edge to each type of the repo it names", () => {
     const above = db()
       .query("SELECT s.qualified_name || ' ' || d.qualified_name AS pair FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND e.kind = 'uses_type' AND e.hint = '<heritage>' ORDER BY pair")
       .all(layer) as { pair: string }[];
-    expect(above.map((row) => row.pair)).toEqual(["Again Kept", "Again Shape", "Below Values", "Circle Base", "Circle Shape", "Far Kept", "Far Shape.Part", "Heir Held", "Heir Sink", "Impl Sink"]);
+    expect(above.map((row) => row.pair)).toEqual(["Again Kept", "Again Shape", "Below Values", "Beside Plain", "Beside Slot", "Circle Base", "Circle Shape", "Far Kept", "Far Mid", "Far Shape.Part", "Far Text", "Heir Held", "Heir Sink", "Impl Sink",
+      "Inside Slot", "Kin Plain", "Kin Text", "Leaf Stem", "Leaf Text", "Mid Top", "Own Slot", "Stem Root", "Sure Bound", "Sure Text", "Under Bound", "Under Slot"]);
   });
 });
 
