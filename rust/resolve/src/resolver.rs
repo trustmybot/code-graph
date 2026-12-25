@@ -6,15 +6,16 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use code_graph_extract::contract::{
-    ExternalLookup, ExtractedEdge, ExtractedExport, IMPLEMENTS, JavaFacts, JavaUse, LOADED,
-    LOADED_VARIABLE, RE_EXPORT, READS_FILE, RUNS, TYPE_USE, TYPE_USE_OF_VALUE, UNKNOWN_PATH,
-    WHOLE_EXPORT, WHOLE_MODULE, WHOLE_READ, labels,
+    ExternalLookup, ExtractedEdge, ExtractedExport, GO_IMPORT, GO_PACKAGE, IMPLEMENTS, JavaFacts,
+    JavaUse, LOADED, LOADED_VARIABLE, RE_EXPORT, READS_FILE, RUNS, TYPE_USE, TYPE_USE_OF_VALUE,
+    UNKNOWN_PATH, WHOLE_EXPORT, WHOLE_MODULE, WHOLE_READ, labels,
 };
 use code_graph_extract::settings::keys::setting_name;
 use serde::{Deserialize, Serialize};
 
 use crate::builtins;
 use crate::follow::{self, Answer, CYCLE_STEPS_MAX, NotKnown, Step};
+use crate::go_packages::{GoPackages, is_go_package_edge};
 use crate::import_config::{ImportConfig, ImportTarget, file_candidates};
 use crate::posix;
 use crate::rust_modules::{ModuleTree, RUST_FILE, module_at};
@@ -30,7 +31,7 @@ pub const NAME_ONLY_EDGES: [&str; 1] = ["covers"];
 pub const VALUE_REFERENCE: &str = "references";
 /// Edges kept only on proof (`PROOF_ONLY_EDGES`): one the resolver cannot tie to a node is neither
 /// stored nor counted as unresolved, but for an `IMPLEMENTS` edge, which is stored with no end.
-pub const PROOF_ONLY_EDGES: [&str; 8] = [
+pub const PROOF_ONLY_EDGES: [&str; 10] = [
     "reads_config",
     FIELD_EDGES[0],
     FIELD_EDGES[1],
@@ -39,6 +40,8 @@ pub const PROOF_ONLY_EDGES: [&str; 8] = [
     TYPE_USE,
     RE_EXPORT,
     IMPLEMENTS,
+    GO_PACKAGE,
+    GO_IMPORT,
 ];
 
 /// Whether an edge is kept only on proof: one of `PROOF_ONLY_EDGES`, a run of a script by its path,
@@ -409,6 +412,7 @@ pub struct Resolver {
     settings: HashMap<String, HashMap<String, u64>>,
     packages: RefCell<HashMap<String, bool>>,
     config: ImportConfig,
+    go: GoPackages,
     exports: HashMap<String, Vec<ExtractedExport>>,
     java_packages: java::JavaPackages,
     rust_modules: ModuleTree,
@@ -418,7 +422,7 @@ pub struct Resolver {
 
 impl Resolver {
     /// `tree_files` is every file path of the commit, those left out by rule included; it moves only
-    /// `unresolved_imports`.
+    /// `unresolved_imports` and what a Go name of another file is.
     pub fn new(
         candidates: Vec<Candidate>,
         pending: &[Pending],
@@ -426,6 +430,7 @@ impl Resolver {
         exports: HashMap<String, Vec<ExtractedExport>>,
         tree_files: &HashSet<String>,
     ) -> Self {
+        let go = GoPackages::new(&candidates, pending, config.go_modules(), tree_files);
         let mut resolver = Self {
             java_packages: java::JavaPackages::new(&candidates),
             candidates,
@@ -447,6 +452,7 @@ impl Resolver {
             packages: RefCell::new(HashMap::new()),
             config,
             rust_modules: ModuleTree::new(&exports),
+            go,
             exports,
             unresolved_imports: 0,
         };
@@ -1740,6 +1746,9 @@ impl Resolver {
         let kind = edge.kind.as_str();
         if NAME_ONLY_EDGES.contains(&kind) {
             return Ok(None);
+        }
+        if is_go_package_edge(edge) {
+            return Ok(exact(self.go.target(from, edge)));
         }
         if kind == "reads_config" {
             return Ok(exact(self.setting_target(from, edge)));

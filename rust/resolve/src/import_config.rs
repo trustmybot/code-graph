@@ -2,18 +2,20 @@
 //! (trustmybot/tmb#147): through a tsconfig's or jsconfig's
 //! `paths` and `baseUrl`, by the nearest config above the importing file, or through the name of a
 //! package whose package.json is in the repo. Nothing is guessed: an import that names no file of
-//! the repo stays unresolved.
+//! the repo stays unresolved. It also holds the text of each go.mod, which `go_packages` reads.
 use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
+use crate::go_packages::MODULE_FILE;
 use crate::json::{self, JsValue};
 use crate::posix;
 
-/// The config files an index reads besides the source: every package.json, tsconfig*.json and jsconfig*.json.
+/// The config files an index reads besides the source: every package.json, tsconfig*.json
+/// and jsconfig*.json, and every go.mod.
 pub fn is_import_config_path(rel_path: &str) -> bool {
     let name = posix::basename(rel_path);
-    if name == "package.json" {
+    if name == "package.json" || name == MODULE_FILE {
         return true;
     }
     // /^[tj]sconfig(\..+)?\.json$/
@@ -243,13 +245,21 @@ pub struct ImportConfig {
     configs: HashMap<String, CompilerPaths>,
     /// The packages of each name.
     packages: HashMap<String, Vec<RepoPackage>>,
+    /// The text of each go.mod, by its path.
+    go_modules: HashMap<String, String>,
 }
 
 impl ImportConfig {
     /// `files` holds each config file's repo path and its text, in the order the build lists them.
     pub fn new<P: AsRef<str>, T: AsRef<str>>(files: &[(P, T)]) -> Self {
         let mut parsed: Vec<(String, JsValue)> = Vec::new();
+        let mut config = Self::default();
         for (file, text) in files {
+            if posix::basename(file.as_ref()) == MODULE_FILE {
+                let (file, text) = (file.as_ref().to_string(), text.as_ref().to_string());
+                config.go_modules.insert(file, text);
+                continue;
+            }
             if let Some(json) = parse_jsonc(text.as_ref()) {
                 let file = file.as_ref();
                 // A path given twice keeps its first place and its last text, as a Map's set does.
@@ -261,7 +271,6 @@ impl ImportConfig {
         }
         let by_path: HashMap<&str, &JsValue> =
             parsed.iter().map(|(f, j)| (f.as_str(), j)).collect();
-        let mut config = Self::default();
         let built: Vec<(String, String, String)> = parsed
             .iter()
             .filter(|(file, _)| posix::basename(file) != "package.json")
@@ -305,6 +314,11 @@ impl ImportConfig {
             config.configs.insert(dir, paths);
         }
         config
+    }
+
+    /// The text of each go.mod, by its path.
+    pub fn go_modules(&self) -> &HashMap<String, String> {
+        &self.go_modules
     }
 
     /// The config that governs a file: the nearest folder above it with one.

@@ -3,6 +3,7 @@
 //! its target and each call its state, and resolves only on proof.
 pub mod builtins;
 mod follow;
+pub mod go_packages;
 pub mod import_config;
 pub mod json;
 pub mod paths;

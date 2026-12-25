@@ -58,7 +58,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/cpp": ["cpp", "c-family-fields", "native/c-cpp"],
   "rust/extract/src/css": ["stylesheets", "stylesheet-selectors"],
   "rust/extract/src/depth": ["deep-files"],
-  "rust/extract/src/go": ["go", "go-fields", "go-value-reads", "native/go-java", "dead-languages"],
+  "rust/extract/src/go": ["go", "go-fields", "go-value-reads", "go-package-reads", "native/go-java", "dead-languages"],
   "rust/extract/src/html": ["selector-links"],
   "rust/extract/src/java": ["java", "java-fields", "java-value-reads", "java-cross-file-reads", "native/go-java", "dead-languages"],
   "rust/extract/src/perl": ["perl", "native/code-languages"],
@@ -122,6 +122,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
 
   "rust/resolve": RESOLVE,
   "rust/resolve/src/follow": [...RESOLVE, "type-uses", "path-constants"],
+  "rust/resolve/src/go_packages": ["go-package-reads"],
   "rust/resolve/src/import_config": [...RESOLVE, "typescript/missed-uses"],
   "rust/resolve/src/json": [...RESOLVE, "deep-files"],
   "rust/resolve/src/paths": ["path-constants", "run-scripts", "dynamic-imports"],

@@ -9,7 +9,10 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 use crate::collector::{CallAt, Collector};
-use crate::contract::{ExternalLookup, ExtractedSymbol, Extraction, labels};
+use crate::contract::{
+    ExternalLookup, ExtractedEdge, ExtractedSymbol, Extraction, GO_IMPORT, GO_PACKAGE,
+    PACKAGE_ELEMENT, PACKAGE_NAME, PACKAGE_OPERAND, labels,
+};
 use crate::js::{clip, one_line};
 use crate::kit::{member_hint, slash_file_row};
 use crate::tree16::{
@@ -115,6 +118,14 @@ fn receiver_base(method: Node<'_>) -> Option<Node<'_>> {
     t
 }
 
+/// The package-level declaration around `node`, or itself.
+fn top_around(node: Node<'_>) -> Node<'_> {
+    ancestors(node)
+        .take_while(|p| p.kind() != "source_file")
+        .last()
+        .unwrap_or(node)
+}
+
 /// The names a package-level declaration binds anywhere inside it ("Declarations and scope").
 fn bound_names(top: Node<'_>, src: &Source16) -> HashSet<String> {
     let mut names = HashSet::new();
@@ -143,6 +154,17 @@ fn bound_names(top: Node<'_>, src: &Source16) -> HashSet<String> {
             | "type_parameter_declaration" => {
                 for n in field_children(node, "name") {
                     add(Some(n));
+                }
+            }
+            // The parameters of one list are all named or none is ("Function types"), but the
+            // grammar reads the first names of a long `a, b, …, k int` as types.
+            "parameter_list" => {
+                let parameters = named(node);
+                let is_named = |p: &Node<'_>| p.child_by_field_name("name").is_some();
+                if parameters.iter().any(is_named) {
+                    for p in parameters.iter().filter(|p| !is_named(p)) {
+                        add(p.child_by_field_name("type"));
+                    }
                 }
             }
             "var_spec" | "const_spec" => {
@@ -184,8 +206,15 @@ fn bound_names(top: Node<'_>, src: &Source16) -> HashSet<String> {
 
 /// What a call's callee names, and where it is written.
 enum Callee<'t> {
-    Bare { name: Node<'t>, indexed: bool },
-    Member { name: Node<'t>, on: Node<'t> },
+    Bare {
+        name: Node<'t>,
+        indexed: bool,
+    },
+    Member {
+        name: Node<'t>,
+        on: Node<'t>,
+        indexed: bool,
+    },
     None,
 }
 
@@ -231,7 +260,7 @@ fn callee(call: Node<'_>) -> Callee<'_> {
         f.child_by_field_name(fields.0),
         f.child_by_field_name(fields.1),
     ) {
-        (Some(name), Some(on)) => Callee::Member { name, on },
+        (Some(name), Some(on)) => Callee::Member { name, on, indexed },
         _ => Callee::None,
     }
 }
@@ -266,10 +295,17 @@ struct Go<'a> {
     made: HashMap<usize, usize>,
     /// The names package-level function declarations bind.
     functions: HashSet<String>,
-    /// The names calls call, by node id: no reads.
+    /// The names and the selectors calls call, by node id: no reads.
     callees: HashSet<usize>,
-    /// The symbols and the names they read, each once.
-    read: HashSet<(usize, String)>,
+    /// Those of `f[x]()`, by node id: a read of a variable `f`, and none of a generic function.
+    elements: HashSet<usize>,
+    /// The names imports give, but for the packages' own names, which their paths do not state.
+    aliases: HashSet<String>,
+    /// Whether an import is `import . "path"`, which may give the file any exported name.
+    dot_import: bool,
+    /// The symbols and the names they read, each once, with the qualifier and the `bound` of one
+    /// another file declares.
+    read: HashSet<(usize, String, Option<String>, Option<&'static str>)>,
 }
 
 impl<'a> Go<'a> {
@@ -283,6 +319,9 @@ impl<'a> Go<'a> {
             made: HashMap::new(),
             functions: HashSet::new(),
             callees: HashSet::new(),
+            elements: HashSet::new(),
+            aliases: HashSet::new(),
+            dot_import: false,
             read: HashSet::new(),
         }
     }
@@ -328,8 +367,71 @@ impl<'a> Go<'a> {
     }
 
     fn extract(&mut self, root: Node<'_>) {
+        self.package(root);
         self.declare_types(root);
         self.visit(root, 0, 0, 0);
+    }
+
+    /// The file's package clause with its build constraint, and its imports ("Packages").
+    fn package(&mut self, root: Node<'_>) {
+        let mut constraint = None;
+        for node in named(root) {
+            match node.kind() {
+                // A constraint is a comment before the clause (go/build/constraint).
+                "comment" => {
+                    let text = self.text(node);
+                    let rest = text.strip_prefix("//").unwrap_or("");
+                    if rest.starts_with("go:build ") || rest.trim_start().starts_with("+build ") {
+                        constraint.get_or_insert(text);
+                    }
+                }
+                "package_clause" => {
+                    if let Some(name) = named(node)
+                        .into_iter()
+                        .find(|n| n.kind() == "package_identifier")
+                    {
+                        self.out.push_edge(ExtractedEdge {
+                            kind: GO_PACKAGE.to_string(),
+                            dst_name: self.src.text(name),
+                            line: start_line(node),
+                            hint: constraint.take(),
+                            ..Default::default()
+                        });
+                    }
+                }
+                "import_declaration" => {
+                    for spec in descendants_of_type(node, &["import_spec"]) {
+                        self.import(spec);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn import(&mut self, spec: Node<'_>) {
+        let Some(path) = spec.child_by_field_name("path").map(|p| self.text(p)) else {
+            return;
+        };
+        let alias = spec.child_by_field_name("name").map(|n| self.text(n));
+        match alias.as_deref() {
+            Some(BLANK) => return,
+            Some(".") => {
+                self.dot_import = true;
+                return;
+            }
+            Some(alias) => {
+                self.aliases.insert(alias.to_string());
+            }
+            None => {}
+        }
+        self.out.push_edge(ExtractedEdge {
+            kind: GO_IMPORT.to_string(),
+            dst_name: path.trim_matches(['"', '`']).to_string(),
+            line: start_line(spec),
+            local: alias,
+            ..Default::default()
+        });
     }
 
     /// The package-level types first, so a method finds its type wherever the file declares it.
@@ -435,10 +537,7 @@ impl<'a> Go<'a> {
 
     /// Whether the package-level declaration around `node` binds `name` inside it.
     fn bound_around(&mut self, node: Node<'_>, name: &str) -> bool {
-        let top = ancestors(node)
-            .take_while(|p| p.kind() != "source_file")
-            .last()
-            .unwrap_or(node);
+        let top = top_around(node);
         let src = self.src;
         self.bindings
             .entry(top.id())
@@ -465,7 +564,14 @@ impl<'a> Go<'a> {
                     },
                 );
             }
-            Callee::Member { name, on } => {
+            Callee::Member { name, on, indexed } => {
+                if let Some(selector) = name.parent() {
+                    if indexed {
+                        self.elements.insert(selector.id());
+                    } else {
+                        self.callees.insert(selector.id());
+                    }
+                }
                 let at = CallAt {
                     hint: Some(member_hint(&self.text(on))),
                     pos: start(name),
@@ -480,7 +586,9 @@ impl<'a> Go<'a> {
             } => {
                 let name = self.text(node);
                 // An element of a global variable is called, so the variable itself is read.
-                if !(indexed && self.top_data.contains(&name)) {
+                if indexed {
+                    self.elements.insert(node.id());
+                } else {
                     self.callees.insert(node.id());
                 }
                 // A name bound in the declaration is no package-level one; `x[i](…)` on a global
@@ -503,28 +611,101 @@ impl<'a> Go<'a> {
         }
     }
 
+    /// Whether the file declares `name` at package level.
+    fn declares(&self, name: &str) -> bool {
+        self.top_data.contains(name)
+            || self.functions.contains(name)
+            || self.types.contains_key(name)
+    }
+
     /// A name read as a value and not called ("Declarations and scope"): a `references` edge to the
-    /// package-level `var`, `const` or function of that name the file declares, once per symbol
-    /// and name. None when the package-level declaration around the read binds the name itself.
+    /// package-level `var`, `const` or function of that name, once per symbol and name. One the file
+    /// does not declare is left to the resolver, which knows the package's other files, unless the
+    /// parser could not read all of the declaration around it, which may then bind the name unseen.
+    /// None when the package-level declaration around the read binds the name itself.
     fn value_read(&mut self, node: Node<'_>, scope: usize) {
         let name = self.text(node);
-        let declared = self.top_data.contains(&name) || self.functions.contains(&name);
         if name == BLANK
-            || !declared
             || self.callees.contains(&node.id())
             || !reads::is_read(node)
             || self.bound_around(node, &name)
-            || !self.read.insert((scope, name.clone()))
         {
             return;
         }
-        self.out.edge(
-            scope,
-            "references",
-            &name,
-            start_line(node),
-            Some(start(node)),
-        );
+        let element = self.elements.contains(&node.id());
+        if self.declares(&name) {
+            let read = self.top_data.contains(&name) || !element && self.functions.contains(&name);
+            if read {
+                self.read_edge(node, scope, name, None, None);
+            }
+            return;
+        }
+        let operand = node.parent().is_some_and(|p| {
+            p.kind() == "selector_expression" && p.child_by_field_name("operand") == Some(node)
+        });
+        if operand && self.aliases.contains(&name)
+            || self.dot_import && exported_name(&name) == 1
+            || top_around(node).has_error()
+        {
+            return;
+        }
+        let bound = match (element, operand) {
+            (true, _) => PACKAGE_ELEMENT,
+            (_, true) => PACKAGE_OPERAND,
+            _ => PACKAGE_NAME,
+        };
+        self.read_edge(node, scope, name, None, Some(bound));
+    }
+
+    /// `pkg.Name` read as a value, where `pkg` may be an import: an exported name of that package
+    /// ("Qualified identifiers"), which the resolver looks up.
+    fn qualified_read(&mut self, node: Node<'_>, scope: usize) {
+        let (Some(on), Some(field)) = (
+            node.child_by_field_name("operand")
+                .filter(|on| on.kind() == "identifier"),
+            node.child_by_field_name("field"),
+        ) else {
+            return;
+        };
+        let (qualifier, name) = (self.text(on), self.text(field));
+        if exported_name(&name) == 0
+            || self.callees.contains(&node.id())
+            || !reads::is_read(node)
+            || self.declares(&qualifier)
+            || self.bound_around(node, &qualifier)
+            || top_around(node).has_error()
+        {
+            return;
+        }
+        let bound = if self.elements.contains(&node.id()) {
+            PACKAGE_ELEMENT
+        } else {
+            PACKAGE_NAME
+        };
+        self.read_edge(field, scope, name, Some(qualifier), Some(bound));
+    }
+
+    fn read_edge(
+        &mut self,
+        node: Node<'_>,
+        scope: usize,
+        name: String,
+        hint: Option<String>,
+        bound: Option<&'static str>,
+    ) {
+        if !self.read.insert((scope, name.clone(), hint.clone(), bound)) {
+            return;
+        }
+        self.out.push_edge(ExtractedEdge {
+            src: scope,
+            kind: "references".to_string(),
+            dst_name: name,
+            line: start_line(node),
+            hint,
+            bound: bound.map(str::to_string),
+            pos: Some(start(node)),
+            ..Default::default()
+        });
     }
 
     /// `scope` is the symbol a call here starts from, `container` what holds a symbol made here,
@@ -593,6 +774,7 @@ impl<'a> Go<'a> {
             }
             "call_expression" | "type_conversion_expression" => self.call_edge(node, scope),
             "identifier" => self.value_read(node, scope),
+            "selector_expression" => self.qualified_read(node, scope),
             _ => {}
         }
         for c in named(node) {
@@ -693,6 +875,12 @@ mod tests {
     }
 
     #[test]
+    fn go_binds_every_name_of_a_long_parameter_list() {
+        let text = "package shop\nvar a, k = 1, 2\nfunc f(a, b, c, d, e, f2, g, h, i, j, k int) int { return a + k }\nfunc g() (a, b, c, d, e, f2, g, h, i, j, k int) { return a + k, b, c, d, e, f2, g, h, i, j, k }\n";
+        assert_eq!(reads(text), vec![]);
+    }
+
+    #[test]
     fn go_reads_no_callee_target_or_field_key() {
         let text = "package shop\nvar limit = 1\nfunc helper() {}\ntype T struct{ limit int }\nfunc a() T { helper(); limit = 2; limit++; return T{limit: 3} }\n";
         assert_eq!(reads(text), vec![]);
@@ -704,6 +892,82 @@ mod tests {
         assert_eq!(
             reads(text),
             vec![pair("HOOKS", "hookA"), pair("Fire", "HOOKS")]
+        );
+    }
+
+    /// Each read another file may answer, as its qualifier, its name and how it is bound.
+    fn asked(text: &str) -> Vec<String> {
+        let extraction = extract_go("shop.go", text).expect("the file parses");
+        let of = |e: &crate::contract::ExtractedEdge| {
+            let bound = e.bound.as_ref().filter(|_| e.kind == "references")?;
+            let hint = e.hint.as_ref().map(|h| format!("{h}.")).unwrap_or_default();
+            Some(format!("{hint}{} {bound}", e.dst_name))
+        };
+        extraction.edges.iter().filter_map(of).collect()
+    }
+
+    #[test]
+    fn go_leaves_a_name_the_file_does_not_declare_to_the_package() {
+        let text = "package shop\nimport m \"ex.com/m\"\nfunc f() { g(Rate, cfg.N, m.Rate, m.low); hooks[0](); m.Hooks[0](); m.Open() }\n";
+        assert_eq!(
+            asked(text),
+            [
+                "Rate package",
+                "cfg.N package",
+                "cfg package-operand",
+                "m.Rate package",
+                "hooks package-element",
+                "m.Hooks package-element",
+            ]
+        );
+    }
+
+    #[test]
+    fn go_asks_no_name_written_bound_or_in_a_declaration_it_cannot_read() {
+        for body in [
+            "func f() { Rate = 2; Rate++ }",
+            "func f(m T, Rate int) { g(m.Rate, Rate) }",
+            "func f() { _ = T{Rate: 1} }",
+            "func f() { g(Rate ] ) }",
+        ] {
+            let asked = asked(&format!("package shop\n{body}\n"));
+            assert!(asked.is_empty(), "{body}: {asked:?}");
+        }
+        // A selector that is written reads its operand alone.
+        assert_eq!(
+            asked("package shop\nfunc f() { m.Rate = 1; m.Rate++ }\n"),
+            ["m package-operand"]
+        );
+        // A selector is no field's name, so as a key it is a value whatever the literal's type.
+        assert_eq!(
+            asked("package shop\nfunc f() { _ = T{m.Rate: 1} }\n"),
+            ["m.Rate package", "m package-operand"]
+        );
+    }
+
+    #[test]
+    fn go_states_its_package_its_constraint_and_its_imports() {
+        let text = "// Copyright\n\n//go:build linux\n\npackage shop\n\n//go:build no\nimport (\n\t\"fmt\"\n\tm \"ex.com/m\"\n\t_ \"ex.com/n\"\n\t. \"ex.com/o\"\n)\n";
+        let extraction = extract_go("shop.go", text).expect("the file parses");
+        let stated: Vec<_> = extraction
+            .edges
+            .iter()
+            .map(|e| {
+                (
+                    e.kind.as_str(),
+                    e.dst_name.as_str(),
+                    e.hint.as_deref(),
+                    e.local.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            stated,
+            [
+                ("in_package", "shop", Some("//go:build linux"), None),
+                ("imports_package", "fmt", None, None),
+                ("imports_package", "ex.com/m", None, Some("m")),
+            ]
         );
     }
 }

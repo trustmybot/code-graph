@@ -21,7 +21,8 @@ const KEYED_BY_VALUE: [&str; 4] = [
 /// Whether an identifier is read as a value: any use of a name but a declaration's own name, a
 /// parameter, a result, a name a statement binds or writes (`x := v`, `x = v`, `x++`, a range
 /// clause's, a receive's, a type switch's), and a key that may be a struct's field. A selector or
-/// an element that is written reads its operand.
+/// an element that is written reads its operand. `node` may be a selector too, `pkg.Name`, which is no
+/// struct field's key.
 pub fn is_read(node: Node<'_>) -> bool {
     let Some(parent) = node.parent() else {
         return false;
@@ -48,8 +49,10 @@ pub fn is_read(node: Node<'_>) -> bool {
         }),
         "range_clause" | "receive_statement" => !is_field(parent, "left", node),
         "type_switch_statement" => !is_field(parent, "alias", node),
-        "literal_element" => !field_key(parent),
-        "keyed_element" => !is_field(parent, "key", node) || keyed_by_value(parent),
+        "literal_element" => node.kind() != "identifier" || !field_key(parent),
+        "keyed_element" => {
+            node.kind() != "identifier" || !is_field(parent, "key", node) || keyed_by_value(parent)
+        }
         _ => true,
     }
 }
