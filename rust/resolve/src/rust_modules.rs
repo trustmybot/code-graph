@@ -613,7 +613,7 @@ impl<'a> Reading<'a> {
                     }
                     around.extend(match self.parents(&file) {
                         Some(parents) => parents.to_vec(),
-                        None => of_files(self.parents_by_place(&file)),
+                        None => of_files(self.parents_by_place(&file)?),
                     });
                 }
                 with_folders(around)
@@ -629,10 +629,18 @@ impl<'a> Reading<'a> {
                     .collect()
             };
         }
-        if at.iter().any(|((_, inline), _)| !inline.is_empty()) {
-            return None;
+        let mut files = BTreeSet::new();
+        for ((file, inline), folders) in at {
+            if inline.is_empty() {
+                files.insert(file);
+                continue;
+            }
+            // An inline module is no file. When a `#[path]` line names the file of its place, as in
+            // `#[path = "a.rs"] mod all; mod a { pub use super::all::X; }`, that file has its names.
+            let mut by_place = folders.iter().flat_map(|folder| self.module_files(folder));
+            files.insert(by_place.find(|f| self.written.placed.contains(f))?);
         }
-        sole(at.into_iter().map(|((file, _), _)| file).collect())
+        sole(files)
     }
 
     /// The modules `name` of the module `place`, whose child modules are in `folder`, may be by their
@@ -644,11 +652,8 @@ impl<'a> Reading<'a> {
         let is_inline = held.contains(&ModuleItem::Inline);
         if held.contains(&ModuleItem::File) || !(is_inline || held.contains(&ModuleItem::Unproven))
         {
-            let files = module_paths(&children).into_iter();
-            return files
-                .filter(|f| self.written.files.contains(f))
-                .map(|f| ((f, Vec::new()), children.clone()))
-                .collect();
+            let files = self.module_files(&children).into_iter();
+            return files.map(|f| ((f, Vec::new()), children.clone())).collect();
         }
         inline.push(name.to_string());
         let is_inline = held.contains(&ModuleItem::Inline);
@@ -675,16 +680,25 @@ impl<'a> Reading<'a> {
         }
     }
 
-    /// The files that may be the module around `file` by its place.
-    fn parents_by_place(&self, file: &str) -> Vec<String> {
+    /// The files that may be the module around `file` by its place: None for one named as a root,
+    /// and where there is none.
+    fn parents_by_place(&self, file: &str) -> Option<Vec<String>> {
+        if is_named_root(file) {
+            return None;
+        }
         let mut folder = posix::dirname(file);
         if posix::basename(file) == FOLDER_MODULE {
             folder = posix::dirname(&folder);
         }
-        let named = module_paths(&folder).into_iter();
-        let mut files: Vec<String> = named.filter(|f| self.written.files.contains(f)).collect();
+        let mut files = self.module_files(&folder);
         files.extend(self.roots_in(&folder));
-        files
+        (!files.is_empty()).then_some(files)
+    }
+
+    /// The files there are of `module_paths`.
+    fn module_files(&self, children: &str) -> Vec<String> {
+        let paths = module_paths(children).into_iter();
+        paths.filter(|f| self.written.files.contains(f)).collect()
     }
 
     fn roots_in(&self, folder: &str) -> Vec<String> {
@@ -967,7 +981,12 @@ mod tests {
     #[test]
     fn a_name_given_again_in_a_file_a_path_names_is_looked_up_by_its_place() {
         let tree = tree_of(&[
-            ("src/lib.rs", "pub mod sys; pub mod crypto;"),
+            (
+                "src/lib.rs",
+                r#"pub mod sys; pub mod crypto; #[path = "marker.rs"] mod all; pub mod marker { pub use super::all::X; } pub mod plain {}"#,
+            ),
+            ("src/marker.rs", "pub trait X {}"),
+            ("src/plain.rs", ""),
             (
                 "src/sys/mod.rs",
                 r#"#[cfg(unix)] #[path = "unix_impl.rs"] pub mod imp; #[cfg(windows)] #[path = "windows_impl.rs"] pub mod imp;"#,
@@ -994,6 +1013,9 @@ mod tests {
         }
         let hash = "src/crypto/ring/hash.rs";
         assert_eq!(at(hash, "crate::crypto::hash"), some("src/crypto/hash.rs"));
+        // The names of an inline module that gives those of the file of its place again.
+        assert_eq!(at("src/lib.rs", "self::marker"), some("src/marker.rs"));
+        assert_eq!(at("src/lib.rs", "self::plain"), None);
     }
 
     #[test]
