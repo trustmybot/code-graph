@@ -34,8 +34,7 @@ pub const RUNS: &str = "runs";
 pub const READS_FILE: &str = "reads_file";
 /// The kind of an edge from the symbol that writes a type to a type it names. It has a `target` when
 /// the file declares the type; else `hint` is the module it is imported from and `key` the names that
-/// lead to it from there, as an import's. In Java there is no `hint`, and `key` holds the canonical
-/// names the type may have, in the order the language looks them up.
+/// lead to it from there, as an import's. In Java there is no `hint`: see `ExtractedEdge::java`.
 pub const TYPE_USE: &str = "uses_type";
 /// The `bound` of a use of a type that names a value, `typeof CONFIG`: its target is the value.
 pub const TYPE_USE_OF_VALUE: &str = "typeof";
@@ -150,20 +149,31 @@ pub struct ExtractedSymbol {
 /// What a Java file says of one of its symbols to a name written in another file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JavaFacts {
-    /// On the file's own row: its package, '' for the unnamed one.
+    /// On the file's own row: its package, '' for the unnamed one; None when a syntax error may hide
+    /// its declaration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
+    /// On the row of a file with a syntax error, the names of the types it may declare besides those
+    /// read at its top level.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsure: Vec<String>,
+    /// 1 on a type with a syntax error in its declaration: what it does not show it may still have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broken: Option<u32>,
     /// 1 on a type that is public.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public: Option<u32>,
-    /// On a type, for each supertype it names, the canonical names that one may have, in the order
-    /// the language looks them up; none for one no lookup follows.
+    /// On a type, for each supertype it names, the canonical names its first name may have, in the
+    /// order the language looks them up, none for one no lookup follows, and how it is written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub supertypes: Vec<Vec<String>>,
+    pub supertypes: Vec<(Vec<String>, JavaUse)>,
     /// 1 on a member that its name proves together with its type's: a constant, and a method that is
     /// the one of its name its type has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through_type: Option<u32>,
+    /// 1 on such a method when it is static.
+    #[serde(default, rename = "static", skip_serializing_if = "Option::is_none")]
+    pub is_static: Option<u32>,
 }
 
 /// One reference of a file (`ExtractedEdge`), with the fields the languages ported so far write.
@@ -222,8 +232,9 @@ pub struct ExtractedEdge {
     /// types a class implements from those it only names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heritage: Option<u32>,
-    /// On a constant or a method reference that a type of another Java file may declare: how the
-    /// file names that type (`java`). `key` holds the canonical names its first name may have.
+    /// On a constant, a method reference, a call or a heritage clause's type that another Java file
+    /// may declare: how the file names the type (`java`). `key` holds the canonical names its first
+    /// name may have.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub java: Option<Box<JavaUse>>,
     /// 1 on an `imports` or a `re_exports` edge whose statement says it takes a type alone and loads
@@ -233,12 +244,29 @@ pub struct ExtractedEdge {
     pub type_only: Option<u32>,
 }
 
-/// How a Java file names a member of a type of another file, `Outer.Inner.NAME`, or `NAME` alone
-/// when a static import gives it.
+/// What a name written in a Java file is by where it stands (JLS 6.5.1), which says what else of
+/// the name would be nearer than a type or a static import of another file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JavaName {
+    /// An expression's, or what is before a `.` or a `::` in one: a field or a type.
+    #[default]
+    Value,
+    /// A type's: the edge goes to that type, not to a member of it.
+    Type,
+    /// The simple name of a method called.
+    Method,
+}
+
+/// How a Java file names a type of another file, `Outer.Inner`, or a member of one,
+/// `Outer.Inner.NAME`, or `NAME` alone when a static import gives it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JavaUse {
     /// The first name written, `Outer`, or `NAME`, which a type around it may inherit a member by.
     pub name: String,
+    /// What that name is.
+    #[serde(default)]
+    pub is: JavaName,
     /// The names between it and the member, `Inner`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<String>,

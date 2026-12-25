@@ -361,13 +361,13 @@ jdkDescribe("type-based resolution for Java", () => {
     expect(existsSync(marker())).toBe(false);
   });
 
-  test("the same files read by name-based resolution leave a call of an inherited method and a call in another file unresolved", async () => {
+  test("the same files read by name-based resolution leave a call of an inherited method unresolved, and link a static one of another file", async () => {
     const { db } = await built("name-based");
     try {
       const rows = calls(db, "b");
       const stack = `${dock("Pallet.java")}:Pallet.stack`;
       expect(rows.filter((r) => r.src === stack && r.dst_name === "load").map((r) => r.call_state)).toEqual(["unresolved", "unresolved"]);
-      expect(call(rows, `${top("Captain.java")}:Captain.sail`, "build")).toMatchObject(unresolved);
+      expect(call(rows, `${top("Captain.java")}:Captain.sail`, "build")).toMatchObject(linked(`${dock("Crate.java")}:Crate.build@12`));
     } finally {
       db.close();
     }
