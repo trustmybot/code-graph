@@ -313,14 +313,18 @@ pub enum ExtractedExport {
     Namespace { name: String, source: String },
     /// A Python module's `__all__`: its names, `None` when code builds it.
     All { names: Option<Vec<String>> },
-    /// What a module of a Rust file has under `name` on proof: one entry for its values and one for
-    /// its modules. `module` is the path of an inline module from the file's own, '' for that one. A
-    /// name two items declare, as `cfg` writes them, or a glob or a macro may give has none.
+    /// What a module of a Rust file has under `name`: one entry for its values, when one item is
+    /// proven to give them, and one for each of its modules. `module` is the path of an inline
+    /// module from the file's own, '' for that one. The name `self` is the file's module itself.
     Item {
         module: String,
         name: String,
         is: ModuleItem,
     },
+    /// A file a Rust `mod` line may make a module of at a place the lookup does not follow: `path`
+    /// as a `#[path]` attribute writes it, or as the line of a macro's input implies it. `module`
+    /// as in `Item`.
+    Placed { module: String, path: String },
 }
 
 /// What a name of a Rust module is (`ExtractedExport::Item`).
@@ -337,6 +341,12 @@ pub enum ModuleItem {
     /// What a `use` brings in: `original` of the module `source`, whose path starts at the file's
     /// own module, `self`, or the crate's root, `crate`. `original` is `self` for that module itself.
     Used { source: String, original: String },
+    /// The module of the name may be another one or none, in some build: two items declare it, as
+    /// `cfg` writes them, or one under `cfg` beside a glob or a macro. For a file's own module, the
+    /// file is under `cfg` as a whole.
+    Unproven,
+    /// The file may hold the `main` a binary starts at: an item, a glob or a macro gives it.
+    Entry,
 }
 
 /// One column of a table's shape (`ShapeColumn`).

@@ -18,7 +18,7 @@ use crate::follow::{self, Answer, CYCLE_STEPS_MAX, NotKnown, Step};
 use crate::go_packages::{GoPackages, is_go_package_edge};
 use crate::import_config::{ImportConfig, ImportTarget, file_candidates};
 use crate::posix;
-use crate::rust_modules::{ModuleTree, RUST_FILE, module_at};
+use crate::rust_modules::{ModuleTree, RUST_FILE};
 
 mod java;
 
@@ -451,7 +451,7 @@ impl Resolver {
             settings: HashMap::new(),
             packages: RefCell::new(HashMap::new()),
             config,
-            rust_modules: ModuleTree::new(&exports),
+            rust_modules: ModuleTree::default(),
             go,
             exports,
             unresolved_imports: 0,
@@ -491,6 +491,8 @@ impl Resolver {
                 }
             }
         }
+        let files = resolver.file_set.iter().cloned();
+        resolver.rust_modules = ModuleTree::new(&resolver.exports, files);
         for Pending { from, edge } in pending {
             if edge.kind == "imports" {
                 let ImportTarget {
@@ -660,7 +662,7 @@ impl Resolver {
             return resolve_python_import(from, Some(spec), &self.file_set);
         }
         if from.ends_with(RUST_FILE) {
-            return module_at(from, spec, &self.file_set);
+            return self.rust_modules.module_at(from, spec);
         }
         if spec.starts_with('.') {
             return resolve_import(from, Some(spec), &self.file_set);
@@ -744,7 +746,8 @@ impl Resolver {
                 ExtractedExport::Name { original, .. } => Step::end(declared(original)),
                 ExtractedExport::Star { .. }
                 | ExtractedExport::All { .. }
-                | ExtractedExport::Item { .. } => {
+                | ExtractedExport::Item { .. }
+                | ExtractedExport::Placed { .. } => {
                     unreachable!("none exports a name by name")
                 }
             };
@@ -895,7 +898,9 @@ impl Resolver {
                             ahead.push(given);
                         }
                     }
-                    ExtractedExport::All { .. } | ExtractedExport::Item { .. } => {}
+                    ExtractedExport::All { .. }
+                    | ExtractedExport::Item { .. }
+                    | ExtractedExport::Placed { .. } => {}
                 }
             }
         }
@@ -1684,9 +1689,8 @@ impl Resolver {
     /// The symbol a Rust value read of the module at the path `module` names. In a macro's input it is no tuple
     /// struct, whose name is as often written there as a type.
     fn rust_value(&self, from: &str, module: &str, edge: &ExtractedEdge) -> Option<u64> {
-        let files = &self.file_set;
         self.rust_modules
-            .value_of(from, module, &edge.dst_name, files)
+            .value_of(from, module, &edge.dst_name)
             .and_then(|id| self.candidate(id))
             .filter(|c| edge.in_macro != Some(1) || c.kind != labels::TYPE)
             .map(|c| c.id)

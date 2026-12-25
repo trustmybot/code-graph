@@ -280,6 +280,35 @@ mod tests {
     }
 
     #[test]
+    fn an_item_some_builds_leave_out_is_read_only_where_nothing_else_may_give_its_name() {
+        let fee = "#[cfg(windows)]\nconst FEE: u32 = 1;\n";
+        let reader = "fn pay() -> u32 { FEE }\n";
+        assert_eq!(reads(&format!("{fee}{reader}")), ["pay -> FEE"]);
+        assert_eq!(reads(&format!("use a::*;\n{fee}{reader}")), [""; 0]);
+        assert_eq!(reads(&format!("fees!();\n{fee}{reader}")), [""; 0]);
+        // The prelude gives every module a `drop`; an item always there hides it.
+        let of_drop = "fn drop() {}\nfn pay() { run(drop); }\n";
+        assert_eq!(reads(of_drop), ["pay -> drop"]);
+        assert_eq!(reads(&format!("#[cfg(windows)]\n{of_drop}")), [""; 0]);
+        // A test function is in a test build alone.
+        let test = "#[test]\nfn checks() {}\nfn pay() { run(checks); }\n";
+        assert_eq!(reads(test), ["pay -> checks"]);
+        assert_eq!(reads(&format!("use a::*;\n{test}")), [""; 0]);
+        // In a macro's input too: the macro of a statement may declare no item, a glob brings any.
+        let printed = "fn pay() { dbg!(FEE); }\n";
+        assert_eq!(reads(&format!("{fee}{printed}")), ["pay -> FEE (macro)"]);
+        assert_eq!(reads(&format!("use a::*;\n{fee}{printed}")), [""; 0]);
+    }
+
+    #[test]
+    fn a_call_is_still_linked_to_an_item_under_cfg() {
+        let text = "use a::*;\n#[cfg(windows)]\nfn fee() -> u32 { 1 }\nfn pay() -> u32 { fee() }\n";
+        let extraction = extract_rust("src/till.rs", text).expect("a Rust file");
+        let call = extraction.edges.iter().find(|e| e.dst_name == "fee");
+        assert!(call.is_some_and(|e| e.target.is_some()));
+    }
+
+    #[test]
     fn a_read_in_a_macro_input_is_a_candidate_by_its_shape() {
         assert_eq!(
             in_function("println!(\"{}\", RATE); 0"),

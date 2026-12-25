@@ -7,7 +7,7 @@ use crate::tree16::{Source16, children, named};
 
 /// The attribute that compiles an item only when its predicate holds
 /// (conditional-compilation.html#the-cfg-attribute).
-const CFG: &str = "cfg";
+pub(super) const CFG: &str = "cfg";
 /// The configuration option set in a test build (conditional-compilation.html#test), and the last
 /// segment of an attribute that makes a function a test (attributes/testing.html), as in `#[tokio::test]`.
 const TEST: &str = "test";
@@ -25,8 +25,8 @@ const FRAMEWORK_TESTS: &[&str] = &[
 /// crate, as `#[divan::bench]`, is built without the test harness.
 const BENCH: &str = "bench";
 /// An attribute before an item, and one inside what it is for (attributes.html).
-const OUTER: &str = "attribute_item";
-const INNER: &str = "inner_attribute_item";
+pub(super) const OUTER: &str = "attribute_item";
+pub(super) const INNER: &str = "inner_attribute_item";
 
 /// Whether the item, or the file's root, `node` is test code by an attribute of its own.
 pub fn marks_test(node: Node<'_>, src: &Source16) -> bool {
@@ -38,7 +38,7 @@ pub fn marks_test(node: Node<'_>, src: &Source16) -> bool {
         let Some(attribute) = named(item).into_iter().find(|n| n.kind() == "attribute") else {
             return false;
         };
-        let Some(path) = named(attribute).first().map(|path| src.text(*path)) else {
+        let Some(path) = attribute_path(attribute, src) else {
             return false;
         };
         if path == CFG {
@@ -46,13 +46,23 @@ pub fn marks_test(node: Node<'_>, src: &Source16) -> bool {
                 .child_by_field_name("arguments")
                 .is_some_and(|input| predicates(input).iter().any(|p| only_in_tests(p, src)));
         }
-        let last = path.rsplit("::").next().unwrap_or_default().trim();
-        function && (last == TEST || FRAMEWORK_TESTS.contains(&last) || path == BENCH)
+        function && makes_test(&path)
     })
 }
 
+/// The path of an `attribute`, `cfg` or `tokio::test`.
+pub(super) fn attribute_path(attribute: Node<'_>, src: &Source16) -> Option<String> {
+    named(attribute).first().map(|path| src.text(*path))
+}
+
+/// Whether the attribute of the path `path` makes a function a test.
+pub(super) fn makes_test(path: &str) -> bool {
+    let last = path.rsplit("::").next().unwrap_or_default().trim();
+    last == TEST || FRAMEWORK_TESTS.contains(&last) || path == BENCH
+}
+
 /// The predicates a `cfg`, an `all` or an `any` is given, each as its tokens.
-fn predicates(input: Node<'_>) -> Vec<Vec<Node<'_>>> {
+pub(super) fn predicates(input: Node<'_>) -> Vec<Vec<Node<'_>>> {
     let tokens: Vec<Node<'_>> = children(input)
         .into_iter()
         .filter(|n| !super::is_comment(*n) && !matches!(n.kind(), "(" | ")"))
