@@ -111,6 +111,8 @@ struct Line {
 #[derive(Default)]
 pub(crate) struct ModuleTree {
     files: HashSet<String>,
+    /// Of them, the ones the graph does not read, whose `mod` lines are not known.
+    unread: HashSet<String>,
     /// Each file's entries, by the module's path in the file and the name.
     items: HashMap<String, HashMap<(String, String), Vec<ModuleItem>>>,
     /// The `mod` lines that may be each file's.
@@ -122,6 +124,7 @@ pub(crate) struct ModuleTree {
 }
 
 impl ModuleTree {
+    /// `files` is every path of the commit, those the graph does not read included.
     pub fn new(
         exports: &HashMap<String, Vec<ExtractedExport>>,
         files: impl IntoIterator<Item = String>,
@@ -157,6 +160,8 @@ impl ModuleTree {
                 }
             }
         }
+        let unread = tree.files.iter().filter(|f| !tree.items.contains_key(*f));
+        tree.unread = unread.cloned().collect();
         for (file, of_file) in &tree.items {
             for ((module, name), held) in of_file {
                 if !held.contains(&ModuleItem::File) {
@@ -371,9 +376,9 @@ impl ModuleTree {
 
     /// The modules around the module written in the file `file`: each one that declares it, by its
     /// file and the path of inline modules there, `mod a { mod b; }` for `a/b.rs`. None for a file
-    /// that may be placed elsewhere too, whose other place is not read.
+    /// that may have another place too, which is not read.
     fn parents(&self, file: &str) -> Vec<Place> {
-        if self.placed.contains(file) {
+        if self.may_be_elsewhere(file) {
             return Vec::new();
         }
         self.lines_of(file)
@@ -381,8 +386,41 @@ impl ModuleTree {
             .collect()
     }
 
+    /// Whether `file` may be a module of a file that is not found: placed there, or declared by one
+    /// the graph does not read.
+    fn may_be_elsewhere(&self, file: &str) -> bool {
+        if self.placed.contains(file) {
+            return true;
+        }
+        if self.unread.is_empty() {
+            return false;
+        }
+        let mut folder = posix::dirname(file);
+        if posix::basename(file) == FOLDER_MODULE {
+            folder = posix::dirname(&folder);
+        }
+        if posix::basename(&folder) == BINARIES
+            && self.unread.iter().any(|f| posix::dirname(f) == folder)
+        {
+            return true;
+        }
+        loop {
+            let [library, binary] = ROOTS.map(|root| posix::join(&[folder.as_str(), root]));
+            let [named, inside] = module_paths(&folder);
+            let around = [library, binary, named, inside];
+            if around.iter().any(|f| self.unread.contains(f)) {
+                return true;
+            }
+            let above = posix::dirname(&folder);
+            if above == folder {
+                return false;
+            }
+            folder = above;
+        }
+    }
+
     /// The roots of the crates `file` is in, found from module to parent: none when a module on
-    /// the way may be placed elsewhere too, in a crate that is not found.
+    /// the way may be in a crate that is not found.
     fn roots(&self, file: &str) -> BTreeSet<String> {
         let mut roots = BTreeSet::new();
         let mut seen = HashSet::new();
@@ -391,7 +429,7 @@ impl ModuleTree {
             if !seen.insert(file.clone()) {
                 continue;
             }
-            if self.placed.contains(&file) {
+            if self.may_be_elsewhere(&file) {
                 return BTreeSet::new();
             }
             asked.extend(self.parents(&file).into_iter().map(|(parent, _)| parent));
@@ -515,12 +553,12 @@ impl ModuleTree {
     }
 
     /// The modules the file `from` is in, its own included: each is there in every build that has
-    /// `from`. None from a file on that may be placed elsewhere too.
+    /// `from`. None from a file on that may have another place too.
     fn around(&self, from: &str) -> HashSet<Place> {
         let mut found = HashSet::new();
         let mut asked: Vec<Place> = vec![(from.to_string(), Vec::new())];
         while let Some((file, inline)) = asked.pop() {
-            if self.placed.contains(&file) || !found.insert((file.clone(), inline.clone())) {
+            if self.may_be_elsewhere(&file) || !found.insert((file.clone(), inline.clone())) {
                 continue;
             }
             match inline.split_last() {
@@ -630,7 +668,12 @@ mod tests {
                     is: is.clone(),
                 }
             });
-            (file.to_string(), given.collect())
+            let own = ExtractedExport::Item {
+                module: String::new(),
+                name: "self".to_string(),
+                is: Inline,
+            };
+            (file.to_string(), given.chain([own]).collect())
         });
         let names = files.iter().map(|(file, _)| file.to_string());
         ModuleTree::new(&exports.collect(), names)
@@ -732,6 +775,11 @@ mod tests {
     /// What `f` reads by its one edge, as the file of its target, in a project of these files: what
     /// the extractor proves in the file, or the module tree through the others.
     fn read_by_f(files: &[(&str, &str)]) -> Option<String> {
+        read_by_f_beside(files, &[])
+    }
+
+    /// The same beside the files `unread`, which are there and not read.
+    fn read_by_f_beside(files: &[(&str, &str)], unread: &[&str]) -> Option<String> {
         let mut exports = HashMap::new();
         let mut targets = HashMap::new();
         let mut read = Vec::new();
@@ -762,7 +810,8 @@ mod tests {
                 .filter(|e| e.kind == "references" && symbols[e.src].qualified_name.ends_with('f'));
             read.extend(of_f.map(|e| (file, e.target.map(id), e.hint, e.dst_name)));
         }
-        let tree = ModuleTree::new(&exports, files.iter().map(|(file, _)| file.to_string()));
+        let paths = files.iter().map(|(file, _)| file).chain(unread);
+        let tree = ModuleTree::new(&exports, paths.map(|file| file.to_string()));
         let mut found = read.into_iter().filter_map(|(file, target, module, name)| {
             target.or_else(|| {
                 let id = tree.value_of(file, &module?, &name)?;
@@ -772,6 +821,34 @@ mod tests {
         let target = found.next();
         assert_eq!(found.next(), None, "one read of f");
         target.map(|id| targets[&id].to_string())
+    }
+
+    #[test]
+    fn a_file_that_is_not_read_may_declare_the_module_or_be_it() {
+        let own = "pub const K: u8 = 2; pub const fn f() -> u8 { crate::K }";
+        let up = "pub const fn f() -> u8 { crate::K }";
+        let root = ("src/lib.rs", "pub const K: u8 = 1; pub mod a;");
+        let main = [("core/main.rs", own)];
+        assert_eq!(read_by_f(&main).as_deref(), Some("core/main.rs"));
+        for unread in ["core/mod.rs", "core.rs", "core/lib.rs", "lib.rs"] {
+            assert_eq!(read_by_f_beside(&main, &[unread]), None, "{unread}");
+        }
+        let elsewhere = read_by_f_beside(&main, &["core/x.rs", "two/lib.rs"]);
+        assert_eq!(elsewhere.as_deref(), Some("core/main.rs"));
+        // A binary that is not read may have the module too, and with it another root.
+        let two = [root, ("src/a.rs", up)];
+        assert_eq!(read_by_f(&two).as_deref(), Some("src/lib.rs"));
+        assert_eq!(read_by_f_beside(&two, &["src/main.rs"]), None);
+        let tool = [("src/bin/tool.rs", own)];
+        assert_eq!(read_by_f(&tool).as_deref(), Some("src/bin/tool.rs"));
+        assert_eq!(read_by_f_beside(&tool, &["src/bin/other.rs"]), None);
+        // The module's file is one of two, and one of them is not read.
+        let test = [
+            ("tests/t.rs", "mod x; pub const fn f() -> u8 { x::K }"),
+            ("tests/t/x.rs", "pub const K: u8 = 2;"),
+        ];
+        assert_eq!(read_by_f(&test).as_deref(), Some("tests/t/x.rs"));
+        assert_eq!(read_by_f_beside(&test, &["tests/x.rs"]), None);
     }
 
     /// A project's files, and the file that declares what `f` reads: None when the builds of the

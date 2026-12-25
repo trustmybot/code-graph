@@ -315,7 +315,8 @@ pub enum ExtractedExport {
     All { names: Option<Vec<String>> },
     /// What a module of a Rust file has under `name`: one entry for its values, when one item is
     /// proven to give them, and one for each of its modules. `module` is the path of an inline
-    /// module from the file's own, '' for that one. The name `self` is the file's module itself.
+    /// module from the file's own, '' for that one. The name `self` is the file's own module, which each file
+    /// that was read has.
     Item {
         module: String,
         name: String,

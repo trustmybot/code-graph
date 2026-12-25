@@ -422,7 +422,7 @@ pub struct Resolver {
 
 impl Resolver {
     /// `tree_files` is every file path of the commit, those left out by rule included; it moves only
-    /// `unresolved_imports` and what a Go or a Java name of another file is.
+    /// `unresolved_imports` and what a Go, a Java or a Rust name of another file is.
     pub fn new(
         candidates: Vec<Candidate>,
         pending: &[Pending],
@@ -491,7 +491,7 @@ impl Resolver {
                 }
             }
         }
-        let files = resolver.file_set.iter().cloned();
+        let files = resolver.file_set.union(tree_files).cloned();
         resolver.rust_modules = ModuleTree::new(&resolver.exports, files);
         for Pending { from, edge } in pending {
             if edge.kind == "imports" {

@@ -220,6 +220,8 @@ impl<'t> RustFile<'_, 't> {
             name: name.to_string(),
             is,
         };
+        // Every file says that it was read: what one that was not read declares is not known.
+        self.out.export(own(OWN_MODULE, ModuleItem::Inline));
         if is_conditional(root, src) {
             self.out.export(own(OWN_MODULE, ModuleItem::Unproven));
         }
@@ -543,6 +545,7 @@ mod tests {
         assert_eq!(
             items,
             [
+                "/self Inline",
                 "/main Entry",
                 "/Coin = Coin",
                 "/RATE = RATE",
