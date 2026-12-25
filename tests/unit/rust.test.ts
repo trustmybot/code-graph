@@ -486,8 +486,8 @@ describe("name-based resolution", () => {
       expect(state(LIB, GARDEN, "new().width")).toEqual(unresolved);
       expect(state(LIB, GARDEN, "rake()")).toEqual(unresolved);
       expect(state(LIB, GARDEN, "new().len")).toEqual(unresolved);
-      // A path through another module.
-      expect(state(LIB, GARDEN, "rows() as u8")).toEqual(unresolved);
+      // A path through another module, which the file declares (paths.html).
+      expect(state(LIB, GARDEN, "rows() as u8")).toEqual(["resolved", `${LIB}:rows`]);
       // A local variable of the name hides the item (names/scopes.html#pattern-binding-scopes): a parameter here.
       expect(state(LIB, GARDEN, "helper() + unsafe")).toEqual(unresolved);
       // A function of an extern block has its code elsewhere.

@@ -333,11 +333,11 @@ describe.skipIf(!HAS_RUST_ANALYZER)("type-based resolution for Rust", () => {
     expect(fetched).toEqual([]);
   });
 
-  test("the same files read by name-based resolution leave a call through a path unresolved, and resolve one in a file `cfg` leaves out", async () => {
+  test("the same files read by name-based resolution resolve a call through a path, and one in a file `cfg` leaves out", async () => {
     const { db } = await built("name-based");
     try {
       const rows = calls(db, "b");
-      expect(call(rows, GATHER, "stack")).toMatchObject({ dst: null, call_state: "unresolved" });
+      expect(call(rows, GATHER, "stack")).toMatchObject({ dst: "src/crates.rs:stack", call_state: "resolved" });
       expect(call(rows, "src/leftout.rs:unused", "near")).toMatchObject({ dst: "src/leftout.rs:near", call_state: "resolved" });
     } finally {
       db.close();
