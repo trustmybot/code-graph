@@ -4,6 +4,7 @@
 use crate::js_text::{js_trim, locale_compare, utf16_len};
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -425,6 +426,52 @@ pub fn areas_of_symbols(
             })
         })
         .collect()
+}
+
+/// Whether the symbols of a layer are test code, one asked at a time: the rule of `areas_of_symbols`,
+/// with each file's areas kept, since a search asks it of every match it ranks.
+pub struct TestCode<'a> {
+    db: &'a Connection,
+    layer: &'a str,
+    areas: Vec<Area>,
+    /// Whether any symbol is placed by name: with none, a symbol's file and its own mark decide.
+    placements: bool,
+    in_tests: RefCell<HashMap<String, bool>>,
+}
+
+impl<'a> TestCode<'a> {
+    pub fn new(db: &'a Connection, layer: &'a str) -> rusqlite::Result<Self> {
+        Ok(TestCode {
+            db,
+            layer,
+            areas: list_areas(db)?,
+            placements: db
+                .prepare_cached("SELECT 1 FROM area_placements")?
+                .exists([])?,
+            in_tests: RefCell::default(),
+        })
+    }
+
+    /// The areas of the graph, as `list_areas` lists them.
+    pub fn areas(&self) -> &[Area] {
+        &self.areas
+    }
+
+    pub fn holds(&self, symbol: SymbolAt) -> rusqlite::Result<bool> {
+        let known = self.in_tests.borrow().get(symbol.path).copied();
+        let in_tests = known.unwrap_or_else(|| {
+            let mut tests = self.areas.iter().filter(|area| area.name == TESTS_AREA);
+            let holds = tests.any(|area| holds(area, symbol.path));
+            let mut in_tests = self.in_tests.borrow_mut();
+            in_tests.insert(symbol.path.to_string(), holds);
+            holds
+        });
+        if in_tests || !self.placements {
+            return Ok(in_tests || is_marked_test(self.db, self.layer, symbol)?);
+        }
+        let held = areas_of_symbols(self.db, &self.areas, self.layer, &[symbol])?;
+        Ok(held.iter().any(|areas| areas.is_test_code(false)))
+    }
 }
 
 /// `layerFiles`: the paths of a layer's files, by path.

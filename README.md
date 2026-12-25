@@ -127,7 +127,7 @@ other program on the machine. Run it in a git repo (in a checkout, `bun run buil
 ```sh
 # Planning: learn the repo and size a change
 code-graph map src --depth 2           # directories and files with their summaries
-code-graph find "resolve imports"      # where a symbol, file or topic lives
+code-graph find "resolve imports"      # where a symbol, file or topic lives; "closing" also finds "close", tests come after product code
 code-graph scope --objective "install a tool" --anchor installTool   # a change's likely files and tests
 code-graph stats                       # the commit it was built from, languages, calls by state, notes
 code-graph impact buildLayer --may     # callers at every depth, may-edge callers apart, then the covering tests

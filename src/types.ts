@@ -1396,7 +1396,9 @@ export declare function projectMap(db: Database, layer: string, options: {
 /**
  * Where X lives: exact matches first (symbols by name, then files, then directories whose path equals
  * the query or ends with it at a folder boundary, case ignored, each by path), then a full-text match
- * over symbols, files and directory summaries merged by reciprocal rank fusion; settings keys after code symbols.
+ * over symbols, files and directory summaries merged by reciprocal rank fusion: of every word, then,
+ * when few match, of any word. A word also matches its other endings ("closing" finds "close"). In each
+ * step product code comes before test code; settings keys come after code symbols.
  */
 export declare function find(db: Database, layer: string, query: string, k?: number, filter?: AreaFilters | null): Hit[];
 export declare function symbolCard(db: Database, layer: string, row: SymbolRow): SymbolCard;
