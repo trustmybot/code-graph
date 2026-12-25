@@ -19,6 +19,7 @@ use crate::kit::{
     CopyPlaces, PATH_DELIMITER, PROGRAM_NAME, cwd, file_name, join, machine_places, on_path,
 };
 use crate::python_init::Constructions;
+use crate::running::stopped;
 
 /// A class the tool knows, by an id of its own: the same class has the same id within one run.
 pub type ClassId = (u64, u64);
@@ -405,7 +406,10 @@ pub fn python_tool_in(places: &CopyPlaces, repo: Option<&Path>) -> PythonChoice 
         return choice;
     }
     let choice = choose_python_tool(setting.as_deref(), places, top.as_deref());
-    if let Ok(mut choices) = CHOICES.lock() {
+    // A tool whose build was stopped did not say its version, so the choice is not one to keep.
+    if !stopped()
+        && let Ok(mut choices) = CHOICES.lock()
+    {
         choices.insert(key, choice.clone());
     }
     choice
@@ -1024,6 +1028,19 @@ mod choice_tests {
         }
         assert_eq!(std::fs::read_to_string(&runs).unwrap(), ran);
         assert!(ran.contains("pyrefly") && ran.contains("ty"), "{ran}");
+    }
+
+    #[test]
+    fn a_choice_made_while_its_build_is_stopped_is_not_kept() {
+        use crate::running::ToolRun;
+        let m = Machine::new();
+        m.program("bin", "ty", "ty 1.5.0");
+        let choice = || python_tool_in(&m.places(), Some(&m.at("repo")));
+        let run = std::sync::Arc::new(ToolRun::default());
+        run.stop();
+        // No program starts, so none says its version.
+        assert_eq!(run.within(choice).tool.name(), "Pyrefly");
+        assert_eq!(choice().tool.name(), "ty");
     }
 
     #[test]

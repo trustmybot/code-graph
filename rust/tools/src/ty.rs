@@ -58,6 +58,7 @@ use crate::python_env::{Environment, NO_ENVIRONMENT, environment_of};
 use crate::python_init::Constructions;
 use crate::python_types::{ClassId, PythonModules, PythonTool, PythonTypes, RunAgain};
 use crate::python_values::{Infer, answer_values};
+use crate::running::output_of;
 use crate::scratch::ScratchPlace;
 use crate::spawn::{absolute, command_in_own_folder};
 
@@ -2097,9 +2098,7 @@ impl LanguageTool for TyTool {
         if let Some(why) = ScratchPlace::inside_repo(copy_places, repo_dir) {
             return BuiltWith { packages: why };
         }
-        let version = command_in_own_folder(&found.path)
-            .arg("--version")
-            .output()
+        let version = output_of(command_in_own_folder(&found.path).arg("--version"))
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())

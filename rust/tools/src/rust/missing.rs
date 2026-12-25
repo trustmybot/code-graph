@@ -16,6 +16,7 @@ use super::{
     toolchain_program,
 };
 use crate::kit::join;
+use crate::running::output_of;
 
 /// The most dependencies the note names.
 const NAMED: usize = 3;
@@ -79,9 +80,7 @@ fn shown(package: &str) -> &str {
 /// build script. False when Cargo cannot be run, or does not say.
 fn platform_is_complete(env: &Env, scratch_root: &Path) -> bool {
     let run = |program: &str, args: &[&str]| {
-        command(program, env, &[], Some(scratch_root))
-            .args(args)
-            .output()
+        output_of(command(program, env, &[], Some(scratch_root)).args(args))
             .ok()
             .filter(|out| out.status.success())
     };

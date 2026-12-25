@@ -19,6 +19,7 @@ use crate::kit::{
     self, CopyPlaces, PATH_DELIMITER, PROGRAM_NAME, file_name, join, on_path, runnable,
     tools_folder,
 };
+use crate::running::output_of;
 use crate::spawn::{command_in_own_folder, spawn_failure};
 
 /// The machine's tool settings, a file in the state folder the user edits.
@@ -191,11 +192,12 @@ fn find_library(tool: &LibraryCopy, whole: &ToolCopy, places: &CopyPlaces) -> Co
 
 /// A copy's version, as it reports it, or why it does not run.
 fn report_of(tool: &ProgramCopy, file: &str) -> Result<String, String> {
-    let output = command_in_own_folder(file)
-        .args(&tool.version_args)
-        .envs(tool.env.iter().map(|(k, v)| (k, v)))
-        .output()
-        .map_err(|error| spawn_failure(file, &error))?;
+    let output = output_of(
+        command_in_own_folder(file)
+            .args(&tool.version_args)
+            .envs(tool.env.iter().map(|(k, v)| (k, v))),
+    )
+    .map_err(|error| spawn_failure(file, &error))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {

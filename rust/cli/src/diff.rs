@@ -9,7 +9,7 @@
 //! that both layers still hold their commits; when another program moved or dropped one since, its
 //! side is built again (`build_and_read`).
 use crate::args::{self, flag, text};
-use crate::build_setup::{ignore_graph_folder, strategy_of, typescript_script};
+use crate::build_setup::{TYPE_BASED, ignore_graph_folder, strategy_of, typescript_script};
 use crate::commands::{Fail, Out};
 use crate::repo::{self, PROGRAM};
 use crate::usage;
@@ -20,11 +20,14 @@ use code_graph_build::git_source::{
     changed_paths, has_no_commit, index_commit, merge_base, read_blobs, resolve_commit,
     unmerged_paths, working_folder_commit,
 };
-use code_graph_build::layer::{BuildOptions, build_layer, layer_holds, layer_is_current};
+use code_graph_build::layer::{
+    BuildOptions, build_layer, build_two_layers, layer_holds, layer_is_current,
+};
 use code_graph_read::diff::{
     BlobReader, Caller, Changed, Cut, DiffSymbol, EdgeTarget, MayCaller, Removed, SymbolRef,
 };
 use code_graph_read::{Graph, GraphDiff, graph_diff, js_json};
+use code_graph_tools::room::room_for_both;
 use code_graph_tools::{CopyPlaces, machine_places};
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Map, Value, json};
@@ -190,6 +193,9 @@ struct Tools<'a> {
     places: &'a CopyPlaces,
     /// The TypeScript compiler's process script.
     typescript_script: Option<&'a str>,
+    /// Whether the tools of both sides may run at once, given the most bytes of code one tool
+    /// reads of each.
+    room: fn([u64; 2]) -> bool,
 }
 
 fn sql_failure(error: rusqlite::Error) -> Fail {
@@ -253,7 +259,9 @@ fn layer_for(db: &Connection, commit: &str, strategy: &str, tools: &Tools) -> Re
 /// and builds each side whose layer does not already hold its commit: a diff layer is named by its
 /// commit, so runs of the same commits share it. A diff layer reused is refreshed, as `reuse` says.
 /// Only diff layers are built: a side whose checkout layer or `base` was built again at another
-/// commit since it was chosen moves to its diff layer.
+/// commit since it was chosen moves to its diff layer. When both sides need a type-based build,
+/// their language tools run at the same time if the machine has room (`build_two_layers`); by name
+/// a build is mostly its write, and writes take turns.
 fn build_sides(
     db: &mut Connection,
     tools: &Tools,
@@ -269,18 +277,43 @@ fn build_sides(
         places: Some(tools.places.clone()),
         typescript_script: tools.typescript_script.map(str::to_string),
     };
-    for side in [base, candidate] {
-        if reuse(db, side, strategy, tools)? {
-            continue;
+    if !make_ready(db, base, strategy, tools)? {
+        // Sides of one commit share the layer built here, so the candidate is asked of after it.
+        let asked = strategy == TYPE_BASED && base.commit != candidate.commit;
+        let candidate_ready = asked && make_ready(db, candidate, strategy, tools)?;
+        if asked && !candidate_ready {
+            let sides = [&*base, &*candidate].map(|side| (&*side.commit, &*side.layer));
+            return Ok(build_two_layers(
+                db, tools.repo, sides, &options, tools.room,
+            )?);
         }
-        if !side.layer.starts_with(DIFF_LAYER_PREFIX) {
-            side.layer = diff_layer(&side.commit);
-        }
-        if !reuse(db, side, strategy, tools)? {
-            build_layer(db, tools.repo, &side.commit, &side.layer, &options)?;
+        build_layer(db, tools.repo, &base.commit, &base.layer, &options)?;
+        if candidate_ready {
+            return Ok(());
         }
     }
+    if !make_ready(db, candidate, strategy, tools)? {
+        let side = candidate;
+        build_layer(db, tools.repo, &side.commit, &side.layer, &options)?;
+    }
     Ok(())
+}
+
+/// Whether `side`'s layer can be read as it is; a layer other than a diff layer that no longer can
+/// is left to its owner, and the side moves to its diff layer.
+fn make_ready(
+    db: &mut Connection,
+    side: &mut Side,
+    strategy: &str,
+    tools: &Tools,
+) -> Result<bool, Fail> {
+    if reuse(db, side, strategy, tools)? {
+        return Ok(true);
+    }
+    if !side.layer.starts_with(DIFF_LAYER_PREFIX) {
+        side.layer = diff_layer(&side.commit);
+    }
+    reuse(db, side, strategy, tools)
 }
 
 /// The text of each of `blobs` in `repo`, as `graph_diff` asks for them.
@@ -417,6 +450,7 @@ fn run(
         repo,
         places: &places,
         typescript_script: script.as_deref(),
+        room: room_for_both,
     };
     let mut base = Side {
         reference: base_ref,
@@ -704,6 +738,9 @@ fn changed_lines(out: &mut Vec<String>, changed: &Changed) {
     rows(out, "lost", &changed.lost, edge_text);
 }
 
+#[cfg(all(test, unix))]
+mod at_once_tests;
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -795,6 +832,7 @@ mod tests {
                 repo: &self.repo,
                 places: &self.places,
                 typescript_script: None,
+                room: |_| true,
             }
         }
 
@@ -821,6 +859,7 @@ mod tests {
                 repo: &self.repo,
                 places: &self.places,
                 typescript_script: None,
+                room: |_| true,
             };
             assert!(
                 build_sides(&mut self.db, &tools, &mut base, &mut candidate, NAME_BASED).is_ok()
@@ -840,6 +879,7 @@ mod tests {
                 repo: &self.repo,
                 places: &self.places,
                 typescript_script: None,
+                room: |_| true,
             };
             build_and_read(
                 &mut self.db,

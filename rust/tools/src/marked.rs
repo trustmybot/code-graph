@@ -12,6 +12,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
 
 use crate::contract::{ToolAnswer, ToolCall, ToolInput, UnresolvedReason};
+use crate::running::start;
 use crate::spawn::spawn_failure;
 
 /// The longest error a note keeps, in characters.
@@ -57,13 +58,12 @@ pub fn run_marked<T: DeserializeOwned>(
     program: &str,
 ) -> Result<Heard<T>, String> {
     let mark = new_mark();
-    let mut child = command
+    command
         .arg(&mark)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| spawn_failure(program, &error))?;
+        .stderr(Stdio::piped());
+    let mut child = start(&mut command).map_err(|error| spawn_failure(program, &error))?;
     let stdout = child.stdout.take().expect("its output is piped");
     let mut stderr = child.stderr.take().expect("its errors are piped");
     let errors = std::thread::spawn(move || {
