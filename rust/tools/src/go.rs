@@ -27,6 +27,7 @@ use crate::contract::{
     ProgramCopy, ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode, ToolSink, UnresolvedReason,
 };
 use crate::kit::{CopyPlaces, at_least, file_name, join, tools_folder, version_numbers};
+use crate::marked::{Lost, failed_answer, run_marked};
 use crate::scratch::ScratchPlace;
 use crate::spawn::{
     absolute, command_in, command_in_own_folder, program_path, set_search_path, spawn_failure,
@@ -415,21 +416,68 @@ pub struct HelperCall {
     /// For a call of an interface method: each repo method it may run by dispatch.
     #[serde(default)]
     pub may: Option<Vec<HelperPlace>>,
+    /// What the helper failed with at this call.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
-/// The helper's output; see gotypes.go. `cannot_check` names each package the type checker could
-/// not check at all, with why.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+/// One line of the helper's output; see gotypes.go.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct HelperLine {
+    file: Option<String>,
+    calls: Vec<HelperCall>,
+    lost: Option<String>,
+    unread: Option<String>,
+    may: Option<String>,
+    error: String,
+    cannot_check: Option<String>,
+    end: Option<serde::de::IgnoredAny>,
+}
+
+/// The helper's answers: its answer for each call, and what it failed at.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct HelperOutput {
-    #[serde(default)]
-    pub go: String,
-    #[serde(default)]
-    pub errors: u64,
-    #[serde(default)]
-    pub cannot_check: Option<Vec<String>>,
-    #[serde(default)]
-    pub calls: Option<Vec<HelperCall>>,
+    pub calls: Vec<HelperCall>,
+    pub lost: Lost,
+}
+
+/// Reads the helper's lines. A package or a module the type checker could not check at all makes
+/// every answer no answer, as does a run that answered no file and failed.
+fn output_of(lines: Vec<HelperLine>, ended: Option<String>) -> Result<HelperOutput, String> {
+    let mut out = HelperOutput::default();
+    let mut cannot = Vec::new();
+    let mut whole = false;
+    out.lost.unread_kind = "package";
+    for line in lines {
+        whole |= line.end.is_some();
+        cannot.extend(line.cannot_check);
+        if let Some(package) = line.unread {
+            out.lost.unread.insert(package, line.error);
+        } else if let Some(at) = line.may {
+            out.lost.may.push((at, line.error));
+        } else if let Some(file) = line.file {
+            match line.lost {
+                Some(error) => {
+                    out.lost.files.insert(file, error);
+                }
+                None => {
+                    out.lost.answered.insert(file);
+                    out.calls.extend(line.calls);
+                }
+            }
+        }
+    }
+    if !cannot.is_empty() {
+        return Err(format!("go/types could not check {}", cannot.join("; ")));
+    }
+    if !whole {
+        out.lost.ended = Some(ended.unwrap_or_else(|| "it ended with no last line".to_string()));
+    }
+    if let Some(why) = out.lost.everything() {
+        return Err(format!("the Go helper failed: {why}"));
+    }
+    Ok(out)
 }
 
 /// Writes the repo's Go files and the settings files of every folder that holds them under
@@ -467,33 +515,14 @@ fn run_in(
             }
         }
     }
-    let run = command_in(helper, scratch)
+    let mut command = command_in(helper, scratch);
+    command
         .arg(program_path(program))
         .arg(&repo)
-        .envs(HELPER_ENV)
-        .output();
-    let output = match run {
-        Err(error) => {
-            return Err(format!(
-                "the Go helper failed: {}",
-                spawn_failure(helper, &error)
-            ));
-        }
-        Ok(output) => output,
-    };
-    if !output.status.success() {
-        return Err(format!(
-            "the Go helper failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    let out: HelperOutput =
-        serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())?;
-    let cannot = out.cannot_check.as_deref().unwrap_or_default();
-    if !cannot.is_empty() {
-        return Err(format!("go/types could not check {}", cannot.join("; ")));
-    }
-    Ok(out)
+        .envs(HELPER_ENV);
+    let heard =
+        run_marked(command, helper).map_err(|why| format!("the Go helper failed: {why}"))?;
+    output_of(heard.lines, heard.ended)
 }
 
 /// Runs the helper on the repo's files, written to a scratch folder with the module settings files
@@ -538,7 +567,7 @@ pub fn answer_calls(nodes: &[ToolNode], calls: &[ToolCall], out: &HelperOutput) 
     // name: the graph names it by its callee's text, the helper by none.
     let mut by_place: HashMap<(&str, u32, &str), &HelperCall> = HashMap::new();
     let mut nameless: HashMap<(&str, u32), &HelperCall> = HashMap::new();
-    for c in out.calls.iter().flatten() {
+    for c in &out.calls {
         if c.name.is_empty() {
             nameless.insert((c.file.as_str(), c.pos), c);
         } else {
@@ -621,6 +650,9 @@ pub fn answer_calls(nodes: &[ToolNode], calls: &[ToolCall], out: &HelperOutput) 
         .map(|call| {
             if let Some(c) = by_place.get(&(call.path.as_str(), call.pos, call.name.as_str())) {
                 return answer_of(c);
+            }
+            if out.lost.holds(&call.path) {
+                return failed_answer();
             }
             // A nameless call at its place gives its reason; any other has no declaration.
             match nameless.get(&(call.path.as_str(), call.pos)) {
@@ -719,6 +751,13 @@ impl OpenedTool for OpenedGo {
             &self.helper,
             &self.scratch,
         )?;
+        let failed = out.calls.iter().filter_map(|c| {
+            let error = c.error.as_deref()?;
+            Some(((c.file.as_str(), c.pos, c.name.as_str()), error))
+        });
+        if let Some(note) = out.lost.note(input, &failed.collect()) {
+            sink.note(&note);
+        }
         Ok(Answered::Answers(answer_calls(
             &input.nodes,
             &input.calls,
@@ -947,6 +986,7 @@ mod tests {
             kind: "call".into(),
             answer,
             may,
+            error: None,
         }
     }
 
@@ -979,10 +1019,7 @@ mod tests {
             tool_call(70, "(x)"),
         ];
         let out = HelperOutput {
-            go: "go1.27".into(),
-            errors: 0,
-            cannot_check: Some(vec![]),
-            calls: Some(vec![
+            calls: vec![
                 call(
                     10,
                     "Ripen",
@@ -1042,7 +1079,8 @@ mod tests {
                     },
                     None,
                 ),
-            ]),
+            ],
+            lost: Lost::default(),
         };
         let json: Vec<String> = answer_calls(&nodes, &calls, &out)
             .iter()
@@ -1060,6 +1098,53 @@ mod tests {
                 r#"{"state":"unresolved","reason":"indirect"}"#,
             ]
         );
+    }
+
+    fn read(lines: &[&str], ended: Option<&str>) -> Result<HelperOutput, String> {
+        let lines = lines.iter().map(|l| serde_json::from_str(l).unwrap());
+        output_of(lines.collect(), ended.map(str::to_string))
+    }
+
+    const M: &str = r#"{"file":"m.go","calls":[{"file":"m.go","pos":10,"off":10,"line":1,"name":"len","callee":"name","kind":"builtin","answer":{"external":"predeclared"}}]}"#;
+
+    #[test]
+    fn a_lost_file_and_an_early_end_cost_only_what_was_not_answered() {
+        let at = |path: &str| ToolCall {
+            path: path.into(),
+            ..tool_call(10, "len")
+        };
+        let answers = |out: &HelperOutput| -> Vec<String> {
+            answer_calls(&[], &[at("m.go"), at("n.go"), at("o.go")], out)
+                .iter()
+                .map(|a| serde_json::to_string(a).unwrap())
+                .collect()
+        };
+        const EXTERNAL: &str = r#"{"state":"external"}"#;
+        const FAILED: &str = r#"{"state":"unresolved","reason":"tool-error"}"#;
+        const NONE: &str = r#"{"state":"unresolved","reason":"no-declaration"}"#;
+        let lost = r#"{"file":"n.go","lost":"boom"}"#;
+        let whole = read(&[M, lost, r#"{"end":{"go":"go1.27"}}"#], None).unwrap();
+        assert_eq!(answers(&whole), [EXTERNAL, FAILED, NONE]);
+        let cut = read(&[M], Some("no memory")).unwrap();
+        assert_eq!(answers(&cut), [EXTERNAL, FAILED, FAILED]);
+    }
+
+    #[test]
+    fn a_run_with_no_answer_or_an_unchecked_package_is_an_error() {
+        assert_eq!(
+            read(&[], Some("no memory")).unwrap_err(),
+            "the Go helper failed: no memory"
+        );
+        let end = r#"{"end":{"go":"go1.27"}}"#;
+        assert_eq!(
+            read(&[r#"{"file":"m.go","lost":"boom"}"#, end], None).unwrap_err(),
+            "the Go helper failed: boom"
+        );
+        assert_eq!(
+            read(&[M, r#"{"cannotCheck":"p: too new"}"#], Some("cut")).unwrap_err(),
+            "go/types could not check p: too new"
+        );
+        assert!(read(&[end], None).unwrap().calls.is_empty());
     }
 
     #[test]

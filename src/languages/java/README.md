@@ -38,7 +38,22 @@ When a repo asks for the language's tool, javac makes the edges of the calls ([j
 - A call is unresolved when javac's answer rests on an error (15.12): an error at the call; an argument's or the chosen method's parameter's type javac cannot find (15.12.2); a missing supertype of the type the method is looked up in, or, for a simple name, of a class around the call (15.12.1); an import javac cannot find whose name javac finds as another type (6.4.1); a method found through a static import in a file with a static import javac cannot find; or a class two files declare (7.6).
 - A member the language declares and no file writes, such as an enum's `values` (8.9.3) or a record's accessor (8.10.3), is unresolved. A creation of an anonymous class, which has no name and no node, resolves to the class it extends or the one interface it implements (15.9.5).
 - A call through a value gets may edges, labelled `override`, to each repo method that may run instead of the one javac names: dispatch to an override ([CODE_GRAPH.md](../../../docs/CODE_GRAPH.md), "The first may edges are dispatch to an override"). The call names an instance method that is not static, private or final, of a class that is not final, and is written `m()`, on the class around it that `m` is a member of, or `x.m()`; `super.m()`, `T.super.m()`, `this(…)`, `super(…)` and `new` dispatch on no value. A candidate is a method with a body that a type of the repo declares, an anonymous class or an enum constant's body included, that overrides the named method (`Elements.overrides`, which compares erasures as javac does), in a type below the value's static type. A type that inherits the method without declaring it is no candidate. The call keeps its state: a repo target stays resolved with its must edge, and a JDK target, such as `InputStream.read` overridden by a repo class, stays external with its may edges. A candidate with no node is dropped, and the must edge's node is never a may edge too.
+- What an error of javac costs is [below](#when-javac-fails).
 - Without `java` on PATH, or with a Java that has no compiler, name-based resolution makes the edges and the layer's note says why.
 - The layer records what it was built with: `java -version`. javac reads no class path, so no installed package. A read that finds another JDK rebuilds the layer (trustmybot/tmb#325).
+
+### When javac fails
+
+An error javac throws costs the file it was thrown at, not the language. A common one is running out of stack on an expression nested thousands deep, or on a constant that rests on thousands of others.
+
+- **Its output.** The adapter writes one line for each file, when that file is answered, and a last line that says it is done. Each starts with a mark code-graph makes for the run ([marked.rs](../../../rust/tools/src/marked.rs)). Any other text on standard output, such as the JVM's own log with `-Xlog`, is skipped and changes no edge.
+- **A place.** An error while the adapter answers one call costs that call: unresolved, `tool-error`. One in the search for its may edges leaves the call's answer and costs those edges.
+- **A file.** When javac fails while it types a file, everything is read again with that file's bodies emptied and its field values replaced, at the same lines. The file's calls are unresolved, `tool-error`; its declarations still answer the calls of other files.
+- **A file it cannot read.** One javac cannot parse, or still fails at without its bodies, is left out: its calls are unresolved, `tool-error`, and the calls into it are unresolved.
+- **The run.** After 8 readings that each met a new error, the adapter gives up, and Java is resolved by name.
+- **The process.** One that ends midway keeps the files it had answered. The calls of the others are unresolved, `tool-error`. It is not started again. One that ends before it answered a file leaves Java to name-based resolution.
+- **The note.** The layer's note says how many calls in how many files got no answer, which files were left out and how many places have no may edges, each with one example and its error.
+
+A call javac answers with an error of the code, as [above](#type-based-resolution-javac), is unresolved with no reason.
 
 The coverage test compares the functions and calls with Java's own parser, javac's, through [java_ground_truth.java](../../../tests/benchmark/java_ground_truth.java), and the edges with javac, through the adapter.

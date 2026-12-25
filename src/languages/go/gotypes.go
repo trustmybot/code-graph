@@ -16,12 +16,23 @@
 // package names, keeps the type checker's answers that hold and is otherwise unresolved; it is no
 // package the type checker could not check at all.
 //
-// Usage: gotypes <go> <repo dir>, where <go> is the `go` that lays the packages out: the one that
-// built the helper. It writes JSON on stdout:
+// Usage: gotypes <go> <repo dir> <mark>, where <go> is the `go` that lays the packages out: the one
+// that built the helper. It writes one JSON value a line on stdout, each line starting with <mark>,
+// so that nothing else printed there is taken for an answer:
 //
-//	{"go": "go1.27.4", "modules": [dir, ...], "errors": n, "firstErrors": [...],
-//	 "cannotCheck": [...], "loaded": [file, ...],
-//	 "calls": [{"file", "pos", "off", "line", "name", "callee", "kind", "answer", "may"}]}
+//	{"file": file, "calls": [{"file", "pos", "off", "line", "name", "callee", "kind", "answer", "may"}]}
+//	                                             every call of one file, once the file is answered
+//	{"file": file, "lost": error}                a file it failed at: no call of it has an answer
+//	{"unread": package, "error": error}          a package it failed at, its declarations too
+//	{"may": what, "error": error}                a question for may edges it failed at
+//	{"cannotCheck": what}                        see below
+//	{"end": {"go": "go1.27.4", "modules": [dir, ...], "errors": n, "firstErrors": [...], "loaded": [file, ...]}}
+//	                                             the last line: every file has its line
+//
+// What it fails at costs a place or a file, never the repo ("When the helper fails", README.md): a
+// panic while it answers a call leaves that call unresolved, with "error" set on it; one while the
+// type checker reads a package has the package checked again without the function bodies of the files
+// it panics at, so their declarations still answer the calls of other files.
 //
 // A call is every ast.CallExpr of a loaded file of the repo, a conversion included ("Calls",
 // "Conversions"). Its pos is where the name it calls is written, in UTF-16 units of the file's
@@ -43,7 +54,7 @@
 // "what"}: the method m of each repo type that implements the interface (implementers). It is
 // absent when there is none, and for any other call.
 //
-// cannotCheck names each package the type checker could not check at all, and each module `go list`
+// cannotCheck names a package the type checker could not check at all, or a module `go list`
 // could not lay out at all, with why. Then no answer is one: the caller uses none of them.
 package main
 
@@ -122,16 +133,29 @@ type call struct {
 	Answer answer `json:"answer"`
 	// The repo's methods a call of an interface method may run by dispatch (implementers); absent when none.
 	May []declared `json:"may,omitempty"`
+	// What the helper failed with at this call, which then has no answer.
+	Error string `json:"error,omitempty"`
 }
 
+// The last line: what the run read.
 type output struct {
 	Go          string   `json:"go"`
 	Modules     []string `json:"modules"`
 	Errors      int      `json:"errors"`
 	FirstErrors []string `json:"firstErrors"`
-	CannotCheck []string `json:"cannotCheck"`
 	Loaded      []string `json:"loaded"`
-	Calls       []call   `json:"calls"`
+}
+
+// One line of the output; see the usage above.
+type line struct {
+	File        string  `json:"file,omitempty"`
+	Calls       *[]call `json:"calls,omitempty"`
+	Lost        string  `json:"lost,omitempty"`
+	Unread      string  `json:"unread,omitempty"`
+	May         string  `json:"may,omitempty"`
+	Error       string  `json:"error,omitempty"`
+	CannotCheck string  `json:"cannotCheck,omitempty"`
+	End         *output `json:"end,omitempty"`
 }
 
 // A checked package: its types, its syntax and info when it is the repo's, and whether checking it
@@ -145,11 +169,15 @@ type checked struct {
 	incomplete bool
 	// Whether checking it, or anything it imports, reported an error.
 	broken bool
+	// The files the type checker panicked at, by path, each with the panic: none of their calls has an answer.
+	lost map[string]string
 }
 
 type run struct {
 	// The go command that lays the packages out.
-	gocmd      string
+	gocmd string
+	// What each line of the output starts with.
+	mark       string
 	root       string
 	fset       *token.FileSet
 	out        *output
@@ -157,6 +185,8 @@ type run struct {
 	done       map[string]*checked
 	incomplete map[*types.Package]bool
 	seen       map[string]bool
+	// How many times the type checker could not check something at all.
+	cannot int
 	// Whether the files being checked are a folder's files that no module holds.
 	noModule bool
 	// The standard library's packages checked for the folders no module holds, shared by all of them.
@@ -168,8 +198,8 @@ type run struct {
 }
 
 func main() {
-	if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr, "usage: gotypes <go> <repo dir>")
+	if len(os.Args) != 4 {
+		fmt.Fprintln(os.Stderr, "usage: gotypes <go> <repo dir> <mark>")
 		os.Exit(2)
 	}
 	root, err := filepath.Abs(os.Args[2])
@@ -180,8 +210,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	out := &output{Go: runtime.Version(), Modules: []string{}, FirstErrors: []string{}, CannotCheck: []string{}, Loaded: []string{}, Calls: []call{}}
-	r := &run{gocmd: os.Args[1], root: root, fset: token.NewFileSet(), out: out, incomplete: map[*types.Package]bool{}, seen: map[string]bool{}}
+	out := &output{Go: runtime.Version(), Modules: []string{}, FirstErrors: []string{}, Loaded: []string{}}
+	r := &run{gocmd: os.Args[1], mark: os.Args[3], root: root, fset: token.NewFileSet(), out: out, incomplete: map[*types.Package]bool{}, seen: map[string]bool{}}
 	for _, dir := range moduleDirs(root) {
 		rel, _ := filepath.Rel(root, dir)
 		out.Modules = append(out.Modules, filepath.ToSlash(rel))
@@ -189,16 +219,34 @@ func main() {
 	}
 	r.outside()
 	sort.Strings(out.Loaded)
-	sort.Slice(out.Calls, func(i, j int) bool {
-		if out.Calls[i].File != out.Calls[j].File {
-			return out.Calls[i].File < out.Calls[j].File
-		}
-		return out.Calls[i].Off < out.Calls[j].Off
-	})
-	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
+	r.write(line{End: out})
+}
+
+// Writes one line of the output, in one write. It starts on a line of its own whatever was printed before it.
+func (r *run) write(l line) {
+	text, err := json.Marshal(l)
+	if err == nil {
+		_, err = os.Stdout.WriteString("\n" + r.mark + " " + string(text) + "\n")
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// Runs one step, and returns what it panicked with, in one line, or "". What ends the whole process,
+// such as a stack or a memory that runs out, is no panic: the lines written before it stand.
+func guarded(step func()) (failure string) {
+	defer func() {
+		if p := recover(); p != nil {
+			failure, _, _ = strings.Cut(strings.TrimSpace(fmt.Sprint(p)), "\n")
+			if failure == "" {
+				failure = "a panic with no message"
+			}
+		}
+	}()
+	step()
+	return ""
 }
 
 // The repo's modules: the root, when a go.work there makes one workspace of them; else each folder
@@ -228,9 +276,10 @@ func (r *run) error(msg string) {
 // Records what the type checker could not check at all, and why: an error too.
 func (r *run) cannotCheck(what, why string) {
 	r.error(fmt.Sprintf("%s: %s", what, why))
-	if len(r.out.CannotCheck) < keptErrors {
-		r.out.CannotCheck = append(r.out.CannotCheck, fmt.Sprintf("%s: %s", what, why))
+	if r.cannot < keptErrors {
+		r.write(line{CannotCheck: fmt.Sprintf("%s: %s", what, why)})
 	}
+	r.cannot++
 }
 
 // The code go/types gives an error; 0 when it gives none.
@@ -288,7 +337,9 @@ func (r *run) answerListed(dir string, text []byte) {
 			r.check(p.ImportPath)
 		}
 	}
-	r.collectRepoTypes()
+	if failure := guarded(r.collectRepoTypes); failure != "" {
+		r.write(line{May: "the repo's types", Error: failure})
+	}
 	// Each file of the repo is answered once: in its package, else in the package its tests make.
 	for _, p := range order {
 		if !r.ownPackage(p) {
@@ -303,7 +354,7 @@ func (r *run) answerListed(dir string, text []byte) {
 			}
 			r.seen[rel] = true
 			r.out.Loaded = append(r.out.Loaded, rel)
-			r.calls(rel, abs, f, c)
+			r.answerFile(rel, abs, f, c)
 		}
 	}
 }
@@ -483,6 +534,8 @@ func (r *run) check(id string) *checked {
 	}
 	// Whether the type checker reported an error as it checked.
 	reported := false
+	// The files whose function bodies this check leaves out.
+	var emptied map[string]string
 	conf := types.Config{
 		IgnoreFuncBodies: !own,
 		Importer: importerFunc(func(path string) (*types.Package, error) {
@@ -504,6 +557,11 @@ func (r *run) check(id string) *checked {
 		}),
 		Error: func(err error) {
 			if te, ok := err.(types.Error); ok {
+				// A file with no bodies uses none of its imports, and says so by a soft error: one that
+				// leaves every declaration as it is (types.Error, Soft).
+				if _, out := emptied[r.fset.Position(te.Pos).Filename]; out && te.Soft {
+					return
+				}
 				c.errs = append(c.errs, te)
 			}
 			reported = true
@@ -515,15 +573,43 @@ func (r *run) check(id string) *checked {
 	if p.Module != nil && p.Module.GoVersion != "" {
 		conf.GoVersion = "go" + p.Module.GoVersion
 	}
-	if own {
-		c.info = &types.Info{Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}, Types: map[ast.Expr]types.TypeAndValue{}, Selections: map[*ast.SelectorExpr]*types.Selection{}}
-	}
 	path := p.ImportPath
 	if i := strings.Index(path, " ["); i >= 0 {
 		path = path[:i]
 	}
-	pkg, err := conf.Check(path, r.fset, c.files, c.info)
+	// Checks the package, the files `without` holds with no function bodies.
+	importsBroken := c.broken
+	attempt := func(without map[string]string) (pkg *types.Package, err error, failure string) {
+		c.errs, c.broken, reported = nil, importsBroken, false
+		emptied = without
+		if own {
+			c.info = &types.Info{Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}, Types: map[ast.Expr]types.TypeAndValue{}, Selections: map[*ast.SelectorExpr]*types.Selection{}}
+		}
+		files := make([]*ast.File, len(c.files))
+		for i, f := range c.files {
+			files[i] = f
+			if _, ok := without[r.pathOf(f)]; ok {
+				files[i] = declarationsOf(f)
+			}
+		}
+		failure = guarded(func() { pkg, err = conf.Check(path, r.fset, files, c.info) })
+		return
+	}
+	pkg, err, failure := attempt(nil)
+	if failure != "" && own {
+		pkg, err, failure = r.checkWithout(c, failure, attempt)
+	}
 	c.pkg = pkg
+	if failure != "" {
+		// Not even its declarations could be read: a file of it has no answer, and calls into it name nothing.
+		c.pkg, c.broken, c.lost = nil, true, map[string]string{}
+		for _, f := range c.files {
+			c.lost[r.pathOf(f)] = failure
+		}
+		r.error(fmt.Sprintf("%s: %s", path, failure))
+		r.write(line{Unread: path, Error: failure})
+		return c
+	}
 	// A package the type checker could not check at all: it gave no package; it returned an error it
 	// never reported, as Check reports each error it finds while it checks to Config.Error and
 	// returns the first ("Config.Check", "Config.Error"), so that one stopped it before it checked;
@@ -547,6 +633,54 @@ func (r *run) check(id string) *checked {
 		r.incomplete[c.pkg] = true
 	}
 	return c
+}
+
+// Checks a package again that the type checker panicked at, with the panic: each file is checked
+// alone with its function bodies, the other files' left out, and those it panics at have theirs left
+// out of the package. When no file alone panics, every body is left out.
+func (r *run) checkWithout(c *checked, first string, attempt func(map[string]string) (*types.Package, error, string)) (*types.Package, error, string) {
+	all := map[string]string{}
+	for _, f := range c.files {
+		all[r.pathOf(f)] = first
+	}
+	c.lost = map[string]string{}
+	for _, f := range c.files {
+		file := r.pathOf(f)
+		others := map[string]string{}
+		for other := range all {
+			if other != file {
+				others[other] = first
+			}
+		}
+		if _, _, failure := attempt(others); failure != "" {
+			c.lost[file] = failure
+		}
+	}
+	if len(c.lost) > 0 && len(c.lost) < len(all) {
+		if pkg, err, failure := attempt(c.lost); failure == "" {
+			return pkg, err, ""
+		}
+	}
+	c.lost = all
+	return attempt(all)
+}
+
+// The path of a parsed file on disk.
+func (r *run) pathOf(f *ast.File) string { return r.fset.File(f.FileStart).Name() }
+
+// A file with its declarations and no function bodies.
+func declarationsOf(f *ast.File) *ast.File {
+	out := *f
+	out.Decls = make([]ast.Decl, len(f.Decls))
+	for i, d := range f.Decls {
+		out.Decls[i] = d
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil {
+			bodiless := *fd
+			bodiless.Body = nil
+			out.Decls[i] = &bodiless
+		}
+	}
+	return &out
 }
 
 type importerFunc func(path string) (*types.Package, error)
@@ -587,13 +721,32 @@ func calleeName(fun ast.Expr) *ast.Ident {
 	return nil
 }
 
-// Every call of one file, with its answer.
-func (r *run) calls(rel, abs string, f *ast.File, c *checked) {
-	src, err := os.ReadFile(abs)
-	if err != nil {
+// Answers every call of one file, or says what it failed with.
+func (r *run) answerFile(rel, abs string, f *ast.File, c *checked) {
+	if why, ok := c.lost[abs]; ok {
+		r.write(line{File: rel, Lost: why})
 		return
 	}
 	var found []call
+	var err error
+	failure := guarded(func() { found, err = r.calls(rel, abs, f, c) })
+	if err != nil {
+		failure = err.Error()
+	}
+	if failure != "" {
+		r.write(line{File: rel, Lost: failure})
+		return
+	}
+	r.write(line{File: rel, Calls: &found})
+}
+
+// Every call of one file, with its answer.
+func (r *run) calls(rel, abs string, f *ast.File, c *checked) ([]call, error) {
+	src, err := os.ReadFile(abs)
+	if err != nil {
+		return nil, err
+	}
+	found := []call{}
 	own := ownLiterals(f, c)
 	ast.Inspect(f, func(n ast.Node) bool {
 		ce, ok := n.(*ast.CallExpr)
@@ -622,12 +775,19 @@ func (r *run) calls(rel, abs string, f *ast.File, c *checked) {
 			}
 		}
 		p := r.fset.Position(at)
-		a := r.answer(ce, ident, f, c, own)
+		var a answer
+		failure := guarded(func() { a = r.answer(ce, ident, f, c, own) })
+		if failure != "" {
+			a = answer{Unresolved: "the helper failed at the call", Reason: toolError}
+		}
 		var may []declared
 		if a.Repo != nil || a.External != "" {
-			may = r.implementers(ce, c)
+			// The question only adds to the answer, so the answer stands without it.
+			if lost := guarded(func() { may = r.implementers(ce, c) }); lost != "" {
+				r.write(line{May: fmt.Sprintf("%s:%d", rel, p.Line), Error: lost})
+			}
 		}
-		found = append(found, call{File: rel, Off: p.Offset, Line: p.Line, Name: name, Callee: callee, Kind: kind, Answer: a, May: may})
+		found = append(found, call{File: rel, Off: p.Offset, Line: p.Line, Name: name, Callee: callee, Kind: kind, Answer: a, May: may, Error: failure})
 		return true
 	})
 	sort.Slice(found, func(i, j int) bool { return found[i].Off < found[j].Off })
@@ -645,7 +805,7 @@ func (r *run) calls(rel, abs string, f *ast.File, c *checked) {
 		}
 		found[i].Pos = units
 	}
-	r.out.Calls = append(r.out.Calls, found...)
+	return found, nil
 }
 
 // The reasons a call has no target (UNRESOLVED_REASONS, contract.ts; README.md, "Why a call is unresolved").

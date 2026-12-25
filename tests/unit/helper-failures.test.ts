@@ -1,0 +1,318 @@
+// What a stray line on a helper's standard output, an error at one place and an early end cost Go and
+// Java (rust/tools/src/marked.rs; CODE_GRAPH.md, "Name-based and type-based resolution"): a stray line
+// costs nothing, an error costs its place or its file, an early end what was not yet answered, and the
+// layer's note says what was lost and how much. Where real code makes a tool fail, the error is the
+// tool's own: javac runs out of stack on an expression nested deep enough. Go's type checker is not
+// known to fail on any code, so a copy of the helper that panics at a name stands in for it. A
+// stand-in for the helper, or for `java`, prints the stray lines and ends early.
+import { afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { buildLayer, openGraphDb } from "../../src/index.ts";
+import { toolsFolder } from "../../src/languages/tool-kit.ts";
+import { restoreEnv, setEnv } from "../lib/env.ts";
+import { jdkDescribe } from "../lib/jdk.ts";
+import { SRC } from "../lib/paths.ts";
+import { privateStateDir } from "../lib/private-folder.ts";
+import { gitRepo } from "../lib/project.ts";
+
+setDefaultTimeout(120_000);
+
+const HAS_GO = spawnSync("go", ["version"]).status === 0;
+if (!HAS_GO) console.warn("skipped: the tests of helper-failures.test.ts that need go: none on PATH");
+const which = (program: string): string => spawnSync("sh", ["-c", `command -v ${program}`], { encoding: "utf8" }).stdout.trim();
+const JAVA = which("java");
+
+let scratch: string;
+let state: string;
+beforeEach(() => {
+  scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-helper-failures-")));
+  state = privateStateDir();
+  setEnv("CODE_GRAPH_STATE_DIR", state);
+});
+afterEach(() => {
+  restoreEnv();
+  for (const dir of [scratch, state]) rmSync(dir, { recursive: true, force: true });
+});
+
+const lines = (...l: string[]): string => `${l.join("\n")}\n`;
+
+/** Each call of the graph as "file caller > name: target or state (reason)", by place, and the layer's note. */
+type Built = { calls: string[]; may: string[]; note: string | null };
+
+let repos = 0;
+async function index(files: Record<string, string>): Promise<Built> {
+  const dir = path.join(scratch, `repo${repos++}`);
+  const sha = gitRepo(dir, { ".gitignore": ".code-graph/\n", ...files });
+  const db = openGraphDb(dir, null);
+  try {
+    const stats = await buildLayer(db, dir, sha, "b", { force: true, strategy: "type-based" });
+    const rows = db
+      .query(
+        `SELECT s.path, s.qualified_name AS caller, e.dst_name AS name, d.qualified_name AS target, e.call_state AS state, e.reason, e.strategy
+           FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id
+          WHERE e.call_state IS NOT NULL ORDER BY s.path, e.pos`,
+      )
+      .all() as { path: string; caller: string; name: string; target: string | null; state: string; reason: string | null; strategy: string }[];
+    const may = db
+      .query("SELECT s.qualified_name || ' may ' || d.qualified_name AS edge FROM may_edges m JOIN symbols s ON s.id = m.src_id JOIN symbols d ON d.id = m.dst_id ORDER BY 1")
+      .all() as { edge: string }[];
+    return {
+      calls: rows.map((r) => `${r.path} ${r.caller} > ${r.name}: ${r.target ?? r.state}${r.reason === null ? "" : ` (${r.reason})`}${r.strategy === "type-based" ? "" : ` ${r.strategy}`}`),
+      may: may.map((m) => m.edge),
+      note: stats.strategyNote,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/** Writes a shell script a stand-in runs as. */
+function script(file: string, ...body: string[]): void {
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, lines("#!/bin/sh", ...body));
+  chmodSync(file, 0o755);
+}
+
+/**
+ * The end of a stand-in's script that runs `command` and passes its lines on: with text no line end
+ * follows before the first, a stray line before, between and after the others.
+ */
+const STRAY = (command: string): string[] => [`printf 'warming up'`, `${command} | while IFS= read -r line; do printf '%s\\n' "$line"; echo '{"calls":[]} stray'; done`, "echo done"];
+/** The same, that passes on the answers of the first file and is then killed. */
+const CUT = (command: string): string[] => [`${command} | { n=0; while IFS= read -r line; do printf '%s\\n' "$line"; case "$line" in *'"calls":'*) break ;; esac; done; }`, "echo no memory left >&2", "kill -9 $$"];
+
+describe.skipIf(!HAS_GO || process.platform === "win32")("Go's helper", () => {
+  const LOOM = {
+    "go.mod": lines("module example.test/loom", "", "go 1.22"),
+    "a.go": lines("package loom", "", "type Yarn interface{ Spin() int }", "", "func Weave(y Yarn) int { return knot() + y.Spin() }"),
+    "b.go": lines("package loom", "", "type Wool struct{}", "", "func (w Wool) Spin() int { return 1 }", "", "func knot() int { return tie(2) }", "", "func tie(n int) int { return len(make([]int, n)) }"),
+  };
+  const WHOLE = [
+    "a.go Weave > knot: knot", //
+    "a.go Weave > Spin: Yarn.Spin",
+    "b.go knot > tie: tie",
+    "b.go tie > len: external",
+    "b.go tie > make: external",
+  ];
+  const MAY = ["Weave may Wool.Spin"];
+
+  /** Builds the helper by an index of its own, then puts what `stand` writes in its place, which gets the path of the real one. */
+  async function standIn(stand: (at: string, real: string) => void): Promise<void> {
+    expect(await index(LOOM)).toEqual({ calls: WHOLE, may: MAY, note: null });
+    const folder = path.join(toolsFolder(state), "gotypes");
+    const at = path.join(folder, readdirSync(folder)[0]!, "gotypes");
+    const real = `${at}-real`;
+    renameSync(at, real);
+    stand(at, real);
+  }
+
+  /** A stand-in whose copy of the helper runs `step`, a Go statement, where `anchor` ends. */
+  const patched = (...patches: [anchor: string, step: string][]): Promise<void> =>
+    standIn((at) => {
+      let source = readFileSync(path.join(SRC, "languages", "go", "gotypes.go"), "utf8");
+      for (const [anchor, step] of patches) {
+        expect(source.split(anchor)).toHaveLength(2);
+        source = source.replace(anchor, () => `${anchor}\n${step}\n`);
+      }
+      const work = path.join(scratch, "patched");
+      mkdirSync(work, { recursive: true });
+      writeFileSync(path.join(work, "gotypes.go"), source);
+      writeFileSync(path.join(work, "go.mod"), "module code-graph.invalid/gotypes\n\ngo 1.22\n");
+      const built = spawnSync("go", ["build", "-buildvcs=false", "-o", at, "."], { cwd: work, encoding: "utf8" });
+      expect(built.stderr).toBe("");
+    });
+
+  const ASKED = "func (r *run) answer(ce *ast.CallExpr, ident *ast.Ident, f *ast.File, c *checked, own map[*types.Var]bool) answer {";
+  const CHECKED = "failure = guarded(func() {";
+
+  test("a stray line before, between and after the answers changes no edge", async () => {
+    await standIn((at, real) => script(at, ...STRAY(`"${real}" "$@"`)));
+    expect(await index(LOOM)).toEqual({ calls: WHOLE, may: MAY, note: null });
+  });
+
+  test("a panic at one call costs that call", async () => {
+    await patched([ASKED, 'if ident != nil && ident.Name == "tie" { panic("knotted") }']);
+    const { calls, may, note } = await index(LOOM);
+    expect(calls).toEqual(WHOLE.map((call) => (call === "b.go knot > tie: tie" ? "b.go knot > tie: unresolved (tool-error)" : call)));
+    expect(may).toEqual(MAY);
+    expect(note).toBe(
+      "go: Go's type checker (go/types): it failed at some places, and the rest keep their type-based answers: 1 call in 1 file got no answer and is stored unresolved, such as `tie` at b.go:7 (knotted)",
+    );
+  });
+
+  test("a panic in the search for may edges leaves the call's answer", async () => {
+    await patched(["func (r *run) implementers(ce *ast.CallExpr, c *checked) []declared {", 'if sel, ok := ce.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Spin" { panic("knotted") }']);
+    const { calls, may, note } = await index(LOOM);
+    expect(calls).toEqual(WHOLE);
+    expect(may).toEqual([]);
+    expect(note).toContain("1 place could not be read for may edges, such as a.go:5 (knotted)");
+  });
+
+  /** Panics when the type checker is given a body of the function `name`. */
+  const atBody = (name: string): string => `for _, f := range files { for _, d := range f.Decls { if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil && fd.Name.Name == "${name}" { panic("knotted") } } }`;
+
+  test("a panic of the type checker at one file costs its calls, and its declarations still answer the others'", async () => {
+    await patched([CHECKED, atBody("tie")]);
+    const { calls, may, note } = await index(LOOM);
+    expect(calls).toEqual([...WHOLE.slice(0, 2), "b.go knot > tie: unresolved (tool-error)", "b.go tie > len: unresolved (tool-error)", "b.go tie > make: unresolved (tool-error)"]);
+    expect(may).toEqual(MAY);
+    expect(note).toContain("3 calls in 1 file got no answer and are stored unresolved, such as `tie` at b.go:7 (knotted)");
+  });
+
+  test("a package it panics at whatever is left out costs that package; the others keep their answers", async () => {
+    await patched([CHECKED, 'if strings.HasSuffix(path, "/dye") { panic("knotted") }']);
+    const { calls, note } = await index({ ...LOOM, "dye/dye.go": lines("package dye", "", "func Dip() int { return red() }", "", "func red() int { return 1 }") });
+    expect(calls).toEqual([...WHOLE, "dye/dye.go Dip > red: unresolved (tool-error)"]);
+    expect(note).toContain("1 call in 1 file got no answer and is stored unresolved, such as `red` at dye/dye.go:3 (knotted); 1 package could not be read, so calls into it are unresolved, such as example.test/loom/dye (knotted)");
+  });
+
+  test("a helper that ends midway keeps the files it had answered", async () => {
+    await standIn((at, real) => script(at, ...CUT(`"${real}" "$@"`)));
+    const { calls, may, note } = await index(LOOM);
+    expect(calls).toEqual([...WHOLE.slice(0, 2), "b.go knot > tie: unresolved (tool-error)", "b.go tie > len: unresolved (tool-error)", "b.go tie > make: unresolved (tool-error)"]);
+    expect(may).toEqual(MAY);
+    expect(note).toBe(
+      "go: Go's type checker (go/types): it ended before it had answered every file, and the rest keep their type-based answers: 3 calls in 1 file got no answer and are stored unresolved, such as `tie` at b.go:7 (no memory left)",
+    );
+  });
+
+  test("a helper that ends before its first answer leaves Go to name-based resolution", async () => {
+    await standIn((at) => script(at, "echo no memory left >&2", "exit 2"));
+    const { calls, note } = await index(LOOM);
+    expect(calls).toContain("b.go knot > tie: tie name-based");
+    expect(note).toBe("go: Go's type checker (go/types) failed (the Go helper failed: no memory left), so name-based resolution");
+  });
+});
+
+jdkDescribe("javac's adapter", () => {
+  /** An expression javac runs out of a small stack at, nested less deep than the graph's own parser reads. */
+  const DEEP = `new StringBuilder()${".append(1)".repeat(900)}.length()`;
+  const HARBOR = {
+    "Boat.java": lines("class Boat {", "  int sail() { return row() + new Dock().depth(); }", "  int row() { return 1; }", "}"),
+    "Dock.java": lines("class Dock {", "  int depth() { return tide(); }", "  int tide() { return 2; }", "}"),
+    "Pier.java": lines("class Pier extends Dock {", "  int depth() { return Math.max(tide(), 3); }", "}"),
+  };
+  const WHOLE = [
+    "Boat.java Boat.sail > row: Boat.row", //
+    "Boat.java Boat.sail > Dock: Dock",
+    "Boat.java Boat.sail > depth: Dock.depth",
+    "Dock.java Dock.depth > tide: Dock.tide",
+    "Pier.java Pier.depth > max: external",
+    "Pier.java Pier.depth > tide: Dock.tide",
+  ];
+  const MAY = ["Boat.sail may Pier.depth"];
+  const HEAD = "java: javac: it failed at some places, and the rest keep their type-based answers: ";
+
+  /** Puts a script named `java` first on PATH; it is given the version's request as the real one is. */
+  function standIn(...body: string[]): void {
+    const dir = path.join(scratch, "bin");
+    script(path.join(dir, "java"), `if [ "$1" = -version ]; then exec "${JAVA}" -version; fi`, ...body);
+    setEnv("PATH", `${dir}${path.delimiter}${process.env.PATH}`);
+  }
+
+  /** A `java` whose threads have a small stack. */
+  const smallStack = (): void => standIn(`exec "${JAVA}" -Xss400k "$@"`);
+
+  /** A `java` that runs a copy of the adapter with `step`, a Java statement, where `anchor` ends. */
+  function patched(anchor: string, step: string): void {
+    const source = readFileSync(path.join(SRC, "languages", "java", "javac_links.java"), "utf8");
+    expect(source.split(anchor)).toHaveLength(2);
+    const copy = path.join(scratch, "patched", "javac_links.java");
+    mkdirSync(path.dirname(copy), { recursive: true });
+    writeFileSync(copy, source.replace(anchor, () => `${anchor}\n${step}\n`));
+    standIn("shift", `exec "${JAVA}" "${copy}" "$@"`);
+  }
+
+  beforeAll(async () => {
+    expect(JAVA).not.toBe("");
+  });
+
+  test("a repo javac reads whole has every answer and no note", async () => {
+    expect(await index(HARBOR)).toEqual({ calls: WHOLE, may: MAY, note: null });
+  });
+
+  test("the JVM's own log on standard output changes no edge", async () => {
+    setEnv("JAVA_TOOL_OPTIONS", "-Xlog:gc -Xmx64m");
+    expect(await index(HARBOR)).toEqual({ calls: WHOLE, may: MAY, note: null });
+  });
+
+  test.skipIf(process.platform === "win32")("a stray line before, between and after the answers changes no edge", async () => {
+    standIn(...STRAY(`"${JAVA}" "$@"`));
+    expect(await index(HARBOR)).toEqual({ calls: WHOLE, may: MAY, note: null });
+  });
+
+  test("a chain of constants javac runs out of stack at costs its file's calls, with the JDK as it is", async () => {
+    const n = 6000;
+    const tide = lines("class Tide {", ...Array.from({ length: n }, (_, i) => `  static final int T${i} = Tide.T${i + 1} + 1;`), `  static final int T${n} = 1;`, "  int rise() { return fall(); }", "  static int fall() { return T0; }", "}");
+    const { calls, may, note } = await index({ ...HARBOR, "Tide.java": tide, "Zone.java": lines("class Zone {", "  int at() { return Tide.fall(); }", "}") });
+    expect(calls).toEqual([...WHOLE, "Tide.java Tide.rise > fall: unresolved (tool-error)", "Zone.java Zone.at > fall: Tide.fall"]);
+    expect(may).toEqual(MAY);
+    expect(note).toBe(`${HEAD}1 call in 1 file got no answer and is stored unresolved, such as \`fall\` at Tide.java:${n + 3} (StackOverflowError)`);
+  });
+
+  test("a method javac runs out of stack at costs its file's calls, and the file's declarations still answer the others'", async () => {
+    smallStack();
+    const dock = lines("class Dock {", "  int depth() { return tide(); }", "  int tide() {", `    return ${DEEP}; }`, "}");
+    const { calls, may, note } = await index({ "Boat.java": HARBOR["Boat.java"], "Dock.java": dock, "Pier.java": HARBOR["Pier.java"] });
+    expect(calls.filter((call) => !call.startsWith("Dock.java"))).toEqual(WHOLE.filter((call) => !call.startsWith("Dock.java")));
+    const lost = calls.filter((call) => call.startsWith("Dock.java"));
+    expect(lost).toContain("Dock.java Dock.depth > tide: unresolved (tool-error)");
+    expect(lost.every((call) => call.endsWith(": unresolved (tool-error)"))).toBe(true);
+    expect(may).toEqual(MAY);
+    expect(note).toBe(`${HEAD}${lost.length} calls in 1 file got no answer and are stored unresolved, such as \`tide\` at Dock.java:2 (StackOverflowError)`);
+  });
+
+  test("fields, enum constants with a body and initializers it fails at are left out, and their declarations keep their lines", async () => {
+    smallStack();
+    const kind = lines("enum Kind {", `  A { int up() { return ${DEEP}; } },`, "  B { int up() { return 2; } };", `  static final int[] SIZES = { ${DEEP} };`, `  static { int n = ${DEEP}; }`, "  int up() { return 0; }", "}");
+    const { calls, may, note } = await index({ "Kind.java": kind, "Use.java": lines("class Use {", "  int use(Kind k) { return k.up() + Kind.SIZES.length + go(); }", "  int go() { return 1; }", "}") });
+    expect(calls.filter((call) => call.startsWith("Use.java"))).toEqual(["Use.java Use.use > up: Kind.up", "Use.java Use.use > go: Use.go"]);
+    expect(may).toEqual(["Use.use may up", "Use.use may up"]);
+    expect(note).toContain("(StackOverflowError)");
+    expect(note).not.toContain("could not be read");
+  });
+
+  test("a file it cannot parse is left out, and the note says so", async () => {
+    smallStack();
+    const cave = lines("class Cave {", `  static int dig() { return ${"(".repeat(900)}1${")".repeat(900)}; }`, "}");
+    const { calls, note } = await index({ ...HARBOR, "Cave.java": cave, "Digger.java": lines("class Digger {", "  int go() { return Cave.dig() + stop(); }", "  int stop() { return 0; }", "}") });
+    expect(calls).toEqual([...WHOLE.slice(0, 3), "Digger.java Digger.go > dig: unresolved", "Digger.java Digger.go > stop: Digger.stop", ...WHOLE.slice(3)].sort((a, b) => (a.split(" ")[0]! < b.split(" ")[0]! ? -1 : a.split(" ")[0]! > b.split(" ")[0]! ? 1 : 0)));
+    expect(note).toBe(`${HEAD}1 file could not be read, so calls into it are unresolved, such as Cave.java (StackOverflowError)`);
+  });
+
+  test.skipIf(process.platform === "win32")("an error at one call costs that call, and one in the search for may edges costs those", async () => {
+    patched("String invocation(TreePath path, MethodInvocationTree t, String callee, boolean staticImportFailed) {", 'if (t.toString().startsWith("Math")) throw new IllegalArgumentException("adrift");');
+    const one = await index(HARBOR);
+    expect(one.calls).toEqual(WHOLE.map((call) => (call.includes("max") ? "Pier.java Pier.depth > max: unresolved (tool-error)" : call)));
+    expect(one.may).toEqual(MAY);
+    expect(one.note).toBe(`${HEAD}1 call in 1 file got no answer and is stored unresolved, such as \`max\` at Pier.java:2 (IllegalArgumentException: adrift)`);
+
+    patched("String mayList(TreePath path, MethodInvocationTree t, String callee) {", 'if (t.toString().contains("depth")) throw new IllegalArgumentException("adrift");');
+    const two = await index(HARBOR);
+    expect(two.calls).toEqual(WHOLE);
+    expect(two.may).toEqual([]);
+    expect(two.note).toBe(`${HEAD}1 place could not be read for may edges, such as Boat.java:2 (IllegalArgumentException: adrift)`);
+  });
+
+  test.skipIf(process.platform === "win32")("an adapter that ends midway keeps the files it had answered", async () => {
+    standIn(...CUT(`"${JAVA}" "$@"`));
+    const { calls, note } = await index(HARBOR);
+    expect(calls).toEqual([
+      ...WHOLE.slice(0, 3), //
+      "Dock.java Dock.depth > tide: unresolved (tool-error)",
+      "Pier.java Pier.depth > max: unresolved (tool-error)",
+      "Pier.java Pier.depth > tide: unresolved (tool-error)",
+    ]);
+    expect(note).toMatch(/^java: javac: it ended before it had answered every file, and the rest keep their type-based answers: 3 calls in 2 files got no answer and are stored unresolved, such as `tide` at Dock\.java:2 \(/);
+  });
+
+  test("an error that leaves no file answered leaves Java to name-based resolution, and the note gives javac's error", async () => {
+    smallStack();
+    const { calls, note } = await index({ "Cave.java": lines("class Cave {", "  int dig() { return deep(); }", `  int deep() { return ${DEEP}; }`, "}") });
+    expect(calls).toContain("Cave.java Cave.dig > deep: Cave.deep name-based");
+    expect(note).toBe("java: javac failed (the javac adapter failed: StackOverflowError), so name-based resolution");
+  });
+});

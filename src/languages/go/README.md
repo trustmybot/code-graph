@@ -58,10 +58,22 @@ The helper is built once, the first time a Go repo is indexed, and every later g
 - It is unresolved in every other case: any other local, a parameter or a field, an error the type checker reports inside the call, a package it could not load whole (one `go list` reports an error for, as two package names in one folder), or a file the build leaves out.
 - Each unresolved call states why, as [below](#why-a-call-is-unresolved).
 - A package `go/types` cannot check at all is an error, and name-based resolution makes the edges, with a note naming it: a module `go list` cannot lay out, as one that needs a newer Go; a package `go/types` gives none for; an error `Check` returns without reporting it to `Config.Error`, which stopped it before it checked; or a file that needs a newer Go than `go/types` knows (its `TooNew` code). An ordinary type error is not this case: the calls it touches are unresolved, and counted.
-- The helper needs Go 1.22 or later (`ast.Unparen`). If it fails, name-based resolution makes the edges, and the layer's note says why.
+- The helper needs Go 1.22 or later (`ast.Unparen`). If it cannot be built, or answers no file, name-based resolution makes the edges, and the layer's note says why.
+- What an error costs is [below](#when-the-helper-fails).
 - Without `go` on PATH, type-based resolution for Go does not run. Name-based resolution makes the edges, and the layer's note names what is missing.
 - The layer records what it was built with: `go version`; the helper's key, its source's sha256 and the `go env GOVERSION` that built it; for each module version the repo's `go.sum` files list, whether the module cache holds it; and the `go env` settings, run as the helper runs, that select which files and packages are loaded, one line each sorted by name: GOFLAGS, GOOS, GOARCH, CGO_ENABLED, GOEXPERIMENT, GOFIPS140, GOWORK, GO111MODULE, GOROOT, GOPATH, GOTOOLCHAIN, and the architecture settings `go env` reports for the host (GO386, GOAMD64, GOARM, GOARM64, GOMIPS, GOMIPS64, GOPPC64, GORISCV64, GOWASM), from `go help environment` and go/build's documentation. A read that finds any of them changed rebuilds the layer (trustmybot/tmb#325, trustmybot/tmb#385).
   - Edge case: a setting that holds a temporary path, such as GOGCCFLAGS, or the scratch folder's GOMOD, is left out, as are the build cache, telemetry, proxy and checksum database settings, which do not change what is loaded: two reads with nothing changed give the same record.
+
+## When the helper fails
+
+A panic of the type checker, or of the helper's own code, costs the place or the file it is at, not the language. No Go code is known to cause one; the tests put one in a copy of the helper.
+
+- **Its output.** The helper writes one line for each file, when that file is answered, and a last line that says it is done. Each starts with a mark code-graph makes for the run ([marked.rs](../../../rust/tools/src/marked.rs)). Any other text on standard output is skipped and changes no edge.
+- **A place.** The call is stored unresolved, `tool-error`. A panic in the search for its may edges leaves the call's answer and costs those edges.
+- **A file.** When the type checker panics on a package, the package is checked again without the function bodies of the file it panicked at. That file's calls are unresolved, `tool-error`; its declarations still answer the calls of other files.
+- **A package.** One the type checker panics at without any body is left out: its calls are unresolved, `tool-error`, and so are the calls into it.
+- **The process.** One that ends midway, as when it runs out of memory or stack, which Go cannot recover from, keeps the files it had answered. The calls of the others are unresolved, `tool-error`. It is not started again. One that ends before it answered a file leaves Go to name-based resolution.
+- **The note.** The layer's note says how many calls in how many files got no answer, which packages were left out and how many places have no may edges, each with one example and its error.
 
 ## May edges: dispatch through an interface
 
@@ -87,7 +99,7 @@ Type-based resolution gives each unresolved call the reason `go/types`' own fact
 | `indirect` | The name's object is a `*types.Var` that no package-level declaration binds: a local, a parameter or a field, as `f(...)` of a parameter `f`; or the callee is no name and no type, as a call's result, an element, `(*p)` or a function literal |
 | `untyped-receiver` | It names no object for the member, and the type of the value before the dot is invalid, as a variable of a type from a module not on disk |
 | `no-declaration` | It names no object for the name and the value before any dot has a type, or is a package's name, one it could not import included; or the callee is a type that declares nothing, as `[]byte` or `func()`; or it has no call at the place, as in a file the build leaves out |
-| `tool-error` | It reports an error inside the call; or a file of the call's package, or of the declaration's, is missing or cannot be parsed; or the package has errors and the answer is a predeclared name in a file with a dot import, or a promoted method |
+| `tool-error` | It reports an error inside the call; or the helper failed at the call or its file, or ended before it answered it ([When the helper fails](#when-the-helper-fails)); or a file of the call's package, or of the declaration's, is missing or cannot be parsed; or the package has errors and the answer is a predeclared name in a file with a dot import, or a promoted method |
 | `ambiguous` | Several nodes of the declaration's name hold its line alike |
 
 - Edge case: a conversion to a type that has a declaration, as `(*T)(x)` or one to a type declared in a function, states no reason; neither does a declaration in the repo that no node holds. None of the reasons is true of them.

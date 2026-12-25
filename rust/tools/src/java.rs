@@ -18,11 +18,12 @@ use std::sync::LazyLock;
 
 use crate::contract::{
     Answered, BuiltWith, FoundCopy, LanguageTool, MayEdgeGroup, Opened, OpenedTool, ProgramCopy,
-    ToolAnswer, ToolCopy, ToolInput, ToolNode, ToolSink,
+    ToolAnswer, ToolCopy, ToolInput, ToolNode, ToolSink, UnresolvedReason,
 };
 use crate::kit::{CopyPlaces, at_least, join, version_numbers};
+use crate::marked::{Lost, failed_answer, run_marked};
 use crate::scratch::ScratchPlace;
-use crate::spawn::{command_in, spawn_failure};
+use crate::spawn::command_in;
 
 /// The adapter javac runs, the very file the TypeScript adapter runs.
 pub const ADAPTER: &str = include_str!("../../../src/languages/java/javac_links.java");
@@ -57,6 +58,7 @@ pub struct AdapterAnswer {
     pub repo: Option<Declaration>,
     pub external: Option<String>,
     pub unresolved: Option<String>,
+    pub reason: Option<UnresolvedReason>,
 }
 
 /// The adapter's answer for one call; see javac_links.java.
@@ -71,16 +73,65 @@ pub struct AdapterCall {
     /// The repo's methods that may run instead of the one javac names: dispatch to an override.
     #[serde(default)]
     pub may: Option<Vec<Declaration>>,
+    /// What the adapter failed with at this call.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
-/// The adapter's whole answer: the JDK's version, javac's errors, and each call's answer.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+/// One line of the adapter's output; see javac_links.java.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct AdapterLine {
+    file: Option<String>,
+    calls: Vec<AdapterCall>,
+    lost: Option<String>,
+    unread: Option<String>,
+    may: Option<String>,
+    error: String,
+    failed: Option<String>,
+    end: Option<serde::de::IgnoredAny>,
+}
+
+/// The adapter's answers: its answer for each call, and what javac or the adapter failed at.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AdapterOutput {
-    pub java: String,
-    pub errors: u64,
-    pub first_errors: Vec<String>,
     pub calls: Vec<AdapterCall>,
+    pub lost: Lost,
+}
+
+/// Reads the adapter's lines. A run that answered no file and failed is an error.
+fn output_of(lines: Vec<AdapterLine>, ended: Option<String>) -> Result<AdapterOutput, String> {
+    let mut out = AdapterOutput::default();
+    let mut whole = false;
+    let mut failed = None;
+    out.lost.unread_kind = "file";
+    for line in lines {
+        whole |= line.end.is_some();
+        failed = failed.or(line.failed);
+        if let Some(file) = line.unread {
+            out.lost.unread.insert(file, line.error);
+        } else if let Some(at) = line.may {
+            out.lost.may.push((at, line.error));
+        } else if let Some(file) = line.file {
+            match line.lost {
+                Some(error) => {
+                    out.lost.files.insert(file, error);
+                }
+                None => {
+                    out.lost.answered.insert(file);
+                    out.calls.extend(line.calls);
+                }
+            }
+        }
+    }
+    if !whole {
+        let why = failed.or(ended);
+        out.lost.ended = Some(why.unwrap_or_else(|| "it ended with no last line".to_string()));
+    }
+    if let Some(why) = out.lost.everything() {
+        return Err(format!("the javac adapter failed: {why}"));
+    }
+    Ok(out)
 }
 
 /// Whether a `java -version` report is at or above the lowest JDK code-graph supports: its first
@@ -154,27 +205,14 @@ fn run_in(
     let adapter = scratch.join("adapter");
     std::fs::create_dir(&adapter).map_err(io)?;
     std::fs::write(adapter.join(ADAPTER_FILE), ADAPTER).map_err(io)?;
-    let run = command_in(program, &adapter)
+    let mut command = command_in(program, &adapter);
+    command
         .arg(adapter.join(ADAPTER_FILE))
         .arg(&repo)
-        .arg(&classes)
-        .output();
-    let output = match run {
-        Err(error) => {
-            return Err(format!(
-                "the javac adapter failed: {}",
-                spawn_failure(program, &error)
-            ));
-        }
-        Ok(output) => output,
-    };
-    if !output.status.success() {
-        return Err(format!(
-            "the javac adapter failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())
+        .arg(&classes);
+    let heard =
+        run_marked(command, program).map_err(|why| format!("the javac adapter failed: {why}"))?;
+    output_of(heard.lines, heard.ended)
 }
 
 /// Runs the adapter on the repo's Java files, written to a scratch folder, and returns its answer.
@@ -270,7 +308,10 @@ pub fn answer_calls(
             };
         }
         let Some(repo) = &c.answer.repo else {
-            return unresolved();
+            return ToolAnswer::Unresolved {
+                reason: c.answer.reason,
+                may: Vec::new(),
+            };
         };
         match node_at(repo) {
             None => unresolved(),
@@ -286,7 +327,13 @@ pub fn answer_calls(
             by_place
                 .get(&(call.path.as_str(), call.pos, call.name.as_str()))
                 .map(|c| answer_of(c))
-                .unwrap_or_else(unresolved)
+                .unwrap_or_else(|| {
+                    if out.lost.holds(&call.path) {
+                        failed_answer()
+                    } else {
+                        unresolved()
+                    }
+                })
         })
         .collect()
 }
@@ -303,8 +350,15 @@ struct OpenedJavac {
 }
 
 impl OpenedTool for OpenedJavac {
-    fn answer(&self, input: &ToolInput, _sink: &mut dyn ToolSink) -> Result<Answered, String> {
+    fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
         let out = run_adapter(&input.files, &self.program, &self.scratch)?;
+        let failed = out.calls.iter().filter_map(|c| {
+            let error = c.error.as_deref()?;
+            Some(((c.file.as_str(), c.pos, c.name.as_str()), error))
+        });
+        if let Some(note) = out.lost.note(input, &failed.collect()) {
+            sink.note(&note);
+        }
         Ok(Answered::Answers(answer_calls(
             &input.nodes,
             &input.calls,
@@ -411,6 +465,7 @@ mod tests {
             callee: "name".into(),
             answer,
             may,
+            error: None,
         }
     }
 
@@ -453,9 +508,7 @@ mod tests {
             },
         ];
         let out = AdapterOutput {
-            java: "21".into(),
-            errors: 0,
-            first_errors: vec![],
+            lost: Lost::default(),
             calls: vec![
                 call(
                     "M.java",
@@ -506,6 +559,48 @@ mod tests {
                 r#"{"state":"external"}"#,
                 r#"{"state":"unresolved"}"#,
             ]
+        );
+    }
+
+    fn read(lines: &[&str], ended: Option<&str>) -> Result<AdapterOutput, String> {
+        let lines = lines.iter().map(|l| serde_json::from_str(l).unwrap());
+        output_of(lines.collect(), ended.map(str::to_string))
+    }
+
+    #[test]
+    fn a_lost_place_a_lost_file_and_an_early_end_cost_only_what_was_not_answered() {
+        const A: &str = r#"{"file":"A.java","calls":[{"file":"A.java","pos":1,"line":1,"name":"f","callee":"name","answer":{"external":"X.f"}},{"file":"A.java","pos":5,"line":1,"name":"g","callee":"name","answer":{"unresolved":"the adapter failed at the call","reason":"tool-error"},"error":"boom"}]}"#;
+        let at = |path: &str, pos: u32, name: &str| ToolCall {
+            path: path.into(),
+            pos,
+            name: name.into(),
+            in_macro: false,
+            read: false,
+        };
+        let calls = [
+            at("A.java", 1, "f"),
+            at("A.java", 5, "g"),
+            at("B.java", 1, "f"),
+            at("C.java", 1, "f"),
+        ];
+        let answers = |out: &AdapterOutput| -> Vec<String> {
+            answer_calls(&[], &calls, out)
+                .iter()
+                .map(|a| serde_json::to_string(a).unwrap())
+                .collect()
+        };
+        const EXTERNAL: &str = r#"{"state":"external"}"#;
+        const FAILED: &str = r#"{"state":"unresolved","reason":"tool-error"}"#;
+        const NONE: &str = r#"{"state":"unresolved"}"#;
+        let lost = r#"{"file":"B.java","lost":"StackOverflowError"}"#;
+        let whole = read(&[A, lost, r#"{"end":{"java":"21"}}"#], None).unwrap();
+        assert_eq!(answers(&whole), [EXTERNAL, FAILED, FAILED, NONE]);
+        let cut = read(&[A, r#"{"failed":"OutOfMemoryError"}"#], Some("warnings")).unwrap();
+        assert_eq!(answers(&cut), [EXTERNAL, FAILED, FAILED, FAILED]);
+        assert_eq!(cut.lost.ended.as_deref(), Some("OutOfMemoryError"));
+        assert_eq!(
+            read(&[lost], Some("no memory")).unwrap_err(),
+            "the javac adapter failed: no memory"
         );
     }
 
