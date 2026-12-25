@@ -34,7 +34,7 @@ runs:
     - uses: actions/setup-java@v4
       if: inputs.java == 'true'
       with:
-        distribution: temurin
+        distribution: corretto
         java-version: "27"
     - uses: actions/setup-go@v5
       if: inputs.go == 'true'

@@ -196,8 +196,8 @@ describe("the test tools action", () => {
     }
   });
 
-  test("sets up temurin 27, Go 1.27 and Python 3.13 with Pyrefly 1.5.3, the versions the frozen answers were made with", () => {
-    expect(setup("setup-java")?.with).toEqual({ distribution: "temurin", "java-version": "27" });
+  test("sets up corretto 27, Go 1.27 and Python 3.13 with Pyrefly 1.5.3, the versions the frozen answers were made with", () => {
+    expect(setup("setup-java")?.with).toEqual({ distribution: "corretto", "java-version": "27" });
     expect(setup("setup-go")?.with).toMatchObject({ "go-version": "1.27" });
     expect(setup("setup-python")?.with).toEqual({ "python-version": "3.13" });
     expect(stepRunning(job, "python -m pip install pyrefly==1.5.3")).toBeGreaterThan(steps.indexOf(setup("setup-python")!));
