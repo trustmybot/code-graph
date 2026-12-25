@@ -509,7 +509,8 @@ impl<'a> Reading<'a> {
             .chain(self.unread_around(file))
     }
 
-    /// The files that are not read and may declare `file` in a folder at any depth.
+    /// The files that are not read and may declare `file` in a folder at any depth. One that is known
+    /// to be a module looks in one folder for its lines, but a `#[path]` of its starts at the other.
     fn unread_around(&self, file: &str) -> impl Iterator<Item = String> {
         let mut folder = posix::dirname(file);
         if posix::basename(file) == FOLDER_MODULE {
@@ -527,9 +528,7 @@ impl<'a> Reading<'a> {
         }
         folders.into_iter().flat_map(move |folder| {
             let unread = self.written.unread.get(&folder).into_iter().flatten();
-            let looks_there = unread.filter(move |f| {
-                *f != file && self.folders(f).contains(&folder) && !self.holds(file, f)
-            });
+            let looks_there = unread.filter(move |f| *f != file && !self.holds(file, f));
             looks_there.cloned().collect::<Vec<_>>()
         })
     }
@@ -1270,13 +1269,14 @@ mod tests {
         ];
         assert_eq!(read_by_f(&named).as_deref(), Some("app/t/x.rs"));
         assert_eq!(read_by_f_beside(&named, &["app/x.rs"]), None);
-        // One its parent declares looks in its own folder alone.
+        // One its parent declares looks for its lines in its own folder, and its `#[path]` in this.
         let big = [
             ("src/lib.rs", "pub const K: u8 = 1; mod a; mod big;"),
             ("src/a.rs", up),
         ];
-        let beside = read_by_f_beside(&big, &["src/big.rs"]);
-        assert_eq!(beside.as_deref(), Some("src/lib.rs"));
+        assert_eq!(read_by_f_beside(&big, &["src/big.rs"]), None);
+        let below = read_by_f_beside(&big, &["src/big/deep.rs"]);
+        assert_eq!(below.as_deref(), Some("src/lib.rs"));
     }
 
     /// A project's files, and the file that declares what `f` reads: None when the builds of the
