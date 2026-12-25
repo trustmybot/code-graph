@@ -222,7 +222,8 @@ describe.each(["name-based", "type-based"])("an import that takes a type alone, 
     expect(await refusal("--to-lane", "")).toContain("--to-lane must be test or product, got ");
     expect(await refusal("--imports", "loading", "--kind", "call")).toContain("does not go with --kind call");
     expect(() => edges({ imports: "types" as never })).toThrow("imports must be type-only or loading, got types");
-    expect(() => edges({ fromLane: "prod" as never })).toThrow("the lane of from must be test or product, got prod");
+    expect(() => edges({ fromLane: "prod" as never })).toThrow("fromLane must be test or product, got prod");
+    expect(() => edges({ toLane: "prod" as never })).toThrow("toLane must be test or product, got prod");
     expect(() => edges({ imports: "loading", kind: "call" })).toThrow("imports lists imports alone, so it does not go with kind call");
   });
 

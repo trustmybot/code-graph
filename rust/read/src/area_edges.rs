@@ -223,12 +223,13 @@ fn check_page(limit: f64, offset: f64) -> Result<(), AreaEdgesError> {
     Ok(())
 }
 
-/// Refuses a value a filter does not take, and `imports` with only calls asked.
+/// Refuses a value a filter does not take, by the package's name for it, and `imports` with only
+/// calls asked. The command and the MCP server check their own names first.
 fn check_filters(options: &AreaEdgesOptions) -> Result<(), AreaEdgesError> {
     let filters = [
         ("imports", &options.imports, IMPORT_USES),
-        ("the lane of from", &options.from_lane, LANES),
-        ("the lane of to", &options.to_lane, LANES),
+        ("fromLane", &options.from_lane, LANES),
+        ("toLane", &options.to_lane, LANES),
     ];
     for (name, asked, allowed) in filters {
         if let Some(asked) = asked
