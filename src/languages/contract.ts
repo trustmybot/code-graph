@@ -266,13 +266,18 @@ export type Bound = 'function' | 'value' | 'import' | 'self' | 'loaded' | 'loade
 // - star: every name of `source` that the language's star rule gives;
 // - namespace: `name` is the whole module `source`, as `export * as name from` makes it;
 // - all: a Python module's `__all__`, its names when it is a plain list or tuple of strings,
-//   null when code builds it.
+//   null when code builds it;
+// - item: what a module of a Rust file has under `name` on proof, for the reads of other files.
+//   `module` is the path of an inline module, '' for the file's own; `is` is the row of a function, a
+//   tuple struct, a `const` or a `static`, a module in its own file or written with a body, or what a
+//   `use` brings in from `source`.
 export type ExtractedExport =
   | { kind: 'name'; name: string; original: string; source: string | null; target?: number }
   | { kind: 'held'; name: string; original: string; source: string }
   | { kind: 'star'; source: string }
   | { kind: 'namespace'; name: string; source: string }
-  | { kind: 'all'; names: string[] | null };
+  | { kind: 'all'; names: string[] | null }
+  | { kind: 'item'; module: string; name: string; is: { value: number } | 'file' | 'inline' | { used: { source: string; original: string } } };
 
 /**
  * One column of a table's shape, as a statement states it (CODE_GRAPH.md, "A database's

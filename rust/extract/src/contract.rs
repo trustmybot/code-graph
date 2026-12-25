@@ -298,6 +298,30 @@ pub enum ExtractedExport {
     Namespace { name: String, source: String },
     /// A Python module's `__all__`: its names, `None` when code builds it.
     All { names: Option<Vec<String>> },
+    /// What a module of a Rust file has under `name` on proof: one entry for its values and one for
+    /// its modules. `module` is the path of an inline module from the file's own, '' for that one. A
+    /// name two items declare, as `cfg` writes them, or a glob or a macro may give has none.
+    Item {
+        module: String,
+        name: String,
+        is: ModuleItem,
+    },
+}
+
+/// What a name of a Rust module is (`ExtractedExport::Item`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModuleItem {
+    /// A function, a tuple struct, a `const` or a `static`: its row in the file, and its candidate's
+    /// id once handed to the resolver.
+    Value(usize),
+    /// A module written in a file of its own, `mod m;`.
+    File,
+    /// A module written with a body, `mod m { … }`.
+    Inline,
+    /// What a `use` brings in: `original` of the module `source`, whose path starts at the file's
+    /// own module, `self`, or the crate's root, `crate`. `original` is `self` for that module itself.
+    Used { source: String, original: String },
 }
 
 /// One column of a table's shape (`ShapeColumn`).

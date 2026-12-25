@@ -32,9 +32,9 @@ const NO_VALUE: &[&str] = &[
     "ERROR",
 ];
 
-/// Whether an identifier is read as a value: any use of a one-segment path as an expression but
-/// the callee of a call, the left side of an assignment, a name a declaration or a pattern writes,
-/// a segment of a longer path, a name in a `use`, and a token of a macro's input or of a
+/// Whether an identifier, or a path of more than one name, is read as a value: any use of it as an
+/// expression but the callee of a call, the left side of an assignment, a name a declaration or a
+/// pattern writes, a segment of a longer path, a name in a `use`, and a token of a macro's input or of a
 /// `macro_rules!` body. The object of a field access or an index that is assigned to is read.
 pub fn is_read(node: Node<'_>) -> bool {
     let Some(parent) = node.parent() else {
@@ -82,7 +82,8 @@ mod tests {
     use crate::rust::extract_rust;
 
     /// The value reads of `text`, as `reader -> target`, in the order stored; a read in a macro's
-    /// input ends with ` (macro)`.
+    /// input ends with ` (macro)`. The target of one the resolver is to find is its module's path
+    /// and the name there.
     fn reads(text: &str) -> Vec<String> {
         let extraction = extract_rust("src/till.rs", text).expect("a Rust file");
         extraction
@@ -91,13 +92,16 @@ mod tests {
             .filter(|e| e.kind == "references")
             .map(|e| {
                 let name = |row: usize| extraction.symbols[row].qualified_name.clone();
-                let target = e.target.expect("a value read is stored on proof alone");
+                let target = match (&e.hint, e.target) {
+                    (Some(module), None) => format!("{module} {}", e.dst_name),
+                    (_, target) => name(target.expect("the file or a module gives the name")),
+                };
                 let mark = if e.in_macro == Some(1) {
                     " (macro)"
                 } else {
                     ""
                 };
-                format!("{} -> {}{mark}", name(e.src), name(target))
+                format!("{} -> {target}{mark}", name(e.src))
             })
             .collect()
     }
@@ -134,7 +138,7 @@ mod tests {
     fn a_callee_an_assigned_name_a_path_and_a_declared_name_are_no_reads() {
         assert_eq!(in_function("double(1)"), [""; 0]);
         assert_eq!(in_function("(double)(1)"), [""; 0]);
-        assert_eq!(in_function("far::RATE + self::LIMIT + xs.RATE"), [""; 0]);
+        assert_eq!(in_function("far::RATE + xs.RATE"), [""; 0]);
         assert_eq!(
             reads("static mut SEEN: u32 = 0;\nfn mark() { unsafe { SEEN = 1; SEEN += 1; } }\n"),
             [""; 0]
@@ -145,7 +149,6 @@ mod tests {
             ["mark -> SEEN"]
         );
         assert_eq!(in_function("'RATE: loop { break 'RATE; } 0"), [""; 0]);
-        assert_eq!(reads("use far::RATE;\nfn pay() -> u32 { RATE }\n"), [""; 0]);
     }
 
     #[test]
@@ -202,6 +205,77 @@ mod tests {
                 "const RATE: u32 = 3;\nmod shop {\n    const FEE: u32 = 1;\n    fn helper() -> u32 { 0 }\n    fn pay() -> u32 { FEE + RATE }\n    static TABLE: &[fn() -> u32] = &[helper];\n}\n"
             ),
             ["shop.pay -> shop.FEE", "shop -> shop.helper"]
+        );
+    }
+
+    const USES: &str = "mod rates;\nmod shade;\nuse rates::{self as r, helper, sub::{self}, LIMIT as MOST, RATE};\nuse shade::shade;\nuse serde::FAR;\nmod twice;\n#[cfg(test)]\nmod twice {}\n";
+
+    fn across(body: &str) -> Vec<String> {
+        reads(&format!("{USES}fn pay(xs: Vec<u32>) -> u32 {{ {body} }}\n"))
+    }
+
+    #[test]
+    fn a_read_through_a_use_or_a_module_names_the_module_and_the_name_there() {
+        assert_eq!(across("RATE + RATE"), ["pay -> self::rates RATE"]);
+        assert_eq!(across("MOST"), ["pay -> self::rates LIMIT"]);
+        assert_eq!(across("run(helper)"), ["pay -> self::rates helper"]);
+        assert_eq!(across("run(rates::helper)"), ["pay -> self::rates helper"]);
+        assert_eq!(
+            across("run((r::helper::<u8>))"),
+            ["pay -> self::rates helper"]
+        );
+        assert_eq!(across("sub::RATE"), ["pay -> self::rates::sub RATE"]);
+        assert_eq!(across("self::RATE"), ["pay -> self RATE"]);
+        assert_eq!(across("crate::a::RATE"), ["pay -> crate::a RATE"]);
+        assert_eq!(across("super::RATE"), ["pay -> self::super RATE"]);
+        // A module and what a `use` through it brings in share the name.
+        assert_eq!(
+            across("run(shade, shade::RATE)"),
+            ["pay -> self::shade shade", "pay -> self::shade RATE"]
+        );
+        assert_eq!(across("dbg!(RATE)"), ["pay -> self::rates RATE (macro)"]);
+        // A local variable hides no module.
+        assert_eq!(
+            across("let rates = 1; rates::RATE"),
+            ["pay -> self::rates RATE"]
+        );
+        assert_eq!(
+            reads(
+                "mod shop { mod till { fn pay() -> u32 { super::RATE + super::super::FEE } } }\n"
+            ),
+            [
+                "shop.till.pay -> self::shop RATE",
+                "shop.till.pay -> self FEE"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_read_the_scopes_of_the_file_do_not_tie_to_a_module_names_none() {
+        for body in [
+            "helper(1) + rates::helper(1) + (rates::helper)(1)",
+            "let helper = 1; helper",
+            "const RATE: u32 = 1; RATE",
+            "use other::RATE; RATE",
+            "use rates::*; RATE",
+            "mod rates { pub const RATE: u32 = 1; } rates::RATE",
+            "rates::RATE = 1; 0",
+            "match 1 { rates::RATE => 0, _ => 1 }",
+            "FAR + twice::RATE + far::RATE + ::serde::RATE + u32::MAX + sub",
+            "rates!(1); RATE",
+        ] {
+            assert_eq!(across(body), [""; 0], "{body}");
+        }
+        // Each `T` and `RATE` here is a generic parameter.
+        assert_eq!(
+            reads(
+                "mod T;\nuse T::RATE;\nfn pay<T: Till, const RATE: u32>() -> u32 { T::RATE + RATE }\n"
+            ),
+            [""; 0]
+        );
+        assert_eq!(
+            reads("use a::*;\nfn pay() -> u32 { RATE + a::RATE }\n"),
+            [""; 0]
         );
     }
 

@@ -18,8 +18,8 @@ use crate::summary::{file_summary, is_readme, readme_summary};
 use crate::tool_edges::{ToolEdges, still_built_with, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
 use code_graph_extract::contract::{
-    ExtractedEdge, ExtractedExport, HERITAGE, IMPLEMENTS, JavaFacts, PathConstant, RE_EXPORT, RUNS,
-    TYPE_USE, UnfinishedPath, WHOLE_READ, labels,
+    ExtractedEdge, ExtractedExport, HERITAGE, IMPLEMENTS, JavaFacts, ModuleItem, PathConstant,
+    RE_EXPORT, RUNS, TYPE_USE, UnfinishedPath, WHOLE_READ, labels,
 };
 use code_graph_extract::{STYLED_MARKUP, STYLESHEETS, TOO_DEEP, on_deep_stack};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
@@ -272,6 +272,10 @@ fn exports_from(extraction: &Extraction, offset: usize) -> Vec<ExtractedExport> 
     for export in &mut own {
         if let ExtractedExport::Name {
             target: Some(row), ..
+        }
+        | ExtractedExport::Item {
+            is: ModuleItem::Value(row),
+            ..
         } = export
         {
             *row += offset;
@@ -1113,7 +1117,8 @@ fn apply_layer(
             // A name read as a value in a macro's input is a read by its shape alone, as a call
             // there is: what the file's scopes give for the name is its may edge, and no proof.
             if kind == VALUE_REFERENCE && edge.in_macro == Some(1) {
-                if let Some(candidate) = own
+                if let Some(candidate) = own.or_else(|| resolver.resolve(file, edge))
+                    && !value_reads.contains(&(*symbol_index, candidate.dst))
                     && macro_reads.insert((*symbol_index, candidate.dst))
                 {
                     write::write_may_edge(

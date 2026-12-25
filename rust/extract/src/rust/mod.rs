@@ -320,6 +320,25 @@ enum Space {
     Types,
 }
 
+impl<'t> Scope<'t> {
+    /// The items that declare the name, none when none does.
+    fn named(&self, name: &str, space: Space) -> &[Binding<'t>] {
+        let map = match space {
+            Space::Values => &self.values,
+            Space::Types => &self.types,
+        };
+        map.get(name).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// The one binding of a name.
+fn sole<'t>(bindings: &[Binding<'t>]) -> Option<Binding<'t>> {
+    match bindings {
+        [one] => Some(*one),
+        _ => None,
+    }
+}
+
 fn add<'t>(map: &mut HashMap<String, Vec<Binding<'t>>>, name: Option<String>, b: Binding<'t>) {
     if let Some(name) = name.filter(|n| !n.is_empty()) {
         map.entry(name).or_default().push(b);
@@ -550,9 +569,28 @@ impl<'a, 't> RustFile<'a, 't> {
         let mut reads = std::mem::take(&mut self.reads);
         reads.sort_by_key(|(_, _, in_macro)| *in_macro);
         let mut read = HashSet::new();
+        let mut read_through = HashSet::new();
         for (name, scope, in_macro) in reads {
-            let text = self.text(name);
-            let Some(target) = self.read_target(name, &text, in_macro) else {
+            // A path of more than one name is written from a module.
+            let last = name.child_by_field_name("name").unwrap_or(name);
+            let text = self.text(last);
+            let own = (last == name).then(|| self.read_target(name, &text, in_macro));
+            let Some(target) = own.flatten() else {
+                // The resolver finds what another module, or a `use` of this one, gives.
+                if let Some((module, original)) = self.read_path(name, in_macro)
+                    && read_through.insert((scope, module.clone(), original.clone()))
+                {
+                    self.out.push_edge(ExtractedEdge {
+                        src: scope,
+                        kind: VALUE_REFERENCE.to_string(),
+                        dst_name: original,
+                        line: start_line(last),
+                        pos: Some(start(last)),
+                        hint: Some(module),
+                        in_macro: in_macro.then_some(1),
+                        ..Default::default()
+                    });
+                }
                 continue;
             };
             if read.insert((scope, target)) {
@@ -574,6 +612,7 @@ impl<'a, 't> RustFile<'a, 't> {
         for declaration in std::mem::take(&mut self.uses) {
             self.use_given(declaration);
         }
+        self.items_given(root, &[]);
     }
 
     /// Each declaration is its own symbol, by its place: two items of one name stay two.
@@ -910,7 +949,7 @@ impl<'a, 't> RustFile<'a, 't> {
                     self.reads.push((name, at.scope, true));
                 }
             }
-        } else if t == "identifier" && is_read(node) {
+        } else if matches!(t, "identifier" | "scoped_identifier") && is_read(node) {
             self.reads.push((node, at.scope, false));
         }
         // An item is in scope in its whole module or block, before its declaration too: the
@@ -967,6 +1006,17 @@ impl<'a, 't> RustFile<'a, 't> {
         space: Space,
         past_open: bool,
     ) -> Option<Binding<'t>> {
+        sole(self.bindings(node, name, space, past_open))
+    }
+
+    /// Every item of the name in the first scope that declares it, as `lookup` goes through them.
+    fn bindings(
+        &mut self,
+        node: Node<'t>,
+        name: &str,
+        space: Space,
+        past_open: bool,
+    ) -> &[Binding<'t>] {
         for n in ancestors(node) {
             let module = is_module_scope(n);
             if n.kind() != "block" && !module {
@@ -977,22 +1027,15 @@ impl<'a, 't> RustFile<'a, 't> {
                 .scopes
                 .entry(n.id())
                 .or_insert_with(|| scope_of(n, src));
-            let map = match space {
-                Space::Values => &scope.values,
-                Space::Types => &scope.types,
-            };
-            if let Some(found) = map.get(name) {
-                return if found.len() == 1 {
-                    Some(found[0])
-                } else {
-                    None
-                };
+            let open = scope.open;
+            if !scope.named(name, space).is_empty() {
+                return self.scopes[&n.id()].named(name, space);
             }
-            if (scope.open && !past_open) || module {
-                return None;
+            if (open && !past_open) || module {
+                return &[];
             }
         }
-        None
+        &[]
     }
 
     /// The type item of the file `Self` names around a node; `None` outside an implementation or

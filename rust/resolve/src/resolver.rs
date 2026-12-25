@@ -17,7 +17,7 @@ use crate::builtins;
 use crate::follow::{self, Answer, CYCLE_STEPS_MAX, NotKnown, Step};
 use crate::import_config::{ImportConfig, ImportTarget, file_candidates};
 use crate::posix;
-use crate::rust_modules::{RUST_FILE, module_at};
+use crate::rust_modules::{ModuleTree, RUST_FILE, module_at};
 
 mod java;
 
@@ -411,6 +411,7 @@ pub struct Resolver {
     config: ImportConfig,
     exports: HashMap<String, Vec<ExtractedExport>>,
     java_packages: java::JavaPackages,
+    rust_modules: ModuleTree,
     /// Imports that name the repo's own code and name no file of the commit (`unresolvedImports`).
     pub unresolved_imports: usize,
 }
@@ -445,6 +446,7 @@ impl Resolver {
             settings: HashMap::new(),
             packages: RefCell::new(HashMap::new()),
             config,
+            rust_modules: ModuleTree::new(&exports),
             exports,
             unresolved_imports: 0,
         };
@@ -734,8 +736,10 @@ impl Resolver {
                     None => Step::end(None),
                 },
                 ExtractedExport::Name { original, .. } => Step::end(declared(original)),
-                ExtractedExport::Star { .. } | ExtractedExport::All { .. } => {
-                    unreachable!("neither exports a name by name")
+                ExtractedExport::Star { .. }
+                | ExtractedExport::All { .. }
+                | ExtractedExport::Item { .. } => {
+                    unreachable!("none exports a name by name")
                 }
             };
         }
@@ -885,7 +889,7 @@ impl Resolver {
                             ahead.push(given);
                         }
                     }
-                    ExtractedExport::All { .. } => {}
+                    ExtractedExport::All { .. } | ExtractedExport::Item { .. } => {}
                 }
             }
         }
@@ -1671,6 +1675,18 @@ impl Resolver {
         Ok(held.and_then(|held| self.declared_symbol(held, true)))
     }
 
+    /// The symbol a Rust value read of another module names. In a macro's input it is no tuple
+    /// struct, whose name is as often written there as a type.
+    fn rust_value(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
+        let module = edge.hint.as_deref()?;
+        let files = &self.file_set;
+        self.rust_modules
+            .value_of(from, module, &edge.dst_name, files)
+            .and_then(|id| self.candidate(id))
+            .filter(|c| edge.in_macro != Some(1) || c.kind != labels::TYPE)
+            .map(|c| c.id)
+    }
+
     /// The symbol a name a module holds is, when it is one: a function or a class, or with `data`
     /// a global variable too.
     fn declared_symbol(&self, held: Held, data: bool) -> Option<u64> {
@@ -1781,6 +1797,9 @@ impl Resolver {
         }
         if kind == VALUE_REFERENCE && from.ends_with(".py") {
             return Ok(exact(self.python_value(from, edge)?));
+        }
+        if kind == VALUE_REFERENCE && from.ends_with(RUST_FILE) {
+            return Ok(exact(self.rust_value(from, edge)));
         }
         // A JSX element names its component, which a const may hold (`const Card = memo(...)`): an
         // `instantiates` edge that is no call. A class's `extends` clause makes the same edge.
