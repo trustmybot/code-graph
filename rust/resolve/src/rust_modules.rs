@@ -87,6 +87,9 @@ struct Asked {
     ahead: Vec<String>,
 }
 
+/// A module: its file, and the path of the inline ones there, outermost first.
+type Place = (String, Vec<String>);
+
 /// Where one step of a path leads.
 enum Reached {
     Value(u64),
@@ -369,7 +372,7 @@ impl ModuleTree {
     /// The modules around the module written in the file `file`: each one that declares it, by its
     /// file and the path of inline modules there, `mod a { mod b; }` for `a/b.rs`. None for a file
     /// that may be placed elsewhere too, whose other place is not read.
-    fn parents(&self, file: &str) -> Vec<(String, Vec<String>)> {
+    fn parents(&self, file: &str) -> Vec<Place> {
         if self.placed.contains(file) {
             return Vec::new();
         }
@@ -403,7 +406,8 @@ impl ModuleTree {
     /// written in `from` as `crate::a` or `self::a`, by its candidate's id. Each module on the way is
     /// one its parent declares, or one a `use` there brings in, and `name` an item of the last one or
     /// what a `use` of it brings in. None when a step is not proven, and when a file that is in two
-    /// crates reaches two values.
+    /// crates reaches two values. A module some builds leave out is proven where `from` is in it:
+    /// no build has the one without the other.
     pub fn value_of(&self, from: &str, path: &str, name: &str) -> Option<u64> {
         let names = path.split("::").chain([name]).map(str::to_string);
         let mut ahead: Vec<String> = names.collect();
@@ -413,6 +417,7 @@ impl ModuleTree {
             module: Vec::new(),
             ahead,
         }];
+        let there = self.around(from);
         let mut seen = HashSet::new();
         let mut value = None;
         while let Some(next) = asked.pop() {
@@ -422,7 +427,7 @@ impl ModuleTree {
             if seen.len() > STEPS_MAX {
                 return None;
             }
-            match self.step(next)? {
+            match self.step(next, &there)? {
                 Reached::Value(id) if value.is_some_and(|other| other != id) => return None,
                 Reached::Value(id) => value = Some(id),
                 Reached::On(paths) => asked.extend(paths),
@@ -431,9 +436,9 @@ impl ModuleTree {
         value
     }
 
-    fn step(&self, mut asked: Asked) -> Option<Reached> {
+    fn step(&self, mut asked: Asked, there: &HashSet<Place>) -> Option<Reached> {
         let name = asked.ahead.pop()?;
-        let around = match name.as_str() {
+        let around: Vec<Place> = match name.as_str() {
             "self" => return Some(Reached::On(vec![asked])),
             "super" if asked.module.pop().is_some() => return Some(Reached::On(vec![asked])),
             "super" => self.parents(&asked.file),
@@ -441,7 +446,7 @@ impl ModuleTree {
                 let roots = self.roots(&asked.file).into_iter();
                 roots.map(|root| (root, Vec::new())).collect()
             }
-            _ => return self.item_step(asked, name),
+            _ => return self.item_step(asked, name, there),
         };
         let paths: Vec<Asked> = around
             .into_iter()
@@ -455,52 +460,75 @@ impl ModuleTree {
     }
 
     /// The step to the item `name` of the module `asked` is at.
-    fn item_step(&self, mut asked: Asked, name: String) -> Option<Reached> {
+    fn item_step(&self, mut asked: Asked, name: String, there: &HashSet<Place>) -> Option<Reached> {
         let is_value = asked.ahead.is_empty();
         let held = self.held(&asked.file, &asked.module, &name);
-        let declared = held.iter().find(|item| match item {
-            ModuleItem::Value(_) => is_value,
-            ModuleItem::File | ModuleItem::Inline => !is_value,
-            ModuleItem::Used { .. } | ModuleItem::Unproven | ModuleItem::Entry => false,
-        });
-        if !is_value && held.contains(&ModuleItem::Unproven) {
-            return None;
+        if is_value
+            && let Some(ModuleItem::Value(id)) =
+                held.iter().find(|i| matches!(i, ModuleItem::Value(_)))
+        {
+            return Some(Reached::Value(*id as u64));
         }
         // What the module declares comes first: `mod rate; use rate::rate;` brings in a value.
-        let used = || held.iter().find(|i| matches!(i, ModuleItem::Used { .. }));
-        let item = declared.or_else(used)?;
-        match item {
-            ModuleItem::Value(id) => return Some(Reached::Value(*id as u64)),
-            ModuleItem::Inline => asked.module.push(name),
-            ModuleItem::File => {
-                let below = posix::join(&[asked.module.join("/"), name]);
-                let mut folders = self.folders(&asked.file);
-                // A file no line declares may be the root of a crate Cargo has no name for, a test.
-                if self.lines_of(&asked.file).next().is_none() {
-                    folders.push(posix::dirname(&asked.file));
-                }
-                let paths = folders
-                    .iter()
-                    .flat_map(|folder| module_paths(&posix::join(&[folder.as_str(), &below])));
-                let paths: BTreeSet<String> = paths.collect();
-                asked.file = sole(self.those_of(paths))?;
-                asked.module.clear();
-                // The file itself says that it may not be there.
-                if self
-                    .held(&asked.file, &[], OWN_MODULE)
-                    .contains(&ModuleItem::Unproven)
-                {
-                    return None;
-                }
-            }
-            ModuleItem::Used { source, original } => {
-                asked.module.clear();
-                asked.ahead.push(original.clone());
-                asked.ahead.extend(source.rsplit("::").map(str::to_string));
-            }
-            ModuleItem::Unproven | ModuleItem::Entry => return None,
+        let modules = held
+            .iter()
+            .filter(|i| !is_value && matches!(i, ModuleItem::File | ModuleItem::Inline));
+        let mut places = modules.map(|item| self.place_below(&asked, &name, item));
+        if held.contains(&ModuleItem::Unproven) && !is_value {
+            (asked.file, asked.module) = places.flatten().find(|place| there.contains(place))?;
+        } else if let Some(place) = places.next() {
+            let place = place?;
+            // The file itself may say that some builds leave it out.
+            let own = self.held(&place.0, &[], OWN_MODULE);
+            let is_sure = !place.1.is_empty() || !own.contains(&ModuleItem::Unproven);
+            (asked.file, asked.module) = Some(place).filter(|p| is_sure || there.contains(p))?;
+        } else {
+            let (source, original) = held.iter().find_map(|i| match i {
+                ModuleItem::Used { source, original } => Some((source, original)),
+                _ => None,
+            })?;
+            asked.module.clear();
+            asked.ahead.push(original.clone());
+            asked.ahead.extend(source.rsplit("::").map(str::to_string));
         }
         Some(Reached::On(vec![asked]))
+    }
+
+    /// Where the module `name` of the one `asked` is at is written, `item` its entry there: None
+    /// when no file, or no one file, is it.
+    fn place_below(&self, asked: &Asked, name: &str, item: &ModuleItem) -> Option<Place> {
+        let module = [asked.module.as_slice(), &[name.to_string()]].concat();
+        if *item == ModuleItem::Inline {
+            return Some((asked.file.clone(), module));
+        }
+        let mut folders = self.folders(&asked.file);
+        // A file no line declares may be the root of a crate Cargo has no name for, a test's.
+        if self.lines_of(&asked.file).next().is_none() {
+            folders.push(posix::dirname(&asked.file));
+        }
+        let below = module.join("/");
+        let paths = folders
+            .iter()
+            .flat_map(|folder| module_paths(&posix::join(&[folder.as_str(), &below])));
+        let paths: BTreeSet<String> = paths.collect();
+        Some((sole(self.those_of(paths))?, Vec::new()))
+    }
+
+    /// The modules the file `from` is in, its own included: each is there in every build that has
+    /// `from`. None from a file on that may be placed elsewhere too.
+    fn around(&self, from: &str) -> HashSet<Place> {
+        let mut found = HashSet::new();
+        let mut asked: Vec<Place> = vec![(from.to_string(), Vec::new())];
+        while let Some((file, inline)) = asked.pop() {
+            if self.placed.contains(&file) || !found.insert((file.clone(), inline.clone())) {
+                continue;
+            }
+            match inline.split_last() {
+                Some((_, outer)) => asked.push((file, outer.to_vec())),
+                None => asked.extend(self.parents(&file)),
+            }
+        }
+        found
     }
 }
 
@@ -553,6 +581,42 @@ mod tests {
         );
         assert_eq!(at("src/lib.rs", "self::missing"), None);
         assert_eq!(at("src/lib.rs", "serde"), None);
+    }
+
+    #[test]
+    fn a_name_given_again_is_looked_up_from_the_root_the_mod_lines_lead_to() {
+        let tree = tree(&[
+            ("src/lib.rs", &[("cmd", File), ("a", File)]),
+            ("src/a.rs", &[]),
+            ("src/cmd/mod.rs", &[("main", File), ("y", File)]),
+            ("src/cmd/main.rs", &[("x", File)]),
+            ("src/cmd/main/x.rs", &[]),
+            ("src/cmd/x.rs", &[]),
+            ("src/cmd/y.rs", &[]),
+            (
+                "src/bin/tool.rs",
+                &[("args", File), ("deep", Inline), ("deep::er", File)],
+            ),
+            ("src/bin/args.rs", &[]),
+            ("src/bin/deep/er.rs", &[]),
+        ]);
+        let at = |from: &str, path: &str| tree.module_at(from, path);
+        let some = |file: &str| Some(file.to_string());
+        assert_eq!(at("src/cmd/main.rs", "crate::a"), some("src/a.rs"));
+        assert_eq!(at("src/cmd/main.rs", "crate"), some("src/lib.rs"));
+        assert_eq!(at("src/cmd/main.rs", "self::x"), some("src/cmd/main/x.rs"));
+        assert_eq!(at("src/cmd/main.rs", "self::super"), some("src/cmd/mod.rs"));
+        assert_eq!(
+            at("src/cmd/main/x.rs", "self::super"),
+            some("src/cmd/main.rs")
+        );
+        assert_eq!(at("src/cmd/y.rs", "crate::a"), some("src/a.rs"));
+        assert_eq!(at("src/cmd/y.rs", "self::super"), some("src/cmd/mod.rs"));
+        assert_eq!(at("src/bin/args.rs", "crate"), some("src/bin/tool.rs"));
+        assert_eq!(
+            at("src/bin/deep/er.rs", "crate::args"),
+            some("src/bin/args.rs")
+        );
     }
 
     /// The tree of files with these entries, `module::name` each, a value's id its place in the list.
@@ -1386,6 +1450,65 @@ mod tests {
                 ),
                 ("src/a.rs", "pub const K: u8 = 1;"),
                 ("src/n/c.rs", "pub const fn f() -> u8 { super::K }"),
+            ],
+            None,
+        ),
+        (
+            "a module under cfg the reader is in, beside a glob",
+            &[
+                ("src/lib.rs", "mod a; use a::*; #[cfg(w)] mod os;"),
+                ("src/a.rs", "pub mod os { pub const K: u8 = 1; }"),
+                ("src/os.rs", "pub const K: u8 = 2; mod r;"),
+                ("src/os/r.rs", "pub const fn f() -> u8 { crate::os::K }"),
+            ],
+            Some("src/os.rs"),
+        ),
+        (
+            "the one of two modules under cfg the reader is in",
+            &[
+                (
+                    "src/lib.rs",
+                    "#[cfg(not(w))] mod os { pub const K: u8 = 1; } #[cfg(w)] mod os;",
+                ),
+                ("src/os.rs", "pub const K: u8 = 2; mod r;"),
+                ("src/os/r.rs", "pub const fn f() -> u8 { crate::os::K }"),
+            ],
+            Some("src/os.rs"),
+        ),
+        (
+            "a file under cfg as a whole the reader is in",
+            &[
+                ("src/lib.rs", "mod a; use a::*; mod os;"),
+                ("src/a.rs", "pub mod os { pub const K: u8 = 1; }"),
+                ("src/os.rs", "#![cfg(w)] pub const K: u8 = 2; mod r;"),
+                ("src/os/r.rs", "pub const fn f() -> u8 { crate::os::K }"),
+            ],
+            Some("src/os.rs"),
+        ),
+        (
+            "a value under cfg of a module the reader is in",
+            &[
+                ("src/lib.rs", "mod a; mod os;"),
+                ("src/a.rs", "pub const K: u8 = 1;"),
+                (
+                    "src/os.rs",
+                    "use crate::a::*; #[cfg(w)] pub const K: u8 = 2; mod r;",
+                ),
+                ("src/os/r.rs", "pub const fn f() -> u8 { crate::os::K }"),
+            ],
+            None,
+        ),
+        (
+            "a module under cfg beside the reader's",
+            &[
+                ("src/lib.rs", "mod a; use a::*; #[cfg(w)] mod os; mod r;"),
+                ("src/a.rs", "pub mod os { pub const K: u8 = 1; }"),
+                ("src/os.rs", "pub const K: u8 = 2;"),
+                (
+                    "src/r.rs",
+                    "pub mod os; pub const fn f() -> u8 { crate::os::K }",
+                ),
+                ("src/r/os.rs", ""),
             ],
             None,
         ),

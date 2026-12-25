@@ -2,7 +2,8 @@
 // "A name read as a value"): through a `use`, `RATE`, or through a module's path, `rates::RATE`, it
 // has the `references` edge the same read within a module has, by name and by type alike. The module
 // tree proves it: each module on the way is one its parent declares, each `use` is followed. A name
-// bound nearer, a glob, two declarations, a `#[path]` module and another crate make no edge.
+// bound nearer, a glob, two declarations, one under `cfg` beside another, a `#[path]` module and
+// another crate make no edge.
 // The project compiles, and each expectation is read off the Rust Reference (names/scopes.html,
 // items/use-declarations.html, items/modules.html).
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
@@ -36,6 +37,9 @@ const FILES: Record<string, string> = {
     "pub mod os;",
     "#[cfg(not(unix))]",
     "pub mod os { pub const SEP: i32 = 2; }",
+    "pub mod cmd;",
+    "pub mod systems;",
+    "pub const OPEN: i32 = 1;",
     "pub fn at_root() -> i32 { rates::RATE + crate::rates::LIMIT + self::face::FACE }",
     "pub fn of_the_name(xs: Vec<i32>) -> Vec<i32> { xs.into_iter().map(shade).collect() }",
   ),
@@ -61,6 +65,26 @@ const FILES: Record<string, string> = {
   ),
   "src/rates/deep/deeper.rs": lines("pub const BOTTOM: i32 = 1;", "pub fn climbs() -> i32 { super::super::RATE + crate::rates::deep::DEPTH }"),
   "src/face.rs": lines("pub use crate::rates::RATE as FACE;", "pub use crate::rates as whole;", "pub use self::inner::again;", "mod inner { pub use super::super::rates::helper as again; }"),
+  // A module named as a crate's root is; rustc takes `crate` for lib.rs there.
+  "src/cmd.rs": lines("pub mod main;"),
+  "src/cmd/main.rs": lines("pub const OPEN: i32 = 2;", "pub mod step;", "pub fn of_root() -> i32 { crate::OPEN + self::OPEN + step::STEP }"),
+  "src/cmd/main/step.rs": lines("pub const STEP: i32 = 1;"),
+  // A `use` under `cfg` hides neither a glob nor a scope further out.
+  "src/systems.rs": lines(
+    "use crate::rates::*;",
+    "#[cfg(windows)]",
+    "use crate::cmd::main::OPEN as LIMIT;",
+    "use crate::rates::RATE as KEPT;",
+    "pub fn beside_a_glob() -> i32 { LIMIT }",
+    "pub fn in_a_block() -> i32 { #[cfg(windows)] use crate::cmd::main::OPEN as KEPT; KEPT }",
+    "pub fn always() -> i32 { KEPT }",
+    "pub mod closed {",
+    "    #[cfg(windows)]",
+    "    use crate::cmd::main::OPEN as ONLY;",
+    "    #[cfg(windows)]",
+    "    pub fn sole() -> i32 { ONLY }",
+    "}",
+  ),
   "src/star.rs": lines("pub use crate::rates::*;"),
   "src/shade.rs": lines("pub fn shade(x: i32) -> i32 { x }"),
   "src/odd.rs": lines("pub const SPOT: i32 = 1;"),
@@ -161,6 +185,9 @@ const RATE = "rates.rs RATE";
 describe.each(LAYERS)("a Rust value read of another file's name, %s", (layer) => {
   test("each read a `use` or a module's path proves makes one edge to the declaration, and no other read makes any", () => {
     expect(readsIn(layer, "edges")).toEqual([
+      "of_root -> lib.rs OPEN",
+      "of_root -> cmd/main.rs OPEN",
+      "of_root -> cmd/main/step.rs STEP",
       `at_root -> ${RATE}`,
       "at_root -> rates.rs LIMIT",
       "of_the_name -> shade.rs shade",
@@ -189,6 +216,8 @@ describe.each(LAYERS)("a Rust value read of another file's name, %s", (layer) =>
       "inner.of_file -> reader.rs OWN",
       `inner.above -> ${RATE}`,
       "tests.checks -> reader.rs given",
+      `always -> ${RATE}`,
+      "closed.sole -> cmd/main.rs OPEN",
     ]);
   });
 
