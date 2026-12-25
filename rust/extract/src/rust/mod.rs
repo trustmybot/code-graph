@@ -5,6 +5,7 @@
 //! Reference (https://doc.rust-lang.org/reference/) it reads, as the TypeScript module does.
 pub mod keywords;
 mod macro_calls;
+mod paths;
 mod reads;
 mod test_marks;
 
@@ -18,10 +19,11 @@ use crate::contract::{ExtractedEdge, ExtractedSymbol, Extraction, labels};
 use crate::js::{DOC_MAX, clip, is_space, one_line};
 use crate::kit::{member_hint, slash_file_row};
 use crate::tree16::{
-    self, COMMENT_TYPES, Source16, ancestors, end_line, named, normalized_hash_with, signature_of,
-    start, start_line,
+    self, COMMENT_TYPES, Source16, ancestors, callable_signature, end_line, named,
+    normalized_hash_with, signature_of, start, start_line,
 };
 use macro_calls::{Written, WrittenCall, names_written};
+use paths::used;
 use reads::is_read;
 use test_marks::marks_test;
 
@@ -296,6 +298,10 @@ enum Binding<'t> {
     TupleStruct(Node<'t>),
     Data(Node<'t>),
     Enum(Node<'t>),
+    Trait(Node<'t>),
+    Module(Node<'t>),
+    /// A name the `use` declaration brings in.
+    Used(Node<'t>),
     Other,
 }
 
@@ -327,41 +333,6 @@ fn is_tuple_struct(item: Node<'_>) -> bool {
         .any(|c| c.kind() == "ordered_field_declaration_list")
 }
 
-/// The names a `use` declaration binds (items/use-declarations.html), and whether it is a glob.
-fn use_names(use_decl: Node<'_>, src: &Source16) -> (Vec<String>, bool) {
-    fn walk(n: Option<Node<'_>>, src: &Source16, names: &mut Vec<String>, glob: &mut bool) {
-        let Some(n) = n else { return };
-        let text_of = |f: &str| {
-            n.child_by_field_name(f)
-                .map(|c| src.text(c))
-                .unwrap_or_default()
-        };
-        match n.kind() {
-            "use_wildcard" => *glob = true,
-            "use_as_clause" => names.push(text_of("alias")),
-            "scoped_use_list" => walk(n.child_by_field_name("list"), src, names, glob),
-            "use_list" => {
-                for c in named(n) {
-                    walk(Some(c), src, names, glob);
-                }
-            }
-            "scoped_identifier" => names.push(text_of("name")),
-            "identifier" | "self" | "crate" | "super" => names.push(src.text(n)),
-            _ => {}
-        }
-    }
-    let mut names = Vec::new();
-    let mut glob = false;
-    walk(
-        use_decl.child_by_field_name("argument"),
-        src,
-        &mut names,
-        &mut glob,
-    );
-    names.retain(|n| !n.is_empty());
-    (names, glob)
-}
-
 /// The text of a node's child under `field`.
 fn field_text(node: Node<'_>, field: &str, src: &Source16) -> Option<String> {
     node.child_by_field_name(field).map(|c| src.text(c))
@@ -390,22 +361,23 @@ fn scope_of<'t>(holder: Node<'t>, src: &Source16) -> Scope<'t> {
                 add(&mut scope.values, name, value);
             }
             "enum_item" => add(&mut scope.types, name, Binding::Enum(item)),
-            "union_item" | "type_item" | "trait_item" | "mod_item" => {
-                add(&mut scope.types, name, Binding::Other);
-            }
+            "union_item" | "type_item" => add(&mut scope.types, name, Binding::Other),
+            TRAIT_ITEM => add(&mut scope.types, name, Binding::Trait(item)),
+            MOD_ITEM => add(&mut scope.types, name, Binding::Module(item)),
             "const_item" | "static_item" => add(&mut scope.values, name, Binding::Data(item)),
             "extern_crate_declaration" => {
                 let alias = field_text(item, "alias", src).or(name);
                 add(&mut scope.types, alias, Binding::Other);
             }
             "use_declaration" => {
-                let (names, glob) = use_names(item, src);
-                if glob {
-                    scope.open = true;
-                }
-                for n in names {
-                    add(&mut scope.values, Some(n.clone()), Binding::Other);
-                    add(&mut scope.types, Some(n), Binding::Other);
+                for brought in used(item, src) {
+                    match brought.name {
+                        None => scope.open = true,
+                        name => {
+                            add(&mut scope.values, name.clone(), Binding::Used(item));
+                            add(&mut scope.types, name, Binding::Used(item));
+                        }
+                    }
                 }
             }
             EXTERN_BLOCK => {
@@ -496,6 +468,10 @@ struct RustFile<'a, 't> {
     /// The names read as values, each with the node the read belongs to and whether it is written
     /// in a macro's input.
     reads: Vec<(Node<'t>, usize, bool)>,
+    /// The `use` declarations, and the implementations of a trait for a type of the file with the
+    /// type's symbol, each looked up once every item has its node.
+    uses: Vec<Node<'t>>,
+    implementations: Vec<(Node<'t>, usize)>,
 }
 
 impl<'a, 't> RustFile<'a, 't> {
@@ -510,6 +486,8 @@ impl<'a, 't> RustFile<'a, 't> {
             in_macros: Vec::new(),
             data_fields: HashMap::new(),
             reads: Vec::new(),
+            uses: Vec::new(),
+            implementations: Vec::new(),
         }
     }
 
@@ -590,6 +568,12 @@ impl<'a, 't> RustFile<'a, 't> {
                 });
             }
         }
+        for (item, of) in std::mem::take(&mut self.implementations) {
+            self.implementation(item, of);
+        }
+        for declaration in std::mem::take(&mut self.uses) {
+            self.use_given(declaration);
+        }
     }
 
     /// Each declaration is its own symbol, by its place: two items of one name stay two.
@@ -609,7 +593,12 @@ impl<'a, 't> RustFile<'a, 't> {
         let symbol = ExtractedSymbol {
             kind: kind.to_string(),
             qualified_name: name,
-            signature: signature.unwrap_or_else(|| signature_of(item, self.src, COMMENT_TYPES)),
+            signature: signature.unwrap_or_else(|| match item.kind() {
+                kind if FUNCTION_ITEMS.contains(&kind) => {
+                    callable_signature(item, self.src, COMMENT_TYPES)
+                }
+                _ => signature_of(item, self.src, COMMENT_TYPES),
+            }),
             doc: doc_above(item, self.src),
             start_line: item_start(item),
             end_line: end_line(item),
@@ -799,6 +788,9 @@ impl<'a, 't> RustFile<'a, 't> {
                 _ => None,
             };
             let symbol = declared.and_then(|d| self.node_of.get(&d.id()).copied());
+            if let Some(of) = symbol {
+                self.implementations.push((node, of));
+            }
             let member_name = match symbol {
                 Some(s) => self.out_symbol_name(s),
                 None => type_name,
@@ -904,6 +896,8 @@ impl<'a, 't> RustFile<'a, 't> {
                 container: symbol,
                 ..at.clone()
             });
+        } else if t == "use_declaration" {
+            self.uses.push(node);
         } else if t == "call_expression" {
             self.pending.push((node, at.scope));
         } else if t == MACRO_INVOCATION {

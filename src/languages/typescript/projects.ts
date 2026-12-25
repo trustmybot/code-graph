@@ -30,6 +30,7 @@ import path from "node:path";
 import type TS from "typescript5";
 import { type CommitFiles, commitHost, INSTALLED_DIR, type TypeScriptModule } from "./compiler.ts";
 import { errorText, type Failures } from "./failures.ts";
+import { type Built, ownNameResolver } from "./own_name.ts";
 
 /** The names of a folder's own config, in the order the compiler's language service looks for them. */
 const FOLDER_CONFIGS = ["tsconfig.json", "jsconfig.json"] as const;
@@ -250,6 +251,23 @@ export function projectsOf(ts: TypeScriptModule, root: string, files: CommitFile
     if (owner === null) unowned.push(path.join(root, rel));
   }
 
+  // The build folders each config of the repo sets, read when a package's own name is first looked up.
+  let builds: { dir: string; built: Built }[] | null = null;
+  const buildsOf = (): { dir: string; built: Built }[] =>
+    [...files.texts.keys()]
+      .filter((file) => /^[tj]sconfig(\..+)?\.json$/.test(path.posix.basename(file)))
+      .flatMap((file) => {
+        const config = path.join(root, file);
+        const { rootDir, outDir, declarationDir } = parsedConfig(config)?.options ?? {};
+        const outs = [outDir, declarationDir].filter((out) => out !== undefined);
+        if (rootDir === undefined) return [];
+        return outs.map((out) => ({ dir: path.dirname(config), built: { out: path.resolve(out), root: path.resolve(rootDir) } })).filter(({ built }) => built.out !== built.root);
+      });
+  const builtIn = (dir: string): Built[] => {
+    builds ??= buildsOf();
+    return builds.filter((b) => b.dir === dir || b.dir.startsWith(dir + path.sep)).map((b) => b.built);
+  };
+
   let registry = ts.createDocumentRegistry(true, root);
   const programs = new Map<string | null, TS.Program>();
   /** The configs a program was made for in the run. */
@@ -277,8 +295,11 @@ export function projectsOf(ts: TypeScriptModule, root: string, files: CommitFile
     const project = config === null ? null : parsedConfig(config);
     const options: TS.CompilerOptions = project?.options ?? { ...ts.getDefaultCompilerOptions(), allowJs: true };
     const base = commitHost(ts, root, files, options);
+    const lookup: TS.CompilerOptions = { allowJs: true, moduleResolution: ts.ModuleResolutionKind.Bundler, module: ts.ModuleKind.ESNext };
+    const fileAt = (file: string): string | undefined => ts.resolveModuleName(file, path.join(root, "package.json"), lookup, base).resolvedModule?.resolvedFileName;
     const host: ProjectHost = {
       ...base,
+      resolveModuleNameLiterals: ownNameResolver(ts, base, options, { root, readFile: base.readFile, fileAt, builtIn }),
       useSourceOfProjectReferenceRedirect: () => true,
       getParsedCommandLine: (file) => parsedConfig(path.resolve(file)) ?? undefined,
       getSourceFile: (file, languageVersionOrOptions) => {

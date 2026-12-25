@@ -34,13 +34,18 @@ pub const RUNS: &str = "runs";
 pub const READS_FILE: &str = "reads_file";
 /// The kind of an edge from the symbol that writes a type to a type it names. It has a `target` when
 /// the file declares the type; else `hint` is the module it is imported from and `key` the names that
-/// lead to it from there, as an import's.
+/// lead to it from there, as an import's. In Java there is no `hint`, and `key` holds the canonical
+/// names the type may have, in the order the language looks them up.
 pub const TYPE_USE: &str = "uses_type";
 /// The `bound` of a use of a type that names a value, `typeof CONFIG`: its target is the value.
 pub const TYPE_USE_OF_VALUE: &str = "typeof";
 /// The hint the graph stores on a use of a type a heritage clause writes (`ExtractedEdge::heritage`).
 /// No module has it: a specifier holds no `<`.
 pub const HERITAGE: &str = "<heritage>";
+/// The kind of an edge from a method to the trait whose implementation block, `impl Trait for Type`,
+/// it stands in, in Rust; it finds the trait as a `TYPE_USE` does. The graph keeps one that proves no
+/// trait too, with no end: a method with no such edge stands in no trait's block. It uses nothing.
+pub const IMPLEMENTS: &str = "implements";
 /// The kind of an edge from markup to a class or an id it names as text, which a stylesheet's rule
 /// may select by. `dst_name` is the name with its selector's mark, `.card` or `#main`. With a
 /// `local`, the name is read from what the file's import of a stylesheet binds under that name,
@@ -52,6 +57,11 @@ pub const UNBOUND_IMPORT: &str = "imports_unbound";
 /// The name an import or a re-export of a module as a whole carries, `import * as m from` or
 /// `export * from`: no declaration has it, so the edge ends at the module's file.
 pub const WHOLE_MODULE: &str = "*";
+/// The kind of an edge from code that reads a module as a whole, `m[key]` or `f(m)`, where any export
+/// may be the one used. `hint` is the module as written, and `dst_name` is `WHOLE_MODULE` or, for a
+/// name imported from there, the name it is exported under, which may be a module too. The graph
+/// stores a may edge to each export, and never this one.
+pub const WHOLE_READ: &str = "reads_module";
 /// The kind of an edge from a file to what it gives other files from another module, as
 /// `export { a as b } from "./m"` or `export * from "./m"` writes it. `dst_name` is the name the
 /// module gives it under, or `WHOLE_MODULE`, and `hint` the module as written. It uses nothing.
@@ -170,8 +180,8 @@ pub struct ExtractedEdge {
     /// `instantiates` edge with no state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub made: Option<u32>,
-    /// 1 on a `uses_type` edge a heritage clause writes: a class's `implements`, or the `extends` of
-    /// an interface (`heritage`). The graph stores it with the hint `HERITAGE`, so a reader tells the
+    /// 1 on a `uses_type` edge a heritage clause writes: a class's `implements`, the `extends` of an
+    /// interface, in Java that of a class too, or the trait of a Rust `impl` (`heritage`). The graph stores it with the hint `HERITAGE`, so a reader tells the
     /// types a class implements from those it only names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heritage: Option<u32>,

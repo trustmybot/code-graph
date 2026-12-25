@@ -18,8 +18,8 @@ use crate::summary::{file_summary, is_readme, readme_summary};
 use crate::tool_edges::{ToolEdges, still_built_with, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
 use code_graph_extract::contract::{
-    ExtractedEdge, ExtractedExport, HERITAGE, PathConstant, RE_EXPORT, RUNS, TYPE_USE,
-    UnfinishedPath, labels,
+    ExtractedEdge, ExtractedExport, HERITAGE, IMPLEMENTS, PathConstant, RE_EXPORT, RUNS, TYPE_USE,
+    UnfinishedPath, WHOLE_READ, labels,
 };
 use code_graph_extract::{STYLED_MARKUP, STYLESHEETS, TOO_DEEP, on_deep_stack};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
@@ -44,6 +44,8 @@ const MAX_ERROR_CHARS: usize = 200;
 /// The may edge rule of a name written as a call in a macro's input that no tool answers: the
 /// file's scopes give the candidate, and nothing proves the macro makes a call of it.
 const MACRO_INPUT_RULE: &str = "macro-input";
+/// The rule of a may edge to an export of a module the code reads as a whole, as `m[key]` does.
+const WHOLE_MODULE_RULE: &str = "whole-module";
 /// How an unresolved call with no reason is counted: `REASON_NOT_STATED`.
 const REASON_NOT_STATED: &str = "not-stated";
 
@@ -312,14 +314,17 @@ fn candidate_of(
 }
 
 /// The hash a symbol's equal copies share, of its own code with comments and spacing set aside. None
-/// where the extractor hashes something else: a file's whole text, a setting's or a selector's name,
-/// and what the statement of an SQL routine names.
+/// for a member of a class written with no body, which has no code, and where the extractor hashes
+/// something else: a file's whole text, a setting's or a selector's name, and what the statement of an
+/// SQL routine names.
 fn code_hash(s: &Symbol) -> Option<&str> {
     let hashed_otherwise = matches!(
         s.kind.as_str(),
         labels::FILE | labels::SETTING | labels::SELECTOR
     ) || s.reach.as_deref() == Some("none");
-    s.body_hash.as_deref().filter(|_| !hashed_otherwise)
+    s.body_hash
+        .as_deref()
+        .filter(|hash| !hashed_otherwise && !hash.is_empty())
 }
 
 /// Puts together each path of the commit that constants of other files give a part of, before
@@ -942,6 +947,9 @@ fn apply_layer(
     let mut value_reads: HashSet<(usize, u64)> = HashSet::new();
     // Each value read in a macro's input stored as a may edge, by its source and candidate.
     let mut macro_reads: HashSet<(usize, u64)> = HashSet::new();
+    // Each export a read of its module as a whole may use, stored as a may edge, by its source and
+    // the export.
+    let mut whole_reads: HashSet<(usize, u64)> = HashSet::new();
     // Each use of a type stored, by its source and target: a symbol has one edge to a type it names.
     let mut type_uses: HashSet<(usize, u64)> = HashSet::new();
     // Each member read as a value on no proof, by its source and name.
@@ -1000,7 +1008,33 @@ fn apply_layer(
             }
             continue;
         }
+        if kind == WHOLE_READ {
+            let given = resolver.whole_read(file, edge);
+            for dst in given.iter().copied() {
+                if !whole_reads.insert((*symbol_index, dst)) {
+                    continue;
+                }
+                write::write_may_edge(
+                    db,
+                    layer,
+                    &MayEdgeRow {
+                        src_id: ids[*symbol_index],
+                        dst_id: ids[dst as usize],
+                        kind: VALUE_REFERENCE.to_string(),
+                        line: Some(i64::from(edge.line)),
+                        pos: edge.pos.map(|p| p as i64),
+                        candidates: given.len() as i64,
+                        rule: WHOLE_MODULE_RULE.to_string(),
+                    },
+                )?;
+            }
+            continue;
+        }
         if reads_member(file, edge) {
+            // What the file's own rules prove stands where the tool finds nothing.
+            let own = own_proof(*symbol_index, edge);
+            let answer =
+                answer.filter(|a| own.is_none() || !matches!(a, ToolAnswer::Unresolved { .. }));
             let targets: Vec<ResolvedTarget> = match answer {
                 Some(ToolAnswer::Resolved { nodes, .. }) => nodes
                     .iter()
@@ -1010,7 +1044,10 @@ fn apply_layer(
                     })
                     .collect(),
                 Some(_) => Vec::new(),
-                None => resolver.resolve(file, edge).into_iter().collect(),
+                None => own
+                    .or_else(|| resolver.resolve(file, edge))
+                    .into_iter()
+                    .collect(),
             };
             let unproven = match answer {
                 Some(answer) => matches!(answer, ToolAnswer::Unresolved { .. }),
@@ -1092,8 +1129,8 @@ fn apply_layer(
                 && (kind != VALUE_REFERENCE || value_reads.insert((*symbol_index, proof.dst)))
                 && (kind != TYPE_USE || type_uses.insert((*symbol_index, proof.dst)))
             {
-                // A re-export uses nothing, so it is no reference of the layer's count.
-                written += i64::from(kind != RE_EXPORT);
+                // These two use nothing, so they are no references of the layer's count.
+                written += i64::from(![RE_EXPORT, IMPLEMENTS].contains(&kind));
                 write::write_edge(
                     db,
                     layer,
@@ -1108,6 +1145,9 @@ fn apply_layer(
                         ..edge_row(*symbol_index, edge)
                     },
                 )?;
+            } else if kind == IMPLEMENTS {
+                // That the method is some trait's is known, so it is told apart from one of none.
+                write::write_edge(db, layer, &edge_row(*symbol_index, edge))?;
             }
             continue;
         }

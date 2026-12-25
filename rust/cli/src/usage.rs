@@ -42,9 +42,9 @@ pub const DEAD_USAGE: &str = r#"Usage: code-graph dead [--category <list>] [--ki
   creates and production code reads but never writes (unwritten-table). Types, interfaces and test code
   are never listed; entry points are. Each row has its lines of code (lineCount), who uses it (reachability:
   unused, re-export-only, test-only, test-only-chain or production; re-export only marks an unused one
-  that a TypeScript or JavaScript file re-exports), and counts the unresolved calls sharing its name: a
-  likely false positive. "Lines of code" (totalLineCount) are those of every matching row, a line two rows
-  share, as a nested function's, counted once.
+  that a file re-exports), and counts the unresolved calls sharing its name: a likely false positive.
+  "Lines of code" (totalLineCount) are those of every matching row, a line two rows share, as a nested
+  function's, counted once.
   "Left out of test-only" (testOnlyLeftOut) counts the symbols test-only would list if
   unresolved same-name uses were ignored, and that no list has with them. "Left out of unused"
   (unusedLeftOut) counts the same for unused: methods that implement one of an interface or an

@@ -9,6 +9,7 @@ mod files;
 mod function_values;
 pub mod globals;
 mod load;
+mod module_reads;
 pub mod paths;
 mod repair;
 mod scope;
@@ -1955,6 +1956,11 @@ impl<'t> Walk<'t, '_> {
                 let symbol = self.out.symbol_mut(row);
                 symbol.end_line = end_line(node);
                 symbol.getter = is_paired_getter(src, node).then_some(1);
+                // A class's member with no body has no code of its own, so no hash of it: that tells
+                // it from one the class runs. The word `abstract` says so already.
+                if node.kind() == "method_signature" && kind_in(node.parent(), &["class_body"]) {
+                    symbol.body_hash = String::new();
+                }
                 inner.written_type = Some(row);
             }
         } else if t == "type_alias_declaration" || t == "enum_declaration" {
@@ -2064,6 +2070,7 @@ impl<'t> Walk<'t, '_> {
                     }
                 });
             }
+            self.either_way(|walk| walk.module_use(node, at.scope));
             self.keep_read(node, at.scope);
             if t == "identifier" {
                 self.key_read(at.scope, node);

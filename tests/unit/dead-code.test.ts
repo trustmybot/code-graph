@@ -598,7 +598,7 @@ describe("a function tests call, whose name an unresolved call uses too", () => 
       expect(await runCli(["dead", ...args], { out: (t) => out.push(t), err: () => {}, cwd: sameNameRepo })).toBe(0);
       return out.join("\n");
     };
-    expect(await run()).toContain("\nLeft out of test-only: 4 (an unresolved use in production code may name them)\n");
+    expect(await run()).toContain("\nLeft out of test-only: 4 (an unresolved use in production code may name them or a caller of them)\n");
     expect((JSON.parse(await run("--area", "till", "--json")) as DeadCodeAnswer).testOnlyLeftOut).toBe(2);
     expect(await run("--area", "tests")).toContain("\nLeft out of test-only: 0 ");
   });

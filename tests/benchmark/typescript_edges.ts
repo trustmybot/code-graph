@@ -159,6 +159,16 @@ export function compilerProgram(repoDir: string, commit: string, texts = commitT
     return target !== undefined && ts.isSourceFile(target) && inRepo(target) ? rel(target.fileName) : null;
   };
 
+  /** The declarations of the export a pattern takes from a module, `a` in `const { a } = ns`: a call of the name runs it. */
+  const takenFromModule = (checker: ts.TypeChecker, d: ts.Declaration): readonly ts.Declaration[] => {
+    if (!ts.isBindingElement(d) || !ts.isObjectBindingPattern(d.parent) || d.initializer !== undefined || d.dotDotDotToken !== undefined) return [];
+    const module = checker.getTypeAtLocation(d.parent.parent.initializer ?? d.parent);
+    if (((module.symbol?.flags ?? 0) & ts.SymbolFlags.ValueModule) === 0) return [];
+    const key = d.propertyName ?? d.name;
+    const taken = ts.isIdentifier(key) || ts.isStringLiteral(key) ? module.getProperty(key.text) : undefined;
+    return (taken !== undefined && taken.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(taken) : taken)?.declarations ?? [];
+  };
+
   const answer = (checker: ts.TypeChecker, id: ts.Identifier | ts.PrivateIdentifier): Answer => {
     const parent = id.parent;
     let sym = parent !== undefined && ts.isShorthandPropertyAssignment(parent) && parent.name === id ? checker.getShorthandAssignmentValueSymbol(parent) : checker.getSymbolAtLocation(id);
@@ -173,7 +183,7 @@ export function compilerProgram(repoDir: string, commit: string, texts = commitT
         return { kind: "unknown" };
       }
     }
-    const all = sym.declarations ?? [];
+    const all = [...(sym.declarations ?? [])].flatMap((d) => [d, ...takenFromModule(checker, d)]);
     if (all.length === 0) return { kind: "unknown" };
     const decls = new Map<string, Span[]>();
     for (const d of all) {

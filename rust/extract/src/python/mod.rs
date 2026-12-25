@@ -16,7 +16,7 @@ use tree_sitter::{Node, Tree};
 use crate::collector::Collector;
 use crate::contract::{
     ExternalLookup, ExtractedEdge, ExtractedExport, ExtractedSymbol, Extraction, HeldDefault,
-    labels,
+    RE_EXPORT, labels,
 };
 use crate::js::{DOC_MAX, clip, one_line};
 use crate::kit::{hash_file_row, member_hint};
@@ -30,9 +30,9 @@ use builtins::BUILTINS;
 use holders::{AttributeDefaults, Defaults, attribute_defaults, parameter_defaults};
 use reads::{dotted_pattern, is_read};
 use scopes::{
-    Binding, BodyNames, body_names, field_text, global_names, has_type_parameter, import_names,
-    is_scope, module_bindings_once, param_name, rebound_globals, scope_bindings, target_names,
-    with_targets,
+    Binding, BodyNames, body_names, defined_more_than_once, field_text, global_names,
+    has_type_parameter, import_names, is_scope, module_bindings_once, param_name, rebound_globals,
+    scope_bindings, target_names, with_targets,
 };
 use strings::{joins_strings, string_value};
 
@@ -55,6 +55,23 @@ const MEMBER_RULE: &str = "member";
 /// The decorator that marks an overload stub, and the modules that give it (`OVERLOAD`).
 const OVERLOAD: &str = "overload";
 const OVERLOAD_MODULES: [&str; 2] = ["typing", "typing_extensions"];
+/// The decorators that declare a method a subclass must give, by the module that gives them (the
+/// Library Reference, "abc"), and the base that makes a class a protocol (the typing
+/// specification, "Protocols").
+const ABSTRACT_DECORATORS: [&str; 4] = [
+    "abstractmethod",
+    "abstractproperty",
+    "abstractclassmethod",
+    "abstractstaticmethod",
+];
+const ABSTRACT_MODULES: [&str; 1] = ["abc"];
+const PROTOCOL: &str = "Protocol";
+const PROTOCOL_MODULES: [&str; 2] = OVERLOAD_MODULES;
+/// What the signature of a method declared with no code ends with, as a stub file writes one. The
+/// dead-code listing reads it (`has_no_body` in rust/read/src/dead_code.rs).
+const NO_CODE: &str = " ...";
+/// The file a package is imported through, whose names are the package's.
+const PACKAGE_FILE: &str = "__init__.py";
 /// The parts of a target that hold several targets (`TARGET_GROUPS`).
 const TARGET_GROUPS: [&str; 9] = [
     "pattern_list",
@@ -810,6 +827,10 @@ type StubGroups<'t> = Rc<HashMap<usize, Rc<Vec<Node<'t>>>>>;
 struct Py<'t> {
     src: &'t Source16,
     root: Node<'t>,
+    /// Whether the file is a package's `__init__`.
+    is_package: bool,
+    /// `defined_more_than_once` of each scope asked, by the scope's node.
+    several: HashMap<usize, Rc<HashMap<String, Vec<u32>>>>,
     out: Collector,
     aliases: HashMap<String, String>,
     sources: HashMap<String, String>,
@@ -918,46 +939,83 @@ impl<'t> Py<'t> {
 
     /// `isStub`: whether a definition is an `@overload` stub.
     fn is_stub(&self, definition: Node<'_>) -> bool {
-        let Some(decorated) = definition
+        self.is_marked(definition, &[OVERLOAD], &OVERLOAD_MODULES)
+    }
+
+    /// Whether a decorator of a definition is one of `names` of one of `modules`, by its import.
+    fn is_marked(&self, definition: Node<'_>, names: &[&str], modules: &[&str]) -> bool {
+        definition
             .parent()
             .filter(|p| p.kind() == "decorated_definition")
-        else {
-            return false;
-        };
+            .is_some_and(|decorated| {
+                named(decorated)
+                    .into_iter()
+                    .filter(|c| c.kind() == "decorator")
+                    .filter_map(|d| named(d).into_iter().find(|c| c.kind() != "comment"))
+                    .any(|e| self.is_import_of(e, names, modules))
+            })
+    }
+
+    /// Whether the expression `e` is one of `names` as one of `modules` gives it: imported from the
+    /// module, or read on the module's own name.
+    fn is_import_of(&self, e: Node<'_>, names: &[&str], modules: &[&str]) -> bool {
         let lookup = |n: Node<'_>| {
             let name = self.text(n);
             self.binding_where(false, n, &name)
                 .map(|(b, _)| b)
                 .or_else(|| self.bare(self.root).get(&name).cloned())
         };
-        for decorator in named(decorated)
-            .into_iter()
-            .filter(|c| c.kind() == "decorator")
-        {
-            let Some(e) = named(decorator).into_iter().find(|c| c.kind() != "comment") else {
-                continue;
-            };
-            if e.kind() == "identifier" {
-                if let Some(Binding::Import { name, module }) = lookup(e)
-                    && name == OVERLOAD
-                    && OVERLOAD_MODULES.contains(&module.as_str())
-                {
-                    return true;
-                }
-            } else if e.kind() == "attribute"
-                && field_text(e, "attribute", self.src).as_deref() == Some(OVERLOAD)
-            {
+        match e.kind() {
+            "identifier" => matches!(lookup(e), Some(Binding::Import { name, module })
+                if names.contains(&name.as_str()) && modules.contains(&module.as_str())),
+            "attribute" => {
+                let named_so = field_text(e, "attribute", self.src)
+                    .is_some_and(|name| names.contains(&name.as_str()));
                 let object = e
                     .child_by_field_name("object")
                     .filter(|o| o.kind() == "identifier");
-                if let Some(Binding::Module { module }) = object.and_then(lookup)
-                    && OVERLOAD_MODULES.contains(&module.as_str())
-                {
-                    return true;
-                }
+                named_so
+                    && matches!(object.and_then(lookup), Some(Binding::Module { module })
+                        if modules.contains(&module.as_str()))
             }
+            _ => false,
         }
-        false
+    }
+
+    /// Whether a method is declared and holds no code: abstract, or one of a protocol, with a body
+    /// of nothing but a docstring, `...`, `pass` or `raise NotImplementedError`.
+    fn declares_only(&self, method: Node<'_>) -> bool {
+        let Some(class) = nearest_class(method) else {
+            return false;
+        };
+        let of_protocol = || {
+            let bases = class.child_by_field_name("superclasses");
+            bases.map(named).unwrap_or_default().into_iter().any(|b| {
+                let base = generic_base(b);
+                self.is_import_of(base, &[PROTOCOL], &PROTOCOL_MODULES)
+            })
+        };
+        let body = method.child_by_field_name("body");
+        body.is_some_and(|b| named(b).into_iter().all(|s| self.does_nothing(s)))
+            && (self.is_marked(method, &ABSTRACT_DECORATORS, &ABSTRACT_MODULES) || of_protocol())
+    }
+
+    /// Whether a statement is a docstring, `...`, `pass` or `raise NotImplementedError`.
+    fn does_nothing(&self, statement: Node<'_>) -> bool {
+        let inner = named(statement).into_iter().find(|c| c.kind() != "comment");
+        match statement.kind() {
+            "comment" | "pass_statement" => true,
+            "expression_statement" => {
+                inner.is_some_and(|e| matches!(e.kind(), "ellipsis" | "string"))
+            }
+            "raise_statement" => inner
+                .and_then(|e| match e.kind() {
+                    "call" => e.child_by_field_name("function"),
+                    _ => Some(e),
+                })
+                .is_some_and(|e| self.text(e) == "NotImplementedError"),
+            _ => false,
+        }
     }
 
     /// `unfollowed`: the `@overload` stubs of a scope no definition of their name follows there.
@@ -1141,7 +1199,35 @@ impl<'t> Py<'t> {
     /// A name read as a value: a `references` edge, once per symbol and target.
     fn value_read(&mut self, node: Node<'_>, scope: usize) {
         if let Some(edge) = self.name_value(node) {
-            self.read_once(scope, edge);
+            return self.read_once(scope, edge);
+        }
+        // A name a function or a class defines more than once may mean each definition.
+        let name = self.text(node);
+        if let Some((Binding::Value, holder)) = self.binding_where(true, node, &name) {
+            let known = self.several.get(&holder.id()).cloned();
+            let several = known.unwrap_or_else(|| {
+                let found = defined_more_than_once(holder, self.src, &|d| self.is_stub(d));
+                Rc::new(found)
+            });
+            self.several.insert(holder.id(), several.clone());
+            for line in several.get(&name).into_iter().flatten() {
+                self.read_once(scope, self.definition_read(node, *line));
+            }
+        }
+    }
+
+    /// The `references` edge of a name read as a value where it means the definition on `line`.
+    fn definition_read(&self, node: Node<'_>, line: u32) -> Edge<'static> {
+        Edge {
+            kind: "references",
+            dst: self.text(node),
+            line: start_line(node),
+            hint: Some(line.to_string()),
+            bound: Some("function"),
+            local: None,
+            call: None,
+            at: Some(start(node)),
+            key: None,
         }
     }
 
@@ -1169,11 +1255,15 @@ impl<'t> Py<'t> {
     }
 
     /// The `references` edge of a name read as a value, to what the name is on proof
-    /// (`proven_binding`): a name imported from a module, or one the module itself binds.
+    /// (`proven_binding`): a name imported from a module, one the module itself binds, or a function
+    /// or a class defined inside a function or a class around the read, found by its line.
     fn name_value(&self, node: Node<'_>) -> Option<Edge<'static>> {
         let name = self.text(node);
         let (dst, module) = match self.binding_where(true, node, &name) {
             Some((Binding::Import { name, module }, _)) => (name, Some(module)),
+            Some((Binding::Function { line } | Binding::Class { line }, _)) => {
+                return Some(self.definition_read(node, line));
+            }
             Some(_) => return None,
             None => match self.proven_binding(node, &name)? {
                 Binding::Import { name, module } => (name, Some(module)),
@@ -1204,24 +1294,7 @@ impl<'t> Py<'t> {
         };
         let value = unparenthesized(Some(value))?;
         let edge = match value.kind() {
-            "identifier" => {
-                let name = self.text(value);
-                match self.local_binding(value, &name) {
-                    // One defined in a function or a class around it is found by its line.
-                    Some(Binding::Function { line } | Binding::Class { line }) => Edge {
-                        kind: "calls",
-                        dst: name,
-                        line: start_line(value),
-                        hint: Some(line.to_string()),
-                        bound: Some("function"),
-                        local: None,
-                        call: None,
-                        at: Some(start(value)),
-                        key: None,
-                    },
-                    _ => self.name_value(value)?,
-                }
-            }
+            "identifier" => self.name_value(value)?,
             "attribute" => {
                 let object = value.child_by_field_name("object")?;
                 let key = self.module_path_of(object)?;
@@ -1338,11 +1411,15 @@ impl<'t> Py<'t> {
                 self.src.slice(start(anchor), end(anchor_of(last))),
             ))
         };
+        let mut signature = signature_of(node, self.src, COMMENT_TYPES);
+        if kind == labels::METHOD && self.declares_only(node) {
+            signature = clip(&signature, SIGNATURE_MAX - NO_CODE.len()) + NO_CODE;
+        }
         self.out.symbol(
             ExtractedSymbol {
                 kind: kind.to_string(),
                 qualified_name,
-                signature: signature_of(node, self.src, COMMENT_TYPES),
+                signature,
                 doc,
                 start_line: start_line(anchor),
                 end_line: last_code_line(last),
@@ -1388,7 +1465,7 @@ impl<'t> Py<'t> {
         let list = superclasses.map(named).unwrap_or_default();
         let mut bases = Vec::new();
         for c in &list {
-            let c = *c;
+            let c = generic_base(*c);
             if let (Some(object), Some(attribute)) = (
                 c.child_by_field_name("object"),
                 c.child_by_field_name("attribute"),
@@ -1638,9 +1715,18 @@ impl<'t> Py<'t> {
         true
     }
 
-    /// `pyImports`: each import as a module-level `imports` edge.
+    /// `pyImports`: each import as a module-level `imports` edge. A package's `__init__` gives each name its top level
+    /// imports from a module to the package's users, so it re-exports the name too, unless its own
+    /// code reads it: there the import is a use.
     fn imports(&mut self) {
         let module = 0;
+        let read = if self.is_package {
+            names_read(self.root, self.src)
+        } else {
+            HashSet::new()
+        };
+        // What the file re-exports: the name, the module as written and the line.
+        let mut re_exported: Vec<(String, String, u32)> = Vec::new();
         for stmt in descendants_of_type(self.root, &["import_statement", "import_from_statement"]) {
             let line = start_line(stmt);
             let from = (stmt.kind() == "import_from_statement")
@@ -1673,6 +1759,10 @@ impl<'t> Py<'t> {
                     vec![if whole { original.as_str() } else { first }.to_string()]
                 });
                 let hint = from.clone().unwrap_or_else(|| original.clone());
+                let given = alias.as_ref().unwrap_or(&original);
+                if from.is_some() && !local && !read.contains(given) {
+                    re_exported.push((original.clone(), hint.clone(), line));
+                }
                 self.edge(
                     module,
                     Edge {
@@ -1691,6 +1781,9 @@ impl<'t> Py<'t> {
             if let Some(from) = &from
                 && named(stmt).iter().any(|c| c.kind() == "wildcard_import")
             {
+                if !local {
+                    re_exported.push(("*".to_string(), from.clone(), line));
+                }
                 self.edge(
                     module,
                     Edge {
@@ -1706,6 +1799,25 @@ impl<'t> Py<'t> {
                     },
                 );
             }
+        }
+        if !self.is_package {
+            return;
+        }
+        for (name, from, line) in re_exported {
+            self.edge(
+                module,
+                Edge {
+                    kind: RE_EXPORT,
+                    dst: name,
+                    line,
+                    hint: Some(from),
+                    bound: None,
+                    local: None,
+                    call: None,
+                    at: None,
+                    key: None,
+                },
+            );
         }
     }
 
@@ -2153,6 +2265,30 @@ impl<'t> Py<'t> {
     }
 }
 
+/// The class a base names, `Repo` in `class Disk(Repo[User])`.
+fn generic_base(base: Node<'_>) -> Node<'_> {
+    match base.kind() {
+        "subscript" => base.child_by_field_name("value").unwrap_or(base),
+        _ => base,
+    }
+}
+
+/// Every name the file reads: each it writes outside its import statements, less a target of `=`.
+fn names_read(root: Node<'_>, src: &Source16) -> HashSet<String> {
+    let assigned = |n: Node<'_>| {
+        n.parent()
+            .filter(|p| p.kind() == "assignment")
+            .and_then(|p| p.child_by_field_name("left"))
+            .is_some_and(|left| left.id() == n.id())
+    };
+    descendants_of_type(root, &["identifier"])
+        .into_iter()
+        .filter(|n| !assigned(*n))
+        .filter(|n| nearest_of(*n, &["import_statement", "import_from_statement"]).is_none())
+        .map(|n| src.text(n))
+        .collect()
+}
+
 /// Each name once, in the order first written (`new Set(names)`).
 fn unique(names: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
@@ -2185,6 +2321,8 @@ pub fn extract_python(rel_path: &str, src: &str) -> Result<Extraction, String> {
     let mut py = Py {
         src: &source,
         root,
+        is_package: rel_path.rsplit('/').next() == Some(PACKAGE_FILE),
+        several: HashMap::new(),
         out,
         aliases: HashMap::new(),
         sources: HashMap::new(),
@@ -2224,6 +2362,38 @@ pub fn extract_python(rel_path: &str, src: &str) -> Result<Extraction, String> {
 #[cfg(test)]
 mod tests {
     use super::extract_python;
+    use crate::contract::RE_EXPORT;
+
+    #[test]
+    fn a_method_declared_with_no_code_says_so_in_its_signature() {
+        let src = "import abc\nimport typing as t\nfrom abc import abstractmethod as must\nfrom other import abstractmethod\nclass A(abc.ABC):\n    @must\n    def one(self): ...\n    @property\n    @abc.abstractmethod\n    def two(self):\n        'Doc.'\n        raise NotImplementedError('two')\n    @must\n    def coded(self): return 1\n    @abstractmethod\n    def of_another(self): ...\n    def empty(self): ...\nclass P(t.Protocol[int]):\n    def three(self) -> int: pass\nclass Below(P):\n    def four(self): ...\n";
+        let x = extract_python("a.py", src).expect("python reads");
+        let declared: Vec<_> = x
+            .symbols
+            .iter()
+            .filter(|s| s.signature.ends_with(": ..."))
+            .map(|s| s.qualified_name.as_str())
+            .collect();
+        assert_eq!(declared, ["A.one", "A.two", "P.three"]);
+    }
+
+    #[test]
+    fn an_init_file_re_exports_what_its_top_level_imports_and_it_does_not_read() {
+        let src = "import os\nfrom .a import one, two as deux, read, given\nfrom .b import *\nfrom . import sub\ngiven = given or None\ndef f():\n    from .a import inside\n    return read()\n";
+        let given = |path: &str| -> Vec<String> {
+            let x = extract_python(path, src).expect("python reads");
+            let edges = x.edges.iter().filter(|e| e.kind == RE_EXPORT);
+            let hint = |h: &Option<String>| h.clone().unwrap_or_default();
+            edges
+                .map(|e| format!("{} {}", e.dst_name, hint(&e.hint)))
+                .collect()
+        };
+        assert_eq!(
+            given("pkg/__init__.py"),
+            ["one .a", "two .a", "* .b", "sub ."]
+        );
+        assert_eq!(given("pkg/other.py"), [""; 0]);
+    }
 
     #[test]
     fn a_class_its_method_and_a_call_on_self() {

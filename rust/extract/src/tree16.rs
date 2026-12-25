@@ -292,6 +292,28 @@ pub fn signature_of(node: Node<'_>, src: &Source16, comment_types: &[&str]) -> S
         Some(body) => start(body),
         None => end(node).min(start(node) + 160),
     };
+    clip(&head_of(node, src, comment_types, stop), SIGNATURE_MAX)
+}
+
+/// The longest a signature is kept (`SIGNATURE_MAX`).
+const SIGNATURE_MAX: usize = 200;
+
+/// `signature_of` a function or a method. One a language declares with no body ends with the `;` that
+/// says so, however long it is: the dead-code listing reads it (`has_no_body` in
+/// rust/read/src/dead_code.rs).
+pub fn callable_signature(node: Node<'_>, src: &Source16, comment_types: &[&str]) -> String {
+    if node.child_by_field_name("body").is_some() {
+        return signature_of(node, src, comment_types);
+    }
+    let whole = head_of(node, src, comment_types, end(node));
+    match whole.strip_suffix(';') {
+        Some(head) => clip(head, SIGNATURE_MAX - 1) + ";",
+        None => clip(&whole, SIGNATURE_MAX),
+    }
+}
+
+/// The text of `node` up to `stop` on one line, less its comments.
+fn head_of(node: Node<'_>, src: &Source16, comment_types: &[&str], stop: usize) -> String {
     let mut text: Vec<u16> = Vec::new();
     let mut at = start(node);
     for c in named(node) {
@@ -305,7 +327,7 @@ pub fn signature_of(node: Node<'_>, src: &Source16, comment_types: &[&str]) -> S
         at = end(c);
     }
     text.extend_from_slice(src.slice(at, stop));
-    clip(&one_line(&String::from_utf16_lossy(&text)), 200)
+    one_line(&String::from_utf16_lossy(&text))
 }
 
 /// A node's children, named or not, in order.

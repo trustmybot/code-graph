@@ -162,7 +162,7 @@ fn is_arrow_end(text: &[char], i: usize) -> bool {
 }
 
 /// `splitTopLevel`: the text split at the commas outside any bracket, each part trimmed, empty ones dropped.
-fn split_top_level(text: &[char]) -> Vec<String> {
+pub(crate) fn split_top_level(text: &[char]) -> Vec<String> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut start = 0;

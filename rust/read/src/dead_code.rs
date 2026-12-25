@@ -3,8 +3,8 @@
 //! rule for test code, so the listing and the card agree.
 use crate::areas::{self, AreaFilter};
 use crate::card::{
-    CALL_EDGES, Judged, NAMED_SOURCE, TYPE_USE_EDGE, TestJudge, is_table_node, json_ids,
-    placeholders, text,
+    CALL_EDGES, IMPLEMENTS_EDGE, Judged, NAMED_SOURCE, TYPE_USE_EDGE, TestJudge, is_table_node,
+    json_ids, placeholders, text,
 };
 use crate::find::{SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row};
 use crate::impact::page;
@@ -15,7 +15,7 @@ use crate::layer::EXTRACTOR_VERSION;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// The four lists, in the order the answer gives them: `DEAD_CODE_CATEGORIES`.
 const UNUSED: &str = "unused";
@@ -415,20 +415,40 @@ enum LeftOut {
     UnnamedWrite,
 }
 
-/// The methods TypeScript declares with no body, so with no code to remove: those of an interface or
-/// an object type, and the abstract ones of a class.
+/// The methods declared with no body, so with no code to remove: those of an interface, an object type
+/// or a trait, and of a class the abstract ones, those of a TypeScript `declare class` and the optional
+/// ones written so. A TypeScript class's method with no body has no hash of its code, though its class
+/// has one: a layer built before the graph kept hashes has neither.
 fn declared_only(db: &Connection, layer: &str) -> rusqlite::Result<HashSet<i64>> {
     db.prepare_cached(&format!(
-        "SELECT s.id, p.makes_objects = 0, s.signature FROM symbols s JOIN symbols p ON p.id = s.parent_id
-        WHERE s.layer = ? AND s.kind = '{METHOD_KIND}' AND p.kind = '{TYPE_KIND}' AND {IN_SCRIPT}"
+        "SELECT s.id, p.makes_objects = 0, s.signature, f.lang, s.body_hash IS NULL AND p.body_hash IS NOT NULL
+        FROM symbols s JOIN symbols p ON p.id = s.parent_id JOIN files f ON f.layer = s.layer AND f.path = s.path
+        WHERE s.layer = ? AND s.kind = '{METHOD_KIND}' AND p.kind = '{TYPE_KIND}'"
     ))?
     .query_map(params![layer], |row| {
         let signature: String = row.get(2)?;
-        let declared = row.get(1)? || is_abstract(&signature);
+        let lang: Option<String> = row.get(3)?;
+        let lang = lang.as_deref().unwrap_or("");
+        let declared = has_no_body(lang, row.get(1)?, row.get(4)?, &signature);
         Ok(declared.then_some(row.get(0)?))
     })?
     .filter_map(Result::transpose)
     .collect()
+}
+
+/// Whether a method is declared with no body, as its language's signature shows it: `of_interface`
+/// when no object is made from its type, `unhashed` when its type alone has a hash of its code.
+fn has_no_body(lang: &str, of_interface: bool, unhashed: bool, signature: &str) -> bool {
+    match lang {
+        "typescript" | "tsx" | "javascript" => of_interface || unhashed || is_abstract(signature),
+        // The code of a `native` method is in another language.
+        "java" => signature.ends_with(';') && !top_level_tokens(signature).contains(&"native"),
+        "rust" => signature.ends_with(';'),
+        // An interface's method is written with no `func`.
+        "go" => of_interface && !signature.starts_with("func "),
+        "python" => signature.ends_with(": ..."),
+        _ => false,
+    }
 }
 
 /// `judgedSymbols`: the functions, methods and classes the graph can judge, none of `declared`.
@@ -580,9 +600,23 @@ fn is_hash_private(name: &str, signature: &str) -> bool {
 /// The tokens of a signature outside its brackets: each word, string and other character, and an
 /// opening bracket for a whole bracketed part. Comments are left out.
 fn top_level_tokens(signature: &str) -> Vec<&str> {
-    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '#');
-    let mut tokens = Vec::new();
     let mut depth = 0usize;
+    let mut top = tokens_of(signature);
+    top.retain(|token| {
+        if matches!(*token, ")" | "]" | "}") {
+            depth = depth.saturating_sub(1);
+            return false;
+        }
+        let kept = depth == 0;
+        depth += usize::from(matches!(*token, "(" | "[" | "{"));
+        kept
+    });
+    top
+}
+
+/// Every token of a signature: each word, string and other character. Comments are left out.
+fn tokens_of(signature: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
     let mut rest = signature;
     while let Some(first) = rest.chars().next() {
         let mut length = first.len_utf8();
@@ -597,16 +631,158 @@ fn top_level_tokens(signature: &str) -> Vec<&str> {
         }
         let (token, after) = rest.split_at(length);
         rest = after;
-        if matches!(token, ")" | "]" | "}") {
-            depth = depth.saturating_sub(1);
-            continue;
-        }
-        if kept && depth == 0 {
+        if kept {
             tokens.push(token);
         }
-        depth += usize::from(matches!(token, "(" | "[" | "{"));
     }
     tokens
+}
+
+/// Whether a character is one of a word: a name or a keyword.
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$' | '#')
+}
+
+/// What the signature of a Java method says of the member it may implement.
+#[derive(Debug, Default)]
+struct JavaMethod {
+    /// The type parameters its own type and it declare, and those around them.
+    scope: HashSet<String>,
+    /// The type of each parameter: its simple name and its dimensions, less its type arguments.
+    types: Vec<String>,
+    /// Whether a parameter's type is, or contains, a type parameter in scope.
+    generic: bool,
+    public: bool,
+    /// Whether it is `private` or `static`, so that it implements nothing.
+    apart: bool,
+}
+
+/// Reads the signature of the Java method `name`, `outer` being the type parameters its type is
+/// written among. None when the signature is cut before its parameters end, or a line comment, whose
+/// end the signature does not keep, stands in it.
+fn java_method(name: &str, signature: &str, outer: &HashSet<String>) -> Option<JavaMethod> {
+    let tokens = tokens_of(signature);
+    if tokens.windows(2).any(|pair| pair == ["/", "/"]) {
+        return None;
+    }
+    let mut method = JavaMethod {
+        scope: outer.clone(),
+        ..JavaMethod::default()
+    };
+    let mut at = 0;
+    // An annotation may come first, with its arguments, then the type parameters and the result.
+    while !(tokens.get(at + 1)? == &"(" && tokens[at] == name) {
+        at = match tokens[at] {
+            "@" => after_annotation(&tokens, at)?,
+            "<" => {
+                let end = closing(&tokens, at)?;
+                // The type arguments of the result stand before the method's name, a `.` or a `[`; a
+                // constructor's type parameters, before its name, follow a modifier.
+                let of_result = matches!(tokens.get(end + 1), Some(&("." | "[")))
+                    || tokens.get(end + 2) == Some(&"(");
+                let after_modifier =
+                    at == 0 || tokens[at - 1].starts_with(|c: char| c.is_lowercase());
+                if after_modifier || !of_result {
+                    method.scope.extend(type_parameters(&tokens[at..=end]));
+                }
+                end + 1
+            }
+            _ => at + 1,
+        };
+    }
+    let modifiers = &tokens[..at];
+    let end = closing(&tokens, at + 1)?;
+    method.public = modifiers.contains(&"public");
+    method.apart = modifiers.contains(&"private") || modifiers.contains(&"static");
+    at += 2;
+    let mut words: Vec<&str> = Vec::new();
+    let mut dimensions = 0;
+    while at <= end {
+        match tokens[at] {
+            "@" => {
+                at = after_annotation(&tokens, at)?;
+                continue;
+            }
+            "<" => {
+                let close = closing(&tokens, at)?;
+                method.generic |= tokens[at..close].iter().any(|t| method.scope.contains(*t));
+                at = close;
+            }
+            "[" => dimensions += 1,
+            "." if tokens[at + 1] == "." => {
+                dimensions += 1;
+                at += 2;
+            }
+            // The receiver, `C this`, is no parameter (JLS 8.4).
+            "," | ")" if words.last() == Some(&"this") => words.clear(),
+            "," | ")" => {
+                if let [.., of, _] = words[..] {
+                    method.generic |= words.iter().any(|word| method.scope.contains(*word));
+                    method.types.push(of.to_string() + &"[]".repeat(dimensions));
+                }
+                words.clear();
+                dimensions = 0;
+            }
+            word if word != "final" && word.starts_with(is_word) => words.push(word),
+            _ => {}
+        }
+        at += 1;
+    }
+    Some(method)
+}
+
+/// The type parameters the signature of the Java type `name` declares; None when it is cut before
+/// they end.
+fn java_type_parameters(name: &str, signature: &str) -> Option<HashSet<String>> {
+    let tokens = tokens_of(signature);
+    let at = tokens.windows(2).position(|pair| {
+        matches!(pair[0], "class" | "interface" | "enum" | "record") && pair[1] == name
+    })? + 2;
+    if tokens.get(at) != Some(&"<") {
+        return Some(HashSet::new());
+    }
+    Some(type_parameters(&tokens[at..=closing(&tokens, at)?]))
+}
+
+/// The names a list of type parameters, `<` to `>`, declares: in each, the word before its bound or
+/// its end.
+fn type_parameters(list: &[&str]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let mut depth = 0usize;
+    let mut named = false;
+    for pair in list.windows(2) {
+        depth += usize::from(pair[0] == "<");
+        depth -= usize::from(pair[0] == ">");
+        named &= !(pair[0] == "," && depth == 1);
+        if depth == 1 && !named && matches!(pair[1], "extends" | "," | ">") {
+            names.insert(pair[0].to_string());
+            named = true;
+        }
+    }
+    names
+}
+
+/// The index past the annotation whose `@` is at `at`, with its arguments.
+fn after_annotation(tokens: &[&str], at: usize) -> Option<usize> {
+    let mut end = at + 2;
+    while tokens.get(end) == Some(&".") && tokens.get(end + 1) != Some(&".") {
+        end += 2;
+    }
+    if tokens.get(end) == Some(&"(") {
+        end = closing(tokens, end)? + 1;
+    }
+    Some(end)
+}
+
+/// The index of the bracket that closes the `(` or `<` at `open`; None when the text is cut before it.
+fn closing(tokens: &[&str], open: usize) -> Option<usize> {
+    let close = if tokens[open] == "(" { ")" } else { ">" };
+    let mut depth = 0usize;
+    (open..tokens.len()).find(|&at| {
+        depth += usize::from(tokens[at] == tokens[open]);
+        depth -= usize::from(tokens[at] == close);
+        depth == 0
+    })
 }
 
 /// The length of the string that starts `text` with `quote`; None when nothing closes it.
@@ -1223,8 +1399,16 @@ pub(crate) fn product_callers(
 /// (`ExtractedEdge::made`), so each has a `call_state`.
 const EXTENDS: &str = "e.kind = 'instantiates' AND e.call_state IS NULL";
 
-/// Any clause that puts a type above another, as an edge `e`: `EXTENDS`, a class's `implements` or an
-/// interface's `extends`, which the graph stores as a use of a type with the hint `HERITAGE`.
+/// `EXTENDS`, or the use of its base class a Java class's `extends` is, `s` and `d` both classes.
+fn extends_class() -> String {
+    format!(
+        "({EXTENDS} OR e.kind = '{TYPE_USE_EDGE}' AND e.hint = '{HERITAGE}' AND s.makes_objects = 1 AND d.makes_objects = 1)"
+    )
+}
+
+/// Any clause that puts a type above another, as an edge `e`: `EXTENDS`, or a class's `implements`, an
+/// interface's `extends`, a Java class's `extends` or the trait of a Rust `impl`, which the graph
+/// stores as a use of a type with the hint `HERITAGE`.
 fn any_heritage() -> String {
     format!("({EXTENDS} OR e.kind = '{TYPE_USE_EDGE}' AND e.hint = '{HERITAGE}')")
 }
@@ -1328,9 +1512,9 @@ fn called_from_outside(
         .collect())
 }
 
-/// The unresolved uses of each name of `named`, a method an interface or an abstract class declares
-/// with no body: such a use may be one of that method, since name-based resolution proves no call on a
-/// value typed by the interface or the class.
+/// The unresolved uses of each name of `named`, a method of an interface or a trait, or one an
+/// abstract class declares with no body: such a use may be one of that method, since name-based
+/// resolution proves no call on a value typed by the interface or the class.
 fn unresolved_uses_of(
     db: &Connection,
     layer: &str,
@@ -1375,7 +1559,7 @@ fn unresolved_uses_of(
         .collect())
 }
 
-/// The classes of the layer whose own `implements` clause names a type.
+/// The classes of the layer whose own heritage clause names a type.
 fn implementers(db: &Connection, layer: &str) -> rusqlite::Result<Vec<i64>> {
     db.prepare_cached(&format!(
         "SELECT DISTINCT s.id FROM edges e JOIN symbols s ON s.id = e.src_id
@@ -1383,6 +1567,85 @@ fn implementers(db: &Connection, layer: &str) -> rusqlite::Result<Vec<i64>> {
     ))?
     .query_map(params![layer], |row| row.get(0))?
     .collect()
+}
+
+/// The callers of each of `ids` that call it through `super` alone, each as its id and the method's:
+/// such a call runs the method it names and no override.
+fn super_calls(db: &Connection, ids: &[i64]) -> rusqlite::Result<HashSet<(i64, i64)>> {
+    db.prepare_cached(
+        "SELECT e.src_id, e.dst_id FROM edges e WHERE e.dst_id IN (SELECT value FROM json_each(?)) AND e.kind <> 'uses_type'
+        GROUP BY e.src_id, e.dst_id HAVING min(e.hint IS 'super' OR e.hint IS 'super()') = 1",
+    )?
+    .query_map([json_ids(ids)], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .collect()
+}
+
+/// The methods of the types of a layer that a type above them, or below, may share.
+#[derive(Default)]
+struct Members {
+    /// The methods of each type, by name.
+    by_name: HashMap<i64, HashMap<String, Vec<i64>>>,
+    /// The superclasses of each class, nearest first.
+    superclasses: HashMap<i64, Vec<i64>>,
+    /// The methods of a language with overloads, each with what its signature says; None for one
+    /// whose signature does not say it, which may take anything.
+    overloads: HashMap<i64, Option<JavaMethod>>,
+    /// The methods declared with no body.
+    bodiless: HashSet<i64>,
+    /// The methods of a language whose method implements a trait's only in the trait's own
+    /// implementation block, each with the traits of its block: None for one nothing proves, and no
+    /// entry for a method outside such a block.
+    blocks: HashMap<i64, Vec<Option<i64>>>,
+}
+
+impl Members {
+    /// Whether a method may implement the members of the type `above`, by where it is written.
+    fn stands_for(&self, method: i64, above: i64) -> bool {
+        self.blocks
+            .get(&method)
+            .is_none_or(|traits| traits.iter().any(|t| t.is_none_or(|id| id == above)))
+    }
+
+    /// The methods that carry the uses of `member`, a method `name` of the type `above`, on an object
+    /// of `class`: of its own methods of that name and those it inherits from below `above`, the
+    /// nearest, or with overloads the sure matches, else each that takes as many parameters.
+    fn carriers(&self, class: i64, name: &str, above: i64, member: i64) -> Vec<i64> {
+        let superclasses = |of| self.superclasses.get(&of).map_or(&[][..], Vec::as_slice);
+        let over = superclasses(above);
+        let mut held = std::iter::once(&class)
+            .chain(superclasses(class))
+            .filter(|holder| **holder != above && !over.contains(holder))
+            .filter_map(|holder| self.by_name.get(holder)?.get(name))
+            .map(|methods| {
+                methods
+                    .iter()
+                    .copied()
+                    .filter(|id| self.stands_for(*id, above))
+            })
+            .map(Iterator::collect::<Vec<i64>>);
+        let Some(asked) = self.overloads.get(&member) else {
+            return held.find(|methods| !methods.is_empty()).unwrap_or_default();
+        };
+        let known = |id: i64| self.overloads.get(&id)?.as_ref();
+        // Java lets no method implement one more accessible than itself (JLS 8.4.8.3).
+        let sure = |id: i64| {
+            known(id).zip(asked.as_ref()).is_some_and(|(own, asked)| {
+                own.types == asked.types
+                    && !(own.generic || asked.generic || own.apart)
+                    && (own.public || !asked.public)
+                    && !self.bodiless.contains(&id)
+            })
+        };
+        let mut methods: Vec<i64> = held.flatten().collect();
+        let inherits_member = superclasses(class).contains(&above) && sure(member);
+        let any_sure = inherits_member || methods.iter().any(|id| sure(*id));
+        methods.retain(|id| match (known(*id), asked) {
+            (Some(_), _) if any_sure => sure(*id),
+            (Some(own), Some(asked)) => own.types.len() == asked.types.len(),
+            _ => true,
+        });
+        methods
+    }
 }
 
 /// The callers `inherited_callers` gives each method, by its id.
@@ -1394,12 +1657,80 @@ struct Inherited {
     by_name: HashMap<i64, Vec<RefInto>>,
 }
 
+/// A method of a type, as `inherited_callers` reads it.
+struct MemberRow {
+    id: i64,
+    holder: i64,
+    name: String,
+    /// Whether an interface or a trait holds it.
+    interface: bool,
+    /// Its signature, in a language with overloads.
+    signature: Option<String>,
+    /// Whether its language says by the block it is written in which trait it implements.
+    in_block: bool,
+}
+
+/// The trait each of `methods` implements, by the implementation block it stands in; None for one
+/// nothing proves.
+fn implemented_traits(
+    db: &Connection,
+    methods: &[i64],
+) -> rusqlite::Result<Vec<(i64, Option<i64>)>> {
+    if methods.is_empty() {
+        return Ok(Vec::new());
+    }
+    db.prepare_cached(&format!(
+        "SELECT e.src_id, e.dst_id FROM edges e WHERE e.src_id IN (SELECT value FROM json_each(?)) AND e.kind = '{IMPLEMENTS_EDGE}'"
+    ))?
+    .query_map([json_ids(methods)], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .collect()
+}
+
+/// The type parameters in scope in each Java type of `types`: its own and those of the types and
+/// methods around it. No entry for a type when a signature is cut before they end.
+fn type_parameters_in(
+    db: &Connection,
+    types: &[i64],
+) -> rusqlite::Result<HashMap<i64, HashSet<String>>> {
+    let around: Vec<(i64, String, String, String)> = db
+        .prepare_cached(&format!(
+            "WITH RECURSIVE around(type, id) AS (SELECT value, value FROM json_each(?)
+              UNION SELECT a.type, s.parent_id FROM around a JOIN symbols s ON s.id = a.id WHERE s.parent_id IS NOT NULL)
+            SELECT a.type, s.kind, s.name, s.signature FROM around a JOIN symbols s ON s.id = a.id
+            WHERE s.path LIKE '%.java' AND s.kind IN ('{TYPE_KIND}', '{METHOD_KIND}', '{FUNCTION_KIND}')"
+        ))?
+        .query_map([json_ids(types)], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut scopes: HashMap<i64, Option<HashSet<String>>> = HashMap::new();
+    for (of, kind, name, signature) in around {
+        let name = name.rsplit('.').next().unwrap_or(&name);
+        let declared = if kind == TYPE_KIND {
+            java_type_parameters(name, &signature)
+        } else {
+            java_method(name, &signature, &HashSet::new()).map(|method| method.scope)
+        };
+        let scope = scopes.entry(of).or_insert_with(|| Some(HashSet::new()));
+        match (scope.as_mut(), declared) {
+            (Some(names), Some(declared)) => names.extend(declared),
+            _ => *scope = None,
+        }
+    }
+    Ok(scopes
+        .into_iter()
+        .filter_map(|(of, scope)| Some((of, scope?)))
+        .collect())
+}
+
 /// The callers each method of `symbols` has through a type above its class
 /// (trustmybot/code-graph#58): the calls and may edges into a method of the same name of a base class
 /// or of an interface (`ancestors_of`), as a may edge to an override would be, where the language's
 /// resolution makes none. An abstract method, one of `declared_only`, counts as an interface's does. A
 /// method a class inherits implements the interfaces the class names too. A
-/// call from the override itself, as through `super`, is no use of it.
+/// call from the override itself, and one through `super`, is no use of it, nor is a use of a member it
+/// does not implement (`Members::carriers`): another overload, in Java, or another trait's method, in
+/// Rust.
 fn inherited_callers(
     db: &Connection,
     layer: &str,
@@ -1426,45 +1757,91 @@ fn inherited_callers(
     if held.is_empty() {
         return Ok(Inherited::default());
     }
-    // The methods of each type by name, and the names each declares with no body.
-    let mut by_type_name: HashMap<(i64, String), Vec<i64>> = HashMap::new();
-    let mut declared: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut members = Members {
+        superclasses: ancestors_of(db, &implementers, &extends_class())?,
+        bodiless: declared_only.clone(),
+        ..Members::default()
+    };
+    // The methods of the interfaces and those declared with no body, each with its name.
     let mut bodiless: Vec<(i64, String)> = Vec::new();
-    let rows: Vec<(i64, i64, String, bool)> = db
+    let mut interfaces: HashSet<i64> = HashSet::new();
+    let rows: Vec<MemberRow> = db
         .prepare_cached(&format!(
-            "SELECT m.id, m.parent_id, m.name, p.makes_objects = 0 FROM symbols m JOIN symbols p ON p.id = m.parent_id WHERE m.parent_id IN (SELECT value FROM json_each(?)) AND m.kind = '{METHOD_KIND}' ORDER BY m.id"
+            "SELECT m.id, m.parent_id, m.name, p.makes_objects = 0, iif(m.path LIKE '%.java', m.signature, NULL), m.path LIKE '%.rs'
+            FROM symbols m JOIN symbols p ON p.id = m.parent_id WHERE m.parent_id IN (SELECT value FROM json_each(?)) AND m.kind = '{METHOD_KIND}' ORDER BY m.id"
         ))?
         .query_map(params![json_ids(&held)], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            Ok(MemberRow {
+                id: row.get(0)?,
+                holder: row.get(1)?,
+                name: row.get(2)?,
+                interface: row.get(3)?,
+                signature: row.get(4)?,
+                in_block: row.get(5)?,
+            })
         })?
         .collect::<rusqlite::Result<_>>()?;
-    for (id, holder, name, interface) in rows {
+    let in_blocks: Vec<i64> = rows.iter().filter(|m| m.in_block).map(|m| m.id).collect();
+    members.blocks = in_blocks.iter().map(|id| (*id, Vec::new())).collect();
+    for (method, of) in implemented_traits(db, &in_blocks)? {
+        members.blocks.entry(method).or_default().push(of);
+    }
+    let scopes = type_parameters_in(db, &held)?;
+    for MemberRow {
+        id,
+        holder,
+        name,
+        interface,
+        signature,
+        ..
+    } in rows
+    {
+        if let Some(signature) = signature {
+            let scope = scopes.get(&holder);
+            let mut method = scope.and_then(|scope| java_method(&name, &signature, scope));
+            if let Some(method) = &mut method {
+                method.public |= interface;
+            }
+            members.overloads.insert(id, method);
+        }
+        if interface {
+            interfaces.insert(holder);
+        }
         if interface || declared_only.contains(&id) {
-            declared.entry(holder).or_default().push(name.clone());
             bodiless.push((id, name.clone()));
         }
-        by_type_name.entry((holder, name)).or_default().push(id);
+        let named = members.by_name.entry(holder).or_default();
+        named.entry(name).or_default().push(id);
     }
-    let above_methods: Vec<i64> = by_type_name.values().flatten().copied().collect();
-    let mut into_above = by_target(refs_into(db, &above_methods, &CALL_EDGES)?);
+    let above_methods: Vec<i64> = members
+        .by_name
+        .values()
+        .flat_map(HashMap::values)
+        .flatten()
+        .copied()
+        .collect();
+    let mut calling = refs_into(db, &above_methods, &CALL_EDGES)?;
+    let through_super = super_calls(db, &above_methods)?;
+    calling.retain(|r| !through_super.contains(&(r.id, r.target)));
+    let mut into_above = by_target(calling);
     for r in may_edges_into(db, layer, &above_methods)? {
         into_above.entry(r.target).or_default().push(r);
     }
     let named_above = by_target(unresolved_uses_of(db, layer, &bodiless)?);
-    let of_type = |holder: i64, name: &str| by_type_name.get(&(holder, name.to_string()));
-    // For each method a class inherits, the methods of the interfaces the class names it implements.
-    let bases = ancestors_of(db, &implementers, EXTENDS)?;
-    let mut implemented: HashMap<i64, HashSet<i64>> = HashMap::new();
-    for class in &implementers {
-        for &interface in &ancestors[class] {
-            for name in declared.get(&interface).into_iter().flatten() {
-                if of_type(*class, name).is_some() {
-                    continue;
-                }
-                let inherited = bases[class].iter().find_map(|base| of_type(*base, name));
-                for method in inherited.into_iter().flatten() {
-                    let of = of_type(interface, name).into_iter().flatten();
-                    implemented.entry(*method).or_default().extend(of);
+    // The interfaces and traits another type is below. A use by name may be one of a method they give
+    // a body to, as it may of one they only declare.
+    let above: HashSet<i64> = ancestors.values().flatten().copied().collect();
+    interfaces.retain(|id| above.contains(id));
+    // The methods of the types above each method that it may override or implement.
+    let mut overridden: HashMap<i64, BTreeSet<i64>> = HashMap::new();
+    let types: BTreeSet<i64> = classes.iter().copied().collect();
+    for class in types {
+        for &above in &ancestors[&class] {
+            for (name, same_name) in members.by_name.get(&above).into_iter().flatten() {
+                for &member in same_name {
+                    for method in members.carriers(class, name, above, member) {
+                        overridden.entry(method).or_default().insert(member);
+                    }
                 }
             }
         }
@@ -1474,21 +1851,16 @@ fn inherited_callers(
         let Some(class) = method.parent_id else {
             continue;
         };
-        let above: Vec<i64> = ancestors
-            .get(&class)
-            .into_iter()
-            .flatten()
-            .filter_map(|above| of_type(*above, &method.row.name))
-            .flatten()
-            .chain(implemented.get(&method.row.id).into_iter().flatten())
-            .copied()
-            .collect();
-        for (refs, callers) in [
-            (&into_above, &mut inherited.proven),
-            (&named_above, &mut inherited.by_name),
+        let above = overridden.get(&method.row.id);
+        for (refs, callers, by_name) in [
+            (&into_above, &mut inherited.proven, false),
+            (&named_above, &mut inherited.by_name, true),
         ] {
+            let itself = by_name && interfaces.contains(&class);
             let of_method: Vec<RefInto> = above
-                .iter()
+                .into_iter()
+                .flatten()
+                .chain(itself.then_some(&method.row.id))
                 .flat_map(|above| refs.get(above).into_iter().flatten())
                 .filter(|r| r.id != method.row.id && r.id != r.target)
                 .map(|r| r.to(r.target))
@@ -1766,6 +2138,7 @@ mod tests {
     use super::{DeadCodeRow, EXTENDS, ancestors_of, any_heritage, is_catalog, surest_first};
     use rusqlite::Connection;
     use std::cmp::Ordering;
+    use std::collections::HashSet;
 
     fn row(unresolved: i64, path: &str, line: Option<i64>, name: &str) -> DeadCodeRow {
         DeadCodeRow {
@@ -1817,6 +2190,76 @@ mod tests {
             ("@input({ cut: 'off", None),
         ] {
             assert_eq!(super::accessor_half(signature), half, "{signature}");
+        }
+    }
+
+    #[test]
+    fn a_java_signature_says_what_a_method_takes_and_whether_a_type_parameter_is_in_it() {
+        let outer = HashSet::from(["T".to_string()]);
+        for (signature, types, generic) in [
+            ("public void put()", vec![], false),
+            ("void put(String s, int n);", vec!["String", "int"], false),
+            ("List<T> put(final java.util.Date d)", vec!["Date"], false),
+            ("List<String>[] put(String s)", vec!["String"], false),
+            ("Map<K, T>.Entry put(K k)", vec!["K"], false),
+            ("void put(T t)", vec!["T"], true),
+            ("void put(Map<String, List<T>> m)", vec!["Map"], true),
+            ("void put(T.Part p)", vec!["Part"], true),
+            ("<U> void put(U u)", vec!["U"], true),
+            (
+                "public <A, @N(1) U extends Set<K> & Run> K put(Set<U> s)",
+                vec!["Set"],
+                true,
+            ),
+            (
+                "public <U extends Set<K> & Run> void put(K k, Run r)",
+                vec!["K", "Run"],
+                false,
+            ),
+            (
+                "void put(int a[], String... s, int @N [][] b)",
+                vec!["int[]", "String[]", "int[][]"],
+                false,
+            ),
+            (
+                "@N(v = \"a put(x)\", n = 1 << 3) void put(@a.N(\"(<,\") String /* a, b */ s)",
+                vec!["String"],
+                false,
+            ),
+            ("void put(Impl this, String s)", vec!["String"], false),
+        ] {
+            let method = super::java_method("put", signature, &outer).expect(signature);
+            assert_eq!(method.types, types, "{signature}");
+            assert_eq!(method.generic, generic, "{signature}");
+        }
+        for cut in [
+            "void put(String s, in…",
+            "void put(String s, // a int b)",
+            "…",
+        ] {
+            assert!(super::java_method("put", cut, &outer).is_none(), "{cut}");
+        }
+    }
+
+    #[test]
+    fn the_type_parameters_of_a_java_type_follow_its_name() {
+        for (signature, names) in [
+            ("public class Box extends Base<String>", Some(vec![])),
+            (
+                "@A(\"class Box<T>\") class Box<K extends Set<X>, V> extends Base<K>",
+                Some(vec!["K", "V"]),
+            ),
+            ("record Box<T>(T of)", Some(vec!["T"])),
+            ("class Box<K extends Set<…", None),
+            ("@Long(…", None),
+        ] {
+            let names =
+                names.map(|names| names.into_iter().map(String::from).collect::<HashSet<_>>());
+            assert_eq!(
+                super::java_type_parameters("Box", signature),
+                names,
+                "{signature}"
+            );
         }
     }
 
