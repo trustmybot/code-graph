@@ -27,6 +27,8 @@ const EXAMPLES: &str = "examples";
 const TESTS: [&str; 2] = ["tests", "benches"];
 /// The function a binary starts at (crates-and-source-files.html#main-functions).
 const MAIN: &str = "main";
+/// The file that makes its folder a package's.
+const MANIFEST: &str = "Cargo.toml";
 /// The name a path gives the module it is written in.
 const OWN_MODULE: &str = "self";
 
@@ -171,9 +173,19 @@ struct Written {
     lines_to: HashMap<String, Vec<usize>>,
     /// The files a `#[path]` attribute or a macro's input may make a module of, wherever it is.
     placed: HashSet<String>,
-    /// The files the graph does not read, whose lines are not known, by each folder those may look in.
+    /// The files the graph does not read, whose lines are not known, by the folder of their package.
     unread: HashMap<String, Vec<String>>,
+    /// The folders of the packages.
+    packages: HashSet<String>,
     macro_callers: Vec<MacroCaller>,
+}
+
+/// The files that a line which is not among those written may declare.
+struct Doubts {
+    /// By a line `mod name;`, which places a file as any other does.
+    by_name: HashSet<String>,
+    /// By a `#[path]` attribute, which makes the file's own folder the one of its child modules.
+    by_path: HashSet<String>,
 }
 
 /// The modules of the commit's crates by what each has under a name.
@@ -182,7 +194,7 @@ pub(crate) struct ModuleTree {
     written: Written,
     /// What each file is by the lines that are written.
     by_lines: Standings,
-    /// The same where no macro may write another line for it.
+    /// The same where no macro and no file that is not read may hold another line for it.
     proven: Standings,
 }
 
@@ -193,18 +205,22 @@ impl ModuleTree {
         files: impl IntoIterator<Item = String>,
     ) -> Self {
         let written = Written::new(exports, files);
-        let by_lines = written.settled(&HashSet::new());
-        let mut proven = by_lines.clone();
+        let mut doubts = Doubts {
+            by_name: HashSet::new(),
+            by_path: written.placed.clone(),
+        };
+        let by_lines = written.settled(&doubts);
+        doubts.by_path.extend(written.named_by_unread());
         // A file that is no longer proven may look for its own modules in two folders, and so may a
         // macro in it.
-        let mut unsure = HashSet::new();
+        let mut proven = written.settled(&doubts);
         loop {
             let found = written.under(&proven).declared_by_macros();
-            if found.is_subset(&unsure) {
+            if found.is_subset(&doubts.by_name) {
                 break;
             }
-            unsure.extend(found);
-            proven = written.settled(&unsure);
+            doubts.by_name.extend(found);
+            proven = written.settled(&doubts);
         }
         Self {
             written,
@@ -234,13 +250,14 @@ impl Written {
         exports: &HashMap<String, Vec<ExtractedExport>>,
         files: impl IntoIterator<Item = String>,
     ) -> Self {
-        let mut written = Self {
-            files: files
-                .into_iter()
-                .filter(|f| f.ends_with(RUST_FILE))
-                .collect(),
-            ..Self::default()
-        };
+        let mut written = Self::default();
+        for file in files {
+            if file.ends_with(RUST_FILE) {
+                written.files.insert(file);
+            } else if posix::basename(&file) == MANIFEST {
+                written.packages.insert(posix::dirname(&file));
+            }
+        }
         for (file, given) in exports {
             for export in given {
                 match export {
@@ -288,16 +305,42 @@ impl Written {
                 written.lines_to.entry(path).or_default().push(index);
             }
         }
-        let unread = written
-            .files
-            .iter()
-            .filter(|f| !written.items.contains_key(*f));
-        for file in unread {
-            for folder in both_folders(file) {
-                written.unread.entry(folder).or_default().push(file.clone());
-            }
+        let files = written.files.iter();
+        let mut unread: HashMap<String, Vec<String>> = HashMap::new();
+        for file in files.filter(|f| !written.items.contains_key(*f)) {
+            let package = written.package_of(file);
+            unread.entry(package).or_default().push(file.clone());
         }
+        written.unread = unread;
         written
+    }
+
+    /// The folder of the package `file` is in: the nearest around it that has a manifest, else the top.
+    fn package_of(&self, file: &str) -> String {
+        let mut folder = posix::dirname(file);
+        loop {
+            let above = posix::dirname(&folder);
+            if above == folder || self.packages.contains(&folder) {
+                return folder;
+            }
+            folder = above;
+        }
+    }
+
+    /// The files that one of their package that is not read may declare: any but the one that declares
+    /// it, as a `#[path]` of its may name a file in any folder.
+    fn named_by_unread(&self) -> HashSet<String> {
+        if self.unread.is_empty() {
+            return HashSet::new();
+        }
+        let unknown = Standings::new();
+        let anywhere = self.under(&unknown);
+        let may_be_named = |file: &&String| {
+            let unread = self.unread.get(&self.package_of(file));
+            let mut unread = unread.into_iter().flatten();
+            unread.any(|f| f != *file && !anywhere.holds(file, f))
+        };
+        self.files.iter().filter(may_be_named).cloned().collect()
     }
 
     fn under<'a>(&'a self, standings: &'a Standings) -> Reading<'a> {
@@ -308,9 +351,9 @@ impl Written {
     }
 
     /// What each file is, worked out after the files that may declare it, whose own standing says
-    /// where their lines look. Files that may declare each other in a circle prove nothing, and a
-    /// macro may write another line for those of `unsure`.
-    fn settled(&self, unsure: &HashSet<String>) -> Standings {
+    /// where their lines look. Files that may declare each other in a circle prove nothing, and
+    /// neither do those of `doubts`.
+    fn settled(&self, doubts: &Doubts) -> Standings {
         let mut left: Vec<String> = self.files.iter().cloned().collect();
         left.sort();
         let mut standings = Standings::new();
@@ -322,9 +365,9 @@ impl Written {
                 let ready = now.declarers(file).all(|f| settled.contains(&f));
                 // A proven line makes a file a module before the others that may declare it are
                 // known, so they are then looked for in fewer places.
-                if ready || (!standings.contains_key(file) && now.is_module(file, &settled)) {
-                    let is_open = !ready || unsure.contains(file);
-                    let standing = now.standing_of(file, ready, is_open);
+                if ready || (!standings.contains_key(file) && now.is_module(file, &settled, doubts))
+                {
+                    let standing = now.standing_of(file, ready, doubts);
                     standings.insert(file.clone(), standing);
                 }
                 if ready {
@@ -348,8 +391,8 @@ struct Reading<'a> {
 
 impl<'a> Reading<'a> {
     /// Whether a line of a settled file declares `file` and Cargo builds it as nothing else.
-    fn is_module(&self, file: &str, settled: &HashSet<String>) -> bool {
-        !self.written.placed.contains(file)
+    fn is_module(&self, file: &str, settled: &HashSet<String>, doubts: &Doubts) -> bool {
+        !doubts.by_path.contains(file)
             && !self.is_built(file)
             && self
                 .declarations(file)
@@ -357,12 +400,12 @@ impl<'a> Reading<'a> {
     }
 
     /// The answer to who may declare `file`, and so what it is. With `all` false some files that may
-    /// declare it are not settled; then, and wherever another line may be there, `is_open`, only
-    /// where its own lines look is known.
-    fn standing_of(&self, file: &str, all: bool, is_open: bool) -> Standing {
+    /// declare it are not settled; then, and for one of `doubts`, only where its own lines look is
+    /// known.
+    fn standing_of(&self, file: &str, all: bool, doubts: &Doubts) -> Standing {
         let mut found: Vec<Declaration<'_>> = self.declarations(file).collect();
-        let is_placed = self.written.placed.contains(file);
-        let is_open = is_open || is_placed || self.unread_around(file).next().is_some();
+        let is_placed = doubts.by_path.contains(file);
+        let is_open = !all || is_placed || doubts.by_name.contains(file);
         let is_built = self.is_built(file);
         if found.is_empty() && !is_open && layout_of(file).is_some() {
             return Standing {
@@ -502,35 +545,9 @@ impl<'a> Reading<'a> {
         })
     }
 
-    /// The files that may declare `file`: by a line, or by one that is not read.
+    /// The files with a line that may declare `file`.
     fn declarers(&self, file: &str) -> impl Iterator<Item = String> {
-        self.declarations(file)
-            .map(|d| d.line.file.clone())
-            .chain(self.unread_around(file))
-    }
-
-    /// The files that are not read and may declare `file` in a folder at any depth. One that is known
-    /// to be a module looks in one folder for its lines, but a `#[path]` of its starts at the other.
-    fn unread_around(&self, file: &str) -> impl Iterator<Item = String> {
-        let mut folder = posix::dirname(file);
-        if posix::basename(file) == FOLDER_MODULE {
-            folder = posix::dirname(&folder);
-        }
-        let mut folders = Vec::new();
-        while !self.written.unread.is_empty() {
-            let above = posix::dirname(&folder);
-            let is_top = above == folder;
-            folders.push(folder);
-            if is_top {
-                break;
-            }
-            folder = above;
-        }
-        folders.into_iter().flat_map(move |folder| {
-            let unread = self.written.unread.get(&folder).into_iter().flatten();
-            let looks_there = unread.filter(move |f| *f != file && !self.holds(file, f));
-            looks_there.cloned().collect::<Vec<_>>()
-        })
+        self.declarations(file).map(|d| d.line.file.clone())
     }
 
     /// The folders the lines of `file` may look for their files in.
@@ -1237,31 +1254,29 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_is_not_read_may_declare_the_module_or_be_it() {
+    fn a_file_that_is_not_read_may_declare_any_file_of_its_package_or_be_a_module() {
         let own = "pub const K: u8 = 2; pub const fn f() -> u8 { crate::K }";
         let up = "pub const fn f() -> u8 { crate::K }";
         let root = ("src/lib.rs", "pub const K: u8 = 1; pub mod a;");
         let main = [("core/main.rs", own)];
         assert_eq!(read_by_f(&main).as_deref(), Some("core/main.rs"));
-        // One of any name beside it may be a root that `Cargo.toml` names.
-        for unread in [
-            "core/mod.rs",
-            "core.rs",
-            "core/lib.rs",
-            "lib.rs",
-            "core/x.rs",
-        ] {
+        // One of any name may be a root that `Cargo.toml` names, and a path in it goes to any folder.
+        for unread in ["core.rs", "core/x.rs", "core/x/y.rs", "two/lib.rs"] {
             assert_eq!(read_by_f_beside(&main, &[unread]), None, "{unread}");
         }
-        let elsewhere = read_by_f_beside(&main, &["core/x/y.rs", "two/lib.rs"]);
-        assert_eq!(elsewhere.as_deref(), Some("core/main.rs"));
+        let in_package = read_by_f_beside(&main, &["Cargo.toml", "tests/big.rs"]);
+        assert_eq!(in_package, None);
+        for manifests in [
+            ["two/Cargo.toml", "two/lib.rs"],
+            ["core/Cargo.toml", "big.rs"],
+        ] {
+            let elsewhere = read_by_f_beside(&main, &manifests);
+            assert_eq!(elsewhere.as_deref(), Some("core/main.rs"), "{manifests:?}");
+        }
         // A binary that is not read may have the module too, and with it another root.
         let two = [root, ("src/a.rs", up)];
         assert_eq!(read_by_f(&two).as_deref(), Some("src/lib.rs"));
         assert_eq!(read_by_f_beside(&two, &["src/main.rs"]), None);
-        let tool = [("src/bin/tool.rs", own)];
-        assert_eq!(read_by_f(&tool).as_deref(), Some("src/bin/tool.rs"));
-        assert_eq!(read_by_f_beside(&tool, &["src/bin/other.rs"]), None);
         // The module's file is one of two, and one of them is not read.
         let named = [
             ("app/t.rs", "mod x; pub const fn f() -> u8 { x::K }"),
@@ -1269,14 +1284,13 @@ mod tests {
         ];
         assert_eq!(read_by_f(&named).as_deref(), Some("app/t/x.rs"));
         assert_eq!(read_by_f_beside(&named, &["app/x.rs"]), None);
-        // One its parent declares looks for its lines in its own folder, and its `#[path]` in this.
-        let big = [
-            ("src/lib.rs", "pub const K: u8 = 1; mod a; mod big;"),
-            ("src/a.rs", up),
-        ];
-        assert_eq!(read_by_f_beside(&big, &["src/big.rs"]), None);
-        let below = read_by_f_beside(&big, &["src/big/deep.rs"]);
-        assert_eq!(below.as_deref(), Some("src/lib.rs"));
+        // The file that declares it is not in its crate twice.
+        let big = [(
+            "src/lib.rs",
+            "pub const K: u8 = 1; mod big; pub const fn f() -> u8 { crate::K }",
+        )];
+        let beside = read_by_f_beside(&big, &["src/big.rs"]);
+        assert_eq!(beside.as_deref(), Some("src/lib.rs"));
     }
 
     /// A project's files, and the file that declares what `f` reads: None when the builds of the
