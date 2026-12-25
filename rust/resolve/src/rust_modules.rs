@@ -432,6 +432,10 @@ impl<'a> Reading<'a> {
                 callers.entry(inside).or_default().push(caller);
             }
         }
+        // A line of the file that declares the caller does so whatever the file is: what it is taken
+        // for here is not yet proven.
+        let unknown = Standings::new();
+        let anywhere = self.written.under(&unknown);
         let may_declare = |file: &String| {
             module_folders(file).iter().any(|module| {
                 let mut below = module.clone();
@@ -444,7 +448,7 @@ impl<'a> Reading<'a> {
                     let mut around = callers.get(&folder).into_iter().flatten();
                     if around.any(|c| {
                         c.file != *file
-                            && !self.holds(file, &c.file)
+                            && !anywhere.holds(file, &c.file)
                             && !self.declares_beside(c, &name)
                     }) {
                         return true;
@@ -1969,6 +1973,21 @@ mod tests {
                     r#"macro_rules! d { ($i:ident) => { pub mod $i; } } pub const K: u8 = 2; d!(a); fn main() {}"#,
                 ),
                 ("src/a.rs", r#"pub const fn f() -> u8 { crate::K }"#),
+            ],
+            None,
+        ),
+        (
+            "in a file the module would declare were it a root",
+            &[
+                (
+                    "src/bin/main.rs",
+                    "macro_rules! d { ($i:ident) => { pub mod $i; } } pub const K: u8 = 1; d!(y); fn main() {}",
+                ),
+                (
+                    "src/bin/y.rs",
+                    "pub mod main; pub const fn f() -> u8 { main::K }",
+                ),
+                ("src/bin/y/main/mod.rs", "pub const K: u8 = 2;"),
             ],
             None,
         ),
