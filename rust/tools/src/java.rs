@@ -21,6 +21,7 @@ use crate::contract::{
     ToolAnswer, ToolCopy, ToolInput, ToolNode, ToolSink,
 };
 use crate::kit::{CopyPlaces, at_least, join, version_numbers};
+use crate::running::output_of;
 use crate::scratch::ScratchPlace;
 use crate::spawn::{command_in, spawn_failure};
 
@@ -154,11 +155,12 @@ fn run_in(
     let adapter = scratch.join("adapter");
     std::fs::create_dir(&adapter).map_err(io)?;
     std::fs::write(adapter.join(ADAPTER_FILE), ADAPTER).map_err(io)?;
-    let run = command_in(program, &adapter)
-        .arg(adapter.join(ADAPTER_FILE))
-        .arg(&repo)
-        .arg(&classes)
-        .output();
+    let run = output_of(
+        command_in(program, &adapter)
+            .arg(adapter.join(ADAPTER_FILE))
+            .arg(&repo)
+            .arg(&classes),
+    );
     let output = match run {
         Err(error) => {
             return Err(format!(

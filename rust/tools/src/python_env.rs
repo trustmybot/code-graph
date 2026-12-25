@@ -25,6 +25,7 @@ use regex::{Captures, Regex};
 use tree_sitter::{Node, Parser};
 
 use crate::kit::{PATH_DELIMITER, on_path};
+use crate::running::mark_short;
 use crate::scratch::ScratchPlace;
 use crate::spawn::command_in;
 
@@ -535,6 +536,7 @@ fn run_for(program: &str, cwd: &Path) -> Result<String, String> {
         match child.try_wait().map_err(|e| e.to_string())? {
             Some(_) => break,
             None if started.elapsed() > ASK_TIMEOUT => {
+                mark_short();
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!("it did not answer in {}s", ASK_TIMEOUT.as_secs()));

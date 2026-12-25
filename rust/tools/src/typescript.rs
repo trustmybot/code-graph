@@ -26,6 +26,7 @@ use crate::contract::{
     UnresolvedReason,
 };
 use crate::kit::{CopyPlaces, PATH_DELIMITER, join, on_path};
+use crate::running::{mark_short, start};
 use crate::spawn::{absolute, command_in, folder_of, spawn_failure};
 
 /// The compiler's package and the version code-graph pins, as TYPESCRIPT_PIN in tool.ts.
@@ -292,14 +293,14 @@ impl OpenedTypeScript {
         if is_node(runtime) {
             command.args(["-e", NODE_START]);
         }
-        let mut child = command
+        command
             .arg(&script)
             .arg(&mark)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| failed(&spawn_failure(runtime, &error)))?;
+            .stderr(Stdio::piped());
+        let mut child =
+            start(&mut command).map_err(|error| failed(&spawn_failure(runtime, &error)))?;
         let mut stdin = child.stdin.take().expect("its input is piped");
         let stdout = child.stdout.take().expect("its output is piped");
         let stderr = child.stderr.take().expect("its errors are piped");
@@ -338,8 +339,8 @@ impl OpenedTypeScript {
                 Ok(Heard::Line(line)) => line,
                 Ok(Heard::Ended) | Err(RecvTimeoutError::Disconnected) => break None,
                 Err(RecvTimeoutError::Timeout) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    mark_short();
+                    child.kill();
                     return Err(failed(&format!(
                         "it ran past {} seconds and was stopped",
                         self.timeout.as_secs()
@@ -350,8 +351,7 @@ impl OpenedTypeScript {
             let value: Value = match serde_json::from_str(&line) {
                 Ok(value) => value,
                 Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    child.kill();
                     let why = failed(&format!("it wrote a line that is no JSON ({error})"));
                     return Err(Failure { why, file });
                 }

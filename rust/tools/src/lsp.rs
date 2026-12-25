@@ -8,10 +8,11 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{ChildStdin, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
+use crate::running::{RunningTool, mark_short, start};
 use crate::spawn::{command_in, spawn_failure};
 
 /// LSP's error code for a request the server dropped as the document changed under it.
@@ -25,7 +26,7 @@ pub const MAX_RESENDS: usize = 3;
 pub struct LanguageServer {
     /// How messages name the server, as "clangd".
     name: String,
-    child: Child,
+    child: RunningTool,
     stdin: Option<ChildStdin>,
     incoming: Receiver<Value>,
     next: u64,
@@ -111,14 +112,14 @@ impl LanguageServer {
         cwd: &Path,
         env: &[(&str, &str)],
     ) -> Result<Self, String> {
-        let mut child = command_in(program, cwd)
+        let mut command = command_in(program, cwd);
+        command
             .args(args)
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| spawn_failure(program, &error))?;
+            .stderr(Stdio::null());
+        let mut child = start(&mut command).map_err(|error| spawn_failure(program, &error))?;
         let stdout = child.stdout.take().expect("stdout is piped");
         let stdin = child.stdin.take();
         let (sender, incoming) = channel();
@@ -350,6 +351,7 @@ impl LanguageServer {
                     }
                 }
                 None => {
+                    mark_short();
                     return Err(format!(
                         "{} gave no answer for {file} in {}s",
                         self.name,
@@ -367,8 +369,7 @@ impl LanguageServer {
             let _ = self.notify("exit", json!({}));
         }
         self.stdin = None;
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.kill();
     }
 }
 

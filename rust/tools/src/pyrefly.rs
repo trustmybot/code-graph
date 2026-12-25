@@ -38,6 +38,7 @@ use crate::python_env::{
 };
 use crate::python_init::Constructions;
 use crate::python_types::{PythonModules, PythonTool, PythonTypes, RunAgain};
+use crate::running::output_of;
 use crate::scratch::ScratchPlace;
 use crate::spawn::{absolute, command_in, command_in_own_folder, spawn_failure};
 
@@ -1558,8 +1559,7 @@ fn run_in(
         .args(&environment_args)
         .arg("--")
         .args(python.iter().map(|(rel, _)| rel.as_str()));
-    let output = check
-        .output()
+    let output = output_of(&mut check)
         .map_err(|error| format!("Pyrefly failed: {}", spawn_failure(program, &error)))?;
     if !out.join("pyrefly.pysa.json").exists() {
         return Err(format!(

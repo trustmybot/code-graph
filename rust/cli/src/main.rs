@@ -119,7 +119,40 @@ fn write(run: &Run) {
     }
 }
 
+/// Stops the language tools when a signal asks the program to end, then ends as the signal would
+/// have it: the terminal sends an interrupt to the tools too, but a host or `kill` to the program
+/// alone. A signal the caller had the program ignore, as `nohup` does, stays ignored. Windows has
+/// no such signals: it ends every program of the console on Ctrl+C.
+#[cfg(unix)]
+fn stop_tools_when_interrupted() {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let ignored = |signal: i32| {
+        // SAFETY: with no new action the call only writes the present one to the struct it is
+        // given, for which all zeros is a value.
+        unsafe {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(signal, std::ptr::null(), &mut now) == 0
+                && now.sa_sigaction == libc::SIG_IGN
+        }
+    };
+    let heard: Vec<i32> = [SIGHUP, SIGINT, SIGTERM]
+        .into_iter()
+        .filter(|signal| !ignored(*signal))
+        .collect();
+    // With no way to hear them, the signals end the program as they always do.
+    if let Ok(mut signals) = signal_hook::iterator::Signals::new(heard) {
+        std::thread::spawn(move || {
+            if let Some(signal) = signals.forever().next() {
+                code_graph_tools::running::stop_all();
+                let _ = signal_hook::low_level::emulate_default_handler(signal);
+            }
+        });
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    stop_tools_when_interrupted();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cwd = repo::current_dir();
     let Some((name, rest)) = args.split_first() else {

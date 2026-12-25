@@ -26,3 +26,9 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 ureq = "3"
 serde = "1"
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+
+[target.'cfg(unix)'.dependencies]
+# Hears an interrupt, so the language tools are stopped before the program ends.
+signal-hook = "0.4"
+# Asks whether the caller had the program ignore a signal, as nohup does.
+libc = "0.2"

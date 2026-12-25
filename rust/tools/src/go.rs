@@ -20,13 +20,14 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use crate::contract::{
     Answered, BuiltHelper, BuiltWith, FoundCopy, LanguageTool, MayEdgeGroup, Opened, OpenedTool,
     ProgramCopy, ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode, ToolSink, UnresolvedReason,
 };
 use crate::kit::{CopyPlaces, at_least, file_name, join, tools_folder, version_numbers};
+use crate::running::output_of;
 use crate::scratch::ScratchPlace;
 use crate::spawn::{
     absolute, command_in, command_in_own_folder, program_path, set_search_path, spawn_failure,
@@ -332,7 +333,7 @@ fn build_in(work: &Path, program: &str, env: &GoEnv, helper_path: &str) -> Resul
     if let Some(path) = std::env::var_os("PATH") {
         set_search_path(&mut build, &path.to_string_lossy());
     }
-    let run = build.output();
+    let run = output_of(&mut build);
     let failed = |why: String| format!("the Go helper could not be built: {why}");
     match run {
         Err(error) => {
@@ -348,10 +349,15 @@ fn build_in(work: &Path, program: &str, env: &GoEnv, helper_path: &str) -> Resul
     std::fs::rename(&out, helper_path).map_err(io)
 }
 
+/// Held while the helper is built: of two builds run at once, the second finds the first's, which
+/// Windows would not let it replace while it runs.
+static BUILDING: Mutex<()> = Mutex::new(());
+
 /// The helper the `go` builds: built once, the first time it is asked for, in a folder of its own
 /// under a temporary name and moved into place; then each helper of another key is removed.
 pub fn built_helper(program: &str, state_dir: &str) -> Result<String, String> {
     let env = go_env(program).map_err(|why| format!("the Go helper could not be built: {why}"))?;
+    let _building = BUILDING.lock().unwrap_or_else(PoisonError::into_inner);
     let helper = helper_of(&env, state_dir);
     if helper.built {
         return Ok(helper.path);
@@ -467,11 +473,12 @@ fn run_in(
             }
         }
     }
-    let run = command_in(helper, scratch)
-        .arg(program_path(program))
-        .arg(&repo)
-        .envs(HELPER_ENV)
-        .output();
+    let run = output_of(
+        command_in(helper, scratch)
+            .arg(program_path(program))
+            .arg(&repo)
+            .envs(HELPER_ENV),
+    );
     let output = match run {
         Err(error) => {
             return Err(format!(
