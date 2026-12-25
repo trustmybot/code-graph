@@ -39,6 +39,7 @@ const FILES: Record<string, string> = {
     "pub mod os { pub const SEP: i32 = 2; }",
     "pub mod cmd;",
     "pub mod systems;",
+    "pub mod sys;",
     "pub const OPEN: i32 = 1;",
     "pub fn at_root() -> i32 { rates::RATE + crate::rates::LIMIT + self::face::FACE }",
     "pub fn of_the_name(xs: Vec<i32>) -> Vec<i32> { xs.into_iter().map(shade).collect() }",
@@ -92,6 +93,16 @@ const FILES: Record<string, string> = {
     "    pub fn sole() -> i32 { ONLY }",
     "}",
   ),
+  // A file a `#[path]` attribute names: its place tells the trait and what it gives again, no value.
+  "src/sys/mod.rs": lines("pub trait Clock { fn now(&self) -> i32; }", "pub const TICK: i32 = 1;", "#[cfg(unix)]", '#[path = "unix_impl.rs"]', "pub mod imp;", "#[cfg(not(unix))]", '#[path = "other_impl.rs"]', "pub mod imp;"),
+  "src/sys/unix_impl.rs": lines(
+    "pub use crate::sys::TICK as BEAT;",
+    "pub struct Sys;",
+    "pub struct Two;",
+    "impl super::Clock for Sys { fn now(&self) -> i32 { super::TICK } }",
+    "impl crate::sys::Clock for Two { fn now(&self) -> i32 { crate::sys::TICK } }",
+  ),
+  "src/sys/other_impl.rs": lines("pub struct Sys;"),
   "src/star.rs": lines("pub use crate::rates::*;"),
   "src/shade.rs": lines("pub fn shade(x: i32) -> i32 { x }"),
   "src/odd.rs": lines("pub const SPOT: i32 = 1;"),
@@ -229,6 +240,23 @@ describe.each(LAYERS)("a Rust value read of another file's name, %s", (layer) =>
       "tests.checks -> reader.rs given",
       `always -> ${RATE}`,
       "closed.sole -> cmd/main.rs OPEN",
+    ]);
+  });
+
+  test("a file a `#[path]` attribute names keeps the edges of its traits and of what it gives again", () => {
+    const rows = db
+      .query(
+        `SELECT e.kind AS kind, s.qualified_name AS source, d.path || ' ' || d.qualified_name AS target FROM edges e
+           JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
+          WHERE e.layer = ? AND s.path = 'src/sys/unix_impl.rs' AND e.kind IN ('implements', 'uses_type', 're_exports')`,
+      )
+      .all(layer) as { kind: string; source: string; target: string }[];
+    expect(rows.map((r) => `${r.kind} ${r.source} -> ${r.target}`).toSorted()).toEqual([
+      "implements Sys.now -> src/sys/mod.rs Clock",
+      "implements Two.now -> src/sys/mod.rs Clock",
+      "re_exports src/sys/unix_impl.rs -> src/sys/mod.rs TICK",
+      "uses_type Sys -> src/sys/mod.rs Clock",
+      "uses_type Two -> src/sys/mod.rs Clock",
     ]);
   });
 
