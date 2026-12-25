@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { UnresolvedReason } from "../../src/languages/contract.ts";
 import { foldersOf } from "../../src/languages/kit.ts";
+import { newMark, readMarked } from "./marked.ts";
 
 /** The helper's source, which the Rust build includes too. */
 const GOTYPES = readFileSync(path.join(import.meta.dir, "..", "..", "src", "languages", "go", "gotypes.go"), "utf8");
@@ -45,9 +46,14 @@ export type HelperCall = {
   kind: "call" | "conversion" | "builtin";
   answer: { repo?: HelperPlace; external?: string; own?: boolean; unresolved?: string; reason?: UnresolvedReason };
   may?: HelperPlace[];
+  /** What the helper failed with at this call. */
+  error?: string;
 };
 
-export type HelperOutput = { go: string; modules: string[]; errors: number; firstErrors: string[]; cannotCheck: string[]; loaded: string[]; calls: HelperCall[] };
+/** The helper's last line. */
+type HelperEnd = { go: string; modules: string[]; errors: number; firstErrors: string[]; loaded: string[] };
+
+export type HelperOutput = HelperEnd & { calls: HelperCall[] };
 
 let built: { helper: string; folder: string } | undefined;
 
@@ -91,11 +97,12 @@ export function runHelper(input: { files: ReadonlyMap<string, string>; read: (pa
         if (text !== undefined) write(rel, text);
       }
     }
-    const run = spawnSync(program, [go, repo], { cwd: scratch, encoding: "utf8", maxBuffer: MAX_OUTPUT_BYTES, env: { ...process.env, ...HELPER_ENV } });
+    const mark = newMark();
+    const run = spawnSync(program, [go, repo, mark], { cwd: scratch, encoding: "utf8", maxBuffer: MAX_OUTPUT_BYTES, env: { ...process.env, ...HELPER_ENV } });
     if (run.error !== undefined || run.status !== 0) throw new Error(`the Go helper failed: ${run.error?.message ?? run.stderr.trim()}`);
-    const out = JSON.parse(run.stdout) as HelperOutput;
-    if (out.cannotCheck.length > 0) throw new Error(`go/types could not check ${out.cannotCheck.join("; ")}`);
-    return out;
+    const { calls, end, cannotCheck } = readMarked<HelperCall, HelperEnd>(run.stdout, mark);
+    if (cannotCheck.length > 0) throw new Error(`go/types could not check ${cannotCheck.join("; ")}`);
+    return { ...end, calls };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

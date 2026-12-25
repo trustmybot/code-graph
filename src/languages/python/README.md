@@ -63,6 +63,12 @@ Python has two candidate type checkers, Pyrefly and ty; code-graph uses one, cho
 
 The layer's note says which ran, where and why, such as `python: code-graph's Pyrefly 1.5.3 at <tools folder>/pyrefly (no Pyrefly, ty, uv or ruff found), so type-based resolution`. code-graph's copies go in its tools folder, never into the user's Python.
 
+## The settings files Pyrefly reads
+
+Pyrefly runs on a copy of the commit's `.py` files and of each settings file it reads in their folders and the folders above: `pyrefly.toml`, `.pyrefly.toml`, `pyproject.toml`, `mypy.ini` and `pyrightconfig.json` (`CONFIG_FILES` in [pyrefly.rs](../../../rust/tools/src/pyrefly.rs)). Each of its own, `[tool.pyrefly]` among them, reaches it in full, or its answers are not used and the layer's note names the file. Settings for mypy or pyright it cannot read cost themselves alone: Pyrefly goes on without that file's, as in the repo itself, and the note names the file. For example, a `mypy.ini` with `mypy_path = libs` makes `import reqs` find `libs/reqs.py`. Which file it takes for a Python file is Pyrefly's own rule; it, and what keeps Pyrefly from starting, are in CODE_GRAPH.md, [Type-based resolution per language](../../../docs/CODE_GRAPH.md#type-based-resolution-per-language), "Type-based resolution for Python uses the developer's own Python", edge cases 4 and 6. A settings file changed in a commit is read when that commit is indexed.
+
+Stub files (`.pyi`) are not in the copy (edge case 7 there). ty's copy holds `pyrefly.toml` and `pyproject.toml`, and no `ty.toml`: settings ty has only there do not reach it. The environment is chosen the same way for both tools, so an interpreter that `mypy.ini` or `.pyrefly.toml` names at the repo's top also chooses ty's, though ty's copy holds neither file.
+
 ## The fixture module
 
 pytest fills a test's parameter `app` with the fixture named `app`. No type checker knows that, so pyright gives no answer for `app.route()` or `client.get()` in a test, and the call stays unresolved. The fixture module tells pyright each such parameter's type, and pyright answers the calls (`modules/pytest/fixtures.ts`, the pytest module's reading, run by `tool.ts` through the module registry before it asks any call; [The module contract](#the-module-contract)). It is part of type-based resolution with pyright alone. pyright's answer stands: the module only changes what pyright reads, in memory, and nothing on disk changes.

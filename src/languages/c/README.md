@@ -29,6 +29,7 @@ C and C++ share one tool, the user's own `clangd` ([clangd.rs](../../../rust/too
 - The database's own files are asked first, each with its command; then the headers they include, which clangd reads with the command of a file that includes them. Any other file, such as another platform's source, gets no command from the database, so its calls are unresolved, and the note counts those files.
 - Each call is asked at the name it calls, by clangd's syntax tree alone (`textDocument/symbolInfo`), never by a search of the text. Inside a macro, clangd's answer is the only one: a name it does not answer is unresolved.
 - A call resolves to the node of the definition clangd names, else of its declaration: of its name, in its file, the innermost over its line. A construction resolves to the class. A call clangd answers with a declaration outside the repo, the system's headers, is external. A function the repo declares and never defines, a call through a field, and a call with an error clangd reports at it are unresolved.
+- A clangd that ends midway keeps the calls it had answered. Every other call of the files it was asked about is unresolved, `tool-error`, and the layer's note says how many and why. One that ends before its first answer leaves C and C++ to name-based resolution. Text on its standard output that is no message is skipped.
 - clangd runs with no background index, so it writes nothing into the repo, and without `--query-driver`, so it runs no compiler.
 
 ### Functions a macro defines
