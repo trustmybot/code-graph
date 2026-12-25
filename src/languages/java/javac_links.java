@@ -19,10 +19,13 @@
 // - one thrown while a call is answered leaves that call unresolved, with "error" set on it;
 // - one thrown while javac analyses a file, such as an expression nested so deep that it runs out of
 //   stack, has every file read anew, since javac restores no state when it throws, with the bodies of
-//   that file's methods and the values of its fields left out. Its declarations keep their lines, so
-//   they still answer the calls of other files;
+//   that file's methods and the values of its fields left out, but for its constants of a primitive
+//   type, whose value can decide the type of an expression in another file (JLS 15.25). Its
+//   declarations keep their lines, so they still answer the calls of other files;
 // - a file javac throws at when it parses it, or again without its bodies, has the adapter give up:
-//   without that file's declarations, a name it declares could be taken for another's.
+//   without that file's declarations and constants, a call of another file could get a wrong target;
+// - one thrown while javac reads the declarations of every file at once has it give up too, and that
+//   error names no file.
 //
 // "callee" is how the call is written: "name" (`m()`), "qualified" (`x.m()`, `T.m()`), "creation"
 // (`new C()`), "this" or "super" (`this(…)`, `super(…)`), or "reference" (`x::m`). "answer" is one of:
@@ -88,6 +91,7 @@ import com.sun.source.tree.MethodInvocationTree;
 import com.sun.source.tree.MethodTree;
 import com.sun.source.tree.NewClassTree;
 import com.sun.source.tree.ParameterizedTypeTree;
+import com.sun.source.tree.PrimitiveTypeTree;
 import com.sun.source.tree.Tree;
 import com.sun.source.tree.VariableTree;
 import com.sun.source.util.JavacTask;
@@ -302,13 +306,18 @@ public final class javac_links {
 
   /**
    * The text of a file without its methods' and initializers' bodies, and with 0 for the value of
-   * each field that is no literal. Every declaration stays at its place: what is taken out is
-   * written over with spaces. javac's errors on it, such as a missing return, are in this file only,
-   * whose calls have no answer anyway.
+   * each field that is no literal. The value of a field that can be a constant of a primitive type
+   * is kept as written: it can decide which method a call in another file names (JLS 4.12.4, 15.25).
+   * Every declaration stays at its place: what is taken out is written over with
+   * spaces. javac's errors on it, such as a missing return, are in this file only, whose calls have
+   * no answer anyway.
    */
   static String withoutBodies(CompilationUnitTree cu, SourcePositions sp) throws IOException {
     StringBuilder text = new StringBuilder(cu.getSourceFile().getCharContent(true));
     new TreeScanner<Void, Void>() {
+      /** Whether the type around is an interface, whose fields are final with no modifier written (JLS 9.3). */
+      boolean inInterface;
+
       void blank(long from, long to) {
         for (int i = (int) from; i < to; i++) if (text.charAt(i) != '\n' && text.charAt(i) != '\r') text.setCharAt(i, ' ');
       }
@@ -316,6 +325,15 @@ public final class javac_links {
       void blankBlock(BlockTree block) {
         long start = text.indexOf("{", (int) sp.getStartPosition(cu, block)) + 1, end = sp.getEndPosition(cu, block) - 1;
         if (start > 0 && end >= start) blank(start, end);
+      }
+
+      @Override
+      public Void visitClass(ClassTree t, Void v) {
+        boolean around = inInterface;
+        inInterface = t.getKind() == Tree.Kind.INTERFACE || t.getKind() == Tree.Kind.ANNOTATION_TYPE;
+        super.visitClass(t, v);
+        inInterface = around;
+        return null;
       }
 
       @Override
@@ -335,6 +353,8 @@ public final class javac_links {
       public Void visitVariable(VariableTree t, Void v) {
         ExpressionTree value = t.getInitializer();
         if (value == null || value instanceof LiteralTree) return null;
+        boolean isFinal = inInterface || t.getModifiers().getFlags().contains(Modifier.FINAL);
+        if (isFinal && t.getType() instanceof PrimitiveTypeTree) return null;
         long start = sp.getStartPosition(cu, value), end = sp.getEndPosition(cu, value);
         if (start < 0 || end <= start) return null;
         // An enum constant is a field whose value is a creation with no `new` written; its body holds methods.

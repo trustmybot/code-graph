@@ -39,11 +39,11 @@ afterEach(() => {
 
 const lines = (...l: string[]): string => `${l.join("\n")}\n`;
 
-/** Each call of the graph as "file caller > name: target or state (reason)", by place, and the layer's note. */
+/** Each call of the graph as "file caller > name: target or state (reason)", by place, and the layer's note; `targetLine` adds the target's line, which tells overloads apart. */
 type Built = { calls: string[]; may: string[]; note: string | null };
 
 let repos = 0;
-async function index(files: Record<string, string>): Promise<Built> {
+async function index(files: Record<string, string>, targetLine = false): Promise<Built> {
   const dir = path.join(scratch, `repo${repos++}`);
   const sha = gitRepo(dir, { ".gitignore": ".code-graph/\n", ...files });
   const db = openGraphDb(dir, null);
@@ -51,7 +51,7 @@ async function index(files: Record<string, string>): Promise<Built> {
     const stats = await buildLayer(db, dir, sha, "b", { force: true, strategy: "type-based" });
     const rows = db
       .query(
-        `SELECT s.path, s.qualified_name AS caller, e.dst_name AS name, d.qualified_name AS target, e.call_state AS state, e.reason, e.strategy
+        `SELECT s.path, s.qualified_name AS caller, e.dst_name AS name, d.qualified_name${targetLine ? " || ':' || d.start_line" : ""} AS target, e.call_state AS state, e.reason, e.strategy
            FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id
           WHERE e.call_state IS NOT NULL ORDER BY s.path, e.pos`,
       )
@@ -264,9 +264,9 @@ jdkDescribe("javac's adapter", () => {
     expect(await index(HARBOR)).toEqual({ calls: WHOLE, may: MAY, note: null });
   });
 
-  test("a chain of constants javac runs out of stack at costs its file's calls, with the JDK as it is", async () => {
+  test("a chain of String constants javac runs out of stack at costs its file's calls, with the JDK as it is", async () => {
     const n = 6000;
-    const tide = lines("class Tide {", ...Array.from({ length: n }, (_, i) => `  static final int T${i} = Tide.T${i + 1} + 1;`), `  static final int T${n} = 1;`, "  int rise() { return fall(); }", "  static int fall() { return T0; }", "}");
+    const tide = lines("class Tide {", ...Array.from({ length: n }, (_, i) => `  static final String T${i} = Tide.T${i + 1} + 1;`), `  static final String T${n} = "ebb";`, "  int rise() { return fall(); }", "  static int fall() { return T0 == null ? 0 : 1; }", "}");
     const { calls, may, note } = await index({ ...HARBOR, "Tide.java": tide, "Zone.java": lines("class Zone {", "  int at() { return Tide.fall(); }", "}") });
     expect(calls).toEqual([...WHOLE, "Tide.java Tide.rise > fall: unresolved (tool-error)", "Zone.java Zone.at > fall: Tide.fall"]);
     expect(may).toEqual(MAY);
@@ -293,6 +293,53 @@ jdkDescribe("javac's adapter", () => {
     expect(may).toEqual(["Use.use may up", "Use.use may up"]);
     expect(note).toContain("(StackOverflowError)");
     expect(note).not.toContain("could not be read");
+  });
+
+  /** The other files' calls each choose among overloads by whether a constant fits a narrower type (JLS 15.25). */
+  test.each([
+    ["a method's body", `  static int sound() { return ${DEEP}; }`],
+    ["a field that is no constant", `  static Object sound = ${DEEP};`],
+    ["a String constant", `  static final String SOUND = "" + ${DEEP};`],
+  ])("a file it fails at in %s keeps the values of its primitive constants, which decide the calls of other files", async (_, fails) => {
+    smallStack();
+    const big = lines(
+      "package p;",
+      "public class Big {",
+      "  public static final int BIG = 1 << 16, SMALL = 1 << 3, MINUS = -1;",
+      "  public static final short SHORT = (short) (1 << 9);",
+      "  public static final char LETTER = 'a' + 100;",
+      "  public static final boolean WIDE = BIG > SMALL;",
+      "  protected final int held = 1 << 16;",
+      "  public interface Marks { int TOP = 1 << 16; int LOW = 1 << 3; class Inner { public static final int DEEPER = 1 << 16; } }",
+      "  public @interface Tag { int TOP = 1 << 16; }",
+      fails,
+      "}",
+    );
+    const chosen: [first: string, second: string, type: string][] = [
+      ["b", "Big.BIG", "int"],
+      ["s", "Big.BIG", "int"],
+      ["h", "Big.BIG", "int"],
+      ["b", "Big.SMALL", "byte"],
+      ["s", "Big.SMALL", "short"],
+      ["h", "Big.SMALL", "char"],
+      ["b", "Big.MINUS", "byte"],
+      ["h", "Big.MINUS", "int"],
+      ["b", "Big.SHORT + 1", "int"],
+      ["s", "Big.SHORT + 1", "short"],
+      ["b", "Big.LETTER + 1", "int"],
+      ["s", "Big.LETTER + 1", "short"],
+      ["b", "(Big.WIDE ? 70000 : 1)", "int"],
+      ["b", "held", "int"],
+      ["b", "Big.Marks.TOP", "int"],
+      ["b", "Big.Marks.LOW", "byte"],
+      ["b", "Big.Marks.Inner.DEEPER", "int"],
+      ["b", "Big.Tag.TOP", "int"],
+    ];
+    // The overload for each type is on its own line of Use.java, from line 4.
+    const types = ["byte", "short", "char", "int"];
+    const use = lines("package q;", "import p.Big;", "class Use extends Big {", ...types.map((type) => `  static void f(${type} x) {}`), ...chosen.map(([first, second], i) => `  void at${i}(boolean c, byte b, short s, char h) { f(c ? ${first} : ${second}); }`), "}");
+    const { calls } = await index({ "p/Big.java": big, "q/Use.java": use }, true);
+    expect(calls.filter((call) => call.startsWith("q/Use.java"))).toEqual(chosen.map(([, , type], i) => `q/Use.java Use.at${i} > f: Use.f:${4 + types.indexOf(type)}`));
   });
 
   test.skipIf(process.platform === "win32")("a repo javac reads whole is read once", async () => {
@@ -336,8 +383,7 @@ jdkDescribe("javac's adapter", () => {
     expect(note).toBe("java: javac failed (the javac adapter failed: javac cannot read p/Fn.java: StackOverflowError), so name-based resolution");
   });
 
-  test.skipIf(process.platform === "win32")("so does one it still fails at without its bodies", async () => {
-    patched("static String withoutBodies(CompilationUnitTree cu, SourcePositions sp) throws IOException {", "if (cu != null) return cu.getSourceFile().getCharContent(true).toString();");
+  test("so does a chain of int constants too deep for javac, whose values are never left out", async () => {
     const n = 6000;
     const tide = lines("class Tide {", ...Array.from({ length: n }, (_, i) => `  static final int T${i} = Tide.T${i + 1} + 1;`), `  static final int T${n} = 1;`, "}");
     const { calls, note } = await index({ ...HARBOR, "Tide.java": tide });
