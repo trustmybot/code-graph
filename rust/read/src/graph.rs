@@ -9,7 +9,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
 
 /// The schema of graph.db this build reads.
-pub const GRAPH_SCHEMA_VERSION: i64 = 30;
+pub const GRAPH_SCHEMA_VERSION: i64 = 31;
 
 /// The program's name in what it says to the user: `PROGRAM_NAME` in src/program.ts.
 pub const PROGRAM_NAME: &str = "code-graph";

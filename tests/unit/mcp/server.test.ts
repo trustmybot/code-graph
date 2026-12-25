@@ -291,7 +291,7 @@ describe("code_graph_edges", () => {
     }
     const client = await connect(repo);
     const schema = (await client.listTools()).tools.find((t) => t.name === "code_graph_edges")!.inputSchema;
-    expect(Object.keys(schema.properties ?? {})).toEqual(["from", "to", "kind", "limit", "offset"]);
+    expect(Object.keys(schema.properties ?? {})).toEqual(["from", "to", "kind", "imports", "from_lane", "to_lane", "limit", "offset"]);
     expect(schema.additionalProperties).toBe(false);
     expect((schema.properties as Record<string, { enum?: string[] }>).kind!.enum).toEqual(["call", "import"]);
 
@@ -309,7 +309,7 @@ describe("code_graph_edges", () => {
       [{ from: "nowhere" }, "no area nowhere in the code graph; the areas are tests, billing, cart; call code_graph_area_list to see each area with its files"],
       [{ kind: "calls" }, "kind must be one of call, import, got \"calls\""],
       [{ limit: 101 }, "limit must be an integer from 1 to 100, got 101"],
-      [{ area: "cart" }, "code_graph_edges does not take area; allowed: from, to, kind, limit, offset"],
+      [{ area: "cart" }, "code_graph_edges does not take area; allowed: from, to, kind, imports, from_lane, to_lane, limit, offset"],
     ] as const) {
       const refused = await call(client, "code_graph_edges", args);
       expect(refused.isError).toBe(true);

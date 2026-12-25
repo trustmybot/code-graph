@@ -20,6 +20,12 @@ Every field a class declares whose value is no function, in a class declaration 
 
 A field whose value is a function, `onChange = () => {}`, is a method, not a field. A property of an interface, of an object type or of an object literal is no field: it stores nothing on a class. A field is no scope: a call in its initial value belongs to its class.
 
+## Which imports are type-only
+
+An import's edge says whether the import takes a type alone and loads no code (CODE_GRAPH.md, [Edges on proof](../../../docs/CODE_GRAPH.md#edges-on-proof)). Only the word `type` says so: on the statement, `import type { Row } from`, `import type * as ns from` and `export type … from`, or on one name, `import { type Row, load } from`, for that name's edge. The grammar has no `export type * from` and reads its `type` as an error, which is taken for the mark it is.
+
+An import with no mark counts as loading code, even when its names are used only as types and the compiler drops it: `import { Row } from "./m"`, with `Row` an interface. The ESLint rule `consistent-type-imports` writes the mark. A side-effect import, a dynamic `import()` and a `require` are never type-only, and `import("./m").Row` in a type makes no import edge.
+
 ## Repairs of two parser misreadings
 
 tree-sitter-typescript 0.23 reads a `<` that starts a line as type arguments of the type on the line before. A generic call signature on its own line in an interface then breaks the parse to the end of the file, and every function after it is lost (trustmybot/tmb#247). [repair.rs](../../../rust/extract/src/typescript/repair.rs) writes a `;` over the space before each such `<`, so every line and column stays where it was, and keeps the repaired tree only when it has fewer errors. It runs for TypeScript and TSX only. It goes when the parser is fixed upstream.

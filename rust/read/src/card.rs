@@ -79,6 +79,9 @@ pub struct RefRow {
     /// "startSync runs src/sync.ts".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub through: Option<String>,
+    /// True on an importer whose every import takes a type alone and loads no code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_only: Option<bool>,
 }
 
 /// Where a resolved call goes.
@@ -407,6 +410,7 @@ struct Ref {
     kind: String,
     path: String,
     line: Option<i64>,
+    type_only: bool,
 }
 
 /// `refsInto`: the `kinds` references into the symbols `ids`, each from the nearest named symbol around it.
@@ -415,7 +419,7 @@ fn refs_into(db: &Connection, ids: &[i64], kinds: &[&str]) -> rusqlite::Result<V
         return Ok(Vec::new());
     }
     let sql = format!(
-        "SELECT DISTINCT s.id, s.qualified_name, s.kind, s.path, e.line, e.dst_id AS target FROM edges e {NAMED_SOURCE}
+        "SELECT DISTINCT s.id, s.qualified_name, s.kind, s.path, e.line, e.dst_id AS target, e.type_only FROM edges e {NAMED_SOURCE}
           WHERE e.dst_id IN (SELECT value FROM json_each(?)) AND e.kind IN ({}) ORDER BY s.path, e.line",
         placeholders(kinds.len())
     );
@@ -430,6 +434,7 @@ fn refs_into(db: &Connection, ids: &[i64], kinds: &[&str]) -> rusqlite::Result<V
                 kind: row.get(2)?,
                 path: row.get(3)?,
                 line: row.get(4)?,
+                type_only: row.get(6)?,
             })
         })?
         .collect()
@@ -437,6 +442,7 @@ fn refs_into(db: &Connection, ids: &[i64], kinds: &[&str]) -> rusqlite::Result<V
 
 /// `refRows`: one row per referring symbol (or file), with its lines.
 fn ref_rows(refs: &[Ref]) -> Vec<RefRow> {
+    let loading: HashSet<i64> = refs.iter().filter(|r| !r.type_only).map(|r| r.id).collect();
     grouped(refs, |r| r.id, |r| r.line)
         .into_iter()
         .map(|(first, lines)| {
@@ -448,6 +454,7 @@ fn ref_rows(refs: &[Ref]) -> Vec<RefRow> {
                 lines,
                 more_lines,
                 through: None,
+                type_only: (!loading.contains(&first.id)).then_some(true),
             }
         })
         .collect()
@@ -494,6 +501,7 @@ fn member_caller_rows(db: &Connection, row: &SymbolRow) -> rusqlite::Result<Vec<
                     kind: row.get(2)?,
                     path: row.get(3)?,
                     line: row.get(4)?,
+                    type_only: false,
                 },
                 row.get(5)?,
             ))
@@ -633,6 +641,7 @@ fn table_reader_rows(
                     kind: row.get(2)?,
                     path: row.get(3)?,
                     line: row.get(4)?,
+                    type_only: false,
                 },
                 row.get(5)?,
                 row.get(6)?,
@@ -759,6 +768,7 @@ fn setting_reader_rows(
                     kind: row.get(2)?,
                     path: row.get(3)?,
                     line: row.get(4)?,
+                    type_only: false,
                 },
                 row.get(5)?,
                 row.get(6)?,
@@ -1309,6 +1319,7 @@ fn calls_to(db: &Connection, layer: &str, name: &str) -> rusqlite::Result<Option
                     kind: row.get(2)?,
                     path: row.get(3)?,
                     line: row.get(4)?,
+                    type_only: false,
                 },
                 row.get(5)?,
             ))

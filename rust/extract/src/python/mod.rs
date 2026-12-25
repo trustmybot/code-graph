@@ -181,6 +181,70 @@ fn inside_definition(node: Node<'_>) -> bool {
     false
 }
 
+/// The name type checkers take as true and a running program as false.
+const TYPE_CHECKING: &str = "TYPE_CHECKING";
+/// The module that gives it.
+const TYPING: &str = "typing";
+
+/// The names a file gives what tells a type checker from a running program.
+struct TypingNames {
+    /// The module `typing`, by `import typing` or `import typing as t`.
+    modules: HashSet<String>,
+    /// `TYPE_CHECKING` itself, and what `from typing import TYPE_CHECKING as TC` calls it.
+    flags: HashSet<String>,
+}
+
+impl TypingNames {
+    fn of(root: Node<'_>, src: &Source16) -> TypingNames {
+        let mut names = TypingNames {
+            modules: HashSet::new(),
+            flags: HashSet::from([TYPE_CHECKING.to_string()]),
+        };
+        for stmt in descendants_of_type(root, &["import_statement", "import_from_statement"]) {
+            let (into, wanted) = if stmt.kind() == "import_statement" {
+                (&mut names.modules, TYPING)
+            } else if field_text(stmt, "module_name", src).as_deref() == Some(TYPING) {
+                (&mut names.flags, TYPE_CHECKING)
+            } else {
+                continue;
+            };
+            into.extend(
+                field_children(stmt, "name")
+                    .into_iter()
+                    .map(|name| import_names(name, src))
+                    .filter(|(name, _)| name.as_deref() == Some(wanted))
+                    .map(|(_, alias)| alias.unwrap_or_else(|| wanted.to_string())),
+            );
+        }
+        names
+    }
+}
+
+/// Whether `node` is in the branch of an `if TYPE_CHECKING:` or an `if typing.TYPE_CHECKING:` that
+/// runs under a type checker alone, each by a name of `names`, in parentheses or not; an `else` is not.
+fn for_type_checkers(node: Node<'_>, src: &Source16, names: &TypingNames) -> bool {
+    let is_type_checking = |condition: Node<'_>| match condition.kind() {
+        "identifier" => names.flags.contains(&src.text(condition)),
+        "attribute" => {
+            field_text(condition, "attribute", src).as_deref() == Some(TYPE_CHECKING)
+                && field_text(condition, "object", src).is_some_and(|o| names.modules.contains(&o))
+        }
+        _ => false,
+    };
+    let mut child = node;
+    for around in ancestors(node) {
+        if ["if_statement", "elif_clause"].contains(&around.kind())
+            && around.child_by_field_name("consequence") == Some(child)
+            && unparenthesized(around.child_by_field_name("condition"))
+                .is_some_and(is_type_checking)
+        {
+            return true;
+        }
+        child = around;
+    }
+    false
+}
+
 /// `plainString`: a plain string literal's text: no f-string, no bytes, no implicit concatenation.
 fn plain_string(node: Node<'_>, src: &Source16) -> Option<String> {
     if node.kind() != "string" {
@@ -865,6 +929,14 @@ impl<'t> Py<'t> {
 
     fn edge(&mut self, src: usize, e: Edge<'_>) {
         self.out.push_edge(written(src, e));
+    }
+
+    /// `edge` of an import or a re-export of the file, `type_only` when type checkers alone run it.
+    fn import_edge(&mut self, type_only: bool, e: Edge<'_>) {
+        self.out.push_edge(ExtractedEdge {
+            type_only: type_only.then_some(1),
+            ..written(0, e)
+        });
     }
 
     /// `edge` for a call of what may be a holder, with the default the file gives it.
@@ -1719,14 +1791,14 @@ impl<'t> Py<'t> {
     /// imports from a module to the package's users, so it re-exports the name too, unless its own
     /// code reads it: there the import is a use.
     fn imports(&mut self) {
-        let module = 0;
+        let typing_names = TypingNames::of(self.root, self.src);
         let read = if self.is_package {
             names_read(self.root, self.src)
         } else {
             HashSet::new()
         };
-        // What the file re-exports: the name, the module as written and the line.
-        let mut re_exported: Vec<(String, String, u32)> = Vec::new();
+        // What the file re-exports: the name, the module as written, the line and whether it is type-only.
+        let mut re_exported: Vec<(String, String, u32, bool)> = Vec::new();
         for stmt in descendants_of_type(self.root, &["import_statement", "import_from_statement"]) {
             let line = start_line(stmt);
             let from = (stmt.kind() == "import_from_statement")
@@ -1737,6 +1809,7 @@ impl<'t> Py<'t> {
             }
             let local = inside_definition(stmt);
             let bound = local.then_some("import");
+            let type_only = for_type_checkers(stmt, self.src, &typing_names);
             for n in field_children(stmt, "name") {
                 let (original, alias) = import_names(n, self.src);
                 let Some(original) = original.filter(|o| !o.is_empty()) else {
@@ -1761,10 +1834,10 @@ impl<'t> Py<'t> {
                 let hint = from.clone().unwrap_or_else(|| original.clone());
                 let given = alias.as_ref().unwrap_or(&original);
                 if from.is_some() && !local && !read.contains(given) {
-                    re_exported.push((original.clone(), hint.clone(), line));
+                    re_exported.push((original.clone(), hint.clone(), line, type_only));
                 }
-                self.edge(
-                    module,
+                self.import_edge(
+                    type_only,
                     Edge {
                         kind: "imports",
                         dst: original,
@@ -1782,10 +1855,10 @@ impl<'t> Py<'t> {
                 && named(stmt).iter().any(|c| c.kind() == "wildcard_import")
             {
                 if !local {
-                    re_exported.push(("*".to_string(), from.clone(), line));
+                    re_exported.push(("*".to_string(), from.clone(), line, type_only));
                 }
-                self.edge(
-                    module,
+                self.import_edge(
+                    type_only,
                     Edge {
                         kind: "imports",
                         dst: "*".to_string(),
@@ -1803,9 +1876,9 @@ impl<'t> Py<'t> {
         if !self.is_package {
             return;
         }
-        for (name, from, line) in re_exported {
-            self.edge(
-                module,
+        for (name, from, line, type_only) in re_exported {
+            self.import_edge(
+                type_only,
                 Edge {
                     kind: RE_EXPORT,
                     dst: name,
@@ -2393,6 +2466,38 @@ mod tests {
             ["one .a", "two .a", "* .b", "sub ."]
         );
         assert_eq!(given("pkg/other.py"), [""; 0]);
+    }
+
+    #[test]
+    fn an_import_under_type_checking_is_type_only() {
+        let src = "import typing\nimport typing as t\nimport other as o\nfrom .a import run\nif TYPE_CHECKING:\n    from .a import one\n    try:\n        import two\n    except ImportError:\n        pass\nelse:\n    from .a import three\nif typing.TYPE_CHECKING:\n    from .b import *\nif t.TYPE_CHECKING:\n    from .a import four\nelif run:\n    from .a import five\nif run:\n    from .a import six\nelif TYPE_CHECKING:\n    from .a import seven\nif o.TYPE_CHECKING:\n    from .a import eight\nif not TYPE_CHECKING:\n    from .a import nine\nif run:\n    if TYPE_CHECKING:\n        from .a import ten\ndef f():\n    if TYPE_CHECKING:\n        from .a import eleven\n";
+        let x = extract_python("pkg/__init__.py", src).expect("python reads");
+        let marked = |kind: &str| -> Vec<&str> {
+            let edges = x.edges.iter().filter(|e| e.kind == kind);
+            edges
+                .filter(|e| e.type_only == Some(1))
+                .map(|e| e.dst_name.as_str())
+                .collect()
+        };
+        assert_eq!(
+            marked("imports"),
+            ["one", "two", "*", "four", "seven", "ten", "eleven"]
+        );
+        assert_eq!(marked(RE_EXPORT), ["one", "*", "four", "seven", "ten"]);
+        assert_eq!(x.edges.iter().filter(|e| e.kind == "imports").count(), 16);
+    }
+
+    #[test]
+    fn type_checking_in_parentheses_or_by_another_name_marks_an_import_type_only() {
+        let src = "import typing as t\nfrom typing import TYPE_CHECKING as TC, cast as ct\nfrom other import TYPE_CHECKING as OC\nif (TYPE_CHECKING):\n    from .a import one\nif TC:\n    from .a import two\nif ((t.TYPE_CHECKING)):\n    from .a import three\nif run:\n    pass\nelif (TC):\n    from .a import four\nif OC:\n    from .a import five\nif ct:\n    from .a import six\nif (not TC):\n    from .a import seven\nif t.TC:\n    from .a import eight\n";
+        let x = extract_python("a.py", src).expect("python reads");
+        let marked: Vec<&str> = x
+            .edges
+            .iter()
+            .filter(|e| e.kind == "imports" && e.type_only == Some(1))
+            .map(|e| e.dst_name.as_str())
+            .collect();
+        assert_eq!(marked, ["one", "two", "three", "four"]);
     }
 
     #[test]

@@ -33,6 +33,7 @@ mod stats;
 pub mod symbol_reads;
 pub mod text;
 pub mod unresolved;
+mod word_endings;
 mod words;
 
 pub use area_edges::{AreaEdges, AreaEdgesOptions};

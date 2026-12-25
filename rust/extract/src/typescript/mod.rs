@@ -1335,6 +1335,15 @@ fn is_exported_name(name: Node<'_>) -> bool {
     name.kind() == "identifier" || name.kind() == DEFAULT
 }
 
+/// Whether an import or export statement, or one name of it, is marked `type`: it takes a type alone.
+/// A name that is itself `type`, as in `import type from`, is an identifier and no mark. The grammar
+/// has no `export type * from`, and reads its mark as an error beside the star.
+fn marked_type(src: &Source16, node: Node<'_>) -> bool {
+    children(node)
+        .into_iter()
+        .any(|c| !c.is_named() && c.kind() == "type" || c.is_error() && text(src, c) == "type")
+}
+
 /// The module an import specifier's statement imports, without its quotes (`importSource`).
 fn import_source(src: &Source16, specifier: Node<'_>) -> Option<String> {
     let stmt = ancestors(specifier).find(|s| s.kind() == "import_statement");
@@ -1383,6 +1392,8 @@ struct Walk<'t, 's> {
     loads: Loads<'t, 's>,
     constants: Constants<'t, 's>,
     imported: HashMap<String, (String, String)>,
+    /// The names of `imported` whose import takes a type alone.
+    type_imports: HashSet<String>,
     referenced: HashSet<String>,
     /// The keys `referenced` got since `either_way` last began.
     new_keys: Vec<String>,
@@ -1991,6 +2002,7 @@ impl<'t> Walk<'t, '_> {
             self.reexports(node);
         } else if t == "import_statement" {
             let spec = field(node, "source").map(|s| inner_text(src, s));
+            let types_alone = marked_type(src, node);
             if selectors::binds_nothing(node)
                 && let Some(module) = &spec
             {
@@ -2011,6 +2023,7 @@ impl<'t> Walk<'t, '_> {
                     line: line(node),
                     hint: spec.clone(),
                     local: Some(text(src, local)),
+                    type_only: types_alone.then_some(1),
                     ..Default::default()
                 });
             }
@@ -2025,6 +2038,7 @@ impl<'t> Walk<'t, '_> {
                     line: line(node),
                     hint: spec.clone(),
                     local: Some(text(src, local)),
+                    type_only: types_alone.then_some(1),
                     ..Default::default()
                 });
             }
@@ -2045,6 +2059,7 @@ impl<'t> Walk<'t, '_> {
                     line: line(node),
                     hint: spec.clone(),
                     local,
+                    type_only: (types_alone || marked_type(src, s)).then_some(1),
                     ..Default::default()
                 });
             }
@@ -2604,6 +2619,7 @@ impl<'t> Walk<'t, '_> {
         if source.is_some() && spec.is_none() {
             return;
         }
+        let types_alone = marked_type(src, stmt);
         let parts = named(stmt);
         let namespace = parts.iter().find(|c| c.kind() == "namespace_export");
         if let (Some(spec), Some(namespace)) = (&spec, namespace) {
@@ -2612,7 +2628,7 @@ impl<'t> Walk<'t, '_> {
                 .find(|c| c.kind() == "identifier")
                 .map(|n| text(src, n))
                 .filter(|n| !n.is_empty());
-            self.re_export(stmt, WHOLE_MODULE, spec);
+            self.re_export(stmt, WHOLE_MODULE, spec, types_alone);
             if let Some(name) = name {
                 self.out.export(ExtractedExport::Namespace {
                     name,
@@ -2624,7 +2640,7 @@ impl<'t> Walk<'t, '_> {
         let clause = parts.iter().find(|c| c.kind() == "export_clause");
         if let (Some(spec), None) = (&spec, clause) {
             if children(stmt).iter().any(|c| c.kind() == "*") {
-                self.re_export(stmt, WHOLE_MODULE, spec);
+                self.re_export(stmt, WHOLE_MODULE, spec, types_alone);
                 self.out.export(ExtractedExport::Star {
                     source: spec.clone(),
                 });
@@ -2650,8 +2666,9 @@ impl<'t> Walk<'t, '_> {
             };
             let original = text(src, original);
             let name = field(s, "alias").map_or_else(|| original.clone(), |a| text(src, a));
+            let type_only = types_alone || marked_type(src, s);
             if let Some(spec) = &spec {
-                self.re_export(stmt, &original, spec);
+                self.re_export(stmt, &original, spec, type_only);
                 self.out.export(ExtractedExport::Name {
                     name,
                     original,
@@ -2661,20 +2678,23 @@ impl<'t> Walk<'t, '_> {
                 continue;
             }
             if let Some((imported, module)) = self.imported.get(&original).cloned() {
-                self.re_export(stmt, &imported, &module);
+                let type_only = type_only || self.type_imports.contains(&original);
+                self.re_export(stmt, &imported, &module, type_only);
             }
             self.export_own(name, original);
         }
     }
 
-    /// The edge of an export statement to what it gives from `module` under the name `name` there.
-    fn re_export(&mut self, stmt: Node<'_>, name: &str, module: &str) {
+    /// The edge of an export statement to what it gives from `module` under the name `name` there,
+    /// `type_only` when it gives a type alone.
+    fn re_export(&mut self, stmt: Node<'_>, name: &str, module: &str, type_only: bool) {
         self.out.push_edge(ExtractedEdge {
             src: self.module,
             kind: RE_EXPORT.to_string(),
             dst_name: name.to_string(),
             line: line(stmt),
             hint: Some(module.to_string()),
+            type_only: type_only.then_some(1),
             ..Default::default()
         });
     }
@@ -2770,18 +2790,26 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
     let names = file_names(&text, root);
     let string_constants = scope::file_string_constants(&text, root, &names.imports);
     let mut imported = HashMap::new();
+    let mut type_imports = HashSet::new();
     for s in descendants_of_type(root, &["import_specifier"]) {
         if let Some(n) = field(s, "name").filter(|n| is_exported_name(*n))
             && let Some(source) = import_source(&text, s)
         {
-            let local = field(s, "alias").unwrap_or(n);
-            imported.insert(text.text(local), (text.text(n), source));
+            let local = text.text(field(s, "alias").unwrap_or(n));
+            let statement = ancestors(s).find(|a| a.kind() == "import_statement");
+            if marked_type(&text, s) || statement.is_some_and(|s| marked_type(&text, s)) {
+                type_imports.insert(local.clone());
+            }
+            imported.insert(local, (text.text(n), source));
         }
     }
     for statement in descendants_of_type(root, &["import_statement"]) {
         if let Some(local) = default_import(statement)
             && let Some(source) = field(statement, "source")
         {
+            if marked_type(&text, statement) {
+                type_imports.insert(text.text(local));
+            }
             imported.insert(
                 text.text(local),
                 (DEFAULT.to_string(), inner_text(&text, source)),
@@ -2803,6 +2831,7 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
         constants: Constants::new(&text, string_constants),
         names,
         imported,
+        type_imports,
         referenced: HashSet::new(),
         new_keys: Vec::new(),
         referenced_unknown: HashMap::new(),

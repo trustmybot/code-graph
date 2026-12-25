@@ -226,6 +226,11 @@ pub struct ExtractedEdge {
     /// file names that type (`java`). `key` holds the canonical names its first name may have.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub java: Option<Box<JavaUse>>,
+    /// 1 on an `imports` or a `re_exports` edge whose statement says it takes a type alone and loads
+    /// no code (`typeOnly`): `import type` in TypeScript, an import under `if TYPE_CHECKING:` in
+    /// Python. It is read from the syntax, never from how the name is used.
+    #[serde(rename = "typeOnly", skip_serializing_if = "Option::is_none")]
+    pub type_only: Option<u32>,
 }
 
 /// How a Java file names a member of a type of another file, `Outer.Inner.NAME`, or `NAME` alone

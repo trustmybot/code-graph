@@ -116,7 +116,7 @@ pub const DUPLICATES_USAGE: &str = r#"Usage: code-graph duplicates [--by name|si
   --json         print machine output
   --help         print this help"#;
 
-pub const EDGES_USAGE: &str = r#"Usage: code-graph edges [--from <area>] [--to <area>] [--kind call|import] [--limit <n>] [--offset <n>]
+pub const EDGES_USAGE: &str = r#"Usage: code-graph edges [--from <area>] [--to <area>] [--kind call|import] [--imports type-only|loading] [--from-lane test|product] [--to-lane test|product] [--limit <n>] [--offset <n>]
   List the calls and imports that cross from one area (a module, package or layer) into another,
   to check a module boundary or dependency rule. Only resolved edges count.
   With --from and --to, the file pairs between them with sample edges; with one of them, the
@@ -125,6 +125,11 @@ pub const EDGES_USAGE: &str = r#"Usage: code-graph edges [--from <area>] [--to <
   --from <area>   the area the edges leave
   --to <area>     the area the edges enter
   --kind <kind>   only calls (call) or only imports (import); both by default
+  --imports <use> only imports, and of them those that take a type alone and load no code
+                  (type-only: `import type`, or under `if TYPE_CHECKING:`) or the rest (loading).
+                  A TypeScript import not marked `type` counts as loading, even if used only as a type
+  --from-lane <lane> only edges whose source file is test code (test) or not (product)
+  --to-lane <lane>   only edges whose target file is test code (test) or not (product)
   --limit <n>     how many pairs or rows to show (1 to 100); default 20
   --offset <n>    how many pairs or rows to skip; default 0
   --ref <ref>    the commit to compare the graph to; default HEAD
@@ -134,9 +139,14 @@ pub const EDGES_USAGE: &str = r#"Usage: code-graph edges [--from <area>] [--to <
 
 pub const FIND_USAGE: &str = r#"Usage: code-graph find <query>
   Find where a symbol, file or topic lives in the code.
-  Exact matches come first: a symbol by name, then a file or folder whose name or
-  path end equals the query, case ignored (CODE_GRAPH.md matches docs/CODE_GRAPH.md).
-  Word matches from symbols, files and folders follow, merged by rank.
+  Exact matches come first: a symbol, settings key or selector by name, code before the
+  others, then a file or folder whose name or path end equals the query, case ignored
+  (CODE_GRAPH.md matches docs/CODE_GRAPH.md), then a file by its name without extension.
+  Word matches from symbols, files and folders follow, merged by rank: first those of
+  every word, then, when these are few, those of any word. A word finds what starts with
+  it and its other endings (closing, closed and close find each other).
+  In each step product code comes before test code, and settings keys and selectors
+  that only their words match come after both.
   --ref <ref>    the commit to compare the graph to; default HEAD
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output

@@ -214,6 +214,10 @@ export interface ExtractedEdge {
   // interface. The graph stores it with the hint `<heritage>`, so a reader tells the types a class
   // implements from those it only names.
   heritage?: 1;
+  // 1 on an 'imports' or a 're_exports' edge whose statement says it takes a type alone and loads no
+  // code: `import type` in TypeScript, an import under `if TYPE_CHECKING:` in Python. It is read
+  // from the syntax, never from how the name is used.
+  typeOnly?: 1;
 }
 
 // Where a call's lookup ends outside the file's own definitions (trustmybot/tmb#252):
@@ -270,17 +274,39 @@ export type Bound = 'function' | 'value' | 'import' | 'self' | 'loaded' | 'loade
 // - namespace: `name` is the whole module `source`, as `export * as name from` makes it;
 // - all: a Python module's `__all__`, its names when it is a plain list or tuple of strings,
 //   null when code builds it;
-// - item: what a module of a Rust file has under `name` on proof, for the reads of other files.
-//   `module` is the path of an inline module, '' for the file's own; `is` is the row of a function, a
-//   tuple struct, a `const` or a `static`, a module in its own file or written with a body, or what a
-//   `use` brings in from `source`.
+// - item: what a module of a Rust file has under `name`, for the reads of other files. `module` is
+//   the path of an inline module, '' for the file's own, and the name `self` is that module itself.
+//   `is` says what the name gives (RustModuleItem);
+// - placed: a file a Rust `mod` line may make a module of at a place the lookup does not follow:
+//   `path` as a `#[path]` attribute writes it, or as the line of a macro's input implies it, and
+//   `by_path` whether such an attribute has a part in it. `module` as in item.
 export type ExtractedExport =
   | { kind: 'name'; name: string; original: string; source: string | null; target?: number }
   | { kind: 'held'; name: string; original: string; source: string }
   | { kind: 'star'; source: string }
   | { kind: 'namespace'; name: string; source: string }
   | { kind: 'all'; names: string[] | null }
-  | { kind: 'item'; module: string; name: string; is: { value: number } | 'file' | 'inline' | { used: { source: string; original: string } } };
+  | { kind: 'item'; module: string; name: string; is: RustModuleItem }
+  | { kind: 'placed'; module: string; path: string; by_path: boolean };
+
+// What a name of a Rust module is:
+// - value: the row of a function, a tuple struct, a `const` or a `static`, on proof;
+// - file: a module written in a file of its own, `mod m;`;
+// - inline: a module written with a body, `mod m { … }`;
+// - used: what a `use` brings in, `original` of the module `source`;
+// - unproven: in some build the module of the name may be another one or none, as under `cfg`, or it
+//   is in the file a `#[path]` attribute names; under the name `self`, the whole file is under `cfg`;
+// - entry: under the name `main`, the file may hold the `main` a binary starts at;
+// - open: under the name `self`, a glob import or a macro of the module may give a name where the file
+//   of one of its `mod` lines is left out.
+export type RustModuleItem =
+  | { value: number }
+  | 'file'
+  | 'inline'
+  | { used: { source: string; original: string } }
+  | 'unproven'
+  | 'entry'
+  | 'open';
 
 /**
  * One column of a table's shape, as a statement states it (CODE_GRAPH.md, "A database's

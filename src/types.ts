@@ -33,6 +33,7 @@ export type Actor = {
 // ---- from the deleted src/audits/area-edges.ts
 
 export type AreaEdgeKind = "call" | "import";
+export type ImportUse = "type-only" | "loading";
 export type AreaEdgesOptions = {
   /** The area the edges leave. */
   from?: string;
@@ -40,6 +41,15 @@ export type AreaEdgesOptions = {
   to?: string;
   /** Only calls or only imports; both when left out. */
   kind?: AreaEdgeKind;
+  /**
+   * Only imports, and of them those that take a type alone and load no code ("type-only"), or the
+   * rest ("loading"). A TypeScript import not marked `type` is loading, even if used only as a type.
+   */
+  imports?: ImportUse;
+  /** Only edges whose source file is test code, or product code. */
+  fromLane?: Lane;
+  /** Only edges whose target file is test code, or product code. */
+  toLane?: Lane;
   /** How many pairs or rows to return, 1 to AREA_EDGES_LIMIT_MAX. */
   limit?: number;
   /** How many pairs or rows to skip. */
@@ -50,6 +60,8 @@ export type AreaEdgeSample = {
   callee: string;
   kind: AreaEdgeKind;
   line: number | null;
+  /** On an import, whether it takes a type alone and loads no code; absent on a call. */
+  typeOnly?: boolean;
 };
 /** The edges from one file into another, most first. */
 export type AreaFilePair = {
@@ -72,6 +84,10 @@ export type AreaPairCount = {
 };
 export type Page = {
   kind: AreaEdgeKind | null;
+  /** The filters asked, each there only when it was. */
+  imports?: ImportUse;
+  fromLane?: Lane;
+  toLane?: Lane;
   total: number;
   offset: number;
   limit: number;
@@ -1160,6 +1176,8 @@ export type RefRow = {
   moreLines: number;
   /** On a caller of a file that runs it in a process of its own: "startSync runs src/sync.ts". */
   through?: string;
+  /** True on an importer whose every import takes a type alone and loads no code; absent on any other row. */
+  typeOnly?: true;
 };
 /** One thing a symbol refers to, listed once with the lines it is referred to on. */
 export type CalleeRow = {
@@ -1394,9 +1412,13 @@ export declare function projectMap(db: Database, layer: string, options: {
   depth?: number;
 }): MapResult;
 /**
- * Where X lives: exact matches first (symbols by name, then files, then directories whose path equals
- * the query or ends with it at a folder boundary, case ignored, each by path), then a full-text match
- * over symbols, files and directory summaries merged by reciprocal rank fusion; settings keys after code symbols.
+ * Where X lives: exact matches first (symbols by name, settings keys and selectors after code of the
+ * same name, then files, then directories whose path equals the query or ends with it at a folder
+ * boundary, then files whose path does so without its extension, case ignored, each by path), then a full-text match
+ * over symbols, files and directory summaries merged by reciprocal rank fusion: of every word, then,
+ * when few match, of any word. A word also matches its other endings ("closing" finds "close"). In each
+ * step product code comes before test code; settings keys and selectors that only their words match come
+ * after the code of their step.
  */
 export declare function find(db: Database, layer: string, query: string, k?: number, filter?: AreaFilters | null): Hit[];
 export declare function symbolCard(db: Database, layer: string, row: SymbolRow): SymbolCard;

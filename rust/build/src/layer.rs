@@ -916,6 +916,7 @@ fn apply_layer(
         call_state: None,
         strategy: Some(NAME_BASED.to_string()),
         reason: None,
+        type_only: edge.type_only == Some(1),
     };
     // Each field edge stored, by its source, kind, target and line: repeated accesses on one line are
     // one edge, and in a language that has one for each field read, so are those on every line.
@@ -1368,6 +1369,7 @@ fn apply_layer(
                         call_state: None,
                         strategy: Some(NAME_BASED.to_string()),
                         reason: None,
+                        type_only: false,
                     },
                 )?;
             }
