@@ -21,7 +21,7 @@ setDefaultTimeout(30_000);
 const lines = (...l: string[]): string => `${l.join("\n")}\n`;
 
 const FILES: Record<string, string> = {
-  "Cargo.toml": lines("[package]", 'name = "till"', 'version = "0.1.0"', 'edition = "2021"'),
+  "Cargo.toml": lines("[package]", 'name = "till"', 'version = "0.1.0"', 'edition = "2021"', "[[bin]]", 'name = "t"', 'path = "app/start.rs"'),
   "src/lib.rs": lines(
     "pub mod rates;",
     "pub mod face;",
@@ -66,9 +66,16 @@ const FILES: Record<string, string> = {
   "src/rates/deep/deeper.rs": lines("pub const BOTTOM: i32 = 1;", "pub fn climbs() -> i32 { super::super::RATE + crate::rates::deep::DEPTH }"),
   "src/face.rs": lines("pub use crate::rates::RATE as FACE;", "pub use crate::rates as whole;", "pub use self::inner::again;", "mod inner { pub use super::super::rates::helper as again; }"),
   // A module named as a crate's root is; rustc takes `crate` for lib.rs there.
-  "src/cmd.rs": lines("pub mod main;"),
+  "src/cmd.rs": lines("pub mod main;", "pub mod system;"),
   "src/cmd/main.rs": lines("pub const OPEN: i32 = 2;", "pub mod step;", "pub fn of_root() -> i32 { crate::OPEN + self::OPEN + step::STEP }"),
-  "src/cmd/main/step.rs": lines("pub const STEP: i32 = 1;"),
+  "src/cmd/main/step.rs": lines("pub const STEP: i32 = 1;", "#[cfg(unix)]", "pub fn of_system() -> i32 { crate::cmd::system::PID }"),
+  // A root that Cargo.toml alone names declares a main.rs, whose own line is for app/main/x.rs.
+  "app/start.rs": lines("pub const K: u8 = 1;", "mod main;", "mod x;", "fn main() { drop((main::of_start(), main::of_child(), x::K)); }"),
+  "app/main.rs": lines("pub const K: u8 = 2;", "mod x;", "pub fn of_start() -> u8 { crate::K + super::K }", "pub fn of_child() -> u8 { x::K }"),
+  "app/x.rs": lines("pub const K: u8 = 1;"),
+  "app/main/x.rs": lines("pub const K: u8 = 2;"),
+  // The file's `#![cfg]` leaves the module out of some builds, and nothing else may give its name.
+  "src/cmd/system.rs": lines("#![cfg(unix)]", "pub const PID: i32 = 1;"),
   // A `use` under `cfg` hides neither a glob nor a scope further out.
   "src/systems.rs": lines(
     "use crate::rates::*;",
@@ -185,9 +192,13 @@ const RATE = "rates.rs RATE";
 describe.each(LAYERS)("a Rust value read of another file's name, %s", (layer) => {
   test("each read a `use` or a module's path proves makes one edge to the declaration, and no other read makes any", () => {
     expect(readsIn(layer, "edges")).toEqual([
+      "of_start -> app/start.rs K",
+      "of_child -> app/main/x.rs K",
+      "main -> app/x.rs K",
       "of_root -> lib.rs OPEN",
       "of_root -> cmd/main.rs OPEN",
       "of_root -> cmd/main/step.rs STEP",
+      "of_system -> cmd/system.rs PID",
       `at_root -> ${RATE}`,
       "at_root -> rates.rs LIMIT",
       "of_the_name -> shade.rs shade",

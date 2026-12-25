@@ -61,31 +61,28 @@ enum Layout {
 /// What makes `file` a crate's root where no `mod` line declares it, None when nothing does.
 fn layout_of(file: &str) -> Option<Layout> {
     let name = posix::basename(file);
-    if folder_name(file) == SOURCES && name == LIBRARY {
+    let folder = posix::dirname(file);
+    // `tests/a.rs`, and `tests/a/main.rs`. Among a package's code a folder of that name is a module's.
+    let in_folder = |names: &[&str]| {
+        let own = (name == BINARY).then_some(folder.as_str());
+        let mut paths = [Some(file), own].into_iter().flatten();
+        paths.any(|path| {
+            let holder = posix::dirname(path);
+            let is_named = names.contains(&posix::basename(&holder).as_str());
+            is_named && !holder.split('/').any(|part| part == SOURCES)
+        })
+    };
+    let in_binaries =
+        |path: &str| folder_name(path) == BINARIES && folder_name(&posix::dirname(path)) == SOURCES;
+    let in_sources = folder_name(file) == SOURCES;
+    if (in_sources && name == LIBRARY) || in_folder(&TESTS) {
         return Some(Layout::Crate);
     }
-    if folder_name(file) == SOURCES && name == BINARY {
+    if (name == BINARY && (in_sources || in_binaries(&folder)))
+        || in_binaries(file)
+        || in_folder(&[EXAMPLES])
+    {
         return Some(Layout::Program);
-    }
-    // `tests/a.rs`, and `tests/a/main.rs`.
-    let folder = posix::dirname(file);
-    let of_folder = (name == BINARY).then_some(folder.as_str());
-    for path in [Some(file), of_folder].into_iter().flatten() {
-        let holder = folder_name(path);
-        let in_sources = |at: &str| at.split('/').any(|part| part == SOURCES);
-        if holder == BINARIES && folder_name(&posix::dirname(path)) == SOURCES {
-            return Some(Layout::Program);
-        }
-        // A folder of that name among a package's code is a module's.
-        if in_sources(&folder) {
-            continue;
-        }
-        if holder == EXAMPLES {
-            return Some(Layout::Program);
-        }
-        if TESTS.contains(&holder.as_str()) {
-            return Some(Layout::Crate);
-        }
     }
     let named = [LIBRARY, BINARY].contains(&name.as_str()) || folder_name(file) == BINARIES;
     named.then_some(Layout::Name)
@@ -305,14 +302,26 @@ impl ModuleTree {
     }
 
     /// Whether Cargo may build `file` as a crate too where a `mod` line declares it: by its place, or
-    /// as a program `Cargo.toml` names, which has a `main` written in it.
+    /// named in `Cargo.toml` as a program, which has a `main` written in it, or as the library a
+    /// program beside it declares by mistake, `mod lib;`.
     fn is_built(&self, file: &str) -> bool {
         let main = self.held(file, &[], MAIN);
         match layout_of(file) {
             Some(Layout::Crate) => true,
             Some(Layout::Program) => main.contains(&ModuleItem::Entry),
-            _ => main.iter().any(|item| matches!(item, ModuleItem::Value(_))),
+            _ => {
+                let is_written = main.iter().any(|item| matches!(item, ModuleItem::Value(_)));
+                is_written || (posix::basename(file) == LIBRARY && self.is_declared_beside(file))
+            }
         }
+    }
+
+    /// Whether a file of the same folder that is no `mod.rs` may declare `file`.
+    fn is_declared_beside(&self, file: &str) -> bool {
+        self.declarations(file).any(|d| {
+            posix::dirname(&d.line.file) == posix::dirname(file)
+                && posix::basename(&d.line.file) != FOLDER_MODULE
+        })
     }
 
     /// Whether `file`, which no line declares, is a crate's root by its place or its name. In the
@@ -1380,6 +1389,42 @@ mod tests {
                 ("app/main.rs", "pub const fn f() -> u8 { super::K }"),
             ],
             Some("app/start.rs"),
+        ),
+        (
+            "a program declares the library beside it, which is a crate too",
+            &[
+                ("app/main.rs", "pub const K: u8 = 1; mod lib; fn main() {}"),
+                (
+                    "app/lib.rs",
+                    "pub const K: u8 = 2; pub const fn f() -> u8 { crate::K }",
+                ),
+            ],
+            None,
+        ),
+        (
+            "a module with a main, which Cargo.toml may name a program",
+            &[
+                ("app/lib.rs", "pub const K: u8 = 1; mod x;"),
+                (
+                    "app/x.rs",
+                    "pub const K: u8 = 2; pub const fn f() -> u8 { crate::K } fn main() {}",
+                ),
+            ],
+            None,
+        ),
+        (
+            "a benchmark in a folder src, which another declares",
+            &[
+                (
+                    "benches/all.rs",
+                    "pub const K: u8 = 1; mod src { mod main; }",
+                ),
+                (
+                    "benches/src/main.rs",
+                    "pub const K: u8 = 2; pub const fn f() -> u8 { crate::K }",
+                ),
+            ],
+            None,
         ),
         (
             "a test declares a main.rs, which Cargo builds too",
