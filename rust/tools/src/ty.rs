@@ -52,7 +52,7 @@ use crate::contract::{
 };
 use crate::kit::{CopyPlaces, at_least, version_numbers};
 use crate::lsp::{LanguageServer, file_uri, uri_path};
-use crate::pyrefly::{distributions, packages_of, reads_file, write_repo};
+use crate::pyrefly::{TY_CONFIG_FILES, distributions, name_of, packages_of, write_repo};
 use crate::pytest_fixtures::answer_fixtures;
 use crate::python_env::{Environment, NO_ENVIRONMENT, environment_of};
 use crate::python_init::Constructions;
@@ -1930,7 +1930,7 @@ fn run_in(
     modules: PythonModules,
 ) -> Result<Vec<ToolAnswer>, String> {
     let folder = scratch.join("repo");
-    let files = write_repo(&folder, &input.files, input.read)?;
+    let files = write_repo(&folder, &input.files, &TY_CONFIG_FILES, input.read)?;
     let rels: Vec<String> = files.iter().map(|(r, _)| r.clone()).collect();
     let texts: Vec<String> = files.iter().map(|(_, t)| t.clone()).collect();
     let root = folder.to_string_lossy().into_owned();
@@ -2070,7 +2070,7 @@ impl LanguageTool for TyTool {
     }
 
     fn reads(&self, path: &str) -> bool {
-        reads_file(path)
+        TY_CONFIG_FILES.contains(&name_of(path))
     }
 
     fn open(&self, repo_dir: &Path, found: &FoundCopy, places: &CopyPlaces) -> Opened {

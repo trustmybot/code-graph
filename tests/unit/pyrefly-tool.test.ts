@@ -422,6 +422,9 @@ describe("a settings file Pyrefly cannot be given in full", () => {
     ["the root's, not TOML 1.0", NOT_TOML("pyrefly.toml"), rootNames("pyrefly.toml", LIBS + NOT_TOML_1_0)],
     ["the root's, with a build system", PROGRAM("pyrefly.toml"), rootNames("pyrefly.toml", `${LIBS}build-system = { type = "buck" }\n`)],
     ["the root's pyproject.toml, with an escaped key", PROGRAM("pyproject.toml"), rootNames("pyproject.toml", `[tool.pyrefly]\n${LIBS}"\\u0065xtends" = "more.toml"\n`)],
+    ["the root's .pyrefly.toml, not TOML 1.0", NOT_TOML(".pyrefly.toml"), rootNames(".pyrefly.toml", LIBS + NOT_TOML_1_0)],
+    ["the root's .pyrefly.toml, which extends another", PROGRAM(".pyrefly.toml"), rootNames(".pyrefly.toml", `${LIBS}extends = "more.toml"\n`)],
+    ["a nested project's .pyrefly.toml, with a script command", PROGRAM("tools/.pyrefly.toml"), { ...rootNames("pyrefly.toml", LIBS), "tools/.pyrefly.toml": 'script-command = ["run"]\n' }],
     ["a nested project's settings for mypy", NOT_TOML("one/pyproject.toml"), callsThrough("one/", OVER_LINES + MYPY)],
     ["the root's settings for mypy", NOT_TOML("pyproject.toml"), callsThrough("", OVER_LINES + MYPY)],
     ["the root's settings for pyright", NOT_TOML("pyproject.toml"), callsThrough("", OVER_LINES + PYRIGHT)],
@@ -461,12 +464,32 @@ describe("a settings file Pyrefly cannot be given in full", () => {
 
   test.each([
     ["Pyrefly's own", "tools/pyrefly.toml", "search-path = 3\n"],
+    ["Pyrefly's own .pyrefly.toml", "tools/.pyrefly.toml", "search-path = 3\n"],
+    ["Pyrefly's own .pyrefly.toml that names a folder", "tools/.pyrefly.toml", `search-path = 3\n${LIBS}`],
     ["another tool's", "tools/pyproject.toml", "[project]\na = 1\na = 1\n"],
   ])("%s that only Pyrefly finds it cannot read: its answers are not used, and the note names the file", async (_, file, text) => {
     environmentOf(["reqs"]);
     const { calls, note } = await indexed({ ...rootNames("pyrefly.toml", LIBS), [file]: text });
     expect(goOf(calls)).toEqual(["unresolved", "unresolved"]);
     expect(note).toContain(`Pyrefly could not read its settings in ${file}: `);
+  });
+
+  test.each([
+    ["mypy.ini", "[mypy\nmypy_path = libs\n"],
+    ["pyrightconfig.json", '{ "extraPaths": ["libs"]'],
+    ["pyrightconfig.json", '{ "extraPaths": "libs" }'],
+    ["tools/mypy.ini", "[mypy\nmypy_path = libs\n"],
+  ])("%s of the text %j, which Pyrefly cannot read: its answers are not used, and the note names the file", async (file, text) => {
+    environmentOf(["reqs"]);
+    const { calls, note } = await indexed(rootNames(file, text));
+    expect(goOf(calls)).toEqual(["unresolved", "unresolved"]);
+    expect(note).toContain(`Pyrefly could not read its settings in ${file}: `);
+  });
+
+  test("one Pyrefly does not take, as its own settings file comes first, stops nothing", async () => {
+    const { calls, note } = await indexed({ ...rootNames("pyrefly.toml", LIBS), "mypy.ini": "[mypy\n", "pyrightconfig.json": "{" });
+    expect(goOf(calls)).toEqual(["libs/reqs/__init__.py", "libs/reqs/__init__.py"]);
+    expect(note).not.toContain("could not read");
   });
 
   /** The values PYREFLY_CONFIG has below; each file named sets another folder than the repo's settings do. */
@@ -517,5 +540,127 @@ describe("a settings file Pyrefly cannot be given in full", () => {
     expect(checks()).toBeGreaterThan(0);
     const { calls } = read();
     expect(goOf(calls)).toEqual(["libs/reqs/__init__.py", "libs/reqs/__init__.py"]);
+  });
+});
+
+/** The settings files Pyrefly takes import paths from, beside `pyrefly.toml` and `pyproject.toml`. */
+describe("settings in .pyrefly.toml, mypy.ini and pyrightconfig.json", () => {
+  const GO = "def go() -> None:\n    return None\n";
+  /** Each settings file's text that names one folder of import paths. */
+  const names: Record<string, (folder: string) => string> = {
+    "pyrefly.toml": (folder) => `search-path = ["${folder}"]\n`,
+    ".pyrefly.toml": (folder) => `search-path = ["${folder}"]\n`,
+    "[tool.pyrefly]": (folder) => `[tool.pyrefly]\nsearch-path = ["${folder}"]\n`,
+    "[tool.mypy]": (folder) => `[tool.mypy]\nmypy_path = "${folder}"\n`,
+    "[tool.pyright]": (folder) => `[tool.pyright]\nextraPaths = ["${folder}"]\n`,
+    "mypy.ini": (folder) => `[mypy]\nmypy_path = ${folder}\n`,
+    "pyrightconfig.json": (folder) => `{\n  // import paths\n  "extraPaths": ["${folder}"],\n}\n`,
+  };
+
+  /** The folder Pyrefly finds imports in for `shop/app.py`, run in the repo itself. */
+  function ownSearchPath(): string {
+    const { PYREFLY_CONFIG: _, ...env } = process.env;
+    const run = Bun.spawnSync([pyrefly(), "dump-config", "--skip-interpreter-query", "--", "shop/app.py"], { cwd: repo, env });
+    const line = run.stdout.toString().split("\n").find((l) => l.includes("Search path (from config file)"));
+    const [folder] = JSON.parse(line!.slice(line!.indexOf(": ") + 2)) as string[];
+    return path.relative(repo, folder!);
+  }
+
+  /** The settings files, by the name above and the folder each is in; the one whose folder of imports Pyrefly takes is first. */
+  const ORDERS: [string, [string, string][]][] = [
+    [".pyrefly.toml alone", [[".pyrefly.toml", ""]]],
+    ["mypy.ini alone", [["mypy.ini", ""]]],
+    ["pyrightconfig.json alone", [["pyrightconfig.json", ""]]],
+    ["each in the code's own folder: .pyrefly.toml", [[".pyrefly.toml", "shop/"]]],
+    ["each in the code's own folder: mypy.ini", [["mypy.ini", "shop/"]]],
+    ["each in the code's own folder: pyrightconfig.json", [["pyrightconfig.json", "shop/"]]],
+    ["pyrefly.toml before .pyrefly.toml", [["pyrefly.toml", ""], [".pyrefly.toml", ""]]],
+    [".pyrefly.toml before pyproject.toml's table for Pyrefly", [[".pyrefly.toml", ""], ["[tool.pyrefly]", ""]]],
+    ["pyproject.toml's table for Pyrefly before mypy.ini", [["[tool.pyrefly]", ""], ["mypy.ini", ""]]],
+    ["mypy.ini before pyrightconfig.json", [["mypy.ini", ""], ["pyrightconfig.json", ""]]],
+    ["mypy.ini before pyproject.toml's table for mypy", [["mypy.ini", ""], ["[tool.mypy]", ""]]],
+    ["pyrightconfig.json before pyproject.toml's table for mypy", [["pyrightconfig.json", ""], ["[tool.mypy]", ""]]],
+    ["a parent's .pyrefly.toml before the code's own mypy.ini", [[".pyrefly.toml", ""], ["mypy.ini", "shop/"]]],
+    ["the code's own .pyrefly.toml before a parent's pyrefly.toml", [[".pyrefly.toml", "shop/"], ["pyrefly.toml", ""]]],
+    ["the code's own pyrightconfig.json before a parent's mypy.ini", [["pyrightconfig.json", "shop/"], ["mypy.ini", ""]]],
+    ["a parent's pyproject.toml with a table for mypy before the code's own mypy.ini", [["[tool.mypy]", ""], ["mypy.ini", "shop/"]]],
+    ["two in the code's folder and one above", [["mypy.ini", "shop/"], ["pyrightconfig.json", "shop/"], ["pyrightconfig.json", ""]]],
+  ];
+  test.each(ORDERS)("%s: a call goes where Pyrefly finds it when run in the repo itself", async (_, settings) => {
+    const files: Record<string, string> = { "shop/app.py": "import reqs\n\n\ndef of_reqs() -> None:\n    reqs.go()\n" };
+    const folders = settings.map(([file, dir], i) => {
+      const name = file.startsWith("[") ? "pyproject.toml" : file;
+      files[`${dir}${name}`] = names[file]!(`libs${i}`);
+      files[`${dir}libs${i}/reqs.py`] = GO;
+      return `${dir}libs${i}`;
+    });
+    const { calls, note } = await indexed(files);
+    expect(ownSearchPath()).toBe(folders[0]!);
+    expect(calls.map((c) => c.dst)).toEqual([`${folders[0]}/reqs.py`]);
+    expect(note).not.toContain("Pyrefly was not started");
+  });
+
+  test("a folder of the repo with a package's name is not taken for the one mypy.ini names", async () => {
+    const files = { "app/main.py": callsGo(["reqs"]), "app/__init__.py": "", "reqs/__init__.py": GO, "mypy.ini": "[mypy]\nmypy_path = libs\n", "libs/reqs/__init__.py": GO };
+    const { calls } = await indexed(files);
+    expect(calls.filter((c) => c.state === "resolved").map((c) => c.dst)).toEqual(["libs/reqs/__init__.py"]);
+  });
+
+  test("setup.cfg and tox.ini name no import paths for Pyrefly", async () => {
+    const mypy = "[mypy]\nmypy_path = libs\n";
+    expect((await index({ "setup.cfg": mypy, "tox.ini": mypy, "libs/reqs.py": GO }, ["reqs"])).calls).toEqual({ reqs: "unresolved" });
+  });
+
+  test("a changed settings file makes the layer stale, and its new import path is followed", async () => {
+    const files = { "app/__init__.py": "", "app/main.py": callsGo(["reqs"]), "one/reqs.py": GO, "two/reqs.py": GO };
+    for (const file of [".pyrefly.toml", "mypy.ini", "pyrightconfig.json"]) {
+      rmSync(repo, { recursive: true, force: true });
+      expect((await indexed({ ...files, [file]: names[file]!("one") })).calls.map((c) => c.dst)).toEqual(["one/reqs.py"]);
+      expect(await runIndex()).toContain("current");
+      commitFiles(repo, { [file]: names[file]!("two") }, "move the import path");
+      expect(await runIndex()).not.toContain("current");
+      expect(read().calls.map((c) => c.dst)).toEqual(["two/reqs.py"]);
+    }
+  });
+
+  test.each([
+    [".pyrefly.toml", (python: string) => `python-interpreter-path = "${python}"\nsite-package-path = ["${extra}"]\n`, BOTH],
+    ["mypy.ini", (python: string) => `[mypy]\npython_executable = ${python}\n`, { extpkg: "external", extra: "unresolved" }],
+  ])("the interpreter %s names stands for its environment and is not started", async (file, text, expected) => {
+    const env = path.join(scratch, "env");
+    const python = environment(env, "pyvenv.cfg");
+    // By mypy's settings Pyrefly takes types only from a package that says it has them.
+    writeFiles(path.join(env, "lib", "python3.12", "site-packages"), { "extpkg/py.typed": "" });
+    const { calls, note } = await index({ [file]: text(python) });
+    expect(calls).toEqual(expected);
+    expect(note).not.toContain(NO_ENVIRONMENT);
+    expect(existsSync(started)).toBe(false);
+  });
+
+  describe("the folder pyrightconfig.json names in stubPath", () => {
+    const STUBS = '{ "stubPath": "stubs" }\n';
+    beforeEach(() => {
+      installed(path.join(scratch, "site"), "extpkg");
+      pythonOnPath(path.join(scratch, "site"));
+    });
+
+    test("is read beside the environment's packages, and before them", async () => {
+      const files = { "pyrightconfig.json": STUBS, "stubs/own/__init__.py": GO, "stubs/extpkg/__init__.py": GO };
+      const { calls } = await indexed({ "app/__init__.py": "", "app/main.py": callsGo(["own", "extpkg"]), ...files });
+      expect(calls.map((c) => c.dst)).toEqual(["stubs/own/__init__.py", "stubs/extpkg/__init__.py"]);
+    });
+
+    test("for a part of the code keeps Pyrefly from starting, and the note names the file", async () => {
+      const checks = countChecks();
+      const { note } = await index({ "one/pyrightconfig.json": STUBS, "one/use.py": "import own\n", "one/stubs/own/__init__.py": GO }, ["extpkg"]);
+      expect(checks()).toBe(0);
+      expect(note).toContain("one/pyrightconfig.json names a folder of stub files for a part of the code");
+    });
+
+    test("stops nothing when it holds stub files alone, which Pyrefly is not given", async () => {
+      const { calls, note } = await index({ "one/pyrightconfig.json": STUBS, "one/use.py": "import own\n", "one/stubs/own/__init__.pyi": "def go() -> None: ...\n" }, ["extpkg"]);
+      expect(calls).toEqual({ extpkg: "external" });
+      expect(note).not.toContain("stub files");
+    });
   });
 });

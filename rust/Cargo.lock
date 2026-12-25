@@ -249,6 +249,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "code-graph-extract",
+ "code-graph-resolve",
  "flate2",
  "libc",
  "regex",
