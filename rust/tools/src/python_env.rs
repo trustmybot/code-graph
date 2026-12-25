@@ -644,6 +644,8 @@ mod tests {
             "[mypy]\npython_executable =\n",
             "[mypy-shop.*]\npython_executable = v/bin/python\n",
             "# python_executable = v/bin/python\n",
+            "[mypy]\npython_executable = v/bin/python\n[mypy-shop.*\n",
+            "[mypy]\npython_executable = v/bin/python\n= 3\n",
         ] {
             assert_eq!(named(text), None, "{text}");
         }

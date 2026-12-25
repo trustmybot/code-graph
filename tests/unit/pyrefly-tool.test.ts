@@ -1,7 +1,7 @@
 // The packages Pyrefly reads (rust/tools/src/pyrefly.rs, python_env.rs; docs/CODE_GRAPH.md, "Which
 // environment"): for each file, the folders its own settings file names, then the environment chosen
 // for the repo; the environment alone once some file is under no settings file; and nothing at all
-// when a settings file cannot be given to Pyrefly in full. The command line indexes a repo with the
+// when a settings file of its own cannot be given to Pyrefly in full. The command line indexes a repo with the
 // real Pyrefly; every other program is a stand-in.
 import { afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -475,7 +475,7 @@ describe("a settings file Pyrefly cannot be given in full", () => {
   });
 
   describe("settings for mypy or pyright that Pyrefly cannot read cost themselves alone", () => {
-    const NOTE = "Pyrefly goes on without the settings for mypy or pyright that it could not read, as it does in the repo itself, in";
+    const NOTE = "settings for mypy or pyright it could not read are left out, as they are in the repo itself:";
     /** Only types answer `of_typed`. */
     const TYPED = { "app/__init__.py": "", "app/box.py": "class Box:\n    def go(self) -> None:\n        return None\n\n\ndef build():\n    return Box()\n", "app/use.py": "from app.box import build\n\n\ndef of_typed() -> None:\n    build().go()\n" };
     const FLOAT = { mypy: "[tool.mypy]\npython_version = 3.11\n", pyright: "[tool.pyright]\npythonVersion = 3.11\n" };

@@ -1850,7 +1850,7 @@ impl OpenedTool for OpenedPyrefly {
                 n => format!(" (and those in {} other files)", n - 1),
             };
             sink.note(&format!(
-                "Pyrefly goes on without the settings for mypy or pyright that it could not read, as it does in the repo itself, in {said}{others}"
+                "settings for mypy or pyright it could not read are left out, as they are in the repo itself: {said}{others}"
             ));
         }
         sink.read_from(&checked.site_packages);
