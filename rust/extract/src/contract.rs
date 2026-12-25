@@ -211,6 +211,11 @@ pub struct ExtractedEdge {
     /// 1 on a name written as a call inside a macro's input, which the parser cannot see as code (`inMacro`).
     #[serde(rename = "inMacro", skip_serializing_if = "Option::is_none")]
     pub in_macro: Option<u32>,
+    /// 1 on a call or a read in Rust whose name the file gives in some builds alone, and no other
+    /// scope of the file may give in the rest: no proof in a file an `include!` takes in, whose other
+    /// names the file does not hold (`unlessIncluded`).
+    #[serde(rename = "unlessIncluded", skip_serializing_if = "Option::is_none")]
+    pub unless_included: Option<u32>,
     /// On a `reads_config` edge, the path of the key the code reads, outermost part first (`key`).
     /// In Python, on an edge that names a member of a dotted name, the module that name may be: a
     /// module as an import writes it, then each name looked up from there; on an `import`
@@ -371,6 +376,8 @@ pub enum ExtractedExport {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         includes: Option<String>,
     },
+    /// A Rust file takes in the file at `path`, from its own folder, by an `include!` in any place.
+    Included { path: String },
 }
 
 /// What a name of a Rust module is (`ExtractedExport::Item`).
@@ -392,6 +399,9 @@ pub enum ModuleItem {
     /// `#[path]` attribute names. For a file's own module, the
     /// file is under `cfg` as a whole.
     Unproven,
+    /// Some build leaves out what the file's own module has under the name, and nothing else written
+    /// there may give it then; an `include!` that takes the file in may.
+    Conditional,
     /// The file may hold the `main` a binary starts at: an item, a glob or a macro gives it.
     Entry,
     /// Under the name `self`: the module has a `mod` line, and a glob import or a macro in an item's

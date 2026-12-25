@@ -529,7 +529,12 @@ struct Mark {
     hint: Option<String>,
     target: Option<usize>,
     through: Option<(String, String)>,
+    unless_included: bool,
 }
+
+/// A symbol of the file a name is, with whether it is one `unless_included`
+/// (`ExtractedEdge::unless_included`).
+type Target = (usize, bool);
 
 struct RustFile<'a, 't> {
     src: &'a Source16,
@@ -596,6 +601,7 @@ impl<'a, 't> RustFile<'a, 't> {
                     pos: mark.pos,
                     target: mark.target,
                     key: mark.through.map(|(module, name)| vec![module, name]),
+                    unless_included: mark.unless_included.then_some(1),
                     ..Default::default()
                 },
             );
@@ -618,7 +624,7 @@ impl<'a, 't> RustFile<'a, 't> {
                 CallAt {
                     bound: Some("value"),
                     pos: start(name),
-                    target,
+                    target: target.map(|(row, _)| row),
                     in_macro: Some(1),
                     ..Default::default()
                 },
@@ -635,9 +641,9 @@ impl<'a, 't> RustFile<'a, 't> {
             let last = name.child_by_field_name("name").unwrap_or(name);
             let text = self.text(last);
             let own = (last == name).then(|| self.read_target(name, &text, in_macro));
-            let Some(target) = own.flatten() else {
+            let Some((target, unless_included)) = own.flatten() else {
                 // The resolver finds what another module, or a `use` of this one, gives.
-                if let Some((module, original)) = self.used_from(name, in_macro)
+                if let Some(((module, original), unless_included)) = self.used_from(name, in_macro)
                     && read_through.insert((scope, module.clone(), original.clone()))
                 {
                     self.out.push_edge(ExtractedEdge {
@@ -648,6 +654,7 @@ impl<'a, 't> RustFile<'a, 't> {
                         pos: Some(start(last)),
                         hint: Some(module),
                         in_macro: in_macro.then_some(1),
+                        unless_included: unless_included.then_some(1),
                         ..Default::default()
                     });
                 }
@@ -662,6 +669,7 @@ impl<'a, 't> RustFile<'a, 't> {
                     pos: Some(start(name)),
                     target: Some(target),
                     in_macro: in_macro.then_some(1),
+                    unless_included: unless_included.then_some(1),
                     ..Default::default()
                 });
             }
@@ -740,6 +748,9 @@ impl<'a, 't> RustFile<'a, 't> {
             self.files_named(node);
         } else if is_module_scope(node) {
             self.macros_called(node);
+        }
+        if matches!(t, MACRO_INVOCATION | TOKEN_TREE) {
+            self.files_taken_in(node);
         }
         // What an item holds is test code when the item is, at any depth.
         let marked;
@@ -1106,15 +1117,18 @@ impl<'a, 't> RustFile<'a, 't> {
     /// What a name alone, read or called, names where it is written: as `lookup` finds it, but for
     /// an item that some build with the node leaves out. Such an item hides nothing, so it is the
     /// one only where no scope further out declares the name, none may hold it unwritten, and the
-    /// prelude has none. With `past_open`, a macro in a block may still give it.
+    /// prelude has none. With `past_open`, a macro in a block may still give it. With the item,
+    /// whether the lookup came to rest on the whole of the file for such an item, so that it is
+    /// proven `unless_included`.
     fn lookup_used(
         &mut self,
         node: Node<'t>,
         name: &str,
         space: Space,
         past_open: bool,
-    ) -> Option<Binding<'t>> {
+    ) -> Option<(Binding<'t>, bool)> {
         let mut found = None;
+        let mut of_file = false;
         for n in ancestors(node) {
             let module = is_module_scope(n);
             if n.kind() != "block" && !module {
@@ -1128,7 +1142,9 @@ impl<'a, 't> RustFile<'a, 't> {
             match (scope.named(name, space), found) {
                 ([], None) if scope.open && !past_open => return None,
                 ([], _) => {}
-                ([one], None) if !one.may_be_missing(node, src) => return Some(*one),
+                ([one], None) if !one.may_be_missing(node, src) => {
+                    return Some((*one, false));
+                }
                 ([one], None) => found = Some(*one),
                 _ => return None,
             }
@@ -1136,6 +1152,7 @@ impl<'a, 't> RustFile<'a, 't> {
                 return None;
             }
             if module {
+                of_file = n.kind() == "source_file";
                 break;
             }
         }
@@ -1143,7 +1160,9 @@ impl<'a, 't> RustFile<'a, 't> {
             Space::Values => PRELUDE_VALUES,
             Space::Types => PRELUDE_ENUMS,
         };
-        found.filter(|_| !prelude.contains(&name))
+        found
+            .filter(|_| !prelude.contains(&name))
+            .map(|item| (item, of_file))
     }
 
     /// The type item of the file `Self` names around a node; `None` outside an implementation or
@@ -1201,7 +1220,7 @@ impl<'a, 't> RustFile<'a, 't> {
         };
         let pos = start(name_node);
         let name = self.text(name_node);
-        let (whole, hint, target) = match path {
+        let (whole, hint, found) = match path {
             None => (name_node, None, self.value_target(call, &name, false)),
             Some(path) => {
                 let owner = self.text(path);
@@ -1211,9 +1230,12 @@ impl<'a, 't> RustFile<'a, 't> {
                 (whole, Some(member_hint(&owner)), target.flatten())
             }
         };
-        let through = match target {
-            Some(_) => None,
-            None => self.used_from(whole, false),
+        let (target, through, unless_included) = match found {
+            Some((row, alone)) => (Some(row), None, alone),
+            None => match self.used_from(whole, false) {
+                Some((through, alone)) => (None, Some(through), alone),
+                None => (None, None, false),
+            },
         };
         Mark {
             name,
@@ -1221,6 +1243,7 @@ impl<'a, 't> RustFile<'a, 't> {
             hint,
             target,
             through,
+            unless_included,
         }
     }
 
@@ -1232,9 +1255,10 @@ impl<'a, 't> RustFile<'a, 't> {
         name: &str,
         space: Space,
         in_macro: bool,
-    ) -> Option<Binding<'t>> {
+    ) -> Option<(Binding<'t>, bool)> {
         if in_macro {
-            self.lookup(at, name, space, true)
+            let candidate = self.lookup(at, name, space, true);
+            candidate.map(|item| (item, false))
         } else {
             self.lookup_used(at, name, space, false)
         }
@@ -1242,12 +1266,12 @@ impl<'a, 't> RustFile<'a, 't> {
 
     /// The node a one-segment path called at `at` names, when the file's scopes prove one;
     /// `in_macro` as `lookup_called` reads it.
-    fn value_target(&mut self, at: Node<'t>, name: &str, in_macro: bool) -> Option<usize> {
+    fn value_target(&mut self, at: Node<'t>, name: &str, in_macro: bool) -> Option<Target> {
         if name == SELF_TYPE {
             // `Self(…)` in an implementation for a tuple struct of the file constructs that struct.
             self.self_item(at)
                 .filter(|item| is_tuple_struct(*item))
-                .and_then(|item| self.node_of.get(&item.id()).copied())
+                .and_then(|item| self.target_at(item, self.is_alone_for(item, at)))
         } else if self.bound_locally(at, name) {
             // A local variable of the name hides every item of it.
             None
@@ -1255,12 +1279,26 @@ impl<'a, 't> RustFile<'a, 't> {
             // A function resolves to itself; a tuple struct's constructor to the struct; a
             // global variable to its node.
             match self.lookup_called(at, name, Space::Values, in_macro) {
-                Some(
+                Some((
                     Binding::Function(item) | Binding::TupleStruct(item) | Binding::Data(item),
-                ) => self.node_of.get(&item.id()).copied(),
+                    alone,
+                )) => self.target_at(item, alone),
                 _ => None,
             }
         }
+    }
+
+    fn target_at(&self, item: Node<'t>, alone: bool) -> Option<Target> {
+        self.node_of.get(&item.id()).map(|&row| (row, alone))
+    }
+
+    /// Whether `item`, the type of the implementation around `at`, is an item of the file's own
+    /// module that some build with `at` leaves out: it is then that type `unless_included`.
+    fn is_alone_for(&self, item: Node<'t>, at: Node<'t>) -> bool {
+        let is_of_file = ancestors(item)
+            .find(|n| is_module_scope(*n))
+            .is_some_and(|n| n.kind() == "source_file");
+        is_of_file && is_conditional(item, self.src) && !is_there_with(item, at, self.src)
     }
 
     /// The node a one-segment path read as a value at `at` names, when the file's scopes prove
@@ -1269,18 +1307,19 @@ impl<'a, 't> RustFile<'a, 't> {
     /// name hides the items. In a macro's input (`in_macro`) what is found is a candidate, as for
     /// a call there, and only a function, a constant or a static: a tuple struct's name is as often
     /// written as a type.
-    fn read_target(&mut self, at: Node<'t>, name: &str, in_macro: bool) -> Option<usize> {
+    fn read_target(&mut self, at: Node<'t>, name: &str, in_macro: bool) -> Option<Target> {
         if self.bound_locally(at, name) || self.generic_around(at, name) {
             return None;
         }
-        match self.lookup_used(at, name, Space::Values, in_macro)? {
-            Binding::Function(item) => self.node_of.get(&item.id()).copied(),
-            Binding::TupleStruct(item) if !in_macro => self.node_of.get(&item.id()).copied(),
+        let (found, alone) = self.lookup_used(at, name, Space::Values, in_macro)?;
+        match found {
+            Binding::Function(item) => self.target_at(item, alone),
+            Binding::TupleStruct(item) if !in_macro => self.target_at(item, alone),
             Binding::Data(item) => self
                 .node_of
                 .get(&item.id())
                 .or_else(|| self.data_fields.get(&item.id()))
-                .copied(),
+                .map(|&row| (row, alone)),
             _ => None,
         }
     }
@@ -1293,18 +1332,20 @@ impl<'a, 't> RustFile<'a, 't> {
         owner: &str,
         name: &str,
         in_macro: bool,
-    ) -> Option<usize> {
-        let item = if owner == SELF_TYPE {
-            self.self_item(at)
+    ) -> Option<Target> {
+        let found = if owner == SELF_TYPE {
+            let item = self.self_item(at);
+            item.map(|item| (item, self.is_alone_for(item, at)))
         } else if !self.generic_around(at, owner) {
             match self.lookup_called(at, owner, Space::Types, in_macro) {
-                Some(Binding::Enum(item)) => Some(item),
+                Some((Binding::Enum(item), alone)) => Some((item, alone)),
                 _ => None,
             }
         } else {
             None
         };
-        item.filter(|i| i.kind() == "enum_item" && self.has_tuple_variant(*i, name))
-            .and_then(|i| self.node_of.get(&i.id()).copied())
+        found
+            .filter(|(i, _)| i.kind() == "enum_item" && self.has_tuple_variant(*i, name))
+            .and_then(|(i, alone)| self.target_at(i, alone))
     }
 }

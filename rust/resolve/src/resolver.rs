@@ -748,7 +748,8 @@ impl Resolver {
                 | ExtractedExport::All { .. }
                 | ExtractedExport::Item { .. }
                 | ExtractedExport::Placed { .. }
-                | ExtractedExport::Macro { .. } => {
+                | ExtractedExport::Macro { .. }
+                | ExtractedExport::Included { .. } => {
                     unreachable!("none exports a name by name")
                 }
             };
@@ -902,7 +903,8 @@ impl Resolver {
                     ExtractedExport::All { .. }
                     | ExtractedExport::Item { .. }
                     | ExtractedExport::Placed { .. }
-                    | ExtractedExport::Macro { .. } => {}
+                    | ExtractedExport::Macro { .. }
+                    | ExtractedExport::Included { .. } => {}
                 }
             }
         }
@@ -1645,6 +1647,12 @@ impl Resolver {
         Ok(held.and_then(|held| self.declared_symbol(held, true)))
     }
 
+    /// Whether what the file `from` writes is all that may give the name of `edge`: not so where
+    /// that rests on no `include!` taking the file in, and one does.
+    pub fn holds_every_name(&self, from: &str, edge: &ExtractedEdge) -> bool {
+        edge.unless_included != Some(1) || !self.rust_modules.is_included(from)
+    }
+
     /// The symbol a Rust value read, or a call, of the module at the path `module` names, `name`
     /// there. A read in a macro's input is of no tuple struct, whose name is as often written there as a
     /// type, and a call is of no constant of an inline module, as within a file.
@@ -1718,7 +1726,7 @@ impl Resolver {
     /// What `resolve` gives, told apart from a name that is not known.
     fn definition(&self, from: &str, edge: &ExtractedEdge) -> Answer<ResolvedTarget> {
         let kind = edge.kind.as_str();
-        if NAME_ONLY_EDGES.contains(&kind) {
+        if NAME_ONLY_EDGES.contains(&kind) || !self.holds_every_name(from, edge) {
             return Ok(None);
         }
         if is_go_package_edge(edge) {

@@ -8,7 +8,8 @@ use std::iter;
 use tree_sitter::Node;
 
 use super::conditions::{
-    files_of, files_placed, is_conditional, is_placed, modules_written_around, paths_of,
+    files_included, files_of, files_placed, is_conditional, is_placed, modules_written_around,
+    paths_of,
 };
 use super::{
     Binding, IMPL_ITEM, MOD_ITEM, RustFile, Space, UNNAMED, field_text, is_module_scope, scope_of,
@@ -197,8 +198,14 @@ impl<'t> RustFile<'_, 't> {
     /// Where a name read as a value or called at `at`, which no item of its scopes declares, may be
     /// declared: the module and the name there. A name alone is what a `use` brings in, `RATE`, unless a local
     /// variable or a generic parameter hides it; a longer path starts at a module, which no local
-    /// variable hides, `rates::RATE`. `past_open` as `lookup` reads it.
-    pub(super) fn used_from(&mut self, at: Node<'t>, past_open: bool) -> Option<(String, String)> {
+    /// variable hides, `rates::RATE`. `past_open` as `lookup` reads it, and with the name whether it
+    /// is proven `unless_included`.
+    pub(super) fn used_from(
+        &mut self,
+        at: Node<'t>,
+        past_open: bool,
+    ) -> Option<((String, String), bool)> {
+        let mut unless_included = false;
         let written = names_of(at, self.src)?;
         let mut path = match written.as_slice() {
             [_] => {
@@ -206,11 +213,11 @@ impl<'t> RustFile<'_, 't> {
                 if self.bound_locally(at, &name) || self.generic_around(at, &name) {
                     return None;
                 }
-                let Binding::Used(declaration) =
-                    self.lookup_used(at, &name, Space::Values, past_open)?
-                else {
+                let found = self.lookup_used(at, &name, Space::Values, past_open)?;
+                let (Binding::Used(declaration), alone) = found else {
                     return None;
                 };
+                unless_included = alone;
                 let brought = used(declaration, self.src)
                     .into_iter()
                     .find(|u| u.name.as_ref() == Some(&name))?;
@@ -226,7 +233,7 @@ impl<'t> RustFile<'_, 't> {
         };
         let name = path.pop()?;
         // `use a::{self}` brings in a module, which is no value.
-        (!path.is_empty() && name != OWN_MODULE).then(|| (path.join("::"), name))
+        (!path.is_empty() && name != OWN_MODULE).then(|| ((path.join("::"), name), unless_included))
     }
 
     /// The files the attribute or the token tree `node` may make modules, for the resolver, or the
@@ -252,6 +259,13 @@ impl<'t> RustFile<'_, 't> {
                     path: path.clone(),
                 });
             }
+        }
+    }
+
+    /// The files the macro invocation or the token tree `node` takes in, for the resolver.
+    pub(super) fn files_taken_in(&mut self, node: Node<'t>) {
+        for path in files_included(node, self.src) {
+            self.out.export(ExtractedExport::Included { path });
         }
     }
 
@@ -345,10 +359,16 @@ impl<'t> RustFile<'_, 't> {
                     one,
                     sure && !elsewhere,
                     elsewhere,
+                    [value, module]
+                        .into_iter()
+                        .flatten()
+                        .any(|b| b.is_conditional(src)),
                 )
             })
             .collect();
         let open = scope.open;
+        // Another file may give a name of the file's own module alone, by an `include!` of this one.
+        let of_file = around.is_empty() && !open;
         let has_line = |lines: &[Node<'_>]| {
             let mut files = lines.iter();
             files.any(|item| item.child_by_field_name("body").is_none())
@@ -360,13 +380,16 @@ impl<'t> RustFile<'_, 't> {
                 is: ModuleItem::Open,
             });
         }
-        for (name, value, lines, use_is_one, one, sure, elsewhere) in held {
+        for (name, value, lines, use_is_one, one, sure, elsewhere, conditional) in held {
             let name = plain(&name);
             let given = |is: ModuleItem| ExtractedExport::Item {
                 module: around.join("::"),
                 name: name.clone(),
                 is,
             };
+            if of_file && conditional {
+                self.out.export(given(ModuleItem::Conditional));
+            }
             match value {
                 Some(
                     Binding::Function(item) | Binding::TupleStruct(item) | Binding::Data(item),

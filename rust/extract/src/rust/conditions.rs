@@ -278,12 +278,32 @@ pub fn file_included(call: Node<'_>, src: &Source16) -> Option<String> {
     if !INCLUDE.contains(&name.as_str()) {
         return None;
     }
-    let input = named(call).into_iter().find(|n| n.kind() == TOKEN_TREE)?;
+    path_in(
+        named(call).into_iter().find(|n| n.kind() == TOKEN_TREE)?,
+        src,
+    )
+}
+
+/// The path the input `input` of an `include!` writes as a literal alone.
+fn path_in(input: Node<'_>, src: &Source16) -> Option<String> {
     match tokens_of(input).as_slice() {
         [_, path, _] => literal(*path, src),
         [_, path, comma, _] if comma.kind() == "," => literal(*path, src),
         _ => None,
     }
+}
+
+/// The paths of the files that `node`, a macro invocation or the token tree of a macro's input or
+/// of its body, takes in by an `include!` written right in it.
+pub fn files_included(node: Node<'_>, src: &Source16) -> Vec<String> {
+    if node.kind() != TOKEN_TREE {
+        return file_included(node, src).into_iter().collect();
+    }
+    let tokens = tokens_of(node);
+    let written = tokens.windows(3).filter(|t| {
+        src.text(t[0]) == INCLUDE[0] && t[1].kind() == "!" && t[2].kind() == TOKEN_TREE
+    });
+    written.filter_map(|t| path_in(t[2], src)).collect()
 }
 
 /// The two files of a module `name`, from the folder it is looked for in.
