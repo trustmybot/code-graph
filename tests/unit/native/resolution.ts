@@ -123,7 +123,10 @@ export function resolveInput(files: ReadonlyMap<string, string>, planned: Planne
   let offset = 0;
   for (const { path: file, extraction } of planned) {
     if (extraction === null) continue;
-    if (extraction.exports) exports.push([file, extraction.exports]);
+    // The value of a Rust module's item is a row of its file, and its candidate's id here.
+    const of = offset;
+    const placed = (e: ExtractedExport): ExtractedExport => (e.kind === "item" && typeof e.is === "object" && "value" in e.is ? { ...e, is: { value: of + e.is.value } } : e);
+    if (extraction.exports) exports.push([file, extraction.exports.map(placed)]);
     extraction.symbols.forEach((s, index) => {
       if (s.unnamed !== 1 && s.reach !== "none") {
         const parent = s.reach === "nested" && s.parent !== undefined ? extraction.symbols[s.parent] : undefined;

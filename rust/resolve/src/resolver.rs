@@ -1675,10 +1675,9 @@ impl Resolver {
         Ok(held.and_then(|held| self.declared_symbol(held, true)))
     }
 
-    /// The symbol a Rust value read of another module names. In a macro's input it is no tuple
+    /// The symbol a Rust value read of the module at the path `module` names. In a macro's input it is no tuple
     /// struct, whose name is as often written there as a type.
-    fn rust_value(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
-        let module = edge.hint.as_deref()?;
+    fn rust_value(&self, from: &str, module: &str, edge: &ExtractedEdge) -> Option<u64> {
         let files = &self.file_set;
         self.rust_modules
             .value_of(from, module, &edge.dst_name, files)
@@ -1798,8 +1797,11 @@ impl Resolver {
         if kind == VALUE_REFERENCE && from.ends_with(".py") {
             return Ok(exact(self.python_value(from, edge)?));
         }
-        if kind == VALUE_REFERENCE && from.ends_with(RUST_FILE) {
-            return Ok(exact(self.rust_value(from, edge)));
+        if let Some(module) = edge.hint.as_deref()
+            && kind == VALUE_REFERENCE
+            && from.ends_with(RUST_FILE)
+        {
+            return Ok(exact(self.rust_value(from, module, edge)));
         }
         // A JSX element names its component, which a const may hold (`const Card = memo(...)`): an
         // `instantiates` edge that is no call. A class's `extends` clause makes the same edge.
