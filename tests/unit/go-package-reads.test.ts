@@ -153,9 +153,9 @@ describe.each(["name-based", ...(goFound ? ["type-based"] : [])])("the graph, %s
     ]);
   });
 
-  test("tests-for finds the test that reads a function", () => {
+  test("tests-for finds the test file that reads a function", () => {
     const answer = read((db) => testsFor(db, MAIN_LAYER, ["helper"]));
-    expect(answer.tests.map((t) => t.test)).toEqual(["TestPass"]);
+    expect(answer.tests.map((t) => t.test)).toEqual(["go-shop/use_test.go"]);
   });
 
   test("a function read in another file is not unused; one nothing names is", () => {
