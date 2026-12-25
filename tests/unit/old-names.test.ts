@@ -2,6 +2,8 @@
 // option with an old name answers as with the new one, both together are refused, and no schema,
 // usage text or description names an old one. What an earlier code-graph left on disk, a graph file
 // and an exported knowledge file (tests/fixtures/old-names, written before the rename), reads as it is.
+// The fields renamed in the package's answers (src/native/old-answer-fields.ts) are read by the old
+// names too, and show in no serialized answer.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
@@ -9,7 +11,8 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
-import { type Actor, areaEdges, impact, listAreas, openGraphDb, upsertArea } from "../../src/index.ts";
+import { type Actor, type Area, areaEdges, find, impact, listAreas, lookupSymbol, openGraphDb, projectMap, scope, symbolCard, upsertArea } from "../../src/index.ts";
+import { OLD_ANSWER_FIELDS } from "../../src/native/old-answer-fields.ts";
 import { gitRepo, RECORD_IGNORE } from "../lib/project.ts";
 import { ensureCliBinary } from "./native/cli-binary.ts";
 import { runCli } from "./rust-cli.ts";
@@ -206,6 +209,114 @@ describe("an old input name", () => {
       expect(out).not.toMatch(OLD_WORDS);
       expect(out).not.toMatch(/--may\b/);
     }
+  });
+});
+
+describe("an old answer field", () => {
+  type Held = Record<string, unknown>;
+  const PLACED = [{ path: "src/cart.ts", qualifiedName: "pay" }];
+  const CARD_LISTS = [["possibleCallers", "mayCallers"], ["possibleCallees", "mayCallees"]] as const;
+
+  function answersOf(db: ReturnType<typeof openGraphDb>) {
+    const written = upsertArea(db, PLANNER, { name: "billing", purpose: "Paying.", include: [], exclude: [], symbols: PLACED }, COMMIT);
+    if ("reason" in written) throw new Error(written.reason);
+    const row = db.query("SELECT * FROM symbols WHERE layer = ? AND qualified_name = 'Sale.price'").get(LAYER) as Parameters<typeof symbolCard>[2];
+    return {
+      listAreas: listAreas(db),
+      upsertArea: written,
+      find: [...find(db, LAYER, "total"), ...find(db, LAYER, "tests/shop.test.ts")],
+      projectMap: projectMap(db, LAYER, { path: "tests", depth: 1 }),
+      scope: scope(db, LAYER, { objective: "total", anchors: ["src/shop.ts"] }),
+      symbolCard: symbolCard(db, LAYER, row),
+      lookupSymbol: lookupSymbol(db, LAYER, "total"),
+      impact: impact(db, LAYER, "Sale.price", { includePossible: true }),
+      areaEdges: areaEdges(db, LAYER, { fromCodeType: "test", toCodeType: "product" }),
+    } satisfies Record<keyof typeof OLD_ANSWER_FIELDS, unknown>;
+  }
+
+  test("holds what its new name holds, in every answer that has one", () => {
+    const answers = onGraph(answersOf);
+    const same = (holders: readonly unknown[], names: readonly (readonly [renamed: string, old: string])[]) => {
+      expect(holders.length).toBeGreaterThan(0);
+      for (const holder of holders as Held[]) {
+        for (const [renamed, old] of names) {
+          expect(holder[renamed]).toBeDefined();
+          expect(holder[old]).toEqual(holder[renamed]);
+        }
+      }
+    };
+    const codeType = [["codeType", "lane"]] as const;
+    same(answers.listAreas, [["symbols", "placements"]]);
+    same([answers.upsertArea.area], [["symbols", "placements"]]);
+    for (const kind of ["symbol", "file"]) same(answers.find.filter((hit) => hit.kind === kind), codeType);
+    same(answers.projectMap.dirs.flatMap((dir) => dir.files ?? []), codeType);
+    same(answers.scope.files, codeType);
+    same(answers.scope.tests, codeType);
+    for (const cards of [[answers.symbolCard], answers.lookupSymbol.cards]) {
+      same(cards, [...codeType, ...CARD_LISTS]);
+      same(cards.map((card) => card.more), CARD_LISTS);
+    }
+    same([answers.impact], ["Callers", "Total", "More", "Tests", "TestTotal", "TestMore"].map((end) => [`possible${end}`, `may${end}`] as const));
+    same([answers.areaEdges], [["fromCodeType", "fromLane"], ["toCodeType", "toLane"]]);
+
+    expect(answers.symbolCard.mayCallers).toMatchObject([{ qualifiedName: "total" }]);
+    expect(answers.impact).toHaveProperty("mayTotal", 2);
+    expect(answers.areaEdges).toMatchObject({ fromLane: "test", toLane: "product" });
+  });
+
+  test("is absent where its new name is", () => {
+    onGraph((db) => {
+      expect("mayCallers" in impact(db, LAYER, "Sale.price")).toBe(false);
+      expect("fromLane" in areaEdges(db, LAYER)).toBe(false);
+      expect(find(db, LAYER, "src").filter((hit) => hit.kind === "dir" && "lane" in hit)).toEqual([]);
+    });
+  });
+
+  test("is in no serialized answer, and only an area's placements are listed and copied", () => {
+    const answers = onGraph(answersOf);
+    const old = [...new Set(Object.values(OLD_ANSWER_FIELDS).flatMap((places) => Object.values(places).flatMap((names) => Object.values(names) as string[])))];
+    expect(old.sort()).toEqual(["fromLane", "lane", "mayCallees", "mayCallers", "mayMore", "mayTestMore", "mayTestTotal", "mayTests", "mayTotal", "placements", "toLane"]);
+    for (const answer of Object.values(answers)) {
+      const text = JSON.stringify(answer);
+      expect(old.filter((name) => text.includes(`"${name}"`))).toEqual([]);
+    }
+    const { listAreas: areas, upsertArea: written, ...others } = answers;
+    for (const answer of Object.values(others)) expect(answer as unknown).toEqual(JSON.parse(JSON.stringify(answer)));
+    for (const area of [...areas, written.area]) {
+      expect(Object.keys(area).filter((name) => old.includes(name))).toEqual(["placements"]);
+      expect(Object.keys(JSON.parse(JSON.stringify({ ...area })) as Held)).toEqual(Object.keys(area).filter((name) => name !== "placements"));
+    }
+    expect(JSON.stringify(written.area.placements)).toBe(JSON.stringify(written.area.symbols));
+  });
+
+  test("is read as tmb read an area before the rename", () => {
+    const withWordsApart = (area: Area) => ({ ...area, purpose: area.purpose.trim(), askedAs: "" });
+    const areaAnswer = (stored: Area) => {
+      const area = withWordsApart(stored);
+      const placements = area.placements.map((p) => ({ path: p.path, name: p.qualifiedName, ...(p.present ? {} : { gone: true as const }) }));
+      return { ...area, placements, placed: placements.length };
+    };
+    const copied = ({ name, purpose, parent, include, exclude, placements }: Area) => ({ name, purpose, include, exclude, parent: parent ?? undefined, placements: placements.map(({ path, qualifiedName }) => ({ path, qualifiedName })) });
+    onGraph((db) => {
+      const written = answersOf(db).upsertArea.area;
+      expect(areaAnswer(written)).toMatchObject({ name: "billing", placements: [{ path: "src/cart.ts", name: "pay" }], placed: 1 });
+      expect(listAreas(db).map(areaAnswer).find((area) => area.name === "billing")).toEqual(areaAnswer(written));
+      expect(upsertArea(db, PLANNER, copied(written), COMMIT)).toHaveProperty("area.symbols", written.symbols);
+    });
+  });
+
+  test("goes back into upsertArea with the area it came with, and what the caller sets under either name is written", () => {
+    onGraph((db) => {
+      const { area } = answersOf(db).upsertArea;
+      const sale = [{ path: "src/shop.ts", qualifiedName: "Sale" }];
+      const symbolsOf = (input: object) => {
+        const result = upsertArea(db, PLANNER, { ...area, parent: undefined, ...input }, COMMIT);
+        return "reason" in result ? result.reason : result.area.symbols.map(({ qualifiedName }) => qualifiedName);
+      };
+      expect(symbolsOf({ placements: sale })).toEqual(["Sale"]);
+      expect(symbolsOf({})).toEqual(["pay"]);
+      expect(symbolsOf({ symbols: sale })).toEqual(["Sale"]);
+    });
   });
 });
 

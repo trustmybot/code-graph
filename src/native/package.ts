@@ -11,6 +11,7 @@
 // - the open graph openGraphDb answers is a GraphDatabase (graph-database.ts): bun:sqlite's Database
 //   API over the addon's own connection, so graph.db is opened by one SQLite library in the process
 //   (docs/RUST_MIGRATION.md, "One SQLite library per process");
+// - an answer with a renamed field also carries it under its old name, which no JSON of it shows (old-answer-fields.ts);
 // - a language module (LANGUAGES, languageNamed) holds its data and its tool's facts, not functions;
 //   installTool installs a copy they give, downloading with Rust's own client.
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
@@ -19,6 +20,7 @@ import { DATA_DIR_NAME, GRAPH_SCHEMA_VERSION, PROGRAM_NAME, READ_ONLY_BUSY_TIMEO
 import { classified, classifying } from "./errors.ts";
 import { connectionOf, GraphDatabase } from "./graph-database.ts";
 import * as native from "./index.ts";
+import { withOldFields, withoutAnswered } from "./old-answer-fields.ts";
 import { typescriptProcessScript } from "./typescript-process-path.ts";
 
 type Build = typeof import("../types.ts");
@@ -171,12 +173,12 @@ export const areaFilter: Knowledge["areaFilter"] = (db, layer, options) => remem
 export const symbolAreaFilter: Knowledge["symbolAreaFilter"] = (db, layer, options) => remembered(classifying(() => native.symbolAreaFilterNative(on(db), layer, options)), options);
 export const areaFlags: Knowledge["areaFlags"] = (db, layer) => native.areaFlagsNative(on(db), layer);
 export const areasOf: Knowledge["areasOf"] = (db, paths) => native.areasOfNative(on(db), paths);
-export const listAreas: Knowledge["listAreas"] = (db) => native.listAreasNative(on(db));
+export const listAreas: Knowledge["listAreas"] = (db) => withOldFields("listAreas", native.listAreasNative(on(db)));
 export const mainAreasOfPaths: Knowledge["mainAreasOfPaths"] = (db, paths) => native.mainAreasOfPathsNative(on(db), paths);
 export const removeArea: Knowledge["removeArea"] = (db, name) => native.removeAreaNative(on(db), name);
 export const testFilesOf: Knowledge["testFilesOf"] = (db, paths) => new Set(addon().testFilesOf(on(db), [...paths]));
 export const unplacedFiles: Knowledge["unplacedFiles"] = (db, layer, limit = 50) => native.unplacedFilesNative(on(db), layer, limit);
-export const upsertArea: Knowledge["upsertArea"] = (db, actor, input, commit) => classifying(() => native.upsertAreaNative(on(db), actor, withNewNames(input), commit));
+export const upsertArea: Knowledge["upsertArea"] = (db, actor, input, commit) => withOldFields("upsertArea", classifying(() => native.upsertAreaNative(on(db), actor, withNewNames(withoutAnswered(input)), commit)));
 export const languageCounts: Knowledge["languageCounts"] = (db, layer) => native.languageCountsNative(on(db), layer);
 export const laneOf: Knowledge["laneOf"] = (filePath) => native.laneOfNative(filePath);
 export const anchorsOf: Knowledge["anchorsOf"] = (markdown) => new Set(addon().anchorsOf(markdown));
@@ -260,19 +262,19 @@ export const installTool: Tooling["installTool"] = async (copy, options) => {
 
 export const callerFilesOf: Lookups["callerFilesOf"] = (db, layer, ids, excluded) => native.callerFilesOfNative(on(db), layer, ids, excluded);
 export const countsOf: Lookups["countsOf"] = (rows) => JSON.parse(addon().countsOf(JSON.stringify(rows)));
-export const find: Lookups["find"] = (db, layer, query, k = 10, filter = null) => classifying(() => native.findNative(on(db), layer, query, k, filterAreas(filter)));
-export const lookupSymbol: Lookups["lookupSymbol"] = (db, layer, name, filePath) => classifying(() => native.lookupSymbolNative(on(db), layer, name, filePath));
+export const find: Lookups["find"] = (db, layer, query, k = 10, filter = null) => withOldFields("find", classifying(() => native.findNative(on(db), layer, query, k, filterAreas(filter))));
+export const lookupSymbol: Lookups["lookupSymbol"] = (db, layer, name, filePath) => withOldFields("lookupSymbol", classifying(() => native.lookupSymbolNative(on(db), layer, name, filePath)));
 export const nearestNames: Lookups["nearestNames"] = (db, layer, query, filter = null) => classifying(() => native.nearestNamesNative(on(db), layer, query, filterAreas(filter)));
-export const projectMap: Lookups["projectMap"] = (db, layer, options) => native.projectMapNative(on(db), layer, options);
+export const projectMap: Lookups["projectMap"] = (db, layer, options) => withOldFields("projectMap", native.projectMapNative(on(db), layer, options));
 export const recordMiss: Lookups["recordMiss"] = (db, actor, lookup, query, detail = "") => native.recordMissNative(on(db), actor, lookup, query, detail);
 export const scope: Lookups["scope"] = (db, layer, input) => {
   const { filter, ...rest } = input;
-  return classifying(() => native.scopeNative(on(db), layer, { ...rest, ...filterAreas(filter) }));
+  return withOldFields("scope", classifying(() => native.scopeNative(on(db), layer, { ...rest, ...filterAreas(filter) })));
 };
-export const symbolCard: Lookups["symbolCard"] = (db, layer, row) => native.symbolCardNative(on(db), layer, row);
+export const symbolCard: Lookups["symbolCard"] = (db, layer, row) => withOldFields("symbolCard", native.symbolCardNative(on(db), layer, row));
 export const symbolsInFile: Lookups["symbolsInFile"] = (db, layer, filePath) => native.symbolsInFileNative(on(db), layer, filePath);
 export const callPaths: Impact["callPaths"] = (db, layer, from, to, maxDepth, filePath) => classifying(() => native.callPathsNative(on(db), layer, from, to, maxDepth, filePath));
-export const impact: Impact["impact"] = (db, layer, name, options = {}) => classifying(() => native.impactNative(on(db), layer, name, withNewNames(options)));
+export const impact: Impact["impact"] = (db, layer, name, options = {}) => withOldFields("impact", classifying(() => native.impactNative(on(db), layer, name, withNewNames(options))));
 export const testsFor: Impact["testsFor"] = (db, layer, names, filePath) => classifying(() => native.testsForNative(on(db), layer, names, filePath));
 export const layerNotRead: NotRead["layerNotRead"] = (db, layer) => native.layerNotReadNative(on(db), layer);
 export const notReadNote: NotRead["notReadNote"] = (db, layer, asked) => native.notReadNoteNative(on(db), layer, asked);
@@ -281,7 +283,7 @@ export const notReadSummary: NotRead["notReadSummary"] = (notRead) => native.not
 
 // ---- the audits
 
-export const areaEdges: AreaEdgesModule["areaEdges"] = (db, layer, options = {}) => classifying(() => native.areaEdgesNative(on(db), layer, withNewNames(options)));
+export const areaEdges: AreaEdgesModule["areaEdges"] = (db, layer, options = {}) => withOldFields("areaEdges", classifying(() => native.areaEdgesNative(on(db), layer, withNewNames(options))));
 export const isUnresolvedCallReason: Unresolved["isUnresolvedCallReason"] = (reason): reason is import("../types.ts").UnresolvedCallReason => native.isUnresolvedCallReasonNative(reason);
 export const unresolvedCalls: Unresolved["unresolvedCalls"] = (db, layer, options = {}) => classifying(() => native.unresolvedCallsNative(on(db), layer, options));
 export const duplicates: Duplicates["duplicates"] = (db, layer, options = {}) => classifying(() => native.duplicatesNative(on(db), layer, options));
