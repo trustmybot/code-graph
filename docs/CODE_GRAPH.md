@@ -1132,6 +1132,7 @@ The cases of [Edges on proof](#edges-on-proof).
 
 - **An import of a package that is a whole folder of files makes no import edge.** Import edges run from file to file. The calls into that folder's files carry the dependency.
   - **Example.** Go's `import "shop/cart"` names a package, which is every file in the folder `cart`. `cart.Total()` resolves to the function; the import line resolves to nothing.
+- **Go: name-based resolution finds a function another file declares** by Go's own scoping, the lookup that finds a value read there: `helper()` in another file of the package, and `cart.Total()` through an import of a package of the same module, a renamed import included. A name more than one file of the package may declare, as under build constraints, an exported name in a file with a dot import, a name bound around the call, a conversion to a type of another file and a call through a value stay unresolved, and so does a call into another module, one of the same repo or a vendored one included ([Go's README](../src/languages/go/README.md#a-name-another-file-declares)).
 
 ### Who owns a call
 

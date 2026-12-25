@@ -1,4 +1,4 @@
-//! What a name read as a value in a Go file names when another file declares it: a package-level
+//! What a name read as a value or called in a Go file names when another file declares it: a package-level
 //! `var`, `const` or function of the file's own package, or an exported one of a package of the same
 //! module that the file imports (https://go.dev/ref/spec, "Packages" and "Declarations and scope").
 //! Which files form a package and which folder an import path names are the go command's rules
@@ -12,7 +12,7 @@ use code_graph_extract::contract::{
 use code_graph_extract::go::builtins::BUILTINS;
 
 use crate::posix;
-use crate::resolver::{Candidate, Pending};
+use crate::resolver::{Candidate, Pending, VALUE_REFERENCE};
 
 /// How the name of a Go file ends, and that of a package's test file.
 const GO_FILE: &str = ".go";
@@ -237,7 +237,8 @@ impl GoPackages {
         packages
     }
 
-    /// The declaration the read `edge`, written in `from`, names on proof.
+    /// The declaration the read or the call `edge`, written in `from`, names on proof. A call of a
+    /// type is a conversion, which is not answered here.
     pub fn target(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
         let bound = edge.bound.as_deref()?;
         let reader = self.files.get(from).filter(|_| !is_ignored(from))?;
@@ -276,9 +277,14 @@ impl GoPackages {
                 found
             }
         };
-        let read = found.kind == labels::GLOBAL_VARIABLE
-            || found.kind == labels::FUNCTION && bound != PACKAGE_ELEMENT;
-        read.then_some(found.id)
+        // `f[x]()` calls the generic function `f`, or reads the variable `f` an element of which
+        // it calls.
+        let named = match found.kind.as_str() {
+            labels::GLOBAL_VARIABLE => bound != PACKAGE_ELEMENT || edge.kind == VALUE_REFERENCE,
+            labels::FUNCTION => bound != PACKAGE_ELEMENT || edge.kind != VALUE_REFERENCE,
+            _ => false,
+        };
+        named.then_some(found.id)
     }
 
     /// The one declaration of `name` in the package `clause` of `folder`, as code in `from` sees it.
@@ -399,9 +405,9 @@ mod tests {
 
     const MODULE: (&str, &str) = ("go.mod", "module ex.com/m\n");
 
-    /// Each value read of the Go files that names a declaration of another file, as
-    /// `reader file: name -> file`, sorted. A file whose text is `None` is one the graph does not read.
-    fn reads_of(files: &[(&str, Option<&str>)]) -> Vec<String> {
+    /// Each edge of `kind` of the Go files that names a declaration of another file, as
+    /// `its file: name -> file`, sorted. A file whose text is `None` is one the graph does not read.
+    fn proven(kind: &str, files: &[(&str, Option<&str>)]) -> Vec<String> {
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut pending: Vec<Pending> = Vec::new();
         for (path, text) in files {
@@ -441,7 +447,7 @@ mod tests {
         let packages = GoPackages::new(&candidates, &pending, &modules, &tree);
         let mut out: Vec<String> = pending
             .iter()
-            .filter(|p| is_go_package_edge(&p.edge))
+            .filter(|p| p.edge.kind == kind && is_go_package_edge(&p.edge))
             .filter_map(|p| {
                 let to = &candidates[packages.target(&p.from, &p.edge)? as usize];
                 Some(format!("{}: {} -> {}", p.from, p.edge.dst_name, to.path))
@@ -451,11 +457,24 @@ mod tests {
         out
     }
 
-    /// The reads of files that all are read, beside a go.mod at the top.
-    fn reads(files: &[(&str, &str)]) -> Vec<String> {
+    /// The value reads of the files.
+    fn reads_of(files: &[(&str, Option<&str>)]) -> Vec<String> {
+        proven(VALUE_REFERENCE, files)
+    }
+
+    /// Files that all are read, beside a go.mod at the top.
+    fn in_module<'a>(files: &[(&'a str, &'a str)]) -> Vec<(&'a str, Option<&'a str>)> {
         let mut all = vec![(MODULE.0, Some(MODULE.1))];
         all.extend(files.iter().map(|(path, text)| (*path, Some(*text))));
-        reads_of(&all)
+        all
+    }
+
+    fn reads(files: &[(&str, &str)]) -> Vec<String> {
+        reads_of(&in_module(files))
+    }
+
+    fn calls(files: &[(&str, &str)]) -> Vec<String> {
+        proven("calls", &in_module(files))
     }
 
     #[test]
@@ -700,6 +719,129 @@ mod tests {
             ]),
             ["p/b.go: rate -> p/a.go"]
         );
+    }
+
+    const FUNCTIONS: &str = "package p\nfunc helper() {}\nfunc Open() {}\nfunc low() {}\nfunc Gen[X any](x X) {}\nvar Hook = func() {}\nvar Run func()\nvar Hooks []func()\ntype T int\ntype P[X any] struct{}\nfunc (t T) Name() {}\n";
+
+    #[test]
+    fn a_call_of_a_function_another_file_of_the_package_declares() {
+        let calls_in = |body: &str| {
+            let text = format!("package p\n{body}\n");
+            calls(&[("p/a.go", FUNCTIONS), ("p/b.go", &text)])
+        };
+        assert_eq!(
+            calls_in(
+                "func F() { helper(); (Open)(); Gen(1); Gen[int](2); Hook(); Run() }\nvar v = low()"
+            ),
+            [
+                "p/b.go: Gen -> p/a.go",
+                "p/b.go: Gen -> p/a.go",
+                "p/b.go: Hook -> p/a.go",
+                "p/b.go: Open -> p/a.go",
+                "p/b.go: Run -> p/a.go",
+                "p/b.go: helper -> p/a.go",
+                "p/b.go: low -> p/a.go",
+            ]
+        );
+        for none in [
+            // Shadowed, by each place a declaration binds a name.
+            "func F(helper func()) { helper() }",
+            "func F() { helper := g; helper() }",
+            "func F() { if helper := g; true { helper() } }",
+            "func F[Open any](x int) { _ = Open(x) }",
+            // A conversion, an element, a method and a call through a value.
+            "func F(x int) { _ = T(x); _ = P[int](y); _ = (T)(x) }",
+            "func F() { Hooks[0]() }",
+            "func F(t T) { t.Name(); t.Open(); Run.Open(); g().Open() }",
+            // An import that may give the name, and a declaration that cannot be read whole.
+            "import . \"ex.org/x\"\nfunc F() { Open() }",
+            "func F() { helper() ] ) }",
+        ] {
+            assert!(calls_in(none).is_empty(), "{none}: {:?}", calls_in(none));
+        }
+        // Another package, in its folder or not.
+        let text = "func F() { helper(); Open() }";
+        for (path, clause) in [
+            ("q/b.go", "p"),
+            ("p/b_test.go", "p_test"),
+            ("p/b.go", "main"),
+        ] {
+            let text = format!("package {clause}\n{text}");
+            assert!(
+                calls(&[("p/a.go", FUNCTIONS), (path, &text)]).is_empty(),
+                "{path} {clause}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_of_an_exported_function_of_an_imported_package() {
+        let calls_in = |text: &str| {
+            let text = format!("package b\n{text}\n");
+            calls(&[("p/a.go", FUNCTIONS), ("b/b.go", &text)])
+        };
+        for (import, on) in [("import", "p"), ("import q", "q")] {
+            assert_eq!(
+                calls_in(&format!(
+                    "{import} \"ex.com/m/p\"\nfunc F() {{ {on}.Open(); {on}.Gen[int](1); {on}.Hook() }}"
+                )),
+                [
+                    "b/b.go: Gen -> p/a.go",
+                    "b/b.go: Hook -> p/a.go",
+                    "b/b.go: Open -> p/a.go",
+                ],
+                "{import}"
+            );
+        }
+        for none in [
+            "import \"ex.com/m/p\"\nfunc F() { p.low(); _ = p.T(1); _ = p.P[int](x); p.Hooks[0](); p.T.Name(1) }",
+            "import \"ex.com/m/p\"\nfunc F(p T) { p.Open() }",
+            "import \"ex.com/m/p\"\nfunc F() { p := g(); p.Open() }",
+            "import q \"ex.com/m/p\"\nfunc F() { p.Open() }",
+            "import . \"ex.com/m/p\"\nfunc F() { Open() }",
+            "import \"ex.com/other/p\"\nfunc F() { p.Open() }",
+            "func F() { p.Open() }",
+        ] {
+            assert!(calls_in(none).is_empty(), "{none}: {:?}", calls_in(none));
+        }
+    }
+
+    #[test]
+    fn a_call_of_a_function_two_files_may_declare_names_neither() {
+        let own = ("p/b.go", "package p\nfunc F() { Open() }");
+        let importer = (
+            "b/b.go",
+            "package b\nimport \"ex.com/m/p\"\nfunc F() { p.Open() }",
+        );
+        let open = "package p\nfunc Open() {}";
+        for (first, second) in [("p/a_linux.go", "p/a_windows.go"), ("p/a.go", "p/c.go")] {
+            assert!(calls(&[(first, open), (second, open), own, importer]).is_empty());
+        }
+        // One only tests hold is no product code's, and one some builds hold may have another
+        // beside it in a file that is not read.
+        assert!(calls(&[("p/a_test.go", open), own, importer]).is_empty());
+        let files = |declaring| {
+            let mut files = in_module(&[(declaring, open), own, importer]);
+            files.push(("p/big.go", None));
+            proven("calls", &files)
+        };
+        assert!(files("p/a_linux.go").is_empty());
+        assert_eq!(
+            files("p/a.go"),
+            ["b/b.go: Open -> p/a.go", "p/b.go: Open -> p/a.go"]
+        );
+    }
+
+    #[test]
+    fn a_call_of_a_predeclared_name_is_the_package_s_only_when_built_together() {
+        let max = "package p\nfunc max() {}";
+        let caller = "package p\nfunc F() { max(); len(x) }";
+        assert_eq!(
+            calls(&[("p/a.go", max), ("p/b.go", caller)]),
+            ["p/b.go: max -> p/a.go"]
+        );
+        assert!(calls(&[("p/a_linux.go", max), ("p/b.go", caller)]).is_empty());
+        assert!(calls(&[("p/a.go", max), ("p/b_linux.go", caller)]).is_empty());
     }
 
     #[test]

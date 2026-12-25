@@ -20,23 +20,27 @@ The code graph's rules for `.go` files. They are read through tree-sitter's Go g
 - Every call is resolved, external, or unresolved:
   - A plain name resolves to the function or the global variable of that name the same file declares at package level. It is not resolved when the package-level declaration around the call binds the name itself, since Go looks a name up there first: a receiver, a parameter, a result, a type parameter, or a name a `var`, `const`, `type`, `:=`, `range`, type switch or `select` case declares.
   - A predeclared function or type, such as `len` or `int`, is external, unless a file of the repo declares the name at package level. [builtins.ts](builtins.ts) holds them. [builtins.gen.ts](builtins.gen.ts) writes it from the universe scope of the Go on PATH, and names that Go's release. A test fails when the two differ, and is skipped, saying why, without that Go.
-  - Every other call is unresolved: a call of a name another file of the package declares, of an import, or of a method or field through a value, or a conversion to a type of the repo. Type-based resolution, Go's own type checker, gives these.
+  - A name the file neither declares nor binds around the call, and the `F` of `pkg.F()`, resolve to the function or the global variable of that name [another file declares](#a-name-another-file-declares), on that section's proof.
+  - Every other call is unresolved: a call of a method or field through a value, of a package outside the module, or of a name that may be another's; and a conversion to a type of another file. Type-based resolution, Go's own type checker, gives these.
 
 ## A name another file declares
 
-A name read as a value that the file does not declare gives a `references` edge to the package-level `var`, `const` or function of that name in another file of the repo, on the Go specification's proof ("Packages", "Declarations and scope"). The lookup is [go_packages.rs](../../../rust/resolve/src/go_packages.rs). It reads the source alone, so by-name and type-based resolution give the same edges. Calls are not part of it: a call is resolved as the list above says.
+A name read as a value that the file does not declare gives a `references` edge to the package-level `var`, `const` or function of that name in another file of the repo, and a call of it resolves to the function or the `var`, on the Go specification's proof ("Packages", "Declarations and scope"). The lookup is [go_packages.rs](../../../rust/resolve/src/go_packages.rs). It reads the source alone, so by-name and type-based resolution give the same reads. For a call it is name-based resolution's answer; type-based resolution takes the type checker's.
 
-- **The same package.** `const Rate = 3` in `pkg/a.go` and `return Rate + 1` in `pkg/b.go` give an edge. A package is the files of one folder with one package clause. An external test package, `p_test`, is a package of its own.
-- **An imported package.** After `import "ex.com/m/pkg"`, `return pkg.Open` gives an edge to `Open`. The name before the dot is the import's alias, else the name in the imported package's own clause, which may differ from its folder's. Only an exported name is reached so.
+- **The same package.** `const Rate = 3` in `pkg/a.go` and `return Rate + 1` in `pkg/b.go` give an edge, and `helper()` there resolves to the `func helper()` of `pkg/a.go`. A package is the files of one folder with one package clause. An external test package, `p_test`, is a package of its own.
+- **An imported package.** After `import "ex.com/m/pkg"`, `return pkg.Open` gives an edge to `Open`, and `pkg.Open()` is a call of it. The name before the dot is the import's alias, else the name in the imported package's own clause, which may differ from its folder's. Only an exported name is reached so.
   - The import path is the module path of the nearest `go.mod` above the file, plus the folder. A nested `go.mod` starts another module.
   - A `package main` file beside the package, such as a generator, does not change the package's name.
 - **A test file.** What a `_test.go` file declares is seen only by the test files of its own folder, the external test package's among them through its import.
-- **No edge, since the name may be another's:**
+- **An instantiation.** `f[int]()` is a call of the generic function `f` that another file declares. When `f` is a variable there, it calls an element of `f`: the variable is read, and the call is unresolved.
+- **A conversion**, `T(x)` or `pkg.T(x)` of a type another file declares, is unresolved.
+- **No edge and an unresolved call, since the name may be another's:**
   - A name that more than one file of the package declares, as `a_linux.go` and `a_windows.go` may, a type of that name included. A name only one file declares, under a build constraint, gives no edge when the folder holds a Go file the graph does not read, such as a generated one.
   - An exported name in a file with a dot import, `import . "path"`, whatever that package declares.
   - A predeclared name, such as `max`, or a name before a dot that an import may give, when the file that reads it or the one that declares it has a build constraint: the two may never be built together. Such an import has no alias and its package's name is not known. A package of the standard library is named by its path.
   - A name in a declaration the parser cannot read whole.
-- **Limits, each with no edge:** a package of another module, one of the same repo included, since `replace` directives and `go.work` are not read; a package in a repo with no `go.mod`; and a file the go command ignores, whose name starts with `_` or `.`.
+  - A name the package-level declaration around the use binds anywhere inside, by the rule of the [section above](#what-it-reads). So the call in `helper := helper()` is unresolved.
+- **Limits, each with no edge:** a package of another module, one of the same repo or a vendored one included, since `replace` directives, `go.work` and `vendor` folders are not read; a package in a repo with no `go.mod`; and a file the go command ignores, whose name starts with `_` or `.`.
 
 ## Type-based resolution: Go's type checker
 

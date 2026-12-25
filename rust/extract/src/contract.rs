@@ -73,13 +73,13 @@ pub const GO_PACKAGE: &str = "in_package";
 /// The kind of an edge from a Go file to a package it imports: `dst_name` is the import path and
 /// `local` the name the import gives it. It makes no edge of its own.
 pub const GO_IMPORT: &str = "imports_package";
-/// The `bound` of a Go name read as a value that the file does not declare, which the package may:
+/// The `bound` of a Go name read as a value or called that the file does not declare, which the package may:
 /// the file's own, or with a `hint` the one the file imports by that name.
 pub const PACKAGE_NAME: &str = "package";
 /// The same, of a selector's operand, which may be the name of an import instead.
 pub const PACKAGE_OPERAND: &str = "package-operand";
-/// The same, of `f` in `f[x]()`: a variable an element of which is called, and so read, or a generic
-/// function, which is called and not read.
+/// The same, of `f` in `f[x]()`: a variable an element of which is called, and so read and not
+/// called, or a generic function, which is called and not read.
 pub const PACKAGE_ELEMENT: &str = "package-element";
 
 /// One definition of a file (`ExtractedSymbol`), with the fields the languages ported so far write.

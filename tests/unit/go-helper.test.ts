@@ -211,9 +211,9 @@ describe.skipIf(!HAS_GO)("Go's helper is built once", () => {
       expect(note).toContain("code-graph-test: the compiler broke");
       expect(note).toContain(NAME_BASED_FALLBACK);
       const rows = calls(db, "b");
-      // Name-based resolution resolve a name the same file declares, and leave one in another file unresolved.
+      // Name-based resolution finds a function the file declares, and one another file of the package does.
       expect(call(rows, "shuttle/shuttle.go:Weave", "thread")).toMatchObject({ dst: "shuttle/shuttle.go:thread", call_state: "resolved", strategy: "name-based" });
-      expect(call(rows, "shuttle/shuttle.go:Weave", "knot")).toMatchObject({ dst: null, call_state: "unresolved" });
+      expect(call(rows, "shuttle/shuttle.go:Weave", "knot")).toMatchObject({ dst: "shuttle/spool.go:knot", call_state: "resolved", strategy: "name-based" });
     } finally {
       db.close();
     }
@@ -245,7 +245,7 @@ describe.skipIf(!HAS_GO)("a package the helper cannot check at all", () => {
       expect(note).toContain(`go: ${TOOL} failed`);
       expect(note).toContain("could not check example.test/loom/shuttle");
       expect(note).toContain(NAME_BASED_FALLBACK);
-      expect(call(calls(db, "b"), "shuttle/shuttle.go:Weave", "knot")).toMatchObject({ dst: null, call_state: "unresolved", strategy: "name-based" });
+      expect(call(calls(db, "b"), "shuttle/shuttle.go:Weave", "knot")).toMatchObject({ dst: "shuttle/spool.go:knot", call_state: "resolved", strategy: "name-based" });
     } finally {
       db.close();
     }

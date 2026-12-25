@@ -256,9 +256,10 @@ export type CallAt = CallMark & { pos: number; inMacro?: 1 };
 //   member of the module;
 // - loaded-variable: the same, held by a variable of the file itself, which the name is when the
 //   module gives no definition of the repo;
-// - package: a Go name read as a value that the file does not declare and its package may, or with
+// - package: a Go name read as a value or called that the file does not declare and its package may, or with
 //   `hint` the package it imports by that name; package-operand is the same of a selector's operand,
-//   which may be an import's name, and package-element of `f` in `f[x]()`, a read only of a variable;
+//   which may be an import's name, and package-element of `f` in `f[x]()`, a read only of a
+//   variable and a call only of a generic function;
 // - typeof: a 'uses_type' edge whose name is a value's, as in `typeof CONFIG`.
 export type Bound = 'function' | 'value' | 'import' | 'self' | 'loaded' | 'loaded-variable' | 'package' | 'package-operand' | 'package-element' | 'typeof';
 

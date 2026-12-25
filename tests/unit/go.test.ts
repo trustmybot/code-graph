@@ -359,13 +359,13 @@ describe("name-based resolution", () => {
     }
   });
 
-  test("a name declared in another file is never resolved by its name alone, nor a call on a package or a value", async () => {
+  test("a name declared in another file resolves in its own package alone, and no call on a package outside the repo or on a value does", async () => {
     const db = await built();
     try {
       const rows = calls(db, "a");
       // pantry/more.go is in pantry's package, and tally declares a `level` of its own.
-      expect(call(rows, "pantry/more.go:Shelf.Restock", "level")).toMatchObject({ dst: null, call_state: "unresolved" });
-      expect(call(rows, "pantry/more.go:Shelf.Restock", "weigh")).toMatchObject({ dst: null, call_state: "unresolved" });
+      expect(call(rows, "pantry/more.go:Shelf.Restock", "level")).toMatchObject({ dst: "pantry/pantry.go:level", call_state: "resolved" });
+      expect(call(rows, "pantry/more.go:Shelf.Restock", "weigh")).toMatchObject({ dst: "pantry/pantry.go:weigh", call_state: "resolved" });
       expect(call(rows, "pantry/pantry.go:weigh", "Repeat")).toMatchObject({ dst: null, call_state: "unresolved" });
       expect(rows.filter((r) => r.src === "tally/tally.go:Raw").map((r) => r.call_state)).toEqual(["unresolved"]);
     } finally {

@@ -1,6 +1,6 @@
-// Go value reads across files: a name read as a value is a `references` edge to the package-level
-// `var`, `const` or function another file of the package declares, or an exported one of a package
-// of the same module the file imports (CODE_GRAPH.md, "Edges on proof"; src/languages/go/README.md,
+// Go value reads and calls across files: a name read as a value is a `references` edge to the
+// package-level `var`, `const` or function another file of the package declares, or an exported one
+// of a package of the same module the file imports, and a call of it reaches the function (CODE_GRAPH.md, "Edges on proof"; src/languages/go/README.md,
 // "What it reads"). The rules file by file are tested in rust/resolve/src/go_packages.rs; here the
 // graph is built from a commit, by name and by type, and each lookup counts the edges.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
@@ -65,6 +65,47 @@ const FILES: Record<string, string> = {
     "",
     "func TestPass(t *testing.T) { apply(helper) }",
   ),
+  "go-shop/generic.go": go(
+    "package shop",
+    "",
+    "type Money int",
+    "",
+    "type Till struct{}",
+    "",
+    "func (Till) Open() {}",
+    "",
+    "func Generic[T any](x T) {}",
+  ),
+  "go-shop/both_linux.go": go("package shop", "", "func Both() {}"),
+  "go-shop/both_other.go": go("//go:build !linux", "", "package shop", "", "func Both() {}"),
+  "go-shop/calls.go": go(
+    "package shop",
+    "",
+    'import "os"',
+    "",
+    "func CallsOwn() { helper(); Generic[int](1) }",
+    "",
+    "func CallsBoth() { Both() }",
+    "",
+    "func CallsShadowed(helper func()) { helper() }",
+    "",
+    "func CallsType(n int) Money { return Money(n) }",
+    "",
+    "func CallsValue(t Till) { t.Open() }",
+    "",
+    "func CallsOutside() { os.Getpid() }",
+  ),
+  "use/calls.go": go(
+    "package use",
+    "",
+    "import (",
+    '\t"example.test/m/go-shop"',
+    '\ts "example.test/m/go-shop"',
+    ")",
+    "",
+    "func CallsImported() { shop.Open(); s.Open() }",
+  ),
+  "use/dot_calls.go": go("package use", "", 'import . "example.test/m/go-shop"', "", "func CallsDot() { Open() }"),
   "cmd/main.go": go(
     "package main",
     "",
@@ -129,6 +170,35 @@ describe.each(["name-based", ...(goFound ? ["type-based"] : [])])("the graph, %s
       ["TestPass", "go-shop/rates.go#helper", null],
       ["pass", "go-shop/rates.go#Open", null],
       ["total", "go-shop/rates.go#Rate", null],
+    ]);
+  });
+
+  test("a call of a function another file declares reaches it, and one Go's lookup does not prove is unresolved", () => {
+    const calls = read((db) =>
+      db
+        .query(
+          `SELECT s.qualified_name AS src, e.dst_name AS name, d.path || '#' || d.qualified_name AS dst, e.call_state AS state
+           FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id
+           WHERE e.layer = ? AND e.call_state IS NOT NULL AND s.path LIKE '%calls.go' ORDER BY 1, 2`,
+        )
+        .all(MAIN_LAYER),
+    ) as { src: string; name: string; dst: string | null; state: string }[];
+    // A name two files declare for different builds, a dot import's, a conversion and a call through a
+    // value need the type checker.
+    const typed = strategy === "type-based";
+    const byType = (dst: string) => (typed ? [dst, "resolved"] : [null, "unresolved"]);
+    const system = process.platform === "linux" ? "linux" : "other";
+    expect(calls.map((c) => [c.src, c.name, c.dst, c.state])).toEqual([
+      ["CallsBoth", "Both", ...byType(`go-shop/both_${system}.go#Both`)],
+      ["CallsDot", "Open", ...byType("go-shop/rates.go#Open")],
+      ["CallsImported", "Open", "go-shop/rates.go#Open", "resolved"],
+      ["CallsImported", "Open", "go-shop/rates.go#Open", "resolved"],
+      ["CallsOutside", "Getpid", null, typed ? "external" : "unresolved"],
+      ["CallsOwn", "Generic", "go-shop/generic.go#Generic", "resolved"],
+      ["CallsOwn", "helper", "go-shop/rates.go#helper", "resolved"],
+      ["CallsShadowed", "helper", null, "unresolved"],
+      ["CallsType", "Money", ...byType("go-shop/generic.go#Money")],
+      ["CallsValue", "Open", ...byType("go-shop/generic.go#Till.Open")],
     ]);
   });
 

@@ -313,6 +313,7 @@ describe("one small repo per language", () => {
     ],
     "Go packages": [
       ["main.go", "helper", "main.go:helper"],
+      ["main.go", "Cents", "money/money.go:Cents"],
       ["money/money.go", "Cents", "money/money.go:Cents"],
     ],
     "Java packages": [["src/com/shop/App.java", "helper", null]],
