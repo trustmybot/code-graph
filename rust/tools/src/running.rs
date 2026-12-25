@@ -1,18 +1,21 @@
-//! The language tools' processes while they run, so they can be stopped: those of one build when the
+//! The processes a build starts while they run, so they can be stopped: those of one build when the
 //! build beside it fails ([`ToolRun::stop`]), and every one when the program is interrupted
-//! ([`stop_all`]). A tool that is stopped takes the programs it started with it.
+//! ([`stop_all`]). They are the language tools, the questions put to a program, such as its version,
+//! and git. One that is stopped takes the programs it started with it.
 //!
-//! A build that may be stopped runs its tools within a [`ToolRun`], which belongs to its thread, so
-//! the adapters start their programs with [`start`] and [`output_of`] and pass nothing along. A
-//! stopped tool looks like a failed one to its adapter: whoever ran it asks [`stopped`] before it
-//! uses the answer.
+//! Every program this crate and the build crate run is started here, with [`start`], [`output_of`],
+//! [`output_within`] or [`output_given`]: one started otherwise would outlive an interrupt. A build
+//! that may be stopped runs its tools within a [`ToolRun`], which belongs to its thread, so the
+//! adapters pass nothing along. A stopped tool looks like a failed one to its adapter: whoever ran
+//! it asks [`stopped`] before it uses or keeps the answer.
 use std::cell::RefCell;
-use std::io::{Error, ErrorKind, Read};
+use std::io::{Error, ErrorKind, Read, Write};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
 use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Why a tool of a stopped build is not started, and why its build gives no answer.
 pub const STOPPED: &str = "stopped, as the program was interrupted or the build beside it failed";
@@ -225,6 +228,16 @@ impl RunningTool {
     /// Waits until the process ends, looking again and again: a wait that holds the process would
     /// keep a stop from killing it.
     pub fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        loop {
+            if let Some(status) = self.wait_within(Duration::MAX)? {
+                return Ok(status);
+            }
+        }
+    }
+
+    /// `wait` for at most `limit`; `None` when the process still runs then.
+    fn wait_within(&mut self, limit: Duration) -> std::io::Result<Option<ExitStatus>> {
+        let began = Instant::now();
         let mut pause = Duration::from_millis(1);
         loop {
             if let Some(status) = locked(&self.child).try_wait()? {
@@ -235,7 +248,10 @@ impl RunningTool {
                 {
                     run.ran_short.store(true, Ordering::SeqCst);
                 }
-                return Ok(status);
+                return Ok(Some(status));
+            }
+            if began.elapsed() > limit {
+                return Ok(None);
             }
             std::thread::sleep(pause);
             pause = (pause * 2).min(LONGEST_PAUSE);
@@ -267,27 +283,77 @@ fn by_signal(status: ExitStatus) -> bool {
     };
 }
 
+/// What a process writes to `stream`, read on a thread of its own, so a full pipe never holds it.
+fn read_all(stream: Option<impl Read + Send + 'static>) -> JoinHandle<std::io::Result<Vec<u8>>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut stream) = stream {
+            stream.read_to_end(&mut bytes)?;
+        }
+        Ok(bytes)
+    })
+}
+
+/// What a thread that reads or writes a process's stream gave.
+fn joined<T>(thread: JoinHandle<std::io::Result<T>>) -> std::io::Result<T> {
+    thread
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 /// `Command::output` for a tool of this thread's run: runs `command` with no input to its end.
 pub fn output_of(command: &mut Command) -> std::io::Result<Output> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut tool = start(command)?;
-    let errors = tool.stderr.take().map(|mut stream| {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            stream.read_to_end(&mut bytes).map(|_| bytes)
-        })
+    command.stdin(Stdio::null());
+    let tool = start_piped(command)?;
+    output_to_end(tool)
+}
+
+/// `output_of` with `input` on the program's standard input; an error too when it did not take all
+/// of it.
+pub fn output_given(command: &mut Command, input: &[u8]) -> std::io::Result<Output> {
+    command.stdin(Stdio::piped());
+    let mut tool = start_piped(command)?;
+    let (stdin, input) = (tool.stdin.take(), input.to_vec());
+    // Written from a thread, so the output never fills its pipe while the input is still going in.
+    let writer = std::thread::spawn(move || match stdin {
+        Some(mut stdin) => stdin.write_all(&input),
+        None => Ok(()),
     });
+    let output = output_to_end(tool)?;
+    joined(writer)?;
+    Ok(output)
+}
+
+/// `output_of` for a program that has `limit` to end. One that has not is killed with those it
+/// started, its run told that it ran short of time, and the answer is `None`.
+pub fn output_within(command: &mut Command, limit: Duration) -> std::io::Result<Option<Output>> {
+    command.stdin(Stdio::null());
+    let mut tool = start_piped(command)?;
+    let (stdout, stderr) = (read_all(tool.stdout.take()), read_all(tool.stderr.take()));
+    let Some(status) = tool.wait_within(limit)? else {
+        mark_short();
+        tool.kill();
+        return Ok(None);
+    };
+    Ok(Some(Output {
+        status,
+        stdout: joined(stdout)?,
+        stderr: joined(stderr)?,
+    }))
+}
+
+fn start_piped(command: &mut Command) -> std::io::Result<RunningTool> {
+    start(command.stdout(Stdio::piped()).stderr(Stdio::piped()))
+}
+
+/// The output of a tool started with both its streams piped, once it ends.
+fn output_to_end(mut tool: RunningTool) -> std::io::Result<Output> {
+    let errors = read_all(tool.stderr.take());
     let mut stdout = Vec::new();
     if let Some(mut stream) = tool.stdout.take() {
         stream.read_to_end(&mut stdout)?;
     }
-    let stderr = match errors.map(|thread| thread.join()) {
-        Some(Ok(bytes)) => bytes?,
-        _ => Vec::new(),
-    };
+    let stderr = joined(errors)?;
     Ok(Output {
         status: tool.wait()?,
         stdout,
@@ -357,5 +423,56 @@ mod tests {
         assert!(!run.ran_short());
         run.within(|| output_of(&mut sh("kill -9 $$")).unwrap());
         assert!(run.ran_short());
+    }
+
+    #[test]
+    fn a_program_that_does_not_end_in_its_time_is_killed_with_what_it_started() {
+        let run = Arc::new(ToolRun::default());
+        let within = |script: &str, limit| {
+            run.within(|| output_within(&mut sh(script), Duration::from_millis(limit)).unwrap())
+        };
+        // More than a pipe holds.
+        let answer = within("head -c 200000 /dev/zero; echo err >&2; exit 3", 20_000).unwrap();
+        assert_eq!(
+            (answer.status.code(), answer.stdout.len(), &*answer.stderr),
+            (Some(3), 200_000, &b"err\n"[..])
+        );
+        assert!(!run.ran_short());
+        let note = std::env::temp_dir().join(format!("code-graph-within-{}", std::process::id()));
+        let script = format!("sleep 30 & echo $! > '{}'; wait", note.display());
+        assert!(within(&script, 1_000).is_none());
+        assert!(run.ran_short());
+        let grandchild: u32 = std::fs::read_to_string(&note)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        std::fs::remove_file(&note).unwrap();
+        let began = Instant::now();
+        while runs(grandchild) {
+            assert!(began.elapsed() < Duration::from_secs(5), "it still runs");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_program_reads_the_input_it_is_given_and_a_stopped_run_starts_none() {
+        let input = vec![b'x'; 200_000];
+        let answer = output_given(&mut sh("cat"), &input).unwrap();
+        assert!(answer.status.success() && answer.stdout == input);
+        let run = Arc::new(ToolRun::default());
+        run.stop();
+        run.within(|| {
+            let refused = [
+                output_of(&mut sh("true")).err(),
+                output_given(&mut sh("cat"), b"").err(),
+                output_within(&mut sh("true"), Duration::from_secs(1)).err(),
+            ];
+            assert!(refused.iter().all(|error| {
+                error
+                    .as_ref()
+                    .is_some_and(|error| error.to_string() == STOPPED)
+            }));
+        });
     }
 }

@@ -32,8 +32,9 @@ pub fn room_for_both(bytes: [u64; 2]) -> bool {
     holds_both(bytes, available_memory(), cores)
 }
 
-/// The memory new programs can take without the system swapping, in bytes: the free pages and those
-/// not used of late.
+/// The memory the rule counts as available, in bytes: the free and the inactive pages. An inactive
+/// page may hold a program's data, which the system compresses or swaps out when others need the
+/// memory.
 #[cfg(target_os = "macos")]
 #[allow(deprecated)] // libc names another crate for the same system calls.
 fn available_memory() -> Option<u64> {
@@ -56,8 +57,8 @@ fn available_memory() -> Option<u64> {
     (result == libc::KERN_SUCCESS).then_some(free * page)
 }
 
-/// The memory new programs can take without the system swapping, in bytes: the kernel's own
-/// estimate, or what is left of the control group's limit, as in a container, when that is less.
+/// The memory the rule counts as available, in bytes: the kernel's estimate of what new programs can
+/// take without swapping, or what is left of the control group's limit, as in a container, when that is less.
 #[cfg(target_os = "linux")]
 fn available_memory() -> Option<u64> {
     let read = |path: &str| std::fs::read_to_string(path).ok();
@@ -113,7 +114,8 @@ fn left_of_groups(groups: &str, read: &dyn Fn(&str) -> Option<String>) -> Option
     least
 }
 
-/// The memory new programs can take without the system swapping, in bytes, as Windows gives it.
+/// The memory the rule counts as available, in bytes: the available physical memory, as Windows
+/// gives it.
 #[cfg(windows)]
 fn available_memory() -> Option<u64> {
     /// MEMORYSTATUSEX of the Windows API.

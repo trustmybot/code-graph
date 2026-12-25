@@ -364,9 +364,7 @@ pub fn rust_toolchain(env: &Env, state_dir: &str) -> Vec<String> {
     let program = toolchain_program(env, "rustc");
     let folder = folder_to_ask_in(state_dir);
     let ask = |args: &[&str]| {
-        command(&program, env, &[], folder.as_deref())
-            .args(args)
-            .output()
+        output_of(command(&program, env, &[], folder.as_deref()).args(args))
             .ok()
             .filter(|out| out.status.success())
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())

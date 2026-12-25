@@ -2,10 +2,11 @@
 //! working folder. It runs the git command with the TypeScript's arguments, so both halves read
 //! the same tree, the same bytes and the same answer to a ref, whatever git's version and config.
 use std::collections::{BTreeSet, HashMap};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+use code_graph_tools::running::{output_given, output_of};
 
 /// One file of a commit's tree: its path, its blob and its size in bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,28 +18,13 @@ pub struct TreeEntry {
 
 /// git's output when it exits 0, else `None`.
 fn git(repo_dir: &str, args: &[&str], input: Option<&[u8]>) -> Option<Vec<u8>> {
-    let mut child = Command::new("git")
-        .args(args)
-        .current_dir(repo_dir)
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-    if let Some(input) = input {
-        let mut stdin = child.stdin.take()?;
-        // Written from a thread, so git's output never fills its pipe while the input is still going in.
-        let input = input.to_vec();
-        let writer = std::thread::spawn(move || stdin.write_all(&input));
-        let output = child.wait_with_output().ok()?;
-        writer.join().ok()?.ok()?;
-        return output.status.success().then_some(output.stdout);
+    let mut command = Command::new("git");
+    command.args(args).current_dir(repo_dir);
+    let output = match input {
+        Some(input) => output_given(&mut command, input),
+        None => output_of(&mut command),
     }
-    let output = child.wait_with_output().ok()?;
+    .ok()?;
     output.status.success().then_some(output.stdout)
 }
 
@@ -61,12 +47,11 @@ pub fn resolve_commit(repo_dir: &str, reference: &str) -> Option<String> {
 /// `hasNoCommit`: whether the git repository at `repo_dir` has no commit yet: HEAD names none and
 /// git says nothing of it. False for a folder that is no git repository, where git says so.
 pub fn has_no_commit(repo_dir: &str) -> bool {
-    let Ok(output) = Command::new("git")
-        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
-        .current_dir(repo_dir)
-        .stdin(Stdio::null())
-        .output()
-    else {
+    let Ok(output) = output_of(
+        Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+            .current_dir(repo_dir),
+    ) else {
         return false;
     };
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -209,13 +194,13 @@ pub fn read_blobs(repo_dir: &str, blobs: &[&str]) -> Result<HashMap<String, Stri
 
 /// git's output when it exits 0, with `env` set for it; else what it wrote on stderr.
 fn git_with_env(repo_dir: &str, args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u8>, String> {
-    let output = Command::new("git")
-        .args(args)
-        .envs(env.iter().copied())
-        .current_dir(repo_dir)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("git could not run: {error}"))?;
+    let output = output_of(
+        Command::new("git")
+            .args(args)
+            .envs(env.iter().copied())
+            .current_dir(repo_dir),
+    )
+    .map_err(|error| format!("git could not run: {error}"))?;
     if output.status.success() {
         Ok(output.stdout)
     } else {

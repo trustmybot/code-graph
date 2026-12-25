@@ -278,16 +278,19 @@ fn build_sides(
         typescript_script: tools.typescript_script.map(str::to_string),
     };
     if !make_ready(db, base, strategy, tools)? {
-        if strategy == TYPE_BASED
-            && base.commit != candidate.commit
-            && !make_ready(db, candidate, strategy, tools)?
-        {
+        // Sides of one commit share the layer built here, so the candidate is asked of after it.
+        let asked = strategy == TYPE_BASED && base.commit != candidate.commit;
+        let candidate_ready = asked && make_ready(db, candidate, strategy, tools)?;
+        if asked && !candidate_ready {
             let sides = [&*base, &*candidate].map(|side| (&*side.commit, &*side.layer));
             return Ok(build_two_layers(
                 db, tools.repo, sides, &options, tools.room,
             )?);
         }
         build_layer(db, tools.repo, &base.commit, &base.layer, &options)?;
+        if candidate_ready {
+            return Ok(());
+        }
     }
     if !make_ready(db, candidate, strategy, tools)? {
         let side = candidate;

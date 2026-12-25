@@ -172,6 +172,11 @@ fn main() -> ExitCode {
         "index" | "tools" => run_build(name, rest, &cwd),
         _ => run_command(name, rest, &cwd),
     };
+    // The tools were stopped by a signal, so the answer is not whole: the program ends by that signal
+    // (`stop_tools_when_interrupted`), never by a failure the stop caused.
+    while code_graph_tools::running::stopped() {
+        std::thread::park();
+    }
     write(&run);
     ExitCode::from(run.code)
 }

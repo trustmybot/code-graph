@@ -1755,9 +1755,7 @@ impl LanguageTool for PyreflyTool {
         if let Some(why) = ScratchPlace::inside_repo(copy_places, repo_dir) {
             return BuiltWith { packages: why };
         }
-        let version = command_in_own_folder(&found.path)
-            .arg("--version")
-            .output()
+        let version = output_of(command_in_own_folder(&found.path).arg("--version"))
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())

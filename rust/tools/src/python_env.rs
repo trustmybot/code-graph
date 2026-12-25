@@ -15,9 +15,9 @@
 //! folder conda lists in its own record of its environments. Any other is no environment.
 //! `site-package-path` names more folders to read, and no environment: it leaves the order as it is.
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use code_graph_extract::settings::quoted::unquoted;
 use code_graph_extract::within_max_depth;
@@ -25,7 +25,7 @@ use regex::{Captures, Regex};
 use tree_sitter::{Node, Parser};
 
 use crate::kit::{PATH_DELIMITER, on_path};
-use crate::running::mark_short;
+use crate::running::{output_of, output_within};
 use crate::scratch::ScratchPlace;
 use crate::spawn::command_in;
 
@@ -449,16 +449,15 @@ pub fn git_tracks(file: &Path) -> bool {
     let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
         return false;
     };
-    Command::new("git")
-        .arg("--literal-pathspecs")
-        .arg("-C")
-        .arg(dir)
-        .args(["ls-files", "--error-unmatch", "--"])
-        .arg(name)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    output_of(
+        Command::new("git")
+            .arg("--literal-pathspecs")
+            .arg("-C")
+            .arg(dir)
+            .args(["ls-files", "--error-unmatch", "--"])
+            .arg(name),
+    )
+    .is_ok_and(|answer| answer.status.success())
 }
 
 /// The folders of a virtual environment that hold its installed packages: `site-packages` under
@@ -524,27 +523,12 @@ pub fn ask_package_paths(program: &str, place: &ScratchPlace) -> Result<Vec<Stri
 }
 
 fn run_for(program: &str, cwd: &Path) -> Result<String, String> {
-    let mut child = command_in(program, cwd)
-        .args(["-c", PATHS_SCRIPT])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(_) => break,
-            None if started.elapsed() > ASK_TIMEOUT => {
-                mark_short();
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("it did not answer in {}s", ASK_TIMEOUT.as_secs()));
-            }
-            None => std::thread::sleep(Duration::from_millis(5)),
-        }
-    }
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    let output = output_within(
+        command_in(program, cwd).args(["-c", PATHS_SCRIPT]),
+        ASK_TIMEOUT,
+    )
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| format!("it did not answer in {}s", ASK_TIMEOUT.as_secs()))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let last = stderr.trim().lines().last().unwrap_or("");

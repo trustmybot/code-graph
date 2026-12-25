@@ -227,11 +227,12 @@ type GoEnv = HashMap<String, String>;
 
 /// The `go`'s environment as it reports it, or why it does not say.
 fn go_env(program: &str) -> Result<GoEnv, String> {
-    let output = command_in_own_folder(program)
-        .args(["env", "-json"])
-        .envs(HELPER_ENV)
-        .output()
-        .map_err(|error| spawn_failure(program, &error))?;
+    let output = output_of(
+        command_in_own_folder(program)
+            .args(["env", "-json"])
+            .envs(HELPER_ENV),
+    )
+    .map_err(|error| spawn_failure(program, &error))?;
     if !output.status.success() {
         return Err(format!(
             "`go env` failed: {}",
@@ -658,11 +659,12 @@ fn sums_of(files: &[(String, String)], read: &dyn Fn(&str) -> Option<String>) ->
 
 /// Where the go command keeps the module cache, as `go env` reports it; None when it does not say.
 fn module_cache(program: &str) -> Option<String> {
-    let output = command_in_own_folder(program)
-        .args(["env", "GOMODCACHE"])
-        .envs(HELPER_ENV)
-        .output()
-        .ok()?;
+    let output = output_of(
+        command_in_own_folder(program)
+            .args(["env", "GOMODCACHE"])
+            .envs(HELPER_ENV),
+    )
+    .ok()?;
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
     (output.status.success() && !text.is_empty()).then_some(text)
 }
