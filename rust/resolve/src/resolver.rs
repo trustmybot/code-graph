@@ -6,9 +6,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use code_graph_extract::contract::{
-    ExternalLookup, ExtractedEdge, ExtractedExport, IMPLEMENTS, LOADED, LOADED_VARIABLE, RE_EXPORT,
-    READS_FILE, RUNS, TYPE_USE, TYPE_USE_OF_VALUE, UNKNOWN_PATH, WHOLE_EXPORT, WHOLE_MODULE,
-    WHOLE_READ, labels,
+    ExternalLookup, ExtractedEdge, ExtractedExport, IMPLEMENTS, JavaFacts, JavaUse, LOADED,
+    LOADED_VARIABLE, RE_EXPORT, READS_FILE, RUNS, TYPE_USE, TYPE_USE_OF_VALUE, UNKNOWN_PATH,
+    WHOLE_EXPORT, WHOLE_MODULE, WHOLE_READ, labels,
 };
 use code_graph_extract::settings::keys::setting_name;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,8 @@ use crate::follow::{self, Answer, CYCLE_STEPS_MAX, NotKnown, Step};
 use crate::import_config::{ImportConfig, ImportTarget, file_candidates};
 use crate::posix;
 use crate::rust_modules::{RUST_FILE, module_at};
+
+mod java;
 
 /// The edges that read or write a field of a class (`FIELD_EDGES`).
 pub const FIELD_EDGES: [&str; 2] = ["reads_field", "writes_field"];
@@ -70,6 +72,12 @@ fn is_module_base(edge: &ExtractedEdge) -> bool {
 /// How the name of a Java file ends.
 const JAVA_FILE: &str = ".java";
 
+/// Whether a symbol of `file` has one edge to a field it reads, at its first read, and not one for
+/// each line that reads it.
+pub fn reads_field_once(file: &str) -> bool {
+    file.ends_with(JAVA_FILE)
+}
+
 /// The hint of the edge an import has to the definition a re-exporting file leads it to, beside its
 /// edge to the file its statement names, whose hint is the specifier as written. No package name or
 /// relative path is spelled so.
@@ -114,6 +122,9 @@ pub struct Candidate {
     /// 1 on the getter of an accessor that has a setter too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub getter: Option<u32>,
+    /// What a name written in another Java file asks of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub java: Option<Box<JavaFacts>>,
 }
 
 impl Candidate {
@@ -399,6 +410,7 @@ pub struct Resolver {
     packages: RefCell<HashMap<String, bool>>,
     config: ImportConfig,
     exports: HashMap<String, Vec<ExtractedExport>>,
+    java_packages: java::JavaPackages,
     /// Imports that name the repo's own code and name no file of the commit (`unresolvedImports`).
     pub unresolved_imports: usize,
 }
@@ -414,6 +426,7 @@ impl Resolver {
         tree_files: &HashSet<String>,
     ) -> Self {
         let mut resolver = Self {
+            java_packages: java::JavaPackages::new(&candidates),
             candidates,
             by_name: HashMap::new(),
             by_id: HashMap::new(),
@@ -1716,6 +1729,9 @@ impl Resolver {
         if kind == "reads_config" {
             return Ok(exact(self.setting_target(from, edge)));
         }
+        if edge.java.is_some() {
+            return Ok(exact(self.java_member(from, edge)));
+        }
         if FIELD_EDGES.contains(&kind) {
             return Ok(exact(self.field_target(from, edge)?));
         }
@@ -2025,6 +2041,7 @@ mod tests {
             fields: None,
             data: None,
             getter: None,
+            java: None,
         }
     }
 

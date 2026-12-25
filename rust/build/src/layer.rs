@@ -18,8 +18,8 @@ use crate::summary::{file_summary, is_readme, readme_summary};
 use crate::tool_edges::{ToolEdges, still_built_with, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
 use code_graph_extract::contract::{
-    ExtractedEdge, ExtractedExport, HERITAGE, IMPLEMENTS, PathConstant, RE_EXPORT, RUNS, TYPE_USE,
-    UnfinishedPath, WHOLE_READ, labels,
+    ExtractedEdge, ExtractedExport, HERITAGE, IMPLEMENTS, JavaFacts, PathConstant, RE_EXPORT, RUNS,
+    TYPE_USE, UnfinishedPath, WHOLE_READ, labels,
 };
 use code_graph_extract::{STYLED_MARKUP, STYLESHEETS, TOO_DEEP, on_deep_stack};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
@@ -28,7 +28,8 @@ use code_graph_read::{CallCounts, EXTRACTOR_VERSION, GraphError, calls_of};
 use code_graph_resolve::{
     CallState, Candidate, FIELD_EDGES, How, ImportConfig, NAME_ONLY_EDGES, Paths, Pending,
     RE_EXPORTED_IMPORT, ResolvedTarget, Resolver, VALUE_REFERENCE, call_state, has_paths_to_settle,
-    is_import_config_path, proof_only, reads_member, short_name, unresolved_reason, without_load,
+    is_import_config_path, proof_only, reads_field_once, reads_member, short_name,
+    unresolved_reason, without_load,
 };
 use code_graph_tools::{CopyPlaces, MayEdgeGroup, ToolAnswer, machine_places, may_candidates};
 use regex::Regex;
@@ -79,6 +80,7 @@ pub(crate) struct Symbol {
     pub(crate) fields: Option<Vec<String>>,
     pub(crate) data: Option<Vec<String>>,
     pub(crate) getter: Option<u32>,
+    pub(crate) java: Option<Box<JavaFacts>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -310,6 +312,7 @@ fn candidate_of(
         fields: s.fields.clone(),
         data: s.data.clone(),
         getter: s.getter,
+        java: s.java.clone(),
     })
 }
 
@@ -910,7 +913,8 @@ fn apply_layer(
         strategy: Some(NAME_BASED.to_string()),
         reason: None,
     };
-    // Each field edge stored, by its source, kind, target and line: repeated accesses on one line are one edge.
+    // Each field edge stored, by its source, kind, target and line: repeated accesses on one line are
+    // one edge, and in a language that has one for each field read, so are those on every line.
     let mut field_edges: HashSet<(usize, &str, usize, u32)> = HashSet::new();
     let mut field_edge = |src: usize,
                           kind: &'static str,
@@ -918,7 +922,12 @@ fn apply_layer(
                           edge: &ExtractedEdge,
                           provenance: &str|
      -> Result<bool, GraphError> {
-        if !field_edges.insert((src, kind, dst, edge.line)) {
+        let line = if reads_field_once(symbol_rows[src].0) {
+            0
+        } else {
+            edge.line
+        };
+        if !field_edges.insert((src, kind, dst, line)) {
             return Ok(false);
         }
         write::write_edge(
