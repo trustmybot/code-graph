@@ -931,9 +931,57 @@ export declare function upsertConcept(db: Database, actor: Actor, input: {
   missing: string[];
   pageGone: string | null;
 };
+/** Removes a concept by name or id, with its anchors. */
+export declare function removeConcept(db: Database, name: string): {
+  removed: string;
+} | {
+  reason: string;
+};
 export declare function getConcept(db: Database, idOrName: string): Concept | null;
 /** Every concept, or those whose name or body holds each word of `query`; broken ones first. */
 export declare function listConcepts(db: Database, query?: string): Concept[];
+/** A page of a list: `total` counts every row, and `more` those after this page, whose first is at `nextOffset`. */
+export type ConceptPaging = {
+  total: number;
+  offset: number;
+  limit: number;
+  more: number;
+  /** Left out on the last page. */
+  nextOffset?: number;
+};
+/** What a page of concepts is asked: those anchored in both `path` and `area`, when given. */
+export type ConceptPageOptions = {
+  /** Only the concepts whose name or body holds each word; not with `gaps`. */
+  query?: string;
+  /** A file, or a folder and all under it, from the repo's top. */
+  path?: string;
+  /** An area and those nested in it. */
+  area?: string;
+  /** Rows per page: 200, the most, when absent. */
+  limit?: number;
+  offset?: number;
+};
+/** A concept without its body and anchors. */
+export type ConceptName = Pick<Concept, "name" | "kind" | "status"> & { anchorCount: number };
+/** An anchored symbol no product code calls: its row of the dead-code listing, and the concepts it is in. */
+export type UncalledAnchor = DeadCodeRow & { concepts: string[] };
+export type UncalledAnchors = ConceptPaging & {
+  /** In the dead-code listing's order: `unused`, then `test-only`, each surest first. */
+  anchors: UncalledAnchor[];
+  /** The anchors not judged: on a file, gone from the graph, test code or of a kind the dead-code listing never has, or counted there since an unproven use may reach them. */
+  notJudged: { files: number; gone: number; otherKinds: number; unproven: number };
+  /** That a row is a lead to check, not proof. */
+  note: string;
+};
+/**
+ * A page of the concepts, broken ones first, whole or with `namesOnly` by name; with `gaps`, the
+ * files of `layer` no concept is anchored in, or the anchors no product code calls. An unknown area
+ * throws UnknownAreaError; a path the graph does not hold throws too.
+ */
+export declare function conceptPage(db: Database, layer: string, options: ConceptPageOptions & { gaps: "files" }): ConceptPaging & { files: string[] };
+export declare function conceptPage(db: Database, layer: string, options: ConceptPageOptions & { gaps: "anchors" }): UncalledAnchors;
+export declare function conceptPage(db: Database, layer: string, options: ConceptPageOptions & { namesOnly: true }): ConceptPaging & { concepts: ConceptName[] };
+export declare function conceptPage(db: Database, layer: string, options?: ConceptPageOptions): ConceptPaging & { concepts: Concept[] };
 
 // ---- from the deleted src/knowledge/databases.ts
 
@@ -969,6 +1017,44 @@ export declare function upsertDatabase(db: Database, actor: Actor, input: {
 export declare function removeDatabase(db: Database, name: string): {
   removed: string;
 } | DatabaseRefusal;
+
+// ---- what is declared in a graph, exported and imported (rust/knowledge/src/transfer.rs)
+
+/** What an import wrote. */
+export type KnowledgeImported = {
+  /** How many entries of each group the text held. */
+  areas: number;
+  concepts: number;
+  databases: number;
+  /** The layer the entries were checked against and its commit; null when none is built yet, and the next build checks them. */
+  checked: {
+    layer: string;
+    commit: string;
+  } | null;
+  /** The entries kept although code or a page they name is gone, or, for a database, a file is in two of them. */
+  problems: {
+    kind: "area" | "concept" | "database";
+    name: string;
+    reason: string;
+  }[];
+};
+/** Why an import changed nothing, naming the entry and the field. */
+export type KnowledgeRefusal = {
+  reason: string;
+};
+/**
+ * The areas with their placements, the concepts with their anchors and design page and the named
+ * databases, as indented JSON sorted by name. It holds what was declared, the built-in "tests" area
+ * included, and no id, author, time, status or commit; the same content always gives the same text.
+ */
+export declare function exportKnowledge(db: Database): string;
+/**
+ * Reads the text of an export into the graph in one transaction. An entry replaces the one of its
+ * name, and those the text does not name stay. One whose anchor, placement, file or design page is
+ * gone is kept, marked broken as a rebuild marks it, and named in `problems`. A text with anything
+ * wrong in it changes nothing. `repoDir` is the git repo the design pages are read from.
+ */
+export declare function importKnowledge(db: Database, actor: Actor, text: string, repoDir: string): KnowledgeImported | KnowledgeRefusal;
 
 // ---- from the deleted src/knowledge/language-counts.ts
 

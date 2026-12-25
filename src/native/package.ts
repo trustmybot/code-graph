@@ -177,12 +177,16 @@ export const areasOfSymbols: Knowledge["areasOfSymbols"] = (db, layer, symbols) 
 export const lanesOfSymbols: Knowledge["lanesOfSymbols"] = (db, layer, symbols) => native.lanesOfSymbolsNative(on(db), layer, symbols);
 export const getConcept: Knowledge["getConcept"] = (db, idOrName) => native.getConceptNative(on(db), idOrName);
 export const listConcepts: Knowledge["listConcepts"] = (db, query) => native.listConceptsNative(on(db), query);
+export const conceptPage = ((db, layer, options) => classifying(() => native.conceptPageNative(on(db), layer, options))) as Knowledge["conceptPage"];
 export const parseAnchor: Knowledge["parseAnchor"] = (text) => native.parseAnchorNative(text);
 export const upsertConcept: Knowledge["upsertConcept"] = (db, actor, input, at) => classifying(() => native.upsertConceptNative(on(db), actor, input, at));
+export const removeConcept: Knowledge["removeConcept"] = (db, name) => native.removeConceptNative(on(db), name);
 export const getDatabase: Knowledge["getDatabase"] = (db, idOrName) => native.getDatabaseNative(on(db), idOrName);
 export const listDatabases: Knowledge["listDatabases"] = (db) => native.listDatabasesNative(on(db));
 export const removeDatabase: Knowledge["removeDatabase"] = (db, name) => native.removeDatabaseNative(on(db), name);
 export const upsertDatabase: Knowledge["upsertDatabase"] = (db, actor, input) => classifying(() => native.upsertDatabaseNative(on(db), actor, input));
+export const exportKnowledge: Knowledge["exportKnowledge"] = (db) => native.exportKnowledgeNative(on(db));
+export const importKnowledge: Knowledge["importKnowledge"] = (db, actor, text, repoDir) => native.importKnowledgeNative(on(db), actor, text, repoDir);
 export const databaseDiagram: Diagrams["databaseDiagram"] = (db, layer, database) => classifying(() => native.databaseDiagramNative(on(db), layer, database));
 export const databaseOverview: Diagrams["databaseOverview"] = (db, layer) => native.databaseOverviewNative(on(db), layer);
 export const diagramMermaid: Diagrams["diagramMermaid"] = (diagram) => native.diagramMermaidNative(diagram);

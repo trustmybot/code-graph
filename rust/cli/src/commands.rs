@@ -1,13 +1,15 @@
 //! The read commands: find, symbol, scope, map, stats, edges,
 //! unresolved, duplicates, dead, impact, tests-for and path, and diff, which builds the two layers it
-//! compares. Each answers from the layer `repo::read_layer` chooses as it was built,
+//! compares; the commands that declare areas, concepts and databases (declare.rs) are listed with them.
+//! Each read answers from the layer `repo::read_layer` chooses as it was built,
 //! says what it was read from, and says when the graph is behind HEAD (or --ref).
 use crate::args::{self, Opt, Parsed, flag, text, texts};
-use crate::repo::{self, GraphRead, js_trim};
+use crate::repo::{self, GraphRead, OnDamage, js_trim};
 use crate::usage;
 use code_graph_read::{
-    self as read, AreaEdgesOptions, DeadCodeOptions, DuplicatesOptions, ImpactOptions, LookupError,
-    UnresolvedOptions, area_edges, dead_code, duplicates, js_json, text as lines, unresolved,
+    self as read, AreaEdgesOptions, DeadCodeOptions, DuplicatesOptions, GraphError, ImpactOptions,
+    LookupError, UnresolvedOptions, area_edges, dead_code, duplicates, js_json, text as lines,
+    unresolved,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -18,26 +20,58 @@ use std::path::Path;
 pub enum Fail {
     Usage(String),
     Failure(String),
+    /// A failure SQLite gave on the graph file, with its result code.
+    Graph(GraphError),
+}
+
+impl Fail {
+    /// The same failure of `command` on the graph of `repo` at `file`, with what to do when the file
+    /// is damaged (`repo::damage_advice`).
+    pub fn with_damage_advice(
+        self,
+        command: OnDamage,
+        file: &str,
+        repo: &str,
+        name_repo: bool,
+    ) -> Self {
+        match self {
+            Fail::Graph(error) if repo::is_damaged(&error, file) => Fail::Failure(format!(
+                "{error}\n{}",
+                repo::damage_advice(command, file, repo, name_repo)
+            )),
+            other => other,
+        }
+    }
+}
+
+impl From<GraphError> for Fail {
+    fn from(error: GraphError) -> Self {
+        if error.is_sqlite() {
+            Fail::Graph(error)
+        } else {
+            Fail::Failure(error.message)
+        }
+    }
 }
 
 impl From<LookupError> for Fail {
     fn from(error: LookupError) -> Self {
-        Fail::Failure(error.message)
+        GraphError::from(error).into()
     }
 }
 
 /// What a command writes: its stdout lines, each written with a line end.
 pub type Out = Vec<String>;
 
-/// A read command: its name, usage and how it runs.
+/// A command: its name, usage and how it runs.
 pub struct Command {
     pub name: &'static str,
     pub usage: &'static str,
     pub run: fn(&[String], &Path) -> Result<Out, Fail>,
 }
 
-/// The read commands, by name.
-pub const COMMANDS: [Command; 13] = [
+/// The read commands, and those that declare areas, concepts and databases, by name.
+pub const COMMANDS: [Command; 17] = [
     Command {
         name: "map",
         usage: usage::MAP_USAGE,
@@ -67,6 +101,11 @@ pub const COMMANDS: [Command; 13] = [
         name: "tests-for",
         usage: usage::TESTS_FOR_USAGE,
         run: tests_for,
+    },
+    Command {
+        name: "concept",
+        usage: usage::CONCEPT_USAGE,
+        run: concept,
     },
     Command {
         name: "symbol",
@@ -103,21 +142,36 @@ pub const COMMANDS: [Command; 13] = [
         usage: usage::DIFF_USAGE,
         run: crate::diff::diff,
     },
+    Command {
+        name: "area",
+        usage: usage::AREA_USAGE,
+        run: crate::declare::area,
+    },
+    Command {
+        name: "database",
+        usage: usage::DATABASE_USAGE,
+        run: crate::declare::database,
+    },
+    Command {
+        name: "knowledge",
+        usage: usage::KNOWLEDGE_USAGE,
+        run: crate::knowledge::knowledge,
+    },
 ];
 
-const REF: Opt = text("ref");
+pub(crate) const REF: Opt = text("ref");
 
 /// `parseCommand(args, options)`: a malformed command line is a usage error.
-fn parse(args: &[String], options: &[Opt]) -> Result<Parsed, Fail> {
+pub(crate) fn parse(args: &[String], options: &[Opt]) -> Result<Parsed, Fail> {
     args::parse(args, options).map_err(Fail::Usage)
 }
 
-fn usage_error(message: impl Into<String>) -> Fail {
+pub(crate) fn usage_error(message: impl Into<String>) -> Fail {
     Fail::Usage(message.into())
 }
 
 /// A lookup's answer as the JSON object its text is.
-fn value<T: Serialize>(answer: T) -> Result<Value, Fail> {
+pub(crate) fn value<T: Serialize>(answer: T) -> Result<Value, Fail> {
     serde_json::to_value(answer)
         .map_err(|error| Fail::Failure(format!("could not write the answer as JSON: {error}")))
 }
@@ -136,7 +190,7 @@ pub fn with_note(answer: Value, note: Map<String, Value>) -> Value {
 
 /// `read(io, values, answer, lines)`: opens the graph of the repo the options name and answers,
 /// as JSON with --json, else as the freshness lines and the answer's lines.
-fn answer_read(
+pub(crate) fn answer_read(
     values: &Parsed,
     cwd: &Path,
     answer: impl FnOnce(&GraphRead) -> Result<Value, Fail>,
@@ -217,7 +271,7 @@ fn is_safe_integer(n: f64) -> bool {
 }
 
 /// `wholeNumber(name, value, min, max)`: a whole number option, or `None` when not given.
-fn whole_number(
+pub(crate) fn whole_number(
     name: &str,
     value: Option<&str>,
     min: f64,
@@ -243,7 +297,7 @@ fn whole_number(
     Ok(Some(n))
 }
 
-fn help(usage: &str) -> Result<Out, Fail> {
+pub(crate) fn help(usage: &str) -> Result<Out, Fail> {
     Ok(vec![usage.to_string()])
 }
 
@@ -739,6 +793,22 @@ fn impact(args: &[String], cwd: &Path) -> Result<Out, Fail> {
         |read| impact_answer(read, &name, &options),
         lines::impact_lines,
     )
+}
+
+/// `concept <subcommand>`: what the graph's concepts are asked, and the writes of one.
+fn concept(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+    match args.split_first() {
+        Some((subcommand, rest)) => match subcommand.as_str() {
+            "list" => crate::concept_list::list(rest, cwd),
+            "set" => crate::declare::concept_set(rest, cwd),
+            "remove" => crate::declare::concept_remove(rest, cwd),
+            "--help" | "-h" => help(usage::CONCEPT_USAGE),
+            other => Err(usage_error(format!("concept has no subcommand {other}"))),
+        },
+        None => Err(usage_error(
+            "concept needs a subcommand: list, set or remove",
+        )),
+    }
 }
 
 fn tests_for(args: &[String], cwd: &Path) -> Result<Out, Fail> {

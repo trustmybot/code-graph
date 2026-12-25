@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 code-graph-build = { path = "../build" }
 code-graph-extract = { path = "../extract" }
+code-graph-knowledge = { path = "../knowledge" }
 code-graph-read = { path = "../read" }
 code-graph-tools = { path = "../tools" }
 rusqlite = { version = "0.44", features = ["bundled"] }

@@ -1,6 +1,6 @@
 // The knowledge writes and reads of the planner's tools from the Rust addon (docs/RUST_MIGRATION.md,
 // "Step 4: the rest, and the switch"): upsertArea, removeArea, areasOf, mainAreasOfPaths, areaFlags,
-// listDatabases, getDatabase, upsertDatabase, removeDatabase, parseAnchor and proseLines. Each write
+// listDatabases, getDatabase, upsertDatabase, removeDatabase, removeConcept, parseAnchor and proseLines. Each write
 // runs through the package's export, on a handle of its own, on a copy of a graph built through the
 // package's exports, in order; each
 // answer, and the rows the copy holds after it, must be what the deleted TypeScript API answered and
@@ -18,7 +18,7 @@ import type { Database } from "bun:sqlite";
 import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { BASE_LAYER, listAreas, listConcepts, listDatabases, openGraphDb, removeArea, removeDatabase, TESTS_AREA, upsertArea, upsertConcept, upsertDatabase } from "../../../src/index.ts";
+import { BASE_LAYER, listAreas, listConcepts, listDatabases, openGraphDb, removeArea, removeConcept, removeDatabase, TESTS_AREA, upsertArea, upsertConcept, upsertDatabase } from "../../../src/index.ts";
 import {
   areaFlagsNative,
   areasOfNative,
@@ -298,6 +298,27 @@ describe("upsertConceptNative", () => {
     const rewritten = concept({ name: "pricing", kind: "flow", body: "Prices are made.", anchors: [{ path: "src/core/price.ts", qualifiedName: "round" }] });
     expect(rewritten.concept?.designPage).toBeNull();
     expect(rewritten.concept?.anchors).toEqual([{ path: "src/core/price.ts", qualifiedName: "round", present: true }]);
+  });
+});
+
+describe("removeConcept", () => {
+  const removed = (name: string) => onHandle(rs, (db) => removeConcept(db, name));
+  /** How many concepts and anchors the copy holds under `name`. */
+  const rowsNamed = (name: string) =>
+    withGraphFile(rs, (db) => db.query("SELECT count(DISTINCT c.id) AS concepts, count(a.path) AS anchors FROM concepts c LEFT JOIN concept_anchors a ON a.concept_id = c.id WHERE c.name = ?").get(name));
+
+  test("removes a concept by name or id with its anchors, and refuses a name the graph does not hold", () => {
+    const write = (name: string) => onHandle(rs, (db) => upsertConcept(db, PLANNER, { name, kind: "rule", body: "x", anchors: [{ path: "src/core/tax.ts", qualifiedName: "tax" }] }, { repoDir: project, commit }));
+    write("kept");
+    const id = write("by-id").concept!.id;
+    write("by-name");
+    expect(removed("none")).toEqual({ reason: "no concept none in the code graph" });
+    expect(removed("by-name")).toEqual({ removed: "by-name" });
+    expect(removed(id)).toEqual({ removed: "by-id" });
+    for (const name of ["by-name", "by-id"]) expect(rowsNamed(name)).toEqual({ concepts: 0, anchors: 0 });
+    expect(rowsNamed("kept")).toEqual({ concepts: 1, anchors: 1 });
+    expect(withGraphFile(rs, (db) => db.query("SELECT count(*) AS n FROM concept_anchors WHERE concept_id NOT IN (SELECT id FROM concepts)").get())).toEqual({ n: 0 });
+    removed("kept");
   });
 });
 

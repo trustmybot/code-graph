@@ -15,14 +15,15 @@
 //! here must be the TypeScript server's text, `{"result":…,"jsonrpc":"2.0","id":…}`, key for key.
 use crate::build_setup::strategy_of;
 use crate::commands::{self, Fail};
+use crate::concept_list;
 use crate::diff::{DIFF_FORMS, DiffForm, Revision, diff_form, diff_json};
 use crate::repo::{self, GraphRead, Source};
 use code_graph_build::git_source::resolve_commit;
 use code_graph_read::GraphCache;
 use code_graph_read::{
-    self as read, AreaEdgesOptions, DeadCodeOptions, DuplicatesOptions, ImpactOptions,
-    UnresolvedOptions, answer_cap, area_edges, area_list, concepts, dead_code, duplicates, js_json,
-    text as lines, unresolved,
+    self as read, AreaEdgesOptions, ConceptPageOptions, DeadCodeOptions, DuplicatesOptions,
+    GraphError, ImpactOptions, LookupError, UnresolvedOptions, answer_cap, area_edges, area_list,
+    concepts, dead_code, duplicates, js_json, text as lines, unresolved,
 };
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
@@ -262,13 +263,15 @@ fn to_value<T: serde::Serialize>(answer: T) -> Result<Value, String> {
 
 fn fail_text(fail: Fail) -> String {
     match fail {
-        Fail::Usage(message) | Fail::Failure(message) => message,
+        Fail::Usage(message) | Fail::Failure(message) | Fail::Graph(GraphError { message, .. }) => {
+            message
+        }
     }
 }
 
 /// An area's answer: each placement by path and name, marked gone when its
 /// symbol was not found, and how many it places.
-fn area_answer(area: Value) -> Value {
+pub fn area_answer(area: Value) -> Value {
     let Value::Object(mut area) = area else {
         return area;
     };
@@ -294,6 +297,17 @@ fn area_answer(area: Value) -> Value {
     area.insert("placements".into(), Value::Array(placements));
     area.insert("placed".into(), json!(placed));
     Value::Object(area)
+}
+
+/// Every area as `area_answer` gives it and the files of the layer in none, at most `unplaced`
+/// listed, 50 when absent: what code_graph_area_list and `code-graph area list` answer.
+pub fn area_list_answer(read: &GraphRead, unplaced: Option<f64>) -> Result<Value, LookupError> {
+    let areas: Vec<Value> = area_list::list_areas_of(&read.graph)?
+        .into_iter()
+        .map(|area| area_answer(json!(area)))
+        .collect();
+    let files = area_list::unplaced_files(&read.graph, &read.layer, unplaced)?;
+    Ok(json!({ "areas": areas, "unplaced": files }))
 }
 
 /// Whether the graph holds an area of its own, not only the built-in ones.
@@ -446,16 +460,7 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
             )?
         }
         "code_graph_area_list" => {
-            let unplaced = number_of(input, "unplaced").unwrap_or(50.0);
-            let areas = to_value(area_list::list_areas_of(graph).map_err(|e| e.message)?)?;
-            let areas: Vec<Value> = match areas {
-                Value::Array(items) => items.into_iter().map(area_answer).collect(),
-                _ => Vec::new(),
-            };
-            let files = to_value(
-                area_list::unplaced_files(graph, layer, Some(unplaced)).map_err(|e| e.message)?,
-            )?;
-            json!({ "areas": areas, "unplaced": files })
+            area_list_answer(read, number_of(input, "unplaced")).map_err(|e| e.message)?
         }
         "code_graph_edges" => {
             let options = AreaEdgesOptions {
@@ -479,18 +484,37 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
         }
         "code_graph_concept_list" => match text_of(input, "name") {
             None => {
-                let query = text_of(input, "query");
-                json!({ "concepts": to_value(concepts::list_concepts(graph, query.as_deref()).map_err(|e| e.message)?)? })
+                let options = ConceptPageOptions {
+                    query: text_of(input, "query"),
+                    path: text_of(input, "path"),
+                    area: text_of(input, "area"),
+                    names_only: input
+                        .get("names_only")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    gaps: text_of(input, "gaps"),
+                    limit: number_of(input, "limit"),
+                    offset: number_of(input, "offset"),
+                };
+                concept_list::list_answer(read, &options).map_err(fail_text)?
             }
-            Some(name) => match concepts::get_concept(graph, &name).map_err(|e| e.message)? {
-                Some(concept) => json!({ "concepts": [to_value(concept)?] }),
-                None => {
+            Some(name) => {
+                // A query beside a name has always been left out; the other fields would be too, unsaid.
+                if let Some(field) = input
+                    .keys()
+                    .find(|field| !["name", "query"].contains(&field.as_str()))
+                {
                     return Err(format!(
-                        "no concept {} in the code graph; call code_graph_concept_list without name to see the concepts it has",
-                        js_json::stringify(&Value::String(name))
+                        "code_graph_concept_list reads one concept by name and takes no {field} with it; leave out name to list concepts"
                     ));
                 }
-            },
+                concept_list::named_answer(
+                    read,
+                    &name,
+                    "call code_graph_concept_list without name to see the concepts it has",
+                )
+                .map_err(fail_text)?
+            }
         },
         other => return Err(format!("no answer for {other}")),
     };

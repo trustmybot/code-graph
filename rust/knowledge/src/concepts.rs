@@ -3,6 +3,7 @@
 //! marked broken, never dropped.
 use crate::clock::{new_id, now_iso};
 use crate::markdown::anchors_of;
+use crate::writes::Written;
 use crate::{RecheckError, checked_layer, short_commit};
 use code_graph_read::js_text::js_trim;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -48,6 +49,12 @@ fn anchor_present(
         .optional()?
     };
     Ok(found.is_some())
+}
+
+/// `designPageText` of the parsed page, as a concept stores it: the heading lowercased.
+pub(crate) fn design_page_text(text: &str) -> String {
+    let (path, heading) = parse_anchor(text);
+    anchor_text(&path, &heading.to_lowercase())
 }
 
 /// `designPageGone`: what of the design page `text` (`path` or `path#heading`) the commit lacks,
@@ -181,12 +188,7 @@ pub fn upsert_concept(
             page_gone,
         });
     }
-    // `designPageText` of the parsed page: the heading lowercased.
-    let page = input.design_page.as_deref().map(|text| {
-        let (path, heading) = parse_anchor(text);
-        let heading = heading.to_lowercase();
-        anchor_text(&path, &heading)
-    });
+    let page = input.design_page.as_deref().map(design_page_text);
     let now = now_iso();
     let existing: Option<String> = db
         .query_row(
@@ -226,6 +228,27 @@ pub fn upsert_concept(
         concept: code_graph_read::concepts::concept(db, &id)?,
         missing: Vec::new(),
         page_gone: None,
+    })
+}
+
+/// `removeConcept`: removes a concept by name or id, with its anchors.
+pub fn remove_concept(
+    db: &Connection,
+    name: &str,
+) -> rusqlite::Result<Written<code_graph_read::ConceptAnswer>> {
+    let Some(concept) = code_graph_read::concepts::concept(db, name)? else {
+        return Ok(Written::Refused {
+            reason: format!("no concept {name} in the code graph"),
+        });
+    };
+    // Deleted here too, as a caller's connection may not have foreign keys on.
+    db.execute(
+        "DELETE FROM concept_anchors WHERE concept_id = ?",
+        params![concept.id],
+    )?;
+    db.execute("DELETE FROM concepts WHERE id = ?", params![concept.id])?;
+    Ok(Written::Removed {
+        removed: concept.name,
     })
 }
 

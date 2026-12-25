@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 
 /// What the built-in "tests" area is for.
-const TESTS_PURPOSE: &str =
+pub(crate) const TESTS_PURPOSE: &str =
     "Test code: every file the test rule matches, by the common conventions of each language.";
 
 /// `ensureTestsArea`: writes the built-in "tests" area, as `program` wrote it, unless the graph has it.
@@ -110,6 +110,11 @@ pub fn recheck_areas(
     ensure_tests_area(db, program.unwrap_or(PROGRAM_NAME))?;
     let files = layer_files(db, layer)?;
     let gone = recheck_placements(db, layer)?;
+    // An area imported before any layer was built (`transfer`) has no size yet: this check gives it one.
+    let unsized_yet: HashSet<String> = db
+        .prepare("SELECT id FROM areas WHERE checked_sha IS NULL AND written_count = 0")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     let written: HashMap<String, i64> = db
         .prepare("SELECT id, written_count FROM areas")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -118,7 +123,13 @@ pub fn recheck_areas(
     for area in list_areas(db)? {
         let count = i64::try_from(files.iter().filter(|file| holds(&area, file)).count())
             .unwrap_or(i64::MAX);
-        let when_written = written.get(area.id()).copied().unwrap_or(0);
+        let when_written = if unsized_yet.contains(area.id()) && !area.builtin() {
+            db.prepare_cached("UPDATE areas SET written_count = ? WHERE id = ?")?
+                .execute(params![count, area.id()])?;
+            count
+        } else {
+            written.get(area.id()).copied().unwrap_or(0)
+        };
         let moved = (count - when_written).abs();
         let mut broken = Vec::new();
         if count == 0 && !area.builtin() && area.includes_any() {

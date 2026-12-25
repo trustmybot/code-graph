@@ -1,5 +1,40 @@
 //! The usage text of each command, as its --help writes it.
 
+pub const CONCEPT_USAGE: &str = r#"Usage: code-graph concept list [--name <name>] [--query <words>] [--path <path>] [--area <area>] [--names-only] [--gaps files|anchors] [--limit <n>] [--offset <n>]
+       code-graph concept set <name> --kind flow|rule --body <text> --anchor <path[#Qualified.name]>... [--design-page <path[#heading]>]
+       code-graph concept remove <name>
+  concept list     list the concepts, the flows and rules agents wrote over the code, broken ones first. With --path
+  or --area, those with an anchor there; with both, those with an anchor in both. With --gaps, what
+  the concepts leave out there, or in the whole repo:
+    files     the files no concept has an anchor in
+    anchors   the anchored functions, methods and classes no product code calls, as `code-graph dead`
+              judges them: unused, re-export-only, test-only or test-only-chain. A row is a lead to
+              check, not proof. The anchors not judged are counted.
+  concept set      add the concept, or replace the one of this name with what is given
+  concept remove   remove the concept and its anchors
+  Each anchor must be a file or symbol of the layer the graph checks against: the one built last, or
+  base in a graph a host program uses. The design page is read at that layer's commit. Run
+  `code-graph index` first.
+  Writes only graph.db, so nothing to commit; an index keeps the concepts and checks them again.
+  Options of concept list:
+  --name <name>      one concept, by its name or id; takes no other filter
+  --query <words>    only concepts with each word in name or body
+  --path <path>      a file, or a folder and all under it, from the repo's top
+  --area <area>      only this area and those nested in it
+  --names-only       each concept as its name, kind, status and anchor count
+  --gaps <what>      files or anchors
+  --limit <n>        rows per page, 1 to 200; default 200
+  --offset <n>       rows to skip, to read the next page; default 0
+  Options of concept set:
+  --kind <kind>         flow, steps in order, or rule, what must always hold
+  --body <text>         what the flow does or the rule says
+  --anchor <code>       a file, or a symbol in it as path#Qualified.name; repeatable, a flow's in order
+  --design-page <page>  the doc it carries out, a path in the repo with an optional #heading
+  --ref <ref>    the commit to compare the graph to; default HEAD; concept list only
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
 pub const DEAD_USAGE: &str = r#"Usage: code-graph dead [--category <list>] [--kind <kind>] [--area <area>] [--skip-area <area>]... [--limit <n>] [--offset <n>]
   List dead code: production functions, methods and classes nothing references (unused), those only
   test code reaches, by a call or through production code only tests reach (test-only, the latter
@@ -124,6 +159,24 @@ pub const IMPACT_USAGE: &str = r#"Usage: code-graph impact <name or file> [--pat
   --json         print machine output
   --help         print this help"#;
 
+pub const KNOWLEDGE_USAGE: &str = r#"Usage: code-graph knowledge export [--out <file>]
+       code-graph knowledge import <file>
+  Keep what people and agents declared in the graph, which no build can make again: the areas with
+  their placements, the concepts with their anchors and design page, and the named databases.
+  export         write them all as indented JSON, sorted by name, to --out or else to standard output;
+                 the same content always gives the same text. It holds what was declared, the built-in
+                 tests area included, and no id, author, time, status, commit or absolute path
+  import         read such a file into the graph, making the graph when there is none. An entry
+                 replaces the one of its name; those the file does not name stay. An entry naming code
+                 or a design page that is gone is kept, marked broken and listed with the reason. A
+                 file with anything wrong in it changes nothing. With no layer built yet, the next
+                 index checks the entries
+  --out <file>   the file export writes, replacing it when it is there; a graph with nothing declared
+                 replaces no file
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
 pub const MAP_USAGE: &str = r#"Usage: code-graph map [<dir>] [--depth <n>]
   Show the repo's directories and files with their summaries.
   --depth <n>    directory levels to show, the start included (1 to 20)
@@ -218,6 +271,7 @@ Planning:
   stats       show what the graph holds
   impact      list a symbol's callers at every depth and the tests that cover them
   tests-for   list the tests to run for a change to the named symbols
+  concept     list the concepts, by place too, and what no concept covers; add, replace or remove one
 
 Coding:
   symbol      show a symbol's or a file's callers, callees and tests
@@ -233,6 +287,9 @@ Debugging and review:
 Setup:
   index       build the repo's code graph from HEAD or --ref
   tools       list or install the language tools
+  area        list, add, replace or remove an area, a named part of the project
+  database    list, add, replace or remove a named SQL database
+  knowledge   export the declared areas, concepts and databases to a file, or import them
   mcp         serve the graph as read-only MCP tools over stdio
 
 Every command takes --repo <dir> and --help, and every one but mcp --json. Run `code-graph <command> --help` for its options."#;
@@ -260,6 +317,48 @@ pub const TOOLS_USAGE: &str = r#"Usage: code-graph tools
                    miss, into the code-graph state folder (CODE_GRAPH_STATE_DIR when set): the pinned
                    release, checked against the checksum code-graph carries. It installs a tool, never a
                    language
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
+/// The usage of `code-graph area`.
+pub const AREA_USAGE: &str = r#"Usage: code-graph area list
+       code-graph area set <name> --purpose <text> --include <glob>... [--exclude <glob>]... [--parent <area>] [--place <path#Qualified.name>]...
+       code-graph area remove <name>
+  An area is a named part of the project, such as billing: find and symbol show it, --area options take it.
+  area list     list each area with its patterns, placements, file count and status, then the files in no area
+  area set      add the area, or replace the one of this name with what is given; without --place, a
+                replaced area keeps the symbols it places by name
+  area remove   remove the area and what it places; not the built-in tests, nor one with areas nested in it
+  Each pattern to include must match a file, and each placement a symbol, of the layer the graph checks
+  against: the one built last, or base in a graph a host program uses. Run `code-graph index` first.
+  Writes only graph.db, so nothing to commit; an index keeps the areas and checks them again.
+  --purpose <text>  what the area is for, in one line
+  --include <glob>  the files it holds, such as 'src/billing/**'; repeatable; not needed with --place
+  --exclude <glob>  files to leave out of those; repeatable
+  --parent <area>   the area it is nested in, one level deep
+  --place <symbol>  a function or class it holds by name, whatever its file, as path#Qualified.name; repeatable
+  --ref <ref>    the commit to compare the graph to; default HEAD; area list only
+  --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
+  --json         print machine output
+  --help         print this help"#;
+
+/// The usage of `code-graph database`.
+pub const DATABASE_USAGE: &str = r#"Usage: code-graph database list
+       code-graph database set <name> --purpose <text> --include <glob>... [--exclude <glob>]...
+       code-graph database remove <name>
+  A named database says which files create its tables, so a repo with several SQL databases gets one
+  diagram for each.
+  database list     list each named database with its purpose and patterns
+  database set      add the database, or replace the one of this name with what is given
+  database remove   remove the name; its tables go back to those in no named database
+  No file may be in two databases, checked on the files of the layer built last, or of base in a graph
+  a host program uses. Run `code-graph index` first.
+  Writes only graph.db, so nothing to commit; an index keeps the databases.
+  --purpose <text>  what the database is for, in one line
+  --include <glob>  the files whose statements create its tables, such as 'db/shop/**'; repeatable
+  --exclude <glob>  files to leave out of those; repeatable
+  --ref <ref>    the commit to compare the graph to; default HEAD; database list only
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output
   --help         print this help"#;

@@ -51,7 +51,7 @@ fn placement_text(placement: &Placement) -> String {
 
 /// `distinctPlacements`: each placement once, at the place first given, as a JavaScript `Map` keeps
 /// the first key's place and the last value set for it.
-fn distinct_placements(placements: &[Placement]) -> Vec<Placement> {
+pub(crate) fn distinct_placements(placements: &[Placement]) -> Vec<Placement> {
     let mut at: HashMap<String, usize> = HashMap::new();
     let mut out: Vec<Placement> = Vec::new();
     for placement in placements {
@@ -67,7 +67,7 @@ fn distinct_placements(placements: &[Placement]) -> Vec<Placement> {
 }
 
 /// `writeLanes`: the lane of every file of every layer from the "tests" area.
-fn write_lanes(db: &Connection) -> rusqlite::Result<()> {
+pub(crate) fn write_lanes(db: &Connection) -> rusqlite::Result<()> {
     let paths: Vec<String> = db
         .prepare("SELECT DISTINCT path FROM files")?
         .query_map([], |row| row.get(0))?

@@ -18,7 +18,7 @@ pub mod tools;
 
 use code_graph_read::{
     self as read, ErrorKind, Graph, GraphCache, LookupError, answer_cap, area_edges, area_list,
-    concepts, dead_code, duplicates, text, unresolved,
+    concept_list, concepts, dead_code, duplicates, text, unresolved,
 };
 use napi::bindgen_prelude::{Error, Result, Status, ToNapiValue, TypeName, ValueType};
 use napi::{Env, JsValue, sys};
@@ -317,6 +317,42 @@ pub fn list_concepts(
 ) -> Result<Js<Vec<read::ConceptAnswer>>> {
     with_graph(&db, |graph| {
         concepts::list_concepts(graph, query.as_deref())
+    })
+}
+
+/// What the page of concepts is asked: `ConceptPageOptions`.
+#[napi(object)]
+pub struct ConceptPageOptions {
+    pub query: Option<String>,
+    pub path: Option<String>,
+    pub area: Option<String>,
+    pub names_only: Option<bool>,
+    pub gaps: Option<String>,
+    pub limit: Option<f64>,
+    pub offset: Option<f64>,
+}
+
+/// A page of the concepts of the graph `db`, by words and by place in `layer`, or what they leave
+/// out there, as code_graph_concept_list answers it.
+#[napi(js_name = "conceptPage")]
+pub fn concept_page(
+    db: crate::handle::GraphRef,
+    layer: String,
+    options: Option<ConceptPageOptions>,
+) -> Result<Js<read::ConceptPage>> {
+    let options = options.map_or_else(read::ConceptPageOptions::default, |options| {
+        read::ConceptPageOptions {
+            query: options.query,
+            path: options.path,
+            area: options.area,
+            names_only: options.names_only.unwrap_or(false),
+            gaps: options.gaps,
+            limit: options.limit,
+            offset: options.offset,
+        }
+    });
+    with_graph(&db, |graph| {
+        concept_list::concept_page(graph, &layer, &options)
     })
 }
 
