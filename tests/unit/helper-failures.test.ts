@@ -236,13 +236,13 @@ jdkDescribe("javac's adapter", () => {
   const smallStack = (): void => standIn(`exec "${JAVA}" -Xss400k "$@"`);
 
   /** A `java` that runs a copy of the adapter with `step`, a Java statement, where `anchor` ends. */
-  function patched(anchor: string, step: string): void {
+  function patched(anchor: string, step: string, ...options: string[]): void {
     const source = readFileSync(path.join(SRC, "languages", "java", "javac_links.java"), "utf8");
     expect(source.split(anchor)).toHaveLength(2);
     const copy = path.join(scratch, "patched", "javac_links.java");
     mkdirSync(path.dirname(copy), { recursive: true });
     writeFileSync(copy, source.replace(anchor, () => `${anchor}\n${step}\n`));
-    standIn("shift", `exec "${JAVA}" "${copy}" "$@"`);
+    standIn("shift", `exec "${JAVA}" ${options.join(" ")} "${copy}" "$@"`);
   }
 
   beforeAll(async () => {
@@ -264,13 +264,15 @@ jdkDescribe("javac's adapter", () => {
     expect(await index(HARBOR)).toEqual({ calls: WHOLE, may: MAY, note: null });
   });
 
-  test("a chain of String constants javac runs out of stack at costs its file's calls, with the JDK as it is", async () => {
-    const n = 6000;
-    const tide = lines("class Tide {", ...Array.from({ length: n }, (_, i) => `  static final String T${i} = Tide.T${i + 1} + 1;`), `  static final String T${n} = "ebb";`, "  int rise() { return fall(); }", "  static int fall() { return T0 == null ? 0 : 1; }", "}");
+  /** The members of a type `name` that hold a chain of constants too deep for javac with the JDK as it is. */
+  const chained = (name: string, type: string, last: string): string[] => [...Array.from({ length: 6000 }, (_, i) => `  static final ${type} T${i} = ${name}.T${i + 1} + 1;`), `  static final ${type} T6000 = ${last};`];
+
+  test("a method's body javac runs out of stack at with the JDK as it is costs its file's calls", async () => {
+    const tide = lines("class Tide {", "  int rise() { return fall(); }", "  static int fall() { return 1; }", "  void flow() { class Sea {", ...chained("Sea", "int", "1"), "  } }", "}");
     const { calls, may, note } = await index({ ...HARBOR, "Tide.java": tide, "Zone.java": lines("class Zone {", "  int at() { return Tide.fall(); }", "}") });
     expect(calls).toEqual([...WHOLE, "Tide.java Tide.rise > fall: unresolved (tool-error)", "Zone.java Zone.at > fall: Tide.fall"]);
     expect(may).toEqual(MAY);
-    expect(note).toBe(`${HEAD}1 call in 1 file got no answer and is stored unresolved, such as \`fall\` at Tide.java:${n + 3} (StackOverflowError)`);
+    expect(note).toBe(`${HEAD}1 call in 1 file got no answer and is stored unresolved, such as \`fall\` at Tide.java:2 (StackOverflowError)`);
   });
 
   test("a method javac runs out of stack at costs its file's calls, and the file's declarations still answer the others'", async () => {
@@ -299,8 +301,9 @@ jdkDescribe("javac's adapter", () => {
   test.each([
     ["a method's body", `  static int sound() { return ${DEEP}; }`],
     ["a field that is no constant", `  static Object sound = ${DEEP};`],
-    ["a String constant", `  static final String SOUND = "" + ${DEEP};`],
-  ])("a file it fails at in %s keeps the values of its primitive constants, which decide the calls of other files", async (_, fails) => {
+    ["a static initializer after a comment with a brace", `  static /* { */ { int sound = ${DEEP}; }`],
+    ["a body whose brace is a Unicode escape", `  static int sound() \\u007b if (1 > 0) { return 1; } return ${DEEP}; \\u007d`],
+  ])("a file it fails at in %s keeps its declarations and the values of its constants, which decide the calls of other files", async (_, fails) => {
     smallStack();
     const big = lines(
       "package p;",
@@ -312,7 +315,11 @@ jdkDescribe("javac's adapter", () => {
       "  protected final int held = 1 << 16;",
       "  public interface Marks { int TOP = 1 << 16; int LOW = 1 << 3; class Inner { public static final int DEEPER = 1 << 16; } }",
       "  public @interface Tag { int TOP = 1 << 16; }",
+      "  public static final String WORD = \"a\" + (char) 98;",
+      "  public static final java.lang.String AGAIN = WORD + 'c';",
+      "  public static final int BY_WORD = WORD == \"ab\" ? 1 : 70000;",
       fails,
+      "  public static int own() { return 1; }",
       "}",
     );
     const chosen: [first: string, second: string, type: string][] = [
@@ -334,11 +341,18 @@ jdkDescribe("javac's adapter", () => {
       ["b", "Big.Marks.LOW", "byte"],
       ["b", "Big.Marks.Inner.DEEPER", "int"],
       ["b", "Big.Tag.TOP", "int"],
+      ["b", "Big.BY_WORD", "byte"],
+      ["b", '(Big.WORD == "ab" ? 1 : 70000)', "byte"],
+      ["b", '(Big.AGAIN == "abc" ? 70000 : 1)', "int"],
     ];
     // The overload for each type is on its own line of Use.java, from line 4.
     const types = ["byte", "short", "char", "int"];
     const use = lines("package q;", "import p.Big;", "class Use extends Big {", ...types.map((type) => `  static void f(${type} x) {}`), ...chosen.map(([first, second], i) => `  void at${i}(boolean c, byte b, short s, char h) { f(c ? ${first} : ${second}); }`), "}");
-    const { calls } = await index({ "p/Big.java": big, "q/Use.java": use }, true);
+    // `own` is Big's, and Other's when Big's declaration is lost.
+    const other = lines("package q;", "public class Other { public static int own(Object... x) { return 2; } }");
+    const user = lines("package q;", "import static p.Big.*;", "import static q.Other.*;", "class User { int use() { return own(); } }");
+    const { calls } = await index({ "p/Big.java": big, "q/Other.java": other, "q/Use.java": use, "q/User.java": user }, true);
+    expect(calls).toContain(`q/User.java User.use > own: Big.own:${big.split("\n").findIndex((line) => line.includes(" own()")) + 1}`);
     expect(calls.filter((call) => call.startsWith("q/Use.java"))).toEqual(chosen.map(([, , type], i) => `q/Use.java Use.at${i} > f: Use.f:${4 + types.indexOf(type)}`));
   });
 
@@ -383,13 +397,38 @@ jdkDescribe("javac's adapter", () => {
     expect(note).toBe("java: javac failed (the javac adapter failed: javac cannot read p/Fn.java: StackOverflowError), so name-based resolution");
   });
 
-  test("so does a chain of int constants too deep for javac, whose values are never left out", async () => {
-    const n = 6000;
-    const tide = lines("class Tide {", ...Array.from({ length: n }, (_, i) => `  static final int T${i} = Tide.T${i + 1} + 1;`), `  static final int T${n} = 1;`, "}");
-    const { calls, note } = await index({ ...HARBOR, "Tide.java": tide });
+  test.each([
+    ["a chain of int constants", chained("Tide", "int", "1")],
+    ["a chain of String constants", chained("Tide", "String", '"ebb"')],
+    ["an int constant whose value is a deep chain of calls", [`  static final int T0 = ${DEEP};`]],
+    ["a String constant whose value is a deep chain of calls", [`  static final String T0 = "" + ${DEEP};`]],
+  ])("so does %s too deep for javac, since a constant's value is never left out", async (_, members) => {
+    if (members.length === 1) smallStack();
+    const { calls, note } = await index({ ...HARBOR, "Tide.java": lines("class Tide {", ...members, "}") });
     expect(calls).toContain("Boat.java Boat.sail > row: Boat.row name-based");
     expect(calls.filter((call) => !call.endsWith(" name-based"))).toEqual([]);
     expect(note).toBe("java: javac failed (the javac adapter failed: javac cannot read Tide.java: StackOverflowError), so name-based resolution");
+  });
+
+  test.skipIf(process.platform === "win32")("so does one whose text without its bodies has a syntax error the file does not have", async () => {
+    patched("static String withoutBodies(CompilationUnitTree cu, SourcePositions sp) throws IOException {", 'if (cu != null) return cu.getSourceFile().getCharContent(true).toString().replace("tide() {", "tide( {");', "-Xss400k");
+    const dock = lines("class Dock {", "  int depth() { return tide(); }", `  int tide() { return ${DEEP}; }`, "}");
+    const { calls, note } = await index({ ...HARBOR, "Dock.java": dock });
+    expect(calls).toContain("Boat.java Boat.sail > row: Boat.row name-based");
+    expect(calls.filter((call) => !call.endsWith(" name-based"))).toEqual([]);
+    expect(note).toMatch(/^java: javac failed \(the javac adapter failed: javac cannot read Dock\.java: a syntax error without its bodies, at 3:\d+: .+\), so name-based resolution$/);
+  });
+
+  test.each([
+    ["in a body", "  int torn() { int y = ; return 1; }"],
+    ["in a declaration", "  int torn( { return 1; }"],
+  ])("a syntax error of the file's own %s sends Java nowhere: javac answers the other files, also when it fails at that file", async (_, torn) => {
+    smallStack();
+    for (const value of ["2", DEEP]) {
+      const dock = lines("class Dock {", "  int depth() { return tide(); }", `  int tide() { return ${value}; }`, torn, "}");
+      const { calls } = await index({ ...HARBOR, "Dock.java": dock });
+      expect(calls.filter((call) => !call.startsWith("Dock.java"))).toEqual(WHOLE.filter((call) => !call.startsWith("Dock.java")));
+    }
   });
 
   test.skipIf(process.platform === "win32")("an error at one call costs that call, and one in the search for may edges costs those", async () => {

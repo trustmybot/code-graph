@@ -19,11 +19,12 @@
 // - one thrown while a call is answered leaves that call unresolved, with "error" set on it;
 // - one thrown while javac analyses a file, such as an expression nested so deep that it runs out of
 //   stack, has every file read anew, since javac restores no state when it throws, with the bodies of
-//   that file's methods and the values of its fields left out, but for its constants of a primitive
-//   type, whose value can decide the type of an expression in another file (JLS 15.25). Its
+//   that file's methods and the values of its fields left out, but for its constants, whose
+//   values can decide the type of an expression in another file (JLS 15.25, 15.29). Its
 //   declarations keep their lines, so they still answer the calls of other files;
-// - a file javac throws at when it parses it, or again without its bodies, has the adapter give up:
-//   without that file's declarations and constants, a call of another file could get a wrong target;
+// - a file javac throws at when it parses it, or again without its bodies, has the adapter give up,
+//   and so does one whose text without its bodies has a syntax error of its own: without that
+//   file's declarations and constants, a call of another file could get a wrong target;
 // - one thrown while javac reads the declarations of every file at once has it give up too, and that
 //   error names no file.
 //
@@ -146,6 +147,7 @@ import javax.tools.Diagnostic;
 import javax.tools.DiagnosticCollector;
 import javax.tools.JavaCompiler;
 import javax.tools.JavaFileObject;
+import javax.tools.SimpleJavaFileObject;
 import javax.tools.StandardJavaFileManager;
 import javax.tools.ToolProvider;
 
@@ -306,11 +308,11 @@ public final class javac_links {
 
   /**
    * The text of a file without its methods' and initializers' bodies, and with 0 for the value of
-   * each field that is no literal. The value of a field that can be a constant of a primitive type
-   * is kept as written: it can decide which method a call in another file names (JLS 4.12.4, 15.25).
-   * Every declaration stays at its place: what is taken out is written over with
-   * spaces. javac's errors on it, such as a missing return, are in this file only, whose calls have
-   * no answer anyway.
+   * each field that is no literal. A field that can be a constant variable (JLS 4.12.4) keeps its
+   * value as written: it can decide which method a call in another file names (JLS 15.25, 15.29).
+   * Every declaration stays at its place, found by javac's own positions: what is taken out is
+   * written over with spaces. javac's errors on it, such as a missing return, are in this file only,
+   * whose calls have no answer anyway.
    */
   static String withoutBodies(CompilationUnitTree cu, SourcePositions sp) throws IOException {
     StringBuilder text = new StringBuilder(cu.getSourceFile().getCharContent(true));
@@ -320,11 +322,6 @@ public final class javac_links {
 
       void blank(long from, long to) {
         for (int i = (int) from; i < to; i++) if (text.charAt(i) != '\n' && text.charAt(i) != '\r') text.setCharAt(i, ' ');
-      }
-
-      void blankBlock(BlockTree block) {
-        long start = text.indexOf("{", (int) sp.getStartPosition(cu, block)) + 1, end = sp.getEndPosition(cu, block) - 1;
-        if (start > 0 && end >= start) blank(start, end);
       }
 
       @Override
@@ -338,14 +335,23 @@ public final class javac_links {
 
       @Override
       public Void visitMethod(MethodTree t, Void v) {
-        // A compiler's own constructor is written nowhere.
-        if (t.getBody() != null && sp.getEndPosition(cu, t.getBody()) >= 0) blankBlock(t.getBody());
-        return null;
+        return t.getBody() == null ? null : visitBlock(t.getBody(), v);
       }
 
       @Override
       public Void visitBlock(BlockTree t, Void v) {
-        blankBlock(t);
+        long start = sp.getStartPosition(cu, t), end = sp.getEndPosition(cu, t);
+        // The body of a constructor the compiler makes is written nowhere.
+        if (start < 0 || end <= start) return null;
+        blank(start, end);
+        // A static initializer starts at its `static`, and javac does not say where its brace is: the
+        // whole of it, which declares nothing, becomes an empty declaration.
+        if (t.isStatic()) {
+          text.setCharAt((int) start, ';');
+        } else {
+          text.setCharAt((int) start, '{');
+          text.setCharAt((int) end - 1, '}');
+        }
         return null;
       }
 
@@ -354,7 +360,7 @@ public final class javac_links {
         ExpressionTree value = t.getInitializer();
         if (value == null || value instanceof LiteralTree) return null;
         boolean isFinal = inInterface || t.getModifiers().getFlags().contains(Modifier.FINAL);
-        if (isFinal && t.getType() instanceof PrimitiveTypeTree) return null;
+        if (isFinal && canBeConstant(t.getType())) return null;
         long start = sp.getStartPosition(cu, value), end = sp.getEndPosition(cu, value);
         if (start < 0 || end <= start) return null;
         // An enum constant is a field whose value is a creation with no `new` written; its body holds methods.
@@ -365,6 +371,30 @@ public final class javac_links {
       }
     }.scan(cu.getTypeDecls(), null);
     return text.toString();
+  }
+
+  /** Whether a type as written can be a constant variable's (JLS 4.12.4): a primitive one, or one named String. */
+  static boolean canBeConstant(Tree type) {
+    if (type instanceof AnnotatedTypeTree) return canBeConstant(((AnnotatedTypeTree) type).getUnderlyingType());
+    if (type instanceof MemberSelectTree) return ((MemberSelectTree) type).getIdentifier().contentEquals("String");
+    return type instanceof PrimitiveTypeTree || type instanceof IdentifierTree && ((IdentifierTree) type).getName().contentEquals("String");
+  }
+
+  /** The syntax errors of a file's text, each as its place and what is wrong there. */
+  static Set<String> syntaxErrors(JavaCompiler compiler, List<String> options, JavaFileObject file, String text) throws IOException {
+    DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
+    JavaFileObject source = new SimpleJavaFileObject(file.toUri(), JavaFileObject.Kind.SOURCE) {
+      @Override
+      public CharSequence getCharContent(boolean ignoreEncodingErrors) {
+        return text;
+      }
+    };
+    ((JavacTask) compiler.getTask(null, null, diags, options, null, List.of(source))).parse();
+    Set<String> errors = new LinkedHashSet<>();
+    for (Diagnostic<? extends JavaFileObject> d : diags.getDiagnostics()) {
+      if (d.getKind() == Diagnostic.Kind.ERROR) errors.add(d.getLineNumber() + ":" + d.getColumnNumber() + ": " + d.getMessage(Locale.ROOT).lines().findFirst().orElse(""));
+    }
+    return errors;
   }
 
   static void run(String[] args) throws Exception {
@@ -448,7 +478,12 @@ public final class javac_links {
         if (error == null) continue;
         if (lost.putIfAbsent(file, error) != null) giveUpAt(root, file, error);
         try {
-          Files.write(file, withoutBodies(cu, at).getBytes(StandardCharsets.UTF_8));
+          JavaFileObject source = cu.getSourceFile();
+          String text = withoutBodies(cu, at);
+          Set<String> made = syntaxErrors(compiler, options, source, text);
+          if (!made.isEmpty()) made.removeAll(syntaxErrors(compiler, options, source, source.getCharContent(true).toString()));
+          if (!made.isEmpty()) giveUpAt(root, file, "a syntax error without its bodies, at " + made.iterator().next());
+          Files.write(file, text.getBytes(StandardCharsets.UTF_8));
         } catch (Throwable t) {
           rethrowFatal(t);
           giveUpAt(root, file, errorText(t));
