@@ -277,8 +277,7 @@ fn build_sides(
             side.layer = diff_layer(&side.commit);
         }
         if !reuse(db, side, strategy, tools)? {
-            build_layer(db, tools.repo, &side.commit, &side.layer, &options)
-                .map_err(Fail::Failure)?;
+            build_layer(db, tools.repo, &side.commit, &side.layer, &options)?;
         }
     }
     Ok(())
@@ -405,7 +404,7 @@ fn run(
             .map_err(Fail::Failure)?,
         )
     };
-    let mut db = open_graph_db(Path::new(file), PROGRAM).map_err(Fail::Failure)?;
+    let mut db = open_graph_db(Path::new(file), PROGRAM)?;
     // Only the folder of the repo's own graph file is kept out of git, in a linked worktree its main
     // checkout's; a database named elsewhere is its owner's.
     if file == repo::graph_file(repo) {
@@ -900,6 +899,7 @@ mod tests {
         match answer {
             Ok(answer) => answer,
             Err(Fail::Failure(message) | Fail::Usage(message)) => panic!("{message}"),
+            Err(Fail::Graph(error)) => panic!("{error}"),
         }
     }
 

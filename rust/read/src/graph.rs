@@ -115,7 +115,7 @@ impl Graph {
     /// Runs `lookup` in one read transaction, so it reads one build of the graph; a graph of another
     /// schema is refused in the words of the TypeScript read. On a connection already inside a
     /// transaction, such as one its host opened, the lookup runs in that one and sees its writes.
-    pub(crate) fn read<T>(
+    pub fn read<T>(
         &self,
         lookup: impl FnOnce(&Connection) -> Result<T, LookupError>,
     ) -> Result<T, LookupError> {

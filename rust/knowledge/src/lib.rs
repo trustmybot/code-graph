@@ -10,8 +10,10 @@ pub mod databases;
 pub mod diagrams;
 pub mod host_mark;
 pub mod markdown;
+pub mod transfer;
 pub mod writes;
 
+use code_graph_read::GraphError;
 use rusqlite::{Connection, OptionalExtension};
 
 pub use areas::{ensure_tests_area, recheck_areas, test_files_of};
@@ -85,6 +87,15 @@ impl std::fmt::Display for RecheckError {
 }
 
 impl std::error::Error for RecheckError {}
+
+impl From<RecheckError> for GraphError {
+    fn from(error: RecheckError) -> Self {
+        match error {
+            RecheckError::Graph(error) => error.into(),
+            RecheckError::Git(message) => message.into(),
+        }
+    }
+}
 
 /// A commit's first twelve characters, as a re-check's reasons name it: `commit.slice(0, 12)`.
 fn short_commit(commit: &str) -> String {

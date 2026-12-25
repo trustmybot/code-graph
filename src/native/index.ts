@@ -356,12 +356,16 @@ export function callPathsNative(db: GraphArg, layer: string, from: string, to: s
 /** What `unplacedFiles` answers: how many files of a layer are in no area, and the first of them. */
 export type UnplacedFiles = { count: number; files: string[] };
 
+/** What a page of concepts is asked, in any of its shapes. */
+export type ConceptPageNativeOptions = import("../types.ts").ConceptPageOptions & { namesOnly?: boolean; gaps?: "files" | "anchors" };
+
 /** The addon's lookups of code_graph_area_list and code_graph_concept_list. */
 type KnowledgeAddon = {
   listAreas(db: GraphArg): Area[];
   unplacedFiles(db: GraphArg, layer: string, limit?: number): UnplacedFiles;
   listConcepts(db: GraphArg, query?: string): Concept[];
   getConcept(db: GraphArg, idOrName: string): Concept | null;
+  conceptPage(db: GraphArg, layer: string, options?: ConceptPageNativeOptions): unknown;
 };
 
 function knowledgeAddon(): KnowledgeAddon {
@@ -384,6 +388,11 @@ export function unplacedFilesNative(db: GraphArg, layer: string, limit?: number)
 /** Every concept of the graph `db`, opened read-only, or those holding each word of `query`, broken ones first: the Rust twin of listConcepts. */
 export function listConceptsNative(db: GraphArg, query?: string): Concept[] {
   return knowledgeAddon().listConcepts(db, query);
+}
+
+/** A page of the concepts of the graph `db`, opened read-only, or what they leave out in a place of `layer`: `conceptPage`. */
+export function conceptPageNative(db: GraphArg, layer: string, options: ConceptPageNativeOptions = {}): unknown {
+  return knowledgeAddon().conceptPage(db, layer, options);
 }
 
 /** The concept of the graph `db`, opened read-only, whose id or name is `idOrName`, or null: the Rust twin of getConcept. */
@@ -595,6 +604,7 @@ type KnowledgeWritesAddon = {
   getDatabase(db: GraphArg, idOrName: string): string;
   upsertDatabase(db: GraphArg, actor: string, input: string): string;
   removeDatabase(db: GraphArg, name: string): string;
+  removeConcept(db: GraphArg, name: string): string;
   parseAnchor(text: string): string;
   proseLines(markdown: string): string;
 };
@@ -663,6 +673,28 @@ export function proseLinesNative(markdown: string): ReturnType<Knowledge["proseL
 /** Writes a concept on the graph `db` when its anchors and design page are found at `at`: the Rust twin of upsertConcept. */
 export function upsertConceptNative(db: GraphArg, actor: import("../types.ts").Actor, input: Parameters<Knowledge["upsertConcept"]>[2], at: { repoDir: string; commit: string }): ReturnType<Knowledge["upsertConcept"]> {
   return JSON.parse((loadAddon() as unknown as { upsertConcept(db: GraphArg, actor: string, input: string, repoDir: string, commit: string): string }).upsertConcept(db, JSON.stringify(actor), JSON.stringify(input), at.repoDir, at.commit));
+}
+
+/** Removes a concept of the graph `db` by name or id, with its anchors. */
+export function removeConceptNative(db: GraphArg, name: string): ReturnType<Knowledge["removeConcept"]> {
+  return JSON.parse(knowledgeWritesAddon().removeConcept(db, name));
+}
+
+type KnowledgeTransferAddon = {
+  exportKnowledge(db: GraphArg): string;
+  importKnowledge(db: GraphArg, actor: string, text: string, repoDir: string): string;
+};
+
+const knowledgeTransferAddon = (): KnowledgeTransferAddon => loadAddon() as unknown as KnowledgeTransferAddon;
+
+/** The text of everything declared in the graph `db`: exportKnowledge. */
+export function exportKnowledgeNative(db: GraphArg): string {
+  return knowledgeTransferAddon().exportKnowledge(db);
+}
+
+/** Reads an export's text into the graph `db`: importKnowledge. */
+export function importKnowledgeNative(db: GraphArg, actor: import("../types.ts").Actor, text: string, repoDir: string): ReturnType<Knowledge["importKnowledge"]> {
+  return JSON.parse(knowledgeTransferAddon().importKnowledge(db, JSON.stringify(actor), text, repoDir));
 }
 
 type LanesAddon = {

@@ -8,6 +8,7 @@ pub mod area_edges;
 pub mod area_list;
 pub mod areas;
 mod card;
+pub mod concept_list;
 pub mod concepts;
 pub mod dead_code;
 pub mod diff;
@@ -37,11 +38,12 @@ mod words;
 pub use area_edges::{AreaEdges, AreaEdgesOptions};
 pub use area_list::{AreaAnswer, UnplacedFiles};
 pub use card::{LookupAnswer, SymbolCard};
+pub use concept_list::{ConceptPage, ConceptPageOptions};
 pub use concepts::ConceptAnswer;
 pub use dead_code::{DeadCodeAnswer, DeadCodeOptions};
 pub use diff::GraphDiff;
 pub use duplicates::{DuplicatesOptions, DuplicatesResult};
-pub use error::{ErrorKind, LookupError};
+pub use error::{ErrorKind, GraphError, LookupError};
 pub use find::SymbolRow;
 pub use graph::{
     GRAPH_SCHEMA_VERSION, Graph, GraphCache, PROGRAM_NAME, SharedGraph, newer_graph_refusal,

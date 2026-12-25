@@ -93,7 +93,7 @@ pub struct DeadCodeOptions {
 /// One listed symbol or table: `DeadCodeRow`.
 #[derive(Clone)]
 pub struct DeadCodeRow {
-    category: &'static str,
+    pub(crate) category: &'static str,
     kind: String,
     qualified_name: String,
     path: String,
@@ -167,6 +167,18 @@ pub enum DeadCodeError {
     /// A layer built by an older extractor, in the words of `OlderExtractorError`.
     OlderExtractor(String),
     Read(rusqlite::Error),
+}
+
+impl DeadCodeError {
+    /// The error a read of the graph in `file` answers with.
+    pub(crate) fn into_lookup_error(self, file: &str) -> crate::LookupError {
+        match self {
+            DeadCodeError::UnknownArea(message) | DeadCodeError::OlderExtractor(message) => {
+                crate::LookupError::invalid(message)
+            }
+            DeadCodeError::Read(error) => crate::LookupError::read(file, error),
+        }
+    }
 }
 
 impl From<rusqlite::Error> for DeadCodeError {
@@ -1177,13 +1189,22 @@ fn classify(
     Ok((lists, tested))
 }
 
+/// What `symbol_rows` reads: the rows of the functions, methods and classes, each with its symbol.
+struct SymbolRows {
+    listed: Vec<(i64, Listed)>,
+    /// Every symbol it judged: production code of a kind the listing has.
+    judged: HashSet<i64>,
+    /// The symbols that tests alone reach.
+    tested: HashSet<i64>,
+}
+
 /// The rows of the functions, methods and classes, and the symbols that tests alone reach.
 fn symbol_rows(
     db: &Connection,
     layer: &str,
     unresolved: &HashMap<String, i64>,
     judge: &mut TestJudge,
-) -> rusqlite::Result<(Vec<Listed>, HashSet<i64>)> {
+) -> rusqlite::Result<SymbolRows> {
     let declared = declared_only(db, layer)?;
     let all = judged_symbols(db, layer, &declared)?;
     // Symbols in test code are never listed: the graph cannot judge what a test needs.
@@ -1311,7 +1332,7 @@ fn symbol_rows(
             (_, Some(list)) if list.0 == TEST_ONLY => (list, Some(LeftOut::UnresolvedTestOnly)),
             _ => continue,
         };
-        listed.push(Listed {
+        let of_symbol = Listed {
             row: DeadCodeRow {
                 category,
                 kind: symbol.row.kind.clone(),
@@ -1328,9 +1349,48 @@ fn symbol_rows(
             },
             kept_by: vec![(symbol.row.path.clone(), symbol.row.qualified_name.clone())],
             left_out,
-        });
+        };
+        listed.push((symbol.row.id, of_symbol));
     }
-    Ok((listed, tested))
+    Ok(SymbolRows {
+        listed,
+        judged: uses.iter().map(|of| of.symbol.row.id).collect(),
+        tested,
+    })
+}
+
+/// What the listing says of a symbol's product callers.
+pub(crate) enum ProductCallers {
+    /// None: `unused` or `test-only` lists it, in this row.
+    None(DeadCodeRow),
+    /// The listing only counts it: a use the graph cannot prove may reach it.
+    Unproven,
+    /// Product code uses it.
+    Some,
+}
+
+/// What the listing of `layer` says of each symbol it judges, by id: production functions, methods
+/// and classes. A symbol of another kind, or of test code, is not among them.
+pub(crate) fn product_callers(
+    db: &Connection,
+    layer: &str,
+) -> std::result::Result<HashMap<i64, ProductCallers>, DeadCodeError> {
+    refuse_older_extractor(db, layer)?;
+    let unresolved = unresolved_by_name(db, layer)?;
+    let rows = symbol_rows(db, layer, &unresolved, &mut TestJudge::new(db)?)?;
+    let mut found: HashMap<i64, ProductCallers> = rows
+        .judged
+        .into_iter()
+        .map(|id| (id, ProductCallers::Some))
+        .collect();
+    for (id, listed) in rows.listed {
+        if listed.left_out.is_some() {
+            found.insert(id, ProductCallers::Unproven);
+        } else if [UNUSED, TEST_ONLY].contains(&listed.row.category) {
+            found.insert(id, ProductCallers::None(listed.row));
+        }
+    }
+    Ok(found)
 }
 
 /// An `extends` clause of a class, as an edge `e`: an `instantiates` edge with no state. A class that
@@ -1929,7 +1989,7 @@ fn distinct_lines(rows: &[DeadCodeRow]) -> i64 {
 }
 
 /// `surestFirst`: the fewest unresolved uses of its name, then by path, line (none last) and name.
-fn surest_first(a: &DeadCodeRow, b: &DeadCodeRow) -> Ordering {
+pub(crate) fn surest_first(a: &DeadCodeRow, b: &DeadCodeRow) -> Ordering {
     a.unresolved_same_name
         .cmp(&b.unresolved_same_name)
         .then_with(|| locale_compare(&a.path, &b.path))
@@ -1941,6 +2001,22 @@ fn surest_first(a: &DeadCodeRow, b: &DeadCodeRow) -> Ordering {
             (None, None) => Ordering::Equal,
         })
         .then_with(|| locale_compare(&a.qualified_name, &b.qualified_name))
+}
+
+/// Refuses a layer built by an older extractor, whose edges the listing would misread.
+fn refuse_older_extractor(db: &Connection, layer: &str) -> std::result::Result<(), DeadCodeError> {
+    let extractor: Option<i64> = db
+        .prepare_cached("SELECT extractor FROM layers WHERE layer = ?")?
+        .query_row(params![layer], |row| row.get(0))
+        .optional()?;
+    if let Some(extractor) = extractor
+        && extractor < EXTRACTOR_VERSION
+    {
+        return Err(DeadCodeError::OlderExtractor(format!(
+            "the code graph's layer {layer} was built by an older extractor ({extractor}, now {EXTRACTOR_VERSION}), so the dead-code listing would be wrong; `code-graph index` rebuilds it"
+        )));
+    }
+    Ok(())
 }
 
 /// The dead code of `layer`, filtered by the areas of `options`, whose filter it builds first: an
@@ -1956,17 +2032,7 @@ pub fn dead_code(
             areas::AreaFilterError::UnknownArea(message) => DeadCodeError::UnknownArea(message),
             areas::AreaFilterError::Read(error) => DeadCodeError::Read(error),
         })?;
-    let extractor: Option<i64> = db
-        .prepare_cached("SELECT extractor FROM layers WHERE layer = ?")?
-        .query_row(params![layer], |row| row.get(0))
-        .optional()?;
-    if let Some(extractor) = extractor
-        && extractor < EXTRACTOR_VERSION
-    {
-        return Err(DeadCodeError::OlderExtractor(format!(
-            "the code graph's layer {layer} was built by an older extractor ({extractor}, now {EXTRACTOR_VERSION}), so the dead-code listing would be wrong; `code-graph index` rebuilds it"
-        )));
-    }
+    refuse_older_extractor(db, layer)?;
     let limit = js_clamp(
         options.limit.unwrap_or(DEAD_CODE_LIMIT),
         1.0,
@@ -1977,7 +2043,8 @@ pub fn dead_code(
     let mut judge = TestJudge::new(db)?;
     let kind = options.kind.as_deref();
     // A symbol's row depends on users of every kind, so the kind filters the rows, not the read.
-    let (mut listed, tested) = symbol_rows(db, layer, &unresolved, &mut judge)?;
+    let SymbolRows { listed, tested, .. } = symbol_rows(db, layer, &unresolved, &mut judge)?;
+    let mut listed: Vec<Listed> = listed.into_iter().map(|(_, listed)| listed).collect();
     if kind.is_none() || kind == Some(DATA_SOURCE_KIND) {
         listed.extend(table_rows(db, layer, &unresolved, &tested, &mut judge)?);
     }
@@ -2062,12 +2129,7 @@ pub fn dead_code_of(
     options: &DeadCodeOptions,
 ) -> Result<DeadCodeAnswer, crate::LookupError> {
     graph.read(|db| {
-        dead_code(db, layer, options).map_err(|error| match error {
-            DeadCodeError::UnknownArea(message) | DeadCodeError::OlderExtractor(message) => {
-                crate::LookupError::invalid(message)
-            }
-            DeadCodeError::Read(error) => crate::LookupError::read(graph.file(), error),
-        })
+        dead_code(db, layer, options).map_err(|error| error.into_lookup_error(graph.file()))
     })
 }
 

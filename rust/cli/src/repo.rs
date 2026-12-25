@@ -2,10 +2,12 @@
 //! A read never builds; it says what `code-graph index` would bring the graph to.
 use code_graph_build::database::{
     BASE_LAYER, DIFF_LAYER_PREFIX, LayerRow, checkout_layer, checkout_layers, drop_layers,
-    host_graph_refusal, host_mark, layer_row,
+    host_graph_refusal, host_mark, lacks_table, layer_row,
 };
 use code_graph_build::layer::layer_is_current;
-use code_graph_read::{EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, Graph, LayerInfo, js_json};
+use code_graph_read::{
+    EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, Graph, GraphError, LayerInfo, js_json,
+};
 use code_graph_tools::CopyPlaces;
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
@@ -292,14 +294,75 @@ fn shell_word(word: &str) -> String {
     }
 }
 
-/// `indexCommandText(repo, ref, asked)`: the index command, in backticks, that builds the graph
-/// from `reference`, naming the repo when the reader named it.
-pub fn index_command_text(repo: &str, reference: &str, name_repo: bool) -> String {
-    let repo_arg = if name_repo {
+/// The option that names the repo in a command to run, with a space before it, when the reader named it.
+fn repo_option(repo: &str, name_repo: bool) -> String {
+    if name_repo {
         format!(" --repo {}", shell_word(repo))
     } else {
         String::new()
+    }
+}
+
+/// Whether `error`, a command's failure on the graph file `file`, says that the file is damaged: by
+/// SQLite's result code, or, for a statement SQLite could not run, by a table the file's schema
+/// version says it has and it lacks. Its words never count, as they may quote what a person wrote.
+pub fn is_damaged(error: &GraphError, file: &str) -> bool {
+    error.is_damage() || (error.is_statement_error() && lacks_table(Path::new(file)))
+}
+
+/// Where the steps for a damaged graph file start.
+#[derive(Clone, Copy)]
+pub enum OnDamage {
+    /// With an export, which works when the damage is elsewhere than in what was declared.
+    Export,
+    /// With moving the file, as the export itself is what failed.
+    Move,
+}
+
+/// What to do about the damaged graph file `file` of `repo`. No step and no command removes it, as
+/// it may hold the only copy of what was declared.
+pub fn damage_advice(start: OnDamage, file: &str, repo: &str, name_repo: bool) -> String {
+    let repo_arg = repo_option(repo, name_repo);
+    let import = format!("run `{PROGRAM} knowledge import{repo_arg} <file>`, with");
+    let aside = format!(
+        "move {file} aside, with {file}-wal and {file}-shm when they are there, and keep them"
+    );
+    let index = format!(
+        "run {}, which builds a new graph",
+        index_command_text(repo, "HEAD", name_repo)
+    );
+    let (says, steps) = match start {
+        OnDamage::Export => (
+            format!(
+                "The code graph file {file} is damaged. The areas, concepts and databases declared in it may still be readable. In this order:"
+            ),
+            vec![
+                format!(
+                    "run `{PROGRAM} knowledge export{repo_arg} --out <a new file>`, which works when the damage is elsewhere in the file"
+                ),
+                aside,
+                index,
+                format!("{import} the file of step 1, or an earlier export when step 1 failed"),
+            ],
+        ),
+        OnDamage::Move => (
+            format!(
+                "The code graph file {file} is damaged, and the areas, concepts and databases declared in it cannot be read from it. In this order:"
+            ),
+            vec![aside, index, format!("{import} an earlier export")],
+        ),
     };
+    let steps = steps.iter().enumerate();
+    let steps: Vec<String> = steps
+        .map(|(i, step)| format!("  {}. {step}", i + 1))
+        .collect();
+    format!("{says}\n{}", steps.join("\n"))
+}
+
+/// `indexCommandText(repo, ref, asked)`: the index command, in backticks, that builds the graph
+/// from `reference`, naming the repo when the reader named it.
+pub fn index_command_text(repo: &str, reference: &str, name_repo: bool) -> String {
+    let repo_arg = repo_option(repo, name_repo);
     let ref_arg = if reference == "HEAD" {
         String::new()
     } else {
@@ -505,19 +568,7 @@ pub fn open_source(
                 "the code graph at {file} was made by a newer {PROGRAM} (schema {version}); update {PROGRAM}"
             ));
         }
-        // `index` would refuse it too, so it is not named as the way out.
-        if version < GRAPH_SCHEMA_VERSION
-            && host_mark::is_marked(graph.connection())
-                .map_err(|error| format!("{file}: {error}"))?
-        {
-            return Err(host_graph_refusal(&file, version));
-        }
-        if version != GRAPH_SCHEMA_VERSION {
-            return Err(format!(
-                "the code graph at {file} has schema {version}, not {GRAPH_SCHEMA_VERSION}; an ordinary open upgrades an older one, and a newer one needs a newer {PROGRAM}; run {} to upgrade an older one",
-                index_command_text(repo, &target, name_repo)
-            ));
-        }
+        refuse_other_schema(&mut graph, &file, repo, &target, name_repo)?;
     }
     graph.begin_reading().map_err(|error| error.message)?;
     let layer_name = match &source.layer {
@@ -568,6 +619,33 @@ pub fn open_source(
             target_commit,
         },
     })
+}
+
+/// Refuses the repo's own graph at `file` when its schema is not this build's, saying what upgrades
+/// an older one: a read never does.
+pub fn refuse_other_schema(
+    graph: &mut Graph,
+    file: &str,
+    repo: &str,
+    target: &str,
+    name_repo: bool,
+) -> Result<(), GraphError> {
+    let version = graph.schema_version();
+    // `index` would refuse it too, so it is not named as the way out.
+    if version < GRAPH_SCHEMA_VERSION
+        && host_mark::is_marked(graph.connection())
+            .map_err(|error| GraphError::of(format!("{file}: {error}"), &error))?
+    {
+        return Err(host_graph_refusal(file, version).into());
+    }
+    if version != GRAPH_SCHEMA_VERSION {
+        return Err(format!(
+            "the code graph at {file} has schema {version}, not {GRAPH_SCHEMA_VERSION}; an ordinary open upgrades an older one, and a newer one needs a newer {PROGRAM}; run {} to upgrade an older one",
+            index_command_text(repo, target, name_repo)
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// The layers `read_layer` chooses between, as a refusal names them after "neither".

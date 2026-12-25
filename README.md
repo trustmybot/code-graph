@@ -132,6 +132,7 @@ code-graph scope --objective "install a tool" --anchor installTool   # a change'
 code-graph stats                       # the commit it was built from, languages, calls by state, notes
 code-graph impact buildLayer --may     # callers at every depth, may-edge callers apart, then the covering tests
 code-graph tests-for lookupSymbol scope   # the tests to run for a change to these symbols
+code-graph concept list --names-only   # the concepts; by --path or --area, and what none covers by --gaps
 
 # Coding: look up what you are about to change
 code-graph symbol buildLayer           # a symbol's or a file's callers, callees and tests
@@ -150,6 +151,17 @@ code-graph index                       # build the graph from HEAD into .code-gr
 code-graph index --ref main --force    # build from another commit, even when the graph is current
 code-graph tools                       # each language tool, and whose copy is used or that it is missing
 code-graph tools install rust          # install a tool into the code-graph state folder
+code-graph area set billing --purpose "Prices and invoices" --include 'src/billing/**'   # name a part of the project
+code-graph area list                   # each area with its patterns, files and status, then the files in no area
+code-graph area remove billing
+code-graph concept set checkout --kind flow --body "Total the cart, charge the card, save the order" \
+  --anchor src/cart.ts#Cart.total --anchor src/pay.ts#chargeCard --anchor src/orders.ts   # a flow or a rule, with its code in order
+code-graph concept remove checkout
+code-graph database set shop --purpose "The shop's tables" --include 'db/shop/**'   # tell several SQL databases apart
+code-graph database list               # each named database with its purpose and patterns
+code-graph database remove shop
+code-graph knowledge export --out declared.json   # the declared areas, concepts and databases, as one file
+code-graph knowledge import declared.json         # read them back, such as after graph.db was deleted
 code-graph mcp                         # serve the graph to an agent host as MCP tools over stdio
 ```
 
@@ -161,6 +173,14 @@ command it names carries the read's `--repo` and `--ref`, so it builds the same 
 folder. When `code-graph index`, or a host through the package, makes `.code-graph/`, it writes a
 `.gitignore` in it holding `*`, so git ignores the graph without a change to the repo's own
 `.gitignore`.
+
+Areas, concepts and named databases are kept in `.code-graph/graph.db` and nowhere else: `area`,
+`concept` and `database` write no file of the repo, so there is nothing to commit, and another clone
+does not get them. `code-graph index` keeps them and checks the areas and concepts again; deleting
+`.code-graph/` deletes them. `set` replaces the whole entry of that name, except that an area written
+without `--place` keeps the symbols it places by name. What a write names must be in the graph, so
+after a commit that adds a file, run `code-graph index` before you name it. `find` and `symbol` show a
+file's areas, `scope` and `symbol` the concepts on it. No MCP tool writes them.
 
 A linked git worktree reads and writes its main checkout's `.code-graph/graph.db` and gets no
 `.code-graph/` of its own. The commit asked about is still the worktree's HEAD (or `--ref`). These keep
@@ -195,6 +215,54 @@ One graph file can hold the layers of one host program beside the command's own:
   data folder.
 
 [docs/CODE_GRAPH.md](docs/CODE_GRAPH.md#what-the-file-holds) has the full rules.
+
+### Keeping what you declared
+
+The areas, concepts and named databases are the one part of the graph no build can make again: they
+are written by people and agents, and live only in `.code-graph/graph.db`.
+
+| What happens to `graph.db` | The areas, concepts and databases |
+|---|---|
+| A newer `code-graph` upgrades it | Kept, each as it was |
+| `code-graph index`, with or without `--force`, rebuilds the code's part | Kept. The areas and concepts are checked against the new code, and one whose code is gone is marked broken, never dropped |
+| It is damaged | Often still readable. See the steps below |
+| It is gone | Back from an earlier export: `code-graph index`, then `code-graph knowledge import <file>` |
+
+`code-graph knowledge export` writes them all as one JSON file, wherever you say, and
+`code-graph knowledge import` reads it back:
+
+```sh
+code-graph knowledge export --out ~/backups/shop.json   # without --out, to standard output
+```
+
+Keep the file outside the repo, as code-graph itself puts nothing in a repo's history.
+
+**When `graph.db` is damaged**, `index` and `knowledge import` stop with an error that names the file
+and prints these steps. Do them in this order, and keep the damaged file, as it may hold the only copy:
+
+```sh
+code-graph knowledge export --out ~/backups/saved.json   # works when the damage is elsewhere in the file
+mkdir .code-graph/damaged && mv .code-graph/graph.db* .code-graph/damaged/   # with its -wal and -shm files
+code-graph index                                         # a new graph, with nothing declared yet
+code-graph knowledge import ~/backups/saved.json         # every area, concept and database is back
+```
+
+When the export fails too, what was declared cannot be read from the file: it writes nothing, and its
+error starts at the move. Import an earlier export then.
+
+- **The file keeps** each area with its patterns, parent and placements, each concept with its anchors
+  and design page, and each database with its patterns. The built-in `tests` area is in it too, as you
+  can change its patterns. The same content always gives the same file, so `diff` of two exports shows
+  what changed between them.
+- **The file leaves out** ids, authors, times, statuses, commits and absolute paths.
+- **An export** replaces the file whole or, when it fails, leaves it as it was. From a graph with nothing
+  declared it does not replace a file.
+- **An import** replaces an entry of the same name and leaves alone those the file does not name. An
+  entry whose code or design page is gone is kept, marked broken and listed with the reason. A file
+  with anything wrong in it changes nothing.
+
+A host calls the same as `exportKnowledge(db)` and `importKnowledge(db, actor, text, repoDir)`.
+[docs/CODE_GRAPH.md](docs/CODE_GRAPH.md#exporting-and-importing-what-is-declared) has the format and the cases.
 
 ### As an MCP server
 

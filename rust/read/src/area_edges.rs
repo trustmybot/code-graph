@@ -22,7 +22,7 @@ const AREA_EDGE_SAMPLES: usize = 5;
 
 /// What the answer adds when no area but the built-in one is declared. It holds for every caller:
 /// the command, the MCP server and a host that serves the tools with a write tool of its own.
-const NO_AREAS_NOTE: &str = "Areas are what this compares: the modules, packages or layers of a repo, each declared with the files it holds. None are declared in this graph, and the built-in tests area alone leaves no two areas to compare. The program that hosts the graph declares an area, with its own tool or with upsertArea of the @trustmybot/code-graph package; the code-graph command only reads them.";
+const NO_AREAS_NOTE: &str = "Areas are what this compares: the modules, packages or layers of a repo, each declared with the files it holds. None are declared in this graph, and the built-in tests area alone leaves no two areas to compare. Declare an area with `code-graph area set <name> --purpose <text> --include <glob>`; a program that hosts the graph can also declare it, with its own tool or with upsertArea of the @trustmybot/code-graph package.";
 
 /// The edges of a call, and a value reference, which uses what it names as a call does.
 const CALL_EDGES: [&str; 5] = ["calls", "instantiates", "runs", "sources", "references"];

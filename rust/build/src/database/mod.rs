@@ -9,9 +9,10 @@ pub mod write;
 use crate::git_source::lazy_commit_reader;
 use crate::id::new_id;
 use code_graph_knowledge::{RecheckError, checked_layer, recheck_areas, recheck_concepts};
-use code_graph_read::{PROGRAM_NAME, newer_graph_refusal, open_read_only};
+use code_graph_read::{GraphError, PROGRAM_NAME, newer_graph_refusal, open_read_only};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -132,7 +133,7 @@ pub fn host_graph_refusal(file: &str, version: i64) -> String {
 }
 
 /// `open_graph_db_at` with no repo to read a commit from.
-pub fn open_graph_db(file: &Path, program: &str) -> Result<Connection, String> {
+pub fn open_graph_db(file: &Path, program: &str) -> Result<Connection, GraphError> {
     open_graph_db_at(file, program, None)
 }
 
@@ -148,16 +149,16 @@ pub fn open_graph_db_at(
     file: &Path,
     program: &str,
     repo_dir: Option<&str>,
-) -> Result<Connection, String> {
+) -> Result<Connection, GraphError> {
     let shown = file.display().to_string();
-    let failure = |error: rusqlite::Error| format!("{shown}: {error}");
+    let failure = |error: rusqlite::Error| GraphError::of(format!("{shown}: {error}"), &error);
     let give_up_at = Instant::now() + Duration::from_millis(BUSY_TIMEOUT_MS.into());
     let is_host = program != PROGRAM_NAME;
-    let refuse_of = |version: i64, marked: bool| {
+    let refuse_of = |version: i64, marked: bool| -> Result<(), GraphError> {
         if version > GRAPH_SCHEMA_VERSION {
-            Err(newer_graph_refusal(&shown, version, program))
+            Err(newer_graph_refusal(&shown, version, program).into())
         } else if version < GRAPH_SCHEMA_VERSION && marked && !is_host {
-            Err(host_graph_refusal(&shown, version))
+            Err(host_graph_refusal(&shown, version).into())
         } else {
             Ok(())
         }
@@ -333,31 +334,63 @@ pub fn recheck_against_current(
     repo_dir: &str,
     layer: &str,
     commit: &str,
-) -> Result<(), String> {
-    let sql = |error: rusqlite::Error| error.to_string();
+) -> Result<(), GraphError> {
     let due = |db: &Connection| -> rusqlite::Result<bool> {
         Ok(!host_mark::is_marked(db)?
             && checked_layer(db)? != layer
             && layer_row(db, layer)?.is_some_and(|row| row.commit_sha == commit))
     };
     // Asked first with no write lock, which an `index` with nothing to do then never waits for.
-    if !due(db).map_err(sql)? {
+    if !due(db)? {
         return Ok(());
     }
-    let checking = db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(sql)?;
-    if due(&checking).map_err(sql)? {
+    let checking = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if due(&checking)? {
         let mut read = lazy_commit_reader(repo_dir, commit);
-        recheck_concepts(&checking, layer, commit, &mut read).map_err(|e| e.to_string())?;
-        recheck_areas(&checking, layer, commit, Some(program)).map_err(sql)?;
-        refresh_built_at(&checking, layer).map_err(sql)?;
+        recheck_concepts(&checking, layer, commit, &mut read)?;
+        recheck_areas(&checking, layer, commit, Some(program))?;
+        refresh_built_at(&checking, layer)?;
     }
-    checking.commit().map_err(sql)
+    Ok(checking.commit()?)
+}
+
+/// The tables that hold what people and agents declared, each with the first schema that has it.
+const DECLARED_TABLES: [(&str, i64); 5] = [
+    ("areas", 1),
+    ("concepts", 1),
+    ("concept_anchors", 1),
+    ("area_placements", 20),
+    ("databases", 22),
+];
+
+/// Whether the graph file `file` lacks a table that its schema version says it has: any table of
+/// this build's schema, a declared one of an older schema. False for a file of a newer schema, whose
+/// tables this build does not know, and for one that cannot be read, whose own failure says why.
+pub fn lacks_table(file: &Path) -> bool {
+    let table_names = |db: &Connection| -> rusqlite::Result<HashSet<String>> {
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?
+            .query_map([], |row| row.get(0))?
+            .collect()
+    };
+    let lacks = || -> rusqlite::Result<bool> {
+        let db = open_read_only(&file.to_string_lossy())?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let held = table_names(&db)?;
+        if version == GRAPH_SCHEMA_VERSION {
+            let whole = Connection::open_in_memory()?;
+            schema::upgrade(&whole, 0)?;
+            return Ok(!table_names(&whole)?.is_subset(&held));
+        }
+        Ok(version < GRAPH_SCHEMA_VERSION
+            && DECLARED_TABLES
+                .iter()
+                .any(|(table, since)| *since <= version && !held.contains(*table)))
+    };
+    lacks().unwrap_or(false)
 }
 
 /// Opens the graph file at `file` for write as the code-graph program.
-pub fn open_graph(file: &Path) -> Result<Connection, String> {
+pub fn open_graph(file: &Path) -> Result<Connection, GraphError> {
     open_graph_db(file, PROGRAM_NAME)
 }
 
@@ -934,7 +967,7 @@ mod tests {
                             let (file, start) = (file.clone(), start.clone());
                             std::thread::spawn(move || {
                                 start.wait();
-                                open_graph(&file).map(drop)
+                                open_graph(&file).map(drop).map_err(String::from)
                             })
                         })
                         .collect();
@@ -1096,7 +1129,7 @@ mod tests {
             assert!(!Path::new(&format!("{}{side}", file.display())).exists());
         }
         let before = std::fs::read(&file).unwrap();
-        let refusal = open_graph(&file).unwrap_err();
+        let refusal = open_graph(&file).unwrap_err().message;
         assert_eq!(refusal, host_graph_refusal(&file.display().to_string(), 2));
         assert!(refusal.contains("update the host"), "{refusal}");
         assert!(
@@ -1131,7 +1164,7 @@ mod tests {
         }
         let before = std::fs::read(&crashed).unwrap();
         assert_eq!(
-            open_graph(&crashed).unwrap_err(),
+            open_graph(&crashed).unwrap_err().message,
             host_graph_refusal(&crashed.display().to_string(), 2)
         );
         assert!(
@@ -1187,7 +1220,7 @@ mod tests {
             .unwrap()
             .pragma_update(None, "user_version", GRAPH_SCHEMA_VERSION + 1)
             .unwrap();
-        let refusal = open_graph_db(&file, "tmb").unwrap_err();
+        let refusal = open_graph_db(&file, "tmb").unwrap_err().message;
         assert_eq!(
             refusal,
             format!(

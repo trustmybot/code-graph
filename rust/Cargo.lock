@@ -144,6 +144,7 @@ version = "0.1.0"
 dependencies = [
  "code-graph-build",
  "code-graph-extract",
+ "code-graph-knowledge",
  "code-graph-read",
  "code-graph-tools",
  "rusqlite",

@@ -1123,6 +1123,195 @@ pub fn dead_lines(answer: &Value) -> Vec<String> {
     lines
 }
 
+/// The lines after a page's rows: how many follow, and the offset of the next page.
+fn next_page_line(answer: &Value) -> Option<String> {
+    (number(answer, "more") > 0.0).then(|| {
+        format!(
+            "…and {} more of {}; pass --offset {}.",
+            text(answer, "more"),
+            text(answer, "total"),
+            text(answer, "nextOffset")
+        )
+    })
+}
+
+/// The concepts, whole or by name alone, the files none is anchored in, or the anchors no product
+/// code calls, by the list the answer has.
+pub fn concept_list_lines(answer: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    if answer.get("files").is_some() {
+        let files = list(answer, "files");
+        lines.push(format!("Files with no concept: {}", text(answer, "total")));
+        lines.extend(
+            files
+                .iter()
+                .map(|file| format!("  {}", display(Some(file)))),
+        );
+    } else if answer.get("anchors").is_some() {
+        lines.push(format!(
+            "Anchors with no product caller: {}",
+            text(answer, "total")
+        ));
+        for row in list(answer, "anchors") {
+            lines.push(format!(
+                "  {}  {}  {}:{}  {} unresolved of its name  concepts: {}",
+                pad_end(text(row, "reachability"), 15),
+                text(row, "qualifiedName"),
+                text(row, "path"),
+                or_unknown(row, "line"),
+                text(row, "unresolvedSameName"),
+                join(list(row, "concepts"), ", ")
+            ));
+        }
+        let not_judged = answer.get("notJudged").unwrap_or(&Value::Null);
+        lines.push(format!(
+            "Not judged: {} on a file, {} gone, {} in test code or no function, method or class, {} an unproven use may reach",
+            text(not_judged, "files"),
+            text(not_judged, "gone"),
+            text(not_judged, "otherKinds"),
+            text(not_judged, "unproven")
+        ));
+        lines.push(text(answer, "note"));
+    } else {
+        let concepts = list(answer, "concepts");
+        if concepts.is_empty() {
+            lines.push("No concepts.".to_string());
+        }
+        for concept in concepts {
+            let anchors = list(concept, "anchors");
+            let count = concept
+                .get("anchorCount")
+                .and_then(Value::as_f64)
+                .unwrap_or(anchors.len() as f64);
+            lines.push(format!(
+                "{}  ({}, {}, {} {})",
+                text(concept, "name"),
+                text(concept, "kind"),
+                text(concept, "status"),
+                number_text(count),
+                plural(count, "anchor", "anchors")
+            ));
+            if concept.get("body").is_none() {
+                continue;
+            }
+            lines.extend(
+                text(concept, "body")
+                    .lines()
+                    .map(|line| format!("  {line}")),
+            );
+            for anchor in anchors {
+                let name = text(anchor, "qualifiedName");
+                let symbol = if name.is_empty() {
+                    name
+                } else {
+                    format!("#{name}")
+                };
+                let gone = if truthy(anchor.get("present")) {
+                    ""
+                } else {
+                    "  gone"
+                };
+                lines.push(format!("  - {}{symbol}{gone}", text(anchor, "path")));
+            }
+            if truthy(concept.get("designPage")) {
+                lines.push(format!("  design: {}", text(concept, "designPage")));
+            }
+        }
+    }
+    lines.extend(next_page_line(answer));
+    lines
+}
+
+/// A row's purpose and the patterns that say what it holds, each kind on its own line.
+fn purpose_lines(row: &Value) -> Vec<String> {
+    let mut lines = vec![format!("  {}", text(row, "purpose"))];
+    for key in ["include", "exclude"] {
+        let patterns = list(row, key);
+        if !patterns.is_empty() {
+            lines.push(format!("  {key}: {}", join(patterns, ", ")));
+        }
+    }
+    lines
+}
+
+/// Each area with its rule, its placements and whether it still matches, then the files in none.
+pub fn area_list_lines(answer: &Value) -> Vec<String> {
+    let areas = list(answer, "areas");
+    let mut lines = Vec::new();
+    for area in areas {
+        let files = number(area, "files");
+        lines.push(format!(
+            "{}  ({}{}, {} {})",
+            text(area, "name"),
+            if truthy(area.get("builtin")) {
+                "built in, "
+            } else {
+                ""
+            },
+            text(area, "status"),
+            number_text(files),
+            plural(files, "file", "files")
+        ));
+        if truthy(area.get("statusReason")) {
+            lines.push(format!("  status: {}", text(area, "statusReason")));
+        }
+        lines.extend(purpose_lines(area));
+        if truthy(area.get("parent")) {
+            lines.push(format!("  parent: {}", text(area, "parent")));
+        }
+        for placement in list(area, "placements") {
+            let gone = if truthy(placement.get("gone")) {
+                "  gone"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "  - {}#{}{gone}",
+                text(placement, "path"),
+                text(placement, "name")
+            ));
+        }
+    }
+    if areas.iter().all(|area| truthy(area.get("builtin"))) {
+        lines.push(
+            "No area is declared; add one with `code-graph area set <name> --purpose <text> --include <glob>`."
+                .to_string(),
+        );
+    }
+    let unplaced = answer.get("unplaced").unwrap_or(&Value::Null);
+    let files = list(unplaced, "files");
+    lines.push(format!("Files in no area: {}", text(unplaced, "count")));
+    lines.extend(
+        files
+            .iter()
+            .map(|file| format!("  {}", display(Some(file)))),
+    );
+    let more = number(unplaced, "count") - files.len() as f64;
+    if more > 0.0 {
+        lines.push(format!("  …and {} more", number_text(more)));
+    }
+    lines
+}
+
+/// Each named database with the files whose statements create its tables.
+pub fn database_list_lines(answer: &Value) -> Vec<String> {
+    let databases = list(answer, "databases");
+    if databases.is_empty() {
+        return vec![
+            "No named database is declared; add one with `code-graph database set <name> --purpose <text> --include <glob>`."
+                .to_string(),
+        ];
+    }
+    databases
+        .iter()
+        .flat_map(|database| {
+            let mut lines = vec![text(database, "name")];
+            lines.extend(purpose_lines(database));
+            lines
+        })
+        .collect()
+}
+
 fn node_text(node: &Value) -> String {
     format!(
         "{}  {}:{}",

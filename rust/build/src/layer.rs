@@ -24,7 +24,7 @@ use code_graph_extract::contract::{
 use code_graph_extract::{STYLED_MARKUP, STYLESHEETS, TOO_DEEP, on_deep_stack};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
 use code_graph_read::js_text::locale_compare;
-use code_graph_read::{CallCounts, EXTRACTOR_VERSION, calls_of};
+use code_graph_read::{CallCounts, EXTRACTOR_VERSION, GraphError, calls_of};
 use code_graph_resolve::{
     CallState, Candidate, FIELD_EDGES, How, ImportConfig, NAME_ONLY_EDGES, Paths, Pending,
     RE_EXPORTED_IMPORT, ResolvedTarget, Resolver, VALUE_REFERENCE, call_state, has_paths_to_settle,
@@ -146,15 +146,14 @@ fn cached_parse(
     blob: &str,
     lang: &str,
     path: &str,
-) -> Result<Option<Cached>, String> {
+) -> Result<Option<Cached>, GraphError> {
     let row: Option<(Option<String>, Option<String>)> = db
         .query_row(
             "SELECT extraction, error FROM parsed WHERE blob = ? AND lang = ? AND extractor = ?",
             params![blob, lang, EXTRACTOR_VERSION],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()
-        .map_err(|e| e.to_string())?;
+        .optional()?;
     let Some((extraction, error)) = row else {
         return Ok(None);
     };
@@ -182,13 +181,12 @@ fn store_parse(
     lang: &str,
     extraction: Option<&str>,
     error: Option<&str>,
-) -> Result<(), String> {
+) -> rusqlite::Result<()> {
     db.prepare_cached(
         "INSERT OR REPLACE INTO parsed (blob, lang, extractor, extraction, error) VALUES (?, ?, ?, ?, ?)",
     )
     .and_then(|mut s| s.execute(params![blob, lang, EXTRACTOR_VERSION, extraction, error]))
     .map(|_| ())
-    .map_err(|e| e.to_string())
 }
 
 /// Linguist's test for a minified JavaScript file or stylesheet, lines averaging more than
@@ -384,7 +382,7 @@ fn settle_paths(planned: &mut Planned) {
 
 /// `planCommit`: reads and parses every file of `commit`, reusing the parse of each blob seen
 /// before and storing each new one.
-fn plan_commit(db: &Connection, repo_dir: &str, commit: &str) -> Result<Planned, String> {
+fn plan_commit(db: &Connection, repo_dir: &str, commit: &str) -> Result<Planned, GraphError> {
     let table = linguist()?;
     let mut left_out = Counts::default();
     let tree = list_tree(repo_dir, commit)?;
@@ -681,11 +679,10 @@ fn apply_layer(
     planned: &Planned,
     strategy: &str,
     by_tool: &ToolEdges,
-) -> Result<Applied, String> {
-    let sql = |e: rusqlite::Error| e.to_string();
+) -> Result<Applied, GraphError> {
     let plans = &planned.plans;
     // The layer's new parses are stored but no file holds them yet: keep the cache as it is here.
-    clear_layer(db, layer).map_err(sql)?;
+    clear_layer(db, layer)?;
     let mut dir_order: Vec<(&str, i64)> = Vec::new();
     let mut dir_at: HashMap<&str, usize> = HashMap::new();
     for plan in plans {
@@ -709,8 +706,7 @@ fn apply_layer(
                 file_count: *count,
                 summary,
             },
-        )
-        .map_err(sql)?;
+        )?;
     }
 
     let table = linguist()?;
@@ -724,8 +720,7 @@ fn apply_layer(
     let mut statements_not_read = 0;
     let paths: Vec<String> = plans.iter().map(|p| p.entry.path.clone()).collect();
     // A file's lane is the "tests" area's answer, so every layer agrees with the area.
-    let test_files: HashSet<String> = code_graph_knowledge::test_files_of(db, &paths)
-        .map_err(sql)?
+    let test_files: HashSet<String> = code_graph_knowledge::test_files_of(db, &paths)?
         .into_iter()
         .collect();
     for plan in plans {
@@ -769,8 +764,7 @@ fn apply_layer(
                 language,
                 language_type,
             },
-        )
-        .map_err(sql)?;
+        )?;
         let Some(extraction) = &plan.extraction else {
             continue;
         };
@@ -821,8 +815,7 @@ fn apply_layer(
                 body_hash: code_hash(s).map(str::to_string),
                 default_export: s.default_export == Some(1),
             },
-        )
-        .map_err(sql)?;
+        )?;
         if s.kind == "function" || s.kind == "method" {
             functions += 1;
         }
@@ -839,7 +832,7 @@ fn apply_layer(
         if sources.contains_key(&key) {
             continue;
         }
-        let id = write::write_data_source(db, layer, data, &edge.dst_name).map_err(sql)?;
+        let id = write::write_data_source(db, layer, data, &edge.dst_name)?;
         sources.insert(key, id);
     }
     // `writeShapes`.
@@ -877,8 +870,7 @@ fn apply_layer(
                         })
                         .collect(),
                 },
-            )
-            .map_err(sql)?;
+            )?;
         }
     }
     let not_parsed = plans
@@ -925,7 +917,7 @@ fn apply_layer(
                           dst: usize,
                           edge: &ExtractedEdge,
                           provenance: &str|
-     -> Result<bool, String> {
+     -> Result<bool, GraphError> {
         if !field_edges.insert((src, kind, dst, edge.line)) {
             return Ok(false);
         }
@@ -940,8 +932,7 @@ fn apply_layer(
                 strategy: Some(provenance.to_string()),
                 ..edge_row(src, edge)
             },
-        )
-        .map_err(sql)?;
+        )?;
         Ok(true)
     };
     // The symbol of its own file a language's rules prove an edge goes to: its row among the layer's.
@@ -1035,8 +1026,7 @@ fn apply_layer(
                         candidates: given.len() as i64,
                         rule: WHOLE_MODULE_RULE.to_string(),
                     },
-                )
-                .map_err(sql)?;
+                )?;
             }
             continue;
         }
@@ -1095,8 +1085,7 @@ fn apply_layer(
                         resolution: how_text(target.how).to_string(),
                         ..row.clone()
                     },
-                )
-                .map_err(sql)?;
+                )?;
             }
             // Like an unresolved call, one that may mean a function of the repo is told with its name
             // alone; it counts among no calls.
@@ -1105,7 +1094,7 @@ fn apply_layer(
                 && unproven_reads.insert((*symbol_index, &pending[index].2.dst_name))
             {
                 written += 1;
-                write::write_edge(db, layer, &row).map_err(sql)?;
+                write::write_edge(db, layer, &row)?;
             }
             continue;
         }
@@ -1130,8 +1119,7 @@ fn apply_layer(
                             candidates: 1,
                             rule: MACRO_INPUT_RULE.to_string(),
                         },
-                    )
-                    .map_err(sql)?;
+                    )?;
                 }
                 continue;
             }
@@ -1156,11 +1144,10 @@ fn apply_layer(
                         },
                         ..edge_row(*symbol_index, edge)
                     },
-                )
-                .map_err(sql)?;
+                )?;
             } else if kind == IMPLEMENTS {
                 // That the method is some trait's is known, so it is told apart from one of none.
-                write::write_edge(db, layer, &edge_row(*symbol_index, edge)).map_err(sql)?;
+                write::write_edge(db, layer, &edge_row(*symbol_index, edge))?;
             }
             continue;
         }
@@ -1176,8 +1163,7 @@ fn apply_layer(
                     pos: None,
                     ..edge_row(*symbol_index, edge)
                 },
-            )
-            .map_err(sql)?;
+            )?;
             continue;
         }
         // A call its language's tool answered takes the tool's answer, and nothing else.
@@ -1262,8 +1248,7 @@ fn apply_layer(
                 reason,
                 ..edge_row(*symbol_index, edge)
             },
-        )
-        .map_err(sql)?;
+        )?;
         // An import through a re-exporting file has an edge to the definition as well.
         if let Some(definition) = resolver.re_exported_definition(file, edge) {
             written += 1;
@@ -1276,8 +1261,7 @@ fn apply_layer(
                     hint: Some(RE_EXPORTED_IMPORT.to_string()),
                     ..edge_row(*symbol_index, edge)
                 },
-            )
-            .map_err(sql)?;
+            )?;
         }
         // A call that can go to more than one node has an edge to each, its state on its first row alone.
         for dst in targets.map_or(&[][..], |t| &t[1..]) {
@@ -1290,8 +1274,7 @@ fn apply_layer(
                     strategy: Some(provenance.to_string()),
                     ..edge_row(*symbol_index, edge)
                 },
-            )
-            .map_err(sql)?;
+            )?;
         }
         // The call's may edges, in their own table: one row per candidate of each rule. With no tool's
         // answer, the default of the holder it calls is its one candidate.
@@ -1336,8 +1319,7 @@ fn apply_layer(
                         candidates,
                         rule: group.rule.clone(),
                     },
-                )
-                .map_err(sql)?;
+                )?;
             }
         }
     }
@@ -1373,8 +1355,7 @@ fn apply_layer(
                         strategy: Some(NAME_BASED.to_string()),
                         reason: None,
                     },
-                )
-                .map_err(sql)?;
+                )?;
             }
             Some(candidates) => write::write_may_edge(
                 db,
@@ -1388,8 +1369,7 @@ fn apply_layer(
                     candidates: candidates as i64,
                     rule: SELECTOR_NAME_RULE.to_string(),
                 },
-            )
-            .map_err(sql)?,
+            )?,
         }
     }
     let unresolved_imports = resolver.unresolved_imports as i64;
@@ -1443,8 +1423,7 @@ fn apply_layer(
             built_with: by_tool.built_with.clone(),
             actionable_note: by_tool.actionable_note.clone(),
         },
-    )
-    .map_err(sql)?;
+    )?;
     Ok(applied)
 }
 
@@ -1514,7 +1493,7 @@ pub fn build_layer(
     commit: &str,
     layer: &str,
     options: &BuildOptions,
-) -> Result<BuildStats, String> {
+) -> Result<BuildStats, GraphError> {
     on_deep_stack(|| build_on_this_stack(db, repo_dir, commit, layer, options))?
 }
 
@@ -1524,7 +1503,7 @@ fn build_on_this_stack(
     commit: &str,
     layer: &str,
     options: &BuildOptions,
-) -> Result<BuildStats, String> {
+) -> Result<BuildStats, GraphError> {
     let mut planned = plan_commit(db, repo_dir, commit)?;
     settle_paths(&mut planned);
     // Name-based when not named: the callers that read settings apply graph_resolution.
@@ -1552,40 +1531,32 @@ fn build_on_this_stack(
         parts.push(part);
         by_tool.note = layer_note_column(&parts);
     }
-    let sql = |e: rusqlite::Error| e.to_string();
-    let transaction = db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(sql)?;
-    let calls_and_reasons = |db: &Connection| -> Result<_, String> {
-        Ok((
-            unresolved_calls_of(db, layer).map_err(sql)?,
-            calls_of(db, layer).map_err(sql)?,
-        ))
+    let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let calls_and_reasons = |db: &Connection| -> Result<_, GraphError> {
+        Ok((unresolved_calls_of(db, layer)?, calls_of(db, layer)?))
     };
-    let recheck = |db: &Connection| -> Result<(), String> {
+    let recheck = |db: &Connection| -> Result<(), GraphError> {
         let mut read = commit_reader(repo_dir, &planned.tree);
-        code_graph_knowledge::recheck_concepts(db, layer, commit, &mut read)
-            .map_err(|e| e.to_string())?;
-        code_graph_knowledge::recheck_areas(db, layer, commit, places.program.as_deref())
-            .map_err(sql)?;
+        code_graph_knowledge::recheck_concepts(db, layer, commit, &mut read)?;
+        code_graph_knowledge::recheck_areas(db, layer, commit, places.program.as_deref())?;
         if layer == BASE_LAYER {
-            host_mark::recheck_done(db).map_err(sql)?;
+            host_mark::recheck_done(db)?;
         }
         Ok(())
     };
     // Another process may have applied this very commit while this one parsed: keep its layer.
-    let current = layer_row(&transaction, layer).map_err(sql)?;
+    let current = layer_row(&transaction, layer)?;
     if let Some(current) = current.filter(|c| {
         !options.force
             && layer_holds(c, commit, strategy, |built_with| {
                 built_with == by_tool.built_with.as_deref()
             })
     }) {
-        if layer == BASE_LAYER && host_mark::recheck_is_due(&transaction).map_err(sql)? {
+        if layer == BASE_LAYER && host_mark::recheck_is_due(&transaction)? {
             recheck(&transaction)?;
         }
         let (unresolved_calls, calls) = calls_and_reasons(&transaction)?;
-        transaction.commit().map_err(sql)?;
+        transaction.commit()?;
         return Ok(BuildStats {
             layer: layer.to_string(),
             commit: commit.to_string(),
@@ -1608,11 +1579,11 @@ fn build_on_this_stack(
         });
     }
     let applied = apply_layer(&transaction, layer, commit, &planned, strategy, &by_tool)?;
-    if code_graph_knowledge::rechecks_after(&transaction, layer).map_err(sql)? {
+    if code_graph_knowledge::rechecks_after(&transaction, layer)? {
         recheck(&transaction)?;
     }
     let (unresolved_calls, calls) = calls_and_reasons(&transaction)?;
-    transaction.commit().map_err(sql)?;
+    transaction.commit()?;
     Ok(BuildStats {
         layer: layer.to_string(),
         commit: commit.to_string(),
