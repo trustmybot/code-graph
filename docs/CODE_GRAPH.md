@@ -458,7 +458,7 @@ code-graph builds two ways to resolve names, side by side, and the benchmark com
 - **code-graph uses only its pinned TypeScript compiler and its pinned pyright.** It never uses the repo's own copy or one on the machine's PATH, so one code-graph gives one answer. Each comes with its standard library files, which it needs to know the language's built-ins. A tool is loaded only when type-based resolution builds a graph, so no other command starts slower for it.
 - **code-graph installs no project's dependencies.** The one thing a build installs is a missing language tool, before it resolves, never during a read ([where a language's tool comes from](#where-a-languages-tool-comes-from)); an index is used only for the commit it was made at.
   - **Example.** `const c = makeCart(); c.total()`. Name-based resolution has no written type for `c`, so no edge. Type-based resolution asks the compiler, which knows `makeCart` returns a `Cart`, and resolves the call to `Cart.total`.
-- **Name-based resolution does not grow toward what a tool does.** Where a language has a tool, an edge name-based resolution misses is the tool's to make. Name-based resolution grows only for a language with no tool.
+- **Name-based resolution links a name where the language's own scoping leaves one declaration, with no type inferred.** This holds with or without a tool for the language: on a machine without the tool, or in a build where it fails, the graph has only these edges. An edge that needs the type of a value, the choice of an overload or inheritance is the tool's to make. What name-based resolution reads of a written type or a class's parents is in [How a name is looked up](#how-a-name-is-looked-up), and does not grow.
 - **No rule is written for one repo.** A rule in either resolution is the language's rule. Neither names a benchmark repo, a file or a symbol of one, and a failing benchmark case is fixed by the rule or left unresolved.
 
 ### Where a language's tool comes from
@@ -1886,8 +1886,8 @@ The repos, the scoring rules and the judging rules of [the graph's own scores](#
   - **Edge case 3.** Unseen and not-judged edges are left out of both precisions. No floor or target is set.
 - **Why name-based resolution has false negatives.** Two reasons:
   - It leaves a call unresolved when proving it needs the type of the thing it is called on ([Edges on proof](#edges-on-proof)).
-  - Where a language has its own tool, name-based resolution does not grow toward it ([Name-based and type-based resolution](#name-based-and-type-based-resolution)), so the calls its rules do not yet prove stay unresolved. Those false negatives are type-based resolution's to find, not name-based resolution's bugs.
-  - **Example.** C's name-based resolution misses thousands of calls by bare name in libuv; clangd, the language's tool, makes those edges.
+  - It links a name only where the language's own scoping leaves one declaration, with no type inferred ([Name-based and type-based resolution](#name-based-and-type-based-resolution)). The edges past that rule are the tool's to find, not name-based resolution's bugs.
+  - **Example.** C's name-based resolution misses thousands of calls by bare name in libuv: the scope of such a call holds a header's declaration with no body, and which file's definition it runs is the linker's choice. clangd, the language's tool, makes those edges.
 
 ### Schema
 
