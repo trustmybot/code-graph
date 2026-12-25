@@ -421,6 +421,14 @@ fn imports_of(root: Node<'_>, src: &Source16) -> Imports {
     out
 }
 
+/// The canonical name of the type `name` that a type or a package, '' for the unnamed one, holds (6.7).
+fn canonical_name(holder: &str, name: &str) -> String {
+    match holder {
+        "" => name.to_string(),
+        holder => format!("{holder}.{name}"),
+    }
+}
+
 /// Whether a node that declares a variable declares a field: a field's declarator or an enum constant.
 fn declares_field(holder: Node<'_>) -> bool {
     holder.kind() == "enum_constant"
@@ -1166,17 +1174,9 @@ impl<'t> Lookup<'_, '_, 't> {
         }
         let roots = iter::once(&self.imports.package)
             .chain(&self.imports.on_demand)
-            .map(|holder| self.canonical(holder, name))
+            .map(|holder| canonical_name(holder, name))
             .collect();
         Some((roots, false))
-    }
-
-    /// The canonical name of the member or the top-level type `name` of a type or a package.
-    fn canonical(&self, holder: &str, name: &str) -> String {
-        match holder {
-            "" => name.to_string(),
-            holder => format!("{holder}.{name}"),
-        }
     }
 
     /// The rows of the types around `from`, itself included, that name a supertype, which may give
@@ -1303,7 +1303,7 @@ impl<'t> Lookup<'_, '_, 't> {
                 matches!(place, Place::Top | Place::Member(_))
             });
             return has_canonical_name
-                .then(|| self.canonical(&self.imports.package, &self.decl(t).name))
+                .then(|| canonical_name(&self.imports.package, &self.decl(t).name))
                 .into_iter()
                 .collect();
         }
