@@ -424,6 +424,7 @@ mod tests {
                     fields: None,
                     data: None,
                     getter: None,
+                    java: None,
                 });
             }
             pending.extend(extraction.edges.into_iter().map(|edge| Pending {
