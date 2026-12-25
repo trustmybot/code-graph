@@ -535,7 +535,7 @@ pub fn card_lines(card: &Value) -> Vec<String> {
             "imported by",
             list(card, "importers"),
             number(more, "importers"),
-            reference,
+            |r| format!("{}{}", reference(r), type_only_text(r)),
         ));
         let calls: Vec<&Value> = list(card, "callees")
             .iter()
@@ -784,11 +784,31 @@ pub fn area_edges_lines(answer: &Value) -> Vec<String> {
     lines
 }
 
+/// The mark of an import that takes a type alone; nothing for any other row.
+fn type_only_text(row: &Value) -> &'static str {
+    if truthy(row.get("typeOnly")) {
+        "  type-only"
+    } else {
+        ""
+    }
+}
+
+/// The files of one side of the edges between areas, named with the lane asked of them.
+fn lane_text(answer: &Value, key: &str) -> String {
+    match answer.get(key) {
+        None => String::new(),
+        lane => format!(" ({} files)", display(lane)),
+    }
+}
+
 fn area_edge_counts_lines(answer: &Value) -> Vec<String> {
-    let kinds = match answer.get("kind") {
-        Some(Value::Null) => "calls and imports".to_string(),
-        kind => format!("{}s", display(kind)),
+    let kinds = match (answer.get("imports"), answer.get("kind")) {
+        (Some(imports), _) => format!("{} imports", display(Some(imports))),
+        (None, Some(Value::Null)) => "calls and imports".to_string(),
+        (None, kind) => format!("{}s", display(kind)),
     };
+    let from_lane = lane_text(answer, "fromLane");
+    let to_lane = lane_text(answer, "toLane");
     let edges = format!(
         "{} {}",
         text(answer, "edges"),
@@ -823,7 +843,7 @@ fn area_edge_counts_lines(answer: &Value) -> Vec<String> {
     };
     if view == "pairs" {
         let mut lines = vec![format!(
-            "{kinds} from {} to {}: {edges} in {} file {}{page}",
+            "{kinds} from {}{from_lane} to {}{to_lane}: {edges} in {} file {}{page}",
             text(answer, "from"),
             text(answer, "to"),
             text(answer, "total"),
@@ -838,11 +858,12 @@ fn area_edge_counts_lines(answer: &Value) -> Vec<String> {
             ));
             lines.extend(list(pair, "samples").iter().map(|e| {
                 format!(
-                    "    {} {} -> {}  line {}",
+                    "    {} {} -> {}  line {}{}",
                     pad_end(text(e, "kind"), 6),
                     text(e, "caller"),
                     text(e, "callee"),
-                    or_unknown(e, "line")
+                    or_unknown(e, "line"),
+                    type_only_text(e)
                 )
             }));
             if number(pair, "more") > 0.0 {
@@ -852,10 +873,16 @@ fn area_edge_counts_lines(answer: &Value) -> Vec<String> {
         return lines;
     }
     if view == "matrix" {
+        let lanes: String = [("from", "fromLane"), ("to", "toLane")]
+            .iter()
+            .filter_map(|(end, key)| {
+                Some(format!(", {end} {} files", display(Some(answer.get(key)?))))
+            })
+            .collect();
         if total == 0.0 {
-            return vec![format!("No {kinds} between areas.")];
+            return vec![format!("No {kinds} between areas{lanes}.")];
         }
-        let mut lines = vec![format!("{kinds} between areas: {edges}{page}")];
+        let mut lines = vec![format!("{kinds} between areas{lanes}: {edges}{page}")];
         lines.extend(rows.iter().map(|row| {
             format!(
                 "  {} -> {}  {}",
@@ -869,12 +896,12 @@ fn area_edge_counts_lines(answer: &Value) -> Vec<String> {
     let from = view == "from";
     let mut lines = vec![if from {
         format!(
-            "{kinds} from {} to other areas: {edges}{page}",
+            "{kinds} from {}{from_lane} to other areas{to_lane}: {edges}{page}",
             text(answer, "from")
         )
     } else {
         format!(
-            "{kinds} into {} from other areas: {edges}{page}",
+            "{kinds} into {}{to_lane} from other areas{from_lane}: {edges}{page}",
             text(answer, "to")
         )
     }];

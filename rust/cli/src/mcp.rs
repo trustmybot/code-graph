@@ -467,6 +467,9 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
                 from: text_of(input, "from"),
                 to: text_of(input, "to"),
                 kind: text_of(input, "kind"),
+                imports: text_of(input, "imports"),
+                from_lane: text_of(input, "from_lane"),
+                to_lane: text_of(input, "to_lane"),
                 limit: number_of(input, "limit"),
                 offset: number_of(input, "offset"),
             };

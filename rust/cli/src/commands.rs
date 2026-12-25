@@ -512,6 +512,9 @@ fn edges(args: &[String], cwd: &Path) -> Result<Out, Fail> {
             text("from"),
             text("to"),
             text("kind"),
+            text("imports"),
+            text("from-lane"),
+            text("to-lane"),
             text("limit"),
             text("offset"),
         ],
@@ -525,18 +528,27 @@ fn edges(args: &[String], cwd: &Path) -> Result<Out, Fail> {
             values.positionals.join(" ")
         )));
     }
-    let kind = values.text("kind").map(str::to_string);
-    if let Some(kind) = &kind
-        && !["call", "import"].contains(&kind.as_str())
-    {
-        return Err(usage_error(format!(
-            "--kind must be call or import, got {kind}"
-        )));
+    let choice = |option: &str, allowed: [&str; 2]| match values.text(option) {
+        Some(value) if !allowed.contains(&value) => Err(usage_error(format!(
+            "--{option} must be {}, got {value}",
+            allowed.join(" or ")
+        ))),
+        value => Ok(value.map(str::to_string)),
+    };
+    let kind = choice("kind", area_edges::AREA_EDGE_KINDS)?;
+    let imports = choice("imports", area_edges::IMPORT_USES)?;
+    if imports.is_some() && kind.as_deref() == Some("call") {
+        return Err(usage_error(
+            "--imports lists imports alone, so it does not go with --kind call".to_string(),
+        ));
     }
     let options = AreaEdgesOptions {
         from: values.text("from").map(str::to_string),
         to: values.text("to").map(str::to_string),
         kind,
+        imports,
+        from_lane: choice("from-lane", area_edges::LANES)?,
+        to_lane: choice("to-lane", area_edges::LANES)?,
         limit: whole_number("limit", values.text("limit"), 1.0, Some(100.0))?,
         offset: whole_number("offset", values.text("offset"), 0.0, None)?,
     };

@@ -214,6 +214,10 @@ export interface ExtractedEdge {
   // interface. The graph stores it with the hint `<heritage>`, so a reader tells the types a class
   // implements from those it only names.
   heritage?: 1;
+  // 1 on an 'imports' or a 're_exports' edge whose statement says it takes a type alone and loads no
+  // code: `import type` in TypeScript, an import under `if TYPE_CHECKING:` in Python. It is read
+  // from the syntax, never from how the name is used.
+  typeOnly?: 1;
 }
 
 // Where a call's lookup ends outside the file's own definitions (trustmybot/tmb#252):

@@ -47,7 +47,7 @@ export type { NotReadNote } from "./types.ts";
 export { layerNotRead, notReadLines, notReadNote, notReadSummary } from "./native/package.ts";
 export type { CallState } from "./types.ts";
 export { UNTRUSTED_NOTE } from "./native/constants.ts";
-export type { AreaEdgeCount, AreaEdgeKind, AreaEdges, AreaEdgeSample, AreaEdgesOptions, AreaFilePair, AreaPairCount } from "./types.ts";
+export type { AreaEdgeCount, AreaEdgeKind, AreaEdges, AreaEdgeSample, AreaEdgesOptions, AreaFilePair, AreaPairCount, ImportUse } from "./types.ts";
 export { areaEdges } from "./native/package.ts";
 export { AREA_EDGE_KINDS, AREA_EDGE_SAMPLES, AREA_EDGES_LIMIT, AREA_EDGES_LIMIT_MAX } from "./native/constants.ts";
 export type { InstallOptions, ToolRow } from "./types.ts";

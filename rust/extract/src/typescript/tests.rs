@@ -497,6 +497,99 @@ export const own = 1;
     );
 }
 
+/// Each import and re-export of `src`, as its kind, its name, and `type` when it is type-only.
+fn import_marks(src: &str) -> Vec<String> {
+    let out = extract_typescript("typescript", "src/a.ts", src).expect("an extraction");
+    out.edges
+        .iter()
+        .filter(|e| ["imports", crate::contract::RE_EXPORT].contains(&e.kind.as_str()))
+        .map(|e| {
+            let mark = if e.type_only == Some(1) { " type" } else { "" };
+            format!("{} {}{mark}", e.kind, e.dst_name)
+        })
+        .collect()
+}
+
+#[test]
+fn an_import_marked_type_is_type_only() {
+    for (src, expected) in [
+        (
+            "import type { A, B as C } from './m';",
+            vec!["imports A type", "imports B type"],
+        ),
+        ("import type D from './m';", vec!["imports default type"]),
+        ("import type * as ns from './m';", vec!["imports * type"]),
+        (
+            "import { type A, type B as C } from './m';",
+            vec!["imports A type", "imports B type"],
+        ),
+        (
+            "import D, { type A, b } from './m';",
+            vec!["imports default", "imports A type", "imports b"],
+        ),
+        // `type` as a name is no mark.
+        ("import type from './m';", vec!["imports default"]),
+        (
+            "import type, { a } from './m';",
+            vec!["imports default", "imports a"],
+        ),
+        ("import { type } from './m';", vec!["imports type"]),
+        ("import { type as kind } from './m';", vec!["imports type"]),
+        (
+            "import { a, b as type } from './m';",
+            vec!["imports a", "imports b"],
+        ),
+        ("import * as ns from './m';", vec!["imports *"]),
+        // None of these names a type alone; the first makes no edge of an import that binds a name.
+        ("import './m';", vec![]),
+        (
+            "async function f() { const { a } = await import('./m'); return a; }",
+            vec!["imports a"],
+        ),
+        ("const { a } = require('./m');", vec!["imports a"]),
+        // A type written with `import()` makes no import edge, by name or as a whole.
+        (
+            "let x: import('./m').T;\nlet y: typeof import('./m');",
+            vec![],
+        ),
+    ] {
+        assert_eq!(import_marks(src), expected, "{src}");
+    }
+}
+
+#[test]
+fn a_re_export_marked_type_is_type_only() {
+    for (src, expected) in [
+        (
+            "export type { A, B as C } from './m';",
+            vec!["re_exports A type", "re_exports B type"],
+        ),
+        (
+            "export { type A, b } from './m';",
+            vec!["re_exports A type", "re_exports b"],
+        ),
+        ("export type * from './m';", vec!["re_exports * type"]),
+        ("export type * as ns from './m';", vec!["re_exports * type"]),
+        ("export * from './m';", vec!["re_exports *"]),
+        // One written apart from its import is type-only when either says so.
+        (
+            "import type { A } from './m';\nimport { b, type C, d } from './n';\nexport { A, b, C };\nexport type { d };",
+            vec![
+                "imports A type",
+                "imports b",
+                "imports C type",
+                "imports d",
+                "re_exports A type",
+                "re_exports b",
+                "re_exports C type",
+                "re_exports d type",
+            ],
+        ),
+    ] {
+        assert_eq!(import_marks(src), expected, "{src}");
+    }
+}
+
 #[test]
 fn a_load_imports_from_the_path_the_file_gives() {
     let path = "import { join, resolve, dirname } from 'node:path';\n";

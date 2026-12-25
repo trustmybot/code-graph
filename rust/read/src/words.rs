@@ -35,11 +35,16 @@ pub fn split_words(text: &str) -> String {
     out.trim_start().to_string()
 }
 
+/// Whether a word is too common to search by.
+pub fn is_stopword(word: &str) -> bool {
+    STOPWORDS.contains(&word)
+}
+
 /// `queryWords`: the query's words longer than one letter and not stopwords, each once, in order.
 pub fn query_words(query: &str) -> Vec<String> {
     let mut words: Vec<String> = Vec::new();
     for word in split_words(query).split(' ') {
-        if word.len() > 1 && !STOPWORDS.contains(&word) && !words.iter().any(|w| w == word) {
+        if word.len() > 1 && !is_stopword(word) && !words.iter().any(|w| w == word) {
             words.push(word.to_string());
         }
     }

@@ -952,6 +952,36 @@ mod tests {
         assert_eq!(columns, 1);
     }
 
+    #[test]
+    fn a_graph_of_schema_30_gains_the_mark_of_a_type_only_import_and_has_its_layers_rebuilt() {
+        let file = scratch("schema-30");
+        let old = open_graph(&file).unwrap();
+        old.execute_batch(
+            "ALTER TABLE edges DROP COLUMN type_only;
+             INSERT INTO edges (layer, src_id, dst_id, dst_name, kind, resolution, line, hint) VALUES ('base', 1, 2, 'A', 'imports', 'exact', 3, './m');
+             INSERT INTO layers (layer, commit_sha, extractor, built_at, files, symbols, edges, unresolved) VALUES ('base', 'c', 154, 't', 1, 2, 1, 0);
+             PRAGMA user_version = 30",
+        )
+        .unwrap();
+        drop(old);
+        let db = open_graph(&file).unwrap();
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, GRAPH_SCHEMA_VERSION);
+        let edge: (String, i64) = db
+            .query_row("SELECT dst_name, type_only FROM edges", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(edge, ("A".to_string(), 0));
+        // An older extractor's layer is built again by the next index.
+        let extractor: i64 = db
+            .query_row("SELECT extractor FROM layers", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(extractor, 0);
+    }
+
     /// The opens of the race below: enough that one with no wait for the switch fails in some.
     const RACES: usize = 300;
 

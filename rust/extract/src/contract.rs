@@ -185,6 +185,11 @@ pub struct ExtractedEdge {
     /// types a class implements from those it only names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heritage: Option<u32>,
+    /// 1 on an `imports` or a `re_exports` edge whose statement says it takes a type alone and loads
+    /// no code (`typeOnly`): `import type` in TypeScript, an import under `if TYPE_CHECKING:` in
+    /// Python. It is read from the syntax, never from how the name is used.
+    #[serde(rename = "typeOnly", skip_serializing_if = "Option::is_none")]
+    pub type_only: Option<u32>,
 }
 
 /// The default value of what a call calls (`HeldDefault`): a call that nothing resolves may run it,
