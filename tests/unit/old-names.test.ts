@@ -161,6 +161,13 @@ describe("an old input name", () => {
     });
   });
 
+  test("is looked for in no null options, which answer as none given", () => {
+    onGraph((db) => {
+      expect(areaEdges(db, LAYER, null as never)).toEqual(areaEdges(db, LAYER));
+      expect(impact(db, LAYER, "Sale.price", null as never)).toEqual(impact(db, LAYER, "Sale.price"));
+    });
+  });
+
   test("given with the new one is refused, naming both", async () => {
     const both = (renamed: string, old: string) => `${renamed} and ${old} are the same input, ${old} being its old name; give ${renamed} alone`;
     for (const [name, renamed, old, value] of [

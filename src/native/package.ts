@@ -71,6 +71,7 @@ const on = (db: unknown): GraphHandle => connectionOf(db).handle;
 
 /** The options given, each old name replaced by its new one (rust/cli/src/old_names.rs); an option given by both is refused. */
 function withNewNames<T extends object>(options: T): T {
+  if (options === null) return options;
   const given = Object.entries(options).filter(([, value]) => value !== undefined);
   const names = classifying(() => addon().newOptionNames(given.map(([name]) => name)));
   return Object.fromEntries(given.map(([, value], at) => [names[at], value])) as T;
