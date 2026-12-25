@@ -131,8 +131,8 @@ pub fn file_candidates(base: String) -> Vec<String> {
     resolve::file_candidates(&base)
 }
 
-/// Whether a repo path is a config file an index reads: package.json, tsconfig*.json or
-/// jsconfig*.json.
+/// Whether a repo path is a config file an index reads: package.json, tsconfig*.json,
+/// jsconfig*.json or go.mod.
 #[napi(js_name = "isImportConfigPath")]
 pub fn is_import_config_path(rel_path: String) -> bool {
     resolve::is_import_config_path(&rel_path)

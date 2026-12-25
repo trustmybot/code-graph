@@ -3,6 +3,7 @@
 //! closures in them, its global constants and statics, the fields of its structs, unions, modules,
 //! implementations and traits, and the calls each makes; each rule names the page of the Rust
 //! Reference (https://doc.rust-lang.org/reference/) it reads, as the TypeScript module does.
+mod conditions;
 pub mod keywords;
 mod macro_calls;
 mod paths;
@@ -22,6 +23,7 @@ use crate::tree16::{
     self, COMMENT_TYPES, Source16, ancestors, callable_signature, end_line, named,
     normalized_hash_with, signature_of, start, start_line,
 };
+use conditions::is_conditional;
 use macro_calls::{Written, WrittenCall, names_written};
 use paths::used;
 use reads::is_read;
@@ -63,6 +65,19 @@ const MACRO_INVOCATION: &str = "macro_invocation";
 const TOKEN_TREE: &str = "token_tree";
 /// The type `Self` names inside an implementation (paths.html#self-1).
 const SELF_TYPE: &str = "Self";
+/// The values the standard library's prelude gives every module, 1.80's included
+/// (names/preludes.html): a scope around the outermost one of a file.
+const PRELUDE_VALUES: &[&str] = &[
+    "None",
+    "Some",
+    "Ok",
+    "Err",
+    "drop",
+    "align_of",
+    "align_of_val",
+    "size_of",
+    "size_of_val",
+];
 /// The edge of a name read as a value, not called (`VALUE_REFERENCE` of rust/resolve).
 const VALUE_REFERENCE: &str = "references";
 
@@ -305,19 +320,63 @@ enum Binding<'t> {
     Other,
 }
 
+impl<'t> Binding<'t> {
+    /// The item that declares the name; None for one no read is linked to.
+    fn item(self) -> Option<Node<'t>> {
+        match self {
+            Binding::Function(item)
+            | Binding::TupleStruct(item)
+            | Binding::Data(item)
+            | Binding::Enum(item)
+            | Binding::Trait(item)
+            | Binding::Module(item)
+            | Binding::Used(item) => Some(item),
+            Binding::Other => None,
+        }
+    }
+
+    /// Whether some build has no such item, so that the name is there what another scope, a glob
+    /// or a macro gives.
+    fn is_conditional(self, src: &Source16) -> bool {
+        self.item().is_some_and(|item| is_conditional(item, src))
+    }
+}
+
 /// The names the items of one scope declare (names/scopes.html#item-scopes); `open` when it may
-/// hold a name it does not write out, by a glob import or a macro invocation in an item's place.
+/// hold a name it does not write out, by a glob import or a macro invocation in an item's place,
+/// `glob` when a glob import is among them, and `macros` when a macro invocation is.
 #[derive(Default)]
 struct Scope<'t> {
     values: HashMap<String, Vec<Binding<'t>>>,
     types: HashMap<String, Vec<Binding<'t>>>,
     open: bool,
+    glob: bool,
+    macros: bool,
 }
 
 #[derive(Clone, Copy)]
 enum Space {
     Values,
     Types,
+}
+
+impl<'t> Scope<'t> {
+    /// The items that declare the name, none when none does.
+    fn named(&self, name: &str, space: Space) -> &[Binding<'t>] {
+        let map = match space {
+            Space::Values => &self.values,
+            Space::Types => &self.types,
+        };
+        map.get(name).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// The one binding of a name.
+fn sole<'t>(bindings: &[Binding<'t>]) -> Option<Binding<'t>> {
+    match bindings {
+        [one] => Some(*one),
+        _ => None,
+    }
 }
 
 fn add<'t>(map: &mut HashMap<String, Vec<Binding<'t>>>, name: Option<String>, b: Binding<'t>) {
@@ -372,7 +431,10 @@ fn scope_of<'t>(holder: Node<'t>, src: &Source16) -> Scope<'t> {
             "use_declaration" => {
                 for brought in used(item, src) {
                     match brought.name {
-                        None => scope.open = true,
+                        None => {
+                            scope.open = true;
+                            scope.glob = true;
+                        }
                         name => {
                             add(&mut scope.values, name.clone(), Binding::Used(item));
                             add(&mut scope.types, name, Binding::Used(item));
@@ -390,7 +452,10 @@ fn scope_of<'t>(holder: Node<'t>, src: &Source16) -> Scope<'t> {
                     );
                 }
             }
-            MACRO_INVOCATION => scope.open = true,
+            MACRO_INVOCATION => {
+                scope.open = true;
+                scope.macros = true;
+            }
             _ => {}
         }
     }
@@ -550,9 +615,28 @@ impl<'a, 't> RustFile<'a, 't> {
         let mut reads = std::mem::take(&mut self.reads);
         reads.sort_by_key(|(_, _, in_macro)| *in_macro);
         let mut read = HashSet::new();
+        let mut read_through = HashSet::new();
         for (name, scope, in_macro) in reads {
-            let text = self.text(name);
-            let Some(target) = self.read_target(name, &text, in_macro) else {
+            // A path of more than one name is written from a module.
+            let last = name.child_by_field_name("name").unwrap_or(name);
+            let text = self.text(last);
+            let own = (last == name).then(|| self.read_target(name, &text, in_macro));
+            let Some(target) = own.flatten() else {
+                // The resolver finds what another module, or a `use` of this one, gives.
+                if let Some((module, original)) = self.read_path(name, in_macro)
+                    && read_through.insert((scope, module.clone(), original.clone()))
+                {
+                    self.out.push_edge(ExtractedEdge {
+                        src: scope,
+                        kind: VALUE_REFERENCE.to_string(),
+                        dst_name: original,
+                        line: start_line(last),
+                        pos: Some(start(last)),
+                        hint: Some(module),
+                        in_macro: in_macro.then_some(1),
+                        ..Default::default()
+                    });
+                }
                 continue;
             };
             if read.insert((scope, target)) {
@@ -574,6 +658,7 @@ impl<'a, 't> RustFile<'a, 't> {
         for declaration in std::mem::take(&mut self.uses) {
             self.use_given(declaration);
         }
+        self.file_given(root);
     }
 
     /// Each declaration is its own symbol, by its place: two items of one name stay two.
@@ -637,6 +722,11 @@ impl<'a, 't> RustFile<'a, 't> {
     fn visit(&mut self, node: Node<'t>, at: &Around) {
         let mut inner: Option<Around> = None;
         let t = node.kind();
+        if matches!(t, "attribute" | TOKEN_TREE | MOD_ITEM) {
+            self.files_named(node);
+        } else if is_module_scope(node) {
+            self.macros_called(node);
+        }
         // What an item holds is test code when the item is, at any depth.
         let marked;
         let at = if !at.in_test
@@ -910,7 +1000,7 @@ impl<'a, 't> RustFile<'a, 't> {
                     self.reads.push((name, at.scope, true));
                 }
             }
-        } else if t == "identifier" && is_read(node) {
+        } else if matches!(t, "identifier" | "scoped_identifier") && is_read(node) {
             self.reads.push((node, at.scope, false));
         }
         // An item is in scope in its whole module or block, before its declaration too: the
@@ -967,6 +1057,17 @@ impl<'a, 't> RustFile<'a, 't> {
         space: Space,
         past_open: bool,
     ) -> Option<Binding<'t>> {
+        sole(self.bindings(node, name, space, past_open))
+    }
+
+    /// Every item of the name in the first scope that declares it, as `lookup` goes through them.
+    fn bindings(
+        &mut self,
+        node: Node<'t>,
+        name: &str,
+        space: Space,
+        past_open: bool,
+    ) -> &[Binding<'t>] {
         for n in ancestors(node) {
             let module = is_module_scope(n);
             if n.kind() != "block" && !module {
@@ -977,22 +1078,48 @@ impl<'a, 't> RustFile<'a, 't> {
                 .scopes
                 .entry(n.id())
                 .or_insert_with(|| scope_of(n, src));
-            let map = match space {
-                Space::Values => &scope.values,
-                Space::Types => &scope.types,
-            };
-            if let Some(found) = map.get(name) {
-                return if found.len() == 1 {
-                    Some(found[0])
-                } else {
-                    None
-                };
+            let open = scope.open;
+            if !scope.named(name, space).is_empty() {
+                return self.scopes[&n.id()].named(name, space);
             }
-            if (scope.open && !past_open) || module {
-                return None;
+            if (open && !past_open) || module {
+                return &[];
             }
         }
-        None
+        &[]
+    }
+
+    /// What a name alone, read as a value, names where it is written: as `lookup` finds it, but for
+    /// an item some builds leave out. Such an item hides nothing, so it is the one only where no
+    /// scope further out declares the name, none may hold it unwritten, and the prelude has none.
+    /// With `past_open`, a macro in a block may still give it.
+    fn lookup_read(&mut self, node: Node<'t>, name: &str, past_open: bool) -> Option<Binding<'t>> {
+        let mut found = None;
+        for n in ancestors(node) {
+            let module = is_module_scope(n);
+            if n.kind() != "block" && !module {
+                continue;
+            }
+            let src = self.src;
+            let scope = self
+                .scopes
+                .entry(n.id())
+                .or_insert_with(|| scope_of(n, src));
+            match (scope.named(name, Space::Values), found) {
+                ([], None) if scope.open && !past_open => return None,
+                ([], _) => {}
+                ([one], None) if !one.is_conditional(src) => return Some(*one),
+                ([one], None) => found = Some(*one),
+                _ => return None,
+            }
+            if found.is_some() && (scope.glob || (scope.open && (module || !past_open))) {
+                return None;
+            }
+            if module {
+                break;
+            }
+        }
+        found.filter(|_| !PRELUDE_VALUES.contains(&name))
     }
 
     /// The type item of the file `Self` names around a node; `None` outside an implementation or
@@ -1112,7 +1239,7 @@ impl<'a, 't> RustFile<'a, 't> {
         if self.bound_locally(at, name) || self.generic_around(at, name) {
             return None;
         }
-        match self.lookup(at, name, Space::Values, in_macro)? {
+        match self.lookup_read(at, name, in_macro)? {
             Binding::Function(item) => self.node_of.get(&item.id()).copied(),
             Binding::TupleStruct(item) if !in_macro => self.node_of.get(&item.id()).copied(),
             Binding::Data(item) => self

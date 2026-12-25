@@ -360,19 +360,19 @@ const JAVA: Record<string, string> = {
 inBoth("java", JAVA, { runs: javaFound, required: jdkRequired, name: "JDK" }, (layer, { unused, listed, db }) => {
   const at = (name: string) => deadCode(db(), layer, { category: "unused", limit: 200 }).rows.filter((row) => row.qualifiedName === name).map((row) => row.line);
 
-  test("a method a method reference names, on `this` or on a type, is used", () => {
-    each(["Values.viaThis", "Values.viaType", "Values.stored"], (name) => expect(listed(layer)).not.toContain(name));
+  test("a method a method reference names, on `this` or on a type of the file or of another, is used", () => {
+    each(["Values.viaThis", "Values.viaType", "Values.stored", "Other.given"], (name) => expect(listed(layer)).not.toContain(name));
     expect(unused(layer)).toEqual(expect.arrayContaining(["Values.idle", "Below.alone", "Other.kept"]));
   });
 
-  test("an overload, a method of a class with a superclass and one of another file: javac proves which; by name the reference is an unresolved use", () => {
+  test("an overload and a method of a class with a superclass: javac proves which; by name the reference is an unresolved use", () => {
     if (layer === TYPE) {
-      each(["Below.own", "Other.given"], (name) => expect(listed(layer)).not.toContain(name));
+      expect(listed(layer)).not.toContain("Below.own");
       expect(at("Values.over")).toEqual([11]);
       return;
     }
-    const sameName = deadCode(db(), layer, { limit: 200 }).rows.filter((row) => ["Below.own", "Other.given", "Values.over"].includes(row.qualifiedName)).map((row) => row.unresolvedSameName);
-    expect(sameName).toEqual([1, 1, 1, 1]);
+    const sameName = deadCode(db(), layer, { limit: 200 }).rows.filter((row) => ["Below.own", "Values.over"].includes(row.qualifiedName)).map((row) => row.unresolvedSameName);
+    expect(sameName).toEqual([1, 1, 1]);
   });
 
   test("a method an interface or an abstract class declares with no body is in no list; a `native` one is", () => {

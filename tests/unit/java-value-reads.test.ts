@@ -1,6 +1,6 @@
 // Java's reads of a constant and its method references in the code graph (CODE_GRAPH.md, "Edges on
 // proof"), by name-based resolution: a constant is a field, so a method that reads one by its simple
-// name inside the declaring class, or as `Type.NAME` on a type of the same file, has a `reads_field`
+// name inside the declaring class, or as `Type.NAME`, has a `reads_field`
 // edge to it (JLS 6.5.6.1, 15.11); a method reference, `Type::name` or `this::name`, is a
 // `references` edge to the method (15.13). A name a parameter, a local or a lambda's parameter
 // shadows makes no edge (6.4.1). The expectations are written by hand from the language's rules.
@@ -126,8 +126,8 @@ test("a name shadowed by a parameter, a local or a lambda's parameter makes no e
   for (const site of ["parameter", "local", "lambda"]) expect(at(site)).toEqual([]);
 });
 
-test("a constant of a type of another file is not proven by name: no edge", () => {
-  expect(at("other-file")).toEqual([]);
+test("a constant of a type of another file of the package is a field read", () => {
+  expect(at("other-file")).toEqual(["Cart.far reads_field Remote.LIMIT"]);
 });
 
 test("a method reference on a type of the file or on `this` references the method", () => {
@@ -142,6 +142,6 @@ test("a method reference on a value, and one to a constructor, make no edge", ()
 });
 
 test("no other read or reference is stored", () => {
-  expect(kinds["reads_field"]).toBe(4);
+  expect(kinds["reads_field"]).toBe(5);
   expect(kinds["references"]).toBe(2);
 });

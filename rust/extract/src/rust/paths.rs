@@ -2,13 +2,20 @@
 //! names its `use` declarations bring in and give again, and the trait each implementation is of.
 //! A path is written out from the file's own module, `self`, `super` or the crate's root, `crate`;
 //! the resolver finds the file that module is. A path into another crate is left out.
+use std::collections::BTreeSet;
 use std::iter;
 
 use tree_sitter::Node;
 
-use super::{Binding, IMPL_ITEM, MOD_ITEM, RustFile, Space, field_text, is_module_scope};
+use super::conditions::{
+    files_of, files_placed, is_conditional, is_placed, modules_written_around, paths_of,
+};
+use super::{
+    Binding, IMPL_ITEM, MOD_ITEM, RustFile, Space, UNNAMED, field_text, is_module_scope, scope_of,
+    sole,
+};
 use crate::contract::{
-    ExtractedEdge, ExtractedExport, IMPLEMENTS, RE_EXPORT, TYPE_USE, WHOLE_MODULE,
+    ExtractedEdge, ExtractedExport, IMPLEMENTS, ModuleItem, RE_EXPORT, TYPE_USE, WHOLE_MODULE,
 };
 use crate::tree16::{self, Source16, ancestors, named, start, start_line};
 
@@ -20,6 +27,8 @@ const OWN_MODULE: &str = "self";
 const PARENT_MODULE: &str = "super";
 /// The visibility that gives an item to no other module (visibility-and-privacy.html).
 const PRIVATE: &str = "pub(self)";
+/// The function a binary starts at (crates-and-source-files.html#main-functions).
+const MAIN: &str = "main";
 
 /// One name a `use` declaration brings in (items/use-declarations.html): the name it has here, and
 /// the path it is written as; a glob's path is its module, and it has no name.
@@ -110,6 +119,27 @@ fn modules_around(node: Node<'_>, src: &Source16) -> Vec<String> {
     names
 }
 
+/// The folders the inline modules around `node` may stand for, as `modules_around` writes them, with
+/// each path a `#[path]` attribute gives one of them in place of its name, or beside it when a
+/// `cfg_attr` writes it.
+fn folders_around(node: Node<'_>, src: &Source16) -> Vec<String> {
+    let mut around: Vec<Node<'_>> = ancestors(node).filter(|n| n.kind() == MOD_ITEM).collect();
+    around.reverse();
+    let mut folders = vec![Vec::new()];
+    for module in around {
+        let mut given = paths_of(module, src);
+        given.extend(field_text(module, "name", src).map(|name| plain(&name)));
+        folders = folders
+            .iter()
+            .flat_map(|outer: &Vec<String>| {
+                let given = given.iter();
+                given.map(|own| [outer.as_slice(), std::slice::from_ref(own)].concat())
+            })
+            .collect();
+    }
+    folders.iter().map(|names| names.join("::")).collect()
+}
+
 /// The path, written inside the modules `around`, that starts at one of them or outside: from the
 /// file's own module.
 fn from_own_module(path: &[String], mut around: Vec<String>) -> Vec<String> {
@@ -131,16 +161,270 @@ fn from_own_module(path: &[String], mut around: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// The one item of a name among the types and the modules of a scope. With `past_uses`, a module is
+/// it beside any `use` whose path goes through that module, as in `mod rate; use rate::rate;`: what
+/// such a `use` brings in is no second module, since no scope holds two.
+fn module_among<'t>(
+    bindings: &[Binding<'t>],
+    name: &str,
+    past_uses: bool,
+    src: &Source16,
+) -> Option<Binding<'t>> {
+    let goes_through = |declaration: Node<'_>| {
+        used(declaration, src)
+            .into_iter()
+            .filter(|u| u.name.as_deref().map(plain).as_deref() == Some(name))
+            .all(|u| u.path.first().map(String::as_str) == Some(name))
+    };
+    let mut others = bindings.iter().filter(|b| match b {
+        Binding::Used(declaration) => !(past_uses && goes_through(*declaration)),
+        _ => true,
+    });
+    match (others.next(), others.next()) {
+        (Some(module @ Binding::Module(_)), None) => Some(*module),
+        _ => sole(bindings),
+    }
+}
+
 impl<'t> RustFile<'_, 't> {
+    /// Where a name read as a value at `at`, which no item of its scopes declares, may be declared: the
+    /// module and the name there. A name alone is what a `use` brings in, `RATE`, unless a local
+    /// variable or a generic parameter hides it; a longer path starts at a module, which no local
+    /// variable hides, `rates::RATE`. `past_open` as `lookup` reads it.
+    pub(super) fn read_path(&mut self, at: Node<'t>, past_open: bool) -> Option<(String, String)> {
+        let written = names_of(at, self.src)?;
+        let mut path = match written.as_slice() {
+            [_] => {
+                let name = self.text(at);
+                if self.bound_locally(at, &name) || self.generic_around(at, &name) {
+                    return None;
+                }
+                let Binding::Used(declaration) = self.lookup_read(at, &name, past_open)? else {
+                    return None;
+                };
+                let brought = used(declaration, self.src)
+                    .into_iter()
+                    .find(|u| u.name.as_ref() == Some(&name))?;
+                self.used_path(declaration, &brought.path, true)?
+            }
+            [first, ..] => {
+                if self.generic_around(at, first) {
+                    return None;
+                }
+                self.full_path(at, &written, true, 0)?
+            }
+            [] => return None,
+        };
+        let name = path.pop()?;
+        // `use a::{self}` brings in a module, which is no value.
+        (!path.is_empty() && name != OWN_MODULE).then(|| (path.join("::"), name))
+    }
+
+    /// The files the attribute or the token tree `node` may make modules, for the resolver, or the
+    /// `mod` line `node` when a `#[path]` of an inline module around it moves the folder it looks in.
+    pub(super) fn files_named(&mut self, node: Node<'t>) {
+        let src = self.src;
+        let mut folders = folders_around(node, src);
+        let paths = if node.kind() == MOD_ITEM {
+            let is_moved = folders != [modules_around(node, src).join("::")];
+            let name = field_text(node, "name", src)
+                .filter(|_| is_moved && node.child_by_field_name("body").is_none());
+            name.map_or(Vec::new(), |name| files_of(&name).to_vec())
+        } else {
+            for name in modules_written_around(node, src) {
+                for folder in &mut folders {
+                    let is_top = folder.is_empty();
+                    folder.push_str(if is_top { "" } else { "::" });
+                    folder.push_str(&name);
+                }
+            }
+            files_placed(node, src)
+        };
+        for path in paths {
+            for module in &folders {
+                self.out.export(ExtractedExport::Placed {
+                    module: module.clone(),
+                    path: path.clone(),
+                });
+            }
+        }
+    }
+
+    /// The folders the lines a macro writes in the module `holder`, the file or a `mod` body, may look
+    /// for their files in, for the resolver, when it calls one in an item's place.
+    pub(super) fn macros_called(&mut self, holder: Node<'t>) {
+        let src = self.src;
+        let scope = self
+            .scopes
+            .entry(holder.id())
+            .or_insert_with(|| scope_of(holder, src));
+        if !scope.macros {
+            return;
+        }
+        let own = modules_around(holder, src).join("::");
+        for module in folders_around(holder, src) {
+            self.out.export(ExtractedExport::Macro {
+                by_path: module != own,
+                module,
+            });
+        }
+    }
+
+    /// What the file `root` says of itself and has under each name, for the reads other modules write.
+    pub(super) fn file_given(&mut self, root: Node<'t>) {
+        let src = self.src;
+        let scope = self
+            .scopes
+            .entry(root.id())
+            .or_insert_with(|| scope_of(root, src));
+        let entry = scope.open || !scope.named(MAIN, Space::Values).is_empty();
+        let own = |name: &str, is: ModuleItem| ExtractedExport::Item {
+            module: String::new(),
+            name: name.to_string(),
+            is,
+        };
+        // Every file says that it was read: what one that was not read declares is not known.
+        self.out.export(own(OWN_MODULE, ModuleItem::Inline));
+        if is_conditional(root, src) {
+            self.out.export(own(OWN_MODULE, ModuleItem::Unproven));
+        }
+        if entry {
+            self.out.export(own(MAIN, ModuleItem::Entry));
+        }
+        self.items_given(root, &[], true);
+    }
+
+    /// What the module whose items `holder` holds has under each name, and each inline module in it;
+    /// `around` is the path of the module. A value is given on proof alone, and none when two
+    /// modules of the path are written, `proven` false. An item some builds leave out is no proof
+    /// beside a glob or a macro, which may give the name then.
+    fn items_given(&mut self, holder: Node<'t>, around: &[String], proven: bool) {
+        let src = self.src;
+        let scope = self
+            .scopes
+            .entry(holder.id())
+            .or_insert_with(|| scope_of(holder, src));
+        let names: BTreeSet<&String> = scope.values.keys().chain(scope.types.keys()).collect();
+        let is_proof = |b: &Binding<'_>| !(scope.open && b.is_conditional(src));
+        let held: Vec<_> = names
+            .into_iter()
+            .filter(|name| *name != UNNAMED)
+            .map(|name| {
+                let types = scope.named(name, Space::Types);
+                let only_used = matches!(types, [Binding::Used(_)]);
+                let module = module_among(types, &plain(name), true, src);
+                let value =
+                    sole(scope.named(name, Space::Values)).filter(|v| proven && is_proof(v));
+                let lines: Vec<Node<'t>> = types
+                    .iter()
+                    .filter_map(|b| match b {
+                        Binding::Module(item) if !is_placed(*item, src) => Some(*item),
+                        _ => None,
+                    })
+                    .collect();
+                let is_module = matches!(module, Some(Binding::Module(_)));
+                let one = is_module && proven;
+                let sure = one && module.is_some_and(|m| is_proof(&m));
+                let elsewhere = types
+                    .iter()
+                    .any(|b| matches!(b, Binding::Module(item) if is_placed(*item, src)));
+                (
+                    name.clone(),
+                    value,
+                    lines,
+                    only_used || is_module,
+                    one,
+                    sure && !elsewhere,
+                    elsewhere,
+                )
+            })
+            .collect();
+        let open = scope.open;
+        let has_line = |lines: &[Node<'_>]| {
+            let mut files = lines.iter();
+            files.any(|item| item.child_by_field_name("body").is_none())
+        };
+        if open && held.iter().any(|(_, _, lines, ..)| has_line(lines)) {
+            self.out.export(ExtractedExport::Item {
+                module: around.join("::"),
+                name: OWN_MODULE.to_string(),
+                is: ModuleItem::Open,
+            });
+        }
+        for (name, value, lines, use_is_one, one, sure, elsewhere) in held {
+            let name = plain(&name);
+            let given = |is: ModuleItem| ExtractedExport::Item {
+                module: around.join("::"),
+                name: name.clone(),
+                is,
+            };
+            match value {
+                Some(
+                    Binding::Function(item) | Binding::TupleStruct(item) | Binding::Data(item),
+                ) => {
+                    let own = self.node_of.get(&item.id());
+                    if let Some(&row) = own.or_else(|| self.data_fields.get(&item.id())) {
+                        self.out.export(given(ModuleItem::Value(row)));
+                    }
+                }
+                // A `use` brings in whatever has the name, of either namespace.
+                Some(Binding::Used(declaration)) if use_is_one => {
+                    let brought = used(declaration, src)
+                        .into_iter()
+                        .find(|u| u.name.as_deref().map(plain).as_ref() == Some(&name));
+                    let path = brought.and_then(|u| self.used_path(declaration, &u.path, true));
+                    if let Some((original, source)) = path.as_deref().and_then(<[_]>::split_last)
+                        && !source.is_empty()
+                    {
+                        self.out.export(given(ModuleItem::Used {
+                            source: source.join("::"),
+                            original: original.clone(),
+                        }));
+                    }
+                }
+                _ => {}
+            }
+            // A `mod` line is there where the module's file is, whatever else has its name.
+            for item in &lines {
+                let body = item.child_by_field_name("body");
+                self.out.export(given(match body {
+                    Some(_) => ModuleItem::Inline,
+                    None => ModuleItem::File,
+                }));
+                if let Some(body) = body {
+                    self.items_given(body, &[around, std::slice::from_ref(&name)].concat(), one);
+                }
+            }
+            if elsewhere || (!lines.is_empty() && !sure) {
+                self.out.export(given(ModuleItem::Unproven));
+            }
+        }
+    }
+
     /// A path written at `node`, from the file's own module or the crate's root. Its first name is
     /// looked up as a type's is: a module declared beside it, or what a `use` brings in. None when
-    /// the scopes prove neither.
-    fn full_path(&mut self, node: Node<'t>, path: &[String], steps: usize) -> Option<Vec<String>> {
+    /// the scopes prove neither; `past_uses` as `module_among` reads it, which a value read alone asks,
+    /// and which leaves out a first name that some builds do not declare.
+    fn full_path(
+        &mut self,
+        node: Node<'t>,
+        path: &[String],
+        past_uses: bool,
+        steps: usize,
+    ) -> Option<Vec<String>> {
         let first = path.first()?;
         if ["crate", OWN_MODULE, PARENT_MODULE].contains(&first.as_str()) {
             return Some(from_own_module(path, modules_around(node, self.src)));
         }
-        match self.lookup(node, first, Space::Types, false)? {
+        let src = self.src;
+        let bindings = self.bindings(node, first, Space::Types, false);
+        let found = module_among(bindings, first, past_uses, src)?;
+        // In a build without the item, a crate may have the name of a path's first
+        // (names/preludes.html#extern-prelude), whatever the scopes hold.
+        if past_uses && found.is_conditional(src) {
+            return None;
+        }
+        match found {
             Binding::Module(module) if module.parent().is_some_and(is_module_scope) => {
                 let around = modules_around(module, self.src);
                 let own: Vec<String> = iter::once(OWN_MODULE.to_string())
@@ -162,7 +446,7 @@ impl<'t> RustFile<'_, 't> {
                 if brought.path.first() == Some(first) {
                     return None;
                 }
-                self.full_path(declaration, &whole, steps + 1)
+                self.full_path(declaration, &whole, past_uses, steps + 1)
             }
             _ => None,
         }
@@ -182,7 +466,7 @@ impl<'t> RustFile<'_, 't> {
             .is_some_and(|v| self.text(v).split_whitespace().collect::<String>() != PRIVATE);
         for Used { name, path } in used(declaration, self.src) {
             let glob = name.is_none();
-            let Some(mut path) = self.used_path(declaration, &path) else {
+            let Some(mut path) = self.used_path(declaration, &path, false) else {
                 continue;
             };
             let original = if glob {
@@ -223,14 +507,19 @@ impl<'t> RustFile<'_, 't> {
 
     /// `full_path` of what a `use` brings in: the name it brings in is not the one its own path
     /// starts from.
-    fn used_path(&mut self, declaration: Node<'t>, path: &[String]) -> Option<Vec<String>> {
+    fn used_path(
+        &mut self,
+        declaration: Node<'t>,
+        path: &[String],
+        past_uses: bool,
+    ) -> Option<Vec<String>> {
         let first = path.first()?;
         let found = self.lookup(declaration, first, Space::Types, false);
         let itself = matches!(found, Some(Binding::Used(d)) if d.id() == declaration.id());
         if itself {
             return None;
         }
-        self.full_path(declaration, path, 0)
+        self.full_path(declaration, path, past_uses, 0)
     }
 
     /// What the implementation `item` of a trait for the type `of` gives: an edge from the type to
@@ -293,7 +582,7 @@ impl<'t> RustFile<'_, 't> {
                 ..edge
             });
         }
-        path = self.full_path(item, &path, 0)?;
+        path = self.full_path(item, &path, false, 0)?;
         let name = path.pop()?;
         Some(ExtractedEdge {
             dst_name: name.clone(),
@@ -307,7 +596,57 @@ impl<'t> RustFile<'_, 't> {
 #[cfg(test)]
 mod tests {
     use super::super::extract_rust;
-    use crate::contract::{ExtractedEdge, Extraction, IMPLEMENTS, RE_EXPORT};
+    use crate::contract::{
+        ExtractedEdge, ExtractedExport, Extraction, IMPLEMENTS, ModuleItem, RE_EXPORT,
+    };
+
+    #[test]
+    fn a_module_has_an_entry_for_each_name_one_item_declares_and_each_module() {
+        let text = "mod a;\nuse a::{One as Uno, self as whole};\nuse serde::Far;\nuse a::*;\nconst RATE: u8 = 1;\nconst _: () = ();\nstruct Coin(u8);\nstruct Unit;\nstruct Named { n: u8 }\nextern \"C\" { fn far(); }\nfn twice() {}\n#[cfg(test)]\nfn twice() {}\nfn color() {}\nmod color { pub static RED: u8 = 1; mod deep; }\nmod shade;\nuse shade::shade;\n#[path = \"odd.rs\"]\nmod placed;\n#[cfg_attr(unix, path = \"unix.rs\")]\nmod by_system;\n#[doc = \"path\"]\nmod plain;\nmod either;\n#[cfg(test)]\nuse a::either;\nfn f() { fn nested() {} }\n";
+        let Extraction {
+            exports, symbols, ..
+        } = extract_rust("src/lib.rs", text).expect("parsed");
+        let items: Vec<String> = exports
+            .iter()
+            .filter_map(|e| match e {
+                ExtractedExport::Item { module, name, is } => Some(match is {
+                    ModuleItem::Value(row) => {
+                        format!("{module}/{name} = {}", symbols[*row].qualified_name)
+                    }
+                    ModuleItem::Used { source, original } => {
+                        format!("{module}/{name} = {source} {original}")
+                    }
+                    other => format!("{module}/{name} {other:?}"),
+                }),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            items,
+            [
+                "/self Inline",
+                "/main Entry",
+                "/self Open",
+                "/Coin = Coin",
+                "/RATE = RATE",
+                "/Uno = self::a One",
+                "/a File",
+                "/by_system Unproven",
+                "/color = color",
+                "/color Inline",
+                "color/RED = color.RED",
+                "color/deep File",
+                "/either File",
+                "/either Unproven",
+                "/f = f",
+                "/placed Unproven",
+                "/plain File",
+                "/shade = self::shade shade",
+                "/shade File",
+                "/whole = self::a self",
+            ]
+        );
+    }
 
     fn edges(text: &str, wanted: fn(&ExtractedEdge) -> bool) -> Vec<String> {
         let Extraction { edges, symbols, .. } = extract_rust("src/lib.rs", text).expect("parsed");
