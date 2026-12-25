@@ -313,7 +313,7 @@ impl<'t> RustFile<'_, 't> {
                     None => ModuleItem::File,
                 }));
                 if let Some(body) = body {
-                    self.items_given(body, &[around, &[name.clone()]].concat(), one);
+                    self.items_given(body, &[around, std::slice::from_ref(&name)].concat(), one);
                 }
             }
             if !lines.is_empty() && !sure {

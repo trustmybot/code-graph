@@ -171,7 +171,8 @@ impl ModuleTree {
                 for (folder, own_folder) in
                     [(posix::dirname(file), true), (stem_folder(file), false)]
                 {
-                    let children = [&[folder], inline.as_slice(), &[name.clone()]].concat();
+                    let children =
+                        [&[folder], inline.as_slice(), std::slice::from_ref(name)].concat();
                     for path in tree.those_of(module_paths(&posix::join(&children))) {
                         tree.lines.entry(path).or_default().push(Line {
                             file: file.clone(),
