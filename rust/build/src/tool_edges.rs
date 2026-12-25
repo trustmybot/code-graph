@@ -491,6 +491,20 @@ fn layer_rows(plans: &[FilePlan]) -> Vec<(usize, usize, usize)> {
     out
 }
 
+/// How many bytes of code the tool with the most to read reads of the commit planned, by the files
+/// of its languages.
+pub(crate) fn most_bytes_read(planned: &Planned) -> u64 {
+    let mut read: HashMap<&str, u64> = HashMap::new();
+    for plan in &planned.plans {
+        if plan.extraction.is_some()
+            && let Some(tool) = plan.lang.and_then(tool_of)
+        {
+            *read.entry(tool.name()).or_default() += plan.entry.size;
+        }
+    }
+    read.into_values().max().unwrap_or(0)
+}
+
 /// `toolEdges`: asks each language's tool about the calls of its files in the commit planned, and
 /// writes the nodes the tools made into the plans' extractions. `places` are where the tools'
 /// copies are found and their helpers kept.

@@ -26,6 +26,7 @@ use crate::contract::{
     ReleaseAsset, ToolCopy, ToolInput, ToolRelease, ToolSink,
 };
 use crate::kit::{self, CopyPlaces, at_least, join, version_numbers};
+use crate::running::output_of;
 use crate::scratch::{ScratchPlace, folder_to_ask_in};
 use crate::spawn::{command_on, program_path, set_search_path, spawn_failure};
 
@@ -363,9 +364,7 @@ pub fn rust_toolchain(env: &Env, state_dir: &str) -> Vec<String> {
     let program = toolchain_program(env, "rustc");
     let folder = folder_to_ask_in(state_dir);
     let ask = |args: &[&str]| {
-        command(&program, env, &[], folder.as_deref())
-            .args(args)
-            .output()
+        output_of(command(&program, env, &[], folder.as_deref()).args(args))
             .ok()
             .filter(|out| out.status.success())
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -673,12 +672,13 @@ pub fn run_rust_analyzer(
             repo.join(root)
         };
         let index = scratch.join(format!("index-{i}.scip"));
-        let scip = command(program, env, &more, Some(&cwd))
-            .args(["scip", ".", "--output"])
-            .arg(&index)
-            .arg("--config-path")
-            .arg(&settings)
-            .output();
+        let scip = output_of(
+            command(program, env, &more, Some(&cwd))
+                .args(["scip", ".", "--output"])
+                .arg(&index)
+                .arg("--config-path")
+                .arg(&settings),
+        );
         let why = match &scip {
             Err(error) => Some(spawn_failure(program, error)),
             Ok(run) if !run.status.success() => Some(failure_reason(run)),
@@ -695,11 +695,12 @@ pub fn run_rust_analyzer(
         let bytes = std::fs::read(&index).map_err(|e| e.to_string())?;
         let documents = read_scip(&bytes)?;
         // It exits with an error when it reports one; its report ends with this line.
-        let diagnostics = command(program, env, &more, Some(&cwd))
-            .arg("diagnostics")
-            .arg(".")
-            .args(DIAGNOSTICS_FLAGS)
-            .output();
+        let diagnostics = output_of(
+            command(program, env, &more, Some(&cwd))
+                .arg("diagnostics")
+                .arg(".")
+                .args(DIAGNOSTICS_FLAGS),
+        );
         let why = match &diagnostics {
             Err(error) => Some(spawn_failure(program, error)),
             Ok(run)

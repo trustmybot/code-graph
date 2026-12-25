@@ -15,7 +15,7 @@ use crate::git_source::{TreeEntry, commit_reader, list_tree, read_blobs};
 use crate::languages::{file_languages, module_of_languages, unread_language};
 use crate::selector_links::{SELECTOR_NAME_RULE, feeds_selector_links, selector_links};
 use crate::summary::{file_summary, is_readme, readme_summary};
-use crate::tool_edges::{ToolEdges, still_built_with, tool_edges};
+use crate::tool_edges::{ToolEdges, most_bytes_read, still_built_with, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
 use code_graph_extract::contract::{
     ExtractedEdge, ExtractedExport, HERITAGE, IMPLEMENTS, JavaFacts, ModuleItem, PathConstant,
@@ -31,12 +31,14 @@ use code_graph_resolve::{
     is_import_config_path, proof_only, reads_field_once, reads_member, short_name,
     unresolved_reason, without_load,
 };
+use code_graph_tools::running::{self, ToolRun};
 use code_graph_tools::{CopyPlaces, MayEdgeGroup, ToolAnswer, machine_places, may_candidates};
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, LazyLock};
 
 /// Why a minified bundle has no symbols.
 pub const MINIFIED: &str = "minified; not parsed";
@@ -1520,33 +1522,209 @@ fn build_on_this_stack(
     layer: &str,
     options: &BuildOptions,
 ) -> Result<BuildStats, GraphError> {
+    let recipe = Recipe::of(options);
+    let prepared = ask_tools(repo_dir, plan(db, repo_dir, commit)?, &recipe)?;
+    write_prepared(db, repo_dir, commit, layer, prepared, &recipe)
+}
+
+/// Builds two layers of the repo, each a commit and its layer, as `build_layer` builds one after the
+/// other: the same rows, in the same order, and the same failure. The files of both are read and
+/// parsed first, in turn, so the second reuses what the first parsed; then the language tools of
+/// both run at the same time, when `room`, given the most bytes of code one tool reads of each side,
+/// says the machine has room for that; then the layers are written in turn. No write waits on a
+/// tool.
+///
+/// - When one side fails, the other's tools are stopped, and its layer is not written unless it was
+///   ready before.
+/// - A side one of whose tools ran short of memory or time beside the other's is built again by
+///   itself, so that what did not suffice for both changes no layer.
+pub fn build_two_layers(
+    db: &mut Connection,
+    repo_dir: &str,
+    sides: [(&str, &str); 2],
+    options: &BuildOptions,
+    room: fn([u64; 2]) -> bool,
+) -> Result<(), GraphError> {
+    on_deep_stack(|| build_two_on_this_stack(db, repo_dir, sides, options, room))?
+}
+
+fn build_two_on_this_stack(
+    db: &mut Connection,
+    repo_dir: &str,
+    sides: [(&str, &str); 2],
+    options: &BuildOptions,
+    room: fn([u64; 2]) -> bool,
+) -> Result<(), GraphError> {
+    let recipe = Recipe::of(options);
+    let [(first_commit, first_layer), (second_commit, second_layer)] = sides;
+    let first = plan(db, repo_dir, first_commit)?;
+    let second = match plan(db, repo_dir, second_commit) {
+        Ok(second) if room([most_bytes_read(&first), most_bytes_read(&second)]) => second,
+        second => {
+            let prepared = ask_tools(repo_dir, first, &recipe)?;
+            write_prepared(db, repo_dir, first_commit, first_layer, prepared, &recipe)?;
+            let prepared = ask_tools(repo_dir, second?, &recipe)?;
+            write_prepared(db, repo_dir, second_commit, second_layer, prepared, &recipe)?;
+            return Ok(());
+        }
+    };
+    let (first, second) = ask_tools_at_once(repo_dir, [first, second], &recipe);
+    // A side stopped because the other failed has nothing to tell: the other's failure stands.
+    let first = match (first, &second) {
+        (Err(Unready::Stopped), Err(Unready::Failed(error))) => return Err(error.clone()),
+        (first, _) => first,
+    };
+    for ((commit, layer), prepared) in sides.into_iter().zip([first, second]) {
+        match prepared {
+            Ok(prepared) => {
+                write_prepared(db, repo_dir, commit, layer, prepared, &recipe)?;
+            }
+            Err(Unready::RanShort) => {
+                build_on_this_stack(db, repo_dir, commit, layer, options)?;
+            }
+            Err(Unready::Failed(error)) => return Err(error),
+            Err(Unready::Stopped) => return Err(running::STOPPED.to_string().into()),
+        }
+    }
+    Ok(())
+}
+
+/// Why a side whose tools ran beside another's is not ready to be written.
+enum Unready {
+    Failed(GraphError),
+    /// One of its tools ran short of memory or time.
+    RanShort,
+    /// Its tools were stopped, as the other side failed.
+    Stopped,
+}
+
+/// `ask_tools` for two sides at the same time; one that fails stops the other's tools.
+fn ask_tools_at_once(
+    repo_dir: &str,
+    planned: [Planned; 2],
+    recipe: &Recipe,
+) -> (Result<Prepared, Unready>, Result<Prepared, Unready>) {
+    let runs = [Arc::new(ToolRun::default()), Arc::new(ToolRun::default())];
+    let side = |planned: Planned, own: &Arc<ToolRun>, other: &Arc<ToolRun>| {
+        let asked = on_deep_stack(|| {
+            own.within(|| {
+                let asked = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    ask_tools(repo_dir, planned, recipe)
+                }));
+                (asked, running::stopped())
+            })
+        });
+        let (asked, stopped) = match asked {
+            Ok((Ok(asked), stopped)) => (asked, stopped),
+            Ok((Err(panic), _)) => {
+                other.stop();
+                std::panic::resume_unwind(panic);
+            }
+            Err(error) => (Err(error.into()), false),
+        };
+        match asked {
+            Ok(_) if own.ran_short() => Err(Unready::RanShort),
+            Ok(prepared) => Ok(prepared),
+            Err(_) if stopped => Err(Unready::Stopped),
+            Err(error) => {
+                other.stop();
+                Err(Unready::Failed(error))
+            }
+        }
+    };
+    let [first, second] = planned;
+    std::thread::scope(|scope| {
+        let beside = scope.spawn(|| side(second, &runs[1], &runs[0]));
+        let first = side(first, &runs[0], &runs[1]);
+        let second = beside
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (first, second)
+    })
+}
+
+/// What a build takes from its options.
+struct Recipe<'a> {
+    force: bool,
+    strategy: &'a str,
+    places: CopyPlaces,
+    typescript_script: Option<&'a str>,
+}
+
+impl<'a> Recipe<'a> {
+    fn of(options: &'a BuildOptions) -> Self {
+        let program = options
+            .program
+            .as_deref()
+            .unwrap_or(code_graph_read::PROGRAM_NAME);
+        Recipe {
+            force: options.force,
+            // Name-based when not named: the callers that read settings apply graph_resolution.
+            strategy: options.strategy.as_deref().unwrap_or(NAME_BASED),
+            places: options.places.clone().unwrap_or_else(|| {
+                let env: HashMap<String, String> = std::env::vars().collect();
+                machine_places(&env, program)
+            }),
+            typescript_script: options.typescript_script.as_deref(),
+        }
+    }
+}
+
+/// A commit ready to be written as a layer: its files' extractions and what the tools answered.
+struct Prepared {
+    planned: Planned,
+    by_tool: ToolEdges,
+}
+
+/// The first part of a build: every file of `commit` read and parsed, each new parse stored.
+fn plan(db: &Connection, repo_dir: &str, commit: &str) -> Result<Planned, GraphError> {
     let mut planned = plan_commit(db, repo_dir, commit)?;
     settle_paths(&mut planned);
-    // Name-based when not named: the callers that read settings apply graph_resolution.
-    let strategy = options.strategy.as_deref().unwrap_or(NAME_BASED);
-    let program = options
-        .program
-        .as_deref()
-        .unwrap_or(code_graph_read::PROGRAM_NAME);
-    let places = options.places.clone().unwrap_or_else(|| {
-        let env: HashMap<String, String> = std::env::vars().collect();
-        machine_places(&env, program)
-    });
-    let mut by_tool = if strategy == TYPE_BASED {
+    Ok(planned)
+}
+
+/// The second part of a build, which reads and writes no graph: asks the language tools, when the
+/// strategy is type-based. Refused when the tools were stopped: what they answered is not whole.
+fn ask_tools(
+    repo_dir: &str,
+    mut planned: Planned,
+    recipe: &Recipe,
+) -> Result<Prepared, GraphError> {
+    let mut by_tool = if recipe.strategy == TYPE_BASED {
         tool_edges(
             repo_dir,
             &mut planned,
-            &places,
-            options.typescript_script.as_deref(),
+            &recipe.places,
+            recipe.typescript_script,
         )?
     } else {
         ToolEdges::default()
     };
+    if running::stopped() {
+        return Err(running::STOPPED.to_string().into());
+    }
     if let Some(part) = too_deep_note(&planned.plans) {
         let mut parts = layer_note_parts(by_tool.note.as_deref());
         parts.push(part);
         by_tool.note = layer_note_column(&parts);
     }
+    Ok(Prepared { planned, by_tool })
+}
+
+/// The last part of a build: writes the layer in one transaction, unless it is there already.
+fn write_prepared(
+    db: &mut Connection,
+    repo_dir: &str,
+    commit: &str,
+    layer: &str,
+    prepared: Prepared,
+    recipe: &Recipe,
+) -> Result<BuildStats, GraphError> {
+    let Prepared { planned, by_tool } = prepared;
+    let Recipe {
+        strategy, places, ..
+    } = recipe;
+    let strategy = *strategy;
     let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let calls_and_reasons = |db: &Connection| -> Result<_, GraphError> {
         Ok((unresolved_calls_of(db, layer)?, calls_of(db, layer)?))
@@ -1563,7 +1741,7 @@ fn build_on_this_stack(
     // Another process may have applied this very commit while this one parsed: keep its layer.
     let current = layer_row(&transaction, layer)?;
     if let Some(current) = current.filter(|c| {
-        !options.force
+        !recipe.force
             && layer_holds(c, commit, strategy, |built_with| {
                 built_with == by_tool.built_with.as_deref()
             })
