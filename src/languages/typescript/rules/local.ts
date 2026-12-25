@@ -6,7 +6,7 @@
  * unresolved.
  *
  * Example: `const textOf = reader(opts); textOf(x)`, where `reader` returns an arrow function:
- * `textOf(x)` has a may edge to `reader`, the named symbol that holds that arrow function, "may, 1 of
+ * `textOf(x)` has a may edge to `reader`, the named symbol that holds that arrow function, "possible, 1 of
  * 1". `const log = opts.log ?? print; log(x)` has one to `print`.
  *
  * Rule: CODE_GRAPH.md, "Edges on proof", read for JavaScript in README.md beside the TypeScript

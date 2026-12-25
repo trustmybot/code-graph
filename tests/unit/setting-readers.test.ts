@@ -202,8 +202,8 @@ describe("a settings file's card lists the readers of its keys", () => {
     expect(card.more.settingReaders).toBe(0);
     expect(card.callers).toEqual([]);
     expect(card.callees).toEqual([]);
-    expect(card.mayCallers).toEqual([]);
-    expect(card.mayCallees).toEqual([]);
+    expect(card.possibleCallers).toEqual([]);
+    expect(card.possibleCallees).toEqual([]);
     expect(card.calls).toEqual({ resolved: 0, external: 0, unresolved: 0 });
   });
 
@@ -211,8 +211,8 @@ describe("a settings file's card lists the readers of its keys", () => {
     const card = await cardOf("server.port");
     expect(card.callers).toEqual([]);
     expect(card.callees).toEqual([]);
-    expect(card.mayCallers).toEqual([]);
-    expect(card.mayCallees).toEqual([]);
+    expect(card.possibleCallers).toEqual([]);
+    expect(card.possibleCallees).toEqual([]);
   });
 
   test(`more readers than ${CARD_LIST_MAX}: the list is cut at the limit, in order, and the card says how many more`, async () => {

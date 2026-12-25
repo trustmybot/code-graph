@@ -27,7 +27,7 @@ pub struct AreaInput {
     pub include: Vec<String>,
     pub exclude: Vec<String>,
     pub parent: Option<String>,
-    pub placements: Option<Vec<Placement>>,
+    pub symbols: Option<Vec<Placement>>,
 }
 
 /// What a write answers: the row written, the name removed, or why it was refused.
@@ -98,7 +98,7 @@ pub fn upsert_area(
     let files = layer_files(db, &layer)?;
     let existing = area_answer(db, &input.name)?;
     let builtin = existing.as_ref().is_some_and(|area| area.builtin);
-    let placements = distinct_placements(input.placements.as_deref().unwrap_or_default());
+    let placements = distinct_placements(input.symbols.as_deref().unwrap_or_default());
     let name = &input.name;
     if !builtin && input.include.is_empty() && placements.is_empty() {
         return refused(format!(
@@ -113,7 +113,7 @@ pub fn upsert_area(
     }
     if !missing.is_empty() {
         return refused(format!(
-            "these placements name no symbol of {}: {}",
+            "these symbols are not in {}: {}",
             layer_words(&layer),
             missing.join(", ")
         ));

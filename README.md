@@ -130,14 +130,14 @@ code-graph map src --depth 2           # directories and files with their summar
 code-graph find "resolve imports"      # where a symbol, file or topic lives; "closing" also finds "close", tests come after product code
 code-graph scope --objective "install a tool" --anchor installTool   # a change's likely files and tests
 code-graph stats                       # the commit it was built from, languages, calls by state, notes
-code-graph impact buildLayer --may     # callers at every depth, may-edge callers apart, then the covering tests
+code-graph impact buildLayer --include-possible   # callers at every depth, possible (unproven) ones apart, then the covering tests
 code-graph tests-for lookupSymbol scope   # the tests to run for a change to these symbols
-code-graph concept list --names-only   # the concepts; by --path or --area, and what none covers by --gaps
+code-graph concept list --names-only   # the concepts: business rules and workflows; by --path or --area, and what none covers by --gaps
 
 # Coding: look up what you are about to change
 code-graph symbol buildLayer           # a symbol's or a file's callers, callees and tests
 code-graph edges --from cli --to mcp   # the calls and imports from one area into another
-code-graph edges --from cli --to mcp --imports loading --from-lane test   # only its test files' imports that load code
+code-graph edges --from cli --to mcp --imports loading --from-code-type test   # only its test files' imports that load code
 code-graph duplicates --by signature   # symbols that look like copies, by name or signature
 
 # Debugging and review: follow calls and find what is off
@@ -251,7 +251,7 @@ code-graph knowledge import ~/backups/saved.json         # every area, concept a
 When the export fails too, what was declared cannot be read from the file: it writes nothing, and its
 error starts at the move. Import an earlier export then.
 
-- **The file keeps** each area with its patterns, parent and placements, each concept with its anchors
+- **The file keeps** each area with its patterns, parent and symbols held by name, each concept with its anchors
   and design page, and each database with its patterns. The built-in `tests` area is in it too, as you
   can change its patterns. The same content always gives the same file, so `diff` of two exports shows
   what changed between them.

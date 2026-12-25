@@ -229,7 +229,7 @@ pub fn scope(
 pub struct ImpactOptions {
     pub path: Option<String>,
     pub max_depth: Option<f64>,
-    pub may: Option<bool>,
+    pub include_possible: Option<bool>,
     pub limit: Option<f64>,
     pub offset: Option<f64>,
 }
@@ -239,7 +239,7 @@ impl From<ImpactOptions> for read::ImpactOptions {
         Self {
             path: options.path,
             max_depth: options.max_depth,
-            may: options.may,
+            include_possible: options.include_possible,
             limit: options.limit,
             offset: options.offset,
         }
@@ -410,8 +410,8 @@ pub struct AreaEdgesOptions {
     pub to: Option<String>,
     pub kind: Option<String>,
     pub imports: Option<String>,
-    pub from_lane: Option<String>,
-    pub to_lane: Option<String>,
+    pub from_code_type: Option<String>,
+    pub to_code_type: Option<String>,
     pub limit: Option<f64>,
     pub offset: Option<f64>,
 }
@@ -432,8 +432,8 @@ pub fn area_edges_of(
             to: options.to,
             kind: options.kind,
             imports: options.imports,
-            from_lane: options.from_lane,
-            to_lane: options.to_lane,
+            from_code_type: options.from_code_type,
+            to_code_type: options.to_code_type,
             limit: options.limit,
             offset: options.offset,
         }

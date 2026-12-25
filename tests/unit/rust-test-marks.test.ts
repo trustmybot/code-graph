@@ -121,9 +121,9 @@ const testsOf = (name: string): string[] => testsFor(db, BASE_LAYER, [`${MONEY}#
 const deadNames = (category: "unused" | "test-only"): string[] => deadCode(db, BASE_LAYER, { category }).rows.map((row) => row.qualifiedName);
 
 /** Runs `body` with `area` written, and takes the area out again. */
-function withArea(area: { name: string; include?: string[]; placements?: string[] }, body: () => void): void {
-  const placements = (area.placements ?? []).map((qualifiedName) => ({ path: MONEY, qualifiedName }));
-  const written = upsertArea(db, ACTOR, { name: area.name, purpose: "a part of the shop", include: area.include ?? [], exclude: [], placements }, commit);
+function withArea(area: { name: string; include?: string[]; symbols?: string[] }, body: () => void): void {
+  const symbols = (area.symbols ?? []).map((qualifiedName) => ({ path: MONEY, qualifiedName }));
+  const written = upsertArea(db, ACTOR, { name: area.name, purpose: "a part of the shop", include: area.include ?? [], exclude: [], symbols }, commit);
   expect(written).toHaveProperty("area");
   try {
     body();
@@ -151,11 +151,11 @@ describe("a Rust test inside a production file, with nothing set up", () => {
   });
 
   test("a helper under cfg(test) is test code on its card and in find; the file and a module only named tests are not", () => {
-    expect(card("checks.sample").lane).toBe("test");
-    expect(card("checks").lane).toBe("test");
-    expect(find(db, BASE_LAYER, "samples").find((hit) => hit.kind === "symbol")).toMatchObject({ qualifiedName: "checks.samples", lane: "test" });
-    expect(card(MONEY, undefined).lane).toBe("product");
-    expect(card("tests.helper").lane).toBe("product");
+    expect(card("checks.sample").codeType).toBe("test");
+    expect(card("checks").codeType).toBe("test");
+    expect(find(db, BASE_LAYER, "samples").find((hit) => hit.kind === "symbol")).toMatchObject({ qualifiedName: "checks.samples", codeType: "test" });
+    expect(card(MONEY, undefined).codeType).toBe("product");
+    expect(card("tests.helper").codeType).toBe("product");
     expect(testsOf("tests.helper")).toEqual([]);
   });
 
@@ -166,7 +166,7 @@ describe("a Rust test inside a production file, with nothing set up", () => {
   });
 
   test("of two functions of one name, each goes by its own mark", () => {
-    const lanes = lookupSymbol(db, BASE_LAYER, "clock", MONEY).cards.map((c) => [c.symbol.startLine, c.lane]);
+    const lanes = lookupSymbol(db, BASE_LAYER, "clock", MONEY).cards.map((c) => [c.symbol.startLine, c.codeType]);
     expect(lanes).toEqual([[25, "test"], [27, "product"]]);
     expect([testsOf("frozen"), testsOf("ticking")]).toEqual([[`${MONEY}#clock`], []]);
     expect(laneOf("clock")).toBe("product");
@@ -182,7 +182,7 @@ describe("a Rust test inside a production file, with nothing set up", () => {
 
 describe("who decides", () => {
   test("a placement by name in another area makes a marked test production code, its helpers with it", () => {
-    withArea({ name: "billing", placements: ["checks", "rounds"] }, () => {
+    withArea({ name: "billing", symbols: ["checks", "rounds"] }, () => {
       expect([laneOf("checks"), laneOf("checks.sample"), laneOf("rounds"), laneOf("totals")]).toEqual(["product", "product", "product", "test"]);
       expect(testsOf("only_tested")).toEqual([]);
       expect(deadNames("test-only")).not.toContain("only_tested");
@@ -191,7 +191,7 @@ describe("who decides", () => {
   });
 
   test("a placement by name in tests makes an unmarked function test code", () => {
-    withArea({ name: "tests", placements: ["tests"] }, () => {
+    withArea({ name: "tests", symbols: ["tests"] }, () => {
       expect(laneOf("tests.helper")).toBe("test");
       expect(testsOf("tests.helper")).toEqual([`${MONEY}#tests.uses_helper`]);
     });
@@ -200,7 +200,7 @@ describe("who decides", () => {
 
   test("an area given to a path does not undo the mark", () => {
     withArea({ name: "core", include: ["src/**"] }, () => {
-      expect(card("rounds")).toMatchObject({ areas: ["core"], lane: "test" });
+      expect(card("rounds")).toMatchObject({ areas: ["core"], codeType: "test" });
       expect(testsOf("only_tested")).toEqual([`${MONEY}#rounds`]);
     });
   });
@@ -215,12 +215,12 @@ test("a helper in a test file placed by name in another area stays test code, on
   const graph = openGraphDb(shop);
   try {
     await buildLayer(graph, shop, first, BASE_LAYER, { strategy: "name-based" });
-    const placements = ["open_till", "opens"].map((qualifiedName) => ({ path: TILL, qualifiedName }));
-    expect(upsertArea(graph, ACTOR, { name: "billing", purpose: "the till", include: [], exclude: [], placements }, first)).toHaveProperty("area");
+    const symbols = ["open_till", "opens"].map((qualifiedName) => ({ path: TILL, qualifiedName }));
+    expect(upsertArea(graph, ACTOR, { name: "billing", purpose: "the till", include: [], exclude: [], symbols }, first)).toHaveProperty("area");
     for (const name of ["open_till", "opens"]) {
       const placed = lookupSymbol(graph, BASE_LAYER, name, TILL).cards[0]!;
       expect(placed.areas).toContain("billing");
-      expect(placed.lane).toBe("test");
+      expect(placed.codeType).toBe("test");
     }
     expect(testsFor(graph, BASE_LAYER, [`${TILL}#opening`]).tests.map((t) => t.test)).toEqual([TILL]);
     const dead = (["unused", "test-only"] as const).flatMap((category) => deadCode(graph, BASE_LAYER, { category }).rows);
@@ -243,7 +243,7 @@ test("a graph of schema 28 gains the column, keeps its areas and concepts, and h
   const sha = gitRepo(old, FILES);
   const before = openGraphDb(old);
   await buildLayer(before, old, sha, BASE_LAYER, { strategy: "name-based" });
-  upsertArea(before, ACTOR, { name: "core", purpose: "the shop", include: ["src/**"], exclude: [], placements: [{ path: MONEY, qualifiedName: "checks" }] }, sha);
+  upsertArea(before, ACTOR, { name: "core", purpose: "the shop", include: ["src/**"], exclude: [], symbols: [{ path: MONEY, qualifiedName: "checks" }] }, sha);
   upsertConcept(before, ACTOR, { name: "rounding", kind: "rule", body: "Money is rounded once.", anchors: [{ path: MONEY, qualifiedName: "round" }] }, { repoDir: old, commit: sha });
   const declared = (graph: Database) => ({ areas: listAreas(graph), placed: graph.query("SELECT * FROM area_placements").all(), concept: getConcept(graph, "rounding") });
   const kept = declared(before);

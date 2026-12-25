@@ -308,9 +308,9 @@ describe("type-based resolution, TypeScript: may edges to what callers pass for 
     expect(at("src/calls.ts", "run")).toEqual(["alpha (2)", "beta (2)"]);
     expect(callAt("src/calls.ts", "run")).toEqual([{ dst_id: null, call_state: "unresolved" }]);
     const card = lookupSymbol(db, "b", "run", "src/calls.ts").cards[0]!;
-    expect(card.mayCallees.map((r) => [r.qualifiedName, r.rule, r.label])).toEqual([
-      ["alpha", "parameter", "may, 1 of 2"],
-      ["beta", "parameter", "may, 1 of 2"],
+    expect(card.possibleCallees.map((r) => [r.qualifiedName, r.rule, r.label])).toEqual([
+      ["alpha", "parameter", "possible, 1 of 2"],
+      ["beta", "parameter", "possible, 1 of 2"],
     ]);
   });
 
@@ -402,7 +402,7 @@ describe("type-based resolution, TypeScript: what gives no candidate", () => {
 
   test("the edges, the counts of resolved, external and unresolved calls and the lookups' must answers are the same with and without the may edges", () => {
     const symbols = db.query("SELECT id, name, path FROM symbols WHERE layer = 'b' ORDER BY id").all() as { id: number; name: string; path: string }[];
-    const mustOnly = ({ mayCallers: _callers, mayCallees: _callees, more: { mayCallers: _moreCallers, mayCallees: _moreCallees, ...more }, ...card }: SymbolCard) => ({ ...card, more });
+    const mustOnly = ({ possibleCallers: _callers, possibleCallees: _callees, more: { possibleCallers: _moreCallers, possibleCallees: _moreCallees, ...more }, ...card }: SymbolCard) => ({ ...card, more });
     const snapshot = () => ({
       edges: db.query("SELECT src_id, dst_id, dst_name, kind, resolution, line, pos, hint, call_state, strategy FROM edges WHERE layer = 'b' ORDER BY rowid").all(),
       counts: symbols.map((s) => callCounts(db, s.id)),

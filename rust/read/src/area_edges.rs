@@ -17,8 +17,8 @@ const IMPORT: &str = "import";
 pub const IMPORT_USES: [&str; 2] = [TYPE_ONLY, LOADING];
 const TYPE_ONLY: &str = "type-only";
 const LOADING: &str = "loading";
-/// The lanes of a file, which the `from_lane` and `to_lane` options take.
-pub const LANES: [&str; 2] = ["test", "product"];
+/// The types of code a file holds, which the `from_code_type` and `to_code_type` options take.
+pub const CODE_TYPES: [&str; 2] = ["test", "product"];
 /// The pairs or rows a page lists when not asked: `AREA_EDGES_LIMIT`.
 const AREA_EDGES_LIMIT: f64 = 20.0;
 /// The most pairs or rows a page lists: `AREA_EDGES_LIMIT_MAX`.
@@ -45,10 +45,10 @@ pub struct AreaEdgesOptions {
     pub kind: Option<String>,
     /// Only imports, and of them those of one of `IMPORT_USES`.
     pub imports: Option<String>,
-    /// Only edges whose source's file is in this one of `LANES`.
-    pub from_lane: Option<String>,
-    /// Only edges whose target's file is in this one of `LANES`.
-    pub to_lane: Option<String>,
+    /// Only edges whose source's file is in this one of `CODE_TYPES`.
+    pub from_code_type: Option<String>,
+    /// Only edges whose target's file is in this one of `CODE_TYPES`.
+    pub to_code_type: Option<String>,
     pub limit: Option<f64>,
     pub offset: Option<f64>,
 }
@@ -104,8 +104,8 @@ pub struct AreaEdges {
     to: Option<String>,
     kind: Option<String>,
     imports: Option<String>,
-    from_lane: Option<String>,
-    to_lane: Option<String>,
+    from_code_type: Option<String>,
+    to_code_type: Option<String>,
     offset: f64,
     limit: f64,
     total: f64,
@@ -122,8 +122,8 @@ to_js_in_order!(AreaEdges {
     to: "to" present,
     kind: "kind",
     imports: "imports" present,
-    from_lane: "fromLane" present,
-    to_lane: "toLane" present,
+    from_code_type: "fromCodeType" present,
+    to_code_type: "toCodeType" present,
     offset: "offset",
     limit: "limit",
     total: "total",
@@ -228,8 +228,8 @@ fn check_page(limit: f64, offset: f64) -> Result<(), AreaEdgesError> {
 fn check_filters(options: &AreaEdgesOptions) -> Result<(), AreaEdgesError> {
     let filters = [
         ("imports", &options.imports, IMPORT_USES),
-        ("fromLane", &options.from_lane, LANES),
-        ("toLane", &options.to_lane, LANES),
+        ("fromCodeType", &options.from_code_type, CODE_TYPES),
+        ("toCodeType", &options.to_code_type, CODE_TYPES),
     ];
     for (name, asked, allowed) in filters {
         if let Some(asked) = asked
@@ -282,12 +282,12 @@ fn read_edges(
             " AND e.type_only = 0"
         });
     }
-    for (end, lane) in [("s", &options.from_lane), ("d", &options.to_lane)] {
-        if let Some(lane) = lane {
+    for (end, code_type) in [("s", &options.from_code_type), ("d", &options.to_code_type)] {
+        if let Some(code_type) = code_type {
             filters.push_str(&format!(
                 " AND EXISTS (SELECT 1 FROM files f WHERE f.layer = e.layer AND f.path = {end}.path AND f.lane = ?)"
             ));
-            values.push(lane);
+            values.push(code_type);
         }
     }
     let sql = format!(
@@ -364,8 +364,8 @@ pub fn area_edges(
         to: to.map(str::to_string),
         kind: options.kind.clone(),
         imports: options.imports.clone(),
-        from_lane: options.from_lane.clone(),
-        to_lane: options.to_lane.clone(),
+        from_code_type: options.from_code_type.clone(),
+        to_code_type: options.to_code_type.clone(),
         offset,
         limit,
         total: 0.0,

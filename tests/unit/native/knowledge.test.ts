@@ -76,9 +76,9 @@ beforeAll(async () => {
   const commit = git(project, "rev-parse", "HEAD");
   const db = openGraphDb(project);
   try {
-    written(upsertArea(db, HUMAN, { name: "core", purpose: "Prices.", include: ["src/core/**"], exclude: [], placements: [{ path: "src/misc/placed.ts", qualifiedName: "placedFn" }] }, commit));
+    written(upsertArea(db, HUMAN, { name: "core", purpose: "Prices.", include: ["src/core/**"], exclude: [], symbols: [{ path: "src/misc/placed.ts", qualifiedName: "placedFn" }] }, commit));
     written(upsertArea(db, HUMAN, { name: "core-tax", purpose: "Tax.", include: ["src/core/tax.ts"], exclude: [], parent: "core" }, commit));
-    written(upsertArea(db, HUMAN, { name: "billing", purpose: "Invoices.", include: ["src/billing/**"], exclude: [], placements: [{ path: "src/billing/invoice.ts", qualifiedName: "invoice" }] }, commit));
+    written(upsertArea(db, HUMAN, { name: "billing", purpose: "Invoices.", include: ["src/billing/**"], exclude: [], symbols: [{ path: "src/billing/invoice.ts", qualifiedName: "invoice" }] }, commit));
     written(upsertArea(db, HUMAN, { name: "login", purpose: "Sign-in.", include: ["src/login"], exclude: [] }, commit));
     const concepts = [
       upsertConcept(db, PLANNER, { name: "pricing", kind: "rule", body: "Prices are Rounded before tax.", anchors: [{ path: "src/core/price.ts", qualifiedName: "price" }], designPage: "README.md#prices" }, { repoDir: project, commit }),
@@ -115,9 +115,9 @@ describe("listAreasNative", () => {
     expect(named(TESTS_AREA)).toMatchObject({ builtin: true, parent: null });
     expect(named("core-tax").parent).toBe("core");
     expect(named("billing")).toMatchObject({ status: "broken", files: 0 });
-    expect(named("billing").placements).toEqual([{ path: "src/billing/invoice.ts", qualifiedName: "invoice", present: false }]);
+    expect(named("billing").symbols).toEqual([{ path: "src/billing/invoice.ts", qualifiedName: "invoice", present: false }]);
     expect(named("login")).toMatchObject({ status: "review", files: 4, filesWhenWritten: 2 });
-    expect(named("core").placements).toEqual([{ path: "src/misc/placed.ts", qualifiedName: "placedFn", present: true }]);
+    expect(named("core").symbols).toEqual([{ path: "src/misc/placed.ts", qualifiedName: "placedFn", present: true }]);
     expect(named("core").statusReason).toBeNull();
   });
 });

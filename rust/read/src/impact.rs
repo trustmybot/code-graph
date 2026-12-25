@@ -156,7 +156,7 @@ pub struct SymbolTest {
     pub through: Option<String>,
 }
 
-/// What `impact` answers for a symbol it found; the may keys only when asked for may callers.
+/// What `impact` answers for a symbol it found; the possible keys only when asked for possible callers.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImpactFound {
@@ -171,17 +171,17 @@ pub struct ImpactFound {
     pub test_total: i64,
     pub test_more: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub may_callers: Option<Vec<MayImpactCaller>>,
+    pub possible_callers: Option<Vec<MayImpactCaller>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub may_total: Option<i64>,
+    pub possible_total: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub may_more: Option<f64>,
+    pub possible_more: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub may_tests: Option<Vec<CoveringTest>>,
+    pub possible_tests: Option<Vec<CoveringTest>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub may_test_total: Option<i64>,
+    pub possible_test_total: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub may_test_more: Option<f64>,
+    pub possible_test_more: Option<f64>,
 }
 
 /// What `impact` answers for a name that resolved to no single symbol.
@@ -200,7 +200,7 @@ pub type ImpactAnswer = Either<ImpactFound, ImpactMiss>;
 pub struct ImpactOptions {
     pub path: Option<String>,
     pub max_depth: Option<f64>,
-    pub may: Option<bool>,
+    pub include_possible: Option<bool>,
     pub limit: Option<f64>,
     pub offset: Option<f64>,
 }
@@ -1025,7 +1025,7 @@ struct ImpactOf {
 }
 
 /// `impactOf`: the must callers of `seeds` (a symbol, or a class's or a file's as `seeds_of` gives
-/// them) and the tests covering it or any of them; with `may`, the may callers and their tests apart.
+/// them) and the tests covering it or any of them; with `may`, the possible callers and their tests apart.
 fn impact_of(
     db: &Connection,
     layer: &str,
@@ -1116,7 +1116,7 @@ pub(crate) fn page<T>(rows: &[T], offset: f64, limit: f64) -> (&[T], f64) {
 
 /// `impact(db, layer, name, options)`: the callers of a symbol (of each symbol of a file, of a class
 /// and each symbol it contains) at every depth over must edges, with the code that names it in a type,
-/// a page of them, and the same page of the tests that cover the symbol or a caller; with `may`, the callers reached only through may edges apart,
+/// a page of them, and the same page of the tests that cover the symbol or a caller; with `include_possible`, the callers reached only through may edges apart,
 /// labelled, with their own tests.
 pub fn impact(
     db: &Connection,
@@ -1131,7 +1131,7 @@ pub fn impact(
     let limit = options.limit.unwrap_or(IMPACT_LIMIT);
     let offset = options.offset.unwrap_or(0.0);
     let seeds = seeds_of(db, layer, &row)?;
-    let may = options.may.unwrap_or(false);
+    let may = options.include_possible.unwrap_or(false);
     let mut found = impact_of(db, layer, &seeds, options.max_depth, may)?;
     if options.max_depth.is_none_or(|max| max >= 1.0) {
         add_type_users(db, layer, &seeds, &mut found.callers)?;
@@ -1157,25 +1157,25 @@ pub fn impact(
         tests: shown_tests.to_vec(),
         test_total: i64::try_from(tests.len()).unwrap_or(i64::MAX),
         test_more,
-        may_callers: None,
-        may_total: None,
-        may_more: None,
-        may_tests: None,
-        may_test_total: None,
-        may_test_more: None,
+        possible_callers: None,
+        possible_total: None,
+        possible_more: None,
+        possible_tests: None,
+        possible_test_total: None,
+        possible_test_more: None,
     };
     let Some(may) = found.may else {
         return Ok(Either::A(answer));
     };
     let (may_callers, may_more) = page(&may.may_only, offset, limit);
-    answer.may_callers = Some(
+    answer.possible_callers = Some(
         may_callers
             .iter()
             .map(|node| {
                 let row = caller_row(db, node, &may.mixed.reached)?;
                 let label = match (node.edge.may, node.edge.candidates) {
-                    (true, Some(candidates)) => format!("may, 1 of {candidates}"),
-                    _ => "may".to_string(),
+                    (true, Some(candidates)) => format!("possible, 1 of {candidates}"),
+                    _ => "possible".to_string(),
                 };
                 Ok(MayImpactCaller {
                     qualified_name: row.qualified_name,
@@ -1191,13 +1191,13 @@ pub fn impact(
             })
             .collect::<rusqlite::Result<_>>()?,
     );
-    answer.may_total = Some(i64::try_from(may.may_only.len()).unwrap_or(i64::MAX));
-    answer.may_more = Some(may_more);
+    answer.possible_total = Some(i64::try_from(may.may_only.len()).unwrap_or(i64::MAX));
+    answer.possible_more = Some(may_more);
     let may_tests = sorted_tests(&may.may_tests);
     let (shown_tests, may_test_more) = page(&may_tests, offset, limit);
-    answer.may_tests = Some(shown_tests.to_vec());
-    answer.may_test_total = Some(i64::try_from(may_tests.len()).unwrap_or(i64::MAX));
-    answer.may_test_more = Some(may_test_more);
+    answer.possible_tests = Some(shown_tests.to_vec());
+    answer.possible_test_total = Some(i64::try_from(may_tests.len()).unwrap_or(i64::MAX));
+    answer.possible_test_more = Some(may_test_more);
     Ok(Either::A(answer))
 }
 

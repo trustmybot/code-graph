@@ -2,7 +2,7 @@
 // and without area filters, each answers exactly what its TypeScript twin in the deleted src/lookups.ts
 // answered on the same graph.db and layer, with the filter built as the deleted src/mcp/tools.ts built
 // it; those answers are frozen in tests/fixtures/expected/unit/native/find.json (tests/lib/frozen.ts).
-// The graph's areas are written with the package's area API, so hits carry areas and a lane.
+// The graph's areas are written with the package's area API, so hits carry areas and a type of code.
 // Runs against real git repositories.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -87,7 +87,7 @@ beforeAll(async () => {
       upsertArea(db, HUMAN, { name: "storage", purpose: "The store.", include: ["src/store/**"], exclude: [] }, commit),
       upsertArea(db, HUMAN, { name: "Reading", purpose: "Reads.", include: ["src/store/reader.ts"], exclude: [], parent: "storage" }, commit),
       upsertArea(db, HUMAN, { name: "utilities", purpose: "Helpers.", include: ["src/util"], exclude: ["src/util/ties.ts"] }, commit),
-      upsertArea(db, HUMAN, { name: "_opening", purpose: "Opening.", include: [], exclude: [], placements: [{ path: "src/store/graph-store.ts", qualifiedName: "GraphStore" }] }, commit),
+      upsertArea(db, HUMAN, { name: "_opening", purpose: "Opening.", include: [], exclude: [], symbols: [{ path: "src/store/graph-store.ts", qualifiedName: "GraphStore" }] }, commit),
       upsertArea(db, HUMAN, { name: "docs", purpose: "Docs.", include: ["docs/**", "**/*.md"], exclude: [] }, commit),
       upsertArea(db, HUMAN, { name: "packages", purpose: "Packages.", include: ["pkg/**"], exclude: [] }, commit),
       upsertArea(db, HUMAN, { name: "zlast", purpose: "Sorts last.", include: ["zz/**"], exclude: [] }, commit),
@@ -180,12 +180,12 @@ describe("find from the Rust addon", () => {
     expect(findParity("parse widget")).toHaveLength(10);
   });
 
-  test("hits carry their areas, and a symbol its lane", () => {
+  test("hits carry their areas, and a symbol its type of code", () => {
     const hits = findParity("graph store", 20);
     const graphStore = hits.find((hit) => hit.kind === "symbol" && hit.qualifiedName === "GraphStore.openGraph");
-    expect(graphStore).toMatchObject({ areas: ["_opening", "storage"], lane: "product" });
+    expect(graphStore).toMatchObject({ areas: ["_opening", "storage"], codeType: "product" });
     const testCode = findParity("testOpenGraph")[0];
-    expect(testCode).toMatchObject({ kind: "symbol", lane: "test" });
+    expect(testCode).toMatchObject({ kind: "symbol", codeType: "test" });
     const reader = findParity("src/store/reader.ts")[0];
     expect(reader).toMatchObject({ kind: "file", areas: ["Reading", "storage"] });
     const dir = findParity("src/store/")[0]!;
