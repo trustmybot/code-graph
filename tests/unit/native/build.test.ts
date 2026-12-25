@@ -320,7 +320,7 @@ async function setUpKnowledge(
     const area = (result: unknown): void => {
       if (typeof result === "object" && result !== null && "reason" in result) throw new Error(String(result.reason));
     };
-    area(setArea(db, PLANNER, { name: "core", purpose: "Prices.", include: ["src/core/**"], exclude: [], placements: [{ path: "src/core/tax.ts", qualifiedName: "tax" }] }, first));
+    area(setArea(db, PLANNER, { name: "core", purpose: "Prices.", include: ["src/core/**"], exclude: [], symbols: [{ path: "src/core/tax.ts", qualifiedName: "tax" }] }, first));
     area(setArea(db, PLANNER, { name: "billing", purpose: "Invoices.", include: ["src/billing/**"], exclude: [] }, first));
     area(setArea(db, PLANNER, { name: "login", purpose: "Sign-in.", include: ["src/login/**"], exclude: [] }, first));
     area(setArea(db, PLANNER, { name: TESTS_AREA, purpose: "Test code.", include: ["qa/**"], exclude: [] }, first));

@@ -63,10 +63,18 @@ const addon = native.nativeAddon as unknown as () => {
   toolsLine(row: string): string;
   toolsBaseLanguages(db: GraphArg): string[];
   toolsMachinePlaces(env: string, program: string): string;
+  newOptionNames(given: string[]): string[];
 };
 
 /** The addon's handle of an open graph, on whose connection its twin runs; a graph another SQLite library opened is refused. */
 const on = (db: unknown): GraphHandle => connectionOf(db).handle;
+
+/** The options given, each old name replaced by its new one (rust/cli/src/old_names.rs); an option given by both is refused. */
+function withNewNames<T extends object>(options: T): T {
+  const given = Object.entries(options).filter(([, value]) => value !== undefined);
+  const names = classifying(() => addon().newOptionNames(given.map(([name]) => name)));
+  return Object.fromEntries(given.map(([, value], at) => [names[at], value])) as T;
+}
 
 // ---- the open graph
 
@@ -167,7 +175,7 @@ export const mainAreasOfPaths: Knowledge["mainAreasOfPaths"] = (db, paths) => na
 export const removeArea: Knowledge["removeArea"] = (db, name) => native.removeAreaNative(on(db), name);
 export const testFilesOf: Knowledge["testFilesOf"] = (db, paths) => new Set(addon().testFilesOf(on(db), [...paths]));
 export const unplacedFiles: Knowledge["unplacedFiles"] = (db, layer, limit = 50) => native.unplacedFilesNative(on(db), layer, limit);
-export const upsertArea: Knowledge["upsertArea"] = (db, actor, input, commit) => classifying(() => native.upsertAreaNative(on(db), actor, input, commit));
+export const upsertArea: Knowledge["upsertArea"] = (db, actor, input, commit) => classifying(() => native.upsertAreaNative(on(db), actor, withNewNames(input), commit));
 export const languageCounts: Knowledge["languageCounts"] = (db, layer) => native.languageCountsNative(on(db), layer);
 export const laneOf: Knowledge["laneOf"] = (filePath) => native.laneOfNative(filePath);
 export const anchorsOf: Knowledge["anchorsOf"] = (markdown) => new Set(addon().anchorsOf(markdown));
@@ -263,7 +271,7 @@ export const scope: Lookups["scope"] = (db, layer, input) => {
 export const symbolCard: Lookups["symbolCard"] = (db, layer, row) => native.symbolCardNative(on(db), layer, row);
 export const symbolsInFile: Lookups["symbolsInFile"] = (db, layer, filePath) => native.symbolsInFileNative(on(db), layer, filePath);
 export const callPaths: Impact["callPaths"] = (db, layer, from, to, maxDepth, filePath) => classifying(() => native.callPathsNative(on(db), layer, from, to, maxDepth, filePath));
-export const impact: Impact["impact"] = (db, layer, name, options = {}) => classifying(() => native.impactNative(on(db), layer, name, options));
+export const impact: Impact["impact"] = (db, layer, name, options = {}) => classifying(() => native.impactNative(on(db), layer, name, withNewNames(options)));
 export const testsFor: Impact["testsFor"] = (db, layer, names, filePath) => classifying(() => native.testsForNative(on(db), layer, names, filePath));
 export const layerNotRead: NotRead["layerNotRead"] = (db, layer) => native.layerNotReadNative(on(db), layer);
 export const notReadNote: NotRead["notReadNote"] = (db, layer, asked) => native.notReadNoteNative(on(db), layer, asked);
@@ -272,7 +280,7 @@ export const notReadSummary: NotRead["notReadSummary"] = (notRead) => native.not
 
 // ---- the audits
 
-export const areaEdges: AreaEdgesModule["areaEdges"] = (db, layer, options = {}) => classifying(() => native.areaEdgesNative(on(db), layer, options));
+export const areaEdges: AreaEdgesModule["areaEdges"] = (db, layer, options = {}) => classifying(() => native.areaEdgesNative(on(db), layer, withNewNames(options)));
 export const isUnresolvedCallReason: Unresolved["isUnresolvedCallReason"] = (reason): reason is import("../types.ts").UnresolvedCallReason => native.isUnresolvedCallReasonNative(reason);
 export const unresolvedCalls: Unresolved["unresolvedCalls"] = (db, layer, options = {}) => classifying(() => native.unresolvedCallsNative(on(db), layer, options));
 export const duplicates: Duplicates["duplicates"] = (db, layer, options = {}) => classifying(() => native.duplicatesNative(on(db), layer, options));

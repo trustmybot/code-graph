@@ -214,16 +214,17 @@ pub struct SymbolHit {
     pub signature: String,
     pub doc: String,
     pub areas: Vec<String>,
-    pub lane: String,
+    pub code_type: String,
 }
 
 /// A hit on a file, with the file's areas.
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FileHit {
     pub kind: &'static str,
     pub path: String,
     pub summary: String,
-    pub lane: String,
+    pub code_type: String,
     pub areas: Vec<String>,
 }
 
@@ -309,7 +310,7 @@ pub fn find(
                 signature: hit.signature,
                 doc: hit.doc,
                 areas,
-                lane: lane.into(),
+                code_type: lane.into(),
             }),
             find::Found::File {
                 path,
@@ -320,7 +321,7 @@ pub fn find(
                 kind: "file",
                 path,
                 summary,
-                lane,
+                code_type: lane,
                 areas,
             }),
             find::Found::Dir { path, summary } => Hit::Dir(DirHit {

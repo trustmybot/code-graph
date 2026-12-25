@@ -149,7 +149,7 @@ beforeAll(async () => {
   try {
     const areas = [
       upsertArea(db, HUMAN, { name: "core", purpose: "Prices.", include: ["src/core/**"], exclude: [] }, commit),
-      upsertArea(db, HUMAN, { name: TESTS_AREA, purpose: "The tests.", include: [], exclude: [], placements: [{ path: "src/core/selftest.ts", qualifiedName: "testPrice" }] }, commit),
+      upsertArea(db, HUMAN, { name: TESTS_AREA, purpose: "The tests.", include: [], exclude: [], symbols: [{ path: "src/core/selftest.ts", qualifiedName: "testPrice" }] }, commit),
     ];
     for (const result of areas) if ("reason" in result) throw new Error(result.reason);
     const at = { repoDir: project, commit };
@@ -188,7 +188,7 @@ describe("lookupSymbol from the Rust addon: a function's card", () => {
     expect(card.callees.map((c) => c.name)).toEqual(expect.arrayContaining(["round", "spin"]));
     expect(card.tests).toEqual(expect.arrayContaining(["tests/checkout.test.ts", "tests/price.test.ts", "src/core/selftest.ts#testPrice"]));
     expect(card.areas).toContain("core");
-    expect(card.lane).toBe("product");
+    expect(card.codeType).toBe("product");
   });
 
   test("an own call and an unresolved call with a reason, and the note on unresolved calls", () => {
@@ -258,8 +258,8 @@ describe("lookupSymbol from the Rust addon: many matches and a path", () => {
 
 describe("lookupSymbol from the Rust addon: may edges, tables, settings and fields", () => {
   test("may edges out of a member call and into a method that fills the member", () => {
-    expect(cardParity("go").mayCallees.length).toBeGreaterThan(0);
-    expect(cardParity("FastRunner.run").mayCallers.length).toBeGreaterThan(0);
+    expect(cardParity("go").possibleCallees.length).toBeGreaterThan(0);
+    expect(cardParity("FastRunner.run").possibleCallers.length).toBeGreaterThan(0);
   });
 
   test("a table's readers on the card of its writer", () => {

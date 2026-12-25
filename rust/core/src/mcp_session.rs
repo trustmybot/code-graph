@@ -4,6 +4,7 @@
 //! binary serves, so a host in its own process gets the binary's answers text for text.
 use crate::handle::Held;
 use code_graph_cli::mcp::{self, Session};
+use code_graph_cli::old_names;
 use code_graph_cli::repo::Source;
 use code_graph_read::js_json;
 use napi::bindgen_prelude::{AsyncTask, Error, External, Result, Status};
@@ -22,6 +23,13 @@ pub struct GraphSource {
 /// One repo's tools, as JavaScript holds them. Each call
 /// reads the graph afresh, the file kept open across calls while it is the same file.
 pub type GraphSessionHandle = Held<Arc<Session>>;
+
+/// The names of a library call's options, each old one replaced by its new one; an option given by
+/// both is refused.
+#[napi(js_name = "newOptionNames")]
+pub fn new_option_names(given: Vec<String>) -> Result<Vec<String>> {
+    old_names::new_library_names(&given).map_err(|message| Error::new(Status::InvalidArg, message))
+}
 
 /// The tools of `repo`, from its own graph at the checkout's layer or `base`, chosen on each
 /// call, unless `source` names another.

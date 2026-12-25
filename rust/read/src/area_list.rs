@@ -26,7 +26,7 @@ pub struct AreaAnswer {
     pub parent: Option<String>,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
-    pub placements: Vec<AreaPlacement>,
+    pub symbols: Vec<AreaPlacement>,
     pub builtin: bool,
     pub status: String,
     pub status_reason: Option<String>,
@@ -98,7 +98,7 @@ fn area_rows(
             parent: row.get(3)?,
             include: patterns(&row.get::<_, String>(4)?)?,
             exclude: patterns(&row.get::<_, String>(5)?)?,
-            placements: Vec::new(),
+            symbols: Vec::new(),
             builtin: row.get::<_, i64>(6)? == 1,
             status: row.get(7)?,
             status_reason: row.get(8)?,
@@ -111,7 +111,7 @@ fn area_rows(
     let mut out = Vec::new();
     for row in rows {
         let mut area = row?;
-        area.placements = placements_of(db, &area.id)?;
+        area.symbols = placements_of(db, &area.id)?;
         out.push(area);
     }
     Ok(out)

@@ -173,7 +173,7 @@ beforeAll(async () => {
   try {
     const areas = [
       upsertArea(db, HUMAN, { name: "core", purpose: "Prices.", include: ["src/core/**"], exclude: [] }, commit),
-      upsertArea(db, HUMAN, { name: TESTS_AREA, purpose: "The tests.", include: [], exclude: [], placements: [] }, commit),
+      upsertArea(db, HUMAN, { name: TESTS_AREA, purpose: "The tests.", include: [], exclude: [], symbols: [] }, commit),
     ];
     for (const result of areas) if ("reason" in result) throw new Error(result.reason);
     const at = { repoDir: project, commit };
@@ -264,9 +264,9 @@ describe("cardLines and symbolLines from the Rust addon", () => {
 
   test("cards with may labels, on both sides of a may edge", () => {
     const run = textParity('cardLines cardOf("FastRunner.run")', cardOf("FastRunner.run"), cardLinesNative);
-    expect(run).toContain("  may be called by:");
+    expect(run).toContain("  possible callers:");
     const go = textParity('cardLines cardOf("go")', cardOf("go"), cardLinesNative);
-    expect(go).toContain("  may call:");
+    expect(go).toContain("  possible callees:");
   });
 
   test("cards of a setting read and not, of a settings file, of a reader of settings and of a table's writer", () => {
@@ -336,11 +336,11 @@ describe("impactLines from the Rust addon", () => {
     expect(apex).toContain("  none found");
   });
 
-  test("may callers with their labels, and may tests", () => {
-    const run = textParity('impactLines impact("FastRunner.run", { may: true })', answer((db) => impact(db, BASE_LAYER, "FastRunner.run", { may: true })), impactLinesNative);
-    expect(run.some((l) => l.startsWith("May callers, reached only through a may edge ("))).toBe(true);
+  test("possible callers with their labels, and possible tests", () => {
+    const run = textParity('impactLines impact("FastRunner.run", { includePossible: true })', answer((db) => impact(db, BASE_LAYER, "FastRunner.run", { includePossible: true })), impactLinesNative);
+    expect(run.some((l) => l.startsWith("Possible callers, reached only through a possible, unproven call ("))).toBe(true);
     expect(run.some((l) => /\[[^\]]+\]$/.test(l))).toBe(true);
-    expect(run.some((l) => l.startsWith("May tests ("))).toBe(true);
+    expect(run.some((l) => l.startsWith("Possible tests ("))).toBe(true);
   });
 
   test("a name of several symbols lists its candidates, and an unknown name its nearest names", () => {

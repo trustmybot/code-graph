@@ -179,24 +179,24 @@ describe("upsertAreaNative and removeAreaNative", () => {
       purpose: "Prices.",
       include: ["src/core/**"],
       exclude: [],
-      placements: [
+      symbols: [
         { path: "src/misc/placed.ts", qualifiedName: "placedFn" },
         { path: "src/misc/placed.ts", qualifiedName: "placedFn" },
       ],
     });
-    expect("area" in core && core.area.placements.length).toBe(1);
+    expect("area" in core && core.area.symbols.length).toBe(1);
     const tax = area(PLANNER, { name: "core-tax", purpose: "Tax.", include: ["src/core/tax.ts"], exclude: [], parent: "core" });
     expect("area" in tax && tax.area.parent).toBe("core");
     const login = area(PLANNER, { name: "login", purpose: "Sign-in.", include: ["src/login"], exclude: [] });
     expect("area" in login && login.area.files).toBe(1);
-    const placedOnly = area(PLANNER, { name: "pricer", purpose: "The pricer.", include: [], exclude: [], placements: [{ path: "src/core/price.ts", qualifiedName: "Pricer" }] });
+    const placedOnly = area(PLANNER, { name: "pricer", purpose: "The pricer.", include: [], exclude: [], symbols: [{ path: "src/core/price.ts", qualifiedName: "Pricer" }] });
     expect("area" in placedOnly && placedOnly.area.files).toBe(0);
   });
 
   test("refuse what upsertArea refuses, in its words", () => {
     const refusals: [AreaInput, string][] = [
       [{ name: "empty", purpose: "x", include: [], exclude: [] }, "needs at least one pattern"],
-      [{ name: "gone", purpose: "x", include: [], exclude: [], placements: [{ path: "src/core/price.ts", qualifiedName: "nope" }, { path: "src/core/tax.ts", qualifiedName: "" }] }, "name no symbol"],
+      [{ name: "gone", purpose: "x", include: [], exclude: [], symbols: [{ path: "src/core/price.ts", qualifiedName: "nope" }, { path: "src/core/tax.ts", qualifiedName: "" }] }, "these symbols are not in the base branch"],
       [{ name: "nowhere", purpose: "x", include: ["src/nowhere/**", "src/core/**", "zzz"], exclude: [] }, "match no file"],
       [{ name: "orphan", purpose: "x", include: ["src/core/**"], exclude: [], parent: "missing" }, "no area missing to nest under"],
       [{ name: "core", purpose: "x", include: ["src/core/**"], exclude: [], parent: "core" }, "its own parent"],
@@ -232,7 +232,7 @@ describe("upsertAreaNative and removeAreaNative", () => {
 
 describe("areasOfNative, mainAreasOfPathsNative and areaFlagsNative", () => {
   test("answer the areas of paths, the main ones and the flags as their twins do", () => {
-    area(PLANNER, { name: "misc", purpose: "Misc.", include: [], exclude: [], placements: [{ path: "src/misc/placed.ts", qualifiedName: "placedFn" }] });
+    area(PLANNER, { name: "misc", purpose: "Misc.", include: [], exclude: [], symbols: [{ path: "src/misc/placed.ts", qualifiedName: "placedFn" }] });
     const paths = ["src/core/price.ts", "src/misc/placed.ts", "src/core/price.ts", "tests/price.test.ts", "nowhere.ts", "qa/check.ts"];
     const of = sameRead("areasOf", (file) => [...areasOfNative(file, paths)]);
     expect(of.find(([p]) => p === "src/misc/placed.ts")?.[1]).toEqual(["misc"]);
@@ -372,7 +372,7 @@ describe("the writes inside the caller's transaction", () => {
   const anchorsOfConcept = (name: string) => committed("SELECT count(*) AS n FROM concept_anchors a JOIN concepts c ON c.id = a.concept_id WHERE c.name = ?", name);
 
   test("upsertArea and removeArea commit and roll back with the caller", () => {
-    const input = { name: "tx-login", purpose: "Sign-in.", include: ["src/login/**"], exclude: [], placements: [{ path: "src/misc/placed.ts", qualifiedName: "placedFn" }] };
+    const input = { name: "tx-login", purpose: "Sign-in.", include: ["src/login/**"], exclude: [], symbols: [{ path: "src/misc/placed.ts", qualifiedName: "placedFn" }] };
     inCallerTransaction("ROLLBACK", (db) => upsertArea(db, PLANNER, input, commit));
     expect(areaNamed("tx-login")).toBe(0);
     const written = inCallerTransaction("COMMIT", (db) => upsertArea(db, PLANNER, input, commit));

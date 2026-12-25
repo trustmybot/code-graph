@@ -173,9 +173,9 @@ for (const strategy of strategies) {
 
     test("the function's card lists the calling method among its possible callers", () => {
       const card = lookupSymbol(db, strategy, "alpha", "src/targets.ts").cards[0]!;
-      const callers = card.mayCallers.map((r) => [r.qualifiedName, r.label]);
-      expect(callers).toContainEqual(["Client.send", "may, 1 of 1"]);
-      expect(callers).toContainEqual(["viaParameter", "may, 1 of 1"]);
+      const callers = card.possibleCallers.map((r) => [r.qualifiedName, r.label]);
+      expect(callers).toContainEqual(["Client.send", "possible, 1 of 1"]);
+      expect(callers).toContainEqual(["viaParameter", "possible, 1 of 1"]);
     });
 
     // A type alone, a rebound parameter, a nearer name, a parameter as the default, and data.
@@ -216,9 +216,9 @@ test("by type, a parameter property holds what the constructions pass too", asyn
   try {
     await buildLayer(graph, repo, sha, "b", { force: true, strategy: "type-based" });
     const card = lookupSymbol(graph, "b", "go", "src/a.ts").cards[0]!;
-    expect(card.mayCallees.map((r) => [r.qualifiedName, r.label])).toEqual([
-      ["alpha", "may, 1 of 2"],
-      ["beta", "may, 1 of 2"],
+    expect(card.possibleCallees.map((r) => [r.qualifiedName, r.label])).toEqual([
+      ["alpha", "possible, 1 of 2"],
+      ["beta", "possible, 1 of 2"],
     ]);
   } finally {
     graph.close();

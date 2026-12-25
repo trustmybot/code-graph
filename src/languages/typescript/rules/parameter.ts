@@ -4,7 +4,7 @@
  * every call has its must edges, since F's callers are known only then; the call stays unresolved.
  *
  * Example: `function run(callback) { return callback(); }` with callers `run(alpha)` and
- * `run(beta)`: `callback()` has may edges to `alpha` and `beta`, each "may, 1 of 2".
+ * `run(beta)`: `callback()` has may edges to `alpha` and `beta`, each "possible, 1 of 2".
  * A call whose may edge runs F is a caller too: `function apply(cb, fn) { cb(fn); }` called as
  * `apply(each, save)` makes `cb(fn)` a caller of `each`, so `fn()` in `each` gets `save`.
  *

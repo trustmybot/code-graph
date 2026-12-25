@@ -1,6 +1,7 @@
 //! A command's arguments read as `parseArgs` of node:util reads them under Bun, strict and with
 //! positionals allowed, down to the words of each refusal: a
 //! malformed command line is refused at its first wrong argument, as Bun refuses it.
+use crate::old_names::{both_given, new_option_name};
 use std::collections::HashMap;
 
 /// What an option takes: text, or nothing, being set by its presence.
@@ -115,12 +116,14 @@ fn option_like(value: &str) -> bool {
     value.starts_with('-') && value.chars().count() > 1
 }
 
-/// Reads `args` against the command's own `options` and the common ones.
+/// Reads `args` against the command's own `options` and the common ones; an option's old name
+/// (`OLD_NAMES`) is read as its new one, and is refused beside it.
 pub fn parse(args: &[String], options: &[Opt]) -> Result<Parsed, String> {
     let all: Vec<Opt> = COMMON.iter().chain(options).copied().collect();
     let by_name = |name: &str| all.iter().find(|opt| opt.name == name);
     let by_short = |short: char| all.iter().find(|opt| opt.short == Some(short));
     let mut parsed = Parsed::default();
+    let mut spelled: HashMap<&'static str, String> = HashMap::new();
     let mut at = 0;
     while at < args.len() {
         let arg = args[at].as_str();
@@ -189,9 +192,21 @@ pub fn parse(args: &[String], options: &[Opt]) -> Result<Parsed, String> {
         }
         let count = tokens.len();
         for (place, token) in tokens.into_iter().enumerate() {
-            let Some(opt) = by_name(&token.name) else {
+            let renamed = || by_name(&new_option_name(&token.name)?);
+            let Some(opt) = by_name(&token.name).or_else(renamed) else {
                 return Err(unknown(&token.raw));
             };
+            let first = spelled
+                .entry(opt.name)
+                .or_insert_with(|| token.name.clone());
+            if *first != token.name {
+                let old = if first == opt.name {
+                    &token.name
+                } else {
+                    first
+                };
+                return Err(both_given(&format!("--{}", opt.name), &format!("--{old}")));
+            }
             match opt.kind {
                 Kind::Flag => {
                     if token.inline.is_some() {
@@ -240,7 +255,10 @@ mod tests {
 
     fn run(args: &[&str]) -> Result<super::Parsed, String> {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        parse(&args, &[text("ref"), texts("anchor"), flag("may")])
+        parse(
+            &args,
+            &[text("ref"), texts("anchor"), flag("include-possible")],
+        )
     }
 
     #[test]
@@ -265,6 +283,30 @@ mod tests {
         assert_eq!(run(&["--ref", "-"]).unwrap().text("ref"), Some("-"));
         assert_eq!(run(&["--ref="]).unwrap().text("ref"), Some(""));
         assert_eq!(run(&["--", "--foo"]).unwrap().positionals, ["--foo"]);
+    }
+
+    #[test]
+    fn an_old_name_is_read_as_the_new_one_and_refused_beside_it() {
+        assert!(run(&["--may"]).unwrap().flag("include-possible"));
+        assert!(run(&["--may", "--may"]).unwrap().flag("include-possible"));
+        assert_eq!(
+            run(&["--may=1"]).unwrap_err(),
+            "Option '--include-possible' does not take an argument"
+        );
+        for both in [
+            ["--may", "--include-possible"],
+            ["--include-possible", "--may"],
+        ] {
+            assert_eq!(
+                run(&both).unwrap_err(),
+                "--include-possible and --may are the same input, --may being its old name; give --include-possible alone"
+            );
+        }
+        assert!(
+            run(&["--from-lane", "test"])
+                .unwrap_err()
+                .starts_with("Unknown option '--from-lane'.")
+        );
     }
 
     #[test]

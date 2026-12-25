@@ -98,7 +98,7 @@ describe("code-graph area", () => {
   test("--json prints the area as code_graph_area_list gives it, and the name removed", async () => {
     await index();
     const written = await json(...SHOP, "--include", "src/**", "--place", "src/login.ts#login", "--place", "src/shop.ts#Cart.add");
-    expect(written).toMatchObject({ name: "shop", files: 2, placed: 2, placements: [{ path: "src/login.ts", name: "login" }, { path: "src/shop.ts", name: "Cart.add" }] });
+    expect(written).toMatchObject({ name: "shop", files: 2, placed: 2, symbols: [{ path: "src/login.ts", name: "login" }, { path: "src/shop.ts", name: "Cart.add" }] });
     const listed = JSON.parse(((await new GraphSession(repo).call("code_graph_area_list", {})).content[0] as { text: string }).text);
     expect(listed.areas).toContainEqual(written);
     expect(await json("area", "remove", "shop")).toEqual({ removed: "shop" });
@@ -109,8 +109,8 @@ describe("code-graph area", () => {
     await ok("area", "set", "code", "--purpose", "All code.", "--include", "src/**");
     await ok(...SHOP, "--include", "src/shop.ts", "--parent", "code", "--place", "src/login.ts#login");
     const kept = await json(...SHOP, "--include", "db/**");
-    expect(kept).toMatchObject({ parent: null, include: ["db/**"], placements: [{ path: "src/login.ts", name: "login" }] });
-    expect((await json(...SHOP, "--place", "src/shop.ts#total")).placements).toEqual([{ path: "src/shop.ts", name: "total" }]);
+    expect(kept).toMatchObject({ parent: null, include: ["db/**"], symbols: [{ path: "src/login.ts", name: "login" }] });
+    expect((await json(...SHOP, "--place", "src/shop.ts#total")).symbols).toEqual([{ path: "src/shop.ts", name: "total" }]);
   });
 
   test("list shows each area with its declared fields and the files in none, and not a removed one", async () => {
@@ -170,7 +170,7 @@ describe("code-graph area", () => {
     await refused(1, `these patterns match no file of the layer ${MAIN_LAYER}: nowhere/**`, ...set("--include", "src/**", "--include", "nowhere/**"));
     await refused(1, "no area none to nest under", ...set("--include", "src/**", "--parent", "none"));
     await refused(1, "one level deep", ...set("--include", "src/**", "--parent", "cart"));
-    await refused(1, "name no symbol", ...set("--place", "src/shop.ts#nope"));
+    await refused(1, "these symbols are not in", ...set("--place", "src/shop.ts#nope"));
     await refused(1, "needs at least one pattern", ...set());
     await refused(1, "would hold no file", ...set("--include", "src/**", "--exclude", "src/**"));
     await refused(1, "has areas nested in it (cart)", "area", "remove", "shop");

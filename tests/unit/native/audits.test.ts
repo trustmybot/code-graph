@@ -178,7 +178,7 @@ beforeAll(async () => {
       { name: "web", purpose: "The front end.", include: ["src/web/**"], exclude: [] },
       { name: "core", purpose: "The core.", include: ["src/core/**", "src/a.ts"], exclude: [] },
       { name: "front", purpose: "Nested in web.", include: ["src/web/reasons.ts"], exclude: [], parent: "web" },
-      { name: TESTS_AREA, purpose: "The tests.", include: [], exclude: [], placements: [{ path: "src/selftest.ts", qualifiedName: "testOnly" }] },
+      { name: TESTS_AREA, purpose: "The tests.", include: [], exclude: [], symbols: [{ path: "src/selftest.ts", qualifiedName: "testOnly" }] },
     ]) {
       const placed = upsertArea(db, HUMAN, area, commit);
       if ("reason" in placed) throw new Error(placed.reason);

@@ -457,15 +457,15 @@ fn setting_reader_lines(card: &Value, more: &Value) -> Vec<String> {
 /// mean it or another stylesheet's selector of its name. With neither, that the graph links none.
 fn selector_user_lines(card: &Value, more: &Value) -> Vec<String> {
     let users = list(card, "callers");
-    let may_users = list(card, "mayCallers");
+    let may_users = list(card, "possibleCallers");
     if users.is_empty() && may_users.is_empty() {
         return vec!["  used by: the graph links no markup or code to a selector; search the files for its name.".to_string()];
     }
     let mut lines = list_lines("used by", users, number(more, "callers"), reference);
     lines.extend(list_lines(
-        "may be used by",
+        "possible users",
         may_users,
-        number(more, "mayCallers"),
+        number(more, "possibleCallers"),
         |r| {
             format!(
                 "{}  {} ({})",
@@ -557,9 +557,9 @@ pub fn card_lines(card: &Value) -> Vec<String> {
             lines.push(format!("    …and {} more", text(more, "callees")));
         }
         lines.extend(list_lines(
-            "may be called by",
-            list(card, "mayCallers"),
-            number(more, "mayCallers"),
+            "possible callers",
+            list(card, "possibleCallers"),
+            number(more, "possibleCallers"),
             |r| {
                 format!(
                     "{}  {} ({})",
@@ -570,9 +570,9 @@ pub fn card_lines(card: &Value) -> Vec<String> {
             },
         ));
         lines.extend(list_lines(
-            "may call",
-            list(card, "mayCallees"),
-            number(more, "mayCallees"),
+            "possible callees",
+            list(card, "possibleCallees"),
+            number(more, "possibleCallees"),
             |r| {
                 format!(
                     "{}  {}  at {}  {} ({})",
@@ -793,11 +793,11 @@ fn type_only_text(row: &Value) -> &'static str {
     }
 }
 
-/// The files of one side of the edges between areas, named with the lane asked of them.
-fn lane_text(answer: &Value, key: &str) -> String {
+/// The files of one side of the edges between areas, named with the type of code asked of them.
+fn code_type_text(answer: &Value, key: &str) -> String {
     match answer.get(key) {
         None => String::new(),
-        lane => format!(" ({} files)", display(lane)),
+        code_type => format!(" ({} files)", display(code_type)),
     }
 }
 
@@ -807,8 +807,8 @@ fn area_edge_counts_lines(answer: &Value) -> Vec<String> {
         (None, Some(Value::Null)) => "calls and imports".to_string(),
         (None, kind) => format!("{}s", display(kind)),
     };
-    let from_lane = lane_text(answer, "fromLane");
-    let to_lane = lane_text(answer, "toLane");
+    let from_code_type = code_type_text(answer, "fromCodeType");
+    let to_code_type = code_type_text(answer, "toCodeType");
     let edges = format!(
         "{} {}",
         text(answer, "edges"),
@@ -843,7 +843,7 @@ fn area_edge_counts_lines(answer: &Value) -> Vec<String> {
     };
     if view == "pairs" {
         let mut lines = vec![format!(
-            "{kinds} from {}{from_lane} to {}{to_lane}: {edges} in {} file {}{page}",
+            "{kinds} from {}{from_code_type} to {}{to_code_type}: {edges} in {} file {}{page}",
             text(answer, "from"),
             text(answer, "to"),
             text(answer, "total"),
@@ -873,16 +873,16 @@ fn area_edge_counts_lines(answer: &Value) -> Vec<String> {
         return lines;
     }
     if view == "matrix" {
-        let lanes: String = [("from", "fromLane"), ("to", "toLane")]
+        let code_types: String = [("from", "fromCodeType"), ("to", "toCodeType")]
             .iter()
             .filter_map(|(end, key)| {
                 Some(format!(", {end} {} files", display(Some(answer.get(key)?))))
             })
             .collect();
         if total == 0.0 {
-            return vec![format!("No {kinds} between areas{lanes}.")];
+            return vec![format!("No {kinds} between areas{code_types}.")];
         }
-        let mut lines = vec![format!("{kinds} between areas{lanes}: {edges}{page}")];
+        let mut lines = vec![format!("{kinds} between areas{code_types}: {edges}{page}")];
         lines.extend(rows.iter().map(|row| {
             format!(
                 "  {} -> {}  {}",
@@ -896,12 +896,12 @@ fn area_edge_counts_lines(answer: &Value) -> Vec<String> {
     let from = view == "from";
     let mut lines = vec![if from {
         format!(
-            "{kinds} from {}{from_lane} to other areas{to_lane}: {edges}{page}",
+            "{kinds} from {}{from_code_type} to other areas{to_code_type}: {edges}{page}",
             text(answer, "from")
         )
     } else {
         format!(
-            "{kinds} into {}{to_lane} from other areas{from_lane}: {edges}{page}",
+            "{kinds} into {}{to_code_type} from other areas{from_code_type}: {edges}{page}",
             text(answer, "to")
         )
     }];
@@ -1261,7 +1261,7 @@ fn purpose_lines(row: &Value) -> Vec<String> {
     lines
 }
 
-/// Each area with its rule, its placements and whether it still matches, then the files in none.
+/// Each area with its rule, the symbols it holds by name and whether it still matches, then the files in none.
 pub fn area_list_lines(answer: &Value) -> Vec<String> {
     let areas = list(answer, "areas");
     let mut lines = Vec::new();
@@ -1286,16 +1286,16 @@ pub fn area_list_lines(answer: &Value) -> Vec<String> {
         if truthy(area.get("parent")) {
             lines.push(format!("  parent: {}", text(area, "parent")));
         }
-        for placement in list(area, "placements") {
-            let gone = if truthy(placement.get("gone")) {
+        for symbol in list(area, "symbols") {
+            let gone = if truthy(symbol.get("gone")) {
                 "  gone"
             } else {
                 ""
             };
             lines.push(format!(
                 "  - {}#{}{gone}",
-                text(placement, "path"),
-                text(placement, "name")
+                text(symbol, "path"),
+                text(symbol, "name")
             ));
         }
     }
@@ -1444,25 +1444,25 @@ pub fn impact_lines(answer: &Value) -> Vec<String> {
             number_text(offset + callers.len() as f64)
         ));
     }
-    if answer.get("mayCallers").is_some() {
-        let may_callers = list(answer, "mayCallers");
+    if answer.get("possibleCallers").is_some() {
+        let may_callers = list(answer, "possibleCallers");
         lines.push(format!(
-            "May callers, reached only through a may edge ({}):",
-            text(answer, "mayTotal")
+            "Possible callers, reached only through a possible, unproven call ({}):",
+            text(answer, "possibleTotal")
         ));
         lines.extend(
             may_callers
                 .iter()
                 .map(|c| format!("{}  [{}]", caller_line(c), text(c, "label"))),
         );
-        let may_more = match answer.get("mayMore") {
+        let may_more = match answer.get("possibleMore") {
             None | Some(Value::Null) => 0.0,
             Some(more) => more.as_f64().unwrap_or(f64::NAN),
         };
         if may_more > 0.0 {
             lines.push(format!(
                 "  …and {} more; pass --offset {}.",
-                text(answer, "mayMore"),
+                text(answer, "possibleMore"),
                 number_text(offset + may_callers.len() as f64)
             ));
         }
@@ -1484,12 +1484,15 @@ pub fn impact_lines(answer: &Value) -> Vec<String> {
     }
     lines.extend(tests.iter().map(test_line));
     lines.extend(more_tests("testMore", tests.len()));
-    let may_test_total = answer.get("mayTestTotal").and_then(Value::as_f64);
+    let may_test_total = answer.get("possibleTestTotal").and_then(Value::as_f64);
     if may_test_total.is_some_and(|total| total > 0.0) {
-        let may_tests = list(answer, "mayTests");
-        lines.push(format!("May tests ({}):", text(answer, "mayTestTotal")));
+        let may_tests = list(answer, "possibleTests");
+        lines.push(format!(
+            "Possible tests ({}):",
+            text(answer, "possibleTestTotal")
+        ));
         lines.extend(may_tests.iter().map(test_line));
-        lines.extend(more_tests("mayTestMore", may_tests.len()));
+        lines.extend(more_tests("possibleTestMore", may_tests.len()));
     }
     lines
 }
