@@ -195,6 +195,8 @@ public final class javac_links {
     JavaFileObject started;
     JavaFileObject finished;
     int analyses;
+    /** The task that is no longer listened to once its files' declarations are read; null when it is to the end. */
+    JavacTask untilEntered;
 
     @Override
     public void started(TaskEvent e) {
@@ -207,6 +209,7 @@ public final class javac_links {
     public void finished(TaskEvent e) {
       open.merge(e.getKind(), -1, Integer::sum);
       if (e.getKind() == TaskEvent.Kind.ANALYZE) finished = e.getSourceFile();
+      if (e.getKind() == TaskEvent.Kind.ENTER && untilEntered != null) untilEntered.removeTaskListener(this);
     }
 
     boolean threwAt(TaskEvent.Kind kind) {
@@ -245,6 +248,33 @@ public final class javac_links {
   }
 
   /**
+   * Analyses every file, and says whether javac read them all. No listener is told of the analysis:
+   * javac throws when it has to tell one of a module declared in a file of another name. Work left
+   * by a call that threw nothing says that javac stopped in silence.
+   */
+  static boolean analysedWhole(JavacTask task, Progress progress) {
+    progress.untilEntered = task;
+    try {
+      task.analyze();
+      if (progress.threwAt(TaskEvent.Kind.ENTER)) return false;
+      progress.untilEntered = null;
+      progress.clear();
+      task.addTaskListener(progress);
+      task.analyze();
+      return progress.analyses == 0;
+    } catch (Throwable t) {
+      rethrowFatal(t);
+      return false;
+    }
+  }
+
+  /** Whether an error is javac's as it told the listener of its work, and none of the work itself. */
+  static boolean fromTelling(Throwable t) {
+    StackTraceElement[] at = t.getStackTrace();
+    return at.length > 0 && at[0].getMethodName().equals("newAnalyzeTaskEvent");
+  }
+
+  /**
    * Analyses every file, and gives the files javac threw at, each with the error; none when it threw
    * at none. Asked again, javac goes on with the file after the one it threw at, so one call finds
    * them all; what it answers then is not used. Work left by a call that threw nothing says that
@@ -260,6 +290,7 @@ public final class javac_links {
         task.analyze();
       } catch (Throwable t) {
         rethrowFatal(t);
+        if (fromTelling(t)) continue;
         thrown = t;
       }
       if (progress.analyses == 0) {
@@ -387,7 +418,9 @@ public final class javac_links {
     StandardJavaFileManager fm;
     JavacTask task;
     List<CompilationUnitTree> units;
-    for (int round = 1; ; round++) {
+    // Each reading that fails is made once more with a listener, which names the files.
+    int round = 0;
+    for (boolean naming = false; ; naming = !naming) {
       diags = new DiagnosticCollector<>();
       fm = compiler.getStandardFileManager(diags, Locale.ROOT, StandardCharsets.UTF_8);
       task = (JavacTask) compiler.getTask(null, fm, diags, options, null, fm.getJavaFileObjectsFromPaths(paths));
@@ -395,9 +428,14 @@ public final class javac_links {
       task.addTaskListener(progress);
       units = new ArrayList<>();
       for (CompilationUnitTree cu : task.parse()) units.add(cu);
+      if (!naming) {
+        if (analysedWhole(task, progress)) break;
+        fm.close();
+        continue;
+      }
       Map<Path, String> failed = analyse(task, progress);
       if (failed.isEmpty()) break;
-      if (round == MAX_ROUNDS) throw new IllegalStateException("javac still failed after " + MAX_ROUNDS + " readings, last at " + relative(root, failed.keySet().iterator().next()) + ": " + failed.values().iterator().next());
+      if (++round == MAX_ROUNDS) throw new IllegalStateException("javac still failed after " + MAX_ROUNDS + " readings, last at " + relative(root, failed.keySet().iterator().next()) + ": " + failed.values().iterator().next());
       SourcePositions at = Trees.instance(task).getSourcePositions();
       Map<Path, String> again = new LinkedHashMap<>();
       for (CompilationUnitTree cu : units) {

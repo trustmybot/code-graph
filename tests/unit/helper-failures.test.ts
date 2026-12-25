@@ -230,7 +230,8 @@ jdkDescribe("javac's adapter", () => {
     expect(JAVA).not.toBe("");
   });
 
-  test("a repo javac reads whole has every answer and no note", async () => {
+  test("a repo javac reads whole has every answer and no note, a module declared in a file of another name among them", async () => {
+    expect(await index({ ...HARBOR, "Yard.java": lines("module yard {", "}") })).toEqual({ calls: WHOLE, may: MAY, note: null });
     expect(await index(HARBOR)).toEqual({ calls: WHOLE, may: MAY, note: null });
   });
 
@@ -256,7 +257,7 @@ jdkDescribe("javac's adapter", () => {
   test("a method javac runs out of stack at costs its file's calls, and the file's declarations still answer the others'", async () => {
     smallStack();
     const dock = lines("class Dock {", "  int depth() { return tide(); }", "  int tide() {", `    return ${DEEP}; }`, "}");
-    const { calls, may, note } = await index({ "Boat.java": HARBOR["Boat.java"], "Dock.java": dock, "Pier.java": HARBOR["Pier.java"] });
+    const { calls, may, note } = await index({ "Boat.java": HARBOR["Boat.java"], "Dock.java": dock, "Pier.java": HARBOR["Pier.java"], "Yard.java": lines("module yard {", "}") });
     expect(calls.filter((call) => !call.startsWith("Dock.java"))).toEqual(WHOLE.filter((call) => !call.startsWith("Dock.java")));
     const lost = calls.filter((call) => call.startsWith("Dock.java"));
     expect(lost).toContain("Dock.java Dock.depth > tide: unresolved (tool-error)");
