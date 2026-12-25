@@ -52,13 +52,27 @@ public class Tools {
   // One canonical name in two source roots.
   "one/app/twin/Twin.java": "package app.twin;\npublic class Twin { public static final int T = 1; }\n",
   "two/app/twin/Twin.java": "package app.twin;\npublic class Twin { public static final int T = 2; }\n",
+  "app/other/Twin.java": "package app.other;\npublic class Twin { public static final int T = 3; }\n",
+  // Types of the names the readers' own packages declare in two source roots (`roots`).
+  "app/other/Two.java": `package app.other;
+public class Two { public static final int K = 1; public static int help(int x) { return x; } public static class In { public static final int DEEP = 1; } }
+`,
+  "app/other/Up.java": "package app.other;\npublic class Up { public static class In {} }\n",
 };
+
+const TWO = "class Two { static final int K = 2; static int help(int x) { return x; } static class In { static final int DEEP = 2; } }";
+const UP = "class Up { static final int TAX = 1; static class In { static final int TAX = 1; } }";
+// One byte over what the graph parses of a file.
+const NOT_PARSED = `${TWO}\n//${"x".repeat(1_000_000)}`;
 
 const FN = "java.util.function.IntUnaryOperator";
 const TAX = "reads_field app/a/Rates.java Rates.TAX";
 
-/** A reader: its imports, its file's text after them, any file beside it, and the edges its file has to others. */
-type Reader = { imports?: string; text: string; beside?: Record<string, string>; edges: string[] };
+/** The source roots besides the repo's top that may hold a file of a reader's package. */
+const ROOTS = ["one", "two"] as const;
+
+/** A reader: its imports, its file's text after them, any file beside it, any file of its package in other source roots, and the edges its file has to others. */
+type Reader = { imports?: string; text: string; beside?: Record<string, string>; roots?: Partial<Record<(typeof ROOTS)[number], Record<string, string>>>; edges: string[] };
 
 const LINKED: Record<string, Reader> = {
   "a type a single-type import names": { imports: "import app.a.Rates;", text: "class Use { int f() { return Rates.TAX; } }", edges: [`Use.f ${TAX}`] },
@@ -98,6 +112,13 @@ const LINKED: Record<string, Reader> = {
     text: '@SuppressWarnings(NAME)\nclass Use { int f() { return Rates.NAME.length(); }\n java.util.function.IntSupplier g() { return () -> Rates.TAX; }\n int h = Tools.WIDTH; }',
     edges: ["Use reads_field app/a/Rates.java Rates.NAME", "Use reads_field app/a/Tools.java Tools.WIDTH", "Use.f reads_field app/a/Rates.java Rates.NAME", `function at line 6 ${TAX}`],
   },
+  "of a type three source roots declare, the one beside the reader": {
+    imports: "import app.other.*;",
+    text: "class Use { int f() { return Two.K; } }",
+    beside: { "Two.java": TWO },
+    roots: { one: { "Two.java": TWO }, two: { "Two.java": NOT_PARSED } },
+    edges: ["Use.f reads_field $/Two.java Two.K"],
+  },
   "a method the type alone has by the name": { imports: "import app.a.Tools;", text: `class Use { ${FN} f() { return Tools::help; } }`, edges: ["Use.f references app/a/Tools.java Tools.help"] },
   "a name a variable of another method has": { imports: "import static app.a.Rates.TAX;", text: "class Use { int f(int TAX) { return TAX; } int g() { return TAX; } }", edges: [`Use.g ${TAX}`] },
   "a name the supertypes in the repo do not have": {
@@ -135,6 +156,26 @@ const NOT_LINKED: Record<string, Omit<Reader, "edges">> = {
   "a constant an on-demand static import gives": { imports: "import static app.a.Rates.*;", text: "class Use { int f() { return TAX; } }" },
   "a type two on-demand imports give": { imports: "import app.a.*;\nimport app.other.*;", text: "class Use { int f() { return Rates.TAX; } }" },
   "a type two source roots declare": { imports: "import app.twin.Twin;\nimport static app.twin.Twin.T;", text: "class Use { int f() { return Twin.T; } int g() { return T; } }" },
+  "a type of the package that two source roots declare, before an on-demand import": {
+    imports: "import app.other.*;",
+    text: `class Use { int f() { return Two.K; } int g() { return Two.In.DEEP; } ${FN} h() { return Two::help; } }`,
+    roots: { one: { "Two.java": TWO }, two: { "Two.java": TWO } },
+  },
+  "a type two on-demand imports give, one of them from two source roots": { imports: "import app.twin.*;\nimport app.other.*;", text: "class Use { int f() { return Twin.T; } }" },
+  "a supertype two source roots declare may have a field of the name": {
+    imports: "import app.other.*;\nimport static app.a.Rates.TAX;",
+    text: "class Use extends Up { int f() { return TAX; } }\nclass Nested extends Up.In { int g() { return TAX; } }",
+    roots: { one: { "Up.java": UP }, two: { "Up.java": UP } },
+  },
+  "a type of the package in a file too large to parse, before an on-demand import": {
+    imports: "import app.other.*;",
+    text: "class Use { int f() { return Two.K; } }",
+    roots: { one: { "Two.java": NOT_PARSED } },
+  },
+  "a type two source roots declare, one in a file too large to parse": {
+    text: "class Use { int f() { return Two.K; } }",
+    roots: { one: { "Two.java": TWO }, two: { "Two.java": NOT_PARSED } },
+  },
   "a type that is not public in another package": { imports: "import app.a.*;", text: "class Use { int f() { return Hidden.H; } }" },
   "a type of java.lang or of a library that shares its name with one elsewhere": {
     imports: "import java.util.logging.*;\nimport lib.Rates;",
@@ -155,6 +196,7 @@ READERS.forEach(([, r], at) => {
   const head = `package ${folder.replace("/", ".")};\n`;
   FILES[`${folder}/Use.java`] = `${head}${r.imports ?? ""}\n${r.text}\n`;
   for (const [name, text] of Object.entries(r.beside ?? {})) FILES[`${folder}/${name}`] = `${head}${text}\n`;
+  for (const root of ROOTS) for (const [name, text] of Object.entries(r.roots?.[root] ?? {})) FILES[`${root}/${folder}/${name}`] = `${head}${text}\n`;
 });
 
 let project: string;

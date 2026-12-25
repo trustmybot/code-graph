@@ -422,7 +422,7 @@ pub struct Resolver {
 
 impl Resolver {
     /// `tree_files` is every file path of the commit, those left out by rule included; it moves only
-    /// `unresolved_imports` and what a Go name of another file is.
+    /// `unresolved_imports` and what a Go or a Java name of another file is.
     pub fn new(
         candidates: Vec<Candidate>,
         pending: &[Pending],
@@ -432,7 +432,7 @@ impl Resolver {
     ) -> Self {
         let go = GoPackages::new(&candidates, pending, config.go_modules(), tree_files);
         let mut resolver = Self {
-            java_packages: java::JavaPackages::new(&candidates),
+            java_packages: java::JavaPackages::new(&candidates, tree_files),
             candidates,
             by_name: HashMap::new(),
             by_id: HashMap::new(),

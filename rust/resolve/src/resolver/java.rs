@@ -1,35 +1,65 @@
 //! The member of a type of another Java file that `Type.NAME`, `Type::name` or a statically imported
 //! `NAME` means, on the proof of the Java Language Specification, Java SE 21: the type by its canonical
 //! name, and the member by what the type itself declares. The reader's file has said what its own text
-//! shows (`JavaUse`); what other files declare is looked up here.
+//! shows (`JavaUse`); what other files declare is looked up here. At each scope a lookup finds one type,
+//! none, or that it is not known (`Answer`): only none goes on to the next scope.
 use super::*;
 
 /// The types of the repo's packages: each top-level type (7.6) by its package and name, whichever
 /// file of the package declares it.
 #[derive(Default)]
-pub(super) struct JavaPackages(HashMap<(String, String), Vec<u64>>);
+pub(super) struct JavaPackages {
+    types: HashMap<(String, String), Vec<u64>>,
+    /// The folders of the Java files the graph does not read, by the type each is named for: such a
+    /// file declares that type in the package its folders end in, as far as its path tells.
+    unread: HashMap<String, Vec<String>>,
+}
 
 impl JavaPackages {
-    pub(super) fn new(candidates: &[Candidate]) -> Self {
-        let packages: HashMap<&str, &str> = candidates
+    /// `tree_files` is every path of the commit, those the graph leaves out included.
+    pub(super) fn new(candidates: &[Candidate], tree_files: &HashSet<String>) -> Self {
+        let read: HashMap<&str, &str> = candidates
             .iter()
             .filter(|c| c.kind == labels::FILE)
             .filter_map(|c| Some((c.path.as_str(), c.java.as_ref()?.package.as_deref()?)))
             .collect();
-        let mut types: HashMap<(String, String), Vec<u64>> = HashMap::new();
+        let mut packages = Self::default();
+        if read.is_empty() {
+            return packages;
+        }
         for c in candidates {
-            if let Some(package) = packages.get(c.path.as_str())
+            if let Some(package) = read.get(c.path.as_str())
                 && c.kind == labels::TYPE
                 && c.reach.is_none()
                 && !c.qualified_name.contains('.')
             {
-                types
+                packages
+                    .types
                     .entry((package.to_string(), c.qualified_name.clone()))
                     .or_default()
                     .push(c.id);
             }
         }
-        Self(types)
+        for path in tree_files {
+            if !read.contains_key(path.as_str())
+                && let Some(name) = posix::basename(path).strip_suffix(JAVA_FILE)
+            {
+                let folders = packages.unread.entry(name.to_string()).or_default();
+                folders.push(posix::dirname(path));
+            }
+        }
+        packages
+    }
+
+    /// The folders of the files not read that may declare the type `name` of `package`.
+    fn unread<'a>(&'a self, package: &str, name: &str) -> impl Iterator<Item = &'a String> {
+        let place = package.replace('.', "/");
+        let folders = self.unread.get(name).into_iter().flatten();
+        folders.filter(move |folder| {
+            folder
+                .strip_suffix(place.as_str())
+                .is_some_and(|root| place.is_empty() || root.is_empty() || root.ends_with('/'))
+        })
     }
 }
 
@@ -47,7 +77,9 @@ impl Resolver {
         {
             return None;
         }
-        let (mut at, members) = self.java_type_used(from, edge.key.as_deref()?, used)?;
+        let (mut at, members) = self
+            .java_type_used(from, edge.key.as_deref()?, used)
+            .ok()??;
         for member in members {
             let outer = self.candidate(at)?;
             // `Outer.Inner` is a field of the name before it is a member type (6.5.2).
@@ -78,72 +110,88 @@ impl Resolver {
         from: &str,
         names: &[String],
         used: &'a JavaUse,
-    ) -> Option<(u64, &'a [String])> {
-        if let Some(found) = self.java_type_in_scope(from, names) {
-            return found.map(|id| (id, used.members.as_slice()));
+    ) -> Answer<(u64, &'a [String])> {
+        if let Some(id) = self.java_type_in_scope(from, names)? {
+            return Ok(Some((id, used.members.as_slice())));
         }
         if used.package != Some(1) {
-            return None;
+            return Ok(None);
         }
         let mut package = used.name.clone();
         for (at, name) in used.members.iter().enumerate() {
-            if let Some(found) = self.java_top_type(from, &package, name) {
-                return found.map(|id| (id, &used.members[at + 1..]));
+            if let Some(id) = self.java_top_type(from, &package, name)? {
+                return Ok(Some((id, &used.members[at + 1..])));
             }
             package = format!("{package}.{name}");
         }
-        None
+        Ok(None)
     }
 
     /// The type a name means by the canonical names it may have, in the order they are looked up
     /// (6.4.1): the first when a type has it, else the one the on-demand imports give, which must be
-    /// public (7.5.2). None when no type of the repo has any of them, Some(None) when none is proven.
-    fn java_type_in_scope(&self, from: &str, names: &[String]) -> Option<Option<u64>> {
-        let (first, on_demand) = names.split_first()?;
-        if let Some(found) = self.java_type_at(from, first) {
-            return Some(found);
+    /// public (7.5.2). None when no type of the repo has any of them.
+    fn java_type_in_scope(&self, from: &str, names: &[String]) -> Answer<u64> {
+        let Some((first, on_demand)) = names.split_first() else {
+            return Ok(None);
+        };
+        if let Some(found) = self.java_type_at(from, first)? {
+            return Ok(Some(found));
         }
-        let mut given = Vec::new();
-        for found in on_demand.iter().filter_map(|n| self.java_type_at(from, n)) {
-            match found.filter(|&id| self.is_public(id)) {
-                Some(id) if given.contains(&id) => {}
-                Some(id) => given.push(id),
-                None => return Some(None),
+        let mut given = None;
+        for name in on_demand {
+            let Some(found) = self.java_type_at(from, name)? else {
+                continue;
+            };
+            if !self.is_public(found) || given.is_some_and(|known| known != found) {
+                return Err(NotKnown);
             }
+            given = Some(found);
         }
-        (!given.is_empty()).then(|| sole(&given))
+        Ok(given)
     }
 
-    /// The type with the canonical name `name`, as `java_type_in_scope` says it.
-    fn java_type_at(&self, from: &str, name: &str) -> Option<Option<u64>> {
+    /// The type with the canonical name `name`. A member type that its outer type does not declare
+    /// itself, once, is not known: it may be inherited.
+    fn java_type_at(&self, from: &str, name: &str) -> Answer<u64> {
         let parts: Vec<&str> = name.split('.').collect();
-        (0..parts.len()).rev().find_map(|outermost| {
+        for outermost in (0..parts.len()).rev() {
             let package = parts[..outermost].join(".");
-            let top = self.java_top_type(from, &package, parts[outermost])?;
-            Some(parts[outermost + 1..].iter().try_fold(top?, |at, member| {
-                self.java_member_type(self.candidate(at)?, member)
-            }))
-        })
+            if let Some(top) = self.java_top_type(from, &package, parts[outermost])? {
+                return parts[outermost + 1..]
+                    .iter()
+                    .try_fold(top, |at, member| {
+                        self.java_member_type(self.candidate(at)?, member)
+                    })
+                    .map(Some)
+                    .ok_or(NotKnown);
+            }
+        }
+        Ok(None)
     }
 
     /// The top-level type `name` of `package`; of several, as two source roots may hold, the one
-    /// beside `from`.
-    fn java_top_type(&self, from: &str, package: &str, name: &str) -> Option<Option<u64>> {
+    /// beside `from`. It is not known which when none or several are beside it, nor what a file that
+    /// is not read declares.
+    fn java_top_type(&self, from: &str, package: &str, name: &str) -> Answer<u64> {
         let key = (package.to_string(), name.to_string());
-        let declared = self.java_packages.0.get(&key)?;
-        if declared.len() == 1 {
-            return Some(sole(declared));
-        }
-        let folder = posix::dirname(from);
-        let beside: Vec<u64> = declared
-            .iter()
-            .copied()
-            .filter(|&id| {
-                self.candidate(id)
-                    .is_some_and(|c| posix::dirname(&c.path) == folder)
-            })
+        let types = self.java_packages.types.get(&key).into_iter().flatten();
+        let read =
+            types.filter_map(|&id| Some((posix::dirname(&self.candidate(id)?.path), Some(id))));
+        let unread = self.java_packages.unread(package, name);
+        let mut declared: Vec<(String, Option<u64>)> = read
+            .chain(unread.map(|folder| (folder.clone(), None)))
             .collect();
-        Some(sole(&beside))
+        if declared.is_empty() {
+            return Ok(None);
+        }
+        if declared.len() > 1 {
+            let folder = posix::dirname(from);
+            declared.retain(|(at, _)| *at == folder);
+        }
+        match declared[..] {
+            [(_, Some(id))] => Ok(Some(id)),
+            _ => Err(NotKnown),
+        }
     }
 
     /// The members of one kind, fields or types, that the type `outer` itself declares by `name`.
@@ -183,11 +231,14 @@ impl Resolver {
     fn supertypes_lack(&self, id: u64, name: &str) -> bool {
         let mut seen = HashSet::from([id]);
         let mut ahead = vec![id];
-        while let Some(cls) = ahead.pop().and_then(|id| self.candidate(id)) {
+        while let Some(at) = ahead.pop() {
+            let Some(cls) = self.candidate(at) else {
+                return false;
+            };
             let facts = cls.java.as_ref();
             for names in facts.into_iter().flat_map(|facts| &facts.supertypes) {
-                let above = self.java_type_in_scope(&cls.path, names).flatten();
-                let Some(above) = above.and_then(|id| self.candidate(id)) else {
+                let above = self.java_type_in_scope(&cls.path, names);
+                let Some(above) = above.ok().flatten().and_then(|id| self.candidate(id)) else {
                     return false;
                 };
                 let declares = |kind| self.java_members(above, name, kind).next().is_some();
@@ -207,17 +258,16 @@ impl Resolver {
 mod tests {
     use super::*;
 
-    /// A repo of `package a` with the type `Up` in Up.java, its field `NAME` a constant or not, and
-    /// the reader `Use` in Use.java, below `above`.
-    fn target(above: &[&str], constant: bool) -> Option<u64> {
-        let candidate = |id, path: &str, kind: &str, name: &str, java| Candidate {
+    /// A symbol of a Java file: a field's row follows its type's, and a type's follows its file's.
+    fn candidate(id: u64, path: &str, kind: &str, name: &str, java: JavaFacts) -> Candidate {
+        Candidate {
             id,
             path: path.to_string(),
             kind: kind.to_string(),
             qualified_name: name.to_string(),
             reach: None,
             within: None,
-            parent: Some(if kind == labels::FIELD { id - 1 } else { 0 }),
+            parent: Some(id.saturating_sub(1)),
             line: None,
             makes_objects: None,
             bases: None,
@@ -225,11 +275,50 @@ mod tests {
             data: None,
             getter: None,
             java: Some(Box::new(java)),
-        };
-        let file = || JavaFacts {
-            package: Some("a".to_string()),
+        }
+    }
+
+    fn in_package(package: &str) -> JavaFacts {
+        JavaFacts {
+            package: Some(package.to_string()),
             ..JavaFacts::default()
+        }
+    }
+
+    /// The symbol the read in `from` of `NAME`, of the type its first name's canonical `names` give,
+    /// goes to.
+    fn read(
+        candidates: Vec<Candidate>,
+        tree_files: &[&str],
+        from: &str,
+        names: &[&str],
+        within: &[usize],
+    ) -> Option<u64> {
+        let read = ExtractedEdge {
+            kind: FIELD_EDGES[0].to_string(),
+            dst_name: "NAME".to_string(),
+            key: Some(names.iter().map(|n| n.to_string()).collect()),
+            java: Some(Box::new(JavaUse {
+                name: "NAME".to_string(),
+                within: within.to_vec(),
+                ..JavaUse::default()
+            })),
+            ..ExtractedEdge::default()
         };
+        let resolver = Resolver::new(
+            candidates,
+            &[],
+            ImportConfig::default(),
+            HashMap::new(),
+            &tree_files.iter().map(|path| path.to_string()).collect(),
+        );
+        resolver.resolve(from, &read).map(|found| found.dst)
+    }
+
+    /// A repo of `package a` with the type `Up` in Up.java, its field `NAME` a constant or not, and
+    /// the reader `Use` in Use.java, below `above`.
+    fn target(above: &[&str], constant: bool) -> Option<u64> {
+        let file = || in_package("a");
         let below = |names: &[&str]| JavaFacts {
             supertypes: names.iter().map(|n| vec![n.to_string()]).collect(),
             ..JavaFacts::default()
@@ -247,25 +336,7 @@ mod tests {
             candidate(5, "a/Low.java", labels::FILE, "a/Low.java", file()),
             candidate(6, "a/Low.java", labels::TYPE, "Low", below(&["a.Use"])),
         ];
-        let read = ExtractedEdge {
-            kind: FIELD_EDGES[0].to_string(),
-            dst_name: "NAME".to_string(),
-            key: Some(vec!["a.Up".to_string()]),
-            java: Some(Box::new(JavaUse {
-                name: "NAME".to_string(),
-                within: vec![1],
-                ..JavaUse::default()
-            })),
-            ..ExtractedEdge::default()
-        };
-        let resolver = Resolver::new(
-            candidates,
-            &[],
-            ImportConfig::default(),
-            HashMap::new(),
-            &HashSet::new(),
-        );
-        resolver.resolve("a/Use.java", &read).map(|found| found.dst)
+        read(candidates, &[], "a/Use.java", &["a.Up"], &[1])
     }
 
     #[test]
@@ -276,5 +347,58 @@ mod tests {
         assert_eq!(target(&["lib.Far"], true), None);
         // Types that are below one another, which no program compiles, end the lookup.
         assert_eq!(target(&["a.Low"], true), Some(4));
+    }
+
+    /// The file whose `Two.NAME` is read in package `a`, which imports the types of `y` on demand:
+    /// `y.Two` is declared, and so is `a.Two` in each of `roots`.
+    fn two(from: &str, roots: &[&str], tree_files: &[&str]) -> Option<String> {
+        let mut candidates = Vec::new();
+        let mut declare = |path: &str, package: &str| {
+            let at = candidates.len() as u64;
+            let open = JavaFacts {
+                public: Some(1),
+                ..JavaFacts::default()
+            };
+            let constant = JavaFacts {
+                through_type: Some(1),
+                ..JavaFacts::default()
+            };
+            candidates.extend([
+                candidate(at, path, labels::FILE, path, in_package(package)),
+                candidate(at + 1, path, labels::TYPE, "Two", open),
+                candidate(at + 2, path, labels::FIELD, "Two.NAME", constant),
+            ]);
+        };
+        declare("y/Two.java", "y");
+        for root in roots {
+            declare(&format!("{root}/a/Two.java"), "a");
+        }
+        let at = candidates.len() as u64;
+        candidates.push(candidate(at, from, labels::FILE, from, in_package("a")));
+        let paths: Vec<String> = candidates.iter().map(|c| c.path.clone()).collect();
+        let found = read(candidates, tree_files, from, &["a.Two", "y.Two"], &[]);
+        found.map(|id| paths[id as usize].clone())
+    }
+
+    #[test]
+    fn a_type_that_is_not_known_ends_the_lookup_and_only_one_that_is_not_there_goes_on() {
+        let of = |path: &str| Some(path.to_string());
+        let from = "m3/a/Use.java";
+        assert_eq!(two(from, &[], &[]), of("y/Two.java"));
+        assert_eq!(two(from, &["m1"], &[]), of("m1/a/Two.java"));
+        assert_eq!(two(from, &["m1", "m2"], &[]), None);
+        assert_eq!(two(from, &["m1", "m3"], &[]), of("m3/a/Two.java"));
+    }
+
+    #[test]
+    fn a_file_that_is_not_read_may_declare_the_type_it_is_named_for() {
+        let of = |path: &str| Some(path.to_string());
+        let from = "m3/a/Use.java";
+        assert_eq!(two(from, &[], &["m1/a/Two.java"]), None);
+        assert_eq!(two(from, &[], &["a/Two.java"]), None);
+        assert_eq!(two(from, &["m1"], &["m2/a/Two.java"]), None);
+        assert_eq!(two(from, &["m3"], &["m2/a/Two.java"]), of("m3/a/Two.java"));
+        let others = ["m1/b/Two.java", "ma/Two.java", "m1/a/Two.kt", "y/Two.java"];
+        assert_eq!(two(from, &[], &others), of("y/Two.java"));
     }
 }
