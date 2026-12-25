@@ -1,18 +1,28 @@
 //! Which items of a Rust file may not be there in some build, and which files its `mod` lines name
 //! at a place of their own (conditional-compilation.html, items/modules.html#the-path-attribute).
+use std::collections::BTreeSet;
 use std::iter;
 
 use tree_sitter::Node;
 
-use super::test_marks::{CFG, INNER, OUTER, attribute_path, makes_test, predicates};
+use super::test_marks::{CFG, INNER, OUTER, TEST, attribute_path, makes_test, predicates};
 use super::{TOKEN_TREE, is_comment};
-use crate::tree16::{Source16, children, named};
+use crate::tree16::{Source16, ancestors, children, named};
 
 /// The attribute that writes others when its predicate holds, `#[cfg_attr(unix, cfg(test))]`
 /// (conditional-compilation.html#the-cfg_attr-attribute).
 const CFG_ATTR: &str = "cfg_attr";
 /// The attribute that says where a module's file is.
 const PATH: &str = "path";
+/// The macro that is replaced by the code of a file.
+const INCLUDE: &[&str] = &["include", "std::include", "core::include"];
+
+/// The nodes the grammar holds the attributes before them in.
+const ATTRIBUTES_INSIDE: &[&str] = &[
+    "match_arm",
+    "field_initializer",
+    "shorthand_field_initializer",
+];
 
 /// The attributes of an item, of an inline module's or a function's body, or of the file: those
 /// before it, whatever comments stand between, and those inside it.
@@ -23,6 +33,13 @@ fn attributes(item: Node<'_>) -> Vec<Node<'_>> {
         written.push(n);
         before = n.prev_sibling();
     }
+    if ATTRIBUTES_INSIDE.contains(&item.kind()) {
+        written.extend(
+            children(item)
+                .into_iter()
+                .take_while(|n| n.kind() == OUTER || is_comment(*n)),
+        );
+    }
     let holder = item.child_by_field_name("body").unwrap_or(item);
     // Those inside come before all it holds, which may be thousands of items.
     let mut cursor = holder.walk();
@@ -31,6 +48,7 @@ fn attributes(item: Node<'_>) -> Vec<Node<'_>> {
     written.extend(first.filter(|n| n.kind() == INNER));
     written
         .into_iter()
+        .filter(|n| !is_comment(*n))
         .flat_map(named)
         .filter(|n| n.kind() == "attribute")
         .collect()
@@ -56,11 +74,124 @@ fn leaves_out(path: &str, input: Option<Node<'_>>, src: &Source16) -> bool {
         .unwrap_or_default();
     // The first is the predicate, each other an attribute.
     given.iter().skip(1).any(|attribute| {
-        let input = attribute.iter().find(|n| n.kind() == TOKEN_TREE);
-        let path = attribute.iter().take_while(|n| n.kind() != TOKEN_TREE);
-        let path: String = path.map(|n| src.text(*n)).collect();
-        leaves_out(&path, input.copied(), src)
+        let (path, input) = attribute_among(attribute, src);
+        leaves_out(&path, input, src)
     })
+}
+
+/// The path and the input of the attribute that `tokens`, among those a `cfg_attr` is given, write.
+fn attribute_among<'t>(tokens: &[Node<'t>], src: &Source16) -> (String, Option<Node<'t>>) {
+    let input = tokens.iter().find(|n| n.kind() == TOKEN_TREE);
+    let path = tokens.iter().take_while(|n| n.kind() != TOKEN_TREE);
+    (path.map(|n| src.text(*n)).collect(), input.copied())
+}
+
+/// The most options whose every setting is tried to see whether one predicate follows from others.
+const OPTIONS_MAX: usize = 10;
+
+/// A predicate of a `cfg` (conditional-compilation.html). An option is its text, which has one value
+/// in all of a build.
+enum Predicate {
+    Option(String),
+    Not(Box<Predicate>),
+    All(Vec<Predicate>),
+    Any(Vec<Predicate>),
+}
+
+impl Predicate {
+    fn of(tokens: &[Node<'_>], src: &Source16) -> Self {
+        if let [combinator, input] = tokens
+            && input.kind() == TOKEN_TREE
+        {
+            let mut parts = predicates(*input).into_iter().map(|p| Self::of(&p, src));
+            match src.text(*combinator).as_str() {
+                "all" => return Self::All(parts.collect()),
+                "any" => return Self::Any(parts.collect()),
+                "not" if let Some(part) = parts.next() => return Self::Not(Box::new(part)),
+                _ => {}
+            }
+        }
+        Self::Option(tokens.iter().map(|n| src.text(*n)).collect())
+    }
+
+    /// Adds the options it is made of.
+    fn options<'p>(&'p self, into: &mut BTreeSet<&'p str>) {
+        match self {
+            Self::Option(option) => {
+                into.insert(option);
+            }
+            Self::Not(part) => part.options(into),
+            Self::All(parts) | Self::Any(parts) => parts.iter().for_each(|p| p.options(into)),
+        }
+    }
+
+    /// Whether it holds in a build with the options `set`.
+    fn holds(&self, set: &dyn Fn(&str) -> bool) -> bool {
+        match self {
+            Self::Option(option) => set(option),
+            Self::Not(part) => !part.holds(set),
+            Self::All(parts) => parts.iter().all(|p| p.holds(set)),
+            Self::Any(parts) => parts.iter().any(|p| p.holds(set)),
+        }
+    }
+}
+
+/// Whether each build in which all of `known` hold is one in which all of `needed` do.
+fn follow(needed: &[Predicate], known: &[Predicate]) -> bool {
+    let mut options = BTreeSet::new();
+    for predicate in needed.iter().chain(known) {
+        predicate.options(&mut options);
+    }
+    let options: Vec<&str> = options.into_iter().collect();
+    options.len() <= OPTIONS_MAX
+        && (0..1_usize << options.len()).all(|build| {
+            let set = |option: &str| {
+                let at = options.iter().position(|o| *o == option);
+                at.is_some_and(|at| build >> at & 1 == 1)
+            };
+            !known.iter().all(|p| p.holds(&set)) || needed.iter().all(|p| p.holds(&set))
+        })
+}
+
+/// The predicate the attribute of the path `path` and the input `input` puts what it is on under:
+/// `Some(None)` when it leaves it out by a rule of its own.
+fn condition(path: &str, input: Option<Node<'_>>, src: &Source16) -> Option<Option<Predicate>> {
+    if !leaves_out(path, input, src) {
+        return None;
+    }
+    let given = input.map(predicates).unwrap_or_default();
+    Some(match (path, given.as_slice()) {
+        (CFG, [predicate]) => Some(Predicate::of(predicate, src)),
+        (TEST, _) => Some(Predicate::Option(TEST.to_string())),
+        (CFG_ATTR, [predicate, attributes @ ..]) => {
+            let written = attributes.iter().filter_map(|attribute| {
+                let (path, input) = attribute_among(attribute, src);
+                condition(&path, input, src)
+            });
+            let all: Option<Vec<Predicate>> = written.collect();
+            let without = Predicate::Not(Box::new(Predicate::of(predicate, src)));
+            all.map(|all| Predicate::Any(vec![without, Predicate::All(all)]))
+        }
+        _ => None,
+    })
+}
+
+/// The predicates the attributes of `item` put it under, None for one no `cfg` writes.
+fn conditions(item: Node<'_>, src: &Source16) -> Vec<Option<Predicate>> {
+    let given = attributes(item).into_iter().filter_map(|attribute| {
+        let input = attribute.child_by_field_name("arguments");
+        condition(&attribute_path(attribute, src)?, input, src)
+    });
+    given.collect()
+}
+
+/// Whether each build that holds the node `at` holds the item too: the predicates `at` and what is
+/// around it are under, the file's included, prove the item's.
+pub fn is_there_with(item: Node<'_>, at: Node<'_>, src: &Source16) -> bool {
+    let around = iter::once(at).chain(ancestors(at));
+    let known: Vec<Predicate> = around.flat_map(|n| conditions(n, src)).flatten().collect();
+    let needed: Option<Vec<Predicate>> = conditions(item, src).into_iter().collect();
+    needed.is_some_and(|needed| follow(&needed, &known))
 }
 
 /// Whether an attribute places the module `item` in a file of another name, `#[path = "…"]`, one
@@ -72,26 +203,31 @@ pub fn is_placed(item: Node<'_>, src: &Source16) -> bool {
 /// The paths `path = "…"` gives among the tokens right in `node`, an attribute or a token tree.
 fn paths_written(node: Node<'_>, src: &Source16) -> Vec<String> {
     let tokens = tokens_of(node);
-    let written = tokens.windows(3).filter(|t| {
-        src.text(t[0]) == PATH && t[1].kind() == "=" && t[2].kind().ends_with("string_literal")
-    });
-    written
-        .filter_map(|t| {
-            let text = src.text(t[2]);
-            let (_, rest) = text.split_once('"')?;
-            Some(rest.rsplit_once('"')?.0.to_string())
-        })
-        .collect()
+    let written = tokens
+        .windows(3)
+        .filter(|t| src.text(t[0]) == PATH && t[1].kind() == "=");
+    written.filter_map(|t| literal(t[2], src)).collect()
+}
+
+/// The text of a string literal, raw or not.
+fn literal(node: Node<'_>, src: &Source16) -> Option<String> {
+    let text = src.text(node);
+    let (_, rest) = text
+        .split_once('"')
+        .filter(|_| node.kind().ends_with("string_literal"))?;
+    Some(rest.rsplit_once('"')?.0.to_string())
+}
+
+/// The same at any depth in `node`.
+fn paths_within(node: Node<'_>, src: &Source16) -> Vec<String> {
+    let below = named(node).into_iter().flat_map(|c| paths_within(c, src));
+    paths_written(node, src).into_iter().chain(below).collect()
 }
 
 /// The paths an attribute of the module `item` gives it, `cfg_attr` included.
 pub fn paths_of(item: Node<'_>, src: &Source16) -> Vec<String> {
-    fn within(n: Node<'_>, src: &Source16) -> Vec<String> {
-        let below = named(n).into_iter().flat_map(|c| within(c, src));
-        paths_written(n, src).into_iter().chain(below).collect()
-    }
     let attributes = attributes(item).into_iter();
-    attributes.flat_map(|n| within(n, src)).collect()
+    attributes.flat_map(|n| paths_within(n, src)).collect()
 }
 
 /// The files the tokens right in `node`, an attribute or a token tree, may make modules, each as a
@@ -109,20 +245,45 @@ pub fn files_placed(node: Node<'_>, src: &Source16) -> Vec<String> {
 }
 
 /// The modules a macro's input writes with a body around the token tree `tree`, its own included,
-/// outermost first: `a` and `b` for the inner one of `mod a { mod b { … } }`.
-pub fn modules_written_around(tree: Node<'_>, src: &Source16) -> Vec<String> {
+/// outermost first: `a` and `b` for the inner one of `mod a { mod b { … } }`. Each has its name and
+/// the paths its attributes give it.
+pub fn modules_written_around(tree: Node<'_>, src: &Source16) -> Vec<Vec<String>> {
     let trees = iter::successors(Some(tree), Node::parent).take_while(|n| n.kind() == TOKEN_TREE);
-    let mut names: Vec<String> = trees
+    let mut modules: Vec<Vec<String>> = trees
         .filter_map(|tree| {
             let before = iter::successors(tree.prev_sibling(), Node::prev_sibling);
-            let mut before = before.filter(|n| !is_comment(*n)).map(|n| src.text(n));
-            let name = before.next()?;
-            let is_module = before.next().as_deref() == Some("mod");
-            is_module.then(|| name.strip_prefix("r#").unwrap_or(&name).to_string())
+            let mut before = before.filter(|n| !is_comment(*n));
+            let name = src.text(before.next()?);
+            if src.text(before.next()?) != "mod" {
+                return None;
+            }
+            // A visibility, `pub(crate)`, may stand between the module and its attributes.
+            let leading = before.take_while(|n| {
+                n.kind() == TOKEN_TREE || ["pub", "#"].contains(&src.text(*n).as_str())
+            });
+            let mut given: Vec<String> = leading.flat_map(|n| paths_within(n, src)).collect();
+            given.push(name.strip_prefix("r#").unwrap_or(&name).to_string());
+            Some(given)
         })
         .collect();
-    names.reverse();
-    names
+    modules.reverse();
+    modules
+}
+
+/// The path of the file the macro invocation `call` takes in, `include!("a.rs")`
+/// (macros in the standard library, `include`): None for another macro, and for a path that is no
+/// literal alone.
+pub fn file_included(call: Node<'_>, src: &Source16) -> Option<String> {
+    let name = src.text(call.child_by_field_name("macro")?);
+    if !INCLUDE.contains(&name.as_str()) {
+        return None;
+    }
+    let input = named(call).into_iter().find(|n| n.kind() == TOKEN_TREE)?;
+    match tokens_of(input).as_slice() {
+        [_, path, _] => literal(*path, src),
+        [_, path, comma, _] if comma.kind() == "," => literal(*path, src),
+        _ => None,
+    }
 }
 
 /// The two files of a module `name`, from the folder it is looked for in.
@@ -200,7 +361,7 @@ mod tests {
 
     #[test]
     fn a_line_in_a_macros_input_is_named_with_the_modules_written_around_it() {
-        let text = "mod a { m! { pub mod /* c */ b { mod r#in { mod c; } } mod d; } }\n";
+        let text = "mod a { m! { pub mod /* c */ b { mod r#in { mod c; } } mod d; } }\nm! { #[path = \"p\"] /* c */ #[allow(x)] pub(crate) mod e { mod f; } #[path = \"no\"] use g; mod h { mod i; } }\n";
         let extraction = extract_rust("src/lib.rs", text).expect("a Rust file");
         let placed = extraction.exports.iter().filter_map(|e| match e {
             ExtractedExport::Placed { module, path } => Some(format!("{module}/{path}")),
@@ -208,21 +369,44 @@ mod tests {
         });
         assert_eq!(
             placed.collect::<Vec<_>>(),
-            ["a/d.rs", "a/d/mod.rs", "a::b::in/c.rs", "a::b::in/c/mod.rs"]
+            [
+                "a/d.rs",
+                "a/d/mod.rs",
+                "a::b::in/c.rs",
+                "a::b::in/c/mod.rs",
+                "/p",
+                "p/f.rs",
+                "e/f.rs",
+                "p/f/mod.rs",
+                "e/f/mod.rs",
+                "/no",
+                "h/i.rs",
+                "h/i/mod.rs"
+            ]
         );
     }
 
     #[test]
     fn a_macro_in_an_items_place_is_named_with_its_module() {
-        let text = "mod a { line!(x); #[path = \"cmd\"] mod b { line! { y } } }\nmod c { fn f() { call!(); } }\n";
+        let text = "mod a { line!(x); #[path = \"cmd\"] mod b { line! { y } } }\nmod c { fn f() { call!(); } include!(\"c.rs\"); include!(concat!(\"c\", \".rs\")); }\n";
         let extraction = extract_rust("src/lib.rs", text).expect("a Rust file");
         let callers = extraction.exports.iter().filter_map(|e| match e {
-            ExtractedExport::Macro { module, by_path } => Some((module.as_str(), *by_path)),
+            ExtractedExport::Macro {
+                module,
+                by_path,
+                includes,
+            } => Some((module.as_str(), *by_path, includes.as_deref())),
             _ => None,
         });
         assert_eq!(
             callers.collect::<Vec<_>>(),
-            [("a", false), ("a::cmd", true), ("a::b", false)]
+            [
+                ("a", false, None),
+                ("a::cmd", true, None),
+                ("a::b", false, None),
+                ("c", false, None),
+                ("c", false, Some("c.rs")),
+            ]
         );
     }
 

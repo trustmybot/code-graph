@@ -1645,14 +1645,24 @@ impl Resolver {
         Ok(held.and_then(|held| self.declared_symbol(held, true)))
     }
 
-    /// The symbol a Rust value read of the module at the path `module` names. In a macro's input it is no tuple
-    /// struct, whose name is as often written there as a type.
-    fn rust_value(&self, from: &str, module: &str, edge: &ExtractedEdge) -> Option<u64> {
-        self.rust_modules
-            .value_of(from, module, &edge.dst_name)
-            .and_then(|id| self.candidate(id))
-            .filter(|c| edge.in_macro != Some(1) || c.kind != labels::TYPE)
-            .map(|c| c.id)
+    /// The symbol a Rust value read, or a call, of the module at the path `module` names, `name`
+    /// there. A read in a macro's input is of no tuple struct, whose name is as often written there as a
+    /// type, and a call is of no constant of an inline module, as within a file.
+    fn rust_value(
+        &self,
+        from: &str,
+        module: &str,
+        name: &str,
+        edge: &ExtractedEdge,
+    ) -> Option<u64> {
+        let id = self.rust_modules.value_of(from, module, name)?;
+        let found = self.candidate(id)?;
+        let is_other = if edge.call == Some(1) {
+            found.kind == labels::FIELD
+        } else {
+            edge.in_macro == Some(1) && found.kind == labels::TYPE
+        };
+        (!is_other).then_some(found.id)
     }
 
     /// The symbol a name a module holds is, when it is one: a function or a class, or with `data`
@@ -1774,7 +1784,13 @@ impl Resolver {
             && kind == VALUE_REFERENCE
             && from.ends_with(RUST_FILE)
         {
-            return Ok(exact(self.rust_value(from, module, edge)));
+            return Ok(exact(self.rust_value(from, module, &edge.dst_name, edge)));
+        }
+        if edge.call == Some(1)
+            && from.ends_with(RUST_FILE)
+            && let Some([module, name]) = edge.key.as_deref()
+        {
+            return Ok(exact(self.rust_value(from, module, name, edge)));
         }
         // A JSX element names its component, which a const may hold (`const Card = memo(...)`): an
         // `instantiates` edge that is no call. A class's `extends` clause makes the same edge.

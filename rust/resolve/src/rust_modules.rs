@@ -172,7 +172,8 @@ struct Written {
     lines: Vec<Line>,
     /// Of them, the ones that declare each file in some reading of the files they are in.
     lines_to: HashMap<String, Vec<usize>>,
-    /// The files a `#[path]` attribute or a macro's input may make a module of, wherever it is.
+    /// The files a `#[path]` attribute or a macro's input may make a module of, wherever it is, and
+    /// those an `include!` takes in.
     placed: HashSet<String>,
     /// The files the graph does not read, whose lines are not known, by the folder of their package.
     unread: HashMap<String, Vec<String>>,
@@ -286,7 +287,17 @@ impl Written {
                             }
                         }
                     }
-                    ExtractedExport::Macro { module, by_path } => {
+                    // What a file of the commit that is read writes there is known, and its lines
+                    // look for their files as those of one a `#[path]` attribute names.
+                    ExtractedExport::Macro {
+                        includes: Some(path),
+                        ..
+                    } if exports.contains_key(&included_by(file, path)) => {
+                        written.placed.insert(included_by(file, path));
+                    }
+                    ExtractedExport::Macro {
+                        module, by_path, ..
+                    } => {
                         written.macro_callers.push(MacroCaller {
                             file: file.clone(),
                             inline: names_in(module),
@@ -886,6 +897,11 @@ impl<'a> Reading<'a> {
     }
 }
 
+/// The file `include!` of `path` takes in, written in `file`.
+fn included_by(file: &str, path: &str) -> String {
+    posix::join(&[posix::dirname(file).as_str(), path])
+}
+
 /// The folders `file` may keep its child modules in: its own as a root does, or the one of its stem.
 fn both_folders(file: &str) -> [String; 2] {
     [posix::dirname(file), stem_folder(file)]
@@ -1218,8 +1234,39 @@ mod tests {
         read_by_f_beside(files, &[])
     }
 
-    /// The same beside the files `unread`, which are there and not read.
+    /// The same beside the files `unread`, which are there and not read. A call of a function in the
+    /// constant's place goes to the same file.
     fn read_by_f_beside(files: &[(&str, &str)], unread: &[&str]) -> Option<String> {
+        let read = used_by_f(files, unread, "references");
+        let with_calls = files.iter().map(|(file, text)| (*file, calling(text)));
+        let with_calls: Vec<(&str, String)> = with_calls.collect();
+        let of_calls: Vec<(&str, &str)> =
+            with_calls.iter().map(|(f, t)| (*f, t.as_str())).collect();
+        let called = used_by_f(&of_calls, unread, "calls");
+        assert_eq!(called, read, "a call and a read in {files:?}");
+        read
+    }
+
+    /// The text with each constant made a function that `f` calls.
+    fn calling(text: &str) -> String {
+        let mut text = text.to_string();
+        for name in ["K", "MAX"] {
+            text = text
+                .replace(&format!("{name} }}"), &format!("{name}() }}"))
+                .replace(
+                    &format!("const {name}: u8 = "),
+                    &format!("const fn {name}() -> u8 {{ 0 + "),
+                );
+        }
+        let mut parts = text.split("{ 0 + ");
+        let first = parts.next().unwrap_or_default().to_string();
+        parts.fold(first, |whole, part| {
+            whole + "{ " + &part.replacen(';', " }", 1)
+        })
+    }
+
+    /// The file of what `f` uses by its one edge of the kind `kind`.
+    fn used_by_f(files: &[(&str, &str)], unread: &[&str], kind: &str) -> Option<String> {
         let mut exports = HashMap::new();
         let mut targets = HashMap::new();
         let mut read = Vec::new();
@@ -1247,8 +1294,18 @@ mod tests {
             exports.insert(file.to_string(), with_ids.collect());
             let of_f = edges
                 .into_iter()
-                .filter(|e| e.kind == "references" && symbols[e.src].qualified_name.ends_with('f'));
-            read.extend(of_f.map(|e| (file, e.target.map(id), e.hint, e.dst_name)));
+                .filter(|e| e.kind == kind && symbols[e.src].qualified_name.ends_with('f'));
+            read.extend(of_f.map(|e| match e.key.as_deref() {
+                Some([module, name]) => {
+                    (file, e.target.map(id), Some(module.clone()), name.clone())
+                }
+                _ => (
+                    file,
+                    e.target.map(id),
+                    e.hint.filter(|_| kind == "references"),
+                    e.dst_name,
+                ),
+            }));
         }
         let paths = files.iter().map(|(file, _)| file).chain(unread);
         let tree = ModuleTree::new(&exports, paths.map(|file| file.to_string()));
@@ -1259,7 +1316,7 @@ mod tests {
             })
         });
         let target = found.next();
-        assert_eq!(found.next(), None, "one read of f");
+        assert_eq!(found.next(), None, "one use by f");
         target.map(|id| targets[&id].to_string())
     }
 
@@ -1845,6 +1902,68 @@ mod tests {
             ],
             None,
         ),
+        (
+            "a module of a folder a path moves in a macro's input",
+            &[
+                (
+                    "src/lib.rs",
+                    r#"macro_rules! m { ($($t:tt)*) => { $($t)* } } pub const K: u8 = 1; m! { #[path = "../plat"] /* c */ pub(crate) mod sys { pub mod main; } }"#,
+                ),
+                (
+                    "plat/main.rs",
+                    "pub const K: u8 = 2; pub const fn f() -> u8 { crate::K }",
+                ),
+            ],
+            None,
+        ),
+        (
+            "a module of a build script that takes a source file in",
+            &[
+                ("build.rs", r#"include!("src/cli.rs"); fn main() {}"#),
+                ("src/lib.rs", "pub const K: u8 = 1; pub mod cli; pub mod r;"),
+                ("src/cli.rs", "pub const K: u8 = 2;"),
+                ("src/r.rs", "pub const fn f() -> u8 { crate::K }"),
+            ],
+            Some("src/lib.rs"),
+        ),
+        (
+            "a file taken in by two crates",
+            &[
+                (
+                    "build.rs",
+                    r#"include!("src/cli.rs"); pub const K: u8 = 3; fn main() {}"#,
+                ),
+                ("src/lib.rs", "pub const K: u8 = 1; pub mod cli;"),
+                ("src/cli.rs", "pub const fn f() -> u8 { crate::K }"),
+            ],
+            None,
+        ),
+        (
+            "a module of a file that is taken in",
+            &[
+                (
+                    "src/lib.rs",
+                    r#"pub const K: u8 = 1; include!("gen/mods.rs");"#,
+                ),
+                ("src/gen/mods.rs", "pub mod main;"),
+                (
+                    "src/gen/main.rs",
+                    "pub const K: u8 = 2; pub const fn f() -> u8 { crate::K }",
+                ),
+            ],
+            None,
+        ),
+        (
+            "a module of a file taken in that is not read",
+            &[
+                ("src/lib.rs", r#"pub const K: u8 = 1; include!("mods.in");"#),
+                (
+                    "src/cmd/main.rs",
+                    "pub const K: u8 = 2; pub const fn f() -> u8 { crate::K }",
+                ),
+            ],
+            None,
+        ),
     ];
 
     #[test]
@@ -2103,6 +2222,44 @@ mod tests {
                 ),
                 ("src/a.rs", "pub const K: u8 = 1;"),
                 ("src/b.rs", "pub const K: u8 = 2;"),
+            ],
+            None,
+        ),
+        (
+            "the same under the cfg of the use",
+            &[
+                (
+                    "src/lib.rs",
+                    "pub mod a; pub mod b; use crate::a::*; #[cfg(w)] use crate::b::K; #[cfg(w)] pub const fn f() -> u8 { K }",
+                ),
+                ("src/a.rs", "pub const K: u8 = 1;"),
+                ("src/b.rs", "pub const K: u8 = 2;"),
+            ],
+            Some("src/b.rs"),
+        ),
+        (
+            "a first name under the cfg of the read",
+            &[
+                (
+                    "src/lib.rs",
+                    "#[cfg(w)] mod os; #[cfg(all(w, not(v)))] pub const fn f() -> u8 { os::K }",
+                ),
+                ("src/os.rs", "pub const K: u8 = 1;"),
+            ],
+            Some("src/os.rs"),
+        ),
+        (
+            "an item under cfg beside a glob, from another file",
+            &[
+                (
+                    "src/lib.rs",
+                    "mod a; mod b; pub const fn f() -> u8 { b::K }",
+                ),
+                ("src/a.rs", "pub const K: u8 = 1;"),
+                (
+                    "src/b.rs",
+                    "pub use crate::a::*; #[cfg(w)] pub const K: u8 = 2;",
+                ),
             ],
             None,
         ),

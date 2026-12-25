@@ -10,7 +10,7 @@ use crate::tree16::{Source16, children, named};
 pub(super) const CFG: &str = "cfg";
 /// The configuration option set in a test build (conditional-compilation.html#test), and the last
 /// segment of an attribute that makes a function a test (attributes/testing.html), as in `#[tokio::test]`.
-const TEST: &str = "test";
+pub(super) const TEST: &str = "test";
 /// The attributes that make a function a test under a name of their own: rstest's, test-case's two,
 /// quickcheck_macros', proptest's and wasm-bindgen-test's.
 const FRAMEWORK_TESTS: &[&str] = &[

@@ -199,6 +199,8 @@ export interface ExtractedEdge {
   // In Python, on an edge that names a member of a dotted name, the module that name may be: a
   // module as an import writes it, then each name looked up from there, ['pkg', 'conf'] for `conf`
   // under `from pkg import conf`; on an `import` statement's edge, the module the statement binds.
+  // On a call in Rust of a name the file's own scopes do not prove, the module that may declare it,
+  // from the file's own module or the crate's root, `self::rates`, then its name there.
   key?: string[];
   // On a call of a holder, a parameter or a class's field, the default value the file gives it: a
   // call that nothing resolves may run it, since the holder can be given another value. `value` is
@@ -283,7 +285,7 @@ export type Bound = 'function' | 'value' | 'import' | 'self' | 'loaded' | 'loade
 //   `module` as in item, an inline module that a `#[path]` moves by that path;
 // - macro: the module `module` of a Rust file calls a macro in an item's place, which may write a
 //   `mod` line of any name; `module` as in placed, and `by_path` when a
-//   `#[path]` moves it.
+//   `#[path]` moves it; `includes` is the file an `include!` takes in, a path from the file's folder.
 export type ExtractedExport =
   | { kind: 'name'; name: string; original: string; source: string | null; target?: number }
   | { kind: 'held'; name: string; original: string; source: string }
@@ -292,7 +294,7 @@ export type ExtractedExport =
   | { kind: 'all'; names: string[] | null }
   | { kind: 'item'; module: string; name: string; is: RustModuleItem }
   | { kind: 'placed'; module: string; path: string }
-  | { kind: 'macro'; module: string; by_path: boolean };
+  | { kind: 'macro'; module: string; by_path: boolean; includes?: string };
 
 // What a name of a Rust module is:
 // - value: the row of a function, a tuple struct, a `const` or a `static`, on proof;

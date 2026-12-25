@@ -214,7 +214,9 @@ pub struct ExtractedEdge {
     /// On a `reads_config` edge, the path of the key the code reads, outermost part first (`key`).
     /// In Python, on an edge that names a member of a dotted name, the module that name may be: a
     /// module as an import writes it, then each name looked up from there; on an `import`
-    /// statement's edge, the module the statement binds. On a use of a type, see `TYPE_USE`.
+    /// statement's edge, the module the statement binds. On a use of a type, see `TYPE_USE`. On a
+    /// call in Rust of a name the file's own scopes do not prove, the module that may declare it, as
+    /// `ModuleItem::Used` writes one, then its name there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<Vec<String>>,
     /// On a call of a holder, a parameter or a class's field, the default value the file gives it
@@ -361,8 +363,14 @@ pub enum ExtractedExport {
     Placed { module: String, path: String },
     /// A module of a Rust file calls a macro in an item's place, which may write a `mod` line of any
     /// name: `module` as in `Placed`, for the folder that line looks for its file in, and `by_path`
-    /// when a `#[path]` moves it.
-    Macro { module: String, by_path: bool },
+    /// when a `#[path]` moves it. The macro is `include!` of the file `includes`, a path from the
+    /// file's folder: what it writes is in that file.
+    Macro {
+        module: String,
+        by_path: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        includes: Option<String>,
+    },
 }
 
 /// What a name of a Rust module is (`ExtractedExport::Item`).

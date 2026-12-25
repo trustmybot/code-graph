@@ -125,19 +125,26 @@ fn modules_around(node: Node<'_>, src: &Source16) -> Vec<String> {
 fn folders_around(node: Node<'_>, src: &Source16) -> Vec<String> {
     let mut around: Vec<Node<'_>> = ancestors(node).filter(|n| n.kind() == MOD_ITEM).collect();
     around.reverse();
-    let mut folders = vec![Vec::new()];
-    for module in around {
+    let given = around.into_iter().map(|module| {
         let mut given = paths_of(module, src);
         given.extend(field_text(module, "name", src).map(|name| plain(&name)));
-        folders = folders
-            .iter()
-            .flat_map(|outer: &Vec<String>| {
-                let given = given.iter();
-                given.map(|own| [outer.as_slice(), std::slice::from_ref(own)].concat())
-            })
-            .collect();
-    }
-    folders.iter().map(|names| names.join("::")).collect()
+        given
+    });
+    given.fold(vec![String::new()], |folders, given| {
+        folders_below(&folders, &given)
+    })
+}
+
+/// Each folder that a module of one of the names `given` may stand for in one of `folders`.
+fn folders_below(folders: &[String], given: &[String]) -> Vec<String> {
+    let below = folders.iter().flat_map(|outer| {
+        let given = given.iter();
+        given.map(move |own| match outer.as_str() {
+            "" => own.clone(),
+            _ => format!("{outer}::{own}"),
+        })
+    });
+    below.collect()
 }
 
 /// The path, written inside the modules `around`, that starts at one of them or outside: from the
@@ -187,11 +194,11 @@ fn module_among<'t>(
 }
 
 impl<'t> RustFile<'_, 't> {
-    /// Where a name read as a value at `at`, which no item of its scopes declares, may be declared: the
-    /// module and the name there. A name alone is what a `use` brings in, `RATE`, unless a local
+    /// Where a name read as a value or called at `at`, which no item of its scopes declares, may be
+    /// declared: the module and the name there. A name alone is what a `use` brings in, `RATE`, unless a local
     /// variable or a generic parameter hides it; a longer path starts at a module, which no local
     /// variable hides, `rates::RATE`. `past_open` as `lookup` reads it.
-    pub(super) fn read_path(&mut self, at: Node<'t>, past_open: bool) -> Option<(String, String)> {
+    pub(super) fn used_from(&mut self, at: Node<'t>, past_open: bool) -> Option<(String, String)> {
         let written = names_of(at, self.src)?;
         let mut path = match written.as_slice() {
             [_] => {
@@ -199,7 +206,9 @@ impl<'t> RustFile<'_, 't> {
                 if self.bound_locally(at, &name) || self.generic_around(at, &name) {
                     return None;
                 }
-                let Binding::Used(declaration) = self.lookup_read(at, &name, past_open)? else {
+                let Binding::Used(declaration) =
+                    self.lookup_used(at, &name, Space::Values, past_open)?
+                else {
                     return None;
                 };
                 let brought = used(declaration, self.src)
@@ -231,12 +240,8 @@ impl<'t> RustFile<'_, 't> {
                 .filter(|_| is_moved && node.child_by_field_name("body").is_none());
             name.map_or(Vec::new(), |name| files_of(&name).to_vec())
         } else {
-            for name in modules_written_around(node, src) {
-                for folder in &mut folders {
-                    let is_top = folder.is_empty();
-                    folder.push_str(if is_top { "" } else { "::" });
-                    folder.push_str(&name);
-                }
+            for given in modules_written_around(node, src) {
+                folders = folders_below(&folders, &given);
             }
             files_placed(node, src)
         };
@@ -258,15 +263,19 @@ impl<'t> RustFile<'_, 't> {
             .scopes
             .entry(holder.id())
             .or_insert_with(|| scope_of(holder, src));
-        if !scope.macros {
+        let called: BTreeSet<Option<String>> = scope.macros.iter().cloned().collect();
+        if called.is_empty() {
             return;
         }
         let own = modules_around(holder, src).join("::");
         for module in folders_around(holder, src) {
-            self.out.export(ExtractedExport::Macro {
-                by_path: module != own,
-                module,
-            });
+            for includes in &called {
+                self.out.export(ExtractedExport::Macro {
+                    by_path: module != own,
+                    module: module.clone(),
+                    includes: includes.clone(),
+                });
+            }
         }
     }
 
@@ -421,7 +430,7 @@ impl<'t> RustFile<'_, 't> {
         let found = module_among(bindings, first, past_uses, src)?;
         // In a build without the item, a crate may have the name of a path's first
         // (names/preludes.html#extern-prelude), whatever the scopes hold.
-        if past_uses && found.is_conditional(src) {
+        if past_uses && found.may_be_missing(node, src) {
             return None;
         }
         match found {
@@ -673,6 +682,58 @@ mod tests {
                 "Ten self::inner::deep",
             ]
         );
+    }
+
+    /// What each call the file does not prove may be, as its module and its name there.
+    fn called(body: &str) -> Vec<String> {
+        let text = format!(
+            "mod rates;\nmod shade;\nuse rates::{{self as r, helper, sub::{{self}}, stack as pile}};\nuse shade::shade;\n#[cfg(windows)]\nmod os;\nfn own() {{}}\nmod till {{ use super::own; fn pay() {{ {body} }} }}\nfn pay() {{ {body} }}\n"
+        );
+        let extraction = extract_rust("src/lib.rs", &text).expect("parsed");
+        let calls = extraction.edges.iter().filter(|e| e.call == Some(1));
+        let through = calls.filter_map(|e| e.key.as_ref().map(|key| key.join(" ")));
+        through.collect()
+    }
+
+    #[test]
+    fn a_call_names_the_module_and_the_function_there_as_a_read_does() {
+        for (body, of_till, of_file) in [
+            ("own();", "self own", ""),
+            ("helper(1);", "", "self::rates helper"),
+            ("helper::<u8>(1);", "", "self::rates helper"),
+            ("(helper)(1);", "", "self::rates helper"),
+            ("pile(1);", "", "self::rates stack"),
+            ("shade(1);", "", "self::shade shade"),
+            ("rates::helper(1);", "", "self::rates helper"),
+            ("r::sub::helper(1);", "", "self::rates::sub helper"),
+            ("sub::helper(1);", "", "self::rates::sub helper"),
+            ("self::own();", "self::till own", "self own"),
+            ("super::own();", "self own", "self::super own"),
+            ("crate::own();", "crate own", "crate own"),
+            // A crate may have the name in the builds without the module.
+            ("os::sep();", "", ""),
+            ("#[cfg(windows)] os::sep();", "", "self::os sep"),
+            // A local variable hides the function and no module.
+            ("let helper = 1; helper(1);", "", ""),
+            ("let rates = 1; rates::helper(1);", "", "self::rates helper"),
+            // A method, another crate's, a glob's and a block's own.
+            (
+                "rates.helper(1); serde::helper(1); ::rates::helper(1);",
+                "",
+                "",
+            ),
+            ("use rates::*; stack(1);", "", ""),
+            ("fn helper(n: u8) {} helper(1);", "", ""),
+            ("log!(1); helper(1);", "", ""),
+            // What the input of a macro calls is a candidate of its file alone.
+            ("dbg!(helper(1));", "", ""),
+        ] {
+            let want: Vec<&str> = [of_till, of_file]
+                .into_iter()
+                .filter(|w| !w.is_empty())
+                .collect();
+            assert_eq!(called(body), want, "{body}");
+        }
     }
 
     #[test]
