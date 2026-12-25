@@ -61,7 +61,7 @@ describe("the shared names and helpers", () => {
   test("the edge sets, short names and setting names are the TypeScript ones", () => {
     const sets = JSON.parse(addon().resolveEdgeSets()) as { proofOnly: string[] };
     frozen.expect("the edge sets", sets);
-    expect(sets.proofOnly).toEqual(["reads_config", "reads_field", "writes_field", "references", "reads_file", "uses_type", "re_exports", "implements"]);
+    expect(sets.proofOnly).toEqual(["reads_config", "reads_field", "writes_field", "references", "reads_file", "uses_type", "re_exports", "implements", "in_package", "imports_package"]);
     for (const [kind, name] of [
       ["method", "Box.open"],
       ["method", "a.b.Box.open"],
@@ -84,6 +84,7 @@ describe("the shared names and helpers", () => {
     const native = paths.map((p) => addon().isImportConfigPath(p));
     frozen.expect("isImportConfigPath", native);
     expect(native.filter(Boolean)).toHaveLength(6);
+    expect(["go.mod", "a/go.mod", "go.mod.txt", "go.sum"].map((p) => addon().isImportConfigPath(p))).toEqual([true, true, false, false]);
   });
 
   test("relative and Python imports name the same files", () => {

@@ -67,7 +67,7 @@ function onGraph<T>(work: (db: ReturnType<typeof openGraphDb>) => T): T {
 function declare(): void {
   onGraph((db) => {
     const area = (input: Parameters<typeof upsertArea>[2]) => expect(upsertArea(db, PLANNER, input, commit)).toHaveProperty("area");
-    area({ name: "payments", purpose: "Cards and invoices.", include: ["src/pay/**"], exclude: ["src/pay/cards/**"], placements: [{ path: "src/utils.ts", qualifiedName: "formatInvoice" }] });
+    area({ name: "payments", purpose: "Cards and invoices.", include: ["src/pay/**"], exclude: ["src/pay/cards/**"], symbols: [{ path: "src/utils.ts", qualifiedName: "formatInvoice" }] });
     // Sorts before its parent, so an import must link a parent that follows its child.
     area({ name: "cards", purpose: "Card \"checks\", naïve.", include: ["src/pay/cards"], exclude: [], parent: "payments" });
     area({ name: TESTS_AREA, purpose: "Every test.", include: ["qa/**"], exclude: ["qa/old/**"] });

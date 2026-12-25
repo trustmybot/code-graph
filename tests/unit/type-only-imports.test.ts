@@ -1,5 +1,5 @@
 // The mark of an import that takes a type alone, and the filters of the edges between areas that read
-// it and the files' lanes: `import type` and its forms in TypeScript, an import under
+// it and the files' types of code: `import type` and its forms in TypeScript, an import under
 // `if TYPE_CHECKING:` in Python, the same by either strategy; and `edges` narrowed by them in each of
 // its views, with one answer from the command, the MCP server and the package.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
@@ -160,14 +160,14 @@ describe.each(["name-based", "type-based"])("an import that takes a type alone, 
     expect(edges({ imports: "loading" })).toMatchObject({ edges: 6, rows: [{ from: "cli", to: "engine", count: 6 }, { from: "tests", to: "engine", count: 1 }] });
   });
 
-  test("narrows by the lane of each side, so the tests of an area that load code of another are one lookup", () => {
-    expect(edges({ from: "cli", to: "engine", imports: "loading", fromLane: "test" })).toEqual({
+  test("narrows by the type of code of each side, so the tests of an area that load code of another are one lookup", () => {
+    expect(edges({ from: "cli", to: "engine", imports: "loading", fromCodeType: "test" })).toEqual({
       view: "pairs",
       from: "cli",
       to: "engine",
       kind: null,
       imports: "loading",
-      fromLane: "test",
+      fromCodeType: "test",
       offset: 0,
       limit: 20,
       total: 1,
@@ -175,13 +175,13 @@ describe.each(["name-based", "type-based"])("an import that takes a type alone, 
       pairs: [{ source: "tests/cli/run.test.ts", target: "src/engine/model.ts", count: 1, samples: [{ caller: "tests/cli/run.test.ts", callee: "load", kind: "import", line: 1, typeOnly: false }], more: 0 }],
     });
     const both = edges({ from: "cli", kind: "import" }).edges;
-    expect(edges({ from: "cli", kind: "import", fromLane: "test" }).edges).toBe(2);
-    expect(edges({ from: "cli", kind: "import", fromLane: "product" }).edges).toBe(both - 2);
-    expect(edges({ to: "engine", kind: "import", toLane: "product" }).edges).toBe(both);
-    expect(edges({ to: "engine", kind: "import", toLane: "test" })).toMatchObject({ edges: 0, rows: [] });
-    expect(edges({ fromLane: "test", kind: "import" })).toMatchObject({ view: "matrix", rows: [{ from: "cli", to: "engine", count: 2 }, { from: "tests", to: "engine", count: 2 }] });
-    // A call has a lane as an import has, and says nothing of types.
-    const calls = edges({ from: "cli", to: "engine", kind: "call", fromLane: "test" });
+    expect(edges({ from: "cli", kind: "import", fromCodeType: "test" }).edges).toBe(2);
+    expect(edges({ from: "cli", kind: "import", fromCodeType: "product" }).edges).toBe(both - 2);
+    expect(edges({ to: "engine", kind: "import", toCodeType: "product" }).edges).toBe(both);
+    expect(edges({ to: "engine", kind: "import", toCodeType: "test" })).toMatchObject({ edges: 0, rows: [] });
+    expect(edges({ fromCodeType: "test", kind: "import" })).toMatchObject({ view: "matrix", rows: [{ from: "cli", to: "engine", count: 2 }, { from: "tests", to: "engine", count: 2 }] });
+    // A call has a type of code as an import has, and says nothing of types.
+    const calls = edges({ from: "cli", to: "engine", kind: "call", fromCodeType: "test" });
     if (calls.view !== "pairs") throw new Error(`expected pairs, got ${calls.view}`);
     expect(calls.pairs[0]!.samples).toEqual([{ caller: "checks", callee: "load", kind: "call", line: 3 }]);
   });
@@ -191,13 +191,13 @@ describe.each(["name-based", "type-based"])("an import that takes a type alone, 
     await client.connect(new StdioClientTransport({ command: ensureCliBinary(), args: ["mcp", "--repo", repo], stderr: "ignore" }));
     try {
       for (const areas of [{ from: "cli", to: "engine" }, { from: "cli" }, { to: "engine" }, {}]) {
-        for (const filters of [{ imports: "type-only" }, { imports: "loading", fromLane: "test", toLane: "product" }, { kind: "call", fromLane: "product" }] as const) {
+        for (const filters of [{ imports: "type-only" }, { imports: "loading", fromCodeType: "test", toCodeType: "product" }, { kind: "call", fromCodeType: "product" }] as const) {
           const asked: AreaEdgesOptions = { ...areas, ...filters };
           const answer = JSON.parse(JSON.stringify(edges(asked)));
-          const dashed = Object.entries(asked).flatMap(([name, value]) => [`--${name.replace("Lane", "-lane")}`, String(value)]);
+          const dashed = Object.entries(asked).flatMap(([name, value]) => [`--${name.replace("CodeType", "-code-type")}`, String(value)]);
           const { graph: _graph, freshness: _freshness, ...printed } = JSON.parse(await run("edges", ...dashed, "--json"));
           expect(printed).toMatchObject(answer);
-          const snake = Object.fromEntries(Object.entries(asked).map(([name, value]) => [name.replace("Lane", "_lane"), value]));
+          const snake = Object.fromEntries(Object.entries(asked).map(([name, value]) => [name.replace("CodeType", "_code_type"), value]));
           const reply = (await client.callTool({ name: "code_graph_edges", arguments: snake })) as { content: { text: string }[] };
           expect(JSON.parse(reply.content[0]!.text)).toMatchObject(answer);
         }
@@ -205,10 +205,10 @@ describe.each(["name-based", "type-based"])("an import that takes a type alone, 
     } finally {
       await client.close();
     }
-    const text = await run("edges", "--from", "cli", "--to", "engine", "--imports", "type-only", "--from-lane", "test");
+    const text = await run("edges", "--from", "cli", "--to", "engine", "--imports", "type-only", "--from-code-type", "test");
     expect(text).toContain("type-only imports from cli (test files) to engine: 1 edge in 1 file pair");
     expect(text).toMatch(/import tests\/cli\/run\.test\.ts -> Row {2}line 2 {2}type-only/);
-    expect(await run("edges", "--imports", "loading", "--to-lane", "test")).toContain("No loading imports between areas, to test files.");
+    expect(await run("edges", "--imports", "loading", "--to-code-type", "test")).toContain("No loading imports between areas, to test files.");
   });
 
   test("a value a filter does not take is refused, and so are type-only calls", async () => {
@@ -218,12 +218,12 @@ describe.each(["name-based", "type-based"])("an import that takes a type alone, 
       return err.join("\n");
     };
     expect(await refusal("--imports", "types")).toContain("--imports must be type-only or loading, got types");
-    expect(await refusal("--from-lane", "prod")).toContain("--from-lane must be test or product, got prod");
-    expect(await refusal("--to-lane", "")).toContain("--to-lane must be test or product, got ");
+    expect(await refusal("--from-code-type", "prod")).toContain("--from-code-type must be test or product, got prod");
+    expect(await refusal("--to-code-type", "")).toContain("--to-code-type must be test or product, got ");
     expect(await refusal("--imports", "loading", "--kind", "call")).toContain("does not go with --kind call");
     expect(() => edges({ imports: "types" as never })).toThrow("imports must be type-only or loading, got types");
-    expect(() => edges({ fromLane: "prod" as never })).toThrow("fromLane must be test or product, got prod");
-    expect(() => edges({ toLane: "prod" as never })).toThrow("toLane must be test or product, got prod");
+    expect(() => edges({ fromCodeType: "prod" as never })).toThrow("fromCodeType must be test or product, got prod");
+    expect(() => edges({ toCodeType: "prod" as never })).toThrow("toCodeType must be test or product, got prod");
     expect(() => edges({ imports: "loading", kind: "call" })).toThrow("imports lists imports alone, so it does not go with kind call");
   });
 

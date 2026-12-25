@@ -19,9 +19,9 @@ const NEXT_OFFSET_FIELD: &str = "nextOffset";
 const MORE_FIELD: &str = "more";
 /// The count field of each page list that has one of its own beside `more`: an impact's.
 const LIST_MORE_FIELDS: [(&str, &str); 3] = [
-    ("mayCallers", "mayMore"),
+    ("possibleCallers", "possibleMore"),
     ("tests", "testMore"),
-    ("mayTests", "mayTestMore"),
+    ("possibleTests", "possibleTestMore"),
 ];
 
 #[derive(Clone, Debug)]
@@ -549,8 +549,8 @@ mod tests {
             ("rows", "more", "testMore"),
             ("callers", "more", "testMore"),
             ("tests", "testMore", "more"),
-            ("mayCallers", "mayMore", "more"),
-            ("mayTests", "mayTestMore", "more"),
+            ("possibleCallers", "possibleMore", "more"),
+            ("possibleTests", "possibleTestMore", "more"),
         ] {
             let items: Vec<String> = (0..40).map(|n| format!("item number {n}")).collect();
             let text = json!({ list: items, count: 7, other: 3 }).to_string();

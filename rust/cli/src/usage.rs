@@ -3,8 +3,8 @@
 pub const CONCEPT_USAGE: &str = r#"Usage: code-graph concept list [--name <name>] [--query <words>] [--path <path>] [--area <area>] [--names-only] [--gaps files|anchors] [--limit <n>] [--offset <n>]
        code-graph concept set <name> --kind flow|rule --body <text> --anchor <path[#Qualified.name]>... [--design-page <path[#heading]>]
        code-graph concept remove <name>
-  concept list     list the concepts, the flows and rules agents wrote over the code, broken ones first. With --path
-  or --area, those with an anchor there; with both, those with an anchor in both. With --gaps, what
+  concept list     list the concepts, broken ones first. A concept is a business rule or workflow written over the
+  code. With --path or --area, those with an anchor there; with both, those with an anchor in both. With --gaps, what
   the concepts leave out there, or in the whole repo:
     files     the files no concept has an anchor in
     anchors   the anchored functions, methods and classes no product code calls, as `code-graph dead`
@@ -72,8 +72,8 @@ pub const DIFF_USAGE: &str = r#"Usage: code-graph diff [<commit> [<commit>] | <c
     diff --cached [<a>]           commit a, default HEAD, against the index (also --staged)
     ... -- <path>...              list only the symbols in these paths; callers and tests outside them still show
   List the symbols the candidate side added, removed and changed against the base side, each
-  changed or removed one with, on the base, its callers in production code (may edges apart,
-  labelled), its test callers (every call, read or write from test code), its readers (field and
+  changed or removed one with, on the base, its callers in production code (possible, unproven
+  ones apart, labelled), its test callers (every call, read or write from test code), its readers (field and
   settings reads) and writers (field writes) in production code, the unresolved references to its
   name, which may or may not mean it, and its tests; each changed one also with the references it
   gained and lost. A symbol counts as changed when the text of its lines or its signature changed,
@@ -116,7 +116,7 @@ pub const DUPLICATES_USAGE: &str = r#"Usage: code-graph duplicates [--by name|si
   --json         print machine output
   --help         print this help"#;
 
-pub const EDGES_USAGE: &str = r#"Usage: code-graph edges [--from <area>] [--to <area>] [--kind call|import] [--imports type-only|loading] [--from-lane test|product] [--to-lane test|product] [--limit <n>] [--offset <n>]
+pub const EDGES_USAGE: &str = r#"Usage: code-graph edges [--from <area>] [--to <area>] [--kind call|import] [--imports type-only|loading] [--from-code-type test|product] [--to-code-type test|product] [--limit <n>] [--offset <n>]
   List the calls and imports that cross from one area (a module, package or layer) into another,
   to check a module boundary or dependency rule. Only resolved edges count.
   With --from and --to, the file pairs between them with sample edges; with one of them, the
@@ -128,8 +128,8 @@ pub const EDGES_USAGE: &str = r#"Usage: code-graph edges [--from <area>] [--to <
   --imports <use> only imports, and of them those that take a type alone and load no code
                   (type-only: `import type`, or under `if TYPE_CHECKING:`) or the rest (loading).
                   A TypeScript import not marked `type` counts as loading, even if used only as a type
-  --from-lane <lane> only edges whose source file is test code (test) or not (product)
-  --to-lane <lane>   only edges whose target file is test code (test) or not (product)
+  --from-code-type <type> only edges whose source file is test code (test) or not (product)
+  --to-code-type <type>   only edges whose target file is test code (test) or not (product)
   --limit <n>     how many pairs or rows to show (1 to 100); default 20
   --offset <n>    how many pairs or rows to skip; default 0
   --ref <ref>    the commit to compare the graph to; default HEAD
@@ -152,16 +152,16 @@ pub const FIND_USAGE: &str = r#"Usage: code-graph find <query>
   --json         print machine output
   --help         print this help"#;
 
-pub const IMPACT_USAGE: &str = r#"Usage: code-graph impact <name or file> [--path <file>] [--depth <n>] [--may] [--limit <n>] [--offset <n>]
+pub const IMPACT_USAGE: &str = r#"Usage: code-graph impact <name or file> [--path <file>] [--depth <n>] [--include-possible] [--limit <n>] [--offset <n>]
   List what a change to a symbol (or to each symbol of a file) may break: its callers at every depth
   over proven calls and constructions, each with its depth, then the tests that cover the symbol or
   any caller. Code that runs a script in a process of its own is listed as running it, and is
-  followed as a caller is. A cycle is walked once. With --may, callers reached only through a may edge, a possible
-  but unproven call, are listed apart and labelled, never counted with the proven ones.
-  A page cuts the tests too: testMore and mayTestMore count those that follow it.
+  followed as a caller is. A cycle is walked once. With --include-possible, callers reached
+  only through a possible (unproven) call are listed apart and labelled, never counted with the proven ones.
+  A page cuts the tests too: testMore and possibleTestMore count those that follow it.
   --path <file>  the symbol's file, when several share the name (or write path#name)
   --depth <n>    the most calls away to walk, 1 or more; no limit by default
-  --may          walk may edges too, and list their callers and tests apart
+  --include-possible  follow possible (unproven) calls too, and list their callers and tests apart
   --limit <n>    callers per page, and tests per page, 1 to 500; default 50
   --offset <n>   callers and tests to skip, to read the next page; default 0
   --ref <ref>    the commit to compare the graph to; default HEAD
@@ -172,7 +172,7 @@ pub const IMPACT_USAGE: &str = r#"Usage: code-graph impact <name or file> [--pat
 pub const KNOWLEDGE_USAGE: &str = r#"Usage: code-graph knowledge export [--out <file>]
        code-graph knowledge import <file>
   Keep what people and agents declared in the graph, which no build can make again: the areas with
-  their placements, the concepts with their anchors and design page, and the named databases.
+  the symbols they hold by name, the concepts (business rules and workflows) with their anchors and design page, and the named databases.
   export         write them all as indented JSON, sorted by name, to --out or else to standard output;
                  the same content always gives the same text. It holds what was declared, the built-in
                  tests area included, and no id, author, time, status, commit or absolute path
@@ -281,7 +281,7 @@ Planning:
   stats       show what the graph holds
   impact      list a symbol's callers at every depth and the tests that cover them
   tests-for   list the tests to run for a change to the named symbols
-  concept     list the concepts, by place too, and what no concept covers; add, replace or remove one
+  concept     list the concepts (business rules and workflows), by place too, and what no concept covers; add, replace or remove one
 
 Coding:
   symbol      show a symbol's or a file's callers, callees and tests
@@ -336,11 +336,11 @@ pub const AREA_USAGE: &str = r#"Usage: code-graph area list
        code-graph area set <name> --purpose <text> --include <glob>... [--exclude <glob>]... [--parent <area>] [--place <path#Qualified.name>]...
        code-graph area remove <name>
   An area is a named part of the project, such as billing: find and symbol show it, --area options take it.
-  area list     list each area with its patterns, placements, file count and status, then the files in no area
+  area list     list each area with its patterns, symbols held by name, file count and status, then the files in no area
   area set      add the area, or replace the one of this name with what is given; without --place, a
                 replaced area keeps the symbols it places by name
   area remove   remove the area and what it places; not the built-in tests, nor one with areas nested in it
-  Each pattern to include must match a file, and each placement a symbol, of the layer the graph checks
+  Each pattern to include must match a file, and each --place a symbol, of the layer the graph checks
   against: the one built last, or base in a graph a host program uses. Run `code-graph index` first.
   Writes only graph.db, so nothing to commit; an index keeps the areas and checks them again.
   --purpose <text>  what the area is for, in one line

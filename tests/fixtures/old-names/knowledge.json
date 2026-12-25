@@ -1,0 +1,53 @@
+{
+  "formatVersion": 1,
+  "areas": [
+    {
+      "name": "billing",
+      "purpose": "Prices.",
+      "include": [
+        "src/shop.ts"
+      ],
+      "exclude": [],
+      "placements": [
+        {
+          "path": "src/cart.ts",
+          "qualifiedName": "pay"
+        }
+      ]
+    },
+    {
+      "name": "cart",
+      "purpose": "The cart.",
+      "include": [
+        "src/cart.ts"
+      ],
+      "exclude": [],
+      "placements": []
+    },
+    {
+      "name": "tests",
+      "purpose": "Test code: every file the test rule matches, by the common conventions of each language.",
+      "include": [],
+      "exclude": [],
+      "placements": []
+    }
+  ],
+  "concepts": [
+    {
+      "name": "Pay",
+      "kind": "flow",
+      "body": "Pays the total.",
+      "anchors": [
+        {
+          "path": "src/cart.ts",
+          "qualifiedName": "pay"
+        },
+        {
+          "path": "src/shop.ts",
+          "qualifiedName": "total"
+        }
+      ]
+    }
+  ],
+  "databases": []
+}

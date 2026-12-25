@@ -47,9 +47,13 @@ export type AreaEdgesOptions = {
    */
   imports?: ImportUse;
   /** Only edges whose source file is test code, or product code. */
-  fromLane?: Lane;
+  fromCodeType?: CodeType;
   /** Only edges whose target file is test code, or product code. */
-  toLane?: Lane;
+  toCodeType?: CodeType;
+  /** @deprecated The old name of `fromCodeType`. */
+  fromLane?: CodeType;
+  /** @deprecated The old name of `toCodeType`. */
+  toLane?: CodeType;
   /** How many pairs or rows to return, 1 to AREA_EDGES_LIMIT_MAX. */
   limit?: number;
   /** How many pairs or rows to skip. */
@@ -86,8 +90,8 @@ export type Page = {
   kind: AreaEdgeKind | null;
   /** The filters asked, each there only when it was. */
   imports?: ImportUse;
-  fromLane?: Lane;
-  toLane?: Lane;
+  fromCodeType?: CodeType;
+  toCodeType?: CodeType;
   total: number;
   offset: number;
   limit: number;
@@ -678,7 +682,7 @@ export type ImpactCaller = ImpactNode & {
   /** On code that names the symbol asked about in a type, one step from it, not a call: "open uses Row as a type". */
   typeUse?: string;
 };
-/** A caller reached only through a may edge: "may, 1 of N" when its own call is the may edge, else "may". */
+/** A caller reached only through a possible, unproven call: "possible, 1 of N" when its own call is the possible one, else "possible". */
 export type MayImpactCaller = ImpactCaller & {
   label: string;
 };
@@ -718,12 +722,12 @@ export type ImpactAnswer = {
   tests: CoveringTest[];
   testTotal: number;
   testMore: number;
-  mayCallers?: MayImpactCaller[];
-  mayTotal?: number;
-  mayMore?: number;
-  mayTests?: CoveringTest[];
-  mayTestTotal?: number;
-  mayTestMore?: number;
+  possibleCallers?: MayImpactCaller[];
+  possibleTotal?: number;
+  possibleMore?: number;
+  possibleTests?: CoveringTest[];
+  possibleTestTotal?: number;
+  possibleTestMore?: number;
 } | {
   symbol: null;
   miss: NameMiss;
@@ -769,11 +773,13 @@ export type PathAnswer = {
  * The callers of a symbol (of each symbol of a file, of a class and each of its members) at every
  * depth over must edges, each with its depth, and the code that names it in a type at depth 1, a
  * page of them by `offset` and `limit`, and the tests that cover the symbol or a caller.
- * With `may`, the callers reached only through may edges come apart, labelled, with their own tests.
+ * With `includePossible`, the callers reached only through possible, unproven calls come apart, labelled, with their own tests.
  */
 export declare function impact(db: Database, layer: string, name: string, options?: {
   path?: string;
   maxDepth?: number;
+  includePossible?: boolean;
+  /** @deprecated The old name of `includePossible`. */
   may?: boolean;
   limit?: number;
   offset?: number;
@@ -794,7 +800,7 @@ export declare function callPaths(db: Database, layer: string, fromName: string,
 
 // ---- from the deleted src/knowledge/area-placements.ts
 
-/** A function or a class an area holds by name. Two overloads of one qualified name are one placement. */
+/** A function or a class an area holds by name. Two overloads of one qualified name are one symbol here. */
 export type Placement = {
   path: string;
   qualifiedName: string;
@@ -805,11 +811,11 @@ export type Placement = {
 /** The areas of each symbol, in the order given, its main area first. */
 export declare function areasOfSymbols(db: Database, layer: string, symbols: readonly Placement[]): string[][];
 /**
- * The lane of each symbol, in the order given: test code when it is placed in tests or in a test
- * file; else production code when a placement by name puts it in another area; else by its
+ * The type of code of each symbol, in the order given: test code when it is placed in tests or in a test
+ * file; else production code when another area holds it by name; else by its
  * language's own mark (docs/CODE_GRAPH.md, "Test code and production code").
  */
-export declare function lanesOfSymbols(db: Database, layer: string, symbols: readonly Placement[]): Lane[];
+export declare function lanesOfSymbols(db: Database, layer: string, symbols: readonly Placement[]): CodeType[];
 /**
  * A filter over symbols for search and scope: a symbol is kept when any of its areas is `area` or
  * one nested in it, and dropped when any is in `skip` or nested in one; null when neither is asked.
@@ -830,7 +836,7 @@ export type Area = {
   include: string[];
   exclude: string[];
   /** The functions and classes it holds by name, each with whether the last re-check found it. */
-  placements: (Placement & {
+  symbols: (Placement & {
     present: boolean;
   })[];
   builtin: boolean;
@@ -845,8 +851,8 @@ export type Area = {
 };
 /**
  * The paths that are test files by the "tests" area: the test rule plus its include patterns, less
- * its exclude patterns. Its placements never make a file a test file: a file holding a placed test
- * function stays production code. The one rule for a file's lane, at build and after "tests" is written.
+ * its exclude patterns. The symbols it holds by name never make a file a test file: a file holding a placed test
+ * function stays production code. The one rule for a file's type of code, at build and after "tests" is written.
  */
 export declare function testFilesOf(db: Database, paths: readonly string[]): Set<string>;
 export declare function listAreas(db: Database): Area[];
@@ -855,9 +861,9 @@ export type AreaRefusal = {
   reason: string;
 };
 /**
- * Writes an area, replacing the one of the same name and its placements. Each include pattern must
- * match a file of the base branch and each placement name a symbol of it (in a graph with no `base`
- * layer, of the checkout layer built last); an area needs a pattern or a placement. The parent must exist and be top-level, and "tests" keeps its built-in rule.
+ * Writes an area, replacing the one of the same name and the symbols it holds by name. Each include pattern must
+ * match a file of the base branch and each symbol be one of it (in a graph with no `base`
+ * layer, of the checkout layer built last); an area needs a pattern or a symbol. The parent must exist and be top-level, and "tests" keeps its built-in rule.
  */
 export declare function upsertArea(db: Database, actor: Actor, input: {
   name: string;
@@ -865,6 +871,8 @@ export declare function upsertArea(db: Database, actor: Actor, input: {
   include: string[];
   exclude: string[];
   parent?: string;
+  symbols?: Placement[];
+  /** @deprecated The old name of `symbols`. */
   placements?: Placement[];
 }, commit: string): {
   area: Area;
@@ -1059,14 +1067,14 @@ export type KnowledgeRefusal = {
   reason: string;
 };
 /**
- * The areas with their placements, the concepts with their anchors and design page and the named
+ * The areas with the symbols they hold by name, the concepts with their anchors and design page and the named
  * databases, as indented JSON sorted by name. It holds what was declared, the built-in "tests" area
  * included, and no id, author, time, status or commit; the same content always gives the same text.
  */
 export declare function exportKnowledge(db: Database): string;
 /**
  * Reads the text of an export into the graph in one transaction. An entry replaces the one of its
- * name, and those the text does not name stay. One whose anchor, placement, file or design page is
+ * name, and those the text does not name stay. One whose anchor, symbol, file or design page is
  * gone is kept, marked broken as a rebuild marks it, and named in `problems`. A text with anything
  * wrong in it changes nothing. `repoDir` is the git repo the design pages are read from.
  */
@@ -1096,8 +1104,11 @@ export declare function anchorsOf(markdown: string): Set<string>;
 
 // ---- from the deleted src/knowledge/test-paths.ts
 
-export type Lane = "test" | "product";
-export declare function laneOf(path: string): Lane;
+/** Test code or production code. */
+export type CodeType = "test" | "product";
+/** @deprecated The old name of `CodeType`. */
+export type Lane = CodeType;
+export declare function laneOf(path: string): CodeType;
 
 // ---- from the deleted src/languages/registry.ts
 
@@ -1106,7 +1117,7 @@ export declare const LANGUAGES: LanguageModule[];
 export declare function languageNamed(name: string): LanguageModule | null;
 export type FileNode = {
   path: string;
-  lane: string;
+  codeType: string;
   summary: string;
   lang: string | null;
   symbols: number;
@@ -1125,7 +1136,7 @@ export type MapResult = {
 };
 /** Keeps a path in a search or a scope; built from the areas to look in and to leave out. */
 export type PathFilter = (path: string) => boolean;
-/** Keeps a function or a class in a search by its own areas: its placements, then its file's. */
+/** Keeps a function or a class in a search by its own areas: those that hold it by name, then its file's. */
 export type SymbolFilter = (symbol: {
   path: string;
   qualifiedName: string;
@@ -1137,7 +1148,7 @@ export type AreaFilters = {
 };
 /**
  * A hit on a file names the file's areas, and one on a symbol the symbol's own, the main area first.
- * Each says whether it is test code or production code: a file by its lane, a symbol as lanesOfSymbols answers it.
+ * Each says whether it is test code or production code: a file by its path and areas, a symbol as lanesOfSymbols answers it.
  */
 export type Hit = {
   kind: "symbol";
@@ -1149,12 +1160,12 @@ export type Hit = {
   signature: string;
   doc: string;
   areas?: string[];
-  lane?: Lane;
+  codeType?: CodeType;
 } | {
   kind: "file";
   path: string;
   summary: string;
-  lane: string;
+  codeType: string;
   areas?: string[];
 } | {
   kind: "dir";
@@ -1199,8 +1210,8 @@ export type CalleeRow = {
   moreLines: number;
 };
 /**
- * One symbol at the other end of may edges (CODE_GRAPH.md, "Edges on proof"), with the lines of their
- * call sites. `candidates` is the call sites' number of may edges, shown as `label`, "may, 1 of N";
+ * One symbol at the other end of possible, unproven calls (CODE_GRAPH.md, "Edges on proof"), with the lines of their
+ * call sites. `candidates` is how many targets each call site may have, shown as `label`, "possible, 1 of N";
  * call sites with another N or rule are another row.
  */
 export type MayEdgeRow = RefRow & {
@@ -1278,10 +1289,10 @@ export type SymbolCard = {
   importers: RefRow[];
   /** What it references, one row each, resolved to its definition only on proof; a read of a settings key is in `settingsRead` instead. */
   callees: CalleeRow[];
-  /** Symbols with a may edge into it (into a symbol of it, for a file), apart from `callers` and never counted in them. */
-  mayCallers: MayEdgeRow[];
-  /** Targets of may edges out of it and the unnamed functions it owns, apart from `callees` and never counted in them. */
-  mayCallees: MayEdgeRow[];
+  /** Symbols with a possible, unproven call into it (into a symbol of it, for a file), apart from `callers` and never counted in them. */
+  possibleCallers: MayEdgeRow[];
+  /** Targets of possible, unproven calls out of it and the unnamed functions it owns, apart from `callees` and never counted in them. */
+  possibleCallees: MayEdgeRow[];
   /**
    * Other symbols that read a table it writes, one row per reader and table, apart from `callers` and
    * never counted in them; the store alone, a write whose table the code does not name, gives none.
@@ -1316,8 +1327,8 @@ export type SymbolCard = {
     typeUsers?: number;
     importers: number;
     callees: number;
-    mayCallers: number;
-    mayCallees: number;
+    possibleCallers: number;
+    possibleCallees: number;
     tableReaders: number;
     settingsRead: number;
     settingReaders: number;
@@ -1351,14 +1362,14 @@ export type SymbolCard = {
     name: string;
     status: string;
   }[];
-  /** Its areas, the main one first: a file's by pattern and placement, a symbol's own as areasOfSymbols answers them. */
+  /** Its areas, the main one first: a file's by pattern and by the symbols held by name, a symbol's own as areasOfSymbols answers them. */
   areas: string[];
-  /** Test code or production code: a file's lane, or a function's or class's own, as lanesOfSymbols answers it. */
-  lane: Lane;
+  /** Test code or production code: a file's, or a function's or class's own, as lanesOfSymbols answers it. */
+  codeType: CodeType;
 };
 export type ScopeFile = {
   path: string;
-  lane: string;
+  codeType: string;
   summary: string;
   via: string[];
   areas: string[];

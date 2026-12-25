@@ -13,7 +13,7 @@ const DEFAULT_DEPTH: f64 = 2.0;
 #[serde(rename_all = "camelCase")]
 pub struct FileNode {
     pub path: String,
-    pub lane: String,
+    pub code_type: String,
     pub summary: String,
     pub lang: Option<String>,
     pub symbols: i64,
@@ -124,7 +124,7 @@ pub fn project_map(
                 .query_map(params![layer, node.path], |row| {
                     Ok(FileNode {
                         path: row.get(0)?,
-                        lane: row.get(1)?,
+                        code_type: row.get(1)?,
                         summary: row.get(2)?,
                         lang: row.get(3)?,
                         symbols: row.get(4)?,

@@ -114,8 +114,8 @@ beforeAll(async () => {
   area({ name: "core", purpose: "The core.", include: ["src/core/**"], exclude: [] });
   area({ name: "tax", purpose: "Taxes.", include: ["src/core/tax.ts"], exclude: [], parent: "core" });
   area({ name: "money", purpose: "Money.", include: ["src/core/price.ts", "src/billing/**"], exclude: [] });
-  area({ name: "pricing", purpose: "Pricing.", include: [], exclude: [], placements: [{ path: "src/core/price.ts", qualifiedName: "Pricer" }] });
-  area({ name: "placed", purpose: "One function.", include: [], exclude: [], placements: [{ path: "src/misc/placed.ts", qualifiedName: "placedFn" }] });
+  area({ name: "pricing", purpose: "Pricing.", include: [], exclude: [], symbols: [{ path: "src/core/price.ts", qualifiedName: "Pricer" }] });
+  area({ name: "placed", purpose: "One function.", include: [], exclude: [], symbols: [{ path: "src/misc/placed.ts", qualifiedName: "placedFn" }] });
   const concept = (name: string, anchors: Placement[]) => expect(upsertConcept(db, PLANNER, { name, kind: "rule", body: `The ${name} rule.`, anchors }, { repoDir: repo, commit }).concept).not.toBeNull();
   concept("rounding", [{ path: "src/core/price.ts", qualifiedName: "round" }]);
   concept("billing", [{ path: "src/billing/invoice.ts", qualifiedName: "" }, { path: "src/core/price.ts", qualifiedName: "" }]);

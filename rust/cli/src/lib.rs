@@ -9,5 +9,6 @@ pub mod declare;
 pub mod diff;
 pub mod knowledge;
 pub mod mcp;
+pub mod old_names;
 pub mod repo;
 pub mod usage;

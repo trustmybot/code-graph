@@ -410,7 +410,7 @@ describe("type-based resolution, TypeScript: may edges for a call of a local bou
     expect(at("src/locals.ts", "textOf", "local")).toEqual(["reader (1)"]);
     expect(callAt("src/locals.ts", "textOf")).toEqual(UNRESOLVED("textual"));
     const card = lookupSymbol(db, "b", "textual", "src/locals.ts").cards[0]!;
-    expect(card.mayCallees.map((r) => [r.qualifiedName, r.rule, r.label])).toEqual([["reader", "local", "may, 1 of 1"]]);
+    expect(card.possibleCallees.map((r) => [r.qualifiedName, r.rule, r.label])).toEqual([["reader", "local", "possible, 1 of 1"]]);
   });
 
   test("a returned arrow of an arrow factory is followed to the factory's named symbol", () => {
@@ -566,7 +566,7 @@ describe("type-based resolution, TypeScript: the may edges change no must edge",
 
   test("the edges, the counts of resolved, external and unresolved calls and the lookups' must answers are the same with and without the may edges", () => {
     const symbols = db.query("SELECT id, name, path FROM symbols WHERE layer = 'b' ORDER BY id").all() as { id: number; name: string; path: string }[];
-    const mustOnly = ({ mayCallers: _callers, mayCallees: _callees, more: { mayCallers: _moreCallers, mayCallees: _moreCallees, ...more }, ...card }: SymbolCard) => ({ ...card, more });
+    const mustOnly = ({ possibleCallers: _callers, possibleCallees: _callees, more: { possibleCallers: _moreCallers, possibleCallees: _moreCallees, ...more }, ...card }: SymbolCard) => ({ ...card, more });
     const snapshot = () => ({
       edges: db.query("SELECT src_id, dst_id, dst_name, kind, resolution, line, pos, hint, call_state, strategy FROM edges WHERE layer = 'b' ORDER BY rowid").all(),
       counts: symbols.map((s) => callCounts(db, s.id)),

@@ -94,8 +94,8 @@ function place(db: Database, commitSha: string, input: Partial<AreaInput> & { na
 describe("an area places functions and classes by name", () => {
   test("a placement names a symbol by its exact path and qualified name; one the base branch does not hold is refused with the name", async () => {
     await onGraph((db, sha) => {
-      const placed = upsertArea(db, PLANNER, area({ name: "billing", placements: [{ path: "src/utils.ts", qualifiedName: "formatInvoice" }] }), sha);
-      expect("area" in placed && placed.area.placements).toEqual([{ path: "src/utils.ts", qualifiedName: "formatInvoice", present: true }]);
+      const placed = upsertArea(db, PLANNER, area({ name: "billing", symbols: [{ path: "src/utils.ts", qualifiedName: "formatInvoice" }] }), sha);
+      expect("area" in placed && placed.area.symbols).toEqual([{ path: "src/utils.ts", qualifiedName: "formatInvoice", present: true }]);
       // No pattern is needed when the area places a symbol, and its file count stays in files matched by pattern.
       expect("area" in placed && placed.area.files).toBe(0);
       for (const wrong of [
@@ -104,8 +104,8 @@ describe("an area places functions and classes by name", () => {
         { path: "src/other.ts", qualifiedName: "formatInvoice" },
         { path: "src/utils.ts", qualifiedName: "" },
       ]) {
-        const refused = upsertArea(db, PLANNER, area({ name: "login", placements: [wrong] }), sha);
-        expect(refused).toEqual({ reason: `these placements name no symbol of the base branch: ${wrong.path}#${wrong.qualifiedName}` });
+        const refused = upsertArea(db, PLANNER, area({ name: "login", symbols: [wrong] }), sha);
+        expect(refused).toEqual({ reason: `these symbols are not in the base branch: ${wrong.path}#${wrong.qualifiedName}` });
       }
       expect(getArea(db, "login")).toBeNull();
       // An area with neither a pattern nor a placement is refused.
@@ -118,17 +118,17 @@ describe("an area places functions and classes by name", () => {
 
   test("writing an area again replaces its placements; removing the area removes them", async () => {
     await onGraph((db, sha) => {
-      place(db, sha, { name: "billing", placements: [{ path: "src/utils.ts", qualifiedName: "formatInvoice" }, { path: "src/utils.ts", qualifiedName: "formatInvoice" }] });
-      expect(getArea(db, "billing")!.placements.map((p) => p.qualifiedName)).toEqual(["formatInvoice"]);
-      place(db, sha, { name: "billing", include: ["src/shared"], placements: [{ path: "src/invoice.ts", qualifiedName: "Invoice" }] });
-      expect(getArea(db, "billing")!.placements.map((p) => p.qualifiedName)).toEqual(["Invoice"]);
+      place(db, sha, { name: "billing", symbols: [{ path: "src/utils.ts", qualifiedName: "formatInvoice" }, { path: "src/utils.ts", qualifiedName: "formatInvoice" }] });
+      expect(getArea(db, "billing")!.symbols.map((p) => p.qualifiedName)).toEqual(["formatInvoice"]);
+      place(db, sha, { name: "billing", include: ["src/shared"], symbols: [{ path: "src/invoice.ts", qualifiedName: "Invoice" }] });
+      expect(getArea(db, "billing")!.symbols.map((p) => p.qualifiedName)).toEqual(["Invoice"]);
       db.run("DELETE FROM areas WHERE name = 'billing'");
       expect((db.query("SELECT COUNT(*) AS n FROM area_placements").get() as { n: number }).n).toBe(0);
     });
   });
 
   test("placements are stored in their own table beside the areas and survive a rebuild", async () => {
-    await onGraph((db, sha) => place(db, sha, { name: "billing", placements: [{ path: "src/invoice.ts", qualifiedName: "Invoice" }] }));
+    await onGraph((db, sha) => place(db, sha, { name: "billing", symbols: [{ path: "src/invoice.ts", qualifiedName: "Invoice" }] }));
     await indexProject(project, store, { rebuild: true });
     await onGraph((db) => {
       const rows = db.query("SELECT a.name, p.path, p.qualified_name, p.present FROM area_placements p JOIN areas a ON a.id = p.area_id").all();
@@ -142,8 +142,8 @@ describe("a symbol's areas", () => {
   test("its placements come first, then its file's areas; a function nobody placed has its file's areas alone", async () => {
     await onGraph((db, sha) => {
       place(db, sha, { name: "shared", include: ["src/utils.ts", "src/shared"] });
-      place(db, sha, { name: "billing", placements: [{ path: "src/utils.ts", qualifiedName: "formatInvoice" }] });
-      place(db, sha, { name: "login", placements: [{ path: "src/utils.ts", qualifiedName: "hashPassword" }] });
+      place(db, sha, { name: "billing", symbols: [{ path: "src/utils.ts", qualifiedName: "formatInvoice" }] });
+      place(db, sha, { name: "login", symbols: [{ path: "src/utils.ts", qualifiedName: "hashPassword" }] });
       const of = (qualifiedName: string, file = "src/utils.ts") => areasOfSymbols(db, BASE_LAYER, [{ path: file, qualifiedName }])[0];
       expect(of("formatInvoice")).toEqual(["billing", "shared"]);
       expect(of("hashPassword")).toEqual(["login", "shared"]);
@@ -159,8 +159,8 @@ describe("a symbol's areas", () => {
       const methods = (db.query("SELECT qualified_name FROM symbols WHERE layer = ? AND path = 'src/invoice.ts' AND kind = 'method' ORDER BY start_line").all(BASE_LAYER) as { qualified_name: string }[]).map((r) => r.qualified_name);
       const [total, sign] = methods;
       expect(methods.length).toBe(2);
-      place(db, sha, { name: "billing", placements: [{ path: "src/invoice.ts", qualifiedName: "Invoice" }] });
-      place(db, sha, { name: "login", placements: [{ path: "src/invoice.ts", qualifiedName: sign! }] });
+      place(db, sha, { name: "billing", symbols: [{ path: "src/invoice.ts", qualifiedName: "Invoice" }] });
+      place(db, sha, { name: "login", symbols: [{ path: "src/invoice.ts", qualifiedName: sign! }] });
       const of = (qualifiedName: string) => areasOfSymbols(db, BASE_LAYER, [{ path: "src/invoice.ts", qualifiedName }])[0];
       expect(of("Invoice")).toEqual(["billing"]);
       expect(of(total!)).toEqual(["billing"]);
@@ -171,9 +171,9 @@ describe("a symbol's areas", () => {
   test("several placements order as areas do: nested before parent, then by name", async () => {
     await onGraph((db, sha) => {
       const formatInvoice = [{ path: "src/utils.ts", qualifiedName: "formatInvoice" }];
-      place(db, sha, { name: "money", placements: formatInvoice });
-      place(db, sha, { name: "invoices", placements: formatInvoice, parent: "money" });
-      place(db, sha, { name: "audit", placements: formatInvoice });
+      place(db, sha, { name: "money", symbols: formatInvoice });
+      place(db, sha, { name: "invoices", symbols: formatInvoice, parent: "money" });
+      place(db, sha, { name: "audit", symbols: formatInvoice });
       expect(areasOfSymbols(db, BASE_LAYER, formatInvoice)[0]).toEqual(["invoices", "audit", "money"]);
     });
   });
@@ -181,8 +181,8 @@ describe("a symbol's areas", () => {
   test("a file is also in every area that places one of its symbols, after its areas by pattern", async () => {
     await onGraph((db, sha) => {
       place(db, sha, { name: "shared", include: ["src/utils.ts"] });
-      place(db, sha, { name: "login", placements: [{ path: "src/utils.ts", qualifiedName: "hashPassword" }] });
-      place(db, sha, { name: "billing", placements: [{ path: "src/utils.ts", qualifiedName: "formatInvoice" }] });
+      place(db, sha, { name: "login", symbols: [{ path: "src/utils.ts", qualifiedName: "hashPassword" }] });
+      place(db, sha, { name: "billing", symbols: [{ path: "src/utils.ts", qualifiedName: "formatInvoice" }] });
       const of = areasOf(db, ["src/utils.ts", "src/utils.test.ts", "src/shared/strings.ts"]);
       expect(of.get("src/utils.ts")).toEqual(["shared", "billing", "login"]);
       expect(of.get("src/utils.test.ts")).toEqual([TESTS_AREA]);
@@ -193,8 +193,8 @@ describe("a symbol's areas", () => {
   test("a filter over symbols keeps one when any of its areas matches and drops one when any is skipped", async () => {
     await onGraph((db, sha) => {
       place(db, sha, { name: "shared", include: ["src/utils.ts"] });
-      place(db, sha, { name: "billing", placements: [{ path: "src/utils.ts", qualifiedName: "formatInvoice" }] });
-      place(db, sha, { name: "invoices", placements: [{ path: "src/invoice.ts", qualifiedName: "Invoice" }], parent: "billing" });
+      place(db, sha, { name: "billing", symbols: [{ path: "src/utils.ts", qualifiedName: "formatInvoice" }] });
+      place(db, sha, { name: "invoices", symbols: [{ path: "src/invoice.ts", qualifiedName: "Invoice" }], parent: "billing" });
       const symbol = (file: string, qualifiedName: string) => ({ path: file, qualifiedName });
       expect(symbolAreaFilter(db, BASE_LAYER, {})).toBeNull();
       const onlyBilling = symbolAreaFilter(db, BASE_LAYER, { area: "billing" })!;
@@ -220,8 +220,8 @@ describe("a symbol's areas", () => {
 describe("the re-check and what is not placed yet", () => {
   test("a re-check marks an area broken, naming the symbol, when a placed symbol is gone", async () => {
     await onGraph((db, sha) => {
-      place(db, sha, { name: "login", placements: [{ path: "src/utils.ts", qualifiedName: "hashPassword" }] });
-      place(db, sha, { name: "billing", placements: [{ path: "src/utils.ts", qualifiedName: "formatInvoice" }] });
+      place(db, sha, { name: "login", symbols: [{ path: "src/utils.ts", qualifiedName: "hashPassword" }] });
+      place(db, sha, { name: "billing", symbols: [{ path: "src/utils.ts", qualifiedName: "formatInvoice" }] });
     });
     write({ "src/utils.ts": UTILS.replace("hashPassword", "hashSecret") });
     commit("rename hashPassword");
@@ -230,7 +230,7 @@ describe("the re-check and what is not placed yet", () => {
       const login = getArea(db, "login")!;
       expect(login.status).toBe("broken");
       expect(login.statusReason).toContain("src/utils.ts#hashPassword");
-      expect(login.placements).toEqual([{ path: "src/utils.ts", qualifiedName: "hashPassword", present: false }]);
+      expect(login.symbols).toEqual([{ path: "src/utils.ts", qualifiedName: "hashPassword", present: false }]);
       // An area that places symbols and has no pattern is not broken for matching no file.
       expect(getArea(db, "billing")).toMatchObject({ status: "ok", statusReason: null, files: 0 });
     });
@@ -240,7 +240,7 @@ describe("the re-check and what is not placed yet", () => {
     await onGraph((db, sha) => {
       const before = unplacedFiles(db, BASE_LAYER);
       expect(before.files).toContain("src/invoice.ts");
-      place(db, sha, { name: "billing", include: ["src/shared"], placements: [{ path: "src/invoice.ts", qualifiedName: "Invoice" }, { path: "src/utils.ts", qualifiedName: "formatInvoice" }] });
+      place(db, sha, { name: "billing", include: ["src/shared"], symbols: [{ path: "src/invoice.ts", qualifiedName: "Invoice" }, { path: "src/utils.ts", qualifiedName: "formatInvoice" }] });
       const after = unplacedFiles(db, BASE_LAYER);
       expect(after.files).not.toContain("src/invoice.ts");
       expect(after.files).not.toContain("src/utils.ts");
@@ -265,7 +265,7 @@ describe("graph schema 20", () => {
     try {
       const columns = (db.query("SELECT name FROM pragma_table_info('area_placements') ORDER BY cid").all() as { name: string }[]).map((c) => c.name);
       expect(columns).toEqual(["area_id", "ordinal", "path", "qualified_name", "present"]);
-      expect(getArea(db, "shared")).toMatchObject({ include: ["src/shared"], placements: [] });
+      expect(getArea(db, "shared")).toMatchObject({ include: ["src/shared"], symbols: [] });
     } finally {
       db.close();
     }

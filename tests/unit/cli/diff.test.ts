@@ -106,7 +106,7 @@ type MayCaller = Caller & { rule: string; label: string };
 type Reference = { qualifiedName: string; kind: string; path: string; line: number | null };
 type Edge = { edge: string; path: string; kind: string; qualifiedName: string };
 type Cut<T> = { total: number; items: T[] };
-type References = { callers: Cut<Caller>; mayCallers: Cut<MayCaller>; testCallers: Cut<Caller>; readers: Cut<Caller>; writers: Cut<Caller>; unresolved: Cut<Reference>; tests: Cut<string> };
+type References = { callers: Cut<Caller>; possibleCallers: Cut<MayCaller>; testCallers: Cut<Caller>; readers: Cut<Caller>; writers: Cut<Caller>; unresolved: Cut<Reference>; tests: Cut<string> };
 type Removed = References & { symbol: Symbol };
 type Changed = References & { base: Symbol; candidate: Symbol; why: string[]; gained: Cut<Edge>; lost: Cut<Edge> };
 type Side = { ref: string; source: "commit" | "index" | "working-folder"; commit: string; layer: string };
@@ -201,12 +201,12 @@ describe("code-graph diff", () => {
     expect(gone.callers.total).toBe(1);
     expect(gone.testCallers.items.map(row)).toEqual(["tests/test_shop.py#test_gone:9 calls"]);
     expect(gone.testCallers.total).toBe(1);
-    expect(gone.mayCallers).toEqual({ total: 0, items: [] });
+    expect(gone.possibleCallers).toEqual({ total: 0, items: [] });
     expect(gone.tests.items).toEqual(["tests/test_shop.py"]);
     const edited = answer.changed.items[0]!;
     expect(edited.callers.items.map((c) => `${c.path}#${c.qualifiedName}`)).toEqual(["app.py#main"]);
     expect(edited.testCallers.items.map((c) => `${c.path}#${c.qualifiedName}`)).toEqual(["tests/test_shop.py#test_edited"]);
-    expect(edited.mayCallers.total).toBe(0);
+    expect(edited.possibleCallers.total).toBe(0);
     expect(edited.tests.items).toEqual(["tests/test_shop.py"]);
     const text = await cg(["diff", "HEAD~1", "HEAD", "--strategy", "name-based"]);
     expect(text.code).toBe(0);
@@ -233,7 +233,7 @@ describe("code-graph diff", () => {
     expect(rate.writers).toEqual({ total: 1, items: [{ path: "conf.py", line: 6, qualifiedName: "setup", kind: "function", edge: "writes_field" }] });
     expect(rate.testCallers).toEqual({ total: 1, items: [{ path: "tests/test_conf.py", line: 5, qualifiedName: "test_rate", kind: "function", edge: "reads_field" }] });
     expect(rate.callers.total).toBe(0);
-    expect(rate.mayCallers.total).toBe(0);
+    expect(rate.possibleCallers.total).toBe(0);
     const text = await cg(["diff", "HEAD~1", "HEAD", "--strategy", "name-based"]);
     expect(text.code).toBe(0);
     expect(text.out).toContain(

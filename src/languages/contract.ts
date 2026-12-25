@@ -256,8 +256,11 @@ export type CallAt = CallMark & { pos: number; inMacro?: 1 };
 //   member of the module;
 // - loaded-variable: the same, held by a variable of the file itself, which the name is when the
 //   module gives no definition of the repo;
+// - package: a Go name read as a value that the file does not declare and its package may, or with
+//   `hint` the package it imports by that name; package-operand is the same of a selector's operand,
+//   which may be an import's name, and package-element of `f` in `f[x]()`, a read only of a variable;
 // - typeof: a 'uses_type' edge whose name is a value's, as in `typeof CONFIG`.
-export type Bound = 'function' | 'value' | 'import' | 'self' | 'loaded' | 'loaded-variable' | 'typeof';
+export type Bound = 'function' | 'value' | 'import' | 'self' | 'loaded' | 'loaded-variable' | 'package' | 'package-operand' | 'package-element' | 'typeof';
 
 // A name a file gives other files (trustmybot/tmb#233), which the resolver follows to the
 // declaration: in TypeScript and JavaScript every exported name, in Python those the file does not
@@ -270,13 +273,44 @@ export type Bound = 'function' | 'value' | 'import' | 'self' | 'loaded' | 'loade
 // - star: every name of `source` that the language's star rule gives;
 // - namespace: `name` is the whole module `source`, as `export * as name from` makes it;
 // - all: a Python module's `__all__`, its names when it is a plain list or tuple of strings,
-//   null when code builds it.
+//   null when code builds it;
+// - item: what a module of a Rust file has under `name`, for the reads of other files. `module` is
+//   the path of an inline module, '' for the file's own, and the name `self` is that module itself.
+//   `is` says what the name gives (RustModuleItem);
+// - placed: a file a Rust `mod` line may make a module of at a place the lookup does not follow:
+//   `path` as a `#[path]` attribute writes it, or as the line of a macro's input implies it.
+//   `module` as in item, an inline module that a `#[path]` moves by that path;
+// - macro: the module `module` of a Rust file calls a macro in an item's place, which may write a
+//   `mod` line of any name; `module` as in placed, and `by_path` when a
+//   `#[path]` moves it.
 export type ExtractedExport =
   | { kind: 'name'; name: string; original: string; source: string | null; target?: number }
   | { kind: 'held'; name: string; original: string; source: string }
   | { kind: 'star'; source: string }
   | { kind: 'namespace'; name: string; source: string }
-  | { kind: 'all'; names: string[] | null };
+  | { kind: 'all'; names: string[] | null }
+  | { kind: 'item'; module: string; name: string; is: RustModuleItem }
+  | { kind: 'placed'; module: string; path: string }
+  | { kind: 'macro'; module: string; by_path: boolean };
+
+// What a name of a Rust module is:
+// - value: the row of a function, a tuple struct, a `const` or a `static`, on proof;
+// - file: a module written in a file of its own, `mod m;`;
+// - inline: a module written with a body, `mod m { … }`;
+// - used: what a `use` brings in, `original` of the module `source`;
+// - unproven: in some build the module of the name may be another one or none, as under `cfg`, or it
+//   is in the file a `#[path]` attribute names; under the name `self`, the whole file is under `cfg`;
+// - entry: under the name `main`, the file may hold the `main` a binary starts at;
+// - open: under the name `self`, a glob import or a macro of the module may give a name where the file
+//   of one of its `mod` lines is left out.
+export type RustModuleItem =
+  | { value: number }
+  | 'file'
+  | 'inline'
+  | { used: { source: string; original: string } }
+  | 'unproven'
+  | 'entry'
+  | 'open';
 
 /**
  * One column of a table's shape, as a statement states it (CODE_GRAPH.md, "A database's

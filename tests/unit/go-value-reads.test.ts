@@ -20,10 +20,13 @@ setDefaultTimeout(120_000);
 const goFound = spawnSync("go", ["version"], { encoding: "utf8" }).status === 0;
 if (!goFound) console.warn("skipped: the type-based tests of go-value-reads.test.ts: no go on PATH");
 
-/** Each `references` edge of a Go file's extraction, as `[reader, name]`, in the order written. */
+/**
+ * Each `references` edge of a Go file's extraction to a name the file declares, as `[reader, name]`, in
+ * the order written: one with a `bound` is left to the package's other files (go-package-reads.test.ts).
+ */
 function reads(text: string): string[][] {
   const { symbols, edges } = extractFile(null, "shop.go", "go", `package shop\n${text}\n`);
-  return edges.filter((e) => e.kind === "references").map((e) => [symbols[e.src]!.qualified_name, e.dst_name]);
+  return edges.filter((e) => e.kind === "references" && e.bound === undefined).map((e) => [symbols[e.src]!.qualified_name, e.dst_name]);
 }
 
 const DECLARED = 'const Rate = 2\nvar Table = []int{1}\nfunc helper() int { return 1 }\nfunc apply(f func() int) int { return f() }';
