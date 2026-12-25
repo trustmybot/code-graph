@@ -91,7 +91,11 @@ export type Page = {
   /** The filters asked, each there only when it was. */
   imports?: ImportUse;
   fromCodeType?: CodeType;
+  /** @deprecated The old name of `fromCodeType`. */
+  fromLane?: CodeType;
   toCodeType?: CodeType;
+  /** @deprecated The old name of `toCodeType`. */
+  toLane?: CodeType;
   total: number;
   offset: number;
   limit: number;
@@ -723,11 +727,23 @@ export type ImpactAnswer = {
   testTotal: number;
   testMore: number;
   possibleCallers?: MayImpactCaller[];
+  /** @deprecated The old name of `possibleCallers`. */
+  mayCallers?: MayImpactCaller[];
   possibleTotal?: number;
+  /** @deprecated The old name of `possibleTotal`. */
+  mayTotal?: number;
   possibleMore?: number;
+  /** @deprecated The old name of `possibleMore`. */
+  mayMore?: number;
   possibleTests?: CoveringTest[];
+  /** @deprecated The old name of `possibleTests`. */
+  mayTests?: CoveringTest[];
   possibleTestTotal?: number;
+  /** @deprecated The old name of `possibleTestTotal`. */
+  mayTestTotal?: number;
   possibleTestMore?: number;
+  /** @deprecated The old name of `possibleTestMore`. */
+  mayTestMore?: number;
 } | {
   symbol: null;
   miss: NameMiss;
@@ -837,6 +853,10 @@ export type Area = {
   exclude: string[];
   /** The functions and classes it holds by name, each with whether the last re-check found it. */
   symbols: (Placement & {
+    present: boolean;
+  })[];
+  /** @deprecated The old name of `symbols`. */
+  placements: (Placement & {
     present: boolean;
   })[];
   builtin: boolean;
@@ -1118,6 +1138,8 @@ export declare function languageNamed(name: string): LanguageModule | null;
 export type FileNode = {
   path: string;
   codeType: string;
+  /** @deprecated The old name of `codeType`. */
+  lane: string;
   summary: string;
   lang: string | null;
   symbols: number;
@@ -1161,11 +1183,15 @@ export type Hit = {
   doc: string;
   areas?: string[];
   codeType?: CodeType;
+  /** @deprecated The old name of `codeType`. */
+  lane?: CodeType;
 } | {
   kind: "file";
   path: string;
   summary: string;
   codeType: string;
+  /** @deprecated The old name of `codeType`. */
+  lane: string;
   areas?: string[];
 } | {
   kind: "dir";
@@ -1291,8 +1317,12 @@ export type SymbolCard = {
   callees: CalleeRow[];
   /** Symbols with a possible, unproven call into it (into a symbol of it, for a file), apart from `callers` and never counted in them. */
   possibleCallers: MayEdgeRow[];
+  /** @deprecated The old name of `possibleCallers`. */
+  mayCallers: MayEdgeRow[];
   /** Targets of possible, unproven calls out of it and the unnamed functions it owns, apart from `callees` and never counted in them. */
   possibleCallees: MayEdgeRow[];
+  /** @deprecated The old name of `possibleCallees`. */
+  mayCallees: MayEdgeRow[];
   /**
    * Other symbols that read a table it writes, one row per reader and table, apart from `callers` and
    * never counted in them; the store alone, a write whose table the code does not name, gives none.
@@ -1328,7 +1358,11 @@ export type SymbolCard = {
     importers: number;
     callees: number;
     possibleCallers: number;
+    /** @deprecated The old name of `possibleCallers`. */
+    mayCallers: number;
     possibleCallees: number;
+    /** @deprecated The old name of `possibleCallees`. */
+    mayCallees: number;
     tableReaders: number;
     settingsRead: number;
     settingReaders: number;
@@ -1366,10 +1400,14 @@ export type SymbolCard = {
   areas: string[];
   /** Test code or production code: a file's, or a function's or class's own, as lanesOfSymbols answers it. */
   codeType: CodeType;
+  /** @deprecated The old name of `codeType`. */
+  lane: CodeType;
 };
 export type ScopeFile = {
   path: string;
   codeType: string;
+  /** @deprecated The old name of `codeType`. */
+  lane: string;
   summary: string;
   via: string[];
   areas: string[];
