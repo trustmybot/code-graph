@@ -1006,7 +1006,6 @@ v=$(cat "$d/rust-toolchain" 2>/dev/null || echo default)"#;
         std::fs::write(own.0.join("rust-toolchain"), "chosen-above\n").unwrap();
         let input = ToolInput {
             files: vec![("src/lib.rs".to_string(), String::new())],
-            too_deep: Vec::new(),
             configs: vec![("Cargo.toml".to_string(), "[package]\n".to_string())],
             // The commit's own file reaches neither the run nor the record.
             read: &|path| (path == "rust-toolchain").then(|| "the-repos\n".to_string()),

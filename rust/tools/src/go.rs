@@ -448,7 +448,6 @@ fn output_of(lines: Vec<HelperLine>, ended: Option<String>) -> Result<HelperOutp
     let mut out = HelperOutput::default();
     let mut cannot = Vec::new();
     let mut whole = false;
-    out.lost.unread_kind = "package";
     for line in lines {
         whole |= line.end.is_some();
         cannot.extend(line.cannot_check);

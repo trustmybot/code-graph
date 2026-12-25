@@ -691,7 +691,6 @@ mod tests {
     ) -> Result<Answered, String> {
         let input = ToolInput {
             files: vec![("a.ts".into(), "a()".into())],
-            too_deep: Vec::new(),
             configs: vec![],
             read,
             nodes: vec![ToolNode {
@@ -752,7 +751,6 @@ mod tests {
         let read = |rel: &str| (rel == "tsconfig.base.json").then(|| "{}".to_string());
         let input = ToolInput {
             files: vec![],
-            too_deep: Vec::new(),
             configs: vec![],
             read: &read,
             nodes: vec![],
@@ -896,7 +894,6 @@ mod tests {
             .collect();
         let input = ToolInput {
             files: vec![],
-            too_deep: Vec::new(),
             configs: vec![],
             read: &|_| None,
             nodes: vec![],

@@ -385,7 +385,6 @@ pub fn java_answer(input: String, program: String, state_dir: String) -> Result<
     let read = |_: &str| None;
     let tool_input = ToolInput {
         files: input.files,
-        too_deep: Vec::new(),
         configs: input.configs,
         read: &read,
         nodes: input.nodes,
@@ -479,7 +478,6 @@ pub fn go_answer(input: String, program: String, state_dir: String) -> Result<St
     let read = move |rel: &str| reads.get(rel).cloned();
     let tool_input = ToolInput {
         files: input.files,
-        too_deep: Vec::new(),
         configs: Vec::new(),
         read: &read,
         nodes: input.nodes,
@@ -574,7 +572,6 @@ pub fn clangd_answer(input: String, program: String, repo_dir: String) -> Result
     let read = |_: &str| None;
     let tool_input = ToolInput {
         files: input.files,
-        too_deep: Vec::new(),
         configs: Vec::new(),
         read: &read,
         nodes: input.nodes,
@@ -677,7 +674,6 @@ pub fn rust_answer(input: String, program: String, env: String) -> Result<String
     };
     let tool_input = ToolInput {
         files: input.files,
-        too_deep: Vec::new(),
         configs: input.configs,
         read: &read,
         nodes: input.nodes,
@@ -782,7 +778,6 @@ fn python_answer(
     let read = move |rel: &str| reads.get(rel).cloned();
     let tool_input = ToolInput {
         files: input.files,
-        too_deep: Vec::new(),
         configs: Vec::new(),
         read: &read,
         nodes: input.nodes,
@@ -868,7 +863,6 @@ pub fn typescript_answer(
     let read = move |path: &str| commit.get(path).cloned();
     let tool_input = ToolInput {
         files: input.files,
-        too_deep: Vec::new(),
         configs: input.configs,
         read: &read,
         nodes: input.nodes,

@@ -2915,7 +2915,6 @@ class Other:
         let ty = crate::spawn::recorder::Recorder::new("ty-server", "echo \"$TY_UV\" > \"$0.uv\"");
         let input = ToolInput {
             files: vec![("app.py".to_string(), "print()\n".to_string())],
-            too_deep: Vec::new(),
             configs: vec![],
             read: &|_| None,
             nodes: vec![],

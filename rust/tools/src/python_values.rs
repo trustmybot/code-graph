@@ -1515,7 +1515,6 @@ pub(crate) mod tests {
         let no_read = |_: &str| None;
         let input = ToolInput {
             files: vec![("app.py".into(), text.into())],
-            too_deep: Vec::new(),
             configs: Vec::new(),
             read: &no_read,
             nodes: Vec::<ToolNode>::new(),
@@ -1543,7 +1542,6 @@ pub(crate) mod tests {
         let no_read = |_: &str| None;
         let input = ToolInput {
             files: vec![("app.py".into(), text.into())],
-            too_deep: Vec::new(),
             configs: Vec::new(),
             read: &no_read,
             nodes: Vec::<ToolNode>::new(),

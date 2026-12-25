@@ -295,14 +295,6 @@ jdkDescribe("javac's adapter", () => {
     expect(note).not.toContain("could not be read");
   });
 
-  test("a file it cannot parse is left out, and the note says so", async () => {
-    smallStack();
-    const cave = lines("class Cave {", `  static int dig() { return ${"(".repeat(900)}1${")".repeat(900)}; }`, "}");
-    const { calls, note } = await index({ ...HARBOR, "Cave.java": cave, "Digger.java": lines("class Digger {", "  int go() { return Cave.dig() + stop(); }", "  int stop() { return 0; }", "}") });
-    expect(calls).toEqual([...WHOLE.slice(0, 3), "Digger.java Digger.go > dig: unresolved", "Digger.java Digger.go > stop: Digger.stop", ...WHOLE.slice(3)].sort((a, b) => (a.split(" ")[0]! < b.split(" ")[0]! ? -1 : a.split(" ")[0]! > b.split(" ")[0]! ? 1 : 0)));
-    expect(note).toBe(`${HEAD}1 file could not be read, so calls into it are unresolved, such as Cave.java (StackOverflowError)`);
-  });
-
   test.skipIf(process.platform === "win32")("a repo javac reads whole is read once", async () => {
     const readings = path.join(scratch, "readings");
     patched("for (CompilationUnitTree cu : task.parse()) units.add(cu);", `Files.write(Paths.get(${JSON.stringify(readings)}), List.of("read"), java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);`);
@@ -310,66 +302,48 @@ jdkDescribe("javac's adapter", () => {
     expect(readFileSync(readings, "utf8")).toBe("read\n");
   });
 
-  /** A file whose types have names that other packages, or the repo, use too; `body` is in one of its methods. */
-  const listOf = (body: string): string =>
-    lines(
-      "package p;",
-      "// class Remark {",
-      '@SuppressWarnings({"class Quoted {", "x"})',
-      "public class List<T> extends java.util.ArrayList<T> {",
-      "  static List<?> of() { return null; }",
-      `  static int deep() { return ${body}; }`,
-      "  public static class Node { static void tie() {} }",
-      "  private static class Entry { static void tie() {} }",
-      "}",
-      "class Objects { static int hash() { return 1; } }",
-    );
-  const USER = lines(
-    "package p;",
-    "import java.util.*;",
-    "class User {",
-    "  void a() { List.of(); }",
-    "  void b() { new List(); }",
-    "  void c() { Objects.hash(); }",
-    "  void d(List l) { l.size(); }",
-    "  void e(List l) { put(l); }",
-    "  void f() { new ArrayList<String>().size(); f(); }",
-    "  void put(Object o) {}",
-    "  void put(Collection<?> o) {}",
-    "}",
-    "class Below extends List {",
-    "  void g() { Node.tie(); }",
-    "  void h() { Entry.tie(); }",
-    "}",
-    "class Node { static void tie() {} }",
-    "class Entry { static void tie() {} }",
-  );
-  /** Every call that names a type of the file is unresolved, though another type has that name; `Entry` is private to it. */
-  const UNREAD = [
-    "p/User.java User.a > of: unresolved",
-    "p/User.java User.b > List: unresolved",
-    "p/User.java User.c > hash: unresolved",
-    "p/User.java User.d > size: unresolved",
-    "p/User.java User.e > put: unresolved",
-    "p/User.java User.f > ArrayList: external",
-    "p/User.java User.f > size: external",
-    "p/User.java User.f > f: User.f",
-    "p/User.java Below.g > tie: unresolved",
-    "p/User.java Below.h > tie: Entry.tie",
-  ];
-  const parentheses = (n: number): string => `${"(".repeat(n)}1${")".repeat(n)}`;
+  /** Files whose calls javac could answer wrongly for want of `p/Left.java` and `p/Fn.java`, which hold the types and members they name. */
+  const beside = (depth: number): Record<string, string> => {
+    const deep = `static int deep() { return ${"(".repeat(depth)}1${")".repeat(depth)}; }`;
+    return {
+      "p/Fn.java": lines("package p;", "public interface Fn {", "  int go();", `  ${deep}`, "}"),
+      "p/Left.java": lines("package p;", "public class Left {", "  public static int own() { return 1; }", "  public static int max(int a, int b) { return a; }", `  ${deep}`, "}"),
+      "p/Runs.java": lines("package p;", "class Runs {", "  static void run(Runnable r) {}", "  static void run(Fn f) {}", "  int one() { return 1; }", "  void go() { run(this::one); }", "}"),
+      "q/Maths.java": lines("package q;", "import static java.lang.Math.*;", "import static p.Left.*;", "class Maths {", "  int most() { return max(1, 2); }", "}"),
+      "q/Other.java": lines("package q;", "public class Other {", "  public static int own(Object... x) { return 2; }", "}"),
+      "q/User.java": lines("package q;", "import static p.Left.*;", "import static q.Other.*;", "class User {", "  int use() { return own(); }", "}"),
+    };
+  };
 
-  test("a call that names a type of a file it cannot parse is unresolved, though another type has that name", async () => {
-    smallStack();
-    const { calls, note } = await index({ "p/List.java": listOf(parentheses(900)), "p/User.java": USER });
-    expect(calls).toEqual(UNREAD);
-    expect(note).toBe(`${HEAD}1 file could not be read, so calls into it are unresolved, such as p/List.java (StackOverflowError)`);
+  test("a file nested deeper than code-graph reads is not given to javac: a call that may mean its members is unresolved", async () => {
+    const { calls, note } = await index(beside(1100));
+    expect(calls).toEqual(["p/Runs.java Runs.go > run: unresolved", "q/Maths.java Maths.most > max: unresolved", "q/User.java User.use > own: unresolved"]);
+    expect(note).toBe("2 files are nested deeper than 1000 levels; not parsed, such as p/Fn.java");
   });
 
-  test("so is one that names a type of a file nested deeper than code-graph reads", async () => {
-    const { calls, note } = await index({ "p/List.java": listOf(parentheses(1100)), "p/User.java": USER });
-    expect(calls).toEqual(UNREAD);
-    expect(note).toBe("1 file is nested deeper than 1000 levels; not parsed: p/List.java");
+  test("one that declares a healthy file's class costs that file nothing", async () => {
+    const node = lines("class Node {", "  static int tie() { return knot(); }", "  static int knot() { return 1; }", "}");
+    const use = lines("class Use {", "  int use() { return Node.tie(); }", "}");
+    const { calls } = await index({ "Node.java": node, "Use.java": use, "t/Node.java": lines("class Node {", `  int deep() { return ${"(".repeat(1100)}1${")".repeat(1100)}; }`, "}") });
+    expect(calls).toEqual(["Node.java Node.tie > knot: Node.knot", "Use.java Use.use > tie: Node.tie"]);
+  });
+
+  test("a file javac cannot parse leaves Java to name-based resolution, and the note names the file", async () => {
+    smallStack();
+    const { calls, note } = await index(beside(900));
+    expect(calls.length).toBeGreaterThan(0);
+    expect(calls.filter((call) => !call.endsWith(" name-based"))).toEqual([]);
+    expect(note).toBe("java: javac failed (the javac adapter failed: javac cannot read p/Fn.java: StackOverflowError), so name-based resolution");
+  });
+
+  test.skipIf(process.platform === "win32")("so does one it still fails at without its bodies", async () => {
+    patched("static String withoutBodies(CompilationUnitTree cu, SourcePositions sp) throws IOException {", "if (cu != null) return cu.getSourceFile().getCharContent(true).toString();");
+    const n = 6000;
+    const tide = lines("class Tide {", ...Array.from({ length: n }, (_, i) => `  static final int T${i} = Tide.T${i + 1} + 1;`), `  static final int T${n} = 1;`, "}");
+    const { calls, note } = await index({ ...HARBOR, "Tide.java": tide });
+    expect(calls).toContain("Boat.java Boat.sail > row: Boat.row name-based");
+    expect(calls.filter((call) => !call.endsWith(" name-based"))).toEqual([]);
+    expect(note).toBe("java: javac failed (the javac adapter failed: javac cannot read Tide.java: StackOverflowError), so name-based resolution");
   });
 
   test.skipIf(process.platform === "win32")("an error at one call costs that call, and one in the search for may edges costs those", async () => {

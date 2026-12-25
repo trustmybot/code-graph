@@ -2,18 +2,16 @@
 // source-file mode. It asks javac, through the JDK's compiler API (javax.tools and com.sun.source),
 // which declaration each call of the repo names; it does not imitate javac. It uses only the JDK.
 //
-// Usage: java javac_links.java <folder> <empty folder> [<folder of files not to read>] <mark>. It
-// reads every .java file under the first folder, a copy made for the run, which it may write to, and
-// writes one JSON value a line, each line starting with <mark>, so that nothing else printed there, as
-// by a JVM option such as -Xlog:gc, is taken for an answer. The third folder holds, each at its path
-// in the repo, the files javac must not be given, as they are nested too deep; they get no line:
+// Usage: java javac_links.java <folder> <empty folder> <mark>. It reads every .java file under the
+// folder, a copy made for the run, which it may write to, and writes one JSON value a line, each line
+// starting with <mark>, so that nothing else printed there, as by a JVM option such as -Xlog:gc, is
+// taken for an answer:
 //
 //   {"file": file, "calls": [{"file", "pos", "line", "name", "callee", "answer"}]}
 //                                                 every call of one file, once the file is answered
 //   {"file": file, "lost": error}                 a file it failed at: no call of it has an answer
-//   {"unread": file, "error": error}              a file javac failed at even for its declarations
 //   {"may": what, "error": error}                 a question for may edges it failed at
-//   {"failed": error}                             it gives up
+//   {"failed": error}                             it gives up, and no answer stands
 //   {"end": {"java": "21.0.1", "errors": n, "firstErrors": ["file:line: message", ...]}}
 //                                                 the last line: every file has its line
 //
@@ -23,12 +21,8 @@
 //   stack, has every file read anew, since javac restores no state when it throws, with the bodies of
 //   that file's methods and the values of its fields left out. Its declarations keep their lines, so
 //   they still answer the calls of other files;
-// - a file javac throws at when it parses it, or again without its bodies, is left out.
-//
-// A file left out, or not to be read, still declares its types, and Java's scoping (JLS 6.4.1) finds
-// them before others of their names: `List` is p.List in p's files, whatever java.util.* holds. So a
-// file that only declares those types stands in for it (Declarations), and a call that names one of
-// them, or whose answer rests on one, is unresolved.
+// - a file javac throws at when it parses it, or again without its bodies, has the adapter give up:
+//   without that file's declarations, a name it declares could be taken for another's.
 //
 // "callee" is how the call is written: "name" (`m()`), "qualified" (`x.m()`, `T.m()`), "creation"
 // (`new C()`), "this" or "super" (`this(…)`, `super(…)`), or "reference" (`x::m`). "answer" is one of:
@@ -159,24 +153,27 @@ public final class javac_links {
   /** How many times the files are read anew without what javac threw at, before the adapter gives up. */
   static final int MAX_ROUNDS = 8;
 
-  /** A type no file declares: what a type of a file left out extends, since its own supertypes are not known. */
-  static final String NO_TYPE = "code_graph_left_out.NoType";
-
-  /** The top-level types of the files left out, by qualified name. */
-  static final Set<String> leftOutTypes = new HashSet<>();
-
   /** What each line of the output starts with. */
   static String mark;
   static final PrintStream OUT = System.out;
 
   public static void main(String[] args) throws Exception {
-    mark = args[args.length - 1];
+    mark = args[2];
     try {
       run(args);
     } catch (Throwable t) {
-      write("{\"failed\":" + quote(errorText(t)) + "}");
-      System.exit(1);
+      giveUp(errorText(t));
     }
+  }
+
+  static void giveUp(String why) {
+    write("{\"failed\":" + quote(why) + "}");
+    System.exit(1);
+  }
+
+  /** Gives up at a file javac cannot read, not even for its declarations. */
+  static void giveUpAt(Path root, Path file, String error) {
+    giveUp("javac cannot read " + relative(root, file) + ": " + error);
   }
 
   /** Writes one line of the output, on a line of its own whatever was printed before it. */
@@ -240,28 +237,6 @@ public final class javac_links {
       finished = null;
       analyses = 0;
     }
-  }
-
-  /** Every file javac throws at when it parses each alone, with the error. */
-  static Map<Path, String> unparsed(JavaCompiler compiler, List<String> options, List<Path> paths) throws IOException {
-    Map<Path, String> out = new LinkedHashMap<>();
-    for (Path file : paths) {
-      DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
-      try (StandardJavaFileManager fm = compiler.getStandardFileManager(diags, Locale.ROOT, StandardCharsets.UTF_8)) {
-        JavacTask task = (JavacTask) compiler.getTask(null, fm, diags, options, null, fm.getJavaFileObjectsFromPaths(List.of(file)));
-        Progress progress = new Progress();
-        task.addTaskListener(progress);
-        String error = "javac gave no error";
-        try {
-          task.parse();
-        } catch (Throwable t) {
-          rethrowFatal(t);
-          error = errorText(t);
-        }
-        if (progress.threwAt(TaskEvent.Kind.PARSE)) out.put(file, error);
-      }
-    }
-    return out;
   }
 
   /**
@@ -372,163 +347,9 @@ public final class javac_links {
     return text.toString();
   }
 
-  /**
-   * The types a file declares, read from its text without javac: a file that declares them alone,
-   * each with its kind, its access and the types it holds, and with no known supertype or member. It
-   * reads words and brackets only and keeps its own stack, so no nesting is too deep for it.
-   */
-  static final class Declarations {
-    static final Set<String> ACCESS = Set.of("public", "protected", "private");
-
-    /** A pair of braces, or the file: whether it holds a type's members, and what is read of the next one. */
-    static final class Braces {
-      final boolean ofType;
-      int parentheses;
-      String access = "";
-      /** The word a declaration's name follows, once read. */
-      String kind;
-      /** The head of the declaration whose body comes next. */
-      String head;
-
-      Braces(boolean ofType) {
-        this.ofType = ofType;
-      }
-
-      void next() {
-        access = "";
-        kind = null;
-        head = null;
-      }
-    }
-
-    final StringBuilder source = new StringBuilder();
-    /** The qualified names of the types that are in no other. */
-    final List<String> topLevel = new ArrayList<>();
-    private final List<Braces> open = new ArrayList<>(List.of(new Braces(true)));
-    private final StringBuilder packageName = new StringBuilder();
-    private boolean inPackage;
-    private String before = "";
-
-    Declarations(String text) {
-      for (int at = 0; at < text.length(); ) {
-        int end = tokenEnd(text, at);
-        char c = text.charAt(at);
-        if (!Character.isWhitespace(c) && !text.startsWith("//", at) && !text.startsWith("/*", at)) {
-          String token = text.substring(at, end);
-          read(token);
-          before = token;
-        }
-        at = end;
-      }
-      while (open.size() > 1) close();
-    }
-
-    private void read(String token) {
-      Braces in = open.get(open.size() - 1);
-      if (inPackage) {
-        if (token.equals(";")) {
-          inPackage = false;
-          source.append("package ").append(packageName).append(";\n");
-        } else packageName.append(token);
-      } else if (token.equals("{")) {
-        boolean ofType = in.parentheses == 0 && in.head != null;
-        // The `;` ends an enum's constants, of which none is written, and is nothing in another type.
-        if (ofType) source.append(in.head).append("{;\n");
-        // One in parentheses is in the head still: `record R(@Sizes({1, 2}) int n) {`.
-        if (in.parentheses == 0) in.next();
-        open.add(new Braces(ofType));
-      } else if (token.equals("}")) {
-        if (open.size() > 1) close();
-      } else if (!in.ofType) {
-        return;
-      } else if (token.equals("(")) in.parentheses++;
-      else if (token.equals(")")) in.parentheses = Math.max(0, in.parentheses - 1);
-      else if (in.parentheses > 0) return;
-      else if (token.equals(";")) in.next();
-      else if (in.kind != null) {
-        if (Character.isJavaIdentifierStart(token.charAt(0))) declare(in, token);
-        in.kind = null;
-      } else if (in.head != null || before.equals(".")) return;
-      else if (ACCESS.contains(token)) in.access = token + " ";
-      else if (token.equals("package") && open.size() == 1) inPackage = true;
-      else if (token.equals("interface")) in.kind = before.equals("@") ? "@interface" : token;
-      // A record is a class to the code that names it. `record` is a keyword only before a name.
-      else if (token.equals("class") || token.equals("record")) in.kind = "class";
-      else if (token.equals("enum")) in.kind = token;
-    }
-
-    private void declare(Braces in, String name) {
-      String supertype = in.kind.equals("@interface") ? "" : in.kind.equals("enum") ? "implements " + NO_TYPE : "extends " + NO_TYPE;
-      in.head = in.access + in.kind + " " + name + " " + supertype + " ";
-      if (open.size() == 1) topLevel.add(packageName.length() == 0 ? name : packageName + "." + name);
-    }
-
-    private void close() {
-      if (open.remove(open.size() - 1).ofType) source.append("}\n");
-    }
-
-    /** Where the token at `at` ends: a comment, a literal, a word, or one other character. */
-    private static int tokenEnd(String text, int at) {
-      if (text.startsWith("//", at)) return endOf(text, "\n", at);
-      if (text.startsWith("/*", at)) return endOf(text, "*/", at + 2);
-      char c = text.charAt(at);
-      if (c == '"' || c == '\'') {
-        String quotes = text.startsWith("\"\"\"", at) ? "\"\"\"" : String.valueOf(c);
-        for (int i = at + quotes.length(); i < text.length(); i++) {
-          if (text.charAt(i) == '\\') i++;
-          else if (text.startsWith(quotes, i)) return i + quotes.length();
-        }
-        return text.length();
-      }
-      int end = at + 1;
-      if (Character.isJavaIdentifierPart(c)) while (end < text.length() && Character.isJavaIdentifierPart(text.charAt(end))) end++;
-      return end;
-    }
-
-    private static int endOf(String text, String mark, int from) {
-      int found = text.indexOf(mark, from);
-      return found < 0 ? text.length() : found + mark.length();
-    }
-  }
-
-  /** Writes at `file` the declarations of `text`, in place of a file javac is not given. */
-  static void standIn(Path file, String text) throws IOException {
-    Declarations declarations = new Declarations(text);
-    leftOutTypes.addAll(declarations.topLevel);
-    Files.write(file, declarations.source.toString().getBytes(StandardCharsets.UTF_8));
-  }
-
-  /** Whether an element is a type of a file left out, or is in one. */
-  static boolean leftOut(Element e) {
-    if (leftOutTypes.isEmpty()) return false;
-    Element outermost = outermost(e);
-    return outermost instanceof TypeElement && leftOutTypes.contains(((TypeElement) outermost).getQualifiedName().toString());
-  }
-
-  /** The top-level type an element is, or is in. */
-  static Element outermost(Element e) {
-    while (!(e.getEnclosingElement() instanceof PackageElement) && e.getEnclosingElement() != null) e = e.getEnclosingElement();
-    return e;
-  }
-
   static void run(String[] args) throws Exception {
     Path root = Paths.get(args[0]).toAbsolutePath().normalize();
     String classPath = Paths.get(args[1]).toAbsolutePath().normalize().toString();
-    // The files whose declarations alone are read, by a file that stands in for each.
-    Set<Path> standIns = new HashSet<>();
-    if (args.length > 3) {
-      Path notRead = Paths.get(args[2]).toAbsolutePath().normalize();
-      List<Path> files;
-      try (Stream<Path> walk = Files.walk(notRead)) {
-        files = walk.filter(Files::isRegularFile).collect(Collectors.toList());
-      }
-      for (Path file : files) {
-        Path at = root.resolve(notRead.relativize(file));
-        Files.createDirectories(at.getParent());
-        standIn(at, new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
-        standIns.add(at);
-      }
-    }
     List<Path> paths;
     try (Stream<Path> walk = Files.walk(root)) {
       paths = walk.filter(p -> p.toString().endsWith(SOURCE) && !p.getFileName().toString().equals(MODULE_DECLARATION) && Files.isRegularFile(p)).sorted().collect(Collectors.toList());
@@ -540,45 +361,38 @@ public final class javac_links {
     }
     List<String> base = List.of("-proc:none", "-encoding", "UTF-8", "-Xlint:none", "-nowarn", "-classpath", classPath);
 
-    // The files with no answer, each with the error, and those of them javac is not given.
+    // The files with no answer, each with the error.
     Map<Path, String> lost = new LinkedHashMap<>();
-    Set<Path> unread = new LinkedHashSet<>();
 
     // The source roots, from a parse of every file.
     Set<String> roots = new LinkedHashSet<>();
-    for (boolean parsed = false; !parsed; ) {
-      DiagnosticCollector<JavaFileObject> parseDiags = new DiagnosticCollector<>();
-      try (StandardJavaFileManager parseFm = compiler.getStandardFileManager(parseDiags, Locale.ROOT, StandardCharsets.UTF_8)) {
-        JavacTask parsing = (JavacTask) compiler.getTask(null, parseFm, parseDiags, base, null, parseFm.getJavaFileObjectsFromPaths(paths));
-        Progress progress = new Progress();
-        parsing.addTaskListener(progress);
-        Iterable<? extends CompilationUnitTree> units = List.of();
-        try {
-          units = parsing.parse();
-        } catch (Throwable t) {
-          rethrowFatal(t);
-          if (!progress.threwAt(TaskEvent.Kind.PARSE)) throw t;
-        }
-        if (progress.threwAt(TaskEvent.Kind.PARSE)) {
-          Map<Path, String> failed = unparsed(compiler, base, paths);
-          if (failed.isEmpty()) throw new IllegalStateException("javac failed as it parsed the files together, and at none alone");
-          leaveOut(failed, paths, standIns, lost, unread);
-          continue;
-        }
-        parsed = true;
-        for (CompilationUnitTree cu : units) {
-          Path dir = Paths.get(cu.getSourceFile().toUri()).getParent();
-          String pkg = cu.getPackageName() == null ? "" : cu.getPackageName().toString();
-          Path rootOf = dir;
-          for (String part : reversed(pkg.isEmpty() ? new String[0] : pkg.split("\\."))) {
-            if (rootOf == null || rootOf.getFileName() == null || !rootOf.getFileName().toString().equals(part)) {
-              rootOf = null;
-              break;
-            }
-            rootOf = rootOf.getParent();
+    DiagnosticCollector<JavaFileObject> parseDiags = new DiagnosticCollector<>();
+    try (StandardJavaFileManager parseFm = compiler.getStandardFileManager(parseDiags, Locale.ROOT, StandardCharsets.UTF_8)) {
+      JavacTask parsing = (JavacTask) compiler.getTask(null, parseFm, parseDiags, base, null, parseFm.getJavaFileObjectsFromPaths(paths));
+      Progress progress = new Progress();
+      parsing.addTaskListener(progress);
+      Iterable<? extends CompilationUnitTree> units = List.of();
+      String error = "javac gave no error";
+      try {
+        units = parsing.parse();
+      } catch (Throwable t) {
+        rethrowFatal(t);
+        if (!progress.threwAt(TaskEvent.Kind.PARSE)) throw t;
+        error = errorText(t);
+      }
+      if (progress.threwAt(TaskEvent.Kind.PARSE)) giveUpAt(root, Paths.get(progress.started.toUri()).normalize(), error);
+      for (CompilationUnitTree cu : units) {
+        Path dir = Paths.get(cu.getSourceFile().toUri()).getParent();
+        String pkg = cu.getPackageName() == null ? "" : cu.getPackageName().toString();
+        Path rootOf = dir;
+        for (String part : reversed(pkg.isEmpty() ? new String[0] : pkg.split("\\."))) {
+          if (rootOf == null || rootOf.getFileName() == null || !rootOf.getFileName().toString().equals(part)) {
+            rootOf = null;
+            break;
           }
-          if (rootOf != null) roots.add(rootOf.toString());
+          rootOf = rootOf.getParent();
         }
+        if (rootOf != null) roots.add(rootOf.toString());
       }
     }
 
@@ -608,23 +422,18 @@ public final class javac_links {
       if (failed.isEmpty()) break;
       if (++round == MAX_ROUNDS) throw new IllegalStateException("javac still failed after " + MAX_ROUNDS + " readings, last at " + relative(root, failed.keySet().iterator().next()) + ": " + failed.values().iterator().next());
       SourcePositions at = Trees.instance(task).getSourcePositions();
-      Map<Path, String> again = new LinkedHashMap<>();
       for (CompilationUnitTree cu : units) {
         Path file = Paths.get(cu.getSourceFile().toUri()).normalize();
         String error = failed.get(file);
         if (error == null) continue;
-        if (lost.putIfAbsent(file, error) != null) {
-          again.put(file, error);
-          continue;
-        }
+        if (lost.putIfAbsent(file, error) != null) giveUpAt(root, file, error);
         try {
           Files.write(file, withoutBodies(cu, at).getBytes(StandardCharsets.UTF_8));
         } catch (Throwable t) {
           rethrowFatal(t);
-          again.put(file, error);
+          giveUpAt(root, file, errorText(t));
         }
       }
-      leaveOut(again, paths, standIns, lost, unread);
       fm.close();
     }
     Trees trees = Trees.instance(task);
@@ -637,7 +446,6 @@ public final class javac_links {
     List<String> firstErrors = new ArrayList<>();
     for (Diagnostic<? extends JavaFileObject> d : diags.getDiagnostics()) {
       if (d.getKind() != Diagnostic.Kind.ERROR) continue;
-      if (d.getSource() != null && standIns.contains(Paths.get(d.getSource().toUri()).normalize())) continue;
       errorCount++;
       String file = d.getSource() == null ? "" : relative(root, d.getSource());
       if (firstErrors.size() < QUOTED_ERRORS) firstErrors.add(file + ":" + d.getLineNumber() + ": " + d.getMessage(Locale.ROOT).lines().findFirst().orElse(""));
@@ -672,11 +480,9 @@ public final class javac_links {
         write("{\"may\":" + quote(relative(root, cu.getSourceFile())) + ",\"error\":" + quote(errorText(t)) + "}");
       }
     }
-    for (Path file : unread) write("{\"unread\":" + quote(relative(root, file)) + ",\"error\":" + quote(lost.get(file)) + "}");
     for (Map.Entry<Path, String> file : lost.entrySet()) write("{\"file\":" + quote(relative(root, file.getKey())) + ",\"lost\":" + quote(file.getValue()) + "}");
     for (CompilationUnitTree cu : units) {
-      Path at = Paths.get(cu.getSourceFile().toUri()).normalize();
-      if (lost.containsKey(at) || standIns.contains(at)) continue;
+      if (lost.containsKey(Paths.get(cu.getSourceFile().toUri()).normalize())) continue;
       String file = relative(root, cu.getSourceFile());
       String line;
       try {
@@ -695,24 +501,6 @@ public final class javac_links {
     for (int i = 0; i < firstErrors.size(); i++) out.append(i == 0 ? "" : ",").append(quote(firstErrors.get(i)));
     write(out.append("]}}").toString());
     fm.close();
-  }
-
-  /**
-   * Leaves files out of what javac is given: each has its declarations alone stand in for it. When
-   * javac fails at those too, the file is taken off the disk, where its source path would find it.
-   */
-  static void leaveOut(Map<Path, String> failed, List<Path> paths, Set<Path> standIns, Map<Path, String> lost, Set<Path> unread) throws IOException {
-    for (Map.Entry<Path, String> left : failed.entrySet()) {
-      Path file = left.getKey();
-      if (standIns.add(file)) {
-        lost.putIfAbsent(file, left.getValue());
-        unread.add(file);
-        standIn(file, new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
-      } else {
-        paths.remove(file);
-        Files.delete(file);
-      }
-    }
   }
 
   static final class Answerer {
@@ -1009,9 +797,9 @@ public final class javac_links {
 
     /** The answer for a declaration javac names. */
     String target(Element target) {
-      Element outermost = outermost(target);
+      Element outermost = target;
+      while (!(outermost.getEnclosingElement() instanceof PackageElement) && outermost.getEnclosingElement() != null) outermost = outermost.getEnclosingElement();
       if (!(outermost instanceof TypeElement)) return unresolved("javac names no class");
-      if (leftOut(outermost)) return unresolved("its file could not be read");
       if (trees.getPath(outermost) == null) return "{\"external\":" + quote(qualified(target)) + "}";
       if (twice.contains(((TypeElement) outermost).getQualifiedName().toString())) return unresolved("two files declare its class");
       String decl = place(target);
@@ -1020,7 +808,8 @@ public final class javac_links {
 
     /** A declaration of the repo as {"file", "name", "start", "end"}, or null when none fits: see target. */
     String repoDeclaration(Element target) {
-      Element outermost = outermost(target);
+      Element outermost = target;
+      while (!(outermost.getEnclosingElement() instanceof PackageElement) && outermost.getEnclosingElement() != null) outermost = outermost.getEnclosingElement();
       if (!(outermost instanceof TypeElement) || trees.getPath(outermost) == null) return null;
       if (twice.contains(((TypeElement) outermost).getQualifiedName().toString())) return null;
       return place(target);
@@ -1064,7 +853,7 @@ public final class javac_links {
     }
   }
 
-  /** Whether the type is, or holds, a type javac cannot find, or one of a file left out. */
+  /** Whether the type is, or holds, a type javac cannot find. */
   static boolean hasError(TypeMirror type) {
     return hasError(type, Collections.newSetFromMap(new IdentityHashMap<>()));
   }
@@ -1076,7 +865,6 @@ public final class javac_links {
         return true;
       case DECLARED: {
         DeclaredType d = (DeclaredType) type;
-        if (leftOut(d.asElement())) return true;
         for (TypeMirror a : d.getTypeArguments()) if (hasError(a, seen)) return true;
         return hasError(d.getEnclosingType(), seen);
       }

@@ -100,11 +100,9 @@ pub fn run_marked<T: DeserializeOwned>(
 pub struct Lost {
     /// The files it gave no answers for, each with the error.
     pub files: BTreeMap<String, String>,
-    /// What it could not read at all, a file or a package, each with the error: the calls into it are
-    /// unresolved too.
+    /// The packages it could not read at all, each with the error: the calls into them are unresolved
+    /// too.
     pub unread: BTreeMap<String, String>,
-    /// What `unread` holds, as a note names one: "file" or "package".
-    pub unread_kind: &'static str,
     /// The questions for may edges it failed at, each with the error.
     pub may: Vec<(String, String)>,
     /// How it ended, when it ended before its last line: every file it had not answered is lost.
@@ -167,7 +165,7 @@ impl Lost {
         if let Some((what, error)) = self.unread.iter().next() {
             parts.push(format!(
                 "{} could not be read, so calls into {} are unresolved, such as {what} ({})",
-                counted(self.unread.len(), self.unread_kind),
+                counted(self.unread.len(), "package"),
                 if self.unread.len() == 1 { "it" } else { "them" },
                 clip(error)
             ));
@@ -288,7 +286,6 @@ mod tests {
     fn input<'a>(calls: Vec<ToolCall>) -> ToolInput<'a> {
         ToolInput {
             files: vec![("a".into(), "é\nf()\ng()".into())],
-            too_deep: Vec::new(),
             configs: vec![],
             read: &|_| None,
             nodes: vec![],
@@ -326,7 +323,6 @@ mod tests {
     fn what_could_not_be_read_and_lost_may_edges_are_noted_apart() {
         let lost = Lost {
             unread: BTreeMap::from([("p".into(), "e".into())]),
-            unread_kind: "package",
             may: vec![("a".into(), "e".into()), ("b".into(), "e".into())],
             ..Lost::default()
         };

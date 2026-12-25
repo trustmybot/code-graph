@@ -44,16 +44,16 @@ When a repo asks for the language's tool, javac makes the edges of the calls ([j
 
 ### When javac fails
 
-An error javac throws costs the file it was thrown at, not the language. A common one is running out of stack on an expression nested thousands deep, or on a constant that rests on thousands of others.
+An error javac throws costs the file it was thrown at, not the language, as long as javac can read what the file declares. A common one is running out of stack on an expression nested thousands deep, or on a constant that rests on thousands of others.
 
 - **Its output.** The adapter writes one line for each file, when that file is answered, and a last line that says it is done. Each starts with a mark code-graph makes for the run ([marked.rs](../../../rust/tools/src/marked.rs)). Any other text on standard output, such as the JVM's own log with `-Xlog`, is skipped and changes no edge.
 - **A place.** An error while the adapter answers one call costs that call: unresolved, `tool-error`. One in the search for its may edges leaves the call's answer and costs those edges.
 - **A file.** When javac fails while it types a file, everything is read again with that file's bodies emptied and its field values replaced, at the same lines. The file's calls are unresolved, `tool-error`; its declarations still answer the calls of other files.
-- **A file it cannot read.** One javac cannot parse, or still fails at without its bodies, is left out: its calls are unresolved, `tool-error`, and the calls into it are unresolved. The types it declares are read from its text, and a file that declares them alone stands in for it, so a call that names one is unresolved though another type has that name: with `p/List.java` left out, `List.of()` in package `p` is not `java.util.List.of`. The same holds for a file nested deeper than 1,000 levels, which javac is not given.
+- **A file it cannot read.** When javac cannot parse a file, or still fails at it without its bodies, Java's calls are resolved by name, and the layer's note names the file and the error. Without that file's declarations, javac could take a name it declares for another file's or the JDK's. A file nested deeper than 1,000 levels is not given to javac, and the others keep their type-based answers.
 - **A healthy repo is read once.** Only a reading that fails is made again.
 - **The run.** After 8 readings that each met a new error, the adapter gives up, and Java is resolved by name.
 - **The process.** One that ends midway keeps the files it had answered. The calls of the others are unresolved, `tool-error`. It is not started again. One that ends before it answered a file leaves Java to name-based resolution.
-- **The note.** The layer's note says how many calls in how many files got no answer, which files were left out and how many places have no may edges, each with one example and its error.
+- **The note.** The layer's note says how many calls in how many files got no answer, and how many places have no may edges, each with one example and its error.
 
 A call javac answers with an error of the code, as [above](#type-based-resolution-javac), is unresolved with no reason.
 

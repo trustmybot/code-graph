@@ -535,7 +535,7 @@ pub(crate) fn tool_edges(
     let mut renames: HashMap<usize, HashMap<usize, (String, String)>> = HashMap::new();
     let mut added: HashMap<String, Vec<AddedNode>> = HashMap::new();
     let rows = layer_rows(plans);
-    // One nested too deeply is given to a tool apart from the others: tools walk syntax trees too.
+    // As a file too large, one nested too deeply is given to no tool: tools walk syntax trees too.
     let too_deep: HashSet<&str> = plans
         .iter()
         .filter(|p| p.error.as_deref() == Some(TOO_DEEP))
@@ -635,7 +635,6 @@ pub(crate) fn tool_edges(
             .collect();
         let texts = crate::git_source::read_blobs(repo_dir, &blobs)?;
         let mut files: Vec<(String, String)> = Vec::new();
-        let mut deep_files: Vec<(String, String)> = Vec::new();
         for e in &entries {
             let Some(text) = texts.get(&e.blob) else {
                 continue;
@@ -647,15 +646,12 @@ pub(crate) fn tool_edges(
                 Some(&mut ask),
                 &planned.attributes.of(&e.path),
             );
-            let to = if too_deep.contains(e.path.as_str()) {
-                &mut deep_files
-            } else {
-                &mut files
-            };
-            if module_of_languages(&e.path, &languages).is_some_and(|lang| langs.contains(&lang))
-                && !to.iter().any(|(p, _)| *p == e.path)
+            if !too_deep.contains(e.path.as_str())
+                && module_of_languages(&e.path, &languages)
+                    .is_some_and(|lang| langs.contains(&lang))
+                && !files.iter().any(|(p, _)| *p == e.path)
             {
-                to.push((e.path.clone(), text.clone()));
+                files.push((e.path.clone(), text.clone()));
             }
         }
         let mut configs = planned.configs.clone();
@@ -741,7 +737,6 @@ pub(crate) fn tool_edges(
         }
         let input = ToolInput {
             files,
-            too_deep: deep_files,
             configs,
             read: &read,
             nodes,
