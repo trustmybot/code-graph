@@ -632,7 +632,7 @@ describe("javac's answers", () => {
       native = (error as Error).message;
     }
     same("an adapter that fails", native);
-    expect(native).toBe("the javac adapter failed: ");
+    expect(native).toBe("the javac adapter failed: it ended with exit status: 1");
   });
 });
 
