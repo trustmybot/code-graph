@@ -49,7 +49,7 @@ jobs:
       # JDK (JDK 21 resolves a call in a class whose superclass is missing, 27 does not).
       - uses: actions/setup-java@v4
         with:
-          distribution: temurin
+          distribution: corretto
           java-version: "27"
       - uses: actions/setup-go@v5
         with:
