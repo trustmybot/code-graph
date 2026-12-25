@@ -119,6 +119,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/read/src/symbol_reads": ["native/layer-reads"],
   "rust/read/src/text": ["native/text-lookups", "native/text-audits", "selector-links"],
   "rust/read/src/unresolved": ["unresolved-list", "native/audits"],
+  "rust/read/src/word_endings": ["native/find", "find-ranking"],
 
   "rust/resolve": RESOLVE,
   "rust/resolve/src/follow": [...RESOLVE, "type-uses", "path-constants"],
