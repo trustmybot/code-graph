@@ -55,7 +55,8 @@ CREATE TABLE IF NOT EXISTS edges (
             ")),
   reason     TEXT CHECK (reason IN (",
             reasons_sql!(),
-            "))
+            ")),
+  type_only  INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS edges_src ON edges(src_id);
 CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst_id);
@@ -452,7 +453,7 @@ const SCHEMA_17_TO_18_COLUMNS: &[&str] = &[
 ];
 
 /// Every layer marked as built by an older extractor, so the next read rebuilds it: schemas 18, 19,
-/// 21, 26, 27, 28, 29 and 30.
+/// 21, 26, 27, 28, 29, 30 and 31.
 const OLDER_EXTRACTOR: &[&str] = &["UPDATE layers SET extractor = 0"];
 
 /// Schema 23: each file's lane from the "tests" area, its patterns included.
@@ -500,6 +501,10 @@ const SCHEMA_29_TO_30_COLUMNS: &[&str] = &[
     "ALTER TABLE symbols ADD COLUMN body_hash TEXT",
     "ALTER TABLE symbols ADD COLUMN default_export INTEGER NOT NULL DEFAULT 0",
 ];
+
+/// Schema 31: whether an import takes a type alone and loads no code.
+const SCHEMA_30_TO_31_COLUMN: &str =
+    "ALTER TABLE edges ADD COLUMN type_only INTEGER NOT NULL DEFAULT 0";
 
 fn run(db: &Connection, statements: &[&str]) -> rusqlite::Result<()> {
     statements
@@ -638,6 +643,12 @@ pub fn upgrade(db: &Connection, version: i64) -> rusqlite::Result<()> {
         run(db, SCHEMA_29_TO_30_COLUMNS)?;
     }
     if from(1, 29) {
+        run(db, OLDER_EXTRACTOR)?;
+    }
+    if from(1, 30) && !has_column(db, "edges", "type_only")? {
+        db.execute_batch(SCHEMA_30_TO_31_COLUMN)?;
+    }
+    if from(1, 30) {
         run(db, OLDER_EXTRACTOR)?;
     }
     Ok(())

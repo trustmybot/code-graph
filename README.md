@@ -137,6 +137,7 @@ code-graph concept list --names-only   # the concepts; by --path or --area, and 
 # Coding: look up what you are about to change
 code-graph symbol buildLayer           # a symbol's or a file's callers, callees and tests
 code-graph edges --from cli --to mcp   # the calls and imports from one area into another
+code-graph edges --from cli --to mcp --imports loading --from-lane test   # only its test files' imports that load code
 code-graph duplicates --by signature   # symbols that look like copies, by name or signature
 
 # Debugging and review: follow calls and find what is off

@@ -13,6 +13,12 @@ use std::collections::{HashMap, HashSet};
 pub const AREA_EDGE_KINDS: [&str; 2] = [CALL, IMPORT];
 const CALL: &str = "call";
 const IMPORT: &str = "import";
+/// What the `imports` option takes: the imports that take a type alone, or those that load code.
+pub const IMPORT_USES: [&str; 2] = [TYPE_ONLY, LOADING];
+const TYPE_ONLY: &str = "type-only";
+const LOADING: &str = "loading";
+/// The lanes of a file, which the `from_lane` and `to_lane` options take.
+pub const LANES: [&str; 2] = ["test", "product"];
 /// The pairs or rows a page lists when not asked: `AREA_EDGES_LIMIT`.
 const AREA_EDGES_LIMIT: f64 = 20.0;
 /// The most pairs or rows a page lists: `AREA_EDGES_LIMIT_MAX`.
@@ -37,6 +43,12 @@ pub struct AreaEdgesOptions {
     pub from: Option<String>,
     pub to: Option<String>,
     pub kind: Option<String>,
+    /// Only imports, and of them those of one of `IMPORT_USES`.
+    pub imports: Option<String>,
+    /// Only edges whose source's file is in this one of `LANES`.
+    pub from_lane: Option<String>,
+    /// Only edges whose target's file is in this one of `LANES`.
+    pub to_lane: Option<String>,
     pub limit: Option<f64>,
     pub offset: Option<f64>,
 }
@@ -49,6 +61,9 @@ pub struct AreaEdgeSample {
     pub callee: String,
     pub kind: String,
     pub line: Option<i64>,
+    /// On an import, whether it takes a type alone and loads no code; absent on a call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_only: Option<bool>,
 }
 
 /// The edges from one file into another: `AreaFilePair`.
@@ -88,6 +103,9 @@ pub struct AreaEdges {
     from: Option<String>,
     to: Option<String>,
     kind: Option<String>,
+    imports: Option<String>,
+    from_lane: Option<String>,
+    to_lane: Option<String>,
     offset: f64,
     limit: f64,
     total: f64,
@@ -103,6 +121,9 @@ to_js_in_order!(AreaEdges {
     from: "from" present,
     to: "to" present,
     kind: "kind",
+    imports: "imports" present,
+    from_lane: "fromLane" present,
+    to_lane: "toLane" present,
     offset: "offset",
     limit: "limit",
     total: "total",
@@ -115,7 +136,8 @@ to_js_in_order!(AreaEdges {
 /// Why the listing could not answer.
 #[derive(Debug)]
 pub enum AreaEdgesError {
-    /// A limit or offset out of range, in the words of the TypeScript `RangeError`.
+    /// A limit or offset out of range, in the words of the TypeScript `RangeError`, or a filter's
+    /// value it does not take.
     Range(String),
     /// An area the graph does not have, in the words of `UnknownAreaError`.
     UnknownArea(String),
@@ -137,6 +159,7 @@ struct EdgeRow {
     dst_path: String,
     dst_name: String,
     imported: String,
+    type_only: bool,
 }
 
 /// `kindOf`: an import, or else a call.
@@ -157,9 +180,11 @@ fn callee_of(edge: &EdgeRow) -> String {
     }
 }
 
-/// `edgeKindsOf`: the stored edge kinds of an asked kind; any other kind asks for all.
-fn edge_kinds_of(kind: Option<&str>) -> Vec<&'static str> {
+/// `edgeKindsOf`: the stored edge kinds of the asked `kind`; any other kind asks for all. With
+/// `imports` asked, the imports alone.
+fn edge_kinds_of(kind: Option<&str>, imports: Option<&str>) -> Vec<&'static str> {
     match kind {
+        _ if imports.is_some() => vec![IMPORT_EDGE],
         Some(CALL) => CALL_EDGES.to_vec(),
         Some(IMPORT) => vec![IMPORT_EDGE],
         _ => CALL_EDGES.iter().copied().chain([IMPORT_EDGE]).collect(),
@@ -198,6 +223,31 @@ fn check_page(limit: f64, offset: f64) -> Result<(), AreaEdgesError> {
     Ok(())
 }
 
+/// Refuses a value a filter does not take, and `imports` with only calls asked.
+fn check_filters(options: &AreaEdgesOptions) -> Result<(), AreaEdgesError> {
+    let filters = [
+        ("imports", &options.imports, IMPORT_USES),
+        ("the lane of from", &options.from_lane, LANES),
+        ("the lane of to", &options.to_lane, LANES),
+    ];
+    for (name, asked, allowed) in filters {
+        if let Some(asked) = asked
+            && !allowed.contains(&asked.as_str())
+        {
+            return Err(AreaEdgesError::Range(format!(
+                "{name} must be {}, got {asked}",
+                allowed.join(" or ")
+            )));
+        }
+    }
+    if options.imports.is_some() && options.kind.as_deref() == Some(CALL) {
+        return Err(AreaEdgesError::Range(
+            "imports lists imports alone, so it does not go with kind call".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// `byCount`: most first, then by the keys' text, so pages are stable.
 fn by_count<T>(rows: &mut [T], count: impl Fn(&T) -> f64, key: impl Fn(&T) -> String) {
     rows.sort_by(|a, b| {
@@ -214,17 +264,39 @@ fn page_of<T>(mut rows: Vec<T>, offset: f64, limit: f64) -> Vec<T> {
     rows.drain(start..end).collect()
 }
 
-fn read_edges(db: &Connection, layer: &str, kinds: &[&str]) -> rusqlite::Result<Vec<EdgeRow>> {
+/// The edges `options` asks for, but for its areas, whose files no column names.
+fn read_edges(
+    db: &Connection,
+    layer: &str,
+    options: &AreaEdgesOptions,
+) -> rusqlite::Result<Vec<EdgeRow>> {
+    let kinds = edge_kinds_of(options.kind.as_deref(), options.imports.as_deref());
     let marks = vec!["?"; kinds.len()].join(", ");
+    let mut values: Vec<&str> = std::iter::once(layer).chain(kinds).collect();
+    let mut filters = String::new();
+    if let Some(imports) = &options.imports {
+        filters.push_str(if imports == TYPE_ONLY {
+            " AND e.type_only = 1"
+        } else {
+            " AND e.type_only = 0"
+        });
+    }
+    for (end, lane) in [("s", &options.from_lane), ("d", &options.to_lane)] {
+        if let Some(lane) = lane {
+            filters.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM files f WHERE f.layer = e.layer AND f.path = {end}.path AND f.lane = ?)"
+            ));
+            values.push(lane);
+        }
+    }
     let sql = format!(
-        "SELECT e.kind, e.line, s.path, s.qualified_name, d.path, d.qualified_name, e.dst_name
+        "SELECT e.kind, e.line, s.path, s.qualified_name, d.path, d.qualified_name, e.dst_name, e.type_only
            FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
           WHERE e.layer = ? AND e.dst_id IS NOT NULL AND e.kind IN ({marks})
-            AND NOT (e.kind = '{IMPORT_EDGE}' AND e.hint IS '{RE_EXPORTED_IMPORT}')
+            AND NOT (e.kind = '{IMPORT_EDGE}' AND e.hint IS '{RE_EXPORTED_IMPORT}'){filters}
           ORDER BY s.path, d.path, e.line, s.qualified_name, d.qualified_name"
     );
     let mut statement = db.prepare(&sql)?;
-    let values = std::iter::once(layer).chain(kinds.iter().copied());
     statement
         .query_map(params_from_iter(values), |row| {
             Ok(EdgeRow {
@@ -235,14 +307,15 @@ fn read_edges(db: &Connection, layer: &str, kinds: &[&str]) -> rusqlite::Result<
                 dst_path: row.get(4)?,
                 dst_name: row.get(5)?,
                 imported: row.get(6)?,
+                type_only: row.get(7)?,
             })
         })?
         .collect()
 }
 
 /// `areaEdges`: the resolved calls and imports of `layer` from one area into another, as `options`
-/// asks. An area the graph does not have and a limit or offset out of range are refused; a graph with
-/// no area of its own has none to name, so it answers any area with no edges and a note instead.
+/// asks. An area the graph does not have, a limit or offset out of range and a filter's value it does
+/// not take are refused; a graph with no area of its own has none to name, so it answers any area with no edges and a note instead.
 pub fn area_edges(
     db: &Connection,
     layer: &str,
@@ -253,6 +326,7 @@ pub fn area_edges(
     let limit = options.limit.unwrap_or(AREA_EDGES_LIMIT);
     let offset = options.offset.unwrap_or(0.0);
     check_page(limit, offset)?;
+    check_filters(options)?;
     let all_areas: Vec<Area> = areas::list_areas(db)?;
     let declared = all_areas.iter().any(|area| !area.builtin());
     if declared {
@@ -261,7 +335,7 @@ pub fn area_edges(
         }
     }
 
-    let edges = read_edges(db, layer, &edge_kinds_of(options.kind.as_deref()))?;
+    let edges = read_edges(db, layer, options)?;
     let mut paths: Vec<&str> = Vec::new();
     let mut seen = HashSet::new();
     for edge in &edges {
@@ -288,6 +362,9 @@ pub fn area_edges(
         from: from.map(str::to_string),
         to: to.map(str::to_string),
         kind: options.kind.clone(),
+        imports: options.imports.clone(),
+        from_lane: options.from_lane.clone(),
+        to_lane: options.to_lane.clone(),
         offset,
         limit,
         total: 0.0,
@@ -328,6 +405,7 @@ pub fn area_edges(
                     callee: callee_of(edge),
                     kind: kind_of(&edge.kind).to_string(),
                     line: edge.line,
+                    type_only: (edge.kind == IMPORT_EDGE).then_some(edge.type_only),
                 });
             } else {
                 pair.more += 1.0;
@@ -501,10 +579,11 @@ mod tests {
     #[test]
     fn a_kind_asks_for_its_edges() {
         assert_eq!(
-            edge_kinds_of(Some("call")),
+            edge_kinds_of(Some("call"), None),
             ["calls", "instantiates", "runs", "sources", "references"]
         );
-        assert_eq!(edge_kinds_of(Some("import")), ["imports"]);
-        assert_eq!(edge_kinds_of(None).len(), 6);
+        assert_eq!(edge_kinds_of(Some("import"), None), ["imports"]);
+        assert_eq!(edge_kinds_of(None, None).len(), 6);
+        assert_eq!(edge_kinds_of(None, Some("loading")), ["imports"]);
     }
 }

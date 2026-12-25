@@ -116,7 +116,7 @@ pub const DUPLICATES_USAGE: &str = r#"Usage: code-graph duplicates [--by name|si
   --json         print machine output
   --help         print this help"#;
 
-pub const EDGES_USAGE: &str = r#"Usage: code-graph edges [--from <area>] [--to <area>] [--kind call|import] [--limit <n>] [--offset <n>]
+pub const EDGES_USAGE: &str = r#"Usage: code-graph edges [--from <area>] [--to <area>] [--kind call|import] [--imports type-only|loading] [--from-lane test|product] [--to-lane test|product] [--limit <n>] [--offset <n>]
   List the calls and imports that cross from one area (a module, package or layer) into another,
   to check a module boundary or dependency rule. Only resolved edges count.
   With --from and --to, the file pairs between them with sample edges; with one of them, the
@@ -125,6 +125,11 @@ pub const EDGES_USAGE: &str = r#"Usage: code-graph edges [--from <area>] [--to <
   --from <area>   the area the edges leave
   --to <area>     the area the edges enter
   --kind <kind>   only calls (call) or only imports (import); both by default
+  --imports <use> only imports, and of them those that take a type alone and load no code
+                  (type-only: `import type`, or under `if TYPE_CHECKING:`) or the rest (loading).
+                  A TypeScript import not marked `type` counts as loading, even if used only as a type
+  --from-lane <lane> only edges whose source file is test code (test) or not (product)
+  --to-lane <lane>   only edges whose target file is test code (test) or not (product)
   --limit <n>     how many pairs or rows to show (1 to 100); default 20
   --offset <n>    how many pairs or rows to skip; default 0
   --ref <ref>    the commit to compare the graph to; default HEAD

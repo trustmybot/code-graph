@@ -337,6 +337,12 @@ An edge is made on proof, and what is not proven is said so. The two errors do n
   - **Who reads it.** A type's card lists `typeUsers`, `impact` and `diff` name the use as one of a type, and the dead-code listing takes a class used so for used ([Answers and the Code page](#answers-and-the-code-page)). `tests-for`, a card's tests, `path` and the edges between areas leave it out.
   - **Example.** `function open(r: Row) {}` gives `open` a `uses_type` edge to `interface Row`, and `type Size = keyof typeof CONFIG` gives `Size` one to `CONFIG`.
   - **Edge case.** Not followed yet: `import("./rows").Row`, a member of a `namespace` block (`Shapes.Row`), a namespace import that its file exports again by `export { ns }`, `import X = require("./x")`, and a global declared by a file with no import. The use in a `declare function` or an overload's signature belongs to the file.
+- **An `imports` edge says whether it is type-only**, in the column `type_only`: 1 when the statement says that it takes a type alone and loads no code, by either strategy, as the mark is read from the syntax. A `re_exports` edge has the mark too.
+  - **TypeScript.** `import type { Row } from`, `import type Shelf from`, `import type * as ns from` and `export type … from` mark every name. `import { type Row, load } from` marks `Row` alone, as each name has an edge of its own. `import "./m"`, a dynamic `import()` and a `require` are never type-only. `import("./m").Row` in a type makes no `imports` edge.
+  - **Python.** An import under `if TYPE_CHECKING:`, `if typing.TYPE_CHECKING:` or `if t.TYPE_CHECKING:` after `import typing as t`, at any depth below it. One in the `else` branch, or under any other condition, such as `not TYPE_CHECKING`, is not.
+  - **Through a re-export**, both edges of an import, to the file and to the definition, have the mark of the importing statement, whatever the re-exporting file writes. `import type { a } from "./m"; export { a }` marks the re-export as well.
+  - **Limit.** An import not marked, `import { Row } from "./m"`, counts as loading code, even when its names are used only as types and the compiler drops it.
+  - **Who reads it.** The edges between areas ([Areas](#areas)), and a card's importers: `typeOnly` is true on one whose every import of the symbol is type-only. `impact` and `tests-for` list no import edge, so they do not show it.
 - **A re-export is a `re_exports` edge, in TypeScript, TSX, JavaScript, Python and Rust, by either strategy.** It goes from the file that writes the export to what it gives from another module, and it uses nothing. `export { a as b } from "./m"`, and `export { a }` of a name the file imports, end at the symbol `a` leads to, re-exports followed; `dst_name` is the name the module gives it under. `export * from "./m"` and `export * as ns from "./m"` end at the file `./m`, with `dst_name` `*`. `hint` is the module as written.
   - **Python.** What a package's `__init__.py` imports from a module at its top level is given to whoever imports the package, so `from .core import load` and `from .core import *` there make the edge, beside the `imports` edge. A name that the file's own code reads is used there and makes none, and neither does an import in any other file.
   - **Rust.** A `use` with a visibility, `pub use` or `pub(crate) use`, makes one edge for each name it gives, `*` for a glob, and `hint` is the module's path from the file's own module or the crate's root, `self::core`. `pub(self) use` gives nothing.
@@ -681,9 +687,13 @@ What happens when a pattern matches no file, a file is in no area or an area bre
 
 **The edges between areas check the layering**: a module boundary or a dependency rule. The tool `code_graph_edges` and the command `code-graph edges` list the resolved calls and imports whose source symbol's file is in one area and whose target symbol's file is in another ([area_edges.rs](../rust/read/src/area_edges.rs)), so the planner can hold the project's layers against its design without running the project's linter. An import counts by the file its statement names: its second edge, to the definition behind a re-export ([How a name is looked up](#how-a-name-is-looked-up)), is left out.
 
-- **With `from` and `to`**, the file pairs between the two areas, most edges first, each with its count and up to five sample edges (caller, callee, kind, line) and a more count.
+- **With `from` and `to`**, the file pairs between the two areas, most edges first, each with its count and up to five sample edges (caller, callee, kind, line, and `typeOnly` on an import) and a more count.
 - **With only `from` or only `to`**, the edge counts to or from each other area, the files in no area counted as no area. **With neither**, the counts between every pair of areas that has edges.
 - **A file in several areas counts for each**, and an edge inside one area is left out of the counts. An edge counts from area A to area B unless both its files are in both A and B: such an edge lies inside the part the two areas share, so it counts in neither direction. The pairs, the summaries and the matrix all follow this rule. Example: with engine = `src/engine/**` and graph = `src/engine/graph/**`, an edge between two files under `src/engine/graph` counts for neither pair, `src/engine/run.ts` → `src/engine/graph/walk.ts` counts engine→graph, and `src/engine/graph/x.ts` → `src/engine/run.ts` counts graph→engine. Areas that do not overlap are not affected. `kind` keeps calls or imports; `limit` (20, at most 100) and `offset` page the pairs or rows, and the answer gives the totals. An area the graph does not have is refused, naming `code_graph_area_list`.
+- **Filters narrow the edges before anything is counted**, so they hold in every view, for the counts as for the samples. The answer repeats each filter asked.
+  - **`imports`** lists only imports: `type-only` for those that load no code, `loading` for the rest ([Edges on proof](#edges-on-proof)). It does not go with `kind` `call`.
+  - **`from_lane` and `to_lane`** keep the edges whose source, or target, file is test code (`test`) or not (`product`), by the file's `lane`. A symbol that is test code inside a production file, such as a Rust `#[test]`, has its file's lane here. The command writes them `--from-lane` and `--to-lane`, the package `fromLane` and `toLane`.
+  - **Example.** `code-graph edges --from cli --to engine --imports loading --from-lane test` lists the test files of `cli` that load code of `engine`.
 - **With no area declared, it answers and says so.** The tool is listed for every graph, as many MCP clients read the tool list once, at their start, and a host may serve one list for several repos. With no area, or only the built-in tests area, the answer is no error, whatever area it names: it adds a `note` that areas are what it compares, that none are declared, and that `code-graph area set` declares one, as a program hosting the graph also can.
 
 ### When the areas change
@@ -2032,6 +2042,7 @@ erDiagram
         TEXT call_state
         TEXT strategy
         TEXT reason
+        INTEGER type_only "NOT NULL"
     }
     may_edges {
         TEXT layer "NOT NULL"
@@ -2245,6 +2256,7 @@ Table constraints:
 | `call_state` | TEXT | nullable |  | CHECK `call_state IN ('resolved', 'external', 'unresolved')` |
 | `strategy` | TEXT | nullable |  | CHECK `strategy IN ('name-based', 'type-based')` |
 | `reason` | TEXT | nullable |  | CHECK `reason IN ('indirect', 'untyped-receiver', 'no-declaration', 'tool-error', 'ambiguous', 'outside-type-only', 'outside-produced')` |
+| `type_only` | INTEGER | NOT NULL | `0` | 1 on an import, or a re-export, that takes a type alone and loads no code |
 
 `reason` says why an unresolved call has no target ([The three states of a call site](#the-three-states-of-a-call-site)): set only on a row whose `call_state` is unresolved, null when its language states none. Built for TypeScript, TSX, JavaScript and Python in type-based resolution; Planned for the other languages, whose unresolved calls are all null until then.
 

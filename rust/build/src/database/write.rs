@@ -197,11 +197,14 @@ pub struct EdgeRow {
     pub call_state: Option<String>,
     pub strategy: Option<String>,
     pub reason: Option<String>,
+    /// Whether an import takes a type alone and loads no code.
+    #[serde(default)]
+    pub type_only: bool,
 }
 
 /// Writes an edge.
 pub fn write_edge(db: &Connection, layer: &str, edge: &EdgeRow) -> rusqlite::Result<()> {
-    db.prepare_cached("INSERT INTO edges (layer, src_id, dst_id, dst_name, kind, resolution, line, pos, hint, call_state, strategy, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
+    db.prepare_cached("INSERT INTO edges (layer, src_id, dst_id, dst_name, kind, resolution, line, pos, hint, call_state, strategy, reason, type_only) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?
         .execute(params![
             layer,
             edge.src_id,
@@ -214,7 +217,8 @@ pub fn write_edge(db: &Connection, layer: &str, edge: &EdgeRow) -> rusqlite::Res
             edge.hint,
             edge.call_state,
             edge.strategy,
-            edge.reason
+            edge.reason,
+            i64::from(edge.type_only)
         ])?;
     Ok(())
 }

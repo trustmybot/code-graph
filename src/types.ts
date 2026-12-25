@@ -33,6 +33,7 @@ export type Actor = {
 // ---- from the deleted src/audits/area-edges.ts
 
 export type AreaEdgeKind = "call" | "import";
+export type ImportUse = "type-only" | "loading";
 export type AreaEdgesOptions = {
   /** The area the edges leave. */
   from?: string;
@@ -40,6 +41,15 @@ export type AreaEdgesOptions = {
   to?: string;
   /** Only calls or only imports; both when left out. */
   kind?: AreaEdgeKind;
+  /**
+   * Only imports, and of them those that take a type alone and load no code ("type-only"), or the
+   * rest ("loading"). A TypeScript import not marked `type` is loading, even if used only as a type.
+   */
+  imports?: ImportUse;
+  /** Only edges whose source file is test code, or product code. */
+  fromLane?: Lane;
+  /** Only edges whose target file is test code, or product code. */
+  toLane?: Lane;
   /** How many pairs or rows to return, 1 to AREA_EDGES_LIMIT_MAX. */
   limit?: number;
   /** How many pairs or rows to skip. */
@@ -50,6 +60,8 @@ export type AreaEdgeSample = {
   callee: string;
   kind: AreaEdgeKind;
   line: number | null;
+  /** On an import, whether it takes a type alone and loads no code; absent on a call. */
+  typeOnly?: boolean;
 };
 /** The edges from one file into another, most first. */
 export type AreaFilePair = {
@@ -72,6 +84,10 @@ export type AreaPairCount = {
 };
 export type Page = {
   kind: AreaEdgeKind | null;
+  /** The filters asked, each there only when it was. */
+  imports?: ImportUse;
+  fromLane?: Lane;
+  toLane?: Lane;
   total: number;
   offset: number;
   limit: number;
@@ -1160,6 +1176,8 @@ export type RefRow = {
   moreLines: number;
   /** On a caller of a file that runs it in a process of its own: "startSync runs src/sync.ts". */
   through?: string;
+  /** True on an importer whose every import takes a type alone and loads no code; absent on any other row. */
+  typeOnly?: true;
 };
 /** One thing a symbol refers to, listed once with the lines it is referred to on. */
 export type CalleeRow = {

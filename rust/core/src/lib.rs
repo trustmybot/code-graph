@@ -409,6 +409,9 @@ pub struct AreaEdgesOptions {
     pub from: Option<String>,
     pub to: Option<String>,
     pub kind: Option<String>,
+    pub imports: Option<String>,
+    pub from_lane: Option<String>,
+    pub to_lane: Option<String>,
     pub limit: Option<f64>,
     pub offset: Option<f64>,
 }
@@ -428,6 +431,9 @@ pub fn area_edges_of(
             from: options.from,
             to: options.to,
             kind: options.kind,
+            imports: options.imports,
+            from_lane: options.from_lane,
+            to_lane: options.to_lane,
             limit: options.limit,
             offset: options.offset,
         }

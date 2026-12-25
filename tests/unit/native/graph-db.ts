@@ -161,7 +161,7 @@ export function layerRowsOf(db: Database, layer: string): unknown {
     files: all("SELECT path, lang, blob, size, lane, summary, summary_source, parse_error, language, language_type FROM files WHERE layer = ? ORDER BY rowid"),
     symbols,
     shapes,
-    edges: all("SELECT src_id, dst_id, dst_name, kind, resolution, line, pos, hint, call_state, strategy, reason FROM edges WHERE layer = ? ORDER BY rowid"),
+    edges: all("SELECT src_id, dst_id, dst_name, kind, resolution, line, pos, hint, call_state, strategy, reason, type_only FROM edges WHERE layer = ? ORDER BY rowid"),
     may_edges: all("SELECT src_id, dst_id, kind, line, pos, candidates, rule FROM may_edges WHERE layer = ? ORDER BY rowid"),
   };
 }
@@ -186,6 +186,7 @@ function edgesTable(version: number): string {
     const reasons = ["indirect", "untyped-receiver", "no-declaration", "tool-error", "ambiguous", "outside-type-only", ...(version >= 25 ? ["outside-produced"] : [])];
     columns.push(`reason TEXT CHECK (reason IN (${reasons.map((r) => `'${r}'`).join(", ")}))`);
   }
+  if (version >= 31) columns.push("type_only INTEGER NOT NULL DEFAULT 0");
   return `CREATE TABLE edges (${columns.join(", ")})`;
 }
 

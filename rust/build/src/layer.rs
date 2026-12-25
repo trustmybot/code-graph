@@ -909,6 +909,7 @@ fn apply_layer(
         call_state: None,
         strategy: Some(NAME_BASED.to_string()),
         reason: None,
+        type_only: edge.type_only == Some(1),
     };
     // Each field edge stored, by its source, kind, target and line: repeated accesses on one line are one edge.
     let mut field_edges: HashSet<(usize, &str, usize, u32)> = HashSet::new();
@@ -1354,6 +1355,7 @@ fn apply_layer(
                         call_state: None,
                         strategy: Some(NAME_BASED.to_string()),
                         reason: None,
+                        type_only: false,
                     },
                 )?;
             }
