@@ -105,7 +105,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/read/src/dead_code": ["dead-code", "concept-queries", "typescript/namespace-reexports", "native/audits", "type-uses", "value-references", "typescript/field-instantiation", "typescript/function-values", "dead-interfaces", "typescript/missed-uses", "dead-languages"],
   "rust/read/src/diff": ["cli/diff", "type-uses"],
   "rust/read/src/duplicates": ["duplicates", "native/duplicates"],
-  "rust/read/src/find": ["find-ranking", "native/find", "signature-search", "impact", "stylesheets"],
+  "rust/read/src/find": ["find-ranking", "native/find", "setting-order", "signature-search", "impact", "stylesheets"],
   "rust/read/src/graph": ["graph-read-only", "native/layer-reads"],
   "rust/read/src/impact": ["impact", "native/impact", "type-uses"],
   "rust/read/src/language_counts": ["native/language-counts", "language-counts"],

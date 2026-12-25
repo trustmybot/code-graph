@@ -1,6 +1,7 @@
 // Settings keys and code symbols of one name (CODE_GRAPH.md, "Settings keys"): a top-level key such as
 // `name` has a qualified name equal to its name, yet a lookup of that name answers for the code
-// symbols of the name alone, and a search lists them before any setting.
+// symbols of the name alone, and a search lists them before any setting; a key written in full is
+// listed first, however much code its words match.
 import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,11 +18,15 @@ setDefaultTimeout(30_000);
 const HUMAN: Actor = { kind: "human" };
 // More settings named `name` than the card lookup shows.
 const SETTINGS = 12;
+// More functions whose words match a key's path than a search ranks for the longest list asked here.
+const STEP_FUNCTIONS = 60;
 
 const FILES: Record<string, string> = {
   ".gitignore": ".code-graph/\n",
   "src/person.ts": 'export class Person {\n  name(): string {\n    return "p";\n  }\n}\n',
   "src/kinds.ts": "export type Test = { a: number };\n",
+  "src/steps.ts": Array.from({ length: STEP_FUNCTIONS }, (_, i) => `export function buildWindowsSteps${i}(): number {\n  return ${i};\n}\n`).join(""),
+  "ci/windows.json": '{ "build": { "windows": { "steps": 1 } } }\n',
   "bunfig.toml": '[test]\nroot = "."\n',
   ...Object.fromEntries(Array.from({ length: SETTINGS }, (_, i) => [`config/c${String(i).padStart(2, "0")}.json`, '{ "name": "x" }\n'])),
 };
@@ -96,4 +101,17 @@ test("a full-text match lists code symbols before settings too", async () => {
   const hits = await withView((db, layer) => find(db, layer, "name person", 20));
   expect(hits.some((hit) => hit.kind === "symbol" && hit.qualifiedName === "Person.name")).toBe(true);
   expect(settingsLast(hits)).toBe(true);
+});
+
+test("a key written in full comes first and scope drafts its file, past more code matches than a search ranks", async () => {
+  for (const k of [8, 10]) {
+    const hits = await withView((db, layer) => find(db, layer, "build.windows.steps", k));
+    expect(hits).toHaveLength(k);
+    expect(hits[0]).toMatchObject({ qualifiedName: "build.windows.steps", path: "ci/windows.json" });
+    expect(hits.slice(1).every((hit) => hit.path === "src/steps.ts")).toBe(true);
+  }
+  const drafted = await withView((db, layer) => scope(db, layer, { objective: "build.windows.steps", anchors: [] }));
+  expect(drafted.files.map((file) => file.path)).toContain("ci/windows.json");
+  // By its words alone, the key follows the code.
+  expect((await withView((db, layer) => find(db, layer, "build windows steps", 10))).some(isSetting)).toBe(false);
 });

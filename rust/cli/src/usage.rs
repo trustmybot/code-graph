@@ -139,12 +139,14 @@ pub const EDGES_USAGE: &str = r#"Usage: code-graph edges [--from <area>] [--to <
 
 pub const FIND_USAGE: &str = r#"Usage: code-graph find <query>
   Find where a symbol, file or topic lives in the code.
-  Exact matches come first: a symbol by name, then a file or folder whose name or
-  path end equals the query, case ignored (CODE_GRAPH.md matches docs/CODE_GRAPH.md).
+  Exact matches come first: a symbol, settings key or selector by name, code before the
+  others, then a file or folder whose name or path end equals the query, case ignored
+  (CODE_GRAPH.md matches docs/CODE_GRAPH.md), then a file by its name without extension.
   Word matches from symbols, files and folders follow, merged by rank: first those of
   every word, then, when these are few, those of any word. A word finds what starts with
   it and its other endings (closing, closed and close find each other).
-  In each step product code comes before test code.
+  In each step product code comes before test code, and settings keys and selectors
+  that only their words match come after both.
   --ref <ref>    the commit to compare the graph to; default HEAD
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output

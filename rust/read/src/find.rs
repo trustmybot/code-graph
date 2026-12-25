@@ -18,6 +18,11 @@ pub const FILE_KIND: &str = "file";
 pub const SETTING_KIND: &str = "setting";
 pub const SELECTOR_KIND: &str = "selector";
 
+/// Whether nodes of `kind` are selectors or settings keys, which are no code.
+fn is_key_kind(kind: &str) -> bool {
+    [SETTING_KIND, SELECTOR_KIND].contains(&kind)
+}
+
 /// A symbol's columns as a search reads them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SymbolHit {
@@ -88,19 +93,14 @@ impl Hit {
 
     /// Whether it is a selector or a settings key, which are no code.
     fn is_key(&self) -> bool {
-        matches!(self, Hit::Symbol(symbol) if [SETTING_KIND, SELECTOR_KIND].contains(&symbol.kind.as_str()))
+        matches!(self, Hit::Symbol(symbol) if is_key_kind(&symbol.kind))
     }
 
-    /// Where a search for `query` lists a symbol: code and a selector `query` names first, then the
-    /// selectors only its words match, then the settings keys.
-    fn order(&self, query: &str) -> u8 {
+    /// Where a step of word matches lists a symbol: code, then the selectors, then the settings keys.
+    fn order(&self) -> u8 {
         match self {
             Hit::Symbol(symbol) if symbol.kind == SETTING_KIND => 2,
-            Hit::Symbol(symbol) if symbol.kind == SELECTOR_KIND => {
-                let named = symbol.name.eq_ignore_ascii_case(query)
-                    || symbol.qualified_name.eq_ignore_ascii_case(query);
-                u8::from(!named)
-            }
+            Hit::Symbol(symbol) if symbol.kind == SELECTOR_KIND => 1,
             _ => 0,
         }
     }
@@ -160,7 +160,7 @@ impl SymbolRow {
     /// Whether the row is code, which references name: not a file, nor a node of a file that holds
     /// names and no code, a settings key or a selector.
     pub fn is_code(&self) -> bool {
-        ![FILE_KIND, SETTING_KIND, SELECTOR_KIND].contains(&self.kind.as_str())
+        self.kind != FILE_KIND && !is_key_kind(&self.kind)
     }
 }
 
@@ -228,6 +228,12 @@ fn holds_file(db: &Connection, layer: &str, path: &str) -> rusqlite::Result<bool
         .exists(params![layer, path])
 }
 
+/// Whether `name` is the node's name in full: a selector's with its mark, a key's below another with
+/// its path. Each holds a `.` or a `#`; a key with nothing above it has a bare name.
+fn in_full(qualified_name: &str, name: &str) -> bool {
+    qualified_name == name && name.contains(['.', '#'])
+}
+
 /// The symbols a name given to a lookup stands for, in the file `path` when given: the code whose
 /// qualified or short name it is exactly, since the languages the graph reads tell names apart by
 /// case; else the code whose name differs from it by case. A settings key or a selector answers only
@@ -262,11 +268,12 @@ pub fn named_rows(
         rows.retain(|row| row.path == path);
     }
     let exact = |row: &SymbolRow| row.qualified_name == name || row.name == name;
-    // A selector's mark or a key's path holds one of these; a key with nothing above it has a bare name.
-    let in_full = |row: &SymbolRow| row.qualified_name == name && name.contains(['.', '#']);
     let exact_code = rows.iter().any(|row| row.is_code() && exact(row));
     let mut left_out = 0;
-    if exact_code || (rows.iter().any(SymbolRow::is_code) && !rows.iter().any(in_full)) {
+    if exact_code
+        || (rows.iter().any(SymbolRow::is_code)
+            && !rows.iter().any(|row| in_full(&row.qualified_name, name)))
+    {
         let any_exact = rows.iter().any(exact);
         left_out = rows
             .iter()
@@ -326,18 +333,28 @@ fn like_escaped(text: &str) -> String {
     out
 }
 
-/// Which table `rowsEndingWith` reads.
+/// Which paths `rowsEndingWith` compares.
 #[derive(Clone, Copy)]
 enum PathTable {
     Files,
+    /// The files' paths without their extension.
+    FileStems,
     Dirs,
+}
+
+/// A file's path without its extension, what follows the last dot of its name; `None` when the name
+/// has none, as `Makefile` and `.gitignore`.
+fn without_extension(path: &str) -> Option<&str> {
+    let name = path.rfind('/').map_or(0, |at| at + 1);
+    let dot = path[name..].rfind('.').filter(|dot| *dot > 0)?;
+    Some(&path[..name + dot])
 }
 
 /// Whether a row stays in a search narrowed to areas.
 type KeptRow<'a> = &'a dyn Fn(&Hit) -> rusqlite::Result<bool>;
 
 /// `rowsEndingWith`: the first `max` rows, product code first unless the whole path is given, then by path, whose path equals `end` or ends with it after a
-/// folder boundary, case ignored. With `kept`, the first `max` such rows it keeps, read unlimited.
+/// folder boundary, case ignored. With `kept`, the first `max` such rows it keeps.
 fn rows_ending_with(
     db: &Connection,
     layer: &str,
@@ -351,13 +368,19 @@ fn rows_ending_with(
     }
     let wanted = end.to_lowercase();
     let boundary_end = format!("/{wanted}");
-    // LIKE ignores case for ASCII only, so the boundary and the case are checked here too.
+    // LIKE ignores case for ASCII only and knows no extension, so all of it is checked here too.
     let ends_at_boundary = |path: &str| {
-        let lower = path.to_lowercase();
+        let compared = match table {
+            PathTable::FileStems => without_extension(path),
+            PathTable::Files | PathTable::Dirs => Some(path),
+        };
+        let Some(lower) = compared.map(str::to_lowercase) else {
+            return false;
+        };
         lower == wanted || lower.ends_with(&boundary_end)
     };
     let (columns, name, is_test) = match table {
-        PathTable::Files => (
+        PathTable::Files | PathTable::FileStems => (
             "path, summary, lane",
             "files",
             format!("lane = '{TEST_LANE}'"),
@@ -365,17 +388,22 @@ fn rows_ending_with(
         PathTable::Dirs => ("path, summary", "dirs", test_folder_sql()),
     };
     let sql = format!(
-        "SELECT {columns} FROM {name} WHERE layer = ? AND (path = ? COLLATE NOCASE OR path LIKE ? ESCAPE '\\') ORDER BY {is_test} AND path <> ? COLLATE NOCASE, path LIMIT ?"
+        "SELECT {columns} FROM {name} WHERE layer = ? AND (path LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\') ORDER BY {is_test} AND path <> ? COLLATE NOCASE, path"
     );
-    let pattern = format!("%/{}", like_escaped(end));
+    let extension = if matches!(table, PathTable::FileStems) {
+        ".%"
+    } else {
+        ""
+    };
+    let whole = format!("{}{extension}", like_escaped(end));
+    let below = format!("%/{whole}");
     let mut statement = db.prepare(&sql)?;
-    // A filter may drop any number of rows, so the rows are read in order, unlimited (-1), until `max` pass it.
-    let read_max = if kept.is_some() { -1 } else { max };
-    let rows = statement.query_map(params![layer, end, pattern, end, read_max], |row| {
+    // The checks below may drop any number of rows, so the rows are read in order until `max` pass them.
+    let rows = statement.query_map(params![layer, whole, below, end], |row| {
         let path: String = row.get(0)?;
         let summary: String = row.get(1)?;
         Ok(match table {
-            PathTable::Files => Hit::File {
+            PathTable::Files | PathTable::FileStems => Hit::File {
                 path,
                 summary,
                 lane: row.get(2)?,
@@ -392,11 +420,9 @@ fn rows_ending_with(
         if !ends_at_boundary(path) {
             continue;
         }
-        let Some(kept) = kept else {
-            hits.push(hit);
-            continue;
-        };
-        if !kept(&hit)? {
+        if let Some(kept) = kept
+            && !kept(&hit)?
+        {
             continue;
         }
         hits.push(hit);
@@ -724,33 +750,35 @@ fn fuse_ranks(lists: Vec<RankedHits>) -> Vec<Hit> {
     scored.into_iter().map(|(_, hit)| hit).collect()
 }
 
-/// The steps of a search as one list, best step first. In each step the code symbols move up into the
-/// places of the selectors and settings keys, files and directories kept in place; those two follow
-/// the last code symbol of all the steps, in the order `Hit::order` gives them for `query`.
-fn code_first(steps: Vec<Vec<Hit>>, query: &str) -> Vec<Hit> {
+/// The word matches of one step as one list: its product code's part, then its test code's. In each
+/// part the code symbols move up into the places of the selectors and settings keys, files and
+/// directories kept in place; those two follow the last code symbol of both parts, in the order
+/// `Hit::order` gives them.
+fn code_first(step: Lanes<Vec<Hit>>) -> Vec<Hit> {
+    let parts = [step.product, step.test];
     let is_symbol = |hit: &Hit| matches!(hit, Hit::Symbol(_));
-    let is_code = |hit: &Hit| is_symbol(hit) && hit.order(query) == 0;
-    let last_code_step = steps.iter().rposition(|step| step.iter().any(is_code));
-    let mut others: Vec<Hit> = steps
+    let is_code = |hit: &Hit| is_symbol(hit) && hit.order() == 0;
+    let last_code_part = parts.iter().rposition(|part| part.iter().any(is_code));
+    let mut others: Vec<Hit> = parts
         .iter()
         .flatten()
         .filter(|hit| is_symbol(hit) && !is_code(hit))
         .cloned()
         .collect();
-    others.sort_by_key(|hit| hit.order(query));
+    others.sort_by_key(|hit| hit.order());
     let mut ordered: Vec<Hit> = Vec::new();
     // The places after the last code symbol, which the selectors and settings keys keep.
     let mut free: Vec<usize> = Vec::new();
     let mut after_code = 0;
-    for (at, step) in steps.into_iter().enumerate() {
-        let mut code: VecDeque<Hit> = step.iter().filter(|hit| is_code(hit)).cloned().collect();
-        for hit in step {
+    for (at, part) in parts.into_iter().enumerate() {
+        let mut code: VecDeque<Hit> = part.iter().filter(|hit| is_code(hit)).cloned().collect();
+        for hit in part {
             if !is_symbol(&hit) {
                 ordered.push(hit);
             } else if let Some(hit) = code.pop_front() {
                 ordered.push(hit);
                 after_code = ordered.len();
-            } else if last_code_step.is_none_or(|last| at >= last) {
+            } else if last_code_part.is_none_or(|last| at >= last) {
                 free.push(ordered.len());
                 ordered.push(hit);
             }
@@ -764,6 +792,31 @@ fn code_first(steps: Vec<Vec<Hit>>, query: &str) -> Vec<Hit> {
     }
     ordered.splice(after_code..after_code, moved);
     ordered
+}
+
+/// How a query names a symbol, the first listed first. Code comes before a settings key or a selector
+/// of the same name; one of those written in full comes before code whose name differs by case, as a
+/// lookup by name takes them (`named_rows`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NamedBy {
+    Code,
+    KeyInFull,
+    CodeInOtherCase,
+    Key,
+    KeyInOtherCase,
+}
+
+impl NamedBy {
+    fn of(symbol: &SymbolHit, name: &str) -> NamedBy {
+        let exact = symbol.name == name || symbol.qualified_name == name;
+        match (is_key_kind(&symbol.kind), exact) {
+            (false, true) => NamedBy::Code,
+            (false, false) => NamedBy::CodeInOtherCase,
+            (true, true) if in_full(&symbol.qualified_name, name) => NamedBy::KeyInFull,
+            (true, true) => NamedBy::Key,
+            (true, false) => NamedBy::KeyInOtherCase,
+        }
+    }
 }
 
 /// The number of hits a search returns for `k`: `Math.min(Math.max(k, 1), FIND_MAX)`.
@@ -807,45 +860,52 @@ pub fn find(
     };
     let tests = TestCode::new(db, layer)?;
     let trimmed = js_trim(query);
-    let mut named: Vec<(bool, bool, Hit)> = Vec::new();
+    let mut named: Vec<(NamedBy, bool, Hit)> = Vec::new();
     for symbol in symbols_named(db, layer, trimmed)? {
-        let other_case = symbol.name != trimmed && symbol.qualified_name != trimmed;
+        let by = NamedBy::of(&symbol, trimmed);
         let test = tests.holds(symbol.at())?;
         let hit = Hit::Symbol(symbol);
         if kept(&hit)? {
-            named.push((other_case, test, hit));
+            named.push((by, test, hit));
         }
     }
-    // Product code before test code among those of one name, its letter case included.
-    named.sort_by_key(|(other_case, test, _)| (*other_case, *test));
-    let mut exact: Vec<Hit> = named.into_iter().map(|(_, _, hit)| hit).collect();
+    // Product code before test code among those the query names alike.
+    named.sort_by_key(|(by, test, _)| (*by, *test));
+    let mut hits: Vec<Hit> = named.into_iter().map(|(_, _, hit)| hit).collect();
     let path_end = trimmed.strip_prefix("./").unwrap_or(trimmed);
     // The filter applies before the cap, so an area's files that sort after other areas' still fill the list.
     let row_kept: Option<KeptRow> = filter.is_some().then_some(&kept);
     let dir_end = path_end.trim_end_matches('/');
-    for (table, end) in [(PathTable::Files, path_end), (PathTable::Dirs, dir_end)] {
-        exact.extend(rows_ending_with(db, layer, table, end, ranked, row_kept)?);
+    for (table, end) in [
+        (PathTable::Files, path_end),
+        (PathTable::Dirs, dir_end),
+        (PathTable::FileStems, path_end),
+    ] {
+        hits.extend(rows_ending_with(db, layer, table, end, ranked, row_kept)?);
     }
-    let mut steps = vec![exact];
+    // The first step holds whatever the query names, a settings key or a selector too, so no word
+    // match comes before it.
+    let mut seen = HashSet::new();
+    hits.retain(|hit| seen.insert(hit.key()));
+    let mut add_matches = |mut step: Lanes<Vec<Hit>>| {
+        step.product.retain(|hit| seen.insert(hit.key()));
+        step.test.retain(|hit| seen.insert(hit.key()));
+        hits.extend(code_first(step));
+    };
     let words: Vec<SearchWord> = query_words(trimmed)
         .iter()
         .map(|word| SearchWord::new(word))
         .collect();
     if !words.is_empty() {
         // Each list is drawn from the areas, so an area's hits that rank below the others' still fill it.
-        let every = fts_hits(db, layer, &words, "AND", ranked, row_kept, &tests)?;
-        steps.extend([every.product, every.test]);
+        add_matches(fts_hits(
+            db, layer, &words, "AND", ranked, row_kept, &tests,
+        )?);
         // Counted as typed, so a search never loses a match of one word to another word's endings.
         if words.len() > 1 && few_hold_every_word(db, layer, &words)? {
-            let any = fts_hits(db, layer, &words, "OR", ranked, row_kept, &tests)?;
-            steps.extend([any.product, any.test]);
+            add_matches(fts_hits(db, layer, &words, "OR", ranked, row_kept, &tests)?);
         }
     }
-    let mut seen = HashSet::new();
-    for step in &mut steps {
-        step.retain(|hit| seen.insert(hit.key()));
-    }
-    let mut hits = code_first(steps, trimmed);
     hits.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
     with_areas(db, layer, tests.areas(), hits)
 }
@@ -901,7 +961,7 @@ fn with_areas(
 #[cfg(test)]
 mod tests {
     use super::{
-        Asked, Found, Hit, SymbolHit, asked, clamped_limit, code_first, find, fuse_ranks,
+        Asked, Found, Hit, Lanes, SymbolHit, asked, clamped_limit, code_first, find, fuse_ranks,
         like_escaped, symbol_rows_named,
     };
     use crate::areas::{AreaFilter, is_test_path};
@@ -1239,7 +1299,7 @@ mod tests {
         }
         add_described(
             &db,
-            "src/gadget.ts",
+            "src/one.ts",
             "make",
             "gadget among many other words here",
         );
@@ -1365,29 +1425,34 @@ mod tests {
 
     #[test]
     fn settings_move_after_code_symbols_and_paths_stay_put() {
-        let hits = vec![
-            symbol("key", "setting"),
-            dir("d"),
-            symbol("code", "function"),
-        ];
+        let step = Lanes {
+            product: vec![
+                symbol("key", "setting"),
+                dir("d"),
+                symbol("card", "selector"),
+                symbol("code", "function"),
+            ],
+            test: vec![],
+        };
         assert_eq!(
-            code_first(vec![hits], "key"),
+            code_first(step),
             [
                 symbol("code", "function"),
                 dir("d"),
+                symbol("card", "selector"),
                 symbol("key", "setting")
             ]
         );
     }
 
     #[test]
-    fn a_settings_key_follows_the_code_of_every_step_and_lifts_no_test_over_a_file() {
-        let steps = vec![
-            vec![symbol("key", "setting"), dir("d")],
-            vec![symbol("test", "function"), symbol("key2", "setting")],
-        ];
+    fn a_settings_key_follows_the_code_of_its_step_and_lifts_no_test_over_a_file() {
+        let step = Lanes {
+            product: vec![symbol("key", "setting"), dir("d")],
+            test: vec![symbol("test", "function"), symbol("key2", "setting")],
+        };
         assert_eq!(
-            code_first(steps, "x"),
+            code_first(step),
             [
                 dir("d"),
                 symbol("test", "function"),
@@ -1396,30 +1461,148 @@ mod tests {
             ]
         );
         // With no code at all, the keys keep their places.
-        let keys = vec![vec![symbol("key", "setting"), dir("d")], vec![]];
-        assert_eq!(code_first(keys, "x"), [symbol("key", "setting"), dir("d")]);
+        let keys = Lanes {
+            product: vec![symbol("key", "setting"), dir("d")],
+            test: vec![],
+        };
+        assert_eq!(code_first(keys), [symbol("key", "setting"), dir("d")]);
+    }
+
+    /// Adds a node of `kind` in a file of its own, found by the words of `terms`.
+    fn add_found_node(db: &Connection, path: &str, kind: &str, qualified_name: &str, terms: &str) {
+        let name = qualified_name.trim_start_matches(['.', '#']);
+        add_node(db, path, kind, qualified_name, name);
+        db.execute(
+            "INSERT INTO symbols_fts (symbol_id, layer, terms, doc, signature) VALUES (last_insert_rowid(), 'base', ?1, '', '')",
+            [terms],
+        )
+        .unwrap();
     }
 
     #[test]
-    fn a_selector_comes_after_code_unless_the_query_names_it() {
-        let hits = vec![
-            symbol("key", "setting"),
-            symbol("card", "selector"),
-            symbol("code", "function"),
-        ];
-        let order = |query: &str| -> Vec<String> {
-            code_first(vec![hits.clone()], query)
-                .iter()
-                .map(Hit::key)
+    fn what_the_query_names_comes_before_more_code_matches_than_the_pool_holds() {
+        let db = graph_of(&[]);
+        for i in 0..150 {
+            let name = format!("code{i}");
+            add_described(&db, &format!("src/c{i}.ts"), &name, "build steps card jobs");
+        }
+        add_found_node(&db, "ci.yml", "setting", "build.steps", "build steps");
+        add_found_node(&db, "ci.yml", "setting", "jobs", "jobs");
+        add_found_node(&db, "a.css", "selector", ".card", "card");
+        for (query, key) in [
+            ("build.steps", "build.steps"),
+            ("BUILD.STEPS", "build.steps"),
+            ("jobs", "jobs"),
+            (".card", "card"),
+            ("card", "card"),
+        ] {
+            for k in [1, 8, 10, 50] {
+                assert_eq!(found(&db, query, k)[0], key, "{query}, k {k}");
+            }
+        }
+        // By its words alone, the key follows the code.
+        assert!(found(&db, "build steps", 10)[0].starts_with("code"));
+    }
+
+    #[test]
+    fn code_of_the_same_name_comes_before_the_key_and_both_before_the_word_matches() {
+        let db = graph_of(&[
+            ("a.ts", "server.port"),
+            ("a.ts", "Client.Port"),
+            ("tests/a.test.ts", "retry"),
+            ("a.ts", "Theme"),
+        ]);
+        for i in 0..150 {
+            let name = format!("code{i}");
+            add_described(
+                &db,
+                &format!("src/c{i}.ts"),
+                &name,
+                "server client port retry theme",
+            );
+        }
+        for key in ["server.port", "client.port", "retry", "theme"] {
+            add_found_node(&db, "a.json", "setting", key, key);
+        }
+        let kinds = |query: &str| -> Vec<String> {
+            find(&db, "base", query, 10, None)
+                .unwrap()
+                .into_iter()
+                .take(2)
+                .map(|hit| match hit {
+                    Found::Symbol { hit, .. } => format!("{} {}", hit.kind, hit.qualified_name),
+                    other => format!("{other:?}"),
+                })
                 .collect()
         };
         assert_eq!(
-            order("card"),
-            ["s:a.ts#card", "s:a.ts#code", "s:a.ts#key"].map(String::from)
+            kinds("server.port"),
+            ["function server.port", "setting server.port"]
         );
+        assert_eq!(kinds("retry"), ["function retry", "setting retry"]);
+        // In another letter case, code comes before a bare key and after one written in full.
+        assert_eq!(kinds("theme"), ["function Theme", "setting theme"]);
         assert_eq!(
-            order("card code"),
-            ["s:a.ts#code", "s:a.ts#card", "s:a.ts#key"].map(String::from)
+            kinds("client.port"),
+            ["setting client.port", "function Client.Port"]
         );
+    }
+
+    #[test]
+    fn a_key_only_its_words_match_follows_the_code_of_its_own_step() {
+        let db = graph_of(&[]);
+        add_found_node(&db, "a.json", "setting", "lamp.shade.wide", "lamp shade");
+        add_described(&db, "tests/both.test.ts", "both", "lamp shade");
+        add_described(&db, "src/lamp.ts", "lampOnly", "lamp");
+        assert_eq!(
+            found(&db, "lamp shade", 5),
+            ["both", "lamp.shade.wide", "lampOnly"]
+        );
+    }
+
+    #[test]
+    fn a_file_named_without_its_extension_comes_after_the_full_names() {
+        let db = graph_of(&[("src/z.ts", "test_box")]);
+        for i in 0..60 {
+            let name = format!("code{i}");
+            add_described(&db, &format!("src/c{i}.ts"), &name, "test box ignore");
+        }
+        for path in [
+            "tests/test_box.py",
+            "src/test_box.rs",
+            "a/test_box",
+            "a/test_box.d/one.ts",
+            "a/xtest_box.py",
+            "a/test_box.fixture.ts",
+            "a/.ignore",
+        ] {
+            add_described(&db, path, path, "x");
+        }
+        db.execute_batch("INSERT INTO dirs (layer, path) VALUES ('base', 'b/test_box')")
+            .unwrap();
+        let places = |query: &str, k: i64| -> Vec<String> {
+            find(&db, "base", query, k, None)
+                .unwrap()
+                .into_iter()
+                .map(|hit| match hit {
+                    Found::File { path, .. } | Found::Dir { path, .. } => path,
+                    Found::Symbol { hit, .. } => hit.name,
+                })
+                .collect()
+        };
+        let named = [
+            "test_box",
+            "a/test_box",
+            "b/test_box",
+            "src/test_box.rs",
+            "tests/test_box.py",
+        ];
+        assert_eq!(places("test_box", 5), named);
+        assert_eq!(places("Test_Box", 5), named);
+        assert!(places("test_box", 6)[5].starts_with("code"));
+        assert_eq!(places("tests/test_box", 1), ["tests/test_box.py"]);
+        assert_eq!(places("test_box.fixture", 1), ["a/test_box.fixture.ts"]);
+        // A name that is a dot and no more has no extension to leave out.
+        assert!(!places("a/", 5).contains(&"a/.ignore".to_string()));
     }
 }

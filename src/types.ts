@@ -1412,11 +1412,13 @@ export declare function projectMap(db: Database, layer: string, options: {
   depth?: number;
 }): MapResult;
 /**
- * Where X lives: exact matches first (symbols by name, then files, then directories whose path equals
- * the query or ends with it at a folder boundary, case ignored, each by path), then a full-text match
+ * Where X lives: exact matches first (symbols by name, settings keys and selectors after code of the
+ * same name, then files, then directories whose path equals the query or ends with it at a folder
+ * boundary, then files whose path does so without its extension, case ignored, each by path), then a full-text match
  * over symbols, files and directory summaries merged by reciprocal rank fusion: of every word, then,
  * when few match, of any word. A word also matches its other endings ("closing" finds "close"). In each
- * step product code comes before test code; settings keys come after code symbols.
+ * step product code comes before test code; settings keys and selectors that only their words match come
+ * after the code of their step.
  */
 export declare function find(db: Database, layer: string, query: string, k?: number, filter?: AreaFilters | null): Hit[];
 export declare function symbolCard(db: Database, layer: string, row: SymbolRow): SymbolCard;
