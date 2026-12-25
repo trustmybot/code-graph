@@ -119,6 +119,7 @@ fn available_memory() -> Option<u64> {
     /// MEMORYSTATUSEX of the Windows API.
     #[repr(C)]
     #[derive(Default)]
+    #[allow(dead_code)] // Only the memory available is read.
     struct MemoryStatus {
         length: u32,
         load: u32,
