@@ -7,7 +7,7 @@ use std::iter;
 
 use tree_sitter::Node;
 
-use super::conditions::{files_placed, is_conditional, is_placed};
+use super::conditions::{files_of, files_placed, is_conditional, is_placed, paths_of};
 use super::{
     Binding, IMPL_ITEM, MOD_ITEM, RustFile, Space, UNNAMED, field_text, is_module_scope, scope_of,
     sole,
@@ -117,6 +117,27 @@ fn modules_around(node: Node<'_>, src: &Source16) -> Vec<String> {
     names
 }
 
+/// The folders the inline modules around `node` may stand for, as `modules_around` writes them, with
+/// each path a `#[path]` attribute gives one of them in place of its name, or beside it when a
+/// `cfg_attr` writes it.
+fn folders_around(node: Node<'_>, src: &Source16) -> Vec<String> {
+    let mut around: Vec<Node<'_>> = ancestors(node).filter(|n| n.kind() == MOD_ITEM).collect();
+    around.reverse();
+    let mut folders = vec![Vec::new()];
+    for module in around {
+        let mut given = paths_of(module, src);
+        given.extend(field_text(module, "name", src).map(|name| plain(&name)));
+        folders = folders
+            .iter()
+            .flat_map(|outer: &Vec<String>| {
+                let given = given.iter();
+                given.map(|own| [outer.as_slice(), std::slice::from_ref(own)].concat())
+            })
+            .collect();
+    }
+    folders.iter().map(|names| names.join("::")).collect()
+}
+
 /// The path, written inside the modules `around`, that starts at one of them or outside: from the
 /// file's own module.
 fn from_own_module(path: &[String], mut around: Vec<String>) -> Vec<String> {
@@ -197,13 +218,29 @@ impl<'t> RustFile<'_, 't> {
         (!path.is_empty() && name != OWN_MODULE).then(|| (path.join("::"), name))
     }
 
-    /// The files the attribute or the token tree `node` may make modules, for the resolver.
+    /// The files the attribute or the token tree `node` may make modules, for the resolver, or the
+    /// `mod` line `node` when a `#[path]` of an inline module around it moves the folder it looks in.
     pub(super) fn files_named(&mut self, node: Node<'t>) {
-        for path in files_placed(node, self.src) {
-            self.out.export(ExtractedExport::Placed {
-                module: modules_around(node, self.src).join("::"),
-                path,
-            });
+        let src = self.src;
+        let folders = folders_around(node, src);
+        let paths = if node.kind() == MOD_ITEM {
+            let is_moved = folders != [modules_around(node, src).join("::")];
+            let name = field_text(node, "name", src)
+                .filter(|_| is_moved && node.child_by_field_name("body").is_none());
+            name.map_or(Vec::new(), |name| {
+                files_of(&name).map(|path| (path, true)).to_vec()
+            })
+        } else {
+            files_placed(node, src)
+        };
+        for (path, by_path) in paths {
+            for module in &folders {
+                self.out.export(ExtractedExport::Placed {
+                    module: module.clone(),
+                    path: path.clone(),
+                    by_path,
+                });
+            }
         }
     }
 
@@ -262,17 +299,33 @@ impl<'t> RustFile<'_, 't> {
                 let is_module = matches!(module, Some(Binding::Module(_)));
                 let one = is_module && proven;
                 let sure = one && module.is_some_and(|m| is_proof(&m));
+                let elsewhere = types
+                    .iter()
+                    .any(|b| matches!(b, Binding::Module(item) if is_placed(*item, src)));
                 (
                     name.clone(),
                     value,
                     lines,
                     only_used || is_module,
                     one,
-                    sure,
+                    sure && !elsewhere,
+                    elsewhere,
                 )
             })
             .collect();
-        for (name, value, lines, use_is_one, one, sure) in held {
+        let open = scope.open;
+        let has_line = |lines: &[Node<'_>]| {
+            let mut files = lines.iter();
+            files.any(|item| item.child_by_field_name("body").is_none())
+        };
+        if open && held.iter().any(|(_, _, lines, ..)| has_line(lines)) {
+            self.out.export(ExtractedExport::Item {
+                module: around.join("::"),
+                name: OWN_MODULE.to_string(),
+                is: ModuleItem::Open,
+            });
+        }
+        for (name, value, lines, use_is_one, one, sure, elsewhere) in held {
             let name = plain(&name);
             let given = |is: ModuleItem| ExtractedExport::Item {
                 module: around.join("::"),
@@ -316,7 +369,7 @@ impl<'t> RustFile<'_, 't> {
                     self.items_given(body, &[around, std::slice::from_ref(&name)].concat(), one);
                 }
             }
-            if !lines.is_empty() && !sure {
+            if elsewhere || (!lines.is_empty() && !sure) {
                 self.out.export(given(ModuleItem::Unproven));
             }
         }
@@ -547,10 +600,12 @@ mod tests {
             [
                 "/self Inline",
                 "/main Entry",
+                "/self Open",
                 "/Coin = Coin",
                 "/RATE = RATE",
                 "/Uno = self::a One",
                 "/a File",
+                "/by_system Unproven",
                 "/color = color",
                 "/color Inline",
                 "color/RED = color.RED",
@@ -558,6 +613,7 @@ mod tests {
                 "/either File",
                 "/either Unproven",
                 "/f = f",
+                "/placed Unproven",
                 "/plain File",
                 "/shade = self::shade shade",
                 "/shade File",

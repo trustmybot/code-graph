@@ -324,8 +324,13 @@ pub enum ExtractedExport {
     },
     /// A file a Rust `mod` line may make a module of at a place the lookup does not follow: `path`
     /// as a `#[path]` attribute writes it, or as the line of a macro's input implies it. `module`
-    /// as in `Item`.
-    Placed { module: String, path: String },
+    /// as in `Item`, an inline module that a `#[path]` moves by that path. `by_path` when such an
+    /// attribute has a part in it, so that the file's own place says nothing of its module.
+    Placed {
+        module: String,
+        path: String,
+        by_path: bool,
+    },
 }
 
 /// What a name of a Rust module is (`ExtractedExport::Item`).
@@ -343,11 +348,15 @@ pub enum ModuleItem {
     /// own module, `self`, or the crate's root, `crate`. `original` is `self` for that module itself.
     Used { source: String, original: String },
     /// The module of the name may be another one or none, in some build: two items declare it, as
-    /// `cfg` writes them, or one under `cfg` beside a glob or a macro. For a file's own module, the
+    /// `cfg` writes them, or one under `cfg` beside a glob or a macro. Alone, it is in the file a
+    /// `#[path]` attribute names. For a file's own module, the
     /// file is under `cfg` as a whole.
     Unproven,
     /// The file may hold the `main` a binary starts at: an item, a glob or a macro gives it.
     Entry,
+    /// Under the name `self`: the module has a `mod` line, and a glob import or a macro in an item's
+    /// place, which may give a name where the file of that line is left out.
+    Open,
 }
 
 /// One column of a table's shape (`ShapeColumn`).

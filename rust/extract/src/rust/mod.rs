@@ -718,7 +718,7 @@ impl<'a, 't> RustFile<'a, 't> {
     fn visit(&mut self, node: Node<'t>, at: &Around) {
         let mut inner: Option<Around> = None;
         let t = node.kind();
-        if matches!(t, "attribute" | TOKEN_TREE) {
+        if matches!(t, "attribute" | TOKEN_TREE | MOD_ITEM) {
             self.files_named(node);
         }
         // What an item holds is test code when the item is, at any depth.

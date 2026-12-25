@@ -22,7 +22,11 @@ fn attributes(item: Node<'_>) -> Vec<Node<'_>> {
         before = n.prev_sibling();
     }
     let holder = item.child_by_field_name("body").unwrap_or(item);
-    written.extend(children(holder).into_iter().filter(|n| n.kind() == INNER));
+    // Those inside come before all it holds, which may be thousands of items.
+    let mut cursor = holder.walk();
+    let inside = holder.children(&mut cursor);
+    let first = inside.take_while(|n| n.kind() == INNER || n.kind() == "{" || is_comment(*n));
+    written.extend(first.filter(|n| n.kind() == INNER));
     written
         .into_iter()
         .flat_map(named)
@@ -60,10 +64,7 @@ fn leaves_out(path: &str, input: Option<Node<'_>>, src: &Source16) -> bool {
 /// Whether an attribute places the module `item` in a file of another name, `#[path = "…"]`, one
 /// written through `cfg_attr` included.
 pub fn is_placed(item: Node<'_>, src: &Source16) -> bool {
-    fn names_path(n: Node<'_>, src: &Source16) -> bool {
-        !paths_written(n, src).is_empty() || named(n).into_iter().any(|c| names_path(c, src))
-    }
-    attributes(item).into_iter().any(|n| names_path(n, src))
+    !paths_of(item, src).is_empty()
 }
 
 /// The paths `path = "…"` gives among the tokens right in `node`, an attribute or a token tree.
@@ -81,20 +82,35 @@ fn paths_written(node: Node<'_>, src: &Source16) -> Vec<String> {
         .collect()
 }
 
+/// The paths an attribute of the module `item` gives it, `cfg_attr` included.
+pub fn paths_of(item: Node<'_>, src: &Source16) -> Vec<String> {
+    fn within(n: Node<'_>, src: &Source16) -> Vec<String> {
+        let below = named(n).into_iter().flat_map(|c| within(c, src));
+        paths_written(n, src).into_iter().chain(below).collect()
+    }
+    let attributes = attributes(item).into_iter();
+    attributes.flat_map(|n| within(n, src)).collect()
+}
+
 /// The files the tokens right in `node`, an attribute or a token tree, may make modules, each as a
-/// path: the one of a `path = "…"`, and in a macro's input those of a line `mod a;`.
-pub fn files_placed(node: Node<'_>, src: &Source16) -> Vec<String> {
-    let mut paths = paths_written(node, src);
+/// path and whether a `path = "…"` gives it: in a macro's input those of a line `mod a;` too.
+pub fn files_placed(node: Node<'_>, src: &Source16) -> Vec<(String, bool)> {
+    let written = paths_written(node, src).into_iter();
+    let mut paths: Vec<(String, bool)> = written.map(|path| (path, true)).collect();
     if node.kind() == TOKEN_TREE {
         for t in tokens_of(node).windows(3) {
             if src.text(t[0]) == "mod" && src.text(t[2]) == ";" {
-                let name = src.text(t[1]);
-                let name = name.strip_prefix("r#").unwrap_or(&name);
-                paths.extend([format!("{name}.rs"), format!("{name}/mod.rs")]);
+                paths.extend(files_of(&src.text(t[1])).map(|path| (path, false)));
             }
         }
     }
     paths
+}
+
+/// The two files of a module `name`, from the folder it is looked for in.
+pub fn files_of(name: &str) -> [String; 2] {
+    let name = name.strip_prefix("r#").unwrap_or(name);
+    [format!("{name}.rs"), format!("{name}/mod.rs")]
 }
 
 fn tokens_of(node: Node<'_>) -> Vec<Node<'_>> {
@@ -146,7 +162,7 @@ mod tests {
             .exports
             .iter()
             .filter_map(|e| match e {
-                ExtractedExport::Placed { module, path } => Some(format!("{module}/{path}")),
+                ExtractedExport::Placed { module, path, .. } => Some(format!("{module}/{path}")),
                 _ => None,
             })
             .collect();
@@ -160,6 +176,39 @@ mod tests {
                 "/main.rs",
                 "/main/mod.rs",
                 "/w.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_line_in_a_folder_a_path_moves_is_named_with_that_folder() {
+        let text = "mod a {\n#[path = \"cmd\"]\nmod b { mod r#main; }\n#[cfg_attr(unix, path = \"u\")]\nmod c { mod d; }\nmod e;\n}\n";
+        let extraction = extract_rust("src/lib.rs", text).expect("a Rust file");
+        let placed: Vec<String> = extraction
+            .exports
+            .iter()
+            .filter_map(|e| match e {
+                ExtractedExport::Placed {
+                    module,
+                    path,
+                    by_path: true,
+                } => Some(format!("{module}/{path}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            placed,
+            [
+                "a/cmd",
+                "a::cmd/main.rs",
+                "a::b/main.rs",
+                "a::cmd/main/mod.rs",
+                "a::b/main/mod.rs",
+                "a/u",
+                "a::u/d.rs",
+                "a::c/d.rs",
+                "a::u/d/mod.rs",
+                "a::c/d/mod.rs",
             ]
         );
     }
