@@ -9,9 +9,7 @@
 //! is started again without that file's calls, MAX_RETRIES times at most. A Node too old for
 //! the script is passed over for Bun, and named when there is none. A runtime that does not start, a process that ends before it answers and one that runs past its time are each
 //! the adapter's failure, worded as the other adapters word theirs.
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::LazyLock;
@@ -26,6 +24,7 @@ use crate::contract::{
     UnresolvedReason,
 };
 use crate::kit::{CopyPlaces, PATH_DELIMITER, join, on_path};
+use crate::marked::{new_mark, read_marked};
 use crate::running::{mark_short, start};
 use crate::spawn::{absolute, command_in, folder_of, spawn_failure};
 
@@ -226,12 +225,6 @@ impl From<String> for Failure {
     }
 }
 
-/// A mark for the lines of one run, which no text of the repo can hold by design or by chance.
-fn new_mark() -> String {
-    let part = || RandomState::new().build_hasher().finish();
-    format!("code-graph-{:016x}{:016x}", part(), part())
-}
-
 /// Why the process failed, as the build words a failed tool: the adapter's name, then why.
 fn failed(why: &str) -> String {
     format!("the TypeScript compiler's process failed: {why}")
@@ -306,22 +299,7 @@ impl OpenedTypeScript {
         let stderr = child.stderr.take().expect("its errors are piped");
         let (lines, heard) = mpsc::channel();
         std::thread::spawn(move || {
-            // Read as bytes: what else is written there may be no UTF-8.
-            let mut stdout = BufReader::new(stdout);
-            let mut line = Vec::new();
-            // A line the process ended in the middle of is no answer either.
-            while stdout.read_until(b'\n', &mut line).is_ok() && line.ends_with(b"\n") {
-                let marked = line
-                    .strip_prefix(mark.as_bytes())
-                    .and_then(|rest| rest.strip_prefix(b" "));
-                if let Some(text) = marked {
-                    let text = String::from_utf8_lossy(text).into_owned();
-                    if lines.send(Heard::Line(text)).is_err() {
-                        return;
-                    }
-                }
-                line.clear();
-            }
+            read_marked(stdout, &mark, |text| lines.send(Heard::Line(text)).is_ok());
             let _ = lines.send(Heard::Ended);
         });
         let errors = std::thread::spawn(move || {

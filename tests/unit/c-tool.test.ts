@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { git } from "../lib/git.ts";
@@ -222,6 +222,17 @@ async function built(links: "type-based" | "name-based" = "type-based"): Promise
   return { db, rows: calls(db, "b"), note: stats.strategyNote };
 }
 
+/** The layer of the commit `built` made, built anew. */
+async function rebuilt(): Promise<{ rows: CallRow[]; note: string | null }> {
+  const db = openGraphDb(project, null);
+  try {
+    const stats = await buildLayer(db, project, git(project, "rev-parse", "HEAD").trim(), "b", { force: true, strategy: "type-based" });
+    return { rows: calls(db, "b"), note: stats.strategyNote };
+  } finally {
+    db.close();
+  }
+}
+
 const linked = (dst: string) => ({ dst, call_state: "resolved" });
 const outside = { dst: null, call_state: "external" };
 const unresolved = { dst: null, call_state: "unresolved" };
@@ -229,7 +240,88 @@ const unresolved = { dst: null, call_state: "unresolved" };
 const HARVEST = "orchard/grove.c:harvest";
 const SURVEY = "yard/survey.cc:survey";
 
+/**
+ * A `clangd` first on PATH that passes the real one's messages on, with a stray line before each and
+ * text no line end follows before each second one, and ends when it has passed on `answers` answers.
+ */
+function clangdBetween(answers: number): void {
+  const real = spawnSync("sh", ["-c", "command -v clangd"], { encoding: "utf8" }).stdout.trim();
+  const bin = path.join(project, "build", "bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(
+    path.join(bin, "clangd"),
+    `#!${process.execPath}
+import { spawn, spawnSync } from "node:child_process";
+const args = process.argv.slice(2);
+if (args.includes("--version")) process.exit(spawnSync(${JSON.stringify(real)}, args, { stdio: "inherit" }).status);
+const server = spawn(${JSON.stringify(real)}, args, { stdio: ["pipe", "pipe", "inherit"] });
+let input = Buffer.alloc(0), output = Buffer.alloc(0), answers = 0, passed = 0;
+const asked = new Set();
+/** Takes each whole message off the front of \`buffer\`; returns the rest. */
+function messages(buffer, each) {
+  for (;;) {
+    const head = buffer.indexOf("\\r\\n\\r\\n");
+    if (head < 0) return buffer;
+    const end = head + 4 + Number(/Content-Length: *(\\d+)/i.exec(buffer.subarray(0, head).toString())[1]);
+    if (buffer.length < end) return buffer;
+    each(buffer.subarray(0, end), JSON.parse(buffer.subarray(head + 4, end).toString()));
+    buffer = buffer.subarray(end);
+  }
+}
+process.stdin.on("data", (data) => {
+  input = messages(Buffer.concat([input, data]), (bytes, m) => {
+    if (m.method === "textDocument/symbolInfo") asked.add(m.id);
+    server.stdin.write(bytes);
+  });
+});
+process.stdin.on("end", () => server.stdin.end());
+server.on("exit", (code) => process.exit(code ?? 1));
+server.stdout.on("data", (data) => {
+  output = messages(Buffer.concat([output, data]), (bytes, m) => {
+    if (m.method === undefined && asked.has(m.id) && answers++ >= ${answers}) { server.kill("SIGKILL"); process.exit(3); }
+    process.stdout.write(Buffer.concat([Buffer.from(passed++ % 2 === 0 ? "warming up\\n" : "warming up\\nand no line end: "), bytes]));
+  });
+});
+`,
+  );
+  chmodSync(path.join(bin, "clangd"), 0o755);
+  setEnv("PATH", `${bin}${path.delimiter}${process.env.PATH}`);
+}
+
 describe.skipIf(!HAS_CLANGD)("type-based resolution for C and C++", () => {
+  test.skipIf(process.platform === "win32")("stray text between clangd's messages, with and without a line end, changes no edge", async () => {
+    database();
+    const plain = await built();
+    const { rows, note } = plain;
+    plain.db.close();
+    clangdBetween(Infinity);
+    const stray = await rebuilt();
+    expect(stray).toEqual({ rows, note });
+  });
+
+  test.skipIf(process.platform === "win32")("a clangd that ends midway keeps the calls it had answered; the others are unresolved, and the note says how many", async () => {
+    database();
+    clangdBetween(1);
+    const { db, rows, note } = await built();
+    try {
+      expect(call(rows, HARVEST, "ripen", 8)).toMatchObject(linked("orchard/tree.c:ripen@3"));
+      expect(call(rows, HARVEST, "strlen")).toMatchObject(unresolved);
+      expect(call(rows, SURVEY, "measure")).toMatchObject(unresolved);
+      expect(db.query("SELECT COUNT(*) AS n FROM edges WHERE reason = 'tool-error'").get()).toEqual({ n: rows.length - 2 });
+      expect(note).toContain(`c, cpp: clangd: it ended before it had answered every file, and the rest keep their type-based answers: ${rows.length - 2} calls in 4 files got no answer and are stored unresolved, such as `);
+    } finally {
+      db.close();
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("a clangd that ends before its first answer leaves C and C++ to name-based resolution", async () => {
+    database();
+    clangdBetween(0);
+    const { db, note } = await built();
+    db.close();
+    expect(note).toMatch(/^c, cpp: clangd failed \(clangd stopped.*\), so name-based resolution$/m);
+  });
+
   test("a call resolves to the definition clangd names, in another file; a call into the system's headers is external", async () => {
     database();
     const { db, rows } = await built();

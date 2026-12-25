@@ -2,11 +2,31 @@
 // source-file mode. It asks javac, through the JDK's compiler API (javax.tools and com.sun.source),
 // which declaration each call of the repo names; it does not imitate javac. It uses only the JDK.
 //
-// Usage: java javac_links.java <folder> <empty folder>. It reads every .java file under the folder
-// and writes:
+// Usage: java javac_links.java <folder> <empty folder> <mark>. It reads every .java file under the
+// folder, a copy made for the run, which it may write to, and writes one JSON value a line, each line
+// starting with <mark>, so that nothing else printed there, as by a JVM option such as -Xlog:gc, is
+// taken for an answer:
 //
-//   {"java": "21.0.1", "errors": n, "firstErrors": ["file:line: message", ...],
-//    "calls": [{"file", "pos", "line", "name", "callee", "answer"}]}
+//   {"file": file, "calls": [{"file", "pos", "line", "name", "callee", "answer"}]}
+//                                                 every call of one file, once the file is answered
+//   {"file": file, "lost": error}                 a file it failed at: no call of it has an answer
+//   {"may": what, "error": error}                 a question for may edges it failed at
+//   {"failed": error}                             it gives up, and no answer stands
+//   {"end": {"java": "21.0.1", "errors": n, "firstErrors": ["file:line: message", ...]}}
+//                                                 the last line: every file has its line
+//
+// An error javac throws costs a place or a file, never the repo ("When javac fails", README.md):
+// - one thrown while a call is answered leaves that call unresolved, with "error" set on it;
+// - one thrown while javac analyses a file, such as an expression nested so deep that it runs out of
+//   stack, has every file read anew, since javac restores no state when it throws, with the bodies of
+//   that file's methods and the values of its fields left out, but for its constants, whose
+//   values can decide the type of an expression in another file (JLS 15.25, 15.29). Its
+//   declarations keep their lines, so they still answer the calls of other files;
+// - a file javac throws at when it parses it, or again without its bodies, has the adapter give up,
+//   and so does one whose text without its bodies has a syntax error of its own: without that
+//   file's declarations and constants, a call of another file could get a wrong target;
+// - one thrown while javac reads the declarations of every file at once has it give up too, and that
+//   error names no file.
 //
 // "callee" is how the call is written: "name" (`m()`), "qualified" (`x.m()`, `T.m()`), "creation"
 // (`new C()`), "this" or "super" (`this(…)`, `super(…)`), or "reference" (`x::m`). "answer" is one of:
@@ -14,7 +34,8 @@
 //                                               and its first and last lines; a construction's is
 //                                               the class
 //   {"external": "java.lang.Math.max"}           a declaration javac reads from outside the repo
-//   {"unresolved": "why"}                         no answer
+//   {"unresolved": "why"}                         no answer; "reason": "tool-error" beside it when
+//                                               the adapter failed at the call
 // and a call answered "repo" or "external" may add "may": [{"file", "name", "start", "end"}, ...],
 // the repo's methods that may run instead of the one javac names (below).
 //
@@ -58,23 +79,33 @@
 // is a subtype of the value's static type, may run instead. A type that inherits m without
 // declaring it is no candidate: the method it runs is already named.
 import com.sun.source.tree.AnnotatedTypeTree;
+import com.sun.source.tree.BlockTree;
 import com.sun.source.tree.ClassTree;
 import com.sun.source.tree.CompilationUnitTree;
 import com.sun.source.tree.ExpressionTree;
 import com.sun.source.tree.IdentifierTree;
 import com.sun.source.tree.ImportTree;
+import com.sun.source.tree.LiteralTree;
 import com.sun.source.tree.MemberReferenceTree;
 import com.sun.source.tree.MemberSelectTree;
 import com.sun.source.tree.MethodInvocationTree;
+import com.sun.source.tree.MethodTree;
 import com.sun.source.tree.NewClassTree;
 import com.sun.source.tree.ParameterizedTypeTree;
+import com.sun.source.tree.PrimitiveTypeTree;
 import com.sun.source.tree.Tree;
+import com.sun.source.tree.VariableTree;
 import com.sun.source.util.JavacTask;
 import com.sun.source.util.SourcePositions;
+import com.sun.source.util.TaskEvent;
+import com.sun.source.util.TaskListener;
 import com.sun.source.util.TreePath;
 import com.sun.source.util.TreePathScanner;
+import com.sun.source.util.TreeScanner;
 import com.sun.source.util.Trees;
 import java.io.File;
+import java.io.IOException;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -84,11 +115,13 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import javax.lang.model.element.Element;
@@ -114,6 +147,7 @@ import javax.tools.Diagnostic;
 import javax.tools.DiagnosticCollector;
 import javax.tools.JavaCompiler;
 import javax.tools.JavaFileObject;
+import javax.tools.SimpleJavaFileObject;
 import javax.tools.StandardJavaFileManager;
 import javax.tools.ToolProvider;
 
@@ -122,8 +156,248 @@ public final class javac_links {
   static final String MODULE_DECLARATION = "module-info.java";
   /** How many of javac's errors the output quotes. */
   static final int QUOTED_ERRORS = 3;
+  /** How many times the files are read anew without what javac threw at, before the adapter gives up. */
+  static final int MAX_ROUNDS = 8;
+
+  /** What each line of the output starts with. */
+  static String mark;
+  static final PrintStream OUT = System.out;
 
   public static void main(String[] args) throws Exception {
+    mark = args[2];
+    try {
+      run(args);
+    } catch (Throwable t) {
+      giveUp(errorText(t));
+    }
+  }
+
+  static void giveUp(String why) {
+    write("{\"failed\":" + quote(why) + "}");
+    System.exit(1);
+  }
+
+  /** Gives up at a file javac cannot read, not even for its declarations. */
+  static void giveUpAt(Path root, Path file, String error) {
+    giveUp("javac cannot read " + relative(root, file) + ": " + error);
+  }
+
+  /** Writes one line of the output, on a line of its own whatever was printed before it. */
+  static void write(String json) {
+    byte[] text = ("\n" + mark + " " + json + "\n").getBytes(StandardCharsets.UTF_8);
+    OUT.write(text, 0, text.length);
+    OUT.flush();
+  }
+
+  /** An error as a note gives it: its kind and its message, on one line; the one javac's API wrapped, when it did. */
+  static String errorText(Throwable t) {
+    Throwable cause = t instanceof IllegalStateException && t.getCause() != null ? t.getCause() : t;
+    String message = cause.getMessage();
+    return cause.getClass().getSimpleName() + (message == null ? "" : ": " + message.lines().findFirst().orElse(""));
+  }
+
+  /** Throws an error on that leaves no work to go on with, such as no memory; any other costs what it was thrown at. */
+  static void rethrowFatal(Throwable t) {
+    if (t instanceof VirtualMachineError && !(t instanceof StackOverflowError)) throw (VirtualMachineError) t;
+  }
+
+  /**
+   * What javac was reading, by the events it tells a listener. They say where it threw, and whether
+   * it did: an earlier JDK's javac may end its work and give back nothing in place of the error.
+   */
+  static final class Progress implements TaskListener {
+    final Map<TaskEvent.Kind, Integer> open = new HashMap<>();
+    JavaFileObject started;
+    JavaFileObject finished;
+    int analyses;
+    /** The task that is no longer listened to once its files' declarations are read; null when it is to the end. */
+    JavacTask untilEntered;
+
+    @Override
+    public void started(TaskEvent e) {
+      open.merge(e.getKind(), 1, Integer::sum);
+      started = e.getSourceFile();
+      if (e.getKind() == TaskEvent.Kind.ANALYZE) analyses++;
+    }
+
+    @Override
+    public void finished(TaskEvent e) {
+      open.merge(e.getKind(), -1, Integer::sum);
+      if (e.getKind() == TaskEvent.Kind.ANALYZE) finished = e.getSourceFile();
+      if (e.getKind() == TaskEvent.Kind.ENTER && untilEntered != null) {
+        // javac tells of the files' declarations once it has read those of every file, one event a
+        // file: the first says that none failed, and the others are not heard.
+        open.remove(TaskEvent.Kind.ENTER);
+        untilEntered.removeTaskListener(this);
+      }
+    }
+
+    boolean threwAt(TaskEvent.Kind kind) {
+      return open.getOrDefault(kind, 0) > 0;
+    }
+
+    /** Forgets what was read, before javac is asked to go on. */
+    void clear() {
+      open.clear();
+      started = null;
+      finished = null;
+      analyses = 0;
+    }
+  }
+
+  /**
+   * Analyses every file, and says whether javac read them all. No listener is told of the analysis:
+   * javac throws when it has to tell one of a module declared in a file of another name. Work left
+   * by a call that threw nothing says that javac stopped in silence.
+   */
+  static boolean analysedWhole(JavacTask task, Progress progress) {
+    progress.untilEntered = task;
+    try {
+      task.analyze();
+      if (progress.threwAt(TaskEvent.Kind.ENTER)) return false;
+      progress.untilEntered = null;
+      progress.clear();
+      task.addTaskListener(progress);
+      task.analyze();
+      return progress.analyses == 0;
+    } catch (Throwable t) {
+      rethrowFatal(t);
+      return false;
+    }
+  }
+
+  /** Whether an error is javac's as it told the listener of its work, and none of the work itself. */
+  static boolean fromTelling(Throwable t) {
+    StackTraceElement[] at = t.getStackTrace();
+    return at.length > 0 && at[0].getMethodName().equals("newAnalyzeTaskEvent");
+  }
+
+  /**
+   * Analyses every file, and gives the files javac threw at, each with the error; none when it threw
+   * at none. Asked again, javac goes on with the file after the one it threw at, so one call finds
+   * them all; what it answers then is not used. Work left by a call that threw nothing says that
+   * javac stopped in silence.
+   */
+  static Map<Path, String> analyse(JavacTask task, Progress progress) {
+    Map<Path, String> failed = new LinkedHashMap<>();
+    Path silent = null;
+    for (boolean first = true; ; first = false) {
+      progress.clear();
+      Throwable thrown = null;
+      try {
+        task.analyze();
+      } catch (Throwable t) {
+        rethrowFatal(t);
+        if (fromTelling(t)) continue;
+        thrown = t;
+      }
+      if (progress.analyses == 0) {
+        // Every type of the repo is entered at once, before any is analysed: no file can be named.
+        if (first && (thrown != null || progress.threwAt(TaskEvent.Kind.ENTER)))
+          throw new IllegalStateException("javac failed as it read the declarations of every file", thrown);
+        return failed;
+      }
+      if (silent != null) failed.putIfAbsent(silent, "javac gave no error");
+      // Every class is attributed first, then each has its data flow checked, which finishes it even
+      // when it throws.
+      Path at = Paths.get((progress.finished != null ? progress.finished : progress.started).toUri()).normalize();
+      if (thrown != null) failed.putIfAbsent(at, errorText(thrown));
+      silent = thrown == null ? at : null;
+    }
+  }
+
+  /**
+   * The text of a file without its methods' and initializers' bodies, and with 0 for the value of
+   * each field that is no literal. A field that can be a constant variable (JLS 4.12.4) keeps its
+   * value as written: it can decide which method a call in another file names (JLS 15.25, 15.29).
+   * Every declaration stays at its place, found by javac's own positions: what is taken out is
+   * written over with spaces. javac's errors on it, such as a missing return, are in this file only,
+   * whose calls have no answer anyway.
+   */
+  static String withoutBodies(CompilationUnitTree cu, SourcePositions sp) throws IOException {
+    StringBuilder text = new StringBuilder(cu.getSourceFile().getCharContent(true));
+    new TreeScanner<Void, Void>() {
+      /** Whether the type around is an interface, whose fields are final with no modifier written (JLS 9.3). */
+      boolean inInterface;
+
+      void blank(long from, long to) {
+        for (int i = (int) from; i < to; i++) if (text.charAt(i) != '\n' && text.charAt(i) != '\r') text.setCharAt(i, ' ');
+      }
+
+      @Override
+      public Void visitClass(ClassTree t, Void v) {
+        boolean around = inInterface;
+        inInterface = t.getKind() == Tree.Kind.INTERFACE || t.getKind() == Tree.Kind.ANNOTATION_TYPE;
+        super.visitClass(t, v);
+        inInterface = around;
+        return null;
+      }
+
+      @Override
+      public Void visitMethod(MethodTree t, Void v) {
+        return t.getBody() == null ? null : visitBlock(t.getBody(), v);
+      }
+
+      @Override
+      public Void visitBlock(BlockTree t, Void v) {
+        long start = sp.getStartPosition(cu, t), end = sp.getEndPosition(cu, t);
+        // The body of a constructor the compiler makes is written nowhere.
+        if (start < 0 || end <= start) return null;
+        blank(start, end);
+        // A static initializer starts at its `static`, and javac does not say where its brace is: the
+        // whole of it, which declares nothing, becomes an empty declaration.
+        if (t.isStatic()) {
+          text.setCharAt((int) start, ';');
+        } else {
+          text.setCharAt((int) start, '{');
+          text.setCharAt((int) end - 1, '}');
+        }
+        return null;
+      }
+
+      @Override
+      public Void visitVariable(VariableTree t, Void v) {
+        ExpressionTree value = t.getInitializer();
+        if (value == null || value instanceof LiteralTree) return null;
+        boolean isFinal = inInterface || t.getModifiers().getFlags().contains(Modifier.FINAL);
+        if (isFinal && canBeConstant(t.getType())) return null;
+        long start = sp.getStartPosition(cu, value), end = sp.getEndPosition(cu, value);
+        if (start < 0 || end <= start) return null;
+        // An enum constant is a field whose value is a creation with no `new` written; its body holds methods.
+        if (value instanceof NewClassTree && !writtenAt(text.toString(), start, "new")) return scan(((NewClassTree) value).getClassBody(), v);
+        blank(start, end);
+        text.setCharAt((int) start, '0');
+        return null;
+      }
+    }.scan(cu.getTypeDecls(), null);
+    return text.toString();
+  }
+
+  /** Whether a type as written can be a constant variable's (JLS 4.12.4): a primitive one, or one named String. */
+  static boolean canBeConstant(Tree type) {
+    if (type instanceof AnnotatedTypeTree) return canBeConstant(((AnnotatedTypeTree) type).getUnderlyingType());
+    if (type instanceof MemberSelectTree) return ((MemberSelectTree) type).getIdentifier().contentEquals("String");
+    return type instanceof PrimitiveTypeTree || type instanceof IdentifierTree && ((IdentifierTree) type).getName().contentEquals("String");
+  }
+
+  /** The syntax errors of a file's text, each as its place and what is wrong there. */
+  static Set<String> syntaxErrors(JavaCompiler compiler, List<String> options, JavaFileObject file, String text) throws IOException {
+    DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
+    JavaFileObject source = new SimpleJavaFileObject(file.toUri(), JavaFileObject.Kind.SOURCE) {
+      @Override
+      public CharSequence getCharContent(boolean ignoreEncodingErrors) {
+        return text;
+      }
+    };
+    ((JavacTask) compiler.getTask(null, null, diags, options, null, List.of(source))).parse();
+    Set<String> errors = new LinkedHashSet<>();
+    for (Diagnostic<? extends JavaFileObject> d : diags.getDiagnostics()) {
+      if (d.getKind() == Diagnostic.Kind.ERROR) errors.add(d.getLineNumber() + ":" + d.getColumnNumber() + ": " + d.getMessage(Locale.ROOT).lines().findFirst().orElse(""));
+    }
+    return errors;
+  }
+
+  static void run(String[] args) throws Exception {
     Path root = Paths.get(args[0]).toAbsolutePath().normalize();
     String classPath = Paths.get(args[1]).toAbsolutePath().normalize().toString();
     List<Path> paths;
@@ -137,35 +411,86 @@ public final class javac_links {
     }
     List<String> base = List.of("-proc:none", "-encoding", "UTF-8", "-Xlint:none", "-nowarn", "-classpath", classPath);
 
+    // The files with no answer, each with the error.
+    Map<Path, String> lost = new LinkedHashMap<>();
+
     // The source roots, from a parse of every file.
-    DiagnosticCollector<JavaFileObject> parseDiags = new DiagnosticCollector<>();
-    StandardJavaFileManager parseFm = compiler.getStandardFileManager(parseDiags, Locale.ROOT, StandardCharsets.UTF_8);
-    JavacTask parsing = (JavacTask) compiler.getTask(null, parseFm, parseDiags, base, null, parseFm.getJavaFileObjectsFromPaths(paths));
     Set<String> roots = new LinkedHashSet<>();
-    for (CompilationUnitTree cu : parsing.parse()) {
-      Path dir = Paths.get(cu.getSourceFile().toUri()).getParent();
-      String pkg = cu.getPackageName() == null ? "" : cu.getPackageName().toString();
-      Path rootOf = dir;
-      for (String part : reversed(pkg.isEmpty() ? new String[0] : pkg.split("\\."))) {
-        if (rootOf == null || rootOf.getFileName() == null || !rootOf.getFileName().toString().equals(part)) {
-          rootOf = null;
-          break;
-        }
-        rootOf = rootOf.getParent();
+    DiagnosticCollector<JavaFileObject> parseDiags = new DiagnosticCollector<>();
+    try (StandardJavaFileManager parseFm = compiler.getStandardFileManager(parseDiags, Locale.ROOT, StandardCharsets.UTF_8)) {
+      JavacTask parsing = (JavacTask) compiler.getTask(null, parseFm, parseDiags, base, null, parseFm.getJavaFileObjectsFromPaths(paths));
+      Progress progress = new Progress();
+      parsing.addTaskListener(progress);
+      Iterable<? extends CompilationUnitTree> units = List.of();
+      String error = "javac gave no error";
+      try {
+        units = parsing.parse();
+      } catch (Throwable t) {
+        rethrowFatal(t);
+        if (!progress.threwAt(TaskEvent.Kind.PARSE)) throw t;
+        error = errorText(t);
       }
-      if (rootOf != null) roots.add(rootOf.toString());
+      if (progress.threwAt(TaskEvent.Kind.PARSE)) giveUpAt(root, Paths.get(progress.started.toUri()).normalize(), error);
+      for (CompilationUnitTree cu : units) {
+        Path dir = Paths.get(cu.getSourceFile().toUri()).getParent();
+        String pkg = cu.getPackageName() == null ? "" : cu.getPackageName().toString();
+        Path rootOf = dir;
+        for (String part : reversed(pkg.isEmpty() ? new String[0] : pkg.split("\\."))) {
+          if (rootOf == null || rootOf.getFileName() == null || !rootOf.getFileName().toString().equals(part)) {
+            rootOf = null;
+            break;
+          }
+          rootOf = rootOf.getParent();
+        }
+        if (rootOf != null) roots.add(rootOf.toString());
+      }
     }
-    parseFm.close();
 
     List<String> options = new ArrayList<>(base);
     options.addAll(List.of("-Xmaxerrs", String.valueOf(Integer.MAX_VALUE)));
     if (!roots.isEmpty()) options.addAll(List.of("-sourcepath", String.join(File.pathSeparator, roots)));
-    DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
-    StandardJavaFileManager fm = compiler.getStandardFileManager(diags, Locale.ROOT, StandardCharsets.UTF_8);
-    JavacTask task = (JavacTask) compiler.getTask(null, fm, diags, options, null, fm.getJavaFileObjectsFromPaths(paths));
-    List<CompilationUnitTree> units = new ArrayList<>();
-    for (CompilationUnitTree cu : task.parse()) units.add(cu);
-    task.analyze();
+    DiagnosticCollector<JavaFileObject> diags;
+    StandardJavaFileManager fm;
+    JavacTask task;
+    List<CompilationUnitTree> units;
+    // Each reading that fails is made once more with a listener, which names the files.
+    int round = 0;
+    for (boolean naming = false; ; naming = !naming) {
+      diags = new DiagnosticCollector<>();
+      fm = compiler.getStandardFileManager(diags, Locale.ROOT, StandardCharsets.UTF_8);
+      task = (JavacTask) compiler.getTask(null, fm, diags, options, null, fm.getJavaFileObjectsFromPaths(paths));
+      Progress progress = new Progress();
+      task.addTaskListener(progress);
+      units = new ArrayList<>();
+      for (CompilationUnitTree cu : task.parse()) units.add(cu);
+      if (!naming) {
+        if (analysedWhole(task, progress)) break;
+        fm.close();
+        continue;
+      }
+      Map<Path, String> failed = analyse(task, progress);
+      if (failed.isEmpty()) break;
+      if (++round == MAX_ROUNDS) throw new IllegalStateException("javac still failed after " + MAX_ROUNDS + " readings, last at " + relative(root, failed.keySet().iterator().next()) + ": " + failed.values().iterator().next());
+      SourcePositions at = Trees.instance(task).getSourcePositions();
+      for (CompilationUnitTree cu : units) {
+        Path file = Paths.get(cu.getSourceFile().toUri()).normalize();
+        String error = failed.get(file);
+        if (error == null) continue;
+        if (lost.putIfAbsent(file, error) != null) giveUpAt(root, file, error);
+        try {
+          JavaFileObject source = cu.getSourceFile();
+          String text = withoutBodies(cu, at);
+          Set<String> made = syntaxErrors(compiler, options, source, text);
+          if (!made.isEmpty()) made.removeAll(syntaxErrors(compiler, options, source, source.getCharContent(true).toString()));
+          if (!made.isEmpty()) giveUpAt(root, file, "a syntax error without its bodies, at " + made.iterator().next());
+          Files.write(file, text.getBytes(StandardCharsets.UTF_8));
+        } catch (Throwable t) {
+          rethrowFatal(t);
+          giveUpAt(root, file, errorText(t));
+        }
+      }
+      fm.close();
+    }
     Trees trees = Trees.instance(task);
     Types types = task.getTypes();
     SourcePositions sp = trees.getSourcePositions();
@@ -202,23 +527,34 @@ public final class javac_links {
     });
 
     Answerer answerer = new Answerer(root, trees, types, task.getElements(), sp, twice);
-    for (CompilationUnitTree cu : units) answerer.collectOverriders(cu);
-    StringBuilder out = new StringBuilder();
-    out.append("{\"java\":").append(quote(Runtime.version().toString())).append(",\"errors\":").append(errorCount).append(",\"firstErrors\":[");
-    for (int i = 0; i < firstErrors.size(); i++) out.append(i == 0 ? "" : ",").append(quote(firstErrors.get(i)));
-    out.append("],\"calls\":[");
-    boolean first = true;
     for (CompilationUnitTree cu : units) {
-      String file = relative(root, cu.getSourceFile());
-      List<long[]> fileErrors = errors.getOrDefault(file, List.of());
-      String wholeFile = topLevel.get(cu).stream().anyMatch(twice::contains) ? "two files declare a class this file declares" : answerer.taintedBy(cu, fileErrors);
-      boolean staticImportFailed = cu.getImports().stream().anyMatch(i -> i.isStatic() && overlaps(sp, cu, i, fileErrors));
-      for (String call : answerer.calls(cu, file, fileErrors, wholeFile, staticImportFailed)) {
-        out.append(first ? "" : ",").append(call);
-        first = false;
+      try {
+        answerer.collectOverriders(cu);
+      } catch (Throwable t) {
+        rethrowFatal(t);
+        write("{\"may\":" + quote(relative(root, cu.getSourceFile())) + ",\"error\":" + quote(errorText(t)) + "}");
       }
     }
-    System.out.println(out.append("]}"));
+    for (Map.Entry<Path, String> file : lost.entrySet()) write("{\"file\":" + quote(relative(root, file.getKey())) + ",\"lost\":" + quote(file.getValue()) + "}");
+    for (CompilationUnitTree cu : units) {
+      if (lost.containsKey(Paths.get(cu.getSourceFile().toUri()).normalize())) continue;
+      String file = relative(root, cu.getSourceFile());
+      String line;
+      try {
+        List<long[]> fileErrors = errors.getOrDefault(file, List.of());
+        String wholeFile = topLevel.get(cu).stream().anyMatch(twice::contains) ? "two files declare a class this file declares" : answerer.taintedBy(cu, fileErrors);
+        boolean staticImportFailed = cu.getImports().stream().anyMatch(i -> i.isStatic() && overlaps(sp, cu, i, fileErrors));
+        line = "\"calls\":[" + String.join(",", answerer.calls(cu, file, fileErrors, wholeFile, staticImportFailed)) + "]}";
+      } catch (Throwable t) {
+        rethrowFatal(t);
+        line = "\"lost\":" + quote(errorText(t)) + "}";
+      }
+      write("{\"file\":" + quote(file) + "," + line);
+    }
+    StringBuilder out = new StringBuilder();
+    out.append("{\"end\":{\"java\":").append(quote(Runtime.version().toString())).append(",\"errors\":").append(errorCount).append(",\"firstErrors\":[");
+    for (int i = 0; i < firstErrors.size(); i++) out.append(i == 0 ? "" : ",").append(quote(firstErrors.get(i)));
+    write(out.append("]}}").toString());
     fm.close();
   }
 
@@ -354,14 +690,34 @@ public final class javac_links {
       List<String> out = new ArrayList<>();
       String text = cu.getSourceFile().getCharContent(true).toString();
       new TreePathScanner<Void, Void>() {
-        void emit(Tree call, Tree name, String callee, String answer) {
+        void emit(Tree call, Tree name, String callee, Supplier<String> asked) {
           String called = name instanceof IdentifierTree ? ((IdentifierTree) name).getName().toString() : name instanceof MemberSelectTree ? ((MemberSelectTree) name).getIdentifier().toString() : name instanceof MemberReferenceTree ? ((MemberReferenceTree) name).getName().toString() : "";
           if (called.isEmpty()) return;
           long at = name instanceof MemberSelectTree || name instanceof MemberReferenceTree ? sp.getEndPosition(cu, name) - called.length() : sp.getStartPosition(cu, name);
           // A call javac makes up, such as a default constructor's `super()`, is written nowhere.
           if (!writtenAt(text, at, called)) return;
+          String answer;
+          String failed = "";
+          try {
+            answer = asked.get();
+          } catch (Throwable t) {
+            rethrowFatal(t);
+            answer = "{\"unresolved\":\"the adapter failed at the call\",\"reason\":\"tool-error\"}";
+            failed = ",\"error\":" + quote(errorText(t));
+          }
           // An answer may end with the call's "may" field, which belongs to the call.
-          out.add("{\"file\":" + quote(file) + ",\"pos\":" + at + ",\"line\":" + cu.getLineMap().getLineNumber(at) + ",\"name\":" + quote(called) + ",\"callee\":" + quote(callee) + ",\"answer\":" + answer + "}");
+          out.add("{\"file\":" + quote(file) + ",\"pos\":" + at + ",\"line\":" + cu.getLineMap().getLineNumber(at) + ",\"name\":" + quote(called) + ",\"callee\":" + quote(callee) + ",\"answer\":" + answer + failed + "}");
+        }
+
+        /** The call's "may" field, or "" when it has none or javac threw: it only adds to the answer, which stands. */
+        String may(MethodInvocationTree t, TreePath path, String callee) {
+          try {
+            return mayField(mayList(path, t, callee));
+          } catch (Throwable e) {
+            rethrowFatal(e);
+            write("{\"may\":" + quote(file + ":" + cu.getLineMap().getLineNumber(sp.getStartPosition(cu, t))) + ",\"error\":" + quote(errorText(e)) + "}");
+            return "";
+          }
         }
 
         boolean errorAt(Tree call) {
@@ -374,8 +730,11 @@ public final class javac_links {
           ExpressionTree select = t.getMethodSelect();
           String simple = select instanceof IdentifierTree ? ((IdentifierTree) select).getName().toString() : "";
           String callee = simple.equals("this") || simple.equals("super") ? simple : select instanceof IdentifierTree ? "name" : "qualified";
-          String answer = wholeFile != null ? unresolved(wholeFile) : errorAt(t) ? unresolved("javac reports an error at the call") : invocation(getCurrentPath(), t, callee, staticImportFailed);
-          emit(t, select, callee, answer.startsWith("{\"unresolved\"") ? answer : answer + mayField(mayList(getCurrentPath(), t, callee)));
+          TreePath path = getCurrentPath();
+          emit(t, select, callee, () -> {
+            String answer = wholeFile != null ? unresolved(wholeFile) : errorAt(t) ? unresolved("javac reports an error at the call") : invocation(path, t, callee, staticImportFailed);
+            return answer.startsWith("{\"unresolved\"") ? answer : answer + may(t, path, callee);
+          });
           return super.visitMethodInvocation(t, v);
         }
 
@@ -384,14 +743,17 @@ public final class javac_links {
           Tree type = t.getIdentifier();
           while (type instanceof ParameterizedTypeTree || type instanceof AnnotatedTypeTree)
             type = type instanceof ParameterizedTypeTree ? ((ParameterizedTypeTree) type).getType() : ((AnnotatedTypeTree) type).getUnderlyingType();
-          emit(t, type, "creation", wholeFile != null ? unresolved(wholeFile) : errorAt(t) ? unresolved("javac reports an error at the call") : creation(getCurrentPath(), t, type));
+          TreePath path = getCurrentPath();
+          Tree created = type;
+          emit(t, type, "creation", () -> wholeFile != null ? unresolved(wholeFile) : errorAt(t) ? unresolved("javac reports an error at the call") : creation(path, t, created));
           return super.visitNewClass(t, v);
         }
 
         @Override
         public Void visitMemberReference(MemberReferenceTree t, Void v) {
+          TreePath path = getCurrentPath();
           if (t.getMode() == MemberReferenceTree.ReferenceMode.INVOKE)
-            emit(t, t, "reference", wholeFile != null ? unresolved(wholeFile) : errorAt(t) ? unresolved("javac reports an error at the reference") : reference(getCurrentPath(), t));
+            emit(t, t, "reference", () -> wholeFile != null ? unresolved(wholeFile) : errorAt(t) ? unresolved("javac reports an error at the reference") : reference(path, t));
           return super.visitMemberReference(t, v);
         }
       }.scan(cu, null);
@@ -528,8 +890,15 @@ public final class javac_links {
         if (known != null) return known;
         supertypeError.put(e, false);
         boolean found = false;
-        for (TypeMirror s : types.directSupertypes(e.asType())) if (restsOnError(s)) found = true;
-        supertypeError.put(e, found);
+        boolean read = false;
+        try {
+          for (TypeMirror s : types.directSupertypes(e.asType())) if (restsOnError(s)) found = true;
+          read = true;
+        } finally {
+          // An error on the way leaves nothing known of the type.
+          if (read) supertypeError.put(e, found);
+          else supertypeError.remove(e);
+        }
         return found;
       }
       if (type.getKind() == TypeKind.TYPEVAR || type.getKind() == TypeKind.ARRAY || type.getKind() == TypeKind.INTERSECTION) {
@@ -610,7 +979,11 @@ public final class javac_links {
   }
 
   static String relative(Path root, JavaFileObject file) {
-    return root.relativize(Paths.get(file.toUri()).normalize()).toString().replace(File.separatorChar, '/');
+    return relative(root, Paths.get(file.toUri()).normalize());
+  }
+
+  static String relative(Path root, Path file) {
+    return root.relativize(file).toString().replace(File.separatorChar, '/');
   }
 
   static String quote(String s) {

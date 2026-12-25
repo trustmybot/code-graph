@@ -73,21 +73,23 @@ fn ended(status: std::process::ExitStatus) -> String {
         .unwrap_or_else(|| "null".to_string())
 }
 
-/// One message read off the server's output, or None at its end.
+/// One message read off the server's output, or None at its end. What else is printed there between
+/// two messages is skipped: whole lines, of any bytes, and text a header's line starts with.
 fn read_message(reader: &mut impl BufRead) -> Option<Value> {
     loop {
         let mut length: Option<usize> = None;
         loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).ok()? == 0 {
+            let mut line = Vec::new();
+            if reader.read_until(b'\n', &mut line).ok()? == 0 {
                 return None;
             }
+            let line = String::from_utf8_lossy(&line);
             let line = line.trim_end_matches(['\r', '\n']);
             if line.is_empty() {
                 break;
             }
-            if let Some((key, value)) = line.split_once(':')
-                && key.trim().eq_ignore_ascii_case("content-length")
+            if let Some((key, value)) = line.rsplit_once(':')
+                && key.trim().to_ascii_lowercase().ends_with("content-length")
             {
                 length = value.trim().parse().ok();
             }
@@ -141,6 +143,11 @@ impl LanguageServer {
             failed: None,
             settings: None,
         })
+    }
+
+    /// Why the server can answer no more, once it cannot.
+    pub fn stopped_why(&self) -> Option<&str> {
+        self.failed.as_deref()
     }
 
     /// Marks the server stopped, with how it ended, and returns why.
@@ -434,6 +441,35 @@ mod tests {
         assert_eq!(read_message(&mut reader), Some(json!({ "a": 1 })));
         assert_eq!(read_message(&mut reader), Some(json!([])));
         assert_eq!(read_message(&mut reader), None);
+    }
+
+    #[test]
+    fn what_is_printed_between_messages_costs_none() {
+        let mut text = b"a warning\nContent-Length: 1\r\n\r\n1".to_vec();
+        text.extend(b"\xff\xfe\nnote: x\n\nContent-Length: 1\r\n\r\n2");
+        text.extend(b"no line end: Content-Length: 1\r\n\r\n3bye\n");
+        let mut reader = BufReader::new(text.as_slice());
+        for n in 1..=3 {
+            assert_eq!(read_message(&mut reader), Some(json!(n)));
+        }
+        assert_eq!(read_message(&mut reader), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_ends_midway_fails_the_request_it_leaves_and_says_how() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"result":7}"#;
+        let script = format!(
+            "echo stray; printf 'Content-Length: {}\\r\\n\\r\\n%s' '{body}'; read -r line; exit 3",
+            body.len()
+        );
+        let args = ["-c".to_string(), script];
+        let mut server = LanguageServer::start("x", "/bin/sh", &args, Path::new("/"), &[]).unwrap();
+        assert_eq!(server.request("first", json!({})), Ok(json!(7)));
+        let why = server.request("second", json!({})).unwrap_err();
+        assert!(why.starts_with("x stopped ("), "{why}");
+        assert_eq!(server.request("third", json!({})), Err(why));
+        server.close();
     }
 
     #[test]

@@ -19,8 +19,10 @@ use std::process::Command;
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use code_graph_extract::settings::ini_reader::{IniKey, read_ini};
 use code_graph_extract::settings::quoted::unquoted;
 use code_graph_extract::within_max_depth;
+use code_graph_resolve::parse_jsonc;
 use regex::{Captures, Regex};
 use tree_sitter::{Node, Parser};
 
@@ -79,8 +81,8 @@ impl Environment {
     }
 }
 
-/// The settings Pyrefly reads from one settings file: the whole of a `pyrefly.toml`, or the
-/// `[tool.pyrefly]` table of a `pyproject.toml`, however the file writes its tables and keys.
+/// The settings Pyrefly reads from one settings file of its own: the whole of a `pyrefly.toml` or a
+/// `.pyrefly.toml`, or the `[tool.pyrefly]` table of a `pyproject.toml`, however the file writes its tables and keys.
 #[derive(Debug, Default)]
 pub struct PyreflySettings {
     /// Whether the file has a table for Pyrefly; a `pyrefly.toml` is one.
@@ -101,6 +103,16 @@ const PYPROJECT_TABLE: [&str; 2] = ["tool", "pyrefly"];
 impl PyreflySettings {
     /// The settings in a settings file's text; None when the text is not read as TOML 1.0.
     pub fn read(file: &str, text: &str) -> Option<PyreflySettings> {
+        let above: &[&str] = if is_pyproject(file) {
+            &PYPROJECT_TABLE
+        } else {
+            &[]
+        };
+        PyreflySettings::below(above, text)
+    }
+
+    /// The settings of the table at `above` in a TOML text, the whole of it when that is empty.
+    fn below(above: &[&str], text: &str) -> Option<PyreflySettings> {
         // TOML allows a byte order mark at the start; tree-sitter counts it as text.
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut parser = Parser::new();
@@ -111,11 +123,6 @@ impl PyreflySettings {
         if tree.root_node().has_error() {
             return None;
         }
-        let above: &[&str] = if is_pyproject(file) {
-            &PYPROJECT_TABLE
-        } else {
-            &[]
-        };
         let mut found = PyreflySettings {
             present: above.is_empty(),
             settings: Vec::new(),
@@ -218,6 +225,36 @@ const SITE_PACKAGES_KEYS: [&str; 3] = [
     "site_package_path",
     "site-packages-path",
 ];
+
+/// Whether a `pyproject.toml` of this text has a table for `tool`.
+pub fn pyproject_has_tool(text: &str, tool: &str) -> bool {
+    PyreflySettings::below(&["tool", tool], text).is_some_and(|settings| settings.present)
+}
+
+/// The folder a `pyrightconfig.json` names in `stubPath`, as written.
+pub fn pyright_stub_path(text: &str) -> Option<String> {
+    let settings = parse_jsonc(text)?;
+    settings.get("stubPath")?.as_str().map(str::to_string)
+}
+
+/// The interpreter a `mypy.ini` names in `python_executable`, relative to the file's folder: the last
+/// one its `[mypy]` section sets, a comment after it left out. None when Pyrefly 1.5.3 takes nothing
+/// of the file, as it cannot read a section left open or a key with no name.
+fn mypy_interpreter(text: &str) -> Option<String> {
+    let ini = read_ini(text);
+    if ini.sections.iter().any(|s| s.name.is_none()) || ini.keys.iter().any(|k| k.key.is_empty()) {
+        return None;
+    }
+    let is_mypys = |key: &&IniKey| {
+        let section = key.section.and_then(|at| ini.sections[at].name.as_deref());
+        section.is_some_and(|name| name.trim().eq_ignore_ascii_case("mypy"))
+            && key.key.eq_ignore_ascii_case("python_executable")
+    };
+    let value = &ini.keys.iter().rev().find(is_mypys)?.value;
+    let path = value.split(['#', ';']).next().unwrap_or("").trim();
+    let own = path.strip_prefix("$MYPY_CONFIG_FILE_DIR/").unwrap_or(path);
+    (!own.is_empty()).then(|| own.to_string())
+}
 
 /// Whether a settings file is a `pyproject.toml`, which other tools' settings share.
 fn is_pyproject(file: &str) -> bool {
@@ -394,7 +431,13 @@ pub fn environment_of(root: &Path, search_path: &str) -> Environment {
 /// The environment the settings file Pyrefly reads at the repo's root names.
 fn root_config_environment(root: &Path) -> Option<Named> {
     let name = crate::pyrefly::config_of(root)?;
-    PyreflySettings::read(name, &std::fs::read_to_string(root.join(name)).ok()?)?.environment()
+    let text = std::fs::read_to_string(root.join(name)).ok()?;
+    match name {
+        crate::pyrefly::MYPY_SETTINGS => mypy_interpreter(&text).map(Named::Interpreter),
+        // pyright's settings name no interpreter that Pyrefly takes.
+        crate::pyrefly::PYRIGHT_SETTINGS => None,
+        _ => PyreflySettings::read(name, &text)?.environment(),
+    }
 }
 
 /// The folders conda's record lists; none when there is no record.
@@ -566,6 +609,40 @@ mod tests {
             tops: tops.iter().map(|t| t.to_string()).collect(),
             python_on_path: python.map(str::to_string),
             tracked,
+        }
+    }
+
+    #[test]
+    fn a_mypy_ini_names_its_interpreter_as_pyrefly_reads_it() {
+        let named = |text: &str| mypy_interpreter(text);
+        for text in [
+            "[mypy]\npython_executable = v/bin/python\n",
+            "[mypy]\nPYTHON_EXECUTABLE: v/bin/python\n",
+            "[ MYPY ]\npython_executable = v/bin/python ; ours\n",
+            "[mypy]\npython_executable = $MYPY_CONFIG_FILE_DIR/v/bin/python # ours\n",
+            "[mypy]\npython_executable = a\npython_executable = v/bin/python\n",
+        ] {
+            assert_eq!(named(text).as_deref(), Some("v/bin/python"), "{text}");
+        }
+        for text in [
+            "",
+            "[mypy]\nstrict = True\n",
+            "[mypy]\npython_executable =\n",
+            "[mypy-shop.*]\npython_executable = v/bin/python\n",
+            "# python_executable = v/bin/python\n",
+            "[mypy]\npython_executable = v/bin/python\n[mypy-shop.*\n",
+            "[mypy]\npython_executable = v/bin/python\n= 3\n",
+        ] {
+            assert_eq!(named(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_pyrightconfig_names_its_stub_folder() {
+        let commented = "{\n  // ours\n  \"stubPath\": \"stubs\", /* more */\n}\n";
+        assert_eq!(pyright_stub_path(commented).as_deref(), Some("stubs"));
+        for text in ["", "{}", "{\"stubPath\": 3}", "[\"stubPath\"]"] {
+            assert_eq!(pyright_stub_path(text), None, "{text}");
         }
     }
 

@@ -30,6 +30,7 @@ use crate::contract::{
 use crate::js_json;
 use crate::kit::{CopyPlaces, at_least, cwd, join, normalize, resolve, version_numbers};
 use crate::lsp::{LanguageServer, file_uri, uri_path};
+use crate::marked::{Lost, failed_answer};
 
 /// Where clangd looks for the project's compile database beside the code: the folder, then its `build/`.
 pub const DATABASE_PLACES: [&str; 2] = ["compile_commands.json", "build/compile_commands.json"];
@@ -1127,6 +1128,7 @@ pub fn answer_calls(
     let mut args = vec![format!("--compile-commands-dir={}", database.folder)];
     args.extend(CLANGD_FLAGS.iter().map(|f| (*f).to_string()));
     let mut server = LanguageServer::start(CLANGD, program, &args, Path::new(&root), &[])?;
+    let mut progress = Progress::default();
     let asked = ask_all(
         &mut server,
         &root,
@@ -1136,15 +1138,43 @@ pub fn answer_calls(
         &nodes,
         &parser_nodes,
         &mut answers,
+        &mut progress,
         &mut external,
         sink,
     );
+    let stopped = server.stopped_why().map(str::to_string);
     server.close();
-    asked?;
+    match (asked, stopped) {
+        // A server that ends midway leaves the answers it had given.
+        (Err(_), Some(why)) if progress.answered > 0 => {
+            let mut failed = HashMap::new();
+            for &i in &progress.left {
+                let call = &input.calls[i];
+                answers[i] = failed_answer();
+                failed.insert((call.path.as_str(), call.pos, call.name.as_str()), &*why);
+            }
+            let lost = Lost {
+                answered: input.calls.iter().map(|call| call.path.clone()).collect(),
+                ended: Some(why.clone()),
+                ..Lost::default()
+            };
+            if let Some(note) = lost.note(input, &failed) {
+                sink.note(&note);
+            }
+        }
+        (asked, _) => asked?,
+    }
     let mut places: Vec<String> = external.into_iter().collect();
     places.sort_by(|a, b| js_order(a, b));
     sink.read_from(&places);
     Ok(answers)
+}
+
+/// How far clangd got: how many calls it answered, and the calls it is still to be asked about.
+#[derive(Default)]
+struct Progress {
+    answered: usize,
+    left: BTreeSet<usize>,
 }
 
 /// The body of answer_calls, between starting clangd and stopping it.
@@ -1158,6 +1188,7 @@ fn ask_all(
     nodes: &NodesByFile,
     parser_nodes: &HashMap<&str, Vec<Value>>,
     answers: &mut [ToolAnswer],
+    progress: &mut Progress,
     external: &mut BTreeSet<String>,
     sink: &mut dyn ToolSink,
 ) -> Result<(), String> {
@@ -1177,6 +1208,11 @@ fn ask_all(
     let mut calls_of: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, call) in input.calls.iter().enumerate() {
         calls_of.entry(call.path.as_str()).or_default().push(i);
+    }
+    for file in &asked {
+        progress
+            .left
+            .extend(calls_of.get(file.as_str()).into_iter().flatten());
     }
     let mut untagged = false;
     for file in &asked {
@@ -1203,6 +1239,7 @@ fn ask_all(
             let call = &input.calls[i];
             let at = position_at(&text, i64::from(call.pos));
             if error_at(&file_errors, at) {
+                progress.left.remove(&i);
                 continue;
             }
             let place = at_json(&uri, at);
@@ -1241,7 +1278,13 @@ fn ask_all(
                 }
                 None => Vec::new(),
             };
+            // A question for may edges the server ended at is no error there: the call is not answered.
+            if let Some(why) = server.stopped_why() {
+                return Err(why.to_string());
+            }
             answers[i] = with_may(answer, may);
+            progress.left.remove(&i);
+            progress.answered += 1;
         }
     }
     if untagged {

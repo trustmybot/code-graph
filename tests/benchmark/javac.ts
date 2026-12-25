@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { newMark, readMarked } from "./marked.ts";
 
 /** The adapter's source, which the Rust build includes too. */
 const ADAPTER = readFileSync(path.join(import.meta.dir, "..", "..", "src", "languages", "java", "javac_links.java"), "utf8");
@@ -32,9 +33,14 @@ export type AdapterCall = {
   answer: { repo?: Declaration; external?: string; unresolved?: string };
   /** The repo's methods that may run instead of the one javac names: dispatch to an override. */
   may?: Declaration[];
+  /** What the adapter failed with at this call. */
+  error?: string;
 };
 
-export type AdapterOutput = { java: string; errors: number; firstErrors: string[]; calls: AdapterCall[] };
+/** The adapter's last line. */
+type AdapterEnd = { java: string; errors: number; firstErrors: string[] };
+
+export type AdapterOutput = AdapterEnd & { calls: AdapterCall[] };
 
 /** Runs the adapter on the Java files `files`, written to a scratch folder, and returns its answer. */
 export function runAdapter(input: { files: ReadonlyMap<string, string> }, program = "java"): AdapterOutput {
@@ -54,9 +60,11 @@ export function runAdapter(input: { files: ReadonlyMap<string, string> }, progra
     const adapter = path.join(scratch, "adapter");
     mkdirSync(adapter);
     writeFileSync(path.join(adapter, ADAPTER_FILE), ADAPTER);
-    const run = spawnSync(program, [path.join(adapter, ADAPTER_FILE), repo, classes], { cwd: adapter, encoding: "utf8", maxBuffer: MAX_OUTPUT_BYTES });
+    const mark = newMark();
+    const run = spawnSync(program, [path.join(adapter, ADAPTER_FILE), repo, classes, mark], { cwd: adapter, encoding: "utf8", maxBuffer: MAX_OUTPUT_BYTES });
     if (run.error !== undefined || run.status !== 0) throw new Error(`the javac adapter failed: ${run.error?.message ?? run.stderr.trim()}`);
-    return JSON.parse(run.stdout) as AdapterOutput;
+    const { calls, end } = readMarked<AdapterCall, AdapterEnd>(run.stdout, mark);
+    return { ...end, calls };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
