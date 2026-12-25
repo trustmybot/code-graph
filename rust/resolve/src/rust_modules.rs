@@ -3,7 +3,9 @@
 //! its file depends on whether the file it is in is a crate's root or a module, and Cargo.toml,
 //! which may name any file a root, is not read. So each file has a `Standing`, worked out once from
 //! every line that may declare it, and every question on roots, parents and children is read off
-//! it: what it does not prove gives nothing.
+//! it. It is worked out twice: from the lines that are written, for a name given again and the trait
+//! of an implementation, which fall back on a file's place where the lines prove nothing; and with
+//! the lines a macro may write besides, for a read of a value, which then has no edge.
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use code_graph_extract::contract::{ExtractedExport, ModuleItem};
@@ -84,8 +86,7 @@ fn layout_of(file: &str) -> Option<Layout> {
     {
         return Some(Layout::Program);
     }
-    let named = [LIBRARY, BINARY].contains(&name.as_str()) || folder_name(file) == BINARIES;
-    named.then_some(Layout::Name)
+    is_named_root(file).then_some(Layout::Name)
 }
 
 /// The names of the path of an inline module in its file, none for the file's own module.
@@ -136,7 +137,16 @@ struct Declaration<'a> {
     only: bool,
 }
 
+/// A module that calls a macro in an item's place, which may write a `mod` line of any name.
+struct MacroCaller {
+    file: String,
+    /// The inline modules around the call, or the folders a `#[path]` attribute gives in their place.
+    inline: Vec<String>,
+    by_path: bool,
+}
+
 /// What a file is proven to be, by every line that may declare it.
+#[derive(Clone)]
 struct Standing {
     /// Whether it is a crate's root.
     root: bool,
@@ -147,22 +157,33 @@ struct Standing {
     folders: Vec<String>,
 }
 
-/// The modules of the commit's crates by what each has under a name, so that a module is found only
-/// where its parent declares it.
+/// What each file is; none for one of a circle of files that may declare each other.
+type Standings = HashMap<String, Standing>;
+
+/// What the commit's files write of their modules.
 #[derive(Default)]
-pub(crate) struct ModuleTree {
+struct Written {
     files: HashSet<String>,
     /// Each file's entries, by the module's path in the file and the name.
     items: HashMap<String, HashMap<(String, String), Vec<ModuleItem>>>,
     lines: Vec<Line>,
     /// Of them, the ones that declare each file in some reading of the files they are in.
     lines_to: HashMap<String, Vec<usize>>,
-    /// The files a `#[path]` attribute or a macro's input may make a module of, wherever it is, and
-    /// whether the attribute does.
-    placed: HashMap<String, bool>,
+    /// The files a `#[path]` attribute or a macro's input may make a module of, wherever it is.
+    placed: HashSet<String>,
     /// The files the graph does not read, whose lines are not known, by each folder those may look in.
     unread: HashMap<String, Vec<String>>,
-    standings: HashMap<String, Standing>,
+    macro_callers: Vec<MacroCaller>,
+}
+
+/// The modules of the commit's crates by what each has under a name.
+#[derive(Default)]
+pub(crate) struct ModuleTree {
+    written: Written,
+    /// What each file is by the lines that are written.
+    by_lines: Standings,
+    /// The same where no macro may write another line for it.
+    proven: Standings,
 }
 
 impl ModuleTree {
@@ -171,7 +192,49 @@ impl ModuleTree {
         exports: &HashMap<String, Vec<ExtractedExport>>,
         files: impl IntoIterator<Item = String>,
     ) -> Self {
-        let mut tree = Self {
+        let written = Written::new(exports, files);
+        let by_lines = written.settled(&HashSet::new());
+        let mut proven = by_lines.clone();
+        // A file that is no longer proven may look for its own modules in two folders, and so may a
+        // macro in it.
+        let mut unsure = HashSet::new();
+        loop {
+            let found = written.under(&proven).declared_by_macros();
+            if found.is_subset(&unsure) {
+                break;
+            }
+            unsure.extend(found);
+            proven = written.settled(&unsure);
+        }
+        Self {
+            written,
+            by_lines,
+            proven,
+        }
+    }
+
+    /// The file of the module at `path`, written in `from` as `crate::a`, `self::a` or
+    /// `self::super::a`, for the names a `use` gives again and the trait of an implementation: None
+    /// when no file, or no one file, is that module. Where the lines written do not prove a root or
+    /// a parent, it is the one the file's place gives.
+    pub fn module_at(&self, from: &str, path: &str) -> Option<String> {
+        self.written.under(&self.by_lines).module_at(from, path)
+    }
+
+    /// The one function, tuple struct, `const` or `static` that `name` is in the module at `path`,
+    /// written in `from` as `crate::a` or `self::a`, by its candidate's id. None when a step is not
+    /// proven, a macro that may write a `mod` line included.
+    pub fn value_of(&self, from: &str, path: &str, name: &str) -> Option<u64> {
+        self.written.under(&self.proven).value_of(from, path, name)
+    }
+}
+
+impl Written {
+    fn new(
+        exports: &HashMap<String, Vec<ExtractedExport>>,
+        files: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let mut written = Self {
             files: files
                 .into_iter()
                 .filter(|f| f.ends_with(RUST_FILE))
@@ -182,11 +245,11 @@ impl ModuleTree {
             for export in given {
                 match export {
                     ExtractedExport::Item { module, name, is } => {
-                        let of_file = tree.items.entry(file.clone()).or_default();
+                        let of_file = written.items.entry(file.clone()).or_default();
                         let key = (module.clone(), name.clone());
                         let held = of_file.entry(key).or_default();
                         if *is == ModuleItem::File && !held.contains(is) {
-                            tree.lines.push(Line {
+                            written.lines.push(Line {
                                 file: file.clone(),
                                 inline: names_in(module),
                                 name: name.clone(),
@@ -195,68 +258,98 @@ impl ModuleTree {
                         held.push(is.clone());
                     }
                     // Which folder the path starts at depends on what the file is: each counts.
-                    ExtractedExport::Placed {
-                        module,
-                        path,
-                        by_path,
-                    } => {
+                    ExtractedExport::Placed { module, path } => {
                         for folder in both_folders(file) {
                             for inline in ["", module.replace("::", "/").as_str()] {
                                 let at = posix::join(&[folder.as_str(), inline, path]);
-                                if tree.files.contains(&at) {
-                                    *tree.placed.entry(at).or_default() |= by_path;
+                                if written.files.contains(&at) {
+                                    written.placed.insert(at);
                                 }
                             }
                         }
+                    }
+                    ExtractedExport::Macro { module, by_path } => {
+                        written.macro_callers.push(MacroCaller {
+                            file: file.clone(),
+                            inline: names_in(module),
+                            by_path: *by_path,
+                        });
                     }
                     _ => {}
                 }
             }
         }
-        for (index, line) in tree.lines.iter().enumerate() {
-            for (path, _) in tree.placed_by(&line.file, &line.inline, &line.name) {
-                tree.lines_to.entry(path).or_default().push(index);
+        for (index, line) in written.lines.iter().enumerate() {
+            let places =
+                written
+                    .under(&Standings::new())
+                    .placed_by(&line.file, &line.inline, &line.name);
+            for (path, _) in places {
+                written.lines_to.entry(path).or_default().push(index);
             }
         }
-        for file in tree.files.iter().filter(|f| !tree.items.contains_key(*f)) {
+        let unread = written
+            .files
+            .iter()
+            .filter(|f| !written.items.contains_key(*f));
+        for file in unread {
             for folder in both_folders(file) {
-                tree.unread.entry(folder).or_default().push(file.clone());
+                written.unread.entry(folder).or_default().push(file.clone());
             }
         }
-        tree.settle();
-        tree
+        written
     }
 
-    /// Works out what each file is, after the files that may declare it, whose own standing says
-    /// where their lines look. Files that may declare each other in a circle prove nothing.
-    fn settle(&mut self) {
+    fn under<'a>(&'a self, standings: &'a Standings) -> Reading<'a> {
+        Reading {
+            written: self,
+            standings,
+        }
+    }
+
+    /// What each file is, worked out after the files that may declare it, whose own standing says
+    /// where their lines look. Files that may declare each other in a circle prove nothing, and a
+    /// macro may write another line for those of `unsure`.
+    fn settled(&self, unsure: &HashSet<String>) -> Standings {
         let mut left: Vec<String> = self.files.iter().cloned().collect();
         left.sort();
+        let mut standings = Standings::new();
         let mut settled: HashSet<String> = HashSet::new();
         loop {
-            let before = (left.len(), self.standings.len());
+            let before = (left.len(), standings.len());
             left.retain(|file| {
-                let ready = self.declarers(file).all(|f| settled.contains(&f));
+                let now = self.under(&standings);
+                let ready = now.declarers(file).all(|f| settled.contains(&f));
+                // A proven line makes a file a module before the others that may declare it are
+                // known, so they are then looked for in fewer places.
+                if ready || (!standings.contains_key(file) && now.is_module(file, &settled)) {
+                    let is_open = !ready || unsure.contains(file);
+                    let standing = now.standing_of(file, ready, is_open);
+                    standings.insert(file.clone(), standing);
+                }
                 if ready {
                     settled.insert(file.clone());
                 }
-                // A proven line makes a file a module before the others that may declare it are
-                // known, so they are then looked for in fewer places.
-                if ready || (!self.standings.contains_key(file) && self.is_module(file, &settled)) {
-                    let standing = self.standing_of(file, ready);
-                    self.standings.insert(file.clone(), standing);
-                }
                 !ready
             });
-            if (left.len(), self.standings.len()) == before {
-                return;
+            if (left.len(), standings.len()) == before {
+                return standings;
             }
         }
     }
+}
 
+/// The files read with what each is known to be.
+#[derive(Clone, Copy)]
+struct Reading<'a> {
+    written: &'a Written,
+    standings: &'a Standings,
+}
+
+impl<'a> Reading<'a> {
     /// Whether a line of a settled file declares `file` and Cargo builds it as nothing else.
     fn is_module(&self, file: &str, settled: &HashSet<String>) -> bool {
-        !self.placed.contains_key(file)
+        !self.written.placed.contains(file)
             && !self.is_built(file)
             && self
                 .declarations(file)
@@ -264,21 +357,21 @@ impl ModuleTree {
     }
 
     /// The answer to who may declare `file`, and so what it is. With `all` false some files that may
-    /// declare it are not settled, and only where its own lines look is known.
-    fn standing_of(&self, file: &str, all: bool) -> Standing {
+    /// declare it are not settled; then, and wherever another line may be there, `is_open`, only
+    /// where its own lines look is known.
+    fn standing_of(&self, file: &str, all: bool, is_open: bool) -> Standing {
         let mut found: Vec<Declaration<'_>> = self.declarations(file).collect();
-        let is_open =
-            !all || self.placed.contains_key(file) || self.unread_around(file).next().is_some();
+        let is_placed = self.written.placed.contains(file);
+        let is_open = is_open || is_placed || self.unread_around(file).next().is_some();
         let is_built = self.is_built(file);
-        if found.is_empty() && !is_open && self.is_root_undeclared(file) {
+        if found.is_empty() && !is_open && layout_of(file).is_some() {
             return Standing {
                 root: true,
                 parents: Some(Vec::new()),
                 folders: vec![posix::dirname(file)],
             };
         }
-        let is_module =
-            found.iter().any(|d| d.only) && !self.placed.contains_key(file) && !is_built;
+        let is_module = found.iter().any(|d| d.only) && !is_placed && !is_built;
         let is_proven = !found.is_empty() && !is_open && found.iter().all(|d| d.only);
         if !all {
             found.retain(|d| d.only);
@@ -324,20 +417,62 @@ impl ModuleTree {
         })
     }
 
-    /// Whether `file`, which no line declares, is a crate's root by its place or its name. In the
-    /// folder of a module, a macro there may write the line.
-    fn is_root_undeclared(&self, file: &str) -> bool {
-        layout_of(file).is_some()
-            && !module_paths(&posix::dirname(file))
-                .iter()
-                .any(|f| self.files.contains(f))
+    /// The files whose `mod` line a macro may write: its call is in another file, in a module whose
+    /// folder holds the file at any depth, `mod a { mod b; }` included. A module already declared
+    /// beside the call is not the macro's.
+    fn declared_by_macros(&self) -> HashSet<String> {
+        let mut callers: HashMap<String, Vec<&MacroCaller>> = HashMap::new();
+        for caller in &self.written.macro_callers {
+            let mut folders = self.folders(&caller.file);
+            if caller.by_path {
+                folders = both_folders(&caller.file).to_vec();
+            }
+            for folder in folders {
+                let inside = posix::join(&[folder.as_str(), &caller.inline.join("/")]);
+                callers.entry(inside).or_default().push(caller);
+            }
+        }
+        let may_declare = |file: &String| {
+            module_folders(file).iter().any(|module| {
+                let mut below = module.clone();
+                loop {
+                    let folder = posix::dirname(&below);
+                    if folder == below {
+                        return false;
+                    }
+                    let name = posix::basename(&below);
+                    let mut around = callers.get(&folder).into_iter().flatten();
+                    if around.any(|c| {
+                        c.file != *file
+                            && !self.holds(file, &c.file)
+                            && !self.declares_beside(c, &name)
+                    }) {
+                        return true;
+                    }
+                    below = folder;
+                }
+            })
+        };
+        let files = self.written.files.iter();
+        files.filter(|f| may_declare(f)).cloned().collect()
+    }
+
+    /// Whether the module of the call `caller` declares `name` itself: by a line, or with a body that
+    /// no build leaves out, beside which the macro may write the line.
+    fn declares_beside(&self, caller: &MacroCaller, name: &str) -> bool {
+        let held = self.held(&caller.file, &caller.inline, name);
+        let has = |item| held.contains(&item);
+        let is_sure = has(ModuleItem::Inline) && !has(ModuleItem::Unproven);
+        !caller.by_path && (has(ModuleItem::File) || is_sure)
     }
 
     /// Whether a line of `file` declares `other` and no other file: `other` then has no line that
     /// declares `file`, as no crate holds a circle.
     fn holds(&self, file: &str, other: &str) -> bool {
-        let lines = self.lines_to.get(other).into_iter().flatten();
-        let mut own = lines.map(|i| &self.lines[*i]).filter(|l| l.file == file);
+        let lines = self.written.lines_to.get(other).into_iter().flatten();
+        let mut own = lines
+            .map(|i| &self.written.lines[*i])
+            .filter(|l| l.file == file);
         own.any(|l| {
             let places = self.placed_by(&l.file, &l.inline, &l.name);
             matches!(places.as_slice(), [(only, _)] if only == other)
@@ -346,9 +481,9 @@ impl ModuleTree {
 
     /// The lines that may declare `file`, by what is known of the files they are in.
     fn declarations(&self, file: &str) -> impl Iterator<Item = Declaration<'_>> {
-        let lines = self.lines_to.get(file).into_iter().flatten();
+        let lines = self.written.lines_to.get(file).into_iter().flatten();
         lines.filter_map(move |index| {
-            let line = &self.lines[*index];
+            let line = &self.written.lines[*index];
             let places = self.placed_by(&line.file, &line.inline, &line.name);
             let only = places.len() == 1;
             let (_, children) = places.into_iter().find(|(path, _)| path == file)?;
@@ -377,7 +512,7 @@ impl ModuleTree {
             folder = posix::dirname(&folder);
         }
         let mut folders = Vec::new();
-        while !self.unread.is_empty() {
+        while !self.written.unread.is_empty() {
             let above = posix::dirname(&folder);
             let is_top = above == folder;
             folders.push(folder);
@@ -387,7 +522,7 @@ impl ModuleTree {
             folder = above;
         }
         folders.into_iter().flat_map(move |folder| {
-            let unread = self.unread.get(&folder).into_iter().flatten();
+            let unread = self.written.unread.get(&folder).into_iter().flatten();
             let looks_there = unread.filter(move |f| {
                 *f != file && self.folders(f).contains(&folder) && !self.holds(file, f)
             });
@@ -409,7 +544,7 @@ impl ModuleTree {
         let children = folders.map(|folder| posix::join(&[folder.as_str(), &below]));
         children
             .flat_map(|children| module_paths(&children).map(|path| (path, children.clone())))
-            .filter(|(path, _)| path != file && self.files.contains(path))
+            .filter(|(path, _)| path != file && self.written.files.contains(path))
             .collect()
     }
 
@@ -439,20 +574,23 @@ impl ModuleTree {
         (!roots.is_empty()).then_some(roots)
     }
 
-    /// The file of the module at `path`, written in `from` as `crate::a`, `self::a` or
-    /// `self::super::a`, for the names a `use` gives again and the trait of an implementation: None
-    /// when no file, or no one file, is that module. Below the module the path starts at it is found
-    /// by its place alone, whether a `mod` line on the way is there or not.
-    pub fn module_at(&self, from: &str, path: &str) -> Option<String> {
-        // Each module it may be, with a folder of its child modules.
-        let with_folders = |places: Vec<Place>| -> Vec<(Place, String)> {
+    /// The file of the module at `path`, as `ModuleTree::module_at` gives it. Below the module the
+    /// path starts at it is found by its place alone, whether a `mod` line on the way is there or not.
+    fn module_at(&self, from: &str, path: &str) -> Option<String> {
+        // Each module it may be, with the folders of its child modules, the likeliest first.
+        let with_folders = |places: Vec<Place>| -> Vec<(Place, Vec<String>)> {
             let folders = |(file, inline): &Place| {
-                let own = self.folders(file).into_iter();
+                let mut own = self.folders(file);
+                own.sort_by_key(|folder| *folder != folder_by_place(file));
                 let inline = inline.join("/");
-                own.map(move |folder| posix::join(&[folder.as_str(), &inline]))
+                let below = own.iter();
+                below
+                    .map(|folder| posix::join(&[folder.as_str(), &inline]))
+                    .collect()
             };
-            let each = places.iter();
-            each.flat_map(|place| folders(place).map(|folder| (place.clone(), folder)))
+            let each = places.into_iter();
+            each.map(|place| (folders(&place), place))
+                .map(|(folders, place)| (place, folders))
                 .collect()
         };
         let of_files = |files: Vec<String>| files.into_iter().map(|f| (f, Vec::new())).collect();
@@ -460,7 +598,7 @@ impl ModuleTree {
         let mut at = with_folders(match names.next()? {
             "crate" => of_files(match self.roots(from) {
                 Some(roots) => roots.into_iter().collect(),
-                None => self.roots_above(from)?,
+                None => self.roots_by_place(from),
             }),
             OWN_MODULE => vec![(from.to_string(), Vec::new())],
             _ => return None,
@@ -475,13 +613,19 @@ impl ModuleTree {
                     }
                     around.extend(match self.parents(&file) {
                         Some(parents) => parents.to_vec(),
-                        None => of_files(self.module_above(&file)?),
+                        None => of_files(self.parents_by_place(&file)),
                     });
                 }
                 with_folders(around)
             } else {
                 at.into_iter()
-                    .flat_map(|(place, folder)| self.modules_at(place, &folder, name))
+                    .flat_map(|(place, folders)| {
+                        let mut below = folders
+                            .iter()
+                            .map(|folder| self.modules_at(place.clone(), folder, name));
+                        below.find(|found| !found.is_empty()).unwrap_or_default()
+                    })
+                    .map(|(place, folder)| (place, vec![folder]))
                     .collect()
             };
         }
@@ -502,7 +646,7 @@ impl ModuleTree {
         {
             let files = module_paths(&children).into_iter();
             return files
-                .filter(|f| self.files.contains(f))
+                .filter(|f| self.written.files.contains(f))
                 .map(|f| ((f, Vec::new()), children.clone()))
                 .collect();
         }
@@ -514,61 +658,50 @@ impl ModuleTree {
             .collect()
     }
 
-    /// Whether nothing but a line in a macro's input or a file that is not read may declare `file`. A name given again and a trait are then looked for by the file's place.
-    fn is_loose(&self, file: &str) -> bool {
-        self.declarations(file).next().is_none()
-            && match self.placed.get(file) {
-                Some(by_path) => !by_path,
-                None => self.unread_around(file).next().is_some(),
-            }
-    }
-
-    /// The proven roots nearest above the module `file` is a part of by its lines, when that module
-    /// is loose.
-    fn roots_above(&self, file: &str) -> Option<Vec<String>> {
-        let mut file = file.to_string();
-        let mut seen = HashSet::new();
-        while let Some([(parent, _)]) = self.parents(&file) {
-            if !seen.insert(file) {
-                return None;
-            }
-            file = parent.clone();
+    /// The files that may be the root of the crate of `file` by their names: itself, or the nearest
+    /// in a folder around it.
+    fn roots_by_place(&self, file: &str) -> Vec<String> {
+        if is_named_root(file) && !self.is_only_module(file) {
+            return vec![file.to_string()];
         }
-        let mut folder = posix::dirname(&file);
-        while self.is_loose(&file) {
+        let mut folder = posix::dirname(file);
+        loop {
             let roots = self.roots_in(&folder);
             let above = posix::dirname(&folder);
-            if !roots.is_empty() {
-                return Some(roots);
-            }
-            if above == folder {
-                return None;
+            if !roots.is_empty() || above == folder {
+                return roots;
             }
             folder = above;
         }
-        None
     }
 
-    /// The files that may be the module around the loose one `file`, by its place.
-    fn module_above(&self, file: &str) -> Option<Vec<String>> {
+    /// The files that may be the module around `file` by its place.
+    fn parents_by_place(&self, file: &str) -> Vec<String> {
         let mut folder = posix::dirname(file);
         if posix::basename(file) == FOLDER_MODULE {
             folder = posix::dirname(&folder);
         }
         let named = module_paths(&folder).into_iter();
-        let mut files: Vec<String> = named.filter(|f| self.files.contains(f)).collect();
+        let mut files: Vec<String> = named.filter(|f| self.written.files.contains(f)).collect();
         files.extend(self.roots_in(&folder));
-        self.is_loose(file).then_some(files)
+        files
     }
 
     fn roots_in(&self, folder: &str) -> Vec<String> {
         let names = [LIBRARY, BINARY].map(|name| posix::join(&[folder, name]));
-        let is_root = |f: &String| self.standings.get(f).is_some_and(|s| s.root);
+        let is_root = |f: &String| self.written.files.contains(f) && !self.is_only_module(f);
         names.into_iter().filter(is_root).collect()
     }
 
+    /// Whether `file` is proven a module and no crate's root.
+    fn is_only_module(&self, file: &str) -> bool {
+        let standing = self.standings.get(file);
+        standing.is_some_and(|s| !s.root && s.parents.is_some())
+    }
+
     fn held(&self, file: &str, module: &[String], name: &str) -> &[ModuleItem] {
-        self.items
+        self.written
+            .items
             .get(file)
             .and_then(|of_file| of_file.get(&(module.join("::"), name.to_string())))
             .map_or(&[], Vec::as_slice)
@@ -580,7 +713,7 @@ impl ModuleTree {
     /// what a `use` of it brings in. None when a step is not proven, and when a file that is in two
     /// crates reaches two values. A module some builds leave out is proven where `from` is in it:
     /// no build has the one without the other.
-    pub fn value_of(&self, from: &str, path: &str, name: &str) -> Option<u64> {
+    fn value_of(&self, from: &str, path: &str, name: &str) -> Option<u64> {
         let names = path.split("::").chain([name]).map(str::to_string);
         let mut ahead: Vec<String> = names.collect();
         ahead.reverse();
@@ -714,6 +847,31 @@ fn both_folders(file: &str) -> [String; 2] {
     [posix::dirname(file), stem_folder(file)]
 }
 
+/// Whether the name of `file` is a crate's root's, or its folder's one of binaries.
+fn is_named_root(file: &str) -> bool {
+    [LIBRARY, BINARY].contains(&posix::basename(file).as_str()) || folder_name(file) == BINARIES
+}
+
+/// The one of `both_folders` that the name of `file` tells.
+fn folder_by_place(file: &str) -> String {
+    let [own, stem] = both_folders(file);
+    if is_named_root(file) || posix::basename(file) == FOLDER_MODULE {
+        own
+    } else {
+        stem
+    }
+}
+
+/// The folders of the child modules of `file` as a module: `a` for `a.rs` and for `a/mod.rs`, which
+/// may also be the module `mod` of `a`.
+fn module_folders(file: &str) -> Vec<String> {
+    let mut folders = vec![stem_folder(file)];
+    if posix::basename(file) == FOLDER_MODULE {
+        folders.push(posix::dirname(file));
+    }
+    folders
+}
+
 /// The one file of the list, given once or more.
 fn sole(files: BTreeSet<String>) -> Option<String> {
     let mut files = files.into_iter();
@@ -747,6 +905,7 @@ mod tests {
             ("src/in/d.rs", &[]),
             ("src/bin/tool.rs", &[("helper", File)]),
             ("src/bin/helper.rs", &[]),
+            ("src/bin/other.rs", &[]),
             ("one/main.rs", &[("x", File)]),
             ("one/x.rs", &[]),
         ]);
@@ -769,37 +928,85 @@ mod tests {
         assert_eq!(at("src/lib.rs", "self::missing"), None);
         assert_eq!(at("src/lib.rs", "self::in::d"), some("src/in/d.rs"));
         assert_eq!(at("src/lib.rs", "self::in"), None);
-        // Below a module no line is asked for, and above one each step is.
+        // Where no line is written, the file's place tells.
         assert_eq!(
             at("src/lib.rs", "self::a::unnamed"),
             some("src/a/unnamed.rs")
         );
         assert_eq!(at("src/a/unnamed.rs", "crate"), None);
-        assert_eq!(at("src/a/unnamed.rs", "self::super"), None);
+        assert_eq!(at("src/a/unnamed.rs", "self::super"), some("src/a.rs"));
+        assert_eq!(at("src/bin/other.rs", "crate"), some("src/bin/other.rs"));
         assert_eq!(at("src/lib.rs", "serde"), None);
     }
 
+    /// The tree of the files with these texts.
+    fn tree_of(files: &[(&str, &str)]) -> ModuleTree {
+        let exports = files.iter().map(|(file, text)| {
+            let given = extract_rust(file, text).expect("a Rust file").exports;
+            (file.to_string(), given)
+        });
+        let names = files.iter().map(|(file, _)| file.to_string());
+        ModuleTree::new(&exports.collect(), names)
+    }
+
     #[test]
-    fn a_name_given_again_in_a_module_a_macro_declares_is_looked_up_by_its_place() {
-        let placed = |text: &str| {
-            let files = [("src/lib.rs", text), ("src/a.rs", ""), ("src/b.rs", "")];
-            let exports = files.map(|(file, text)| {
-                let given = extract_rust(file, text).expect("a Rust file").exports;
-                (file.to_string(), given)
-            });
-            let tree = ModuleTree::new(
-                &HashMap::from(exports),
-                files.map(|(file, _)| file.to_string()),
-            );
+    fn a_name_given_again_is_looked_up_by_place_where_no_line_proves_the_module() {
+        for text in [
+            "mod a; each! { mod b; }",
+            "mod a; line!(b);",
+            "mod a; #[path = \"b.rs\"] mod other;",
+            "mod a;",
+        ] {
+            let tree = tree_of(&[("src/lib.rs", text), ("src/a.rs", ""), ("src/b.rs", "")]);
             let at = |path: &str| tree.module_at("src/b.rs", path);
-            (at("crate::a"), at("self::super::a"))
-        };
-        let a = || Some("src/a.rs".to_string());
-        assert_eq!(placed("mod a; each! { mod b; }"), (a(), a()));
-        // A path may be in any crate, so its place says nothing.
-        let by_path = "mod a; #[path = \"b.rs\"] mod other;";
-        assert_eq!(placed(by_path), (None, None));
-        assert_eq!(placed("mod a;"), (None, None));
+            assert_eq!(at("crate::a").as_deref(), Some("src/a.rs"), "{text}");
+            assert_eq!(at("self::super::a").as_deref(), Some("src/a.rs"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_name_given_again_in_a_file_a_path_names_is_looked_up_by_its_place() {
+        let tree = tree_of(&[
+            ("src/lib.rs", "pub mod sys; pub mod crypto;"),
+            (
+                "src/sys/mod.rs",
+                r#"#[cfg(unix)] #[path = "unix_impl.rs"] pub mod imp; #[cfg(windows)] #[path = "windows_impl.rs"] pub mod imp;"#,
+            ),
+            ("src/sys/unix_impl.rs", ""),
+            ("src/sys/windows_impl.rs", ""),
+            (
+                "src/crypto/mod.rs",
+                "pub mod hash; pub mod ring; pub mod aws;",
+            ),
+            ("src/crypto/hash.rs", ""),
+            ("src/crypto/ring/mod.rs", "pub mod hash;"),
+            ("src/crypto/ring/hash.rs", ""),
+            (
+                "src/crypto/aws/mod.rs",
+                r#"#[path = "../ring/hash.rs"] pub mod hash;"#,
+            ),
+        ]);
+        let at = |from: &str, path: &str| tree.module_at(from, path);
+        let some = |file: &str| Some(file.to_string());
+        for file in ["src/sys/unix_impl.rs", "src/sys/windows_impl.rs"] {
+            assert_eq!(at(file, "self::super"), some("src/sys/mod.rs"));
+            assert_eq!(at(file, "crate::sys"), some("src/sys/mod.rs"));
+        }
+        let hash = "src/crypto/ring/hash.rs";
+        assert_eq!(at(hash, "crate::crypto::hash"), some("src/crypto/hash.rs"));
+    }
+
+    #[test]
+    fn a_name_given_again_never_takes_a_module_for_the_root_by_its_name() {
+        let tree = tree_of(&[
+            ("src/lib.rs", "pub mod cmd; pub mod a;"),
+            ("src/a.rs", ""),
+            ("src/cmd/mod.rs", "pub mod main;"),
+            ("src/cmd/main.rs", ""),
+            ("src/cmd/loose.rs", ""),
+        ]);
+        let found = tree.module_at("src/cmd/loose.rs", "crate::a");
+        assert_eq!(found.as_deref(), Some("src/a.rs"));
     }
 
     #[test]
@@ -1570,6 +1777,229 @@ mod tests {
     fn a_file_a_mod_line_declares_is_a_module_whatever_its_name() {
         for (name, files, want) in ROOTS {
             assert_eq!(read_by_f(files).as_deref(), *want, "{name}");
+        }
+    }
+
+    /// A macro called in an item's place, which may write the line of any file in its folder or below.
+    const MACROS: &[Project] = &[
+        (
+            "in an inline module",
+            &[
+                (
+                    "src/lib.rs",
+                    r#"macro_rules! d { ($i:ident) => { pub mod $i; } } pub const K: u8 = 1; pub mod cmd { d!(main); }"#,
+                ),
+                (
+                    "src/cmd/main.rs",
+                    r#"pub const K: u8 = 2; pub const fn f() -> u8 { crate::K }"#,
+                ),
+            ],
+            None,
+        ),
+        (
+            "in an inline module, its children",
+            &[
+                (
+                    "src/lib.rs",
+                    r#"macro_rules! d { ($i:ident) => { pub mod $i; } } pub mod cmd { d!(main); }"#,
+                ),
+                (
+                    "src/cmd/main.rs",
+                    r#"pub mod x; pub const fn f() -> u8 { x::K }"#,
+                ),
+                ("src/cmd/x.rs", r#"pub const K: u8 = 5;"#),
+                ("src/cmd/main/x.rs", r#"pub const K: u8 = 6;"#),
+            ],
+            None,
+        ),
+        (
+            "in an inline module bin",
+            &[
+                (
+                    "src/lib.rs",
+                    r#"macro_rules! d { ($i:ident) => { pub mod $i; } } pub const K: u8 = 1; pub mod bin { d!(run); }"#,
+                ),
+                (
+                    "src/bin/run.rs",
+                    r#"pub const K: u8 = 2; pub const fn f() -> u8 { crate::K }"#,
+                ),
+            ],
+            None,
+        ),
+        (
+            "in an inline module of a module",
+            &[
+                (
+                    "src/lib.rs",
+                    r#"macro_rules! d { ($i:ident) => { pub mod $i; } } pub const K: u8 = 1; pub mod cmd;"#,
+                ),
+                ("src/cmd.rs", r#"pub mod sub { d!(lib); }"#),
+                (
+                    "src/cmd/sub/lib.rs",
+                    r#"pub const K: u8 = 2; pub const fn f() -> u8 { crate::K }"#,
+                ),
+            ],
+            None,
+        ),
+        (
+            "in a nested inline module",
+            &[
+                (
+                    "src/lib.rs",
+                    r#"macro_rules! d { ($i:ident) => { pub mod $i; } } pub const K: u8 = 1; pub mod a { pub mod b { d!(main); } }"#,
+                ),
+                (
+                    "src/a/b/main.rs",
+                    r#"pub const K: u8 = 2; pub const fn f() -> u8 { crate::K }"#,
+                ),
+            ],
+            None,
+        ),
+        (
+            "in an inline module a path moves",
+            &[
+                (
+                    "src/lib.rs",
+                    r#"macro_rules! d { ($i:ident) => { pub mod $i; } } pub const K: u8 = 1; #[path = "cmd"] pub mod a { d!(main); }"#,
+                ),
+                (
+                    "src/cmd/main.rs",
+                    r#"pub const K: u8 = 2; pub const fn f() -> u8 { crate::K }"#,
+                ),
+            ],
+            None,
+        ),
+        (
+            "that writes the module around too",
+            &[
+                (
+                    "src/lib.rs",
+                    r#"macro_rules! all { () => { pub mod cmd { pub mod main; } } } pub const K: u8 = 1; all!();"#,
+                ),
+                (
+                    "src/cmd/main.rs",
+                    r#"pub const K: u8 = 2; pub const fn f() -> u8 { crate::K }"#,
+                ),
+            ],
+            None,
+        ),
+        (
+            "whose input holds the module around too",
+            &[
+                (
+                    "src/lib.rs",
+                    r#"macro_rules! m { ($($t:tt)*) => { $($t)* } } pub const K: u8 = 1; m! { pub mod cmd { pub mod main; } }"#,
+                ),
+                (
+                    "src/cmd/main.rs",
+                    r#"pub const K: u8 = 2; pub const fn f() -> u8 { crate::K }"#,
+                ),
+            ],
+            None,
+        ),
+        (
+            "in a folder module a macro declares",
+            &[
+                (
+                    "src/lib.rs",
+                    r#"macro_rules! d { ($i:ident) => { pub mod $i; } } pub const K: u8 = 1; d!(cmd);"#,
+                ),
+                ("src/cmd/mod.rs", r#"d!(main);"#),
+                (
+                    "src/cmd/main.rs",
+                    r#"pub const K: u8 = 2; pub const fn f() -> u8 { crate::K }"#,
+                ),
+            ],
+            None,
+        ),
+        (
+            "in a root of a name of its own",
+            &[
+                (
+                    "app/start.rs",
+                    r#"macro_rules! d { ($i:ident) => { pub mod $i; } } pub const K: u8 = 1; d!(main); d!(x); fn main() {}"#,
+                ),
+                (
+                    "app/main.rs",
+                    r#"pub const K: u8 = 2; pub const fn f() -> u8 { crate::K }"#,
+                ),
+            ],
+            None,
+        ),
+        (
+            "in a root of a name of its own, a child",
+            &[
+                (
+                    "app/start.rs",
+                    r#"macro_rules! d { ($i:ident) => { pub mod $i; } } pub const K: u8 = 1; d!(main); d!(x); fn main() {}"#,
+                ),
+                ("app/main.rs", r#"pub const K: u8 = 2;"#),
+                ("app/x.rs", r#"pub const fn f() -> u8 { super::K }"#),
+            ],
+            None,
+        ),
+        (
+            "in a second root, of a module the first declares",
+            &[
+                ("src/lib.rs", r#"pub const K: u8 = 1; pub mod a;"#),
+                (
+                    "src/main.rs",
+                    r#"macro_rules! d { ($i:ident) => { pub mod $i; } } pub const K: u8 = 2; d!(a); fn main() {}"#,
+                ),
+                ("src/a.rs", r#"pub const fn f() -> u8 { crate::K }"#),
+            ],
+            None,
+        ),
+        (
+            "beside the line of the module",
+            &[
+                (
+                    "src/lib.rs",
+                    r#"macro_rules! d { ($i:ident) => { pub mod $i; } } pub const K: u8 = 1; d!(a); pub mod cmd;"#,
+                ),
+                ("src/a.rs", r#""#),
+                ("src/cmd/mod.rs", r#"pub mod main;"#),
+                (
+                    "src/cmd/main.rs",
+                    r#"pub const K: u8 = 2; pub const fn f() -> u8 { crate::K }"#,
+                ),
+            ],
+            Some("src/lib.rs"),
+        ),
+        (
+            "below the root it reads",
+            &[
+                ("src/lib.rs", r#"pub const K: u8 = 1; pub mod a;"#),
+                (
+                    "src/a.rs",
+                    r#"macro_rules! d { ($i:ident) => { pub mod $i; } } d!(b); pub const fn f() -> u8 { crate::K }"#,
+                ),
+                ("src/a/b.rs", r#""#),
+            ],
+            Some("src/lib.rs"),
+        ),
+        (
+            "in another folder",
+            &[
+                ("src/lib.rs", r#"pub mod a;"#),
+                (
+                    "src/a.rs",
+                    r#"macro_rules! d { ($i:ident) => { pub mod $i; } } d!(b);"#,
+                ),
+                ("src/a/b.rs", r#""#),
+                (
+                    "src/bin/run.rs",
+                    r#"pub const K: u8 = 2; pub const fn f() -> u8 { crate::K }"#,
+                ),
+            ],
+            Some("src/bin/run.rs"),
+        ),
+    ];
+
+    #[test]
+    fn a_macro_may_write_the_line_of_a_file_in_its_folder() {
+        for (name, files, want) in MACROS {
+            assert_eq!(read_by_f(files).as_deref(), *want, "a macro {name}");
         }
     }
 

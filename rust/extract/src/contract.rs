@@ -329,13 +329,12 @@ pub enum ExtractedExport {
     },
     /// A file a Rust `mod` line may make a module of at a place the lookup does not follow: `path`
     /// as a `#[path]` attribute writes it, or as the line of a macro's input implies it. `module`
-    /// as in `Item`, an inline module that a `#[path]` moves by that path. `by_path` when such an
-    /// attribute has a part in it, so that the file's own place says nothing of its module.
-    Placed {
-        module: String,
-        path: String,
-        by_path: bool,
-    },
+    /// as in `Item`, an inline module that a `#[path]` moves by that path.
+    Placed { module: String, path: String },
+    /// A module of a Rust file calls a macro in an item's place, which may write a `mod` line of any
+    /// name: `module` as in `Placed`, for the folder that line looks for its file in, and `by_path`
+    /// when a `#[path]` moves it.
+    Macro { module: String, by_path: bool },
 }
 
 /// What a name of a Rust module is (`ExtractedExport::Item`).

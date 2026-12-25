@@ -1,5 +1,7 @@
 //! Which items of a Rust file may not be there in some build, and which files its `mod` lines name
 //! at a place of their own (conditional-compilation.html, items/modules.html#the-path-attribute).
+use std::iter;
+
 use tree_sitter::Node;
 
 use super::test_marks::{CFG, INNER, OUTER, attribute_path, makes_test, predicates};
@@ -93,18 +95,34 @@ pub fn paths_of(item: Node<'_>, src: &Source16) -> Vec<String> {
 }
 
 /// The files the tokens right in `node`, an attribute or a token tree, may make modules, each as a
-/// path and whether a `path = "…"` gives it: in a macro's input those of a line `mod a;` too.
-pub fn files_placed(node: Node<'_>, src: &Source16) -> Vec<(String, bool)> {
-    let written = paths_written(node, src).into_iter();
-    let mut paths: Vec<(String, bool)> = written.map(|path| (path, true)).collect();
+/// path: those of a `path = "…"`, and in a macro's input those of a line `mod a;` too.
+pub fn files_placed(node: Node<'_>, src: &Source16) -> Vec<String> {
+    let mut paths = paths_written(node, src);
     if node.kind() == TOKEN_TREE {
         for t in tokens_of(node).windows(3) {
             if src.text(t[0]) == "mod" && src.text(t[2]) == ";" {
-                paths.extend(files_of(&src.text(t[1])).map(|path| (path, false)));
+                paths.extend(files_of(&src.text(t[1])));
             }
         }
     }
     paths
+}
+
+/// The modules a macro's input writes with a body around the token tree `tree`, its own included,
+/// outermost first: `a` and `b` for the inner one of `mod a { mod b { … } }`.
+pub fn modules_written_around(tree: Node<'_>, src: &Source16) -> Vec<String> {
+    let trees = iter::successors(Some(tree), Node::parent).take_while(|n| n.kind() == TOKEN_TREE);
+    let mut names: Vec<String> = trees
+        .filter_map(|tree| {
+            let before = iter::successors(tree.prev_sibling(), Node::prev_sibling);
+            let mut before = before.filter(|n| !is_comment(*n)).map(|n| src.text(n));
+            let name = before.next()?;
+            let is_module = before.next().as_deref() == Some("mod");
+            is_module.then(|| name.strip_prefix("r#").unwrap_or(&name).to_string())
+        })
+        .collect();
+    names.reverse();
+    names
 }
 
 /// The two files of a module `name`, from the folder it is looked for in.
@@ -181,6 +199,34 @@ mod tests {
     }
 
     #[test]
+    fn a_line_in_a_macros_input_is_named_with_the_modules_written_around_it() {
+        let text = "mod a { m! { pub mod /* c */ b { mod r#in { mod c; } } mod d; } }\n";
+        let extraction = extract_rust("src/lib.rs", text).expect("a Rust file");
+        let placed = extraction.exports.iter().filter_map(|e| match e {
+            ExtractedExport::Placed { module, path } => Some(format!("{module}/{path}")),
+            _ => None,
+        });
+        assert_eq!(
+            placed.collect::<Vec<_>>(),
+            ["a/d.rs", "a/d/mod.rs", "a::b::in/c.rs", "a::b::in/c/mod.rs"]
+        );
+    }
+
+    #[test]
+    fn a_macro_in_an_items_place_is_named_with_its_module() {
+        let text = "mod a { line!(x); #[path = \"cmd\"] mod b { line! { y } } }\nmod c { fn f() { call!(); } }\n";
+        let extraction = extract_rust("src/lib.rs", text).expect("a Rust file");
+        let callers = extraction.exports.iter().filter_map(|e| match e {
+            ExtractedExport::Macro { module, by_path } => Some((module.as_str(), *by_path)),
+            _ => None,
+        });
+        assert_eq!(
+            callers.collect::<Vec<_>>(),
+            [("a", false), ("a::cmd", true), ("a::b", false)]
+        );
+    }
+
+    #[test]
     fn a_line_in_a_folder_a_path_moves_is_named_with_that_folder() {
         let text = "mod a {\n#[path = \"cmd\"]\nmod b { mod r#main; }\n#[cfg_attr(unix, path = \"u\")]\nmod c { mod d; }\nmod e;\n}\n";
         let extraction = extract_rust("src/lib.rs", text).expect("a Rust file");
@@ -188,11 +234,7 @@ mod tests {
             .exports
             .iter()
             .filter_map(|e| match e {
-                ExtractedExport::Placed {
-                    module,
-                    path,
-                    by_path: true,
-                } => Some(format!("{module}/{path}")),
+                ExtractedExport::Placed { module, path } => Some(format!("{module}/{path}")),
                 _ => None,
             })
             .collect();

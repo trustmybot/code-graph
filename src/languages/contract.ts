@@ -278,8 +278,11 @@ export type Bound = 'function' | 'value' | 'import' | 'self' | 'loaded' | 'loade
 //   the path of an inline module, '' for the file's own, and the name `self` is that module itself.
 //   `is` says what the name gives (RustModuleItem);
 // - placed: a file a Rust `mod` line may make a module of at a place the lookup does not follow:
-//   `path` as a `#[path]` attribute writes it, or as the line of a macro's input implies it, and
-//   `by_path` whether such an attribute has a part in it. `module` as in item.
+//   `path` as a `#[path]` attribute writes it, or as the line of a macro's input implies it.
+//   `module` as in item, an inline module that a `#[path]` moves by that path;
+// - macro: the module `module` of a Rust file calls a macro in an item's place, which may write a
+//   `mod` line of any name; `module` as in placed, and `by_path` when a
+//   `#[path]` moves it.
 export type ExtractedExport =
   | { kind: 'name'; name: string; original: string; source: string | null; target?: number }
   | { kind: 'held'; name: string; original: string; source: string }
@@ -287,7 +290,8 @@ export type ExtractedExport =
   | { kind: 'namespace'; name: string; source: string }
   | { kind: 'all'; names: string[] | null }
   | { kind: 'item'; module: string; name: string; is: RustModuleItem }
-  | { kind: 'placed'; module: string; path: string; by_path: boolean };
+  | { kind: 'placed'; module: string; path: string }
+  | { kind: 'macro'; module: string; by_path: boolean };
 
 // What a name of a Rust module is:
 // - value: the row of a function, a tuple struct, a `const` or a `static`, on proof;

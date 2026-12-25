@@ -7,7 +7,9 @@ use std::iter;
 
 use tree_sitter::Node;
 
-use super::conditions::{files_of, files_placed, is_conditional, is_placed, paths_of};
+use super::conditions::{
+    files_of, files_placed, is_conditional, is_placed, modules_written_around, paths_of,
+};
 use super::{
     Binding, IMPL_ITEM, MOD_ITEM, RustFile, Space, UNNAMED, field_text, is_module_scope, scope_of,
     sole,
@@ -222,25 +224,49 @@ impl<'t> RustFile<'_, 't> {
     /// `mod` line `node` when a `#[path]` of an inline module around it moves the folder it looks in.
     pub(super) fn files_named(&mut self, node: Node<'t>) {
         let src = self.src;
-        let folders = folders_around(node, src);
+        let mut folders = folders_around(node, src);
         let paths = if node.kind() == MOD_ITEM {
             let is_moved = folders != [modules_around(node, src).join("::")];
             let name = field_text(node, "name", src)
                 .filter(|_| is_moved && node.child_by_field_name("body").is_none());
-            name.map_or(Vec::new(), |name| {
-                files_of(&name).map(|path| (path, true)).to_vec()
-            })
+            name.map_or(Vec::new(), |name| files_of(&name).to_vec())
         } else {
+            for name in modules_written_around(node, src) {
+                for folder in &mut folders {
+                    let is_top = folder.is_empty();
+                    folder.push_str(if is_top { "" } else { "::" });
+                    folder.push_str(&name);
+                }
+            }
             files_placed(node, src)
         };
-        for (path, by_path) in paths {
+        for path in paths {
             for module in &folders {
                 self.out.export(ExtractedExport::Placed {
                     module: module.clone(),
                     path: path.clone(),
-                    by_path,
                 });
             }
+        }
+    }
+
+    /// The folders the lines a macro writes in the module `holder`, the file or a `mod` body, may look
+    /// for their files in, for the resolver, when it calls one in an item's place.
+    pub(super) fn macros_called(&mut self, holder: Node<'t>) {
+        let src = self.src;
+        let scope = self
+            .scopes
+            .entry(holder.id())
+            .or_insert_with(|| scope_of(holder, src));
+        if !scope.macros {
+            return;
+        }
+        let own = modules_around(holder, src).join("::");
+        for module in folders_around(holder, src) {
+            self.out.export(ExtractedExport::Macro {
+                by_path: module != own,
+                module,
+            });
         }
     }
 

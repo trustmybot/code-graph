@@ -747,7 +747,8 @@ impl Resolver {
                 ExtractedExport::Star { .. }
                 | ExtractedExport::All { .. }
                 | ExtractedExport::Item { .. }
-                | ExtractedExport::Placed { .. } => {
+                | ExtractedExport::Placed { .. }
+                | ExtractedExport::Macro { .. } => {
                     unreachable!("none exports a name by name")
                 }
             };
@@ -900,7 +901,8 @@ impl Resolver {
                     }
                     ExtractedExport::All { .. }
                     | ExtractedExport::Item { .. }
-                    | ExtractedExport::Placed { .. } => {}
+                    | ExtractedExport::Placed { .. }
+                    | ExtractedExport::Macro { .. } => {}
                 }
             }
         }

@@ -344,13 +344,14 @@ impl<'t> Binding<'t> {
 
 /// The names the items of one scope declare (names/scopes.html#item-scopes); `open` when it may
 /// hold a name it does not write out, by a glob import or a macro invocation in an item's place,
-/// and `glob` when a glob import is among them.
+/// `glob` when a glob import is among them, and `macros` when a macro invocation is.
 #[derive(Default)]
 struct Scope<'t> {
     values: HashMap<String, Vec<Binding<'t>>>,
     types: HashMap<String, Vec<Binding<'t>>>,
     open: bool,
     glob: bool,
+    macros: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -451,7 +452,10 @@ fn scope_of<'t>(holder: Node<'t>, src: &Source16) -> Scope<'t> {
                     );
                 }
             }
-            MACRO_INVOCATION => scope.open = true,
+            MACRO_INVOCATION => {
+                scope.open = true;
+                scope.macros = true;
+            }
             _ => {}
         }
     }
@@ -720,6 +724,8 @@ impl<'a, 't> RustFile<'a, 't> {
         let t = node.kind();
         if matches!(t, "attribute" | TOKEN_TREE | MOD_ITEM) {
             self.files_named(node);
+        } else if is_module_scope(node) {
+            self.macros_called(node);
         }
         // What an item holds is test code when the item is, at any depth.
         let marked;
