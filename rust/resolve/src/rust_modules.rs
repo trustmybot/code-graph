@@ -62,7 +62,8 @@ enum Layout {
     Name,
 }
 
-/// What makes `file` a crate's root where no `mod` line declares it, None when nothing does.
+/// What makes `file`, a path from its package's folder, a crate's root where no `mod` line declares
+/// it, None when nothing does.
 fn layout_of(file: &str) -> Option<Layout> {
     let name = posix::basename(file);
     let folder = posix::dirname(file);
@@ -327,6 +328,15 @@ impl Written {
         }
     }
 
+    /// How Cargo builds `file` by its place in its package.
+    fn layout(&self, file: &str) -> Option<Layout> {
+        let package = self.package_of(file);
+        let inside = file
+            .strip_prefix(&package)
+            .and_then(|f| f.strip_prefix('/'));
+        layout_of(inside.unwrap_or(file))
+    }
+
     /// The files that one of their package that is not read may declare: any but the one that declares
     /// it, as a `#[path]` of its may name a file in any folder.
     fn named_by_unread(&self) -> HashSet<String> {
@@ -407,7 +417,7 @@ impl<'a> Reading<'a> {
         let is_placed = doubts.by_path.contains(file);
         let is_open = !all || is_placed || doubts.by_name.contains(file);
         let is_built = self.is_built(file);
-        if found.is_empty() && !is_open && layout_of(file).is_some() {
+        if found.is_empty() && !is_open && self.written.layout(file).is_some() {
             return Standing {
                 root: true,
                 parents: Some(Vec::new()),
@@ -442,7 +452,7 @@ impl<'a> Reading<'a> {
     /// program beside it declares by mistake, `mod lib;`.
     fn is_built(&self, file: &str) -> bool {
         let main = self.held(file, &[], MAIN);
-        match layout_of(file) {
+        match self.written.layout(file) {
             Some(Layout::Crate) => true,
             Some(Layout::Program) => main.contains(&ModuleItem::Entry),
             _ => {
@@ -1291,6 +1301,30 @@ mod tests {
         )];
         let beside = read_by_f_beside(&big, &["src/big.rs"]);
         assert_eq!(beside.as_deref(), Some("src/lib.rs"));
+    }
+
+    #[test]
+    fn a_package_below_a_folder_src_has_the_layout_of_its_own_folder() {
+        // Cargo builds `benches/mod.rs` too, and there its `mod main;` is `benches/main/mod.rs`.
+        let both = [
+            ("src/p/benches/bin.rs", "pub mod r#mod;"),
+            (
+                "src/p/benches/mod.rs",
+                "mod main; pub const fn f() -> u8 { self::main::K }",
+            ),
+            ("src/p/benches/mod/main.rs", "pub const K: u8 = 1;"),
+            ("src/p/benches/main/mod.rs", "pub const K: u8 = 2;"),
+        ];
+        assert_eq!(read_by_f_beside(&both, &["src/p/Cargo.toml"]), None);
+        // With no manifest there, `benches` is a folder of modules.
+        let module = read_by_f_beside(&both, &["Cargo.toml"]);
+        assert_eq!(module.as_deref(), Some("src/p/benches/mod/main.rs"));
+        let bench = [(
+            "src/p/benches/speed.rs",
+            "const K: u8 = 1; pub const fn f() -> u8 { crate::K }",
+        )];
+        let root = read_by_f_beside(&bench, &["src/p/Cargo.toml"]);
+        assert_eq!(root.as_deref(), Some("src/p/benches/speed.rs"));
     }
 
     /// A project's files, and the file that declares what `f` reads: None when the builds of the
